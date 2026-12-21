@@ -7,6 +7,18 @@ export type StorageCleanupCategory =
   | "operation_tmp_stale"
   | "stale_worktrees_and_caches";
 
+export type StorageCleanupItemStatus =
+  | "succeeded"
+  | "partial"
+  | "skipped"
+  | "failed"
+  | "outcome_unknown";
+
+export type StorageProtectedReason =
+  | "editable_local_copies"
+  | "worktrees_excluded"
+  | "system_protected";
+
 export type AllowedStorageFolderTarget =
   | "userWorkspace"
   | "localModels"
@@ -45,6 +57,7 @@ export interface DesktopStorageDirectoryEntry {
   readonly path: string;
   readonly openFolderTarget?: AllowedStorageFolderTarget;
   readonly cleanupCategory?: StorageCleanupCategory;
+  readonly protectedReason?: StorageProtectedReason;
 }
 
 export interface DesktopStorageContextItem {
@@ -71,6 +84,7 @@ export interface DesktopStorageBuckets {
 export interface DesktopStorageSummary {
   readonly scannedAtMs: number;
   readonly cached: boolean;
+  readonly truncated?: boolean;
   readonly disk: DesktopStorageDiskSpace;
   readonly totalLingerBytes: number;
   readonly totalReclaimableBytes: number;
@@ -84,6 +98,7 @@ export interface DesktopStorageSummary {
 
 export interface DesktopStorageCleanupItemReceipt {
   readonly category: StorageCleanupCategory;
+  readonly status?: StorageCleanupItemStatus;
   readonly beforeBytes: number;
   readonly afterBytes: number;
   readonly freedBytes: number;
@@ -97,12 +112,14 @@ export interface DesktopStorageCleanupResult {
   readonly beforeBytes: number;
   readonly afterBytes: number;
   readonly freedBytes: number;
+  readonly incomplete?: boolean;
   readonly cleanedItems: number;
   readonly skippedItems: number;
   readonly skippedActiveItems: number;
   readonly errors: readonly string[];
   readonly items: readonly DesktopStorageCleanupItemReceipt[];
   readonly daemonOfflineSkippedCategories: readonly StorageCleanupCategory[];
+  readonly daemonOutcomeUnknownCategories?: readonly StorageCleanupCategory[];
   readonly summary: DesktopStorageSummary;
 }
 
@@ -142,6 +159,8 @@ export interface StorageSegmentDescriptor {
   readonly bytes: number;
   readonly colorClass: string;
   readonly targetSection: "overview" | "large-files" | "local";
+  /** True when this item is part of the mutually exclusive top bar sum. */
+  readonly inBar: boolean;
 }
 
 export const STORAGE_SEGMENT_CLASSES: Readonly<
@@ -200,96 +219,99 @@ export function isTrashSnapshotConflict(cause: unknown): boolean {
   return record.status === 409 || record.code === "LIBRARY_TRASH_CHANGED";
 }
 
+/**
+ * Computes storage overview metrics with ZERO double counting (P1-5):
+ * - In Desktop mode, `totalFootprintBytes` and the top segmented bar represent
+ *   strictly mutually exclusive on-disk physical directory buckets. Logical
+ *   Library Trash bytes are NEVER added on top of `data/artifacts`, and
+ *   "Safe to free" is rendered as a non-additive callout ("Caches above + Trash").
+ * - In pure Web mode (no physical disk buckets), the bar shows mutually
+ *   exclusive logical buckets: Active Library, exclusive single-tenant DB (if
+ *   provided), and Library Trash reclaimable.
+ */
 export function computeStorageOverviewMetrics(
   desktop: DesktopStorageSummary | undefined,
   tenant: TeamHubTenantStorageSummary | undefined,
 ): {
+  readonly isPhysical: boolean;
   readonly totalFootprintBytes: number;
   readonly reclaimableBytes: number;
-  readonly segments: readonly StorageSegmentDescriptor[];
+  readonly barSegments: readonly StorageSegmentDescriptor[];
+  readonly legendItems: readonly StorageSegmentDescriptor[];
 } {
   const trashReclaimable = tenant?.trash_reclaimable_bytes ?? 0;
 
   if (desktop) {
-    const libraryBytes = Math.max(
-      desktop.buckets.libraryBytes,
-      tenant?.active_unique_bytes ?? 0,
-    );
-    const databaseBytes =
-      desktop.buckets.databaseBackupsBytes > 0
-        ? desktop.buckets.databaseBackupsBytes
-        : (tenant?.database_size_bytes ?? 0);
-    const localReclaimable = desktop.totalReclaimableBytes;
-    const totalReclaimable = localReclaimable + trashReclaimable;
+    const libraryPhysical = desktop.buckets.libraryBytes;
+    const assistantsPhysical = desktop.buckets.assistantsBytes;
+    const modelsPhysical = desktop.buckets.modelsBytes;
+    const databasePhysical = desktop.buckets.databaseBackupsBytes;
+    const logsPreviewsPhysical = desktop.buckets.logsPreviewsBytes;
+    const totalPhysical =
+      libraryPhysical +
+      assistantsPhysical +
+      modelsPhysical +
+      databasePhysical +
+      logsPreviewsPhysical;
 
-    // Subtract reclaimable local caches from the non-reclaimable bar portion
-    // so the 6-category segmented bar sums cleanly without double-counting.
-    const logsPreviewsNonReclaimable = Math.max(
-      0,
-      desktop.buckets.logsPreviewsBytes -
-        sumReclaimableForBucket(desktop.entries, "logs_previews"),
-    );
-    const assistantsNonReclaimable = Math.max(
-      0,
-      desktop.buckets.assistantsBytes -
-        sumReclaimableForBucket(desktop.entries, "assistants"),
-    );
+    const totalReclaimable = desktop.totalReclaimableBytes + trashReclaimable;
 
-    const segments: readonly StorageSegmentDescriptor[] = [
+    const physicalSegments: readonly StorageSegmentDescriptor[] = [
       {
         id: "library",
-        bytes: libraryBytes,
+        bytes: libraryPhysical,
         colorClass: STORAGE_SEGMENT_CLASSES.library,
         targetSection: "large-files",
+        inBar: true,
       },
       {
         id: "assistants",
-        bytes: assistantsNonReclaimable,
+        bytes: assistantsPhysical,
         colorClass: STORAGE_SEGMENT_CLASSES.assistants,
         targetSection: "local",
+        inBar: true,
       },
       {
         id: "models",
-        bytes: desktop.buckets.modelsBytes,
+        bytes: modelsPhysical,
         colorClass: STORAGE_SEGMENT_CLASSES.models,
         targetSection: "local",
+        inBar: true,
       },
       {
         id: "database",
-        bytes: databaseBytes,
+        bytes: databasePhysical,
         colorClass: STORAGE_SEGMENT_CLASSES.database,
         targetSection: "local",
+        inBar: true,
       },
       {
         id: "logs_previews",
-        bytes: logsPreviewsNonReclaimable,
+        bytes: logsPreviewsPhysical,
         colorClass: STORAGE_SEGMENT_CLASSES.logs_previews,
         targetSection: "overview",
-      },
-      {
-        id: "reclaimable",
-        bytes: totalReclaimable,
-        colorClass: STORAGE_SEGMENT_CLASSES.reclaimable,
-        targetSection: "overview",
+        inBar: true,
       },
     ];
 
-    const totalFootprintBytes =
-      libraryBytes +
-      desktop.buckets.assistantsBytes +
-      desktop.buckets.modelsBytes +
-      databaseBytes +
-      desktop.buckets.logsPreviewsBytes +
-      trashReclaimable;
+    const reclaimableCallout: StorageSegmentDescriptor = {
+      id: "reclaimable",
+      bytes: totalReclaimable,
+      colorClass: STORAGE_SEGMENT_CLASSES.reclaimable,
+      targetSection: "overview",
+      inBar: false,
+    };
 
     return {
-      totalFootprintBytes,
+      isPhysical: true,
+      totalFootprintBytes: totalPhysical,
       reclaimableBytes: totalReclaimable,
-      segments,
+      barSegments: physicalSegments,
+      legendItems: [...physicalSegments, reclaimableCallout],
     };
   }
 
-  // Pure Web fallback: show Library active unique bytes, optional DB bytes, and Trash reclaimable.
+  // Pure Web fallback: Active Library, optional exclusive single-tenant DB, and Trash are disjoint logical sets.
   const libraryBytes = tenant?.active_unique_bytes ?? 0;
   const databaseBytes = tenant?.database_size_bytes ?? 0;
   const segments: readonly StorageSegmentDescriptor[] = [
@@ -298,55 +320,50 @@ export function computeStorageOverviewMetrics(
       bytes: libraryBytes,
       colorClass: STORAGE_SEGMENT_CLASSES.library,
       targetSection: "large-files",
+      inBar: true,
     },
     {
       id: "assistants",
       bytes: 0,
       colorClass: STORAGE_SEGMENT_CLASSES.assistants,
       targetSection: "local",
+      inBar: true,
     },
     {
       id: "models",
       bytes: 0,
       colorClass: STORAGE_SEGMENT_CLASSES.models,
       targetSection: "local",
+      inBar: true,
     },
     {
       id: "database",
       bytes: databaseBytes,
       colorClass: STORAGE_SEGMENT_CLASSES.database,
       targetSection: "local",
+      inBar: true,
     },
     {
       id: "logs_previews",
       bytes: 0,
       colorClass: STORAGE_SEGMENT_CLASSES.logs_previews,
       targetSection: "overview",
+      inBar: true,
     },
     {
       id: "reclaimable",
       bytes: trashReclaimable,
       colorClass: STORAGE_SEGMENT_CLASSES.reclaimable,
       targetSection: "overview",
+      inBar: true,
     },
   ];
 
   return {
+    isPhysical: false,
     totalFootprintBytes: libraryBytes + databaseBytes + trashReclaimable,
     reclaimableBytes: trashReclaimable,
-    segments,
+    barSegments: segments,
+    legendItems: segments,
   };
-}
-
-function sumReclaimableForBucket(
-  entries: readonly DesktopStorageDirectoryEntry[],
-  bucket: DesktopStorageBucketId,
-): number {
-  let sum = 0;
-  for (const entry of entries) {
-    if (entry.bucket === bucket) {
-      sum += entry.reclaimableBytes;
-    }
-  }
-  return sum;
 }

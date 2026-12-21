@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -29,6 +30,18 @@ func writeBytes(t *testing.T, p string, size int) {
 	}
 }
 
+func writeStaleBytes(t *testing.T, p string, size int, age time.Duration) {
+	t.Helper()
+	writeBytes(t, p, size)
+	old := time.Now().Add(-age)
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatalf("chtimes file %s: %v", p, err)
+	}
+	if err := os.Chtimes(filepath.Dir(p), old, old); err != nil {
+		t.Fatalf("chtimes dir %s: %v", filepath.Dir(p), err)
+	}
+}
+
 func TestSummarySymlinkSafeAndDoesNotEscapeRoot(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation requires elevated privilege on Windows")
@@ -38,15 +51,18 @@ func TestSummarySymlinkSafeAndDoesNotEscapeRoot(t *testing.T) {
 	outsideSecret := filepath.Join(outsideDir, "secret-data.bin")
 	writeBytes(t, outsideSecret, 100_000)
 
-	// Place a real file inside computer-tools/catalog and a symlink to outsideDir.
+	// Place a stale real file inside computer-tools/catalog and symlinks to outsideDir.
 	catalogDir := filepath.Join(stateDir, "computer-tools", "catalog")
-	writeBytes(t, filepath.Join(catalogDir, "index.json"), 1_024)
+	writeStaleBytes(t, filepath.Join(catalogDir, "index.json"), 1_024, 30*time.Minute)
 	if err := os.Symlink(outsideDir, filepath.Join(catalogDir, "escape-link")); err != nil {
 		t.Fatalf("symlink dir: %v", err)
 	}
 	if err := os.Symlink(outsideSecret, filepath.Join(catalogDir, "escape-file")); err != nil {
 		t.Fatalf("symlink file: %v", err)
 	}
+	// Reset catalog dir mtime after symlink creation so grace window treats it as stale.
+	old := time.Now().Add(-30 * time.Minute)
+	_ = os.Chtimes(catalogDir, old, old)
 
 	// Also place a symlink cycle inside context-views.
 	cvDir := filepath.Join(stateDir, "context-views", "ctx_001")
@@ -79,7 +95,7 @@ func TestSummarySymlinkSafeAndDoesNotEscapeRoot(t *testing.T) {
 	}
 }
 
-func TestCleanupProtectsActiveRuntimeLockAndOperationTempAndProtectedFiles(t *testing.T) {
+func TestCleanupProtectsActiveRuntimeLockAndExcludesWorktrees(t *testing.T) {
 	stateDir := t.TempDir()
 
 	// 1. Runtime homes: one active (.runtime_lock held), one idle unlocked.
@@ -116,11 +132,10 @@ func TestCleanupProtectsActiveRuntimeLockAndOperationTempAndProtectedFiles(t *te
 	workspace.ReleaseTaskTempLock(staleLock)
 	writeBytes(t, filepath.Join(staleOpTmpDir, "leftover.dat"), 5_000)
 
-	// 3. Worktrees + protected files: dirty/non-empty worktree must be skipped; empty worktree removed;
-	// context-views.sqlite and .teamhub must remain untouched.
+	// 3. Worktrees (both dirty AND empty) MUST be completely excluded from generic cleanup (P0-3).
 	dirtyWorktree := filepath.Join(stateDir, "worktrees", "wt-user-edits")
 	writeBytes(t, filepath.Join(dirtyWorktree, "draft.go"), 2_000)
-	emptyWorktree := filepath.Join(stateDir, "worktrees", "wt-empty-leftover")
+	emptyWorktree := filepath.Join(stateDir, "worktrees", "wt-initializing")
 	if err := os.MkdirAll(filepath.Join(emptyWorktree, "nested-empty"), 0o700); err != nil {
 		t.Fatalf("mkdir empty worktree: %v", err)
 	}
@@ -155,34 +170,266 @@ func TestCleanupProtectsActiveRuntimeLockAndOperationTempAndProtectedFiles(t *te
 	if res.FreedBytes != 11_000 {
 		t.Fatalf("FreedBytes=%d want 11000 (before=%d after=%d)", res.FreedBytes, res.BeforeBytes, res.AfterBytes)
 	}
-	if res.BeforeBytes-res.AfterBytes != 11_000 {
-		t.Fatalf("before-after delta=%d want 11000", res.BeforeBytes-res.AfterBytes)
+	if res.CleanedItems != 2 {
+		t.Fatalf("CleanedItems=%d want 2 (idle home + stale op tmp)", res.CleanedItems)
 	}
-	if res.CleanedItems < 3 {
-		t.Fatalf("CleanedItems=%d want >= 3 (idle home, stale op tmp, empty worktree)", res.CleanedItems)
-	}
-	if res.SkippedActiveItems < 3 {
-		t.Fatalf("SkippedActiveItems=%d want >= 3 (active home, active op tmp, dirty worktree)", res.SkippedActiveItems)
+	if res.SkippedActiveItems < 2 {
+		t.Fatalf("SkippedActiveItems=%d want >= 2 (active home + active op tmp)", res.SkippedActiveItems)
 	}
 
-	// Verify active and protected files survived intact.
+	// Verify active, protected, and ALL worktrees (even empty initializing ones) survived intact.
 	for _, mustExist := range []string{
 		filepath.Join(activeHome, "session.bin"),
 		filepath.Join(activeOpTmp.Path, "inflight.dat"),
 		filepath.Join(dirtyWorktree, "draft.go"),
+		filepath.Join(emptyWorktree, "nested-empty"),
 		sqlitePath,
 		credPath,
 		modelPath,
 	} {
 		if _, err := os.Stat(mustExist); err != nil {
-			t.Fatalf("expected protected/active path %s to survive: %v", mustExist, err)
+			t.Fatalf("expected protected/active/worktree path %s to survive: %v", mustExist, err)
 		}
 	}
-	// Verify idle/stale/empty targets were actually removed.
-	for _, mustBeGone := range []string{idleHome, staleOpTmpDir, emptyWorktree} {
+	for _, mustBeGone := range []string{idleHome, staleOpTmpDir} {
 		if _, err := os.Stat(mustBeGone); !os.IsNotExist(err) {
 			t.Fatalf("expected %s to be removed, stat err=%v", mustBeGone, err)
 		}
+	}
+}
+
+// TestRemoveEmptyTreeAtomicNeverDeletesConcurrentFile proves P0-3:
+// atomic rmdir-only removal never deletes a regular file created concurrently
+// inside a directory that was empty moments before.
+func TestRemoveEmptyTreeAtomicNeverDeletesConcurrentFile(t *testing.T) {
+	base := t.TempDir()
+	const iterations = 40
+	for i := range iterations {
+		dir := filepath.Join(base, fmt.Sprintf("cand_%02d", i))
+		nested := filepath.Join(dir, "sub")
+		if err := os.MkdirAll(nested, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		targetFile := filepath.Join(nested, "concurrent-save.txt")
+		written := make(chan bool, 1)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			err := os.WriteFile(targetFile, []byte("precious user content"), 0o600)
+			written <- (err == nil)
+		}()
+		var removed bool
+		var skippedNonEmpty bool
+		go func() {
+			defer wg.Done()
+			removed, skippedNonEmpty, _ = removeEmptyTreeAtomic(dir, defaultMaxScanDepth)
+		}()
+		wg.Wait()
+
+		if <-written {
+			// If the concurrent write succeeded, the file MUST still exist untouched!
+			data, err := os.ReadFile(targetFile)
+			if err != nil {
+				t.Fatalf("iteration %d: concurrently written file was deleted! removed=%v skipped=%v err=%v", i, removed, skippedNonEmpty, err)
+			}
+			if string(data) != "precious user content" {
+				t.Fatalf("iteration %d: file corrupted: %q", i, string(data))
+			}
+			if removed {
+				t.Fatalf("iteration %d: removeEmptyTreeAtomic reported removed=true while file survived", i)
+			}
+		}
+	}
+
+	// Verify a genuinely empty tree IS cleanly removed.
+	emptyDir := filepath.Join(base, "genuinely-empty")
+	if err := os.MkdirAll(filepath.Join(emptyDir, "a", "b"), 0o700); err != nil {
+		t.Fatalf("mkdir emptyDir: %v", err)
+	}
+	removed, skipped, err := removeEmptyTreeAtomic(emptyDir, defaultMaxScanDepth)
+	if err != nil || !removed || skipped {
+		t.Fatalf("genuinely empty tree removed=%v skipped=%v err=%v want true, false, nil", removed, skipped, err)
+	}
+	if _, statErr := os.Stat(emptyDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected genuinely empty dir removed, stat err=%v", statErr)
+	}
+}
+
+// TestCleanupProtectsActivePrewarmAndBrowserVerifyDirs proves P1-2:
+// active Prewarm (computer-tools/catalog), active verifyUserChrome
+// (browser-verify-*), and freshly modified transient dirs are skipped.
+func TestCleanupProtectsActivePrewarmAndBrowserVerifyDirs(t *testing.T) {
+	stateDir := t.TempDir()
+	toolsRoot := filepath.Join(stateDir, "computer-tools")
+	catalogDir := filepath.Join(toolsRoot, "catalog")
+	activeVerifyDir := filepath.Join(toolsRoot, "browser-verify-active")
+	recentVerifyDir := filepath.Join(toolsRoot, "browser-verify-recent")
+	staleVerifyDir := filepath.Join(toolsRoot, "browser-verify-stale")
+
+	// Catalog is old on disk, BUT actively held by Prewarm lease -> must skip!
+	writeStaleBytes(t, filepath.Join(catalogDir, "catalog.json"), 2_000, 30*time.Minute)
+	// Active browser-verify is old on disk, BUT actively held by verifyUserChrome lease -> must skip!
+	writeStaleBytes(t, filepath.Join(activeVerifyDir, "probe.sock"), 3_000, 30*time.Minute)
+	// Recent browser-verify has NO lease yet, BUT is within grace window -> must skip!
+	writeBytes(t, filepath.Join(recentVerifyDir, "probe.tmp"), 4_000)
+	// Stale browser-verify has NO lease and is older than grace window -> eligible for cleanup!
+	writeStaleBytes(t, filepath.Join(staleVerifyDir, "old.tmp"), 5_000, 30*time.Minute)
+
+	svc := NewService(Dependencies{
+		StateDirectory:       stateDir,
+		TransientGraceWindow: 10 * time.Minute,
+		ActiveToolDirs: func() []string {
+			return []string{catalogDir, activeVerifyDir}
+		},
+	})
+
+	summary, err := svc.Summary(context.Background(), true)
+	if err != nil {
+		t.Fatalf("Summary: %v", err)
+	}
+	if summary.ReclaimableBytes != 5_000 {
+		t.Fatalf("ReclaimableBytes=%d want 5000 (only stale browser-verify)", summary.ReclaimableBytes)
+	}
+
+	res, err := svc.Cleanup(context.Background(), CleanupRequest{
+		Categories: []CleanupCategory{CategoryStaleWorktreesAndCaches},
+	})
+	if err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	if res.FreedBytes != 5_000 {
+		t.Fatalf("FreedBytes=%d want 5000", res.FreedBytes)
+	}
+	if res.SkippedActiveItems != 3 {
+		t.Fatalf("SkippedActiveItems=%d want 3 (active catalog + active verify + recent verify)", res.SkippedActiveItems)
+	}
+	if len(res.Results) != 1 || res.Results[0].Status != CleanupStatusPartial {
+		t.Fatalf("category status=%+v want partial", res.Results)
+	}
+
+	for _, mustExist := range []string{
+		filepath.Join(catalogDir, "catalog.json"),
+		filepath.Join(activeVerifyDir, "probe.sock"),
+		filepath.Join(recentVerifyDir, "probe.tmp"),
+	} {
+		if _, err := os.Stat(mustExist); err != nil {
+			t.Fatalf("expected active/recent tool dir %s to survive: %v", mustExist, err)
+		}
+	}
+	if _, err := os.Stat(staleVerifyDir); !os.IsNotExist(err) {
+		t.Fatalf("expected staleVerifyDir removed, stat err=%v", err)
+	}
+}
+
+// TestCleanupReportsOnlyConfirmedFreedBytesUnderConcurrentExternalDelete proves P1-3:
+// FreedBytes sums ONLY confirmed deletions by this Cleanup call, never inflating
+// with concurrent unrelated deletions in another directory.
+func TestCleanupReportsOnlyConfirmedFreedBytesUnderConcurrentExternalDelete(t *testing.T) {
+	stateDir := t.TempDir()
+	unrelatedFile := filepath.Join(stateDir, "context-views", "ctx_ext", "external.bin")
+	writeBytes(t, unrelatedFile, 50_000)
+
+	// One active runtime home (cannot be removed) so Cleanup frees 0 bytes itself.
+	activeDigest := strings.Repeat("c", 64)
+	activeHome := filepath.Join(stateDir, "runtime-homes", "codex", activeDigest)
+	writeBytes(t, filepath.Join(activeHome, "session.bin"), 4_000)
+	lock, acquired, err := privatefs.AcquireLock(filepath.Join(activeHome, lockFileRuntime))
+	if err != nil || !acquired {
+		t.Fatalf("AcquireLock: %v", err)
+	}
+	defer privatefs.ReleaseLock(lock)
+
+	var scanCalls atomic.Int32
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		OnScanExecuted: func() {
+			// After the before-scan completes (call 1), simulate an external actor
+			// deleting unrelatedFile before the after-scan runs!
+			if scanCalls.Add(1) == 1 {
+				go func() {
+					time.Sleep(5 * time.Millisecond)
+					_ = os.Remove(unrelatedFile)
+				}()
+			}
+		},
+	})
+
+	// Delete unrelatedFile deterministically right before Cleanup's post-scan via BeforeRemove hook,
+	// or by running a quick external delete hook triggered during scan #2.
+	_ = os.Remove(unrelatedFile)
+	writeBytes(t, unrelatedFile, 50_000)
+	scanCalls.Store(0)
+	svc = NewService(Dependencies{
+		StateDirectory: stateDir,
+		OnScanExecuted: func() {
+			if scanCalls.Add(1) == 2 {
+				// External deletion happens right before after-scan runs!
+				_ = os.Remove(unrelatedFile)
+			}
+		},
+	})
+
+	res, err := svc.Cleanup(context.Background(), CleanupRequest{
+		Categories: []CleanupCategory{CategoryRuntimeHomesIdle},
+	})
+	if err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	if res.BeforeBytes-res.AfterBytes != 50_000 {
+		t.Fatalf("expected global before-after scan diff 50000, got before=%d after=%d", res.BeforeBytes, res.AfterBytes)
+	}
+	if res.FreedBytes != 0 {
+		t.Fatalf("FreedBytes=%d want 0 (must NEVER attribute unrelated external deletion)", res.FreedBytes)
+	}
+	if len(res.Results) != 1 || res.Results[0].Status != CleanupStatusSkipped {
+		t.Fatalf("expected category status=skipped, got %+v", res.Results)
+	}
+}
+
+// TestSummarySharedGlobalBudgetTruncationIsNotCached proves P2-2:
+// entry budget is shared across branches, marks Truncated=true, and truncated
+// summaries are NEVER cached as complete results.
+func TestSummarySharedGlobalBudgetTruncationIsNotCached(t *testing.T) {
+	stateDir := t.TempDir()
+	// Create 8 files across 2 separate category branches (4 each).
+	for i := range 4 {
+		writeBytes(t, filepath.Join(stateDir, "local-models", fmt.Sprintf("m%d.bin", i)), 1_000)
+		writeBytes(t, filepath.Join(stateDir, "local-speech", fmt.Sprintf("s%d.bin", i)), 1_000)
+	}
+
+	var scanCount atomic.Int32
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		MaxScanEntries: 5, // smaller than total entries across both branches
+		CacheTTL:       30 * time.Second,
+		OnScanExecuted: func() {
+			scanCount.Add(1)
+		},
+	})
+
+	first, err := svc.Summary(context.Background(), false)
+	if err != nil {
+		t.Fatalf("first Summary: %v", err)
+	}
+	if !first.Truncated {
+		t.Fatalf("expected Truncated=true when global entry budget (5) is exceeded across branches")
+	}
+	if first.Cached {
+		t.Fatalf("expected Cached=false on truncated scan")
+	}
+
+	// Second non-forced call MUST rescan rather than serving the truncated result from cache!
+	second, err := svc.Summary(context.Background(), false)
+	if err != nil {
+		t.Fatalf("second Summary: %v", err)
+	}
+	if second.Cached {
+		t.Fatalf("expected truncated summary NOT to be served from cache")
+	}
+	if got := scanCount.Load(); got != 2 {
+		t.Fatalf("scanCount=%d want 2 (truncated result must not be cached)", got)
 	}
 }
 
@@ -274,7 +521,7 @@ func TestSummaryCacheTTLSingleflightAndForceRefresh(t *testing.T) {
 
 func TestHTTPHandlerValidationAndRoutes(t *testing.T) {
 	stateDir := t.TempDir()
-	writeBytes(t, filepath.Join(stateDir, "computer-tools", "catalog", "cache.bin"), 4_096)
+	writeStaleBytes(t, filepath.Join(stateDir, "computer-tools", "catalog", "cache.bin"), 4_096, 30*time.Minute)
 
 	svc := NewService(Dependencies{StateDirectory: stateDir})
 	handler := svc.HTTPHandler()

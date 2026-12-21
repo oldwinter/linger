@@ -15,10 +15,13 @@ import {
   lstat,
   mkdir,
   open,
+  opendir,
   readdir,
   rename,
   rm,
+  rmdir,
   stat,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
@@ -1278,6 +1281,109 @@ function resolveShellReleasePageUrl(
     }
   }
   return releaseNotesUrl ?? releasePageUrl(feed, shellVersion);
+}
+
+export interface UpdaterStaleDownloadsInspection {
+  readonly reclaimableBytes: number;
+  readonly cleanableItems: number;
+  readonly protectedItems: number;
+}
+
+export interface UpdaterStaleDownloadsPruneResult {
+  readonly freedBytes: number;
+  readonly cleanedItems: number;
+  readonly skippedActiveItems: number;
+  readonly errors: readonly string[];
+}
+
+async function measureRegularBytesNoFollow(
+  targetPath: string,
+  depth = 0,
+): Promise<number> {
+  if (depth > 16) return 0;
+  const info = await lstat(targetPath).catch(() => undefined);
+  if (!info || info.isSymbolicLink()) return 0;
+  if (info.isFile()) return info.size;
+  if (!info.isDirectory()) return 0;
+  let total = 0;
+  try {
+    const dir = await opendir(targetPath, { bufferSize: 128 });
+    try {
+      for await (const entry of dir) {
+        total += await measureRegularBytesNoFollow(
+          path.join(targetPath, entry.name),
+          depth + 1,
+        );
+      }
+    } finally {
+      await dir.close().catch(() => {});
+    }
+  } catch {
+    return total;
+  }
+  return total;
+}
+
+async function removeTreeNoFollowCounted(
+  targetPath: string,
+  depth = 0,
+): Promise<{
+  readonly removed: boolean;
+  readonly freedBytes: number;
+  readonly skippedSymlink: boolean;
+}> {
+  if (depth > 16) {
+    return { removed: false, freedBytes: 0, skippedSymlink: false };
+  }
+  const info = await lstat(targetPath).catch((err: unknown) => {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+    throw err;
+  });
+  if (info === null) {
+    return { removed: false, freedBytes: 0, skippedSymlink: false };
+  }
+  if (info.isSymbolicLink()) {
+    return { removed: false, freedBytes: 0, skippedSymlink: true };
+  }
+  if (!info.isDirectory()) {
+    const size = info.isFile() ? info.size : 0;
+    await unlink(targetPath);
+    return { removed: true, freedBytes: size, skippedSymlink: false };
+  }
+
+  let freedBytes = 0;
+  let skippedSymlink = false;
+  const childNames: string[] = [];
+  const dir = await opendir(targetPath, { bufferSize: 128 });
+  try {
+    for await (const entry of dir) {
+      childNames.push(entry.name);
+    }
+  } finally {
+    await dir.close().catch(() => {});
+  }
+  for (const name of childNames) {
+    const child = await removeTreeNoFollowCounted(
+      path.join(targetPath, name),
+      depth + 1,
+    );
+    freedBytes += child.freedBytes;
+    if (child.skippedSymlink) {
+      skippedSymlink = true;
+    }
+  }
+  if (skippedSymlink) {
+    return { removed: false, freedBytes, skippedSymlink: true };
+  }
+  try {
+    await rmdir(targetPath);
+    return { removed: true, freedBytes, skippedSymlink: false };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { removed: true, freedBytes, skippedSymlink: false };
+    }
+    throw err;
+  }
 }
 
 export class UpdaterModule implements Module {
@@ -4941,6 +5047,160 @@ export class UpdaterModule implements Module {
       if ((info.mode & 0o077) !== 0) return false;
     }
     return true;
+  }
+
+  async #collectStaleDownloadPlan(): Promise<{
+    readonly cleanable: readonly {
+      readonly targetPath: string;
+      readonly bytes: number;
+    }[];
+    readonly protectedItems: number;
+  }> {
+    const cleanable: Array<{
+      readonly targetPath: string;
+      readonly bytes: number;
+    }> = [];
+    let protectedItems = 0;
+    const downloadDir = this.#options.downloadDirectory;
+    const downloadInfo = await lstat(downloadDir).catch(() => undefined);
+    if (
+      !downloadInfo ||
+      downloadInfo.isSymbolicLink() ||
+      !downloadInfo.isDirectory()
+    ) {
+      return { cleanable, protectedItems };
+    }
+
+    const preserveVerifiedNewer = this.#allowPreserveStaged;
+    const install = this.#options.install;
+    const isWindows = this.#options.platform === "win32";
+    const normalize = (value: string): string =>
+      isWindows ? value.toLowerCase() : value;
+    const oldPrefixes = [OLD_PREFIX, LEGACY_OLD_PREFIX].map(normalize);
+    const stagedPrefixes = [STAGED_PREFIX, LEGACY_STAGED_PREFIX].map(normalize);
+    const allowReplacedBundleCleanup = this.#options.canCleanupReplacedBundles
+      ? this.#options.canCleanupReplacedBundles()
+      : true;
+
+    const names: string[] = [];
+    try {
+      const dir = await opendir(downloadDir, { bufferSize: 128 });
+      try {
+        for await (const entry of dir) {
+          names.push(entry.name);
+        }
+      } finally {
+        await dir.close().catch(() => {});
+      }
+    } catch {
+      return { cleanable, protectedItems };
+    }
+
+    for (const name of names) {
+      const candidate = path.join(downloadDir, name);
+      if (this.#isProtectedCleanupPath(candidate)) {
+        protectedItems += 1;
+        continue;
+      }
+      const normalized = normalize(name);
+      if (
+        oldPrefixes.some((prefix) => normalized.startsWith(prefix)) &&
+        !allowReplacedBundleCleanup
+      ) {
+        protectedItems += 1;
+        continue;
+      }
+      if (
+        preserveVerifiedNewer &&
+        install &&
+        stagedPrefixes.some((prefix) => normalized.startsWith(prefix)) &&
+        (await this.#isPreservableStartupStage(downloadDir, name, install))
+      ) {
+        protectedItems += 1;
+        continue;
+      }
+      if (
+        preserveVerifiedNewer &&
+        (await this.#isPreservablePartialDownload(downloadDir, name))
+      ) {
+        protectedItems += 1;
+        continue;
+      }
+      const info = await lstat(candidate).catch(() => undefined);
+      if (!info || info.isSymbolicLink()) {
+        protectedItems += 1;
+        continue;
+      }
+      const bytes = info.isFile()
+        ? info.size
+        : info.isDirectory()
+          ? await measureRegularBytesNoFollow(candidate)
+          : 0;
+      cleanable.push({ targetPath: candidate, bytes });
+    }
+
+    return { cleanable, protectedItems };
+  }
+
+  /**
+   * Inspects expired files inside `downloadDirectory` using the updater's own
+   * active, staged (including pending Windows setup `.exe`), and resumable
+   * protection rules so Storage Manager never guesses which downloads are safe.
+   */
+  async inspectStaleUpdateDownloads(): Promise<UpdaterStaleDownloadsInspection> {
+    const plan = await this.#collectStaleDownloadPlan();
+    const reclaimableBytes = plan.cleanable.reduce(
+      (sum, item) => sum + item.bytes,
+      0,
+    );
+    return {
+      reclaimableBytes,
+      cleanableItems: plan.cleanable.length,
+      protectedItems: plan.protectedItems,
+    };
+  }
+
+  /**
+   * Removes only verified stale update downloads while strictly honoring
+   * `#isProtectedCleanupPath` (active downloads, staged Windows setup `.exe`,
+   * macOS app-bundle stages, and deferred replaced bundles), returning exact
+   * confirmed freed bytes.
+   */
+  async pruneStaleUpdateDownloads(): Promise<UpdaterStaleDownloadsPruneResult> {
+    const plan = await this.#collectStaleDownloadPlan();
+    let freedBytes = 0;
+    let cleanedItems = 0;
+    let skippedActiveItems = plan.protectedItems;
+    const errors: string[] = [];
+
+    for (const item of plan.cleanable) {
+      // Re-check live protection right before deletion to eliminate TOCTOU races.
+      if (this.#isProtectedCleanupPath(item.targetPath)) {
+        skippedActiveItems += 1;
+        continue;
+      }
+      try {
+        const outcome = await removeTreeNoFollowCounted(item.targetPath);
+        freedBytes += outcome.freedBytes;
+        if (outcome.removed) {
+          cleanedItems += 1;
+        } else if (outcome.skippedSymlink) {
+          skippedActiveItems += 1;
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          skippedActiveItems += 1;
+          errors.push(err instanceof Error ? err.message : String(err));
+        }
+      }
+    }
+
+    return {
+      freedBytes,
+      cleanedItems,
+      skippedActiveItems,
+      errors,
+    };
   }
 
   // Leftovers from an earlier update: downloads, the replaced bundle and

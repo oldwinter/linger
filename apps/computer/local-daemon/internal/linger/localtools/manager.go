@@ -136,6 +136,11 @@ type Manager struct {
 	catalogMu sync.Mutex
 	cachedKey catalogKey
 	cached    *toolCatalog
+	// activeStorageDirsMu tracks transient computer-tools directories currently
+	// used outside an Operation (Prewarm catalog and browser-verify-* probes) so
+	// Storage Manager cleanup never deletes an active probe or prewarm pass.
+	activeStorageDirsMu sync.Mutex
+	activeStorageDirs   map[string]int
 	// browserToolsSkippedOnce ensures missing optional browser tools are logged
 	// once per daemon lifetime rather than on every Operation.
 	browserToolsSkippedOnce sync.Once
@@ -501,6 +506,50 @@ func (op *operation) invalidateCuaSnapshotsAfterPause() {
 	}
 }
 
+// ActiveTransientDirsSnapshot returns the cleaned paths of transient
+// computer-tools directories currently in use by Prewarm or browser connection
+// verification outside an Operation.
+func (m *Manager) ActiveTransientDirsSnapshot() []string {
+	if m == nil {
+		return nil
+	}
+	m.activeStorageDirsMu.Lock()
+	defer m.activeStorageDirsMu.Unlock()
+	if len(m.activeStorageDirs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m.activeStorageDirs))
+	for dir := range m.activeStorageDirs {
+		out = append(out, dir)
+	}
+	return out
+}
+
+func (m *Manager) acquireTransientDir(dir string) func() {
+	if m == nil || dir == "" {
+		return func() {}
+	}
+	cleaned := filepath.Clean(dir)
+	m.activeStorageDirsMu.Lock()
+	if m.activeStorageDirs == nil {
+		m.activeStorageDirs = make(map[string]int)
+	}
+	m.activeStorageDirs[cleaned]++
+	m.activeStorageDirsMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.activeStorageDirsMu.Lock()
+			if m.activeStorageDirs[cleaned] <= 1 {
+				delete(m.activeStorageDirs, cleaned)
+			} else {
+				m.activeStorageDirs[cleaned]--
+			}
+			m.activeStorageDirsMu.Unlock()
+		})
+	}
+}
+
 // Prewarm discovers the tool catalog outside any Operation, so the first Bind
 // finds it cached. On macOS this starts the shared Cua service in the
 // background (open -g, --no-permissions-gate); it was verified to show no
@@ -515,6 +564,8 @@ func (m *Manager) Prewarm(ctx context.Context) {
 		return
 	}
 	directory := filepath.Join(m.options.StateDirectory, "computer-tools", "catalog")
+	releaseDir := m.acquireTransientDir(directory)
+	defer releaseDir()
 	if err := privatefs.EnsureDir(directory); err != nil {
 		return
 	}

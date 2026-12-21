@@ -38,6 +38,10 @@ import {
   type ElectronProcessMetricLike,
 } from "./resource-manager.js";
 import { StorageManagerBridge } from "./storage-manager.js";
+import type {
+  UpdaterStaleDownloadsInspection,
+  UpdaterStaleDownloadsPruneResult,
+} from "./updater.js";
 import { UnifiedGatewayBridge } from "./unified-gateway.js";
 
 export interface DeepLinkAppLike {
@@ -182,6 +186,10 @@ export interface DesktopLocalVaultsDeps {
         packs: ReadonlyArray<{ id: string; state: OptionalPackState }>;
       }>;
     };
+  };
+  readonly updater?: {
+    inspectStaleUpdateDownloads(): Promise<UpdaterStaleDownloadsInspection>;
+    pruneStaleUpdateDownloads(): Promise<UpdaterStaleDownloadsPruneResult>;
   };
 }
 
@@ -379,6 +387,22 @@ export function createDesktopLocalVaultsHost(options: {
     userDataDir: options.userData,
     homeDir: electronApp.getPath("home"),
     lingerHomeDir: options.home,
+    resolveLingerHome: async () => {
+      if (resourceDeps.localServer?.activeHome) {
+        return await resourceDeps.localServer.activeHome();
+      }
+      return resourceDeps.localServer?.home ?? options.home;
+    },
+    ...(resourceDeps.updater
+      ? {
+          updateDownloads: {
+            inspectStaleDownloads: () =>
+              resourceDeps.updater!.inspectStaleUpdateDownloads(),
+            pruneStaleDownloads: () =>
+              resourceDeps.updater!.pruneStaleUpdateDownloads(),
+          },
+        }
+      : {}),
     resolveDaemonStateDir,
     openPath: (dir) => shell.openPath(dir),
   });
