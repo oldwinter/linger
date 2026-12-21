@@ -13430,6 +13430,24 @@ func (e SlackConversationKind) Valid() bool {
 	}
 }
 
+// Defines values for StorageDocumentScope.
+const (
+	StorageDocumentScopeOwned  StorageDocumentScope = "owned"
+	StorageDocumentScopeShared StorageDocumentScope = "shared"
+)
+
+// Valid indicates whether the value is a known member of the StorageDocumentScope enum.
+func (e StorageDocumentScope) Valid() bool {
+	switch e {
+	case StorageDocumentScopeOwned:
+		return true
+	case StorageDocumentScopeShared:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for StudioAgentState.
 const (
 	StudioAgentStateDone         StudioAgentState = "done"
@@ -32863,6 +32881,41 @@ type StartEnterpriseSSOLoginResponse struct {
 // StateVector defines model for StateVector.
 type StateVector = string
 
+// StorageDocumentScope defines model for StorageDocumentScope.
+type StorageDocumentScope string
+
+// StorageLargeDocument defines model for StorageLargeDocument.
+type StorageLargeDocument struct {
+	Capabilities StorageLargeDocumentCapabilities `json:"capabilities"`
+	Format       string                           `json:"format"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id                   Id                   `json:"id"`
+	Owner                UnifiedDocumentActor `json:"owner"`
+	RepresentationFormat string               `json:"representation_format"`
+	Scope                StorageDocumentScope `json:"scope"`
+	SizeBytes            int64                `json:"size_bytes"`
+	Title                string               `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// StorageLargeDocumentCapabilities defines model for StorageLargeDocumentCapabilities.
+type StorageLargeDocumentCapabilities struct {
+	CanRestore bool `json:"can_restore"`
+	Delete     bool `json:"delete"`
+}
+
+// StorageOwnerBreakdown defines model for StorageOwnerBreakdown.
+type StorageOwnerBreakdown struct {
+	DocumentsCount int                  `json:"documents_count"`
+	LogicalBytes   int64                `json:"logical_bytes"`
+	Owner          UnifiedDocumentActor `json:"owner"`
+	Scope          StorageDocumentScope `json:"scope"`
+	UniqueBytes    int64                `json:"unique_bytes"`
+}
+
 // StudioAgentState Unified seven-state lifecycle status shared across Live Studio, Pocket Handoff Live Activities, and Bot FM DJ announcements.
 type StudioAgentState string
 
@@ -34120,6 +34173,31 @@ type TenantRunningTaskStatus string
 // TenantSharedMcpServerListResponse defines model for TenantSharedMcpServerListResponse.
 type TenantSharedMcpServerListResponse struct {
 	Servers []AgentMcpServer `json:"servers"`
+}
+
+// TenantStorageScopeBreakdown defines model for TenantStorageScopeBreakdown.
+type TenantStorageScopeBreakdown struct {
+	DocumentsCount int   `json:"documents_count"`
+	LogicalBytes   int64 `json:"logical_bytes"`
+	UniqueBytes    int64 `json:"unique_bytes"`
+}
+
+// TenantStorageSummary defines model for TenantStorageSummary.
+type TenantStorageSummary struct {
+	ActiveDocumentsCount int                     `json:"active_documents_count"`
+	ActiveLogicalBytes   int64                   `json:"active_logical_bytes"`
+	ActiveUniqueBytes    int64                   `json:"active_unique_bytes"`
+	ByOwner              []StorageOwnerBreakdown `json:"by_owner"`
+
+	// DatabaseSizeBytes Optional managed PostgreSQL database size in bytes on local installations; null when unavailable or on remote deployments.
+	DatabaseSizeBytes     *int64                      `json:"database_size_bytes"`
+	Owned                 TenantStorageScopeBreakdown `json:"owned"`
+	Shared                TenantStorageScopeBreakdown `json:"shared"`
+	TopLargeDocuments     []StorageLargeDocument      `json:"top_large_documents"`
+	TrashDocumentsCount   int                         `json:"trash_documents_count"`
+	TrashLogicalBytes     int64                       `json:"trash_logical_bytes"`
+	TrashReclaimableBytes int64                       `json:"trash_reclaimable_bytes"`
+	TrashSnapshotToken    string                      `json:"trash_snapshot_token"`
 }
 
 // TenantUsageAgentBreakdown defines model for TenantUsageAgentBreakdown.

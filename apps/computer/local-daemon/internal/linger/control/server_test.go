@@ -556,6 +556,31 @@ func TestControlResourceManagerRoutes(t *testing.T) {
 	}
 }
 
+func TestControlStorageManagerRoutes(t *testing.T) {
+	dir := controlTestDirectory(t)
+	server, err := New(dir, &fakeController{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.SetStorageManagerHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"path":"` + r.URL.Path + `","method":"` + r.Method + `"}`))
+	}))
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close(context.Background())
+
+	resp, err := Call(context.Background(), dir, http.MethodGet, "/v1/storage/summary", nil)
+	if err != nil {
+		t.Fatalf("GET /v1/storage/summary: %v", err)
+	}
+	if resp.Status != http.StatusOK || !bytes.Contains(resp.Body, []byte(`"/v1/storage/summary"`)) {
+		t.Fatalf("unexpected response: status=%d body=%s", resp.Status, string(resp.Body))
+	}
+}
+
 func TestControlRuntimeHealthRouteQueuesOwnerOnlyRecheck(t *testing.T) {
 	dir := controlTestDirectory(t)
 	controller := &fakeController{}

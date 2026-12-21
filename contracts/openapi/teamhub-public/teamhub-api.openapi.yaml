@@ -5540,6 +5540,25 @@ paths:
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
         '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
         '503': { $ref: '../components/common.yaml#/components/responses/ServiceUnavailable' }
+  /v0/tenants/{tenantId}/storage/summary:
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    get:
+      tags: [Documents]
+      operationId: getTenantStorageSummary
+      summary: Summarize accessible active Library Document storage, Trash reclaimable footprint, Top 20 largest Documents, and per-owner attribution in one Tenant.
+      responses:
+        '200':
+          description: Tenant storage summary scoped to Documents the current Human can read.
+          content:
+            application/json:
+              schema: { $ref: '../components/room-documents.yaml#/components/schemas/TenantStorageSummary' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
   /v0/tenants/{tenantId}/me/shared-documents/{documentId}:
     parameters:
       - name: tenantId

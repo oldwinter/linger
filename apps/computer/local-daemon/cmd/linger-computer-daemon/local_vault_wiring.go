@@ -58,6 +58,7 @@ func startDaemonControlServer(
 	localVaults *vaults.Service,
 	credentialVault *credvault.Service,
 	resourceHandler http.Handler,
+	storageHandler http.Handler,
 	unifiedGatewayHandler http.Handler,
 ) (func(), error) {
 	server, err := ctrlserver.New(stateDir, controller)
@@ -80,6 +81,9 @@ func startDaemonControlServer(
 	}
 	if resourceHandler != nil {
 		server.SetResourceManagerHandler(resourceHandler)
+	}
+	if storageHandler != nil {
+		server.SetStorageManagerHandler(storageHandler)
 	}
 	if unifiedGatewayHandler != nil {
 		server.SetUnifiedGatewayHandler(unifiedGatewayHandler)

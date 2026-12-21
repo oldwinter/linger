@@ -5,13 +5,16 @@ import {
   FolderAddIcon,
   FolderUploadIcon,
   GridTableIcon,
+  HardDriveIcon,
   PlusSignIcon,
 } from "@hugeicons/core-free-icons";
 import { type RefObject, useRef } from "react";
+import { useNavigate, useParams } from "react-router";
 
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { storageManagerMessages } from "@/features/storage-manager-lingerx/storage-manager.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { libraryMessages as m } from "./library.messages";
@@ -41,11 +44,27 @@ export function LibraryDocumentsHeader({
   trashCount?: number;
 }) {
   const t = useT();
+  const navigate = useNavigate();
+  const { tenantId } = useParams();
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const storageHref = tenantId
+    ? `/t/${encodeURIComponent(tenantId)}/settings/system?tab=storage`
+    : undefined;
   return (
     <header className="workspace-files-heading">
       <h1>{t(m.title)}</h1>
       <div className="ml-auto flex items-center gap-2">
+        {storageHref ? (
+          <Button
+            data-testid="library-storage-button"
+            onClick={() => void navigate(storageHref)}
+            size="large"
+            tone="secondary"
+          >
+            <Icon icon={HardDriveIcon} size={15} />
+            <span>{t(storageManagerMessages.libraryHeaderButton)}</span>
+          </Button>
+        ) : null}
         {onOpenTrash ? (
           <Button
             data-testid="library-trash-button"

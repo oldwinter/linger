@@ -3203,6 +3203,13 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Human library folder organization, history UI, or document editor workflow plumbing.
   - method: GET
+    path: /v0/tenants/{tenantId}/storage/summary
+    operation_id: getTenantStorageSummary
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Storage Manager UI breakdown of accessible Library documents, Trash reclaimable footprint, and helper attribution.
+  - method: GET
     path: /v0/tenants/{tenantId}/me/shared-document-tree
     operation_id: getMySharedDocumentTree
     domain: docs

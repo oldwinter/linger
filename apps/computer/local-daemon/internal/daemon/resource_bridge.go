@@ -13,12 +13,14 @@ import (
 // Operation so Resource Manager can correlate process trees without mutating
 // runner lifecycle state.
 type ActiveOperationSummary struct {
-	OperationID string
-	AgentID     string
-	RunnerID    string
-	RuntimeType string
-	TenantID    string
-	QueueWaitMs uint64
+	OperationID         string
+	AgentID             string
+	RunnerID            string
+	RuntimeType         string
+	TenantID            string
+	ExecutionContextKey string
+	ContextViewRef      string
+	QueueWaitMs         uint64
 }
 
 // ActiveOperationsSnapshot returns a point-in-time list of active Operations.
@@ -41,12 +43,14 @@ func (d *Daemon) ActiveOperationsSnapshot() []ActiveOperationSummary {
 			waitMs = *active.queueWaitMs
 		}
 		out = append(out, ActiveOperationSummary{
-			OperationID: opID,
-			AgentID:     active.identity.AgentID,
-			RunnerID:    active.identity.RunnerID,
-			RuntimeType: active.identity.RuntimeType,
-			TenantID:    active.identity.TenantID,
-			QueueWaitMs: waitMs,
+			OperationID:         opID,
+			AgentID:             active.identity.AgentID,
+			RunnerID:            active.identity.RunnerID,
+			RuntimeType:         active.identity.RuntimeType,
+			TenantID:            active.identity.TenantID,
+			ExecutionContextKey: active.identity.ExecutionContextKey,
+			ContextViewRef:      active.identity.ContextViewRef,
+			QueueWaitMs:         waitMs,
 		})
 	}
 	return out

@@ -44,6 +44,7 @@ import { MagpieCockpit } from "./magpie-cockpit";
 import { networkMessages as network } from "./network-activity.messages";
 import { systemMonitorMessages as m } from "./system-monitor.messages";
 import { resourceManagerMessages } from "@/features/resource-manager/resource-manager.messages";
+import { storageManagerMessages } from "@/features/storage-manager-lingerx/storage-manager.messages";
 import {
   systemTelemetryQueryOptions,
   type SystemTelemetryStreamStatus,
@@ -55,6 +56,9 @@ type InventoryComputer = TeamHubLocalComputerPage["items"][number];
 const NetworkActivityPanel = lazy(() => import("./network-activity-panel"));
 const ResourceManagerTab = lazy(
   () => import("@/features/resource-manager/resource-manager-tab"),
+);
+const StorageManagerTab = lazy(
+  () => import("@/features/storage-manager-lingerx/storage-manager-tab"),
 );
 const LazyHerdrCoreComputerDialog = lazy(() =>
   import("@/features/herdr-core/herdr-core-computer-drawer").then((module) => ({
@@ -88,8 +92,9 @@ function streamBadgeTone(
 export type SystemMonitorSurfaceTab =
   | "hardware"
   | "resources"
+  | "network"
   | "usage"
-  | "network";
+  | "storage";
 
 export interface SystemMonitorPageProps {
   /** Optional default tab when opened via an alias route like `/settings/resources`. */
@@ -236,20 +241,23 @@ export function SystemMonitorPage({
 
   const tabParam = searchParams.get("tab");
   const activeSurfaceTab: SystemMonitorSurfaceTab =
-    tabParam === "network"
-      ? "network"
-      : tabParam === "usage"
-        ? "usage"
-        : tabParam === "resources"
-          ? "resources"
-          : tabParam === "hardware"
-            ? "hardware"
-            : defaultTab;
+    tabParam === "storage"
+      ? "storage"
+      : tabParam === "network"
+        ? "network"
+        : tabParam === "usage"
+          ? "usage"
+          : tabParam === "resources"
+            ? "resources"
+            : tabParam === "hardware"
+              ? "hardware"
+              : defaultTab;
   const surfaceTabs: readonly SegmentedTab<SystemMonitorSurfaceTab>[] = [
     { id: "hardware", label: t(usageTelemetryMessages.tabHardwareMonitor) },
     { id: "resources", label: t(resourceManagerMessages.tabTitle) },
     { id: "network", label: t(network.title) },
     { id: "usage", label: t(usageTelemetryMessages.tabUsageContext) },
+    { id: "storage", label: t(storageManagerMessages.tabTitle) },
   ];
 
   function selectSurfaceTab(nextTab: SystemMonitorSurfaceTab) {
@@ -269,7 +277,7 @@ export function SystemMonitorPage({
 
   return (
     <div className="mx-auto flex min-h-0 w-full max-w-5xl flex-col pb-6">
-      <div className="mb-4 flex min-w-0 items-center justify-between gap-2">
+      <div className="mb-4 flex min-w-0 items-center justify-between gap-2 overflow-x-auto pb-0.5">
         <SegmentedTabs
           items={surfaceTabs}
           label={t(usageTelemetryMessages.surfaceTabsAria)}
@@ -280,6 +288,10 @@ export function SystemMonitorPage({
       {activeSurfaceTab === "resources" ? (
         <Suspense fallback={<Skeleton className="h-48 w-full" />}>
           <ResourceManagerTab tenantId={tenantId} />
+        </Suspense>
+      ) : activeSurfaceTab === "storage" ? (
+        <Suspense fallback={<Skeleton className="h-48 w-full" />}>
+          <StorageManagerTab tenantId={tenantId} />
         </Suspense>
       ) : activeSurfaceTab === "network" ? (
         <Suspense fallback={<Skeleton className="h-48 w-full" />}>
