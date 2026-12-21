@@ -248,6 +248,7 @@ export function ComputerDetail({
             computer={computer}
             modelsHref={localModelsHref}
             onSetUp={(app) => openSetup(app)}
+            onRefreshHealth={onRefreshStatus}
             online={online}
           />
         </div>
@@ -788,6 +789,7 @@ function HarnessRailItems({
   computer,
   modelsHref,
   onSetUp,
+  onRefreshHealth,
   online,
 }: {
   activeReadyApp?: TeamHubLocalRuntimeType;
@@ -795,6 +797,7 @@ function HarnessRailItems({
   computer: LocalComputer;
   modelsHref?: string;
   onSetUp: (app: TeamHubLocalRuntimeType) => void;
+  onRefreshHealth?: () => Promise<void> | void;
   online: boolean;
 }) {
   const ordered = [...appOrder].sort((left, right) => {
@@ -823,6 +826,7 @@ function HarnessRailItems({
           key={app}
           modelsHref={modelsHref}
           onSetUp={() => onSetUp(app)}
+          onRefreshHealth={onRefreshHealth}
           online={online}
         />
       ))}
@@ -837,6 +841,7 @@ function HarnessTile({
   computer,
   modelsHref,
   onSetUp,
+  onRefreshHealth,
   online,
 }: {
   active: boolean;
@@ -845,6 +850,7 @@ function HarnessTile({
   computer: LocalComputer;
   modelsHref?: string;
   onSetUp: () => void;
+  onRefreshHealth?: () => Promise<void> | void;
   online: boolean;
 }) {
   const t = useT();
@@ -972,6 +978,7 @@ function HarnessTile({
       {t(onlineAppStates[rawStatus])}
     </span>
   ) : null;
+  const health = runtime?.health;
 
   return (
     <div
@@ -1020,6 +1027,132 @@ function HarnessTile({
           {subline}
         </div>
       </Hint>
+      {health ? (
+        <RuntimeHealthSummary health={health} onRefresh={onRefreshHealth} />
+      ) : null}
+    </div>
+  );
+}
+
+function RuntimeHealthSummary({
+  health,
+  onRefresh,
+}: {
+  health: NonNullable<LocalComputer["runtimes"][number]["health"]>;
+  onRefresh?: () => Promise<void> | void;
+}) {
+  const t = useT();
+  const probes = [
+    ["model", health.model],
+    ["communication", health.communication],
+    ["execution", health.execution],
+    ["files", health.files],
+    ["permissions", health.permissions],
+  ] as const;
+  const stateMessage = (state: string): Message<string> => {
+    switch (state) {
+      case "healthy":
+        return computersMessages.runtimeHealthHealthy;
+      case "failed":
+        return computersMessages.runtimeHealthFailed;
+      default:
+        return computersMessages.runtimeHealthUnknown;
+    }
+  };
+  const nextLabel = (next: string): Message<string> => {
+    switch (next) {
+      case "check_runtime_setup":
+        return computersMessages.runtimeHealthNextRuntimeSetup;
+      case "sign_in_to_runtime":
+        return computersMessages.runtimeHealthNextSignIn;
+      case "verify_teamhub_channel_readiness":
+        return computersMessages.runtimeHealthNextChannel;
+      case "verify_default_execution_capability":
+      case "retry_isolated_default_execution_probe":
+        return computersMessages.runtimeHealthNextExecution;
+      case "inspect_runtime_setup_and_retry":
+        return computersMessages.runtimeHealthNextInspect;
+      case "check_local_storage":
+        return computersMessages.runtimeHealthNextStorage;
+      case "use_a_runtime_with_hard_isolation":
+        return computersMessages.runtimeHealthNextIsolation;
+      case "check_runtime_policy":
+        return computersMessages.runtimeHealthNextPolicy;
+      case "retry_file_boundary_probe":
+        return computersMessages.runtimeHealthNextFiles;
+      case "verify_permission_isolation":
+        return computersMessages.runtimeHealthNextPermissions;
+      case "refresh_runtime_model_catalog":
+        return computersMessages.runtimeHealthNextCatalog;
+      case "refresh_runtime_diagnostics":
+        return computersMessages.runtimeHealthNextDiagnostics;
+      default:
+        return computersMessages.runtimeHealthNextNone;
+    }
+  };
+  const overall = t(stateMessage(health.overall_state));
+  const next =
+    probes.find(([, probe]) => probe.state !== "healthy")?.[1]?.next ?? "none";
+
+  return (
+    <div
+      aria-label={t(computersMessages.runtimeHealth)}
+      className="space-y-1.5 rounded-xl bg-muted/35 px-2.5 py-2"
+      role="status"
+    >
+      <div className="flex items-center justify-between gap-2 text-[11px]">
+        <span className="font-medium text-muted-foreground">
+          {t(computersMessages.runtimeHealth)}
+        </span>
+        <span
+          className={cn(
+            "font-medium",
+            health.overall_state === "healthy"
+              ? "text-app-success"
+              : health.overall_state === "failed"
+                ? "text-app-warning"
+                : "text-muted-foreground",
+          )}
+        >
+          {overall}
+        </span>
+      </div>
+      <div className="flex flex-wrap gap-1">
+        {probes.map(([name, probe]) => (
+          <span
+            className={cn(
+              "rounded-md px-1.5 py-0.5 text-[10px]",
+              probe.state === "healthy"
+                ? "bg-[var(--app-status-success-surface)] text-app-success"
+                : probe.state === "failed"
+                  ? "bg-[var(--app-status-warning-surface)] text-app-warning"
+                  : "bg-muted text-muted-foreground",
+            )}
+            key={name}
+            title={t(stateMessage(probe.state))}
+          >
+            {name}
+          </span>
+        ))}
+      </div>
+      {next !== "none" ? (
+        <p className="text-[10px] text-muted-foreground">
+          {t(computersMessages.runtimeHealthNextStep, {
+            step: t(nextLabel(next)),
+          })}
+        </p>
+      ) : null}
+      {onRefresh ? (
+        <Button
+          className="h-6 px-1.5 text-[10px]"
+          onClick={() => void Promise.resolve(onRefresh())}
+          size="compact"
+          tone="subtle"
+        >
+          <Icon icon={RefreshIcon} size={11} />
+          {t(computersMessages.runtimeHealthRecheck)}
+        </Button>
+      ) : null}
     </div>
   );
 }

@@ -31,6 +31,7 @@ type RuntimeDiagnostic struct {
 	ExecutableOverride       string         `json:"executable_override,omitempty"`
 	ExecutableOverrideSource string         `json:"executable_override_source,omitempty"`
 	Models                   []RuntimeModel `json:"models"`
+	Health                   *RuntimeHealth `json:"health,omitempty"`
 	ModelCatalogError        string         `json:"model_catalog_error,omitempty"`
 	// Preferred marks the Runtime the person chose at installation.
 	Preferred      bool             `json:"preferred,omitempty"`

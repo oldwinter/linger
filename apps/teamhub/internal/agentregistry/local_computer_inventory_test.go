@@ -332,7 +332,7 @@ func TestProjectStoredRuntimesProjectsContextWindowLinkAndFallbacks(t *testing.T
 		]},
 		{"type":"codex","status":"ready","protocol":"app-server","checked_at":"2026-12-12T00:00:00Z","models":[
 			{"id":"gpt-5.4","label":"GPT-5.4","context_window":400000,"link":"api"}
-		]},
+		],"health":{"overall_state":"unknown","trigger":"startup","model":{"state":"healthy","evidence":"catalog_available","failure_reason":"none","next":"none"},"communication":{"state":"unknown","evidence":"isolated_channel_only","failure_reason":"unknown","next":"verify_teamhub_channel_readiness"},"execution":{"state":"unknown","evidence":"insufficient_terminal_evidence","failure_reason":"unknown","next":"retry_isolated_default_execution_probe"},"files":{"state":"healthy","evidence":"scratch_round_trip","failure_reason":"none","next":"none"},"permissions":{"state":"healthy","evidence":"read_only_denial","failure_reason":"none","next":"none"}}},
 		{"type":"pi","status":"ready","protocol":"rpc","checked_at":"2026-12-12T00:00:00Z","models":[
 			{"id":"localmodels-lib-qwen3/Qwen3-32B","label":"Qwen3 32B","context_window":65536},
 			{"id":"localmodels-lib-llama3/Llama3-8B","label":"Llama3 8B"}
@@ -366,6 +366,11 @@ func TestProjectStoredRuntimesProjectsContextWindowLinkAndFallbacks(t *testing.T
 	byType := map[httpapi.LocalRuntimeType]httpapi.LocalComputerRuntime{}
 	for _, rt := range runtimes {
 		byType[rt.Type] = rt
+	}
+
+	codexHealth := byType[httpapi.LocalRuntimeTypeCodex].Health
+	if codexHealth == nil || codexHealth.OverallState != httpapi.LocalRuntimeHealthStateUnknown || codexHealth.Execution.FailureReason != httpapi.LocalRuntimeHealthObservationFailureReasonUnknown {
+		t.Fatalf("codex health projection = %+v", codexHealth)
 	}
 
 	claudeModels := byType[httpapi.LocalRuntimeTypeClaude].Models

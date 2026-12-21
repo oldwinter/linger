@@ -291,6 +291,41 @@ func (ManagedService) RequiredFields() []string {
 	return []string{"name", "command", "cwd", "log_path", "pid", "state", "observed_at"}
 }
 
+// RuntimeHealthObservation mirrors the RuntimeHealthObservation schema shape.
+type RuntimeHealthObservation struct {
+	State         string `json:"state"`
+	Evidence      string `json:"evidence"`
+	FailureReason string `json:"failure_reason"`
+	Next          string `json:"next"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a RuntimeHealthObservation.
+func (RuntimeHealthObservation) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a RuntimeHealthObservation must carry.
+func (RuntimeHealthObservation) RequiredFields() []string {
+	return []string{"state", "evidence", "failure_reason", "next"}
+}
+
+// RuntimeHealth mirrors the RuntimeHealth schema shape.
+type RuntimeHealth struct {
+	OverallState  string                   `json:"overall_state"`
+	Trigger       string                   `json:"trigger"`
+	Model         RuntimeHealthObservation `json:"model"`
+	Communication RuntimeHealthObservation `json:"communication"`
+	Execution     RuntimeHealthObservation `json:"execution"`
+	Files         RuntimeHealthObservation `json:"files"`
+	Permissions   RuntimeHealthObservation `json:"permissions"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a RuntimeHealth.
+func (RuntimeHealth) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a RuntimeHealth must carry.
+func (RuntimeHealth) RequiredFields() []string {
+	return []string{"overall_state", "trigger", "model", "communication", "execution", "files", "permissions"}
+}
+
 // RuntimeDiagnostic mirrors the RuntimeDiagnostic schema shape.
 type RuntimeDiagnostic struct {
 	Type                     string                  `json:"type"`
@@ -307,6 +342,7 @@ type RuntimeDiagnostic struct {
 	Preferred                *bool                   `json:"preferred,omitempty"`
 	Error                    *RuntimeDiagnosticError `json:"error,omitempty"`
 	ManagedServices          []ManagedService        `json:"managed_services,omitempty"`
+	Health                   *RuntimeHealth          `json:"health,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RuntimeDiagnostic.

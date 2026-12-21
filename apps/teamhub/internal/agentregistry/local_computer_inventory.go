@@ -58,8 +58,26 @@ type storedRuntimeDiagnostic struct {
 		ContextWindow          int64    `json:"context_window"`
 		Link                   string   `json:"link"`
 	} `json:"models"`
-	ModelCatalogError json.RawMessage `json:"model_catalog_error"`
-	Preferred         bool            `json:"preferred"`
+	ModelCatalogError json.RawMessage      `json:"model_catalog_error"`
+	Preferred         bool                 `json:"preferred"`
+	Health            *storedRuntimeHealth `json:"health"`
+}
+
+type storedRuntimeHealth struct {
+	OverallState  string                         `json:"overall_state"`
+	Trigger       string                         `json:"trigger"`
+	Model         storedRuntimeHealthObservation `json:"model"`
+	Communication storedRuntimeHealthObservation `json:"communication"`
+	Execution     storedRuntimeHealthObservation `json:"execution"`
+	Files         storedRuntimeHealthObservation `json:"files"`
+	Permissions   storedRuntimeHealthObservation `json:"permissions"`
+}
+
+type storedRuntimeHealthObservation struct {
+	State         string `json:"state"`
+	Evidence      string `json:"evidence"`
+	FailureReason string `json:"failure_reason"`
+	Next          string `json:"next"`
 }
 
 type storedWorkspaceGrant struct {
@@ -210,6 +228,9 @@ func projectStoredRuntimesWithLocalSnapshot(raw, localSnapshot []byte) ([]httpap
 				runtime.ExecutableOverrideSource = &src
 			}
 		}
+		if diagnostic.Health != nil {
+			runtime.Health = projectStoredRuntimeHealth(diagnostic.Health)
+		}
 		if diagnostic.Error != nil {
 			code := httpapi.LocalRuntimeDiagnosticErrorCode(diagnostic.Error.Code)
 			if code.Valid() {
@@ -225,6 +246,29 @@ func projectStoredRuntimesWithLocalSnapshot(raw, localSnapshot []byte) ([]httpap
 		return strings.Compare(string(left.Type), string(right.Type))
 	})
 	return runtimes, nil
+}
+
+func projectStoredRuntimeHealth(value *storedRuntimeHealth) *httpapi.LocalRuntimeHealth {
+	if value == nil {
+		return nil
+	}
+	observation := func(value storedRuntimeHealthObservation) httpapi.LocalRuntimeHealthObservation {
+		return httpapi.LocalRuntimeHealthObservation{
+			State:         httpapi.LocalRuntimeHealthState(value.State),
+			Evidence:      httpapi.LocalRuntimeHealthObservationEvidence(value.Evidence),
+			FailureReason: httpapi.LocalRuntimeHealthObservationFailureReason(value.FailureReason),
+			Next:          httpapi.LocalRuntimeHealthObservationNext(value.Next),
+		}
+	}
+	return &httpapi.LocalRuntimeHealth{
+		OverallState:  httpapi.LocalRuntimeHealthState(value.OverallState),
+		Trigger:       httpapi.LocalRuntimeHealthTrigger(value.Trigger),
+		Model:         observation(value.Model),
+		Communication: observation(value.Communication),
+		Execution:     observation(value.Execution),
+		Files:         observation(value.Files),
+		Permissions:   observation(value.Permissions),
+	}
 }
 
 // storedPreferredRuntime is the Runtime the Computer reports as the one its

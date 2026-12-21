@@ -8633,6 +8633,228 @@ func (e LocalRuntimeDiagnosticStatus) Valid() bool {
 	}
 }
 
+// Defines values for LocalRuntimeHealthTrigger.
+const (
+	LocalRuntimeHealthTriggerAutomatic     LocalRuntimeHealthTrigger = "automatic"
+	LocalRuntimeHealthTriggerInstall       LocalRuntimeHealthTrigger = "install"
+	LocalRuntimeHealthTriggerManual        LocalRuntimeHealthTrigger = "manual"
+	LocalRuntimeHealthTriggerRuntimeSwitch LocalRuntimeHealthTrigger = "runtime_switch"
+	LocalRuntimeHealthTriggerStartup       LocalRuntimeHealthTrigger = "startup"
+	LocalRuntimeHealthTriggerUpgrade       LocalRuntimeHealthTrigger = "upgrade"
+)
+
+// Valid indicates whether the value is a known member of the LocalRuntimeHealthTrigger enum.
+func (e LocalRuntimeHealthTrigger) Valid() bool {
+	switch e {
+	case LocalRuntimeHealthTriggerAutomatic:
+		return true
+	case LocalRuntimeHealthTriggerInstall:
+		return true
+	case LocalRuntimeHealthTriggerManual:
+		return true
+	case LocalRuntimeHealthTriggerRuntimeSwitch:
+		return true
+	case LocalRuntimeHealthTriggerStartup:
+		return true
+	case LocalRuntimeHealthTriggerUpgrade:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalRuntimeHealthObservationEvidence.
+const (
+	AmbiguousOperationEvidence   LocalRuntimeHealthObservationEvidence = "ambiguous_operation_evidence"
+	AuthenticationRequired       LocalRuntimeHealthObservationEvidence = "authentication_required"
+	CapabilityNotDefault         LocalRuntimeHealthObservationEvidence = "capability_not_default"
+	CatalogAvailable             LocalRuntimeHealthObservationEvidence = "catalog_available"
+	CatalogMissing               LocalRuntimeHealthObservationEvidence = "catalog_missing"
+	DefaultExecutionMarker       LocalRuntimeHealthObservationEvidence = "default_execution_marker"
+	Incompatible                 LocalRuntimeHealthObservationEvidence = "incompatible"
+	InsufficientTerminalEvidence LocalRuntimeHealthObservationEvidence = "insufficient_terminal_evidence"
+	IsolatedChannelOnly          LocalRuntimeHealthObservationEvidence = "isolated_channel_only"
+	IsolationUnverified          LocalRuntimeHealthObservationEvidence = "isolation_unverified"
+	NoScratchResult              LocalRuntimeHealthObservationEvidence = "no_scratch_result"
+	NotInstalled                 LocalRuntimeHealthObservationEvidence = "not_installed"
+	ReadOnlyDenial               LocalRuntimeHealthObservationEvidence = "read_only_denial"
+	ReadOnlyDenialMissing        LocalRuntimeHealthObservationEvidence = "read_only_denial_missing"
+	RuntimeError                 LocalRuntimeHealthObservationEvidence = "runtime_error"
+	ScratchReadFailed            LocalRuntimeHealthObservationEvidence = "scratch_read_failed"
+	ScratchRoundTrip             LocalRuntimeHealthObservationEvidence = "scratch_round_trip"
+	ScratchUnavailable           LocalRuntimeHealthObservationEvidence = "scratch_unavailable"
+	ScratchWriteFailed           LocalRuntimeHealthObservationEvidence = "scratch_write_failed"
+	StatusUnreported             LocalRuntimeHealthObservationEvidence = "status_unreported"
+)
+
+// Valid indicates whether the value is a known member of the LocalRuntimeHealthObservationEvidence enum.
+func (e LocalRuntimeHealthObservationEvidence) Valid() bool {
+	switch e {
+	case AmbiguousOperationEvidence:
+		return true
+	case AuthenticationRequired:
+		return true
+	case CapabilityNotDefault:
+		return true
+	case CatalogAvailable:
+		return true
+	case CatalogMissing:
+		return true
+	case DefaultExecutionMarker:
+		return true
+	case Incompatible:
+		return true
+	case InsufficientTerminalEvidence:
+		return true
+	case IsolatedChannelOnly:
+		return true
+	case IsolationUnverified:
+		return true
+	case NoScratchResult:
+		return true
+	case NotInstalled:
+		return true
+	case ReadOnlyDenial:
+		return true
+	case ReadOnlyDenialMissing:
+		return true
+	case RuntimeError:
+		return true
+	case ScratchReadFailed:
+		return true
+	case ScratchRoundTrip:
+		return true
+	case ScratchUnavailable:
+		return true
+	case ScratchWriteFailed:
+		return true
+	case StatusUnreported:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalRuntimeHealthObservationFailureReason.
+const (
+	LocalRuntimeHealthObservationFailureReasonChannelUnready                LocalRuntimeHealthObservationFailureReason = "channel_unready"
+	LocalRuntimeHealthObservationFailureReasonExitNonzero                   LocalRuntimeHealthObservationFailureReason = "exit_nonzero"
+	LocalRuntimeHealthObservationFailureReasonExpectedMarkerMissing         LocalRuntimeHealthObservationFailureReason = "expected_marker_missing"
+	LocalRuntimeHealthObservationFailureReasonFilesystemUnavailable         LocalRuntimeHealthObservationFailureReason = "filesystem_unavailable"
+	LocalRuntimeHealthObservationFailureReasonModelUnavailable              LocalRuntimeHealthObservationFailureReason = "model_unavailable"
+	LocalRuntimeHealthObservationFailureReasonNone                          LocalRuntimeHealthObservationFailureReason = "none"
+	LocalRuntimeHealthObservationFailureReasonPermissionDenied              LocalRuntimeHealthObservationFailureReason = "permission_denied"
+	LocalRuntimeHealthObservationFailureReasonPermissionIsolationUnverified LocalRuntimeHealthObservationFailureReason = "permission_isolation_unverified"
+	LocalRuntimeHealthObservationFailureReasonRuntimeAuthenticationRequired LocalRuntimeHealthObservationFailureReason = "runtime_authentication_required"
+	LocalRuntimeHealthObservationFailureReasonRuntimeUnavailable            LocalRuntimeHealthObservationFailureReason = "runtime_unavailable"
+	LocalRuntimeHealthObservationFailureReasonUnknown                       LocalRuntimeHealthObservationFailureReason = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the LocalRuntimeHealthObservationFailureReason enum.
+func (e LocalRuntimeHealthObservationFailureReason) Valid() bool {
+	switch e {
+	case LocalRuntimeHealthObservationFailureReasonChannelUnready:
+		return true
+	case LocalRuntimeHealthObservationFailureReasonExitNonzero:
+		return true
+	case LocalRuntimeHealthObservationFailureReasonExpectedMarkerMissing:
+		return true
+	case LocalRuntimeHealthObservationFailureReasonFilesystemUnavailable:
+		return true
+	case LocalRuntimeHealthObservationFailureReasonModelUnavailable:
+		return true
+	case LocalRuntimeHealthObservationFailureReasonNone:
+		return true
+	case LocalRuntimeHealthObservationFailureReasonPermissionDenied:
+		return true
+	case LocalRuntimeHealthObservationFailureReasonPermissionIsolationUnverified:
+		return true
+	case LocalRuntimeHealthObservationFailureReasonRuntimeAuthenticationRequired:
+		return true
+	case LocalRuntimeHealthObservationFailureReasonRuntimeUnavailable:
+		return true
+	case LocalRuntimeHealthObservationFailureReasonUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalRuntimeHealthObservationNext.
+const (
+	LocalRuntimeHealthObservationNextCheckLocalStorage                  LocalRuntimeHealthObservationNext = "check_local_storage"
+	LocalRuntimeHealthObservationNextCheckRuntimePolicy                 LocalRuntimeHealthObservationNext = "check_runtime_policy"
+	LocalRuntimeHealthObservationNextCheckRuntimeSetup                  LocalRuntimeHealthObservationNext = "check_runtime_setup"
+	LocalRuntimeHealthObservationNextInspectRuntimeSetupAndRetry        LocalRuntimeHealthObservationNext = "inspect_runtime_setup_and_retry"
+	LocalRuntimeHealthObservationNextNone                               LocalRuntimeHealthObservationNext = "none"
+	LocalRuntimeHealthObservationNextRefreshRuntimeDiagnostics          LocalRuntimeHealthObservationNext = "refresh_runtime_diagnostics"
+	LocalRuntimeHealthObservationNextRefreshRuntimeModelCatalog         LocalRuntimeHealthObservationNext = "refresh_runtime_model_catalog"
+	LocalRuntimeHealthObservationNextRetryFileBoundaryProbe             LocalRuntimeHealthObservationNext = "retry_file_boundary_probe"
+	LocalRuntimeHealthObservationNextRetryIsolatedDefaultExecutionProbe LocalRuntimeHealthObservationNext = "retry_isolated_default_execution_probe"
+	LocalRuntimeHealthObservationNextSignInToRuntime                    LocalRuntimeHealthObservationNext = "sign_in_to_runtime"
+	LocalRuntimeHealthObservationNextUseARuntimeWithHardIsolation       LocalRuntimeHealthObservationNext = "use_a_runtime_with_hard_isolation"
+	LocalRuntimeHealthObservationNextVerifyDefaultExecutionCapability   LocalRuntimeHealthObservationNext = "verify_default_execution_capability"
+	LocalRuntimeHealthObservationNextVerifyPermissionIsolation          LocalRuntimeHealthObservationNext = "verify_permission_isolation"
+	LocalRuntimeHealthObservationNextVerifyTeamhubChannelReadiness      LocalRuntimeHealthObservationNext = "verify_teamhub_channel_readiness"
+)
+
+// Valid indicates whether the value is a known member of the LocalRuntimeHealthObservationNext enum.
+func (e LocalRuntimeHealthObservationNext) Valid() bool {
+	switch e {
+	case LocalRuntimeHealthObservationNextCheckLocalStorage:
+		return true
+	case LocalRuntimeHealthObservationNextCheckRuntimePolicy:
+		return true
+	case LocalRuntimeHealthObservationNextCheckRuntimeSetup:
+		return true
+	case LocalRuntimeHealthObservationNextInspectRuntimeSetupAndRetry:
+		return true
+	case LocalRuntimeHealthObservationNextNone:
+		return true
+	case LocalRuntimeHealthObservationNextRefreshRuntimeDiagnostics:
+		return true
+	case LocalRuntimeHealthObservationNextRefreshRuntimeModelCatalog:
+		return true
+	case LocalRuntimeHealthObservationNextRetryFileBoundaryProbe:
+		return true
+	case LocalRuntimeHealthObservationNextRetryIsolatedDefaultExecutionProbe:
+		return true
+	case LocalRuntimeHealthObservationNextSignInToRuntime:
+		return true
+	case LocalRuntimeHealthObservationNextUseARuntimeWithHardIsolation:
+		return true
+	case LocalRuntimeHealthObservationNextVerifyDefaultExecutionCapability:
+		return true
+	case LocalRuntimeHealthObservationNextVerifyPermissionIsolation:
+		return true
+	case LocalRuntimeHealthObservationNextVerifyTeamhubChannelReadiness:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalRuntimeHealthState.
+const (
+	LocalRuntimeHealthStateFailed  LocalRuntimeHealthState = "failed"
+	LocalRuntimeHealthStateHealthy LocalRuntimeHealthState = "healthy"
+	LocalRuntimeHealthStateUnknown LocalRuntimeHealthState = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the LocalRuntimeHealthState enum.
+func (e LocalRuntimeHealthState) Valid() bool {
+	switch e {
+	case LocalRuntimeHealthStateFailed:
+		return true
+	case LocalRuntimeHealthStateHealthy:
+		return true
+	case LocalRuntimeHealthStateUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalRuntimeType.
 const (
 	LocalRuntimeTypeAntigravity LocalRuntimeType = "antigravity"
@@ -12010,19 +12232,19 @@ func (e RoomRunVisibilityKind) Valid() bool {
 
 // Defines values for RoomSidebarSortMode.
 const (
-	Default      RoomSidebarSortMode = "default"
-	Manual       RoomSidebarSortMode = "manual"
-	RunningFirst RoomSidebarSortMode = "running-first"
+	RoomSidebarSortModeDefault      RoomSidebarSortMode = "default"
+	RoomSidebarSortModeManual       RoomSidebarSortMode = "manual"
+	RoomSidebarSortModeRunningFirst RoomSidebarSortMode = "running-first"
 )
 
 // Valid indicates whether the value is a known member of the RoomSidebarSortMode enum.
 func (e RoomSidebarSortMode) Valid() bool {
 	switch e {
-	case Default:
+	case RoomSidebarSortModeDefault:
 		return true
-	case Manual:
+	case RoomSidebarSortModeManual:
 		return true
-	case RunningFirst:
+	case RoomSidebarSortModeRunningFirst:
 		return true
 	default:
 		return false
@@ -15574,46 +15796,46 @@ func (e WebhookAdapter) Valid() bool {
 
 // Defines values for WebhookDeliveryStatus.
 const (
-	Accepted            WebhookDeliveryStatus = "accepted"
-	DeliveryFailed      WebhookDeliveryStatus = "delivery_failed"
-	Disabled            WebhookDeliveryStatus = "disabled"
-	FilteredOut         WebhookDeliveryStatus = "filtered_out"
-	PayloadInvalid      WebhookDeliveryStatus = "payload_invalid"
-	RateLimited         WebhookDeliveryStatus = "rate_limited"
-	RoutedEventListener WebhookDeliveryStatus = "routed_event_listener"
-	RoutedOnceWait      WebhookDeliveryStatus = "routed_once_wait"
-	RoutedProactive     WebhookDeliveryStatus = "routed_proactive"
-	RoutedRoom          WebhookDeliveryStatus = "routed_room"
-	RoutedSubscription  WebhookDeliveryStatus = "routed_subscription"
-	SignatureFailed     WebhookDeliveryStatus = "signature_failed"
+	WebhookDeliveryStatusAccepted            WebhookDeliveryStatus = "accepted"
+	WebhookDeliveryStatusDeliveryFailed      WebhookDeliveryStatus = "delivery_failed"
+	WebhookDeliveryStatusDisabled            WebhookDeliveryStatus = "disabled"
+	WebhookDeliveryStatusFilteredOut         WebhookDeliveryStatus = "filtered_out"
+	WebhookDeliveryStatusPayloadInvalid      WebhookDeliveryStatus = "payload_invalid"
+	WebhookDeliveryStatusRateLimited         WebhookDeliveryStatus = "rate_limited"
+	WebhookDeliveryStatusRoutedEventListener WebhookDeliveryStatus = "routed_event_listener"
+	WebhookDeliveryStatusRoutedOnceWait      WebhookDeliveryStatus = "routed_once_wait"
+	WebhookDeliveryStatusRoutedProactive     WebhookDeliveryStatus = "routed_proactive"
+	WebhookDeliveryStatusRoutedRoom          WebhookDeliveryStatus = "routed_room"
+	WebhookDeliveryStatusRoutedSubscription  WebhookDeliveryStatus = "routed_subscription"
+	WebhookDeliveryStatusSignatureFailed     WebhookDeliveryStatus = "signature_failed"
 )
 
 // Valid indicates whether the value is a known member of the WebhookDeliveryStatus enum.
 func (e WebhookDeliveryStatus) Valid() bool {
 	switch e {
-	case Accepted:
+	case WebhookDeliveryStatusAccepted:
 		return true
-	case DeliveryFailed:
+	case WebhookDeliveryStatusDeliveryFailed:
 		return true
-	case Disabled:
+	case WebhookDeliveryStatusDisabled:
 		return true
-	case FilteredOut:
+	case WebhookDeliveryStatusFilteredOut:
 		return true
-	case PayloadInvalid:
+	case WebhookDeliveryStatusPayloadInvalid:
 		return true
-	case RateLimited:
+	case WebhookDeliveryStatusRateLimited:
 		return true
-	case RoutedEventListener:
+	case WebhookDeliveryStatusRoutedEventListener:
 		return true
-	case RoutedOnceWait:
+	case WebhookDeliveryStatusRoutedOnceWait:
 		return true
-	case RoutedProactive:
+	case WebhookDeliveryStatusRoutedProactive:
 		return true
-	case RoutedRoom:
+	case WebhookDeliveryStatusRoutedRoom:
 		return true
-	case RoutedSubscription:
+	case WebhookDeliveryStatusRoutedSubscription:
 		return true
-	case SignatureFailed:
+	case WebhookDeliveryStatusSignatureFailed:
 		return true
 	default:
 		return false
@@ -25311,6 +25533,7 @@ type LocalComputerRuntime struct {
 
 	// ExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
 	ExecutableOverrideSource *ExecutableOverrideSource    `json:"executable_override_source,omitempty"`
+	Health                   *LocalRuntimeHealth          `json:"health,omitempty"`
 	Message                  *string                      `json:"message,omitempty"`
 	Models                   []AgentModel                 `json:"models"`
 	Status                   LocalRuntimeDiagnosticStatus `json:"status"`
@@ -26936,6 +27159,40 @@ type LocalRuntimeDiagnosticErrorCode string
 
 // LocalRuntimeDiagnosticStatus defines model for LocalRuntimeDiagnosticStatus.
 type LocalRuntimeDiagnosticStatus string
+
+// LocalRuntimeHealth defines model for LocalRuntimeHealth.
+type LocalRuntimeHealth struct {
+	Communication LocalRuntimeHealthObservation `json:"communication"`
+	Execution     LocalRuntimeHealthObservation `json:"execution"`
+	Files         LocalRuntimeHealthObservation `json:"files"`
+	Model         LocalRuntimeHealthObservation `json:"model"`
+	OverallState  LocalRuntimeHealthState       `json:"overall_state"`
+	Permissions   LocalRuntimeHealthObservation `json:"permissions"`
+	Trigger       LocalRuntimeHealthTrigger     `json:"trigger"`
+}
+
+// LocalRuntimeHealthTrigger defines model for LocalRuntimeHealth.Trigger.
+type LocalRuntimeHealthTrigger string
+
+// LocalRuntimeHealthObservation defines model for LocalRuntimeHealthObservation.
+type LocalRuntimeHealthObservation struct {
+	Evidence      LocalRuntimeHealthObservationEvidence      `json:"evidence"`
+	FailureReason LocalRuntimeHealthObservationFailureReason `json:"failure_reason"`
+	Next          LocalRuntimeHealthObservationNext          `json:"next"`
+	State         LocalRuntimeHealthState                    `json:"state"`
+}
+
+// LocalRuntimeHealthObservationEvidence defines model for LocalRuntimeHealthObservation.Evidence.
+type LocalRuntimeHealthObservationEvidence string
+
+// LocalRuntimeHealthObservationFailureReason defines model for LocalRuntimeHealthObservation.FailureReason.
+type LocalRuntimeHealthObservationFailureReason string
+
+// LocalRuntimeHealthObservationNext defines model for LocalRuntimeHealthObservation.Next.
+type LocalRuntimeHealthObservationNext string
+
+// LocalRuntimeHealthState defines model for LocalRuntimeHealthState.
+type LocalRuntimeHealthState string
 
 // LocalRuntimeModulesState defines model for LocalRuntimeModulesState.
 type LocalRuntimeModulesState struct {

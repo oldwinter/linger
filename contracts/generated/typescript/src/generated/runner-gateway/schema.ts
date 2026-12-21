@@ -544,6 +544,119 @@ export const runnerGatewayEnvelopeSchema = {
         managed_services: {
           $ref: "#/$defs/ManagedServices",
         },
+        health: {
+          $ref: "#/$defs/RuntimeHealth",
+        },
+      },
+    },
+    RuntimeHealth: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "overall_state",
+        "trigger",
+        "model",
+        "communication",
+        "execution",
+        "files",
+        "permissions",
+      ],
+      properties: {
+        overall_state: {
+          enum: ["healthy", "failed", "unknown"],
+        },
+        trigger: {
+          enum: [
+            "startup",
+            "install",
+            "upgrade",
+            "runtime_switch",
+            "manual",
+            "automatic",
+          ],
+        },
+        model: {
+          $ref: "#/$defs/RuntimeHealthObservation",
+        },
+        communication: {
+          $ref: "#/$defs/RuntimeHealthObservation",
+        },
+        execution: {
+          $ref: "#/$defs/RuntimeHealthObservation",
+        },
+        files: {
+          $ref: "#/$defs/RuntimeHealthObservation",
+        },
+        permissions: {
+          $ref: "#/$defs/RuntimeHealthObservation",
+        },
+      },
+    },
+    RuntimeHealthObservation: {
+      type: "object",
+      additionalProperties: false,
+      required: ["state", "evidence", "failure_reason", "next"],
+      properties: {
+        state: {
+          enum: ["healthy", "failed", "unknown"],
+        },
+        evidence: {
+          enum: [
+            "catalog_available",
+            "catalog_missing",
+            "isolated_channel_only",
+            "capability_not_default",
+            "default_execution_marker",
+            "insufficient_terminal_evidence",
+            "ambiguous_operation_evidence",
+            "scratch_unavailable",
+            "scratch_write_failed",
+            "scratch_read_failed",
+            "scratch_round_trip",
+            "no_scratch_result",
+            "isolation_unverified",
+            "read_only_denial_missing",
+            "read_only_denial",
+            "status_unreported",
+            "runtime_error",
+            "authentication_required",
+            "not_installed",
+            "incompatible",
+          ],
+        },
+        failure_reason: {
+          enum: [
+            "none",
+            "unknown",
+            "runtime_unavailable",
+            "runtime_authentication_required",
+            "model_unavailable",
+            "filesystem_unavailable",
+            "permission_isolation_unverified",
+            "exit_nonzero",
+            "expected_marker_missing",
+            "permission_denied",
+            "channel_unready",
+          ],
+        },
+        next: {
+          enum: [
+            "none",
+            "check_runtime_setup",
+            "sign_in_to_runtime",
+            "refresh_runtime_model_catalog",
+            "verify_teamhub_channel_readiness",
+            "verify_default_execution_capability",
+            "retry_isolated_default_execution_probe",
+            "inspect_runtime_setup_and_retry",
+            "check_local_storage",
+            "use_a_runtime_with_hard_isolation",
+            "check_runtime_policy",
+            "retry_file_boundary_probe",
+            "verify_permission_isolation",
+            "refresh_runtime_diagnostics",
+          ],
+        },
       },
     },
     RuntimeModel: {

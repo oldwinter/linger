@@ -14,7 +14,7 @@ import (
 func TestNormalizeSidebarOrganizationValidAndDeduplicated(t *testing.T) {
 	longValidName := strings.Repeat("\u00e9", MaxSidebarCustomSectionNameRunes) // 48 multi-byte runes, 96 bytes
 	normalized, err := NormalizeSidebarOrganization(httpapi.RoomSidebarOrganization{
-		SortMode:    httpapi.RunningFirst,
+		SortMode:    httpapi.RoomSidebarSortModeRunningFirst,
 		PinnedOrder: []string{" pin_1 ", "", "pin_1", "pin_2"},
 		ManualOrder: []string{"room_b", "room_a", "room_b", "   "},
 		CustomSections: []httpapi.RoomSidebarCustomSection{
@@ -40,8 +40,8 @@ func TestNormalizeSidebarOrganizationValidAndDeduplicated(t *testing.T) {
 		t.Fatalf("expected valid organization, got error: %v", err)
 	}
 
-	if normalized.SortMode != httpapi.RunningFirst {
-		t.Fatalf("sort_mode = %q, want %q", normalized.SortMode, httpapi.RunningFirst)
+	if normalized.SortMode != httpapi.RoomSidebarSortModeRunningFirst {
+		t.Fatalf("sort_mode = %q, want %q", normalized.SortMode, httpapi.RoomSidebarSortModeRunningFirst)
 	}
 	if !slices.Equal(normalized.PinnedOrder, []string{"pin_1", "pin_2"}) {
 		t.Fatalf("pinned_order = %v, want [pin_1 pin_2]", normalized.PinnedOrder)
@@ -78,7 +78,7 @@ func TestNormalizeSidebarOrganizationCapsListsAndCollapsedKeys(t *testing.T) {
 	}
 
 	normalized, err := NormalizeSidebarOrganization(httpapi.RoomSidebarOrganization{
-		SortMode:    httpapi.Manual,
+		SortMode:    httpapi.RoomSidebarSortModeManual,
 		PinnedOrder: manyRooms,
 		ManualOrder: manyRooms,
 		CustomSections: []httpapi.RoomSidebarCustomSection{
@@ -108,7 +108,7 @@ func TestNormalizeSidebarOrganizationCapsListsAndCollapsedKeys(t *testing.T) {
 
 func TestNormalizeSidebarOrganizationEncodesNonNullEmptyCollections(t *testing.T) {
 	normalized, err := NormalizeSidebarOrganization(httpapi.RoomSidebarOrganization{
-		SortMode: httpapi.Default,
+		SortMode: httpapi.RoomSidebarSortModeDefault,
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -148,52 +148,52 @@ func TestNormalizeSidebarOrganizationRejectsInvalidPayloads(t *testing.T) {
 			SortMode: "alphabetical",
 		},
 		"too many custom sections": {
-			SortMode:       httpapi.Default,
+			SortMode:       httpapi.RoomSidebarSortModeDefault,
 			CustomSections: tooManySections,
 		},
 		"blank section id": {
-			SortMode: httpapi.Default,
+			SortMode: httpapi.RoomSidebarSortModeDefault,
 			CustomSections: []httpapi.RoomSidebarCustomSection{
 				{Id: "   ", Name: "Core"},
 			},
 		},
 		"duplicate section id": {
-			SortMode: httpapi.Default,
+			SortMode: httpapi.RoomSidebarSortModeDefault,
 			CustomSections: []httpapi.RoomSidebarCustomSection{
 				{Id: "sec_1", Name: "First"},
 				{Id: " sec_1 ", Name: "Second"},
 			},
 		},
 		"blank section name": {
-			SortMode: httpapi.Default,
+			SortMode: httpapi.RoomSidebarSortModeDefault,
 			CustomSections: []httpapi.RoomSidebarCustomSection{
 				{Id: "sec_1", Name: "   "},
 			},
 		},
 		"section name exceeds 48 runes": {
-			SortMode: httpapi.Default,
+			SortMode: httpapi.RoomSidebarSortModeDefault,
 			CustomSections: []httpapi.RoomSidebarCustomSection{
 				{Id: "sec_1", Name: strings.Repeat("\u00e9", MaxSidebarCustomSectionNameRunes+1)},
 			},
 		},
 		"section name contains control character": {
-			SortMode: httpapi.Default,
+			SortMode: httpapi.RoomSidebarSortModeDefault,
 			CustomSections: []httpapi.RoomSidebarCustomSection{
 				{Id: "sec_1", Name: "Core\nLine"},
 			},
 		},
 		"section id exceeds max length": {
-			SortMode: httpapi.Default,
+			SortMode: httpapi.RoomSidebarSortModeDefault,
 			CustomSections: []httpapi.RoomSidebarCustomSection{
 				{Id: strings.Repeat("a", MaxSidebarSectionIDRunes+1), Name: "Core"},
 			},
 		},
 		"room id exceeds max length": {
-			SortMode:    httpapi.Default,
+			SortMode:    httpapi.RoomSidebarSortModeDefault,
 			PinnedOrder: []string{strings.Repeat("r", MaxSidebarRoomIDRunes+1)},
 		},
 		"collapsed key contains control char": {
-			SortMode:          httpapi.Default,
+			SortMode:          httpapi.RoomSidebarSortModeDefault,
 			CollapsedSections: map[string]bool{"bad\x00key": true},
 		},
 	}

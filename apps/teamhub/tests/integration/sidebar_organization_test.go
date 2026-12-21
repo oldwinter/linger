@@ -66,7 +66,7 @@ func TestSidebarOrganizationAPIAuthorizationNormalizationAndConcurrency(t *testi
 	if initialState.UpdatedAt != nil {
 		t.Fatalf("expected uninitialized updated_at to be nil, got %v", *initialState.UpdatedAt)
 	}
-	if initialState.Organization.SortMode != httpapi.Default ||
+	if initialState.Organization.SortMode != httpapi.RoomSidebarSortModeDefault ||
 		len(initialState.Organization.PinnedOrder) != 0 ||
 		len(initialState.Organization.ManualOrder) != 0 ||
 		len(initialState.Organization.CustomSections) != 0 ||
@@ -117,7 +117,7 @@ func TestSidebarOrganizationAPIAuthorizationNormalizationAndConcurrency(t *testi
 	if saved.UpdatedAt == nil {
 		t.Fatal("expected updated_at after PUT")
 	}
-	if saved.Organization.SortMode != httpapi.Manual {
+	if saved.Organization.SortMode != httpapi.RoomSidebarSortModeManual {
 		t.Fatalf("sort_mode = %q, want manual", saved.Organization.SortMode)
 	}
 	if !slices.Equal(saved.Organization.PinnedOrder, []string{"room_p2", "room_p1"}) {
@@ -163,7 +163,7 @@ func TestSidebarOrganizationAPIAuthorizationNormalizationAndConcurrency(t *testi
 	if err := json.Unmarshal(body, &bobState); err != nil {
 		t.Fatalf("unmarshal bob GET: %v", err)
 	}
-	if bobState.UpdatedAt != nil || bobState.Organization.SortMode != httpapi.Default || len(bobState.Organization.CustomSections) != 0 {
+	if bobState.UpdatedAt != nil || bobState.Organization.SortMode != httpapi.RoomSidebarSortModeDefault || len(bobState.Organization.CustomSections) != 0 {
 		t.Fatalf("bob should not see alice's organization: %+v", bobState)
 	}
 
@@ -299,7 +299,7 @@ func TestSidebarOrganizationAPIAuthorizationNormalizationAndConcurrency(t *testi
 	if err := json.Unmarshal(body, &finalState); err != nil {
 		t.Fatalf("unmarshal final state: %v", err)
 	}
-	if finalState.UpdatedAt == nil || finalState.Organization.SortMode != httpapi.RunningFirst || len(finalState.Organization.PinnedOrder) != 1 {
+	if finalState.UpdatedAt == nil || finalState.Organization.SortMode != httpapi.RoomSidebarSortModeRunningFirst || len(finalState.Organization.PinnedOrder) != 1 {
 		t.Fatalf("unexpected final state after concurrent writes: %+v", finalState)
 	}
 }

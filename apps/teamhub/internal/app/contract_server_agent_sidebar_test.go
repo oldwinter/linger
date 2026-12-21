@@ -95,7 +95,7 @@ func sampleSidebarDetail() collaboration.SidebarOrganizationDetail {
 	return collaboration.SidebarOrganizationDetail{
 		State: httpapi.RoomSidebarOrganizationState{
 			Organization: httpapi.RoomSidebarOrganization{
-				SortMode:    httpapi.RunningFirst,
+				SortMode:    httpapi.RoomSidebarSortModeRunningFirst,
 				PinnedOrder: []string{"room_pin_1"},
 				ManualOrder: []string{"room_group_1"},
 				CustomSections: []httpapi.RoomSidebarCustomSection{
