@@ -141,9 +141,6 @@ func writeHardwareAccelRecordLocked(path string, rec hardwareAccelDiskRecord) er
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create hardware accel dir: %w", err)
 	}
-	if runtime.GOOS != "windows" {
-		_ = os.Chmod(dir, 0o700)
-	}
 	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		return errors.New("refusing to write hardware_accel.json through symlink")
 	}

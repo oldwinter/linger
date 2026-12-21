@@ -517,6 +517,7 @@ function CrossPlatformEngineRow({
             ) : null}
             {engine.installed && engine.can_uninstall ? (
               <Button
+                data-voice-risk="confirm"
                 disabled={busy}
                 loading={pending}
                 onClick={() =>
@@ -661,6 +662,7 @@ function CrossPlatformModelRow({
             ) : null}
             {model.installed && model.can_remove ? (
               <Button
+                data-voice-risk="confirm"
                 disabled={busy}
                 loading={pending}
                 onClick={() =>
