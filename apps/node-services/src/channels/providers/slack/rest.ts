@@ -65,10 +65,77 @@ function combineSignal(
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
+export const SLACK_DEFAULT_RATE_LIMIT_COOLDOWN_SEC = 15;
+const SLACK_MAX_RETRY_AFTER_SEC = 60;
+
 function retryAfterSeconds(response: Response): number | undefined {
   const raw = response.headers.get("retry-after");
-  const value = Number(raw);
-  return Number.isFinite(value) && value >= 0 ? Math.min(60, value) : undefined;
+  if (raw === null) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const value = Number(trimmed);
+  if (Number.isFinite(value)) {
+    return value >= 0 ? Math.min(SLACK_MAX_RETRY_AFTER_SEC, value) : undefined;
+  }
+  if (!/\bGMT\b/iu.test(trimmed)) return undefined;
+  const untilMs = Date.parse(trimmed);
+  if (!Number.isFinite(untilMs)) return undefined;
+  const deltaSec = Math.ceil((untilMs - Date.now()) / 1000);
+  return deltaSec >= 0 ? Math.min(SLACK_MAX_RETRY_AFTER_SEC, deltaSec) : 0;
+}
+
+export function resolveSlackRateLimitCooldownSec(
+  retryAfterSec: number | undefined,
+): number {
+  if (
+    retryAfterSec === undefined ||
+    !Number.isFinite(retryAfterSec) ||
+    retryAfterSec < 0
+  ) {
+    return SLACK_DEFAULT_RATE_LIMIT_COOLDOWN_SEC;
+  }
+  return Math.min(
+    SLACK_MAX_RETRY_AFTER_SEC,
+    Math.max(1, Math.ceil(retryAfterSec)),
+  );
+}
+
+async function disarmPhysicalSendOnRateLimit(
+  disarmPhysicalSend: OutboundDisarmPhysicalSendHook | undefined,
+  endpoint: string,
+  retryAfterSec: number | undefined,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!disarmPhysicalSend) return;
+  let disarmResult: Awaited<ReturnType<OutboundDisarmPhysicalSendHook>>;
+  try {
+    disarmResult = signal
+      ? await disarmPhysicalSend(signal)
+      : await disarmPhysicalSend();
+  } catch {
+    throw new SlackApiError({
+      endpoint,
+      httpStatus: 409,
+      slackCode: "intent_cas_conflict",
+      retryAfterSec,
+      message: "Slack retry authorization could not be released.",
+      intentCasConflict: true,
+    });
+  }
+  if (
+    disarmResult === "conflict" ||
+    disarmResult === "transient_failed" ||
+    disarmResult === false
+  ) {
+    throw new SlackApiError({
+      endpoint,
+      httpStatus: 409,
+      slackCode: "intent_cas_conflict",
+      retryAfterSec,
+      message: "Slack retry authorization could not be released.",
+      intentCasConflict: true,
+    });
+  }
 }
 
 async function readResponseBytes(
@@ -220,39 +287,25 @@ export async function slackApiRequest<T = Record<string, unknown>>(
     const envelope = parsed.value;
     if (!response.ok || !slackResponseOk(envelope)) {
       const code = slackResponseError(envelope);
-      const retryAfterSec = retryAfterSeconds(response);
-      if (response.status === 429 && options.disarmPhysicalSend) {
-        let disarmResult: Awaited<ReturnType<OutboundDisarmPhysicalSendHook>>;
-        try {
-          disarmResult = await options.disarmPhysicalSend();
-        } catch {
-          throw new SlackApiError({
-            endpoint: options.path,
-            httpStatus: 409,
-            slackCode: "intent_cas_conflict",
-            message: "Slack retry authorization could not be released.",
-            intentCasConflict: true,
-          });
-        }
-        if (
-          disarmResult === "conflict" ||
-          disarmResult === "transient_failed" ||
-          disarmResult === false
-        )
-          throw new SlackApiError({
-            endpoint: options.path,
-            httpStatus: 409,
-            slackCode: "intent_cas_conflict",
-            message: "Slack retry authorization could not be released.",
-            intentCasConflict: true,
-          });
+      const parsedRetryAfter = retryAfterSeconds(response);
+      const retryAfterSec =
+        response.status === 429
+          ? resolveSlackRateLimitCooldownSec(parsedRetryAfter)
+          : parsedRetryAfter;
+      if (response.status === 429) {
+        await disarmPhysicalSendOnRateLimit(
+          options.disarmPhysicalSend,
+          options.path,
+          retryAfterSec,
+          options.signal,
+        );
       }
       const slackRejected = slackResponseRejected(envelope);
       const ambiguous = Boolean(
         !slackRejected &&
         ((options.nonIdempotent &&
           physicalFetchStarted &&
-          response.status >= 500) ||
+          (response.status >= 500 || response.status === 408)) ||
           (!slackResponseOk(envelope) && response.status < 400)),
       );
       throw new SlackApiError({
@@ -737,6 +790,7 @@ export async function sendSlackOutboundMedia(options: {
   readonly beforeAttempt?: OutboundBeforeAttemptCheck;
   readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
   readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
+  readonly onRateLimit?: (retryAfterSec: number) => void;
 }): Promise<SendOutcome> {
   if (options.bytes.byteLength > SLACK_MAX_OUTBOUND_MEDIA_BYTES)
     return {
@@ -746,6 +800,7 @@ export async function sendSlackOutboundMedia(options: {
       errorCode: "SLACK_MEDIA_TOO_LARGE",
     };
   let physical = false;
+  let uploadSucceeded = false;
   try {
     const upload = await slackApiRequest<Record<string, unknown>>({
       path: "/api/files.getUploadURLExternal",
@@ -794,28 +849,13 @@ export async function sendSlackOutboundMedia(options: {
           ),
         );
     });
-    let uploadSucceeded = false;
     try {
-      if (
-        options.beforeAttempt &&
-        !(await options.beforeAttempt(options.signal))
-      )
-        return {
-          ok: false,
-          retryable: false,
-          confirmedNotSent: true,
-          errorCode: "CHANNEL_SEND_SUPERSEDED",
-        };
-      if (
-        options.beforePhysicalSend &&
-        !(await options.beforePhysicalSend(options.signal))
-      )
-        return {
-          ok: false,
-          retryable: false,
-          confirmedNotSent: true,
-          errorCode: "CHANNEL_SEND_SUPERSEDED",
-        };
+      if (isNodeAirgapBlockingOutbound()) {
+        recordNodeAirgapBlocked("channel", "media_upload", SLACK_FILES_HOST);
+        throw new AirgapBlockedError(
+          "Air-Gapped Mode is active: Slack media upload blocked.",
+        );
+      }
       const signal = options.signal
         ? AbortSignal.any([
             options.signal,
@@ -826,6 +866,23 @@ export async function sendSlackOutboundMedia(options: {
             controller.signal,
             AbortSignal.timeout(SLACK_MEDIA_TIMEOUT_MS),
           ]);
+      if (options.beforeAttempt && !(await options.beforeAttempt(signal)))
+        return {
+          ok: false,
+          retryable: false,
+          confirmedNotSent: true,
+          errorCode: "CHANNEL_SEND_SUPERSEDED",
+        };
+      if (
+        options.beforePhysicalSend &&
+        !(await options.beforePhysicalSend(signal))
+      )
+        return {
+          ok: false,
+          retryable: false,
+          confirmedNotSent: true,
+          errorCode: "CHANNEL_SEND_SUPERSEDED",
+        };
       if (signal.aborted)
         throw signal.reason ?? new DOMException("Aborted", "AbortError");
       physical = true;
@@ -838,13 +895,36 @@ export async function sendSlackOutboundMedia(options: {
         body: options.bytes as unknown as BodyInit,
         signal,
       });
-      if (!uploadResponse.ok)
+      if (!uploadResponse.ok) {
+        await uploadResponse.body?.cancel().catch(() => undefined);
+        const parsedRetryAfter = retryAfterSeconds(uploadResponse);
+        const retryAfterSec =
+          uploadResponse.status === 429
+            ? resolveSlackRateLimitCooldownSec(parsedRetryAfter)
+            : parsedRetryAfter;
+        if (uploadResponse.status === 429) {
+          await disarmPhysicalSendOnRateLimit(
+            options.disarmPhysicalSend,
+            "files.upload",
+            retryAfterSec,
+            options.signal,
+          );
+        }
+        const ambiguous =
+          physical &&
+          (uploadResponse.status >= 500 || uploadResponse.status === 408);
         throw new SlackApiError({
           endpoint: "files.upload",
           httpStatus: uploadResponse.status,
+          retryAfterSec,
           message: "Slack rejected the file upload.",
-          ambiguousDelivery: physical && uploadResponse.status >= 500,
+          ambiguousDelivery: ambiguous,
+          confirmedNotSent:
+            !ambiguous &&
+            uploadResponse.status >= 400 &&
+            uploadResponse.status < 500,
         });
+      }
       uploadSucceeded = true;
     } finally {
       offAirgap();
@@ -880,32 +960,63 @@ export async function sendSlackOutboundMedia(options: {
     return { ok: true, ...(ts ? { sentMessageId: ts } : {}) };
   } catch (error) {
     const slackError = error instanceof SlackApiError ? error : undefined;
+    const uploadInFlight = physical && !uploadSucceeded;
     const uploadAmbiguous =
-      physical &&
+      uploadInFlight &&
       !(
         slackError &&
-        (slackError.confirmedNotSent || slackError.ambiguousDelivery)
+        (slackError.confirmedNotSent ||
+          slackError.ambiguousDelivery ||
+          slackError.intentCasConflict)
       );
-    if (slackError || uploadAmbiguous)
+    if (slackError || uploadAmbiguous) {
+      const ambiguous = Boolean(
+        slackError?.ambiguousDelivery || uploadAmbiguous,
+      );
+      const intentCasConflict = Boolean(slackError?.intentCasConflict);
+      const rateLimited = !intentCasConflict && slackError?.httpStatus === 429;
+      const cooldownSec =
+        rateLimited || slackError?.retryAfterSec !== undefined
+          ? resolveSlackRateLimitCooldownSec(slackError?.retryAfterSec)
+          : undefined;
+      const cooldownUntil =
+        cooldownSec !== undefined
+          ? new Date(Date.now() + cooldownSec * 1000).toISOString()
+          : undefined;
+      if (cooldownSec !== undefined) {
+        options.onRateLimit?.(cooldownSec);
+      }
       return {
         ok: false,
         retryable:
-          !slackError?.intentCasConflict &&
+          !intentCasConflict &&
+          !ambiguous &&
           (slackError?.httpStatus === 429 ||
             (slackError?.httpStatus ?? 0) >= 500 ||
             slackError?.httpStatus === 0),
-        confirmedNotSent: slackError?.intentCasConflict
+        confirmedNotSent: intentCasConflict
           ? false
           : (slackError?.confirmedNotSent ?? false),
-        ambiguousDelivery: slackError?.ambiguousDelivery ?? uploadAmbiguous,
+        ambiguousDelivery: ambiguous,
         intentCasConflict: slackError?.intentCasConflict,
-        errorCode:
-          slackError?.ambiguousDelivery || uploadAmbiguous
-            ? "CHANNEL_AMBIGUOUS_DELIVERY"
-            : slackError?.httpStatus === 429
-              ? "SLACK_RATE_LIMITED"
-              : "SLACK_MEDIA_UPLOAD_FAILED",
+        ...(rateLimited ? { runtimeStatus: "cooldown" as const } : {}),
+        ...(cooldownSec !== undefined ? { cooldownSec } : {}),
+        ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
+        errorCode: ambiguous
+          ? "CHANNEL_AMBIGUOUS_DELIVERY"
+          : rateLimited
+            ? "SLACK_RATE_LIMITED"
+            : "SLACK_MEDIA_UPLOAD_FAILED",
       };
+    }
+    if (error instanceof AirgapBlockedError) {
+      return {
+        ok: false,
+        retryable: false,
+        confirmedNotSent: true,
+        errorCode: "AIRGAP_BLOCKED",
+      };
+    }
     return {
       ok: false,
       retryable: false,

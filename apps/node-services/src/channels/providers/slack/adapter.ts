@@ -37,6 +37,7 @@ import {
   downloadSlackAttachment,
   openSlackDm,
   postSlackMessage,
+  resolveSlackRateLimitCooldownSec,
   sendSlackOutboundMedia,
   testSlackConnection,
   updateSlackMessage,
@@ -149,6 +150,7 @@ export class SlackAdapter implements ChannelAdapter {
   readonly #dmChannels = new Map<string, string>();
   #remoteUserId: string | undefined;
   #cooldownUntilMs: number;
+  #rateLimitGeneration = 0;
   #runSignal: AbortSignal | undefined;
   #client: SlackSocketClient | undefined;
   #draining = false;
@@ -269,12 +271,14 @@ export class SlackAdapter implements ChannelAdapter {
   canSend(): SendPreflight {
     if (isNodeAirgapBlockingOutbound())
       return { ok: false, errorCode: "AIRGAP_BLOCKED", runtimeStatus: "error" };
-    if (this.#cooldownUntilMs > Date.now())
+    const now = Date.now();
+    if (this.#cooldownUntilMs > now)
       return {
         ok: false,
         errorCode: "SLACK_RATE_LIMITED",
         runtimeStatus: "cooldown",
-        cooldownSec: Math.ceil((this.#cooldownUntilMs - Date.now()) / 1000),
+        cooldownSec: Math.ceil((this.#cooldownUntilMs - now) / 1000),
+        cooldownUntil: new Date(this.#cooldownUntilMs).toISOString(),
       };
     if (!this.#remoteUserId)
       return { ok: false, errorCode: "SLACK_NOT_PAIRED" };
@@ -283,8 +287,27 @@ export class SlackAdapter implements ChannelAdapter {
   getConnectionGeneration(): number {
     return this.#client ? 1 : 0;
   }
+  getRateLimitGeneration(): number {
+    return this.#rateLimitGeneration;
+  }
   syncRateLimitUntil(untilMs: number): void {
-    this.#cooldownUntilMs = Math.max(this.#cooldownUntilMs, untilMs);
+    if (Number.isFinite(untilMs) && untilMs > this.#cooldownUntilMs) {
+      this.#cooldownUntilMs = untilMs;
+      this.#rateLimitGeneration += 1;
+    }
+  }
+  #recordRateLimitCooldown(retryAfterSec: number): {
+    readonly cooldownSec: number;
+    readonly cooldownUntil: string;
+  } {
+    const now = Date.now();
+    const requestedSec = resolveSlackRateLimitCooldownSec(retryAfterSec);
+    this.syncRateLimitUntil(now + requestedSec * 1000);
+    const remainingMs = Math.max(this.#cooldownUntilMs - now, 1);
+    return {
+      cooldownSec: Math.max(1, Math.ceil(remainingMs / 1000)),
+      cooldownUntil: new Date(this.#cooldownUntilMs).toISOString(),
+    };
   }
   syncAdapterCardState(state: Record<string, unknown> | undefined): void {
     const ref = record(state?.active_card_ref);
@@ -460,10 +483,9 @@ export class SlackAdapter implements ChannelAdapter {
     const blocked = this.canSend();
     if (!blocked.ok)
       return {
-        ok: false,
-        retryable: blocked.errorCode === "SLACK_RATE_LIMITED",
+        ...blocked,
+        retryable: false,
         confirmedNotSent: true,
-        errorCode: blocked.errorCode,
       };
     try {
       const dm = await this.#getDmChannel(
@@ -505,10 +527,9 @@ export class SlackAdapter implements ChannelAdapter {
     const blocked = this.canSend();
     if (!blocked.ok)
       return {
-        ok: false,
+        ...blocked,
         retryable: false,
         confirmedNotSent: true,
-        errorCode: blocked.errorCode,
       };
     try {
       const dm = await this.#getDmChannel(card.signal, card.beforeAttempt);
@@ -580,13 +601,15 @@ export class SlackAdapter implements ChannelAdapter {
     const blocked = this.canSend();
     if (!blocked.ok)
       return {
-        ok: false,
+        ...blocked,
         retryable: false,
         confirmedNotSent: true,
-        errorCode: blocked.errorCode,
       };
     try {
       const dm = await this.#getDmChannel(media.signal, media.beforeAttempt);
+      let rateLimitCooldown:
+        | { readonly cooldownSec: number; readonly cooldownUntil: string }
+        | undefined;
       const result = await sendSlackOutboundMedia({
         botToken: this.#botToken,
         channel: dm.channelId,
@@ -599,8 +622,20 @@ export class SlackAdapter implements ChannelAdapter {
         beforePhysicalSend: media.beforePhysicalSend,
         disarmPhysicalSend: media.disarmPhysicalSend,
         beforeAttempt: media.beforeAttempt,
+        onRateLimit: (retryAfterSec) => {
+          rateLimitCooldown = this.#recordRateLimitCooldown(retryAfterSec);
+        },
       });
-      if (!dm.changed || !result.ok) return result;
+      if (!result.ok) {
+        if (rateLimitCooldown)
+          return {
+            ...result,
+            cooldownSec: rateLimitCooldown.cooldownSec,
+            cooldownUntil: rateLimitCooldown.cooldownUntil,
+          };
+        return result;
+      }
+      if (!dm.changed) return result;
       return {
         ...result,
         adapterStatePatch: { dm_channel_id: dm.channelId },
@@ -634,22 +669,35 @@ export class SlackAdapter implements ChannelAdapter {
   }
   #mapSendError(error: unknown): SendOutcome {
     if (error instanceof SlackApiError) {
-      if (error.retryAfterSec !== undefined)
-        this.#cooldownUntilMs = Date.now() + error.retryAfterSec * 1000;
+      const intentCasConflict = error.intentCasConflict;
+      const rateLimited = !intentCasConflict && error.httpStatus === 429;
+      const cooldown =
+        rateLimited || error.retryAfterSec !== undefined
+          ? this.#recordRateLimitCooldown(
+              resolveSlackRateLimitCooldownSec(error.retryAfterSec),
+            )
+          : undefined;
       return {
         ok: false,
         retryable:
-          error.httpStatus === 429 ||
-          error.httpStatus >= 500 ||
-          error.httpStatus === 0,
-        confirmedNotSent: error.intentCasConflict
-          ? false
-          : error.confirmedNotSent,
+          !intentCasConflict &&
+          !error.ambiguousDelivery &&
+          (error.httpStatus === 429 ||
+            error.httpStatus >= 500 ||
+            error.httpStatus === 0),
+        confirmedNotSent: intentCasConflict ? false : error.confirmedNotSent,
         ambiguousDelivery: error.ambiguousDelivery,
-        intentCasConflict: error.intentCasConflict,
+        intentCasConflict,
+        ...(rateLimited ? { runtimeStatus: "cooldown" as const } : {}),
+        ...(cooldown
+          ? {
+              cooldownSec: cooldown.cooldownSec,
+              cooldownUntil: cooldown.cooldownUntil,
+            }
+          : {}),
         errorCode: error.ambiguousDelivery
           ? "CHANNEL_AMBIGUOUS_DELIVERY"
-          : error.httpStatus === 429
+          : rateLimited
             ? "SLACK_RATE_LIMITED"
             : "SLACK_SEND_FAILED",
       };

@@ -12,6 +12,11 @@ import {
 } from "../../src/channels/providers/slack/protocol.js";
 import type { AdapterRunContext } from "../../src/channels/adapter.js";
 import {
+  sendMediaWithRetry,
+  shouldPauseOnSendFailure,
+  type OutboundRunnerState,
+} from "../../src/channels/outbound-delivery-helpers.js";
+import {
   reconcilePendingQuestionDeliveryCommit,
   type PendingCardReplyRunner,
 } from "../../src/channels/pending-question-wal.js";
@@ -1147,5 +1152,617 @@ describe("Slack Round 2 card and retry hardening", () => {
     );
     controller.abort();
     await running;
+  });
+});
+
+describe("Slack outbound media 429 WAL disarm and cooldown sync (Issue #1919)", () => {
+  function requestUrl(input: RequestInfo | URL): string {
+    return typeof input === "string"
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url;
+  }
+
+  function createMediaAdapter(fetchImpl: typeof fetch): SlackAdapter {
+    return new SlackAdapter({
+      bindingId: "binding_mock",
+      appToken: APP_TOKEN,
+      botToken: BOT_TOKEN,
+      remoteUserId: "UOWNER",
+      initialState: { dm_channel_id: "DOWNER" },
+      logger: createJsonLogger({ service: "slack-test", write: () => {} }),
+      fetchImpl,
+      sleepImpl: async () => undefined,
+    });
+  }
+
+  function createRunner(adapter: SlackAdapter): OutboundRunnerState {
+    return {
+      bindingId: "binding_mock",
+      adapter,
+      roomId: "room_slack",
+      anotherMeActorId: "another-me",
+      humanActorId: "human",
+      outboundSeq: 1,
+      pendingCard: undefined,
+    };
+  }
+
+  it("disarms armed WAL intent and syncs Retry-After cooldown on files.upload 429", async () => {
+    let beforePhysicalSendCalls = 0;
+    let disarmCalls = 0;
+    let uploadCalls = 0;
+    let getUrlCalls = 0;
+    const adapter = createMediaAdapter(async (input) => {
+      const url = requestUrl(input);
+      if (url.endsWith("files.getUploadURLExternal")) {
+        getUrlCalls += 1;
+        return jsonResponse({
+          ok: true,
+          upload_url: "https://files.slack.com/upload/mock",
+          file_id: "F123",
+        });
+      }
+      if (url.includes("files.slack.com/upload")) {
+        uploadCalls += 1;
+        return new Response("rate limited", {
+          status: 429,
+          headers: { "retry-after": "25" },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+
+    const outcome = await adapter.sendMedia({
+      filename: "report.pdf",
+      mediaType: "application/pdf",
+      bytes: new Uint8Array([1, 2, 3]),
+      roomSeq: 1,
+      beforePhysicalSend: async () => {
+        beforePhysicalSendCalls += 1;
+        return true;
+      },
+      disarmPhysicalSend: async () => {
+        disarmCalls += 1;
+        return "disarmed";
+      },
+    });
+
+    expect(beforePhysicalSendCalls).toBe(1);
+    expect(disarmCalls).toBe(1);
+    expect(getUrlCalls).toBe(1);
+    expect(uploadCalls).toBe(1);
+    expect(outcome).toMatchObject({
+      ok: false,
+      retryable: true,
+      confirmedNotSent: true,
+      ambiguousDelivery: false,
+      errorCode: "SLACK_RATE_LIMITED",
+      runtimeStatus: "cooldown",
+      cooldownSec: 25,
+    });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.cooldownUntil).toBeTruthy();
+      expect(shouldPauseOnSendFailure(outcome)).toBe(true);
+    }
+
+    const preflight = adapter.canSend();
+    expect(preflight).toMatchObject({
+      ok: false,
+      errorCode: "SLACK_RATE_LIMITED",
+      runtimeStatus: "cooldown",
+    });
+    if (!preflight.ok) {
+      expect(preflight.cooldownSec).toBeGreaterThanOrEqual(24);
+      expect(preflight.cooldownSec).toBeLessThanOrEqual(25);
+    }
+  });
+
+  it("blocks sendMediaWithRetry second attempt via cooldown and preserves pause semantics after files.upload 429", async () => {
+    let beforePhysicalSendCalls = 0;
+    let disarmCalls = 0;
+    let getUrlCalls = 0;
+    let uploadCalls = 0;
+    const adapter = createMediaAdapter(async (input) => {
+      const url = requestUrl(input);
+      if (url.endsWith("files.getUploadURLExternal")) {
+        getUrlCalls += 1;
+        return jsonResponse({
+          ok: true,
+          upload_url: "https://files.slack.com/upload/mock",
+          file_id: "F123",
+        });
+      }
+      if (url.includes("files.slack.com/upload")) {
+        uploadCalls += 1;
+        return new Response("rate limited", {
+          status: 429,
+          headers: { "retry-after": "20" },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+
+    const outcome = await sendMediaWithRetry(
+      createRunner(adapter),
+      {
+        filename: "report.pdf",
+        mediaType: "application/pdf",
+        bytes: new Uint8Array([1, 2, 3]),
+        roomSeq: 1,
+      },
+      undefined,
+      async () => {
+        beforePhysicalSendCalls += 1;
+        return true;
+      },
+      async () => {
+        disarmCalls += 1;
+        return "disarmed";
+      },
+    );
+
+    expect(beforePhysicalSendCalls).toBe(1);
+    expect(disarmCalls).toBe(1);
+    expect(getUrlCalls).toBe(1);
+    expect(uploadCalls).toBe(1);
+    expect(outcome).toMatchObject({
+      ok: false,
+      confirmedNotSent: true,
+      errorCode: "SLACK_RATE_LIMITED",
+      runtimeStatus: "cooldown",
+    });
+    if (!outcome.ok) {
+      expect(outcome.cooldownSec).toBeGreaterThanOrEqual(19);
+      expect(outcome.cooldownSec).toBeLessThanOrEqual(20);
+      expect(shouldPauseOnSendFailure(outcome)).toBe(true);
+    }
+    expect(adapter.canSend()).toMatchObject({
+      ok: false,
+      errorCode: "SLACK_RATE_LIMITED",
+      runtimeStatus: "cooldown",
+    });
+  });
+
+  it("applies bounded fallback cooldown when files.upload 429 omits or sends extreme Retry-After", async () => {
+    const cases: readonly {
+      readonly label: string;
+      readonly headers?: HeadersInit;
+      readonly expectedCooldownSec: number;
+    }[] = [
+      { label: "missing header", expectedCooldownSec: 15 },
+      {
+        label: "invalid header",
+        headers: { "retry-after": "not-a-number" },
+        expectedCooldownSec: 15,
+      },
+      {
+        label: "zero header",
+        headers: { "retry-after": "0" },
+        expectedCooldownSec: 1,
+      },
+      {
+        label: "over-cap header",
+        headers: { "retry-after": "180" },
+        expectedCooldownSec: 60,
+      },
+    ];
+
+    for (const testCase of cases) {
+      let disarmCalls = 0;
+      const adapter = createMediaAdapter(async (input) => {
+        const url = requestUrl(input);
+        if (url.endsWith("files.getUploadURLExternal"))
+          return jsonResponse({
+            ok: true,
+            upload_url: "https://files.slack.com/upload/mock",
+            file_id: "F123",
+          });
+        return new Response("rate limited", {
+          status: 429,
+          ...(testCase.headers ? { headers: testCase.headers } : {}),
+        });
+      });
+
+      const outcome = await adapter.sendMedia({
+        filename: `${testCase.label}.bin`,
+        bytes: new Uint8Array([1, 2]),
+        roomSeq: 1,
+        beforePhysicalSend: async () => true,
+        disarmPhysicalSend: async () => {
+          disarmCalls += 1;
+          return "disarmed";
+        },
+      });
+
+      expect(disarmCalls, testCase.label).toBe(1);
+      expect(outcome, testCase.label).toMatchObject({
+        ok: false,
+        retryable: true,
+        confirmedNotSent: true,
+        errorCode: "SLACK_RATE_LIMITED",
+        runtimeStatus: "cooldown",
+        cooldownSec: testCase.expectedCooldownSec,
+      });
+      const preflight = adapter.canSend();
+      expect(preflight, testCase.label).toMatchObject({
+        ok: false,
+        errorCode: "SLACK_RATE_LIMITED",
+        runtimeStatus: "cooldown",
+      });
+      if (!preflight.ok) {
+        expect(preflight.cooldownSec, testCase.label).toBeGreaterThanOrEqual(
+          Math.max(1, testCase.expectedCooldownSec - 1),
+        );
+        expect(preflight.cooldownSec, testCase.label).toBeLessThanOrEqual(
+          testCase.expectedCooldownSec,
+        );
+      }
+    }
+  });
+
+  it("does not shorten an existing longer cooldown on files.upload or sendText 429", async () => {
+    const adapter = createMediaAdapter(async (input) => {
+      const url = requestUrl(input);
+      if (url.endsWith("files.getUploadURLExternal"))
+        return jsonResponse({
+          ok: true,
+          upload_url: "https://files.slack.com/upload/mock",
+          file_id: "F123",
+        });
+      // Simulate a longer cooldown recorded while the upload was in flight.
+      adapter.syncRateLimitUntil(Date.now() + 50_000);
+      return new Response("rate limited", {
+        status: 429,
+        headers: { "retry-after": "5" },
+      });
+    });
+
+    const outcome = await adapter.sendMedia({
+      filename: "report.pdf",
+      bytes: new Uint8Array([1, 2]),
+      roomSeq: 1,
+      beforePhysicalSend: async () => true,
+      disarmPhysicalSend: async () => "disarmed",
+    });
+
+    expect(outcome).toMatchObject({
+      ok: false,
+      errorCode: "SLACK_RATE_LIMITED",
+      runtimeStatus: "cooldown",
+    });
+    if (!outcome.ok) {
+      expect(outcome.cooldownSec).toBeGreaterThanOrEqual(48);
+    }
+    const preflight = adapter.canSend();
+    expect(preflight.ok).toBe(false);
+    if (!preflight.ok) {
+      expect(preflight.cooldownSec).toBeGreaterThanOrEqual(48);
+    }
+
+    const textAdapter = createMediaAdapter(async () => {
+      textAdapter.syncRateLimitUntil(Date.now() + 45_000);
+      return jsonResponse({ ok: false, error: "ratelimited" }, 429, {
+        "retry-after": "3",
+      });
+    });
+    const textOutcome = await textAdapter.sendText({
+      text: "hello",
+      roomSeq: 1,
+      beforePhysicalSend: async () => true,
+      disarmPhysicalSend: async () => "disarmed",
+    });
+    expect(textOutcome).toMatchObject({
+      ok: false,
+      errorCode: "SLACK_RATE_LIMITED",
+      runtimeStatus: "cooldown",
+    });
+    const textPreflight = textAdapter.canSend();
+    expect(textPreflight.ok).toBe(false);
+    if (!textPreflight.ok) {
+      expect(textPreflight.cooldownSec).toBeGreaterThanOrEqual(43);
+    }
+  });
+
+  it("propagates intentCasConflict and still records cooldown when files.upload 429 disarm conflicts or throws", async () => {
+    const modes: readonly {
+      readonly label: string;
+      readonly headers?: HeadersInit;
+      readonly expectedCooldownSec: number;
+      readonly disarm: () => Promise<
+        boolean | "disarmed" | "conflict" | "transient_failed"
+      >;
+    }[] = [
+      {
+        label: "conflict with Retry-After",
+        headers: { "retry-after": "22" },
+        expectedCooldownSec: 22,
+        disarm: async () => "conflict",
+      },
+      {
+        label: "transient_failed without Retry-After",
+        expectedCooldownSec: 15,
+        disarm: async () => "transient_failed",
+      },
+      {
+        label: "false return with Retry-After",
+        headers: { "retry-after": "10" },
+        expectedCooldownSec: 10,
+        disarm: async () => false,
+      },
+      {
+        label: "thrown error with Retry-After",
+        headers: { "retry-after": "18" },
+        expectedCooldownSec: 18,
+        disarm: async () => {
+          throw new Error("teamhub cas error");
+        },
+      },
+    ];
+
+    for (const mode of modes) {
+      let uploadCalls = 0;
+      const adapter = createMediaAdapter(async (input) => {
+        const url = requestUrl(input);
+        if (url.endsWith("files.getUploadURLExternal"))
+          return jsonResponse({
+            ok: true,
+            upload_url: "https://files.slack.com/upload/mock",
+            file_id: "F123",
+          });
+        uploadCalls += 1;
+        return new Response("rate limited", {
+          status: 429,
+          ...(mode.headers ? { headers: mode.headers } : {}),
+        });
+      });
+
+      const outcome = await sendMediaWithRetry(
+        createRunner(adapter),
+        {
+          filename: "report.pdf",
+          bytes: new Uint8Array([1, 2, 3]),
+          roomSeq: 1,
+        },
+        undefined,
+        async () => true,
+        mode.disarm,
+      );
+
+      expect(uploadCalls, mode.label).toBe(1);
+      expect(outcome, mode.label).toMatchObject({
+        ok: false,
+        intentCasConflict: true,
+        retryable: false,
+        confirmedNotSent: false,
+        ambiguousDelivery: false,
+      });
+      const preflight = adapter.canSend();
+      expect(preflight, mode.label).toMatchObject({
+        ok: false,
+        errorCode: "SLACK_RATE_LIMITED",
+        runtimeStatus: "cooldown",
+      });
+      if (!preflight.ok) {
+        expect(preflight.cooldownSec, mode.label).toBeGreaterThanOrEqual(
+          Math.max(1, mode.expectedCooldownSec - 1),
+        );
+        expect(preflight.cooldownSec, mode.label).toBeLessThanOrEqual(
+          mode.expectedCooldownSec,
+        );
+      }
+    }
+  });
+
+  it("syncs cooldown on files.getUploadURLExternal and files.completeUploadExternal 429", async () => {
+    let preSendArmCalls = 0;
+    let preSendDisarmCalls = 0;
+    const getUrlAdapter = createMediaAdapter(async () =>
+      jsonResponse({ ok: false, error: "ratelimited" }, 429, {
+        "retry-after": "12",
+      }),
+    );
+    const getUrlOutcome = await getUrlAdapter.sendMedia({
+      filename: "doc.txt",
+      bytes: new Uint8Array([1]),
+      roomSeq: 1,
+      beforePhysicalSend: async () => {
+        preSendArmCalls += 1;
+        return true;
+      },
+      disarmPhysicalSend: async () => {
+        preSendDisarmCalls += 1;
+        return "disarmed";
+      },
+    });
+    expect(preSendArmCalls).toBe(0);
+    expect(preSendDisarmCalls).toBe(0);
+    expect(getUrlOutcome).toMatchObject({
+      ok: false,
+      retryable: true,
+      confirmedNotSent: true,
+      errorCode: "SLACK_RATE_LIMITED",
+      runtimeStatus: "cooldown",
+      cooldownSec: 12,
+    });
+    expect(getUrlAdapter.canSend()).toMatchObject({
+      ok: false,
+      errorCode: "SLACK_RATE_LIMITED",
+      runtimeStatus: "cooldown",
+    });
+
+    let completeDisarmCalls = 0;
+    const completeAdapter = createMediaAdapter(async (input) => {
+      const url = requestUrl(input);
+      if (url.endsWith("files.getUploadURLExternal"))
+        return jsonResponse({
+          ok: true,
+          upload_url: "https://files.slack.com/upload/mock",
+          file_id: "F123",
+        });
+      if (url.includes("files.slack.com/upload")) return new Response(null);
+      return jsonResponse({ ok: false, error: "ratelimited" }, 429, {
+        "retry-after": "17",
+      });
+    });
+    const completeOutcome = await completeAdapter.sendMedia({
+      filename: "doc.txt",
+      bytes: new Uint8Array([1]),
+      roomSeq: 1,
+      beforePhysicalSend: async () => true,
+      disarmPhysicalSend: async () => {
+        completeDisarmCalls += 1;
+        return "disarmed";
+      },
+    });
+    expect(completeDisarmCalls).toBe(1);
+    expect(completeOutcome).toMatchObject({
+      ok: false,
+      retryable: true,
+      confirmedNotSent: true,
+      errorCode: "SLACK_RATE_LIMITED",
+      runtimeStatus: "cooldown",
+      cooldownSec: 17,
+    });
+    const completePreflight = completeAdapter.canSend();
+    expect(completePreflight).toMatchObject({
+      ok: false,
+      errorCode: "SLACK_RATE_LIMITED",
+      runtimeStatus: "cooldown",
+    });
+    if (!completePreflight.ok) {
+      expect(completePreflight.cooldownSec).toBeGreaterThanOrEqual(16);
+      expect(completePreflight.cooldownSec).toBeLessThanOrEqual(17);
+    }
+  });
+
+  it("keeps armed WAL intent intact without disarming on ambiguous files.upload 5xx, 408, or transport errors", async () => {
+    const failures: readonly {
+      readonly label: string;
+      readonly respond: () => Promise<Response>;
+    }[] = [
+      {
+        label: "HTTP 500",
+        respond: async () => new Response("server error", { status: 500 }),
+      },
+      {
+        label: "HTTP 502",
+        respond: async () => new Response("bad gateway", { status: 502 }),
+      },
+      {
+        label: "HTTP 408",
+        respond: async () => new Response("request timeout", { status: 408 }),
+      },
+      {
+        label: "transport error",
+        respond: async () => {
+          throw new Error("socket hang up");
+        },
+      },
+    ];
+
+    for (const failure of failures) {
+      let armedCalls = 0;
+      let disarmCalls = 0;
+      let uploadCalls = 0;
+      const adapter = createMediaAdapter(async (input) => {
+        const url = requestUrl(input);
+        if (url.endsWith("files.getUploadURLExternal"))
+          return jsonResponse({
+            ok: true,
+            upload_url: "https://files.slack.com/upload/mock",
+            file_id: "F123",
+          });
+        uploadCalls += 1;
+        return failure.respond();
+      });
+
+      const outcome = await sendMediaWithRetry(
+        createRunner(adapter),
+        {
+          filename: "report.pdf",
+          bytes: new Uint8Array([1, 2, 3]),
+          roomSeq: 1,
+        },
+        undefined,
+        async () => {
+          armedCalls += 1;
+          return true;
+        },
+        async () => {
+          disarmCalls += 1;
+          return "disarmed";
+        },
+      );
+
+      expect(armedCalls, failure.label).toBe(1);
+      expect(disarmCalls, failure.label).toBe(0);
+      expect(uploadCalls, failure.label).toBe(1);
+      expect(outcome, failure.label).toMatchObject({
+        ok: false,
+        ambiguousDelivery: true,
+        confirmedNotSent: false,
+        retryable: false,
+        errorCode: "CHANNEL_AMBIGUOUS_DELIVERY",
+      });
+      expect(adapter.canSend(), failure.label).toEqual({ ok: true });
+    }
+  });
+
+  it("populates fallback retryAfterSec on SlackApiError for headerless HTTP 429", async () => {
+    await expect(
+      postSlackMessage({
+        botToken: BOT_TOKEN,
+        channel: "D123",
+        text: "hello",
+        fetchImpl: async () =>
+          jsonResponse({ ok: false, error: "ratelimited" }, 429),
+      }),
+    ).rejects.toMatchObject({
+      name: "SlackApiError",
+      httpStatus: 429,
+      retryAfterSec: 15,
+      confirmedNotSent: true,
+    });
+
+    let disarmCalls = 0;
+    const httpDate = new Date(Date.now() + 30_000).toUTCString();
+    const dateAdapter = createMediaAdapter(async (input) => {
+      const url = requestUrl(input);
+      if (url.endsWith("files.getUploadURLExternal"))
+        return jsonResponse({
+          ok: true,
+          upload_url: "https://files.slack.com/upload/mock",
+          file_id: "F123",
+        });
+      return new Response("rate limited", {
+        status: 429,
+        headers: { "retry-after": httpDate },
+      });
+    });
+    const dateOutcome = await dateAdapter.sendMedia({
+      filename: "http-date.bin",
+      bytes: new Uint8Array([1]),
+      roomSeq: 1,
+      beforePhysicalSend: async () => true,
+      disarmPhysicalSend: async () => {
+        disarmCalls += 1;
+        return "disarmed";
+      },
+    });
+    expect(disarmCalls).toBe(1);
+    expect(dateOutcome).toMatchObject({
+      ok: false,
+      retryable: true,
+      confirmedNotSent: true,
+      errorCode: "SLACK_RATE_LIMITED",
+      runtimeStatus: "cooldown",
+    });
+    if (!dateOutcome.ok) {
+      expect(dateOutcome.cooldownSec).toBeGreaterThanOrEqual(28);
+      expect(dateOutcome.cooldownSec).toBeLessThanOrEqual(31);
+    }
   });
 });
