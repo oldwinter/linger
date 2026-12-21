@@ -1,0 +1,1086 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { RoomHeaderMenu } from "@/features/rooms/room-header-menu";
+import { RoomSecondaryNavigation } from "@/features/rooms/room-secondary-navigation";
+import { ChannelBrandIcon } from "@/features/rooms/channel-icon";
+import { ChannelViewOnlyBanner } from "@/features/rooms/chat/room-chat-composer-section";
+import { RecentChats } from "@/features/rooms/interface-mode/mode-controls";
+import { isArchivableRoom } from "@/features/rooms/use-room-archive";
+import { ResultRow } from "@/features/search/global-search-rows";
+import { ChannelsSettingsPage } from "@/features/settings/channels-settings-page";
+import {
+  TeamHubRuntimeProvider,
+  type TeamHubRuntime,
+} from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubRoomListItem,
+  TeamHubSideChatSummary,
+} from "@/features/teamhub/teamhub-types";
+import { setLanguage, translate } from "@/i18n/language";
+
+import {
+  KNOWN_CHANNEL_PROVIDERS,
+  channelDisplayName,
+  channelSettingsHref,
+  normalizeChannelProvider,
+  type KnownChannelProvider,
+} from "./channel-registry";
+import {
+  ChannelRoomHeaderBreadcrumb,
+  resolveChannelBannerPresentation,
+} from "./channel-room-header-breadcrumb";
+import {
+  buildAnotherMeTreeModel,
+  HISTORY_CHANNELS_COLLAPSE_THRESHOLD,
+} from "./another-me-tree-model";
+import {
+  IM_CHANNELS_QUERY_KEY,
+  resolveChannelVisualStatus,
+  type ChannelVisualStatus,
+} from "./use-channel-runtime-status";
+
+function makeRoom(
+  id: string,
+  overrides: Partial<TeamHubRoomListItem> = {},
+): TeamHubRoomListItem {
+  return {
+    created_at: "2026-12-20T09:00:00Z",
+    created_by: {
+      display_name: "Owner",
+      id: "actor-owner",
+      kind: "human",
+      tenant_id: "tenant-a",
+    },
+    id,
+    kind: "room",
+    latest_room_seq: 3,
+    latest_message: {
+      author: {
+        display_name: "Owner",
+        id: "actor-owner",
+        kind: "human",
+        tenant_id: "tenant-a",
+      },
+      created_at: "2026-12-20T09:00:00Z",
+      id: `msg-${id}`,
+      raw_message: "hello",
+      room_seq: 3,
+    },
+    name: id,
+    participation: "joined",
+    read_through_room_seq: 0,
+    tenant_id: "tenant-a",
+    unread_mention_count: 0,
+    unread_message_count: 0,
+    updated_at: "2026-12-20T09:00:00Z",
+    ...overrides,
+  };
+}
+
+function makeSideChat(
+  id: string,
+  overrides: Partial<TeamHubSideChatSummary> = {},
+): TeamHubSideChatSummary {
+  return {
+    created_at: "2026-12-20T09:00:00Z",
+    id,
+    latest_message: {
+      author: {
+        display_name: "Owner",
+        id: "actor-owner",
+        kind: "human",
+        tenant_id: "tenant-a",
+      },
+      created_at: "2026-12-20T09:00:00Z",
+      id: `msg-${id}`,
+      raw_message: "Investigate flaky webhook retry",
+      room_seq: 1,
+    },
+    run_state: "idle",
+    side_chat_kind: "standard",
+    side_chat_of_room_id: "room-another-me",
+    tenant_id: "tenant-a",
+    title: "Side Chat",
+    unread_message_count: 0,
+    updated_at: "2026-12-20T09:00:00Z",
+    ...overrides,
+  };
+}
+
+function makeAnotherMeRoom(): TeamHubRoomListItem {
+  return makeRoom("room-another-me", {
+    direct_peer: {
+      display_name: "Linger",
+      id: "actor-another-me",
+      kind: "agent",
+      tenant_id: "tenant-a",
+    },
+    kind: "direct",
+    name: "Linger",
+  });
+}
+
+function makeRuntime(
+  overrides: {
+    getHandler?: (path: string, init?: unknown) => Promise<unknown>;
+    putHandler?: (path: string, init?: unknown) => Promise<unknown>;
+  } = {},
+): TeamHubRuntime {
+  const api = {
+    GET: vi.fn(async (path: string, init?: unknown) => {
+      if (overrides.getHandler) return overrides.getHandler(path, init);
+      if (path === "/v0/channels") {
+        return {
+          data: {
+            available: true,
+            supported_providers: [...KNOWN_CHANNEL_PROVIDERS].filter(
+              (p) => p !== "imessage",
+            ),
+            bindings: [],
+          },
+        };
+      }
+      if (path === "/v0/rooms/{roomId}/side-chats") {
+        return { data: { items: [] } };
+      }
+      return { data: { items: [] } };
+    }),
+    PUT: vi.fn(async (path: string, init?: unknown) => {
+      if (overrides.putHandler) return overrides.putHandler(path, init);
+      return { data: {} };
+    }),
+    POST: vi.fn(async () => ({ data: {} })),
+    PATCH: vi.fn(async () => ({ data: {} })),
+    DELETE: vi.fn(async () => ({
+      response: new Response(null, { status: 204 }),
+    })),
+  };
+  return {
+    client: { api },
+  } as unknown as TeamHubRuntime;
+}
+
+function LocationProbe() {
+  const location = useLocation();
+  return (
+    <output data-testid="location-probe">
+      {`${location.pathname}${location.search}`}
+    </output>
+  );
+}
+
+describe("9-channel brand registry & localization", () => {
+  afterEach(async () => {
+    await setLanguage("en");
+  });
+
+  it("renders crisp brand SVGs, localized names, and deep-links for all 9 providers", async () => {
+    expect(KNOWN_CHANNEL_PROVIDERS).toHaveLength(9);
+
+    const expectedZh: Record<KnownChannelProvider, string> = {
+      wechat: "\u5fae\u4fe1",
+      imessage: "iMessage",
+      telegram: "Telegram",
+      discord: "Discord",
+      feishu: "\u98de\u4e66",
+      slack: "Slack",
+      dingtalk: "\u9489\u9489",
+      matrix: "Matrix",
+      mattermost: "Mattermost",
+    };
+
+    for (const provider of KNOWN_CHANNEL_PROVIDERS) {
+      expect(normalizeChannelProvider(provider.toUpperCase())).toBe(provider);
+      expect(channelSettingsHref("tenant-a", provider)).toBe(
+        `/t/tenant-a/settings/channels?open=${provider}`,
+      );
+
+      await setLanguage("en");
+      const enName = channelDisplayName(provider, translate);
+      expect(enName.length).toBeGreaterThan(0);
+
+      await setLanguage("zh-CN");
+      expect(channelDisplayName(provider, translate)).toBe(
+        expectedZh[provider],
+      );
+
+      const { container, unmount } = render(
+        <ChannelBrandIcon channel={provider} size={16} />,
+      );
+      const svg = container.querySelector("svg");
+      expect(svg).not.toBeNull();
+      expect(svg?.getAttribute("viewBox")).toBe("0 0 24 24");
+      expect(svg?.querySelector("rect")).not.toBeNull();
+      unmount();
+    }
+  });
+});
+
+describe("Channel visual status & banner presentation", () => {
+  it("maps healthy, degraded, airgap, and disconnected states with zero error codes", () => {
+    const connected = resolveChannelVisualStatus({
+      airgapEnabled: false,
+      binding: {
+        created_at: "2026-12-20T09:00:00Z",
+        enabled: true,
+        id: "b1",
+        provider: "wechat",
+        remote_user_id: "wx-1",
+        runtime_status: "connected",
+        updated_at: "2026-12-20T09:00:00Z",
+      },
+      channel: "wechat",
+      queryLoaded: true,
+    });
+    expect(connected.health).toBe("connected");
+    expect(connected.showSidebarDot).toBe(false);
+    expect(connected.isHistoricalDisconnected).toBe(false);
+
+    const airgap = resolveChannelVisualStatus({
+      airgapEnabled: true,
+      binding: {
+        created_at: "2026-12-20T09:00:00Z",
+        enabled: true,
+        id: "b2",
+        provider: "telegram",
+        remote_user_id: "tg-1",
+        runtime_error_code: "AIRGAP_BLOCKED",
+        runtime_status: "error",
+        updated_at: "2026-12-20T09:00:00Z",
+      },
+      channel: "telegram",
+      queryLoaded: true,
+    });
+    expect(airgap.health).toBe("warning");
+    expect(airgap.reason).toBe("airgap_paused");
+    expect(airgap.showSidebarDot).toBe(true);
+    expect(translate(airgap.tooltipMessage!)).not.toContain("AIRGAP_BLOCKED");
+
+    const expired = resolveChannelVisualStatus({
+      airgapEnabled: false,
+      binding: {
+        created_at: "2026-12-20T09:00:00Z",
+        enabled: true,
+        id: "b3",
+        provider: "dingtalk",
+        remote_user_id: "dt-1",
+        runtime_status: "auth_expired",
+        updated_at: "2026-12-20T09:00:00Z",
+      },
+      channel: "dingtalk",
+      queryLoaded: true,
+    });
+    expect(expired.health).toBe("danger");
+    expect(expired.reason).toBe("auth_expired");
+    expect(expired.showSidebarDot).toBe(true);
+
+    const banner = resolveChannelBannerPresentation({
+      channelLabel: "DingTalk",
+      status: expired,
+      t: translate,
+    });
+    expect(banner?.tone).toBe("danger");
+    expect(banner?.title).toContain("DingTalk");
+    expect(banner?.description).not.toContain("auth_expired");
+
+    const disconnected = resolveChannelVisualStatus({
+      airgapEnabled: false,
+      binding: undefined,
+      channel: "slack",
+      queryLoaded: true,
+    });
+    expect(disconnected.health).toBe("disconnected");
+    expect(disconnected.isHistoricalDisconnected).toBe(true);
+    expect(disconnected.showSidebarDot).toBe(false);
+  });
+});
+
+describe("buildAnotherMeTreeModel", () => {
+  const connectedStatus: ChannelVisualStatus = {
+    health: "connected",
+    isHistoricalDisconnected: false,
+    labelMessage: null,
+    reason: "connected",
+    showSidebarDot: false,
+    tone: "success",
+    tooltipMessage: null,
+  };
+  const disconnectedStatus: ChannelVisualStatus = {
+    health: "disconnected",
+    isHistoricalDisconnected: true,
+    labelMessage: null,
+    reason: "disconnected_history",
+    showSidebarDot: false,
+    tone: "neutral",
+    tooltipMessage: null,
+  };
+  const dangerStatus: ChannelVisualStatus = {
+    health: "danger",
+    isHistoricalDisconnected: false,
+    labelMessage: null,
+    reason: "auth_expired",
+    showSidebarDot: true,
+    tone: "danger",
+    tooltipMessage: null,
+  };
+
+  it("interleaves side chats and active channels by recency and sinks disconnected history", () => {
+    const scOlder = makeSideChat("sc-old", {
+      latest_message: {
+        ...makeSideChat("sc-old").latest_message!,
+        created_at: "2026-12-20T09:00:00Z",
+      },
+    });
+    const scNewest = makeSideChat("sc-new", {
+      latest_message: {
+        ...makeSideChat("sc-new").latest_message!,
+        created_at: "2026-12-20T12:00:00Z",
+      },
+    });
+    const wechat = makeRoom("room-wechat", {
+      channel: "wechat",
+      name: "WeChat",
+      latest_message: {
+        ...makeRoom("room-wechat").latest_message!,
+        created_at: "2026-12-20T11:00:00Z",
+      },
+    });
+    const feishu = makeRoom("room-feishu", {
+      channel: "feishu",
+      name: "Feishu",
+      latest_message: {
+        ...makeRoom("room-feishu").latest_message!,
+        created_at: "2026-12-20T10:00:00Z",
+      },
+    });
+    const slackDisconnected = makeRoom("room-slack", {
+      channel: "slack",
+      name: "Slack",
+      latest_message: {
+        ...makeRoom("room-slack").latest_message!,
+        created_at: "2026-12-20T13:00:00Z",
+      },
+    });
+    const matrixDisconnectedUnread = makeRoom("room-matrix", {
+      channel: "matrix",
+      name: "Matrix",
+      unread_message_count: 2,
+      latest_message: {
+        ...makeRoom("room-matrix").latest_message!,
+        created_at: "2026-12-20T10:30:00Z",
+      },
+    });
+
+    const statusMap = new Map<KnownChannelProvider, ChannelVisualStatus>([
+      ["wechat", connectedStatus],
+      ["feishu", dangerStatus],
+      ["slack", disconnectedStatus],
+      ["matrix", disconnectedStatus],
+    ]);
+
+    const model = buildAnotherMeTreeModel({
+      channelRooms: [
+        wechat,
+        feishu,
+        slackDisconnected,
+        matrixDisconnectedUnread,
+      ],
+      channelStatusByProvider: statusMap,
+      failedRoomIds: new Set(),
+      filterMode: "all",
+      runningRoomIds: new Set(),
+      runningTasks: [],
+      sideChats: [scOlder, scNewest],
+      threads: [],
+    });
+
+    // Primary items strictly sorted by recency; disconnected channel with unread stays visible.
+    expect(model.primaryItems.map((e) => e.id)).toEqual([
+      "sc-new",
+      "room-wechat",
+      "room-matrix",
+      "room-feishu",
+      "sc-old",
+    ]);
+    // Zero-unread disconnected channel sinks to history and auto-collapses because total (6) > 4.
+    expect(model.historyChannels.map((e) => e.id)).toEqual(["room-slack"]);
+    expect(model.totalSubItems).toBe(6);
+    expect(model.totalSubItems).toBeGreaterThan(
+      HISTORY_CHANNELS_COLLAPSE_THRESHOLD,
+    );
+    expect(model.collapseHistoryByDefault).toBe(true);
+    expect(model.rollup.unreadCount).toBe(2);
+    expect(model.rollup.hasDangerChild).toBe(true);
+  });
+
+  it("does not collapse history channels when total <= 4 or when activeRoomId is inside history", () => {
+    const slackDisconnected = makeRoom("room-slack", {
+      channel: "slack",
+      name: "Slack",
+    });
+    const statusMap = new Map<KnownChannelProvider, ChannelVisualStatus>([
+      ["slack", disconnectedStatus],
+    ]);
+
+    const smallModel = buildAnotherMeTreeModel({
+      channelRooms: [slackDisconnected],
+      channelStatusByProvider: statusMap,
+      failedRoomIds: new Set(),
+      filterMode: "all",
+      runningRoomIds: new Set(),
+      runningTasks: [],
+      sideChats: [makeSideChat("sc-1")],
+      threads: [],
+    });
+    expect(smallModel.collapseHistoryByDefault).toBe(false);
+
+    const activeHistoryModel = buildAnotherMeTreeModel({
+      activeRoomId: "room-slack",
+      channelRooms: [slackDisconnected],
+      channelStatusByProvider: statusMap,
+      failedRoomIds: new Set(),
+      filterMode: "all",
+      runningRoomIds: new Set(),
+      runningTasks: [],
+      sideChats: [
+        makeSideChat("sc-1"),
+        makeSideChat("sc-2"),
+        makeSideChat("sc-3"),
+        makeSideChat("sc-4"),
+      ],
+      threads: [],
+    });
+    expect(activeHistoryModel.collapseHistoryByDefault).toBe(false);
+    expect(activeHistoryModel.rollup.hasActiveChild).toBe(true);
+  });
+});
+
+describe("RoomSecondaryNavigation unified Another Me channel tree", () => {
+  beforeEach(() => {
+    sessionStorage.clear();
+    localStorage.clear();
+  });
+
+  it("offers zero-channel '+' menu & right-click menu with zero resting placeholder", async () => {
+    const onCreateSideChat = vi.fn();
+    const runtime = makeRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/t/tenant-a/rooms/room-another-me/chat"]}>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RoomSecondaryNavigation
+              activeRoomId="room-another-me"
+              anotherMeRoomId="room-another-me"
+              onCloseMobile={() => undefined}
+              onCreateRoom={() => undefined}
+              rooms={[makeAnotherMeRoom(), makeRoom("room-general")]}
+              tenant={{
+                created_at: "2026-12-20T09:00:00Z",
+                id: "tenant-a",
+                name: "Northstar",
+              }}
+            />
+            <LocationProbe />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(screen.queryByRole("button", { name: "Channels" })).toBeNull();
+    expect(screen.queryByTestId("another-me-subitems-list")).toBeNull();
+
+    // '+' trigger menu
+    fireEvent.click(screen.getByTestId("another-me-add-menu-trigger"));
+    const connectItem = await screen.findByTestId(
+      "another-me-menu-connect-channel",
+    );
+    expect(connectItem).toHaveTextContent("Connect external channel…");
+    fireEvent.click(connectItem);
+    expect(screen.getByTestId("location-probe")).toHaveTextContent(
+      "/t/tenant-a/settings/channels",
+    );
+    expect(onCreateSideChat).not.toHaveBeenCalled();
+  });
+
+  it("folds >4 historical channels, enforces safe channel context menu, and includes channels in filters & mark-all-read", async () => {
+    const putSpy = vi.fn(async () => ({ data: {} }));
+    const runtime = makeRuntime({
+      getHandler: async (path) => {
+        if (path === "/v0/channels") {
+          return {
+            data: {
+              available: true,
+              supported_providers: [
+                "wechat",
+                "telegram",
+                "feishu",
+                "slack",
+                "dingtalk",
+                "matrix",
+              ],
+              bindings: [
+                {
+                  enabled: true,
+                  id: "b-wechat",
+                  provider: "wechat",
+                  remote_user_id: "wx-1",
+                  runtime_status: "connected",
+                },
+                {
+                  enabled: true,
+                  id: "b-dingtalk",
+                  provider: "dingtalk",
+                  remote_user_id: "dt-1",
+                  runtime_status: "auth_expired",
+                },
+                {
+                  enabled: false,
+                  id: "b-slack",
+                  provider: "slack",
+                  remote_user_id: "sl-1",
+                  runtime_status: "disconnected",
+                },
+              ],
+            },
+          };
+        }
+        return { data: { items: [] } };
+      },
+      putHandler: putSpy,
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    // Seed side chats and channels query cache so tree renders deterministically.
+    queryClient.setQueryData(IM_CHANNELS_QUERY_KEY, {
+      available: true,
+      supported_providers: [
+        "wechat",
+        "telegram",
+        "feishu",
+        "slack",
+        "dingtalk",
+        "matrix",
+      ],
+      bindings: [
+        {
+          enabled: true,
+          id: "b-wechat",
+          provider: "wechat",
+          remote_user_id: "wx-1",
+          runtime_status: "connected",
+        },
+        {
+          enabled: true,
+          id: "b-dingtalk",
+          provider: "dingtalk",
+          remote_user_id: "dt-1",
+          runtime_status: "auth_expired",
+        },
+        {
+          enabled: false,
+          id: "b-slack",
+          provider: "slack",
+          remote_user_id: "sl-1",
+          runtime_status: "disconnected",
+        },
+      ],
+    });
+
+    const anotherMe = makeAnotherMeRoom();
+    const wechatRoom = makeRoom("room-wechat", {
+      channel: "wechat",
+      name: "WeChat",
+      unread_message_count: 3,
+      latest_message: {
+        ...makeRoom("room-wechat").latest_message!,
+        created_at: "2026-12-20T12:00:00Z",
+        room_seq: 9,
+      },
+    });
+    const dingtalkRoom = makeRoom("room-dingtalk", {
+      channel: "dingtalk",
+      name: "DingTalk",
+      latest_message: {
+        ...makeRoom("room-dingtalk").latest_message!,
+        created_at: "2026-12-20T11:30:00Z",
+      },
+    });
+    const feishuRoom = makeRoom("room-feishu", {
+      channel: "feishu",
+      name: "Feishu",
+      latest_message: {
+        ...makeRoom("room-feishu").latest_message!,
+        created_at: "2026-12-20T11:00:00Z",
+      },
+    });
+    const slackRoom = makeRoom("room-slack", {
+      channel: "slack",
+      name: "Slack",
+      latest_message: {
+        ...makeRoom("room-slack").latest_message!,
+        created_at: "2026-12-20T10:00:00Z",
+      },
+    });
+    const matrixRoom = makeRoom("room-matrix", {
+      channel: "matrix",
+      name: "Matrix",
+      latest_message: {
+        ...makeRoom("room-matrix").latest_message!,
+        created_at: "2026-12-20T09:00:00Z",
+      },
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/t/tenant-a/rooms/room-another-me/chat"]}>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RoomSecondaryNavigation
+              activeRoomId="room-another-me"
+              anotherMeRoomId="room-another-me"
+              onCloseMobile={() => undefined}
+              onCreateRoom={() => undefined}
+              rooms={[
+                anotherMe,
+                wechatRoom,
+                dingtalkRoom,
+                feishuRoom,
+                slackRoom,
+                matrixRoom,
+              ]}
+              tenant={{
+                created_at: "2026-12-20T09:00:00Z",
+                id: "tenant-a",
+                name: "Northstar",
+              }}
+            />
+            <LocationProbe />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    // Active/error channels are visible; 3 disconnected channels (feishu, slack, matrix) fold into "Past channels (3)"
+    const subItems = await screen.findByTestId("another-me-subitems-list");
+    expect(
+      within(subItems).getByTestId("sidebar-channel-row-room-wechat"),
+    ).toBeVisible();
+    expect(
+      within(subItems).getByTestId("sidebar-channel-row-room-dingtalk"),
+    ).toBeVisible();
+
+    const historyToggle = await screen.findByTestId(
+      "another-me-history-channels-toggle",
+    );
+    expect(historyToggle).toHaveTextContent("Past channels (3)");
+    expect(screen.queryByTestId("sidebar-channel-row-room-slack")).toBeNull();
+
+    // Expanding history toggle reveals dimmed historical rows
+    fireEvent.click(historyToggle);
+    const slackRow = await screen.findByTestId(
+      "sidebar-channel-row-room-slack",
+    );
+    expect(slackRow).toHaveAttribute("data-channel-historical", "true");
+
+    // Safe context menu on WeChat channel row
+    fireEvent.click(screen.getByTestId("sidebar-channel-menu-room-wechat"));
+    const channelMenu = await screen.findByTestId(
+      "channel-context-menu-room-wechat",
+    );
+    expect(
+      within(channelMenu).getByTestId("channel-menu-mark-read-room-wechat"),
+    ).toBeVisible();
+    expect(
+      within(channelMenu).getByTestId("channel-menu-copy-link-room-wechat"),
+    ).toBeVisible();
+    expect(
+      within(channelMenu).getByTestId("channel-menu-settings-room-wechat"),
+    ).toBeVisible();
+    expect(within(channelMenu).queryByText(/Rename/i)).toBeNull();
+    expect(within(channelMenu).queryByText(/Archive/i)).toBeNull();
+    expect(within(channelMenu).queryByText(/Delete/i)).toBeNull();
+    expect(within(channelMenu).queryByText(/Pin/i)).toBeNull();
+
+    // Clicking "Channel settings" navigates to ?open=wechat
+    fireEvent.click(
+      within(channelMenu).getByTestId("channel-menu-settings-room-wechat"),
+    );
+    expect(screen.getByTestId("location-probe")).toHaveTextContent(
+      "/t/tenant-a/settings/channels?open=wechat",
+    );
+
+    // Collapsing Another Me card shows right-side rollup toggle with count & unread dot
+    const toggle = screen.getByTestId(
+      "agent-side-chats-toggle-room-another-me",
+    );
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveTextContent("5");
+    expect(
+      screen.getByTestId("another-me-collapsed-unread-dot"),
+    ).toBeInTheDocument();
+
+    // Unread filter counts the unread channel and auto-expands only unread children
+    fireEvent.click(screen.getByTestId("sidebar-filter-sort-trigger"));
+    const filterPopover = await screen.findByTestId(
+      "sidebar-filter-sort-popover",
+    );
+    expect(
+      within(filterPopover).getByTestId("filter-option-unread-count"),
+    ).toHaveTextContent("1");
+    const unreadOption = filterPopover.querySelector(
+      '[data-filter-mode="unread"]',
+    );
+    expect(unreadOption).not.toBeNull();
+    fireEvent.click(unreadOption!);
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("sidebar-channel-row-room-wechat"),
+      ).toBeVisible();
+    });
+    expect(
+      screen.queryByTestId("sidebar-channel-row-room-dingtalk"),
+    ).toBeNull();
+
+    // Mark all as read marks the unread channel room as read
+    fireEvent.click(screen.getByTitle("Mark all as read"));
+    await waitFor(() => {
+      expect(putSpy).toHaveBeenCalledWith(
+        "/v0/rooms/{roomId}/read-state",
+        expect.objectContaining({
+          params: { path: { roomId: "room-wechat" } },
+        }),
+      );
+    });
+  });
+});
+
+describe("Channel chat header, menu guardrails & banner", () => {
+  it("blocks archiving channel Rooms in isArchivableRoom", () => {
+    expect(
+      isArchivableRoom({
+        channel: "wechat",
+        direct_peer_active: true,
+        kind: "room",
+      }),
+    ).toBe(false);
+    expect(
+      isArchivableRoom({
+        channel: "feishu",
+        direct_peer_active: false,
+        kind: "direct",
+      }),
+    ).toBe(false);
+    expect(
+      isArchivableRoom({
+        direct_peer_active: true,
+        kind: "room",
+      }),
+    ).toBe(true);
+  });
+
+  it("renders Another Me breadcrumb, status pill, and settings link on ChannelRoomHeaderBreadcrumb", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(IM_CHANNELS_QUERY_KEY, {
+      available: true,
+      supported_providers: ["wechat"],
+      bindings: [
+        {
+          enabled: true,
+          id: "b-wechat",
+          provider: "wechat",
+          remote_user_id: "wx-1",
+          runtime_status: "connected",
+        },
+      ],
+    });
+    const runtime = makeRuntime();
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <ChannelRoomHeaderBreadcrumb
+              anotherMeActor={{
+                display_name: "Linger",
+                id: "actor-another-me",
+                kind: "agent",
+                tenant_id: "tenant-a",
+              }}
+              anotherMeRoomId="room-another-me"
+              channel="wechat"
+              roomName="WeChat"
+              tenantId="tenant-a"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByTestId("channel-header-parent-link")).toHaveAttribute(
+      "href",
+      "/t/tenant-a/rooms/room-another-me/chat",
+    );
+    expect(screen.getByTestId("channel-header-name")).toHaveTextContent(
+      "WeChat",
+    );
+    expect(screen.getByTestId("channel-header-status-pill")).toHaveTextContent(
+      "Connected",
+    );
+    expect(screen.getByTestId("channel-header-settings-link")).toHaveAttribute(
+      "href",
+      "/t/tenant-a/settings/channels?open=wechat",
+    );
+  });
+
+  it("suppresses lifecycle and teach actions on channel RoomHeaderMenu", async () => {
+    render(
+      <MemoryRouter>
+        <RoomHeaderMenu
+          isChannelRoom
+          lifecycleActions={[]}
+          name="WeChat"
+          roomId="room-wechat"
+          tenantId="tenant-a"
+        />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByTestId("room-header-more-trigger"));
+    expect(await screen.findByText("Copy Room link")).toBeVisible();
+    expect(screen.queryByText(/Archive/i)).toBeNull();
+    expect(screen.queryByText(/Delete/i)).toBeNull();
+    expect(screen.queryByText(/Who can manage/i)).toBeNull();
+  });
+
+  it("renders upgraded ChannelViewOnlyBanner for Feishu healthy and DingTalk degraded states", () => {
+    const { rerender } = render(
+      <MemoryRouter>
+        <ChannelViewOnlyBanner
+          channel="feishu"
+          roomName="Feishu"
+          settingsHref="/t/tenant-a/settings/channels?open=feishu"
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByTestId("channel-view-only-banner")).toHaveTextContent(
+      "Messages are synced from Feishu. Continue this conversation in Feishu.",
+    );
+    expect(screen.getByTestId("channel-banner-settings-link")).toHaveAttribute(
+      "href",
+      "/t/tenant-a/settings/channels?open=feishu",
+    );
+
+    const expiredStatus = resolveChannelVisualStatus({
+      airgapEnabled: false,
+      binding: {
+        created_at: "2026-12-20T09:00:00Z",
+        enabled: true,
+        id: "b-dt",
+        provider: "dingtalk",
+        remote_user_id: "dt-1",
+        runtime_status: "auth_expired",
+        updated_at: "2026-12-20T09:00:00Z",
+      },
+      channel: "dingtalk",
+      queryLoaded: true,
+    });
+
+    rerender(
+      <MemoryRouter>
+        <ChannelViewOnlyBanner
+          channel="dingtalk"
+          roomName="DingTalk"
+          settingsHref="/t/tenant-a/settings/channels?open=dingtalk"
+          status={expiredStatus}
+        />
+      </MemoryRouter>,
+    );
+
+    const banner = screen.getByTestId("channel-view-only-banner");
+    expect(banner).toHaveAttribute("data-channel-banner-tone", "danger");
+    expect(banner).toHaveTextContent("DingTalk sign-in expired");
+    expect(
+      screen.getByTestId("channel-banner-settings-link"),
+    ).toHaveTextContent("Open Channel settings");
+  });
+});
+
+describe("Settings > Channels ?open= deep-link & View chat back-link", () => {
+  it("expands Feishu on ?open=feishu even when configured and shows View chat links", async () => {
+    const scrollIntoView = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+    try {
+      const runtime = makeRuntime({
+        getHandler: async (path) => {
+          if (path === "/v0/channels") {
+            return {
+              data: {
+                available: true,
+                supported_providers: ["wechat", "feishu", "slack"],
+                bindings: [
+                  {
+                    enabled: true,
+                    id: "b-wechat",
+                    provider: "wechat",
+                    remote_user_id: "wx-1",
+                    runtime_status: "connected",
+                  },
+                  {
+                    enabled: true,
+                    id: "b-feishu",
+                    provider: "feishu",
+                    remote_user_id: "fs-1",
+                    runtime_status: "connected",
+                  },
+                ],
+              },
+            };
+          }
+          if (path === "/v0/tenants/{tenantId}/rooms") {
+            return {
+              data: {
+                items: [
+                  makeRoom("room-wechat", {
+                    channel: "wechat",
+                    name: "WeChat",
+                  }),
+                  makeRoom("room-feishu", {
+                    channel: "feishu",
+                    name: "Feishu",
+                  }),
+                ],
+              },
+            };
+          }
+          return { data: { items: [] } };
+        },
+      });
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      render(
+        <MemoryRouter
+          initialEntries={["/t/tenant-a/settings/channels?open=feishu"]}
+        >
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <Routes>
+                <Route
+                  element={<ChannelsSettingsPage />}
+                  path="/t/:tenantId/settings/channels"
+                />
+              </Routes>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+
+      const viewFeishu = await screen.findByTestId(
+        "channel-settings-view-chat-feishu",
+      );
+      expect(viewFeishu).toHaveAttribute(
+        "href",
+        "/t/tenant-a/rooms/room-feishu/chat",
+      );
+      expect(
+        screen.getByTestId("channel-settings-view-chat-wechat"),
+      ).toHaveAttribute("href", "/t/tenant-a/rooms/room-wechat/chat");
+
+      // Feishu card expanded via ?open=feishu despite already having a binding
+      const feishuSection = document.querySelector(
+        '[data-channel-settings-provider="feishu"]',
+      );
+      expect(feishuSection).not.toBeNull();
+      const expandButton = within(feishuSection as HTMLElement).getAllByRole(
+        "button",
+        { name: /Feishu/i },
+      )[0]!;
+      expect(expandButton).toHaveAttribute("aria-expanded", "true");
+      await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
+    } finally {
+      scrollIntoView.mockRestore();
+    }
+  });
+});
+
+describe("Simple mode RecentChats & Cmd+K Global Search channel rows", () => {
+  it("renders localized channel name & brand icon in Simple mode RecentChats", async () => {
+    const feishuRoom = makeRoom("room-feishu", {
+      channel: "feishu",
+      name: "Feishu",
+    });
+    render(
+      <MemoryRouter>
+        <RecentChats
+          activity={
+            {
+              failedRoomIds: [],
+              runningRoomIds: [],
+              runningTasksByRoom: new Map(),
+            } as unknown as Parameters<typeof RecentChats>[0]["activity"]
+          }
+          onActions={() => undefined}
+          onSearch={() => undefined}
+          pending={0}
+          rooms={[feishuRoom]}
+          tenantId="tenant-a"
+        />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Recent/i }));
+    const item = await screen.findByRole("menuitem", { name: "Feishu" });
+    expect(item.querySelector("svg rect")).not.toBeNull();
+  });
+
+  it("renders brand icon and external channel subtitle in Global Search ResultRow", () => {
+    const wechatRoom = makeRoom("room-wechat", {
+      channel: "wechat",
+      name: "WeChat",
+    });
+
+    render(
+      <ResultRow
+        active={false}
+        context={{
+          directRoomIdByPeer: new Map(),
+          roomNames: new Map([["room-wechat", "WeChat"]]),
+          tenantId: "tenant-a",
+        }}
+        enterIndex={0}
+        highlighted={false}
+        index={0}
+        onActivate={() => undefined}
+        onOpen={() => undefined}
+        onRemoveRecent={() => undefined}
+        query="WeChat"
+        result={{ id: "room:room-wechat", kind: "room", room: wechatRoom }}
+      />,
+    );
+
+    const option = screen.getByRole("option");
+    expect(option).toHaveTextContent("WeChat");
+    expect(option).not.toHaveTextContent("#WeChat");
+    expect(option).toHaveTextContent("Another Me external channel");
+    expect(option.querySelector("svg rect")).not.toBeNull();
+  });
+});

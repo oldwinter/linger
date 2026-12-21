@@ -458,12 +458,14 @@ function IMessageIntroDialog({
 export function DesktopIMessageDetail({
   defaultAdding = false,
   defaultOpen = false,
+  headerAction,
   imessage,
   status,
 }: {
   /** Show the QR for one more sender right away, as the sidebar's plus asks. */
   defaultAdding?: boolean;
   defaultOpen?: boolean;
+  headerAction?: ReactNode;
   imessage: DesktopIMessage;
   status: DesktopIMessageStatus;
 }) {
@@ -541,8 +543,10 @@ export function DesktopIMessageDetail({
   return (
     <>
       <ChannelCard
+        dataProvider="imessage"
         enabled={status.enabled}
         expanded={open}
+        headerAction={headerAction}
         icon={<ChannelBrandIcon channel="imessage" size={32} />}
         notice={notice}
         onToggle={toggle}

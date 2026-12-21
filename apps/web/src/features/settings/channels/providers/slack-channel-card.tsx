@@ -1,6 +1,6 @@
 import { Copy01Icon } from "@hugeicons/core-free-icons";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -47,11 +47,13 @@ export function SlackChannelCard({
   available,
   binding,
   defaultOpen = false,
+  headerAction,
   loading,
 }: {
   readonly available: boolean;
   readonly binding: IMChannelBinding | undefined;
   readonly defaultOpen?: boolean;
+  readonly headerAction?: ReactNode;
   readonly loading: boolean;
 }) {
   const t = useT();
@@ -179,6 +181,7 @@ export function SlackChannelCard({
       credentialKey="bot_token"
       copy={copy}
       defaultOpen={defaultOpen}
+      headerAction={headerAction}
       externalBotLink={{
         href: "https://api.slack.com/apps",
         label: t(sm.openPortalLink),

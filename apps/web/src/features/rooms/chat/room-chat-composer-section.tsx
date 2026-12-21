@@ -16,6 +16,7 @@ import {
   useState,
   type ComponentProps,
 } from "react";
+import { Link } from "react-router";
 
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 
@@ -49,6 +50,18 @@ import type {
   TeamHubRoomMember,
 } from "@/features/teamhub/teamhub-types";
 import { ChannelBrandIcon } from "../channel-icon";
+import { anotherMeChannelsMessages } from "../side-chat/another-me-channels-lingerx/another-me-channels.messages";
+import {
+  channelDisplayName,
+  channelSettingsHref,
+  normalizeChannelProvider,
+} from "../side-chat/another-me-channels-lingerx/channel-registry";
+import { resolveChannelBannerPresentation } from "../side-chat/another-me-channels-lingerx/channel-room-header-breadcrumb";
+import {
+  useChannelRuntimeStatusMap,
+  type ChannelVisualStatus,
+} from "../side-chat/another-me-channels-lingerx/use-channel-runtime-status";
+import { cn } from "@/lib/cn";
 import { noopOpenPanelTab, useRoomOutletContext } from "../room-connectivity";
 import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
 import { roomDocumentsQueryKey, roomMessagesQueryKey } from "../room-queries";
@@ -971,7 +984,11 @@ export function RoomChatComposerSection({
     return (
       <div className="shrink-0">
         {statusDock}
-        <ChannelViewOnlyBanner channel={room.channel} roomName={room.name} />
+        <RoomChannelViewOnlyBanner
+          channel={room.channel}
+          roomName={room.name}
+          tenantId={tenantId}
+        />
       </div>
     );
   }
@@ -1468,41 +1485,96 @@ async function resolveRoomDocumentLink(
 interface ChannelViewOnlyBannerProps {
   channel: string;
   roomName: string;
+  settingsHref?: string;
+  status?: ChannelVisualStatus;
+}
+
+function RoomChannelViewOnlyBanner({
+  channel,
+  roomName,
+  tenantId,
+}: {
+  channel: string;
+  roomName: string;
+  tenantId: string;
+}) {
+  const provider = normalizeChannelProvider(channel);
+  const { byProvider } = useChannelRuntimeStatusMap({
+    enabled: Boolean(provider),
+    hasIMessageRoom: provider === "imessage",
+  });
+  const status = provider ? byProvider.get(provider) : undefined;
+  return (
+    <ChannelViewOnlyBanner
+      channel={channel}
+      roomName={roomName}
+      settingsHref={channelSettingsHref(tenantId, channel)}
+      status={status}
+    />
+  );
 }
 
 /** View-only footer shown in external channel Rooms instead of a composer. */
 export function ChannelViewOnlyBanner({
   channel,
   roomName,
+  settingsHref,
+  status,
 }: ChannelViewOnlyBannerProps) {
   const t = useT();
-  const channelLabel =
-    channel === "imessage"
-      ? t(composerMessages.channelIMessage)
-      : channel === "wechat"
-        ? t(composerMessages.channelWeChat)
-        : channel === "telegram"
-          ? t(composerMessages.channelTelegram)
-          : channel === "discord"
-            ? t(composerMessages.channelDiscord)
-            : roomName;
+  const channelLabel = channelDisplayName(channel, t, roomName);
+  const degraded = resolveChannelBannerPresentation({
+    channelLabel,
+    status,
+    t,
+  });
+  const title = degraded
+    ? degraded.title
+    : t(composerMessages.channelViewOnlyTitle);
+  const description = degraded
+    ? degraded.description
+    : t(composerMessages.channelViewOnlyDescription, {
+        channel: channelLabel,
+      });
+  const actionLabel = degraded
+    ? degraded.actionLabel
+    : t(anotherMeChannelsMessages.manageChannelAction);
+
   return (
     <div className="px-4 pb-4 pt-2">
       <div
-        className="mx-auto flex max-w-3xl items-center gap-3 rounded-2xl border border-border bg-card px-4 py-3 text-sm shadow-xs"
+        className={cn(
+          "mx-auto flex max-w-3xl items-center gap-3 rounded-2xl border px-4 py-3 text-sm shadow-xs",
+          degraded?.tone === "danger"
+            ? "border-destructive/30 bg-[var(--app-status-danger-surface)]"
+            : degraded?.tone === "warning"
+              ? "border-app-warning/30 bg-[var(--app-status-warning-surface)]"
+              : "border-border bg-card",
+        )}
+        data-channel-banner-tone={degraded?.tone ?? "neutral"}
         data-testid="channel-view-only-banner"
       >
-        <ChannelBrandIcon channel={channel} size={28} />
-        <div className="min-w-0">
-          <p className="font-medium text-foreground">
-            {t(composerMessages.channelViewOnlyTitle)}
-          </p>
-          <p className="text-xs text-muted-foreground">
-            {t(composerMessages.channelViewOnlyDescription, {
-              channel: channelLabel,
-            })}
-          </p>
+        <ChannelBrandIcon
+          channel={channel}
+          className={cn(
+            "rounded-lg",
+            status?.isHistoricalDisconnected && "opacity-60",
+          )}
+          size={28}
+        />
+        <div className="min-w-0 flex-1">
+          <p className="font-medium text-foreground">{title}</p>
+          <p className="text-xs text-muted-foreground">{description}</p>
         </div>
+        {settingsHref ? (
+          <Link
+            className="inline-flex h-8 shrink-0 items-center rounded-lg border border-border/80 bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-testid="channel-banner-settings-link"
+            to={settingsHref}
+          >
+            {actionLabel}
+          </Link>
+        ) : null}
       </div>
     </div>
   );
