@@ -18,11 +18,13 @@ func initDaemonAirgap(environment map[string]string) map[string]string {
 func wireDesktopAirgapHandlers(bridge *desktopBridge, desktop *desktopChannel, controller *controlController) {
 	if bridge != nil {
 		bridge.SetAirgapAndModuleHandlers(controller.applyAirgapFromDesktop, controller.applyModuleFromDesktop)
+		bridge.SetDaemonModeHandler(controller.applyDaemonModeFromDesktop)
 		return
 	}
 	if desktop != nil {
 		desktop.onAirgapSet = controller.applyAirgapFromDesktop
 		desktop.onModuleSet = controller.applyModuleFromDesktop
+		desktop.onDaemonModeSet = controller.applyDaemonModeFromDesktop
 	}
 }
 
@@ -57,6 +59,43 @@ func (c *controlController) applyModuleFromDesktop(module string, enabled bool) 
 		c.daemon.SetComputerAutomationEnabled(enabled)
 	}
 	return nil
+}
+
+func (c *controlController) DaemonModeStatus(_ context.Context) (any, error) {
+	if c.daemon == nil {
+		return map[string]any{"mode": "full", "gateway_state": "connecting", "running": 0, "model_invokes": 0}, nil
+	}
+	return c.daemon.ModeStatus(), nil
+}
+
+func (c *controlController) SetDaemonMode(ctx context.Context, req daemonctl.DaemonModeRequest) (any, error) {
+	if c.daemon == nil {
+		return nil, context.Canceled
+	}
+	return c.daemon.SetMode(ctx, req.Mode)
+}
+
+func (c *controlController) applyDaemonModeFromDesktop(mode string) (string, int, int, error) {
+	if c.daemon == nil {
+		return "", 0, 0, context.Canceled
+	}
+	status, err := c.daemon.SetMode(context.Background(), mode)
+	return status.Mode, status.Running, status.ModelInvokes, err
+}
+
+func (b *desktopBridge) SetDaemonModeHandler(onDaemonModeSet func(mode string) (string, int, int, error)) {
+	b.mu.Lock()
+	b.onDaemonModeSet = onDaemonModeSet
+	b.mu.Unlock()
+}
+
+func (b *desktopBridge) handleDaemonModeSetLine(client *desktopBridgeClient, line desktopLine) {
+	cb := b.onDaemonModeSet
+	b.mu.Unlock()
+	ack := handleDaemonModeLine(line, cb)
+	if line.ID != "" {
+		_ = b.writeClientJSON(client, "daemon_mode.ack", ack)
+	}
 }
 
 func (b *desktopBridge) SetAirgapAndModuleHandlers(

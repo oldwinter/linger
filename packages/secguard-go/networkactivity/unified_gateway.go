@@ -50,9 +50,15 @@ func normalizeUnifiedGatewayKind(kind string) string {
 		return "prompt"
 	case "metadata", "models", "count_tokens":
 		return "metadata"
+	case "embeddings":
+		return "embeddings"
+	case "audio_transcription":
+		return "audio_transcription"
+	case "audio_speech":
+		return "audio_speech"
 	case "audio":
 		return "audio"
-	case "embeddings", "text":
+	case "text":
 		return "text"
 	default:
 		return "metadata"

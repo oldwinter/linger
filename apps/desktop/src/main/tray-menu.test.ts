@@ -1966,6 +1966,39 @@ describe("trayMenu icon completeness and macOS SF Symbol invariants", () => {
         update: { kind: "ready", version: "0.20.0" },
       },
     },
+    {
+      name: "gateway mode running with loaded models",
+      state: {
+        status: { tone: "online", label: "Online · Idle", running: 0 },
+        preventSleep: false,
+        enrolled: true,
+        appMode: "gateway",
+        gatewayStatus: {
+          running: true,
+          port: 23333,
+          baseUrl: "http://127.0.0.1:23333/v1",
+          loadedModelCount: 2,
+        },
+        airgapEnabled: false,
+      },
+    },
+    {
+      name: "gateway mode stopped with airgap enabled",
+      state: {
+        status: { tone: "online", label: "Online · Idle", running: 0 },
+        preventSleep: false,
+        enrolled: true,
+        appMode: "gateway",
+        gatewayStatus: {
+          running: false,
+          port: 23333,
+          baseUrl: "http://127.0.0.1:23333/v1",
+          loadedModelCount: 0,
+        },
+        airgapEnabled: true,
+        airgapBlockedCount: 3,
+      },
+    },
   ];
 
   it("assigns a valid icon to every action and submenu across all state combinations, enforces <= 8 top-level items, eliminates duplicate Pair Phone, and leaves zero dead SF Symbols", () => {
@@ -2013,9 +2046,11 @@ describe("trayMenu icon completeness and macOS SF Symbol invariants", () => {
           const quickPairMatches = all.filter(
             (i) => i.kind === "action" && i.action === "pair-phone",
           );
+          const isGatewayMode = scenario.state.appMode === "gateway";
           const companionDisabled =
-            scenario.state.disabledCoreModules?.includes("companion-mesh") ??
-            false;
+            isGatewayMode ||
+            (scenario.state.disabledCoreModules?.includes("companion-mesh") ??
+              false);
           expect(mobileCompanionMatches).toHaveLength(
             companionDisabled ? 0 : 1,
           );

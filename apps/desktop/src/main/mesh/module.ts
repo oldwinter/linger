@@ -202,9 +202,11 @@ export class TailscaleMeshModule implements Module {
     this.#ctx = ctx;
     this.#stopping = false;
     this.#airgapSuspended = isDesktopAirgapEnabled();
-    this.#moduleSuspended = Boolean(
-      ctx.config.get().coreModules?.disabledIds?.includes("companion-mesh"),
-    );
+    this.#moduleSuspended =
+      ctx.config.get().appMode === "gateway" ||
+      Boolean(
+        ctx.config.get().coreModules?.disabledIds?.includes("companion-mesh"),
+      );
 
     const onServerChange = (): void => {
       void this.#enqueueReconcile(async () => {
@@ -605,10 +607,16 @@ export class TailscaleMeshModule implements Module {
 
   setModuleSuspended(suspended: boolean): Promise<void> {
     if (this.#moduleSuspended === suspended) return Promise.resolve();
+    const previous = this.#moduleSuspended;
     this.#moduleSuspended = suspended;
-    return this.#reconcileGateway().finally(() => {
-      this.#ctx?.bus.emit("tailscale-mesh.changed");
-    });
+    return this.#reconcileGateway()
+      .catch((error) => {
+        this.#moduleSuspended = previous;
+        throw error;
+      })
+      .finally(() => {
+        this.#ctx?.bus.emit("tailscale-mesh.changed");
+      });
   }
 
   isRunning(): boolean {

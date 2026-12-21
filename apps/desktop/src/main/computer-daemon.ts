@@ -147,6 +147,7 @@ import { openDaemonProxy } from "./system-proxy.js";
 export interface SpawnDaemonLaunchOptions {
   readonly desktopSocket?: string;
   readonly desktopTokenPath?: string;
+  readonly gatewayOnly?: boolean;
 }
 export type SpawnDaemon = (
   configFile: string,
@@ -185,6 +186,9 @@ export interface ComputerDaemonOptions {
   readonly teamhubCliDirectory?: string;
   // The approval card names the computer; setup may leave the name unset.
   readonly defaultDisplayName?: string;
+  // When true during cold boot, passes `--gateway-only` so the Go daemon skips
+  // non-model watchers and Runner Gateway WebSocket dials at startup.
+  readonly initialGatewayOnly?: () => boolean;
   // The daemon's environment. Resolving the login shell takes a moment, so
   // the first launch waits for it instead of the app start.
   readonly env?:
@@ -249,6 +253,10 @@ export interface ComputerDaemonOptions {
     ctx: ModuleContext,
     env: Readonly<Record<string, string>>,
   ) => Promise<void>;
+  // Optional bounded drain hook called before restarting a running Daemon (for
+  // example when node-services changes port on return from Gateway Mode) so
+  // in-flight Unified Gateway local inference streams finish cleanly.
+  readonly waitForGatewayDrain?: (timeoutMs: number) => Promise<void>;
 }
 
 function parseComputerUseApps(raw: unknown): ComputerUseApp[] {
@@ -514,6 +522,22 @@ export class ComputerDaemonModule implements Module {
     (ack: { enabled: boolean; blockedCount: number } | null) => void
   >();
   readonly #pendingModuleAcks = new Map<string, (acked: boolean) => void>();
+  readonly #pendingDaemonModeAcks = new Map<
+    string,
+    (ack: {
+      readonly ok: boolean;
+      readonly mode?: string;
+      readonly running?: number;
+      readonly modelInvokes?: number;
+      readonly errorCode?:
+        | "DAEMON_NOT_RUNNING"
+        | "NOT_SENT"
+        | "ACK_TIMEOUT"
+        | "ACK_LOST"
+        | "REJECTED";
+      readonly error?: string;
+    }) => void
+  >();
   readonly #pendingLocalmodelsApplies = new Map<
     string,
     {
@@ -1394,6 +1418,62 @@ export class ComputerDaemonModule implements Module {
     });
   }
 
+  async setDaemonMode(
+    mode: "full" | "gateway_only",
+    timeoutMs = 5_000,
+  ): Promise<{
+    readonly ok: boolean;
+    readonly mode?: string;
+    readonly running?: number;
+    readonly modelInvokes?: number;
+    readonly errorCode?:
+      | "DAEMON_NOT_RUNNING"
+      | "NOT_SENT"
+      | "ACK_TIMEOUT"
+      | "ACK_LOST"
+      | "REJECTED";
+    readonly error?: string;
+  }> {
+    if (!this.#child) {
+      return {
+        ok: false,
+        errorCode: "DAEMON_NOT_RUNNING",
+        error: "Local Computer Daemon is not running.",
+      };
+    }
+    const id = randomBytes(8).toString("hex");
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.#pendingDaemonModeAcks.delete(id);
+        resolve({
+          ok: false,
+          errorCode: "ACK_TIMEOUT",
+          error: "Timed out waiting for Local Computer Daemon mode ack.",
+        });
+      }, timeoutMs);
+      timer.unref?.();
+      this.#pendingDaemonModeAcks.set(id, (ack) => {
+        clearTimeout(timer);
+        resolve(ack);
+      });
+      const sent = this.#sendImmediate(this.#child, {
+        type: "daemon_mode.set",
+        id,
+        mode,
+      });
+      if (!sent) {
+        clearTimeout(timer);
+        this.#pendingDaemonModeAcks.delete(id);
+        resolve({
+          ok: false,
+          errorCode: "NOT_SENT",
+          error:
+            "Local Computer Daemon desktop bridge is not connected; daemon_mode.set was not sent.",
+        });
+      }
+    });
+  }
+
   // Stops the daemon for an explicit "Quit and Stop Tasks" or force-update
   // confirmation by sending a structured shutdown reason before closing stdin.
   async stopTasksAndTerminate(
@@ -1480,6 +1560,13 @@ export class ComputerDaemonModule implements Module {
         : this.#pendingReloadShutdownReason;
       this.#pendingBinaryRotation = false;
       this.#pendingReloadShutdownReason = undefined;
+      if (
+        !this.#stopping &&
+        shutdownReason !== DAEMON_STOP_TASKS_SHUTDOWN_REASON &&
+        this.#options.waitForGatewayDrain
+      ) {
+        await this.#options.waitForGatewayDrain(10_000).catch(() => undefined);
+      }
       await this.#terminate(shutdownReason);
       launchedPid = await this.#launch({
         allowAttach: false,
@@ -1960,12 +2047,21 @@ export class ComputerDaemonModule implements Module {
       const tokenPath = socketPath
         ? this.desktopTokenPath(socketPath)
         : undefined;
+      const gatewayOnly = Boolean(
+        this.#options.initialGatewayOnly?.() ||
+        ctx.config.get().appMode === "gateway",
+      );
       child = socketPath
         ? spawnFn(configFile, launchEnv, {
             desktopSocket: socketPath,
             ...(tokenPath ? { desktopTokenPath: tokenPath } : {}),
+            ...(gatewayOnly ? { gatewayOnly: true } : {}),
           })
-        : spawnFn(configFile, launchEnv);
+        : spawnFn(
+            configFile,
+            launchEnv,
+            gatewayOnly ? { gatewayOnly: true } : undefined,
+          );
       if (closeProxy) child.onExit(closeProxy);
       closeProxy = undefined;
     } catch (error) {
@@ -2020,6 +2116,9 @@ export class ComputerDaemonModule implements Module {
       enabled?: unknown;
       blocked_count?: unknown;
       ok?: unknown;
+      mode?: unknown;
+      running?: unknown;
+      model_invokes?: unknown;
       version?: unknown;
       previous_version?: unknown;
       no_op?: unknown;
@@ -2070,6 +2169,27 @@ export class ComputerDaemonModule implements Module {
       if (resolve) {
         this.#pendingModuleAcks.delete(status.id);
         resolve(status.ok === true);
+      }
+      return;
+    }
+    if (status.type === "daemon_mode.ack" && typeof status.id === "string") {
+      const resolve = this.#pendingDaemonModeAcks.get(status.id);
+      if (resolve) {
+        this.#pendingDaemonModeAcks.delete(status.id);
+        resolve({
+          ok: status.ok === true,
+          ...(status.ok !== true ? { errorCode: "REJECTED" as const } : {}),
+          ...(typeof status.mode === "string" ? { mode: status.mode } : {}),
+          ...(typeof status.running === "number"
+            ? { running: status.running }
+            : {}),
+          ...(typeof status.model_invokes === "number"
+            ? { modelInvokes: status.model_invokes }
+            : {}),
+          ...(typeof status.error === "string" && status.error
+            ? { error: status.error }
+            : {}),
+        });
       }
       return;
     }
@@ -2228,6 +2348,23 @@ export class ComputerDaemonModule implements Module {
     if (!child) return false;
     try {
       child.write(JSON.stringify(message));
+      return true;
+    } catch (error) {
+      this.#ctx?.log.warn("computer_daemon.write_failed", {
+        error: String(error),
+      });
+      return false;
+    }
+  }
+
+  #sendImmediate(child: DaemonChild | undefined, message: object): boolean {
+    if (!child) return false;
+    const serialized = JSON.stringify(message);
+    try {
+      if (typeof child.writeImmediate === "function") {
+        return child.writeImmediate(serialized);
+      }
+      child.write(serialized);
       return true;
     } catch (error) {
       this.#ctx?.log.warn("computer_daemon.write_failed", {
@@ -2457,6 +2594,7 @@ function spawnDetachedSocketDaemon(
   desktopSocket: string,
   logOptions?: SpawnDaemonOptions,
   desktopTokenPath?: string,
+  gatewayOnly = false,
 ): DaemonChild {
   const platform = logOptions?.platform ?? process.platform;
   const spawnProcess = logOptions?.spawnProcess ?? spawn;
@@ -2501,21 +2639,19 @@ function spawnDetachedSocketDaemon(
   }
   let child: ReturnType<typeof spawn>;
   try {
-    child = spawnProcess(
-      executable,
-      ["--config", configFile, "--desktop-socket", desktopSocket],
-      {
-        cwd: path.dirname(configFile),
-        env,
-        // Regular file descriptors for stdout/stderr (pointing to
-        // `<userData>/logs/computer-daemon.log`, outside `<installDir>` and
-        // with no pipes to Electron) so detaching on update survives cleanly
-        // across Unix and Windows while preserving daemon diagnostics.
-        stdio: ["ignore", logFd, logFd],
-        detached: true,
-        windowsHide: true,
-      },
-    );
+    const argv = ["--config", configFile, "--desktop-socket", desktopSocket];
+    if (gatewayOnly) argv.push("--gateway-only");
+    child = spawnProcess(executable, argv, {
+      cwd: path.dirname(configFile),
+      env,
+      // Regular file descriptors for stdout/stderr (pointing to
+      // `<userData>/logs/computer-daemon.log`, outside `<installDir>` and
+      // with no pipes to Electron) so detaching on update survives cleanly
+      // across Unix and Windows while preserving daemon diagnostics.
+      stdio: ["ignore", logFd, logFd],
+      detached: true,
+      windowsHide: true,
+    });
   } finally {
     closeSync(logFd);
   }
@@ -2730,6 +2866,19 @@ function spawnDetachedSocketDaemon(
         pendingWrites.push(line);
       }
     },
+    writeImmediate: (line) => {
+      if (
+        detached ||
+        exited ||
+        !socket ||
+        socket.destroyed ||
+        !socket.writable
+      ) {
+        return false;
+      }
+      socket.write(`${line}\n`);
+      return true;
+    },
     stop: () => {
       if (detached || exited || stopping) return;
       stopping = true;
@@ -2817,12 +2966,15 @@ export const spawnDaemon =
         launchOptions.desktopSocket,
         logOptions,
         launchOptions.desktopTokenPath,
+        Boolean(launchOptions.gatewayOnly),
       );
     }
     const spawnProcess = logOptions?.spawnProcess ?? spawn;
     const exitDrainMs = logOptions?.exitDrainMs ?? EXIT_DRAIN_MS;
     mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
-    const child = spawnProcess(executable, ["--config", configFile], {
+    const argv = ["--config", configFile];
+    if (launchOptions?.gatewayOnly) argv.push("--gateway-only");
+    const child = spawnProcess(executable, argv, {
       cwd: path.dirname(configFile),
       env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -2929,6 +3081,11 @@ export const spawnDaemon =
       onLine: (listener) => lines.push(listener),
       write: (line) => {
         if (child.stdin.writable) child.stdin.write(`${line}\n`);
+      },
+      writeImmediate: (line) => {
+        if (exiting || exited || !child.stdin.writable) return false;
+        child.stdin.write(`${line}\n`);
+        return true;
       },
       stop: () => child.stdin.end(),
       // Its whole process group / Windows process tree, for a daemon that hangs.

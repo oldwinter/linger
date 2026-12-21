@@ -423,4 +423,70 @@ describe("Unified Gateway IPC validation & diagnostics protection", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("propagates network activity errors instead of swallowing them into [] and reads /v1/daemon-mode", async () => {
+    let mode: "ok" | "http_error" | "throw" = "ok";
+    const bridge = new UnifiedGatewayBridge({
+      requestDaemon: async (method, reqPath) => {
+        if (mode === "throw") {
+          throw new Error("control.sock disconnected");
+        }
+        if (mode === "http_error") {
+          return {
+            status: 503,
+            body: {
+              ok: false,
+              error: { code: "DAEMON_UNAVAILABLE", message: "daemon offline" },
+            },
+          };
+        }
+        if (method === "GET" && reqPath === "/v1/daemon-mode") {
+          return {
+            status: 200,
+            body: { ok: true, data: { mode: "gateway_only" } },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              events: [
+                {
+                  id: "ev-1",
+                  at: 1700000000000,
+                  source: "daemon",
+                  kind: "http",
+                  target: "api.example.com",
+                  boundary: "internet",
+                  sent: 4096,
+                  received: 1024,
+                  state: "complete",
+                },
+              ],
+            },
+          },
+        };
+      },
+    });
+
+    expect(await bridge.getDaemonMode()).toBe("gateway_only");
+    const events = await bridge.getNetworkActivity();
+    expect(events).toHaveLength(1);
+    expect(events[0]?.boundary).toBe("internet");
+    expect(events[0]?.sent).toBe(4096);
+    expect(events[0]?.received).toBe(1024);
+
+    mode = "http_error";
+    await expect(bridge.getDaemonMode()).rejects.toThrow("daemon offline");
+    await expect(bridge.getNetworkActivity()).rejects.toThrow("daemon offline");
+
+    mode = "throw";
+    await expect(bridge.getDaemonMode()).rejects.toThrow(
+      "control.sock disconnected",
+    );
+    await expect(bridge.getNetworkActivity()).rejects.toThrow(
+      "control.sock disconnected",
+    );
+  });
 });

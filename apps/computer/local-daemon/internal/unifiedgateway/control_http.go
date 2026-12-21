@@ -129,6 +129,67 @@ func (s *Service) ControlHTTPHandler() http.Handler {
 				"models": s.Models(r.Context()),
 			})
 
+		case "/v1/unified-gateway/models/load":
+			if r.Method != http.MethodPost {
+				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+				return
+			}
+			var payload struct {
+				ModelID string `json:"model_id"`
+			}
+			if err := decodeStrictControlJSON(r, &payload); err != nil || strings.TrimSpace(payload.ModelID) == "" {
+				writeControlError(w, http.StatusBadRequest, ErrCodeInvalidConfig, "Field 'model_id' is required")
+				return
+			}
+			if err := s.LoadModel(r.Context(), payload.ModelID); err != nil {
+				writeControlGatewayErr(w, err, s.Status(r.Context()))
+				return
+			}
+			writeControlOK(w, map[string]any{
+				"models": s.Models(r.Context()),
+				"status": s.Status(r.Context()),
+			})
+
+		case "/v1/unified-gateway/models/unload":
+			if r.Method != http.MethodPost {
+				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+				return
+			}
+			var payload struct {
+				ModelID string `json:"model_id"`
+			}
+			if err := decodeStrictControlJSON(r, &payload); err != nil || strings.TrimSpace(payload.ModelID) == "" {
+				writeControlError(w, http.StatusBadRequest, ErrCodeInvalidConfig, "Field 'model_id' is required")
+				return
+			}
+			if err := s.UnloadModel(r.Context(), payload.ModelID); err != nil {
+				writeControlGatewayErr(w, err, s.Status(r.Context()))
+				return
+			}
+			writeControlOK(w, map[string]any{
+				"models": s.Models(r.Context()),
+				"status": s.Status(r.Context()),
+			})
+
+		case "/v1/unified-gateway/network-activity":
+			if r.Method != http.MethodGet {
+				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+				return
+			}
+			writeControlOK(w, map[string]any{
+				"events": s.NetworkActivitySnapshot(),
+			})
+
+		case "/v1/unified-gateway/network-activity/clear":
+			if r.Method != http.MethodPost {
+				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+				return
+			}
+			s.ClearNetworkActivity()
+			writeControlOK(w, map[string]any{
+				"events": s.NetworkActivitySnapshot(),
+			})
+
 		case "/v1/unified-gateway/metrics":
 			if r.Method != http.MethodGet {
 				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")

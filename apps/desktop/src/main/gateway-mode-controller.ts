@@ -1,0 +1,1510 @@
+import type {
+  DesktopGatewayModeEnterOptions,
+  DesktopGatewayModeExitOptions,
+  DesktopGatewayModeResult,
+  DesktopGatewayModeState,
+  GatewayModeBusyDetails,
+  GatewayModeTransitionStep,
+} from "../shared/gateway-mode-api.js";
+import type {
+  DesktopUnifiedGatewayResult,
+  DesktopUnifiedGatewayStatus,
+} from "../shared/unified-gateway-api.js";
+import type { Module, ModuleContext } from "./modules.js";
+
+export const GATEWAY_STOPPED_SERVICES = [
+  "postgres",
+  "teamhub",
+  "node-services",
+  "web",
+  "livekit",
+  "rustxng",
+] as const;
+
+// Conservative fallback estimate (in bytes) when pre-switch service RSS
+// metrics are unavailable (for example on cold boot straight into Gateway Mode).
+const DEFAULT_ESTIMATED_SAVED_BYTES = 720 * 1024 * 1024;
+const DEFAULT_PER_SERVICE_SAVED_BYTES = Math.round(
+  DEFAULT_ESTIMATED_SAVED_BYTES / GATEWAY_STOPPED_SERVICES.length,
+);
+const SPA_RENDERER_SAVED_BYTES = 180 * 1024 * 1024;
+const BASELINE_PROBE_TIMEOUT_MS = 1_500;
+
+export interface GatewayModeResourceSnapshot {
+  readonly summary?: {
+    readonly totalLingerXMemoryBytes?: number;
+    readonly totalMemoryBytes?: number;
+  };
+  readonly coreServices?: ReadonlyArray<{
+    readonly id: string;
+    readonly running: boolean;
+    readonly status?: "running" | "stopped" | "unknown";
+    readonly inspectionError?: string;
+    readonly memoryBytes: number | null;
+  }>;
+}
+
+export interface GatewayModeTargets {
+  readonly daemon?: {
+    running(): number;
+    modelInvokes(): number;
+    setDaemonMode(
+      mode: "full" | "gateway_only",
+      timeoutMs?: number,
+    ): Promise<{
+      readonly ok: boolean;
+      readonly mode?: string;
+      readonly running?: number;
+      readonly modelInvokes?: number;
+      readonly errorCode?:
+        | "DAEMON_NOT_RUNNING"
+        | "NOT_SENT"
+        | "ACK_TIMEOUT"
+        | "ACK_LOST"
+        | "REJECTED";
+      readonly error?: string;
+    }>;
+    getDaemonMode?(): Promise<"full" | "gateway_only" | undefined>;
+  };
+  readonly localServer?: {
+    suspendRecovery(reason?: string): Promise<() => void>;
+    stopLocalServicesForGatewayMode(options?: {
+      readonly timeoutMs?: number;
+    }): Promise<void>;
+    reconcileGatewayModeStrayServices?(options?: {
+      readonly timeoutMs?: number;
+    }): Promise<void>;
+    resumeLocalServicesFromGatewayMode(): Promise<boolean>;
+  };
+  readonly coreModules?: {
+    setGatewayModeSuspended(suspended: boolean): Promise<void>;
+    isGatewayModeSuspended?(): boolean;
+  };
+  readonly windows?: {
+    hasVoiceWindow(): boolean;
+    showGatewayConsole(options?: {
+      readonly respectBackground?: boolean;
+    }): void;
+    exitGatewayConsole(options?: {
+      readonly preferredInterfaceMode?: "simple" | "expert";
+    }): void;
+    show(): void;
+  };
+  readonly releaseOrchestrator?: {
+    isTransitioning(): boolean;
+  };
+  readonly pinnedCards?: {
+    closeAll?: () => void;
+  };
+  readonly piPrewarmer?: {
+    stop?: () => Promise<void> | void;
+  };
+}
+
+export interface GatewayModeControllerOptions {
+  readonly unifiedGateway?: {
+    getStatus(): Promise<DesktopUnifiedGatewayStatus>;
+    start(): Promise<DesktopUnifiedGatewayResult<DesktopUnifiedGatewayStatus>>;
+    getDaemonMode?(): Promise<"full" | "gateway_only" | undefined>;
+  };
+  readonly resourceManager?: {
+    getSnapshot(): Promise<GatewayModeResourceSnapshot>;
+  };
+  readonly isUpdaterBusy?: () => boolean;
+  readonly getDaemonMode?: () => Promise<"full" | "gateway_only" | undefined>;
+  readonly resolveTargets?: () => GatewayModeTargets;
+  readonly now?: () => string;
+}
+
+export class GatewayModeController implements Module {
+  readonly name = "GatewayModeController";
+  readonly dependsOn = ["Config", "ComputerDaemon", "WindowManager"];
+  readonly startAfter = [
+    "LocalServer",
+    "CoreModulesController",
+    "AirgapController",
+    "Tray",
+  ];
+
+  readonly #options: GatewayModeControllerOptions;
+  readonly #now: () => string;
+  #ctx: ModuleContext | undefined;
+  #stopping = false;
+  #degradedFullRecoveryPending = false;
+  #degradedDaemonModePendingFull = false;
+  #serviceBaselineBytes: ReadonlyMap<string, number> | undefined;
+  #spaSavedBaselineBytes = 0;
+  #nextResourceSnapshotSeq = 0;
+  #latestAppliedResourceSnapshotSeq = 0;
+  #pendingGatewaySnapshot:
+    | {
+        readonly snapshot: GatewayModeResourceSnapshot;
+        readonly seq: number;
+      }
+    | undefined;
+  #transitionChain: Promise<unknown> = Promise.resolve();
+  #releaseRecoveryHold: (() => void) | undefined;
+  #state: DesktopGatewayModeState;
+
+  constructor(options: GatewayModeControllerOptions = {}) {
+    this.#options = options;
+    this.#now = options.now ?? (() => new Date().toISOString());
+    this.#state = {
+      appMode: "full",
+      phase: "full",
+      stoppedServicesCount: 0,
+      stoppedServices: [],
+      estimatedSavedBytes: 0,
+      updatedAt: this.#now(),
+    };
+  }
+
+  start(ctx: ModuleContext): Promise<void> {
+    this.#stopping = false;
+    const run = this.#transitionChain.then(() => this.#startSerialized(ctx));
+    this.#transitionChain = run.catch(() => undefined);
+    return run;
+  }
+
+  async #startSerialized(ctx: ModuleContext): Promise<void> {
+    this.#ctx = ctx;
+    this.#degradedFullRecoveryPending = false;
+    this.#degradedDaemonModePendingFull = false;
+    this.#serviceBaselineBytes = undefined;
+    this.#spaSavedBaselineBytes = 0;
+    if (this.#stopping) return;
+    const savedAppMode = ctx.config.get().appMode ?? "full";
+    if (savedAppMode === "gateway") {
+      const targets = this.#resolveTargets();
+      const coldBootErrors: string[] = [];
+      let servicesVerifiedStopped = true;
+      try {
+        this.#releaseRecoveryHold =
+          await targets.localServer?.suspendRecovery("gateway_mode");
+      } catch (error) {
+        servicesVerifiedStopped = false;
+        const msg = error instanceof Error ? error.message : String(error);
+        coldBootErrors.push(`Recovery hold failed: ${msg}`);
+        ctx.log.warn("gateway_mode.cold_boot_recovery_hold_failed", {
+          error: msg,
+        });
+      }
+      targets.windows?.showGatewayConsole({ respectBackground: true });
+      try {
+        await targets.coreModules?.setGatewayModeSuspended(true);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        coldBootErrors.push(`Core modules suspend failed: ${msg}`);
+        ctx.log.warn("gateway_mode.cold_boot_modules_suspend_failed", {
+          error: msg,
+        });
+      }
+      if (targets.localServer?.reconcileGatewayModeStrayServices) {
+        try {
+          await targets.localServer.reconcileGatewayModeStrayServices();
+        } catch (error) {
+          servicesVerifiedStopped = false;
+          const msg = error instanceof Error ? error.message : String(error);
+          coldBootErrors.push(`Service reconciliation failed: ${msg}`);
+          ctx.log.warn("gateway_mode.cold_boot_reconcile_failed", {
+            error: msg,
+          });
+        }
+      }
+      if (targets.daemon) {
+        try {
+          const modeRes = await this.#setDaemonModeWithReadback(
+            targets,
+            "gateway_only",
+          );
+          if (!modeRes.ok) {
+            const msg =
+              modeRes.error ??
+              "Failed to switch Local Computer Daemon to gateway_only mode.";
+            coldBootErrors.push(`Daemon mode failed: ${msg}`);
+            ctx.log.warn("gateway_mode.cold_boot_daemon_mode_failed", {
+              error: msg,
+              ...(modeRes.actualMode
+                ? { actual_mode: modeRes.actualMode }
+                : {}),
+            });
+          }
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          coldBootErrors.push(`Daemon mode failed: ${msg}`);
+          ctx.log.warn("gateway_mode.cold_boot_daemon_mode_failed", {
+            error: msg,
+          });
+        }
+      }
+
+      let gatewayAutoStartError: string | undefined;
+      if (ctx.config.get().gatewayConsole?.autoStartGateway !== false) {
+        gatewayAutoStartError = await this.#ensureGatewayRunning();
+      }
+      let stoppedServices: string[] = servicesVerifiedStopped
+        ? [...GATEWAY_STOPPED_SERVICES]
+        : [];
+      let estimatedSavedBytes = servicesVerifiedStopped
+        ? DEFAULT_ESTIMATED_SAVED_BYTES
+        : 0;
+      let coldBootCandidate:
+        | {
+            readonly snapshot: GatewayModeResourceSnapshot;
+            readonly seq: number;
+          }
+        | undefined;
+      if (servicesVerifiedStopped && this.#options.resourceManager) {
+        const coldBootSeq = this.beginResourceSnapshotSync();
+        const snap = await this.#probeResourceSnapshot();
+        const hasManagedServiceRows = Boolean(
+          snap?.coreServices?.some((svc) =>
+            (GATEWAY_STOPPED_SERVICES as readonly string[]).includes(svc.id),
+          ),
+        );
+        // Only promote the cold-boot probe as an applied snapshot when it
+        // actually succeeded with managed service rows; timed-out or failed
+        // probes MUST NEVER advance latestAppliedResourceSnapshotSeq.
+        if (snap && hasManagedServiceRows) {
+          coldBootCandidate = { snapshot: snap, seq: coldBootSeq };
+        }
+      }
+      const pendingSnapshot = this.#takePendingGatewaySnapshot();
+      let winningCandidate = coldBootCandidate;
+      if (
+        pendingSnapshot &&
+        (!winningCandidate || pendingSnapshot.seq > winningCandidate.seq)
+      ) {
+        winningCandidate = pendingSnapshot;
+      }
+      if (servicesVerifiedStopped && winningCandidate) {
+        stoppedServices = this.#extractVerifiedStoppedServices(
+          winningCandidate.snapshot.coreServices,
+        );
+        estimatedSavedBytes =
+          this.#computeSavingsForStoppedServices(stoppedServices);
+        this.#latestAppliedResourceSnapshotSeq = Math.max(
+          this.#latestAppliedResourceSnapshotSeq,
+          winningCandidate.seq,
+        );
+      }
+      const coldBootError =
+        coldBootErrors.length > 0 ? coldBootErrors.join("; ") : undefined;
+      const appliedSeq = this.#latestAppliedResourceSnapshotSeq;
+      this.#setState({
+        appMode: "gateway",
+        phase: "gateway",
+        stoppedServicesCount: stoppedServices.length,
+        stoppedServices,
+        serviceReconcileVerified: servicesVerifiedStopped,
+        ...(appliedSeq > 0 ? { resourceSnapshotSeq: appliedSeq } : {}),
+        estimatedSavedBytes,
+        ...(coldBootError ? { lastError: coldBootError } : {}),
+        ...(gatewayAutoStartError ? { gatewayAutoStartError } : {}),
+        updatedAt: this.#now(),
+      });
+      return;
+    }
+
+    this.#pendingGatewaySnapshot = undefined;
+    this.#setState({
+      appMode: "full",
+      phase: "full",
+      stoppedServicesCount: 0,
+      stoppedServices: [],
+      estimatedSavedBytes: 0,
+      updatedAt: this.#now(),
+    });
+  }
+
+  stop(): Promise<void> {
+    this.#stopping = true;
+    const run = this.#transitionChain.then(() => {
+      this.#releaseRecoveryHold?.();
+      this.#releaseRecoveryHold = undefined;
+      this.#ctx = undefined;
+    });
+    this.#transitionChain = run.catch(() => undefined);
+    return run;
+  }
+
+  getState(): DesktopGatewayModeState {
+    return this.#state;
+  }
+
+  /**
+   * Allocates a monotonic sequence number before starting an async resource
+   * snapshot fetch so out-of-order stale responses can never overwrite newer
+   * controller state.
+   */
+  beginResourceSnapshotSync(): number {
+    this.#nextResourceSnapshotSeq += 1;
+    return this.#nextResourceSnapshotSeq;
+  }
+
+  /**
+   * Reconciles cached Gateway Mode stopped-service counts and estimated saved
+   * bytes strictly against a live resource snapshot. Services reported as
+   * `unknown`, `running`, missing, or carrying an `inspectionError` are never
+   * counted as stopped or credited toward estimated savings.
+   */
+  syncResourceSnapshot(
+    snapshot: GatewayModeResourceSnapshot | undefined,
+    seq?: number,
+  ): DesktopGatewayModeState {
+    if (!snapshot) return this.#state;
+    const effectiveSeq =
+      typeof seq === "number" && Number.isFinite(seq)
+        ? seq
+        : this.beginResourceSnapshotSync();
+    if (effectiveSeq <= this.#latestAppliedResourceSnapshotSeq) {
+      return this.#state;
+    }
+    if (this.#state.phase !== "gateway") {
+      if (
+        !this.#pendingGatewaySnapshot ||
+        effectiveSeq > this.#pendingGatewaySnapshot.seq
+      ) {
+        this.#pendingGatewaySnapshot = { snapshot, seq: effectiveSeq };
+      }
+      return this.#state;
+    }
+    this.#latestAppliedResourceSnapshotSeq = effectiveSeq;
+    if (this.#state.serviceReconcileVerified === false) {
+      if (
+        this.#state.stoppedServicesCount !== 0 ||
+        this.#state.stoppedServices.length !== 0 ||
+        this.#state.estimatedSavedBytes !== 0 ||
+        this.#state.resourceSnapshotSeq !== effectiveSeq
+      ) {
+        this.#setState({
+          ...this.#state,
+          stoppedServicesCount: 0,
+          stoppedServices: [],
+          resourceSnapshotSeq: effectiveSeq,
+          estimatedSavedBytes: 0,
+          updatedAt: this.#now(),
+        });
+      }
+      return this.#state;
+    }
+    const stoppedServices = this.#extractVerifiedStoppedServices(
+      snapshot.coreServices,
+    );
+    const estimatedSavedBytes =
+      this.#computeSavingsForStoppedServices(stoppedServices);
+    const sameList =
+      stoppedServices.length === this.#state.stoppedServices.length &&
+      stoppedServices.every(
+        (id, idx) => this.#state.stoppedServices[idx] === id,
+      );
+    if (
+      !sameList ||
+      this.#state.stoppedServicesCount !== stoppedServices.length ||
+      this.#state.estimatedSavedBytes !== estimatedSavedBytes ||
+      this.#state.resourceSnapshotSeq !== effectiveSeq
+    ) {
+      this.#setState({
+        ...this.#state,
+        stoppedServicesCount: stoppedServices.length,
+        stoppedServices,
+        resourceSnapshotSeq: effectiveSeq,
+        estimatedSavedBytes,
+        updatedAt: this.#now(),
+      });
+    }
+    return this.#state;
+  }
+
+  async refreshResourceState(): Promise<DesktopGatewayModeState> {
+    if (this.#state.phase !== "gateway" || !this.#options.resourceManager) {
+      return this.#state;
+    }
+    const seq = this.beginResourceSnapshotSync();
+    const snap = await this.#probeResourceSnapshot();
+    if (!snap) {
+      // Never clear valid stats or advance latestAppliedResourceSnapshotSeq
+      // when a direct resource probe times out or fails.
+      return this.#state;
+    }
+    return this.syncResourceSnapshot(snap, seq);
+  }
+
+  isGatewayMode(): boolean {
+    return (
+      this.#state.phase === "gateway" ||
+      this.#state.phase === "entering_gateway"
+    );
+  }
+
+  checkBusy(): GatewayModeBusyDetails {
+    const targets = this.#resolveTargets();
+    const activeOperations = Math.max(0, targets.daemon?.running() ?? 0);
+    const activeModelInvokes = Math.max(0, targets.daemon?.modelInvokes() ?? 0);
+    const voiceActive = Boolean(targets.windows?.hasVoiceWindow());
+    const updateTransitioning = Boolean(
+      targets.releaseOrchestrator?.isTransitioning() ||
+      this.#options.isUpdaterBusy?.(),
+    );
+    const busy =
+      activeOperations > 0 ||
+      activeModelInvokes > 0 ||
+      voiceActive ||
+      updateTransitioning;
+    return {
+      busy,
+      activeOperations,
+      activeModelInvokes,
+      voiceActive,
+      updateTransitioning,
+    };
+  }
+
+  enter(
+    options?: DesktopGatewayModeEnterOptions,
+  ): Promise<DesktopGatewayModeResult> {
+    if (this.#stopping) {
+      return Promise.resolve({
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "Gateway Mode controller is stopping.",
+        state: this.#state,
+      });
+    }
+    const run = this.#transitionChain.then(() =>
+      this.#enterSerialized(options),
+    );
+    this.#transitionChain = run.catch(() => undefined);
+    return run;
+  }
+
+  exit(
+    options?: DesktopGatewayModeExitOptions,
+  ): Promise<DesktopGatewayModeResult> {
+    if (this.#stopping) {
+      return Promise.resolve({
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "Gateway Mode controller is stopping.",
+        state: this.#state,
+      });
+    }
+    const run = this.#transitionChain.then(() => this.#exitSerialized(options));
+    this.#transitionChain = run.catch(() => undefined);
+    return run;
+  }
+
+  async #readActualDaemonMode(targets: GatewayModeTargets): Promise<{
+    readonly mode?: "full" | "gateway_only";
+    readonly error?: string;
+  }> {
+    try {
+      let mode: "full" | "gateway_only" | undefined;
+      if (typeof targets.daemon?.getDaemonMode === "function") {
+        mode = await targets.daemon.getDaemonMode();
+      } else if (typeof this.#options.getDaemonMode === "function") {
+        mode = await this.#options.getDaemonMode();
+      } else if (
+        typeof this.#options.unifiedGateway?.getDaemonMode === "function"
+      ) {
+        mode = await this.#options.unifiedGateway.getDaemonMode();
+      } else {
+        return {};
+      }
+      return mode === "full" || mode === "gateway_only" ? { mode } : {};
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.#ctx?.log.warn("gateway_mode.daemon_mode_readback_failed", {
+        error: message,
+      });
+      return { error: message };
+    }
+  }
+
+  async #setDaemonModeWithReadback(
+    targets: GatewayModeTargets,
+    desired: "full" | "gateway_only",
+  ): Promise<{
+    readonly ok: boolean;
+    readonly actualMode?: "full" | "gateway_only";
+    readonly notSent?: boolean;
+    readonly rejected?: boolean;
+    readonly error?: string;
+  }> {
+    if (!targets.daemon) return { ok: true, actualMode: desired };
+    const res = await targets.daemon.setDaemonMode(desired);
+    if (res.ok) return { ok: true, actualMode: desired };
+    // Never mask a command that was never transmitted (no active daemon child
+    // or failed bridge write) by reading back an external control socket.
+    if (
+      res.errorCode === "DAEMON_NOT_RUNNING" ||
+      res.errorCode === "NOT_SENT"
+    ) {
+      return {
+        ok: false,
+        notSent: true,
+        error:
+          res.error ??
+          `Local Computer Daemon is not running; could not switch to ${desired} mode.`,
+      };
+    }
+    if (res.errorCode === "REJECTED") {
+      const reportedMode =
+        res.mode === "full" || res.mode === "gateway_only"
+          ? res.mode
+          : undefined;
+      return {
+        ok: false,
+        rejected: true,
+        ...(reportedMode ? { actualMode: reportedMode } : {}),
+        error:
+          res.error ??
+          `Local Computer Daemon rejected switching to ${desired} mode.`,
+      };
+    }
+    // ACK may have been lost over the bridge even though the daemon applied the
+    // transition; read back the authoritative daemon mode before deciding
+    // whether to proceed or compensate.
+    const readback = await this.#readActualDaemonMode(targets);
+    if (readback.mode === desired) {
+      this.#ctx?.log.warn("gateway_mode.daemon_mode_ack_recovered", {
+        desired,
+        error: res.error,
+      });
+      return { ok: true, actualMode: readback.mode };
+    }
+    const baseError =
+      res.error ?? `Failed to switch Local Computer Daemon to ${desired} mode.`;
+    return {
+      ok: false,
+      ...(readback.mode ? { actualMode: readback.mode } : {}),
+      error: readback.error
+        ? `${baseError} (Readback failed: ${readback.error})`
+        : baseError,
+    };
+  }
+
+  async #enterSerialized(
+    options?: DesktopGatewayModeEnterOptions,
+  ): Promise<DesktopGatewayModeResult> {
+    const ctx = this.#ctx;
+    if (!ctx || this.#stopping) {
+      return {
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "Gateway Mode controller is not initialized.",
+        state: this.#state,
+      };
+    }
+    if (this.#state.phase === "gateway") {
+      this.#resolveTargets().windows?.showGatewayConsole();
+      return { ok: true, state: this.#state };
+    }
+
+    const busyDetails = this.checkBusy();
+    if (busyDetails.busy && !options?.force) {
+      return {
+        ok: false,
+        code: "BUSY_TASKS",
+        message:
+          "Active tasks, voice sessions, or updates are running. Confirm before entering Gateway Mode.",
+        state: this.#state,
+        busyDetails,
+      };
+    }
+
+    const targets = this.#resolveTargets();
+    const baseline = await this.#sampleMemoryBaseline();
+    if (this.#stopping || !this.#ctx) {
+      return {
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "Gateway Mode controller is stopping.",
+        state: this.#state,
+      };
+    }
+    // Re-check busy guard AFTER the async baseline probe window (up to 1.5s)
+    // and BEFORE any destructive window swap, module suspension, or stop call.
+    const postSampleBusy = this.checkBusy();
+    if (postSampleBusy.busy && !options?.force) {
+      return {
+        ok: false,
+        code: "BUSY_TASKS",
+        message:
+          "Active tasks, voice sessions, or updates started while preparing Gateway Mode. Confirm before switching.",
+        state: this.#state,
+        busyDetails: postSampleBusy,
+      };
+    }
+
+    let windowSwitched = false;
+    let attemptedModulesSuspend = false;
+    let attemptedDaemonSlim = false;
+    let daemonSlimmed = false;
+    let daemonConfirmedFull = false;
+    let recoveryHeld = false;
+    let attemptedStopServices = false;
+    let servicesStopped = false;
+    let configCommitted = false;
+
+    try {
+      this.#updateTransition("entering_gateway", "checking", baseline);
+
+      this.#updateTransition("entering_gateway", "switching_console", baseline);
+      targets.windows?.showGatewayConsole();
+      windowSwitched = true;
+
+      this.#updateTransition(
+        "entering_gateway",
+        "suspending_modules",
+        baseline,
+      );
+      if (targets.coreModules) {
+        attemptedModulesSuspend = true;
+        await targets.coreModules.setGatewayModeSuspended(true);
+      }
+      targets.pinnedCards?.closeAll?.();
+      await targets.piPrewarmer?.stop?.();
+
+      this.#updateTransition("entering_gateway", "slimming_daemon", baseline);
+      if (targets.daemon) {
+        attemptedDaemonSlim = true;
+        const modeRes = await this.#setDaemonModeWithReadback(
+          targets,
+          "gateway_only",
+        );
+        if (!modeRes.ok) {
+          if (modeRes.notSent || modeRes.rejected) {
+            // Command was either never sent or explicitly rejected by daemon:
+            // daemon did not transition, so rollback must never probe or revert.
+            attemptedDaemonSlim = false;
+          } else {
+            daemonConfirmedFull = modeRes.actualMode === "full";
+          }
+          throw new Error(
+            modeRes.error ??
+              "Failed to switch Local Computer Daemon to gateway_only mode.",
+          );
+        }
+        daemonSlimmed = true;
+      }
+
+      this.#updateTransition("entering_gateway", "starting_gateway", baseline);
+      let gatewayAutoStartError: string | undefined;
+      if (ctx.config.get().gatewayConsole?.autoStartGateway !== false) {
+        gatewayAutoStartError = await this.#ensureGatewayRunning();
+      }
+
+      this.#updateTransition("entering_gateway", "stopping_services", baseline);
+      if (targets.localServer) {
+        this.#releaseRecoveryHold?.();
+        this.#releaseRecoveryHold =
+          await targets.localServer.suspendRecovery("gateway_mode");
+        recoveryHeld = true;
+        attemptedStopServices = true;
+        await targets.localServer.stopLocalServicesForGatewayMode();
+        servicesStopped = true;
+      }
+
+      // Persist appMode = "gateway" ONLY after stop-services & daemon slim-mode
+      // have both converged cleanly.
+      ctx.config.update({ appMode: "gateway" });
+      configCommitted = true;
+      this.#degradedFullRecoveryPending = false;
+      this.#degradedDaemonModePendingFull = false;
+      this.#serviceBaselineBytes = baseline.perServiceBytes;
+      this.#spaSavedBaselineBytes = baseline.spaSavedBytes;
+      this.#pendingGatewaySnapshot = undefined;
+      this.#latestAppliedResourceSnapshotSeq = this.beginResourceSnapshotSync();
+
+      this.#setState({
+        appMode: "gateway",
+        phase: "gateway",
+        stoppedServicesCount: GATEWAY_STOPPED_SERVICES.length,
+        stoppedServices: [...GATEWAY_STOPPED_SERVICES],
+        serviceReconcileVerified: true,
+        resourceSnapshotSeq: this.#latestAppliedResourceSnapshotSeq,
+        estimatedSavedBytes: baseline.savedBytes,
+        ...(baseline.totalBytes !== undefined
+          ? { memoryBaselineBytes: baseline.totalBytes }
+          : {}),
+        ...(gatewayAutoStartError ? { gatewayAutoStartError } : {}),
+        updatedAt: this.#now(),
+      });
+      ctx.log.info("gateway_mode.entered", {
+        stopped_services: GATEWAY_STOPPED_SERVICES.length,
+        estimated_saved_bytes: baseline.savedBytes,
+        ...(gatewayAutoStartError
+          ? { gateway_autostart_error: gatewayAutoStartError }
+          : {}),
+      });
+      return { ok: true, state: this.#state };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      ctx.log.error("gateway_mode.enter_failed", { error: message });
+
+      // Strict reverse-order compensation for every attempted step so LingerX
+      // never strands the user or diverges config.json from live runtime state.
+      const compensationErrors: string[] = [];
+      let confirmedDaemonMode: "full" | "gateway_only" | undefined;
+
+      if (attemptedDaemonSlim && !daemonConfirmedFull && targets.daemon) {
+        const preRollback = daemonSlimmed
+          ? { mode: "gateway_only" as const }
+          : await this.#readActualDaemonMode(targets);
+        if (preRollback.mode === "full") {
+          confirmedDaemonMode = "full";
+        } else {
+          try {
+            const restoreRes = await this.#setDaemonModeWithReadback(
+              targets,
+              "full",
+            );
+            // Preserve previously confirmed live daemon mode ("gateway_only")
+            // when rollback was NOT_SENT or explicitly REJECTED so we never
+            // strand a confirmed gateway_only daemon behind a full UI/config.
+            confirmedDaemonMode =
+              restoreRes.actualMode ??
+              (restoreRes.notSent || restoreRes.rejected
+                ? preRollback.mode
+                : undefined);
+            if (!restoreRes.ok) {
+              compensationErrors.push(
+                restoreRes.error ??
+                  "Failed to restore Local Computer Daemon to full mode.",
+              );
+            }
+          } catch (rollbackErr) {
+            compensationErrors.push(
+              `Failed to restore Local Computer Daemon to full mode: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
+        }
+      }
+
+      const daemonRollbackUnconfirmed =
+        attemptedDaemonSlim &&
+        !daemonConfirmedFull &&
+        Boolean(targets.daemon) &&
+        confirmedDaemonMode !== "full";
+      const daemonStuckInGatewayOnly = confirmedDaemonMode === "gateway_only";
+
+      if (!daemonStuckInGatewayOnly) {
+        if (recoveryHeld) {
+          this.#releaseRecoveryHold?.();
+          this.#releaseRecoveryHold = undefined;
+        }
+        if (attemptedStopServices && targets.localServer) {
+          try {
+            const resumed =
+              await targets.localServer.resumeLocalServicesFromGatewayMode();
+            if (!resumed) {
+              compensationErrors.push(
+                "Local backend services did not resume during rollback.",
+              );
+            }
+          } catch (rollbackErr) {
+            compensationErrors.push(
+              `Failed to resume local backend services: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
+        }
+        if (attemptedModulesSuspend && targets.coreModules) {
+          try {
+            await targets.coreModules.setGatewayModeSuspended(false);
+          } catch (rollbackErr) {
+            compensationErrors.push(
+              `Failed to restore desktop core modules: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
+        }
+        if (configCommitted) {
+          try {
+            ctx.config.update({ appMode: "full" });
+          } catch (rollbackErr) {
+            compensationErrors.push(
+              `Failed to revert appMode config to full: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
+        }
+        if (windowSwitched) {
+          targets.windows?.exitGatewayConsole();
+        }
+      } else {
+        // Daemon was explicitly confirmed still in gateway_only after failed
+        // rollback: keep recovery hold, modules suspended, Gateway Console
+        // visible with the error banner, and config aligned with gateway_only.
+        try {
+          if (ctx.config.get().appMode !== "gateway") {
+            ctx.config.update({ appMode: "gateway" });
+          }
+        } catch (rollbackErr) {
+          compensationErrors.push(
+            `Failed to align appMode config with gateway_only daemon: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+          );
+        }
+      }
+
+      const finalMessage =
+        compensationErrors.length > 0
+          ? `${message} (Rollback incomplete: ${compensationErrors.join("; ")})`
+          : message;
+      if (compensationErrors.length > 0) {
+        ctx.log.error("gateway_mode.enter_rollback_incomplete", {
+          error: finalMessage,
+          ...(confirmedDaemonMode
+            ? { actual_daemon_mode: confirmedDaemonMode }
+            : {}),
+        });
+      }
+
+      if (daemonStuckInGatewayOnly) {
+        this.#degradedDaemonModePendingFull = true;
+        this.#serviceBaselineBytes = baseline.perServiceBytes;
+        this.#spaSavedBaselineBytes = baseline.spaSavedBytes;
+        this.#pendingGatewaySnapshot = undefined;
+        this.#latestAppliedResourceSnapshotSeq =
+          this.beginResourceSnapshotSync();
+        this.#setState({
+          appMode: "gateway",
+          phase: "gateway",
+          stoppedServicesCount: servicesStopped
+            ? GATEWAY_STOPPED_SERVICES.length
+            : 0,
+          stoppedServices: servicesStopped ? [...GATEWAY_STOPPED_SERVICES] : [],
+          serviceReconcileVerified: servicesStopped,
+          resourceSnapshotSeq: this.#latestAppliedResourceSnapshotSeq,
+          estimatedSavedBytes: servicesStopped ? baseline.savedBytes : 0,
+          lastError: finalMessage,
+          updatedAt: this.#now(),
+        });
+      } else {
+        if (confirmedDaemonMode === "full") {
+          this.#degradedDaemonModePendingFull = false;
+        } else if (daemonRollbackUnconfirmed) {
+          this.#degradedDaemonModePendingFull = true;
+        }
+        this.#pendingGatewaySnapshot = undefined;
+        this.#setState({
+          appMode: "full",
+          phase: "full",
+          stoppedServicesCount: 0,
+          stoppedServices: [],
+          estimatedSavedBytes: 0,
+          lastError: finalMessage,
+          updatedAt: this.#now(),
+        });
+      }
+      return {
+        ok: false,
+        code: "TRANSITION_FAILED",
+        message: finalMessage,
+        state: this.#state,
+      };
+    }
+  }
+
+  async #exitSerialized(
+    options?: DesktopGatewayModeExitOptions,
+  ): Promise<DesktopGatewayModeResult> {
+    const ctx = this.#ctx;
+    if (!ctx || this.#stopping) {
+      return {
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "Gateway Mode controller is not initialized.",
+        state: this.#state,
+      };
+    }
+    const targets = this.#resolveTargets();
+    const modulesStillSuspended = Boolean(
+      targets.coreModules?.isGatewayModeSuspended?.(),
+    );
+    if (
+      this.#state.phase === "full" &&
+      !this.#degradedFullRecoveryPending &&
+      !this.#degradedDaemonModePendingFull &&
+      !modulesStillSuspended
+    ) {
+      if (options?.preferredInterfaceMode) {
+        targets.windows?.exitGatewayConsole({
+          preferredInterfaceMode: options.preferredInterfaceMode,
+        });
+      }
+      return { ok: true, state: this.#state };
+    }
+    if (this.#state.phase === "full") {
+      return this.#completeDegradedFullExit(ctx, targets, options);
+    }
+
+    const previousState = this.#state;
+    let recoveryReleased = false;
+    let attemptedResumeServices = false;
+    let servicesResumed = false;
+    let attemptedDaemonResume = false;
+    let daemonResumed = false;
+    let daemonConfirmedGatewayOnly = false;
+    let attemptedModulesRestore = false;
+    let windowRestored = false;
+    let configCommitted = false;
+
+    try {
+      this.#setState({
+        ...previousState,
+        phase: "exiting_gateway",
+        step: "starting_services",
+        lastError: undefined,
+        updatedAt: this.#now(),
+      });
+
+      if (this.#releaseRecoveryHold) {
+        this.#releaseRecoveryHold();
+        this.#releaseRecoveryHold = undefined;
+        recoveryReleased = true;
+      }
+      if (targets.localServer) {
+        attemptedResumeServices = true;
+        const resumed =
+          await targets.localServer.resumeLocalServicesFromGatewayMode();
+        if (!resumed) {
+          throw new Error(
+            "Local backend services could not be resumed from Gateway Mode.",
+          );
+        }
+        servicesResumed = true;
+      }
+
+      this.#setState({
+        ...this.#state,
+        phase: "exiting_gateway",
+        step: "resuming_daemon",
+        updatedAt: this.#now(),
+      });
+      if (targets.daemon) {
+        attemptedDaemonResume = true;
+        const modeRes = await this.#setDaemonModeWithReadback(targets, "full");
+        if (!modeRes.ok) {
+          if (modeRes.notSent || modeRes.rejected) {
+            // Command was either never sent or explicitly rejected by daemon:
+            // daemon did not transition, so rollback must never probe or revert.
+            attemptedDaemonResume = false;
+          } else {
+            daemonConfirmedGatewayOnly = modeRes.actualMode === "gateway_only";
+          }
+          throw new Error(
+            modeRes.error ??
+              "Failed to resume Local Computer Daemon into full mode.",
+          );
+        }
+        daemonResumed = true;
+      }
+
+      this.#setState({
+        ...this.#state,
+        phase: "exiting_gateway",
+        step: "restoring_modules",
+        updatedAt: this.#now(),
+      });
+      if (targets.coreModules) {
+        attemptedModulesRestore = true;
+        await targets.coreModules.setGatewayModeSuspended(false);
+      }
+
+      this.#setState({
+        ...this.#state,
+        phase: "exiting_gateway",
+        step: "restoring_window",
+        updatedAt: this.#now(),
+      });
+      targets.windows?.exitGatewayConsole(
+        options?.preferredInterfaceMode
+          ? { preferredInterfaceMode: options.preferredInterfaceMode }
+          : undefined,
+      );
+      windowRestored = true;
+
+      // Persist appMode = "full" ONLY after services, daemon, modules, and
+      // window restoration have all succeeded.
+      ctx.config.update({ appMode: "full" });
+      configCommitted = true;
+      this.#degradedFullRecoveryPending = false;
+      this.#degradedDaemonModePendingFull = false;
+      this.#serviceBaselineBytes = undefined;
+      this.#spaSavedBaselineBytes = 0;
+      this.#pendingGatewaySnapshot = undefined;
+
+      this.#setState({
+        appMode: "full",
+        phase: "full",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+        updatedAt: this.#now(),
+      });
+      ctx.log.info("gateway_mode.exited", {
+        ...(options?.preferredInterfaceMode
+          ? { preferred_interface_mode: options.preferredInterfaceMode }
+          : {}),
+      });
+      return { ok: true, state: this.#state };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      ctx.log.error("gateway_mode.exit_failed", { error: message });
+
+      // Strict reverse-order compensation back to Gateway Mode unless the
+      // daemon is explicitly confirmed stuck in "full" while services are running.
+      const compensationErrors: string[] = [];
+      let confirmedDaemonMode: "full" | "gateway_only" | undefined;
+      let servicesReStopped = false;
+
+      if (
+        attemptedDaemonResume &&
+        !daemonConfirmedGatewayOnly &&
+        targets.daemon
+      ) {
+        const preRollback = daemonResumed
+          ? { mode: "full" as const }
+          : await this.#readActualDaemonMode(targets);
+        if (preRollback.mode === "gateway_only") {
+          confirmedDaemonMode = "gateway_only";
+        } else {
+          try {
+            const restoreRes = await this.#setDaemonModeWithReadback(
+              targets,
+              "gateway_only",
+            );
+            // Preserve previously confirmed live daemon mode ("full") when
+            // rollback was NOT_SENT or explicitly REJECTED so we never lose
+            // track of a confirmed full daemon and split-brain running services!
+            confirmedDaemonMode =
+              restoreRes.actualMode ??
+              (restoreRes.notSent || restoreRes.rejected
+                ? preRollback.mode
+                : undefined);
+            if (!restoreRes.ok) {
+              compensationErrors.push(
+                restoreRes.error ??
+                  "Failed to restore Local Computer Daemon to gateway_only mode.",
+              );
+            }
+          } catch (rollbackErr) {
+            compensationErrors.push(
+              `Failed to restore Local Computer Daemon to gateway_only mode: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
+        }
+      }
+
+      const daemonConfirmedStuckInFull =
+        confirmedDaemonMode === "full" &&
+        (!targets.localServer || servicesResumed);
+
+      if (daemonConfirmedStuckInFull) {
+        // Daemon is explicitly confirmed running in "full" AND local backend
+        // services are already running: DO NOT re-stop services or re-acquire
+        // recovery hold (which would split daemon=full from stopped services).
+        // Converge window and persisted config to "full" while surfacing the
+        // explicit degraded/incomplete-rollback error.
+        if (!windowRestored) {
+          try {
+            targets.windows?.exitGatewayConsole(
+              options?.preferredInterfaceMode
+                ? { preferredInterfaceMode: options.preferredInterfaceMode }
+                : undefined,
+            );
+          } catch (rollbackErr) {
+            compensationErrors.push(
+              `Failed to open full workspace window: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
+        }
+        try {
+          if (ctx.config.get().appMode !== "full") {
+            ctx.config.update({ appMode: "full" });
+          }
+        } catch (rollbackErr) {
+          compensationErrors.push(
+            `Failed to align appMode config with full daemon: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+          );
+        }
+      } else {
+        if (attemptedModulesRestore && targets.coreModules) {
+          try {
+            await targets.coreModules.setGatewayModeSuspended(true);
+          } catch (rollbackErr) {
+            compensationErrors.push(
+              `Failed to re-suspend desktop core modules: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
+        }
+        if (targets.localServer && !this.#releaseRecoveryHold) {
+          if (attemptedResumeServices || recoveryReleased) {
+            try {
+              this.#releaseRecoveryHold =
+                await targets.localServer.suspendRecovery("gateway_mode");
+            } catch (rollbackErr) {
+              compensationErrors.push(
+                `Failed to re-acquire recovery hold: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+              );
+            }
+          }
+        }
+        if (attemptedResumeServices && targets.localServer) {
+          try {
+            await targets.localServer.stopLocalServicesForGatewayMode();
+            servicesReStopped = true;
+          } catch (rollbackErr) {
+            compensationErrors.push(
+              `Failed to re-stop local backend services: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
+        }
+        if (configCommitted) {
+          try {
+            ctx.config.update({ appMode: "gateway" });
+          } catch (rollbackErr) {
+            compensationErrors.push(
+              `Failed to revert appMode config to gateway: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
+        }
+        if (windowRestored) {
+          targets.windows?.showGatewayConsole();
+        }
+      }
+
+      const finalMessage =
+        compensationErrors.length > 0
+          ? `${message} (Rollback incomplete: ${compensationErrors.join("; ")})`
+          : message;
+      if (compensationErrors.length > 0) {
+        ctx.log.error("gateway_mode.exit_rollback_incomplete", {
+          error: finalMessage,
+          ...(confirmedDaemonMode
+            ? { actual_daemon_mode: confirmedDaemonMode }
+            : {}),
+        });
+      }
+
+      if (daemonConfirmedStuckInFull) {
+        this.#degradedFullRecoveryPending = true;
+        this.#degradedDaemonModePendingFull = false;
+        this.#serviceBaselineBytes = undefined;
+        this.#spaSavedBaselineBytes = 0;
+        this.#pendingGatewaySnapshot = undefined;
+        this.#setState({
+          appMode: "full",
+          phase: "full",
+          stoppedServicesCount: 0,
+          stoppedServices: [],
+          serviceReconcileVerified: true,
+          estimatedSavedBytes: 0,
+          lastError: finalMessage,
+          updatedAt: this.#now(),
+        });
+      } else {
+        const servicesVerifiedStopped =
+          !attemptedResumeServices || servicesReStopped;
+        this.#setState({
+          ...previousState,
+          appMode: "gateway",
+          phase: "gateway",
+          step: undefined,
+          stoppedServicesCount: servicesVerifiedStopped
+            ? previousState.stoppedServicesCount
+            : 0,
+          stoppedServices: servicesVerifiedStopped
+            ? previousState.stoppedServices
+            : [],
+          serviceReconcileVerified: servicesVerifiedStopped,
+          estimatedSavedBytes: servicesVerifiedStopped
+            ? previousState.estimatedSavedBytes
+            : 0,
+          lastError: finalMessage,
+          updatedAt: this.#now(),
+        });
+      }
+      return {
+        ok: false,
+        code: "TRANSITION_FAILED",
+        message: finalMessage,
+        state: this.#state,
+      };
+    }
+  }
+
+  async #completeDegradedFullExit(
+    ctx: ModuleContext,
+    targets: GatewayModeTargets,
+    options?: DesktopGatewayModeExitOptions,
+  ): Promise<DesktopGatewayModeResult> {
+    try {
+      if (this.#degradedDaemonModePendingFull && targets.daemon) {
+        this.#setState({
+          ...this.#state,
+          phase: "exiting_gateway",
+          step: "resuming_daemon",
+          lastError: undefined,
+          updatedAt: this.#now(),
+        });
+        const modeRes = await this.#setDaemonModeWithReadback(targets, "full");
+        if (!modeRes.ok) {
+          throw new Error(
+            modeRes.error ??
+              "Failed to resume Local Computer Daemon into full mode.",
+          );
+        }
+        this.#degradedDaemonModePendingFull = false;
+      }
+      this.#setState({
+        ...this.#state,
+        phase: "exiting_gateway",
+        step: "restoring_modules",
+        lastError: undefined,
+        updatedAt: this.#now(),
+      });
+      if (targets.coreModules) {
+        await targets.coreModules.setGatewayModeSuspended(false);
+      }
+      this.#setState({
+        ...this.#state,
+        phase: "exiting_gateway",
+        step: "restoring_window",
+        updatedAt: this.#now(),
+      });
+      targets.windows?.exitGatewayConsole(
+        options?.preferredInterfaceMode
+          ? { preferredInterfaceMode: options.preferredInterfaceMode }
+          : undefined,
+      );
+      if (ctx.config.get().appMode !== "full") {
+        ctx.config.update({ appMode: "full" });
+      }
+      this.#degradedFullRecoveryPending = false;
+      this.#degradedDaemonModePendingFull = false;
+      this.#serviceBaselineBytes = undefined;
+      this.#spaSavedBaselineBytes = 0;
+      this.#pendingGatewaySnapshot = undefined;
+      this.#setState({
+        appMode: "full",
+        phase: "full",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+        updatedAt: this.#now(),
+      });
+      ctx.log.info("gateway_mode.degraded_exit_recovered", {
+        ...(options?.preferredInterfaceMode
+          ? { preferred_interface_mode: options.preferredInterfaceMode }
+          : {}),
+      });
+      return { ok: true, state: this.#state };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      ctx.log.error("gateway_mode.degraded_exit_retry_failed", {
+        error: message,
+      });
+      this.#degradedFullRecoveryPending =
+        this.#degradedFullRecoveryPending ||
+        Boolean(targets.coreModules?.isGatewayModeSuspended?.());
+      this.#setState({
+        appMode: "full",
+        phase: "full",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+        lastError: message,
+        updatedAt: this.#now(),
+      });
+      return {
+        ok: false,
+        code: "TRANSITION_FAILED",
+        message,
+        state: this.#state,
+      };
+    }
+  }
+
+  async #ensureGatewayRunning(): Promise<string | undefined> {
+    const gw = this.#options.unifiedGateway;
+    if (!gw) return undefined;
+    try {
+      const status = await gw.getStatus();
+      if (status.running) return undefined;
+      const started = await gw.start();
+      if (!started.ok) {
+        return started.message || started.code;
+      }
+      return undefined;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  #takePendingGatewaySnapshot():
+    | {
+        readonly snapshot: GatewayModeResourceSnapshot;
+        readonly seq: number;
+      }
+    | undefined {
+    const pending = this.#pendingGatewaySnapshot;
+    this.#pendingGatewaySnapshot = undefined;
+    return pending;
+  }
+
+  async #probeResourceSnapshot(): Promise<
+    GatewayModeResourceSnapshot | undefined
+  > {
+    const rm = this.#options.resourceManager;
+    if (!rm) return undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        rm.getSnapshot(),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(
+            () => resolve(undefined),
+            BASELINE_PROBE_TIMEOUT_MS,
+          );
+          timer.unref?.();
+        }),
+      ]);
+    } catch {
+      return undefined;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  #extractVerifiedStoppedServices(
+    coreServices: GatewayModeResourceSnapshot["coreServices"],
+  ): string[] {
+    if (!Array.isArray(coreServices)) return [];
+    const byId = new Map<
+      string,
+      NonNullable<GatewayModeResourceSnapshot["coreServices"]>[number]
+    >();
+    for (const svc of coreServices) {
+      byId.set(svc.id, svc);
+    }
+    const stopped: string[] = [];
+    for (const id of GATEWAY_STOPPED_SERVICES) {
+      const row = byId.get(id);
+      if (
+        row &&
+        row.status !== "unknown" &&
+        !row.inspectionError &&
+        row.running === false &&
+        row.status !== "running"
+      ) {
+        stopped.push(id);
+      }
+    }
+    return stopped;
+  }
+
+  #computeSavingsForStoppedServices(
+    stoppedServices: readonly string[],
+  ): number {
+    if (stoppedServices.length === 0) return 0;
+    if (this.#serviceBaselineBytes && this.#serviceBaselineBytes.size > 0) {
+      let sum = 0;
+      for (const id of stoppedServices) {
+        sum += this.#serviceBaselineBytes.get(id) ?? 0;
+      }
+      const spaShare = Math.round(
+        (this.#spaSavedBaselineBytes * stoppedServices.length) /
+          GATEWAY_STOPPED_SERVICES.length,
+      );
+      return sum + spaShare;
+    }
+    return stoppedServices.length * DEFAULT_PER_SERVICE_SAVED_BYTES;
+  }
+
+  async #sampleMemoryBaseline(): Promise<{
+    readonly totalBytes?: number;
+    readonly savedBytes: number;
+    readonly perServiceBytes?: ReadonlyMap<string, number>;
+    readonly spaSavedBytes: number;
+  }> {
+    const snap = await this.#probeResourceSnapshot();
+    if (!snap) {
+      return { savedBytes: DEFAULT_ESTIMATED_SAVED_BYTES, spaSavedBytes: 0 };
+    }
+    let servicesSum = 0;
+    const perServiceBytes = new Map<string, number>();
+    for (const svc of snap.coreServices ?? []) {
+      if (
+        svc.running &&
+        (GATEWAY_STOPPED_SERVICES as readonly string[]).includes(svc.id) &&
+        typeof svc.memoryBytes === "number" &&
+        Number.isFinite(svc.memoryBytes) &&
+        svc.memoryBytes > 0
+      ) {
+        servicesSum += svc.memoryBytes;
+        perServiceBytes.set(svc.id, svc.memoryBytes);
+      }
+    }
+    // Include estimated ~180 MiB full SPA renderer memory reclaimed when swapping
+    // from the full Web SPA to the ultra-lightweight shell console.
+    const spaSavedBytes = servicesSum > 0 ? SPA_RENDERER_SAVED_BYTES : 0;
+    const savedBytes =
+      servicesSum > 0
+        ? servicesSum + spaSavedBytes
+        : DEFAULT_ESTIMATED_SAVED_BYTES;
+    const totalBytes =
+      snap.summary?.totalLingerXMemoryBytes ?? snap.summary?.totalMemoryBytes;
+    return {
+      ...(typeof totalBytes === "number" && totalBytes > 0
+        ? { totalBytes }
+        : {}),
+      savedBytes,
+      ...(perServiceBytes.size > 0 ? { perServiceBytes } : {}),
+      spaSavedBytes,
+    };
+  }
+
+  #updateTransition(
+    phase: "entering_gateway" | "exiting_gateway",
+    step: GatewayModeTransitionStep,
+    baseline: { readonly totalBytes?: number; readonly savedBytes: number },
+  ): void {
+    this.#setState({
+      appMode: phase === "entering_gateway" ? "gateway" : "full",
+      phase,
+      step,
+      stoppedServicesCount: 0,
+      stoppedServices: [],
+      estimatedSavedBytes: baseline.savedBytes,
+      ...(baseline.totalBytes !== undefined
+        ? { memoryBaselineBytes: baseline.totalBytes }
+        : {}),
+      updatedAt: this.#now(),
+    });
+  }
+
+  #setState(next: DesktopGatewayModeState): void {
+    this.#state = next;
+    this.#ctx?.bus.emit("gateway-mode.changed");
+  }
+
+  #resolveTargets(): GatewayModeTargets {
+    if (this.#options.resolveTargets) return this.#options.resolveTargets();
+    const getOptional = <T>(name: string): T | undefined => {
+      try {
+        return this.#ctx?.get<Module>(name) as unknown as T | undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    return {
+      daemon: getOptional("ComputerDaemon"),
+      localServer: getOptional("LocalServer"),
+      coreModules: getOptional("CoreModulesController"),
+      windows: getOptional("WindowManager"),
+      releaseOrchestrator: getOptional("ReleaseOrchestrator"),
+      pinnedCards: getOptional("PinnedCards"),
+      piPrewarmer: getOptional("BundledPiPrewarm"),
+    };
+  }
+}

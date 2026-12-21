@@ -87,6 +87,7 @@ import {
   verifyWindowsAuthenticode,
 } from "./windows-driver-platform.js";
 import { EnrollmentModule } from "./enrollment.js";
+import { GatewayModeController } from "./gateway-mode-controller.js";
 import { GlobalShortcutModule } from "./global-shortcut.js";
 import { HealthWatchdogModule } from "./health-watchdog.js";
 import { headlessDisplay } from "./headless.js";
@@ -376,6 +377,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     daemonDirectory,
     daemonExecutable: activeDaemonExecutable,
     effectiveAppVersion: activeAppVersion,
+    skipAutoResume: () => config.get().appMode === "gateway",
     beforeResume: async () => {
       await releaseOrchestratorRef.current?.recoverInterruptedPending();
     },
@@ -427,6 +429,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   const windows = new WindowManagerModule({
     preload: path.join(here, "../preload/index.cjs"),
     shellPreload: path.join(here, "../preload/shell.cjs"),
+    gatewayPreload: path.join(here, "../preload/gateway.cjs"),
+    initialGatewayMode: () => config.get().appMode === "gateway",
     background: background || needsSetup,
     localServerManaged: (url) => localServer.ownsWindow(url),
     localServerResumable: async (url) =>
@@ -690,7 +694,29 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     bundleStoreRef,
     log,
   });
+  const unifiedGatewayDrainRef: {
+    current?: {
+      getStatus(): Promise<{
+        readonly running: boolean;
+        readonly activeRequests: number;
+      }>;
+    };
+  } = {};
   const daemon = new ComputerDaemonModule({
+    initialGatewayOnly: () => config.get().appMode === "gateway",
+    waitForGatewayDrain: async (timeoutMs) => {
+      const gw = unifiedGatewayDrainRef.current;
+      if (!gw) return;
+      const deadline = Date.now() + Math.max(0, timeoutMs);
+      while (Date.now() < deadline) {
+        const st = await gw.getStatus().catch(() => undefined);
+        if (!st || !st.running || st.activeRequests <= 0) return;
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 150);
+          timer.unref?.();
+        });
+      }
+    },
     // On macOS packaged builds, the detached Go daemon hosts the signed
     // embedded `cua-driver` process directly from staged `computer-tools`
     // so Computer Use stays attributed to Linger AND survives Shell restarts.
@@ -1268,6 +1294,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     },
     log,
   });
+  unifiedGatewayDrainRef.current = localVaultsHost.unifiedGateway;
   const { airgapController, coreModulesController } =
     createDesktopAirgapControllers({
       homeDir: home,
@@ -1278,6 +1305,18 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       onStopHostDriver: () => void daemon.stopHostDriver(),
       resolveUnifiedGateway: () => localVaultsHost.unifiedGateway,
     });
+  const gatewayModeController = new GatewayModeController({
+    ...(localVaultsHost.unifiedGateway
+      ? { unifiedGateway: localVaultsHost.unifiedGateway }
+      : {}),
+    ...(localVaultsHost.resourceManager
+      ? { resourceManager: localVaultsHost.resourceManager }
+      : {}),
+    isUpdaterBusy: () => {
+      const kind = updater.state().kind;
+      return kind === "downloading" || kind === "installing";
+    },
+  });
   const modules: Module[] = [
     {
       name: "Config",
@@ -1307,6 +1346,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     tailscaleMesh,
     airgapController,
     coreModulesController,
+    gatewayModeController,
     bundleUpdater,
     releaseOrchestrator,
     diagnostics,

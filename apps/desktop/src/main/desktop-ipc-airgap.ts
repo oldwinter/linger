@@ -52,6 +52,11 @@ export function registerAirgapAndCoreModulesIpc(
     handler: (...args: unknown[]) => unknown,
   ) => void,
   sendToWindow: (channel: string, payload: unknown) => void,
+  handleAirgap: (
+    channel: string,
+    handler: (...args: unknown[]) => unknown,
+  ) => void = handleMainFrame,
+  sendAirgapEvent: (channel: string, payload: unknown) => void = sendToWindow,
 ): (() => void)[] {
   const airgap = tryGetModule<DesktopAirgapHost>(ctx, "AirgapController");
   const coreModules = tryGetModule<DesktopCoreModulesHost>(
@@ -61,14 +66,14 @@ export function registerAirgapAndCoreModulesIpc(
   const unsubscribes: (() => void)[] = [];
 
   if (airgap) {
-    handleMainFrame(IPC.airgapState, () => airgap.getState());
-    handleMainFrame(IPC.airgapSet, (payload) => {
+    handleAirgap(IPC.airgapState, () => airgap.getState());
+    handleAirgap(IPC.airgapSet, (payload) => {
       const parsed = airgapSetInput.parse(payload);
       return airgap.setEnabled(parsed.enabled, parsed.source ?? "renderer");
     });
     unsubscribes.push(
       ctx.bus.on("airgap.changed", () =>
-        sendToWindow(IPC.airgapStateEvent, airgap.getState()),
+        sendAirgapEvent(IPC.airgapStateEvent, airgap.getState()),
       ),
     );
   }

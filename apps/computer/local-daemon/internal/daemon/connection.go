@@ -26,19 +26,23 @@ import (
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
-func (d *Daemon) runConnection(ctx context.Context, deviceIdentity transport.Identity) (err error) {
-	hello, helloRev, err := d.connectionHello(ctx, deviceIdentity)
+func (d *Daemon) runConnection(ctx context.Context, deviceIdentity transport.Identity) error {
+	return d.runConnectionWithCancel(ctx, ctx, deviceIdentity)
+}
+
+func (d *Daemon) runConnectionWithCancel(daemonCtx, connCtx context.Context, deviceIdentity transport.Identity) (err error) {
+	hello, helloRev, err := d.connectionHello(daemonCtx, deviceIdentity)
 	if err != nil {
 		return err
 	}
-	stream, err := d.controlPlane.Connect(ctx, hello)
+	stream, err := d.controlPlane.Connect(connCtx, hello)
 	if err != nil {
 		return fmt.Errorf("connect Linger control plane: %w", err)
 	}
 	// The dispatch shutdown below closes the stream before this runs, which
 	// releases a background delivery holding connectionMu on a socket write.
 	defer d.clearDiagnosticsStream(stream)
-	connectionCtx, cancelConnection := context.WithCancel(ctx)
+	connectionCtx, cancelConnection := context.WithCancel(connCtx)
 	defer d.cancelPreparedOperations("")
 	defer d.cancelRoomPrefixWarmup()
 	defer d.cancelProviderPrepares(providerPrepareAll, "connection_lost")
@@ -63,7 +67,7 @@ func (d *Daemon) runConnection(ctx context.Context, deviceIdentity transport.Ide
 			err = dispatchErr
 		}
 	}()
-	if err := stream.Send(ctx, protocol.Event{
+	if err := stream.Send(connCtx, protocol.Event{
 		Type:            protocol.EventDaemonHello,
 		ProtocolVersion: d.protocolVersion,
 		SentAt:          time.Now().UTC(),
@@ -74,14 +78,14 @@ func (d *Daemon) runConnection(ctx context.Context, deviceIdentity transport.Ide
 		return fmt.Errorf("send daemon hello: %w", err)
 	}
 	for {
-		command, err := stream.Receive(ctx)
+		command, err := stream.Receive(connCtx)
 		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if connCtx.Err() != nil {
+				return connCtx.Err()
 			}
 			return err
 		}
-		if err := d.handleConnectionCommand(ctx, connectionCtx, stream, dispatch, command, helloRev); err != nil {
+		if err := d.handleConnectionCommand(daemonCtx, connectionCtx, stream, dispatch, command, helloRev); err != nil {
 			return err
 		}
 	}

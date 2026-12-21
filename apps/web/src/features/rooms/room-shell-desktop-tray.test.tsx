@@ -140,4 +140,53 @@ describe("RoomShell desktop tray bridges", () => {
       delete (window as { lingerDesktop?: unknown }).lingerDesktop;
     }
   });
+
+  it("retains pending preferredInterfaceMode across early unmount before IPC resolves and only acknowledges once applied (P2-4)", async () => {
+    let pending: "simple" | "expert" | null = "expert";
+    let resolveFirstPeek!: (value: "simple" | "expert" | null) => void;
+    let peekCalls = 0;
+    const report = vi.fn(async () => {});
+    const ackPending = vi.fn(async (mode: "simple" | "expert") => {
+      if (pending === mode) pending = null;
+    });
+    const peekPending = vi.fn(() => {
+      peekCalls += 1;
+      if (peekCalls === 1) {
+        return new Promise<"simple" | "expert" | null>((resolve) => {
+          resolveFirstPeek = resolve;
+        });
+      }
+      return Promise.resolve(pending);
+    });
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      interfaceMode: {
+        report,
+        onSet: () => () => {},
+        peekPending,
+        ackPending,
+      },
+    };
+    let accountKey = "";
+    try {
+      // First mount: unmount BEFORE peekPending resolves -> must NOT ack or lose pending!
+      const first = await renderTrayShell();
+      accountKey = modeKey(first.identity.account.id);
+      await waitFor(() => expect(peekPending).toHaveBeenCalledTimes(1));
+      cleanup();
+      resolveFirstPeek("expert");
+      await Promise.resolve();
+      expect(ackPending).not.toHaveBeenCalled();
+      expect(pending).toBe("expert");
+
+      // Second mount: receives "expert", applies it, and acknowledges it.
+      await renderTrayShell();
+      await waitFor(() => expect(ackPending).toHaveBeenCalledWith("expert"));
+      expect(pending).toBeNull();
+      expect(JSON.parse(localStorage.getItem(accountKey)!).mode).toBe("expert");
+    } finally {
+      cleanup();
+      if (accountKey) localStorage.removeItem(accountKey);
+      delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    }
+  });
 });

@@ -108,6 +108,8 @@ export interface DesktopResourceCoreService {
   readonly memoryBytes: number | null;
   readonly cpuPct: number | null;
   readonly running: boolean;
+  readonly status?: "running" | "stopped" | "unknown";
+  readonly inspectionError?: string;
   readonly canRestart: boolean;
   readonly restartServiceId?: DesktopCoreServiceRestartId;
 }
@@ -182,6 +184,7 @@ export interface DesktopResourcePolicy {
 
 export interface DesktopResourceSnapshot {
   readonly sampledAtMs: number;
+  readonly snapshotSeq?: number;
   readonly daemonReachable: boolean;
   readonly host: DesktopResourceHostMetrics;
   readonly summary: DesktopResourceSummary;
