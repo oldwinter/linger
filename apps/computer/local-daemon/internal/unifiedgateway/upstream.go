@@ -519,6 +519,115 @@ func lookupJSONKeyFold(m map[string]any, target string) (any, bool) {
 	return nil, false
 }
 
+const maxJSONNestingDepth = 64
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// validateStrictUpstreamJSONObject walks the raw JSON token stream before any
+// map/struct decoding and rejects duplicate keys (exact or case-folded,
+// including Unicode EqualFold matches such as 's' vs '\u017f') at every object
+// nesting level, plus excessive nesting depth and trailing garbage tokens.
+// This eliminates Go map-vs-struct parser differentials where map decoding keeps
+// only the last duplicate key while struct decoding merges all occurrences.
+func validateStrictUpstreamJSONObject(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	firstTok, err := dec.Token()
+	if err != nil {
+		return errUpstreamMalformedJSON
+	}
+	delim, ok := firstTok.(json.Delim)
+	if !ok || delim != '{' {
+		return errUpstreamMalformedJSON
+	}
+	if err := validateStrictJSONValue(dec, firstTok, 1); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errUpstreamMalformedJSON
+	}
+	return nil
+}
+
+func validateStrictJSONValue(dec *json.Decoder, tok json.Token, depth int) error {
+	if depth > maxJSONNestingDepth {
+		return errUpstreamMalformedJSON
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seenLower := make(map[string]struct{})
+		var allKeys []string
+		hasNonASCII := false
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return errUpstreamMalformedJSON
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return errUpstreamMalformedJSON
+			}
+			lower := strings.ToLower(key)
+			if _, dup := seenLower[lower]; dup {
+				return errUpstreamMalformedJSON
+			}
+			keyASCII := isASCIIString(key)
+			if !keyASCII || hasNonASCII {
+				for _, prev := range allKeys {
+					if strings.EqualFold(prev, key) {
+						return errUpstreamMalformedJSON
+					}
+				}
+			}
+			if !keyASCII {
+				hasNonASCII = true
+			}
+			seenLower[lower] = struct{}{}
+			allKeys = append(allKeys, key)
+
+			valTok, err := dec.Token()
+			if err != nil {
+				return errUpstreamMalformedJSON
+			}
+			if err := validateStrictJSONValue(dec, valTok, depth+1); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil || endTok != json.Delim('}') {
+			return errUpstreamMalformedJSON
+		}
+		return nil
+	case '[':
+		for dec.More() {
+			elemTok, err := dec.Token()
+			if err != nil {
+				return errUpstreamMalformedJSON
+			}
+			if err := validateStrictJSONValue(dec, elemTok, depth+1); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil || endTok != json.Delim(']') {
+			return errUpstreamMalformedJSON
+		}
+		return nil
+	default:
+		return errUpstreamMalformedJSON
+	}
+}
+
 // rejectNonCanonicalReservedKeys rejects any JSON object key matching one of
 // the canonical OpenAI protocol keys with non-canonical casing (e.g. "Choices",
 // "Delta", "Message", "Content", "Finish_Reason", "Usage") so Go encoding/json
@@ -544,15 +653,37 @@ func validateCanonicalUsageMap(doc map[string]any) error {
 	if !ok {
 		return errUpstreamMalformedJSON
 	}
-	if err := rejectNonCanonicalReservedKeys(usageMap, "prompt_tokens", "completion_tokens", "total_tokens", "completion_tokens_details"); err != nil {
+	if err := rejectNonCanonicalReservedKeys(
+		usageMap,
+		"prompt_tokens",
+		"completion_tokens",
+		"total_tokens",
+		"prompt_tokens_details",
+		"completion_tokens_details",
+	); err != nil {
 		return err
 	}
-	if rawDetails, hasDetails := usageMap["completion_tokens_details"]; hasDetails && rawDetails != nil {
-		detailsMap, ok := rawDetails.(map[string]any)
+	if rawPromptDetails, hasPromptDetails := usageMap["prompt_tokens_details"]; hasPromptDetails && rawPromptDetails != nil {
+		detailsMap, ok := rawPromptDetails.(map[string]any)
 		if !ok {
 			return errUpstreamMalformedJSON
 		}
-		if err := rejectNonCanonicalReservedKeys(detailsMap, "reasoning_tokens"); err != nil {
+		if err := rejectNonCanonicalReservedKeys(detailsMap, "cached_tokens", "audio_tokens"); err != nil {
+			return err
+		}
+	}
+	if rawCompDetails, hasCompDetails := usageMap["completion_tokens_details"]; hasCompDetails && rawCompDetails != nil {
+		detailsMap, ok := rawCompDetails.(map[string]any)
+		if !ok {
+			return errUpstreamMalformedJSON
+		}
+		if err := rejectNonCanonicalReservedKeys(
+			detailsMap,
+			"reasoning_tokens",
+			"audio_tokens",
+			"accepted_prediction_tokens",
+			"rejected_prediction_tokens",
+		); err != nil {
 			return err
 		}
 	}
@@ -645,6 +776,9 @@ type streamChunkValidation struct {
 //     mask an empty choices[0].
 func validateStreamChunkChoicesRaw(raw []byte) (streamChunkValidation, error) {
 	var out streamChunkValidation
+	if err := validateStrictUpstreamJSONObject(raw); err != nil {
+		return out, err
+	}
 	var doc map[string]any
 	if jsonErr := json.Unmarshal(raw, &doc); jsonErr != nil || doc == nil {
 		return out, errUpstreamMalformedJSON
@@ -744,6 +878,9 @@ func hasSubstantiveNonStreamMessage(msg map[string]any) bool {
 // `choices: [{}]`, and hollow `choices: [{"message":{}}]` are all rejected as
 // 502 upstream errors.
 func validateNonStreamChoices(raw []byte) error {
+	if err := validateStrictUpstreamJSONObject(raw); err != nil {
+		return errors.New("upstream returned malformed JSON or duplicate object keys")
+	}
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
 		return errors.New("upstream returned invalid JSON")

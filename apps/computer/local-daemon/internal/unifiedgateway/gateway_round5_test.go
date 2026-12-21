@@ -393,3 +393,218 @@ func TestR5_P1C2_SecondaryChoiceCannotMaskEmptyPrimaryChoice(t *testing.T) {
 		}
 	}
 }
+
+// TestR7_DuplicateJSONKeysAndUsageDetailsCaseRejectedAcrossAllThreeProtocols covers Round 7:
+//  1. Duplicate JSON keys (e.g. duplicate delta, duplicate message, duplicate usage)
+//     are rejected before map-vs-struct decoding across Chat, Responses, and Anthropic
+//     in both stream and non-stream modes.
+//  2. Non-canonical Prompt_Tokens_Details, prompt_tokens_details.Cached_Tokens,
+//     and completion_tokens_details.Reasoning_Tokens are rejected across all 3 protocols.
+//  3. Valid lowercase prompt_tokens_details and completion_tokens_details succeed
+//     across all 3 protocols in both stream and non-stream modes.
+func TestR7_DuplicateJSONKeysAndUsageDetailsCaseRejectedAcrossAllThreeProtocols(t *testing.T) {
+	protocols := []struct {
+		name string
+		path string
+		body func(stream bool) string
+	}{
+		{"chat", "/v1/chat/completions", func(stream bool) string {
+			return fmt.Sprintf(`{"model":"qwen","stream":%v,"messages":[{"role":"user","content":"hi"}]}`, stream)
+		}},
+		{"responses", "/v1/responses", func(stream bool) string {
+			return fmt.Sprintf(`{"model":"qwen","stream":%v,"input":"hi"}`, stream)
+		}},
+		{"messages", "/v1/messages", func(stream bool) string {
+			return fmt.Sprintf(`{"model":"qwen","stream":%v,"max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`, stream)
+		}},
+	}
+
+	t.Run("stream_duplicate_keys_and_usage_details", func(t *testing.T) {
+		var sseScript atomic.Value
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, sseScript.Load().(string))
+		}))
+		defer up.Close()
+
+		cat := &fakeCatalog{models: []ModelInfo{{
+			ID: "qwen", Name: "Qwen", PiModel: "qwen", State: "loaded",
+			BaseURL: up.URL + "/v1", ServedModel: "qwen", Installed: true, MaxConcurrency: 4,
+		}}}
+		svc, err := NewService(Options{
+			StateDirectory:     t.TempDir(),
+			Catalog:            cat,
+			LANRefreshInterval: -1,
+			AirgapEnabled:      func() bool { return false },
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer svc.Close(context.Background())
+		_, _ = svc.UpdateConfig(context.Background(), ConfigPatch{Port: intPtr(freePort(t))})
+		st, err := svc.Start()
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		key, _ := svc.SecretAPIKey()
+
+		cases := []struct {
+			name        string
+			script      string
+			wantSuccess bool
+		}{
+			{
+				name:        "duplicate_delta_first_smuggles_uppercase_Tool_Calls",
+				script:      "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"Tool_Calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+				wantSuccess: false,
+			},
+			{
+				name:        "duplicate_usage_first_smuggles_Prompt_Tokens",
+				script:      "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"Prompt_Tokens\":42},\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n",
+				wantSuccess: false,
+			},
+			{
+				name:        "uppercase_Prompt_Tokens_Details",
+				script:      "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"Prompt_Tokens_Details\":{\"cached_tokens\":4}}}\n\ndata: [DONE]\n\n",
+				wantSuccess: false,
+			},
+			{
+				name:        "uppercase_Cached_Tokens_inside_prompt_tokens_details",
+				script:      "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"prompt_tokens_details\":{\"Cached_Tokens\":4}}}\n\ndata: [DONE]\n\n",
+				wantSuccess: false,
+			},
+			{
+				name:        "valid_canonical_prompt_and_completion_tokens_details",
+				script:      "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":8,\"prompt_tokens_details\":{\"cached_tokens\":4},\"completion_tokens_details\":{\"reasoning_tokens\":3}}}\n\ndata: [DONE]\n\n",
+				wantSuccess: true,
+			},
+		}
+
+		for _, tc := range cases {
+			sseScript.Store(tc.script)
+			for _, proto := range protocols {
+				t.Run(tc.name+"/"+proto.name, func(t *testing.T) {
+					req, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d%s", st.BoundPort, proto.path), strings.NewReader(proto.body(true)))
+					req.Header.Set("Authorization", "Bearer "+key)
+					req.Header.Set("Content-Type", "application/json")
+					resp, err := http.DefaultClient.Do(req)
+					if err != nil {
+						t.Fatalf("do: %v", err)
+					}
+					raw, _ := io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					out := string(raw)
+
+					m := svc.Metrics()
+					last := m.Recent[len(m.Recent)-1]
+					if tc.wantSuccess {
+						if last.State != "complete" || last.Status != http.StatusOK {
+							t.Fatalf("%s/%s expected complete/200, got state=%s status=%d out=%s", tc.name, proto.name, last.State, last.Status, out)
+						}
+						return
+					}
+					if last.State == "complete" {
+						t.Fatalf("%s/%s erroneously marked complete; out=%s", tc.name, proto.name, out)
+					}
+					switch proto.name {
+					case "chat":
+						if strings.Contains(out, "[DONE]") || !strings.Contains(out, `"error"`) {
+							t.Fatalf("%s/chat expected error frame without [DONE], got %s", tc.name, out)
+						}
+					case "responses":
+						if strings.Contains(out, "response.completed") || !strings.Contains(out, "response.failed") {
+							t.Fatalf("%s/responses expected response.failed without response.completed, got %s", tc.name, out)
+						}
+					case "messages":
+						if strings.Contains(out, "message_stop") || !strings.Contains(out, "event: error") {
+							t.Fatalf("%s/messages expected event: error without message_stop, got %s", tc.name, out)
+						}
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("non_stream_duplicate_keys_and_usage_details", func(t *testing.T) {
+		var bodyText atomic.Value
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, bodyText.Load().(string))
+		}))
+		defer up.Close()
+
+		cat := &fakeCatalog{models: []ModelInfo{{
+			ID: "qwen", Name: "Qwen", PiModel: "qwen", State: "loaded",
+			BaseURL: up.URL + "/v1", ServedModel: "qwen", Installed: true, MaxConcurrency: 4,
+		}}}
+		svc, err := NewService(Options{
+			StateDirectory:     t.TempDir(),
+			Catalog:            cat,
+			LANRefreshInterval: -1,
+			AirgapEnabled:      func() bool { return false },
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer svc.Close(context.Background())
+		_, _ = svc.UpdateConfig(context.Background(), ConfigPatch{Port: intPtr(freePort(t))})
+		st, err := svc.Start()
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		key, _ := svc.SecretAPIKey()
+
+		cases := []struct {
+			name       string
+			payload    string
+			wantStatus int
+		}{
+			{
+				name:       "duplicate_message_first_smuggles_Tool_Calls",
+				payload:    `{"id":"c","choices":[{"index":0,"message":{"Tool_Calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]},"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`,
+				wantStatus: http.StatusBadGateway,
+			},
+			{
+				name:       "duplicate_usage_first_smuggles_Prompt_Tokens",
+				payload:    `{"id":"c","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"Prompt_Tokens":42},"usage":{"prompt_tokens":0,"completion_tokens":1}}`,
+				wantStatus: http.StatusBadGateway,
+			},
+			{
+				name:       "uppercase_Prompt_Tokens_Details",
+				payload:    `{"id":"c","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"Prompt_Tokens_Details":{"cached_tokens":4}}}`,
+				wantStatus: http.StatusBadGateway,
+			},
+			{
+				name:       "uppercase_Cached_Tokens",
+				payload:    `{"id":"c","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"prompt_tokens_details":{"Cached_Tokens":4}}}`,
+				wantStatus: http.StatusBadGateway,
+			},
+			{
+				name:       "valid_canonical_prompt_and_completion_tokens_details",
+				payload:    `{"id":"c","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":12},"completion_tokens_details":{"reasoning_tokens":8}}}`,
+				wantStatus: http.StatusOK,
+			},
+		}
+
+		for _, tc := range cases {
+			bodyText.Store(tc.payload)
+			for _, proto := range protocols {
+				t.Run(tc.name+"/"+proto.name, func(t *testing.T) {
+					req, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d%s", st.BoundPort, proto.path), strings.NewReader(proto.body(false)))
+					req.Header.Set("Authorization", "Bearer "+key)
+					req.Header.Set("Content-Type", "application/json")
+					resp, err := http.DefaultClient.Do(req)
+					if err != nil {
+						t.Fatalf("do: %v", err)
+					}
+					raw, _ := io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					if resp.StatusCode != tc.wantStatus {
+						t.Fatalf("%s/%s expected HTTP %d, got %d body=%s", tc.name, proto.name, tc.wantStatus, resp.StatusCode, string(raw))
+					}
+				})
+			}
+		}
+	})
+}
