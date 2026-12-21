@@ -5,7 +5,7 @@ import {
   Pulse01Icon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
-import { type ReactNode, type RefObject, useId } from "react";
+import { type ReactNode, type RefObject, useId, useRef } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { showToast } from "@/components/ui/toast-store";
@@ -63,7 +63,11 @@ export interface ActivityPopoverHostProps {
   readonly nowMs: number;
   readonly onClose: () => void;
   readonly onExplicitJump: () => void;
-  readonly onJumpToRoom: (roomId: string, messageId?: string) => void;
+  readonly onJumpToRoom: (
+    roomId: string,
+    messageId?: string,
+    threadRootId?: string,
+  ) => void;
   readonly onOpenFailedRunLogs: (
     failedRun: TenantFailedRoomRun,
     targetHref?: string,
@@ -129,6 +133,7 @@ export function ActivityPopoverHost({
 }: ActivityPopoverHostProps) {
   const { t } = useTranslation();
   const titleId = useId();
+  const skipFocusRestoreRef = useRef(false);
   const targetKey = activityPopoverTargetKey(target);
 
   const currentIndex = selectableTargets.findIndex(
@@ -150,9 +155,14 @@ export function ActivityPopoverHost({
     onClose();
   };
 
-  const jumpFromPopover = (roomId: string, messageId?: string) => {
+  const jumpFromPopover = (
+    roomId: string,
+    messageId?: string,
+    threadRootId?: string,
+  ) => {
+    skipFocusRestoreRef.current = true;
     onClose();
-    onJumpToRoom(roomId, messageId);
+    onJumpToRoom(roomId, messageId, threadRootId);
   };
 
   const allDecisions = [
@@ -196,6 +206,8 @@ export function ActivityPopoverHost({
         ? roomDisplayName(room)
         : rawItem?.origin_room_name;
 
+      const headerTitle =
+        primaryAgent?.display_name ?? roomLabel ?? t(pm.assistantFallback);
       headerMeta = {
         avatar: primaryAgent ? (
           <ActorAvatar
@@ -215,11 +227,8 @@ export function ActivityPopoverHost({
           : undefined,
         openInChatLabel: t(pm.openInChat),
         subtitle:
-          roomLabel && roomLabel !== primaryAgent?.display_name
-            ? roomLabel
-            : undefined,
-        title:
-          primaryAgent?.display_name ?? roomLabel ?? t(pm.assistantFallback),
+          roomLabel && roomLabel !== headerTitle ? roomLabel : undefined,
+        title: headerTitle,
       };
 
       content = (
@@ -366,24 +375,36 @@ export function ActivityPopoverHost({
         (target.threadId
           ? entry?.threads.find((thread) => thread.id === target.threadId)
           : entry?.room) ?? roomsById.get(targetRoomId);
+      const isRoomActuallyRunning = Boolean(
+        target.threadId
+          ? entry?.threads.some((thread) => thread.id === target.threadId)
+          : entry?.roomRunning,
+      );
       if (room) {
         headerMeta = {
           avatar: <DrawerRoomAvatar room={room} />,
           onOpenInChat: () => jumpFromPopover(room.id),
           openInChatLabel: t(pm.openInChat),
-          subtitle: t(pm.runningChatSubtitle),
+          subtitle: isRoomActuallyRunning
+            ? t(pm.runningChatSubtitle)
+            : t(pm.conversationSubtitle),
           title: roomDisplayName(room),
         };
         content = (
           <ActiveRoomPopoverView
             activeRoomId={activeRoomId}
             currentActorId={currentActorId}
+            isRunning={isRoomActuallyRunning}
             itemKey={targetKey}
             key={targetKey}
             now={workingNow}
-            onStopRoom={(id) => void actions.handleStopRoomRuns(id)}
+            onStopRoom={
+              isRoomActuallyRunning
+                ? (id) => void actions.handleStopRoomRuns(id)
+                : undefined
+            }
             room={room}
-            sinceMs={sinceByRoomId[room.id]}
+            sinceMs={isRoomActuallyRunning ? sinceByRoomId[room.id] : undefined}
             stopping={actions.stoppingRoomIds.has(room.id)}
             tenantId={tenantId}
           />
@@ -401,13 +422,18 @@ export function ActivityPopoverHost({
             (candidate) => candidate.room.id === target.threadId,
           )
         : undefined;
-      const resolvedRoom =
-        child?.room ??
-        entry?.room ??
-        roomsById.get(target.threadId ?? target.roomId);
-      const failed = child ? child.failed : Boolean(entry?.failed);
-      const failedRun = child ? child.failedRun : entry?.failedRun;
-      const mentions = child ? child.mentions : (entry?.mentions ?? 0);
+      // When targeting a child thread, strictly resolve that thread Room and
+      // NEVER fall back to the parent Room if the child disappears.
+      const resolvedRoom = target.threadId
+        ? (child?.room ?? roomsById.get(target.threadId))
+        : (entry?.room ?? roomsById.get(target.roomId));
+      const failed = target.threadId
+        ? Boolean(child?.failed)
+        : Boolean(entry?.failed);
+      const failedRun = target.threadId ? child?.failedRun : entry?.failedRun;
+      const mentions = target.threadId
+        ? (child?.mentions ?? 0)
+        : (entry?.mentions ?? 0);
 
       if (resolvedRoom) {
         const roomHref = roomChatHref(tenantId, resolvedRoom);
@@ -449,6 +475,26 @@ export function ActivityPopoverHost({
             room={resolvedRoom}
             roomHref={roomHref}
             tenantId={tenantId}
+          />
+        );
+      } else if (target.threadId) {
+        const parentRoom = entry?.room ?? roomsById.get(target.roomId);
+        headerMeta = {
+          avatar: <IconAvatar icon={AlertCircleIcon} />,
+          subtitle: parentRoom ? roomDisplayName(parentRoom) : undefined,
+          title: t(pm.unreadMentionsTitle),
+        };
+        content = (
+          <AttentionPopoverView
+            activeRoomId={activeRoomId}
+            currentActorId={currentActorId}
+            failed={false}
+            itemKey={targetKey}
+            key={targetKey}
+            mentions={0}
+            nowMs={nowMs}
+            tenantId={tenantId}
+            unavailableMessage={t(pm.attentionThreadUnavailable)}
           />
         );
       }
@@ -528,23 +574,42 @@ export function ActivityPopoverHost({
           item.source_ref,
           roomsById,
         );
-        const targetRoom = roomTarget
-          ? roomsById.get(roomTarget.roomId)
-          : undefined;
+        const resolvedRoomTarget =
+          roomTarget?.kind === "resolved" ? roomTarget : null;
+        const unresolvedThreadTarget =
+          roomTarget?.kind === "unresolved_thread" ? roomTarget : null;
+        const targetRoom = resolvedRoomTarget
+          ? roomsById.get(resolvedRoomTarget.roomId)
+          : unresolvedThreadTarget
+            ? roomsById.get(unresolvedThreadTarget.parentRoomId)
+            : undefined;
         const sourceLink = resolveTrackingItemSourceLink(
           item.source_ref,
           tenantId,
           roomsById,
         );
+        const openInChatAction = resolvedRoomTarget
+          ? () =>
+              jumpFromPopover(
+                resolvedRoomTarget.roomId,
+                resolvedRoomTarget.messageId,
+                resolvedRoomTarget.threadRootId,
+              )
+          : unresolvedThreadTarget
+            ? () =>
+                jumpFromPopover(
+                  unresolvedThreadTarget.parentRoomId,
+                  unresolvedThreadTarget.messageId,
+                  unresolvedThreadTarget.threadRootId,
+                )
+            : undefined;
         headerMeta = {
           avatar: targetRoom ? (
             <DrawerRoomAvatar room={targetRoom} />
           ) : (
             <IconAvatar icon={AlertCircleIcon} />
           ),
-          onOpenInChat: roomTarget
-            ? () => jumpFromPopover(roomTarget.roomId, roomTarget.messageId)
-            : undefined,
+          onOpenInChat: openInChatAction,
           openInChatLabel: t(pm.openInChat),
           subtitle: targetRoom
             ? roomDisplayName(targetRoom)
@@ -596,6 +661,7 @@ export function ActivityPopoverHost({
       onOpenInChat={headerMeta.onOpenInChat}
       onStep={selectableTargets.length > 1 ? handleStep : undefined}
       panelMode={mode}
+      skipFocusRestoreRef={skipFocusRestoreRef}
       targetKey={targetKey}
       titleId={titleId}
     >

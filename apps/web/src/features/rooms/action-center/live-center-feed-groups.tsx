@@ -66,6 +66,7 @@ export function LiveCenterNeedsYouGroup({
   model,
   onExplicitJump,
   onInspectDecision,
+  onJumpToHref,
   onJumpToRoom,
   onOpenFailedRunLogs,
   onOpenRoomTerminals,
@@ -91,6 +92,7 @@ export function LiveCenterNeedsYouGroup({
   model: LiveCenterModel;
   onExplicitJump: () => void;
   onInspectDecision: (decisionId: string) => void;
+  onJumpToHref?: (href: string, external: boolean) => void;
   onJumpToRoom?: (roomId: string, messageId?: string) => void;
   onOpenFailedRunLogs: (
     failedRun: TenantFailedRoomRun,
@@ -219,6 +221,7 @@ export function LiveCenterNeedsYouGroup({
               item={item}
               key={`tracking:${item.id}`}
               locale={locale}
+              onJumpToHref={onJumpToHref}
               onNavigate={onExplicitJump}
               onSelectTracking={onSelectTracking}
               onSnooze={
@@ -313,6 +316,7 @@ export function LiveCenterSnoozedExtrasGroup({
   model,
   onExplicitJump,
   onInspectDecision,
+  onJumpToHref,
   onJumpToRoom,
   onOpenRoomTerminals,
   onSelectTracking,
@@ -328,6 +332,7 @@ export function LiveCenterSnoozedExtrasGroup({
   model: LiveCenterModel;
   onExplicitJump: () => void;
   onInspectDecision: (decisionId: string) => void;
+  onJumpToHref?: (href: string, external: boolean) => void;
   onJumpToRoom?: (roomId: string, messageId?: string) => void;
   onOpenRoomTerminals: (roomId: string) => void;
   onSelectTracking?: (item: TeamHubNeedsYouTrackingItem) => void;
@@ -426,6 +431,7 @@ export function LiveCenterSnoozedExtrasGroup({
             item={item}
             key={`snoozed-tracking:${item.id}`}
             locale={locale}
+            onJumpToHref={onJumpToHref}
             onNavigate={onExplicitJump}
             onSelectTracking={onSelectTracking}
             onUnsnooze={

@@ -22,6 +22,7 @@ export interface ActivityPopoverShellProps {
   readonly onOpenInChat?: () => void;
   readonly onStep?: (delta: -1 | 1) => void;
   readonly panelMode: "sidebar" | "overlay";
+  readonly skipFocusRestoreRef?: RefObject<boolean>;
   readonly targetKey: string;
   readonly titleId: string;
 }
@@ -42,6 +43,33 @@ const ANCHOR_GAP_PX = 12;
 const VIEWPORT_RIGHT_MARGIN_PX = 16;
 const MIN_POPOVER_WIDTH = 480;
 const MAX_POPOVER_WIDTH = 640;
+
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "button:not([disabled])",
+  "input:not([disabled]):not([type='hidden'])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "[tabindex]:not([tabindex='-1'])",
+].join(", ");
+
+function isFocusableElement(node: HTMLElement | null): node is HTMLElement {
+  if (!node || !node.isConnected || node.hidden) return false;
+  if (node.closest("[hidden], [aria-hidden='true']")) return false;
+  if (
+    "disabled" in node &&
+    Boolean((node as HTMLButtonElement | HTMLInputElement).disabled)
+  ) {
+    return false;
+  }
+  return node.tabIndex >= 0;
+}
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return [
+    ...container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+  ].filter(isFocusableElement);
+}
 
 function parseCssPixels(raw: string): number {
   const parsed = Number.parseFloat(raw.trim());
@@ -193,17 +221,28 @@ export function ActivityPopoverShell({
   onOpenInChat,
   onStep,
   panelMode,
+  skipFocusRestoreRef: externalSkipFocusRestoreRef,
   targetKey,
   titleId,
 }: ActivityPopoverShellProps) {
   const panelRef = useRef<HTMLElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
+  const skipFocusRestoreRef = useRef(false);
   const [geometry, setGeometry] = useState<PopoverGeometry>(() =>
     computeGeometry(anchorRef?.current ?? null, panelMode),
   );
 
   const handleClose = useEffectEvent(() => onClose());
   const handleStep = useEffectEvent((delta: -1 | 1) => onStep?.(delta));
-  const handleOpenInChat = useEffectEvent(() => onOpenInChat?.());
+  const shouldSkipFocusRestore = useEffectEvent(() =>
+    Boolean(
+      skipFocusRestoreRef.current || externalSkipFocusRestoreRef?.current,
+    ),
+  );
+  const handleOpenInChat = useEffectEvent(() => {
+    skipFocusRestoreRef.current = true;
+    onOpenInChat?.();
+  });
 
   useLayoutEffect(() => {
     const update = () => {
@@ -225,6 +264,58 @@ export function ActivityPopoverShell({
     };
   }, [anchorRef, panelMode]);
 
+  // Capture triggering element, move initial focus into the floating popover,
+  // and reliably restore focus to the triggering element on close.
+  useEffect(() => {
+    const panel = panelRef.current;
+    const active =
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement !== document.body &&
+      document.activeElement !== document.documentElement &&
+      (!panel || !panel.contains(document.activeElement))
+        ? document.activeElement
+        : null;
+    openerRef.current = active;
+
+    if (panel && !panel.contains(document.activeElement)) {
+      const focusables = getFocusableElements(panel);
+      const initialTarget = focusables[0] ?? panel;
+      initialTarget.focus({ preventScroll: true });
+    }
+
+    return () => {
+      if (shouldSkipFocusRestore()) {
+        return;
+      }
+      const opener = openerRef.current;
+      queueMicrotask(() => {
+        if (shouldSkipFocusRestore() || panel?.isConnected) {
+          return;
+        }
+        const current = document.activeElement;
+        const focusWasUnset =
+          current === null ||
+          current === document.body ||
+          current === document.documentElement;
+        if (focusWasUnset && isFocusableElement(opener)) {
+          opener.focus({ preventScroll: true });
+        }
+      });
+    };
+  }, []);
+
+  useEffect(() => {
+    const anchorEl = anchorRef?.current;
+    const active = document.activeElement;
+    if (
+      anchorEl &&
+      active instanceof HTMLElement &&
+      anchorEl.contains(active)
+    ) {
+      openerRef.current = active;
+    }
+  }, [anchorRef, targetKey]);
+
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (isImeComposition(event) || event.defaultPrevented) return;
@@ -234,6 +325,68 @@ export function ActivityPopoverShell({
         event.preventDefault();
         event.stopPropagation();
         handleClose();
+        return;
+      }
+
+      if (event.key === "Tab") {
+        const panel = panelRef.current;
+        if (!panel || hasOpenNestedOverlay(panel)) return;
+        const panelFocusables = getFocusableElements(panel);
+        const anchorEl =
+          geometry.layoutMode === "anchored"
+            ? (anchorRef?.current ?? null)
+            : null;
+        const active =
+          document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : null;
+
+        // When anchored on wide desktop, allow Tab navigation inside the
+        // uncovered Live Center sidebar, handing off cleanly into the popover
+        // at its boundary instead of ever escaping into the dimmed main chat.
+        if (anchorEl && active && anchorEl.contains(active)) {
+          const anchorFocusables = getFocusableElements(anchorEl);
+          const firstAnchor = anchorFocusables[0];
+          const lastAnchor = anchorFocusables[anchorFocusables.length - 1];
+          if (!event.shiftKey && active === lastAnchor) {
+            event.preventDefault();
+            event.stopPropagation();
+            (panelFocusables[0] ?? panel).focus();
+          } else if (event.shiftKey && active === firstAnchor) {
+            event.preventDefault();
+            event.stopPropagation();
+            (panelFocusables[panelFocusables.length - 1] ?? panel).focus();
+          }
+          return;
+        }
+
+        if (panelFocusables.length === 0) {
+          event.preventDefault();
+          event.stopPropagation();
+          panel.focus();
+          return;
+        }
+
+        const first = panelFocusables[0]!;
+        const last = panelFocusables[panelFocusables.length - 1]!;
+        const insidePanel = Boolean(active && panel.contains(active));
+
+        if (!insidePanel) {
+          event.preventDefault();
+          event.stopPropagation();
+          (event.shiftKey ? last : first).focus();
+          return;
+        }
+
+        if (event.shiftKey && (active === first || active === panel)) {
+          event.preventDefault();
+          event.stopPropagation();
+          last.focus();
+        } else if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          event.stopPropagation();
+          first.focus();
+        }
         return;
       }
 
@@ -257,13 +410,14 @@ export function ActivityPopoverShell({
       ) {
         if (hasOpenNestedOverlay(panelRef.current)) return;
         event.preventDefault();
+        event.stopPropagation();
         handleStep(event.key === "ArrowUp" ? -1 : 1);
       }
     };
 
     window.addEventListener("keydown", handleKeyDown, true);
     return () => window.removeEventListener("keydown", handleKeyDown, true);
-  }, [onOpenInChat, onStep]);
+  }, [anchorRef, geometry.layoutMode, onOpenInChat, onStep]);
 
   if (typeof document === "undefined") return null;
 
@@ -281,7 +435,9 @@ export function ActivityPopoverShell({
         className={cn(
           "fixed transition-opacity duration-150 motion-reduce:transition-none",
           backdropZ,
-          isAnchored ? "bg-(--app-backdrop)/70" : "inset-0 bg-(--app-backdrop)",
+          isAnchored
+            ? "bg-(--app-overlay) backdrop-blur-[1px]"
+            : "inset-0 bg-(--app-overlay) backdrop-blur-[2px]",
         )}
         data-popover-backdrop={geometry.layoutMode}
         data-testid="activity-popover-backdrop"

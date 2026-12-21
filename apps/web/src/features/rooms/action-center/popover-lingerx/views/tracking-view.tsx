@@ -6,7 +6,7 @@ import {
   CheckmarkCircle02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -17,6 +17,7 @@ import {
   actionHomeFeedQueryOptions,
 } from "@/features/action-home/action-home-queries";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubNeedsYouTrackingItem,
@@ -32,7 +33,10 @@ import { SourceJumpLink } from "../../../source-jump-link";
 import { SnoozePresetBar } from "../../action-center-items";
 import { roomDisplayName } from "../../action-center-room-avatar";
 import { actionCenterMessages as m } from "../../action-center.messages";
-import { resolveTrackingItemSourceLink } from "../../live-center-rows";
+import {
+  resolveTrackingItemSourceLink,
+  roomMessageHref,
+} from "../../live-center-rows";
 import {
   needsYouInboxQueryKey,
   type SnoozePresetId,
@@ -85,6 +89,12 @@ export function TrackingPopoverView({
   const queryClient = useQueryClient();
   const [acting, setActing] = useState<"complete" | "reschedule" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [latestRevision, setLatestRevision] = useState<number | null>(null);
+
+  useEffect(() => {
+    setLatestRevision(null);
+    setActionError(null);
+  }, [item.id]);
 
   const actionHomeQuery = useQuery(
     actionHomeFeedQueryOptions(client, tenantId),
@@ -92,22 +102,42 @@ export function TrackingPopoverView({
   const matchingActionHomeItem = actionHomeQuery.data?.items.find(
     (entry) => entry.tracking_item?.tracking_item_id === item.id,
   );
-  const expectedRevision = matchingActionHomeItem?.tracking_item?.revision ?? 1;
+  // Never guess revision = 1; always use the authoritative revision returned by
+  // Action Home or a prior mutation receipt.
+  const resolvedRevision =
+    latestRevision ?? matchingActionHomeItem?.tracking_item?.revision;
+  const revisionLoading =
+    resolvedRevision === undefined && actionHomeQuery.isPending;
 
   const roomTarget = resolveTrackingRoomTarget(item.source_ref, roomsById);
-  const targetRoom = roomTarget ? roomsById.get(roomTarget.roomId) : undefined;
+  const resolvedRoomTarget =
+    roomTarget?.kind === "resolved" ? roomTarget : null;
+  const unresolvedThreadTarget =
+    roomTarget?.kind === "unresolved_thread" ? roomTarget : null;
+  const targetRoom = resolvedRoomTarget
+    ? roomsById.get(resolvedRoomTarget.roomId)
+    : undefined;
   const sourceLink = resolveTrackingItemSourceLink(
     item.source_ref,
     tenantId,
     roomsById,
   );
+  const unresolvedThreadHref = unresolvedThreadTarget
+    ? roomMessageHref(
+        tenantId,
+        unresolvedThreadTarget.parentRoomId,
+        unresolvedThreadTarget.messageId,
+        roomsById,
+        unresolvedThreadTarget.threadRootId,
+      )
+    : null;
 
   const contextMessages = usePopoverRoomMessages({
     activeRoomId,
-    aroundMessageId: roomTarget?.messageId,
-    enabled: Boolean(roomTarget?.roomId),
+    aroundMessageId: resolvedRoomTarget?.messageId,
+    enabled: Boolean(resolvedRoomTarget?.roomId),
     limit: 16,
-    roomId: roomTarget?.roomId,
+    roomId: resolvedRoomTarget?.roomId,
     tenantId,
     windowSize: 5,
   });
@@ -127,7 +157,19 @@ export function TrackingPopoverView({
     setActing(action);
     setActionError(null);
     try {
-      await teamHubData(
+      let revision = resolvedRevision;
+      if (revision === undefined) {
+        const refreshed = await actionHomeQuery.refetch();
+        revision = refreshed.data?.items.find(
+          (entry) => entry.tracking_item?.tracking_item_id === item.id,
+        )?.tracking_item?.revision;
+      }
+      if (revision === undefined) {
+        setActionError(t(pm.trackingRevisionMissingHint));
+        return;
+      }
+
+      const updated = await teamHubData(
         client.api.POST(
           "/v0/tenants/{tenantId}/action-home/tracking-items/{trackingItemId}/act",
           {
@@ -136,11 +178,11 @@ export function TrackingPopoverView({
                 ? {
                     action: "reschedule",
                     due_at: computeTomorrowMorningIso(),
-                    expected_revision: expectedRevision,
+                    expected_revision: revision,
                   }
                 : {
                     action: "complete",
-                    expected_revision: expectedRevision,
+                    expected_revision: revision,
                   },
             params: {
               path: {
@@ -151,6 +193,9 @@ export function TrackingPopoverView({
           },
         ),
       );
+      if (typeof updated?.revision === "number") {
+        setLatestRevision(updated.revision);
+      }
       await Promise.all([
         queryClient.invalidateQueries({
           queryKey: needsYouInboxQueryKey(tenantId),
@@ -170,6 +215,20 @@ export function TrackingPopoverView({
         onClose();
       }
     } catch (error) {
+      if (error instanceof TeamHubError && error.status === 409) {
+        const refreshed = await actionHomeQuery.refetch();
+        const freshRev = refreshed.data?.items.find(
+          (entry) => entry.tracking_item?.tracking_item_id === item.id,
+        )?.tracking_item?.revision;
+        if (typeof freshRev === "number") {
+          setLatestRevision(freshRev);
+        }
+        void queryClient.invalidateQueries({
+          queryKey: needsYouInboxQueryKey(tenantId),
+        });
+        setActionError(t(pm.trackingConflictRefreshedHint));
+        return;
+      }
       setActionError(
         error instanceof Error && error.message
           ? error.message
@@ -183,10 +242,12 @@ export function TrackingPopoverView({
   async function handleReplySubmit(
     payload: ActivityPopoverComposerSubmitPayload,
   ) {
-    if (!roomTarget?.roomId) return;
+    if (!resolvedRoomTarget?.roomId) return;
+    const destinationRoomId = payload.targetRoomId ?? resolvedRoomTarget.roomId;
+    if (destinationRoomId !== resolvedRoomTarget.roomId) return;
     const { body, mentions } = buildPopoverRoomReplyPayload({
       body: payload.body,
-      hasContextMessage: Boolean(roomTarget.messageId),
+      hasContextMessage: Boolean(resolvedRoomTarget.messageId),
       preferredAgent: targetRoom?.direct_peer,
       room: targetRoom,
     });
@@ -194,13 +255,13 @@ export function TrackingPopoverView({
       attachments: payload.attachments,
       body,
       client,
-      contextMessageIds: roomTarget.messageId
-        ? [roomTarget.messageId]
+      contextMessageIds: resolvedRoomTarget.messageId
+        ? [resolvedRoomTarget.messageId]
         : undefined,
       idempotencyKey: payload.idempotencyKey,
       mentions,
       queryClient,
-      roomId: roomTarget.roomId,
+      roomId: resolvedRoomTarget.roomId,
       tenantId,
     });
     showToast({ message: t(pm.replySentToast), tone: "neutral" });
@@ -251,7 +312,7 @@ export function TrackingPopoverView({
             <button
               className="inline-flex h-7.5 items-center gap-1.5 rounded-lg bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
               data-testid="activity-popover-tracking-complete"
-              disabled={acting !== null}
+              disabled={acting !== null || revisionLoading}
               onClick={() => void runTrackingAction("complete")}
               type="button"
             >
@@ -262,7 +323,7 @@ export function TrackingPopoverView({
             <button
               className="inline-flex h-7.5 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
               data-testid="activity-popover-tracking-reschedule"
-              disabled={acting !== null}
+              disabled={acting !== null || revisionLoading}
               onClick={() => void runTrackingAction("reschedule")}
               type="button"
             >
@@ -312,6 +373,7 @@ export function TrackingPopoverView({
           {actionError ? (
             <p
               className="rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3 py-2 text-xs text-(--app-status-danger-text)"
+              data-testid="activity-popover-tracking-error"
               role="alert"
             >
               {actionError}
@@ -319,7 +381,27 @@ export function TrackingPopoverView({
           ) : null}
         </div>
 
-        {roomTarget ? (
+        {unresolvedThreadTarget && unresolvedThreadHref ? (
+          <div
+            className="flex flex-col gap-2 rounded-xl border border-app-warning/40 bg-(--app-status-warning-surface) px-3.5 py-3 text-xs text-(--app-status-warning-text)"
+            data-testid="activity-popover-tracking-thread-unresolved"
+            role="status"
+          >
+            <p className="leading-5">{t(pm.trackingThreadUnresolvedHint)}</p>
+            <div>
+              <SourceJumpLink
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+                onNavigate={onNavigate}
+                to={unresolvedThreadHref}
+              >
+                <span>{t(pm.openInChat)}</span>
+                <Icon icon={ArrowUpRight01Icon} size={12} />
+              </SourceJumpLink>
+            </div>
+          </div>
+        ) : null}
+
+        {resolvedRoomTarget ? (
           <section
             aria-label={t(pm.conversationContextHeading)}
             className="flex flex-col gap-2"
@@ -336,7 +418,7 @@ export function TrackingPopoverView({
               <PopoverMessageTimeline
                 currentActorId={currentActorId}
                 emptyLabel={t(pm.noRecentMessages)}
-                highlightMessageId={roomTarget.messageId}
+                highlightMessageId={resolvedRoomTarget.messageId}
                 messages={contextMessages.messages}
                 nowMs={nowMs}
                 tenantId={tenantId}
@@ -346,9 +428,9 @@ export function TrackingPopoverView({
         ) : null}
       </div>
 
-      {roomTarget ? (
+      {resolvedRoomTarget ? (
         <ActivityPopoverComposer
-          attachmentRoomId={roomTarget.roomId}
+          attachmentRoomId={resolvedRoomTarget.roomId}
           canSendToRoom
           helperHint={t(pm.composerReplyToChatHint, {
             target: targetRoom
@@ -358,6 +440,7 @@ export function TrackingPopoverView({
           itemKey={itemKey}
           onSubmit={handleReplySubmit}
           placeholder={t(pm.composerPlaceholderChat)}
+          targetRoomId={resolvedRoomTarget.roomId}
         />
       ) : null}
     </div>

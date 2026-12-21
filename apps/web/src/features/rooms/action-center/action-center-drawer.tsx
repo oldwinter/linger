@@ -167,6 +167,9 @@ export function ActionCenterDrawer({
         return;
       }
       if (event.key === "Tab" && dialog) {
+        if (event.defaultPrevented || hasOpenNestedDismissible(dialog)) {
+          return;
+        }
         const focusables = getFocusableElements(dialog);
         if (focusables.length === 0) {
           event.preventDefault();

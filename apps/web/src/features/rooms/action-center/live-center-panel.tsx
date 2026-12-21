@@ -555,14 +555,30 @@ export function LiveCenterPanel({
     }
   }, [mode, onClose, onNavigate]);
 
+  const handleJumpToHref = useCallback(
+    (href: string, external: boolean) => {
+      handleExplicitJump();
+      if (external) {
+        window.open(href, "_blank", "noopener,noreferrer");
+        return;
+      }
+      void navigate(href, {
+        replace: createPath(location) === href,
+        state: createSourceJumpState(),
+      });
+    },
+    [handleExplicitJump, location, navigate],
+  );
+
   const handleJumpToRoom = useCallback(
-    (roomId: string, messageId?: string) => {
+    (roomId: string, messageId?: string, threadRootId?: string) => {
       handleExplicitJump();
       const targetHref = roomMessageHref(
         tenantId,
         roomId,
         messageId,
         roomsById,
+        threadRootId,
       );
       void navigate(targetHref, {
         replace: createPath(location) === targetHref,
@@ -588,14 +604,39 @@ export function LiveCenterPanel({
 
   const handleOpenHandoffConversation = useCallback(
     (roomId: string) => {
-      const hasAttention = model.attentionEntries.some(
-        (entry) =>
-          entry.room.id === roomId ||
-          entry.threads.some((child) => child.room.id === roomId),
-      );
-      if (hasAttention) {
-        handleSelectTarget({ kind: "attention_room", roomId });
-        return;
+      for (const entry of model.attentionEntries) {
+        if (entry.room.id === roomId) {
+          handleSelectTarget({ kind: "attention_room", roomId });
+          return;
+        }
+        const matchedThread = entry.threads.find(
+          (child) => child.room.id === roomId,
+        );
+        if (matchedThread) {
+          handleSelectTarget({
+            kind: "attention_room",
+            roomId: entry.room.id,
+            threadId: matchedThread.room.id,
+          });
+          return;
+        }
+      }
+      for (const entry of model.activeRoomRuns) {
+        if (entry.room.id === roomId) {
+          handleSelectTarget({ kind: "active_room", roomId });
+          return;
+        }
+        const matchedThread = entry.threads.find(
+          (thread) => thread.id === roomId,
+        );
+        if (matchedThread) {
+          handleSelectTarget({
+            kind: "active_room",
+            roomId: entry.room.id,
+            threadId: matchedThread.id,
+          });
+          return;
+        }
       }
       if (roomsById.has(roomId)) {
         handleSelectTarget({ kind: "active_room", roomId });
@@ -604,7 +645,13 @@ export function LiveCenterPanel({
       setHandoffOpen(false);
       handleJumpToRoom(roomId);
     },
-    [handleJumpToRoom, handleSelectTarget, model.attentionEntries, roomsById],
+    [
+      handleJumpToRoom,
+      handleSelectTarget,
+      model.activeRoomRuns,
+      model.attentionEntries,
+      roomsById,
+    ],
   );
 
   const handleActionHomeReviewItem = useCallback(
@@ -759,7 +806,9 @@ export function LiveCenterPanel({
 
   const handleRowKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLButtonElement>, itemId: string) => {
-      if (isImeComposition(event)) return;
+      if (isImeComposition(event) || event.defaultPrevented || selectedTarget) {
+        return;
+      }
       if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
       const idx = visibleRowOrder.indexOf(itemId);
       if (idx < 0) return;
@@ -773,7 +822,7 @@ export function LiveCenterPanel({
         rowRefs.current.get(targetId)?.focus();
       }
     },
-    [visibleRowOrder],
+    [selectedTarget, visibleRowOrder],
   );
 
   const visibleAutomations = useMemo(
@@ -803,6 +852,12 @@ export function LiveCenterPanel({
       seen.add(key);
       ordered.push(candidate);
     };
+    const isCollapsed = (groupId: AgentSidebarGroupId): boolean => {
+      if (groupId === "closed" && filter.status === "closed") return false;
+      if (groupId === "in_progress" && hideInProgressHeader) return false;
+      if (groupId === "needs_you" && hideNeedsYouHeader) return false;
+      return collapsedGroups.has(groupId);
+    };
 
     if (view === "schedule") {
       for (const entry of visibleAutomations) {
@@ -816,7 +871,7 @@ export function LiveCenterPanel({
       return ordered;
     }
 
-    if (view === "all" || view === "needs-you") {
+    if ((view === "all" || view === "needs-you") && !isCollapsed("needs_you")) {
       for (const decision of model.unattachedDecisions) {
         push({ decisionId: decision.decision_id, kind: "decision" });
       }
@@ -842,7 +897,7 @@ export function LiveCenterPanel({
       }
     }
 
-    if (view === "all" || view === "live") {
+    if ((view === "all" || view === "live") && !isCollapsed("in_progress")) {
       const inProgressIds = new Set(
         model.groups.in_progress.map((entry) => entry.id),
       );
@@ -870,19 +925,35 @@ export function LiveCenterPanel({
     }
 
     if (view === "all") {
-      for (const entry of model.groups.waiting) {
-        push({
-          fallbackItem: entry.item,
-          kind: "work_item",
-          workItemId: entry.id,
-        });
+      if (!isCollapsed("waiting")) {
+        for (const entry of model.groups.waiting) {
+          push({
+            fallbackItem: entry.item,
+            kind: "work_item",
+            workItemId: entry.id,
+          });
+        }
       }
-      for (const entry of model.groups.planned) {
-        push({
-          fallbackItem: entry.item,
-          kind: "work_item",
-          workItemId: entry.id,
-        });
+      if (!isCollapsed("planned")) {
+        for (const entry of model.groups.planned) {
+          push({
+            fallbackItem: entry.item,
+            kind: "work_item",
+            workItemId: entry.id,
+          });
+        }
+      }
+      if (hasSnoozedExtras) {
+        for (const decision of model.snoozedDecisions) {
+          push({ decisionId: decision.decision_id, kind: "decision" });
+        }
+        for (const tracking of model.snoozedTrackingItems) {
+          push({
+            item: tracking,
+            kind: "tracking",
+            trackingItemId: tracking.id,
+          });
+        }
       }
       for (const entry of visibleAutomations.slice(0, 6)) {
         push({
@@ -892,17 +963,40 @@ export function LiveCenterPanel({
           routineId: entry.routine.id,
         });
       }
-      for (const entry of model.groups.closed.slice(0, closedLimit)) {
+      if (!isCollapsed("closed")) {
+        for (const entry of model.groups.closed.slice(0, closedLimit)) {
+          push({
+            fallbackItem: entry.item,
+            kind: "work_item",
+            workItemId: entry.id,
+          });
+        }
+      }
+    } else if (view === "needs-you" && hasSnoozedExtras) {
+      for (const decision of model.snoozedDecisions) {
+        push({ decisionId: decision.decision_id, kind: "decision" });
+      }
+      for (const tracking of model.snoozedTrackingItems) {
         push({
-          fallbackItem: entry.item,
-          kind: "work_item",
-          workItemId: entry.id,
+          item: tracking,
+          kind: "tracking",
+          trackingItemId: tracking.id,
         });
       }
     }
 
     return ordered;
-  }, [closedLimit, model, view, visibleAutomations]);
+  }, [
+    closedLimit,
+    collapsedGroups,
+    filter.status,
+    hasSnoozedExtras,
+    hideInProgressHeader,
+    hideNeedsYouHeader,
+    model,
+    view,
+    visibleAutomations,
+  ]);
 
   const automationsCount = useMemo(
     () =>
@@ -1280,6 +1374,7 @@ export function LiveCenterPanel({
       model={model}
       onExplicitJump={handleExplicitJump}
       onInspectDecision={handleInspectDecision}
+      onJumpToHref={handleJumpToHref}
       onJumpToRoom={handleJumpToRoom}
       onOpenFailedRunLogs={handleOpenFailedRunLogs}
       onOpenRoomTerminals={handleOpenRoomTerminals}
@@ -1307,6 +1402,7 @@ export function LiveCenterPanel({
         model={model}
         onExplicitJump={handleExplicitJump}
         onInspectDecision={handleInspectDecision}
+        onJumpToHref={handleJumpToHref}
         onJumpToRoom={handleJumpToRoom}
         onOpenRoomTerminals={handleOpenRoomTerminals}
         onSelectTracking={canFetch ? handleSelectTracking : undefined}

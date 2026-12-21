@@ -32,6 +32,11 @@ import {
 } from "../../chat/use-composer-attachments";
 import {
   activityPopoverAttachmentKey,
+  beginActivityPopoverSubmit,
+  bumpActivityPopoverDraftVersion,
+  clearActivityPopoverDraftIfUnchanged,
+  endActivityPopoverSubmit,
+  type ActivityPopoverDraftTarget,
   useActivityPopoverDraft,
 } from "./activity-popover-drafts";
 import { activityPopoverMessages as pm } from "./activity-popover.messages";
@@ -42,6 +47,7 @@ export interface ActivityPopoverComposerSubmitPayload {
   readonly deliveryMode: TeamHubMessageDeliveryMode;
   readonly idempotencyKey?: string;
   readonly noteOnly: boolean;
+  readonly targetRoomId?: string;
 }
 
 export interface ActivityPopoverComposerProps {
@@ -50,6 +56,7 @@ export interface ActivityPopoverComposerProps {
   readonly disabled?: boolean;
   readonly helperHint?: string;
   readonly itemKey: string;
+  readonly lockDraftTarget?: boolean;
   readonly noteOnlyHelperHint?: string;
   readonly onSubmit: (
     payload: ActivityPopoverComposerSubmitPayload,
@@ -59,13 +66,15 @@ export interface ActivityPopoverComposerProps {
   readonly showDeliveryModeToggle?: boolean;
   readonly showNoteOnlyToggle?: boolean;
   readonly submitLabel?: string;
+  readonly targetRoomId?: string;
 }
 
 /**
  * Orca-style persistent bottom composer for the Activity Popover.
- * Keeps unsent text & staged attachments in memory per itemKey, supports file
- * upload via TeamHub's roomMessageSender, optional Work Item "Note only" toggle,
- * and optional "Queue / Steer" delivery mode toggle for active Room runs.
+ * Keeps unsent text, locked target/mode, and staged attachments in memory per
+ * itemKey, guards submissions across unmount/remount switches, refuses to
+ * silently retarget an existing draft when underlying state changes, and
+ * surfaces explicit conflicts when attachments exist in a Note-only mode.
  */
 export function ActivityPopoverComposer({
   attachmentRoomId,
@@ -73,6 +82,7 @@ export function ActivityPopoverComposer({
   disabled = false,
   helperHint,
   itemKey,
+  lockDraftTarget = true,
   noteOnlyHelperHint,
   onSubmit,
   placeholder,
@@ -80,19 +90,45 @@ export function ActivityPopoverComposer({
   showDeliveryModeToggle = false,
   showNoteOnlyToggle = false,
   submitLabel,
+  targetRoomId,
 }: ActivityPopoverComposerProps) {
   const { t } = useTranslation();
   const runtime = useOptionalTeamHubRuntime();
-  const { clear, draft, update } = useActivityPopoverDraft(itemKey);
-  const [submitting, setSubmitting] = useState(false);
+  const { draft, submitting, update } = useActivityPopoverDraft(itemKey);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
+  const resolvedDefaultRoomId = targetRoomId ?? attachmentRoomId;
+  const lockedTarget = lockDraftTarget ? draft.lockedTarget : undefined;
+
+  // If the user started typing while forced into Note only (e.g. before
+  // origin_room_id loaded), preserve Note only even after canSendToRoom flips
+  // to true until the user explicitly toggles the switch.
   const effectiveNoteOnly = showNoteOnlyToggle
-    ? !canSendToRoom || draft.noteOnly
+    ? lockedTarget?.mode === "note"
+      ? true
+      : lockedTarget?.mode === "room"
+        ? false
+        : !canSendToRoom || draft.noteOnly
     : false;
+
+  const hasRoomTargetChanged = Boolean(
+    lockDraftTarget &&
+    !effectiveNoteOnly &&
+    lockedTarget?.mode === "room" &&
+    lockedTarget.roomId &&
+    lockedTarget.roomId !== resolvedDefaultRoomId,
+  );
+
+  const effectiveTargetRoomId = effectiveNoteOnly
+    ? undefined
+    : hasRoomTargetChanged
+      ? lockedTarget?.roomId
+      : resolvedDefaultRoomId;
+
   const attachmentEnabled = Boolean(
     !effectiveNoteOnly &&
+    !hasRoomTargetChanged &&
     canSendToRoom &&
     attachmentRoomId &&
     runtime?.client &&
@@ -107,14 +143,14 @@ export function ActivityPopoverComposer({
   const attachments = useComposerAttachments({
     attachmentDraftKey: activityPopoverAttachmentKey(itemKey),
     attachmentEnabled,
-    disabled,
+    disabled: disabled || hasRoomTargetChanged,
     onCancelAttachment:
-      sender && attachmentRoomId
+      sender && effectiveTargetRoomId
         ? ({ attachmentClientId, idempotencyKey }) =>
             sender.cancelAttachment({
               attachmentClientId,
               idempotencyKey,
-              roomId: attachmentRoomId,
+              roomId: effectiveTargetRoomId,
             })
         : undefined,
     onStageAttachment:
@@ -132,9 +168,39 @@ export function ActivityPopoverComposer({
     voiceModeEntered: false,
   });
 
+  const hasDraftContent =
+    draft.text.trim().length > 0 || attachments.selectedFiles.length > 0;
+
+  // Track attachment mutations so draft version advances whenever files are
+  // added or removed, preventing a late submission callback from wiping newly
+  // attached files.
+  const prevAttachmentSigRef = useRef<string | null>(null);
+  const currentAttachmentSig = attachments.selectedFiles
+    .map((file) => `${file.clientId}:${file.status}`)
+    .join("|");
   useEffect(() => {
+    if (
+      prevAttachmentSigRef.current !== null &&
+      prevAttachmentSigRef.current !== currentAttachmentSig
+    ) {
+      bumpActivityPopoverDraftVersion(itemKey);
+    }
+    prevAttachmentSigRef.current = currentAttachmentSig;
+  }, [currentAttachmentSig, itemKey]);
+
+  // Reset attachment signature tracking when switching items so switching items
+  // doesn't falsely bump the newly selected item's draft version.
+  useEffect(() => {
+    prevAttachmentSigRef.current = null;
     setSubmitError(null);
   }, [itemKey]);
+
+  // Clear stale target lock once the user empties both text and attachments.
+  useEffect(() => {
+    if (!hasDraftContent && draft.lockedTarget !== undefined) {
+      update({ lockedTarget: undefined });
+    }
+  }, [draft.lockedTarget, hasDraftContent, update]);
 
   const resizeTextarea = useCallback(() => {
     const el = textareaRef.current;
@@ -147,21 +213,100 @@ export function ActivityPopoverComposer({
     resizeTextarea();
   }, [draft.text, itemKey, resizeTextarea]);
 
+  const buildCurrentTargetLock = useCallback(
+    (noteOnly: boolean): ActivityPopoverDraftTarget | undefined => {
+      if (!lockDraftTarget) return undefined;
+      if (noteOnly) return { mode: "note" };
+      return resolvedDefaultRoomId
+        ? { mode: "room", roomId: resolvedDefaultRoomId }
+        : { mode: "note" };
+    },
+    [lockDraftTarget, resolvedDefaultRoomId],
+  );
+
+  const handleTextChange = (nextText: string) => {
+    const nextHasContent =
+      nextText.trim().length > 0 || attachments.selectedFiles.length > 0;
+    const nextLockedTarget = !nextHasContent
+      ? undefined
+      : (draft.lockedTarget ?? buildCurrentTargetLock(effectiveNoteOnly));
+    update({
+      lockedTarget: nextLockedTarget,
+      ...(effectiveNoteOnly && !draft.noteOnly && nextHasContent
+        ? { noteOnly: true }
+        : {}),
+      text: nextText,
+    });
+  };
+
+  const handleToggleNoteOnly = () => {
+    const nextNoteOnly = !effectiveNoteOnly;
+    update({
+      lockedTarget: hasDraftContent
+        ? buildCurrentTargetLock(nextNoteOnly)
+        : undefined,
+      noteOnly: nextNoteOnly,
+    });
+  };
+
+  const handleConfirmSwitchToCurrentChat = () => {
+    if (!resolvedDefaultRoomId) return;
+    // Remove attachments that were staged for a different room so they cannot
+    // fail or leak across rooms.
+    if (attachments.selectedFiles.length > 0) {
+      for (const file of [...attachments.selectedFiles]) {
+        attachments.removeAttachment(file);
+      }
+    }
+    update({
+      lockedTarget: { mode: "room", roomId: resolvedDefaultRoomId },
+      noteOnly: false,
+    });
+  };
+
+  const handleConfirmSaveAsNote = () => {
+    update({
+      lockedTarget: { mode: "note" },
+      noteOnly: true,
+    });
+  };
+
+  const handleRemoveAllAttachments = () => {
+    for (const file of [...attachments.selectedFiles]) {
+      attachments.removeAttachment(file);
+    }
+    attachments.setAttachmentError(null);
+  };
+
+  const addFilesWithLock = (files: File[]) => {
+    if (!attachmentEnabled || files.length === 0) return;
+    if (!draft.lockedTarget) {
+      update({ lockedTarget: buildCurrentTargetLock(false) });
+    }
+    attachments.addFiles(files);
+  };
+
   const hasUploadingAttachment = attachments.selectedFiles.some(
     (file) => file.status === "uploading",
   );
   const hasFailedAttachment = attachments.selectedFiles.some(
     (file) => file.status === "failed",
   );
-  const readyAttachments = effectiveNoteOnly
-    ? []
-    : attachments.selectedFiles
-        .filter((file) => file.status === "ready")
-        .map((file) => ({ clientId: file.clientId, file: file.file }));
+  const hasUnsupportedAttachments =
+    attachments.selectedFiles.length > 0 &&
+    (effectiveNoteOnly || !canSendToRoom || !attachmentRoomId);
+  const readyAttachments =
+    effectiveNoteOnly || hasUnsupportedAttachments
+      ? []
+      : attachments.selectedFiles
+          .filter((file) => file.status === "ready")
+          .map((file) => ({ clientId: file.clientId, file: file.file }));
 
   const canSubmit =
     !disabled &&
     !submitting &&
+    !hasRoomTargetChanged &&
+    !hasUnsupportedAttachments &&
     !hasUploadingAttachment &&
     !hasFailedAttachment &&
     (draft.text.trim().length > 0 || readyAttachments.length > 0);
@@ -174,18 +319,36 @@ export function ActivityPopoverComposer({
   async function handleFormSubmit(event?: FormEvent<HTMLFormElement>) {
     event?.preventDefault();
     if (!canSubmit) return;
-    setSubmitting(true);
+    if (!beginActivityPopoverSubmit(itemKey)) return;
+
+    const submittedVersion = draft.version;
+    const submittedAttachmentIds = new Set(
+      attachments.selectedFiles.map((file) => file.clientId),
+    );
+    const submittedBody = draft.text.trim();
+    const submittedDeliveryMode = draft.deliveryMode;
+    const submittedNoteOnly = effectiveNoteOnly;
+    const submittedTargetRoomId = effectiveTargetRoomId;
+    const submittedIdempotencyKey = attachments.attachmentIntentKeyRef.current;
+
     setSubmitError(null);
     try {
       await onSubmit({
         attachments: readyAttachments,
-        body: draft.text.trim(),
-        deliveryMode: draft.deliveryMode,
-        idempotencyKey: attachments.attachmentIntentKeyRef.current,
-        noteOnly: effectiveNoteOnly,
+        body: submittedBody,
+        deliveryMode: submittedDeliveryMode,
+        idempotencyKey: submittedIdempotencyKey,
+        noteOnly: submittedNoteOnly,
+        targetRoomId: submittedTargetRoomId,
       });
-      clear();
-      attachments.setAttachmentError(null);
+      const cleared = clearActivityPopoverDraftIfUnchanged(
+        itemKey,
+        submittedVersion,
+        submittedAttachmentIds,
+      );
+      if (cleared) {
+        attachments.setAttachmentError(null);
+      }
     } catch (error) {
       setSubmitError(
         error instanceof Error && error.message
@@ -193,7 +356,7 @@ export function ActivityPopoverComposer({
           : t(pm.sendFailed),
       );
     } finally {
-      setSubmitting(false);
+      endActivityPopoverSubmit(itemKey);
     }
   }
 
@@ -202,7 +365,7 @@ export function ActivityPopoverComposer({
     const pasted = filesFromClipboard(event.clipboardData);
     if (pasted.length > 0) {
       event.preventDefault();
-      attachments.addFiles(pasted);
+      addFilesWithLock(pasted);
     }
   }
 
@@ -272,7 +435,7 @@ export function ActivityPopoverComposer({
                 )}
                 data-testid="activity-popover-note-only-toggle"
                 disabled={!canSendToRoom || submitting}
-                onClick={() => update({ noteOnly: !draft.noteOnly })}
+                onClick={handleToggleNoteOnly}
                 role="switch"
                 type="button"
               >
@@ -292,7 +455,60 @@ export function ActivityPopoverComposer({
         </div>
       ) : null}
 
-      {!effectiveNoteOnly && attachments.selectedFiles.length > 0 ? (
+      {hasRoomTargetChanged ? (
+        <div
+          className="mb-2 flex flex-col gap-2 rounded-lg border border-app-warning/40 bg-(--app-status-warning-surface) px-2.5 py-2 text-xs text-(--app-status-warning-text)"
+          data-testid="activity-popover-target-changed-banner"
+          role="alert"
+        >
+          <p className="leading-4">{t(pm.draftTargetChangedHint)}</p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {resolvedDefaultRoomId && canSendToRoom ? (
+              <button
+                className="inline-flex h-6 items-center rounded-md bg-foreground px-2 text-[11px] font-medium text-background transition-opacity hover:opacity-90"
+                data-testid="activity-popover-confirm-retarget-chat"
+                onClick={handleConfirmSwitchToCurrentChat}
+                type="button"
+              >
+                {t(pm.draftSwitchToCurrentChat)}
+              </button>
+            ) : null}
+            {showNoteOnlyToggle ? (
+              <button
+                className="inline-flex h-6 items-center rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-accent"
+                data-testid="activity-popover-confirm-retarget-note"
+                onClick={handleConfirmSaveAsNote}
+                type="button"
+              >
+                {t(pm.draftSaveAsNoteInstead)}
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {hasUnsupportedAttachments ? (
+        <div
+          className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-app-warning/40 bg-(--app-status-warning-surface) px-2.5 py-1.5 text-xs text-(--app-status-warning-text)"
+          data-testid="activity-popover-attachment-conflict"
+          role="alert"
+        >
+          <span className="min-w-0 flex-1 leading-4">
+            {t(pm.attachmentsUnsupportedInNoteMode)}
+          </span>
+          <button
+            className="inline-flex h-6 shrink-0 items-center rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-accent"
+            data-testid="activity-popover-remove-all-attachments"
+            data-voice-risk="never"
+            onClick={handleRemoveAllAttachments}
+            type="button"
+          >
+            {t(pm.removeAllAttachments)}
+          </button>
+        </div>
+      ) : null}
+
+      {attachments.selectedFiles.length > 0 ? (
         <div
           className="mb-2 flex flex-wrap gap-1.5"
           data-testid="activity-popover-attachments"
@@ -301,7 +517,7 @@ export function ActivityPopoverComposer({
             <div
               className={cn(
                 "inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px]",
-                file.status === "failed"
+                file.status === "failed" || hasUnsupportedAttachments
                   ? "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
                   : "border-border bg-app-surface-soft text-foreground",
               )}
@@ -320,7 +536,7 @@ export function ActivityPopoverComposer({
                     : t(pm.uploadingAttachment)}
                 </span>
               ) : null}
-              {file.status === "failed" ? (
+              {file.status === "failed" && !hasUnsupportedAttachments ? (
                 <button
                   className="inline-flex items-center gap-0.5 font-medium underline"
                   onClick={() => attachments.retryAttachment(file)}
@@ -360,7 +576,12 @@ export function ActivityPopoverComposer({
               aria-hidden="true"
               className="hidden"
               multiple
-              onChange={attachments.handleFiles}
+              onChange={(event) => {
+                if (!draft.lockedTarget && event.target.files?.length) {
+                  update({ lockedTarget: buildCurrentTargetLock(false) });
+                }
+                attachments.handleFiles(event);
+              }}
               ref={attachments.fileInputRef}
               tabIndex={-1}
               type="file"
@@ -384,7 +605,7 @@ export function ActivityPopoverComposer({
           className="max-h-36 min-h-[28px] min-w-0 flex-1 resize-none bg-transparent py-1 text-[13px] leading-5 text-foreground placeholder:text-app-placeholder focus:outline-none"
           data-testid="activity-popover-input"
           disabled={disabled || submitting}
-          onChange={(event) => update({ text: event.target.value })}
+          onChange={(event) => handleTextChange(event.target.value)}
           onKeyDown={(event) => {
             if (isImeComposition(event)) return;
             if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {

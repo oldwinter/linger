@@ -186,14 +186,13 @@ export function WorkItemPopoverView({
   const taskRunning = item ? isManagedTaskRunning(item) : false;
 
   const isRunningManagedTask = Boolean(
-    item &&
-    item.kind === "task" &&
-    item.task_execution?.status === "running" &&
-    item.work_room_id,
+    item && item.kind === "task" && isManagedTaskRunning(item),
   );
+  // While a managed task is running, strictly route replies to its work_room_id
+  // and never fall back to origin_room_id if work_room_id has not loaded yet.
   const wakeRoomId = item
     ? isRunningManagedTask
-      ? item.work_room_id
+      ? item.work_room_id || undefined
       : (item.origin_room_id ?? item.work_room_id)
     : undefined;
   const wakeRoom = wakeRoomId ? roomsById.get(wakeRoomId) : undefined;
@@ -417,13 +416,30 @@ export function WorkItemPopoverView({
     }
   }
 
+  async function handleStopManagedTask() {
+    if (!item || stoppingTask) return;
+    setActionError(null);
+    setStoppingTask(true);
+    try {
+      await cancelTask(item.id);
+    } catch (err) {
+      setActionError(
+        err instanceof Error && err.message
+          ? err.message
+          : t(sm.mutationFailed),
+      );
+    } finally {
+      setStoppingTask(false);
+    }
+  }
+
   async function handleComposerSubmit(
     payload: ActivityPopoverComposerSubmitPayload,
   ) {
     if (!item) return;
     setActionError(null);
 
-    if (payload.noteOnly || !wakeRoomId) {
+    if (payload.noteOnly) {
       await createComment.mutateAsync({
         body: payload.body,
         idempotencyKey: createTeamHubIdempotencyKey(),
@@ -437,10 +453,26 @@ export function WorkItemPopoverView({
       return;
     }
 
+    const destinationRoomId = payload.targetRoomId ?? wakeRoomId;
+    if (!destinationRoomId) {
+      await createComment.mutateAsync({
+        body: payload.body,
+        idempotencyKey: createTeamHubIdempotencyKey(),
+      });
+      await Promise.all([
+        timelineQuery.refetch(),
+        queryClient.invalidateQueries({
+          queryKey: ["teamhub", tenantId, "work-items"],
+        }),
+      ]);
+      return;
+    }
+
+    const destinationRoom = roomsById.get(destinationRoomId) ?? wakeRoom;
+    const targetsOriginRoom =
+      !isRunningManagedTask && destinationRoomId === item.origin_room_id;
     const contextMessageIds =
-      !isRunningManagedTask &&
-      wakeRoomId === item.origin_room_id &&
-      item.origin_message_id
+      targetsOriginRoom && item.origin_message_id
         ? [item.origin_message_id]
         : undefined;
 
@@ -448,8 +480,8 @@ export function WorkItemPopoverView({
       body: payload.body,
       hasContextMessage: Boolean(contextMessageIds?.length),
       preferredAgent: primaryAssignee,
-      room: wakeRoom,
-      workItemNumber: isRunningManagedTask ? undefined : item.number,
+      room: destinationRoom,
+      workItemNumber: targetsOriginRoom ? item.number : undefined,
     });
 
     await sendPopoverRoomMessage({
@@ -460,7 +492,7 @@ export function WorkItemPopoverView({
       idempotencyKey: payload.idempotencyKey,
       mentions,
       queryClient,
-      roomId: wakeRoomId,
+      roomId: destinationRoomId,
       tenantId,
     });
 
@@ -606,6 +638,7 @@ export function WorkItemPopoverView({
                 currentActorId={currentActorId}
                 decision={decision}
                 key={decision.decision_id}
+                onRefreshed={() => void roomMessages.refetch()}
                 onResolved={onDecisionSubmitted}
                 tenantId={tenantId}
               />
@@ -763,12 +796,7 @@ export function WorkItemPopoverView({
                   aria-label={t(sm.stopRun)}
                   className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2 text-xs font-medium text-(--app-status-danger-text) transition-colors hover:bg-(--app-status-danger-surface) disabled:opacity-50"
                   disabled={stoppingTask}
-                  onClick={() => {
-                    setStoppingTask(true);
-                    void cancelTask(item.id).finally(() =>
-                      setStoppingTask(false),
-                    );
-                  }}
+                  onClick={() => void handleStopManagedTask()}
                   type="button"
                 >
                   <Icon icon={StopIcon} size={12} />
@@ -941,7 +969,9 @@ export function WorkItemPopoverView({
         canSendToRoom={Boolean(wakeRoomId)}
         helperHint={
           isRunningManagedTask
-            ? t(pm.composerWakeRunningTaskHint)
+            ? wakeRoomId
+              ? t(pm.composerWakeRunningTaskHint)
+              : t(pm.runningTaskRoomLoading)
             : wakeRoomId
               ? t(pm.composerReplyToChatHint, { target: wakeRoomLabel })
               : t(pm.composerNoteOnlyHint)
@@ -952,6 +982,7 @@ export function WorkItemPopoverView({
         placeholder={t(pm.composerPlaceholderChat)}
         placeholderNoteOnly={t(pm.composerPlaceholderNote)}
         showNoteOnlyToggle
+        targetRoomId={wakeRoomId}
       />
     </div>
   );

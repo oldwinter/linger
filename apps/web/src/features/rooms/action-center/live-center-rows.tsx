@@ -27,6 +27,7 @@ import {
   ExternalLinkChips,
   formatWakeSource,
 } from "@/features/work-items/work-item-external-links";
+import { isManagedTaskRunning } from "@/features/work-items/work-item-transitions";
 import { workItemsMessages as wm } from "@/features/work-items/work-items.messages";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -394,6 +395,7 @@ export function LiveCenterWorkItemRow({
     </span>
   ) : null;
 
+  const isTaskRunning = isManagedTaskRunning(item);
   const hasQuickActions =
     canResume ||
     (!isClosed && Boolean(onDoneItem)) ||
@@ -670,8 +672,11 @@ export function LiveCenterWorkItemRow({
                 <button
                   aria-label={t(tm.rowActionDone)}
                   className={LIVE_CENTER_HOVER_ICON_BTN}
-                  disabled={pending}
-                  onClick={onDoneItem}
+                  disabled={pending || isTaskRunning}
+                  onClick={() => {
+                    if (isTaskRunning) return;
+                    onDoneItem();
+                  }}
                   title={t(tm.rowActionDone)}
                   type="button"
                 >
@@ -692,8 +697,11 @@ export function LiveCenterWorkItemRow({
                   aria-label={t(tm.rowActionClose)}
                   className={LIVE_CENTER_HOVER_ICON_BTN}
                   data-voice-close="true"
-                  disabled={pending}
-                  onClick={onCloseItem}
+                  disabled={pending || isTaskRunning}
+                  onClick={() => {
+                    if (isTaskRunning) return;
+                    onCloseItem();
+                  }}
                   title={t(tm.rowActionClose)}
                   type="button"
                 >
@@ -1203,6 +1211,12 @@ export function LiveCenterActiveRoomRow({
                   {onSelectRoom ? (
                     <button
                       className="flex min-w-0 flex-wrap items-center gap-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      onAuxClick={(event) => {
+                        if (event.button === 1 && onJumpToRoom) {
+                          event.preventDefault();
+                          onJumpToRoom(thread.id);
+                        }
+                      }}
                       onClick={(event) => {
                         if (isExplicitJumpClick(event) && onJumpToRoom) {
                           event.preventDefault();
@@ -1479,6 +1493,12 @@ export function LiveCenterAttentionRoomRow({
                   {onSelectAttention ? (
                     <button
                       className="flex min-w-0 flex-wrap items-center gap-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      onAuxClick={(event) => {
+                        if (event.button === 1 && onJumpToRoom) {
+                          event.preventDefault();
+                          onJumpToRoom(child.room.id);
+                        }
+                      }}
                       onClick={(event) => {
                         if (isExplicitJumpClick(event) && onJumpToRoom) {
                           event.preventDefault();
@@ -1918,6 +1938,7 @@ export function LiveCenterDueTrackingRow({
   hasDraft = false,
   item,
   locale,
+  onJumpToHref,
   onNavigate,
   onSelectTracking,
   onSnooze,
@@ -1930,6 +1951,7 @@ export function LiveCenterDueTrackingRow({
   hasDraft?: boolean;
   item: TeamHubNeedsYouTrackingItem;
   locale: string;
+  onJumpToHref?: (href: string, external: boolean) => void;
   onNavigate?: () => void;
   onSelectTracking?: (item: TeamHubNeedsYouTrackingItem) => void;
   onSnooze?: (preset: SnoozePresetId) => Promise<void>;
@@ -2010,7 +2032,20 @@ export function LiveCenterDueTrackingRow({
       {onSelectTracking ? (
         <button
           className="min-w-0 flex-1 rounded-md text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          onClick={() => onSelectTracking(item)}
+          onAuxClick={(event) => {
+            if (event.button === 1 && sourceLink && onJumpToHref) {
+              event.preventDefault();
+              onJumpToHref(sourceLink.href, sourceLink.external);
+            }
+          }}
+          onClick={(event) => {
+            if (isExplicitJumpClick(event) && sourceLink && onJumpToHref) {
+              event.preventDefault();
+              onJumpToHref(sourceLink.href, sourceLink.external);
+              return;
+            }
+            onSelectTracking(item);
+          }}
           type="button"
         >
           {trackingBody}

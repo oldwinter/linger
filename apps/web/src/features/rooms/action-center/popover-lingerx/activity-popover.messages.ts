@@ -3,6 +3,10 @@ import { defineMessages } from "@/i18n/messages";
 export const activityPopoverMessages = defineMessages("activityPopover", {
   assistantFallback: "Assistant",
   attachFile: "Attach file",
+  attachmentsUnsupportedInNoteMode:
+    "Attachments cannot be saved in Note only mode. Remove attachments or switch back to chat.",
+  attentionThreadUnavailable:
+    "This thread is no longer available. Your draft is kept safely and will not be sent to the parent chat.",
   automationActive: "Active",
   automationEditRule: "Edit rule",
   automationKindListener: "App listener",
@@ -10,13 +14,15 @@ export const activityPopoverMessages = defineMessages("activityPopover", {
   automationPaused: "Paused",
   automationRecentRuns: "Recent runs",
   automationRuleLabel: "Rule & instructions",
+  automationRunErrorSimple:
+    "This run could not finish. Try running it again or ask in chat.",
   automationRunNow: "Run now",
   automationRunQueued: "Automation run queued.",
   automationTriggerLabel: "Trigger",
   cancelRun: "Cancel",
   closePanel: "Close panel",
   composerNoteOnlyHint:
-    "Saves a private note on this item without waking the assistant.",
+    "Adds a note to this item's record without waking the assistant.",
   composerNoteOnlyLabel: "Note only",
   composerPlaceholderChat: "Reply to continue in chat…",
   composerPlaceholderDecision: "Ask a follow-up question in chat…",
@@ -30,13 +36,20 @@ export const activityPopoverMessages = defineMessages("activityPopover", {
   composerWakeRunningTaskHint:
     "Sends directly to the active task and wakes the assistant.",
   conversationContextHeading: "Recent conversation",
+  conversationSubtitle: "Recent conversation",
   deliveryModeQueue: "Queue",
   deliveryModeSteer: "Steer now",
   deliveryModeTooltip:
     "Choose whether this message waits in queue or steers the running assistant now.",
   dismissAction: "Dismiss",
   draftBadge: "Draft",
+  draftSaveAsNoteInstead: "Save as note instead",
   draftSavedToast: "Draft saved",
+  draftSwitchToCurrentChat: "Switch to current chat",
+  draftTargetChangedHint:
+    "The destination for this draft has changed since you started typing. Confirm where to send before continuing.",
+  failedAlreadyResumedHint:
+    "This run is already active or has already been resumed.",
   failedNonResumableHint:
     "This run cannot resume automatically. Send a follow-up below or open the chat to continue.",
   failedResumeSuccess: "Retrying run…",
@@ -45,6 +58,7 @@ export const activityPopoverMessages = defineMessages("activityPopover", {
   failedSummarySimple:
     "The assistant hit a temporary interruption before finishing.",
   failedViewLogs: "View logs",
+  hideLiveProgress: "Hide live progress",
   itemNotFound: "This item is no longer available.",
   liveTrajectoryHeading: "Live progress",
   markAsRead: "Mark read",
@@ -59,25 +73,37 @@ export const activityPopoverMessages = defineMessages("activityPopover", {
   openInChatShortcut: "Open in chat ({shortcut})",
   openSource: "Open source",
   previousItem: "Previous item",
+  removeAllAttachments: "Remove attachments",
   removeAttachment: "Remove {name}",
   replySentToast: "Reply sent",
   retryUpload: "Retry",
   runningChatSubtitle: "Working in conversation",
+  runningTaskRoomLoading: "Connecting to the active task conversation…",
+  runningTaskRoomUnavailable:
+    "This task conversation is not available right now. Open the original chat to continue.",
   runningTaskSubtitle: "Background task",
   sendFailed: "Could not send message. Please try again.",
   showLiveProgress: "Show live progress",
-  hideLiveProgress: "Hide live progress",
   suggestionBadge: "Suggested next",
   suggestionDismissed: "Suggestion dismissed.",
+  suggestionNoteRetryHint:
+    "The task has already started, but your extra instructions could not be added. Retry to post your note without starting a duplicate task.",
   suggestionPromoted: "Started task from suggestion.",
   suggestionReadOnlyHint:
     "Only the assistant owner can start or dismiss this suggestion.",
+  suggestionRetryNoteButton: "Retry note",
   suggestionStart: "Start",
   suggestionStarting: "Starting…",
   timelineHeading: "Timeline & updates",
   trackingActionFailed: "Could not update this follow-up item.",
+  trackingConflictRefreshedHint:
+    "This follow-up changed elsewhere. We refreshed it—please try again.",
   trackingDueAt: "Due {time}",
   trackingHeading: "Follow-up",
+  trackingRevisionMissingHint:
+    "Latest follow-up state is unavailable right now. Refresh or snooze instead.",
+  trackingThreadUnresolvedHint:
+    "This follow-up belongs to a thread that cannot be opened directly here. Use Open in chat to reply in that thread.",
   unreadMentionsTitle: "Unread mentions",
   uploadingAttachment: "Uploading…",
 });

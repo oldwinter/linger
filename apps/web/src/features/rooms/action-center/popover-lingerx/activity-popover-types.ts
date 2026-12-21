@@ -86,14 +86,87 @@ export function isExplicitJumpClick(event: {
   return Boolean(event.metaKey || event.ctrlKey || event.button === 1);
 }
 
-export interface TrackingRoomTarget {
+export type TrackingRoomTarget =
+  | {
+      readonly kind: "resolved";
+      readonly messageId?: string;
+      readonly roomId: string;
+      readonly threadRootId?: string;
+    }
+  | {
+      readonly kind: "unresolved_thread";
+      readonly messageId?: string;
+      readonly parentRoomId: string;
+      readonly threadRootId: string;
+    };
+
+function resolveRoomWithOptionalThread({
+  messageId,
+  roomId,
+  roomsById,
+  threadParam,
+}: {
   readonly messageId?: string;
   readonly roomId: string;
+  readonly roomsById?: ReadonlyMap<string, TeamHubRoomListItem>;
+  readonly threadParam?: string;
+}): TrackingRoomTarget {
+  const decodedMessageId = messageId
+    ? safeDecodeURIComponent(messageId)
+    : undefined;
+  const decodedThread = threadParam?.trim()
+    ? safeDecodeURIComponent(threadParam.trim())
+    : undefined;
+
+  if (!decodedThread) {
+    return {
+      kind: "resolved",
+      messageId: decodedMessageId,
+      roomId,
+    };
+  }
+
+  // Strictly resolve the unique thread Room matching `?thread=<rootOrThreadId>`.
+  // Never guess or fall back to the parent Room when a thread cannot be uniquely
+  // located, so quick replies cannot be misrouted into the parent conversation.
+  const matches: TeamHubRoomListItem[] = [];
+  if (roomsById) {
+    for (const candidate of roomsById.values()) {
+      if (candidate.kind !== "thread") continue;
+      const matchesRoot =
+        candidate.parent_room_id === roomId &&
+        candidate.root_message_id === decodedThread;
+      const matchesThreadRoomId =
+        candidate.id === decodedThread &&
+        (!candidate.parent_room_id || candidate.parent_room_id === roomId);
+      if (matchesRoot || matchesThreadRoomId) {
+        matches.push(candidate);
+      }
+    }
+  }
+
+  if (matches.length === 1 && matches[0]) {
+    return {
+      kind: "resolved",
+      messageId: decodedMessageId,
+      roomId: matches[0].id,
+      threadRootId: matches[0].root_message_id ?? decodedThread,
+    };
+  }
+
+  return {
+    kind: "unresolved_thread",
+    messageId: decodedMessageId,
+    parentRoomId: roomId,
+    threadRootId: decodedThread,
+  };
 }
 
 /**
- * Extracts a Room target when a due follow-up item originates from a chat
- * conversation so the popover can render surrounding context and quick replies.
+ * Extracts a Room (or uniquely resolved Thread Room) target when a due
+ * follow-up item originates from a chat conversation. Preserves `?thread=...`
+ * semantics and refuses to fall back to a parent Room when the thread target
+ * cannot be uniquely resolved.
  */
 export function resolveTrackingRoomTarget(
   sourceRef: string | undefined,
@@ -117,10 +190,13 @@ export function resolveTrackingRoomTarget(
       query?.get("msg") ||
       query?.get("m") ||
       undefined;
-    return {
-      messageId: messageId ? safeDecodeURIComponent(messageId) : undefined,
+    const threadParam = query?.get("thread") ?? undefined;
+    return resolveRoomWithOptionalThread({
+      messageId,
       roomId,
-    };
+      roomsById,
+      threadParam,
+    });
   }
 
   const shortRoomMatch =
@@ -136,11 +212,38 @@ export function resolveTrackingRoomTarget(
       shortRoomMatch[2] ||
       query?.get("message") ||
       query?.get("msg") ||
+      query?.get("m") ||
       undefined;
-    return {
-      messageId: messageId ? safeDecodeURIComponent(messageId) : undefined,
+    const threadParam = query?.get("thread") ?? undefined;
+    return resolveRoomWithOptionalThread({
+      messageId,
       roomId,
-    };
+      roomsById,
+      threadParam,
+    });
+  }
+
+  const internalRoomPathMatch =
+    /^\/t\/[^/?#]+\/rooms\/([^/?#]+)(?:\/chat)?(?:\?([^#]*))?(?:#(.*))?$/i.exec(
+      raw,
+    );
+  if (internalRoomPathMatch?.[1]) {
+    const roomId = safeDecodeURIComponent(internalRoomPathMatch[1]);
+    const query = internalRoomPathMatch[2]
+      ? new URLSearchParams(internalRoomPathMatch[2])
+      : null;
+    const messageId =
+      query?.get("message") ||
+      query?.get("msg") ||
+      query?.get("m") ||
+      undefined;
+    const threadParam = query?.get("thread") ?? undefined;
+    return resolveRoomWithOptionalThread({
+      messageId,
+      roomId,
+      roomsById,
+      threadParam,
+    });
   }
 
   const slashMatch = /^([^/?#]+)\/([^/?#]+)$/.exec(raw);
@@ -151,7 +254,7 @@ export function resolveTrackingRoomTarget(
       roomsById?.has(first) ||
       (/^room[_-]/i.test(first) && /^(?:msg|message)[_-]/i.test(second))
     ) {
-      return { messageId: second, roomId: first };
+      return { kind: "resolved", messageId: second, roomId: first };
     }
   }
 

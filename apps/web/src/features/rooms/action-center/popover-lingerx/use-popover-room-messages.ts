@@ -17,6 +17,7 @@ import type {
 
 import { roomMessageSender } from "../../chat/room-message-sender";
 import {
+  roomMessagesQueryKey,
   tenantRoomActivityQueryKey,
   tenantRoomsQueryKey,
 } from "../../room-queries";
@@ -69,7 +70,10 @@ export function usePopoverRoomMessages({
     runtime &&
     typeof runtime.client.api?.GET === "function",
   );
-  const queryKey = popoverRoomMessagesQueryKey(tenantId, roomId ?? "", limit);
+  const queryKey = useMemo(
+    () => popoverRoomMessagesQueryKey(tenantId, roomId ?? "", limit),
+    [limit, roomId, tenantId],
+  );
 
   const query = useQuery({
     enabled: canQuery,
@@ -98,9 +102,12 @@ export function usePopoverRoomMessages({
     staleTime: 1_500,
   });
 
+  const subscribeSignals = runtime?.events?.subscribeSignals;
+
   useEffect(() => {
-    if (!canQuery || !runtime?.events?.subscribeSignals || !roomId) return;
-    return runtime.events.subscribeSignals((signal) => {
+    if (!canQuery || !subscribeSignals || !roomId) return;
+    const stableQueryKey = popoverRoomMessagesQueryKey(tenantId, roomId, limit);
+    return subscribeSignals((signal) => {
       const matchesRoom =
         signal.type === "stream.resync" ||
         (signal.type === "room.event" && signal.event.room_id === roomId) ||
@@ -112,11 +119,11 @@ export function usePopoverRoomMessages({
               (!signal.hint.id || signal.hint.id === roomId))));
       if (!matchesRoom) return;
       void queryClient.invalidateQueries({
-        queryKey,
+        queryKey: stableQueryKey,
         refetchType: "active",
       });
     });
-  }, [canQuery, queryClient, queryKey, roomId, runtime]);
+  }, [canQuery, limit, queryClient, roomId, subscribeSignals, tenantId]);
 
   const messages = useMemo(() => {
     const raw = query.data ?? [];
@@ -240,7 +247,7 @@ export async function sendPopoverRoomMessage({
       queryKey: ["teamhub", tenantId, "activity-popover-room-messages", roomId],
     }),
     queryClient.invalidateQueries({
-      queryKey: ["teamhub", tenantId, "rooms", roomId, "messages"],
+      queryKey: roomMessagesQueryKey(tenantId, roomId),
     }),
     queryClient.invalidateQueries({
       queryKey: tenantRoomsQueryKey(tenantId),

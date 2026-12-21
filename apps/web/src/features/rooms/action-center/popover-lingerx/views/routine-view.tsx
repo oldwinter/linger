@@ -11,7 +11,7 @@ import {
   StopIcon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -39,6 +39,7 @@ import { cn } from "@/lib/cn";
 
 import { connectedAppDisplayName } from "../../../cards/connected-app-names";
 import { MessageMarkdown } from "../../../chat/message-markdown";
+import { useInterfaceMode } from "../../../interface-mode/workspace-context";
 import {
   invalidateRoutineQueries,
   routineRunsQueryKey,
@@ -65,6 +66,13 @@ import {
   ActivityPopoverComposer,
   type ActivityPopoverComposerSubmitPayload,
 } from "../activity-popover-composer";
+import {
+  beginActivityPopoverSubmit,
+  clearActivityPopoverDraftIfUnchanged,
+  endActivityPopoverSubmit,
+  getActivityPopoverDraft,
+  useActivityPopoverDraft,
+} from "../activity-popover-drafts";
 import type { PopoverSuggestionTarget } from "../activity-popover-types";
 import { activityPopoverMessages as pm } from "../activity-popover.messages";
 import {
@@ -73,6 +81,16 @@ import {
 } from "../use-popover-room-messages";
 
 const RECENT_RUNS_LIMIT = 8;
+const MAX_RUNNING_RUN_POLLS = 20;
+
+// Remembers promoted workItemId per suggestion key so if the follow-up comment
+// fails after promotion succeeds, retrying posts ONLY the comment and never
+// duplicates the Work Item across remounts.
+const promotedSuggestionWorkItems = new Map<string, string>();
+
+export function resetPromotedSuggestionsForTest(): void {
+  promotedSuggestionWorkItems.clear();
+}
 
 const TRIGGER_LABELS: Record<TeamHubRoutineRunTriggerKind, Message<string>> = {
   app_listener: rrm.triggerAppListener,
@@ -132,8 +150,11 @@ export function RoutinePopoverView({
   const locale = formatLocale(language);
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const interfaceMode = useInterfaceMode();
+  const isSimpleMode = Boolean(interfaceMode?.simple);
   const [editOpen, setEditOpen] = useState(false);
   const [cancelingRunId, setCancelingRunId] = useState<string | null>(null);
+  const pollCountRef = useRef(0);
 
   const scheduled = isScheduled(routine);
   const listener = isListenerRoutine(routine);
@@ -166,16 +187,36 @@ export function RoutinePopoverView({
     : [];
   const hasRunningRun = runs.some((run) => run.status === "running");
 
+  const refetchRuns = useEffectEvent(() => runsQuery.refetch());
+
   useEffect(() => {
-    if (!hasRunningRun) return;
-    let polls = 0;
+    pollCountRef.current = 0;
+  }, [routine.id]);
+
+  useEffect(() => {
+    if (!hasRunningRun) {
+      pollCountRef.current = 0;
+      return;
+    }
     const timer = window.setInterval(() => {
-      polls += 1;
-      void runsQuery.refetch();
-      if (polls >= 20) window.clearInterval(timer);
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden"
+      ) {
+        return;
+      }
+      if (pollCountRef.current >= MAX_RUNNING_RUN_POLLS) {
+        window.clearInterval(timer);
+        return;
+      }
+      pollCountRef.current += 1;
+      void refetchRuns();
+      if (pollCountRef.current >= MAX_RUNNING_RUN_POLLS) {
+        window.clearInterval(timer);
+      }
     }, 3_500);
     return () => window.clearInterval(timer);
-  }, [hasRunningRun, runsQuery]);
+  }, [hasRunningRun, routine.id]);
 
   const toggleMutation = useMutation({
     mutationFn: () =>
@@ -191,7 +232,7 @@ export function RoutinePopoverView({
     onError: (cause) => {
       showToast({
         message:
-          cause instanceof Error && cause.message
+          !isSimpleMode && cause instanceof Error && cause.message
             ? cause.message
             : t(rm.updateFailed),
         tone: "danger",
@@ -217,7 +258,7 @@ export function RoutinePopoverView({
     onError: (cause) => {
       showToast({
         message:
-          cause instanceof Error && cause.message
+          !isSimpleMode && cause instanceof Error && cause.message
             ? cause.message
             : t(rm.runFailed),
         tone: "danger",
@@ -257,7 +298,7 @@ export function RoutinePopoverView({
     } catch (cause) {
       showToast({
         message:
-          cause instanceof Error && cause.message
+          !isSimpleMode && cause instanceof Error && cause.message
             ? cause.message
             : t(rrm.cancelRunFailed),
         tone: "danger",
@@ -512,8 +553,13 @@ export function RoutinePopoverView({
                       </p>
                     ) : null}
                     {run.error_message ? (
-                      <p className="mt-1.5 rounded-md border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-1.5 leading-4 text-(--app-status-danger-text) [overflow-wrap:anywhere]">
-                        {run.error_message}
+                      <p
+                        className="mt-1.5 rounded-md border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-1.5 leading-4 text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+                        data-testid={`activity-popover-routine-run-error-${run.id}`}
+                      >
+                        {isSimpleMode
+                          ? t(pm.automationRunErrorSimple)
+                          : run.error_message}
                       </p>
                     ) : null}
                   </li>
@@ -534,6 +580,7 @@ export function RoutinePopoverView({
           itemKey={itemKey}
           onSubmit={handleRoomReply}
           placeholder={t(pm.composerPlaceholderChat)}
+          targetRoomId={routine.room_id}
         />
       ) : null}
 
@@ -585,32 +632,41 @@ export function SuggestionPopoverView({
   const { t } = useTranslation();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
-  const [busy, setBusy] = useState(false);
+  const { submitting } = useActivityPopoverDraft(itemKey);
+  const [dismissing, setDismissing] = useState(false);
+  const [promotedWorkItemId, setPromotedWorkItemId] = useState<string | null>(
+    () => promotedSuggestionWorkItems.get(itemKey) ?? null,
+  );
+  const [noteRetryHint, setNoteRetryHint] = useState<string | null>(null);
 
-  async function promoteWithOptionalNote(extraInstruction?: string) {
-    if (!suggestion.canManage || busy) return;
-    setBusy(true);
-    try {
+  useEffect(() => {
+    setPromotedWorkItemId(promotedSuggestionWorkItems.get(itemKey) ?? null);
+    setNoteRetryHint(null);
+  }, [itemKey]);
+
+  const busy = submitting || dismissing;
+
+  // Unified promotion + optional comment path shared by both the top "Start"
+  // button and the bottom composer. If promotion succeeds and the comment post
+  // fails, remembers `workItemId` and rethrows so the draft stays intact and a
+  // retry posts ONLY the comment without creating a duplicate task.
+  async function executeStartOrRetryNote(extraInstruction?: string) {
+    if (!suggestion.canManage) return;
+    setNoteRetryHint(null);
+
+    let createdId =
+      promotedWorkItemId ?? promotedSuggestionWorkItems.get(itemKey) ?? null;
+
+    if (!createdId) {
       const result = await promoteLookAroundSuggestion(client, {
         agentId: suggestion.agentActorId,
         suggestionId: suggestion.id,
         tenantId,
       });
-      const createdId = result?.work_item_id;
-      if (createdId && extraInstruction?.trim()) {
-        const trimmed = extraInstruction.trim();
-        await teamHubData(
-          client.api.POST("/v0/work-items/{workItemId}/comments", {
-            body: {
-              body: trimmed,
-              segments: [{ content: trimmed, type: "text" }],
-            },
-            params: {
-              header: { "Idempotency-Key": createTeamHubIdempotencyKey() },
-              path: { workItemId: createdId },
-            },
-          }),
-        );
+      createdId = result?.work_item_id ?? null;
+      if (createdId) {
+        promotedSuggestionWorkItems.set(itemKey, createdId);
+        setPromotedWorkItemId(createdId);
       }
       await Promise.all([
         queryClient.invalidateQueries({
@@ -624,12 +680,46 @@ export function SuggestionPopoverView({
           queryKey: ["teamhub", tenantId, "work-items"],
         }),
       ]);
-      showToast({ message: t(pm.suggestionPromoted), tone: "neutral" });
-      if (createdId) {
-        onPromoted(createdId);
-      } else {
-        onClose();
+    }
+
+    const trimmed = extraInstruction?.trim();
+    if (createdId && trimmed) {
+      try {
+        await teamHubData(
+          client.api.POST("/v0/work-items/{workItemId}/comments", {
+            body: {
+              body: trimmed,
+              segments: [{ content: trimmed, type: "text" }],
+            },
+            params: {
+              header: { "Idempotency-Key": createTeamHubIdempotencyKey() },
+              path: { workItemId: createdId },
+            },
+          }),
+        );
+      } catch (cause) {
+        setNoteRetryHint(t(pm.suggestionNoteRetryHint));
+        throw cause;
       }
+    }
+
+    promotedSuggestionWorkItems.delete(itemKey);
+    setPromotedWorkItemId(null);
+    showToast({ message: t(pm.suggestionPromoted), tone: "neutral" });
+    if (createdId) {
+      onPromoted(createdId);
+    } else {
+      onClose();
+    }
+  }
+
+  async function handleTopStartClick() {
+    if (!suggestion.canManage || busy) return;
+    if (!beginActivityPopoverSubmit(itemKey)) return;
+    const currentDraft = getActivityPopoverDraft(itemKey);
+    try {
+      await executeStartOrRetryNote(currentDraft.text);
+      clearActivityPopoverDraftIfUnchanged(itemKey, currentDraft.version);
     } catch (cause) {
       showToast({
         message:
@@ -639,19 +729,20 @@ export function SuggestionPopoverView({
         tone: "danger",
       });
     } finally {
-      setBusy(false);
+      endActivityPopoverSubmit(itemKey);
     }
   }
 
   async function handleDismiss() {
     if (!suggestion.canManage || busy) return;
-    setBusy(true);
+    setDismissing(true);
     try {
       await dismissLookAroundSuggestion(client, {
         agentId: suggestion.agentActorId,
         suggestionId: suggestion.id,
         tenantId,
       });
+      promotedSuggestionWorkItems.delete(itemKey);
       await queryClient.invalidateQueries({
         queryKey: [
           "agent-look-around-suggestions",
@@ -670,9 +761,13 @@ export function SuggestionPopoverView({
         tone: "danger",
       });
     } finally {
-      setBusy(false);
+      setDismissing(false);
     }
   }
+
+  const startActionLabel = promotedWorkItemId
+    ? t(pm.suggestionRetryNoteButton)
+    : t(pm.suggestionStart);
 
   return (
     <div
@@ -695,25 +790,27 @@ export function SuggestionPopoverView({
                   className="inline-flex h-7 items-center gap-1 rounded-lg bg-foreground px-2.5 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
                   data-testid="activity-popover-suggestion-start"
                   disabled={busy}
-                  onClick={() => void promoteWithOptionalNote()}
+                  onClick={() => void handleTopStartClick()}
                   type="button"
                 >
                   <Icon icon={PlayIcon} size={11} />
                   <span>
-                    {busy ? t(pm.suggestionStarting) : t(pm.suggestionStart)}
+                    {submitting ? t(pm.suggestionStarting) : startActionLabel}
                   </span>
                 </button>
-                <button
-                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
-                  data-testid="activity-popover-suggestion-dismiss"
-                  data-voice-close="true"
-                  disabled={busy}
-                  onClick={() => void handleDismiss()}
-                  type="button"
-                >
-                  <Icon icon={Cancel01Icon} size={12} />
-                  <span>{t(pm.dismissAction)}</span>
-                </button>
+                {!promotedWorkItemId ? (
+                  <button
+                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+                    data-testid="activity-popover-suggestion-dismiss"
+                    data-voice-close="true"
+                    disabled={busy}
+                    onClick={() => void handleDismiss()}
+                    type="button"
+                  >
+                    <Icon icon={Cancel01Icon} size={12} />
+                    <span>{t(pm.dismissAction)}</span>
+                  </button>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -721,6 +818,16 @@ export function SuggestionPopoverView({
           <h3 className="text-[16px] leading-6 font-semibold tracking-[-0.01em] text-foreground [overflow-wrap:anywhere]">
             {suggestion.title}
           </h3>
+
+          {noteRetryHint ? (
+            <p
+              className="rounded-lg border border-app-warning/40 bg-(--app-status-warning-surface) px-3 py-2 text-xs text-(--app-status-warning-text)"
+              data-testid="activity-popover-suggestion-retry-hint"
+              role="alert"
+            >
+              {noteRetryHint}
+            </p>
+          ) : null}
         </div>
 
         {suggestion.summary ? (
@@ -743,13 +850,14 @@ export function SuggestionPopoverView({
       {suggestion.canManage ? (
         <ActivityPopoverComposer
           canSendToRoom={false}
-          disabled={busy}
+          disabled={dismissing}
           itemKey={itemKey}
+          lockDraftTarget={false}
           onSubmit={async (payload) => {
-            await promoteWithOptionalNote(payload.body);
+            await executeStartOrRetryNote(payload.body);
           }}
           placeholder={t(pm.composerPlaceholderSuggestion)}
-          submitLabel={t(pm.suggestionStart)}
+          submitLabel={startActionLabel}
         />
       ) : null}
     </div>

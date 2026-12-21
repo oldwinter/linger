@@ -1,6 +1,6 @@
 import { StopIcon } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -63,6 +63,7 @@ export function RunningTaskPopoverView({
   const { t } = useTranslation();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const [stopError, setStopError] = useState<string | null>(null);
 
   const activities = useTaskActivities({
     enabled: Boolean(task.task_id),
@@ -86,13 +87,21 @@ export function RunningTaskPopoverView({
     retry: false,
   });
 
-  const targetRoomId = activities.roomId ?? task.origin_room_id;
-  const targetRoom = roomsById.get(targetRoomId);
+  // Strictly bind running background task messaging & attachments to its
+  // resolved work_room_id; never fall back to task.origin_room_id.
+  const workRoomId =
+    activities.roomId || activities.item.data?.work_room_id || undefined;
+  const workRoomLoading =
+    !workRoomId &&
+    (activities.item.isPending ||
+      activities.execution.isPending ||
+      activities.activities.isPending);
+  const targetRoom = workRoomId ? roomsById.get(workRoomId) : undefined;
   const messages = usePopoverRoomMessages({
     activeRoomId,
-    enabled: Boolean(targetRoomId),
+    enabled: Boolean(workRoomId),
     limit: 16,
-    roomId: targetRoomId,
+    roomId: workRoomId,
     tenantId,
     windowSize: 8,
   });
@@ -107,10 +116,26 @@ export function RunningTaskPopoverView({
   const elapsed = formatTaskElapsed(task.started_at, now);
   const waitingApproval = task.status === "waiting_for_approval";
 
+  async function handleStopTask() {
+    if (!onStopTask || stopping) return;
+    setStopError(null);
+    try {
+      await onStopTask();
+    } catch (error) {
+      setStopError(
+        error instanceof Error && error.message
+          ? error.message
+          : t(m.actionFailed),
+      );
+    }
+  }
+
   async function handleSubmit(payload: ActivityPopoverComposerSubmitPayload) {
+    const destinationRoomId = payload.targetRoomId ?? workRoomId;
+    if (!destinationRoomId) return;
     const { body, mentions } = buildPopoverRoomReplyPayload({
       body: payload.body,
-      room: targetRoom,
+      room: roomsById.get(destinationRoomId) ?? targetRoom,
     });
     await sendPopoverRoomMessage({
       attachments: payload.attachments,
@@ -119,12 +144,18 @@ export function RunningTaskPopoverView({
       idempotencyKey: payload.idempotencyKey,
       mentions,
       queryClient,
-      roomId: targetRoomId,
+      roomId: destinationRoomId,
       tenantId,
     });
     showToast({ message: t(pm.replySentToast), tone: "neutral" });
     void messages.refetch();
   }
+
+  const composerHint = workRoomId
+    ? t(pm.composerWakeRunningTaskHint)
+    : workRoomLoading
+      ? t(pm.runningTaskRoomLoading)
+      : t(pm.runningTaskRoomUnavailable);
 
   return (
     <div
@@ -146,7 +177,7 @@ export function RunningTaskPopoverView({
                 aria-label={t(m.stopTaskAria, { title: task.title })}
                 className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-(--app-status-danger-text) transition-colors hover:border-(--app-status-danger-border) hover:bg-(--app-status-danger-surface) disabled:opacity-50"
                 disabled={stopping}
-                onClick={() => void onStopTask()}
+                onClick={() => void handleStopTask()}
                 type="button"
               >
                 <Icon icon={StopIcon} size={12} />
@@ -161,6 +192,14 @@ export function RunningTaskPopoverView({
           {task.latest_summary ? (
             <p className="text-xs leading-5 text-muted-foreground [overflow-wrap:anywhere]">
               {task.latest_summary}
+            </p>
+          ) : null}
+          {stopError ? (
+            <p
+              className="rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3 py-2 text-xs text-(--app-status-danger-text)"
+              role="alert"
+            >
+              {stopError}
             </p>
           ) : null}
         </div>
@@ -186,7 +225,7 @@ export function RunningTaskPopoverView({
           </div>
         ) : null}
 
-        {activeRunStatus && activities.roomId ? (
+        {activeRunStatus && workRoomId ? (
           <section
             aria-label={t(pm.liveTrajectoryHeading)}
             className="rounded-xl border border-border/80 bg-card/90 p-3"
@@ -195,9 +234,9 @@ export function RunningTaskPopoverView({
               execution={execution}
               messages={messages.messages}
               onSelectMessage={(messageId, messageRoomId) =>
-                onJumpToRoom(messageRoomId ?? activities.roomId!, messageId)
+                onJumpToRoom(messageRoomId ?? workRoomId, messageId)
               }
-              roomId={activities.roomId}
+              roomId={workRoomId}
               runStatus={activeRunStatus}
               tenantId={tenantId}
             />
@@ -206,9 +245,11 @@ export function RunningTaskPopoverView({
           <PopoverMessageTimeline
             currentActorId={currentActorId}
             emptyLabel={
-              activities.activities.isPending
+              workRoomLoading
                 ? t(commonMessages.loading)
-                : t(pm.noRecentMessages)
+                : workRoomId
+                  ? t(pm.noRecentMessages)
+                  : t(pm.runningTaskRoomUnavailable)
             }
             messages={messages.messages}
             nowMs={now}
@@ -218,12 +259,20 @@ export function RunningTaskPopoverView({
       </div>
 
       <ActivityPopoverComposer
-        attachmentRoomId={targetRoomId}
-        canSendToRoom={Boolean(targetRoomId)}
-        helperHint={t(pm.composerWakeRunningTaskHint)}
+        attachmentRoomId={workRoomId}
+        canSendToRoom={Boolean(workRoomId)}
+        disabled={!workRoomId}
+        helperHint={composerHint}
         itemKey={itemKey}
         onSubmit={handleSubmit}
-        placeholder={t(pm.composerPlaceholderRun)}
+        placeholder={
+          workRoomId
+            ? t(pm.composerPlaceholderRun)
+            : workRoomLoading
+              ? t(pm.runningTaskRoomLoading)
+              : t(pm.runningTaskRoomUnavailable)
+        }
+        targetRoomId={workRoomId}
       />
     </div>
   );
@@ -232,6 +281,7 @@ export function RunningTaskPopoverView({
 export interface ActiveRoomPopoverViewProps {
   readonly activeRoomId?: string;
   readonly currentActorId?: string;
+  readonly isRunning?: boolean;
   readonly itemKey: string;
   readonly now: number;
   readonly onStopRoom?: (roomId: string) => void;
@@ -244,6 +294,7 @@ export interface ActiveRoomPopoverViewProps {
 export function ActiveRoomPopoverView({
   activeRoomId,
   currentActorId,
+  isRunning = true,
   itemKey,
   now,
   onStopRoom,
@@ -266,7 +317,7 @@ export function ActiveRoomPopoverView({
   });
 
   const name = roomDisplayName(room);
-  const duration = workingDuration(sinceMs, now);
+  const duration = isRunning ? workingDuration(sinceMs, now) : null;
 
   async function handleSubmit(payload: ActivityPopoverComposerSubmitPayload) {
     const { body, mentions } = buildPopoverRoomReplyPayload({
@@ -278,7 +329,7 @@ export function ActiveRoomPopoverView({
       attachments: payload.attachments,
       body,
       client,
-      deliveryMode: payload.deliveryMode,
+      deliveryMode: isRunning ? payload.deliveryMode : undefined,
       idempotencyKey: payload.idempotencyKey,
       mentions,
       queryClient,
@@ -297,20 +348,27 @@ export function ActiveRoomPopoverView({
       <div className="workspace-scrollbar flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 py-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <StatusPill tone="info">
-              {duration
-                ? t(m.workingFor, { duration: duration.short })
-                : t(m.workingNow)}
-            </StatusPill>
+            {isRunning ? (
+              <StatusPill tone="info">
+                {duration
+                  ? t(m.workingFor, { duration: duration.short })
+                  : t(m.workingNow)}
+              </StatusPill>
+            ) : (
+              <StatusPill tone="neutral">
+                {t(pm.conversationSubtitle)}
+              </StatusPill>
+            )}
             {room.kind === "thread" ? (
               <StatusPill tone="neutral">{t(m.threadBadge)}</StatusPill>
             ) : null}
           </div>
 
-          {onStopRoom ? (
+          {isRunning && onStopRoom ? (
             <button
               aria-label={t(m.stopRunAria, { name })}
               className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50"
+              data-testid="activity-popover-stop-room"
               disabled={stopping}
               onClick={() => onStopRoom(room.id)}
               type="button"
@@ -350,8 +408,13 @@ export function ActiveRoomPopoverView({
         helperHint={t(pm.composerReplyToChatHint, { target: name })}
         itemKey={itemKey}
         onSubmit={handleSubmit}
-        placeholder={t(pm.composerPlaceholderRun)}
-        showDeliveryModeToggle
+        placeholder={
+          isRunning
+            ? t(pm.composerPlaceholderRun)
+            : t(pm.composerPlaceholderChat)
+        }
+        showDeliveryModeToggle={isRunning}
+        targetRoomId={room.id}
       />
     </div>
   );

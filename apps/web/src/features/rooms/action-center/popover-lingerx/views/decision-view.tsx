@@ -154,6 +154,7 @@ export function DecisionPopoverView({
             currentActorId ?? decision.card?.decision_owner?.id ?? ""
           }
           decision={decision}
+          onRefreshed={() => void contextMessages.refetch()}
           onResolved={onDecisionSubmitted}
           tenantId={tenantId}
         />
