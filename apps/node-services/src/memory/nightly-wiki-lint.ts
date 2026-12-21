@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isNodeError, isRecord } from "@linger/service-kit";
@@ -13,18 +14,28 @@ import {
   PersonalWikiGenerationFailedError,
   PersonalWikiPublicationTimeoutError,
   TeamHubWikiReadError,
+  TeamHubWikiWriteError,
 } from "./teamhub-wiki.js";
 import { WikiLintPublicationChangedError } from "./wiki-lint-writeback.js";
 
 const RETRY_MINUTES = [1, 2, 4, 8, 15, 30];
-type Lint = (input: NightlyWikiLintTaskInput) => Promise<WikiLintRunResult>;
+export interface NightlyWikiLintInput extends NightlyWikiLintTaskInput {
+  readonly signal?: AbortSignal;
+  readonly onWriteStarted?: () => void;
+}
+type Lint = (input: NightlyWikiLintInput) => Promise<WikiLintRunResult>;
 const running = new Map<string, Promise<void>>();
 
 function publicationDelayReason(error: unknown) {
   if (error instanceof PersonalWikiPublicationTimeoutError) return error.reason;
   if (error instanceof PersonalWikiGenerationFailedError)
     return "generation_failed";
-  if (error instanceof WikiLintPublicationChangedError)
+  // A conflict rejects the transaction before any warning is applied.
+  // Other write failures may have committed even if no response arrived.
+  if (
+    error instanceof WikiLintPublicationChangedError ||
+    (error instanceof TeamHubWikiWriteError && error.status === 409)
+  )
     return "publication_changed";
   if (error instanceof TeamHubWikiReadError && error.retryable)
     return "read_error";
@@ -57,6 +68,28 @@ async function claimNight(
   }
 }
 
+// Move malformed receipts out of discovery without logging their names or
+// contents. The date's normal retention also removes the quarantined files.
+async function quarantine(file: string, reason: "name" | "content") {
+  try {
+    await fs.rename(
+      file,
+      path.join(path.dirname(file), randomUUID() + ".invalid"),
+    );
+    writeMemoryLog(
+      "memory_nightly_wiki_lint_invalid_receipt",
+      {
+        date: path.basename(path.dirname(path.dirname(file))),
+        reason,
+      },
+      "ERROR",
+    );
+  } catch (error) {
+    if (!isNodeError(error, "ENOENT")) throw error;
+  }
+  return null;
+}
+
 async function readPending(file: string) {
   try {
     const value = await readJsonFile<unknown>(file);
@@ -67,12 +100,14 @@ async function readPending(file: string) {
       value.attempt >= 1 &&
       value.attempt <= RETRY_MINUTES.length &&
       typeof value.nextAttemptAt === "number" &&
-      Number.isFinite(value.nextAttemptAt)
+      Number.isSafeInteger(value.nextAttemptAt) &&
+      value.nextAttemptAt >= 0
     )
       return { attempt: value.attempt, nextAttemptAt: value.nextAttemptAt };
-    throw new Error("Invalid Wiki lint retry receipt");
+    return quarantine(file, "content");
   } catch (error) {
     if (isNodeError(error, "ENOENT")) return undefined;
+    if (error instanceof SyntaxError) return quarantine(file, "content");
     throw error;
   }
 }
@@ -86,41 +121,81 @@ async function entries(directory: string) {
   }
 }
 
+async function dueSubject(directory: string, name: string) {
+  const file = path.join(directory, name);
+  let subject: string;
+  try {
+    subject = assertSafeAgentId(name.slice(0, -5));
+  } catch {
+    return quarantine(file, "name");
+  }
+  const pending = await readPending(file);
+  if (pending && pending.nextAttemptAt <= Date.now()) return subject;
+}
+
 /** Retry only the lint, never Session staging, indexing or refresh submission. */
 export async function retryDueNightlyWikiLints(
   memoryRoot: string,
-  now: Date,
-  lane: (subject: string, work: () => Promise<void>) => Promise<void>,
+  lane: (subject: string, work: () => Promise<void>) => Promise<void> | void,
   lint: Lint,
+  signal?: AbortSignal,
 ): Promise<void> {
+  const due = new Map<string, string[]>();
   for (const day of await entries(
     path.join(memoryRoot, "updates", "wiki-sync"),
   )) {
+    if (signal?.aborted) return;
     if (!day.isDirectory() || !/^\d{4}-\d{2}-\d{2}$/u.test(day.name)) continue;
     const date = day.name;
-    const directory = path.join(
-      syncDirectory(memoryRoot, date),
-      "lint-pending",
-    );
+    let directory: string;
+    try {
+      directory = path.join(syncDirectory(memoryRoot, date), "lint-pending");
+    } catch {
+      continue;
+    }
     for (const file of await entries(directory)) {
       if (!file.isFile() || !file.name.endsWith(".json")) continue;
-      const memorySubjectKey = assertSafeAgentId(file.name.slice(0, -5));
-      await lane(memorySubjectKey, () =>
-        runNightlyWikiLintStep(
-          { memoryRoot, date, memorySubjectKey, awaitRefresh: true },
-          lint,
-          now,
-        ),
-      );
+      try {
+        const subject = await dueSubject(directory, file.name);
+        if (!subject) continue;
+        const dates = due.get(subject) ?? [];
+        dates.push(date);
+        due.set(subject, dates);
+      } catch {
+        writeMemoryLog(
+          "memory_nightly_wiki_lint_receipt_read_failed",
+          { date },
+          "ERROR",
+        );
+      }
     }
   }
+  const results = await Promise.allSettled(
+    [...due].map(async ([memorySubjectKey, dates]) => {
+      if (signal?.aborted) return;
+      await lane(memorySubjectKey, async () => {
+        for (const date of dates.sort()) {
+          if (signal?.aborted) return;
+          await runNightlyWikiLintStep(
+            { memoryRoot, date, memorySubjectKey, awaitRefresh: true, signal },
+            lint,
+            true,
+          );
+        }
+      });
+    }),
+  );
+  for (const result of results)
+    if (result.status === "rejected")
+      writeMemoryLog("memory_nightly_wiki_lint_dispatch_failed", {}, "ERROR");
 }
 
 export async function runNightlyWikiLintStep(
-  input: NightlyWikiLintTaskInput,
+  input: NightlyWikiLintInput,
   lint: Lint,
-  retryAt?: Date,
+  retryOnly = false,
 ): Promise<void> {
+  if (input.signal?.aborted) return;
   const { memoryRoot, date, memorySubjectKey } = input;
   const file = path.join(
     syncDirectory(memoryRoot, date),
@@ -129,7 +204,7 @@ export async function runNightlyWikiLintStep(
   );
   const existing = running.get(file);
   if (existing) return existing;
-  const work = attemptLint(input, lint, file, retryAt).finally(() =>
+  const work = attemptLint(input, lint, file, retryOnly).finally(() =>
     running.delete(file),
   );
   running.set(file, work);
@@ -137,10 +212,10 @@ export async function runNightlyWikiLintStep(
 }
 
 async function attemptLint(
-  input: NightlyWikiLintTaskInput,
+  input: NightlyWikiLintInput,
   lint: Lint,
   file: string,
-  retryAt?: Date,
+  retryOnly: boolean,
 ): Promise<void> {
   const fields = {
     memory_subject_key: input.memorySubjectKey,
@@ -149,11 +224,11 @@ async function attemptLint(
   };
   try {
     const pending = await readPending(file);
-    if (retryAt && !pending) return;
+    if (input.signal?.aborted || pending === null || (retryOnly && !pending))
+      return;
     if (pending) {
-      if ((retryAt?.getTime() ?? Date.now()) < pending.nextAttemptAt) return;
-      // Consume before side effects. Only a publication miss, never an
-      // ambiguous writeback, can create the next receipt.
+      if (Date.now() < pending.nextAttemptAt) return;
+      // Consume before side effects so an ambiguous write cannot be replayed.
       await fs.unlink(file);
       fields.attempt = pending.attempt + 1;
       writeMemoryLog("memory_nightly_wiki_lint_retrying", fields);
@@ -165,10 +240,25 @@ async function attemptLint(
     )
       return;
     let result: WikiLintRunResult;
+    // Shutdown can safely defer an interrupted read, but not an in-flight POST.
+    let writing = false;
     try {
-      result = await lint(input);
+      input.signal?.throwIfAborted();
+      result = await lint(
+        input.signal
+          ? {
+              ...input,
+              onWriteStarted: () => {
+                writing = true;
+              },
+            }
+          : input,
+      );
     } catch (error) {
-      const reason = publicationDelayReason(error);
+      const reason =
+        input.signal?.aborted && !writing
+          ? "shutdown"
+          : publicationDelayReason(error);
       if (!reason) throw error;
       const delay = RETRY_MINUTES[fields.attempt - 1];
       if (delay === undefined) {

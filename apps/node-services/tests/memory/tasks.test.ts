@@ -704,6 +704,35 @@ describe("runMemoryTask", () => {
     });
   });
 
+  it("does not claim a night if shutdown has already begun", async () => {
+    const memoryRoot = await nightlyRoot();
+    const wikiLint = vi.fn();
+    const input = {
+      task: "wiki" as const,
+      date: "2026-12-09",
+      concurrency: 1,
+      memorySubjectKey: "agent_1",
+    };
+    await runMemoryTask(memoryRoot, input, steps(), taskState(), {
+      nightly: true,
+      wikiLint,
+      wikiLintSignal: AbortSignal.abort(),
+    });
+    expect(wikiLint).not.toHaveBeenCalled();
+    await expect(
+      fs.stat(
+        path.join(
+          memoryRoot,
+          "updates",
+          "wiki-sync",
+          input.date,
+          "lint-claimed",
+          "agent_1.json",
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("isolates nightly Wiki lint failures so the primary Wiki refresh still succeeds", async () => {
     const memoryRoot = await nightlyRoot();
     const taskSteps = steps();

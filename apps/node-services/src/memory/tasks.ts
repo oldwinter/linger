@@ -1,14 +1,16 @@
 import path from "node:path";
 import {
   runWikiDirectoryLint,
-  type NightlyWikiLintTaskInput,
   type WikiLintRunResult,
 } from "../wiki-lint-core.js";
 import { loadAnotherMeSubjects } from "./collector.js";
 import { concurrencyLimit } from "./concurrency.js";
 import { runDailyCli } from "./daily-cli.js";
 import { runMemoryModelChain } from "./llm.js";
-import { runNightlyWikiLintStep } from "./nightly-wiki-lint.js";
+import {
+  runNightlyWikiLintStep,
+  type NightlyWikiLintInput,
+} from "./nightly-wiki-lint.js";
 import { agentMemoryRoot } from "./paths.js";
 import { localDate } from "./date.js";
 import { readWikiFilePathsMap } from "./published-memory-files.js";
@@ -37,7 +39,7 @@ export interface MemoryTaskSteps {
   wiki: typeof runWikiSessionSources;
   weekly: typeof runWeeklyCli;
   wikiSync: typeof runWikiSyncCli;
-  wikiLint?: (input: NightlyWikiLintTaskInput) => Promise<WikiLintRunResult>;
+  wikiLint?: (input: NightlyWikiLintInput) => Promise<WikiLintRunResult>;
 }
 
 const taskSteps: MemoryTaskSteps = {
@@ -57,7 +59,8 @@ export interface MemoryTaskRuntime {
     kind: "daily" | "weekly",
   ) => Promise<void>;
   /** Runs nightly heterogeneous Wiki lint after the nightly Wiki sync completes. */
-  wikiLint?: (input: NightlyWikiLintTaskInput) => Promise<WikiLintRunResult>;
+  wikiLint?: (input: NightlyWikiLintInput) => Promise<WikiLintRunResult>;
+  wikiLintSignal?: AbortSignal;
   /** The task is a rebuild step; see WikiSyncRuntime.subjectResult. */
   rebuild?: boolean;
   /** The scheduled midnight slot, including delayed or recovered attempts. */
@@ -180,6 +183,9 @@ export async function runMemoryTask(
               memoryRoot,
               date: input.date,
               memorySubjectKey: input.memorySubjectKey,
+              ...(runtime.wikiLintSignal
+                ? { signal: runtime.wikiLintSignal }
+                : {}),
               ...(refresh === "accepted" || refresh === "in_progress"
                 ? { awaitRefresh: true }
                 : {}),
@@ -268,13 +274,14 @@ async function runWikiSyncStep(
  * otherwise falls back to canonical-key-mapped local directory linting.
  */
 export async function runNightlyWikiLintForSubject(
-  input: NightlyWikiLintTaskInput,
+  input: NightlyWikiLintInput,
   dependencies?: {
     readonly loadSubjects?: typeof loadAnotherMeSubjects;
     readonly wikiAccess?: TeamHubWikiAccess | null;
     readonly pollMs?: number;
   },
 ): Promise<WikiLintRunResult> {
+  input.signal?.throwIfAborted();
   const wikiRoot = path.join(
     agentMemoryRoot(input.memoryRoot, input.memorySubjectKey),
     "knowledge",
@@ -302,6 +309,7 @@ export async function runNightlyWikiLintForSubject(
         };
       }
     } catch (error) {
+      input.signal?.throwIfAborted();
       return {
         scannedPages: 0,
         skippedUnchangedPages: 0,
@@ -315,6 +323,7 @@ export async function runNightlyWikiLintForSubject(
     }
   }
 
+  input.signal?.throwIfAborted();
   if (!owner) {
     return {
       scannedPages: 0,
@@ -346,6 +355,8 @@ export async function runNightlyWikiLintForSubject(
       onLog: writeMemoryLog,
       localOnly: input.localOnly ?? true,
       pollMs: dependencies?.pollMs,
+      signal: input.signal,
+      onWriteStarted: input.onWriteStarted,
     });
   }
 
@@ -362,8 +373,11 @@ export async function runNightlyWikiLintForSubject(
     canonicalKeyByMirrorPath: new Map<string, string>(),
   }));
 
+  input.signal?.throwIfAborted();
+  input.onWriteStarted?.();
   return runWikiDirectoryLint({
     wikiRoot,
+    signal: input.signal,
     stateFilePath,
     owner,
     ...(input.modelCall

@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { memoryLogger } from "../../src/memory/run-telemetry.js";
+import { createNightlyWikiLintLane } from "../../src/memory/main.js";
+import { MemoryScheduler } from "../../src/memory/scheduler.js";
 import { retryDueNightlyWikiLints } from "../../src/memory/nightly-wiki-lint.js";
 import {
   runMemoryTask,
@@ -39,6 +41,8 @@ async function fixture() {
     revision: "rev_new",
     httpStatus: 200,
     writeStatus: 200,
+    downloadStatus: 200,
+    pages: [page],
     refreshStatus: "accepted",
   };
   function publish() {
@@ -51,6 +55,8 @@ async function fixture() {
   const writes: string[] = [];
   const onDownload = vi.fn();
   const onModel = vi.fn();
+  const onWrite = vi.fn();
+  const onRead = vi.fn();
   const call = vi.fn(async () => {
     onModel();
     return {
@@ -71,6 +77,7 @@ async function fixture() {
       const request = new Request(input, init);
       const url = new URL(request.url);
       if (url.pathname.endsWith("/document-revision")) {
+        onRead(request.signal);
         state.reads++;
         vi.setSystemTime(Date.now() + state.elapsed);
         if (state.httpStatus !== 200)
@@ -89,16 +96,14 @@ async function fixture() {
             published_at: "2026-12-22T00:00:00Z",
             wiki_state: state.status,
             is_current: state.current,
-            pages: [
-              {
-                page_key: page,
-                document_id: "doc_fixture",
-                document_version_id: state.current ? "v_new" : "v_old",
-                media_type: "text/markdown",
-                sha256: createHash("sha256").update(markdown).digest("hex"),
-                size_bytes: Buffer.byteLength(markdown),
-              },
-            ],
+            pages: state.pages.map((key, index) => ({
+              page_key: key,
+              document_id: `doc_fixture_${index}`,
+              document_version_id: state.current ? "v_new" : "v_old",
+              media_type: "text/markdown",
+              sha256: createHash("sha256").update(markdown).digest("hex"),
+              size_bytes: Buffer.byteLength(markdown),
+            })),
           },
           { headers: { etag } },
         );
@@ -106,6 +111,8 @@ async function fixture() {
       if (url.pathname.endsWith("/content")) {
         downloads.push(url.pathname);
         onDownload();
+        if (state.downloadStatus !== 200)
+          return new Response(null, { status: state.downloadStatus });
         return new Response(markdown);
       }
       if (url.pathname.endsWith("/lint-warnings")) {
@@ -113,6 +120,7 @@ async function fixture() {
           wiki_revision_id: string;
         };
         writes.push(body.wiki_revision_id);
+        onWrite();
         if (state.writeStatus !== 200)
           return new Response(null, { status: state.writeStatus });
         return Response.json({
@@ -147,21 +155,16 @@ async function fixture() {
         { wikiAccess },
       ),
   };
-  const run = () =>
+  const run = (wikiLintSignal?: AbortSignal) =>
     runMemoryTask(
       memoryRoot,
       { task: "wiki", date, concurrency: 1, memorySubjectKey },
       steps,
       undefined,
-      { nightly: true },
+      { nightly: true, wikiLintSignal },
     );
   const retry = () =>
-    retryDueNightlyWikiLints(
-      memoryRoot,
-      new Date(),
-      (_, work) => work(),
-      steps.wikiLint!,
-    );
+    retryDueNightlyWikiLints(memoryRoot, (_, work) => work(), steps.wikiLint!);
   const advance = (ms: number) => vi.setSystemTime(Date.now() + ms);
   return {
     run,
@@ -175,9 +178,172 @@ async function fixture() {
     writes,
     onDownload,
     onModel,
+    onRead,
+    onWrite,
     memoryRoot,
   };
 }
+
+async function retryFixture() {
+  const { memoryRoot, log, advance } = await fixture();
+  const executed: string[] = [];
+  const lint: NonNullable<MemoryTaskSteps["wikiLint"]> = async (input) => {
+    executed.push(`${input.memorySubjectKey}/${input.date}`);
+    return {
+      scannedPages: 0,
+      skippedUnchangedPages: 0,
+      lintedPages: 0,
+      updatedPages: 0,
+      warningsWritten: 0,
+      failedPages: 0,
+      localOnlySkipped: false,
+    };
+  };
+  async function pending(
+    subject: string,
+    day = date,
+    nextAttemptAt = Date.now(),
+    raw?: string,
+  ) {
+    const dir = path.join(
+      memoryRoot,
+      "updates",
+      "wiki-sync",
+      day,
+      "lint-pending",
+    );
+    await fs.mkdir(dir, { recursive: true });
+    const file = path.join(dir, subject + ".json");
+    await fs.writeFile(
+      file,
+      raw ?? JSON.stringify({ attempt: 1, nextAttemptAt }),
+    );
+    return file;
+  }
+  const scan = (lane: Parameters<typeof retryDueNightlyWikiLints>[1]) =>
+    retryDueNightlyWikiLints(memoryRoot, lane, lint);
+  return { pending, scan, executed, log, advance };
+}
+
+describe("nightly retry dispatch", () => {
+  it("admits later ticks without queueing duplicates and honors rebuild holds before and after enqueue", async () => {
+    const f = await retryFixture();
+    const scheduler = new MemoryScheduler(
+      { concurrency: 1, timeZone: "UTC", weeklyDay: 1 },
+      async () => {},
+    );
+    const holds = new Set(["agent_held"]);
+    vi.spyOn(scheduler, "rebuildHolds").mockReturnValue(holds);
+    const lane = createNightlyWikiLintLane(scheduler);
+    let release!: () => void;
+    const busy = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const current = scheduler.enqueue(() => busy, "agent_a");
+    const enqueue = vi.spyOn(scheduler, "enqueue");
+    try {
+      await f.pending("agent_held");
+      await f.pending("agent_a");
+      await f.pending("agent_b", date, Date.now() + 60_000);
+      await f.scan(lane);
+      f.advance(60_000);
+      await f.scan(lane);
+      await vi.waitFor(() => expect(f.executed).toEqual(["agent_b/" + date]));
+      expect(enqueue.mock.calls.map(([, subject]) => subject)).toEqual([
+        "agent_a",
+        "agent_b",
+      ]);
+      holds.add("agent_a");
+    } finally {
+      release();
+      await current;
+      await scheduler.idle();
+    }
+    expect(f.executed).toEqual(["agent_b/" + date]);
+    holds.clear();
+    await f.scan(lane);
+    await scheduler.idle();
+    expect(f.executed.sort()).toEqual([
+      "agent_a/" + date,
+      "agent_b/" + date,
+      "agent_held/" + date,
+    ]);
+  });
+
+  it("dispatches other subjects while one lane is busy and serializes each subject's dates", async () => {
+    const f = await retryFixture();
+    await f.pending("agent_a", "2026-12-20");
+    await f.pending("agent_a");
+    await f.pending("agent_b");
+    await f.pending("agent_future", date, Date.now() + 60_000);
+    let release!: () => void;
+    const busy = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const lane = vi.fn(async (subject: string, work: () => Promise<void>) => {
+      if (subject === "agent_a") await busy;
+      await work();
+    });
+    const scan = f.scan(lane);
+    try {
+      await vi.waitFor(() => expect(f.executed).toEqual(["agent_b/" + date]));
+    } finally {
+      release();
+      await scan;
+    }
+    expect(lane).toHaveBeenCalledTimes(2);
+    expect(f.executed).toEqual([
+      "agent_b/" + date,
+      "agent_a/2026-12-20",
+      "agent_a/" + date,
+    ]);
+  });
+
+  it("rechecks the current time and receipt on entry to a delayed lane", async () => {
+    const f = await retryFixture();
+    await f.pending("agent_a");
+    await f.scan(async (subject, work) => {
+      await f.pending(subject, date, Date.now() + 10_000);
+      f.advance(20_000);
+      await work();
+    });
+    expect(f.executed).toEqual(["agent_a/" + date]);
+  });
+
+  it("skips future receipts and respects a later postponement in the lane", async () => {
+    const f = await retryFixture();
+    await f.pending("agent_a", date, Date.now() + 5_000);
+    await f.pending("agent_b");
+    const lane = vi.fn(async (subject: string, work: () => Promise<void>) => {
+      await f.pending(subject, date, Date.now() + 10_000);
+      await work();
+    });
+    await f.scan(lane);
+    expect(lane).toHaveBeenCalledExactlyOnceWith(
+      "agent_b",
+      expect.any(Function),
+    );
+    expect(f.executed).toEqual([]);
+  });
+
+  it("isolates invalid names and corrupt receipts once, without starving valid subjects", async () => {
+    const f = await retryFixture();
+    await f.pending("!bad-name");
+    await f.pending("agent_a", date, 0, "{");
+    await f.pending("agent_b", date, 0, '{"attempt":99,"nextAttemptAt":0}');
+    await f.pending("agent_ok");
+    const lane = vi.fn(async (_: string, work: () => Promise<void>) => work());
+    await f.scan(lane);
+    await f.scan(lane);
+    expect(f.executed).toEqual(["agent_ok/" + date]);
+    expect(lane).toHaveBeenCalledOnce();
+    const invalid = f.log.mock.calls.filter(
+      ([, event]) => event === "memory_nightly_wiki_lint_invalid_receipt",
+    );
+    expect(invalid).toHaveLength(3);
+    expect(JSON.stringify(invalid)).not.toContain("!bad-name");
+  });
+});
 
 describe("nightly publication and lint", () => {
   it("records the current publication and writes exactly once", async () => {
@@ -347,22 +513,106 @@ describe("nightly publication and lint", () => {
     expect(f.writes).toEqual(["rev_next"]);
   });
 
-  it("does not replay a write when TeamHub returns an ambiguous failure", async () => {
+  it("defers a rejected 409 POST and commits only the next revision", async () => {
     const f = await fixture();
     f.publish();
-    f.state.writeStatus = 503;
+    f.state.writeStatus = 409;
     await f.run();
+    expect(f.log).toHaveBeenCalledWith(
+      "info",
+      "memory_nightly_wiki_lint_deferred",
+      expect.objectContaining({ reason: "publication_changed", attempt: 1 }),
+    );
+    f.state.revision = "rev_next";
+    f.state.writeStatus = 200;
+    f.advance(60_000);
+    await Promise.all([f.retry(), f.retry()]);
+    await f.run();
+    expect(f.writes).toEqual(["rev_new", "rev_next"]);
+    expect(f.log).toHaveBeenCalledWith(
+      "info",
+      "memory_nightly_wiki_lint_completed",
+      expect.objectContaining({ attempt: 2, updated_pages: 1 }),
+    );
+  });
+
+  it("stops downloading an obsolete revision after the first 404", async () => {
+    const f = await fixture();
+    f.publish();
+    f.state.pages.push("topics/next.md", "topics/third.md");
+    f.state.downloadStatus = 404;
+    f.onDownload.mockImplementationOnce(() => {
+      f.state.revision = "rev_next";
+    });
+    await f.run();
+    expect(f.downloads).toHaveLength(1);
+    expect(f.call).not.toHaveBeenCalled();
+    expect(f.writes).toEqual([]);
+    expect(f.log).toHaveBeenCalledWith(
+      "info",
+      "memory_nightly_wiki_lint_deferred",
+      expect.objectContaining({ reason: "publication_changed" }),
+    );
+  });
+
+  it("interrupts publication polling and recovers safely after shutdown", async () => {
+    const f = await fixture();
+    const stop = new AbortController();
+    f.onRead.mockImplementationOnce(() => stop.abort());
+    await f.run(stop.signal);
+    expect(f.onRead.mock.calls[0]![0].aborted).toBe(true);
+    expect(f.state.reads).toBe(1);
+    expect(f.log).toHaveBeenCalledWith(
+      "info",
+      "memory_nightly_wiki_lint_deferred",
+      expect.objectContaining({ reason: "shutdown" }),
+    );
+    expect(f.call).not.toHaveBeenCalled();
+    expect(f.writes).toEqual([]);
+    f.publish();
+    f.advance(60_000);
+    await f.retry();
+    expect(f.writes).toEqual(["rev_new"]);
+  });
+
+  it("does not replay when shutdown interrupts an in-flight POST", async () => {
+    const f = await fixture();
+    const stop = new AbortController();
+    f.publish();
+    f.onWrite.mockImplementationOnce(() => {
+      stop.abort();
+      throw stop.signal.reason;
+    });
+    await f.run(stop.signal);
     f.advance(3_600_000);
     await f.retry();
     await f.run();
-    expect(f.call).toHaveBeenCalledOnce();
     expect(f.writes).toEqual(["rev_new"]);
-    expect(f.log).toHaveBeenCalledWith(
-      "error",
-      "memory_nightly_wiki_lint_failed",
-      expect.objectContaining({ date }),
-    );
   });
+
+  it.each([500, 503, 504, "timeout"] as const)(
+    "does not replay an ambiguous POST (%s)",
+    async (status) => {
+      const f = await fixture();
+      f.publish();
+      if (status === "timeout")
+        f.onWrite.mockImplementationOnce(() => {
+          throw new DOMException("Timed out", "TimeoutError");
+        });
+      else f.state.writeStatus = status;
+      await f.run();
+      f.advance(3_600_000);
+      await f.retry();
+      await f.run();
+      expect(f.call).toHaveBeenCalledOnce();
+      expect(f.writes).toEqual(["rev_new"]);
+      expect(f.log).toHaveBeenCalledWith(
+        "error",
+        "memory_nightly_wiki_lint_failed",
+        expect.objectContaining({ date }),
+      );
+    },
+  );
 
   it("does not wait for a publication when the refresh reports no sources", async () => {
     const f = await fixture();

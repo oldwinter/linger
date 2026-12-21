@@ -27,6 +27,7 @@ import {
   downloadPublishedWikiPage,
   isSettledWikiPublication,
   readPublishedWiki,
+  TeamHubWikiReadError,
   waitForCurrentPublishedWiki,
   type TeamHubWikiAccess,
   type WikiLintWritebackRequest,
@@ -60,6 +61,7 @@ export interface TeamHubPublishedWikiLintOptions {
   readonly waitTimeoutMs?: number;
   readonly now?: () => Date;
   readonly signal?: AbortSignal;
+  readonly onWriteStarted?: () => void;
   readonly pollMs?: number;
 }
 
@@ -94,6 +96,7 @@ export async function runTeamHubPublishedWikiLint(
   // A refresh can start while downloading a page or running a model. Use
   // conditional reads and keep the revision/version/hash checks on the POST.
   const assertCurrent = async () => {
+    options.signal?.throwIfAborted();
     const latest = await readPublishedWiki(
       options.access,
       options.owner.ownerActorId,
@@ -103,6 +106,7 @@ export async function runTeamHubPublishedWikiLint(
         failOnGenerationFailure: true,
       },
     );
+    options.signal?.throwIfAborted();
     if (
       !latest ||
       !isSettledWikiPublication(latest) ||
@@ -165,6 +169,7 @@ export async function runTeamHubPublishedWikiLint(
   >();
 
   for (const page of candidates) {
+    options.signal?.throwIfAborted();
     if (lintedPages >= maxPages) break;
     scannedPages += 1;
     let originalMarkdown: string;
@@ -178,6 +183,8 @@ export async function runTeamHubPublishedWikiLint(
       );
       originalMarkdown = new TextDecoder().decode(bytes);
     } catch (error) {
+      options.signal?.throwIfAborted();
+      if (error instanceof TeamHubWikiReadError) await assertCurrent();
       failedPages += 1;
       options.onLog?.(
         "wiki_lint_page_download_failed",
@@ -239,6 +246,7 @@ export async function runTeamHubPublishedWikiLint(
         nextPages[page.path] = entry;
       }
     } catch (error) {
+      options.signal?.throwIfAborted();
       if (
         localOnly &&
         error instanceof ModelCallError &&
@@ -265,6 +273,7 @@ export async function runTeamHubPublishedWikiLint(
   let warningsWritten = 0;
   await assertCurrent();
   if (pendingUpdates.length > 0) {
+    options.onWriteStarted?.();
     const writeResult = await applyPublishedWikiLintWarnings(
       options.access,
       options.owner.ownerActorId,
