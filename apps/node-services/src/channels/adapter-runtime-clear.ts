@@ -34,7 +34,8 @@ function isAdapterPreflightBlockingRuntimeUpdate(
   }
   if (
     preflight.errorCode === "DISCORD_NOT_PAIRED" ||
-    preflight.errorCode === "TELEGRAM_NOT_PAIRED"
+    preflight.errorCode === "TELEGRAM_NOT_PAIRED" ||
+    preflight.errorCode === "SLACK_NOT_PAIRED"
   ) {
     return false;
   }
@@ -46,6 +47,37 @@ function isAdapterPreflightBlockingRuntimeUpdate(
     return true;
   }
   return targetStatus === "connected" && preflight.runtimeStatus === "error";
+}
+
+function isClearablePairedSlackNotPairedState(
+  runner: OutboundRunnerState,
+  state: AuthoritativeChannelRuntimeState,
+  nowMs: number,
+  targetStatus: ChannelRuntimeStatus,
+): boolean {
+  if (runner.adapter.provider !== "slack" || targetStatus !== "connected") {
+    return false;
+  }
+  if (runner.adapter.canSend?.().ok !== true) {
+    return false;
+  }
+  if (state.errorCode?.trim() !== "SLACK_NOT_PAIRED") {
+    return false;
+  }
+  if (
+    state.runtimeStatus !== "starting" &&
+    state.runtimeStatus !== "connected" &&
+    state.runtimeStatus !== "disconnected"
+  ) {
+    return false;
+  }
+  if (state.cooldownUntil) {
+    const parsedUntil = Date.parse(state.cooldownUntil);
+    if (!Number.isFinite(parsedUntil) || parsedUntil > nowMs) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function adoptAuthoritativeFutureCooldown(
@@ -68,7 +100,9 @@ function adoptAuthoritativeFutureCooldown(
       ? "DISCORD_RATE_LIMITED"
       : runner.adapter.provider === "telegram"
         ? "TELEGRAM_RATE_LIMITED"
-        : "WECHAT_SESSION_COOLDOWN";
+        : runner.adapter.provider === "slack"
+          ? "SLACK_RATE_LIMITED"
+          : "WECHAT_SESSION_COOLDOWN";
   recordRunnerSendFailureRateLimitState(
     runner,
     {
@@ -231,11 +265,17 @@ export async function runConditionalAdapterStatusClear(
       outcome = { ...outcome, runtimeCleared: true };
     } else if (
       !hasConcurrentLocalTransition() &&
-      isClearableAuthoritativeRuntimeState(
+      (isClearableAuthoritativeRuntimeState(
         snapshot,
         nowMs,
         update.runtimeStatus,
-      )
+      ) ||
+        isClearablePairedSlackNotPairedState(
+          runner,
+          snapshot,
+          nowMs,
+          update.runtimeStatus,
+        ))
     ) {
       const { adapterStatePatch: _alreadyApplied, ...retryUpdate } = baseUpdate;
       const retryReport = deps.buildReport({
