@@ -60,6 +60,7 @@ export interface GatewayModeTargets {
   };
   readonly coreModules?: {
     setGatewayModeSuspended(suspended: boolean): Promise<void>;
+    isGatewayModeSuspended?(): boolean;
   };
   readonly windows?: {
     hasVoiceWindow(): boolean;
@@ -121,6 +122,7 @@ export class GatewayModeController implements Module {
   readonly #now: () => string;
   #ctx: ModuleContext | undefined;
   #stopping = false;
+  #degradedFullRecoveryPending = false;
   #transitionChain: Promise<unknown> = Promise.resolve();
   #releaseRecoveryHold: (() => void) | undefined;
   #state: DesktopGatewayModeState;
@@ -147,6 +149,7 @@ export class GatewayModeController implements Module {
 
   async #startSerialized(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
+    this.#degradedFullRecoveryPending = false;
     if (this.#stopping) return;
     const savedAppMode = ctx.config.get().appMode ?? "full";
     if (savedAppMode === "gateway") {
@@ -228,6 +231,7 @@ export class GatewayModeController implements Module {
         stoppedServices: servicesVerifiedStopped
           ? [...GATEWAY_STOPPED_SERVICES]
           : [],
+        serviceReconcileVerified: servicesVerifiedStopped,
         estimatedSavedBytes: servicesVerifiedStopped
           ? DEFAULT_ESTIMATED_SAVED_BYTES
           : 0,
@@ -361,6 +365,7 @@ export class GatewayModeController implements Module {
     readonly ok: boolean;
     readonly actualMode?: "full" | "gateway_only";
     readonly notSent?: boolean;
+    readonly rejected?: boolean;
     readonly error?: string;
   }> {
     if (!targets.daemon) return { ok: true, actualMode: desired };
@@ -387,6 +392,7 @@ export class GatewayModeController implements Module {
           : undefined;
       return {
         ok: false,
+        rejected: true,
         ...(reportedMode ? { actualMode: reportedMode } : {}),
         error:
           res.error ??
@@ -505,7 +511,9 @@ export class GatewayModeController implements Module {
           "gateway_only",
         );
         if (!modeRes.ok) {
-          if (modeRes.notSent) {
+          if (modeRes.notSent || modeRes.rejected) {
+            // Command was either never sent or explicitly rejected by daemon:
+            // daemon did not transition, so rollback must never probe or revert.
             attemptedDaemonSlim = false;
           } else {
             daemonConfirmedFull = modeRes.actualMode === "full";
@@ -539,12 +547,14 @@ export class GatewayModeController implements Module {
       // have both converged cleanly.
       ctx.config.update({ appMode: "gateway" });
       configCommitted = true;
+      this.#degradedFullRecoveryPending = false;
 
       this.#setState({
         appMode: "gateway",
         phase: "gateway",
         stoppedServicesCount: GATEWAY_STOPPED_SERVICES.length,
         stoppedServices: [...GATEWAY_STOPPED_SERVICES],
+        serviceReconcileVerified: true,
         estimatedSavedBytes: baseline.savedBytes,
         ...(baseline.totalBytes !== undefined
           ? { memoryBaselineBytes: baseline.totalBytes }
@@ -581,9 +591,11 @@ export class GatewayModeController implements Module {
               targets,
               "full",
             );
-            // Trust ONLY confirmed mode from ACK or readback — never guess
-            // "gateway_only" when readback is unknown.
-            confirmedDaemonMode = restoreRes.actualMode;
+            // Trust ONLY confirmed mode from ACK, explicit REJECTED, or
+            // readback — never guess "gateway_only" when readback is unknown.
+            confirmedDaemonMode =
+              restoreRes.actualMode ??
+              (restoreRes.rejected ? preRollback.mode : undefined);
             if (!restoreRes.ok) {
               compensationErrors.push(
                 restoreRes.error ??
@@ -677,6 +689,7 @@ export class GatewayModeController implements Module {
             ? GATEWAY_STOPPED_SERVICES.length
             : 0,
           stoppedServices: servicesStopped ? [...GATEWAY_STOPPED_SERVICES] : [],
+          serviceReconcileVerified: servicesStopped,
           estimatedSavedBytes: servicesStopped ? baseline.savedBytes : 0,
           lastError: finalMessage,
           updatedAt: this.#now(),
@@ -714,13 +727,23 @@ export class GatewayModeController implements Module {
       };
     }
     const targets = this.#resolveTargets();
-    if (this.#state.phase === "full") {
+    const modulesStillSuspended = Boolean(
+      targets.coreModules?.isGatewayModeSuspended?.(),
+    );
+    if (
+      this.#state.phase === "full" &&
+      !this.#degradedFullRecoveryPending &&
+      !modulesStillSuspended
+    ) {
       if (options?.preferredInterfaceMode) {
         targets.windows?.exitGatewayConsole({
           preferredInterfaceMode: options.preferredInterfaceMode,
         });
       }
       return { ok: true, state: this.#state };
+    }
+    if (this.#state.phase === "full") {
+      return this.#completeDegradedFullExit(ctx, targets, options);
     }
 
     const previousState = this.#state;
@@ -770,7 +793,9 @@ export class GatewayModeController implements Module {
         attemptedDaemonResume = true;
         const modeRes = await this.#setDaemonModeWithReadback(targets, "full");
         if (!modeRes.ok) {
-          if (modeRes.notSent) {
+          if (modeRes.notSent || modeRes.rejected) {
+            // Command was either never sent or explicitly rejected by daemon:
+            // daemon did not transition, so rollback must never probe or revert.
             attemptedDaemonResume = false;
           } else {
             daemonConfirmedGatewayOnly = modeRes.actualMode === "gateway_only";
@@ -811,6 +836,7 @@ export class GatewayModeController implements Module {
       // window restoration have all succeeded.
       ctx.config.update({ appMode: "full" });
       configCommitted = true;
+      this.#degradedFullRecoveryPending = false;
 
       this.#setState({
         appMode: "full",
@@ -852,8 +878,14 @@ export class GatewayModeController implements Module {
               targets,
               "gateway_only",
             );
-            // Trust ONLY confirmed mode from ACK or readback!
-            confirmedDaemonMode = restoreRes.actualMode;
+            // Preserve previously confirmed live daemon mode ("full") when
+            // rollback was NOT_SENT or explicitly REJECTED so we never lose
+            // track of a confirmed full daemon and split-brain running services!
+            confirmedDaemonMode =
+              restoreRes.actualMode ??
+              (restoreRes.notSent || restoreRes.rejected
+                ? preRollback.mode
+                : undefined);
             if (!restoreRes.ok) {
               compensationErrors.push(
                 restoreRes.error ??
@@ -960,11 +992,13 @@ export class GatewayModeController implements Module {
       }
 
       if (daemonConfirmedStuckInFull) {
+        this.#degradedFullRecoveryPending = true;
         this.#setState({
           appMode: "full",
           phase: "full",
           stoppedServicesCount: 0,
           stoppedServices: [],
+          serviceReconcileVerified: true,
           estimatedSavedBytes: 0,
           lastError: finalMessage,
           updatedAt: this.#now(),
@@ -983,6 +1017,7 @@ export class GatewayModeController implements Module {
           stoppedServices: servicesVerifiedStopped
             ? previousState.stoppedServices
             : [],
+          serviceReconcileVerified: servicesVerifiedStopped,
           estimatedSavedBytes: servicesVerifiedStopped
             ? previousState.estimatedSavedBytes
             : 0,
@@ -994,6 +1029,75 @@ export class GatewayModeController implements Module {
         ok: false,
         code: "TRANSITION_FAILED",
         message: finalMessage,
+        state: this.#state,
+      };
+    }
+  }
+
+  async #completeDegradedFullExit(
+    ctx: ModuleContext,
+    targets: GatewayModeTargets,
+    options?: DesktopGatewayModeExitOptions,
+  ): Promise<DesktopGatewayModeResult> {
+    try {
+      this.#setState({
+        ...this.#state,
+        phase: "exiting_gateway",
+        step: "restoring_modules",
+        lastError: undefined,
+        updatedAt: this.#now(),
+      });
+      if (targets.coreModules) {
+        await targets.coreModules.setGatewayModeSuspended(false);
+      }
+      this.#setState({
+        ...this.#state,
+        phase: "exiting_gateway",
+        step: "restoring_window",
+        updatedAt: this.#now(),
+      });
+      targets.windows?.exitGatewayConsole(
+        options?.preferredInterfaceMode
+          ? { preferredInterfaceMode: options.preferredInterfaceMode }
+          : undefined,
+      );
+      if (ctx.config.get().appMode !== "full") {
+        ctx.config.update({ appMode: "full" });
+      }
+      this.#degradedFullRecoveryPending = false;
+      this.#setState({
+        appMode: "full",
+        phase: "full",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+        updatedAt: this.#now(),
+      });
+      ctx.log.info("gateway_mode.degraded_exit_recovered", {
+        ...(options?.preferredInterfaceMode
+          ? { preferred_interface_mode: options.preferredInterfaceMode }
+          : {}),
+      });
+      return { ok: true, state: this.#state };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      ctx.log.error("gateway_mode.degraded_exit_retry_failed", {
+        error: message,
+      });
+      this.#degradedFullRecoveryPending = true;
+      this.#setState({
+        appMode: "full",
+        phase: "full",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+        lastError: message,
+        updatedAt: this.#now(),
+      });
+      return {
+        ok: false,
+        code: "TRANSITION_FAILED",
+        message,
         state: this.#state,
       };
     }

@@ -15,6 +15,7 @@ import { EnrollmentModule } from "./enrollment.js";
 import { GatewayModeController } from "./gateway-mode-controller.js";
 import { LocalServerModule } from "./local-server.js";
 import { EventBus, ModuleHost } from "./modules.js";
+import { ResourceManagerBridge } from "./resource-manager.js";
 import { fixtureNode, stubModule, tempDirectory } from "./test-support.js";
 
 vi.setConfig({ testTimeout: process.platform === "win32" ? 20_000 : 15_000 });
@@ -312,6 +313,28 @@ describe("LocalServerModule Gateway Mode fail-closed stop & resume", () => {
     const installerDirectory = path.join(root, "installer");
     mkdirSync(home, { recursive: true });
     mkdirSync(installerDirectory, { recursive: true });
+    // Even if a stale valid instance.json (with no process records) remains in
+    // the default home while local-server.json is missing, resource inspection
+    // MUST NOT fall back to that directory and fabricate 6 stopped services!
+    const staleInstRoot = instanceRoot({ name: "desktop", home });
+    mkdirSync(staleInstRoot, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      path.join(staleInstRoot, "instance.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        name: "desktop",
+        mode: "source-native",
+        root: staleInstRoot,
+        project: composeProject(staleInstRoot, "desktop"),
+        origin: "http://localhost:3000",
+        port: 3000,
+        releaseDir: "/source",
+        computerConfig: path.join(staleInstRoot, "computer", "config.json"),
+        computerExecutable: "linger-computer",
+      }),
+      { mode: 0o600 },
+    );
+    writeFileSync(path.join(staleInstRoot, "native.env"), "", { mode: 0o600 });
 
     const bus = new EventBus();
     let setupOpenCount = 0;
@@ -408,12 +431,58 @@ describe("LocalServerModule Gateway Mode fail-closed stop & resume", () => {
       // honestly instead of claiming 6 stopped services / 720 MiB saved!
       const state = gatewayModeController.getState();
       expect(state.phase).toBe("gateway");
+      expect(state.serviceReconcileVerified).toBe(false);
       expect(state.stoppedServicesCount).toBe(0);
       expect(state.stoppedServices).toEqual([]);
       expect(state.estimatedSavedBytes).toBe(0);
       expect(state.lastError).toMatch(/missing/i);
+      expect(localServer.isGatewayManagedRecordMissing()).toBe(true);
+
+      // ResourceManager wired via local-vaults-wiring MUST report all 6
+      // managed services as status="unknown" instead of falling back to the
+      // stale default instance.json and returning 6 stopped services!
+      const resourceManager = new ResourceManagerBridge({
+        requestDaemon: async () => ({ status: 200, body: {} }),
+        getAppMetrics: () => [],
+        resolveLocalServerHome: () => localServer.home,
+        resolveLocalServerInspectionError: () =>
+          localServer.isGatewayManagedRecordMissing()
+            ? "Managed local server installation record is missing."
+            : undefined,
+        homeDir: home,
+      });
+      const snap = await resourceManager.getSnapshot();
+      for (const id of [
+        "postgres",
+        "teamhub",
+        "node-services",
+        "web",
+        "livekit",
+        "rustxng",
+      ]) {
+        const entry = snap.coreServices.find((s) => s.id === id);
+        expect(entry?.status).toBe("unknown");
+        expect(entry?.inspectionError).toMatch(/missing/i);
+      }
     } finally {
       await host.stop("quit");
+    }
+  });
+
+  it("treats a 0-byte truncated teamhub.json process record as corrupt/unknown during Gateway Mode reconciliation (P1-4)", async () => {
+    const f = createGatewayLocalServerFixture({});
+    const instRoot = instanceRoot({ name: "desktop", home: f.home });
+    const processesDir = path.join(instRoot, "native", "processes");
+    mkdirSync(processesDir, { recursive: true, mode: 0o700 });
+    writeFileSync(path.join(processesDir, "teamhub.json"), "", { mode: 0o600 });
+
+    await f.host.start();
+    try {
+      await expect(
+        f.module.reconcileGatewayModeStrayServices({ timeoutMs: 2_000 }),
+      ).rejects.toThrow(/Invalid native process identity record/i);
+    } finally {
+      await f.host.stop("quit");
     }
   });
 });

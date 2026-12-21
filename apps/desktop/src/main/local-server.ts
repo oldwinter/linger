@@ -908,6 +908,7 @@ export class LocalServerModule implements Module {
   #recoveredAt: number | undefined;
   #recoverySuspendCount = 0;
   #beforeResumeBlocked = false;
+  #gatewayManagedRecordMissing = false;
   #recoveryGraceAbort: AbortController | undefined;
   #recoveryPromise: Promise<void> | undefined;
   #offReset: (() => void) | undefined;
@@ -1015,6 +1016,8 @@ export class LocalServerModule implements Module {
       !!config.computerId;
     const gatewayColdBoot =
       this.#options.skipAutoResume?.() === true || config.appMode === "gateway";
+    this.#gatewayManagedRecordMissing =
+      gatewayColdBoot && isManagedLocalServerConfig(config) && !record;
     if (
       !gatewayColdBoot &&
       !record &&
@@ -1359,6 +1362,10 @@ export class LocalServerModule implements Module {
     });
   }
 
+  isGatewayManagedRecordMissing(): boolean {
+    return this.#gatewayManagedRecordMissing;
+  }
+
   async #resolveGatewayModeLocalServerScope(): Promise<
     | { readonly kind: "not_managed" }
     | { readonly kind: "missing_record" }
@@ -1367,10 +1374,12 @@ export class LocalServerModule implements Module {
     const config = this.#ctx?.config.get();
     const managedLocal = config ? isManagedLocalServerConfig(config) : true;
     if (!managedLocal) {
+      this.#gatewayManagedRecordMissing = false;
       return { kind: "not_managed" };
     }
     const record = await this.#readRecord();
     if (!record) {
+      this.#gatewayManagedRecordMissing = true;
       return { kind: "missing_record" };
     }
     if (
@@ -1378,8 +1387,10 @@ export class LocalServerModule implements Module {
       !sameOrigin(config.serverUrl, record.origin) &&
       !config.localServer
     ) {
+      this.#gatewayManagedRecordMissing = false;
       return { kind: "not_managed" };
     }
+    this.#gatewayManagedRecordMissing = false;
     return { kind: "managed", record };
   }
 

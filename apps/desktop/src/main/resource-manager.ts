@@ -124,6 +124,7 @@ export interface ResourceManagerBridgeOptions {
   readonly requestDaemon: DaemonControlRequester;
   readonly getAppMetrics: () => readonly ElectronProcessMetricLike[];
   readonly resolveLocalServerHome?: () => string | undefined;
+  readonly resolveLocalServerInspectionError?: () => string | undefined;
   readonly resolveDiagnosticHomes?: () => readonly string[];
   readonly inspectLocalServices?: (
     home: string,
@@ -396,6 +397,15 @@ export class ResourceManagerBridge {
   }
 
   async #inspectRawLocalServices(): Promise<readonly NativeServiceMetric[]> {
+    const preflightError = this.#options.resolveLocalServerInspectionError?.();
+    if (preflightError) {
+      return NATIVE_SERVICES.map((id) => ({
+        id,
+        running: false,
+        status: "unknown",
+        inspectionError: preflightError,
+      }));
+    }
     const home = this.#options.resolveLocalServerHome?.();
     if (!home) return [];
     const inspector =

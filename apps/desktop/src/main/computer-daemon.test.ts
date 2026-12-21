@@ -4021,4 +4021,98 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+
+  it("returns NOT_SENT without queuing stale daemon_mode.set when detached socket bridge is not yet connected (P1-6a)", async () => {
+    const directory = mkdtempSync(
+      path.join(os.tmpdir(), "linger-daemon-mode-unconnected-"),
+    );
+    try {
+      const config = new ConfigStore(path.join(directory, "config.json"), {
+        serverUrl: "http://127.0.0.1:3000",
+        computerId: "computer-1",
+        tenantId: "tenant-1",
+        displayName: "Studio Mac",
+        workspaceGrants: [],
+      });
+      const credentials = new CredentialStore(
+        path.join(directory, "cred.json"),
+      );
+      credentials.write({
+        computerId: "computer-1",
+        token: "secret-token-never-exposed-0123456789abcdef",
+        gatewayUrl: "wss://linger.example/v1/runner-gateway",
+      });
+      const ctx: ModuleContext = {
+        config,
+        bus: new EventBus(),
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("unused");
+        },
+      };
+      // Simulate a spawned detached-socket DaemonChild whose socket is NOT connected yet.
+      let connected = false;
+      const deliveredLines: string[] = [];
+      const queuedWrites: string[] = [];
+      const exitListeners: Array<
+        (code: number | null, reason?: string) => void
+      > = [];
+      const notifyExit = () => {
+        for (const listener of exitListeners.splice(0)) listener(0);
+      };
+      const fakeUnconnectedChild: DaemonChild = {
+        mode: "socket",
+        onExit: (listener) => {
+          exitListeners.push(listener);
+        },
+        onLine: () => {},
+        write: (line) => {
+          if (connected) deliveredLines.push(line);
+          else queuedWrites.push(line);
+        },
+        writeImmediate: (line) => {
+          if (!connected) return false;
+          deliveredLines.push(line);
+          return true;
+        },
+        stop: notifyExit,
+        kill: notifyExit,
+      };
+
+      let spawned = false;
+      const daemon = new ComputerDaemonModule({
+        spawn: () => {
+          spawned = true;
+          return fakeUnconnectedChild;
+        },
+        credentials,
+        directory,
+        detachedSocket: true,
+        platform: process.platform,
+        attachSocket: async () => undefined,
+      });
+
+      await daemon.start(ctx);
+      try {
+        await vi.waitFor(() => expect(spawned).toBe(true));
+        const res = await daemon.setDaemonMode("gateway_only", 500);
+        expect(res.ok).toBe(false);
+        expect(res.errorCode).toBe("NOT_SENT");
+
+        // Now simulate the bridge connecting later and flushing queuedWrites:
+        // NO stale daemon_mode.set command may ever have been queued or sent!
+        connected = true;
+        for (const line of queuedWrites.splice(0)) {
+          deliveredLines.push(line);
+        }
+        expect(deliveredLines.some((l) => l.includes("daemon_mode.set"))).toBe(
+          false,
+        );
+      } finally {
+        await daemon.stop("quit");
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });

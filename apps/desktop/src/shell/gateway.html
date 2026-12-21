@@ -1986,7 +1986,11 @@
         }
 
         function formatNetworkState(val) {
-          switch (String(val || "").toLowerCase()) {
+          const normalized = String(val || "")
+            .trim()
+            .toLowerCase();
+          if (!normalized) return "—";
+          switch (normalized) {
             case "complete":
             case "ok":
             case "done":
@@ -2007,18 +2011,26 @@
             case "pending":
             case "active":
               return t("networkStateActive");
+            case "unknown":
+              return t("networkStateUnknown");
             default:
-              return String(val || "—");
+              return t("networkStateOther");
           }
         }
 
         function formatNetworkSource(val) {
-          switch (String(val || "").toLowerCase()) {
+          const normalized = String(val || "")
+            .trim()
+            .toLowerCase();
+          if (!normalized) return "—";
+          switch (normalized) {
             case "daemon":
               return t("networkSourceDaemon");
             case "unified_gateway":
             case "gateway":
               return t("networkSourceGateway");
+            case "media":
+              return t("networkSourceMedia");
             case "model":
               return t("networkSourceModel");
             case "search":
@@ -2040,12 +2052,16 @@
             case "browser":
               return t("networkSourceBrowser");
             default:
-              return String(val || "—");
+              return t("networkSourceOther");
           }
         }
 
         function formatNetworkKind(val) {
-          switch (String(val || "").toLowerCase()) {
+          const normalized = String(val || "")
+            .trim()
+            .toLowerCase();
+          if (!normalized) return "—";
+          switch (normalized) {
             case "prompt":
               return t("networkKindPrompt");
             case "metadata":
@@ -2083,8 +2099,28 @@
             case "sse":
             case "stream":
               return t("networkKindStream");
+            case "media":
+              return t("networkKindMedia");
+            case "probe":
+              return t("networkKindProbe");
+            case "download":
+              return t("networkKindDownload");
+            case "update":
+              return t("networkKindUpdate");
+            case "catalog":
+              return t("networkKindCatalog");
+            case "query":
+              return t("networkKindQuery");
+            case "url":
+              return t("networkKindUrl");
+            case "image":
+              return t("networkKindImage");
+            case "video":
+              return t("networkKindVideo");
+            case "unknown":
+              return t("networkKindUnknown");
             default:
-              return String(val || "—");
+              return t("networkKindOther");
           }
         }
 
@@ -2124,13 +2160,17 @@
           }
         }
 
-        function computeServiceStopStatus(snap) {
+        function computeServiceStopStatus(snap, gm) {
           const coreMap = new Map();
           if (snap && Array.isArray(snap.coreServices)) {
             for (const svc of snap.coreServices) {
               coreMap.set(svc.id, svc);
             }
           }
+          // When controller cold-boot reconciliation failed or managed service
+          // ownership could not be verified, never claim services are stopped
+          // based on an unverified fallback instance directory!
+          const reconcileUnverified = gm?.serviceReconcileVerified === false;
           let stoppedCount = 0;
           let runningCount = 0;
           let unknownCount = 0;
@@ -2152,7 +2192,7 @@
                 status: "running",
                 memoryBytes: live.memoryBytes ?? 0,
               });
-            } else if (live.running === false) {
+            } else if (live.running === false && !reconcileUnverified) {
               stoppedCount += 1;
               perService.set(svc.id, { status: "stopped", memoryBytes: 0 });
             } else {
@@ -2162,6 +2202,7 @@
           }
           const known = stoppedCount + runningCount > 0;
           const allVerifiedStopped =
+            !reconcileUnverified &&
             stoppedCount === FULL_MODE_SERVICES.length &&
             runningCount === 0 &&
             unknownCount === 0;
@@ -2185,7 +2226,7 @@
             typeof gm?.estimatedSavedBytes === "number"
               ? gm.estimatedSavedBytes
               : 0;
-          const svcStatus = computeServiceStopStatus(res);
+          const svcStatus = computeServiceStopStatus(res, gm);
           if (appRss > 0) {
             if (!svcStatus.known) {
               $("memory-capsule-text").textContent = t("memoryCapsuleUnknown", {
@@ -2785,7 +2826,7 @@
         function renderResourcesSection() {
           const snap = state.resources;
           const gm = state.gatewayMode;
-          const svcStatus = computeServiceStopStatus(snap);
+          const svcStatus = computeServiceStopStatus(snap, gm);
           if (snap) {
             $("res-host-ram").textContent = `${formatBytes(
               snap.host.ramUsedBytes,

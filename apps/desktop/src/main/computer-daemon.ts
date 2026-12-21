@@ -1409,7 +1409,7 @@ export class ComputerDaemonModule implements Module {
         clearTimeout(timer);
         resolve(ack);
       });
-      const sent = this.#send(this.#child, {
+      const sent = this.#sendImmediate(this.#child, {
         type: "daemon_mode.set",
         id,
         mode,
@@ -1420,7 +1420,8 @@ export class ComputerDaemonModule implements Module {
         resolve({
           ok: false,
           errorCode: "NOT_SENT",
-          error: "Failed to write daemon_mode.set over desktop bridge.",
+          error:
+            "Local Computer Daemon desktop bridge is not connected; daemon_mode.set was not sent.",
         });
       }
     });
@@ -2309,6 +2310,23 @@ export class ComputerDaemonModule implements Module {
     }
   }
 
+  #sendImmediate(child: DaemonChild | undefined, message: object): boolean {
+    if (!child) return false;
+    const serialized = JSON.stringify(message);
+    try {
+      if (typeof child.writeImmediate === "function") {
+        return child.writeImmediate(serialized);
+      }
+      child.write(serialized);
+      return true;
+    } catch (error) {
+      this.#ctx?.log.warn("computer_daemon.write_failed", {
+        error: String(error),
+      });
+      return false;
+    }
+  }
+
   async #waitDriver(closingDriver: Promise<void> | undefined): Promise<void> {
     if (!closingDriver) return;
     const killFallbackMs = this.#options.killFallbackMs ?? KILL_FALLBACK_MS;
@@ -2801,6 +2819,19 @@ function spawnDetachedSocketDaemon(
         pendingWrites.push(line);
       }
     },
+    writeImmediate: (line) => {
+      if (
+        detached ||
+        exited ||
+        !socket ||
+        socket.destroyed ||
+        !socket.writable
+      ) {
+        return false;
+      }
+      socket.write(`${line}\n`);
+      return true;
+    },
     stop: () => {
       if (detached || exited || stopping) return;
       stopping = true;
@@ -3003,6 +3034,11 @@ export const spawnDaemon =
       onLine: (listener) => lines.push(listener),
       write: (line) => {
         if (child.stdin.writable) child.stdin.write(`${line}\n`);
+      },
+      writeImmediate: (line) => {
+        if (exiting || exited || !child.stdin.writable) return false;
+        child.stdin.write(`${line}\n`);
+        return true;
       },
       stop: () => child.stdin.end(),
       // Its whole process group / Windows process tree, for a daemon that hangs.

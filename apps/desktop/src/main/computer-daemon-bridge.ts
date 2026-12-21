@@ -26,6 +26,9 @@ export interface DaemonChild {
   // Writes one line to the daemon's stdin or desktop control socket; a daemon
   // that already exited drops it.
   write(line: string): void;
+  // Writes one line immediately ONLY when the transport is already connected
+  // and writable, returning false without queuing otherwise.
+  writeImmediate?(line: string): boolean;
   // Requests graceful shutdown (closes stdin in stdio mode, or sends shutdown
   // over the desktop control socket in socket mode).
   stop(): void;
@@ -811,6 +814,13 @@ export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
         // Non-JSON line forwarded as-is.
       }
       socket.write(`${line}\n`);
+    },
+    writeImmediate: (line) => {
+      if (detached || exited || socket.destroyed || !socket.writable) {
+        return false;
+      }
+      socket.write(`${line}\n`);
+      return true;
     },
     stop: () => {
       if (detached || stopping) return;

@@ -64,6 +64,7 @@ export interface DesktopGatewayModeState {
   readonly step?: GatewayModeTransitionStep;
   readonly stoppedServicesCount: number;
   readonly stoppedServices: readonly string[];
+  readonly serviceReconcileVerified?: boolean;
   readonly estimatedSavedBytes: number;
   readonly memoryBaselineBytes?: number;
   readonly lastError?: string;

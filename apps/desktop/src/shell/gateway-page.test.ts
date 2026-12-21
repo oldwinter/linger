@@ -680,6 +680,59 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     expect(
       collectText(allUnknown.byId.get("stopped-services-grid")!),
     ).not.toContain("Stopped · 0 MB");
+
+    // 7. Cold-boot missing-record reconcile failure (serviceReconcileVerified=false)
+    // EVEN IF a fallback snapshot returned 6 running=false rows MUST NEVER
+    // display "6 services stopped" (localized) in top bar OR resources panel!
+    const unverifiedZh = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      gatewayModeState: {
+        serviceReconcileVerified: false,
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+        lastError: "Service reconciliation failed: missing installation record",
+      },
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 8 * 1024 ** 3,
+          ramTotalBytes: 32 * 1024 ** 3,
+          loadAvg: [0.6],
+          cpuCores: 8,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 300 * 1024 ** 2,
+          totalProcessCount: 4,
+        },
+        coreServices: [
+          "postgres",
+          "teamhub",
+          "node-services",
+          "web",
+          "livekit",
+          "rustxng",
+        ].map((id) => ({
+          id,
+          running: false,
+          status: "stopped",
+          memoryBytes: 0,
+        })),
+        processes: [],
+      }),
+    });
+    expect(unverifiedZh.byId.get("memory-capsule-text")!.textContent).toBe(
+      zhCN.gatewayConsole.memoryCapsuleUnknown.replace("{used}", "300 MB"),
+    );
+    expect(unverifiedZh.byId.get("res-stopped-sub")!.textContent).toBe(
+      zhCN.gatewayConsole.resourcesStoppedUnknown,
+    );
+    expect(
+      collectText(unverifiedZh.byId.get("stopped-services-grid")!),
+    ).not.toContain(zhCN.gatewayConsole.resourcesStoppedBadge);
+    expect(
+      collectText(unverifiedZh.byId.get("stopped-services-grid")!),
+    ).toContain(zhCN.gatewayConsole.resourcesUnknownBadge);
   });
 
   it("re-enables the Return to Full LingerX button and shows a danger toast when exit() throws", async () => {
@@ -778,6 +831,116 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
           received: 64,
           state: "receiving",
         },
+        {
+          id: "ev-zh-7",
+          at: 1700000006000,
+          source: "media",
+          kind: "probe",
+          target: "127.0.0.1",
+          boundary: "local",
+          sent: 32,
+          received: 32,
+          state: "sent",
+        },
+        {
+          id: "ev-zh-8",
+          at: 1700000007000,
+          source: "browser",
+          kind: "url",
+          target: "example.com",
+          boundary: "local",
+          sent: 16,
+          received: 16,
+          state: "unknown",
+        },
+        {
+          id: "ev-zh-9",
+          at: 1700000008000,
+          source: "search",
+          kind: "query",
+          target: "local-search",
+          boundary: "local",
+          sent: 16,
+          received: 16,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-10",
+          at: 1700000009000,
+          source: "daemon",
+          kind: "download",
+          target: "model-file",
+          boundary: "local",
+          sent: 0,
+          received: 1024,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-11",
+          at: 1700000010000,
+          source: "daemon",
+          kind: "update",
+          target: "release",
+          boundary: "local",
+          sent: 0,
+          received: 128,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-12",
+          at: 1700000011000,
+          source: "daemon",
+          kind: "catalog",
+          target: "registry-item",
+          boundary: "local",
+          sent: 0,
+          received: 128,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-13",
+          at: 1700000012000,
+          source: "atlas_video",
+          kind: "video",
+          target: "clip-1",
+          boundary: "local",
+          sent: 0,
+          received: 512,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-14",
+          at: 1700000013000,
+          source: "media",
+          kind: "image",
+          target: "frame-1",
+          boundary: "local",
+          sent: 0,
+          received: 512,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-15",
+          at: 1700000014000,
+          source: "media",
+          kind: "unknown",
+          target: "opaque-target",
+          boundary: "local",
+          sent: 0,
+          received: 64,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-16",
+          at: 1700000015000,
+          source: "custom_future_source",
+          kind: "custom_future_kind",
+          target: "future-target",
+          boundary: "local",
+          sent: 0,
+          received: 64,
+          state: "custom_future_state",
+        },
       ],
       resourcesSnapshot: async () => ({
         host: {
@@ -850,8 +1013,22 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     );
     expect(networkText).toContain(zhCN.gatewayConsole.networkKindSpeech);
     expect(networkText).toContain(zhCN.gatewayConsole.networkKindCountTokens);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkSourceMedia);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkSourceOther);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindProbe);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindDownload);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindUpdate);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindCatalog);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindQuery);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindUrl);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindImage);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindVideo);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindUnknown);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindOther);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkStateUnknown);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkStateOther);
     expect(networkText).not.toMatch(
-      /\b(internet|complete|prompt|metadata|audio_transcription|audio_speech|count_tokens|blocked|receiving)\b/i,
+      /\b(internet|complete|prompt|metadata|audio_transcription|audio_speech|count_tokens|blocked|receiving|media|probe|download|update|catalog|query|unknown|url|image|video|custom_future_source|custom_future_kind|custom_future_state)\b/i,
     );
 
     const procText = collectText(zhMounted.byId.get("resources-tbody")!);

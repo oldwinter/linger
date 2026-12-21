@@ -1498,6 +1498,19 @@ describe("ResourceManagerBridge", () => {
         expect(svc?.status).toBe("stopped");
         expect(svc?.running).toBe(false);
       }
+
+      // Also verify a 0-byte truncated process record (e.g. power-loss empty
+      // teamhub.json) is reported as status="unknown", NEVER as "stopped"!
+      await writeFile(path.join(processesDir, "teamhub.json"), "", {
+        mode: 0o600,
+      });
+      const zeroByteSnap = await bridge.getSnapshot();
+      const zeroByteTeamhub = zeroByteSnap.coreServices.find(
+        (s) => s.id === "teamhub",
+      );
+      expect(zeroByteTeamhub?.status).toBe("unknown");
+      expect(zeroByteTeamhub?.running).toBe(false);
+      expect(zeroByteTeamhub?.inspectionError).toBeTruthy();
     } finally {
       await rm(home, { recursive: true, force: true });
     }

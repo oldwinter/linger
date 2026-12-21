@@ -935,4 +935,144 @@ describe("GatewayModeController", () => {
       "stop-services",
     ]);
   });
+
+  it("never triggers GET /v1/daemon-mode readback or spurious rollback on REJECTED without a mode field (P1-6a)", async () => {
+    const { ctx, config } = createTestContext("full");
+    let readbackCalls = 0;
+    const bridge = new UnifiedGatewayBridge({
+      requestDaemon: async (method, reqPath) => {
+        if (method === "GET" && reqPath === "/v1/daemon-mode") {
+          readbackCalls += 1;
+          return {
+            status: 200,
+            body: { ok: true, data: { mode: "gateway_only" } },
+          };
+        }
+        return { status: 200, body: { ok: true, data: { running: true } } };
+      },
+    });
+    const fake = createFakeTargets();
+    const setDaemonMode = vi.fn(async () => ({
+      ok: false,
+      errorCode: "REJECTED" as const,
+      error: "daemon rejected mode switch due to active work",
+    }));
+    const ctrl = new GatewayModeController({
+      unifiedGateway: bridge,
+      resolveTargets: () => ({
+        ...fake.targets,
+        daemon: {
+          running: () => 0,
+          modelInvokes: () => 0,
+          setDaemonMode,
+        },
+      }),
+    });
+    await ctrl.start(ctx);
+
+    const res = await ctrl.enter();
+    expect(res.ok).toBe(false);
+    expect(readbackCalls).toBe(0);
+    expect(setDaemonMode).toHaveBeenCalledTimes(1);
+    expect(config.get().appMode).toBe("full");
+    expect(ctrl.getState().phase).toBe("full");
+  });
+
+  it("preserves confirmed full daemon mode across NOT_SENT rollback and recovers suspended CoreModules on retry exit() (P1-6b)", async () => {
+    const { ctx, config } = createTestContext("gateway");
+    const fake = createFakeTargets();
+
+    let herdrFailFirst = true;
+    let herdrRunning = false;
+    let mobileSuspended = false;
+    let shortcutsSuspended = false;
+
+    const coreModules = new CoreModulesController({
+      resolveTargets: () => ({
+        globalShortcut: {
+          setModuleSuspended(s) {
+            shortcutsSuspended = s;
+          },
+          isModuleSuspended: () => shortcutsSuspended,
+        },
+        herdrCore: {
+          async setModuleSuspended(s) {
+            if (!s && herdrFailFirst) {
+              throw new Error("herdr bridge port busy");
+            }
+            herdrRunning = !s;
+          },
+          isRunning: () => herdrRunning,
+        },
+        mobileCompanion: {
+          async setModuleSuspended(s) {
+            mobileSuspended = s;
+          },
+          isRunning: () => !mobileSuspended,
+        },
+      }),
+    });
+    await coreModules.start(ctx);
+
+    const setDaemonMode = vi.fn(async (mode: "full" | "gateway_only") => {
+      fake.events.push(`daemon:${mode}`);
+      if (mode === "full") {
+        return { ok: true, mode: "full" };
+      }
+      // On rollback back to gateway_only, bridge disconnected before send -> NOT_SENT!
+      return {
+        ok: false,
+        errorCode: "NOT_SENT" as const,
+        error: "bridge disconnected before rollback write",
+      };
+    });
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => ({
+        ...fake.targets,
+        coreModules,
+        daemon: {
+          running: () => 0,
+          modelInvokes: () => 0,
+          setDaemonMode,
+        },
+      }),
+    });
+    await ctrl.start(ctx);
+    expect(coreModules.isGatewayModeSuspended()).toBe(true);
+    expect(mobileSuspended).toBe(true);
+    fake.events.length = 0;
+
+    // 1. First exit: daemon confirms "full", coreModules fails, rollback gets NOT_SENT.
+    // MUST preserve confirmed "full" mode: do NOT re-stop running services or split-brain!
+    const degradedExit = await ctrl.exit();
+    expect(degradedExit.ok).toBe(false);
+    if (!degradedExit.ok) {
+      expect(degradedExit.message).toContain("herdr bridge port busy");
+      expect(degradedExit.message).toContain("Rollback incomplete");
+    }
+    expect(fake.events).not.toContain("stop-services");
+    expect(fake.events).not.toContain("suspend:gateway_mode");
+    expect(fake.getRecoveryHeld()).toBe(0);
+    expect(config.get().appMode).toBe("full");
+    expect(ctrl.getState().phase).toBe("full");
+    expect(coreModules.isGatewayModeSuspended()).toBe(true);
+    expect(mobileSuspended).toBe(true);
+    expect(herdrRunning).toBe(false);
+
+    // 2. Fix herdr port issue and retry exit(): MUST NOT early-return no-op!
+    // MUST genuinely recover HerdrCore and MobileCompanion and clear degraded state!
+    herdrFailFirst = false;
+    const recoveredExit = await ctrl.exit({
+      preferredInterfaceMode: "expert",
+    });
+    expect(recoveredExit.ok).toBe(true);
+    expect(ctrl.getState().phase).toBe("full");
+    expect(ctrl.getState().lastError).toBeUndefined();
+    expect(coreModules.isGatewayModeSuspended()).toBe(false);
+    expect(herdrRunning).toBe(true);
+    expect(mobileSuspended).toBe(false);
+    expect(shortcutsSuspended).toBe(false);
+    expect(fake.events).toContain("win:full:expert");
+  });
 });
