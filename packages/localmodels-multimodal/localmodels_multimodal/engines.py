@@ -8,7 +8,6 @@ import signal
 import subprocess
 import sys
 import urllib.parse
-import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -25,8 +24,10 @@ from .state import (
     directory_size_bytes,
     ensure_private_dir,
     is_platform_supported,
+    normalize_job_id,
     read_active_job,
     read_json_bounded,
+    recover_interrupted_swap,
     safe_rmtree,
     sanitized_subprocess_env,
     terminate_process_group,
@@ -297,6 +298,7 @@ def install_engine(
     python_bin: Optional[str] = None,
     package_override: Optional[str] = None,
     disable_uv: bool = False,
+    job_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     spec = ENGINES_BY_ID.get(engine_id)
     if spec is None:
@@ -314,6 +316,11 @@ def install_engine(
         emit({"schema": SCHEMA_EVENT, "event": "result", "target_type": "engine", "target_id": spec.id, "engine": status})
         return status
 
+    try:
+        resolved_job_id = normalize_job_id(job_id, "eng")
+    except ValueError as exc:
+        raise MultimodalError("INVALID_JOB_ID", str(exc)) from exc
+
     lock = TargetLock(paths, "engine", spec.id)
     try:
         acquired = lock.acquire()
@@ -322,7 +329,7 @@ def install_engine(
     if not acquired:
         raise MultimodalError("JOB_RUNNING", f"Engine {spec.name} already has an active operation.")
 
-    job_id = f"eng-{uuid.uuid4().hex[:12]}"
+    job_id = resolved_job_id
     started_at = utc_now_iso()
     final_root = paths.engine_root(spec.id)
     staging_root = paths.multimodal_tools_root / f".{spec.id}.tmp-{job_id}"
@@ -331,6 +338,7 @@ def install_engine(
         ensure_private_dir(paths.multimodal_tools_root, trusted_root=trusted_tools_root)
         assert_no_symlink_in_tree(final_root, trusted_tools_root)
         assert_no_symlink_in_tree(staging_root, trusted_tools_root)
+        recover_interrupted_swap(final_root, trusted_tools_root, spec.id)
     except ValueError as exc:
         lock.release()
         raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
@@ -554,6 +562,8 @@ def uninstall_engine(
 
     try:
         managed_root = paths.engine_root(spec.id)
+        trusted_tools_root = paths.trusted_root_for(managed_root, paths.tools_dir)
+        recover_interrupted_swap(managed_root, trusted_tools_root, spec.id)
         if not managed_root.exists():
             status = probe_engine(spec, paths, platform_info)
             if status["origin"] == "external":

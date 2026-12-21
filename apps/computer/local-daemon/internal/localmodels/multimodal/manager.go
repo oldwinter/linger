@@ -185,6 +185,7 @@ type activeChildJob struct {
 	reaped       bool
 	cmd          *exec.Cmd
 	req          ManagerActionRequest
+	jobID        string
 	kind         string
 	host         string
 	isNetwork    bool
@@ -499,6 +500,35 @@ func randomMultimodalOpID() string {
 	return fmt.Sprintf("mm-%d", time.Now().UTC().UnixNano())
 }
 
+func randomMultimodalJobID(targetType string) string {
+	prefix := "mdl-"
+	if targetType == "engine" {
+		prefix = "eng-"
+	}
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err == nil {
+		return prefix + hex.EncodeToString(raw[:])
+	}
+	return fmt.Sprintf("%s%d", prefix, time.Now().UTC().UnixNano())
+}
+
+func isSafeMultimodalJobID(jobID string) bool {
+	if len(jobID) < 4 || len(jobID) > 64 {
+		return false
+	}
+	for i := 0; i < len(jobID); i++ {
+		ch := jobID[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if i == 0 && !isAlphaNum {
+			return false
+		}
+		if !isAlphaNum && ch != '-' && ch != '_' {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *Manager) buildCommand(ctx context.Context, subArgs []string) (*exec.Cmd, error) {
 	py, err := m.resolvePython()
 	if err != nil {
@@ -797,8 +827,8 @@ func (m *Manager) outboundTargetForAction(req ManagerActionRequest) (kind, host 
 	}
 }
 
-func (m *Manager) cleanupStagingForTarget(req ManagerActionRequest) {
-	if m == nil {
+func (m *Manager) cleanupStagingForJob(req ManagerActionRequest, jobID string) {
+	if m == nil || !isSafeMultimodalJobID(jobID) {
 		return
 	}
 	var parentDir, trustedRoot, prefix string
@@ -838,20 +868,11 @@ func (m *Manager) cleanupStagingForTarget(req ManagerActionRequest) {
 	if ensureNoSymlinkPath(trustedRoot, parentDir) != nil {
 		return
 	}
-	entries, err := os.ReadDir(parentDir)
-	if err != nil {
+	candidate := filepath.Join(parentDir, prefix+jobID)
+	if ensureNoSymlinkPath(trustedRoot, candidate) != nil {
 		return
 	}
-	for _, entry := range entries {
-		if !strings.HasPrefix(entry.Name(), prefix) {
-			continue
-		}
-		candidate := filepath.Join(parentDir, entry.Name())
-		if ensureNoSymlinkPath(trustedRoot, candidate) != nil {
-			continue
-		}
-		_ = os.RemoveAll(candidate)
-	}
+	_ = os.RemoveAll(candidate)
 }
 
 func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest) error {
@@ -871,8 +892,10 @@ func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest
 		}
 	}
 
+	jobID := randomMultimodalJobID(req.TargetType)
 	args := []string{req.TargetType, req.Action, req.TargetID}
 	args = append(args, m.commonArgs()...)
+	args = append(args, "--job-id", jobID)
 	if req.TargetType == "model" && req.Action == "download" {
 		if region := strings.TrimSpace(m.cfg.Region); region != "" {
 			args = append(args, "--region", region)
@@ -902,6 +925,7 @@ func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest
 	// resolver startup or right before Start can never spawn an outbound worker.
 	job := &activeChildJob{
 		req:       req,
+		jobID:     jobID,
 		kind:      activityKind,
 		host:      fallbackHost,
 		isNetwork: true,
@@ -950,7 +974,7 @@ func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest
 		_ = process.Wait(cmd)
 		_ = process.WaitEmpty(cmd, 2*time.Second)
 		process.Release(cmd)
-		m.cleanupStagingForTarget(req)
+		m.cleanupStagingForJob(req, job.jobID)
 		m.mu.Lock()
 		delete(m.activeJobs, job)
 		m.mu.Unlock()
@@ -985,6 +1009,7 @@ func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest
 		sentAck := false
 		recordedTransfers := false
 		var lastDoneBytes int64
+		var errorCode string
 		for scanner.Scan() {
 			line := bytes.TrimSpace(scanner.Bytes())
 			if len(line) == 0 {
@@ -1007,6 +1032,9 @@ func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest
 				} `json:"transfers"`
 			}
 			if jsonErr := json.Unmarshal(line, &ev); jsonErr == nil {
+				if ev.Event == "error" && strings.TrimSpace(ev.Code) != "" {
+					errorCode = strings.TrimSpace(ev.Code)
+				}
 				if ev.Event == "progress" && ev.DoneBytes > lastDoneBytes {
 					lastDoneBytes = ev.DoneBytes
 				}
@@ -1085,8 +1113,10 @@ func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest
 		_ = process.WaitEmpty(cmd, 2*time.Second)
 		process.Release(cmd)
 
-		if job.airgapKilled.Load() || waitErr != nil {
-			m.cleanupStagingForTarget(req)
+		// Never clean disk when this invocation failed to acquire ownership
+		// (JOB_RUNNING), and only ever clean this exact job_id's staging dir.
+		if errorCode != "JOB_RUNNING" && (job.airgapKilled.Load() || waitErr != nil) {
+			m.cleanupStagingForJob(req, job.jobID)
 		}
 		if !recordedTransfers && lastDoneBytes > 0 {
 			state := "failed"

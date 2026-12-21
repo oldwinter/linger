@@ -12,11 +12,11 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -33,6 +33,7 @@ from .state import (
     directory_size_bytes,
     ensure_private_dir,
     is_platform_supported,
+    normalize_job_id,
     read_active_job,
     read_json_bounded,
     recover_interrupted_swap,
@@ -46,10 +47,13 @@ EmitFn = Callable[[Dict[str, Any]], None]
 
 DISK_HEADROOM_BYTES = 512 * 1024 * 1024
 CHUNK_SIZE_BYTES = 256 * 1024
+NETWORK_READ_CHUNK_BYTES = 16 * 1024
 PROGRESS_EMIT_INTERVAL_SECONDS = 0.35
 MAX_TREE_RESPONSE_BYTES = 8 * 1024 * 1024
 HTTP_TIMEOUT_SECONDS = 30
 MAX_REDIRECTS = 5
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 ALLOWED_HF_HOSTS = frozenset(
     {
@@ -445,6 +449,9 @@ class _TransferTracker:
         if num_bytes > 0:
             self._bytes_by_host[clean] += int(num_bytes)
 
+    def add_bytes(self, host: str, num_bytes: int) -> None:
+        self.record(host, num_bytes)
+
     def hosts(self) -> List[str]:
         return list(self._order)
 
@@ -545,6 +552,10 @@ def _safe_rel_path(raw: str) -> Optional[Path]:
     return Path(*parts)
 
 
+def _is_sha256_hex(raw: str) -> bool:
+    return bool(_SHA256_HEX_RE.match(raw.strip().lower()))
+
+
 def _dir_has_weights(directory: Path) -> bool:
     if not directory.is_dir() or directory.is_symlink():
         return False
@@ -552,7 +563,14 @@ def _dir_has_weights(directory: Path) -> bool:
         dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
         for name in files:
             lower = name.lower()
-            if lower.endswith(WEIGHT_FILE_SUFFIXES):
+            if not lower.endswith(WEIGHT_FILE_SUFFIXES):
+                continue
+            entry = Path(root) / name
+            try:
+                st = entry.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_size > 0:
                 return True
     return False
 
@@ -655,8 +673,8 @@ def _manifest_covers_artifacts(
         if entry is None:
             return False
         expected_rev = (expected.revision or "main").strip()
-        entry_rev = str(entry.get("revision") or "main").strip()
-        if entry_rev != expected_rev:
+        entry_rev = str(entry.get("revision") or "").strip()
+        if not entry_rev or entry_rev != expected_rev:
             return False
         files = entry.get("files")
         if not isinstance(files, list) or not files:
@@ -683,26 +701,77 @@ def _manifest_covers_artifacts(
                 st = file_path.lstat()
             except (OSError, ValueError):
                 return False
-            if not file_path.is_file() or file_path.is_symlink():
+            if not stat.S_ISREG(st.st_mode):
                 return False
             declared_size = fitem.get("size")
-            if isinstance(declared_size, int) and declared_size > 0 and st.st_size != declared_size:
+            if not isinstance(declared_size, int) or isinstance(declared_size, bool) or declared_size < 0:
+                return False
+            if st.st_size != declared_size:
+                return False
+            if lower_rel.endswith(WEIGHT_FILE_SUFFIXES) and st.st_size <= 0:
                 return False
             declared_sha = str(fitem.get("sha256") or "").strip().lower()
-            if declared_sha:
-                recorded_mtime = fitem.get("mtime_ns")
-                must_hash = (
-                    verify_hashes
-                    or st.st_size <= PROBE_INLINE_SHA256_MAX_BYTES
-                    or not isinstance(recorded_mtime, int)
-                    or recorded_mtime != st.st_mtime_ns
-                )
-                if must_hash and _file_sha256(file_path) != declared_sha:
-                    return False
+            if not _is_sha256_hex(declared_sha):
+                return False
+            recorded_mtime = fitem.get("mtime_ns")
+            must_hash = (
+                verify_hashes
+                or st.st_size <= PROBE_INLINE_SHA256_MAX_BYTES
+                or not isinstance(recorded_mtime, int)
+                or recorded_mtime != st.st_mtime_ns
+            )
+            if must_hash and _file_sha256(file_path) != declared_sha:
+                return False
         for req_file in expected.files:
             if req_file.strip() and req_file.strip() not in listed_paths:
                 return False
-    return True
+    return _dir_has_weights(target)
+
+
+def _is_valid_legacy_single_repo_manifest(
+    target: Path,
+    spec: ModelSpec,
+    manifest: Dict[str, Any],
+) -> bool:
+    """Validate legacy baseline (2d3abbf68) single-repo .complete.json manifests
+    that predate per-artifact files/sha256 entries without letting truncated or
+    weightless directories slip through."""
+    if len(spec.effective_artifacts()) != 1:
+        return False
+    if "artifacts" in manifest or "files" in manifest:
+        return False
+    schema_ver = manifest.get("schema_version")
+    if schema_ver is not None and schema_ver != 1:
+        return False
+    model_id = str(manifest.get("model_id") or "").strip()
+    if model_id != spec.id:
+        return False
+    repo_id = str(manifest.get("repo_id") or "").strip()
+    valid_repos = {
+        r
+        for r in (
+            spec.repo_id,
+            spec.effective_artifact_repo_id(),
+            spec.effective_upstream_repo_id(),
+        )
+        if r
+    }
+    if not repo_id or repo_id not in valid_repos:
+        return False
+    ts = str(manifest.get("downloaded_at") or manifest.get("completed_at") or "").strip()
+    if not ts:
+        return False
+    if "engine" in manifest and str(manifest.get("engine") or "").strip() != spec.engine:
+        return False
+    if "file_count" in manifest:
+        fc = manifest.get("file_count")
+        if not isinstance(fc, int) or isinstance(fc, bool) or fc < 1:
+            return False
+    if "total_bytes" in manifest:
+        tb = manifest.get("total_bytes")
+        if not isinstance(tb, int) or isinstance(tb, bool) or tb <= 0:
+            return False
+    return _dir_has_weights(target)
 
 
 def _probe_managed_model(
@@ -713,7 +782,8 @@ def _probe_managed_model(
 ) -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
     target = paths.model_dir(spec.engine, spec.dir_name)
     trusted_root = _trusted_model_root(spec, paths)
-    recover_interrupted_swap(target, trusted_root, spec.dir_name)
+    # Read-only probe MUST never mutate disk or invoke recover_interrupted_swap
+    # without TargetLock, which would race an in-flight atomic_swap_directory.
     try:
         assert_no_symlink_in_tree(target, trusted_root)
     except ValueError:
@@ -728,7 +798,17 @@ def _probe_managed_model(
         manifest = read_json_bounded(manifest_path, trusted_root=trusted_root)
         if manifest is None:
             return None, None
-        if _manifest_covers_artifacts(target, spec, manifest, trusted_root, verify_hashes=verify_hashes):
+        schema_ver = manifest.get("schema_version")
+        is_structured_v2 = (
+            (isinstance(schema_ver, int) and not isinstance(schema_ver, bool) and schema_ver >= 2)
+            or "artifacts" in manifest
+            or "files" in manifest
+        )
+        if is_structured_v2:
+            if _manifest_covers_artifacts(target, spec, manifest, trusted_root, verify_hashes=verify_hashes):
+                return target, manifest
+            return None, None
+        if _is_valid_legacy_single_repo_manifest(target, spec, manifest):
             return target, manifest
         return None, None
 
@@ -860,11 +940,28 @@ def _fetch_repo_tree(
         timeout=HTTP_TIMEOUT_SECONDS,
     ) as resp:
         actual_host = (urllib.parse.urlparse(resp.geturl()).hostname or "").lower()
-        raw = resp.read(MAX_TREE_RESPONSE_BYTES + 1)
-        if tracker is not None:
-            tracker.record(actual_host, len(raw))
-        if len(raw) > MAX_TREE_RESPONSE_BYTES:
-            raise MultimodalError("DOWNLOAD_FAILED", "Repository metadata response exceeded size cap.")
+        read_fn = getattr(resp, "read1", resp.read)
+        chunks: List[bytes] = []
+        total_raw = 0
+        while True:
+            try:
+                chunk = read_fn(NETWORK_READ_CHUNK_BYTES)
+            except http.client.IncompleteRead as inc_exc:
+                if inc_exc.partial and tracker is not None:
+                    tracker.add_bytes(actual_host, len(inc_exc.partial))
+                raise MultimodalError(
+                    "DOWNLOAD_FAILED",
+                    f"Interrupted repository metadata stream for {repo_id}.",
+                ) from inc_exc
+            if not chunk:
+                break
+            if tracker is not None:
+                tracker.add_bytes(actual_host, len(chunk))
+            total_raw += len(chunk)
+            if total_raw > MAX_TREE_RESPONSE_BYTES:
+                raise MultimodalError("DOWNLOAD_FAILED", "Repository metadata response exceeded size cap.")
+            chunks.append(chunk)
+        raw = b"".join(chunks)
         parsed = json.loads(raw.decode("utf-8"))
         files: List[Dict[str, Any]] = []
         if source == "modelscope":
@@ -1085,32 +1182,34 @@ def _download_file_with_metadata(
                         prefix_bytes += len(buf)
                 hashed_in_flight = prefix_bytes == existing
 
+            read_fn = getattr(resp, "read1", resp.read)
             with open(part_path, mode) as out:
                 while True:
                     try:
-                        chunk = resp.read(CHUNK_SIZE_BYTES)
+                        chunk = read_fn(NETWORK_READ_CHUNK_BYTES)
                     except http.client.IncompleteRead as inc_exc:
                         if inc_exc.partial:
+                            if tracker is not None:
+                                tracker.add_bytes(actual_host, len(inc_exc.partial))
                             out.write(inc_exc.partial)
                             if hashed_in_flight:
                                 digest.update(inc_exc.partial)
                             written += len(inc_exc.partial)
                             on_bytes(len(inc_exc.partial))
-                            if tracker is not None:
-                                tracker.record(actual_host, len(inc_exc.partial))
                         raise MultimodalError(
                             "DOWNLOAD_FAILED",
                             f"Interrupted stream for {rel_path}: received {written} bytes before disconnect.",
                         ) from inc_exc
                     if not chunk:
                         break
+                    if tracker is not None:
+                        tracker.add_bytes(actual_host, len(chunk))
                     out.write(chunk)
+                    out.flush()
                     if hashed_in_flight:
                         digest.update(chunk)
                     written += len(chunk)
                     on_bytes(len(chunk))
-                    if tracker is not None:
-                        tracker.record(actual_host, len(chunk))
     except KeyboardInterrupt:
         _cleanup_part_files(part_path, part_meta_path)
         raise
@@ -1192,6 +1291,93 @@ def _filter_artifact_files(
     return selected
 
 
+def _try_reuse_verified_local_file(
+    src: Path,
+    dest: Path,
+    expected_size: int,
+    expected_sha256: str,
+    trusted_root: Path,
+) -> Optional[Tuple[int, str]]:
+    """Stream-copy an already-installed file into staging only when its
+    recomputed SHA-256 strictly matches the remote expected checksum."""
+    norm_sha = expected_sha256.strip().lower()
+    if not _is_sha256_hex(norm_sha):
+        return None
+    try:
+        assert_no_symlink_in_tree(src, trusted_root)
+        st = src.lstat()
+    except (OSError, ValueError):
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    if expected_size > 0 and st.st_size != expected_size:
+        return None
+    try:
+        assert_no_symlink_in_tree(dest, trusted_root)
+        ensure_private_dir(dest.parent, trusted_root=trusted_root)
+    except ValueError as exc:
+        raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+
+    tmp_dest = dest.with_name(dest.name + ".reuse.tmp")
+    try:
+        assert_no_symlink_in_tree(tmp_dest, trusted_root)
+    except ValueError as exc:
+        raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+
+    digest = hashlib.sha256()
+    copied = 0
+    try:
+        with open(src, "rb") as inp, open(tmp_dest, "wb") as out:
+            while True:
+                buf = inp.read(CHUNK_SIZE_BYTES)
+                if not buf:
+                    break
+                digest.update(buf)
+                out.write(buf)
+                copied += len(buf)
+        if (expected_size > 0 and copied != expected_size) or digest.hexdigest().lower() != norm_sha:
+            tmp_dest.unlink(missing_ok=True)
+            return None
+        assert_no_symlink_in_tree(dest, trusted_root)
+        os.replace(tmp_dest, dest)
+        return copied, norm_sha
+    except OSError:
+        try:
+            tmp_dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+
+
+def _prior_v2_revisions(
+    final_dir: Path,
+    paths: RuntimePaths,
+    trusted_root: Path,
+) -> Dict[Tuple[str, str], str]:
+    """Return {(repo_id, subdir): revision} only for valid structured v2 manifests."""
+    if not final_dir.is_dir() or final_dir.is_symlink():
+        return {}
+    manifest_path = paths.model_manifest(final_dir)
+    if not os.path.lexists(str(manifest_path)):
+        return {}
+    manifest = read_json_bounded(manifest_path, trusted_root=trusted_root)
+    if not isinstance(manifest, dict):
+        return {}
+    raw_artifacts = manifest.get("artifacts")
+    if not isinstance(raw_artifacts, list):
+        return {}
+    out: Dict[Tuple[str, str], str] = {}
+    for entry in raw_artifacts:
+        if not isinstance(entry, dict):
+            continue
+        repo = str(entry.get("repo_id") or "").strip()
+        subdir = str(entry.get("subdir") or "").strip()
+        rev = str(entry.get("revision") or "").strip()
+        if repo and rev:
+            out[(repo, subdir)] = rev
+    return out
+
+
 def download_model(
     model_id: str,
     paths: RuntimePaths,
@@ -1201,6 +1387,7 @@ def download_model(
     region: Optional[str] = None,
     hf_endpoint: Optional[str] = None,
     spec_override: Optional[ModelSpec] = None,
+    job_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     spec = spec_override if spec_override is not None else MODELS_BY_ID.get(model_id)
     if spec is None:
@@ -1212,21 +1399,10 @@ def download_model(
             f"Model {spec.name} is not supported on this computer: {unsupported_reason}",
         )
 
-    existing_managed, _ = _probe_managed_model(spec, paths, verify_hashes=True)
-    if existing_managed is not None:
-        status = probe_model(spec, paths, platform_info)
-        emit(
-            {
-                "schema": SCHEMA_EVENT,
-                "event": "result",
-                "target_type": "model",
-                "target_id": spec.id,
-                "source_host": "",
-                "transferred_bytes": 0,
-                "model": status,
-            }
-        )
-        return status
+    try:
+        resolved_job_id = normalize_job_id(job_id, "mdl")
+    except ValueError as exc:
+        raise MultimodalError("INVALID_JOB_ID", str(exc)) from exc
 
     lock = TargetLock(paths, "model", spec.id)
     try:
@@ -1236,7 +1412,7 @@ def download_model(
     if not acquired:
         raise MultimodalError("JOB_RUNNING", f"Model {spec.name} already has an active operation.")
 
-    job_id = f"mdl-{uuid.uuid4().hex[:12]}"
+    job_id = resolved_job_id
     started_at = utc_now_iso()
     final_dir = paths.model_dir(spec.engine, spec.dir_name)
     managed_root = final_dir.parent
@@ -1246,6 +1422,7 @@ def download_model(
         assert_no_symlink_in_tree(final_dir, trusted_root)
         ensure_private_dir(managed_root, trusted_root=trusted_root)
         assert_no_symlink_in_tree(staging_dir, trusted_root)
+        recover_interrupted_swap(final_dir, trusted_root, spec.dir_name)
     except ValueError as exc:
         lock.release()
         raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
@@ -1403,13 +1580,18 @@ def download_model(
 
         ensure_private_dir(staging_dir, trusted_root=trusted_root)
         done_bytes = 0
+        downloaded_weight_bytes = 0
         emitted_first_chunk = False
         record_progress("download", 0, total_bytes, primary_source, force=True)
 
+        prior_revisions = _prior_v2_revisions(final_dir, paths, trusted_root)
         manifest_artifacts: List[Dict[str, Any]] = []
         for artifact, chosen_endpoint, chosen_source, chosen_repo_id, files in resolved_plan:
             subdir_path = _safe_rel_path(artifact.subdir) if artifact.subdir else None
             artifact_root = (staging_dir / subdir_path) if subdir_path is not None else staging_dir
+            existing_artifact_root = (final_dir / subdir_path) if subdir_path is not None else final_dir
+            expected_rev = (artifact.revision or "main").strip()
+            prior_rev = prior_revisions.get((artifact.repo_id, artifact.subdir))
             artifact_files_manifest: List[Dict[str, Any]] = []
             for file_entry in files:
                 rel_str = str(file_entry["path"])
@@ -1417,6 +1599,8 @@ def download_model(
                 if rel_obj is None or rel_str.lower().endswith((".part", ".part.meta.json")):
                     raise MultimodalError("DOWNLOAD_FAILED", f"Unsafe path in repo: {rel_str}")
                 dest = artifact_root / rel_obj
+                expected_size = int(file_entry["size"])
+                expected_sha = str(file_entry["sha256"])
 
                 def on_chunk(delta: int, src: str = chosen_source) -> None:
                     nonlocal done_bytes, emitted_first_chunk
@@ -1426,19 +1610,35 @@ def download_model(
                         emitted_first_chunk = True
                     record_progress("download", min(done_bytes, total_bytes), total_bytes, src, force=force_emit)
 
-                written, actual_sha256 = _download_file_with_metadata(
-                    chosen_endpoint,
-                    chosen_repo_id,
-                    rel_str,
-                    dest,
-                    int(file_entry["size"]),
-                    str(file_entry["sha256"]),
-                    on_chunk,
-                    source=chosen_source,
-                    revision=artifact.revision,
-                    trusted_root=trusted_root,
-                    tracker=tracker,
-                )
+                reused: Optional[Tuple[int, str]] = None
+                if prior_rev == expected_rev and expected_sha:
+                    reused = _try_reuse_verified_local_file(
+                        existing_artifact_root / rel_obj,
+                        dest,
+                        expected_size,
+                        expected_sha,
+                        trusted_root,
+                    )
+
+                if reused is not None:
+                    written, actual_sha256 = reused
+                    on_chunk(written)
+                else:
+                    written, actual_sha256 = _download_file_with_metadata(
+                        chosen_endpoint,
+                        chosen_repo_id,
+                        rel_str,
+                        dest,
+                        expected_size,
+                        expected_sha,
+                        on_chunk,
+                        source=chosen_source,
+                        revision=artifact.revision,
+                        prior_revision=prior_rev,
+                        trusted_root=trusted_root,
+                        tracker=tracker,
+                    )
+                    downloaded_weight_bytes += written
                 dest_stat = dest.lstat()
                 artifact_files_manifest.append(
                     {
@@ -1453,7 +1653,7 @@ def download_model(
                     "repo_id": artifact.repo_id,
                     "resolved_repo_id": chosen_repo_id,
                     "subdir": artifact.subdir,
-                    "revision": (artifact.revision or "main").strip(),
+                    "revision": expected_rev,
                     "files": artifact_files_manifest,
                 }
             )
@@ -1468,6 +1668,7 @@ def download_model(
         real_hosts = tracker.hosts() or source_hosts
         primary_host = real_hosts[0] if real_hosts else ""
         manifest_payload = {
+            "schema_version": 2,
             "model_id": spec.id,
             "repo_id": spec.repo_id,
             "upstream_repo_id": spec.effective_upstream_repo_id(),
@@ -1504,7 +1705,7 @@ def download_model(
                 "job_id": job_id,
                 "source_host": primary_host,
                 "source_hosts": real_hosts,
-                "transferred_bytes": done_bytes if done_bytes > 0 else actual_bytes,
+                "transferred_bytes": downloaded_weight_bytes,
                 "estimated": False,
                 "transfers": transfers,
                 "model": status,
@@ -1592,6 +1793,7 @@ def remove_model(
     try:
         final_dir = paths.model_dir(spec.engine, spec.dir_name)
         trusted_root = _trusted_model_root(spec, paths)
+        recover_interrupted_swap(final_dir, trusted_root, spec.dir_name)
         if not final_dir.exists() and not final_dir.is_symlink():
             status = probe_model(spec, paths, platform_info)
             if status["origin"] == "external":

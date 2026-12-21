@@ -114,6 +114,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--python-bin", default="")
             p.add_argument("--package-override", default="")
             p.add_argument("--disable-uv", action="store_true")
+            p.add_argument("--job-id", default="")
 
     model_cmd = sub.add_parser("model", help="Download, remove, or cancel a model.")
     model_sub = model_cmd.add_subparsers(dest="action", required=True)
@@ -124,6 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
         if act == "download":
             p.add_argument("--region", default="")
             p.add_argument("--hf-endpoint", default="")
+            p.add_argument("--job-id", default="")
 
     accel_cmd = sub.add_parser("hardware-accel", help="Get or set hardware acceleration preference.")
     accel_sub = accel_cmd.add_subparsers(dest="action", required=True)
@@ -158,6 +160,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     python_bin=args.python_bin or None,
                     package_override=args.package_override or None,
                     disable_uv=bool(args.disable_uv),
+                    job_id=args.job_id or None,
                 )
                 return 0
             if args.action == "uninstall":
@@ -196,6 +199,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     _emit_json,
                     region=args.region or None,
                     hf_endpoint=args.hf_endpoint or None,
+                    job_id=args.job_id or None,
                 )
                 return 0
             if args.action == "remove":

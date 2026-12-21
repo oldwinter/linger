@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import stat
@@ -13,9 +14,22 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def normalize_job_id(raw: Optional[str], default_prefix: str) -> str:
+    """Validate an explicit caller-provided job ID or generate a fresh one."""
+    if raw is None or not raw.strip():
+        return f"{default_prefix}-{uuid.uuid4().hex[:12]}"
+    cleaned = raw.strip()
+    if not _JOB_ID_RE.match(cleaned):
+        raise ValueError(f"invalid job_id: {cleaned!r}")
+    return cleaned
 
 try:
     import fcntl
@@ -209,7 +223,10 @@ def recover_interrupted_swap(
     dir_name: str,
 ) -> bool:
     """Restore a transactional .<dir_name>.bak-* backup if final_dir is missing
-    after an abrupt process kill between the two rename steps."""
+    after an abrupt process kill between the two rename steps.
+
+    Callers MUST hold the exclusive TargetLock for this target before invoking
+    this function; read-only probe/status paths must never invoke it."""
     try:
         assert_no_symlink_in_tree(final_dir, trusted_root)
     except ValueError:

@@ -6,14 +6,16 @@ import hashlib
 import http.server
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 if str(PACKAGE_ROOT) not in sys.path:
@@ -31,6 +33,7 @@ from localmodels_multimodal.catalog import (  # noqa: E402
     EngineSpec,
     ModelSpec,
 )
+from localmodels_multimodal.cli import build_status_document  # noqa: E402
 from localmodels_multimodal.engines import (  # noqa: E402
     MultimodalError,
     install_engine,
@@ -42,6 +45,7 @@ from localmodels_multimodal.models import (  # noqa: E402
     _dir_has_weights,
     _download_file,
     _download_file_with_metadata,
+    _probe_managed_model,
     _safe_urlopen,
     _validate_hf_endpoint,
     _validate_request_url,
@@ -1393,6 +1397,362 @@ class MultimodalManagerTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "INSTALL_FAILED")
         self.assertEqual(ctx.exception.transfers, [], "local venv failure must not report pypi.org transfer")
         self.assertEqual([ev for ev in events if ev.get("event") == "transfer_summary"], [])
+
+    def test_zero_byte_onnx_rejected_and_explicit_download_verifies_remote_without_short_circuit(self) -> None:
+        # 1. Zero-byte .onnx weight file must never be accepted by _dir_has_weights or probe_model.
+        zero_dir = Path(self._tmp.name) / "zero-onnx"
+        zero_dir.mkdir(parents=True, exist_ok=True)
+        (zero_dir / "model.onnx").write_bytes(b"")
+        self.assertFalse(_dir_has_weights(zero_dir))
+
+        spec = [m for m in MODELS if m.id == "qwen3-embedding-0.6b"][0]
+        model_dir = self.paths.model_dir(spec.engine, spec.dir_name)
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / "model.onnx").write_bytes(b"")
+        zero_probe = probe_model(spec, self.paths, self.platform_supported)
+        self.assertFalse(zero_probe["installed"])
+        self.assertEqual(zero_probe["state"], "absent")
+        (model_dir / "model.onnx").unlink()
+
+        # 2. Deleting one of two files + its manifest entry must NOT let explicit download_model
+        # short-circuit with 0 remote requests; it must consult remote tree and repair missing file.
+        file_a = b"WEIGHTS_PART_A" * 64
+        file_b = b"WEIGHTS_PART_B" * 64
+        tampered_a = b"TAMPER_PART_XX" * 64
+        self.assertEqual(len(file_a), len(tampered_a))
+
+        requested_paths: List[str] = []
+        payload = {"model.safetensors": file_a, "extra.safetensors": file_b}
+
+        class TrackingHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                requested_paths.append(self.path)
+                if self.path.startswith(f"/api/models/{spec.repo_id}/tree/main"):
+                    items = [
+                        {
+                            "type": "file",
+                            "path": rel,
+                            "size": len(data),
+                            "lfs": {"oid": hashlib.sha256(data).hexdigest(), "size": len(data)},
+                        }
+                        for rel, data in payload.items()
+                    ]
+                    body = json.dumps(items).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                prefix = f"/{spec.repo_id}/resolve/main/"
+                if self.path.startswith(prefix):
+                    rel = self.path[len(prefix) :].split("?", 1)[0]
+                    if rel in payload:
+                        data = payload[rel]
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TrackingHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        host, port = srv.server_address
+        endpoint = f"http://{host}:{port}"
+        try:
+            res = download_model(spec.id, self.paths, self.platform_supported, lambda _e: None, hf_endpoint=endpoint)
+            self.assertEqual(res["state"], "installed")
+            manifest_path = self.paths.model_manifest(model_dir)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+            # Delete extra.safetensors AND remove its manifest entry.
+            (model_dir / "extra.safetensors").unlink()
+            manifest["artifacts"][0]["files"] = [
+                f for f in manifest["artifacts"][0]["files"] if f["path"] != "extra.safetensors"
+            ]
+            atomic_write_json(manifest_path, manifest)
+
+            requested_paths.clear()
+            repaired = download_model(spec.id, self.paths, self.platform_supported, lambda _e: None, hf_endpoint=endpoint)
+            self.assertEqual(repaired["state"], "installed")
+            self.assertTrue(
+                any("/tree/main" in p for p in requested_paths),
+                "explicit download_model must query remote tree instead of 0-request short-circuit",
+            )
+            self.assertTrue(
+                any("extra.safetensors" in p for p in requested_paths),
+                "missing file removed from disk + manifest must be re-downloaded",
+            )
+            self.assertEqual((model_dir / "extra.safetensors").read_bytes(), file_b)
+
+            # 3. Manifest missing revision/sha256 + same-length tampered file: probe rejects AND
+            # explicit download_model heals from remote without short-circuiting.
+            (model_dir / "model.safetensors").write_bytes(tampered_a)
+            atomic_write_json(
+                manifest_path,
+                {
+                    "model_id": spec.id,
+                    "repo_id": spec.repo_id,
+                    "engine": spec.engine,
+                    "file_count": 2,
+                    "total_bytes": len(file_a) + len(file_b),
+                    "downloaded_at": "2026-12-01T00:00:00Z",
+                },
+            )
+            requested_paths.clear()
+            healed = download_model(spec.id, self.paths, self.platform_supported, lambda _e: None, hf_endpoint=endpoint)
+            self.assertEqual(healed["state"], "installed")
+            self.assertTrue(
+                any("model.safetensors" in p for p in requested_paths),
+                "tampered file under legacy/no-sha manifest must be re-downloaded",
+            )
+            self.assertEqual((model_dir / "model.safetensors").read_bytes(), file_a)
+            upgraded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(upgraded.get("schema_version"), 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_legacy_baseline_2d3abbf68_single_repo_manifest_compatible(self) -> None:
+        spec = [m for m in MODELS if m.id == "z-image-turbo"][0]
+        model_dir = self.paths.model_dir(spec.engine, spec.dir_name)
+        model_dir.mkdir(parents=True, exist_ok=True)
+        weight_data = b"LEGACY_WEIGHTS" * 32
+        (model_dir / "model.safetensors").write_bytes(weight_data)
+        (model_dir / "keep.txt").write_text("user-note", encoding="utf-8")
+
+        # Exact baseline 2d3abbf68 single-repo .complete.json schema (no files/artifacts/schema_version).
+        manifest_path = self.paths.model_manifest(model_dir)
+        atomic_write_json(
+            manifest_path,
+            {
+                "model_id": spec.id,
+                "repo_id": spec.repo_id,
+                "engine": spec.engine,
+                "source": "huggingface",
+                "file_count": 1,
+                "total_bytes": len(weight_data),
+                "downloaded_at": "2026-11-15T08:00:00Z",
+            },
+        )
+        probed = probe_model(spec, self.paths, self.platform_supported)
+        self.assertTrue(probed["installed"])
+        self.assertEqual(probed["state"], "installed")
+        self.assertEqual(probed["origin"], "managed")
+        self.assertFalse(probed["can_download"])
+        self.assertEqual((model_dir / "keep.txt").read_text(encoding="utf-8"), "user-note")
+
+        # Also accept completed_at timestamp alias in legacy single-repo manifest.
+        atomic_write_json(
+            manifest_path,
+            {
+                "model_id": spec.id,
+                "repo_id": spec.repo_id,
+                "completed_at": "2026-11-15T08:00:00Z",
+            },
+        )
+        self.assertTrue(probe_model(spec, self.paths, self.platform_supported)["installed"])
+
+        # Negative: legacy manifest with 0-byte weight file must be rejected.
+        (model_dir / "model.safetensors").write_bytes(b"")
+        self.assertFalse(probe_model(spec, self.paths, self.platform_supported)["installed"])
+
+        # Negative: truncated JSON manifest must still be rejected even with real weights.
+        (model_dir / "model.safetensors").write_bytes(weight_data)
+        manifest_path.write_text('{"model_id": "z-image-turbo", "repo_id": ', encoding="utf-8")
+        self.assertFalse(probe_model(spec, self.paths, self.platform_supported)["installed"])
+
+    def test_readonly_probe_never_steals_backup_during_atomic_swap(self) -> None:
+        spec = [m for m in MODELS if m.id == "z-image-turbo"][0]
+        v1_bytes = b"V1_OLD_WEIGHTS" * 64
+        v2_bytes = b"V2_NEW_WEIGHTS" * 64
+        srv1 = MockHFServer({"model.safetensors": v1_bytes}, spec.repo_id)
+        try:
+            res1 = download_model(spec.id, self.paths, self.platform_supported, lambda _e: None, hf_endpoint=srv1.url)
+            self.assertEqual(res1["state"], "installed")
+        finally:
+            srv1.close()
+
+        final_dir = self.paths.model_dir(spec.engine, spec.dir_name)
+        real_replace = os.replace
+        gap_checked = {"ran": False, "backup_remained": False, "final_absent_in_gap": False}
+
+        def replace_with_concurrent_probe(src: Any, dst: Any) -> None:
+            real_replace(src, dst)
+            # Right after final_dir -> .bak-* completes (before staging -> final_dir),
+            # run concurrent read-only probes from another thread.
+            if Path(src) == final_dir and ".bak-" in Path(dst).name:
+                backup_path = Path(dst)
+                probe_errors: List[BaseException] = []
+
+                def run_probes() -> None:
+                    try:
+                        _probe_managed_model(spec, self.paths)
+                        probe_model(spec, self.paths, self.platform_supported)
+                        build_status_document(self.paths, self.platform_supported)
+                    except BaseException as exc:  # pragma: no cover
+                        probe_errors.append(exc)
+
+                t = threading.Thread(target=run_probes)
+                t.start()
+                t.join(timeout=5.0)
+                if probe_errors:
+                    raise probe_errors[0]
+                gap_checked["ran"] = True
+                gap_checked["backup_remained"] = backup_path.exists()
+                gap_checked["final_absent_in_gap"] = not final_dir.exists()
+
+        srv2 = MockHFServer({"model.safetensors": v2_bytes}, spec.repo_id)
+        try:
+            with mock.patch("os.replace", side_effect=replace_with_concurrent_probe):
+                res2 = download_model(spec.id, self.paths, self.platform_supported, lambda _e: None, hf_endpoint=srv2.url)
+            self.assertTrue(gap_checked["ran"])
+            self.assertTrue(gap_checked["backup_remained"], "read-only probe must not move backup directory")
+            self.assertTrue(gap_checked["final_absent_in_gap"], "read-only probe must not restore final_dir mid-swap")
+            self.assertEqual(res2["state"], "installed")
+            self.assertEqual((final_dir / "model.safetensors").read_bytes(), v2_bytes)
+        finally:
+            srv2.close()
+
+    def test_streaming_cancel_accounts_exact_http_response_bytes_without_drop(self) -> None:
+        spec = [m for m in MODELS if m.id == "qwen3-embedding-0.6b"][0]
+        streamed_weight_bytes = 327680  # 256 KiB + 64 KiB
+        total_weight_bytes = 512 * 1024
+        full_weight = b"W" * total_weight_bytes
+        tree_body = json.dumps(
+            [
+                {
+                    "type": "file",
+                    "path": "model.safetensors",
+                    "size": total_weight_bytes,
+                    "lfs": {"oid": hashlib.sha256(full_weight).hexdigest(), "size": total_weight_bytes},
+                }
+            ]
+        ).encode("utf-8")
+
+        release_server = threading.Event()
+        weight_flushed = threading.Event()
+
+        class StreamPauseHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path.startswith(f"/api/models/{spec.repo_id}/tree/main"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(tree_body)))
+                    self.end_headers()
+                    self.wfile.write(tree_body)
+                    self.wfile.flush()
+                    return
+                if self.path.startswith(f"/{spec.repo_id}/resolve/main/model.safetensors"):
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(total_weight_bytes))
+                    self.end_headers()
+                    # Flush 256 KiB followed by 64 KiB (327680 total), then pause until cancel.
+                    self.wfile.write(full_weight[: 256 * 1024])
+                    self.wfile.flush()
+                    self.wfile.write(full_weight[256 * 1024 : streamed_weight_bytes])
+                    self.wfile.flush()
+                    weight_flushed.set()
+                    release_server.wait(timeout=10.0)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StreamPauseHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        host, port = srv.server_address
+        endpoint = f"http://{host}:{port}"
+
+        actual_http_bytes = {"total": 0}
+        hit_target = threading.Event()
+        real_safe_urlopen = mm_models._safe_urlopen
+
+        class SpyResponse:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> "SpyResponse":
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *exc: Any) -> Any:
+                return self._inner.__exit__(*exc)
+
+            def geturl(self) -> str:
+                return self._inner.geturl()
+
+            @property
+            def status(self) -> int:
+                return getattr(self._inner, "status", 200)
+
+            def read1(self, amt: int = -1) -> bytes:
+                chunk = self._inner.read1(amt)
+                if chunk:
+                    actual_http_bytes["total"] += len(chunk)
+                    if actual_http_bytes["total"] >= len(tree_body) + streamed_weight_bytes:
+                        hit_target.set()
+                return chunk
+
+            def read(self, amt: int = -1) -> bytes:
+                chunk = self._inner.read(amt)
+                if chunk:
+                    actual_http_bytes["total"] += len(chunk)
+                    if actual_http_bytes["total"] >= len(tree_body) + streamed_weight_bytes:
+                        hit_target.set()
+                return chunk
+
+        def spy_urlopen(*args: Any, **kwargs: Any) -> Any:
+            return SpyResponse(real_safe_urlopen(*args, **kwargs))
+
+        def cancel_when_streamed() -> None:
+            if hit_target.wait(timeout=8.0):
+                # Give loop a brief moment to block on the next read1() before firing SIGTERM.
+                time.sleep(0.05)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        killer = threading.Thread(target=cancel_when_streamed, daemon=True)
+        killer.start()
+
+        events: List[Dict[str, Any]] = []
+        try:
+            with mock.patch.object(mm_models, "_safe_urlopen", side_effect=spy_urlopen):
+                with self.assertRaises(MultimodalError) as ctx:
+                    download_model(
+                        spec.id,
+                        self.paths,
+                        self.platform_supported,
+                        events.append,
+                        hf_endpoint=endpoint,
+                    )
+            self.assertEqual(ctx.exception.code, "CANCELLED")
+            expected_exact = len(tree_body) + streamed_weight_bytes
+            self.assertEqual(actual_http_bytes["total"], expected_exact)
+
+            summaries = [ev for ev in events if ev.get("event") == "transfer_summary"]
+            self.assertTrue(summaries, "cancelled download must emit transfer_summary")
+            transfers = summaries[-1]["transfers"]
+            self.assertEqual(len(transfers), 1)
+            self.assertEqual(transfers[0]["status"], "cancelled")
+            self.assertFalse(transfers[0]["estimated"])
+            self.assertEqual(
+                transfers[0]["bytes_received"],
+                expected_exact,
+                "transfer_summary must match exact HTTPResponse bytes read (no 64KiB drop)",
+            )
+        finally:
+            release_server.set()
+            killer.join(timeout=2.0)
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

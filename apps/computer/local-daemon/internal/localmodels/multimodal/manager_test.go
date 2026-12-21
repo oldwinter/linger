@@ -1,6 +1,7 @@
 package multimodal
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -928,5 +929,196 @@ func TestManagerConcurrentResolveModuleDirRaceFree(t *testing.T) {
 		if results[i] == "" || results[i] != results[0] {
 			t.Fatalf("worker %d moduleDir = %q, want %q", i, results[i], results[0])
 		}
+	}
+}
+
+func TestManagerConcurrentJobRunningDoesNotDeleteActiveDownloadPart(t *testing.T) {
+	// Not parallel because airgap state is process-wide.
+	prevAirgap := airgap.Enabled()
+	if _, err := airgap.SetEnabled(false, "job-running-part-init", false); err != nil {
+		t.Fatalf("disable airgap: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = airgap.SetEnabled(prevAirgap, "job-running-part-restore", false)
+	})
+
+	const chunkBytes = 256 * 1024
+	const totalBytes = 512 * 1024
+	firstHalf := []byte(strings.Repeat("J", chunkBytes))
+	secondHalf := []byte(strings.Repeat("K", chunkBytes))
+	full := append(append([]byte(nil), firstHalf...), secondHalf...)
+	digest := sha256.Sum256(full)
+	digestHex := hex.EncodeToString(digest[:])
+	repoID := "mlx-community/Qwen3-Embedding-0.6B-8bit"
+
+	firstChunkSent := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	var sentOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/models/"+repoID+"/tree/main"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"type": "file",
+					"path": "model.safetensors",
+					"size": totalBytes,
+					"lfs": map[string]any{
+						"oid":  digestHex,
+						"size": totalBytes,
+					},
+				},
+			})
+		case strings.HasPrefix(r.URL.Path, "/"+repoID+"/resolve/main/model.safetensors"):
+			w.Header().Set("Content-Length", strconv.Itoa(totalBytes))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(firstHalf)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			sentOnce.Do(func() { close(firstChunkSent) })
+			select {
+			case <-releaseSecond:
+				_, _ = w.Write(secondHalf)
+			case <-r.Context().Done():
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer func() {
+		select {
+		case <-releaseSecond:
+		default:
+			close(releaseSecond)
+		}
+		srv.Close()
+	}()
+
+	stateDir := t.TempDir()
+	mgr, err := NewManager(ManagerConfig{
+		StateDirectory:           stateDir,
+		HomeDirectory:            t.TempDir(),
+		HFEndpoint:               srv.URL,
+		AllowUnsupportedPlatform: true,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+
+	// Start Job 1 and pause after first 256 KiB chunk is written into staging .part.
+	if _, err := mgr.Act(context.Background(), ManagerActionRequest{
+		TargetType: "model",
+		TargetID:   "qwen3-embedding-0.6b",
+		Action:     "download",
+	}); err != nil {
+		t.Fatalf("start Job 1 download: %v", err)
+	}
+
+	select {
+	case <-firstChunkSent:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for Job 1 first 256KiB chunk")
+	}
+
+	findActivePart := func() (string, int64) {
+		var foundPath string
+		var foundSize int64
+		_ = filepath.WalkDir(mgr.OMLXModelDirectory(), func(p string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if strings.HasSuffix(d.Name(), ".part") {
+				if info, statErr := d.Info(); statErr == nil {
+					foundPath = p
+					foundSize = info.Size()
+				}
+			}
+			return nil
+		})
+		return foundPath, foundSize
+	}
+
+	var activePartPath string
+	partDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(partDeadline) {
+		p, sz := findActivePart()
+		if p != "" && sz >= chunkBytes {
+			activePartPath = p
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if activePartPath == "" {
+		t.Fatal("expected Job 1 .part file >= 256KiB on disk before triggering concurrent Act")
+	}
+
+	// Trigger concurrent Job 2; it must return JOB_RUNNING and NEVER delete Job 1's .part.
+	_, err2 := mgr.Act(context.Background(), ManagerActionRequest{
+		TargetType: "model",
+		TargetID:   "qwen3-embedding-0.6b",
+		Action:     "download",
+	})
+	var mmErr *ManagerActionError
+	if !errors.As(err2, &mmErr) || mmErr.Code != "JOB_RUNNING" {
+		t.Fatalf("expected concurrent Act to return JOB_RUNNING, got %v", err2)
+	}
+
+	// Wait for Job 2's watcher goroutine to fully reap and run any cleanup path.
+	reapDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(reapDeadline) {
+		mgr.mu.Lock()
+		activeCount := len(mgr.activeJobs)
+		mgr.mu.Unlock()
+		if activeCount == 1 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	// Job 1's .part file must still be intact on disk.
+	info, statErr := os.Stat(activePartPath)
+	if statErr != nil || info.Size() < chunkBytes {
+		t.Fatalf("JOB_RUNNING invocation deleted or truncated active Job 1 .part file (%q): err=%v info=%v", activePartPath, statErr, info)
+	}
+
+	// Release second half and verify Job 1 completes cleanly with intact full weights.
+	close(releaseSecond)
+	doneDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(doneDeadline) {
+		mgr.mu.Lock()
+		activeCount := len(mgr.activeJobs)
+		mgr.mu.Unlock()
+		if activeCount == 0 {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+
+	status, err := mgr.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status after Job 1 completion: %v", err)
+	}
+	var gotModel *ManagedModelStatus
+	for i := range status.Models {
+		if status.Models[i].ID == "qwen3-embedding-0.6b" {
+			gotModel = &status.Models[i]
+			break
+		}
+	}
+	if gotModel == nil || !gotModel.Installed || gotModel.State != "installed" {
+		t.Fatalf("expected Job 1 to complete as installed after concurrent JOB_RUNNING, got %+v", gotModel)
+	}
+	installedBytes, err := os.ReadFile(filepath.Join(gotModel.LocalPath, "model.safetensors"))
+	if err != nil {
+		t.Fatalf("read installed model.safetensors: %v", err)
+	}
+	if !bytes.Equal(installedBytes, full) {
+		t.Fatalf("installed weights length=%d want %d (exact match)", len(installedBytes), len(full))
 	}
 }
