@@ -12,6 +12,7 @@ import {
   type FormEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -264,7 +265,9 @@ export function ActivityPopoverComposer({
   const targetConflictActive = hasRoomTargetChanged || hasCrossRoomAttachments;
   const attachmentEnabled =
     canUploadForCurrentTarget && !hasCrossRoomAttachments;
-  blockUploadsRef.current = !attachmentEnabled || targetConflictActive;
+  useLayoutEffect(() => {
+    blockUploadsRef.current = !attachmentEnabled || targetConflictActive;
+  }, [attachmentEnabled, targetConflictActive]);
 
   const hasDraftContent =
     draft.text.trim().length > 0 || attachments.selectedFiles.length > 0;

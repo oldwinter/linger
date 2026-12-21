@@ -5,7 +5,14 @@ import {
   Pulse01Icon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
-import { type ReactNode, type RefObject, useId, useRef } from "react";
+import {
+  type ReactNode,
+  type RefObject,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+} from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { showToast } from "@/components/ui/toast-store";
@@ -136,31 +143,25 @@ export function ActivityPopoverHost({
   const skipFocusRestoreRef = useRef(false);
   const targetKey = activityPopoverTargetKey(target);
 
-  // Track selection generation so late async completions from a previously
-  // viewed item A can never close or hijack a newly selected item B.
-  const activeTargetKeyRef = useRef(targetKey);
-  const selectionGenRef = useRef(0);
-  if (activeTargetKeyRef.current !== targetKey) {
-    activeTargetKeyRef.current = targetKey;
-    selectionGenRef.current += 1;
-  }
-  const currentGen = selectionGenRef.current;
+  // Mint a unique token per target transition so late async completions from a
+  // previously viewed item A (even across A -> B -> A) can never close or
+  // hijack the currently active item B.
+  const targetToken = useMemo(() => Symbol(targetKey), [targetKey]);
+  const activeTokenRef = useRef<symbol>(targetToken);
+  useLayoutEffect(() => {
+    activeTokenRef.current = targetToken;
+  }, [targetToken]);
 
-  const isStillCurrent = (expectedGen: number, expectedKey: string) =>
-    selectionGenRef.current === expectedGen &&
-    activeTargetKeyRef.current === expectedKey;
-
-  const closeIfCurrent = (expectedGen: number, expectedKey: string) => {
-    if (!isStillCurrent(expectedGen, expectedKey)) return;
+  const closeIfCurrent = (expectedToken: symbol) => {
+    if (activeTokenRef.current !== expectedToken) return;
     onClose();
   };
 
   const selectIfCurrent = (
-    expectedGen: number,
-    expectedKey: string,
+    expectedToken: symbol,
     next: ActivityPopoverTarget,
   ) => {
-    if (!isStillCurrent(expectedGen, expectedKey)) return;
+    if (activeTokenRef.current !== expectedToken) return;
     onSelectTarget(next);
   };
 
@@ -492,10 +493,9 @@ export function ActivityPopoverHost({
             mentions={mentions}
             nowMs={nowMs}
             onDismissFailedRun={(runId) => {
-              const capturedGen = currentGen;
-              const capturedKey = targetKey;
+              const capturedToken = targetToken;
               void actions.handleDismissFailedRun(runId);
-              closeIfCurrent(capturedGen, capturedKey);
+              closeIfCurrent(capturedToken);
             }}
             onMarkRead={(room) => actions.handleMarkRoomRead(room)}
             onOpenFailedRunLogs={(run, href) => {
@@ -584,9 +584,9 @@ export function ActivityPopoverHost({
         <SuggestionPopoverView
           itemKey={targetKey}
           key={targetKey}
-          onClose={() => closeIfCurrent(currentGen, targetKey)}
+          onClose={() => closeIfCurrent(targetToken)}
           onPromoted={(workItemId) =>
-            selectIfCurrent(currentGen, targetKey, {
+            selectIfCurrent(targetToken, {
               kind: "work_item",
               workItemId,
             })
@@ -666,7 +666,7 @@ export function ActivityPopoverHost({
             itemKey={targetKey}
             key={targetKey}
             nowMs={nowMs}
-            onClose={() => closeIfCurrent(currentGen, targetKey)}
+            onClose={() => closeIfCurrent(targetToken)}
             onNavigate={() => {
               skipFocusRestoreRef.current = true;
               onClose({ restoreFocus: false });
