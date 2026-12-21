@@ -34,8 +34,11 @@ export const MAX_SPAN_PAYLOAD_BYTES = 64 * 1024;
 const MAX_STRING_LEAF_BYTES = 32 * 1024;
 const MAX_JSON_PARSE_CHARS = 512 * 1024;
 const MAX_JSON_PARSE_DEPTH = 4;
-const MAX_EMBEDDED_JSON_FRAGMENTS = 16;
+const MAX_EMBEDDED_JSON_FRAGMENTS = 64;
+const MAX_EMBEDDED_JSON_ATTEMPTS = 128;
+const MAX_EMBEDDED_JSON_BUDGET_CHARS = 1024 * 1024;
 const MAX_ID_COLLECTION_JSON_CHARS = 2 * 1024 * 1024;
+const MAX_ID_COLLECTION_FRAGMENTS = 256;
 const MAX_SNAPSHOT_DETAIL_BYTES = 8 * 1024;
 
 const UTF8_ENCODER = new TextEncoder();
@@ -312,16 +315,158 @@ function isSafeSecretExemption(collapsedKey: string, item: unknown): boolean {
   return false;
 }
 
+interface EmbeddedJsonCandidate {
+  readonly start: number;
+  readonly end: number;
+  readonly children: EmbeddedJsonCandidate[];
+}
+
+interface EmbeddedJsonScanFrame {
+  readonly kind: "{" | "[";
+  readonly pos: number;
+  firstNonWs: string;
+  hasColon: boolean;
+  valid: boolean;
+  children: EmbeddedJsonCandidate[];
+}
+
+/**
+ * Single-pass O(n) linear stack scanner for balanced JSON objects inside
+ * arbitrary text (P1-3). Never rescans unmatched `{` characters.
+ */
+function findEmbeddedJsonCandidates(text: string): EmbeddedJsonCandidate[] {
+  const stack: EmbeddedJsonScanFrame[] = [];
+  const top: EmbeddedJsonCandidate[] = [];
+  let inString = false;
+  let escape = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escape) {
+        escape = false;
+      } else if (ch === "\\") {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      } else if (ch === "\n" || ch === "\r") {
+        inString = false;
+        escape = false;
+        const topFrame = stack[stack.length - 1];
+        if (topFrame) topFrame.valid = false;
+      }
+      continue;
+    }
+    if (stack.length > 0 && ch === '"') {
+      const topFrame = stack[stack.length - 1]!;
+      if (topFrame.firstNonWs === "") topFrame.firstNonWs = '"';
+      inString = true;
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      const parent = stack[stack.length - 1];
+      if (parent && parent.firstNonWs === "") parent.firstNonWs = ch;
+      stack.push({
+        kind: ch,
+        pos: i,
+        firstNonWs: "",
+        hasColon: false,
+        valid: true,
+        children: [],
+      });
+      continue;
+    }
+    if (ch === "}") {
+      const frame = stack[stack.length - 1];
+      if (frame && frame.kind === "{") {
+        stack.pop();
+        const target =
+          stack.length > 0 ? stack[stack.length - 1]!.children : top;
+        if (frame.valid && frame.firstNonWs === '"' && frame.hasColon) {
+          target.push({ start: frame.pos, end: i, children: frame.children });
+        } else if (frame.children.length > 0) {
+          target.push(...frame.children);
+        }
+      }
+      continue;
+    }
+    if (ch === "]") {
+      const frame = stack[stack.length - 1];
+      if (frame && frame.kind === "[") {
+        stack.pop();
+        if (frame.children.length > 0) {
+          const target =
+            stack.length > 0 ? stack[stack.length - 1]!.children : top;
+          target.push(...frame.children);
+        }
+      }
+      continue;
+    }
+    if (ch === ":") {
+      const frame = stack[stack.length - 1];
+      if (frame && frame.kind === "{") frame.hasColon = true;
+      continue;
+    }
+    if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") {
+      const frame = stack[stack.length - 1];
+      if (frame && frame.firstNonWs === "") frame.firstNonWs = ch;
+    }
+  }
+  for (const frame of stack) {
+    if (frame.children.length > 0) top.push(...frame.children);
+  }
+  if (top.length > 1) {
+    top.sort((a, b) => a.start - b.start);
+  }
+  return top;
+}
+
+interface EmbeddedJsonTransformOptions {
+  readonly maxChars: number;
+  readonly maxFragments?: number;
+  readonly maxAttempts?: number;
+  readonly maxBudgetChars?: number;
+  readonly failClosedOnBudget?: boolean;
+}
+
 function transformEmbeddedJsonStrings(
   text: string,
   transform: (parsed: unknown, nextJsonDepth: number) => unknown,
   jsonDepth: number,
-  maxChars: number,
-): { readonly transformedWholeJson: boolean; readonly text: string } {
-  if (jsonDepth >= MAX_JSON_PARSE_DEPTH || text.length > maxChars) {
-    return { transformedWholeJson: false, text };
+  options: EmbeddedJsonTransformOptions,
+): {
+  readonly transformedWholeJson: boolean;
+  readonly text: string;
+  readonly truncated: boolean;
+} {
+  const failClosed = options.failClosedOnBudget ?? true;
+  if (jsonDepth >= MAX_JSON_PARSE_DEPTH) {
+    const trimmedDepth = text.trim();
+    if (
+      failClosed &&
+      (trimmedDepth.startsWith("{") || trimmedDepth.startsWith("["))
+    ) {
+      return {
+        transformedWholeJson: true,
+        text: "[TRUNCATED_DEPTH]",
+        truncated: true,
+      };
+    }
+    return { transformedWholeJson: false, text, truncated: false };
   }
-  const trimmed = text.trim();
+
+  let work = text;
+  let clippedBySize = false;
+  if (work.length > options.maxChars) {
+    if (failClosed) {
+      work = `${work.slice(0, options.maxChars)}\n...[TRUNCATED]`;
+      clippedBySize = true;
+    } else {
+      work = work.slice(0, options.maxChars);
+    }
+  }
+
+  const trimmed = work.trim();
   if (
     (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
     (trimmed.startsWith("[") && trimmed.endsWith("]"))
@@ -332,86 +477,160 @@ function transformEmbeddedJsonStrings(
         return {
           transformedWholeJson: true,
           text: JSON.stringify(transform(parsed, jsonDepth + 1)),
+          truncated: clippedBySize,
         };
       }
     } catch {
-      // Fall through to embedded fragment scan.
+      // Fall through to linear embedded fragment scan.
     }
   }
 
-  if (!text.includes("{")) {
-    return { transformedWholeJson: false, text };
+  if (!work.includes("{")) {
+    return {
+      transformedWholeJson: false,
+      text: work,
+      truncated: clippedBySize,
+    };
   }
+
+  const candidates = findEmbeddedJsonCandidates(work);
+  if (candidates.length === 0) {
+    return {
+      transformedWholeJson: false,
+      text: work,
+      truncated: clippedBySize,
+    };
+  }
+
+  const maxFragments = options.maxFragments ?? MAX_EMBEDDED_JSON_FRAGMENTS;
+  const maxAttempts = options.maxAttempts ?? MAX_EMBEDDED_JSON_ATTEMPTS;
+  const maxBudgetChars =
+    options.maxBudgetChars ?? MAX_EMBEDDED_JSON_BUDGET_CHARS;
 
   let out = "";
   let cursor = 0;
   let fragments = 0;
-  for (
-    let i = 0;
-    i < text.length && fragments < MAX_EMBEDDED_JSON_FRAGMENTS;
-    i += 1
-  ) {
-    if (text[i] !== "{") continue;
-    let depth = 0;
-    let inString = false;
-    let escape = false;
-    let end = -1;
-    for (let j = i; j < text.length; j += 1) {
-      const ch = text[j];
-      if (inString) {
-        if (escape) {
-          escape = false;
-        } else if (ch === "\\") {
-          escape = true;
-        } else if (ch === '"') {
-          inString = false;
-        }
-        continue;
-      }
-      if (ch === '"') {
-        inString = true;
-      } else if (ch === "{") {
-        depth += 1;
-      } else if (ch === "}") {
-        depth -= 1;
-        if (depth === 0) {
-          end = j;
-          break;
-        }
-      }
-    }
-    if (end === -1) continue;
-    const slice = text.slice(i, end + 1);
-    if (!slice.includes(":")) continue;
-    try {
-      const parsed: unknown = JSON.parse(slice);
-      if (parsed && typeof parsed === "object") {
-        out += text.slice(cursor, i);
-        out += JSON.stringify(transform(parsed, jsonDepth + 1));
-        cursor = end + 1;
-        i = end;
-        fragments += 1;
-      }
-    } catch {
-      // Ignore non-JSON brace blocks.
-    }
-  }
+  let attempts = 0;
+  let parsedChars = 0;
+  let budgetExceeded = false;
 
-  if (cursor === 0) {
-    return { transformedWholeJson: false, text };
+  const process = (list: readonly EmbeddedJsonCandidate[]): void => {
+    for (const cand of list) {
+      if (budgetExceeded) return;
+      if (cand.start < cursor) continue;
+      const sliceLen = cand.end + 1 - cand.start;
+      if (
+        fragments >= maxFragments ||
+        attempts >= maxAttempts ||
+        parsedChars + sliceLen > maxBudgetChars
+      ) {
+        if (failClosed) {
+          // P1-1 & P1-3: NEVER splice unprocessed over-budget tail raw.
+          out += work.slice(cursor, cand.start);
+          out += "\n...[TRUNCATED]";
+          cursor = work.length;
+        }
+        budgetExceeded = true;
+        return;
+      }
+      attempts += 1;
+      parsedChars += sliceLen;
+      try {
+        const parsed: unknown = JSON.parse(
+          work.slice(cand.start, cand.end + 1),
+        );
+        if (parsed && typeof parsed === "object") {
+          out += work.slice(cursor, cand.start);
+          out += JSON.stringify(transform(parsed, jsonDepth + 1));
+          cursor = cand.end + 1;
+          fragments += 1;
+          continue;
+        }
+      } catch {
+        // Fall back to nested balanced JSON object children.
+      }
+      if (cand.children.length > 0) {
+        process(cand.children);
+      }
+    }
+  };
+
+  process(candidates);
+  if (cursor === 0 && !budgetExceeded) {
+    return {
+      transformedWholeJson: false,
+      text: work,
+      truncated: clippedBySize,
+    };
   }
-  out += text.slice(cursor);
-  return { transformedWholeJson: false, text: out };
+  if (!budgetExceeded) {
+    out += work.slice(cursor);
+  }
+  return {
+    transformedWholeJson: false,
+    text: out,
+    truncated: clippedBySize || budgetExceeded,
+  };
 }
+
+const TRACE_JSON_SECRET_FIELD_RE =
+  /"([^"\\\r\n]{0,64}(?:proxy[-_]?authorization|authorization|set[-_]?cookie|cookie|api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|session[-_]?token|id[-_]?token|bearer[-_]?token|client[-_]?secret|private[-_]?key|access[-_]?key|signing[-_]?key|encryption[-_]?key|master[-_]?key|secret|password|passwd|passphrase|credential|credentials|jwt|tokens?|th_(?:svc|agent|run|sess|usr|api|pat)_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]+)[^"\\\r\n]{0,64})"\s*:\s*("(?:\\.|[^"\\\r\n])*"?|\[(?:"(?:\\.|[^"\\])*"|[^[\]"])*\]|\[[\s\S]*$|\{[\s\S]*$)/giu;
+
+const TRACE_LINGER_TOKEN_RE =
+  /\b(?:th_(?:svc|agent|run|sess|usr|api|pat)|thk|lng|lmc|mcp_ctx|cli_ctx)_[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{3,})?/gu;
+
+const TRACE_JWT_RE =
+  /\beyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\b/gu;
+
+const TRACE_VENDOR_KEY_RE =
+  /\b(?:sk-[A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b/gu;
 
 function redactPlainTraceText(text: string): string {
   let out = text
-    // 1. PEM private keys.
+    // 1. PEM private keys (complete and upstream-truncated).
     .replace(
       /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/giu,
       "[REDACTED_PRIVATE_KEY]",
     )
-    // 2. Full authentication & cookie headers FIRST (including legacy half-redacted forms).
+    .replace(
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/giu,
+      "[REDACTED_PRIVATE_KEY]",
+    )
+    // 2. Fallback redaction for malformed/truncated embedded JSON secret strings,
+    // arrays, and unclosed objects (P1-2: never leaves truncated cookie or tokens).
+    .replace(
+      TRACE_JSON_SECRET_FIELD_RE,
+      (match, rawKey: string, rawVal: string) => {
+        const collapsed = rawKey.toLowerCase().replaceAll(/[-_]/g, "");
+        if (
+          collapsed === "credentialsredacted" ||
+          collapsed === "redacted" ||
+          collapsed === "redactedfields"
+        ) {
+          return match;
+        }
+        const trimmedVal = rawVal.trim();
+        if (
+          TOKEN_EXEMPTION_KEYS.has(collapsed) &&
+          trimmedVal.startsWith("{") &&
+          trimmedVal.endsWith("}")
+        ) {
+          try {
+            const parsed: unknown = JSON.parse(trimmedVal);
+            if (isNumericTokenCountObject(parsed)) return match;
+          } catch {
+            // Fall through to redaction.
+          }
+        }
+        const scrubbedKey = rawKey
+          .replace(TRACE_LINGER_TOKEN_RE, "[REDACTED]")
+          .replace(TRACE_VENDOR_KEY_RE, "[REDACTED]")
+          .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/giu, "$1 [REDACTED]")
+          .replace(TRACE_JWT_RE, "[REDACTED]");
+        return `${JSON.stringify(scrubbedKey)}:"[REDACTED]"`;
+      },
+    )
+    // 3. Full authentication & cookie headers FIRST (including legacy half-redacted forms).
     .replace(
       /(^|[\r\n])\s*(proxy-authorization|authorization|set-cookie|cookie)\s*[:=]\s*[^\r\n]+/giu,
       "$1$2: [REDACTED]",
@@ -425,32 +644,21 @@ function redactPlainTraceText(text: string): string {
       /\b(set-cookie|cookie)\s*=\s*\[REDACTED\][^\r\n]*/giu,
       "$1=[REDACTED]",
     )
-    // 3. Fallback redaction for malformed/truncated embedded JSON secret strings or arrays.
-    .replace(
-      /("(?:[^"\\]*(?:token|secret|password|passwd|passphrase|cookie|set[-_]?cookie|credential|api[-_]?key|apikey|authorization|proxy[-_]?authorization|private[-_]?key|access[-_]?key|signing[-_]?key|encryption[-_]?key|master[-_]?key|jwt)[^"\\]*)"\s*:\s*)("(?:\\.|[^"\\])*"|\[[^\]]*\])/giu,
-      '$1"[REDACTED]"',
-    )
     // 4. Standalone Bearer / Basic schemes.
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/giu, "$1 [REDACTED]")
     // 5. Linger prefixed tokens.
-    .replace(
-      /\b(?:th_(?:svc|agent|run|sess|usr|api|pat)|thk|lng|lmc|mcp_ctx|cli_ctx)_[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{3,})?/gu,
-      "[REDACTED]",
-    )
+    .replace(TRACE_LINGER_TOKEN_RE, "[REDACTED]")
     // 6. Short and standard JWTs.
-    .replace(
-      /\beyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\b/gu,
-      "[REDACTED]",
-    )
+    .replace(TRACE_JWT_RE, "[REDACTED]")
     // 7. Vendor API keys.
+    .replace(TRACE_VENDOR_KEY_RE, "[REDACTED]")
+    // 8. Generic non-header key=value secrets (including quoted/unclosed values).
     .replace(
-      /\b(?:sk-[A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b/gu,
-      "[REDACTED]",
-    )
-    // 8. Generic non-header key=value secrets (including quoted values and cookie=).
-    .replace(
-      /\b(authorization|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|access[_-]?key|signing[_-]?key|cookie|set[-_]?cookie|credential|secret|password|passwd|passphrase|token|jwt)\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;'"}\]]+)/giu,
-      "$1=[REDACTED]",
+      /\b([A-Za-z0-9_]*?(?:proxy[_-]?authorization|authorization|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|session[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|cookie|set[-_]?cookie|credential|credentials|secret|password|passwd|passphrase|token|jwt))(\s*[:=]\s*)((?:Bearer|Basic)\s+\[REDACTED\]|"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|\[REDACTED(?:_[A-Z_]+)?\]|[^\s,;'"}\]]+)/giu,
+      (match, key: string, sep: string, val: string) =>
+        /^(?:Bearer|Basic)\s+\[REDACTED\]$/iu.test(val)
+          ? match
+          : `${key}${sep}[REDACTED]`,
     );
   out = redactDiagnosticText(out);
   out = out
@@ -467,7 +675,10 @@ export function redactTraceText(text: string, jsonDepth = 0): string {
     text,
     (parsed, nextDepth) => redactTracePayload(parsed, 0, nextDepth),
     jsonDepth,
-    MAX_JSON_PARSE_CHARS,
+    {
+      maxChars: MAX_JSON_PARSE_CHARS,
+      failClosedOnBudget: true,
+    },
   );
   if (jsonPass.transformedWholeJson) {
     return jsonPass.text;
@@ -750,21 +961,98 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
     input.activityLog?.truncated || input.activityLog?.instructions?.truncated,
   );
 
-  // P1-5: Check explicit continuing / active runtime signals strictly in accordance
-  // with AgentRuntimePresentationOutputCreatedEvent.continues === true.
+  // P1-5: Parse live presentation activities into ordered FIFO instances so:
+  // (1) operation-hashed activity_id correlates 1:1 with server-provided
+  //     record.activity_id without double-counting, and
+  // (2) repeated tool_call_id / activity_id consumes completions FIFO and
+  //     never reuses an earlier completion for a later unfinished invocation.
+  interface LiveActivityInstance {
+    readonly activityId: string;
+    readonly kind: TraceSpanKind;
+    readonly rawKind: string;
+    readonly name: string;
+    readonly startedAtMs?: number;
+    readonly unclippedContent?: unknown;
+    unclippedDetail?: unknown;
+    endedAtMs?: number;
+    outcome?: "completed" | "succeeded" | "failed" | "canceled" | "declined";
+    consumed: boolean;
+  }
+  interface OrphanLiveFinish {
+    readonly outcome:
+      | "completed"
+      | "succeeded"
+      | "failed"
+      | "canceled"
+      | "declined";
+    readonly endedAtMs?: number;
+  }
+
+  const liveInstances: LiveActivityInstance[] = [];
+  const liveQueuesById = new Map<string, LiveActivityInstance[]>();
+  const orphanFinishesById = new Map<string, OrphanLiveFinish[]>();
+
+  for (const record of events) {
+    const ev = record.event;
+    const evTimeMs = parseMs(record.created_at);
+    if (ev.type === "activity.started") {
+      const instance: LiveActivityInstance = {
+        activityId: ev.activity_id,
+        kind: inferLiveActivitySpanKind(ev.kind),
+        rawKind: ev.kind,
+        name: redactTraceText(ev.title),
+        startedAtMs: evTimeMs,
+        unclippedContent: ev.content
+          ? redactTracePayload(ev.content)
+          : undefined,
+        consumed: false,
+      };
+      liveInstances.push(instance);
+      const queue = liveQueuesById.get(ev.activity_id);
+      if (queue) {
+        queue.push(instance);
+      } else {
+        liveQueuesById.set(ev.activity_id, [instance]);
+      }
+    } else if (ev.type === "activity.updated") {
+      const queue = liveQueuesById.get(ev.activity_id);
+      const active =
+        queue?.find((item) => item.outcome === undefined) ?? queue?.at(-1);
+      if (active && ev.detail) {
+        active.unclippedDetail = redactTraceText(ev.detail);
+      }
+    } else if (ev.type === "activity.finished") {
+      const queue = liveQueuesById.get(ev.activity_id);
+      const pending = queue?.find((item) => item.outcome === undefined);
+      if (pending) {
+        pending.endedAtMs = evTimeMs;
+        pending.outcome = ev.outcome;
+        if (pending.unclippedDetail === undefined && ev.content) {
+          pending.unclippedDetail = redactTracePayload(ev.content);
+        }
+      } else {
+        const orphan: OrphanLiveFinish = {
+          outcome: ev.outcome,
+          endedAtMs: evTimeMs,
+        };
+        const list = orphanFinishesById.get(ev.activity_id);
+        if (list) {
+          list.push(orphan);
+        } else {
+          orphanFinishesById.set(ev.activity_id, [orphan]);
+        }
+      }
+    }
+  }
+
   const hasContinuingOutput = events.some(
     (record) =>
       record.event.type === "presentation.output_created" &&
       record.event.continues === true,
   );
-  const openLiveActivityIds = new Set<string>();
-  for (const record of events) {
-    if (record.event.type === "activity.started") {
-      openLiveActivityIds.add(record.event.activity_id);
-    } else if (record.event.type === "activity.finished") {
-      openLiveActivityIds.delete(record.event.activity_id);
-    }
-  }
+  const hasOpenLiveActivity = liveInstances.some(
+    (inst) => inst.outcome === undefined,
+  );
   const latestStatusEvent = [...events]
     .reverse()
     .find((record) => record.event.type === "status.changed");
@@ -777,7 +1065,7 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
     input.runStatus !== "aborted" &&
     (input.runStatus === "active" ||
       hasContinuingOutput ||
-      openLiveActivityIds.size > 0 ||
+      hasOpenLiveActivity ||
       hasActiveStatusEvent);
 
   const activityUnavailable =
@@ -791,8 +1079,8 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
   );
   children.push(...modelSpans);
 
-  // 2. Native runtime records (reasoning, tools, MCP, compaction) with unique span IDs.
-  const seenToolIds = new Set<string>();
+  // 2. Native runtime records (reasoning, tools, MCP, compaction) with 1:1 FIFO
+  // live-activity correlation (P1-5).
   const toolIdOccurrence = new Map<string, number>();
   let nativeToolCount = 0;
   let nativeToolErrorCount = 0;
@@ -801,28 +1089,42 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
     input.activityLog?.status === "available" ? input.activityLog.records : [];
   const indexed = indexToolCalls(nativeRecords);
 
-  // Index live activity.finished outcomes so a native tool call truncated before
-  // its native tool_result can still inherit its matching live outcome/end time.
-  const liveFinishedById = new Map<
-    string,
-    {
-      readonly outcome:
-        | "completed"
-        | "succeeded"
-        | "failed"
-        | "canceled"
-        | "declined";
-      readonly endedAtMs?: number;
+  const consumeLiveCorrelation = (
+    keys: readonly string[],
+  ): {
+    readonly matchedFinish?: OrphanLiveFinish;
+    readonly correlatedActivityId?: string;
+  } => {
+    for (const key of keys) {
+      const queue = liveQueuesById.get(key);
+      const nextUnconsumed = queue?.find((item) => !item.consumed);
+      if (nextUnconsumed) {
+        nextUnconsumed.consumed = true;
+        return {
+          correlatedActivityId: nextUnconsumed.activityId,
+          ...(nextUnconsumed.outcome !== undefined
+            ? {
+                matchedFinish: {
+                  outcome: nextUnconsumed.outcome,
+                  endedAtMs: nextUnconsumed.endedAtMs,
+                },
+              }
+            : {}),
+        };
+      }
     }
-  >();
-  for (const record of events) {
-    if (record.event.type === "activity.finished") {
-      liveFinishedById.set(record.event.activity_id, {
-        outcome: record.event.outcome,
-        endedAtMs: parseMs(record.created_at),
-      });
+    for (const key of keys) {
+      const orphans = orphanFinishesById.get(key);
+      if (orphans && orphans.length > 0) {
+        const nextOrphan = orphans.shift()!;
+        return {
+          correlatedActivityId: key,
+          matchedFinish: nextOrphan,
+        };
+      }
     }
-  }
+    return {};
+  };
 
   for (const entry of indexed) {
     const { record, result, position } = entry;
@@ -830,18 +1132,22 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
       nativeToolCount += 1;
       const payload = nativePayload(record);
       const nativeRecordObj = asObject(record.native_record);
-      const candidateIds = [
-        record.tool_call_id,
-        stringValue(payload?.call_id),
-        stringValue(payload?.id),
-        stringValue(nativeRecordObj?.id),
-      ].filter((id): id is string => Boolean(id));
-      for (const candidateId of candidateIds) {
-        seenToolIds.add(candidateId);
-      }
-      const matchedLiveFinish = candidateIds
-        .map((id) => liveFinishedById.get(id))
-        .find((item) => item !== undefined);
+      const correlationKeys: string[] = [];
+      const addKey = (candidate: string | undefined) => {
+        if (candidate && !correlationKeys.includes(candidate)) {
+          correlationKeys.push(candidate);
+        }
+      };
+      // Prefer server-correlated canonical activity_id before raw native IDs (P1-5).
+      addKey(record.activity_id);
+      addKey(result?.activity_id);
+      addKey(record.tool_call_id);
+      addKey(stringValue(payload?.call_id));
+      addKey(stringValue(payload?.id));
+      addKey(stringValue(nativeRecordObj?.id));
+
+      const { matchedFinish: matchedLiveFinish, correlatedActivityId } =
+        consumeLiveCorrelation(correlationKeys);
 
       const occKey = record.tool_call_id ?? `pos:${position}`;
       const occ = (toolIdOccurrence.get(occKey) ?? 0) + 1;
@@ -914,6 +1220,9 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
         boundedRaw.truncated;
       if (spanTruncated) anyTruncated = true;
 
+      const effectiveActivityId =
+        record.activity_id ?? result?.activity_id ?? correlatedActivityId;
+
       children.push({
         id: spanId,
         parentId: rootId,
@@ -933,6 +1242,7 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
           ordinal: record.ordinal,
           nativeType: record.native_type,
           ...(record.tool_call_id ? { toolCallId: record.tool_call_id } : {}),
+          ...(effectiveActivityId ? { activityId: effectiveActivityId } : {}),
           ...(server ? { mcpServer: server } : {}),
           ...(result === undefined ? { missingResult: true } : {}),
         },
@@ -1011,53 +1321,12 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
     }
   }
 
-  // 3. Presentation events with per-call tool reconciliation (P1-7):
-  // Deduplicate ONLY live activities whose activity_id matches a native
-  // tool_call_id in seenToolIds; retain every independent unmatched live tool
-  // span (including failures) and count both in toolCount / toolErrorCount.
-  const activityStarts = new Map<
-    string,
-    {
-      readonly kind: TraceSpanKind;
-      readonly rawKind: string;
-      readonly name: string;
-      readonly startedAtMs?: number;
-      readonly unclippedContent?: unknown;
-      unclippedDetail?: unknown;
-      endedAtMs?: number;
-      outcome?: "completed" | "succeeded" | "failed" | "canceled" | "declined";
-    }
-  >();
-
+  // 3. Presentation events for delivery and failures, plus unconsumed live
+  // activity spans reconciled 1:1 with native tool records (P1-5).
   for (const record of events) {
     const ev = record.event;
     const evTimeMs = parseMs(record.created_at);
-    if (ev.type === "activity.started") {
-      if (seenToolIds.has(ev.activity_id)) continue;
-      activityStarts.set(ev.activity_id, {
-        kind: inferLiveActivitySpanKind(ev.kind),
-        rawKind: ev.kind,
-        name: redactTraceText(ev.title),
-        startedAtMs: evTimeMs,
-        unclippedContent: ev.content
-          ? redactTracePayload(ev.content)
-          : undefined,
-      });
-    } else if (ev.type === "activity.updated") {
-      const existing = activityStarts.get(ev.activity_id);
-      if (existing && ev.detail) {
-        existing.unclippedDetail = redactTraceText(ev.detail);
-      }
-    } else if (ev.type === "activity.finished") {
-      const existing = activityStarts.get(ev.activity_id);
-      if (existing) {
-        existing.endedAtMs = evTimeMs;
-        existing.outcome = ev.outcome;
-        if (existing.unclippedDetail === undefined && ev.content) {
-          existing.unclippedDetail = redactTracePayload(ev.content);
-        }
-      }
-    } else if (ev.type === "presentation.output_created") {
+    if (ev.type === "presentation.output_created") {
       const spanId = `delivery:${record.event_ordinal}`;
       const unclippedRaw = redactTracePayload(record);
       unclippedPayloads.set(spanId, { rawPayload: unclippedRaw });
@@ -1129,7 +1398,9 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
 
   let liveToolCount = 0;
   let liveToolErrorCount = 0;
-  for (const [activityId, act] of activityStarts) {
+  const liveSpanIdOccurrence = new Map<string, number>();
+  for (const act of liveInstances) {
+    if (act.consumed) continue;
     const durationMs =
       act.startedAtMs !== undefined && act.endedAtMs !== undefined
         ? Math.max(0, act.endedAtMs - act.startedAtMs)
@@ -1137,7 +1408,12 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
     const status = mapOutcomeStatus(act.outcome);
     liveToolCount += 1;
     if (status === "error") liveToolErrorCount += 1;
-    const spanId = `live-activity:${activityId}`;
+    const occ = (liveSpanIdOccurrence.get(act.activityId) ?? 0) + 1;
+    liveSpanIdOccurrence.set(act.activityId, occ);
+    const spanId =
+      occ === 1
+        ? `live-activity:${act.activityId}`
+        : `live-activity:${act.activityId}#${occ}`;
     unclippedPayloads.set(spanId, {
       ...(act.unclippedContent !== undefined
         ? { inputPreview: act.unclippedContent }
@@ -1174,7 +1450,7 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
       ...(boundedOutput.value !== undefined
         ? { outputPreview: boundedOutput.value }
         : {}),
-      metadata: { activityId, activityKind: act.rawKind },
+      metadata: { activityId: act.activityId, activityKind: act.rawKind },
       ...(spanTruncated ? { truncated: true } : {}),
       children: [],
     });
@@ -1452,10 +1728,7 @@ function collectIdentifiersRecursive(
 ): void {
   if (depth > 16 || value === null || value === undefined) return;
   if (typeof value === "string") {
-    if (
-      jsonDepth < MAX_JSON_PARSE_DEPTH &&
-      value.length <= MAX_ID_COLLECTION_JSON_CHARS
-    ) {
+    if (jsonDepth < MAX_JSON_PARSE_DEPTH) {
       transformEmbeddedJsonStrings(
         value,
         (parsed, nextDepth) => {
@@ -1463,7 +1736,12 @@ function collectIdentifiersRecursive(
           return parsed;
         },
         jsonDepth,
-        MAX_ID_COLLECTION_JSON_CHARS,
+        {
+          maxChars: MAX_ID_COLLECTION_JSON_CHARS,
+          maxFragments: MAX_ID_COLLECTION_FRAGMENTS,
+          maxAttempts: MAX_ID_COLLECTION_FRAGMENTS * 2,
+          failClosedOnBudget: false,
+        },
       );
     }
     return;
@@ -1509,7 +1787,10 @@ function scrubIdentifierStrings(
     text,
     (parsed, nextDepth) => stripIdentifiersDeep(parsed, knownIds, 0, nextDepth),
     jsonDepth,
-    MAX_ID_COLLECTION_JSON_CHARS,
+    {
+      maxChars: MAX_JSON_PARSE_CHARS,
+      failClosedOnBudget: true,
+    },
   );
   let out = jsonPass.text;
   if (!jsonPass.transformedWholeJson) {

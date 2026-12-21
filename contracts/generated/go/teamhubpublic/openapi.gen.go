@@ -28062,6 +28062,8 @@ type MessageActivityLogStatus string
 
 // MessageActivityRecord defines model for MessageActivityRecord.
 type MessageActivityRecord struct {
+	// ActivityId Canonical published runtime presentation activity_id correlated with this native tool record when available.
+	ActivityId     *string                        `json:"activity_id,omitempty"`
 	Category       MessageActivityRecordCategory  `json:"category"`
 	NativeRecord   map[string]interface{}         `json:"native_record"`
 	NativeType     string                         `json:"native_type"`

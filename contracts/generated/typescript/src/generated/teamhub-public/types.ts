@@ -18973,6 +18973,8 @@ export interface components {
         | "compaction";
       native_type: string;
       tool_call_id?: string;
+      /** @description Canonical published runtime presentation activity_id correlated with this native tool record when available. */
+      activity_id?: string;
       tool_name?: string;
       role?: string;
       phase?: string;

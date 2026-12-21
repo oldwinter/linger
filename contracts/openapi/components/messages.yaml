@@ -539,6 +539,12 @@ components:
           type: string
           minLength: 1
           maxLength: 256
+        activity_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: >-
+            Canonical published runtime presentation activity_id correlated with this native tool record when available.
         tool_name:
           type: string
           minLength: 1

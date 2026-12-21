@@ -484,18 +484,37 @@ export function DebugPanelDrawer() {
       ? `${effectiveTarget.roomId}:${confirmedRunId}`
       : null;
 
-  // P1-6: Poll exact (targetRoomId, confirmedRunId) only while active; stop
-  // immediately upon terminal stopped event or terminal status, performing at
-  // most one final activity refetch to capture final persisted records.
+  // P1-4 & P1-6: Serial polling loop with cancelRefetch: false so slow (>1.5s)
+  // in-flight refreshes are NEVER canceled by the next tick. Waits for the
+  // active poll cycle to settle before scheduling the next 1.5s delay, and
+  // stops cleanly on unmount, target change, or terminal state.
   useEffect(() => {
     if (!isTargetPollingActive || !targetPollingKey) return;
     hadActiveTargetKeyRef.current = targetPollingKey;
-    const timer = window.setInterval(() => {
-      void refetchPresentationEvents();
-      void refetchActivityLog();
-      void refetchTargetRunStatus();
-    }, 1_500);
-    return () => window.clearInterval(timer);
+    let disposed = false;
+    let timerId: number | undefined;
+
+    const scheduleNext = () => {
+      if (disposed) return;
+      timerId = window.setTimeout(() => {
+        if (disposed) return;
+        void Promise.allSettled([
+          refetchPresentationEvents({ cancelRefetch: false }),
+          refetchActivityLog({ cancelRefetch: false }),
+          refetchTargetRunStatus({ cancelRefetch: false }),
+        ]).then(() => {
+          scheduleNext();
+        });
+      }, 1_500);
+    };
+
+    scheduleNext();
+    return () => {
+      disposed = true;
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+      }
+    };
   }, [
     isTargetPollingActive,
     refetchActivityLog,
@@ -518,7 +537,7 @@ export function DebugPanelDrawer() {
       terminalRefetchedKeyRef.current !== targetPollingKey
     ) {
       terminalRefetchedKeyRef.current = targetPollingKey;
-      void refetchActivityLog();
+      void refetchActivityLog({ cancelRefetch: false });
     }
   }, [
     activeTab,

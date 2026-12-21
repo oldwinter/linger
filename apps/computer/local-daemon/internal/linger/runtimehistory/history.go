@@ -50,18 +50,27 @@ const (
 	maxJSONSafeInteger      = 1<<53 - 1
 )
 
+const (
+	maxEmbeddedJSONScanBytes   = 512 * 1024
+	maxEmbeddedJSONDepth       = 4
+	maxEmbeddedJSONFragments   = 64
+	maxEmbeddedJSONAttempts    = 128
+	maxEmbeddedJSONBudgetBytes = 1024 * 1024
+)
+
 var (
 	cursorSecret       = newCursorSecret()
 	threadIDRE         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$`)
 	timestampRE        = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$`)
 	pemPrivateKeyRE    = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	jsonQuotedSecretRE = regexp.MustCompile(`(?i)"(proxy-authorization|authorization|set-cookie|cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|secret|password|passwd|passphrase|private[_-]?key|token|credential|credentials)"\s*:\s*"(?:\\.|[^"\\])*"`)
+	pemTruncatedRE     = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$`)
+	jsonQuotedSecretRE = regexp.MustCompile(`(?is)"([^"\\\r\n]{0,64}(?:proxy[-_]?authorization|authorization|set[-_]?cookie|cookie|api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|session[-_]?token|id[-_]?token|bearer[-_]?token|client[-_]?secret|private[-_]?key|access[-_]?key|signing[-_]?key|encryption[-_]?key|master[-_]?key|secret|password|passwd|passphrase|credential|credentials|jwt|tokens?|th_(?:svc|agent|run|sess|usr|api|pat)_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]+)[^"\\\r\n]{0,64})"\s*:\s*("(?:\\.|[^"\\\r\n])*"?|\[(?:"(?:\\.|[^"\\])*"|[^\[\]"])*\]|\[[\s\S]*$|\{[\s\S]*$)`)
 	headerSecretLineRE = regexp.MustCompile(`(?im)\b(proxy-authorization|authorization|set-cookie|cookie)\s*[:=]\s*[^\r\n]+`)
 	authSchemeRE       = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+`)
 	lingerTokenRE      = regexp.MustCompile(`\b(?:th_(?:svc|agent|run|sess|usr|api|pat)|thk|lng|lmc|mcp_ctx|cli_ctx)_[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{3,})?`)
 	jwtRE              = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\b`)
 	vendorKeyRE        = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b`)
-	inlineSecret       = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|secret|password|passwd|passphrase)\s*[:=]\s*[^\s,;'"}\]]+`)
+	inlineSecret       = regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*?(?:proxy[_-]?authorization|authorization|set[-_]?cookie|cookie|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|session[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|credential|credentials|secret|password|passwd|passphrase|token|jwt))(\s*[:=]\s*)((?:Bearer|Basic)\s+\[REDACTED\]|"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|\[REDACTED(?:_[A-Z_]+)?\]|[^\s,;'"}\]]+)`)
 	unixPathRE         = regexp.MustCompile(`(?:/Users/[^/\s"'` + "`" + `]+|/home/[^/\s"'` + "`" + `]+|/(?:private/)?tmp|/private/var|/var/(?:lib|folders))(?:/[^\s"'` + "`" + `<>]*)?`)
 	windowsPathRE      = regexp.MustCompile(`[A-Za-z]:\\{1,2}Users\\{1,2}[^\s"'` + "`" + `<>]*`)
 )
@@ -540,7 +549,8 @@ func sanitizeWithRoots(value any, roots []string, pointer string, inReasoning, d
 		sort.Strings(keys)
 		for _, key := range keys {
 			item := typed[key]
-			child := pointer + "/" + escapePointer(key)
+			sanitizedKey := sanitizePlainTextOnlyWithRoots(key, roots)
+			child := pointer + "/" + escapePointer(sanitizedKey)
 			normalized := normalizeField(key)
 			if normalized == "encrypted_content" || normalized == "signature" || normalized == "thinking_signature" || normalized == "thought_signature" || (normalized == "data" && stringValue(typed, "type", 64) == "redacted_thinking") {
 				*redactions = append(*redactions, RedactedField{Path: manifestPath(child), Reason: "encrypted_content"})
@@ -553,7 +563,7 @@ func sanitizeWithRoots(value any, roots []string, pointer string, inReasoning, d
 				*redactions = append(*redactions, RedactedField{Path: manifestPath(child), Reason: "reasoning_content"})
 				continue
 			}
-			if isSecretField(normalized) {
+			if isSecretFieldValue(normalized, item) || (sanitizedKey != key && (strings.Contains(sanitizedKey, "[REDACTED]") || strings.Contains(sanitizedKey, "[REDACTED_PRIVATE_KEY]"))) {
 				*redactions = append(*redactions, RedactedField{Path: manifestPath(child), Reason: "secret"})
 				continue
 			}
@@ -570,7 +580,11 @@ func sanitizeWithRoots(value any, roots []string, pointer string, inReasoning, d
 				payloadKind := stringValue(objectValue(item), "type", 256)
 				childReasoning = payloadKind == "reasoning" || payloadKind == "agent_reasoning" || kind == "reasoning"
 			}
-			result[key] = sanitizeWithRoots(item, roots, child, childReasoning, displayReasoning, depth+1, redactions)
+			outKey := sanitizedKey
+			if _, exists := result[outKey]; exists {
+				outKey = fmt.Sprintf("%s#%d", sanitizedKey, len(result))
+			}
+			result[outKey] = sanitizeWithRoots(item, roots, child, childReasoning, displayReasoning, depth+1, redactions)
 		}
 		if inReasoning && contentPresent {
 			result["content_present"] = true
@@ -585,24 +599,195 @@ func sanitizeString(value, home, pointer string, redactions *[]RedactedField) st
 	return sanitizeStringWithRoots(value, buildSanitizeRoots(home), pointer, redactions)
 }
 
-func sanitizeEmbeddedJSONString(value string, roots []string, depth int) (string, bool) {
-	if depth > 4 || len(value) > 512*1024 {
-		return "", false
+type embeddedJSONCandidate struct {
+	start    int
+	end      int
+	children []embeddedJSONCandidate
+}
+
+type embeddedJSONScanFrame struct {
+	kind       byte
+	pos        int
+	firstNonWs byte
+	hasColon   bool
+	valid      bool
+	children   []embeddedJSONCandidate
+}
+
+func findEmbeddedJSONCandidates(text string) []embeddedJSONCandidate {
+	var stack []embeddedJSONScanFrame
+	var top []embeddedJSONCandidate
+	inString := false
+	escape := false
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		if inString {
+			if escape {
+				escape = false
+			} else if ch == '\\' {
+				escape = true
+			} else if ch == '"' {
+				inString = false
+			} else if ch == '\n' || ch == '\r' {
+				inString = false
+				escape = false
+				if len(stack) > 0 {
+					stack[len(stack)-1].valid = false
+				}
+			}
+			continue
+		}
+		if len(stack) > 0 && ch == '"' {
+			if stack[len(stack)-1].firstNonWs == 0 {
+				stack[len(stack)-1].firstNonWs = '"'
+			}
+			inString = true
+			continue
+		}
+		switch ch {
+		case '{', '[':
+			if len(stack) > 0 && stack[len(stack)-1].firstNonWs == 0 {
+				stack[len(stack)-1].firstNonWs = ch
+			}
+			stack = append(stack, embeddedJSONScanFrame{kind: ch, pos: i, valid: true})
+		case '}':
+			if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
+				frame := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if frame.valid && frame.firstNonWs == '"' && frame.hasColon {
+					cand := embeddedJSONCandidate{start: frame.pos, end: i, children: frame.children}
+					if len(stack) > 0 {
+						stack[len(stack)-1].children = append(stack[len(stack)-1].children, cand)
+					} else {
+						top = append(top, cand)
+					}
+				} else if len(frame.children) > 0 {
+					if len(stack) > 0 {
+						stack[len(stack)-1].children = append(stack[len(stack)-1].children, frame.children...)
+					} else {
+						top = append(top, frame.children...)
+					}
+				}
+			}
+		case ']':
+			if len(stack) > 0 && stack[len(stack)-1].kind == '[' {
+				frame := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if len(frame.children) > 0 {
+					if len(stack) > 0 {
+						stack[len(stack)-1].children = append(stack[len(stack)-1].children, frame.children...)
+					} else {
+						top = append(top, frame.children...)
+					}
+				}
+			}
+		case ':':
+			if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
+				stack[len(stack)-1].hasColon = true
+			}
+		case ' ', '\t', '\n', '\r':
+		default:
+			if len(stack) > 0 && stack[len(stack)-1].firstNonWs == 0 {
+				stack[len(stack)-1].firstNonWs = ch
+			}
+		}
 	}
-	trimmed := strings.TrimSpace(value)
-	if len(trimmed) < 2 || (trimmed[0] != '{' && trimmed[0] != '[') {
-		return "", false
+	for _, frame := range stack {
+		if len(frame.children) > 0 {
+			top = append(top, frame.children...)
+		}
 	}
-	var parsed any
-	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
-		return "", false
+	if len(top) > 1 {
+		sort.Slice(top, func(i, j int) bool { return top[i].start < top[j].start })
 	}
-	redacted := sanitizeEmbeddedJSONValue(parsed, roots, depth+1)
-	encoded, err := json.Marshal(redacted)
-	if err != nil {
-		return "", false
+	return top
+}
+
+func sanitizeEmbeddedJSONFragments(value string, roots []string, depth int) (string, bool) {
+	if depth >= maxEmbeddedJSONDepth {
+		trimmed := strings.TrimSpace(value)
+		if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+			return "[TRUNCATED_DEPTH]", true
+		}
+		return value, false
 	}
-	return string(encoded), true
+	work := value
+	if len(work) > maxEmbeddedJSONScanBytes {
+		end := maxEmbeddedJSONScanBytes
+		for end > 0 && !utf8.RuneStart(work[end]) {
+			end--
+		}
+		work = work[:end] + "\n...[TRUNCATED]"
+	}
+	trimmed := strings.TrimSpace(work)
+	if len(trimmed) >= 2 && (trimmed[0] == '{' || trimmed[0] == '[') {
+		var parsed any
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+			redacted := sanitizeEmbeddedJSONValue(parsed, roots, depth+1)
+			if encoded, err := json.Marshal(redacted); err == nil {
+				return string(encoded), true
+			}
+		}
+	}
+	if !strings.ContainsRune(work, '{') {
+		return work, false
+	}
+	candidates := findEmbeddedJSONCandidates(work)
+	if len(candidates) == 0 {
+		return work, false
+	}
+	var out strings.Builder
+	cursor := 0
+	fragments := 0
+	attempts := 0
+	parsedBytes := 0
+	budgetExceeded := false
+
+	var process func(list []embeddedJSONCandidate)
+	process = func(list []embeddedJSONCandidate) {
+		for _, cand := range list {
+			if budgetExceeded {
+				return
+			}
+			if cand.start < cursor {
+				continue
+			}
+			sliceLen := cand.end + 1 - cand.start
+			if fragments >= maxEmbeddedJSONFragments ||
+				attempts >= maxEmbeddedJSONAttempts ||
+				parsedBytes+sliceLen > maxEmbeddedJSONBudgetBytes {
+				out.WriteString(work[cursor:cand.start])
+				out.WriteString("\n...[TRUNCATED]")
+				cursor = len(work)
+				budgetExceeded = true
+				return
+			}
+			attempts++
+			parsedBytes += sliceLen
+			var parsed any
+			if err := json.Unmarshal([]byte(work[cand.start:cand.end+1]), &parsed); err == nil {
+				redacted := sanitizeEmbeddedJSONValue(parsed, roots, depth+1)
+				if encoded, err := json.Marshal(redacted); err == nil {
+					out.WriteString(work[cursor:cand.start])
+					out.Write(encoded)
+					cursor = cand.end + 1
+					fragments++
+					continue
+				}
+			}
+			if len(cand.children) > 0 {
+				process(cand.children)
+			}
+		}
+	}
+	process(candidates)
+	if cursor == 0 && !budgetExceeded {
+		return work, false
+	}
+	if !budgetExceeded {
+		out.WriteString(work[cursor:])
+	}
+	return out.String(), false
 }
 
 func sanitizeEmbeddedJSONValue(value any, roots []string, depth int) any {
@@ -620,12 +805,22 @@ func sanitizeEmbeddedJSONValue(value any, roots []string, depth int) any {
 		return out
 	case map[string]any:
 		out := make(map[string]any, len(typed))
-		for k, v := range typed {
-			normalized := normalizeField(k)
-			if isSecretField(normalized) || normalized == "proxy_authorization" {
-				out[k] = "[REDACTED]"
+		keys := make([]string, 0, len(typed))
+		for k := range typed {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := typed[k]
+			scrubbedKey := sanitizePlainTextOnlyWithRoots(k, roots)
+			safeKey := scrubbedKey
+			if _, exists := out[safeKey]; exists {
+				safeKey = fmt.Sprintf("%s#%d", scrubbedKey, len(out))
+			}
+			if scrubbedKey != k || isSecretFieldValue(normalizeField(k), v) {
+				out[safeKey] = "[REDACTED]"
 			} else {
-				out[k] = sanitizeEmbeddedJSONValue(v, roots, depth+1)
+				out[safeKey] = sanitizeEmbeddedJSONValue(v, roots, depth+1)
 			}
 		}
 		return out
@@ -634,28 +829,65 @@ func sanitizeEmbeddedJSONValue(value any, roots []string, depth int) any {
 	}
 }
 
-func sanitizePlainStringWithRoots(value string, roots []string, jsonDepth int) string {
-	if structured, ok := sanitizeEmbeddedJSONString(value, roots, jsonDepth); ok {
-		return structured
-	}
+func sanitizePlainTextOnlyWithRoots(value string, roots []string) string {
 	result := value
 	for _, root := range roots {
 		result = strings.ReplaceAll(result, root, "[REDACTED_PATH]")
 	}
-	// Redact PEM blocks and embedded JSON quoted secret fields before header lines,
-	// and redact full auth/cookie header lines before generic token regexes so
+	// Redact PEM blocks (including truncated), malformed/truncated JSON secret
+	// fields, and full auth/cookie header lines before generic token regexes so
 	// downstream layers never see half-redacted fragments (P0-2).
 	result = pemPrivateKeyRE.ReplaceAllString(result, "[REDACTED_PRIVATE_KEY]")
-	result = jsonQuotedSecretRE.ReplaceAllString(result, `"$1":"[REDACTED]"`)
+	result = pemTruncatedRE.ReplaceAllString(result, "[REDACTED_PRIVATE_KEY]")
+	result = jsonQuotedSecretRE.ReplaceAllStringFunc(result, func(match string) string {
+		sub := jsonQuotedSecretRE.FindStringSubmatch(match)
+		if len(sub) < 3 {
+			return `"[REDACTED]":"[REDACTED]"`
+		}
+		key := sub[1]
+		val := strings.TrimSpace(sub[2])
+		nk := normalizeField(key)
+		if nk == "credentials_redacted" || nk == "redacted" || nk == "redacted_fields" {
+			return match
+		}
+		if (nk == "tokens" || strings.HasSuffix(nk, "_tokens")) && strings.HasPrefix(val, "{") && strings.HasSuffix(val, "}") {
+			var parsed any
+			if json.Unmarshal([]byte(val), &parsed) == nil && isNumericTokenCountMap(parsed) {
+				return match
+			}
+		}
+		scrubbedKey := lingerTokenRE.ReplaceAllString(key, "[REDACTED]")
+		scrubbedKey = vendorKeyRE.ReplaceAllString(scrubbedKey, "[REDACTED]")
+		scrubbedKey = authSchemeRE.ReplaceAllString(scrubbedKey, "$1 [REDACTED]")
+		scrubbedKey = jwtRE.ReplaceAllString(scrubbedKey, "[REDACTED]")
+		return fmt.Sprintf("%q:%q", scrubbedKey, "[REDACTED]")
+	})
 	result = headerSecretLineRE.ReplaceAllString(result, "$1: [REDACTED]")
 	result = authSchemeRE.ReplaceAllString(result, "$1 [REDACTED]")
 	result = lingerTokenRE.ReplaceAllString(result, "[REDACTED]")
 	result = jwtRE.ReplaceAllString(result, "[REDACTED]")
 	result = vendorKeyRE.ReplaceAllString(result, "[REDACTED]")
-	result = inlineSecret.ReplaceAllString(result, "$1=[REDACTED]")
+	result = inlineSecret.ReplaceAllStringFunc(result, func(match string) string {
+		sub := inlineSecret.FindStringSubmatch(match)
+		if len(sub) < 4 {
+			return match
+		}
+		if strings.HasSuffix(sub[3], "[REDACTED]") && (strings.HasPrefix(strings.ToLower(sub[3]), "bearer ") || strings.HasPrefix(strings.ToLower(sub[3]), "basic ")) {
+			return match
+		}
+		return sub[1] + sub[2] + "[REDACTED]"
+	})
 	result = unixPathRE.ReplaceAllString(result, "[REDACTED_PATH]")
 	result = windowsPathRE.ReplaceAllString(result, "[REDACTED_PATH]")
 	return result
+}
+
+func sanitizePlainStringWithRoots(value string, roots []string, jsonDepth int) string {
+	if processed, done := sanitizeEmbeddedJSONFragments(value, roots, jsonDepth); done {
+		return processed
+	} else {
+		return sanitizePlainTextOnlyWithRoots(processed, roots)
+	}
 }
 
 func sanitizeStringWithRoots(value string, roots []string, pointer string, redactions *[]RedactedField) string {
@@ -882,10 +1114,55 @@ func normalizeField(value string) string {
 	}
 	return strings.ToLower(out.String())
 }
-func isSecretField(value string) bool {
-	switch value {
-	case "authorization", "cookie", "set_cookie", "secret", "client_secret", "password", "private_key", "api_key", "token", "access_token", "refresh_token", "session_token", "bearer_token", "id_token", "credential", "credentials":
+func isNumericTokenCountMap(value any) bool {
+	m, ok := value.(map[string]any)
+	if !ok || len(m) == 0 {
+		return false
+	}
+	for k, v := range m {
+		nk := normalizeField(k)
+		switch nk {
+		case "input", "output", "cache_read", "cache_write", "reasoning",
+			"input_tokens", "output_tokens", "total_tokens", "pre_tokens",
+			"post_tokens", "cached_input_tokens", "reasoning_output_tokens":
+			if _, isFloat := v.(float64); !isFloat {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isSecretFieldValue(normalized string, value any) bool {
+	switch normalized {
+	case "credentials_redacted", "redacted":
+		_, isBool := value.(bool)
+		return !isBool
+	case "redacted_fields":
+		_, isSlice := value.([]any)
+		return !isSlice
+	case "tokens", "input_tokens", "output_tokens", "total_tokens",
+		"pre_tokens", "post_tokens", "tokens_before", "tokens_after",
+		"cached_input_tokens", "reasoning_output_tokens",
+		"token_count", "token_counts", "token_usage", "last_token_usage", "total_token_usage":
+		if _, isFloat := value.(float64); isFloat {
+			return false
+		}
+		if isNumericTokenCountMap(value) {
+			return false
+		}
 		return true
+	}
+	for _, needle := range []string{
+		"authorization", "cookie", "secret", "password", "passwd", "passphrase",
+		"private_key", "api_key", "apikey", "access_key", "signing_key",
+		"encryption_key", "master_key", "credential", "jwt", "token",
+	} {
+		if strings.Contains(normalized, needle) {
+			return true
+		}
 	}
 	return false
 }

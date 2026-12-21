@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -708,5 +714,329 @@ describe("DebugPanelDrawer", () => {
     view2.unmount();
     expect(fallbackSignal?.aborted).toBe(true);
     expect(roomRunsSignal?.aborted).toBe(true);
+  });
+
+  it("serializes slow (>1.5s) poll refreshes without canceling in-flight requests, stops on terminal stopped event, and aborts on unmount (P1-4)", async () => {
+    vi.useFakeTimers();
+    try {
+      window.localStorage.setItem(
+        "linger.developerMode.v1",
+        JSON.stringify({ version: 1, enabled: true }),
+      );
+
+      let eventCallCount = 0;
+      let completedEventCalls = 0;
+      let abortedBeforeTerminal = 0;
+      const slowSignals: AbortSignal[] = [];
+
+      const delayedResponse = <T,>(
+        delayMs: number,
+        signal: AbortSignal | undefined,
+        build: () => T,
+        onComplete?: () => void,
+      ): Promise<T> =>
+        new Promise<T>((resolve, reject) => {
+          if (signal) slowSignals.push(signal);
+          const timer = setTimeout(() => {
+            onComplete?.();
+            resolve(build());
+          }, delayMs);
+          signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              abortedBeforeTerminal += 1;
+              reject(new DOMException("Aborted", "AbortError"));
+            },
+            { once: true },
+          );
+        });
+
+      let activityCallCount = 0;
+      const getApi = vi.fn((path: string, opts?: { signal?: AbortSignal }) => {
+        if (path.includes("activities")) {
+          activityCallCount += 1;
+          const callNum = activityCallCount;
+          const delay = callNum === 1 ? 10 : 1_800;
+          return delayedResponse(delay, opts?.signal, () => ({
+            data: {
+              status: "available",
+              provider_kind: "codex",
+              run_id: "run-slow-1",
+              has_native_turn: true,
+              truncated: false,
+              records:
+                callNum >= 2
+                  ? [
+                      {
+                        ordinal: 1,
+                        category: "tool_call",
+                        native_type: "function_call",
+                        tool_call_id: "call-slow-1",
+                        tool_name: "slow_check",
+                        native_record: { payload: { command: "check" } },
+                        redacted_fields: [],
+                      },
+                    ]
+                  : [],
+            },
+          }));
+        }
+        if (path.includes("runtime-presentation-events")) {
+          eventCallCount += 1;
+          const callNum = eventCallCount;
+          const delay = callNum === 1 ? 10 : 1_800;
+          return delayedResponse(
+            delay,
+            opts?.signal,
+            () => ({
+              data: {
+                has_more: false,
+                published_through_ordinal: "1",
+                items:
+                  callNum < 3
+                    ? [
+                        {
+                          event_ordinal: "1",
+                          segment_id: "seg-1",
+                          created_at: "2026-12-21T09:00:00Z",
+                          event: {
+                            type: "status.changed",
+                            status: "working",
+                          },
+                        },
+                      ]
+                    : [
+                        {
+                          event_ordinal: "1",
+                          segment_id: "seg-1",
+                          created_at: "2026-12-21T09:00:00Z",
+                          event: {
+                            type: "status.changed",
+                            status: "stopped",
+                            outcome: "completed",
+                          },
+                        },
+                      ],
+              },
+            }),
+            () => {
+              completedEventCalls += 1;
+            },
+          );
+        }
+        return Promise.resolve({ data: { items: [] } });
+      });
+
+      const listRoomRunStatuses = vi.fn(async () => ({
+        items: [
+          {
+            id: "run-slow-1",
+            run_id: "run-slow-1",
+            room_id: "room-1",
+            status: "active",
+          },
+        ],
+      }));
+      const listRoomRuntimePresentationRuns = vi.fn(
+        (
+          _roomId: string,
+          _messageIds: readonly string[],
+          _runId?: string,
+          opts?: { signal?: AbortSignal },
+        ) =>
+          delayedResponse(10, opts?.signal, () => ({
+            items: [
+              {
+                id: "run-slow-1",
+                run_id: "run-slow-1",
+                room_id: "room-1",
+                status: "active",
+              },
+            ],
+          })),
+      );
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      const view = render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider
+            runtime={
+              {
+                client: {
+                  api: { GET: getApi },
+                  listRoomRunStatuses,
+                  listRoomRuntimePresentationRuns,
+                },
+              } as unknown as never
+            }
+          >
+            <MemoryRouter initialEntries={["/t/tenant-1/rooms/room-1/chat"]}>
+              <Routes>
+                <Route
+                  element={
+                    <DeveloperModeProvider>
+                      <TriggerOpener messageId="msg-slow-1" runId={null} />
+                      <DebugPanelDrawer />
+                    </DeveloperModeProvider>
+                  }
+                  path="/t/:tenantId/rooms/:roomId/chat"
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Open trace" }));
+
+      // Let initial 10ms queries settle.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(eventCallCount).toBe(1);
+      expect(completedEventCalls).toBe(1);
+
+      // Advance 1,500ms -> starts slow 1,800ms poll cycle #1.
+      // Advance another 1,600ms (total 3,100ms, still inside 1,800ms request):
+      // MUST NOT fire a second poll or abort the in-flight request!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_100);
+      });
+      expect(eventCallCount).toBe(2);
+      expect(abortedBeforeTerminal).toBe(0);
+
+      // Advance remaining 300ms -> poll cycle #1 completes (1,800ms) and updates UI!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(completedEventCalls).toBe(2);
+      expect(abortedBeforeTerminal).toBe(0);
+      expect(screen.getAllByText(/slow_check/i).length).toBeGreaterThanOrEqual(
+        1,
+      );
+
+      // Advance 1,500ms delay + 1,850ms slow poll cycle #2 -> returns terminal stopped!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_400);
+      });
+      expect(eventCallCount).toBe(3);
+      expect(completedEventCalls).toBe(3);
+      expect(abortedBeforeTerminal).toBe(0);
+
+      // Advance another 5,000ms: polling MUST stay stopped after terminal stopped event!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(eventCallCount).toBe(3);
+
+      view.unmount();
+
+      // Verify unmounting mid-way through a slow (1.8s) poll aborts in-flight requests immediately.
+      let unmountAborted = false;
+      let slowCallCount = 0;
+      const unmountClient = {
+        api: {
+          GET: vi.fn((path: string, opts?: { signal?: AbortSignal }) => {
+            if (path.includes("activities")) {
+              return Promise.resolve({
+                data: {
+                  status: "available",
+                  provider_kind: "codex",
+                  run_id: "run-unmount-slow",
+                  has_native_turn: true,
+                  truncated: false,
+                  records: [],
+                },
+              });
+            }
+            if (path.includes("runtime-presentation-events")) {
+              slowCallCount += 1;
+              if (slowCallCount === 1) {
+                return Promise.resolve({
+                  data: {
+                    has_more: false,
+                    published_through_ordinal: "1",
+                    items: [
+                      {
+                        event_ordinal: "1",
+                        segment_id: "seg-1",
+                        created_at: "2026-12-21T09:00:00Z",
+                        event: { type: "status.changed", status: "working" },
+                      },
+                    ],
+                  },
+                });
+              }
+              return new Promise((_resolve, reject) => {
+                opts?.signal?.addEventListener(
+                  "abort",
+                  () => {
+                    unmountAborted = true;
+                    reject(new DOMException("Aborted", "AbortError"));
+                  },
+                  { once: true },
+                );
+              });
+            }
+            return Promise.resolve({ data: { items: [] } });
+          }),
+        },
+        listRoomRunStatuses: vi.fn(async () => ({ items: [] })),
+        listRoomRuntimePresentationRuns: vi.fn(async () => ({
+          items: [
+            {
+              id: "run-unmount-slow",
+              run_id: "run-unmount-slow",
+              room_id: "room-1",
+              status: "active",
+            },
+          ],
+        })),
+      };
+
+      const queryClientUnmount = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const unmountView = render(
+        <QueryClientProvider client={queryClientUnmount}>
+          <TeamHubRuntimeProvider
+            runtime={{ client: unmountClient } as unknown as never}
+          >
+            <MemoryRouter initialEntries={["/t/tenant-1/rooms/room-1/chat"]}>
+              <Routes>
+                <Route
+                  element={
+                    <DeveloperModeProvider>
+                      <TriggerOpener
+                        messageId="msg-unmount-slow"
+                        runId={null}
+                      />
+                      <DebugPanelDrawer />
+                    </DeveloperModeProvider>
+                  }
+                  path="/t/:tenantId/rooms/:roomId/chat"
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Open trace" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_600);
+      });
+      expect(slowCallCount).toBe(2);
+      expect(unmountAborted).toBe(false);
+
+      unmountView.unmount();
+      expect(unmountAborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

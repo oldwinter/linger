@@ -274,7 +274,8 @@ const redactHistoryValue = (
   const output: Record<string, RuntimeHistoryJsonValue> = {};
   let reasoningContentPresent = false;
   for (const [key, item] of Object.entries(record)) {
-    const childPointer = `${pointer}/${escapeJsonPointer(key)}`;
+    const scrubbedKey = redactPlainString(key);
+    const childPointer = `${pointer}/${escapeJsonPointer(scrubbedKey)}`;
     const normalizedKey = normalizeFieldName(key);
     if (normalizedKey === "encrypted_content") {
       redactedFields.push({
@@ -296,7 +297,12 @@ const redactHistoryValue = (
       });
       continue;
     }
-    if (isSecretField(key)) {
+    if (
+      isSecretFieldValue(key, item) ||
+      (scrubbedKey !== key &&
+        (scrubbedKey.includes("[REDACTED]") ||
+          scrubbedKey.includes("[REDACTED_PRIVATE_KEY]")))
+    ) {
       redactedFields.push({
         path: manifestPath(childPointer),
         reason: "secret",
@@ -317,7 +323,11 @@ const redactHistoryValue = (
       });
       continue;
     }
-    output[key] = redactHistoryValue(
+    const outKey =
+      scrubbedKey in output
+        ? `${scrubbedKey}#${Object.keys(output).length}`
+        : scrubbedKey;
+    output[outKey] = redactHistoryValue(
       item,
       childPointer,
       inReasoningPayload && normalizedKey !== "summary",
@@ -333,6 +343,112 @@ const redactHistoryValue = (
 };
 
 const MAX_EMBEDDED_JSON_BYTES = 512 * 1024;
+const MAX_EMBEDDED_JSON_DEPTH = 4;
+const MAX_EMBEDDED_JSON_FRAGMENTS = 64;
+const MAX_EMBEDDED_JSON_ATTEMPTS = 128;
+const MAX_EMBEDDED_JSON_BUDGET_CHARS = 1024 * 1024;
+
+interface EmbeddedJsonCandidate {
+  readonly start: number;
+  readonly end: number;
+  readonly children: EmbeddedJsonCandidate[];
+}
+
+interface EmbeddedJsonScanFrame {
+  readonly kind: "{" | "[";
+  readonly pos: number;
+  firstNonWs: string;
+  hasColon: boolean;
+  valid: boolean;
+  children: EmbeddedJsonCandidate[];
+}
+
+const findEmbeddedJsonCandidates = (text: string): EmbeddedJsonCandidate[] => {
+  const stack: EmbeddedJsonScanFrame[] = [];
+  const top: EmbeddedJsonCandidate[] = [];
+  let inString = false;
+  let escape = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escape) {
+        escape = false;
+      } else if (ch === "\\") {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      } else if (ch === "\n" || ch === "\r") {
+        inString = false;
+        escape = false;
+        const topFrame = stack[stack.length - 1];
+        if (topFrame) topFrame.valid = false;
+      }
+      continue;
+    }
+    if (stack.length > 0 && ch === '"') {
+      const topFrame = stack[stack.length - 1]!;
+      if (topFrame.firstNonWs === "") topFrame.firstNonWs = '"';
+      inString = true;
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      const parent = stack[stack.length - 1];
+      if (parent && parent.firstNonWs === "") parent.firstNonWs = ch;
+      stack.push({
+        kind: ch,
+        pos: i,
+        firstNonWs: "",
+        hasColon: false,
+        valid: true,
+        children: [],
+      });
+      continue;
+    }
+    if (ch === "}") {
+      const frame = stack[stack.length - 1];
+      if (frame && frame.kind === "{") {
+        stack.pop();
+        const target =
+          stack.length > 0 ? stack[stack.length - 1]!.children : top;
+        if (frame.valid && frame.firstNonWs === '"' && frame.hasColon) {
+          target.push({ start: frame.pos, end: i, children: frame.children });
+        } else if (frame.children.length > 0) {
+          target.push(...frame.children);
+        }
+      }
+      continue;
+    }
+    if (ch === "]") {
+      const frame = stack[stack.length - 1];
+      if (frame && frame.kind === "[") {
+        stack.pop();
+        if (frame.children.length > 0) {
+          const target =
+            stack.length > 0 ? stack[stack.length - 1]!.children : top;
+          target.push(...frame.children);
+        }
+      }
+      continue;
+    }
+    if (ch === ":") {
+      const frame = stack[stack.length - 1];
+      if (frame && frame.kind === "{") frame.hasColon = true;
+      continue;
+    }
+    if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") {
+      const frame = stack[stack.length - 1];
+      if (frame && frame.firstNonWs === "") frame.firstNonWs = ch;
+    }
+  }
+  for (const frame of stack) {
+    if (frame.children.length > 0) top.push(...frame.children);
+  }
+  if (top.length > 1) {
+    top.sort((a, b) => a.start - b.start);
+  }
+  return top;
+};
 
 const redactEmbeddedJsonValue = (value: unknown, depth: number): unknown => {
   if (depth > 16) return "[TRUNCATED_DEPTH]";
@@ -343,68 +459,178 @@ const redactEmbeddedJsonValue = (value: unknown, depth: number): unknown => {
   }
   const out: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-    if (
-      isSecretField(key) ||
-      normalizeFieldName(key) === "proxy_authorization"
-    ) {
-      out[key] = "[REDACTED]";
+    const scrubbedKey = redactPlainString(key);
+    const safeKey =
+      scrubbedKey in out
+        ? `${scrubbedKey}#${Object.keys(out).length}`
+        : scrubbedKey;
+    if (scrubbedKey !== key || isSecretFieldValue(key, item)) {
+      out[safeKey] = "[REDACTED]";
     } else {
-      out[key] = redactEmbeddedJsonValue(item, depth + 1);
+      out[safeKey] = redactEmbeddedJsonValue(item, depth + 1);
     }
   }
   return out;
 };
 
-const redactString = (value: string, jsonDepth = 0): string => {
-  if (jsonDepth <= 4 && value.length <= MAX_EMBEDDED_JSON_BYTES) {
-    const trimmed = value.trim();
-    if (
-      trimmed.length >= 2 &&
-      (trimmed.startsWith("{") || trimmed.startsWith("["))
-    ) {
-      try {
-        const parsed: unknown = JSON.parse(trimmed);
-        return JSON.stringify(redactEmbeddedJsonValue(parsed, jsonDepth + 1));
-      } catch {
-        // Not valid JSON; continue with text redaction.
-      }
-    }
-  }
-  return value
+const JSON_SECRET_FIELD_RE =
+  /"([^"\\\r\n]{0,64}(?:proxy[-_]?authorization|authorization|set[-_]?cookie|cookie|api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|session[-_]?token|id[-_]?token|bearer[-_]?token|client[-_]?secret|private[-_]?key|access[-_]?key|signing[-_]?key|encryption[-_]?key|master[-_]?key|secret|password|passwd|passphrase|credential|credentials|jwt|tokens?|th_(?:svc|agent|run|sess|usr|api|pat)_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]+)[^"\\\r\n]{0,64})"\s*:\s*("(?:\\.|[^"\\\r\n])*"?|\[(?:"(?:\\.|[^"\\])*"|[^[\]"])*\]|\[[\s\S]*$|\{[\s\S]*$)/giu;
+
+const LINGER_TOKEN_RE =
+  /\b(?:th_(?:svc|agent|run|sess|usr|api|pat)|thk|lng|lmc|mcp_ctx|cli_ctx)_[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{3,})?/gu;
+
+const JWT_RE =
+  /\beyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\b/gu;
+
+const VENDOR_KEY_RE =
+  /\b(?:sk-[A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b/gu;
+
+const redactPlainString = (value: string): string =>
+  value
     .replace(
       /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/giu,
       "[REDACTED_PRIVATE_KEY]",
     )
     .replace(
-      /"(proxy-authorization|authorization|set-cookie|cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|secret|password|passwd|passphrase|private[_-]?key|token|credential|credentials)"\s*:\s*"(?:\\.|[^"\\])*"/giu,
-      '"$1":"[REDACTED]"',
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/giu,
+      "[REDACTED_PRIVATE_KEY]",
     )
+    .replace(JSON_SECRET_FIELD_RE, (match, rawKey: string, rawVal: string) => {
+      const nk = normalizeFieldName(rawKey);
+      if (
+        nk === "credentials_redacted" ||
+        nk === "redacted" ||
+        nk === "redacted_fields"
+      ) {
+        return match;
+      }
+      const trimmedVal = rawVal.trim();
+      if (
+        (nk === "tokens" || nk.endsWith("_tokens")) &&
+        trimmedVal.startsWith("{") &&
+        trimmedVal.endsWith("}")
+      ) {
+        try {
+          const parsed: unknown = JSON.parse(trimmedVal);
+          if (isNumericTokenCountMap(parsed)) return match;
+        } catch {
+          // Fall through to redaction.
+        }
+      }
+      const scrubbedKey = rawKey
+        .replace(LINGER_TOKEN_RE, "[REDACTED]")
+        .replace(VENDOR_KEY_RE, "[REDACTED]")
+        .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/giu, "$1 [REDACTED]")
+        .replace(JWT_RE, "[REDACTED]");
+      return `${JSON.stringify(scrubbedKey)}:"[REDACTED]"`;
+    })
     .replace(
       /\b(proxy-authorization|authorization|set-cookie|cookie)\s*[:=]\s*[^\r\n]+/giu,
       "$1: [REDACTED]",
     )
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/giu, "$1 [REDACTED]")
+    .replace(LINGER_TOKEN_RE, "[REDACTED]")
+    .replace(JWT_RE, "[REDACTED]")
+    .replace(VENDOR_KEY_RE, "[REDACTED]")
     .replace(
-      /\b(?:th_(?:svc|agent|run|sess|usr|api|pat)|thk|lng|lmc|mcp_ctx|cli_ctx)_[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{3,})?/gu,
-      "[REDACTED]",
-    )
-    .replace(
-      /\beyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\b/gu,
-      "[REDACTED]",
-    )
-    .replace(
-      /\b(?:sk-[A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b/gu,
-      "[REDACTED]",
-    )
-    .replace(
-      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|secret|password|passwd|passphrase)\s*[:=]\s*[^\s,;'"}\]]+/giu,
-      "$1=[REDACTED]",
+      /\b([A-Za-z0-9_]*?(?:proxy[_-]?authorization|authorization|set[-_]?cookie|cookie|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|session[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|credential|credentials|secret|password|passwd|passphrase|token|jwt))(\s*[:=]\s*)((?:Bearer|Basic)\s+\[REDACTED\]|"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|\[REDACTED(?:_[A-Z_]+)?\]|[^\s,;'"}\]]+)/giu,
+      (match, key: string, sep: string, val: string) =>
+        /^(?:Bearer|Basic)\s+\[REDACTED\]$/iu.test(val)
+          ? match
+          : `${key}${sep}[REDACTED]`,
     )
     .replace(
       /(?:\/Users\/[^/\s"'`]+|\/home\/[^/\s"'`]+|\/(?:private\/)?tmp|\/private\/var|\/var\/(?:lib|folders))(?:\/[^\s"'`<>]*)?/gu,
       "[REDACTED_PATH]",
     )
     .replace(/[A-Za-z]:\\Users\\[^\s"'`<>]*/gu, "[REDACTED_PATH]");
+
+const redactString = (value: string, jsonDepth = 0): string => {
+  if (jsonDepth >= MAX_EMBEDDED_JSON_DEPTH) {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      return "[TRUNCATED_DEPTH]";
+    }
+    return redactPlainString(value);
+  }
+  const work =
+    value.length > MAX_EMBEDDED_JSON_BYTES
+      ? `${value.slice(0, MAX_EMBEDDED_JSON_BYTES)}\n...[TRUNCATED]`
+      : value;
+  const trimmed = work.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]")))
+  ) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") {
+        return JSON.stringify(redactEmbeddedJsonValue(parsed, jsonDepth + 1));
+      }
+    } catch {
+      // Not valid JSON; continue with embedded fragment scan.
+    }
+  }
+  if (!work.includes("{")) {
+    return redactPlainString(work);
+  }
+  const candidates = findEmbeddedJsonCandidates(work);
+  if (candidates.length === 0) {
+    return redactPlainString(work);
+  }
+  let out = "";
+  let cursor = 0;
+  let fragments = 0;
+  let attempts = 0;
+  let parsedChars = 0;
+  let budgetExceeded = false;
+
+  const process = (list: readonly EmbeddedJsonCandidate[]): void => {
+    for (const cand of list) {
+      if (budgetExceeded) return;
+      if (cand.start < cursor) continue;
+      const sliceLen = cand.end + 1 - cand.start;
+      if (
+        fragments >= MAX_EMBEDDED_JSON_FRAGMENTS ||
+        attempts >= MAX_EMBEDDED_JSON_ATTEMPTS ||
+        parsedChars + sliceLen > MAX_EMBEDDED_JSON_BUDGET_CHARS
+      ) {
+        out += work.slice(cursor, cand.start);
+        out += "\n...[TRUNCATED]";
+        cursor = work.length;
+        budgetExceeded = true;
+        return;
+      }
+      attempts += 1;
+      parsedChars += sliceLen;
+      try {
+        const parsed: unknown = JSON.parse(
+          work.slice(cand.start, cand.end + 1),
+        );
+        if (parsed && typeof parsed === "object") {
+          out += work.slice(cursor, cand.start);
+          out += JSON.stringify(redactEmbeddedJsonValue(parsed, jsonDepth + 1));
+          cursor = cand.end + 1;
+          fragments += 1;
+          continue;
+        }
+      } catch {
+        // Fall back to balanced child objects.
+      }
+      if (cand.children.length > 0) {
+        process(cand.children);
+      }
+    }
+  };
+  process(candidates);
+  const combined =
+    cursor === 0 && !budgetExceeded
+      ? work
+      : budgetExceeded
+        ? out
+        : out + work.slice(cursor);
+  return redactPlainString(combined);
 };
 
 const deduplicateRedactions = (
@@ -421,10 +647,68 @@ const deduplicateRedactions = (
   return result;
 };
 
-const isSecretField = (key: string): boolean =>
-  /^(?:authorization|cookie|set_cookie|secret|client_secret|password|private_key|api_key|token|access_token|refresh_token|session_token|bearer_token|id_token|credential|credentials)$/iu.test(
-    normalizeFieldName(key),
+const NUMERIC_TOKEN_METRIC_KEYS = new Set([
+  "input",
+  "output",
+  "cache_read",
+  "cache_write",
+  "reasoning",
+  "input_tokens",
+  "output_tokens",
+  "total_tokens",
+  "pre_tokens",
+  "post_tokens",
+  "cached_input_tokens",
+  "reasoning_output_tokens",
+]);
+
+const TOKEN_METRIC_EXEMPTION_KEYS = new Set([
+  "tokens",
+  "input_tokens",
+  "output_tokens",
+  "total_tokens",
+  "pre_tokens",
+  "post_tokens",
+  "tokens_before",
+  "tokens_after",
+  "cached_input_tokens",
+  "reasoning_output_tokens",
+  "token_count",
+  "token_counts",
+  "token_usage",
+  "last_token_usage",
+  "total_token_usage",
+]);
+
+const isNumericTokenCountMap = (value: unknown): boolean => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length === 0) return false;
+  return entries.every(
+    ([k, v]) =>
+      NUMERIC_TOKEN_METRIC_KEYS.has(normalizeFieldName(k)) &&
+      typeof v === "number" &&
+      Number.isFinite(v),
   );
+};
+
+const isSecretFieldValue = (key: string, value: unknown): boolean => {
+  const normalized = normalizeFieldName(key);
+  if (normalized === "credentials_redacted" || normalized === "redacted") {
+    return typeof value !== "boolean";
+  }
+  if (normalized === "redacted_fields") {
+    return !Array.isArray(value);
+  }
+  if (TOKEN_METRIC_EXEMPTION_KEYS.has(normalized)) {
+    if (typeof value === "number" && Number.isFinite(value)) return false;
+    if (isNumericTokenCountMap(value)) return false;
+    return true;
+  }
+  return /(?:authorization|cookie|secret|password|passwd|passphrase|private_key|api_key|apikey|access_key|signing_key|encryption_key|master_key|credential|jwt|token)/iu.test(
+    normalized,
+  );
+};
 
 const normalizeFieldName = (key: string): string =>
   key

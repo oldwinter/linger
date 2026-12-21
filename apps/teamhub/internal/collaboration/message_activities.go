@@ -32,26 +32,37 @@ const maxMessageActivityHistoryPages = 200
 // instruction blocks per MessageActivityLog response.
 const maxMessageActivityInstructionsBytes = 128 * 1024
 
+const (
+	maxEmbeddedJSONScanBytes   = 512 * 1024
+	maxEmbeddedJSONDepth       = 4
+	maxEmbeddedJSONFragments   = 64
+	maxEmbeddedJSONAttempts    = 128
+	maxEmbeddedJSONBudgetBytes = 1024 * 1024
+)
+
 var (
 	instructionPEMRe          = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	instructionJSONSecretRe   = regexp.MustCompile(`(?i)"(proxy-authorization|authorization|set-cookie|cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|secret|password|passwd|passphrase|private[_-]?key|token|credential|credentials)"\s*:\s*"(?:\\.|[^"\\])*"`)
+	instructionPEMTruncRe     = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$`)
+	instructionJSONSecretRe   = regexp.MustCompile(`(?is)"([^"\\\r\n]{0,64}(?:proxy[-_]?authorization|authorization|set[-_]?cookie|cookie|api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|session[-_]?token|id[-_]?token|bearer[-_]?token|client[-_]?secret|private[-_]?key|access[-_]?key|signing[-_]?key|encryption[-_]?key|master[-_]?key|secret|password|passwd|passphrase|credential|credentials|jwt|tokens?|th_(?:svc|agent|run|sess|usr|api|pat)_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]+)[^"\\\r\n]{0,64})"\s*:\s*("(?:\\.|[^"\\\r\n])*"?|\[(?:"(?:\\.|[^"\\])*"|[^\[\]"])*\]|\[[\s\S]*$|\{[\s\S]*$)`)
 	instructionHeaderSecretRe = regexp.MustCompile(`(?im)\b(proxy-authorization|authorization|set-cookie|cookie)\s*[:=]\s*[^\r\n]+`)
 	instructionAuthSchemeRe   = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+`)
 	instructionLingerTokenRe  = regexp.MustCompile(`\b(?:th_(?:svc|agent|run|sess|usr|api|pat)|thk|lng|lmc|mcp_ctx|cli_ctx)_[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{3,})?`)
 	instructionJWTRe          = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\b`)
 	instructionVendorKeyRe    = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b`)
-	instructionKVSecretRe     = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|secret|password|passwd|passphrase)\s*[:=]\s*[^\s,;'"}\]]+`)
+	instructionKVSecretRe     = regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*?(?:proxy[_-]?authorization|authorization|set[-_]?cookie|cookie|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|session[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|credential|credentials|secret|password|passwd|passphrase|token|jwt))(\s*[:=]\s*)((?:Bearer|Basic)\s+\[REDACTED\]|"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|\[REDACTED(?:_[A-Z_]+)?\]|[^\s,;'"}\]]+)`)
 	instructionPosixPathRe    = regexp.MustCompile(`(?:/Users/[^/\s"'` + "`" + `]+|/home/[^/\s"'` + "`" + `]+|/(?:private/)?tmp|/private/var|/var/(?:lib|folders))(?:/[^\s"'` + "`" + `<>]*)?`)
 	instructionWinPathRe      = regexp.MustCompile(`[A-Za-z]:\\Users\\[^\s"'` + "`" + `<>]*`)
 )
 
 type messageActivityIdentity struct {
-	callIDs      map[string]struct{}
-	instructions *roomagent.RuntimeHistoryInstructions
-	providerKind string
-	reason       string
-	status       httpapi.MessageActivityLogStatus
-	turnIDs      map[string]struct{}
+	callIDs         map[string]struct{}
+	callActivityIDs map[string][]string
+	instructions    *roomagent.RuntimeHistoryInstructions
+	providerKind    string
+	reason          string
+	recordedTurns   map[string]struct{}
+	status          httpapi.MessageActivityLogStatus
+	turnIDs         map[string]struct{}
 }
 
 // MessageActivityOptions configures optional fields included in MessageActivityLog.
@@ -118,10 +129,17 @@ func findMessageActivityIdentity(
 ) (messageActivityIdentity, error) {
 	recordedTurns := make(map[string]struct{}, len(runTurnIDs))
 	for _, turnID := range runTurnIDs {
-		recordedTurns[turnID] = struct{}{}
+		if turnID != "" {
+			recordedTurns[turnID] = struct{}{}
+		}
 	}
+	hasRecordedTurns := len(recordedTurns) > 0
 	identity := messageActivityIdentity{
-		callIDs: map[string]struct{}{}, status: httpapi.MessageActivityLogStatusAvailable, turnIDs: map[string]struct{}{},
+		callIDs:         map[string]struct{}{},
+		callActivityIDs: map[string][]string{},
+		recordedTurns:   recordedTurns,
+		status:          httpapi.MessageActivityLogStatusAvailable,
+		turnIDs:         map[string]struct{}{},
 	}
 	cursor, seen := "", map[string]struct{}{}
 	for pages := 0; pages < maxMessageActivityHistoryPages; pages++ {
@@ -147,16 +165,29 @@ func findMessageActivityIdentity(
 			return identity, nil
 		}
 		for _, record := range page.Records {
-			for _, callID := range recordToolCallIDs(record) {
-				if activityIDsMatchCallID(callID, activityIDs, operationIDs) {
-					identity.callIDs[callID] = struct{}{}
-				}
-				if _, exact := identity.callIDs[callID]; exact && record.TurnID != "" {
-					identity.turnIDs[record.TurnID] = struct{}{}
-				}
-			}
-			if _, recorded := recordedTurns[record.TurnID]; recorded && record.TurnID != "" {
+			_, inRecordedTurns := recordedTurns[record.TurnID]
+			if inRecordedTurns && record.TurnID != "" {
 				identity.turnIDs[record.TurnID] = struct{}{}
+			}
+			// P0-1: When authoritative recordedTurns exist, they form a hard
+			// boundary: a reused callID on another turn must never expand
+			// identity.turnIDs or bind that unauthorized turn.
+			if hasRecordedTurns && record.TurnID != "" && !inRecordedTurns {
+				continue
+			}
+			for _, callID := range recordToolCallIDs(record) {
+				matchedActivities := matchingActivityIDsForCallID(callID, activityIDs, operationIDs)
+				if len(matchedActivities) > 0 {
+					identity.callIDs[callID] = struct{}{}
+					if _, exists := identity.callActivityIDs[callID]; !exists {
+						identity.callActivityIDs[callID] = matchedActivities
+					}
+				}
+				if !hasRecordedTurns {
+					if _, exact := identity.callIDs[callID]; exact && record.TurnID != "" {
+						identity.turnIDs[record.TurnID] = struct{}{}
+					}
+				}
 			}
 		}
 		if page.PreviousCursor == "" {
@@ -201,6 +232,11 @@ func readMessageActivityRecords(
 		for _, record := range page.Records {
 			if record.Ordinal < oldestLoaded {
 				oldestLoaded = record.Ordinal
+			}
+			if len(identity.recordedTurns) > 0 && record.TurnID != "" {
+				if _, authorized := identity.recordedTurns[record.TurnID]; !authorized {
+					continue
+				}
 			}
 			if !messageActivityRecordMatches(record, identity.callIDs, identity.turnIDs) {
 				continue
@@ -308,35 +344,90 @@ func recordToolCallIDs(record roomagent.RuntimeHistoryRecord) []string {
 	return ids
 }
 
-// activityIDsMatchCallID checks whether any published activity ID belongs to
-// callID across direct IDs, legacy native hashes, and Local Computer operation
-// hashes (including Pi and Antigravity adapter-hashed invocation IDs).
-func activityIDsMatchCallID(callID string, activityIDs map[string]struct{}, operationIDs []string) bool {
+// matchingActivityIDsForCallID returns every published activity ID that
+// correlates with callID across direct IDs, legacy native hashes, and Local
+// Computer operation hashes (including Pi and Antigravity adapter-hashed IDs).
+func matchingActivityIDsForCallID(callID string, activityIDs map[string]struct{}, operationIDs []string) []string {
 	if callID == "" || len(activityIDs) == 0 {
-		return false
+		return nil
+	}
+	var matched []string
+	seen := map[string]struct{}{}
+	add := func(id string) {
+		if _, found := activityIDs[id]; !found {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		matched = append(matched, id)
 	}
 	rawDigest := sha256.Sum256([]byte(callID))
 	rawHex := hex.EncodeToString(rawDigest[:])
-	if _, found := activityIDs["native-"+rawHex]; found {
-		return true
-	}
+	add("native-" + rawHex)
 	candidates := [...]string{
 		callID,
 		"pi-call-" + rawHex,
 		"antigravity-call-" + rawHex,
 	}
 	for _, candidate := range candidates {
-		if _, found := activityIDs[candidate]; found {
-			return true
-		}
+		add(candidate)
 		for _, operationID := range operationIDs {
 			localDigest := sha256.Sum256([]byte(operationID + "\x00" + candidate))
-			if _, found := activityIDs["activity-"+hex.EncodeToString(localDigest[:16])]; found {
-				return true
-			}
+			add("activity-" + hex.EncodeToString(localDigest[:16]))
 		}
 	}
-	return false
+	return matched
+}
+
+func distinctRecordTurnCount(records []roomagent.RuntimeHistoryRecord) int {
+	turns := map[string]struct{}{}
+	for _, rec := range records {
+		if rec.TurnID != "" {
+			turns[rec.TurnID] = struct{}{}
+		}
+	}
+	return len(turns)
+}
+
+func correlatedActivityIDForRecord(
+	record roomagent.RuntimeHistoryRecord,
+	callActivityIDs map[string][]string,
+	callOccurrence map[string]int,
+	resultOccurrence map[string]int,
+) string {
+	if len(callActivityIDs) == 0 {
+		return ""
+	}
+	callID := record.ToolCallID
+	if callID == "" && (record.Category == "tool_call" || record.Category == "tool_result") {
+		if ids := recordToolCallIDs(record); len(ids) > 0 {
+			callID = ids[0]
+		}
+	}
+	if callID == "" {
+		return ""
+	}
+	matches := callActivityIDs[callID]
+	if len(matches) == 0 {
+		return ""
+	}
+	var index int
+	switch record.Category {
+	case "tool_call":
+		index = callOccurrence[callID]
+		callOccurrence[callID] = index + 1
+	case "tool_result":
+		index = resultOccurrence[callID]
+		resultOccurrence[callID] = index + 1
+	default:
+		index = 0
+	}
+	if index >= len(matches) {
+		index = len(matches) - 1
+	}
+	return matches[index]
 }
 
 func messageActivityLogFromIdentity(
@@ -357,16 +448,23 @@ func messageActivityLogFromIdentity(
 	if identity.reason != "" {
 		model.Reason = stringPointer(identity.reason)
 	}
-	// Strictly gate instructions behind matched authorized records so an
-	// unmatched or unavailable request never leaks another turn's prompts.
+	// P0-1: Strictly gate instructions behind matched authorized records AND
+	// fail-closed omit instructions whenever there is no authoritative turn
+	// mapping and candidate records/turns span multiple turns.
+	ambiguousMultiTurnWithoutAuthority := len(identity.recordedTurns) == 0 &&
+		(len(identity.turnIDs) > 1 || distinctRecordTurnCount(records) > 1)
 	if includeInstructions &&
 		identity.status == httpapi.MessageActivityLogStatusAvailable &&
 		len(records) > 0 &&
-		identity.instructions != nil {
+		identity.instructions != nil &&
+		!ambiguousMultiTurnWithoutAuthority {
 		model.Instructions = messageActivityInstructionsModel(*identity.instructions, records)
 	}
+	callOccurrence := map[string]int{}
+	resultOccurrence := map[string]int{}
 	for _, record := range records {
-		model.Records = append(model.Records, messageActivityRecordModel(record))
+		activityID := correlatedActivityIDForRecord(record, identity.callActivityIDs, callOccurrence, resultOccurrence)
+		model.Records = append(model.Records, messageActivityRecordModel(record, activityID))
 	}
 	return model
 }
@@ -389,18 +487,260 @@ func isSessionBaseInstructionBlock(block roomagent.RuntimeHistoryInstructionBloc
 	return false
 }
 
-func isInstructionSecretKey(key string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(key))
-	normalized = strings.ReplaceAll(normalized, "-", "_")
-	switch normalized {
-	case "authorization", "proxy_authorization", "cookie", "set_cookie",
-		"api_key", "apikey", "access_token", "refresh_token", "session_token",
-		"id_token", "bearer_token", "token", "secret", "client_secret",
-		"password", "passwd", "passphrase", "private_key", "credential", "credentials":
-		return true
-	default:
+func normalizeInstructionKey(key string) string {
+	var out strings.Builder
+	for i, r := range key {
+		if i > 0 && r >= 'A' && r <= 'Z' {
+			out.WriteByte('_')
+		}
+		if r == '-' || r == ' ' {
+			out.WriteByte('_')
+		} else {
+			out.WriteRune(r)
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(out.String()))
+}
+
+func isInstructionNumericTokenCountMap(value any) bool {
+	m, ok := value.(map[string]any)
+	if !ok || len(m) == 0 {
 		return false
 	}
+	for k, v := range m {
+		nk := normalizeInstructionKey(k)
+		switch nk {
+		case "input", "output", "cache_read", "cache_write", "reasoning",
+			"input_tokens", "output_tokens", "total_tokens", "pre_tokens",
+			"post_tokens", "cached_input_tokens", "reasoning_output_tokens":
+			if _, isFloat := v.(float64); !isFloat {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isInstructionSecretKeyValue(key string, value any) bool {
+	normalized := normalizeInstructionKey(key)
+	switch normalized {
+	case "credentials_redacted", "redacted":
+		_, isBool := value.(bool)
+		return !isBool
+	case "redacted_fields":
+		_, isSlice := value.([]any)
+		return !isSlice
+	case "tokens", "input_tokens", "output_tokens", "total_tokens",
+		"pre_tokens", "post_tokens", "tokens_before", "tokens_after",
+		"cached_input_tokens", "reasoning_output_tokens",
+		"token_count", "token_counts", "token_usage", "last_token_usage", "total_token_usage":
+		if _, isFloat := value.(float64); isFloat {
+			return false
+		}
+		if isInstructionNumericTokenCountMap(value) {
+			return false
+		}
+		return true
+	}
+	for _, needle := range []string{
+		"authorization", "cookie", "secret", "password", "passwd", "passphrase",
+		"private_key", "api_key", "apikey", "access_key", "signing_key",
+		"encryption_key", "master_key", "credential", "jwt", "token",
+	} {
+		if strings.Contains(normalized, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+type instructionJSONCandidate struct {
+	start    int
+	end      int
+	children []instructionJSONCandidate
+}
+
+type instructionJSONScanFrame struct {
+	kind       byte
+	pos        int
+	firstNonWs byte
+	hasColon   bool
+	valid      bool
+	children   []instructionJSONCandidate
+}
+
+func findInstructionJSONCandidates(text string) []instructionJSONCandidate {
+	var stack []instructionJSONScanFrame
+	var top []instructionJSONCandidate
+	inString := false
+	escape := false
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		if inString {
+			if escape {
+				escape = false
+			} else if ch == '\\' {
+				escape = true
+			} else if ch == '"' {
+				inString = false
+			} else if ch == '\n' || ch == '\r' {
+				inString = false
+				escape = false
+				if len(stack) > 0 {
+					stack[len(stack)-1].valid = false
+				}
+			}
+			continue
+		}
+		if len(stack) > 0 && ch == '"' {
+			if stack[len(stack)-1].firstNonWs == 0 {
+				stack[len(stack)-1].firstNonWs = '"'
+			}
+			inString = true
+			continue
+		}
+		switch ch {
+		case '{', '[':
+			if len(stack) > 0 && stack[len(stack)-1].firstNonWs == 0 {
+				stack[len(stack)-1].firstNonWs = ch
+			}
+			stack = append(stack, instructionJSONScanFrame{kind: ch, pos: i, valid: true})
+		case '}':
+			if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
+				frame := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if frame.valid && frame.firstNonWs == '"' && frame.hasColon {
+					cand := instructionJSONCandidate{start: frame.pos, end: i, children: frame.children}
+					if len(stack) > 0 {
+						stack[len(stack)-1].children = append(stack[len(stack)-1].children, cand)
+					} else {
+						top = append(top, cand)
+					}
+				} else if len(frame.children) > 0 {
+					if len(stack) > 0 {
+						stack[len(stack)-1].children = append(stack[len(stack)-1].children, frame.children...)
+					} else {
+						top = append(top, frame.children...)
+					}
+				}
+			}
+		case ']':
+			if len(stack) > 0 && stack[len(stack)-1].kind == '[' {
+				frame := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if len(frame.children) > 0 {
+					if len(stack) > 0 {
+						stack[len(stack)-1].children = append(stack[len(stack)-1].children, frame.children...)
+					} else {
+						top = append(top, frame.children...)
+					}
+				}
+			}
+		case ':':
+			if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
+				stack[len(stack)-1].hasColon = true
+			}
+		case ' ', '\t', '\n', '\r':
+		default:
+			if len(stack) > 0 && stack[len(stack)-1].firstNonWs == 0 {
+				stack[len(stack)-1].firstNonWs = ch
+			}
+		}
+	}
+	for _, frame := range stack {
+		if len(frame.children) > 0 {
+			top = append(top, frame.children...)
+		}
+	}
+	if len(top) > 1 {
+		sort.Slice(top, func(i, j int) bool { return top[i].start < top[j].start })
+	}
+	return top
+}
+
+func redactEmbeddedInstructionJSONFragments(text string, depth int) (string, bool) {
+	if depth >= maxEmbeddedJSONDepth {
+		trimmed := strings.TrimSpace(text)
+		if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+			return "[TRUNCATED_DEPTH]", true
+		}
+		return text, false
+	}
+	truncatedPrefix := false
+	work := text
+	if len(work) > maxEmbeddedJSONScanBytes {
+		work, _ = truncateUTF8Bytes(work, maxEmbeddedJSONScanBytes)
+		truncatedPrefix = true
+	}
+	trimmed := strings.TrimSpace(work)
+	if len(trimmed) >= 2 && (trimmed[0] == '{' || trimmed[0] == '[') {
+		var parsed any
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+			if encoded, err := json.Marshal(redactInstructionJSONValue(parsed, depth+1)); err == nil {
+				return string(encoded), true
+			}
+		}
+	}
+	if !strings.ContainsRune(work, '{') {
+		return work, truncatedPrefix
+	}
+	candidates := findInstructionJSONCandidates(work)
+	if len(candidates) == 0 {
+		return work, truncatedPrefix
+	}
+	var out strings.Builder
+	cursor := 0
+	fragments := 0
+	attempts := 0
+	parsedBytes := 0
+	budgetExceeded := false
+
+	var process func(list []instructionJSONCandidate)
+	process = func(list []instructionJSONCandidate) {
+		for _, cand := range list {
+			if budgetExceeded {
+				return
+			}
+			if cand.start < cursor {
+				continue
+			}
+			sliceLen := cand.end + 1 - cand.start
+			if fragments >= maxEmbeddedJSONFragments ||
+				attempts >= maxEmbeddedJSONAttempts ||
+				parsedBytes+sliceLen > maxEmbeddedJSONBudgetBytes {
+				out.WriteString(work[cursor:cand.start])
+				out.WriteString("\n...[TRUNCATED]")
+				cursor = len(work)
+				budgetExceeded = true
+				return
+			}
+			attempts++
+			parsedBytes += sliceLen
+			var parsed any
+			if err := json.Unmarshal([]byte(work[cand.start:cand.end+1]), &parsed); err == nil {
+				if encoded, err := json.Marshal(redactInstructionJSONValue(parsed, depth+1)); err == nil {
+					out.WriteString(work[cursor:cand.start])
+					out.Write(encoded)
+					cursor = cand.end + 1
+					fragments++
+					continue
+				}
+			}
+			if len(cand.children) > 0 {
+				process(cand.children)
+			}
+		}
+	}
+	process(candidates)
+	if cursor == 0 && !budgetExceeded {
+		return work, truncatedPrefix
+	}
+	if !budgetExceeded {
+		out.WriteString(work[cursor:])
+	}
+	return out.String(), false
 }
 
 func redactInstructionJSONValue(value any, depth int) any {
@@ -418,11 +758,22 @@ func redactInstructionJSONValue(value any, depth int) any {
 		return out
 	case map[string]any:
 		out := make(map[string]any, len(typed))
-		for k, v := range typed {
-			if isInstructionSecretKey(k) {
-				out[k] = "[REDACTED]"
+		keys := make([]string, 0, len(typed))
+		for k := range typed {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := typed[k]
+			scrubbedKey := redactPlainInstructionText(k)
+			safeKey := scrubbedKey
+			if _, exists := out[safeKey]; exists {
+				safeKey = fmt.Sprintf("%s#%d", scrubbedKey, len(out))
+			}
+			if scrubbedKey != k || isInstructionSecretKeyValue(k, v) {
+				out[safeKey] = "[REDACTED]"
 			} else {
-				out[k] = redactInstructionJSONValue(v, depth+1)
+				out[safeKey] = redactInstructionJSONValue(v, depth+1)
 			}
 		}
 		return out
@@ -431,33 +782,62 @@ func redactInstructionJSONValue(value any, depth int) any {
 	}
 }
 
-func redactMessageActivityInstructionText(text string) string {
-	return redactMessageActivityInstructionTextDepth(text, 0)
-}
-
-func redactMessageActivityInstructionTextDepth(text string, depth int) string {
-	if depth <= 4 && len(text) <= 512*1024 {
-		trimmed := strings.TrimSpace(text)
-		if len(trimmed) >= 2 && (trimmed[0] == '{' || trimmed[0] == '[') {
+func redactPlainInstructionText(text string) string {
+	out := instructionPEMRe.ReplaceAllString(text, "[REDACTED_PRIVATE_KEY]")
+	out = instructionPEMTruncRe.ReplaceAllString(out, "[REDACTED_PRIVATE_KEY]")
+	out = instructionJSONSecretRe.ReplaceAllStringFunc(out, func(match string) string {
+		sub := instructionJSONSecretRe.FindStringSubmatch(match)
+		if len(sub) < 3 {
+			return `"[REDACTED]":"[REDACTED]"`
+		}
+		key := sub[1]
+		val := strings.TrimSpace(sub[2])
+		nk := normalizeInstructionKey(key)
+		if nk == "credentials_redacted" || nk == "redacted" || nk == "redacted_fields" {
+			return match
+		}
+		if (nk == "tokens" || strings.HasSuffix(nk, "_tokens")) && strings.HasPrefix(val, "{") && strings.HasSuffix(val, "}") {
 			var parsed any
-			if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
-				if encoded, err := json.Marshal(redactInstructionJSONValue(parsed, depth+1)); err == nil {
-					return string(encoded)
-				}
+			if json.Unmarshal([]byte(val), &parsed) == nil && isInstructionNumericTokenCountMap(parsed) {
+				return match
 			}
 		}
-	}
-	out := instructionPEMRe.ReplaceAllString(text, "[REDACTED_PRIVATE_KEY]")
-	out = instructionJSONSecretRe.ReplaceAllString(out, `"$1":"[REDACTED]"`)
+		scrubbedKey := instructionLingerTokenRe.ReplaceAllString(key, "[REDACTED]")
+		scrubbedKey = instructionVendorKeyRe.ReplaceAllString(scrubbedKey, "[REDACTED]")
+		scrubbedKey = instructionAuthSchemeRe.ReplaceAllString(scrubbedKey, "$1 [REDACTED]")
+		scrubbedKey = instructionJWTRe.ReplaceAllString(scrubbedKey, "[REDACTED]")
+		return fmt.Sprintf("%q:%q", scrubbedKey, "[REDACTED]")
+	})
 	out = instructionHeaderSecretRe.ReplaceAllString(out, "$1: [REDACTED]")
 	out = instructionAuthSchemeRe.ReplaceAllString(out, "$1 [REDACTED]")
 	out = instructionLingerTokenRe.ReplaceAllString(out, "[REDACTED]")
 	out = instructionJWTRe.ReplaceAllString(out, "[REDACTED]")
 	out = instructionVendorKeyRe.ReplaceAllString(out, "[REDACTED]")
-	out = instructionKVSecretRe.ReplaceAllString(out, "$1=[REDACTED]")
+	out = instructionKVSecretRe.ReplaceAllStringFunc(out, func(match string) string {
+		sub := instructionKVSecretRe.FindStringSubmatch(match)
+		if len(sub) < 4 {
+			return match
+		}
+		if strings.HasSuffix(sub[3], "[REDACTED]") && (strings.HasPrefix(strings.ToLower(sub[3]), "bearer ") || strings.HasPrefix(strings.ToLower(sub[3]), "basic ")) {
+			return match
+		}
+		return sub[1] + sub[2] + "[REDACTED]"
+	})
 	out = instructionPosixPathRe.ReplaceAllString(out, "[REDACTED_PATH]")
 	out = instructionWinPathRe.ReplaceAllString(out, "[REDACTED_PATH]")
 	return out
+}
+
+func redactMessageActivityInstructionText(text string) string {
+	return redactMessageActivityInstructionTextDepth(text, 0)
+}
+
+func redactMessageActivityInstructionTextDepth(text string, depth int) string {
+	if processed, done := redactEmbeddedInstructionJSONFragments(text, depth); done {
+		return processed
+	} else {
+		return redactPlainInstructionText(processed)
+	}
 }
 
 func truncateUTF8Bytes(value string, maxBytes int) (string, bool) {
@@ -567,7 +947,7 @@ func messageActivityInstructionsModel(
 	return out
 }
 
-func messageActivityRecordModel(record roomagent.RuntimeHistoryRecord) httpapi.MessageActivityRecord {
+func messageActivityRecordModel(record roomagent.RuntimeHistoryRecord, activityID string) httpapi.MessageActivityRecord {
 	item := httpapi.MessageActivityRecord{
 		Ordinal: record.Ordinal, Timestamp: record.Timestamp,
 		Category: httpapi.MessageActivityRecordCategory(record.Category), NativeType: record.NativeType,
@@ -579,6 +959,9 @@ func messageActivityRecordModel(record roomagent.RuntimeHistoryRecord) httpapi.M
 	}
 	if record.ToolCallID != "" {
 		item.ToolCallId = stringPointer(record.ToolCallID)
+	}
+	if activityID != "" {
+		item.ActivityId = stringPointer(activityID)
 	}
 	if record.ToolName != "" {
 		item.ToolName = stringPointer(record.ToolName)

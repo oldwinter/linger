@@ -9,6 +9,8 @@ describe("redactRuntimeHistoryPage (P0-3)", () => {
   it("redacts th_svc tokens, Basic auth, short/standard JWTs, PEM blocks, and multi-item Cookie headers in instructions and records", () => {
     const rawSecretText = [
       "service token: th_svc_liveSecretToken12345.part99",
+      'API_KEY="DEMO_NODE_QUOTED"',
+      "SECRET='DEMO_NODE_SINGLE'",
       "Authorization: Basic dXNlcjpzZWNyZXQ=",
       "proxy token: Basic cHJveHk6c2VjcmV0",
       "Authorization=[REDACTED] legacyTailSecret44",
@@ -17,13 +19,15 @@ describe("redactRuntimeHistoryPage (P0-3)", () => {
       "Cookie: sid=alpha123; csrf=beta456; remember=gamma789",
       "Cookie=[REDACTED]; b=legacyCookieTail55",
       "Set-Cookie: session=topsecret; HttpOnly; Path=/",
-      'embedded: {"authorization":"Bearer jsonBearer99","cookie":"c1=v1; c2=jsonCookie88","api_key":"jsonKey77"}',
+      'prefix {"set-cookie":["a=nodeMultiA; HttpOnly","b=nodeMultiB"],"safe":"preserve-node"}',
+      'embedded: {"authorization":"Bearer jsonBearer99","cookie":"c1=v1; c2=jsonCookie88","api_key":"jsonKey77","th_svc_embeddedDynKey":"embeddedDynVal"}',
       "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA123456\n-----END RSA PRIVATE KEY-----",
     ].join("\n");
     const rawJsonPayload = JSON.stringify({
       authorization: "Basic c3RhbmRhbG9uZTpzZWNyZXQ=",
       cookie: "k1=v1; k2=standaloneCookie66",
       secret: "standaloneSecret33",
+      th_svc_standaloneDynKey: "standaloneDynVal",
       safe: "keep-me",
     });
 
@@ -54,6 +58,18 @@ describe("redactRuntimeHistoryPage (P0-3)", () => {
             field: "developer_message",
             text: rawJsonPayload,
           },
+          {
+            recordOrdinal: 2,
+            recordType: "response_item",
+            field: "developer_message",
+            text: 'truncated-cookie {"cookie": "sid=unclosedNodeCookie',
+          },
+          {
+            recordOrdinal: 3,
+            recordType: "response_item",
+            field: "developer_message",
+            text: 'truncated-tokens {"tokens": ["unclosedNodeTok1", "unclosedNodeTok2',
+          },
         ],
       },
       records: [
@@ -64,6 +80,7 @@ describe("redactRuntimeHistoryPage (P0-3)", () => {
           nativeRecord: {
             output: rawSecretText,
             jsonString: rawJsonPayload,
+            th_svc_nativeRecordDynKey: "nativeRecordDynVal",
           },
           redactedFields: [],
         },
@@ -79,6 +96,8 @@ describe("redactRuntimeHistoryPage (P0-3)", () => {
 
     for (const forbidden of [
       "th_svc_liveSecretToken12345",
+      "DEMO_NODE_QUOTED",
+      "DEMO_NODE_SINGLE",
       "dXNlcjpzZWNyZXQ=",
       "cHJveHk6c2VjcmV0",
       "legacyTailSecret44",
@@ -89,12 +108,23 @@ describe("redactRuntimeHistoryPage (P0-3)", () => {
       "gamma789",
       "legacyCookieTail55",
       "topsecret",
+      "nodeMultiA",
+      "nodeMultiB",
       "jsonBearer99",
       "jsonCookie88",
       "jsonKey77",
+      "th_svc_embeddedDynKey",
+      "embeddedDynVal",
+      "unclosedNodeCookie",
+      "unclosedNodeTok1",
+      "unclosedNodeTok2",
       "c3RhbmRhbG9uZTpzZWNyZXQ=",
       "standaloneCookie66",
       "standaloneSecret33",
+      "th_svc_standaloneDynKey",
+      "standaloneDynVal",
+      "th_svc_nativeRecordDynKey",
+      "nativeRecordDynVal",
       "MIIEpAIBAAKCAQEA123456",
     ]) {
       expect(instructionText).not.toContain(forbidden);
@@ -104,6 +134,7 @@ describe("redactRuntimeHistoryPage (P0-3)", () => {
     expect(instructionText).toContain("[REDACTED_PRIVATE_KEY]");
     expect(instructionText).toContain("Authorization: [REDACTED]");
     expect(instructionText).toContain("Basic [REDACTED]");
+    expect(instructionText).toContain('"safe":"preserve-node"');
     expect(instructionText).toMatch(/Cookie[:=]\s*\[REDACTED\]/);
     expect(instructionText).toMatch(/Set-Cookie[:=]\s*\[REDACTED\]/);
     expect(jsonInstructionText).toContain('"safe":"keep-me"');

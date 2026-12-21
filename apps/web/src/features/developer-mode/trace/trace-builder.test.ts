@@ -853,4 +853,442 @@ describe("trace-builder", () => {
       note: "token=[REDACTED]",
     });
   });
+
+  it("never leaks IDs or secrets past the 16th or over-budget embedded JSON object in Trace and Snapshot exports (P1-1)", () => {
+    const makeFragments = (count: number, tag: string) =>
+      Array.from({ length: count }, (_, idx) =>
+        JSON.stringify({
+          index: idx + 1,
+          room_id: `room-${tag}-${idx + 1}`,
+          session_id: `sess-${tag}-${idx + 1}`,
+          cookie: `sid=cookie-${tag}-${idx + 1}`,
+          api_key: `key-${tag}-${idx + 1}`,
+        }),
+      ).join(" ");
+
+    const twentyFragments = makeFragments(20, "twenty");
+    const eightyFragments = makeFragments(80, "eighty");
+
+    const trace = buildRunTraceView({
+      traceId: "run-p1-1",
+      roomId: "room-primary-1",
+      agentName: "Analyst",
+      runStatus: "completed",
+      activityLog: {
+        status: "available",
+        provider_kind: "codex",
+        has_native_turn: true,
+        truncated: false,
+        records: [
+          {
+            ordinal: 1,
+            category: "tool_call",
+            native_type: "function_call",
+            tool_call_id: "call-many-1",
+            tool_name: "dump_logs",
+            native_record: {
+              payload: {
+                arguments: twentyFragments,
+              },
+            },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 2,
+            category: "tool_result",
+            native_type: "function_call_output",
+            tool_call_id: "call-many-1",
+            tool_name: "dump_logs",
+            native_record: {
+              payload: {
+                output: eightyFragments,
+              },
+            },
+            redacted_fields: [],
+          },
+        ],
+      },
+    });
+
+    const exported = buildExportableTraceJson(trace, {
+      includeIdentifiers: false,
+    });
+    expect(exported.safety.credentials_redacted).toBe(true);
+    const traceJson = JSON.stringify(exported);
+    for (let i = 1; i <= 20; i += 1) {
+      expect(traceJson).not.toContain(`room-twenty-${i}`);
+      expect(traceJson).not.toContain(`sess-twenty-${i}`);
+      expect(traceJson).not.toContain(`cookie-twenty-${i}`);
+      expect(traceJson).not.toContain(`key-twenty-${i}`);
+    }
+    for (let i = 1; i <= 80; i += 1) {
+      expect(traceJson).not.toContain(`room-eighty-${i}`);
+      expect(traceJson).not.toContain(`sess-eighty-${i}`);
+      expect(traceJson).not.toContain(`cookie-eighty-${i}`);
+      expect(traceJson).not.toContain(`key-eighty-${i}`);
+    }
+
+    const snapshot = buildExportableDebugSnapshot({
+      includeIdentifiers: false,
+      developerMode: {
+        enabled: true,
+        isDesktop: false,
+        cdpEnabled: false,
+        cdpPort: 9222,
+        cdpRuntime: {
+          active: false,
+          host: "127.0.0.1",
+          source: "disabled",
+          bindState: "inactive",
+        },
+      },
+      airgapEnabled: false,
+      recentTraceCount: 1,
+      failedRuns: [
+        {
+          run_id: "run-snap-many",
+          status: "aborted",
+          failure: {
+            code: "BATCH_FAIL",
+            detail: `batch: ${twentyFragments}`,
+          },
+        },
+        {
+          run_id: "run-snap-overbudget",
+          status: "aborted",
+          failure: {
+            code: "OVER_BUDGET",
+            detail: `batch80: ${eightyFragments}`,
+          },
+        },
+      ],
+    });
+    expect(snapshot.safety.credentials_redacted).toBe(true);
+    const snapJson = JSON.stringify(snapshot);
+    for (let i = 17; i <= 20; i += 1) {
+      expect(snapJson).not.toContain(`room-twenty-${i}`);
+      expect(snapJson).not.toContain(`sess-twenty-${i}`);
+      expect(snapJson).not.toContain(`cookie-twenty-${i}`);
+      expect(snapJson).not.toContain(`key-twenty-${i}`);
+    }
+    for (let i = 65; i <= 80; i += 1) {
+      expect(snapJson).not.toContain(`room-eighty-${i}`);
+      expect(snapJson).not.toContain(`sess-eighty-${i}`);
+      expect(snapJson).not.toContain(`cookie-eighty-${i}`);
+      expect(snapJson).not.toContain(`key-eighty-${i}`);
+    }
+  });
+
+  it("redacts upstream-truncated unclosed cookie strings, unclosed tokens arrays, and quoted env assignments in Trace and Snapshot exports (P1-2)", () => {
+    const truncatedCookie = 'truncated: {"cookie": "sid=unclosedSecretVal123';
+    const truncatedTokens =
+      'truncated: {"tokens": ["unclosedTokAlpha", "unclosedTokBeta';
+    const quotedEnv = 'API_KEY="DEMO_ENV_SECRET" SECRET=\'DEMO_UNCLOSED_ENV';
+
+    const trace = buildRunTraceView({
+      traceId: "run-p1-2",
+      roomId: "room-1",
+      agentName: "Analyst",
+      runStatus: "completed",
+      activityLog: {
+        status: "available",
+        provider_kind: "codex",
+        has_native_turn: true,
+        truncated: true,
+        records: [
+          {
+            ordinal: 1,
+            category: "tool_call",
+            native_type: "function_call",
+            tool_call_id: "call-trunc-1",
+            tool_name: "fetch",
+            native_record: {
+              payload: {
+                arguments: truncatedCookie,
+              },
+            },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 2,
+            category: "tool_result",
+            native_type: "function_call_output",
+            tool_call_id: "call-trunc-1",
+            tool_name: "fetch",
+            native_record: {
+              payload: {
+                output: `${quotedEnv}\n${truncatedTokens}`,
+              },
+            },
+            redacted_fields: [],
+          },
+        ],
+      },
+    });
+
+    const exported = buildExportableTraceJson(trace, {
+      includeIdentifiers: false,
+    });
+    expect(exported.safety.credentials_redacted).toBe(true);
+    const traceJson = JSON.stringify(exported);
+    for (const forbidden of [
+      "unclosedSecretVal123",
+      "unclosedTokAlpha",
+      "unclosedTokBeta",
+      "DEMO_ENV_SECRET",
+      "DEMO_UNCLOSED_ENV",
+    ]) {
+      expect(traceJson).not.toContain(forbidden);
+    }
+
+    const snapshot = buildExportableDebugSnapshot({
+      includeIdentifiers: false,
+      developerMode: {
+        enabled: true,
+        isDesktop: false,
+        cdpEnabled: false,
+        cdpPort: 9222,
+        cdpRuntime: {
+          active: false,
+          host: "127.0.0.1",
+          source: "disabled",
+          bindState: "inactive",
+        },
+      },
+      airgapEnabled: false,
+      recentTraceCount: 0,
+      failedRuns: [
+        {
+          run_id: "run-trunc-1",
+          status: "aborted",
+          failure: { code: "ERR_COOKIE", detail: truncatedCookie },
+        },
+        {
+          run_id: "run-trunc-2",
+          status: "aborted",
+          failure: { code: "ERR_TOKENS", detail: truncatedTokens },
+        },
+      ],
+    });
+    expect(snapshot.safety.credentials_redacted).toBe(true);
+    const snapJson = JSON.stringify(snapshot);
+    for (const forbidden of [
+      "unclosedSecretVal123",
+      "unclosedTokAlpha",
+      "unclosedTokBeta",
+    ]) {
+      expect(snapJson).not.toContain(forbidden);
+    }
+  });
+
+  it("handles 32 KiB unmatched left braces linearly without O(n^2) freeze or leaks (P1-3)", () => {
+    const hostileBraces = "{".repeat(32_768);
+    const hostileWithTail = `${hostileBraces} {"room_id":"room-after-braces","cookie":"secret-after-braces"}`;
+
+    const startedAt = performance.now();
+    const trace = buildRunTraceView({
+      traceId: "run-p1-3-perf",
+      roomId: "room-perf-1",
+      agentName: "Builder",
+      runStatus: "completed",
+      activityLog: {
+        status: "available",
+        provider_kind: "codex",
+        has_native_turn: true,
+        truncated: false,
+        records: [
+          {
+            ordinal: 1,
+            category: "tool_call",
+            native_type: "function_call",
+            tool_call_id: "call-brace-1",
+            tool_name: "shell",
+            native_record: {
+              payload: { arguments: hostileBraces },
+            },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 2,
+            category: "tool_result",
+            native_type: "function_call_output",
+            tool_call_id: "call-brace-1",
+            tool_name: "shell",
+            native_record: {
+              payload: { output: hostileWithTail },
+            },
+            redacted_fields: [],
+          },
+        ],
+      },
+    });
+    const exported = buildExportableTraceJson(trace, {
+      includeIdentifiers: false,
+    });
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(elapsedMs).toBeLessThan(150);
+    expect(exported.safety.credentials_redacted).toBe(true);
+    const serialized = JSON.stringify(exported);
+    expect(serialized).not.toContain("room-after-braces");
+    expect(serialized).not.toContain("secret-after-braces");
+  });
+
+  it("correlates operation-hashed activity_id 1:1 without double counting and consumes repeated ID completions FIFO (P1-5)", () => {
+    const start = Date.parse("2026-12-21T09:00:00.000Z");
+    const hashedActivityId = "activity-e3bb0c30dd84b186f252f69cd20cc9c5";
+
+    // Case 1: Native raw tool_call_id + server-correlated operation-hashed activity_id
+    // matches live activity 1:1 -> exactly 1 span and toolCount === 1.
+    const correlated = buildRunTraceView({
+      traceId: "run-hash-1",
+      roomId: "room-1",
+      agentName: "Builder",
+      runStatus: "completed",
+      presentationEvents: [
+        {
+          event_ordinal: "1",
+          segment_id: "seg-1",
+          created_at: new Date(start + 100).toISOString(),
+          event: {
+            type: "activity.started",
+            activity_id: hashedActivityId,
+            kind: "command",
+            title: "Run tests",
+          },
+        },
+        {
+          event_ordinal: "2",
+          segment_id: "seg-1",
+          created_at: new Date(start + 400).toISOString(),
+          event: {
+            type: "activity.finished",
+            activity_id: hashedActivityId,
+            outcome: "succeeded",
+          },
+        },
+      ] as never,
+      activityLog: {
+        status: "available",
+        provider_kind: "codex",
+        has_native_turn: true,
+        truncated: false,
+        records: [
+          {
+            ordinal: 1,
+            timestamp: new Date(start + 100).toISOString(),
+            category: "tool_call",
+            native_type: "function_call",
+            tool_call_id: "call_cli",
+            activity_id: hashedActivityId,
+            tool_name: "exec_command",
+            native_record: { payload: { command: "pnpm test" } },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 2,
+            timestamp: new Date(start + 400).toISOString(),
+            category: "tool_result",
+            native_type: "function_call_output",
+            tool_call_id: "call_cli",
+            activity_id: hashedActivityId,
+            tool_name: "exec_command",
+            native_record: { payload: { output: "ok" } },
+            redacted_fields: [],
+          },
+        ],
+      },
+    });
+
+    const singleToolSpans = correlated.rootSpan.children.filter(
+      (s) => s.kind === "tool_call",
+    );
+    expect(singleToolSpans).toHaveLength(1);
+    expect(singleToolSpans[0]?.id).toBe("native-tool:call_cli#1");
+    expect(singleToolSpans[0]?.status).toBe("ok");
+    expect(correlated.totals.toolCount).toBe(1);
+
+    // Case 2: Same tool_call_id / activity_id appears twice in the same turn;
+    // first invocation finished, second invocation has NO finish event yet.
+    // Second invocation MUST NOT inherit first invocation's "ok" completion!
+    const repeated = buildRunTraceView({
+      traceId: "run-fifo-1",
+      roomId: "room-1",
+      agentName: "Builder",
+      runStatus: "active",
+      presentationEvents: [
+        {
+          event_ordinal: "1",
+          segment_id: "seg-1",
+          created_at: new Date(start + 100).toISOString(),
+          event: {
+            type: "activity.started",
+            activity_id: "act-dup-1",
+            kind: "tool",
+            title: "Step 1",
+          },
+        },
+        {
+          event_ordinal: "2",
+          segment_id: "seg-1",
+          created_at: new Date(start + 200).toISOString(),
+          event: {
+            type: "activity.finished",
+            activity_id: "act-dup-1",
+            outcome: "succeeded",
+          },
+        },
+        {
+          event_ordinal: "3",
+          segment_id: "seg-1",
+          created_at: new Date(start + 300).toISOString(),
+          event: {
+            type: "activity.started",
+            activity_id: "act-dup-1",
+            kind: "tool",
+            title: "Step 2 (still running)",
+          },
+        },
+      ] as never,
+      activityLog: {
+        status: "available",
+        provider_kind: "codex",
+        has_native_turn: true,
+        truncated: false,
+        records: [
+          {
+            ordinal: 1,
+            timestamp: new Date(start + 100).toISOString(),
+            category: "tool_call",
+            native_type: "function_call",
+            tool_call_id: "dup-call-id",
+            activity_id: "act-dup-1",
+            tool_name: "shell",
+            native_record: { payload: { command: "echo 1" } },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 2,
+            timestamp: new Date(start + 300).toISOString(),
+            category: "tool_call",
+            native_type: "function_call",
+            tool_call_id: "dup-call-id",
+            activity_id: "act-dup-1",
+            tool_name: "shell",
+            native_record: { payload: { command: "echo 2" } },
+            redacted_fields: [],
+          },
+        ],
+      },
+    });
+
+    const dupSpans = repeated.rootSpan.children.filter(
+      (s) => s.kind === "tool_call",
+    );
+    expect(dupSpans).toHaveLength(2);
+    expect(dupSpans[0]?.status).toBe("ok");
+    expect(dupSpans[1]?.status).toBe("running");
+    expect(dupSpans[1]?.endedAtMs).toBeUndefined();
+    expect(repeated.totals.toolCount).toBe(2);
+  });
 });

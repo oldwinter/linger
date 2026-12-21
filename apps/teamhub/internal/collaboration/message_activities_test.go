@@ -458,24 +458,124 @@ func TestMessageActivityHistoryLinksPiAndAntigravityHashedCallsAndMultiTurnIsola
 		}
 	})
 
-	t.Run("includeInstructions applies defense-in-depth redaction for headers, legacy half-redacted forms, JSON credentials, and byte budget (P0-2, P0-3)", func(t *testing.T) {
+	t.Run("includeInstructions enforces recorded turn boundary on reused call ID and omits on unmapped multi-turn ambiguity (P0-1, P1-5)", func(t *testing.T) {
+		opID := "op-local-1"
+		localDigest := sha256.Sum256([]byte(opID + "\x00" + "call-reused"))
+		hashedActivityID := "activity-" + hex.EncodeToString(localDigest[:16])
+
+		inspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
+			"": {
+				Status:       "available",
+				ProviderKind: "codex",
+				Instructions: &roomagent.RuntimeHistoryInstructions{
+					Status: "available",
+					Source: "codex_rollout",
+					Blocks: []roomagent.RuntimeHistoryInstructionBlock{
+						{RecordOrdinal: 0, RecordType: "session_meta", Field: "base_instructions", Text: "Session base"},
+						{RecordOrdinal: 1, RecordType: "response_item", Field: "developer_message", Text: "Turn A authorized prompt"},
+						{RecordOrdinal: 5, RecordType: "response_item", Field: "developer_message", Text: "Turn B UNAUTHORIZED prompt"},
+					},
+				},
+				Records: []roomagent.RuntimeHistoryRecord{
+					{Ordinal: 1, TurnID: "turn-A", Category: "message", Role: "developer"},
+					{Ordinal: 2, TurnID: "turn-A", Category: "tool_call", ToolCallID: "call-reused"},
+					{Ordinal: 3, TurnID: "turn-A", Category: "tool_result", ToolCallID: "call-reused"},
+					{Ordinal: 5, TurnID: "turn-B", Category: "message", Role: "developer"},
+					{Ordinal: 6, TurnID: "turn-B", Category: "tool_call", ToolCallID: "call-reused"},
+					{Ordinal: 7, TurnID: "turn-B", Category: "tool_result", ToolCallID: "call-reused"},
+				},
+			},
+		}}
+
+		// Case 1: Authoritative turn-A is recorded; turn-B reuses call-reused.
+		// Must NOT expand turnIDs to turn-B or return turn-B developer_message,
+		// and MUST attach correlated operation-hashed activity_id to turn-A's tool records (P1-5).
+		activities := map[string]struct{}{hashedActivityID: {}}
+		identityA, err := findMessageActivityIdentity(
+			context.Background(),
+			inspector,
+			roomagent.RuntimeContextTarget{},
+			activities,
+			[]string{"turn-A"},
+			[]string{opID},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, leakedTurn := identityA.turnIDs["turn-B"]; leakedTurn {
+			t.Fatalf("reused call ID expanded authoritative turnIDs into turn-B: %v", identityA.turnIDs)
+		}
+		recordsA, _, err := readMessageActivityRecords(context.Background(), inspector, roomagent.RuntimeContextTarget{}, identityA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logA := messageActivityLogFromIdentity(identityA, recordsA, false, true, "run-A")
+		if logA.Instructions == nil || len(logA.Instructions.Blocks) != 2 {
+			t.Fatalf("expected 2 instruction blocks (base + turn-A), got %+v", logA.Instructions)
+		}
+		for _, blk := range logA.Instructions.Blocks {
+			if strings.Contains(blk.Text, "Turn B UNAUTHORIZED") {
+				t.Fatalf("leaked turn-B developer_message: %+v", blk)
+			}
+		}
+		sawCorrelatedActivity := false
+		for _, rec := range logA.Records {
+			if rec.TurnId != nil && *rec.TurnId == "turn-B" {
+				t.Fatalf("leaked turn-B record into turn-A log: %+v", rec)
+			}
+			if rec.Category == "tool_call" && rec.ActivityId != nil && *rec.ActivityId == hashedActivityID {
+				sawCorrelatedActivity = true
+			}
+		}
+		if !sawCorrelatedActivity {
+			t.Fatalf("expected correlated activity_id %q on tool_call record, got %+v", hashedActivityID, logA.Records)
+		}
+
+		// Case 2: No authoritative runTurnIDs recorded and reused call ID spans turn-A + turn-B.
+		// Instructions MUST be omitted fail-closed (nil).
+		identityAmbiguous, err := findMessageActivityIdentity(
+			context.Background(),
+			inspector,
+			roomagent.RuntimeContextTarget{},
+			activities,
+			nil,
+			[]string{opID},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recordsAmbiguous, _, err := readMessageActivityRecords(context.Background(), inspector, roomagent.RuntimeContextTarget{}, identityAmbiguous)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logAmbiguous := messageActivityLogFromIdentity(identityAmbiguous, recordsAmbiguous, false, true, "run-ambig")
+		if logAmbiguous.Instructions != nil {
+			t.Fatalf("expected fail-closed nil instructions when unmapped call spans multiple turns, got %+v", logAmbiguous.Instructions)
+		}
+	})
+
+	t.Run("includeInstructions applies defense-in-depth redaction for headers, quoted env, prefixed set-cookie JSON, dynamic keys, truncated secrets, and byte budget (P0-2, P0-3)", func(t *testing.T) {
 		hugeTail := strings.Repeat("x", maxMessageActivityInstructionsBytes+4096)
 		secretPrompt := strings.Join([]string{
 			"svc=th_svc_superSecretValue999.sig123",
+			`API_KEY="DEMO_QUOTED_KEY"`,
+			`SECRET='DEMO_SINGLE_QUOTE_SECRET'`,
 			"Authorization: Basic dXNlcjpwYXNz",
 			"Authorization=[REDACTED] legacyAuthTail444",
 			"jwt=eyJhbGc.eyJzdWI.c2lnMTIz",
 			"Cookie: a=1; session=secretCookieVal; c=3",
 			"Cookie=[REDACTED]; b=legacyCookieTail555",
 			"Set-Cookie: sid=anotherSecret; HttpOnly",
-			`{"authorization":"Bearer jsonAuth666","cookie":"k=v; s=jsonCookie777","api_key":"jsonKey888"}`,
+			`prefix {"set-cookie":["a=multiCookieA; HttpOnly","b=multiCookieB"],"safe":"keep-me"}`,
+			`{"authorization":"Bearer jsonAuth666","cookie":"k=v; s=jsonCookie777","api_key":"jsonKey888","th_svc_dynKeySecret99":"dynKeyVal99"}`,
 			"-----BEGIN PRIVATE KEY-----\nSECRET_PEM_BODY\n-----END PRIVATE KEY-----",
 			hugeTail,
 		}, "\n")
 		identity := messageActivityIdentity{
-			status:       "available",
-			providerKind: "codex",
-			turnIDs:      map[string]struct{}{"turn-1": {}},
+			status:        "available",
+			providerKind:  "codex",
+			recordedTurns: map[string]struct{}{"turn-1": {}},
+			turnIDs:       map[string]struct{}{"turn-1": {}},
 			instructions: &roomagent.RuntimeHistoryInstructions{
 				Status: "available",
 				Source: "codex_rollout",
@@ -498,19 +598,46 @@ func TestMessageActivityHistoryLinksPiAndAntigravityHashedCallsAndMultiTurnIsola
 		}
 		for _, secret := range []string{
 			"th_svc_superSecretValue999",
+			"DEMO_QUOTED_KEY",
+			"DEMO_SINGLE_QUOTE_SECRET",
 			"dXNlcjpwYXNz",
 			"legacyAuthTail444",
 			"eyJhbGc.eyJzdWI.c2lnMTIz",
 			"secretCookieVal",
 			"legacyCookieTail555",
 			"anotherSecret",
+			"multiCookieA",
+			"multiCookieB",
 			"jsonAuth666",
 			"jsonCookie777",
 			"jsonKey888",
+			"th_svc_dynKeySecret99",
+			"dynKeyVal99",
 			"SECRET_PEM_BODY",
 		} {
 			if strings.Contains(text, secret) {
-				t.Fatalf("leaked secret %q in instruction text", secret)
+				t.Fatalf("leaked secret %q in instruction text: %s", secret, text[:min(len(text), 600)])
+			}
+		}
+		if !strings.Contains(text, `"safe":"keep-me"`) {
+			t.Fatalf("expected non-secret JSON field to remain intact, got %s", text[:min(len(text), 600)])
+		}
+
+		// Verify truncated / unclosed sensitive payloads fail closed with zero leakage.
+		for _, tc := range []struct {
+			input     string
+			forbidden []string
+		}{
+			{`truncated {"cookie": "sid=unclosedCookieSecret11`, []string{"unclosedCookieSecret11"}},
+			{`truncated {"tokens": ["unclosedTokA", "unclosedTokB`, []string{"unclosedTokA", "unclosedTokB"}},
+			{`API_KEY="unclosedQuotedEnvVal77`, []string{"unclosedQuotedEnvVal77"}},
+			{`prefix {"set-cookie":["a=unclosedArr1", "b=unclosedArr2`, []string{"unclosedArr1", "unclosedArr2"}},
+		} {
+			got := redactMessageActivityInstructionText(tc.input)
+			for _, secret := range tc.forbidden {
+				if strings.Contains(got, secret) {
+					t.Fatalf("truncated payload leaked %q: %s", secret, got)
+				}
 			}
 		}
 	})
