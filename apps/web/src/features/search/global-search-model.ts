@@ -27,6 +27,8 @@ import { roomChatPath } from "@/features/rooms/room-routes";
 import { spokenRoomFace } from "@/features/rooms/members/room-spoken-face";
 import { airgapCapsuleMessages } from "@/features/airgap/airgap-capsule.messages";
 import { settingsMessages } from "@/features/settings/settings.messages";
+import { settingsToolsMessages } from "@/features/settings/tools-lingerx/settings-tools.messages";
+import { SETTINGS_TOOLS_REGISTRY } from "@/features/settings/tools-lingerx/tools-registry";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import type {
   TeamHubDocument,
@@ -175,6 +177,22 @@ export type SearchResult =
   | { id: string; kind: "query"; text: string }
   | { id: string; kind: "scope"; tab: GroupTab };
 
+const SIMPLE_MODE_HIDDEN_PLACE_IDS: ReadonlySet<string> = new Set([
+  "mcp",
+  "skills",
+  "tools",
+]);
+
+/**
+ * Expert-only extension places stay hidden in Simple Mode global search so
+ * collapsed Simple Mode never exposes developer-oriented surfaces.
+ */
+export function isSearchPlaceVisibleInSimpleMode(placeId: string): boolean {
+  if (SIMPLE_MODE_HIDDEN_PLACE_IDS.has(placeId)) return false;
+  if (placeId.startsWith("tools-")) return false;
+  return true;
+}
+
 /** Navigable product pages, Settings sections, and already-loaded meetings. */
 export function buildSearchPlaces(
   tenantId: string,
@@ -217,6 +235,46 @@ export function buildSearchPlaces(
     },
   ];
   const extendedSettingsSections: JumpPlace[] = [
+    {
+      detail: t(jumpMessages.placeSettingsTitle),
+      id: "mcp",
+      keywords: [
+        "mcp",
+        "model context protocol",
+        "stdio",
+        "sse",
+        "shared mcp",
+        "kuozhan",
+        "settings \u203a mcp",
+        "\u6269\u5c55",
+        "\u8bbe\u7f6e",
+      ],
+      path: `/t/${encodedTenant}/settings/mcp`,
+      title: t(settingsToolsMessages.navMcp),
+    },
+    {
+      detail: t(jumpMessages.placeSettingsTitle),
+      id: "tools",
+      keywords: [
+        "tools",
+        "extensions",
+        "gongju",
+        "kuozhan",
+        "settings \u203a tools",
+        "\u5de5\u5177",
+        "\u6269\u5c55",
+        "\u8bbe\u7f6e",
+      ],
+      path: `/t/${encodedTenant}/settings/tools/computer-use`,
+      title: t(settingsToolsMessages.navTools),
+    },
+    ...SETTINGS_TOOLS_REGISTRY.map((tool) => ({
+      detail: t(jumpMessages.placeSettingsTitle),
+      id: `tools-${tool.id}`,
+      keywords: [...tool.keywords, "tools", "\u5de5\u5177", "\u8bbe\u7f6e"],
+      path: `/t/${encodedTenant}/settings/tools/${tool.id}`,
+      title: `${t(settingsToolsMessages.navTools)} \u203a ${t(tool.label)}`,
+    })),
     {
       detail: t(jumpMessages.placeSettingsTitle),
       id: "phones",

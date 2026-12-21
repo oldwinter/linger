@@ -81,32 +81,31 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function expandGroups(nav: HTMLElement) {
-  expect(
-    within(nav)
-      .getAllByRole("link")
-      .map((item) => item.textContent),
-  ).toEqual([
-    "General",
-    "Models",
-    "Unified Gateway",
-    "System",
-    "Privacy Airlock",
-    "Shortcuts",
-  ]);
-  for (const name of [
-    "Account & Workspace",
-    "Devices",
-    "AI & Voice",
-    "Data & recovery",
-    "Modules, experiments & about",
-  ]) {
-    const button = within(nav).getByRole("button", { name });
-    expect(button).toHaveAttribute("aria-expanded", "false");
-    fireEvent.click(button);
-    expect(button).toHaveAttribute("aria-expanded", "true");
-  }
-}
+const EXPECTED_EXPERT_HREFS = [
+  "/t/tenant-northstar/settings/general",
+  "/t/tenant-northstar/settings/models",
+  "/t/tenant-northstar/settings/system-models",
+  "/t/tenant-northstar/settings/voice",
+  "/t/tenant-northstar/settings/gateway",
+  "/t/tenant-northstar/settings/mcp",
+  "/t/tenant-northstar/settings/skills",
+  "/t/tenant-northstar/settings/tools",
+  "/t/tenant-northstar/settings/computers",
+  "/t/tenant-northstar/settings/phones",
+  "/t/tenant-northstar/settings/channels",
+  "/t/tenant-northstar/settings/companion",
+  "/t/tenant-northstar/settings/trust-network",
+  "/t/tenant-northstar/settings/shortcuts",
+  "/t/tenant-northstar/settings/my-rules",
+  "/t/tenant-northstar/settings/privacy-router",
+  "/t/tenant-northstar/settings/modules",
+  "/t/tenant-northstar/settings/labs",
+  "/t/tenant-northstar/settings/system",
+  "/t/tenant-northstar/settings/data",
+  "/t/tenant-northstar/settings/recovery",
+  "/t/tenant-northstar/settings/team-bots",
+  "/t/tenant-northstar/settings/about",
+];
 
 describe("Settings surfaces", () => {
   it("edits the display name in place on double-click without changing the overview", async () => {
@@ -267,12 +266,9 @@ describe("Settings surfaces", () => {
         "page",
       ),
     );
-    expect(
-      within(nav).getByRole("button", { name: "AI & Voice" }),
-    ).toHaveAttribute("aria-expanded", "true");
   });
 
-  it("searches collapsed sections, clears on Escape and follows the route through Back", async () => {
+  it("searches flat sections and nested destinations, clears on Escape and follows the route through Back", async () => {
     const runtime = await testRuntime();
     renderSettings(runtime);
     const nav = await screen.findByRole("navigation", {
@@ -288,30 +284,22 @@ describe("Settings surfaces", () => {
     fireEvent.keyDown(network, { key: "Escape" });
     expect(box).toHaveFocus();
     expect(box).toHaveValue("");
-    expect(within(nav).queryByRole("link", { name: "Voice" })).toBeNull();
-    const group = within(nav).getByRole("button", { name: "AI & Voice" });
-    fireEvent.click(group);
-    fireEvent.keyDown(within(nav).getByRole("link", { name: "Voice" }), {
-      key: "Escape",
-    });
-    expect(group).toHaveFocus();
-    expect(group).toHaveAttribute("aria-expanded", "false");
     fireEvent.change(box, { target: { value: "voice" } });
     fireEvent.click(within(nav).getByRole("link", { name: "Voice" }));
     expect(
       await screen.findByRole("heading", { name: "Voice", level: 1 }),
     ).toBeVisible();
     expect(box).toHaveValue("");
-    expect(
-      within(nav).getByRole("button", { name: "AI & Voice" }),
-    ).toHaveAttribute("aria-expanded", "true");
+    expect(within(nav).getByRole("link", { name: "Voice" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
     fireEvent.click(screen.getByRole("button", { name: "Browser back" }));
     await waitFor(() =>
       expect(
         within(nav).getByRole("link", { name: "General" }),
       ).toHaveAttribute("aria-current", "page"),
     );
-    expect(within(nav).queryByRole("link", { name: "Voice" })).toBeNull();
   });
 
   it("ignores IME Process Escape (keyCode 229) without clearing the settings filter, then clears on plain Escape", async () => {
@@ -361,40 +349,19 @@ describe("Settings surfaces", () => {
     const settingsNav = screen.getByRole("complementary", {
       name: "Settings navigation",
     });
+    expect(within(settingsNav).getByText("Extensions")).toBeInTheDocument();
     expect(
-      within(settingsNav).getByText("Account & Workspace"),
+      within(settingsNav).getByText("Devices & Channels"),
     ).toBeInTheDocument();
-    expect(within(settingsNav).getByText("Devices")).toBeInTheDocument();
-    expect(within(settingsNav).getByText("AI & Voice")).toBeInTheDocument();
-    expandGroups(settingsNav);
+    expect(
+      within(settingsNav).getByText("Preferences & Privacy"),
+    ).toBeInTheDocument();
+    expect(within(settingsNav).getByText("System & Data")).toBeInTheDocument();
     expect(
       within(settingsNav)
         .getAllByRole("link")
         .map((link) => link.getAttribute("href")),
-    ).toEqual([
-      "/t/tenant-northstar/settings/general",
-      "/t/tenant-northstar/settings/models",
-      "/t/tenant-northstar/settings/gateway",
-      "/t/tenant-northstar/settings/system",
-      "/t/tenant-northstar/settings/privacy-router",
-      "/t/tenant-northstar/settings/shortcuts",
-      "/t/tenant-northstar/settings/my-rules",
-      "/t/tenant-northstar/settings/skills",
-      "/t/tenant-northstar/settings/team-bots",
-      "/t/tenant-northstar/settings/computers",
-      "/t/tenant-northstar/settings/phones",
-      "/t/tenant-northstar/settings/channels",
-      "/t/tenant-northstar/settings/companion",
-      "/t/tenant-northstar/settings/trust-network",
-      "/t/tenant-northstar/settings/system-models",
-      "/t/tenant-northstar/settings/voice",
-      "/t/tenant-northstar/settings/knowledge-vaults",
-      "/t/tenant-northstar/settings/data",
-      "/t/tenant-northstar/settings/recovery",
-      "/t/tenant-northstar/settings/modules",
-      "/t/tenant-northstar/settings/labs",
-      "/t/tenant-northstar/settings/about",
-    ]);
+    ).toEqual(EXPECTED_EXPERT_HREFS);
     expect(
       within(settingsNav).queryByRole("link", { name: "Language" }),
     ).toBeNull();
@@ -615,32 +582,10 @@ describe("Settings surfaces", () => {
     expect(nav).toHaveClass("flex-nowrap", "overflow-x-auto");
     expect(nav).not.toHaveClass("flex-wrap");
 
-    expandGroups(nav);
     const links = within(nav).getAllByRole("link");
-    expect(links.map((link) => link.getAttribute("href"))).toEqual([
-      "/t/tenant-northstar/settings/general",
-      "/t/tenant-northstar/settings/models",
-      "/t/tenant-northstar/settings/gateway",
-      "/t/tenant-northstar/settings/system",
-      "/t/tenant-northstar/settings/privacy-router",
-      "/t/tenant-northstar/settings/shortcuts",
-      "/t/tenant-northstar/settings/my-rules",
-      "/t/tenant-northstar/settings/skills",
-      "/t/tenant-northstar/settings/team-bots",
-      "/t/tenant-northstar/settings/computers",
-      "/t/tenant-northstar/settings/phones",
-      "/t/tenant-northstar/settings/channels",
-      "/t/tenant-northstar/settings/companion",
-      "/t/tenant-northstar/settings/trust-network",
-      "/t/tenant-northstar/settings/system-models",
-      "/t/tenant-northstar/settings/voice",
-      "/t/tenant-northstar/settings/knowledge-vaults",
-      "/t/tenant-northstar/settings/data",
-      "/t/tenant-northstar/settings/recovery",
-      "/t/tenant-northstar/settings/modules",
-      "/t/tenant-northstar/settings/labs",
-      "/t/tenant-northstar/settings/about",
-    ]);
+    expect(links.map((link) => link.getAttribute("href"))).toEqual(
+      EXPECTED_EXPERT_HREFS,
+    );
     for (const link of links) {
       expect(link).toHaveClass("shrink-0", "whitespace-nowrap");
     }
@@ -939,17 +884,16 @@ describe("Browser preferences", () => {
     const settingsNav = await screen.findByRole("complementary", {
       name: "Settings navigation",
     });
-    expandGroups(settingsNav);
-    const accountWorkspace = within(settingsNav).getByText(
-      "Account & Workspace",
-    ).parentElement!;
+    const extensions =
+      within(settingsNav).getByText("Extensions").parentElement!;
     expect(
-      within(accountWorkspace)
+      within(extensions)
         .getAllByRole("link")
         .map((link) => link.textContent),
-    ).toEqual(["My Rules", "Skills", "Team Bots"]);
+    ).toEqual(["MCP", "Skills", "Tools"]);
 
-    const devices = within(settingsNav).getByText("Devices").parentElement!;
+    const devices =
+      within(settingsNav).getByText("Devices & Channels").parentElement!;
     expect(
       within(devices)
         .getAllByRole("link")
@@ -962,13 +906,20 @@ describe("Browser preferences", () => {
       "/t/tenant-northstar/settings/trust-network",
     ]);
 
-    const aiAndVoice =
-      within(settingsNav).getByText("AI & Voice").parentElement!;
+    const preferences = within(settingsNav).getByText(
+      "Preferences & Privacy",
+    ).parentElement!;
     expect(
-      within(aiAndVoice)
+      within(preferences)
         .getAllByRole("link")
         .map((link) => link.textContent),
-    ).toEqual(["Background models", "Voice", "Knowledge Vaults"]);
+    ).toEqual([
+      "Shortcuts",
+      "My Rules",
+      "Privacy Airlock",
+      "Core Modules",
+      "Experimental features",
+    ]);
     expect(
       within(settingsNav).queryByRole("link", { name: "Services" }),
     ).toBeNull();
@@ -1255,9 +1206,6 @@ describe("Account API keys", () => {
     const settingsNav = screen.getByRole("complementary", {
       name: "Settings navigation",
     });
-    fireEvent.click(
-      within(settingsNav).getByRole("button", { name: "Devices" }),
-    );
     expect(
       within(settingsNav).getByRole("link", { name: "Phones" }),
     ).toBeVisible();
@@ -1415,7 +1363,6 @@ describe("Account API keys", () => {
     expect(viewport.scrollTop).toBe(480);
 
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
-    fireEvent.click(within(nav).getByRole("button", { name: "AI & Voice" }));
     fireEvent.click(within(nav).getByRole("link", { name: "Voice" }));
     await waitFor(() => {
       expect(screen.getByTestId("location")).toHaveTextContent(
@@ -1423,6 +1370,49 @@ describe("Account API keys", () => {
       );
     });
     expect(viewport.scrollTop).toBe(0);
+  });
+
+  it("places Unified Gateway at the end of the core group above Extensions and resolves bilingual Settings search", async () => {
+    const runtime = await testRuntime();
+    renderSettings(runtime);
+
+    const nav = await screen.findByRole("navigation", {
+      name: "Settings sections",
+    });
+    const coreGroup = nav.querySelector<HTMLElement>(
+      '[data-settings-group="core"]',
+    );
+    expect(coreGroup).not.toBeNull();
+    expect(
+      within(coreGroup!)
+        .getAllByRole("link")
+        .map((link) => link.getAttribute("href")),
+    ).toEqual([
+      "/t/tenant-northstar/settings/general",
+      "/t/tenant-northstar/settings/models",
+      "/t/tenant-northstar/settings/system-models",
+      "/t/tenant-northstar/settings/voice",
+      "/t/tenant-northstar/settings/gateway",
+    ]);
+
+    const box = screen.getByRole("searchbox", { name: "Find settings" });
+    fireEvent.change(box, { target: { value: "anthropic" } });
+    expect(
+      within(nav).getByRole("link", { name: "Unified Gateway" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/settings/gateway");
+
+    fireEvent.change(box, { target: { value: "\u7edf\u4e00\u7f51\u5173" } });
+    const zhMatch = within(nav).getByRole("link", { name: "Unified Gateway" });
+    expect(zhMatch).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/settings/gateway",
+    );
+    fireEvent.click(zhMatch);
+    await waitFor(() => {
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        "/t/tenant-northstar/settings/gateway",
+      );
+    });
   });
 });
 
@@ -1450,6 +1440,7 @@ function renderSettings(
                 children: [
                   { element: <AccountSettingsPage />, path: "general" },
                   { element: <p>Models page</p>, path: "models" },
+                  { element: <main>Gateway page</main>, path: "gateway" },
                   { element: <ShortcutsSettingsPage />, path: "shortcuts" },
                   { element: <VoiceSettingsPage />, path: "voice" },
                   { element: <p>System page</p>, path: "system" },

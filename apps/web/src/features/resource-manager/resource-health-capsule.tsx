@@ -23,6 +23,11 @@ import type { Translation } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { ProcessIcon } from "./process-icon";
+import {
+  resolveProcessIcon,
+  type ProcessIconKind,
+} from "./process-icon-resolver";
 import {
   formatResourceMemory,
   formatShortGigabytes,
@@ -75,6 +80,7 @@ function computeCapsulePopoverCoords(
 }
 
 interface TopConsumer {
+  readonly iconKind: ProcessIconKind;
   readonly id: string;
   readonly label: string;
   readonly memoryBytes: number;
@@ -89,6 +95,7 @@ function extractTopConsumers(
   const items: TopConsumer[] = [];
   if (snapshot.summary.orphanCount > 0 && snapshot.summary.orphanBytes > 0) {
     items.push({
+      iconKind: "process",
       id: "orphans",
       label: t(m.popoverLeftoversItem, {
         count: snapshot.summary.orphanCount,
@@ -99,6 +106,12 @@ function extractTopConsumers(
   }
   for (const task of snapshot.tasks) {
     items.push({
+      iconKind: resolveProcessIcon({
+        agentId: task.agentId,
+        name: task.runtimeType,
+        role: "agent",
+        runtimeType: task.runtimeType,
+      }),
       id: `task-${task.operationId}`,
       label: task.agentId || task.runtimeType || t(m.activeTaskHelperFallback),
       memoryBytes: task.subtreeMemoryBytes,
@@ -106,6 +119,11 @@ function extractTopConsumers(
   }
   for (const model of snapshot.models) {
     items.push({
+      iconKind: resolveProcessIcon({
+        engine: model.engine,
+        modelKind: model.kind,
+        name: model.name,
+      }),
       id: `model-${model.modelId}`,
       label: model.name,
       memoryBytes: model.memoryBytes,
@@ -113,6 +131,7 @@ function extractTopConsumers(
   }
   if (items.length < 3 && snapshot.summary.coreEngineBytes > 0) {
     items.push({
+      iconKind: "lingerx",
       id: "core-engine",
       label: t(m.coreEngineTitle),
       memoryBytes: snapshot.summary.coreEngineBytes,
@@ -280,15 +299,18 @@ function ResourceCapsulePopover({
                 className="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-2.5 py-1.5 text-xs"
                 key={item.id}
               >
-                <span
-                  className={cn(
-                    "truncate",
-                    item.isOrphan
-                      ? "font-medium text-[var(--app-status-warning-text)]"
-                      : "text-foreground",
-                  )}
-                >
-                  {item.label}
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <ProcessIcon kind={item.iconKind} size={14} />
+                  <span
+                    className={cn(
+                      "truncate",
+                      item.isOrphan
+                        ? "font-medium text-[var(--app-status-warning-text)]"
+                        : "text-foreground",
+                    )}
+                  >
+                    {item.label}
+                  </span>
                 </span>
                 <span className="shrink-0 font-mono font-medium text-foreground tabular-nums">
                   {formatResourceMemory(item.memoryBytes)}

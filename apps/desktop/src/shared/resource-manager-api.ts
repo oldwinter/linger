@@ -142,6 +142,7 @@ export interface DesktopResourceProcessNode {
   /** Exact decimal nanosecond timestamp string (safe beyond Number.MAX_SAFE_INTEGER). */
   readonly startTimeNs: string;
   readonly name: string;
+  readonly binaryName?: string;
   readonly labelKey?: string;
   readonly labelDetail?: string;
   readonly role: DesktopResourceRole;

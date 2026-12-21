@@ -359,7 +359,7 @@ describe("AgentMcpServersSection", () => {
     // 2. Rapid double-click on Save server fires only one POST.
     fireEvent.click(screen.getByRole("button", { name: "Add MCP server" }));
     fireEvent.change(screen.getByLabelText("Server name"), {
-      target: { value: "Chaos Dup MCP" },
+      target: { value: "chaos-dup-mcp" },
     });
     fireEvent.change(screen.getByLabelText("HTTPS endpoint URL"), {
       target: { value: "https://chaos.example/mcp" },
@@ -368,14 +368,24 @@ describe("AgentMcpServersSection", () => {
     fireEvent.click(saveButton);
     fireEvent.click(saveButton);
     await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
+    // Inputs and Cancel are locked while create POST is in flight (P2-A).
+    expect(screen.getByLabelText("Server name")).toBeDisabled();
+    expect(screen.getByLabelText("HTTPS endpoint URL")).toBeDisabled();
+    expect(
+      screen.getByLabelText("Bearer token (optional, write-only)"),
+    ).toBeDisabled();
+    expect(screen.getByLabelText("Transport")).toBeDisabled();
+    for (const cancelBtn of screen.getAllByRole("button", { name: "Cancel" })) {
+      expect(cancelBtn).toBeDisabled();
+    }
     releaseCreate();
-    expect(await screen.findByText("Chaos Dup MCP")).toBeVisible();
-    expect(screen.getAllByText("Chaos Dup MCP")).toHaveLength(1);
+    expect(await screen.findByText("chaos-dup-mcp")).toBeVisible();
+    expect(screen.getAllByText("chaos-dup-mcp")).toHaveLength(1);
     expect(createSpy).toHaveBeenCalledTimes(1);
 
     // 3. Rapid double-click on Enable/Disable fires only one PATCH.
     const toggleButton = screen.getByRole("button", {
-      name: "Disable Chaos Dup MCP",
+      name: "Disable chaos-dup-mcp",
     });
     fireEvent.click(toggleButton);
     fireEvent.click(toggleButton);
@@ -383,17 +393,17 @@ describe("AgentMcpServersSection", () => {
     releaseToggle();
     await waitFor(() =>
       expect(
-        screen.getByRole("button", { name: "Enable Chaos Dup MCP" }),
+        screen.getByRole("button", { name: "Enable chaos-dup-mcp" }),
       ).toBeVisible(),
     );
     expect(toggleSpy).toHaveBeenCalledTimes(1);
 
     // 4. Rapid double-click on Remove confirm fires only one DELETE.
     fireEvent.click(
-      screen.getByRole("button", { name: "Remove Chaos Dup MCP" }),
+      screen.getByRole("button", { name: "Remove chaos-dup-mcp" }),
     );
     const confirmDialog = await screen.findByRole("dialog", {
-      name: "Remove MCP server “Chaos Dup MCP”?",
+      name: "Remove MCP server “chaos-dup-mcp”?",
     });
     const confirmRemove = within(confirmDialog).getByRole("button", {
       name: "Remove server",
@@ -408,5 +418,343 @@ describe("AgentMcpServersSection", () => {
       ).toBeVisible(),
     );
     expect(deleteSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears Bearer and custom header credentials after transport switch + URL paste and clears Stdio args on command change (P1-1, P2-3)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    interface CreateAgentMcpBody {
+      readonly name?: string;
+      readonly transport?: string;
+      readonly url?: string;
+      readonly command?: string;
+      readonly args?: string[];
+      readonly headers?: Record<string, string>;
+    }
+    const postedBodies: CreateAgentMcpBody[] = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers",
+      () => ({
+        inherit_shared_mcps: false,
+        servers: [],
+        shared_servers: [],
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers",
+      (({ body }: { body: CreateAgentMcpBody }) => {
+        postedBodies.push(body);
+        return {
+          auth_configured: Boolean(body.headers),
+          enabled: true,
+          mcp_server_id: `mcp-${postedBodies.length}`,
+          name: body.name ?? "srv",
+          secret_previews: [],
+          transport: body.transport ?? "sse",
+          url: body.url,
+          command: body.command,
+          args: body.args ?? [],
+        };
+      }) as never,
+    );
+
+    renderSection(runtime);
+    await screen.findByText(
+      "No external MCP servers configured for this Agent.",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Add MCP server" }));
+
+    // Fill URL A, switch transport HTTP -> SSE (URL A stays shown), enter Bearer + X-Mock for A,
+    // then change to same-origin different-path URL B (/a/mcp -> /b/mcp).
+    fireEvent.change(screen.getByLabelText("Server name"), {
+      target: { value: "server-b" },
+    });
+    fireEvent.change(screen.getByLabelText("HTTPS endpoint URL"), {
+      target: { value: "https://gw.test/a/mcp" },
+    });
+    fireEvent.click(screen.getByLabelText("Transport"));
+    fireEvent.click(await screen.findByRole("option", { name: "SSE" }));
+    fireEvent.change(
+      screen.getByLabelText("Bearer token (optional, write-only)"),
+      { target: { value: "token_from_server_a" } },
+    );
+    fireEvent.change(screen.getByLabelText("Custom header name (optional)"), {
+      target: { value: "X-Mock" },
+    });
+    fireEvent.change(screen.getByLabelText("Custom header value"), {
+      target: { value: "header_secret_from_a" },
+    });
+
+    // Change path under the same origin: both Bearer and X-Mock must be cleared immediately.
+    fireEvent.change(screen.getByLabelText("HTTPS endpoint URL"), {
+      target: { value: "https://gw.test/b/mcp" },
+    });
+    expect(
+      screen.getByLabelText("Bearer token (optional, write-only)"),
+    ).toHaveValue("");
+    expect(screen.getByLabelText("Custom header name (optional)")).toHaveValue(
+      "",
+    );
+    expect(screen.getByLabelText("Custom header value")).toHaveValue("");
+
+    // Re-enter Bearer + X-Mock for /b/mcp, then append a trailing slash (/b/mcp -> /b/mcp/):
+    // trailing-slash path change must also clear both credentials.
+    fireEvent.change(
+      screen.getByLabelText("Bearer token (optional, write-only)"),
+      { target: { value: "token_before_slash" } },
+    );
+    fireEvent.change(screen.getByLabelText("Custom header name (optional)"), {
+      target: { value: "X-Mock" },
+    });
+    fireEvent.change(screen.getByLabelText("Custom header value"), {
+      target: { value: "header_before_slash" },
+    });
+    fireEvent.change(screen.getByLabelText("HTTPS endpoint URL"), {
+      target: { value: "https://gw.test/b/mcp/" },
+    });
+    expect(
+      screen.getByLabelText("Bearer token (optional, write-only)"),
+    ).toHaveValue("");
+    expect(screen.getByLabelText("Custom header name (optional)")).toHaveValue(
+      "",
+    );
+    expect(screen.getByLabelText("Custom header value")).toHaveValue("");
+
+    fireEvent.click(screen.getByRole("button", { name: "Save server" }));
+    await waitFor(() => expect(postedBodies).toHaveLength(1));
+    expect(postedBodies[0]).toEqual(
+      expect.objectContaining({
+        name: "server-b",
+        transport: "sse",
+        url: "https://gw.test/b/mcp/",
+      }),
+    );
+    expect(postedBodies[0]?.headers).toBeUndefined();
+
+    // Validate reserved name, ?api-key= blocking, per-row Stdio spaces, and clearing args on command switch.
+    fireEvent.click(screen.getByRole("button", { name: "Add MCP server" }));
+    fireEvent.change(screen.getByLabelText("Server name"), {
+      target: { value: "browser" },
+    });
+    fireEvent.change(screen.getByLabelText("HTTPS endpoint URL"), {
+      target: { value: "https://ok.example/mcp" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save server" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("reserved");
+
+    fireEvent.change(screen.getByLabelText("Server name"), {
+      target: { value: "stdio-docs" },
+    });
+    fireEvent.change(screen.getByLabelText("HTTPS endpoint URL"), {
+      target: { value: "https://ok.example/mcp?api-key=MOCK_QUERY" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save server" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Bearer token field",
+    );
+
+    fireEvent.click(screen.getByLabelText("Transport"));
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Stdio (allowlisted)" }),
+    );
+    fireEvent.click(screen.getByTestId("agent-mcp-args-add-btn"));
+    fireEvent.change(screen.getByTestId("agent-mcp-arg-input-0"), {
+      target: { value: "--api-key=SECRET_UVX" },
+    });
+    // Switch command uvx -> npx clears previous command's args.
+    fireEvent.click(screen.getByLabelText("Allowed command"));
+    fireEvent.click(await screen.findByRole("option", { name: "npx" }));
+    expect(screen.queryByTestId("agent-mcp-arg-input-0")).toBeNull();
+
+    // Add a path containing spaces and verify it is preserved intact as a single arg.
+    fireEvent.click(screen.getByTestId("agent-mcp-args-add-btn"));
+    fireEvent.change(screen.getByTestId("agent-mcp-arg-input-0"), {
+      target: { value: "/tmp/My Files" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save server" }));
+    await waitFor(() => expect(postedBodies).toHaveLength(2));
+    expect(postedBodies[1]).toEqual(
+      expect.objectContaining({
+        name: "stdio-docs",
+        transport: "stdio",
+        command: "npx",
+        args: ["/tmp/My Files"],
+      }),
+    );
+  });
+
+  it("disables Enable for servers blocked by Enterprise disabled or allowlist policy (P2-1)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const patchSpy = vi.fn();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers",
+      () => ({
+        inherit_shared_mcps: false,
+        servers: [
+          {
+            auth_configured: false,
+            enabled: false,
+            mcp_server_id: "mcp-blocked",
+            name: "blocked-mcp",
+            secret_previews: [],
+            transport: "streamable_http" as const,
+            url: "https://blocked.example/mcp",
+          },
+          {
+            auth_configured: false,
+            enabled: false,
+            mcp_server_id: "mcp-approved",
+            name: "approved-mcp",
+            secret_previews: [],
+            transport: "streamable_http" as const,
+            url: "https://approved.example/mcp",
+          },
+        ],
+        shared_servers: [],
+      }),
+    );
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers/{mcpServerId}",
+      patchSpy,
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <AgentMcpServersSection
+            agentId="agent-codex"
+            enterpriseMcpPolicy={{
+              mode: "allowlist_only",
+              allowedServers: ["approved-mcp"],
+            }}
+            tenantId="tenant-northstar"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("blocked-mcp")).toBeVisible();
+    const blockedEnableBtn = screen.getByRole("button", {
+      name: "Enable blocked-mcp",
+    });
+    const approvedEnableBtn = screen.getByRole("button", {
+      name: "Enable approved-mcp",
+    });
+
+    expect(blockedEnableBtn).toBeDisabled();
+    expect(
+      screen.getByTestId("agent-mcp-policy-blocked-mcp-blocked"),
+    ).toBeVisible();
+    expect(approvedEnableBtn).toBeEnabled();
+    expect(
+      screen.queryByTestId("agent-mcp-policy-blocked-mcp-approved"),
+    ).toBeNull();
+
+    fireEvent.click(blockedEnableBtn);
+    expect(patchSpy).not.toHaveBeenCalled();
+
+    // Under disabled policy, neither server can be enabled and Add button is hidden.
+    cleanup();
+    const disabledQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={disabledQueryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <AgentMcpServersSection
+            agentId="agent-codex"
+            enterpriseMcpPolicy={{ mode: "disabled", allowedServers: [] }}
+            tenantId="tenant-northstar"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("approved-mcp")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Add MCP server" })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Enable blocked-mcp" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Enable approved-mcp" }),
+    ).toBeDisabled();
+  });
+
+  it("enforces Enterprise MCP policy automatically when rendered without enterpriseMcpPolicy prop (e.g. Room AgentInfoContent)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/enterprise/security-policy",
+      () => ({
+        org_id: "org_northstar",
+        tenant_id: "tenant-northstar",
+        policy_version: 1,
+        airgap_zero_egress: false,
+        block_public_cloud_models: false,
+        allowed_model_providers: [],
+        allowed_egress_cidrs: [],
+        allow_external_mcp: false,
+        allowed_mcp_servers: ["approved-mcp"],
+        allow_skill_external_install: true,
+        allow_mobile_relay: true,
+        allow_webhook_outbound: true,
+        dlp_redact_secrets: false,
+        audit_retention_days: 90,
+        require_sso_login: false,
+        locked_fields: [],
+        custom_rules: {},
+        updated_at: "2026-12-21T00:00:00Z",
+      }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers",
+      () => ({
+        inherit_shared_mcps: false,
+        servers: [
+          {
+            auth_configured: false,
+            enabled: false,
+            mcp_server_id: "mcp-blocked",
+            name: "blocked-mcp",
+            secret_previews: [],
+            transport: "streamable_http" as const,
+            url: "https://blocked.example/mcp",
+          },
+          {
+            auth_configured: false,
+            enabled: false,
+            mcp_server_id: "mcp-approved",
+            name: "approved-mcp",
+            secret_previews: [],
+            transport: "streamable_http" as const,
+            url: "https://approved.example/mcp",
+          },
+        ],
+        shared_servers: [],
+      }),
+    );
+
+    renderSection(runtime);
+    expect(await screen.findByText("blocked-mcp")).toBeVisible();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Enable approved-mcp" }),
+      ).toBeEnabled(),
+    );
+    expect(
+      screen.getByRole("button", { name: "Enable blocked-mcp" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByTestId("agent-mcp-policy-blocked-mcp-blocked"),
+    ).toBeVisible();
   });
 });

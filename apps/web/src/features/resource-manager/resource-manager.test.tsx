@@ -403,20 +403,21 @@ describe("ResourceManagerTab", () => {
       });
     });
 
-    // Core service restart button exists ONLY for allowlisted services (not postgres).
+    // Core service restart button lives on Cleanup tab ONLY for allowlisted services (not postgres).
+    fireEvent.click(screen.getByTestId("resource-tab-cleanup"));
     expect(
       screen.getByTestId("restart-service-node-services"),
     ).toBeInTheDocument();
     expect(screen.queryByTestId("restart-service-postgres")).toBeNull();
 
-    // Diagnostic export calls redacted pipeline.
-    fireEvent.click(screen.getByTestId("expert-export-snapshot"));
+    // Diagnostic export calls redacted pipeline (available in Cleanup tab & overflow menu).
+    fireEvent.click(screen.getByTestId("cleanup-export-snapshot"));
     await waitFor(() => {
       expect(client.exportSnapshot).toHaveBeenCalledTimes(1);
     });
 
     // Policy drawer opens and persists updated policy.
-    fireEvent.click(screen.getByTestId("expert-open-policy"));
+    fireEvent.click(screen.getByTestId("cleanup-open-policy"));
     await screen.findByTestId("expert-policy-drawer");
     fireEvent.click(screen.getByTestId("policy-save-button"));
     await waitFor(() => {
@@ -503,7 +504,8 @@ describe("ResourceManagerTab", () => {
     );
 
     await screen.findByTestId("resource-manager-expert-view");
-    fireEvent.click(screen.getByTestId("expert-open-policy"));
+    fireEvent.click(screen.getByTestId("expert-more-menu"));
+    fireEvent.click(await screen.findByTestId("expert-open-policy"));
     await screen.findByTestId("expert-policy-drawer");
 
     // Edit Swap Warning to 5.5 GB; routine poll with identical logical policy
@@ -739,7 +741,8 @@ describe("ResourceManagerTab", () => {
     );
 
     await screen.findByTestId("resource-manager-expert-view");
-    fireEvent.click(screen.getByTestId("expert-open-policy"));
+    fireEvent.click(screen.getByTestId("expert-more-menu"));
+    fireEvent.click(await screen.findByTestId("expert-open-policy"));
     await screen.findByTestId("expert-policy-drawer");
 
     const warnInput = screen.getByTestId<HTMLInputElement>(
@@ -846,23 +849,24 @@ describe("ResourceManagerTab", () => {
     expect(screen.getByTestId("process-row-100")).toHaveTextContent(
       zhCN.resourceManager.coreServiceElectronMain,
     );
-    expect(screen.getByTestId("process-row-100")).toHaveTextContent(
-      zhCN.resourceManager.processRoleCore,
-    );
     expect(screen.getByTestId("process-row-101")).toHaveTextContent(
       zhCN.resourceManager.coreServiceTeamhub,
     );
-    expect(screen.getByTestId("process-row-601")).toHaveTextContent(
-      zhCN.resourceManager.processRoleHarness,
-    );
-    expect(screen.getByTestId("process-row-602")).toHaveTextContent(
-      zhCN.resourceManager.processRoleBuild,
-    );
-    expect(screen.getByTestId("process-row-901")).toHaveTextContent(
-      zhCN.resourceManager.expertOrphanBadge,
-    );
 
-    const tableText = container.querySelector("table")?.textContent ?? "";
+    // Clicking each row opens its localized detail strip with zero raw English role names.
+    for (const [pid, expectedRole] of [
+      [100, zhCN.resourceManager.processRoleCore],
+      [601, zhCN.resourceManager.processRoleHarness],
+      [602, zhCN.resourceManager.processRoleBuild],
+      [901, zhCN.resourceManager.expertOrphanBadge],
+    ] as const) {
+      const row = screen.getByTestId(`process-row-${pid}`);
+      fireEvent.click(row.querySelector("button[aria-expanded]")!);
+      const detail = await screen.findByTestId(`process-detail-${pid}`);
+      expect(detail).toHaveTextContent(expectedRole);
+    }
+
+    const panelText = container.textContent ?? "";
     for (const leaked of [
       "Desktop Shell (Main)",
       "Local Server (TeamHub)",
@@ -870,8 +874,147 @@ describe("ResourceManagerTab", () => {
       "BUILD",
       "CORE",
     ]) {
-      expect(tableText).not.toContain(leaked);
+      expect(panelText).not.toContain(leaked);
     }
+  });
+
+  it("renders Orca-style tabs, memory summary & bar, process/runtime icons, <1% CPU, sorting, tree collapse, PTYs, and Cleanup flows", async () => {
+    const richSnapshot = makeSnapshot({
+      processes: [
+        ...makeSnapshot().processes,
+        {
+          pid: 603,
+          ppid: 601,
+          pgid: 601,
+          startTimeNs: "1797331200123456799",
+          name: "zsh",
+          binaryName: "zsh",
+          role: "shell",
+          category: "active_tasks",
+          attributionTier: 2,
+          ownershipSource: "daemon_descendant",
+          commandSummary: "zsh -l",
+          source: "daemon",
+          operationId: "op-100",
+          agentId: "agent-researcher",
+          runtimeType: "codex",
+          memoryBytes: 24 * MIB,
+          subtreeMemoryBytes: 24 * MIB,
+          cpuPct: 0.3,
+          elapsedMs: 120_000,
+          isOrphan: false,
+          canKill: true,
+          killScope: "operation",
+        },
+        {
+          pid: 604,
+          ppid: 601,
+          pgid: 601,
+          startTimeNs: "1797331200123456800",
+          name: "python3",
+          binaryName: "python3.12",
+          role: "helper",
+          category: "active_tasks",
+          attributionTier: 2,
+          ownershipSource: "daemon_descendant",
+          commandSummary: "python3 scripts/eval.py",
+          source: "daemon",
+          operationId: "op-100",
+          agentId: "agent-researcher",
+          runtimeType: "codex",
+          memoryBytes: 256 * MIB,
+          subtreeMemoryBytes: 256 * MIB,
+          cpuPct: 0.0,
+          elapsedMs: 45_000,
+          isOrphan: false,
+          canKill: true,
+          killScope: "operation",
+        },
+      ],
+    });
+    const client = makeMockClient(makeHealth(), richSnapshot);
+    render(
+      wrapWithInterfaceMode(
+        false,
+        <ResourceManagerTab client={client} tenantId="tenant-1" />,
+      ),
+    );
+
+    await screen.findByTestId("resource-manager-expert-view");
+
+    // Memory summary header & thin segmented bar render cleanly.
+    expect(screen.getByTestId("resource-memory-header")).toBeInTheDocument();
+    expect(screen.getByTestId("resource-memory-total")).toHaveTextContent(
+      /6\.4 GB\s*\/\s*24\.0 GB/,
+    );
+    expect(screen.getByTestId("resource-memory-bar")).toBeInTheDocument();
+
+    // Process & runtime SVG icons resolve accurately per process row.
+    expect(
+      screen
+        .getByTestId("process-row-602")
+        .querySelector('[data-process-icon="nodejs"]'),
+    ).not.toBeNull();
+    expect(
+      screen
+        .getByTestId("process-row-604")
+        .querySelector('[data-process-icon="python"]'),
+    ).not.toBeNull();
+    expect(
+      screen
+        .getByTestId("process-row-601")
+        .querySelector('[data-process-icon="openai"]'),
+    ).not.toBeNull();
+    expect(
+      screen
+        .getByTestId("process-row-603")
+        .querySelector('[data-process-icon="terminal"]'),
+    ).not.toBeNull();
+    expect(
+      screen
+        .getByTestId("process-row-901")
+        .querySelector('[data-process-icon="browser"]'),
+    ).not.toBeNull();
+
+    // Compact CPU formatting: <1% for 0.2% / 0.3%, 0% for 0.0%, 16% for 16.0%.
+    expect(screen.getByTestId("process-row-901")).toHaveTextContent("<1%");
+    expect(screen.getByTestId("process-row-604")).toHaveTextContent("0%");
+    expect(screen.getByTestId("process-row-602")).toHaveTextContent("16%");
+
+    // Clicking CPU sort reorders flat/grouped items by CPU descending -> ascending.
+    fireEvent.click(screen.getByTestId("expert-group-menu"));
+    fireEvent.click(await screen.findByTestId("group-mode-flat"));
+    fireEvent.click(screen.getByTestId("sort-col-cpu"));
+    const rowsAfterCpuDesc = screen
+      .getAllByTestId(/^process-row-/)
+      .map((el) => el.getAttribute("data-testid"));
+    expect(rowsAfterCpuDesc[0]).toBe("process-row-602");
+
+    // Toggle back to hierarchy and collapse/expand Agents group.
+    fireEvent.click(screen.getByTestId("expert-group-menu"));
+    fireEvent.click(await screen.findByTestId("group-mode-hierarchy"));
+    const agentsGroup = screen.getByTestId("tree-group-group:active_tasks");
+    fireEvent.click(agentsGroup);
+    expect(screen.queryByTestId("process-row-602")).toBeNull();
+    fireEvent.click(agentsGroup);
+    expect(screen.getByTestId("process-row-602")).toBeInTheDocument();
+
+    // Keyboard tab navigation switches Resources -> PTYs -> Cleanup.
+    const resourcesTab = screen.getByTestId("resource-tab-resources");
+    fireEvent.keyDown(resourcesTab, { key: "ArrowRight" });
+    expect(screen.getByTestId("resource-panel-ptys")).toBeInTheDocument();
+    expect(screen.getByTestId("process-row-603")).toBeInTheDocument();
+    expect(screen.queryByTestId("process-row-602")).toBeNull();
+
+    const ptysTab = screen.getByTestId("resource-tab-ptys");
+    fireEvent.keyDown(ptysTab, { key: "ArrowRight" });
+    expect(screen.getByTestId("resource-panel-cleanup")).toBeInTheDocument();
+
+    // Cleanup tab runs safe reclaim actions.
+    fireEvent.click(screen.getByTestId("cleanup-reap-orphans"));
+    await waitFor(() => {
+      expect(client.runAction).toHaveBeenCalledWith({ action: "reap_orphans" });
+    });
   });
 });
 
