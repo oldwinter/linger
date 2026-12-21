@@ -61,6 +61,8 @@ import {
   getPendingSuggestionNoteRetry,
   getPromotedSuggestionWorkItem,
   hasUnsentActivityPopoverDraft,
+  markTrackingItemConfirmedGone,
+  recordTrackingItemRejectedRevision,
   resetActivityPopoverDraftsForTest,
   setActivityPopoverDraft,
 } from "./activity-popover-drafts";
@@ -6059,5 +6061,494 @@ describe("Activity Popover regressions (Codex Round 5)", () => {
       expect(toast.message).not.toContain("run_unmounted_secret_400");
       expect(toast.message).not.toContain("leaked detail");
     }
+  });
+});
+
+describe("Activity Popover regressions (Codex Round 6)", () => {
+  beforeEach(() => {
+    clearToasts();
+    resetActivityPopoverDraftsForTest();
+    resetComposerAttachmentDraftsForTest();
+    resetPromotedSuggestionsForTest();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    clearToasts();
+    resetActivityPopoverDraftsForTest();
+    resetComposerAttachmentDraftsForTest();
+    resetPromotedSuggestionsForTest();
+  });
+
+  it("R6-P1-1: snoozing a follow-up outside the 50-item window keeps Mark done / Move to tomorrow locked with zero GET [20, 50] loops while keeping Unsnooze and Open source/chat usable", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const requestedLimits: number[] = [];
+    const postedActs: unknown[] = [];
+
+    const makeSlice = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        can_mute: false,
+        category: "tracking_todo",
+        created_at: "2026-12-12T08:00:00Z",
+        fact: `Earlier ${i + 1}`,
+        id: `ah-r6-p11-${i + 1}`,
+        priority: "medium",
+        source: "due_followup",
+        tracking_item: {
+          kind: "todo",
+          revision: 1,
+          tracking_item_id: `trk-r6-earlier-${i + 1}`,
+        },
+      }));
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/action-home", ({ request }) => {
+        const limit = Number(
+          new URL(request.url).searchParams.get("limit") ?? "20",
+        );
+        requestedLimits.push(limit);
+        return {
+          counts: { due_followup: 65, total: 65 },
+          items: makeSlice(Math.min(limit, 50)),
+        };
+      })
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/action-home/tracking-items/{trackingItemId}/act",
+        ({ body }) => {
+          postedActs.push(body);
+          return { revision: 2 };
+        },
+      );
+
+    const baseItem: TeamHubNeedsYouTrackingItem = {
+      content: "Item #51 snoozed after window exhaustion",
+      created_at: "2026-12-11T00:00:00Z",
+      due_at: "2026-12-12T10:00:00Z",
+      id: "trk-r6-item-51",
+      kind: "todo",
+      overdue: true,
+      snoozed: false,
+      source_ref: "/library/wiki",
+      updated_at: "2026-12-12T10:00:00Z",
+    };
+
+    const onUnsnooze = vi.fn(async () => undefined);
+    const queryClient = makeQueryClient();
+
+    function Harness() {
+      const [snoozed, setSnoozed] = useState(false);
+      return (
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <button
+                data-testid="r6-mark-snoozed"
+                onClick={() => setSnoozed(true)}
+                type="button"
+              >
+                Apply snooze
+              </button>
+              <TrackingPopoverView
+                item={{
+                  ...baseItem,
+                  snoozed,
+                  snoozed_until: snoozed ? "2026-12-13T10:00:00Z" : undefined,
+                }}
+                itemKey="tracking:trk-r6-item-51"
+                nowMs={Date.parse("2026-12-12T12:00:00Z")}
+                onClose={vi.fn()}
+                onNavigate={vi.fn()}
+                onSnooze={async () => setSnoozed(true)}
+                onUnsnooze={onUnsnooze}
+                presentInInbox
+                roomsById={new Map()}
+                tenantId={tenantId}
+              />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      );
+    }
+
+    render(<Harness />);
+
+    // 1. Window exhausted after single [20, 50] fetch
+    expect(
+      await screen.findByTestId("activity-popover-tracking-window-limit"),
+    ).toBeVisible();
+    expect(requestedLimits).toEqual([20, 50]);
+
+    // 2. Snooze the 51st follow-up -> Mark done & Move to tomorrow MUST STAY disabled!
+    fireEvent.click(screen.getByTestId("r6-mark-snoozed"));
+    const unsnoozeBtn = await screen.findByRole("button", {
+      name: /Unsnooze/i,
+    });
+    expect(unsnoozeBtn).not.toBeDisabled();
+    expect(screen.getByRole("link", { name: /Open source/i })).toBeVisible();
+
+    const completeBtn = screen.getByTestId(
+      "activity-popover-tracking-complete",
+    );
+    const rescheduleBtn = screen.getByTestId(
+      "activity-popover-tracking-reschedule",
+    );
+    expect(completeBtn).toBeDisabled();
+    expect(rescheduleBtn).toBeDisabled();
+
+    // Three clicks after snoozing must produce ZERO extra GET [20, 50] or POSTs
+    fireEvent.click(completeBtn);
+    fireEvent.click(rescheduleBtn);
+    fireEvent.click(completeBtn);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(requestedLimits).toEqual([20, 50]);
+    expect(postedActs).toEqual([]);
+
+    // Unsnooze remains clickable and functional
+    fireEvent.click(unsnoozeBtn);
+    await waitFor(() => expect(onUnsnooze).toHaveBeenCalledTimes(1));
+  });
+
+  it("R6-P1-2: locks tracking actions across unmount/remount while in flight and re-reads fresh confirmedGone & rejectedRevisionFloor synchronously right before POST /act", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+
+    // --- Part A: Cross-mount in-flight lock + mid-await 409 floor re-read ---
+    const targetA = "trk-r6-p12-a";
+    const postedRevsA: number[] = [];
+    let actionHomeCallsA = 0;
+    let resolveFirstPostA: ((value: Response) => void) | undefined;
+    let feedStatusA: "rev5" | "503" = "rev5";
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/action-home", () => {
+        actionHomeCallsA += 1;
+        if (feedStatusA === "503") {
+          return Response.json(
+            { error: { code: "UNAVAILABLE", message: "503" } },
+            { status: 503 },
+          );
+        }
+        return {
+          counts: { due_followup: 1, total: 1 },
+          items: [
+            {
+              can_mute: false,
+              category: "tracking_todo",
+              created_at: "2026-12-12T08:00:00Z",
+              fact: "Concurrent lock item A",
+              id: "ah-r6-a",
+              priority: "high",
+              source: "due_followup",
+              tracking_item: {
+                kind: "todo",
+                revision: 5,
+                tracking_item_id: targetA,
+              },
+            },
+          ],
+        };
+      })
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/action-home/tracking-items/{trackingItemId}/act",
+        ({ body, params }) => {
+          const payload = body as { expected_revision: number };
+          if (params.trackingItemId === targetA) {
+            postedRevsA.push(payload.expected_revision);
+            if (postedRevsA.length === 1) {
+              return new Promise((resolve) => {
+                resolveFirstPostA = resolve;
+              });
+            }
+          }
+          return { revision: payload.expected_revision + 1 };
+        },
+      );
+
+    const itemA: TeamHubNeedsYouTrackingItem = {
+      content: "Concurrent lock item A",
+      created_at: "2026-12-11T00:00:00Z",
+      due_at: "2026-12-12T10:00:00Z",
+      id: targetA,
+      kind: "todo",
+      overdue: true,
+      snoozed: false,
+      source_ref: "/library/wiki",
+      updated_at: "2026-12-12T10:00:00Z",
+    };
+
+    const queryClientA = makeQueryClient();
+    const renderA = () => (
+      <QueryClientProvider client={queryClientA}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <TrackingPopoverView
+              item={itemA}
+              itemKey={`tracking:${targetA}`}
+              nowMs={Date.parse("2026-12-12T12:00:00Z")}
+              onClose={vi.fn()}
+              onNavigate={vi.fn()}
+              presentInInbox
+              roomsById={new Map()}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    );
+
+    // 1. Mount A1 starts v5 POST /act (remains in flight)
+    const a1 = render(renderA());
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("activity-popover-tracking-complete"),
+      ).not.toBeDisabled(),
+    );
+    fireEvent.click(screen.getByTestId("activity-popover-tracking-complete"));
+    await waitFor(() => expect(resolveFirstPostA).toBeDefined());
+    expect(postedRevsA).toEqual([5]);
+
+    // 2. Unmount A1 and remount A2 WHILE first POST is STILL in flight ->
+    //    buttons MUST be disabled across mounts and clicks trigger zero duplicate POST/GET!
+    a1.unmount();
+    const callsBeforeRemount = actionHomeCallsA;
+    const a2 = render(renderA());
+    expect(
+      screen.getByTestId("activity-popover-tracking-complete"),
+    ).toBeDisabled();
+    expect(
+      screen.getByTestId("activity-popover-tracking-reschedule"),
+    ).toBeDisabled();
+    fireEvent.click(screen.getByTestId("activity-popover-tracking-complete"));
+    expect(postedRevsA).toEqual([5]);
+    expect(actionHomeCallsA).toBe(callsBeforeRemount);
+
+    // 3. First POST resolves 409, its refresh hits 503 -> lock releases, floor stays 5
+    feedStatusA = "503";
+    await act(async () => {
+      resolveFirstPostA?.(
+        Response.json(
+          { error: { code: "CONFLICT", message: "stale rev 5" } },
+          { status: 409 },
+        ),
+      );
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("activity-popover-tracking-complete"),
+      ).not.toBeDisabled(),
+    );
+    a2.unmount();
+
+    // 4. Mid-await pre-POST re-read: start action when revision is unknown (refresh awaits),
+    //    raise rejectedRevisionFloor to 5 WHILE awaiting, then refresh returns stale 5 ->
+    //    synchronous pre-POST check MUST abort with zero POST!
+    const targetB = "trk-r6-p12-b";
+    const postedRevsB: number[] = [];
+    let phaseB: "initial_503" | "pending_refresh" = "initial_503";
+    let resolveRefreshB: ((value: unknown) => void) | undefined;
+
+    const runtimeB = createTestTeamHubRuntime();
+    const tenantB = runtimeB.seed.tenant.id;
+    runtimeB.server
+      .on("GET", "/v0/tenants/{tenantId}/action-home", () => {
+        if (phaseB === "initial_503") {
+          return Response.json(
+            { error: { code: "UNAVAILABLE", message: "503" } },
+            { status: 503 },
+          );
+        }
+        return new Promise((resolve) => {
+          resolveRefreshB = resolve;
+        });
+      })
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/action-home/tracking-items/{trackingItemId}/act",
+        ({ body }) => {
+          const payload = body as { expected_revision: number };
+          postedRevsB.push(payload.expected_revision);
+          return { revision: payload.expected_revision + 1 };
+        },
+      );
+
+    const itemB: TeamHubNeedsYouTrackingItem = {
+      content: "Mid-await floor update item B",
+      created_at: "2026-12-11T00:00:00Z",
+      due_at: "2026-12-12T10:00:00Z",
+      id: targetB,
+      kind: "todo",
+      overdue: true,
+      snoozed: false,
+      source_ref: "/library/wiki",
+      updated_at: "2026-12-12T10:00:00Z",
+    };
+
+    const bView = render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtimeB}>
+          <MemoryRouter>
+            <TrackingPopoverView
+              item={itemB}
+              itemKey={`tracking:${targetB}`}
+              nowMs={Date.parse("2026-12-12T12:00:00Z")}
+              onClose={vi.fn()}
+              onNavigate={vi.fn()}
+              presentInInbox
+              roomsById={new Map()}
+              tenantId={tenantB}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("activity-popover-tracking-complete"),
+      ).not.toBeDisabled(),
+    );
+    phaseB = "pending_refresh";
+    fireEvent.click(screen.getByTestId("activity-popover-tracking-complete"));
+    await waitFor(() => expect(resolveRefreshB).toBeDefined());
+
+    // Simulate concurrent 409 updating rejectedRevisionFloor = 5 WHILE refresh awaits!
+    act(() => {
+      recordTrackingItemRejectedRevision(tenantB, targetB, 5);
+    });
+    await act(async () => {
+      resolveRefreshB?.({
+        counts: { due_followup: 1, total: 1 },
+        items: [
+          {
+            can_mute: false,
+            category: "tracking_todo",
+            created_at: "2026-12-12T08:00:00Z",
+            fact: "Mid-await floor update item B",
+            id: "ah-r6-b",
+            priority: "high",
+            source: "due_followup",
+            tracking_item: {
+              kind: "todo",
+              revision: 5,
+              tracking_item_id: targetB,
+            },
+          },
+        ],
+      });
+    });
+    expect(
+      await screen.findByTestId("activity-popover-tracking-error"),
+    ).toHaveTextContent(/Could not refresh/i);
+    expect(postedRevsB).toEqual([]);
+    bView.unmount();
+
+    // --- Part B: Mid-await 404 confirmedGone blocks late POST even if refresh resolves rev 7 ---
+    const targetC = "trk-r6-p12-c";
+    const postedRevsC: number[] = [];
+    let phaseC: "initial_503" | "pending_refresh" = "initial_503";
+    let resolveRefreshC: ((value: unknown) => void) | undefined;
+
+    const runtimeC = createTestTeamHubRuntime();
+    const tenantC = runtimeC.seed.tenant.id;
+    runtimeC.server
+      .on("GET", "/v0/tenants/{tenantId}/action-home", () => {
+        if (phaseC === "initial_503") {
+          return Response.json(
+            { error: { code: "UNAVAILABLE", message: "503" } },
+            { status: 503 },
+          );
+        }
+        return new Promise((resolve) => {
+          resolveRefreshC = resolve;
+        });
+      })
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/action-home/tracking-items/{trackingItemId}/act",
+        ({ body }) => {
+          const payload = body as { expected_revision: number };
+          postedRevsC.push(payload.expected_revision);
+          return { revision: payload.expected_revision + 1 };
+        },
+      );
+
+    const itemC: TeamHubNeedsYouTrackingItem = {
+      content: "Mid-await 404 gone item C",
+      created_at: "2026-12-11T00:00:00Z",
+      due_at: "2026-12-12T10:00:00Z",
+      id: targetC,
+      kind: "todo",
+      overdue: true,
+      snoozed: false,
+      source_ref: "/library/wiki",
+      updated_at: "2026-12-12T10:00:00Z",
+    };
+
+    render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtimeC}>
+          <MemoryRouter>
+            <TrackingPopoverView
+              item={itemC}
+              itemKey={`tracking:${targetC}`}
+              nowMs={Date.parse("2026-12-12T12:00:00Z")}
+              onClose={vi.fn()}
+              onNavigate={vi.fn()}
+              presentInInbox
+              roomsById={new Map()}
+              tenantId={tenantC}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("activity-popover-tracking-complete"),
+      ).not.toBeDisabled(),
+    );
+    phaseC = "pending_refresh";
+    fireEvent.click(screen.getByTestId("activity-popover-tracking-complete"));
+    await waitFor(() => expect(resolveRefreshC).toBeDefined());
+
+    // Simulate concurrent 404 marking confirmedGone WHILE refresh awaits!
+    act(() => {
+      markTrackingItemConfirmedGone(tenantC, targetC);
+    });
+    await act(async () => {
+      resolveRefreshC?.({
+        counts: { due_followup: 1, total: 1 },
+        items: [
+          {
+            can_mute: false,
+            category: "tracking_todo",
+            created_at: "2026-12-12T08:00:00Z",
+            fact: "Mid-await 404 gone item C",
+            id: "ah-r6-c",
+            priority: "high",
+            source: "due_followup",
+            tracking_item: {
+              kind: "todo",
+              revision: 7,
+              tracking_item_id: targetC,
+            },
+          },
+        ],
+      });
+    });
+    expect(
+      await screen.findByTestId("activity-popover-tracking-error"),
+    ).toHaveTextContent(/no longer open/i);
+    expect(postedRevsC).toEqual([]);
+    expect(
+      screen.getByTestId("activity-popover-tracking-complete"),
+    ).toBeDisabled();
   });
 });

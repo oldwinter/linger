@@ -39,8 +39,11 @@ export interface PendingSuggestionNoteRetry {
   readonly workItemId: string;
 }
 
+export type TrackingItemActionKind = "complete" | "reschedule";
+
 export interface TrackingItemGuardState {
   readonly confirmedGone: boolean;
+  readonly inFlightAction: TrackingItemActionKind | null;
   readonly rejectedRevisionFloor: number | null;
 }
 
@@ -56,6 +59,7 @@ const DEFAULT_DRAFT: ActivityPopoverDraft = {
 
 const DEFAULT_TRACKING_GUARD: TrackingItemGuardState = {
   confirmedGone: false,
+  inFlightAction: null,
   rejectedRevisionFloor: null,
 };
 
@@ -346,6 +350,52 @@ export function getTrackingItemGuardState(
     trackingItemGuards.get(trackingGuardKey(tenantId, trackingItemId)) ??
     DEFAULT_TRACKING_GUARD
   );
+}
+
+/**
+ * Acquires a cross-mount in-flight action lock for `(tenantId, trackingItemId)`.
+ * Returns `false` if the item is already confirmed gone or another action for
+ * the same item is already in flight across any mount, preventing concurrent
+ * re-entry and duplicate `GET [20, 50]` / `POST /act` requests.
+ */
+export function beginTrackingItemAction(
+  tenantId: string,
+  trackingItemId: string,
+  action: TrackingItemActionKind,
+): boolean {
+  const key = trackingGuardKey(tenantId, trackingItemId);
+  const current = trackingItemGuards.get(key) ?? DEFAULT_TRACKING_GUARD;
+  if (current.confirmedGone || current.inFlightAction !== null) {
+    return false;
+  }
+  trackingItemGuards.set(key, {
+    ...current,
+    inFlightAction: action,
+  });
+  emit();
+  return true;
+}
+
+/**
+ * Releases the cross-mount in-flight action lock for `(tenantId, trackingItemId)`
+ * while preserving `confirmedGone` and the monotonic `rejectedRevisionFloor`.
+ */
+export function endTrackingItemAction(
+  tenantId: string,
+  trackingItemId: string,
+): void {
+  const key = trackingGuardKey(tenantId, trackingItemId);
+  const current = trackingItemGuards.get(key);
+  if (!current || current.inFlightAction === null) return;
+  if (!current.confirmedGone && current.rejectedRevisionFloor === null) {
+    trackingItemGuards.delete(key);
+  } else {
+    trackingItemGuards.set(key, {
+      ...current,
+      inFlightAction: null,
+    });
+  }
+  emit();
 }
 
 /**
