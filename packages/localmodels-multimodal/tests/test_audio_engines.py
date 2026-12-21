@@ -12,6 +12,7 @@ import struct
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -499,6 +500,46 @@ class LoopbackAudioServerTests(unittest.TestCase):
         self.assertIsNone(sherpa_b._asr_recognizer)
         self.assertIsNotNone(sherpa_b._tts_engine)
         self.assertEqual(sherpa_b.health()["loaded_models"], [MODEL_ID_KOKORO_V11])
+
+    def test_sherpa_stream_17_chunks_slow_consumer_delivers_eof_without_deadlock(self) -> None:
+        class _FakeGeneratedAudio:
+            samples = [0.1, -0.1]
+
+        class _FakeKokoro17Chunks:
+            sample_rate = 24000
+
+            def generate(self, text: str, sid: int = 0, speed: float = 1.0, callback: Any = None) -> Any:
+                _ = (text, sid, speed)
+                assert callback is not None
+                for idx in range(17):
+                    keep_going = callback([0.05 * ((idx % 5) + 1), -0.05], float(idx + 1) / 17.0)
+                    if keep_going == 0:
+                        break
+                return _FakeGeneratedAudio()
+
+        sherpa_b = SherpaAudioBackend(use_gpu=False)
+        sherpa_b._ensure_kokoro = lambda: (_FakeKokoro17Chunks(), "cpu", "")  # type: ignore[method-assign]
+
+        received: List[bytes] = []
+        errors: List[BaseException] = []
+
+        def _consume() -> None:
+            try:
+                for idx, (_meta, pcm) in enumerate(
+                    sherpa_b.synthesize_stream(text="backpressure eof test", model=MODEL_ID_KOKORO_V11)
+                ):
+                    received.append(pcm)
+                    if idx == 0:
+                        time.sleep(0.4)
+            except BaseException as exc:
+                errors.append(exc)
+
+        consumer = threading.Thread(target=_consume, daemon=True)
+        consumer.start()
+        consumer.join(timeout=5.0)
+        self.assertFalse(consumer.is_alive(), "synthesize_stream deadlocked after bounded queue filled")
+        self.assertEqual(errors, [])
+        self.assertEqual(len(received), 17)
 
     def test_worker_modules_import_cleanly_in_fresh_subprocess(self) -> None:
         import subprocess

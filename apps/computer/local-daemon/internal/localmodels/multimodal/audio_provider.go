@@ -308,6 +308,7 @@ type managedAudioWorker struct {
 	stale           bool
 	effectiveDevice string
 	loadedModels    map[string]bool
+	lastModelID     string
 	inFlightTotal   int
 	inFlightByModel map[string]int
 	cmd             *exec.Cmd
@@ -407,6 +408,8 @@ type AudioProvider struct {
 	closed        bool
 	cfg           AudioVoiceConfig
 	hwAccelGen    uint64
+	hwAccelKnown  bool
+	hwAccelVal    bool
 	downloadGen   uint64
 	workers       map[string]*managedAudioWorker
 	downloads     map[string]*audioDownloadTracker
@@ -568,12 +571,15 @@ func (p *AudioProvider) isModelSupportedOnHost(entry audioModelCatalogEntry) boo
 	}
 }
 
-func (p *AudioProvider) effectiveHardwareAccelEnabled() bool {
+func (p *AudioProvider) readHardwareAccelLocked() (bool, uint64) {
 	if p == nil {
-		return true
+		return true, 0
+	}
+	if p.hwAccelKnown {
+		return p.hwAccelVal, p.hwAccelGen
 	}
 	accel := GetHardwareAccel(p.stateDir)
-	return accel.Enabled
+	return accel.Enabled, p.hwAccelGen
 }
 
 func (p *AudioProvider) residentMLXMemoryBytes() (string, uint64) {
@@ -583,7 +589,7 @@ func (p *AudioProvider) residentMLXMemoryBytes() (string, uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	w := p.workers[EngineMLXAudio]
-	if w == nil || !w.alive() || len(w.loadedModels) == 0 {
+	if w == nil || !w.alive() {
 		return "", 0
 	}
 	var maxBytes uint64
@@ -597,8 +603,26 @@ func (p *AudioProvider) residentMLXMemoryBytes() (string, uint64) {
 			topModel = id
 		}
 	}
+	for id, count := range w.inFlightByModel {
+		if count <= 0 {
+			continue
+		}
+		if entry, ok := lookupAudioCatalog(id); ok && entry.RamEstimateBytes >= maxBytes {
+			maxBytes = entry.RamEstimateBytes
+			topModel = id
+		}
+	}
+	// Conservative floor: as long as the MLX Audio worker subprocess is alive,
+	// never report 0 bytes (even after an interrupted switch or partial unload),
+	// so MemoryArbiter always sees and evicts it before an exclusive video lease.
 	if maxBytes == 0 {
-		return "", 0
+		if entry, ok := lookupAudioCatalog(w.lastModelID); ok {
+			return entry.ID, entry.RamEstimateBytes
+		}
+		if entry, ok := lookupAudioCatalog(ModelIDQwen3ASR8Bit); ok {
+			return EngineMLXAudio, entry.RamEstimateBytes
+		}
+		return EngineMLXAudio, 2 << 30
 	}
 	return topModel, maxBytes
 }
@@ -620,6 +644,8 @@ func (p *AudioProvider) ReloadHardwareAccel(enabled bool) {
 	}
 	p.mu.Lock()
 	p.hwAccelGen++
+	p.hwAccelKnown = true
+	p.hwAccelVal = enabled
 	val := enabled
 	p.cfg.UseGPU = &val
 	p.lastSpeechDev = ""
@@ -714,11 +740,20 @@ func (p *AudioProvider) loadConfig() {
 	if json.Unmarshal(raw, &loaded) != nil {
 		return
 	}
-	if loaded.SpeechModelID != "" && !IsAudioSpeechModelID(loaded.SpeechModelID) {
-		loaded.SpeechModelID = ""
+	pruned := false
+	if loaded.SpeechModelID != "" {
+		entry, ok := lookupAudioCatalog(loaded.SpeechModelID)
+		if !ok || entry.Role != "asr" || p.preflightReady(entry) != nil {
+			loaded.SpeechModelID = ""
+			pruned = true
+		}
 	}
-	if loaded.TtsModelID != "" && !IsAudioTtsModelID(loaded.TtsModelID) {
-		loaded.TtsModelID = ""
+	if loaded.TtsModelID != "" {
+		entry, ok := lookupAudioCatalog(loaded.TtsModelID)
+		if !ok || entry.Role != "tts" || p.preflightReady(entry) != nil {
+			loaded.TtsModelID = ""
+			pruned = true
+		}
 	}
 	if loaded.SpeechLanguage == "" {
 		loaded.SpeechLanguage = "auto"
@@ -736,6 +771,9 @@ func (p *AudioProvider) loadConfig() {
 		loaded.TtsKeepLoadedSecs = 600
 	}
 	p.cfg = loaded
+	if pruned {
+		p.saveConfigLocked()
+	}
 }
 
 func (p *AudioProvider) saveConfigLocked() {
@@ -789,25 +827,67 @@ type audioDownloadView struct {
 	errMsg  string
 }
 
-func mapManagedStateToSpeechState(ms ManagedModelStatus, dl audioDownloadView, workerLoaded bool) string {
+func deriveAudioModelSnapshotState(
+	ms ManagedModelStatus,
+	eng ManagedEngineStatus,
+	hasEngine bool,
+	dl audioDownloadView,
+	workerLoaded bool,
+) (string, *wire.LocalSpeechError) {
 	if dl.active {
-		return "downloading"
+		return "downloading", nil
 	}
 	if dl.failed {
-		return "failed"
+		if dl.errCode != "" {
+			return "failed", &wire.LocalSpeechError{Code: dl.errCode, Message: dl.errMsg}
+		}
+		return "failed", &wire.LocalSpeechError{Code: "DOWNLOAD_FAILED", Message: dl.errMsg}
 	}
 	switch ms.State {
-	case "downloading":
-		return "downloading"
+	case "downloading", "removing":
+		return "downloading", nil
 	case "installed":
-		if workerLoaded {
-			return "loaded"
+		if hasEngine && !eng.Installed {
+			if eng.State == "installing" {
+				return "downloading", nil
+			}
+			if eng.State == "failed" || (eng.Error != nil && eng.Error.Code != "") {
+				if eng.Error != nil && eng.Error.Code != "" {
+					return "failed", &wire.LocalSpeechError{
+						Code:    normalizeSpeechRefusalCode(eng.Error.Code),
+						Message: eng.Error.Message,
+					}
+				}
+				return "failed", &wire.LocalSpeechError{
+					Code:    "TOOL_FAILED",
+					Message: fmt.Sprintf("Voice engine %s installation failed.", eng.ID),
+				}
+			}
+			return "failed", &wire.LocalSpeechError{
+				Code:    "TOOL_NOT_INSTALLED",
+				Message: fmt.Sprintf("Voice engine %s is not installed locally.", eng.ID),
+			}
 		}
-		return "idle"
+		if workerLoaded {
+			return "loaded", nil
+		}
+		return "idle", nil
 	case "failed":
-		return "failed"
+		if ms.Error != nil && ms.Error.Code != "" {
+			return "failed", &wire.LocalSpeechError{
+				Code:    normalizeSpeechRefusalCode(ms.Error.Code),
+				Message: ms.Error.Message,
+			}
+		}
+		return "failed", &wire.LocalSpeechError{Code: "DOWNLOAD_FAILED", Message: fmt.Sprintf("Failed to download %s.", ms.ID)}
 	default:
-		return "absent"
+		if ms.Error != nil && ms.Error.Code != "" {
+			return "absent", &wire.LocalSpeechError{
+				Code:    normalizeSpeechRefusalCode(ms.Error.Code),
+				Message: ms.Error.Message,
+			}
+		}
+		return "absent", nil
 	}
 }
 
@@ -863,7 +943,7 @@ func (p *AudioProvider) MergeSpeechSnapshot(ctx context.Context, base wire.Local
 	activeCfgID := p.cfg.SpeechModelID
 	lang := p.cfg.SpeechLanguage
 	keepSecs := p.cfg.SpeechKeepLoadedSecs
-	useGPU := p.effectiveHardwareAccelEnabled()
+	useGPU, _ := p.readHardwareAccelLocked()
 	dlViews := make(map[string]audioDownloadView, len(p.downloads))
 	for k, tr := range p.downloads {
 		if tr != nil {
@@ -920,13 +1000,13 @@ func (p *AudioProvider) MergeSpeechSnapshot(ctx context.Context, base wire.Local
 			continue
 		}
 		ms := modelsByID[entry.ID]
-		engStatus := enginesByID[entry.Engine]
+		engStatus, hasEngine := enginesByID[entry.Engine]
 		dl := dlViews[entry.ID]
-		if !dl.active && engStatus.State == "installing" && ms.State == "downloading" {
+		if !dl.active && hasEngine && engStatus.State == "installing" && (ms.State == "downloading" || ms.State == "installed") {
 			dl.active = true
 		}
 		workerLoaded := loadedModels[entry.ID]
-		state := mapManagedStateToSpeechState(ms, dl, workerLoaded)
+		state, rowErr := deriveAudioModelSnapshotState(ms, engStatus, hasEngine, dl, workerLoaded)
 		diskBytes := entry.DiskSizeBytes
 		if ms.Installed && ms.DiskBytes > 0 {
 			diskBytes = uint64(ms.DiskBytes)
@@ -957,11 +1037,7 @@ func (p *AudioProvider) MergeSpeechSnapshot(ctx context.Context, base wire.Local
 			State:             state,
 			Active:            active,
 			Download:          buildWireDownloadProgress(ms.Job),
-		}
-		if dl.failed && dl.errCode != "" {
-			row.Error = &wire.LocalSpeechError{Code: dl.errCode, Message: dl.errMsg}
-		} else if ms.Error != nil && ms.Error.Code != "" {
-			row.Error = &wire.LocalSpeechError{Code: ms.Error.Code, Message: ms.Error.Message}
+			Error:             rowErr,
 		}
 		merged = append(merged, row)
 	}
@@ -1045,7 +1121,7 @@ func (p *AudioProvider) MergeTtsSnapshot(ctx context.Context, base wire.LocalTts
 	speed := p.cfg.TtsSpeed
 	lang := p.cfg.TtsLanguage
 	keepSecs := p.cfg.TtsKeepLoadedSecs
-	useGPU := p.effectiveHardwareAccelEnabled()
+	useGPU, _ := p.readHardwareAccelLocked()
 	dlViews := make(map[string]audioDownloadView, len(p.downloads))
 	for k, tr := range p.downloads {
 		if tr != nil {
@@ -1102,13 +1178,13 @@ func (p *AudioProvider) MergeTtsSnapshot(ctx context.Context, base wire.LocalTts
 			continue
 		}
 		ms := modelsByID[entry.ID]
-		engStatus := enginesByID[entry.Engine]
+		engStatus, hasEngine := enginesByID[entry.Engine]
 		dl := dlViews[entry.ID]
-		if !dl.active && engStatus.State == "installing" && ms.State == "downloading" {
+		if !dl.active && hasEngine && engStatus.State == "installing" && (ms.State == "downloading" || ms.State == "installed") {
 			dl.active = true
 		}
 		workerLoaded := loadedModels[entry.ID]
-		state := mapManagedStateToSpeechState(ms, dl, workerLoaded)
+		state, rowErr := deriveAudioModelSnapshotState(ms, engStatus, hasEngine, dl, workerLoaded)
 		diskBytes := entry.DiskSizeBytes
 		if ms.Installed && ms.DiskBytes > 0 {
 			diskBytes = uint64(ms.DiskBytes)
@@ -1146,11 +1222,7 @@ func (p *AudioProvider) MergeTtsSnapshot(ctx context.Context, base wire.LocalTts
 			State:             state,
 			Active:            active,
 			Download:          buildWireDownloadProgress(ms.Job),
-		}
-		if dl.failed && dl.errCode != "" {
-			row.Error = &wire.LocalSpeechError{Code: dl.errCode, Message: dl.errMsg}
-		} else if ms.Error != nil && ms.Error.Code != "" {
-			row.Error = &wire.LocalSpeechError{Code: ms.Error.Code, Message: ms.Error.Message}
+			Error:             rowErr,
 		}
 		merged = append(merged, row)
 	}
@@ -1301,11 +1373,8 @@ func (p *AudioProvider) ActSpeech(ctx context.Context, action localmodels.Speech
 			if !ok || entry.Role != "asr" {
 				return &wire.LocalSpeechActionRefusal{Code: "MODEL_UNKNOWN"}, true
 			}
-			if !p.isModelSupportedOnHost(entry) {
-				return &wire.LocalSpeechActionRefusal{
-					Code:   "PLATFORM_UNSUPPORTED",
-					Detail: entry.PlatformHint,
-				}, true
+			if preErr := p.preflightReady(entry); preErr != nil {
+				return mapManagerErrToSpeechRefusal(preErr), true
 			}
 		}
 		p.mu.Lock()
@@ -1439,11 +1508,8 @@ func (p *AudioProvider) ActTts(ctx context.Context, action localmodels.TtsAction
 			if !ok || entry.Role != "tts" {
 				return &wire.LocalTtsActionRefusal{Code: "MODEL_UNKNOWN"}, true
 			}
-			if !p.isModelSupportedOnHost(entry) {
-				return &wire.LocalTtsActionRefusal{
-					Code:   "PLATFORM_UNSUPPORTED",
-					Detail: entry.PlatformHint,
-				}, true
+			if preErr := p.preflightReady(entry); preErr != nil {
+				return mapManagerErrToTtsRefusal(preErr), true
 			}
 			if action.Voice != "" && !isVoiceValidForEntry(entry, action.Voice) {
 				return &wire.LocalTtsActionRefusal{
@@ -1724,23 +1790,32 @@ func (p *AudioProvider) startModelDownloadWithEngine(ctx context.Context, entry 
 	return nil
 }
 
+func isCancelAlreadySettledErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var actErr *ManagerActionError
+	if errors.As(err, &actErr) {
+		code := strings.ToUpper(strings.TrimSpace(actErr.Code))
+		return code == "INVALID_STATE" || code == "JOB_NOT_FOUND" || code == "NOT_RUNNING"
+	}
+	return false
+}
+
 func (p *AudioProvider) cancelModelDownloadWithEngine(ctx context.Context, entry audioModelCatalogEntry) error {
 	p.mu.Lock()
 	tr := p.downloads[entry.ID]
-	var prevCancel context.CancelFunc
 	hadTracker := tr != nil && tr.active
-	engineStarted := tr != nil && tr.engineStarted
+	var trackerGen uint64
+	var engineStarted bool
 	if tr != nil {
-		prevCancel = tr.cancel
-		tr.active = false
-		tr.cancel = nil
+		trackerGen = tr.gen
+		engineStarted = tr.engineStarted
 	}
 	otherUsingEngine := p.hasOtherActiveDownloadOnEngineLocked(entry.Engine, entry.ID)
 	p.mu.Unlock()
 
-	if prevCancel != nil {
-		prevCancel()
-	}
+	shouldCancelEngine := hadTracker && engineStarted && !otherUsingEngine
 
 	_, modelCancelErr := p.manager.Act(ctx, ManagerActionRequest{
 		TargetType: "model",
@@ -1749,32 +1824,52 @@ func (p *AudioProvider) cancelModelDownloadWithEngine(ctx context.Context, entry
 	})
 
 	var engineCancelErr error
-	engineCancelled := false
-	if hadTracker && engineStarted && !otherUsingEngine {
-		if _, err := p.manager.Act(ctx, ManagerActionRequest{
+	if shouldCancelEngine {
+		_, engineCancelErr = p.manager.Act(ctx, ManagerActionRequest{
 			TargetType: "engine",
 			TargetID:   entry.Engine,
 			Action:     "cancel",
-		}); err == nil {
-			engineCancelled = true
-		} else {
-			engineCancelErr = err
+		})
+	}
+
+	modelFailedUnexpected := modelCancelErr != nil && !isCancelAlreadySettledErr(modelCancelErr)
+	engineFailedUnexpected := shouldCancelEngine && engineCancelErr != nil && !isCancelAlreadySettledErr(engineCancelErr)
+	modelSucceeded := modelCancelErr == nil
+	engineSucceeded := shouldCancelEngine && engineCancelErr == nil
+
+	if modelFailedUnexpected || engineFailedUnexpected {
+		// Keep the tracker and poller alive for the side that failed to cancel so
+		// progress/failure notifications are never dropped.
+		if engineSucceeded && modelFailedUnexpected {
+			p.mu.Lock()
+			if cur := p.downloads[entry.ID]; cur != nil && cur.gen == trackerGen {
+				cur.engineStarted = false
+			}
+			p.mu.Unlock()
 		}
-	}
-
-	p.mu.Lock()
-	if cur := p.downloads[entry.ID]; cur != nil && !cur.active {
-		delete(p.downloads, entry.ID)
-	}
-	p.mu.Unlock()
-
-	if modelCancelErr != nil && !engineCancelled {
-		if engineCancelErr != nil && !hadTracker {
+		if modelFailedUnexpected {
 			return modelCancelErr
 		}
-		return modelCancelErr
+		return engineCancelErr
 	}
-	return nil
+
+	if modelSucceeded || engineSucceeded {
+		var prevCancel context.CancelFunc
+		p.mu.Lock()
+		if cur := p.downloads[entry.ID]; cur != nil && (!hadTracker || cur.gen == trackerGen) {
+			prevCancel = cur.cancel
+			cur.active = false
+			cur.cancel = nil
+			delete(p.downloads, entry.ID)
+		}
+		p.mu.Unlock()
+		if prevCancel != nil {
+			prevCancel()
+		}
+		return nil
+	}
+
+	return modelCancelErr
 }
 
 func (p *AudioProvider) startProgressPoll(modelID, engineID string, gen uint64, isSpeech bool) {
@@ -1961,6 +2056,80 @@ func requiredAudioModelFiles(modelID string) []string {
 	}
 }
 
+func isMLXWeightFilename(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasSuffix(lower, ".safetensors") || strings.HasSuffix(lower, ".npz")
+}
+
+// hasRootLevelMLXWeights ensures MLX checkpoints have at least one non-empty
+// root-level main weight file (*.safetensors / *.npz directly under modelDir)
+// rather than accepting a half-populated directory that only has a nested
+// speech_tokenizer/model.safetensors file. If model.safetensors.index.json is
+// present, every referenced shard must also exist and be non-empty.
+func hasRootLevelMLXWeights(modelDir string) bool {
+	entries, err := os.ReadDir(modelDir)
+	if err != nil {
+		return false
+	}
+	foundRootWeight := false
+	for _, d := range entries {
+		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		if !isMLXWeightFilename(d.Name()) {
+			continue
+		}
+		full := filepath.Join(modelDir, d.Name())
+		if ensureNoSymlinkPath(modelDir, full) != nil {
+			return false
+		}
+		info, lErr := os.Lstat(full)
+		if lErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 {
+			continue
+		}
+		foundRootWeight = true
+		break
+	}
+	if !foundRootWeight {
+		return false
+	}
+	indexPath := filepath.Join(modelDir, "model.safetensors.index.json")
+	if idxInfo, idxErr := os.Lstat(indexPath); idxErr == nil {
+		if idxInfo.Mode()&os.ModeSymlink != 0 || !idxInfo.Mode().IsRegular() || idxInfo.Size() <= 0 || idxInfo.Size() > 4<<20 {
+			return false
+		}
+		raw, rErr := os.ReadFile(indexPath)
+		if rErr != nil {
+			return false
+		}
+		var idx struct {
+			WeightMap map[string]string `json:"weight_map"`
+		}
+		if json.Unmarshal(raw, &idx) != nil || len(idx.WeightMap) == 0 {
+			return false
+		}
+		seen := make(map[string]struct{}, 8)
+		for _, rel := range idx.WeightMap {
+			if _, dup := seen[rel]; dup {
+				continue
+			}
+			seen[rel] = struct{}{}
+			if !isSafeRelModelPath(rel) {
+				return false
+			}
+			shardPath := filepath.Join(modelDir, filepath.FromSlash(rel))
+			if ensureNoSymlinkPath(modelDir, shardPath) != nil {
+				return false
+			}
+			sInfo, sErr := os.Lstat(shardPath)
+			if sErr != nil || sInfo.Mode()&os.ModeSymlink != 0 || !sInfo.Mode().IsRegular() || sInfo.Size() <= 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // verifyAudioModelDir checks that entry's managed weights directory passes
 // verifyLocalModelWeightsDir (non-symlink tree, valid manifest if present, no
 // .part files, non-empty weight file) and contains every required file.
@@ -1982,6 +2151,9 @@ func (p *AudioProvider) verifyAudioModelDir(entry audioModelCatalogEntry) bool {
 		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 {
 			return false
 		}
+	}
+	if entry.Engine == EngineMLXAudio && !hasRootLevelMLXWeights(modelDir) {
+		return false
 	}
 	return true
 }
@@ -2015,24 +2187,44 @@ func (p *AudioProvider) modelInstallDir(entry audioModelCatalogEntry) string {
 	return filepath.Join(p.manager.BaseDirectory(), "multimodal", entry.Engine, entry.DirName)
 }
 
-func (p *AudioProvider) effectiveIdleSecondsLocked(engine string) int64 {
-	idle := p.idleSeconds
-	switch engine {
-	case EngineSherpaONNX, EngineMLXAudio:
-		if p.cfg.SpeechKeepLoadedSecs > 0 || p.cfg.TtsKeepLoadedSecs > 0 {
-			best := p.cfg.SpeechKeepLoadedSecs
-			if p.cfg.TtsKeepLoadedSecs > best {
-				best = p.cfg.TtsKeepLoadedSecs
-			}
-			if best > 0 && p.idleSeconds == audioDefaultIdleSeconds {
-				idle = best
-			}
+func (p *AudioProvider) effectiveIdleSecondsLocked(entry audioModelCatalogEntry) int64 {
+	if p.idleSeconds != audioDefaultIdleSeconds {
+		if p.idleSeconds > 0 {
+			return p.idleSeconds
+		}
+		return audioDefaultIdleSeconds
+	}
+	asrConfiguredOnEngine := false
+	if p.cfg.SpeechModelID != "" {
+		if spEntry, ok := lookupAudioCatalog(p.cfg.SpeechModelID); ok && spEntry.Engine == entry.Engine {
+			asrConfiguredOnEngine = true
 		}
 	}
-	if idle <= 0 {
-		idle = audioDefaultIdleSeconds
+	ttsConfiguredOnEngine := false
+	if p.cfg.TtsModelID != "" {
+		if ttsEntry, ok := lookupAudioCatalog(p.cfg.TtsModelID); ok && ttsEntry.Engine == entry.Engine {
+			ttsConfiguredOnEngine = true
+		}
 	}
-	return idle
+	var chosen int64
+	switch entry.Role {
+	case "tts":
+		chosen = p.cfg.TtsKeepLoadedSecs
+		if asrConfiguredOnEngine && p.cfg.SpeechKeepLoadedSecs > chosen {
+			chosen = p.cfg.SpeechKeepLoadedSecs
+		}
+	case "asr":
+		chosen = p.cfg.SpeechKeepLoadedSecs
+		if ttsConfiguredOnEngine && p.cfg.TtsKeepLoadedSecs > chosen {
+			chosen = p.cfg.TtsKeepLoadedSecs
+		}
+	default:
+		chosen = p.idleSeconds
+	}
+	if chosen <= 0 {
+		chosen = audioDefaultIdleSeconds
+	}
+	return chosen
 }
 
 func (p *AudioProvider) writeWorkerTokenFile(engine string) (token, tokenPath string, err error) {
@@ -2084,11 +2276,93 @@ func (p *AudioProvider) beginWorkerUse(w *managedAudioWorker, modelID string) {
 		w.inFlightByModel = make(map[string]int)
 	}
 	w.inFlightByModel[modelID]++
+	if strings.TrimSpace(modelID) != "" {
+		w.lastModelID = modelID
+	}
 	p.mu.Unlock()
+}
+
+func (p *AudioProvider) queryWorkerHealthActiveModel(w *managedAudioWorker) (activeModel string, ok bool) {
+	if p == nil || w == nil || !w.alive() || strings.TrimSpace(w.baseURL) == "" {
+		return "", false
+	}
+	healthCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(healthCtx, http.MethodGet, w.baseURL+"/health", nil)
+	if err != nil {
+		return "", false
+	}
+	req.Header.Set("Authorization", "Bearer "+w.bearerToken)
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return "", false
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return "", false
+	}
+	var payload map[string]json.RawMessage
+	if json.Unmarshal(raw, &payload) != nil {
+		return "", false
+	}
+	activeRaw, hasKey := payload["active_model"]
+	if !hasKey {
+		return "", false
+	}
+	var parsed string
+	if json.Unmarshal(activeRaw, &parsed) != nil {
+		return "", false
+	}
+	return strings.TrimSpace(parsed), true
+}
+
+// reconcileMLXWorkerAfterAbort reconciles tracked MLX residency with the live
+// worker after an interrupted or failed request so MemoryArbiter never misses
+// a still-resident MLX model on a subsequent exclusive video lease.
+func (p *AudioProvider) reconcileMLXWorkerAfterAbort(w *managedAudioWorker, modelID string) {
+	if p == nil || w == nil {
+		return
+	}
+	activeModel, ok := p.queryWorkerHealthActiveModel(w)
+	var stopEmpty *managedAudioWorker
+	p.mu.Lock()
+	if p.workers[EngineMLXAudio] == w && w.alive() {
+		if ok {
+			if activeModel != "" {
+				w.loadedModels = map[string]bool{activeModel: true}
+				w.lastModelID = activeModel
+			} else {
+				w.loadedModels = make(map[string]bool)
+				if w.inFlightTotal == 0 {
+					delete(p.workers, EngineMLXAudio)
+					stopEmpty = w
+				}
+			}
+		} else {
+			// Worker /health unreachable or omitted active_model: conservatively
+			// retain residency for modelID while the MLX process stays alive.
+			if len(w.loadedModels) == 0 && strings.TrimSpace(modelID) != "" {
+				w.markModelLoaded(modelID)
+			}
+			if strings.TrimSpace(modelID) != "" {
+				w.lastModelID = modelID
+			}
+		}
+	}
+	p.mu.Unlock()
+	if stopEmpty != nil {
+		stopEmpty.stop()
+	}
 }
 
 func (p *AudioProvider) endWorkerUse(w *managedAudioWorker, modelID string, opSucceeded *bool, freshlySpawned bool) {
 	var toStop *managedAudioWorker
+	needsMLXReconcile := false
 	p.mu.Lock()
 	if w.inFlightTotal > 0 {
 		w.inFlightTotal--
@@ -2107,10 +2381,19 @@ func (p *AudioProvider) endWorkerUse(w *managedAudioWorker, modelID string, opSu
 			delete(p.workers, w.engine)
 		}
 		toStop = w
+	} else if opSucceeded != nil && !*opSucceeded && w.engine == EngineMLXAudio && w.alive() {
+		if strings.TrimSpace(modelID) != "" {
+			w.lastModelID = modelID
+		}
+		needsMLXReconcile = true
 	}
 	p.mu.Unlock()
 	if toStop != nil {
 		toStop.stop()
+		return
+	}
+	if needsMLXReconcile {
+		p.reconcileMLXWorkerAfterAbort(w, modelID)
 	}
 }
 
@@ -2124,18 +2407,16 @@ func (p *AudioProvider) ensureWorker(ctx context.Context, entry audioModelCatalo
 	defer startMu.Unlock()
 
 	for attempt := 0; attempt < 3; attempt++ {
-		useGPU := p.effectiveHardwareAccelEnabled()
-		if entry.Engine == EngineMLXAudio {
-			useGPU = true
-		}
-
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
 			return nil, false, &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Audio provider is closed."}
 		}
-		startGen := p.hwAccelGen
-		idleSecs := p.effectiveIdleSecondsLocked(entry.Engine)
+		useGPU, startGen := p.readHardwareAccelLocked()
+		if entry.Engine == EngineMLXAudio {
+			useGPU = true
+		}
+		idleSecs := p.effectiveIdleSecondsLocked(entry)
 		var staleToStop *managedAudioWorker
 		if existing := p.workers[entry.Engine]; existing != nil && existing.alive() && !existing.stale {
 			if entry.Engine != EngineSherpaONNX || (existing.hwAccelGen == startGen && existing.useGPU == useGPU) {

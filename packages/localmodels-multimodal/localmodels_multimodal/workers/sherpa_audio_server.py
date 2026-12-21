@@ -423,10 +423,7 @@ class SherpaAudioBackend:
             except Exception as exc:
                 _put_or_stop((exc, b""))
             finally:
-                try:
-                    chunk_queue.put(None, timeout=0.2)
-                except queue.Full:
-                    pass
+                _put_or_stop(None)
 
         worker = threading.Thread(target=_producer, name="sherpa-tts-stream", daemon=True)
         worker.start()

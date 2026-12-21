@@ -186,8 +186,15 @@ func TestAudioProviderAirgapBlocksDownloadAndInferenceUsesLoopbackAuthAndArbiter
 	})
 	defer arbiter.Close()
 
+	baseDir := t.TempDir()
+	toolsDir := t.TempDir()
+	seedInstalledAudioModelForTest(t, baseDir, toolsDir, ModelIDFunASRNano)
+	seedInstalledAudioModelForTest(t, baseDir, toolsDir, ModelIDKokoroV11)
+
 	prov, err := NewAudioProvider(AudioProviderConfig{
 		StateDirectory: stateDir,
+		BaseDirectory:  baseDir,
+		ToolsDirectory: toolsDir,
 		Arbiter:        arbiter,
 		HostGOOS:       "darwin",
 		HostGOARCH:     "arm64",
@@ -296,7 +303,13 @@ func TestAudioProviderAirgapBlocksDownloadAndInferenceUsesLoopbackAuthAndArbiter
 		Voice: "lx_kokoro_zm_009",
 	}, time.Now().Add(5*time.Second))
 
-	prov2, err := NewAudioProvider(AudioProviderConfig{StateDirectory: stateDir})
+	prov2, err := NewAudioProvider(AudioProviderConfig{
+		StateDirectory: stateDir,
+		BaseDirectory:  baseDir,
+		ToolsDirectory: toolsDir,
+		HostGOOS:       "darwin",
+		HostGOARCH:     "arm64",
+	})
 	if err != nil {
 		t.Fatalf("NewAudioProvider reload: %v", err)
 	}
@@ -326,6 +339,43 @@ func makeExecutableTestFile(t *testing.T, path string) {
 	}
 	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
 		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func seedInstalledAudioModelForTest(t *testing.T, baseDir, toolsDir, modelID string) {
+	t.Helper()
+	entry, ok := lookupAudioCatalog(modelID)
+	if !ok {
+		t.Fatalf("unknown test model %s", modelID)
+	}
+	binSub := "bin"
+	pyName := "python"
+	if runtime.GOOS == "windows" {
+		binSub = "Scripts"
+		pyName = "python.exe"
+	}
+	makeExecutableTestFile(t, filepath.Join(toolsDir, "multimodal", entry.Engine, "venv", binSub, pyName))
+	for _, exe := range audioEngineExecutables(entry.Engine) {
+		name := exe
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		makeExecutableTestFile(t, filepath.Join(toolsDir, "multimodal", entry.Engine, "venv", binSub, name))
+	}
+	modelDir := filepath.Join(baseDir, "multimodal", entry.Engine, entry.DirName)
+	for _, rel := range requiredAudioModelFiles(modelID) {
+		full := filepath.Join(modelDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("stub-weight-data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if entry.Engine == EngineMLXAudio {
+		if err := os.WriteFile(filepath.Join(modelDir, "model.safetensors"), []byte("root-mlx-weights"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -1083,5 +1133,539 @@ func TestP2_PlatformConsistencyDefaultsAndAirgapLedger(t *testing.T) {
 	afterBlocked := countAirgapModelBlocks()
 	if afterBlocked <= beforeBlocked {
 		t.Fatalf("expected airgap.RecordBlocked to record blocked_by_airgap model event: before=%d after=%d", beforeBlocked, afterBlocked)
+	}
+}
+
+func TestRound2_P1_1_PartialMLXSubdirWeightsAndEmptyConfigureRejected(t *testing.T) {
+	// Subtest A: MLX engine ready + half-populated TTS dir containing only config.json
+	// and speech_tokenizer/model.safetensors (missing root-level main weights) must
+	// fail preflight BEFORE MemoryArbiter (0 LLM evictions, 0 workers spawned).
+	stateDir := t.TempDir()
+	baseDir := t.TempDir()
+	toolsDir := t.TempDir()
+
+	binSub := "bin"
+	pyName := "python"
+	exeName := "mlx_audio.tts.generate"
+	if runtime.GOOS == "windows" {
+		binSub = "Scripts"
+		pyName = "python.exe"
+		exeName = "mlx_audio.tts.generate.exe"
+	}
+	makeExecutableTestFile(t, filepath.Join(toolsDir, "multimodal", EngineMLXAudio, "venv", binSub, pyName))
+	makeExecutableTestFile(t, filepath.Join(toolsDir, "multimodal", EngineMLXAudio, "venv", binSub, exeName))
+
+	ttsEntry, _ := lookupAudioCatalog(ModelIDQwen3TTSCustomVoice)
+	partialDir := filepath.Join(baseDir, "multimodal", EngineMLXAudio, ttsEntry.DirName)
+	if err := os.MkdirAll(filepath.Join(partialDir, "speech_tokenizer"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partialDir, "config.json"), []byte(`{"model_type":"qwen3_tts"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partialDir, "speech_tokenizer", "model.safetensors"), []byte("sub-tokenizer-only"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	llm := &stubArbiterLLM{
+		loaded: []LoadedModelInfo{{ID: "qwen3-14b-4bit", Engine: "omlx", MemoryBytes: 14 << 30, State: "loaded"}},
+	}
+	arb := NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		SafeBudgetBytes:      Default24GBSafeBudgetBytes,
+		PinnedBytes:          DefaultPinnedReserveBytes,
+		LLM:                  llm,
+	})
+	defer arb.Close()
+
+	prov, err := NewAudioProvider(AudioProviderConfig{
+		StateDirectory: stateDir,
+		BaseDirectory:  baseDir,
+		ToolsDirectory: toolsDir,
+		Arbiter:        arb,
+		HostGOOS:       "darwin",
+		HostGOARCH:     "arm64",
+	})
+	if err != nil {
+		t.Fatalf("NewAudioProvider: %v", err)
+	}
+	defer func() { _ = prov.Close(context.Background()) }()
+
+	_, synthErr := prov.Synthesize(context.Background(), localmodels.TtsSynthesizeRequest{
+		ModelID: ModelIDQwen3TTSCustomVoice,
+		Input:   "half-installed test",
+	})
+	var ttsErr *localmodels.TtsSynthesizeError
+	if !errors.As(synthErr, &ttsErr) || ttsErr.Code != "MODEL_FILES_MISSING" {
+		t.Fatalf("expected MODEL_FILES_MISSING for partial MLX subdir-only weights, got %v", synthErr)
+	}
+	llm.mu.Lock()
+	evicted := len(llm.unloaded)
+	llm.mu.Unlock()
+	if evicted != 0 {
+		t.Fatalf("expected 0 LLM evictions on partial MLX dir, got %d (%v)", evicted, llm.unloaded)
+	}
+	prov.mu.Lock()
+	workersCount := len(prov.workers)
+	prov.mu.Unlock()
+	if workersCount != 0 {
+		t.Fatalf("expected 0 workers spawned on partial MLX dir, got %d", workersCount)
+	}
+
+	// Adding root-level main weights makes verifyAudioModelDir pass.
+	if err := os.WriteFile(filepath.Join(partialDir, "model.safetensors"), []byte("main-mlx-weights"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !prov.verifyAudioModelDir(ttsEntry) {
+		t.Fatal("expected verifyAudioModelDir to pass once root-level model.safetensors exists")
+	}
+
+	// Subtest B: Empty install dir rejects Configure for both ASR and TTS without persisting,
+	// and restarting over a stale persisted config pointing to uninstalled models prunes it.
+	emptyState := t.TempDir()
+	emptyBase := t.TempDir()
+	emptyTools := t.TempDir()
+	emptyProv, err := NewAudioProvider(AudioProviderConfig{
+		StateDirectory: emptyState,
+		BaseDirectory:  emptyBase,
+		ToolsDirectory: emptyTools,
+		HostGOOS:       "darwin",
+		HostGOARCH:     "arm64",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = emptyProv.Close(context.Background()) }()
+
+	spRef, spAns := emptyProv.ActSpeech(context.Background(), localmodels.SpeechAction{
+		Name:  localmodels.SpeechActionConfigure,
+		Model: ModelIDFunASRNano,
+	}, time.Now().Add(5*time.Second))
+	if !spAns || spRef == nil || (spRef.Code != "TOOL_NOT_INSTALLED" && spRef.Code != "MODEL_FILES_MISSING") {
+		t.Fatalf("expected empty Configure ASR refused, got ans=%v ref=%+v", spAns, spRef)
+	}
+	ttsRef, ttsAns := emptyProv.ActTts(context.Background(), localmodels.TtsAction{
+		Name:  localmodels.TtsActionConfigure,
+		Model: ModelIDKokoroV11,
+	}, time.Now().Add(5*time.Second))
+	if !ttsAns || ttsRef == nil || (ttsRef.Code != "TOOL_NOT_INSTALLED" && ttsRef.Code != "MODEL_FILES_MISSING") {
+		t.Fatalf("expected empty Configure TTS refused, got ans=%v ref=%+v", ttsAns, ttsRef)
+	}
+	if emptyProv.ActiveSpeechModelID() != "" || emptyProv.ActiveTtsModelID() != "" {
+		t.Fatalf("expected empty active selections after refused Configure, got speech=%q tts=%q",
+			emptyProv.ActiveSpeechModelID(), emptyProv.ActiveTtsModelID())
+	}
+
+	// Simulate pre-existing stale config file referencing uninstalled models; restart must prune.
+	cfgPath := filepath.Join(emptyState, hardwareAccelDirName, audioConfigFileName)
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, []byte(`{"speech_model_id":"lx-funasr-nano-int8","tts_model_id":"lx-kokoro-v1.1-multi"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := NewAudioProvider(AudioProviderConfig{
+		StateDirectory: emptyState,
+		BaseDirectory:  emptyBase,
+		ToolsDirectory: emptyTools,
+		HostGOOS:       "darwin",
+		HostGOARCH:     "arm64",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = restarted.Close(context.Background()) }()
+	if restarted.ActiveSpeechModelID() != "" || restarted.ActiveTtsModelID() != "" {
+		t.Fatalf("expected restart over empty install dir to prune stale selections, got speech=%q tts=%q",
+			restarted.ActiveSpeechModelID(), restarted.ActiveTtsModelID())
+	}
+}
+
+func TestRound2_P1_2_PartialCancelFailurePreservesTrackerAndRebuildPreservesEngineFailed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell shim test uses POSIX sh")
+	}
+
+	// Part A: Bidirectional cancel failure when both engine and model are running.
+	for _, failSide := range []string{"model", "engine"} {
+		t.Run("cancel_fail_"+failSide, func(t *testing.T) {
+			stateDir := t.TempDir()
+			shimDir := t.TempDir()
+			shimPy := filepath.Join(shimDir, "fake-python.sh")
+			script := `#!/bin/sh
+CMD=""
+SUB=""
+for arg in "$@"; do
+  if [ "$arg" = "status" ] || [ "$arg" = "engine" ] || [ "$arg" = "model" ]; then
+    CMD="$arg"
+    shift
+    break
+  fi
+  shift
+done
+SUB="$1"
+if [ "$CMD" = "status" ]; then
+  echo '{"schema":"linger.localmodels.multimodal.status.v1","version":"1","engines":[{"id":"sherpa-onnx","state":"installing","installed":false,"can_install":true}],"models":[{"id":"lx-kokoro-v1.1-multi","engine":"sherpa-onnx","state":"downloading","installed":false,"can_download":true,"can_remove":false}]}'
+  exit 0
+fi
+if [ "$SUB" = "cancel" ] && [ "$CMD" = "` + failSide + `" ]; then
+  echo '{"schema":"linger.localmodels.multimodal.action.v1","ok":false,"code":"ACTION_FAILED","message":"cannot terminate running job"}'
+  exit 1
+fi
+echo '{"schema":"linger.localmodels.multimodal.action.v1","ok":true}'
+`
+			if err := os.WriteFile(shimPy, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			mgr, err := NewManager(ManagerConfig{
+				StateDirectory:           stateDir,
+				PythonPath:               shimPy,
+				AllowUnsupportedPlatform: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			prov, err := NewAudioProvider(AudioProviderConfig{
+				Manager:        mgr,
+				StateDirectory: stateDir,
+				HostGOOS:       "darwin",
+				HostGOARCH:     "arm64",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = prov.Close(context.Background()) }()
+
+			if ref, ans := prov.ActTts(context.Background(), localmodels.TtsAction{
+				Name:  localmodels.TtsActionDownload,
+				Model: ModelIDKokoroV11,
+			}, time.Now().Add(5*time.Second)); !ans || ref != nil {
+				t.Fatalf("download start failed: ans=%v ref=%+v", ans, ref)
+			}
+
+			cancelRef, cancelAns := prov.ActTts(context.Background(), localmodels.TtsAction{
+				Name:  localmodels.TtsActionCancel,
+				Model: ModelIDKokoroV11,
+			}, time.Now().Add(5*time.Second))
+			if !cancelAns || cancelRef == nil {
+				t.Fatalf("expected cancel refusal when %s cancel returned ACTION_FAILED, got ans=%v ref=%+v", failSide, cancelAns, cancelRef)
+			}
+			prov.mu.Lock()
+			tr := prov.downloads[ModelIDKokoroV11]
+			trackerAlive := tr != nil && tr.active
+			prov.mu.Unlock()
+			if !trackerAlive {
+				t.Fatalf("expected download tracker preserved when %s cancel returned ACTION_FAILED, got %+v", failSide, tr)
+			}
+		})
+	}
+
+	// Part B: Rebuilding AudioProvider when model=installed and engine=failed MUST keep
+	// state="failed" and preserve engine error details instead of reporting "idle".
+	stateDir := t.TempDir()
+	shimDir := t.TempDir()
+	shimPy := filepath.Join(shimDir, "fake-python-failed-engine.sh")
+	script := `#!/bin/sh
+echo '{"schema":"linger.localmodels.multimodal.status.v1","version":"1","engines":[{"id":"sherpa-onnx","state":"failed","installed":false,"can_install":true,"error":{"code":"DOWNLOAD_FAILED","message":"wheel mirror timeout"}}],"models":[{"id":"lx-kokoro-v1.1-multi","engine":"sherpa-onnx","state":"installed","installed":true,"can_download":true,"can_remove":true},{"id":"lx-funasr-nano-int8","engine":"sherpa-onnx","state":"installed","installed":true,"can_download":true,"can_remove":true}]}'
+`
+	if err := os.WriteFile(shimPy, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(ManagerConfig{
+		StateDirectory:           stateDir,
+		PythonPath:               shimPy,
+		AllowUnsupportedPlatform: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, err := NewAudioProvider(AudioProviderConfig{
+		Manager:        mgr,
+		StateDirectory: stateDir,
+		HostGOOS:       "darwin",
+		HostGOARCH:     "arm64",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rebuilt.Close(context.Background()) }()
+
+	ttsSnap := rebuilt.MergeTtsSnapshot(context.Background(), wire.LocalTtsSnapshot{})
+	var kokoroRow *wire.LocalTtsModel
+	for i := range ttsSnap.Models {
+		if ttsSnap.Models[i].ID == ModelIDKokoroV11 {
+			kokoroRow = &ttsSnap.Models[i]
+		}
+	}
+	if kokoroRow == nil || kokoroRow.State != "failed" || kokoroRow.Error == nil ||
+		kokoroRow.Error.Code != "DOWNLOAD_FAILED" || !strings.Contains(kokoroRow.Error.Message, "wheel mirror timeout") {
+		t.Fatalf("expected rebuilt TTS snapshot to preserve failed state and engine error, got %+v", kokoroRow)
+	}
+
+	speechSnap := rebuilt.MergeSpeechSnapshot(context.Background(), wire.LocalSpeechSnapshot{})
+	var funasrRow *wire.LocalSpeechModel
+	for i := range speechSnap.Models {
+		if speechSnap.Models[i].ID == ModelIDFunASRNano {
+			funasrRow = &speechSnap.Models[i]
+		}
+	}
+	if funasrRow == nil || funasrRow.State != "failed" || funasrRow.Error == nil ||
+		funasrRow.Error.Code != "DOWNLOAD_FAILED" || !strings.Contains(funasrRow.Error.Message, "wheel mirror timeout") {
+		t.Fatalf("expected rebuilt Speech snapshot to preserve failed state and engine error, got %+v", funasrRow)
+	}
+}
+
+func TestRound2_P1_3_MLXInterruptedSwitchAfterUnloadSpeechStillEvictedByVideoExclusiveLease(t *testing.T) {
+	for _, healthAvailable := range []bool{true, false} {
+		name := "with_health"
+		if !healthAvailable {
+			name = "without_health"
+		}
+		t.Run(name, func(t *testing.T) {
+			var activeModel atomic.Value
+			activeModel.Store("")
+			var unloadAllCalls atomic.Int32
+			var workerStops atomic.Int32
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/load":
+					var req struct {
+						Model string `json:"model"`
+					}
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					activeModel.Store(req.Model)
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "model": req.Model, "effective_device": "metal"})
+				case "/v1/tts/synthesize":
+					// Single-resident MLX worker evicts ASR and loads TTS before emitting first chunk.
+					activeModel.Store(ModelIDQwen3TTSCustomVoice)
+					w.Header().Set("Content-Type", "audio/pcm")
+					w.Header().Set("X-Audio-Sample-Rate", "24000")
+					w.Header().Set("X-Audio-Voice", "vivian")
+					w.Header().Set("X-Effective-Device", "metal")
+					_, _ = w.Write([]byte{0x01, 0x00, 0x02, 0x00})
+					if f, ok := w.(http.Flusher); ok {
+						f.Flush()
+					}
+				case "/v1/unload":
+					target := r.URL.Query().Get("model")
+					if target == "" {
+						unloadAllCalls.Add(1)
+						activeModel.Store("")
+					} else if cur, _ := activeModel.Load().(string); cur == target {
+						activeModel.Store("")
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"ok":true}`))
+				case "/health":
+					if !healthAvailable {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					cur, _ := activeModel.Load().(string)
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "active_model": cur})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			arb := NewMemoryArbiter(ArbiterConfig{
+				HostTotalMemoryBytes: 24 << 30,
+				SafeBudgetBytes:      Default24GBSafeBudgetBytes,
+				PinnedBytes:          DefaultPinnedReserveBytes,
+			})
+			defer arb.Close()
+
+			prov, err := NewAudioProvider(AudioProviderConfig{
+				StateDirectory: t.TempDir(),
+				Arbiter:        arb,
+				HostGOOS:       "darwin",
+				HostGOARCH:     "arm64",
+				HTTPClient:     srv.Client(),
+				WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+					return &managedAudioWorker{
+						engine:      engine,
+						baseURL:     srv.URL,
+						bearerToken: "tok-mlx-p1-3-123456",
+						useGPU:      useGPU,
+						stopFn:      func() { workerStops.Add(1) },
+					}, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = prov.Close(context.Background()) }()
+
+			// 1. Preload MLX ASR.
+			if ref, ans := prov.ActSpeech(context.Background(), localmodels.SpeechAction{
+				Name:  localmodels.SpeechActionLoad,
+				Model: ModelIDQwen3ASR8Bit,
+			}, time.Now().Add(5*time.Second)); !ans || ref != nil {
+				t.Fatalf("preload MLX ASR failed: ans=%v ref=%+v", ans, ref)
+			}
+
+			// 2. Switch to MLX TTS streaming; onChunk calls UnloadSpeech and cancels stream.
+			_, streamErr := prov.SynthesizeStream(context.Background(), localmodels.TtsSynthesizeRequest{
+				ModelID: ModelIDQwen3TTSCustomVoice,
+				Input:   "interrupt after first chunk",
+			}, func(_ localmodels.TtsStreamMeta, _ []byte) error {
+				prov.UnloadSpeech(context.Background())
+				return context.Canceled
+			})
+			if !errors.Is(streamErr, context.Canceled) {
+				t.Fatalf("expected context.Canceled from aborted TTS stream, got %v", streamErr)
+			}
+
+			// 3. MLX worker is still alive with TTS loaded; resident memory MUST stay non-zero
+			// and a 10 GiB video ExclusiveLease MUST evict and stop it with non-empty YieldedModels.
+			resModel, resBytes := prov.residentMLXMemoryBytes()
+			if resBytes == 0 || resModel == "" {
+				t.Fatalf("expected non-zero resident MLX accounting after interrupted switch, got model=%q bytes=%d", resModel, resBytes)
+			}
+
+			videoLease, err := arb.AcquireExclusive(context.Background(), LeaseRequest{
+				Modality:           ModalityVideo,
+				ModelID:            "wan2.1-t2v-1.3b",
+				EstimatedPeakBytes: 10 << 30,
+			})
+			if err != nil {
+				t.Fatalf("AcquireExclusive video failed: %v", err)
+			}
+			defer videoLease.Release()
+
+			if len(videoLease.YieldedModels) == 0 {
+				t.Fatalf("expected non-empty YieldedModels evicting resident MLX TTS, got %v", videoLease.YieldedModels)
+			}
+			if unloadAllCalls.Load() < 1 || workerStops.Load() < 1 {
+				t.Fatalf("expected MLX worker unloaded and stopped during video exclusive lease: unloads=%d stops=%d",
+					unloadAllCalls.Load(), workerStops.Load())
+			}
+			if _, afterBytes := prov.residentMLXMemoryBytes(); afterBytes != 0 {
+				t.Fatalf("expected 0 resident MLX bytes after eviction, got %d", afterBytes)
+			}
+		})
+	}
+}
+
+func TestRound2_P1_4_AtomicHardwareAccelSamplingPreventsStaleGenMismatch(t *testing.T) {
+	prevProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prevProcs)
+
+	stateDir := t.TempDir()
+	if _, err := SetHardwareAccel(stateDir, true); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Audio-Sample-Rate", "24000")
+		w.Header().Set("X-Audio-Voice", "lx_kokoro_zf_001")
+		w.Header().Set("X-Effective-Device", "cpu")
+		w.Header().Set("Content-Type", "audio/wav")
+		_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	}))
+	defer srv.Close()
+
+	var startedUseGPU []bool
+	var mu sync.Mutex
+	prov, err := NewAudioProvider(AudioProviderConfig{
+		StateDirectory: stateDir,
+		HostGOOS:       "darwin",
+		HostGOARCH:     "arm64",
+		HTTPClient:     srv.Client(),
+		WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+			mu.Lock()
+			startedUseGPU = append(startedUseGPU, useGPU)
+			mu.Unlock()
+			return &managedAudioWorker{
+				engine:      engine,
+				baseURL:     srv.URL,
+				bearerToken: "tok-p1-4-123456",
+				useGPU:      useGPU,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = prov.Close(context.Background()) }()
+
+	// Hold prov.mu to block ensureWorker right at its critical section entry
+	// (reproducing the single-core preemption window before sampling hwAccelGen).
+	kokoroEntry, _ := lookupAudioCatalog(ModelIDKokoroV11)
+	prov.mu.Lock()
+	ensureDone := make(chan error, 1)
+	go func() {
+		_, _, wErr := prov.ensureWorker(context.Background(), kokoroEntry)
+		ensureDone <- wErr
+	}()
+	// Yield briefly so ensureWorker enters and blocks on prov.mu.
+	time.Sleep(30 * time.Millisecond)
+
+	// Persist hardware_accel=false and advance authoritative state atomically before releasing lock.
+	if _, err := SetHardwareAccel(stateDir, false); err != nil {
+		prov.mu.Unlock()
+		t.Fatal(err)
+	}
+	prov.hwAccelGen++
+	prov.hwAccelKnown = true
+	prov.hwAccelVal = false
+	prov.mu.Unlock()
+
+	if wErr := <-ensureDone; wErr != nil {
+		t.Fatalf("ensureWorker failed: %v", wErr)
+	}
+
+	mu.Lock()
+	flags := append([]bool(nil), startedUseGPU...)
+	mu.Unlock()
+	if len(flags) != 1 || flags[0] {
+		t.Fatalf("expected ensureWorker to sample atomic (useGPU=false, gen=1), got startedUseGPU=%v", flags)
+	}
+	prov.mu.Lock()
+	w := prov.workers[EngineSherpaONNX]
+	prov.mu.Unlock()
+	if w == nil || w.useGPU {
+		t.Fatalf("expected registered Sherpa worker to have useGPU=false, got %+v", w)
+	}
+}
+
+func TestRound2_P2_1_TtsOnlyKeepLoaded15sNotOverriddenByDefaultSpeech900s(t *testing.T) {
+	stateDir := t.TempDir()
+	baseDir := t.TempDir()
+	toolsDir := t.TempDir()
+	seedInstalledAudioModelForTest(t, baseDir, toolsDir, ModelIDKokoroV11)
+
+	prov, err := NewAudioProvider(AudioProviderConfig{
+		StateDirectory: stateDir,
+		BaseDirectory:  baseDir,
+		ToolsDirectory: toolsDir,
+		HostGOOS:       "darwin",
+		HostGOARCH:     "arm64",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = prov.Close(context.Background()) }()
+
+	keep15 := int64(15)
+	ref, ans := prov.ActTts(context.Background(), localmodels.TtsAction{
+		Name:              localmodels.TtsActionConfigure,
+		Model:             ModelIDKokoroV11,
+		KeepLoadedSeconds: &keep15,
+	}, time.Now().Add(5*time.Second))
+	if !ans || ref != nil {
+		t.Fatalf("configure TTS keep-loaded 15s failed: ans=%v ref=%+v", ans, ref)
+	}
+
+	kokoroEntry, _ := lookupAudioCatalog(ModelIDKokoroV11)
+	prov.mu.Lock()
+	idleSecs := prov.effectiveIdleSecondsLocked(kokoroEntry)
+	prov.mu.Unlock()
+	if idleSecs != 15 {
+		t.Fatalf("expected TTS-only worker idle timeout 15s (not default ASR 900s), got %d", idleSecs)
 	}
 }

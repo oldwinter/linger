@@ -343,4 +343,241 @@ describe("Phase 3 Voice Engines UI", () => {
     const zhKeys = Object.keys(zhVoiceShard.localModelsVoiceEngines).sort();
     expect(zhKeys).toEqual(enKeys);
   });
+
+  it("disables Retry (failed) and Select (idle) for Apple-Silicon-only MLX ASR & TTS models on Windows x64", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/voice-media-policy", () => ({
+        actor_id: runtime.seed.identity.actors[0]!.id,
+        active_speech_provider: "local",
+        live_supported: true,
+        local_speech_available: true,
+        local_speech_enabled: true,
+        local_speech_ready: true,
+        openai_key: { source: "none" },
+        soniox_key: { source: "none" },
+        xai_key: { source: "none" },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/voice-settings", () => ({
+        keep_loaded_seconds: 900,
+        language: "auto",
+        local_computer_id: computerId,
+        local_model_id: "lx-funasr-nano-int8",
+        silence_timeout_seconds: 0,
+        speech_provider: "local",
+        tts_auto_read_reply: false,
+        tts_coexist_policy: "yield_to_llm",
+        tts_engine: "local",
+        tts_model_id: "lx-kokoro-v1.1-multi",
+        tts_show_read_button: true,
+        tts_speed: 1,
+        tts_voice: "lx_kokoro_zf_001",
+        tts_volume: 100,
+        use_gpu: true,
+      }))
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/local-speech",
+        () => ({
+          available: true,
+          computer: makeComputer("windows", "amd64"),
+          observed_at: "2026-12-21T00:00:00Z",
+          viewer_is_owner: true,
+          models: [
+            {
+              id: "lx-qwen3-asr-1.7b-8bit",
+              name: "Qwen3-ASR 1.7B (8-bit)",
+              engine: "mlx-audio",
+              languages: ["zh", "en"],
+              language_count: 30,
+              quality_rating: "high-multilingual",
+              license: "Apache-2.0",
+              disk_size_bytes: 2_467_900_000,
+              vram_estimate_bytes: 3_400_000_000,
+              ram_estimate_bytes: 3_400_000_000,
+              gpu_supported: true,
+              state: "failed",
+              active: false,
+              error: { code: "PLATFORM_UNSUPPORTED", message: "macOS only" },
+            },
+          ],
+        }),
+      )
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/local-tts",
+        () => ({
+          available: true,
+          computer: makeComputer("windows", "amd64"),
+          observed_at: "2026-12-21T00:00:00Z",
+          viewer_is_owner: true,
+          models: [
+            {
+              id: "lx-qwen3-tts-0.6b-customvoice",
+              name: "Qwen3-TTS CustomVoice (8-bit)",
+              engine: "mlx-audio",
+              languages: ["zh", "en"],
+              language_count: 10,
+              license: "Apache-2.0",
+              disk_size_bytes: 1_973_600_000,
+              vram_estimate_bytes: 2_800_000_000,
+              ram_estimate_bytes: 2_800_000_000,
+              gpu_supported: true,
+              streaming: true,
+              sample_rate: 24000,
+              default_voice: "vivian",
+              voice_count: 1,
+              voices: [
+                {
+                  id: "vivian",
+                  name: "Vivian",
+                  language: "zh",
+                  gender: "female",
+                },
+              ],
+              state: "failed",
+              active: false,
+              error: { code: "PLATFORM_UNSUPPORTED", message: "macOS only" },
+            },
+          ],
+        }),
+      );
+
+    // 1. Failed state on Windows x64: Retry disabled for both ASR and TTS MLX models.
+    const view = render(
+      <MemoryRouter>
+        <QueryClientProvider client={createQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <VoiceModelsUnifiedSection
+              computerId={computerId}
+              computerName="Windows Workstation"
+              computerOffline={false}
+              mode="asr"
+              tenantId={tenantId}
+            />
+            <VoiceModelsUnifiedSection
+              computerId={computerId}
+              computerName="Windows Workstation"
+              computerOffline={false}
+              mode="tts"
+              tenantId={tenantId}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByRole("button", {
+        name: "Retry Qwen3-ASR 1.7B (8-bit)",
+      }),
+    ).toBeDisabled();
+    expect(
+      await screen.findByRole("button", {
+        name: "Retry Qwen3-TTS CustomVoice (8-bit)",
+      }),
+    ).toBeDisabled();
+
+    view.unmount();
+
+    // 2. Idle state on Windows x64: Select radio disabled for both ASR and TTS MLX models.
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/local-speech",
+        () => ({
+          available: true,
+          computer: makeComputer("windows", "amd64"),
+          observed_at: "2026-12-21T00:00:00Z",
+          viewer_is_owner: true,
+          models: [
+            {
+              id: "lx-qwen3-asr-1.7b-8bit",
+              name: "Qwen3-ASR 1.7B (8-bit)",
+              engine: "mlx-audio",
+              languages: ["zh", "en"],
+              language_count: 30,
+              quality_rating: "high-multilingual",
+              license: "Apache-2.0",
+              disk_size_bytes: 2_467_900_000,
+              vram_estimate_bytes: 3_400_000_000,
+              ram_estimate_bytes: 3_400_000_000,
+              gpu_supported: true,
+              state: "idle",
+              active: false,
+            },
+          ],
+        }),
+      )
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/local-tts",
+        () => ({
+          available: true,
+          computer: makeComputer("windows", "amd64"),
+          observed_at: "2026-12-21T00:00:00Z",
+          viewer_is_owner: true,
+          models: [
+            {
+              id: "lx-qwen3-tts-0.6b-customvoice",
+              name: "Qwen3-TTS CustomVoice (8-bit)",
+              engine: "mlx-audio",
+              languages: ["zh", "en"],
+              language_count: 10,
+              license: "Apache-2.0",
+              disk_size_bytes: 1_973_600_000,
+              vram_estimate_bytes: 2_800_000_000,
+              ram_estimate_bytes: 2_800_000_000,
+              gpu_supported: true,
+              streaming: true,
+              sample_rate: 24000,
+              default_voice: "vivian",
+              voice_count: 1,
+              voices: [
+                {
+                  id: "vivian",
+                  name: "Vivian",
+                  language: "zh",
+                  gender: "female",
+                },
+              ],
+              state: "idle",
+              active: false,
+            },
+          ],
+        }),
+      );
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={createQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <VoiceModelsUnifiedSection
+              computerId={computerId}
+              computerName="Windows Workstation"
+              computerOffline={false}
+              mode="asr"
+              tenantId={tenantId}
+            />
+            <VoiceModelsUnifiedSection
+              computerId={computerId}
+              computerName="Windows Workstation"
+              computerOffline={false}
+              mode="tts"
+              tenantId={tenantId}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByRole("radio", { name: "Qwen3-ASR 1.7B (8-bit)" }),
+    ).toBeDisabled();
+    expect(
+      await screen.findByRole("radio", {
+        name: "Qwen3-TTS CustomVoice (8-bit)",
+      }),
+    ).toBeDisabled();
+  });
 });

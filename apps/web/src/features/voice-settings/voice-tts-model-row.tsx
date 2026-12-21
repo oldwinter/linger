@@ -378,7 +378,9 @@ function TtsModelListItem({
         ) : isFailed ? (
           <Button
             aria-label={`${t(m.ttsModelActionRetry)} ${label}`}
-            disabled={!canAct || pendingAction !== undefined}
+            disabled={
+              !canAct || !supportedOnHost || pendingAction !== undefined
+            }
             onClick={onDownload}
             size="compact"
             tone="secondary"
@@ -429,7 +431,10 @@ function TtsModelListItem({
         ) : undefined
       }
       selectable={
-        isDownloaded && !savingSettings && pendingAction === undefined
+        supportedOnHost &&
+        isDownloaded &&
+        !savingSettings &&
+        pendingAction === undefined
       }
       specs={
         <>

@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -14,6 +17,49 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
+
+func seedTestAudioEngineAndModel(t *testing.T, baseDir, toolsDir, modelID string) {
+	t.Helper()
+	binSub := "bin"
+	pyName := "python"
+	cliName := "sherpa-onnx-cli"
+	if runtime.GOOS == "windows" {
+		binSub = "Scripts"
+		pyName = "python.exe"
+		cliName = "sherpa-onnx-cli.exe"
+	}
+	for _, name := range []string{pyName, cliName} {
+		p := filepath.Join(toolsDir, "multimodal", multimodal.EngineSherpaONNX, "venv", binSub, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var dirName string
+	var files []string
+	switch modelID {
+	case multimodal.ModelIDFunASRNano:
+		dirName = "sherpa-onnx-funasr-nano-int8-2025-12-30"
+		files = []string{"encoder_adaptor.int8.onnx", "llm.int8.onnx", "embedding.int8.onnx", "Qwen3-0.6B/tokenizer.json"}
+	case multimodal.ModelIDKokoroV11:
+		dirName = "kokoro-multi-lang-v1_1"
+		files = []string{"model.onnx", "voices.bin", "tokens.txt"}
+	default:
+		t.Fatalf("unexpected modelID %s", modelID)
+	}
+	modelDir := filepath.Join(baseDir, "multimodal", multimodal.EngineSherpaONNX, dirName)
+	for _, rel := range files {
+		full := filepath.Join(modelDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("stub-weights"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestDaemonAudioProviderMergesSnapshotsAndRoutesLxModels(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -43,8 +89,13 @@ func TestDaemonAudioProviderMergesSnapshotsAndRoutesLxModels(t *testing.T) {
 	defer srv.Close()
 
 	stateDir := t.TempDir()
+	baseDir := t.TempDir()
+	toolsDir := t.TempDir()
+	seedTestAudioEngineAndModel(t, baseDir, toolsDir, multimodal.ModelIDFunASRNano)
 	audioProv, err := multimodal.NewAudioProvider(multimodal.AudioProviderConfig{
 		StateDirectory: stateDir,
+		BaseDirectory:  baseDir,
+		ToolsDirectory: toolsDir,
 		HostGOOS:       "darwin",
 		HostGOARCH:     "arm64",
 		HTTPClient:     srv.Client(),
@@ -221,8 +272,13 @@ func TestP1_3_DaemonSharesSingleMemoryArbiterBetweenLocalMediaAndAudioProvider(t
 
 func TestP1_4_UpstreamConfigureRefusalPreservesLxSelectionAndSnapshotNeverDualActive(t *testing.T) {
 	stateDir := t.TempDir()
+	baseDir := t.TempDir()
+	toolsDir := t.TempDir()
+	seedTestAudioEngineAndModel(t, baseDir, toolsDir, multimodal.ModelIDKokoroV11)
 	audioProv, err := multimodal.NewAudioProvider(multimodal.AudioProviderConfig{
 		StateDirectory: stateDir,
+		BaseDirectory:  baseDir,
+		ToolsDirectory: toolsDir,
 		HostGOOS:       "darwin",
 		HostGOARCH:     "arm64",
 	})
