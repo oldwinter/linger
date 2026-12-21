@@ -11,7 +11,6 @@ import type { OutboundDisarmPhysicalSendHook } from "../../adapter.js";
 import type { ChannelConnectivityTestResult } from "../types.js";
 import {
   assertSafeSelfHostedUrl,
-  assertSafeSelfHostedTarget,
   fetchSelfHosted,
   redactSelfHostedSecret,
   selfHostedPath,
@@ -134,6 +133,21 @@ function makeError(
   });
 }
 
+function makePreSendAbortError(path: string): MatrixApiError {
+  return new MatrixApiError({
+    path,
+    httpStatus: 0,
+    message: "Matrix request was aborted before sending.",
+    retryable: false,
+    confirmedNotSent: true,
+    ambiguousDelivery: false,
+  });
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === "AbortError";
+}
+
 async function disarmAfterConfirmedNotSent(
   hook: OutboundDisarmPhysicalSendHook | undefined,
   path: string,
@@ -182,12 +196,6 @@ export async function matrixRequest<T>(
       throw new MatrixPreSendBlockedError(
         "Matrix request was aborted before sending.",
       );
-    if (!options.fetchImpl || options.lookupImpl)
-      await assertSafeSelfHostedTarget(
-        url,
-        options.allowPrivateNetwork,
-        options.lookupImpl,
-      );
     let response: Response;
     try {
       response = await fetchSelfHosted(
@@ -221,6 +229,12 @@ export async function matrixRequest<T>(
         );
       if (guarded.airgap.signal.aborted || isNodeAirgapBlockingOutbound())
         throw new AirgapBlockedError("Air-Gapped Mode blocked Matrix traffic.");
+      if (
+        options.nonIdempotentDelivery &&
+        !physicalFetchStarted &&
+        (guarded.signal.aborted || isAbortError(error))
+      )
+        throw makePreSendAbortError(options.path);
       if (error instanceof SelfHostedUrlError)
         throw new MatrixPermanentError(error.errorCode, error.message);
       const knownOutcome =
@@ -334,6 +348,14 @@ export async function matrixRequest<T>(
         ? new MatrixPermanentError(error.errorCode, error.message)
         : error;
     if (
+      options.nonIdempotentDelivery &&
+      !physicalFetchStarted &&
+      (guarded.signal.aborted || isAbortError(error)) &&
+      !(error instanceof AirgapBlockedError) &&
+      !(error instanceof MatrixPreSendBlockedError)
+    )
+      normalizedError = makePreSendAbortError(options.path);
+    if (
       (guarded.airgap.signal.aborted || isNodeAirgapBlockingOutbound()) &&
       options.nonIdempotentDelivery &&
       physicalFetchStarted
@@ -446,12 +468,6 @@ export async function matrixUploadMedia(
       throw new MatrixPreSendBlockedError(
         "Matrix media send was disarmed before the request.",
       );
-    if (!options.fetchImpl || options.lookupImpl)
-      await assertSafeSelfHostedTarget(
-        url,
-        options.allowPrivateNetwork,
-        options.lookupImpl,
-      );
     const res = await fetchSelfHosted(
       url,
       {
@@ -534,6 +550,13 @@ export async function matrixUploadMedia(
       error instanceof SelfHostedUrlError
         ? new MatrixPermanentError(error.errorCode, error.message)
         : error;
+    if (
+      !started &&
+      (guarded.signal.aborted || isAbortError(error)) &&
+      !(error instanceof AirgapBlockedError) &&
+      !(error instanceof MatrixPreSendBlockedError)
+    )
+      normalizedError = makePreSendAbortError(MATRIX_MEDIA_PREFIX);
     if (
       (guarded.airgap.signal.aborted || isNodeAirgapBlockingOutbound()) &&
       !started

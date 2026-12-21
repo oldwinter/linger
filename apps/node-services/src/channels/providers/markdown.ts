@@ -58,7 +58,7 @@ export function splitCommonMarkMarkdown(
     const bodyEndMatch = close.exec(rest.slice(bodyStart));
     const bodyEnd = bodyEndMatch ? bodyStart + bodyEndMatch.index : rest.length;
     const body = rest.slice(bodyStart, bodyEnd);
-    const closing = marker[0]!.repeat(3);
+    const closing = marker[0]!.repeat(marker.length);
     const overhead = opener.length + closing.length;
     if (overhead >= maxChars) {
       const closingWithoutMarker = bodyEndMatch

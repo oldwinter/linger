@@ -261,16 +261,38 @@ export async function fetchSelfHosted(
   onBeforePhysicalFetch?: () => void,
 ): Promise<Response> {
   const requestUrl = new URL(url);
-  const validated = await assertSafeSelfHostedTarget(
+  const validation = assertSafeSelfHostedTarget(
     url,
     allowPrivateNetwork,
     lookupImpl,
   );
+  const signal = init.signal;
+  const validated = signal
+    ? await new Promise<string>((resolve, reject) => {
+        const abort = () =>
+          reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+        if (signal.aborted) {
+          abort();
+          return;
+        }
+        const cleanup = () => signal.removeEventListener("abort", abort);
+        signal.addEventListener("abort", abort, { once: true });
+        void validation.then(
+          (value) => {
+            cleanup();
+            resolve(value);
+          },
+          (error: unknown) => {
+            cleanup();
+            reject(error);
+          },
+        );
+      })
+    : await validation;
   const normalizedUrl = new URL(validated);
   normalizedUrl.pathname = requestUrl.pathname;
   normalizedUrl.search = requestUrl.search;
   const normalized = normalizedUrl.toString();
-  const signal = init.signal;
   if (signal?.aborted)
     throw signal.reason ?? new DOMException("Aborted", "AbortError");
   if (fetchImpl) {

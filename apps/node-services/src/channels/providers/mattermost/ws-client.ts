@@ -52,8 +52,9 @@ export class MattermostWebSocketClient {
   #offAirgap: (() => void) | undefined;
   #cleanupConnection: (() => void) | undefined;
   #rejectConnection: (() => void) | undefined;
-  #recordActiveClose: (() => void) | undefined;
+  #recordActiveClose: ((state: "failed" | "cancelled") => void) | undefined;
   #socketClosed = false;
+  #closeReason: "failed" | "cancelled" | undefined;
   readonly #options: MattermostWebSocketClientOptions;
   constructor(options: MattermostWebSocketClientOptions) {
     this.#options = options;
@@ -77,6 +78,7 @@ export class MattermostWebSocketClient {
     const socket = factory(url);
     this.#socket = socket;
     this.#socketClosed = false;
+    this.#closeReason = undefined;
     this.#offAirgap = onNodeAirgapChange((enabled) => {
       if (enabled) {
         recordNodeAirgapBlocked("channel", "sync", url);
@@ -115,11 +117,13 @@ export class MattermostWebSocketClient {
         if (this.#cleanupConnection === cleanup)
           this.#cleanupConnection = undefined;
       };
-      const closeSocketOnce = () => {
+      const closeSocketOnce = (
+        state: "failed" | "cancelled" = this.#closeReason ?? "failed",
+      ) => {
         if (this.#socketClosed) return;
         this.#socketClosed = true;
         if (this.#socket === socket) this.#socket = undefined;
-        this.#recordActiveClose?.();
+        this.#recordActiveClose?.(state);
         this.#recordActiveClose = undefined;
         cleanup();
         this.#offAirgap?.();
@@ -130,18 +134,20 @@ export class MattermostWebSocketClient {
           /* best effort */
         }
       };
-      const finish = (error?: Error) => {
+      const finish = (
+        error?: Error,
+        state: "failed" | "cancelled" = this.#closeReason ?? "failed",
+      ) => {
         if (settled) return;
         settled = true;
         this.#rejectConnection = undefined;
         cleanup();
         if (error) {
-          closeSocketOnce();
+          closeSocketOnce(state);
           reject(error);
         } else resolve();
       };
-      this.#recordActiveClose = () =>
-        recordClosed(this.#options.signal?.aborted ? "cancelled" : "cancelled");
+      this.#recordActiveClose = (state) => recordClosed(state);
       const onOpen = () => {
         socket.send(
           JSON.stringify({
@@ -202,13 +208,14 @@ export class MattermostWebSocketClient {
     });
   }
   close(): void {
+    this.#closeReason = "cancelled";
     this.#rejectConnection?.();
     this.#rejectConnection = undefined;
     if (this.#socket && !this.#socketClosed) {
       this.#socketClosed = true;
       const socket = this.#socket;
       this.#socket = undefined;
-      this.#recordActiveClose?.();
+      this.#recordActiveClose?.("cancelled");
       this.#recordActiveClose = undefined;
       this.#cleanupConnection?.();
       this.#cleanupConnection = undefined;

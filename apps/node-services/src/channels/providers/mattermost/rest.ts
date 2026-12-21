@@ -11,7 +11,6 @@ import type { OutboundDisarmPhysicalSendHook } from "../../adapter.js";
 import type { ChannelConnectivityTestResult } from "../types.js";
 import {
   assertSafeSelfHostedUrl,
-  assertSafeSelfHostedTarget,
   fetchSelfHosted,
   selfHostedPath,
   SelfHostedUrlError,
@@ -104,6 +103,21 @@ function apiError(
   });
 }
 
+function makePreSendAbortError(path: string): MattermostApiError {
+  return new MattermostApiError({
+    path,
+    httpStatus: 0,
+    message: "Mattermost request was aborted before sending.",
+    retryable: false,
+    confirmedNotSent: true,
+    ambiguousDelivery: false,
+  });
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === "AbortError";
+}
+
 async function disarmAfterConfirmedNotSent(
   hook: OutboundDisarmPhysicalSendHook | undefined,
   path: string,
@@ -144,12 +158,6 @@ export async function mattermostRequest<T>(
     )
       throw new MattermostPreSendBlockedError(
         "Mattermost send was disarmed before the request.",
-      );
-    if (!options.fetchImpl || options.lookupImpl)
-      await assertSafeSelfHostedTarget(
-        url,
-        options.allowPrivateNetwork,
-        options.lookupImpl,
       );
     const serialized =
       options.body === undefined ? undefined : JSON.stringify(options.body);
@@ -237,6 +245,14 @@ export async function mattermostRequest<T>(
       error instanceof SelfHostedUrlError
         ? new MattermostPermanentError(error.errorCode, error.message)
         : error;
+    if (
+      options.nonIdempotentDelivery &&
+      !started &&
+      (guarded.signal.aborted || isAbortError(error)) &&
+      !(error instanceof AirgapBlockedError) &&
+      !(error instanceof MattermostPreSendBlockedError)
+    )
+      normalizedError = makePreSendAbortError(options.path);
     const interruptedAfterSend =
       (guarded.airgap.signal.aborted || isNodeAirgapBlockingOutbound()) &&
       started &&
@@ -484,12 +500,6 @@ export async function mattermostUploadFile(
       throw new MattermostPreSendBlockedError(
         "Mattermost media send was disarmed before the request.",
       );
-    if (!options.fetchImpl || options.lookupImpl)
-      await assertSafeSelfHostedTarget(
-        url,
-        options.allowPrivateNetwork,
-        options.lookupImpl,
-      );
     const response = await fetchSelfHosted(
       url,
       {
@@ -573,6 +583,13 @@ export async function mattermostUploadFile(
       error instanceof SelfHostedUrlError
         ? new MattermostPermanentError(error.errorCode, error.message)
         : error;
+    if (
+      !started &&
+      (guarded.signal.aborted || isAbortError(error)) &&
+      !(error instanceof AirgapBlockedError) &&
+      !(error instanceof MattermostPreSendBlockedError)
+    )
+      normalizedError = makePreSendAbortError(`${MATTERMOST_API_PREFIX}/files`);
     const interruptedAfterSend =
       (guarded.airgap.signal.aborted || isNodeAirgapBlockingOutbound()) &&
       started;

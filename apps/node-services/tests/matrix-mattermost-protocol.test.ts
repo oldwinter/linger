@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  clearNodeAirgapLedger,
+  getNodeAirgapSnapshot,
   resetNodeAirgapForTest,
   setNodeAirgapEnabled,
 } from "../src/airgap-runtime.js";
@@ -303,6 +305,56 @@ describe("Wave 2C self-hosted URL guard", () => {
     });
     expect(matrixDisarm).toHaveBeenCalledOnce();
     expect(mattermostDisarm).toHaveBeenCalledOnce();
+  });
+
+  it("maps Matrix DNS-time caller abort to confirmed-not-sent", async () => {
+    const controller = new AbortController();
+    const fetchImpl = vi.fn(async () => new Response("{}", { status: 200 }));
+    const request = matrixRequest({
+      homeserverUrl: "https://matrix.example.test",
+      accessToken: "token",
+      path: "/_matrix/client/v3/rooms/r/send/m.room.message/t",
+      method: "PUT",
+      body: { body: "hello" },
+      activityKind: "text",
+      nonIdempotentDelivery: true,
+      fetchImpl,
+      abortSignal: controller.signal,
+      lookupImpl: async () => new Promise<never>(() => undefined),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.abort();
+    await expect(request).rejects.toMatchObject({
+      confirmedNotSent: true,
+      ambiguousDelivery: false,
+      retryable: false,
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("maps Mattermost DNS-time caller abort to confirmed-not-sent", async () => {
+    const controller = new AbortController();
+    const fetchImpl = vi.fn(async () => new Response("{}", { status: 200 }));
+    const request = mattermostRequest({
+      serverUrl: "https://mattermost.example.test",
+      accessToken: "token",
+      path: "/api/v4/posts",
+      method: "POST",
+      body: { message: "hello" },
+      activityKind: "text",
+      nonIdempotentDelivery: true,
+      fetchImpl,
+      abortSignal: controller.signal,
+      lookupImpl: async () => new Promise<never>(() => undefined),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.abort();
+    await expect(request).rejects.toMatchObject({
+      confirmedNotSent: true,
+      ambiguousDelivery: false,
+      retryable: false,
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it("maps intent CAS conflicts through both adapters", async () => {
@@ -629,6 +681,7 @@ describe("Wave 2C self-hosted URL guard", () => {
   });
 
   it("closes a Mattermost WebSocket socket at most once", async () => {
+    clearNodeAirgapLedger();
     const listeners = new Map<string, (event: { data?: unknown }) => void>();
     const socket = {
       send: vi.fn(),
@@ -652,6 +705,9 @@ describe("Wave 2C self-hosted URL guard", () => {
     await expect(connecting).rejects.toThrow();
     client.close();
     expect(socket.close).toHaveBeenCalledTimes(1);
+    expect(getNodeAirgapSnapshot().activity_events.at(-1)?.state).toBe(
+      "failed",
+    );
   });
 
   it("preserves empty fences, long opening-line content, and plain whitespace", () => {
@@ -667,5 +723,20 @@ describe("Wave 2C self-hosted URL guard", () => {
     expect(longParts.every((part) => part.length <= 24)).toBe(true);
     const plain = "leading  spaces\n\ntrailing   spaces";
     expect(splitCommonMarkMarkdown(plain, 8).join("")).toBe(plain);
+  });
+
+  it("matches four-character backtick and tilde fence closers", () => {
+    for (const text of ["````ts\nbody\n````", "~~~~\nbody\n~~~~"]) {
+      const parts = splitCommonMarkMarkdown(text, 12);
+      expect(parts.length).toBeGreaterThan(1);
+      expect(parts.every((part) => part.length <= 12)).toBe(true);
+      expect(
+        parts.every((part) =>
+          (part.match(/(`{3,}|~{3,})/gu) ?? []).every(
+            (fence) => fence.length >= 4,
+          ),
+        ),
+      ).toBe(true);
+    }
   });
 });
