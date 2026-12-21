@@ -1,4 +1,8 @@
-import { ArrowRight01Icon, Settings01Icon } from "@hugeicons/core-free-icons";
+import {
+  ArrowLeft01Icon,
+  ArrowRight01Icon,
+  Settings01Icon,
+} from "@hugeicons/core-free-icons";
 import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
@@ -71,11 +75,18 @@ export function resolveChannelBannerPresentation({
     case "waiting_pairing":
     case "pairing_expired":
     case "pairing_locked":
+    case "no_another_me":
     case "needs_setup":
       return {
         actionLabel: t(m.fixChannelAction),
-        description: t(m.bannerPairingDescription, { channel: channelLabel }),
-        title: t(m.bannerPairingTitle, { channel: channelLabel }),
+        description:
+          status.reason === "no_another_me"
+            ? t(m.tooltipNoAnotherMe)
+            : t(m.bannerPairingDescription, { channel: channelLabel }),
+        title:
+          status.reason === "no_another_me"
+            ? t(m.statusNoAnotherMe)
+            : t(m.bannerPairingTitle, { channel: channelLabel }),
         tone: status.health === "danger" ? "danger" : "warning",
       };
     case "cooldown":
@@ -109,8 +120,10 @@ export function resolveChannelBannerPresentation({
 }
 
 function HeaderStatusPill({
+  compact,
   status,
 }: {
+  readonly compact: boolean;
   readonly status: ChannelVisualStatus;
 }) {
   const t = useT();
@@ -118,6 +131,7 @@ function HeaderStatusPill({
   const label = t(status.labelMessage);
 
   if (status.health === "connected") {
+    if (compact) return null;
     return (
       <span
         className="hidden shrink-0 items-center gap-1.5 rounded-full bg-muted/70 px-2 py-0.5 text-2xs font-medium text-muted-foreground sm:inline-flex"
@@ -134,32 +148,60 @@ function HeaderStatusPill({
     );
   }
 
+  const toneSurface =
+    status.tone === "warning"
+      ? "bg-[var(--app-status-warning-surface)] text-app-warning"
+      : status.tone === "danger"
+        ? "bg-[var(--app-status-danger-surface)] text-app-danger"
+        : "bg-muted text-muted-foreground";
+  const dotColor =
+    status.tone === "warning"
+      ? "bg-app-warning"
+      : status.tone === "danger"
+        ? "bg-destructive"
+        : "bg-muted-foreground/60";
+
+  if (compact) {
+    // On narrow mobile headers (e.g. 375px), keep the channel name and
+    // Channel settings control fully legible and clickable by compacting
+    // long degraded/history labels into a clear status indicator with tooltip.
+    return (
+      <span
+        aria-label={label}
+        className={cn(
+          "inline-flex size-5 shrink-0 items-center justify-center rounded-full",
+          toneSurface,
+        )}
+        data-channel-header-status={status.health}
+        data-testid="channel-header-status-pill"
+        role="status"
+        title={label}
+      >
+        <span
+          aria-hidden="true"
+          className={cn("size-2 shrink-0 rounded-full", dotColor)}
+        />
+        <span className="sr-only">{label}</span>
+      </span>
+    );
+  }
+
   return (
     <span
       className={cn(
-        "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-2xs font-medium",
-        status.tone === "warning"
-          ? "bg-[var(--app-status-warning-surface)] text-app-warning"
-          : status.tone === "danger"
-            ? "bg-[var(--app-status-danger-surface)] text-app-danger"
-            : "bg-muted text-muted-foreground",
+        "inline-flex max-w-[168px] shrink items-center gap-1.5 rounded-full px-2 py-0.5 text-2xs font-medium",
+        toneSurface,
       )}
       data-channel-header-status={status.health}
       data-testid="channel-header-status-pill"
       role="status"
+      title={label}
     >
       <span
         aria-hidden="true"
-        className={cn(
-          "size-1.5 shrink-0 rounded-full",
-          status.tone === "warning"
-            ? "bg-app-warning"
-            : status.tone === "danger"
-              ? "bg-destructive"
-              : "bg-muted-foreground/60",
-        )}
+        className={cn("size-1.5 shrink-0 rounded-full", dotColor)}
       />
-      <span>{label}</span>
+      <span className="truncate">{label}</span>
     </span>
   );
 }
@@ -190,6 +232,7 @@ export function ChannelRoomHeaderBreadcrumb({
   const { byProvider } = useChannelRuntimeStatusMap({
     enabled: Boolean(provider),
     hasIMessageRoom: provider === "imessage",
+    hasNetworkChannelRoom: Boolean(provider && provider !== "imessage"),
   });
   const status = provider ? byProvider.get(provider) : undefined;
   const displayName = channelDisplayName(channel, t, roomName);
@@ -201,14 +244,17 @@ export function ChannelRoomHeaderBreadcrumb({
 
   return (
     <div
-      className="flex min-w-0 flex-1 items-center gap-1.5"
+      className={cn(
+        "flex min-w-0 flex-1 items-center overflow-hidden",
+        compact ? "gap-1" : "gap-1.5",
+      )}
       data-testid="channel-room-header-breadcrumb"
     >
       {anotherMeRoomId ? (
         <>
           <Link
             aria-label={t(m.backToMainChat, { name: anotherMeName })}
-            className="inline-flex min-w-0 max-w-36 shrink-0 items-center gap-1.5 rounded-lg px-1.5 py-1 text-sm font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="inline-flex min-w-0 max-w-36 shrink-0 items-center gap-1.5 rounded-lg px-1 py-1 text-sm font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             data-testid="channel-header-parent-link"
             title={t(m.backToMainChat, { name: anotherMeName })}
             to={roomChatPath(tenantId, anotherMeRoomId)}
@@ -219,6 +265,13 @@ export function ChannelRoomHeaderBreadcrumb({
                 kind="agent"
                 name={anotherMeName}
                 size="xxs"
+              />
+            ) : compact ? (
+              <Icon
+                aria-hidden="true"
+                className="shrink-0"
+                icon={ArrowLeft01Icon}
+                size={14}
               />
             ) : null}
             <span className={cn("truncate", compact && "hidden sm:inline")}>
@@ -234,7 +287,7 @@ export function ChannelRoomHeaderBreadcrumb({
         </>
       ) : null}
 
-      <div className="flex min-w-0 items-center gap-2">
+      <div className="flex min-w-[60px] flex-1 items-center gap-1.5 overflow-hidden">
         <ChannelBrandIcon
           channel={channel}
           className={cn(
@@ -244,18 +297,22 @@ export function ChannelRoomHeaderBreadcrumb({
           size={18}
         />
         <span
-          className="min-w-0 truncate text-sm font-medium text-foreground"
+          className="min-w-0 flex-1 truncate text-sm font-medium text-foreground"
           data-testid="channel-header-name"
+          title={displayName}
         >
           {displayName}
         </span>
       </div>
 
-      {status ? <HeaderStatusPill status={status} /> : null}
+      {status ? <HeaderStatusPill compact={compact} status={status} /> : null}
 
       <Link
         aria-label={t(m.channelSettingsButton)}
-        className="ml-auto inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className={cn(
+          "inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          compact ? "w-7" : "ml-auto px-2",
+        )}
         data-testid="channel-header-settings-link"
         title={t(m.channelSettingsButton)}
         to={settingsHref}

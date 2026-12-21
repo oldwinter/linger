@@ -10,6 +10,7 @@ import type { Message } from "@/i18n/messages";
 
 import { anotherMeChannelsMessages as m } from "./another-me-channels.messages";
 import {
+  KNOWN_CHANNEL_PROVIDERS,
   normalizeChannelProvider,
   type KnownChannelProvider,
 } from "./channel-registry";
@@ -45,6 +46,7 @@ export type ChannelStatusReason =
   | "error"
   | "disconnected_history"
   | "signed_out"
+  | "no_another_me"
   | "needs_setup"
   | "unknown";
 
@@ -105,15 +107,23 @@ const DISCONNECTED_HISTORY_STATUS: ChannelVisualStatus = {
   tooltipMessage: m.tooltipDisconnectedHistory,
 };
 
+const AIRGAP_PAUSED_STATUS: ChannelVisualStatus = {
+  health: "warning",
+  isHistoricalDisconnected: false,
+  labelMessage: m.statusAirgapPaused,
+  reason: "airgap_paused",
+  showSidebarDot: true,
+  tone: "warning",
+  tooltipMessage: m.tooltipAirgapPaused,
+};
+
 function resolveIMessageVisualStatus(
   status: DesktopIMessageStatus | undefined,
+  airgapEnabled: boolean,
 ): ChannelVisualStatus {
   if (!status) return UNKNOWN_STATUS;
   if (!status.enabled) return DISCONNECTED_HISTORY_STATUS;
-  if (status.bridge === "running") return CONNECTED_STATUS;
-  if (status.bridge === "starting" || status.runtime === "installing") {
-    return STARTING_STATUS;
-  }
+  if (airgapEnabled) return AIRGAP_PAUSED_STATUS;
   if (status.bridge === "signed_out" || status.iMessageSignedIn === "no") {
     return {
       health: "danger",
@@ -136,7 +146,21 @@ function resolveIMessageVisualStatus(
       tooltipMessage: m.tooltipError,
     };
   }
-  if (status.pairing) {
+  if (status.bridge === "no_another_me") {
+    return {
+      health: "warning",
+      isHistoricalDisconnected: false,
+      labelMessage: m.statusNoAnotherMe,
+      reason: "no_another_me",
+      showSidebarDot: true,
+      tone: "warning",
+      tooltipMessage: m.tooltipNoAnotherMe,
+    };
+  }
+  if (status.bridge === "starting" || status.runtime === "installing") {
+    return STARTING_STATUS;
+  }
+  if (status.pairing && status.handles.length === 0) {
     return {
       health: "warning",
       isHistoricalDisconnected: false,
@@ -147,18 +171,28 @@ function resolveIMessageVisualStatus(
       tooltipMessage: m.tooltipWaitingPairing,
     };
   }
-  if (!status.ready || status.handles.length === 0) {
-    return {
-      health: "warning",
-      isHistoricalDisconnected: false,
-      labelMessage: m.statusNeedsSetup,
-      reason: "needs_setup",
-      showSidebarDot: true,
-      tone: "warning",
-      tooltipMessage: m.tooltipNeedsSetup,
-    };
+  const permissionsGranted =
+    status.runtime === "ready" &&
+    status.fullDisk === "granted" &&
+    status.messagesAutomation === "granted" &&
+    status.iMessageSignedIn === "yes";
+  if (
+    status.bridge === "running" &&
+    status.ready &&
+    permissionsGranted &&
+    status.handles.length > 0
+  ) {
+    return CONNECTED_STATUS;
   }
-  return CONNECTED_STATUS;
+  return {
+    health: "warning",
+    isHistoricalDisconnected: false,
+    labelMessage: m.statusNeedsSetup,
+    reason: "needs_setup",
+    showSidebarDot: true,
+    tone: "warning",
+    tooltipMessage: m.tooltipNeedsSetup,
+  };
 }
 
 export function resolveChannelVisualStatus({
@@ -178,7 +212,7 @@ export function resolveChannelVisualStatus({
   if (!provider) return UNKNOWN_STATUS;
 
   if (provider === "imessage") {
-    return resolveIMessageVisualStatus(desktopIMessage);
+    return resolveIMessageVisualStatus(desktopIMessage, airgapEnabled);
   }
 
   if (!binding) {
@@ -192,15 +226,7 @@ export function resolveChannelVisualStatus({
   }
 
   if (airgapEnabled || binding.runtime_error_code === "AIRGAP_BLOCKED") {
-    return {
-      health: "warning",
-      isHistoricalDisconnected: false,
-      labelMessage: m.statusAirgapPaused,
-      reason: "airgap_paused",
-      showSidebarDot: true,
-      tone: "warning",
-      tooltipMessage: m.tooltipAirgapPaused,
-    };
+    return AIRGAP_PAUSED_STATUS;
   }
 
   if (binding.provider !== "wechat" && !binding.remote_user_id) {
@@ -306,6 +332,9 @@ export function resolveChannelVisualStatus({
         tooltipMessage: m.tooltipAuthExpired,
       };
     case "error":
+    case "disconnected":
+      // An enabled binding whose runtime dropped to "disconnected" is a live
+      // connection issue, never a disabled historical channel.
       return {
         health: "danger",
         isHistoricalDisconnected: false,
@@ -315,8 +344,6 @@ export function resolveChannelVisualStatus({
         tone: "danger",
         tooltipMessage: m.tooltipError,
       };
-    case "disconnected":
-      return DISCONNECTED_HISTORY_STATUS;
     default:
       return UNKNOWN_STATUS;
   }
@@ -351,16 +378,19 @@ function readDesktopIMessageBridge(): DesktopIMessageBridgeApi | undefined {
 export function useChannelRuntimeStatusMap({
   enabled,
   hasIMessageRoom,
+  hasNetworkChannelRoom = true,
 }: {
   readonly enabled: boolean;
   readonly hasIMessageRoom: boolean;
+  readonly hasNetworkChannelRoom?: boolean;
 }): {
   readonly byProvider: ReadonlyMap<KnownChannelProvider, ChannelVisualStatus>;
   readonly queryLoaded: boolean;
 } {
   const { client } = useTeamHubRuntime();
   const airgap = useAirgap();
-  const canQueryNetwork = enabled && typeof client.api?.GET === "function";
+  const canQueryNetwork =
+    enabled && hasNetworkChannelRoom && typeof client.api?.GET === "function";
 
   const channelsQuery = useQuery<IMChannelListResponse>({
     enabled: canQueryNetwork,
@@ -416,18 +446,7 @@ export function useChannelRuntimeStatusMap({
       }
     }
 
-    const providers: readonly KnownChannelProvider[] = [
-      "wechat",
-      "imessage",
-      "telegram",
-      "discord",
-      "feishu",
-      "slack",
-      "dingtalk",
-      "matrix",
-      "mattermost",
-    ];
-    for (const provider of providers) {
+    for (const provider of KNOWN_CHANNEL_PROVIDERS) {
       map.set(
         provider,
         resolveChannelVisualStatus({

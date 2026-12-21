@@ -238,11 +238,24 @@ export function AnotherMeTreeToggle({
   readonly roomId: string;
 }) {
   const t = useT();
+  const hasAlert = rollup.hasFailedChild || rollup.hasDangerChild;
+  const hasWarning = !hasAlert && rollup.hasWarningChild;
+  const attentionCount = rollup.dangerCount + rollup.warningCount;
+  const summaryParts = [
+    t(m.rollupSummaryItemCount, { count: rollup.activeCount }),
+    ...(rollup.unreadCount > 0
+      ? [t(m.rollupSummaryUnread, { count: rollup.unreadCount })]
+      : []),
+    ...(rollup.hasRunningChild ? [t(m.rollupSummaryRunning)] : []),
+    ...(attentionCount > 0
+      ? [t(m.rollupSummaryAttention, { count: attentionCount })]
+      : []),
+  ];
   const label = expanded
     ? t(m.anotherMeSubItemsToggleCollapse, { name })
     : t(m.anotherMeSubItemsToggleExpand, {
-        count: rollup.activeCount,
         name,
+        summary: summaryParts.join(" · "),
       });
 
   return (
@@ -260,7 +273,8 @@ export function AnotherMeTreeToggle({
             ? "w-6 text-app-muted hover:bg-foreground/[0.075] hover:text-foreground"
             : "bg-app-hover/85 px-1.5 text-app-muted hover:bg-foreground/[0.09] hover:text-foreground",
       )}
-      data-testid={`agent-side-chats-toggle-${roomId}`}
+      data-room-id={roomId}
+      data-testid="another-me-subitems-toggle"
       onClick={(event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -277,25 +291,41 @@ export function AnotherMeTreeToggle({
         icon={ArrowDown01Icon}
         size={12}
       />
-      {!expanded ? (
+      {expanded ? (
+        <span className="sr-only">
+          {t(roomListMessages.anotherMeSubItemsCount, {
+            count: rollup.activeCount,
+          })}
+        </span>
+      ) : (
         <>
           <span>{rollup.activeCount}</span>
           {rollup.hasRunningChild ? (
-            <Spinner size={10} />
-          ) : rollup.unreadCount > 0 ? (
+            <span
+              className="inline-flex shrink-0 items-center"
+              data-testid="another-me-collapsed-running-spinner"
+            >
+              <Spinner size={10} />
+            </span>
+          ) : null}
+          {rollup.unreadCount > 0 ? (
             <span
               aria-hidden="true"
-              className="size-1.5 shrink-0 rounded-full bg-(--app-unread)"
+              className="inline-flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded-full bg-(--app-unread) px-1 text-[9px] leading-none font-semibold text-(--app-unread-foreground) tabular-nums"
               data-testid="another-me-collapsed-unread-dot"
-            />
-          ) : rollup.hasFailedChild || rollup.hasDangerChild ? (
-            <Icon
-              className="text-app-danger"
+            >
+              {rollup.unreadCount > 99 ? "99+" : rollup.unreadCount}
+            </span>
+          ) : null}
+          {hasAlert ? (
+            <span
+              aria-hidden="true"
+              className="inline-flex size-3.5 shrink-0 items-center justify-center rounded-full bg-destructive text-destructive-foreground"
               data-testid="another-me-collapsed-danger-indicator"
-              icon={AlertCircleIcon}
-              size={11}
-            />
-          ) : rollup.hasWarningChild ? (
+            >
+              <Icon icon={AlertCircleIcon} size={10} />
+            </span>
+          ) : hasWarning ? (
             <span
               aria-hidden="true"
               className="size-1.5 shrink-0 rounded-full bg-app-warning"
@@ -303,7 +333,7 @@ export function AnotherMeTreeToggle({
             />
           ) : null}
         </>
-      ) : null}
+      )}
     </button>
   );
 }
@@ -879,6 +909,7 @@ export function AnotherMeSubItemsTree({
               }
               className="flex min-h-7 w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-2xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               data-testid="another-me-history-channels-toggle"
+              data-voice-close=""
               onClick={() =>
                 setHistoryExpandedOverride((current) => !(current ?? false))
               }
@@ -903,48 +934,90 @@ export function AnotherMeSubItemsTree({
                 className="mt-0.5 space-y-0.5"
                 data-testid="another-me-history-channels-list"
               >
-                {model.historyChannels.map((entry) => {
-                  const isRunning = runningRoomIds.has(entry.room.id);
-                  return (
-                    <ChannelSideChatRow
-                      active={entry.room.id === activeRoomId}
-                      entry={entry}
-                      failed={!isRunning && failedRoomIds.has(entry.room.id)}
-                      key={`history-channel:${entry.room.id}`}
-                      locale={locale}
-                      onCloseMobile={onCloseMobile}
-                      onMarkRead={onMarkRoomRead}
-                      onNavigate={onNavigateRoom}
-                      relativeNow={relativeNow}
-                      running={isRunning}
-                      tenantId={tenantId}
-                    />
-                  );
-                })}
+                <ChannelRowsList
+                  activeRoomId={activeRoomId}
+                  entries={model.historyChannels}
+                  failedRoomIds={failedRoomIds}
+                  keyPrefix="history-channel"
+                  locale={locale}
+                  onCloseMobile={onCloseMobile}
+                  onMarkRoomRead={onMarkRoomRead}
+                  onNavigateRoom={onNavigateRoom}
+                  relativeNow={relativeNow}
+                  runningRoomIds={runningRoomIds}
+                  tenantId={tenantId}
+                />
               </ul>
             ) : null}
           </li>
         ) : (
-          model.historyChannels.map((entry) => {
-            const isRunning = runningRoomIds.has(entry.room.id);
-            return (
-              <ChannelSideChatRow
-                active={entry.room.id === activeRoomId}
-                entry={entry}
-                failed={!isRunning && failedRoomIds.has(entry.room.id)}
-                key={`history-channel:${entry.room.id}`}
-                locale={locale}
-                onCloseMobile={onCloseMobile}
-                onMarkRead={onMarkRoomRead}
-                onNavigate={onNavigateRoom}
-                relativeNow={relativeNow}
-                running={isRunning}
-                tenantId={tenantId}
-              />
-            );
-          })
+          <ChannelRowsList
+            activeRoomId={activeRoomId}
+            entries={model.historyChannels}
+            failedRoomIds={failedRoomIds}
+            keyPrefix="history-channel"
+            locale={locale}
+            onCloseMobile={onCloseMobile}
+            onMarkRoomRead={onMarkRoomRead}
+            onNavigateRoom={onNavigateRoom}
+            relativeNow={relativeNow}
+            runningRoomIds={runningRoomIds}
+            tenantId={tenantId}
+          />
         )
       ) : null}
     </ul>
+  );
+}
+
+function ChannelRowsList({
+  activeRoomId,
+  entries,
+  failedRoomIds,
+  keyPrefix,
+  locale,
+  onCloseMobile,
+  onMarkRoomRead,
+  onNavigateRoom,
+  relativeNow,
+  runningRoomIds,
+  tenantId,
+}: {
+  readonly activeRoomId?: string;
+  readonly entries: readonly ChannelTreeEntry[];
+  readonly failedRoomIds: ReadonlySet<string>;
+  readonly keyPrefix: string;
+  readonly locale: string;
+  readonly onCloseMobile?: () => void;
+  readonly onMarkRoomRead?: (roomId: string, throughRoomSeq: number) => void;
+  readonly onNavigateRoom?: (
+    event: MouseEvent<HTMLAnchorElement>,
+    roomId: string,
+  ) => void;
+  readonly relativeNow: number;
+  readonly runningRoomIds: ReadonlySet<string>;
+  readonly tenantId: string;
+}) {
+  return (
+    <>
+      {entries.map((entry) => {
+        const isRunning = runningRoomIds.has(entry.room.id);
+        return (
+          <ChannelSideChatRow
+            active={entry.room.id === activeRoomId}
+            entry={entry}
+            failed={!isRunning && failedRoomIds.has(entry.room.id)}
+            key={`${keyPrefix}:${entry.room.id}`}
+            locale={locale}
+            onCloseMobile={onCloseMobile}
+            onMarkRead={onMarkRoomRead}
+            onNavigate={onNavigateRoom}
+            relativeNow={relativeNow}
+            running={isRunning}
+            tenantId={tenantId}
+          />
+        );
+      })}
+    </>
   );
 }

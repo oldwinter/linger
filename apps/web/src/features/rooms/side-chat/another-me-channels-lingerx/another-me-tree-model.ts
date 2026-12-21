@@ -39,8 +39,10 @@ export interface ChannelTreeEntry {
 export type AnotherMePrimaryEntry = SideChatTreeEntry | ChannelTreeEntry;
 
 export interface AnotherMeTreeRollup extends ParentSideChatRollup {
+  readonly dangerCount: number;
   readonly hasDangerChild: boolean;
   readonly hasWarningChild: boolean;
+  readonly warningCount: number;
 }
 
 export interface AnotherMeTreeModel {
@@ -51,6 +53,7 @@ export interface AnotherMeTreeModel {
   readonly rollup: AnotherMeTreeRollup;
   readonly totalSubItems: number;
   readonly visibleRunningTasks: readonly TenantRunningTask[];
+  readonly visibleSubItemsCount: number;
   readonly visibleThreads: readonly TeamHubRoomListItem[];
 }
 
@@ -148,6 +151,8 @@ export function buildAnotherMeTreeModel({
   let hasFailedChild = false;
   let hasWarningChild = false;
   let hasDangerChild = false;
+  let dangerCount = 0;
+  let warningCount = 0;
   let hasActiveChild = false;
   let latestActivityMs = 0;
   let latestActivityIso: string | undefined;
@@ -168,7 +173,10 @@ export function buildAnotherMeTreeModel({
     trackActivity(iso, ms);
     unreadCount += sc.unread_message_count ?? 0;
     if (isSideChatRunning(sc, runningRoomIds)) hasRunningChild = true;
-    if (failedRoomIds.has(sc.id)) hasFailedChild = true;
+    if (failedRoomIds.has(sc.id)) {
+      hasFailedChild = true;
+      dangerCount += 1;
+    }
     if (activeRoomId && sc.id === activeRoomId) hasActiveChild = true;
     allPrimary.push({
       activityIso: iso,
@@ -192,8 +200,13 @@ export function buildAnotherMeTreeModel({
     unreadCount += room.unread_message_count ?? 0;
     if (roomRunning) hasRunningChild = true;
     if (roomFailed) hasFailedChild = true;
-    if (status.health === "warning") hasWarningChild = true;
-    if (status.health === "danger") hasDangerChild = true;
+    if (status.health === "danger" || roomFailed) {
+      hasDangerChild = status.health === "danger" || hasDangerChild;
+      dangerCount += 1;
+    } else if (status.health === "warning") {
+      hasWarningChild = true;
+      warningCount += 1;
+    }
     if (activeRoomId && room.id === activeRoomId) hasActiveChild = true;
 
     const entry: ChannelTreeEntry = {
@@ -217,7 +230,10 @@ export function buildAnotherMeTreeModel({
     trackActivity(iso, ms);
     unreadCount += thread.unread_message_count ?? 0;
     if (runningRoomIds.has(thread.id)) hasRunningChild = true;
-    if (failedRoomIds.has(thread.id)) hasFailedChild = true;
+    if (failedRoomIds.has(thread.id)) {
+      hasFailedChild = true;
+      dangerCount += 1;
+    }
     if (activeRoomId && thread.id === activeRoomId) hasActiveChild = true;
   }
 
@@ -232,6 +248,7 @@ export function buildAnotherMeTreeModel({
 
   const rollup: AnotherMeTreeRollup = {
     activeCount: totalSubItems,
+    dangerCount,
     hasActiveChild,
     hasDangerChild,
     hasFailedChild,
@@ -240,6 +257,7 @@ export function buildAnotherMeTreeModel({
     latestActivityIso,
     latestActivityMs,
     unreadCount,
+    warningCount,
   };
 
   if (filterMode === "all") {
@@ -259,6 +277,7 @@ export function buildAnotherMeTreeModel({
       rollup,
       totalSubItems,
       visibleRunningTasks: safeTasks,
+      visibleSubItemsCount: totalSubItems,
       visibleThreads: safeThreads,
     };
   }
@@ -303,36 +322,22 @@ export function buildAnotherMeTreeModel({
   const filteredPrimary = allPrimary.filter(matchesPrimary);
   const filteredHistory = allHistoryChannels.filter(matchesHistory);
   const filteredThreads = safeThreads.filter(matchesThread);
-  const filterMatchedAny =
-    filteredTasks.length > 0 ||
-    filteredPrimary.length > 0 ||
-    filteredHistory.length > 0 ||
-    filteredThreads.length > 0;
-
-  if (!filterMatchedAny) {
-    // Keep full list available when user explicitly expands Another Me under a filter.
-    return {
-      collapseHistoryByDefault:
-        totalSubItems > HISTORY_CHANNELS_COLLAPSE_THRESHOLD &&
-        allHistoryChannels.length > 0,
-      filterMatchedAny: false,
-      historyChannels: allHistoryChannels,
-      primaryItems: allPrimary,
-      rollup,
-      totalSubItems,
-      visibleRunningTasks: safeTasks,
-      visibleThreads: safeThreads,
-    };
-  }
+  const visibleSubItemsCount =
+    filteredTasks.length +
+    filteredPrimary.length +
+    filteredHistory.length +
+    filteredThreads.length;
+  const filterMatchedAny = visibleSubItemsCount > 0;
 
   return {
     collapseHistoryByDefault: false,
-    filterMatchedAny: true,
+    filterMatchedAny,
     historyChannels: filteredHistory,
     primaryItems: filteredPrimary,
     rollup,
     totalSubItems,
     visibleRunningTasks: filteredTasks,
+    visibleSubItemsCount,
     visibleThreads: filteredThreads,
   };
 }

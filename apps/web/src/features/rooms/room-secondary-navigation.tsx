@@ -185,8 +185,15 @@ import {
   AnotherMeSubItemsTree,
   AnotherMeTreeToggle,
 } from "./side-chat/another-me-channels-lingerx/another-me-subitems-tree";
-import { buildAnotherMeTreeModel } from "./side-chat/another-me-channels-lingerx/another-me-tree-model";
-import type { KnownChannelProvider } from "./side-chat/another-me-channels-lingerx/channel-registry";
+import { anotherMeChannelsMessages } from "./side-chat/another-me-channels-lingerx/another-me-channels.messages";
+import {
+  buildAnotherMeTreeModel,
+  type AnotherMeTreeModel,
+} from "./side-chat/another-me-channels-lingerx/another-me-tree-model";
+import {
+  normalizeChannelProvider,
+  type KnownChannelProvider,
+} from "./side-chat/another-me-channels-lingerx/channel-registry";
 import {
   useChannelRuntimeStatusMap,
   type ChannelVisualStatus,
@@ -620,22 +627,30 @@ export function RoomSecondaryNavigation({
   );
   const channelRooms = useMemo(
     () =>
-      rooms
-        .filter((room) => Boolean(room.channel) && visibleRoomIds.has(room.id))
-        .sort(
-          (left, right) =>
-            Date.parse(right.latest_message?.created_at ?? right.created_at) -
-            Date.parse(left.latest_message?.created_at ?? left.created_at),
-        ),
+      rooms.filter(
+        (room) => Boolean(room.channel) && visibleRoomIds.has(room.id),
+      ),
     [rooms, visibleRoomIds],
   );
   const hasIMessageChannelRoom = useMemo(
-    () => channelRooms.some((room) => room.channel === "imessage"),
+    () =>
+      channelRooms.some(
+        (room) => normalizeChannelProvider(room.channel) === "imessage",
+      ),
+    [channelRooms],
+  );
+  const hasNetworkChannelRoom = useMemo(
+    () =>
+      channelRooms.some((room) => {
+        const provider = normalizeChannelProvider(room.channel);
+        return Boolean(provider && provider !== "imessage");
+      }),
     [channelRooms],
   );
   const channelRuntimeStatus = useChannelRuntimeStatusMap({
     enabled: !inert && channelRooms.length > 0,
     hasIMessageRoom: hasIMessageChannelRoom,
+    hasNetworkChannelRoom,
   });
   const chats = pinnedFirst(
     allChats
@@ -784,18 +799,22 @@ export function RoomSecondaryNavigation({
     readonly roomId: string;
     readonly seq: number;
   } | null>(null);
-  const activeActivityRoomIds = useMemo(() => {
+  const runningSubItemRoomIds = useMemo(() => {
     const ids = new Set(runningRoomIds);
     for (const roomId of effectiveRunningTasksByRoom.keys()) {
       ids.add(roomId);
     }
+    return ids;
+  }, [effectiveRunningTasksByRoom, runningRoomIds]);
+  const activeActivityRoomIds = useMemo(() => {
+    const ids = new Set(runningSubItemRoomIds);
     for (const [parentId, rollup] of sideChatRollupByParentId) {
       if (rollup.hasRunningChild) {
         ids.add(parentId);
       }
     }
     return ids;
-  }, [effectiveRunningTasksByRoom, runningRoomIds, sideChatRollupByParentId]);
+  }, [runningSubItemRoomIds, sideChatRollupByParentId]);
   const visibleChats = chats.filter((room) => visibleRoomIds.has(room.id));
   const unreadChannelCount = channelRooms.filter(
     (room) => room.unread_message_count > 0 || room.unread_mention_count > 0,
@@ -1242,6 +1261,38 @@ export function RoomSecondaryNavigation({
     ? (sideChatIndex.byParentRoomId.get(visibleAnotherMeRoom.id) ??
       EMPTY_SIDE_CHATS)
     : EMPTY_SIDE_CHATS;
+  const anotherMeRunningTasks = visibleAnotherMeRoom
+    ? (effectiveRunningTasksByRoom.get(visibleAnotherMeRoom.id) ??
+      EMPTY_RUNNING_TASKS)
+    : EMPTY_RUNNING_TASKS;
+  const anotherMeTreeModel = useMemo(
+    () =>
+      buildAnotherMeTreeModel({
+        activeRoomId,
+        channelRooms,
+        channelStatusByProvider: channelRuntimeStatus.byProvider,
+        failedRoomIds: failedRooms,
+        filterMode,
+        runningRoomIds: runningSubItemRoomIds,
+        runningTasks: visibleAnotherMeRoom
+          ? anotherMeRunningTasks
+          : EMPTY_RUNNING_TASKS,
+        sideChats: visibleAnotherMeRoom ? anotherMeSideChats : EMPTY_SIDE_CHATS,
+        threads: visibleAnotherMeRoom ? anotherMeThreads : [],
+      }),
+    [
+      activeRoomId,
+      anotherMeRunningTasks,
+      anotherMeSideChats,
+      anotherMeThreads,
+      channelRooms,
+      channelRuntimeStatus.byProvider,
+      failedRooms,
+      filterMode,
+      runningSubItemRoomIds,
+      visibleAnotherMeRoom,
+    ],
+  );
   function completeNavigation(
     event: MouseEvent<HTMLAnchorElement>,
     roomId: string,
@@ -1476,115 +1527,98 @@ export function RoomSecondaryNavigation({
             land together once everything has settled. */}
         {navigationStatus ?? (
           <>
-            {visibleAnotherMeRoom
-              ? (() => {
-                  const anotherMeComputer = layout.badge(
-                    visibleAnotherMeRoom.direct_peer?.id,
-                  );
-                  const canCreateAnotherMeSideChat =
-                    canMutateSideChats &&
-                    visibleAnotherMeRoom.direct_peer_active !== false;
-                  return (
-                    <AnotherMeCard
-                      accountId={accountId}
-                      active={visibleAnotherMeRoom.id === activeRoomId}
-                      activeRoomId={activeRoomId}
-                      archivingSideChatId={archivingSideChatId}
-                      canCreateSideChat={canCreateAnotherMeSideChat}
-                      channelRooms={channelRooms}
-                      channelStatusByProvider={channelRuntimeStatus.byProvider}
-                      clockNow={workingClock.now}
-                      computerIdentity={anotherMeComputer}
-                      creatingSideChat={createSideChatMutation.isPending}
-                      duration={durationFor(visibleAnotherMeRoom.id)}
-                      failed={failedRooms.has(visibleAnotherMeRoom.id)}
-                      failedRoomIds={failedRooms}
-                      failedRun={
-                        !runningRooms.has(visibleAnotherMeRoom.id)
-                          ? failedRoomsByRoomId?.get(visibleAnotherMeRoom.id)
-                          : undefined
-                      }
-                      filterMode={filterMode}
-                      locale={locale}
-                      onArchiveSideChat={(sideChat) =>
-                        archiveSideChatMutation.mutate(sideChat)
-                      }
-                      onCloseMobile={onCloseMobile}
-                      onCreateSideChat={
-                        canCreateAnotherMeSideChat
-                          ? () =>
-                              createSideChatMutation.mutate(
-                                visibleAnotherMeRoom.id,
-                              )
-                          : undefined
-                      }
-                      onMarkRoomRead={(targetRoomId, throughRoomSeq) =>
-                        roomMarkRead.mutate({
-                          roomId: targetRoomId,
-                          throughRoomSeq,
-                        })
-                      }
-                      onNavigate={(event) =>
-                        completeNavigation(event, visibleAnotherMeRoom.id)
-                      }
-                      onNavigateRoom={completeNavigation}
-                      relativeNow={relativeNow}
-                      revealSubItemsNonce={revealAnotherMeNonce}
-                      room={visibleAnotherMeRoom}
-                      runningRoomIds={runningRooms}
-                      runningTasks={
-                        effectiveRunningTasksByRoom.get(
-                          visibleAnotherMeRoom.id,
-                        ) ?? EMPTY_RUNNING_TASKS
-                      }
-                      shadowLine={shadowLine}
-                      sideChats={anotherMeSideChats}
-                      tenantId={tenant.id}
-                      threads={anotherMeThreads}
-                      working={runningRooms.has(visibleAnotherMeRoom.id)}
-                    />
-                  );
-                })()
-              : channelRooms.length > 0
-                ? (() => {
-                    const fallbackModel = buildAnotherMeTreeModel({
-                      activeRoomId,
-                      channelRooms,
-                      channelStatusByProvider: channelRuntimeStatus.byProvider,
-                      failedRoomIds: failedRooms,
-                      filterMode,
-                      runningRoomIds: runningRooms,
-                      runningTasks: EMPTY_RUNNING_TASKS,
-                      sideChats: EMPTY_SIDE_CHATS,
-                      threads: [],
-                    });
-                    return (
-                      <div data-testid="another-me-subitems">
-                        <AnotherMeSubItemsTree
-                          activeRoomId={activeRoomId}
-                          clockNow={workingClock.now}
-                          failedRoomIds={failedRooms}
-                          listId="another-me-channels-fallback"
-                          locale={locale}
-                          model={fallbackModel}
-                          onCloseMobile={onCloseMobile}
-                          onMarkRoomRead={(targetRoomId, throughRoomSeq) =>
-                            roomMarkRead.mutate({
-                              roomId: targetRoomId,
-                              throughRoomSeq,
-                            })
-                          }
-                          onNavigateRoom={completeNavigation}
-                          parentName="Another Me"
-                          parentRoomId={anotherMeRoomId ?? ""}
-                          relativeNow={relativeNow}
-                          runningRoomIds={runningRooms}
-                          tenantId={tenant.id}
-                        />
-                      </div>
-                    );
-                  })()
-                : null}
+            {visibleAnotherMeRoom ? (
+              (() => {
+                const anotherMeComputer = layout.badge(
+                  visibleAnotherMeRoom.direct_peer?.id,
+                );
+                const canCreateAnotherMeSideChat =
+                  canMutateSideChats &&
+                  visibleAnotherMeRoom.direct_peer_active !== false;
+                return (
+                  <AnotherMeCard
+                    accountId={accountId}
+                    active={visibleAnotherMeRoom.id === activeRoomId}
+                    activeRoomId={activeRoomId}
+                    archivingSideChatId={archivingSideChatId}
+                    canCreateSideChat={canCreateAnotherMeSideChat}
+                    channelRooms={channelRooms}
+                    channelStatusByProvider={channelRuntimeStatus.byProvider}
+                    clockNow={workingClock.now}
+                    computerIdentity={anotherMeComputer}
+                    creatingSideChat={createSideChatMutation.isPending}
+                    duration={durationFor(visibleAnotherMeRoom.id)}
+                    failed={failedRooms.has(visibleAnotherMeRoom.id)}
+                    failedRoomIds={failedRooms}
+                    failedRun={
+                      !runningRooms.has(visibleAnotherMeRoom.id)
+                        ? failedRoomsByRoomId?.get(visibleAnotherMeRoom.id)
+                        : undefined
+                    }
+                    filterMode={filterMode}
+                    locale={locale}
+                    onArchiveSideChat={(sideChat) =>
+                      archiveSideChatMutation.mutate(sideChat)
+                    }
+                    onCloseMobile={onCloseMobile}
+                    onCreateSideChat={
+                      canCreateAnotherMeSideChat
+                        ? () =>
+                            createSideChatMutation.mutate(
+                              visibleAnotherMeRoom.id,
+                            )
+                        : undefined
+                    }
+                    onMarkRoomRead={(targetRoomId, throughRoomSeq) =>
+                      roomMarkRead.mutate({
+                        roomId: targetRoomId,
+                        throughRoomSeq,
+                      })
+                    }
+                    onNavigate={(event) =>
+                      completeNavigation(event, visibleAnotherMeRoom.id)
+                    }
+                    onNavigateRoom={completeNavigation}
+                    relativeNow={relativeNow}
+                    revealSubItemsNonce={revealAnotherMeNonce}
+                    room={visibleAnotherMeRoom}
+                    runningRoomIds={runningSubItemRoomIds}
+                    runningTasks={anotherMeRunningTasks}
+                    shadowLine={shadowLine}
+                    sideChats={anotherMeSideChats}
+                    tenantId={tenant.id}
+                    threads={anotherMeThreads}
+                    treeModel={anotherMeTreeModel}
+                    working={runningSubItemRoomIds.has(visibleAnotherMeRoom.id)}
+                  />
+                );
+              })()
+            ) : channelRooms.length > 0 &&
+              anotherMeTreeModel.visibleSubItemsCount > 0 ? (
+              <div data-testid="another-me-subitems">
+                <AnotherMeSubItemsTree
+                  activeRoomId={activeRoomId}
+                  clockNow={workingClock.now}
+                  failedRoomIds={failedRooms}
+                  listId="another-me-channels-fallback"
+                  locale={locale}
+                  model={anotherMeTreeModel}
+                  onCloseMobile={onCloseMobile}
+                  onMarkRoomRead={(targetRoomId, throughRoomSeq) =>
+                    roomMarkRead.mutate({
+                      roomId: targetRoomId,
+                      throughRoomSeq,
+                    })
+                  }
+                  onNavigateRoom={completeNavigation}
+                  parentName="Another Me"
+                  parentRoomId={anotherMeRoomId ?? ""}
+                  relativeNow={relativeNow}
+                  runningRoomIds={runningSubItemRoomIds}
+                  tenantId={tenant.id}
+                />
+              </div>
+            ) : null}
             <NavSection
               action={
                 <>
@@ -1672,7 +1706,14 @@ export function RoomSecondaryNavigation({
                   className={`px-2 text-xs ${markAllRead.report.failed ? "text-app-danger" : "text-app-muted"}`}
                   role={markAllRead.report.failed ? "alert" : "status"}
                 >
-                  {markAllRead.report.message}
+                  {markAllRead.report.failed === 0
+                    ? t(anotherMeChannelsMessages.markAllReadSuccess, {
+                        count: markAllRead.report.read,
+                      })
+                    : t(anotherMeChannelsMessages.markAllReadPartial, {
+                        failed: markAllRead.report.failed,
+                        read: markAllRead.report.read,
+                      })}
                 </p>
               ) : null}
               <LayoutLauncher key={layout.key} {...layout.controls} />
@@ -1706,7 +1747,9 @@ export function RoomSecondaryNavigation({
                   </div>
                 </div>
               ) : null}
-              {filterMode !== "all" && shownChats.length === 0 ? (
+              {filterMode !== "all" &&
+              shownChats.length === 0 &&
+              !anotherMeTreeModel.filterMatchedAny ? (
                 <FilterEmptyState
                   mode={filterMode}
                   onShowAll={() => setFilterMode("all")}
@@ -3211,6 +3254,7 @@ function AnotherMeCard({
   sideChats = EMPTY_SIDE_CHATS,
   tenantId,
   threads = [],
+  treeModel: providedTreeModel,
   working,
 }: {
   accountId?: string;
@@ -3250,6 +3294,7 @@ function AnotherMeCard({
   sideChats?: readonly TeamHubSideChatSummary[];
   tenantId: string;
   threads?: readonly TeamHubRoomListItem[];
+  treeModel?: AnotherMeTreeModel;
   working: boolean;
 }) {
   const t = useT();
@@ -3293,8 +3338,9 @@ function AnotherMeCard({
   );
   const effectiveRunningIds = runningRoomIds ?? EMPTY_ID_SET;
   const effectiveFailedIds = failedRoomIds ?? EMPTY_ID_SET;
-  const treeModel = useMemo(
+  const computedTreeModel = useMemo(
     () =>
+      providedTreeModel ??
       buildAnotherMeTreeModel({
         activeRoomId,
         channelRooms,
@@ -3313,55 +3359,81 @@ function AnotherMeCard({
       effectiveFailedIds,
       effectiveRunningIds,
       filterMode,
+      providedTreeModel,
       runningTasks,
       sideChats,
       threads,
     ],
   );
+  const treeModel = computedTreeModel;
   const totalSubItems = treeModel.totalSubItems;
+  const hasVisibleSubItems = treeModel.visibleSubItemsCount > 0;
   const activeChildId = treeModel.rollup.hasActiveChild
     ? activeRoomId
     : undefined;
   const subItemsStorageKey = `linger:another-me-subitems:${tenantId}`;
-  const [subItemsState, setSubItemsState] = useState<{
-    readonly activeChildId: string | undefined;
-    readonly nonce: number;
-    readonly preference: "expanded" | "collapsed" | null;
-  }>(() => {
+  const [savedPreference, setSavedPreference] = useState<
+    "expanded" | "collapsed" | null
+  >(() => {
     try {
       const saved = window.sessionStorage.getItem(subItemsStorageKey);
-      return {
-        activeChildId,
-        nonce: revealSubItemsNonce,
-        preference:
-          saved === "expanded" || saved === "collapsed" ? saved : null,
-      };
+      return saved === "expanded" || saved === "collapsed" ? saved : null;
     } catch {
-      return {
-        activeChildId,
-        nonce: revealSubItemsNonce,
-        preference: null,
-      };
+      return null;
     }
   });
-  const navigatedToNewChild =
-    Boolean(activeChildId) && activeChildId !== subItemsState.activeChildId;
-  const effectivePreference =
-    subItemsState.nonce !== revealSubItemsNonce || navigatedToNewChild
-      ? "expanded"
-      : subItemsState.preference;
-  const forceExpandForFilter =
-    filterMode !== "all" && treeModel.filterMatchedAny;
+  // Tracks an explicit collapse during the current visit on a child Room;
+  // automatically resets whenever navigation leaves that child so re-entering
+  // it (or reloading directly onto it) always reveals the active child row.
+  const [prevActiveChildId, setPrevActiveChildId] = useState(activeChildId);
+  const [collapsedForActiveChildId, setCollapsedForActiveChildId] = useState<
+    string | null
+  >(null);
+  if (prevActiveChildId !== activeChildId) {
+    setPrevActiveChildId(activeChildId);
+    if (collapsedForActiveChildId !== null) {
+      setCollapsedForActiveChildId(null);
+    }
+  }
+  const [handledRevealNonce, setHandledRevealNonce] =
+    useState(revealSubItemsNonce);
+  if (handledRevealNonce !== revealSubItemsNonce) {
+    setHandledRevealNonce(revealSubItemsNonce);
+    if (collapsedForActiveChildId !== null) {
+      setCollapsedForActiveChildId(null);
+    }
+    if (savedPreference !== "expanded") {
+      setSavedPreference("expanded");
+    }
+  }
+  // Filter-scoped collapse override: keeps filter toggles responsive without
+  // silently mutating the user's persisted sessionStorage preference.
+  const [filterOverride, setFilterOverride] = useState<{
+    readonly expanded: boolean;
+    readonly mode: RoomFilterMode;
+  } | null>(null);
+  if (filterMode === "all" && filterOverride !== null) {
+    setFilterOverride(null);
+  }
+  const isStayingOnManuallyCollapsedChild =
+    Boolean(activeChildId) && collapsedForActiveChildId === activeChildId;
+  const autoExpandForActiveChild =
+    Boolean(activeChildId) && !isStayingOnManuallyCollapsedChild;
+  const defaultExpanded =
+    treeModel.rollup.hasRunningChild ||
+    treeModel.rollup.unreadCount > 0 ||
+    sideChats.length > 0 ||
+    channelRooms.length > 0 ||
+    treeModel.rollup.hasActiveChild;
   const subItemsExpanded =
-    totalSubItems > 0 &&
-    (forceExpandForFilter ||
-      (effectivePreference !== null
-        ? effectivePreference === "expanded"
-        : treeModel.rollup.hasRunningChild ||
-          treeModel.rollup.unreadCount > 0 ||
-          sideChats.length > 0 ||
-          channelRooms.length > 0 ||
-          treeModel.rollup.hasActiveChild));
+    filterMode !== "all"
+      ? hasVisibleSubItems &&
+        (filterOverride?.mode === filterMode ? filterOverride.expanded : true)
+      : totalSubItems > 0 &&
+        (autoExpandForActiveChild ||
+          (savedPreference !== null
+            ? savedPreference === "expanded"
+            : defaultExpanded));
   const parentActivityIso = resolveParentActivityIso({
     collapsed: totalSubItems > 0 && !subItemsExpanded,
     homeLatestMessageIso: room.latest_message?.created_at,
@@ -3377,14 +3449,18 @@ function AnotherMeCard({
     relativeNow,
   );
   function toggleSubItems() {
-    const next = subItemsExpanded ? "collapsed" : "expanded";
-    setSubItemsState({
-      activeChildId,
-      nonce: revealSubItemsNonce,
-      preference: next,
-    });
+    const nextExpanded = !subItemsExpanded;
+    if (filterMode !== "all") {
+      setFilterOverride({ expanded: nextExpanded, mode: filterMode });
+      return;
+    }
+    const nextPref = nextExpanded ? "expanded" : "collapsed";
+    setSavedPreference(nextPref);
+    setCollapsedForActiveChildId(
+      !nextExpanded && activeChildId ? activeChildId : null,
+    );
     try {
-      window.sessionStorage.setItem(subItemsStorageKey, next);
+      window.sessionStorage.setItem(subItemsStorageKey, nextPref);
     } catch {
       // Expansion still works in memory when sessionStorage is unavailable.
     }
@@ -3438,16 +3514,46 @@ function AnotherMeCard({
     );
   }
   const subItemsListId = `another-me-subitems-${room.id}`;
+  const showTreeToggle =
+    filterMode === "all" ? totalSubItems > 0 : hasVisibleSubItems;
+  const collapsedSignalsWidth =
+    (treeModel.rollup.hasRunningChild ? 14 : 0) +
+    (treeModel.rollup.unreadCount > 0 ? 18 : 0) +
+    (treeModel.rollup.hasFailedChild ||
+    treeModel.rollup.hasDangerChild ||
+    treeModel.rollup.hasWarningChild
+      ? 16
+      : 0);
+  const collapsedPillWidthPx = 40 + collapsedSignalsWidth;
+  // When collapsed without extra trailing badges or a shadow line, dock the
+  // rollup pill cleanly in the bottom-right corner alongside the subtitle row
+  // so the title row ("Linger · Host  1m") keeps full horizontal width.
+  const dockCollapsedToggleBottomRight =
+    showTreeToggle &&
+    !subItemsExpanded &&
+    runningTasks.length === 0 &&
+    !(!working && Boolean(failedRun)) &&
+    !shadowLine;
   const hasTrailingBadges =
     runningTasks.length > 0 ||
     (!working && Boolean(failedRun)) ||
-    totalSubItems > 0;
+    showTreeToggle;
   const trailingReservePx =
     (runningTasks.length > 0 ? 50 : 0) +
     (!working && failedRun ? 24 : 0) +
-    (totalSubItems > 0 ? (subItemsExpanded ? 30 : 48) : 0);
-  const addActionRightPx = trailingReservePx > 0 ? trailingReservePx + 10 : 8;
-  const revealFadePx = addActionRightPx + 30;
+    (showTreeToggle && !dockCollapsedToggleBottomRight
+      ? subItemsExpanded
+        ? 30
+        : collapsedPillWidthPx
+      : 0);
+  const addActionRightPx = dockCollapsedToggleBottomRight
+    ? 8
+    : trailingReservePx > 0
+      ? trailingReservePx + 10
+      : 8;
+  const revealFadePx = dockCollapsedToggleBottomRight
+    ? 36
+    : addActionRightPx + 30;
   return (
     <div className="space-y-1">
       <div
@@ -3524,7 +3630,14 @@ function AnotherMeCard({
                 </span>
               ) : null}
             </span>
-            <span className="another-me-card-sub mt-0.5 block truncate text-xs leading-4 text-app-muted">
+            <span
+              className="another-me-card-sub mt-0.5 block truncate text-xs leading-4 text-app-muted"
+              style={
+                dockCollapsedToggleBottomRight
+                  ? { paddingRight: `${collapsedPillWidthPx + 8}px` }
+                  : undefined
+              }
+            >
               {quiet.label ??
                 (room.latest_message
                   ? markdownPlainText(displayRoomLatestMessage(room, t))
@@ -3540,7 +3653,11 @@ function AnotherMeCard({
         </Link>
         <div
           className="row-reveal-action z-20 flex items-center"
-          style={{ right: `${addActionRightPx}px` }}
+          style={
+            dockCollapsedToggleBottomRight
+              ? { right: "8px", top: "9px", translate: "none" }
+              : { right: `${addActionRightPx}px` }
+          }
         >
           <AnotherMeAddMenuButton
             active={active}
@@ -3553,7 +3670,13 @@ function AnotherMeCard({
           />
         </div>
         {hasTrailingBadges ? (
-          <div className="relative z-10 flex shrink-0 items-center gap-1 pr-2">
+          <div
+            className={
+              dockCollapsedToggleBottomRight
+                ? "absolute right-2 bottom-2 z-10 flex items-center"
+                : "relative z-10 flex shrink-0 items-center gap-1 pr-2"
+            }
+          >
             {runningTasks.length > 0 ? (
               <RoomRunningTasksBadge
                 now={clockNow}
@@ -3571,7 +3694,7 @@ function AnotherMeCard({
                 tenantId={tenantId}
               />
             ) : null}
-            {totalSubItems > 0 ? (
+            {showTreeToggle ? (
               <AnotherMeTreeToggle
                 activeSurface={active}
                 expanded={subItemsExpanded}
@@ -3603,7 +3726,7 @@ function AnotherMeCard({
           tenantId={tenantId}
         />
       </div>
-      {subItemsExpanded ? (
+      {subItemsExpanded && hasVisibleSubItems ? (
         <div data-testid="another-me-subitems">
           <AnotherMeSubItemsTree
             activeRoomId={activeRoomId}

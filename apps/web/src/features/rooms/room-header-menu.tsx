@@ -56,6 +56,8 @@ export function RoomHeaderMenu({
     },
   ];
 
+  const effectiveLifecycleActions = isChannelRoom ? [] : lifecycleActions;
+
   const sections: MenuSection[] = [
     {
       items: conversationItems,
@@ -78,11 +80,11 @@ export function RoomHeaderMenu({
             },
           ]
         : []),
-    ...(lifecycleActions.length > 0
+    ...(effectiveLifecycleActions.length > 0
       ? [
           {
             danger: true,
-            items: lifecycleActions,
+            items: effectiveLifecycleActions,
             label: t(roomSurfaceMessages.lifecycleSection),
           },
         ]

@@ -1499,48 +1499,50 @@ function RoomHeader({
             onSelect: () => muteRoomMention(accountId, roomId, new Date()),
           },
         ]),
-    ...(roomHidden
-      ? [
-          {
-            icon: <Icon icon={BellIcon} size={14} />,
-            id: "dnd-show-room",
-            label: t(roomSurfaceMessages.dndShowRoomAgain),
-            onSelect: () => clearRoomSnooze(accountId, roomId, new Date()),
-            separatorBefore: true,
-          },
-        ]
-      : [
-          {
-            description: t(roomSurfaceMessages.dndHideRoomDescription),
-            icon: <Icon icon={Clock01Icon} size={14} />,
-            id: "dnd-hide-room-1h",
-            label: t(roomSurfaceMessages.dndHideRoom1Hour),
-            onSelect: () => {
-              const now = new Date();
-              setRoomSnooze(
-                accountId,
-                roomId,
-                roomSnoozeUntil("hour", now),
-                now,
-              );
+    ...(!room.channel
+      ? roomHidden
+        ? [
+            {
+              icon: <Icon icon={BellIcon} size={14} />,
+              id: "dnd-show-room",
+              label: t(roomSurfaceMessages.dndShowRoomAgain),
+              onSelect: () => clearRoomSnooze(accountId, roomId, new Date()),
+              separatorBefore: true,
             },
-            separatorBefore: true,
-          },
-          {
-            icon: <Icon icon={Moon02Icon} size={14} />,
-            id: "dnd-hide-room-morning",
-            label: t(roomSurfaceMessages.dndHideRoomUntilMorning),
-            onSelect: () => {
-              const now = new Date();
-              setRoomSnooze(
-                accountId,
-                roomId,
-                roomSnoozeUntil("morning", now),
-                now,
-              );
+          ]
+        : [
+            {
+              description: t(roomSurfaceMessages.dndHideRoomDescription),
+              icon: <Icon icon={Clock01Icon} size={14} />,
+              id: "dnd-hide-room-1h",
+              label: t(roomSurfaceMessages.dndHideRoom1Hour),
+              onSelect: () => {
+                const now = new Date();
+                setRoomSnooze(
+                  accountId,
+                  roomId,
+                  roomSnoozeUntil("hour", now),
+                  now,
+                );
+              },
+              separatorBefore: true,
             },
-          },
-        ]),
+            {
+              icon: <Icon icon={Moon02Icon} size={14} />,
+              id: "dnd-hide-room-morning",
+              label: t(roomSurfaceMessages.dndHideRoomUntilMorning),
+              onSelect: () => {
+                const now = new Date();
+                setRoomSnooze(
+                  accountId,
+                  roomId,
+                  roomSnoozeUntil("morning", now),
+                  now,
+                );
+              },
+            },
+          ]
+      : []),
   ];
 
   const notificationAndViewActions: ActionMenuItem[] = [
@@ -1683,7 +1685,12 @@ function RoomHeader({
           data-desktop-no-drag=""
         />
       </div>
-      <div className="flex min-w-0 items-center gap-2">
+      <div
+        className={cn(
+          "flex min-w-0 items-center gap-2",
+          room.channel && "overflow-hidden",
+        )}
+      >
         {room.channel ? (
           <ChannelRoomHeaderBreadcrumb
             anotherMeActor={anotherMeActor}

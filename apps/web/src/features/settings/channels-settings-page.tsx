@@ -10,7 +10,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
-import { Link, useParams, useSearchParams } from "react-router";
+import { Link, useLocation, useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -677,17 +677,21 @@ export function ChannelsSettingsPage() {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const location = useLocation();
   const { tenantId } = useParams();
   const [searchParams] = useSearchParams();
   const [pairingOpen, setPairingOpen] = useState(false);
   const [actionError, setActionError] = useState(false);
   const actionInFlightRef = useRef(false);
   const cardsContainerRef = useRef<HTMLDivElement>(null);
+  const scrolledTargetKeyRef = useRef<string | null>(null);
   const imessage = useDesktopIMessage();
   const imessageStatus = imessage?.status;
+  const hasDesktopIMessageCard = Boolean(imessage && imessageStatus);
 
   const openParam = normalizeChannelProvider(searchParams.get("open"));
   const openIMessage = openParam === "imessage";
+  const addIMessage = searchParams.get("add") === "imessage";
   const openWeChat = openParam === "wechat";
   const openTelegram = openParam === "telegram";
   const openDiscord = openParam === "discord";
@@ -852,14 +856,26 @@ export function ChannelsSettingsPage() {
   const busy = toggleMutation.isPending || disconnectMutation.isPending;
 
   useEffect(() => {
-    if (!openParam) return;
+    if (!openParam) {
+      scrolledTargetKeyRef.current = null;
+      return;
+    }
+    const targetKey = `${location.key}:${openParam}`;
+    if (scrolledTargetKeyRef.current === targetKey) return;
     const target = cardsContainerRef.current?.querySelector(
       `[data-channel-settings-provider="${openParam}"]`,
     );
-    if (target && typeof target.scrollIntoView === "function") {
+    if (!target) return;
+    scrolledTargetKeyRef.current = targetKey;
+    if (typeof target.scrollIntoView === "function") {
       target.scrollIntoView({ behavior: "smooth", block: "center" });
     }
-  }, [openParam, channelsQuery.isSuccess, imessageStatus]);
+  }, [
+    openParam,
+    location.key,
+    channelsQuery.isSuccess,
+    hasDesktopIMessageCard,
+  ]);
 
   return (
     <main className="mx-auto flex min-h-0 w-full max-w-(--app-settings-width) flex-col pb-10">
@@ -875,6 +891,26 @@ export function ChannelsSettingsPage() {
           </FormFeedback>
         ) : null}
 
+        {openIMessage && !hasDesktopIMessageCard ? (
+          <section
+            aria-label={t(anotherMeChannelsMessages.imessageDesktopOnlyTitle)}
+            className="flex items-start gap-3.5 rounded-2xl border border-border bg-card px-4 py-3.5 shadow-outline"
+            data-channel-settings-provider="imessage"
+            data-testid="imessage-desktop-only-notice"
+          >
+            <ChannelBrandIcon channel="imessage" size={32} />
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-medium text-foreground">
+                {t(anotherMeChannelsMessages.imessageDesktopOnlyTitle)}
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                {t(anotherMeChannelsMessages.imessageDesktopOnlyDescription)}
+              </p>
+            </div>
+            {viewChatAction("imessage")}
+          </section>
+        ) : null}
+
         {data && !data.available ? (
           <p className="rounded-2xl bg-card px-4 py-3 text-xs text-muted-foreground shadow-outline">
             {t(channelsMessages.unavailable)}
@@ -885,7 +921,7 @@ export function ChannelsSettingsPage() {
           <SettingsCard>
             {imessage && imessageStatus ? (
               <DesktopIMessageDetail
-                defaultAdding={openIMessage}
+                defaultAdding={addIMessage}
                 defaultOpen={openIMessage}
                 headerAction={viewChatAction("imessage")}
                 imessage={imessage}

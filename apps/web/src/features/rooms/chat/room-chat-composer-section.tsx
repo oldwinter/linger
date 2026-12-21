@@ -1502,6 +1502,7 @@ function RoomChannelViewOnlyBanner({
   const { byProvider } = useChannelRuntimeStatusMap({
     enabled: Boolean(provider),
     hasIMessageRoom: provider === "imessage",
+    hasNetworkChannelRoom: Boolean(provider && provider !== "imessage"),
   });
   const status = provider ? byProvider.get(provider) : undefined;
   return (

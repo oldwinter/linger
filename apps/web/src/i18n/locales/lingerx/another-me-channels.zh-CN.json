@@ -3,7 +3,7 @@
     "addMenuLabel": "为 {name} 新建旁聊或连接渠道",
     "anotherMeSubItemsListAria": "{name} 的旁聊与渠道",
     "anotherMeSubItemsToggleCollapse": "收起 {name} 的旁聊与渠道",
-    "anotherMeSubItemsToggleExpand": "展开 {name} 的旁聊与渠道（{count}）",
+    "anotherMeSubItemsToggleExpand": "展开 {name} 的旁聊与渠道（{summary}）",
     "backToMainChat": "返回 {name} 主对话",
     "bannerAirgapDescription": "当前处于飞行模式，{channel} 消息同步已暂停。关闭飞行模式后自动恢复。",
     "bannerAirgapTitle": "飞行模式已暂停同步",
@@ -41,12 +41,26 @@
     "historyChannelsLabel": {
       "other": "历史渠道（{count}）"
     },
+    "imessageDesktopOnlyDescription": "iMessage 需要通过 Mac 上的 LingerX 桌面端运行。请在 Mac 上打开 LingerX 的「设置 › 渠道」进行连接或管理。",
+    "imessageDesktopOnlyTitle": "iMessage",
     "manageChannelAction": "管理渠道",
+    "markAllReadPartial": "已将 {read} 个对话标为已读，{failed} 个失败。",
+    "markAllReadSuccess": {
+      "other": "已将 {count} 个对话标为已读。"
+    },
     "markAsRead": "标为已读",
     "newSideChat": "新建旁聊",
     "newSideChatDescription": "开启一段独立的并行对话",
     "openChannelSettings": "前往渠道设置",
     "openChannelSettingsDescription": "停用、重新配对或解绑此渠道",
+    "rollupSummaryAttention": {
+      "other": "{count} 项需处理"
+    },
+    "rollupSummaryItemCount": {
+      "other": "{count} 项"
+    },
+    "rollupSummaryRunning": "运行中",
+    "rollupSummaryUnread": "{count} 条未读",
     "searchChannelSubtitle": "Another Me 外部渠道",
     "statusAirgapPaused": "飞行模式已暂停",
     "statusAuthExpired": "登录已过期",
@@ -56,6 +70,7 @@
     "statusDisconnectedHistory": "已断开 · 仅查看历史",
     "statusError": "连接异常",
     "statusNeedsSetup": "待完成配置",
+    "statusNoAnotherMe": "Another Me 尚未就绪",
     "statusPairingExpired": "配对码已过期",
     "statusPairingLocked": "配对已暂停",
     "statusSignedOut": "信息尚未登录",
@@ -68,6 +83,7 @@
     "tooltipDisconnectedHistory": "已断开 · 仅查看历史",
     "tooltipError": "连接异常，请前往渠道设置查看",
     "tooltipNeedsSetup": "请在渠道设置中完成配置",
+    "tooltipNoAnotherMe": "请先完成 Another Me 初始化，再检查渠道设置",
     "tooltipPairingExpired": "配对码已过期，前往渠道设置重新生成",
     "tooltipPairingLocked": "配对尝试过多，请前往渠道设置重新发起",
     "tooltipSignedOut": "此 Mac 的信息尚未登录",

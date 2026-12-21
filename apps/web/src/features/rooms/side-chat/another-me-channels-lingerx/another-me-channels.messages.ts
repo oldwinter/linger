@@ -26,10 +26,20 @@ export const anotherMeChannelsMessages = defineMessages("anotherMeChannels", {
 
   // Unified Another Me tree toggle & list a11y
   anotherMeSubItemsToggleExpand:
-    "Expand Side Chats and channels for {name} ({count})",
+    "Expand Side Chats and channels for {name} ({summary})",
   anotherMeSubItemsToggleCollapse:
     "Collapse Side Chats and channels for {name}",
   anotherMeSubItemsListAria: "Side Chats and channels for {name}",
+  rollupSummaryItemCount: {
+    one: "{count} item",
+    other: "{count} items",
+  },
+  rollupSummaryUnread: "{count} unread",
+  rollupSummaryRunning: "running",
+  rollupSummaryAttention: {
+    one: "{count} needs attention",
+    other: "{count} need attention",
+  },
 
   // Disconnected historical channels fold
   historyChannelsLabel: {
@@ -52,6 +62,7 @@ export const anotherMeChannelsMessages = defineMessages("anotherMeChannels", {
   statusError: "Connection issue",
   statusDisconnectedHistory: "Disconnected · history only",
   statusSignedOut: "Signed out of Messages",
+  statusNoAnotherMe: "Another Me not ready",
   statusNeedsSetup: "Setup needed",
 
   // Sidebar tooltip hints (zero jargon / zero error codes)
@@ -67,6 +78,7 @@ export const anotherMeChannelsMessages = defineMessages("anotherMeChannels", {
   tooltipError: "Connection issue — check Channel settings",
   tooltipDisconnectedHistory: "Disconnected · history only",
   tooltipSignedOut: "Messages is signed out on this Mac",
+  tooltipNoAnotherMe: "Set up Another Me first, then check Channel settings",
   tooltipNeedsSetup: "Finish setup in Channel settings",
 
   // Channel row context menu (safe guardrails only)
@@ -106,7 +118,17 @@ export const anotherMeChannelsMessages = defineMessages("anotherMeChannels", {
   bannerDisconnectedDescription:
     "{channel} is paused or disconnected. You can still read past messages here.",
 
-  // Settings > Channels back-link & Global Search
+  // Settings > Channels back-link, web-only iMessage guidance & Global Search
   viewConversation: "View chat",
   searchChannelSubtitle: "Another Me external channel",
+  imessageDesktopOnlyTitle: "iMessage",
+  imessageDesktopOnlyDescription:
+    "iMessage runs through the LingerX desktop app on your Mac. Open Settings \u203a Channels in LingerX for Mac to connect or manage iMessage.",
+
+  // Localized Mark-all-as-read status report
+  markAllReadSuccess: {
+    one: "{count} Room marked read.",
+    other: "{count} Rooms marked read.",
+  },
+  markAllReadPartial: "{read} marked read, {failed} failed.",
 });

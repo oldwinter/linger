@@ -44,6 +44,19 @@ export function normalizeChannelProvider(
   return KNOWN_CHANNEL_LOOKUP.get(channel.trim().toLowerCase()) ?? null;
 }
 
+const CHANNEL_SEARCH_KEYWORDS: Record<KnownChannelProvider, readonly string[]> =
+  {
+    wechat: ["wechat", "weixin", "\u5fae\u4fe1"],
+    imessage: ["imessage", "messages", "apple"],
+    telegram: ["telegram", "tg"],
+    discord: ["discord"],
+    feishu: ["feishu", "lark", "\u98de\u4e66"],
+    slack: ["slack"],
+    dingtalk: ["dingtalk", "\u9489\u9489"],
+    matrix: ["matrix"],
+    mattermost: ["mattermost"],
+  };
+
 export function channelDisplayName(
   channel: string | null | undefined,
   t: Translate,
@@ -56,6 +69,23 @@ export function channelDisplayName(
   const trimmedFallback =
     typeof fallbackName === "string" ? fallbackName.trim() : "";
   return trimmedFallback || (typeof channel === "string" ? channel : "");
+}
+
+/**
+ * Returns localized display names and multilingual provider aliases so Cmd+K
+ * matches Chinese queries (e.g. WeChat / Feishu / DingTalk in Chinese) even
+ * when the backend Room name stays in English.
+ */
+export function channelSearchAliases(
+  channel: string | null | undefined,
+  t: Translate,
+): string[] {
+  const provider = normalizeChannelProvider(channel);
+  if (!provider) return typeof channel === "string" ? [channel] : [];
+  return [
+    t(CHANNEL_LABEL_MESSAGES[provider]),
+    ...CHANNEL_SEARCH_KEYWORDS[provider],
+  ];
 }
 
 export function channelSettingsHref(
