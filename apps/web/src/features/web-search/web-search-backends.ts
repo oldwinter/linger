@@ -11,14 +11,37 @@ import type {
 /** Every web search query; a saved key or default refreshes all of them. */
 export const webSearchQueryKey = ["teamhub", "web-search"] as const;
 
+export function webSearchBackendsQueryKey(tenantId?: string) {
+  return [
+    ...webSearchQueryKey,
+    "backends",
+    "quota",
+    tenantId && tenantId.trim().length > 0 ? tenantId : "__default__",
+  ] as const;
+}
+
 /**
- * The backend list with each provider's live quota, for Connectors. Every
- * read asks the providers, so it is kept briefly.
+ * The backend list with each provider's live quota, for Connectors and Settings.
+ * Scoped by `tenantId` so multi-tenant local search preferences never leak across
+ * workspaces while preserving the shared `webSearchQueryKey` invalidation prefix.
  */
-export function webSearchBackendsQueryOptions(client: TeamHubClient) {
+export function webSearchBackendsQueryOptions(
+  client: TeamHubClient,
+  tenantId?: string,
+) {
+  const normalizedTenantId =
+    tenantId && tenantId.trim().length > 0 ? tenantId.trim() : undefined;
   return queryOptions({
-    queryKey: [...webSearchQueryKey, "backends", "quota"],
-    queryFn: () => teamHubData(client.api.GET("/v0/web-search/backends")),
+    queryKey: webSearchBackendsQueryKey(normalizedTenantId),
+    queryFn: () =>
+      teamHubData(
+        client.api.GET(
+          "/v0/web-search/backends",
+          normalizedTenantId
+            ? { params: { query: { tenant_id: normalizedTenantId } } }
+            : undefined,
+        ),
+      ),
     retry: false,
     staleTime: 30_000,
   });

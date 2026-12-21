@@ -292,7 +292,7 @@ describe("Web app route contract", () => {
     );
   });
 
-  it("redirects settings/tools index to computer-use and preserves query params on settings/knowledge-vaults redirect", async () => {
+  it("redirects settings/tools index and legacy settings/knowledge-vaults with replace while preserving query and hash (P2-7)", async () => {
     const routes = createAppRoutes(
       new QueryClient({ defaultOptions: { queries: { retry: false } } }),
       createTestTeamHubRuntime(),
@@ -302,57 +302,65 @@ describe("Web app route contract", () => {
       -1,
     )?.route;
     expect(toolsIndex?.index).toBe(true);
-    let toolsThrown: unknown;
-    try {
-      await (toolsIndex?.loader as LoaderFunction)({
-        context: new RouterContextProvider(),
-        params: { tenantId: "tenant-a" },
-        pattern: "/t/:tenantId/settings/tools",
-        request: new Request(
-          "http://localhost/t/tenant-a/settings/tools?computer=comp-1",
-        ),
-        url: new URL(
-          "http://localhost/t/tenant-a/settings/tools?computer=comp-1",
-        ),
-      });
-    } catch (error) {
-      toolsThrown = error;
-    }
-    expect(toolsThrown).toBeInstanceOf(Response);
-    expect((toolsThrown as Response).headers.get("Location")).toBe(
-      "/t/tenant-a/settings/tools/computer-use?computer=comp-1",
-    );
+    expect(toolsIndex?.Component).toBeTypeOf("function");
 
     const vaultsRoute = matchRoutes(
       routes,
       "/t/tenant-a/settings/knowledge-vaults",
     )?.at(-1)?.route;
     expect(vaultsRoute?.path).toBe("knowledge-vaults");
-    let vaultsThrown: unknown;
-    try {
-      await (vaultsRoute?.loader as LoaderFunction)({
-        context: new RouterContextProvider(),
-        params: { tenantId: "tenant-a" },
-        pattern: "/t/:tenantId/settings/knowledge-vaults",
-        request: new Request(
-          "http://localhost/t/tenant-a/settings/knowledge-vaults?vault=lvlt_abc12345",
-        ),
-        url: new URL(
-          "http://localhost/t/tenant-a/settings/knowledge-vaults?vault=lvlt_abc12345",
-        ),
-      });
-    } catch (error) {
-      vaultsThrown = error;
-    }
-    expect(vaultsThrown).toBeInstanceOf(Response);
-    expect((vaultsThrown as Response).headers.get("Location")).toBe(
-      "/t/tenant-a/settings/tools/knowledge-vaults?vault=lvlt_abc12345",
-    );
+    expect(vaultsRoute?.Component).toBeTypeOf("function");
 
     const mcpRoute = matchRoutes(routes, "/t/tenant-a/settings/mcp")?.at(
       -1,
     )?.route;
     expect(mcpRoute?.path).toBe("mcp");
+
+    const ToolsRedirect = toolsIndex!.Component!;
+    const VaultsRedirect = vaultsRoute!.Component!;
+
+    for (const [legacyPath, expectedPath, RedirectComponent] of [
+      [
+        "/t/tenant-a/settings/tools?computer=comp-1#permissions",
+        "/t/tenant-a/settings/tools/computer-use?computer=comp-1#permissions",
+        ToolsRedirect,
+      ],
+      [
+        "/t/tenant-a/settings/knowledge-vaults?vault=lvlt_abc12345#health",
+        "/t/tenant-a/settings/tools/knowledge-vaults?vault=lvlt_abc12345#health",
+        VaultsRedirect,
+      ],
+    ] as const) {
+      const router = createMemoryRouter(
+        [
+          { element: <div>Previous view</div>, path: "/previous" },
+          {
+            element: <RedirectComponent />,
+            path: "/t/:tenantId/settings/tools",
+          },
+          {
+            element: <RedirectComponent />,
+            path: "/t/:tenantId/settings/knowledge-vaults",
+          },
+          {
+            element: <div>Tools target</div>,
+            path: "/t/:tenantId/settings/tools/:toolId",
+          },
+        ],
+        { initialEntries: ["/previous", legacyPath], initialIndex: 1 },
+      );
+
+      const { unmount } = render(<RouterProvider router={router} />);
+      expect(await screen.findByText("Tools target")).toBeVisible();
+      expect(
+        `${router.state.location.pathname}${router.state.location.search}${router.state.location.hash}`,
+      ).toBe(expectedPath);
+
+      // Single replace: navigating back returns directly to /previous, not the legacy URL.
+      await router.navigate(-1);
+      expect(await screen.findByText("Previous view")).toBeVisible();
+      unmount();
+    }
   });
 
   it("attaches full-page error boundaries to public standalone routes and labels initial loading for Linger", () => {

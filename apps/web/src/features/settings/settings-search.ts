@@ -6,7 +6,10 @@ import type { useT } from "@/i18n/use-translation";
 import { actionReceiptMessages } from "../rooms/chat/action-receipt/action-receipt.messages";
 import { networkMessages } from "../system-monitor/network-activity.messages";
 import { settingsToolsMessages as tm } from "./tools-lingerx/settings-tools.messages";
-import { SETTINGS_TOOLS_REGISTRY } from "./tools-lingerx/tools-registry";
+import {
+  SETTINGS_TOOLS_REGISTRY,
+  type SettingsToolDefinition,
+} from "./tools-lingerx/tools-registry";
 
 export interface SettingsNavItem {
   readonly count?: number;
@@ -19,10 +22,15 @@ export interface SettingsNavItem {
   readonly to: string;
 }
 
+export interface SearchSettingsOptions {
+  readonly isToolVisible?: (tool: SettingsToolDefinition) => boolean;
+}
+
 export function searchSettings(
   items: readonly SettingsNavItem[],
   term: string,
   t: ReturnType<typeof useT>,
+  options?: SearchSettingsOptions,
 ): SettingsNavItem[] {
   const needle = term.trim().toLocaleLowerCase();
   if (!needle) return [];
@@ -49,10 +57,11 @@ export function searchSettings(
   }
 
   // Secondary Tools sub-items inherit availability of the Tools section and
-  // display a concise parent breadcrumb in search results.
+  // any tool-specific Core Module gate, and show a concise parent breadcrumb.
   const tools = items.find((item) => item.to === "tools");
   if (tools) {
     for (const tool of SETTINGS_TOOLS_REGISTRY) {
+      if (options?.isToolVisible && !options.isToolVisible(tool)) continue;
       const label = t(tool.label);
       destinations.push({
         icon: createElement(Icon, { icon: tool.icon, size: 14 }),

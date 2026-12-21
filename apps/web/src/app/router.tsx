@@ -1090,29 +1090,33 @@ function createSettingsRoute(): RouteObject {
     throw redirect(`/t/${tenantId}/apps`);
   }
 
-  function openDefaultTool({
-    params,
-    request,
-  }: {
-    params: { tenantId?: string };
-    request: Request;
-  }): never {
-    const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
-    throw redirect(
-      `/t/${tenantId}/settings/tools/computer-use${new URL(request.url).search}`,
+  function RedirectToDefaultTool() {
+    const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+    const location = useLocation();
+    return (
+      <Navigate
+        replace
+        to={{
+          pathname: `/t/${encodeURIComponent(tenantId)}/settings/tools/computer-use`,
+          search: location.search,
+          hash: location.hash,
+        }}
+      />
     );
   }
 
-  function openKnowledgeVaultsTool({
-    params,
-    request,
-  }: {
-    params: { tenantId?: string };
-    request: Request;
-  }): never {
-    const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
-    throw redirect(
-      `/t/${tenantId}/settings/tools/knowledge-vaults${new URL(request.url).search}`,
+  function RedirectLegacyKnowledgeVaults() {
+    const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+    const location = useLocation();
+    return (
+      <Navigate
+        replace
+        to={{
+          pathname: `/t/${encodeURIComponent(tenantId)}/settings/tools/knowledge-vaults`,
+          search: location.search,
+          hash: location.hash,
+        }}
+      />
     );
   }
 
@@ -1161,14 +1165,14 @@ function createSettingsRoute(): RouteObject {
       { lazy: lazySettingsRoute("mcp"), path: "mcp" },
       {
         children: [
-          { index: true, loader: openDefaultTool },
+          { Component: RedirectToDefaultTool, index: true },
           { lazy: lazySettingsRoute("tools-detail"), path: ":toolId" },
         ],
         lazy: lazySettingsRoute("tools-layout"),
         path: "tools",
       },
-      // Knowledge Vaults moved under Extensions -> Tools; preserve old bookmarks and vault deep links.
-      { loader: openKnowledgeVaultsTool, path: "knowledge-vaults" },
+      // Knowledge Vaults moved under Extensions -> Tools; preserve old bookmarks, query, and hash via replace.
+      { Component: RedirectLegacyKnowledgeVaults, path: "knowledge-vaults" },
       // Retired Local AI Lab routes redirect to active Settings destinations.
       { loader: openModels, path: "local-arena" },
       { loader: openModels, path: "model-arena" },

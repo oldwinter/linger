@@ -177,6 +177,22 @@ export type SearchResult =
   | { id: string; kind: "query"; text: string }
   | { id: string; kind: "scope"; tab: GroupTab };
 
+const SIMPLE_MODE_HIDDEN_PLACE_IDS: ReadonlySet<string> = new Set([
+  "mcp",
+  "skills",
+  "tools",
+]);
+
+/**
+ * Expert-only extension places stay hidden in Simple Mode global search so
+ * collapsed Simple Mode never exposes developer-oriented surfaces.
+ */
+export function isSearchPlaceVisibleInSimpleMode(placeId: string): boolean {
+  if (SIMPLE_MODE_HIDDEN_PLACE_IDS.has(placeId)) return false;
+  if (placeId.startsWith("tools-")) return false;
+  return true;
+}
+
 /** Navigable product pages, Settings sections, and already-loaded meetings. */
 export function buildSearchPlaces(
   tenantId: string,
@@ -228,6 +244,7 @@ export function buildSearchPlaces(
         "stdio",
         "sse",
         "shared mcp",
+        "kuozhan",
         "settings \u203a mcp",
         "\u6269\u5c55",
         "\u8bbe\u7f6e",
@@ -241,6 +258,8 @@ export function buildSearchPlaces(
       keywords: [
         "tools",
         "extensions",
+        "gongju",
+        "kuozhan",
         "settings \u203a tools",
         "\u5de5\u5177",
         "\u6269\u5c55",

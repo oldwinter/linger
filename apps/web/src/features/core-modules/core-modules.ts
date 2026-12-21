@@ -95,6 +95,7 @@ const JUMP_PLACE_TO_MODULE: Readonly<Record<string, CoreModuleId>> = {
   routines: "routines-proactive",
   services: "external-connectors",
   "surprise-room": "room-deck",
+  "tools-connectors": "external-connectors",
   voice: "voice-transcription",
   "who-is-awake": "room-deck",
   wiki: "personal-knowledge",

@@ -1,5 +1,6 @@
 import "@/app/library-surface.css";
 import {
+  Cancel01Icon,
   Delete02Icon,
   InformationCircleIcon,
   PlugSocketIcon,
@@ -18,7 +19,11 @@ import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { UnderlineTabs } from "@/components/ui/underline-tabs";
 import { AgentMcpServersSection } from "@/features/apps/agent-mcp-servers-section";
-import { enterpriseSecurityPolicyQueryOptions } from "@/features/enterprise/enterprise-discovery";
+import {
+  canMutateEnterpriseConsole,
+  enterpriseSecurityPolicyQueryOptions,
+  enterpriseStatusQueryOptions,
+} from "@/features/enterprise/enterprise-discovery";
 import { tenantAgentsQueryOptions } from "@/features/rooms/room-queries";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import {
@@ -34,6 +39,17 @@ import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
+import {
+  extractUrlOrigin,
+  formatSafeMcpEndpoint,
+  hasSuspiciousSecretArgs,
+  isMcpServerNameAllowedByPolicy,
+  MCP_MAX_ARGS_COUNT,
+  resolveEffectiveEnterpriseMcpPolicy,
+  urlHasQueryParams,
+  validateMcpServerName,
+  validateMcpServerUrl,
+} from "./mcp-safety";
 import { settingsToolsMessages as tm } from "./settings-tools.messages";
 
 type AgentMcpServer = components["schemas"]["AgentMcpServer"];
@@ -74,20 +90,12 @@ function formatTransportLabel(
   }
 }
 
-function formatServerTarget(server: AgentMcpServer): string {
-  if (server.transport === "stdio") {
-    const args = Array.isArray(server.args) ? server.args.join(" ") : "";
-    return [server.command, args].filter(Boolean).join(" ").trim();
-  }
-  return server.url ?? "";
-}
-
 /**
  * Settings -> Extensions -> MCP (`/t/:tenantId/settings/mcp`).
  *
  * Unifies Workspace-shared MCP servers (`/v0/tenants/:tenantId/mcp-servers`)
  * and Per-Agent MCP servers (`<AgentMcpServersSection />`) under one clean
- * two-tab hub while surfacing Enterprise external-MCP policies.
+ * two-tab hub while surfacing Enterprise external-MCP policies and RBAC.
  */
 export function SettingsMcpPage() {
   const t = useT();
@@ -107,13 +115,14 @@ export function SettingsMcpPage() {
   const [url, setUrl] = useState("");
   const [bearerToken, setBearerToken] = useState("");
   const [command, setCommand] = useState<string>("uvx");
-  const [argsText, setArgsText] = useState("");
+  const [argsList, setArgsList] = useState<readonly string[]>([]);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<AgentMcpServer | null>(
     null,
   );
   const creatingRef = useRef(false);
   const deletingRef = useRef(false);
+  const lastUrlOriginRef = useRef("");
 
   const sharedQueryKey = tenantSharedMcpServersQueryKey(tenantId);
   const sharedQuery = useQuery({
@@ -128,6 +137,11 @@ export function SettingsMcpPage() {
   });
 
   const agentsQuery = useQuery(tenantAgentsQueryOptions(client, tenantId));
+
+  const enterpriseStatusQuery = useQuery({
+    ...enterpriseStatusQueryOptions(client, tenantId),
+    retry: false,
+  });
 
   const enterprisePolicyQuery = useQuery({
     ...enterpriseSecurityPolicyQueryOptions(client, tenantId),
@@ -167,39 +181,23 @@ export function SettingsMcpPage() {
       ? requestedAgentId
       : (activeAgents[0]?.actor.id ?? "");
 
-  const enterprisePolicy = enterprisePolicyQuery.data ?? null;
-  const rawCustomRules =
-    enterprisePolicy?.custom_rules &&
-    typeof enterprisePolicy.custom_rules === "object"
-      ? (enterprisePolicy.custom_rules as Record<string, unknown>)
-      : null;
-  const externalMcpDisabledByOrg =
-    enterprisePolicy?.allow_external_mcp === false ||
-    rawCustomRules?.mcp_policy_mode === "disabled";
-  const orgAllowedMcpPatterns = useMemo(() => {
-    const list = enterprisePolicy?.allowed_mcp_servers;
-    return Array.isArray(list)
-      ? list.filter(
-          (item): item is string =>
-            typeof item === "string" && item.trim().length > 0,
-        )
+  const effectiveMcpPolicy = useMemo(
+    () => resolveEffectiveEnterpriseMcpPolicy(enterprisePolicyQuery.data),
+    [enterprisePolicyQuery.data],
+  );
+  const externalMcpDisabledByOrg = effectiveMcpPolicy.mode === "disabled";
+  const orgAllowedMcpPatterns =
+    effectiveMcpPolicy.mode === "allowlist_only"
+      ? effectiveMcpPolicy.allowedServers
       : [];
-  }, [enterprisePolicy?.allowed_mcp_servers]);
 
-  function updateSearch(patch: {
-    readonly tab?: McpHubTab;
-    readonly agent?: string;
-  }) {
-    const next = new URLSearchParams(searchParams);
-    if (patch.tab !== undefined) {
-      next.set("tab", patch.tab);
-    }
-    if (patch.agent !== undefined) {
-      if (patch.agent) next.set("agent", patch.agent);
-      else next.delete("agent");
-    }
-    setSearchParams(next, { replace: true });
-  }
+  const enterpriseModeActive = Boolean(
+    enterpriseStatusQuery.data?.enterprise_mode,
+  );
+  const canManageSharedMcp =
+    !enterpriseModeActive ||
+    canMutateEnterpriseConsole(enterpriseStatusQuery.data);
+  const canAddSharedServer = !externalMcpDisabledByOrg && canManageSharedMcp;
 
   const invalidateShared = async () => {
     await Promise.all([
@@ -220,12 +218,7 @@ export function SettingsMcpPage() {
       ),
     onSuccess: async () => {
       await invalidateShared();
-      setName("");
-      setUrl("");
-      setBearerToken("");
-      setArgsText("");
-      setValidationError(null);
-      setShowAddForm(false);
+      resetAddForm();
     },
     onSettled: () => {
       creatingRef.current = false;
@@ -248,12 +241,98 @@ export function SettingsMcpPage() {
     },
   });
 
+  function resetAddForm() {
+    setName("");
+    setTransport("streamable_http");
+    setUrl("");
+    setBearerToken("");
+    setCommand("uvx");
+    setArgsList([]);
+    setValidationError(null);
+    lastUrlOriginRef.current = "";
+    createSharedMutation.reset();
+    setShowAddForm(false);
+  }
+
+  function updateSearch(patch: {
+    readonly tab?: McpHubTab;
+    readonly agent?: string;
+  }) {
+    if (patch.tab && patch.tab !== activeTab && showAddForm) {
+      resetAddForm();
+    }
+    const next = new URLSearchParams(searchParams);
+    if (patch.tab !== undefined) {
+      next.set("tab", patch.tab);
+    }
+    if (patch.agent !== undefined) {
+      if (patch.agent) next.set("agent", patch.agent);
+      else next.delete("agent");
+    }
+    setSearchParams(next, { replace: true });
+  }
+
+  function handleTransportChange(nextTransport: AgentMcpTransport) {
+    if (nextTransport !== transport) {
+      // Clear entered credentials when switching transport so tokens never leak
+      // across server configurations.
+      setBearerToken("");
+      lastUrlOriginRef.current = "";
+      setValidationError(null);
+    }
+    setTransport(nextTransport);
+  }
+
+  function handleUrlChange(nextUrl: string) {
+    const nextOrigin = extractUrlOrigin(nextUrl);
+    if (
+      lastUrlOriginRef.current &&
+      nextOrigin !== lastUrlOriginRef.current &&
+      bearerToken
+    ) {
+      setBearerToken("");
+    }
+    if (nextOrigin) {
+      lastUrlOriginRef.current = nextOrigin;
+    } else if (!nextUrl.trim()) {
+      lastUrlOriginRef.current = "";
+    }
+    setUrl(nextUrl);
+  }
+
+  function handleCommandChange(nextCommand: string) {
+    if (nextCommand !== command) {
+      setBearerToken("");
+      setValidationError(null);
+    }
+    setCommand(nextCommand);
+  }
+
   function handleCreateSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (creatingRef.current || createSharedMutation.isPending) return;
-    const trimmedName = name.trim();
-    if (!trimmedName) {
-      setValidationError(t(tm.mcpNameRequired));
+    if (!canAddSharedServer) return;
+
+    const nameResult = validateMcpServerName(name);
+    if (!nameResult.ok) {
+      if (nameResult.reason === "required") {
+        setValidationError(t(tm.mcpNameRequired));
+      } else if (nameResult.reason === "reserved") {
+        setValidationError(t(tm.mcpNameReserved));
+      } else {
+        setValidationError(t(tm.mcpNameInvalidFormat));
+      }
+      return;
+    }
+
+    if (!isMcpServerNameAllowedByPolicy(effectiveMcpPolicy, nameResult.value)) {
+      setValidationError(
+        effectiveMcpPolicy.mode === "allowlist_only"
+          ? t(tm.mcpNameNotAllowlisted, {
+              patterns: effectiveMcpPolicy.allowedServers.join(", "),
+            })
+          : t(tm.mcpEnterpriseDisabledBanner),
+      );
       return;
     }
 
@@ -263,14 +342,11 @@ export function SettingsMcpPage() {
         setValidationError(t(tm.mcpCommandRequired));
         return;
       }
-      const args = argsText
-        .trim()
-        .split(/\s+/u)
-        .filter((part) => part.length > 0);
+      const args = argsList.filter((part) => part.length > 0);
       setValidationError(null);
       creatingRef.current = true;
       createSharedMutation.mutate({
-        name: trimmedName,
+        name: nameResult.value,
         transport: "stdio",
         command: trimmedCmd,
         args,
@@ -279,11 +355,27 @@ export function SettingsMcpPage() {
       return;
     }
 
-    const trimmedUrl = url.trim();
-    if (!trimmedUrl) {
-      setValidationError(t(tm.mcpUrlRequired));
+    const urlResult = validateMcpServerUrl(url);
+    if (!urlResult.ok) {
+      switch (urlResult.reason) {
+        case "required":
+          setValidationError(t(tm.mcpUrlRequired));
+          break;
+        case "https_required":
+          setValidationError(t(tm.mcpUrlHttpsRequired));
+          break;
+        case "userinfo_or_fragment":
+          setValidationError(t(tm.mcpUrlUserinfoOrFragment));
+          break;
+        case "secret_in_query":
+          setValidationError(t(tm.mcpUrlSecretInQuery));
+          break;
+        default:
+          setValidationError(t(tm.mcpUrlInvalidSyntax));
+      }
       return;
     }
+
     const headers: Record<string, string> = {};
     if (bearerToken.trim()) {
       headers.Authorization = bearerToken.trim().startsWith("Bearer ")
@@ -293,9 +385,9 @@ export function SettingsMcpPage() {
     setValidationError(null);
     creatingRef.current = true;
     createSharedMutation.mutate({
-      name: trimmedName,
+      name: nameResult.value,
       transport,
-      url: trimmedUrl,
+      url: urlResult.value,
       ...(Object.keys(headers).length > 0 ? { headers } : {}),
       enabled: true,
     });
@@ -316,15 +408,23 @@ export function SettingsMcpPage() {
     (pendingDelete ? null : deleteSharedMutation.error?.message) ??
     null;
 
+  const showUrlQueryTip = transport !== "stdio" && urlHasQueryParams(url);
+  const showArgsSecretWarning =
+    transport === "stdio" && hasSuspiciousSecretArgs(argsList);
+
   return (
     <SettingsPage
       actions={
-        activeTab === "shared" && !externalMcpDisabledByOrg ? (
+        activeTab === "shared" && canAddSharedServer ? (
           <Button
             data-testid="mcp-add-shared-btn"
             onClick={() => {
-              setValidationError(null);
-              setShowAddForm((open) => !open);
+              if (showAddForm) {
+                resetAddForm();
+              } else {
+                setValidationError(null);
+                setShowAddForm(true);
+              }
             }}
             size="compact"
             tone={showAddForm ? "secondary" : "primary"}
@@ -386,6 +486,21 @@ export function SettingsMcpPage() {
         </div>
       ) : null}
 
+      {activeTab === "shared" && !canManageSharedMcp ? (
+        <div
+          className="flex items-start gap-2.5 rounded-xl border border-border bg-muted/45 px-4 py-3 text-xs leading-5 text-muted-foreground"
+          data-testid="mcp-shared-readonly-notice"
+          role="status"
+        >
+          <Icon
+            className="mt-0.5 shrink-0 text-foreground/75"
+            icon={InformationCircleIcon}
+            size={15}
+          />
+          <span>{t(tm.mcpReadOnlyAdminNotice)}</span>
+        </div>
+      ) : null}
+
       {activeTab === "shared" ? (
         <SettingsSection
           description={t(tm.mcpSharedSectionDescription)}
@@ -407,7 +522,7 @@ export function SettingsMcpPage() {
             </p>
           ) : null}
 
-          {showAddForm && !externalMcpDisabledByOrg ? (
+          {showAddForm && canAddSharedServer ? (
             <SettingsCard divided={false}>
               <form
                 className="flex flex-col gap-3.5 p-4 text-sm"
@@ -443,7 +558,7 @@ export function SettingsMcpPage() {
                       className="h-9 w-full rounded-lg border border-input bg-background px-3 text-xs"
                       id={`${formId}-transport`}
                       onValueChange={(next) =>
-                        setTransport(next as AgentMcpTransport)
+                        handleTransportChange(next as AgentMcpTransport)
                       }
                       value={transport}
                       variant="field"
@@ -462,8 +577,8 @@ export function SettingsMcpPage() {
                 </div>
 
                 {transport === "stdio" ? (
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <div className="flex flex-col gap-1">
+                  <div className="flex flex-col gap-3">
+                    <div className="flex flex-col gap-1 sm:max-w-xs">
                       <label
                         className="text-xs font-medium text-foreground"
                         htmlFor={`${formId}-command`}
@@ -474,7 +589,7 @@ export function SettingsMcpPage() {
                         aria-label={t(tm.mcpCommandLabel)}
                         className="h-9 w-full rounded-lg border border-input bg-background px-3 text-xs"
                         id={`${formId}-command`}
-                        onValueChange={setCommand}
+                        onValueChange={handleCommandChange}
                         value={command}
                         variant="field"
                       >
@@ -485,67 +600,144 @@ export function SettingsMcpPage() {
                         ))}
                       </Select>
                     </div>
-                    <div className="flex flex-col gap-1">
-                      <label
-                        className="text-xs font-medium text-foreground"
-                        htmlFor={`${formId}-args`}
-                      >
-                        {t(tm.mcpArgsLabel)}
-                      </label>
-                      <input
-                        className="h-9 rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        id={`${formId}-args`}
-                        onChange={(event) => setArgsText(event.target.value)}
-                        placeholder={t(tm.mcpArgsPlaceholder)}
-                        type="text"
-                        value={argsText}
-                      />
+                    <div className="flex flex-col gap-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-foreground">
+                          {t(tm.mcpArgsLabel)}
+                        </span>
+                        <Button
+                          data-testid="mcp-args-add-btn"
+                          disabled={argsList.length >= MCP_MAX_ARGS_COUNT}
+                          onClick={() => setArgsList((prev) => [...prev, ""])}
+                          size="compact"
+                          tone="secondary"
+                          type="button"
+                        >
+                          <Icon icon={PlusSignIcon} size={13} />
+                          {t(tm.mcpArgsAddButton)}
+                        </Button>
+                      </div>
+                      {argsList.length === 0 ? (
+                        <p className="text-xs text-muted-foreground">
+                          {t(tm.mcpArgsEmptyHint)}
+                        </p>
+                      ) : (
+                        <div className="flex flex-col gap-2">
+                          {argsList.map((arg, index) => (
+                            <div
+                              className="flex items-center gap-2"
+                              key={index}
+                            >
+                              <input
+                                aria-label={`${t(tm.mcpArgsLabel)} ${index + 1}`}
+                                className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                data-testid={`mcp-arg-input-${index}`}
+                                onChange={(event) => {
+                                  const nextVal = event.target.value;
+                                  setArgsList((prev) =>
+                                    prev.map((item, i) =>
+                                      i === index ? nextVal : item,
+                                    ),
+                                  );
+                                }}
+                                placeholder={t(tm.mcpArgsPlaceholder)}
+                                type="text"
+                                value={arg}
+                              />
+                              <Button
+                                aria-label={t(tm.mcpArgsRemoveButton, {
+                                  index: index + 1,
+                                })}
+                                data-testid={`mcp-arg-remove-${index}`}
+                                data-voice-risk="never"
+                                onClick={() =>
+                                  setArgsList((prev) =>
+                                    prev.filter((_, i) => i !== index),
+                                  )
+                                }
+                                size="compact"
+                                tone="ghost"
+                                type="button"
+                              >
+                                <Icon icon={Cancel01Icon} size={14} />
+                              </Button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {showArgsSecretWarning ? (
+                        <p
+                          className="text-xs text-(--app-status-warning-text)"
+                          data-testid="mcp-args-secret-warning"
+                          role="status"
+                        >
+                          {t(tm.mcpArgsSecretWarning)}
+                        </p>
+                      ) : null}
                     </div>
                   </div>
                 ) : (
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <div className="flex flex-col gap-1">
-                      <label
-                        className="text-xs font-medium text-foreground"
-                        htmlFor={`${formId}-url`}
-                      >
-                        {t(tm.mcpUrlLabel)}
-                      </label>
-                      <input
-                        className="h-9 rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        id={`${formId}-url`}
-                        onChange={(event) => setUrl(event.target.value)}
-                        placeholder={t(tm.mcpUrlPlaceholder)}
-                        type="url"
-                        value={url}
-                      />
+                  <div className="flex flex-col gap-2">
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div className="flex flex-col gap-1">
+                        <label
+                          className="text-xs font-medium text-foreground"
+                          htmlFor={`${formId}-url`}
+                        >
+                          {t(tm.mcpUrlLabel)}
+                        </label>
+                        <input
+                          className="h-9 rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          id={`${formId}-url`}
+                          onChange={(event) =>
+                            handleUrlChange(event.target.value)
+                          }
+                          placeholder={t(tm.mcpUrlPlaceholder)}
+                          type="url"
+                          value={url}
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <label
+                          className="text-xs font-medium text-foreground"
+                          htmlFor={`${formId}-token`}
+                        >
+                          {t(tm.mcpBearerTokenLabel)}
+                        </label>
+                        <input
+                          autoComplete="new-password"
+                          className="h-9 rounded-lg border border-border bg-background px-3 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          id={`${formId}-token`}
+                          onChange={(event) =>
+                            setBearerToken(event.target.value)
+                          }
+                          placeholder={t(tm.mcpBearerTokenPlaceholder)}
+                          type="password"
+                          value={bearerToken}
+                        />
+                      </div>
                     </div>
-                    <div className="flex flex-col gap-1">
-                      <label
-                        className="text-xs font-medium text-foreground"
-                        htmlFor={`${formId}-token`}
+                    {showUrlQueryTip ? (
+                      <p
+                        className="text-xs text-(--app-status-warning-text)"
+                        data-testid="mcp-url-query-notice"
+                        role="status"
                       >
-                        {t(tm.mcpBearerTokenLabel)}
-                      </label>
-                      <input
-                        className="h-9 rounded-lg border border-border bg-background px-3 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        id={`${formId}-token`}
-                        onChange={(event) => setBearerToken(event.target.value)}
-                        placeholder={t(tm.mcpBearerTokenPlaceholder)}
-                        type="password"
-                        value={bearerToken}
-                      />
-                    </div>
+                        {t(tm.mcpUrlQueryNotice)}
+                      </p>
+                    ) : null}
                   </div>
                 )}
 
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {t(tm.mcpSecretPlacementNotice)}
+                </p>
+
                 <div className="flex items-center justify-end gap-2 pt-1">
                   <Button
+                    data-testid="mcp-shared-cancel-btn"
                     disabled={createSharedMutation.isPending}
-                    onClick={() => {
-                      setValidationError(null);
-                      setShowAddForm(false);
-                    }}
+                    onClick={resetAddForm}
                     size="compact"
                     tone="ghost"
                     type="button"
@@ -605,7 +797,7 @@ export function SettingsMcpPage() {
                 <p className="text-sm font-medium text-foreground">
                   {t(tm.mcpSharedEmpty)}
                 </p>
-                <p className="text-xs text-muted-foreground">
+                <p className="text-xs leading-5 text-muted-foreground">
                   {t(tm.mcpSharedEmptyHint)}
                 </p>
               </div>
@@ -613,20 +805,19 @@ export function SettingsMcpPage() {
           ) : (
             <SettingsCard>
               {sharedServers.map((server) => {
-                const target = formatServerTarget(server);
+                const safeEndpoint = formatSafeMcpEndpoint(server);
                 const hasAuth =
                   Boolean(server.auth_configured) ||
                   (Array.isArray(server.secret_previews) &&
                     server.secret_previews.length > 0);
                 return (
                   <SettingRow
-                    data-testid={`mcp-shared-row-${server.mcp_server_id}`}
                     description={
-                      <span className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-[11px] break-all">
-                          {target}
+                      safeEndpoint.primary ? (
+                        <span className="font-mono text-xs text-muted-foreground">
+                          {safeEndpoint.primary}
                         </span>
-                      </span>
+                      ) : undefined
                     }
                     key={server.mcp_server_id}
                     label={
@@ -635,6 +826,18 @@ export function SettingsMcpPage() {
                         <SettingsStatusBadge>
                           {formatTransportLabel(server.transport, t)}
                         </SettingsStatusBadge>
+                        {safeEndpoint.argCount > 0 ? (
+                          <SettingsStatusBadge>
+                            {t(tm.mcpArgsRedactedCount, {
+                              count: safeEndpoint.argCount,
+                            })}
+                          </SettingsStatusBadge>
+                        ) : null}
+                        {safeEndpoint.redactedQuery ? (
+                          <SettingsStatusBadge>
+                            {t(tm.mcpUrlQueryRedactedBadge)}
+                          </SettingsStatusBadge>
+                        ) : null}
                         {hasAuth ? (
                           <SettingsStatusBadge>
                             {t(tm.mcpHeaderAuthConfigured)}
@@ -652,7 +855,9 @@ export function SettingsMcpPage() {
                       aria-label={`${t(tm.mcpDeleteAction)}: ${server.name}`}
                       data-testid={`mcp-shared-delete-${server.mcp_server_id}`}
                       data-voice-risk="never"
-                      disabled={deleteSharedMutation.isPending}
+                      disabled={
+                        !canManageSharedMcp || deleteSharedMutation.isPending
+                      }
                       onClick={() => {
                         deleteSharedMutation.reset();
                         setPendingDelete(server);
@@ -675,7 +880,38 @@ export function SettingsMcpPage() {
           description={t(tm.mcpAgentSectionDescription)}
           title={t(tm.mcpTabByAgent)}
         >
-          {activeAgents.length === 0 ? (
+          {agentsQuery.isPending ? (
+            <SettingsCard divided={false}>
+              <div
+                className="px-4 py-6 text-sm text-muted-foreground"
+                role="status"
+              >
+                {t(tm.mcpAgentsLoading)}
+              </div>
+            </SettingsCard>
+          ) : agentsQuery.isError ? (
+            <SettingsCard divided={false}>
+              <div
+                className="flex flex-wrap items-center justify-between gap-3 px-4 py-4"
+                role="alert"
+              >
+                <p className="text-sm text-app-danger">
+                  {agentsQuery.error instanceof Error
+                    ? agentsQuery.error.message
+                    : t(tm.mcpAgentsLoadFailed)}
+                </p>
+                <Button
+                  onClick={() => void agentsQuery.refetch()}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  <Icon icon={RefreshIcon} size={14} />
+                  {t(commonMessages.retry)}
+                </Button>
+              </div>
+            </SettingsCard>
+          ) : activeAgents.length === 0 ? (
             <SettingsCard divided={false}>
               <p className="px-4 py-6 text-sm text-muted-foreground">
                 {t(tm.mcpNoAgents)}
@@ -707,6 +943,7 @@ export function SettingsMcpPage() {
                 <div className="rounded-2xl bg-card p-4 shadow-outline">
                   <AgentMcpServersSection
                     agentId={selectedAgentId}
+                    enterpriseMcpPolicy={effectiveMcpPolicy}
                     key={selectedAgentId}
                     tenantId={tenantId}
                   />

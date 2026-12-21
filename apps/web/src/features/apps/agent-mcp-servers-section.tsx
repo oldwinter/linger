@@ -26,6 +26,13 @@ import {
 } from "@/features/rooms/task-sidebar/right-sidebar-layout";
 
 import { agentMcpServerMessages as m } from "./agent-mcp-servers.messages";
+import {
+  extractUrlOrigin,
+  formatSafeMcpEndpoint,
+  isMcpServerNameAllowedByPolicy,
+  type EffectiveMcpPolicy,
+  validateMcpServerUrl,
+} from "@/features/settings/tools-lingerx/mcp-safety";
 import { settingsToolsMessages } from "@/features/settings/tools-lingerx/settings-tools.messages";
 
 type AgentMcpServer = components["schemas"]["AgentMcpServer"];
@@ -51,10 +58,12 @@ export function AgentMcpServersSection({
   tenantId,
   agentId,
   manageAllHref,
+  enterpriseMcpPolicy,
 }: {
   tenantId: string;
   agentId: string;
   manageAllHref?: string;
+  enterpriseMcpPolicy?: EffectiveMcpPolicy;
 }) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
@@ -65,6 +74,7 @@ export function AgentMcpServersSection({
   const creatingRef = useRef(false);
   const togglingRef = useRef(false);
   const deletingRef = useRef(false);
+  const lastUrlOriginRef = useRef("");
   const [showAdd, setShowAdd] = useState(false);
   const [pendingDeleteServer, setPendingDeleteServer] =
     useState<AgentMcpServer | null>(null);
@@ -109,6 +119,12 @@ export function AgentMcpServersSection({
     },
   });
 
+  const effectivePolicy: EffectiveMcpPolicy = enterpriseMcpPolicy ?? {
+    mode: "unrestricted",
+    allowedServers: [],
+  };
+  const externalMcpDisabled = effectivePolicy.mode === "disabled";
+
   const createServer = useMutation({
     mutationFn: (body: components["schemas"]["AgentMcpServerCreateRequest"]) =>
       teamHubData(
@@ -119,19 +135,57 @@ export function AgentMcpServersSection({
       ),
     onSuccess: async () => {
       await invalidate();
-      setName("");
-      setUrl("");
-      setBearerToken("");
-      setHeaderName("");
-      setHeaderValue("");
-      setArgsText("");
-      setValidationError(null);
-      setShowAdd(false);
+      resetAddForm();
     },
     onSettled: () => {
       creatingRef.current = false;
     },
   });
+
+  function resetAddForm() {
+    setName("");
+    setTransport("streamable_http");
+    setUrl("");
+    setBearerToken("");
+    setHeaderName("");
+    setHeaderValue("");
+    setCommand("uvx");
+    setArgsText("");
+    setValidationError(null);
+    lastUrlOriginRef.current = "";
+    createServer.reset();
+    setShowAdd(false);
+  }
+
+  function handleTransportChange(next: AgentMcpTransport) {
+    if (next !== transport) {
+      setBearerToken("");
+      setHeaderName("");
+      setHeaderValue("");
+      lastUrlOriginRef.current = "";
+      setValidationError(null);
+    }
+    setTransport(next);
+  }
+
+  function handleUrlChange(nextUrl: string) {
+    const nextOrigin = extractUrlOrigin(nextUrl);
+    if (
+      lastUrlOriginRef.current &&
+      nextOrigin !== lastUrlOriginRef.current &&
+      (bearerToken || headerValue)
+    ) {
+      setBearerToken("");
+      setHeaderName("");
+      setHeaderValue("");
+    }
+    if (nextOrigin) {
+      lastUrlOriginRef.current = nextOrigin;
+    } else if (!nextUrl.trim()) {
+      lastUrlOriginRef.current = "";
+    }
+    setUrl(nextUrl);
+  }
 
   const toggleServer = useMutation({
     mutationFn: ({
@@ -177,12 +231,22 @@ export function AgentMcpServersSection({
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (creatingRef.current || createServer.isPending) {
+    if (creatingRef.current || createServer.isPending || externalMcpDisabled) {
       return;
     }
     const trimmedName = name.trim();
     if (!trimmedName) {
       setValidationError(t(m.nameRequired));
+      return;
+    }
+    if (!isMcpServerNameAllowedByPolicy(effectivePolicy, trimmedName)) {
+      setValidationError(
+        effectivePolicy.mode === "allowlist_only"
+          ? t(settingsToolsMessages.mcpNameNotAllowlisted, {
+              patterns: effectivePolicy.allowedServers.join(", "),
+            })
+          : t(settingsToolsMessages.mcpEnterpriseDisabledBanner),
+      );
       return;
     }
     if (transport === "stdio") {
@@ -207,9 +271,24 @@ export function AgentMcpServersSection({
       return;
     }
 
-    const trimmedUrl = url.trim();
-    if (!trimmedUrl) {
-      setValidationError(t(m.urlRequired));
+    const urlResult = validateMcpServerUrl(url);
+    if (!urlResult.ok) {
+      switch (urlResult.reason) {
+        case "required":
+          setValidationError(t(m.urlRequired));
+          break;
+        case "https_required":
+          setValidationError(t(settingsToolsMessages.mcpUrlHttpsRequired));
+          break;
+        case "userinfo_or_fragment":
+          setValidationError(t(settingsToolsMessages.mcpUrlUserinfoOrFragment));
+          break;
+        case "secret_in_query":
+          setValidationError(t(settingsToolsMessages.mcpUrlSecretInQuery));
+          break;
+        default:
+          setValidationError(t(settingsToolsMessages.mcpUrlInvalidSyntax));
+      }
       return;
     }
     setValidationError(null);
@@ -226,7 +305,7 @@ export function AgentMcpServersSection({
     createServer.mutate({
       name: trimmedName,
       transport,
-      url: trimmedUrl,
+      url: urlResult.value,
       ...(Object.keys(headers).length > 0 ? { headers } : {}),
       enabled: true,
     });
@@ -320,23 +399,29 @@ export function AgentMcpServersSection({
               {t(settingsToolsMessages.mcpManageAllLink)}
             </Link>
           ) : null}
-          <Button
-            size="compact"
-            tone={showAdd ? "ghost" : "secondary"}
-            onClick={() => {
-              setValidationError(null);
-              setShowAdd((open) => !open);
-            }}
-          >
-            {showAdd ? (
-              t(m.cancelAdd)
-            ) : (
-              <>
-                <Icon icon={PlusSignIcon} size={13} />
-                {t(m.addServer)}
-              </>
-            )}
-          </Button>
+          {!externalMcpDisabled ? (
+            <Button
+              size="compact"
+              tone={showAdd ? "ghost" : "secondary"}
+              onClick={() => {
+                if (showAdd) {
+                  resetAddForm();
+                } else {
+                  setValidationError(null);
+                  setShowAdd(true);
+                }
+              }}
+            >
+              {showAdd ? (
+                t(m.cancelAdd)
+              ) : (
+                <>
+                  <Icon icon={PlusSignIcon} size={13} />
+                  {t(m.addServer)}
+                </>
+              )}
+            </Button>
+          ) : null}
         </div>
       </div>
 
@@ -346,7 +431,7 @@ export function AgentMcpServersSection({
         </p>
       ) : null}
 
-      {showAdd ? (
+      {showAdd && !externalMcpDisabled ? (
         <div className={AGENT_INFO_SECTION_INSET_CLASS}>
           <form
             onSubmit={handleSubmit}
@@ -381,7 +466,7 @@ export function AgentMcpServersSection({
                 className="min-h-0 h-8 w-full rounded-md border border-input bg-background px-2.5 py-0 text-xs hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent"
                 id={`${formId}-transport`}
                 onValueChange={(next) =>
-                  setTransport(next as AgentMcpTransport)
+                  handleTransportChange(next as AgentMcpTransport)
                 }
                 value={transport}
                 variant="field"
@@ -448,7 +533,7 @@ export function AgentMcpServersSection({
                     id={`${formId}-url`}
                     type="url"
                     value={url}
-                    onChange={(event) => setUrl(event.target.value)}
+                    onChange={(event) => handleUrlChange(event.target.value)}
                     placeholder={t(m.urlPlaceholder)}
                     className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
                   />
@@ -516,7 +601,7 @@ export function AgentMcpServersSection({
                 size="compact"
                 tone="ghost"
                 type="button"
-                onClick={() => setShowAdd(false)}
+                onClick={resetAddForm}
               >
                 {t(m.cancelAdd)}
               </Button>
@@ -673,12 +758,8 @@ function McpServerRow({
   onDelete?: () => void;
 }) {
   const t = useT();
-  const target =
-    server.transport === "stdio"
-      ? [server.command, ...(Array.isArray(server.args) ? server.args : [])]
-          .filter(Boolean)
-          .join(" ")
-      : (server.url ?? "");
+  const safeEndpoint = formatSafeMcpEndpoint(server);
+  const target = safeEndpoint.primary;
   const secretPreviews = Array.isArray(server.secret_previews)
     ? server.secret_previews
     : [];
@@ -694,6 +775,18 @@ function McpServerRow({
           <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
             {transportLabel}
           </span>
+          {safeEndpoint.argCount > 0 ? (
+            <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+              {t(settingsToolsMessages.mcpArgsRedactedCount, {
+                count: safeEndpoint.argCount,
+              })}
+            </span>
+          ) : null}
+          {safeEndpoint.redactedQuery ? (
+            <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+              {t(settingsToolsMessages.mcpUrlQueryRedactedBadge)}
+            </span>
+          ) : null}
           {shared ? (
             <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
               {t(m.sharedBadge)}

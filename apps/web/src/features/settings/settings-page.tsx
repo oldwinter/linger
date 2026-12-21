@@ -8,7 +8,13 @@ import {
   type KeyboardEventHandler,
   type ReactNode,
 } from "react";
-import { NavLink, Outlet, useLocation, useParams } from "react-router";
+import {
+  NavLink,
+  Outlet,
+  useLocation,
+  useNavigate,
+  useParams,
+} from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { useMobileViewport } from "@/components/ui/navigation-drawer";
@@ -90,20 +96,30 @@ const ROUTES_WITH_OWN_MAIN = new Set([
 /** Settings is a page in the Space shell: flat grouped sections beside the rail. */
 export function SettingsLayout() {
   const { hash, pathname, search, key } = useLocation();
+  const navigate = useNavigate();
   const compactNav = useMobileViewport("md");
   const [filter, setFilter] = useState("");
+  const [highlightedIndex, setHighlightedIndex] = useState(0);
   const filterRef = useRef<HTMLInputElement>(null);
   const term = filter.trim().toLocaleLowerCase();
   const focusAfterSearch = useRef(false);
+  const pendingKeyboardNavRef = useRef(false);
   useEffect(() => {
     // Pointer clicks blur in SettingsLink. Only transfer keyboard focus when
     // the selected result is about to disappear from this navigation.
-    focusAfterSearch.current = Boolean(
-      filterRef.current?.value &&
-      navRef.current?.contains(document.activeElement),
-    );
+    focusAfterSearch.current =
+      pendingKeyboardNavRef.current ||
+      Boolean(
+        filterRef.current?.value &&
+        navRef.current?.contains(document.activeElement),
+      );
+    pendingKeyboardNavRef.current = false;
     setFilter("");
+    setHighlightedIndex(0);
   }, [key]);
+  useEffect(() => {
+    setHighlightedIndex(0);
+  }, [term]);
   const tenantId = useParams().tenantId;
   const { client } = useTeamHubRuntime();
   const t = useT();
@@ -215,7 +231,8 @@ export function SettingsLayout() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [hasUnifiedToggle, pathname, setSidebarCollapsed, sidebarCollapsed]);
 
-  const { isJumpPlaceVisible } = useCoreModules();
+  const coreModules = useCoreModules();
+  const { isJumpPlaceVisible } = coreModules;
   const companionMeshEnabled = useCoreModuleEnabled("companion-mesh");
   const phones = useQuery({
     ...pairedPhonesQueryOptions(client),
@@ -285,7 +302,20 @@ export function SettingsLayout() {
   const activeNonEssentialItem = onNonEssentialSegment
     ? items.find((item) => item.to === sectionSegment)
     : undefined;
-  const results = searchSettings(items, term, t);
+  const searchableItems = showCompactSimpleNav
+    ? items.filter(
+        (item) =>
+          SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS.has(item.to) ||
+          item.to === activeNonEssentialItem?.to,
+      )
+    : items;
+  const results = searchSettings(searchableItems, term, t, {
+    isToolVisible: (tool) =>
+      !tool.requiredCoreModule ||
+      coreModules.isEnabled(tool.requiredCoreModule),
+  });
+  const activeResultIndex =
+    results.length > 0 ? Math.min(highlightedIndex, results.length - 1) : -1;
 
   const onNavKeyDown: KeyboardEventHandler<HTMLElement> = (event) => {
     if (
@@ -303,11 +333,20 @@ export function SettingsLayout() {
     }
   };
 
-  const link = (item: SettingsNavItem, showBreadcrumb = false) => (
+  const link = (
+    item: SettingsNavItem,
+    options?: {
+      readonly showBreadcrumb?: boolean;
+      readonly highlighted?: boolean;
+      readonly onMouseEnter?: () => void;
+    },
+  ) => (
     <SettingsLink
+      highlighted={options?.highlighted}
       key={item.to}
       onKeyDown={onNavKeyDown}
-      showBreadcrumb={showBreadcrumb}
+      onMouseEnter={options?.onMouseEnter}
+      showBreadcrumb={options?.showBreadcrumb}
       {...item}
     />
   );
@@ -340,15 +379,33 @@ export function SettingsLayout() {
             )}
             onChange={(event) => setFilter(event.target.value)}
             onKeyDown={(event) => {
-              if (
-                event.key === "Escape" &&
-                filter &&
-                !isImeComposition(event) &&
-                event.keyCode !== 229
-              ) {
+              if (isImeComposition(event) || event.keyCode === 229) {
+                return;
+              }
+              if (event.key === "Escape" && filter) {
                 event.preventDefault();
                 event.stopPropagation();
                 setFilter("");
+                return;
+              }
+              if (!term || results.length === 0) return;
+              if (event.key === "ArrowDown") {
+                event.preventDefault();
+                setHighlightedIndex((prev) => (prev + 1) % results.length);
+              } else if (event.key === "ArrowUp") {
+                event.preventDefault();
+                setHighlightedIndex(
+                  (prev) => (prev - 1 + results.length) % results.length,
+                );
+              } else if (event.key === "Enter") {
+                const chosen =
+                  activeResultIndex >= 0
+                    ? results[activeResultIndex]
+                    : undefined;
+                if (!chosen) return;
+                event.preventDefault();
+                pendingKeyboardNavRef.current = true;
+                void navigate(chosen.to);
               }
             }}
             className="h-9 w-24 shrink-0 rounded-lg border border-border bg-background px-2.5 text-sm text-app-ink placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring md:mb-2.5 md:w-full"
@@ -365,7 +422,13 @@ export function SettingsLayout() {
           >
             {term ? (
               results.length ? (
-                results.map((item) => link(item, true))
+                results.map((item, index) =>
+                  link(item, {
+                    highlighted: index === activeResultIndex,
+                    onMouseEnter: () => setHighlightedIndex(index),
+                    showBreadcrumb: true,
+                  }),
+                )
               ) : (
                 <span role="status" className="p-2 text-sm text-app-muted">
                   {t(settingsMessages.noResults)}
@@ -496,7 +559,9 @@ function SettingsSectionLoading({ computers }: { computers: boolean }) {
 }
 
 function SettingsLink({
+  highlighted = false,
   onKeyDown,
+  onMouseEnter,
   count,
   icon,
   label,
@@ -506,7 +571,9 @@ function SettingsLink({
   statusDot,
   to,
 }: {
+  highlighted?: boolean;
   onKeyDown: KeyboardEventHandler<HTMLElement>;
+  onMouseEnter?: () => void;
   count?: number;
   icon: ReactNode;
   label: string;
@@ -520,14 +587,19 @@ function SettingsLink({
     showBreadcrumb && secondaryLabel ? secondaryLabel : label;
   return (
     <NavLink
+      data-search-highlighted={highlighted ? "true" : undefined}
       end={!matchSubpaths}
       onKeyDown={onKeyDown}
+      onMouseEnter={onMouseEnter}
       className={({ isActive }) =>
-        `flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[13px] transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none md:text-sm ${
+        cn(
+          "flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[13px] transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none md:text-sm",
           isActive
             ? "bg-app-selected font-medium text-app-ink"
-            : "text-app-muted hover:bg-app-hover hover:text-app-ink"
-        }`
+            : highlighted
+              ? "bg-app-hover font-medium text-app-ink"
+              : "text-app-muted hover:bg-app-hover hover:text-app-ink",
+        )
       }
       // Like native macOS, a mouse click leaves no focus on the link, so a
       // later modifier key press cannot paint a focus ring on it; Tab still

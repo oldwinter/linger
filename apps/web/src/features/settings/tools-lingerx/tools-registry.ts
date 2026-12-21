@@ -9,6 +9,7 @@ import {
 } from "@hugeicons/core-free-icons";
 
 import type { IconSvgElement } from "@/components/ui/icon";
+import type { CoreModuleId } from "@/features/core-modules/core-modules";
 import type { Message } from "@/i18n/messages";
 
 import { settingsToolsMessages as tm } from "./settings-tools.messages";
@@ -32,7 +33,9 @@ export interface SettingsToolDefinition {
   readonly icon: IconSvgElement;
   readonly label: Message<string>;
   readonly description: Message<string>;
-  /** Bilingual search keywords (ASCII + escaped Unicode for zh-CN). */
+  /** Optional Core Module that gates visibility and direct-route access. */
+  readonly requiredCoreModule?: CoreModuleId;
+  /** Bilingual search keywords (ASCII + Pinyin + escaped Unicode for zh-CN). */
   readonly keywords: readonly string[];
 }
 
@@ -53,6 +56,8 @@ export const SETTINGS_TOOLS_REGISTRY: readonly SettingsToolDefinition[] = [
       "point chat",
       "open kitchen",
       "takeover",
+      "diannaocaozuo",
+      "dncz",
       "\u7535\u8111\u64cd\u4f5c",
       "\u5c4f\u5e55\u5f55\u5236",
       "\u8f85\u52a9\u529f\u80fd",
@@ -74,6 +79,8 @@ export const SETTINGS_TOOLS_REGISTRY: readonly SettingsToolDefinition[] = [
       "site authorization",
       "cookies",
       "sign-ins",
+      "liulanqi",
+      "llq",
       "\u6d4f\u89c8\u5668",
       "\u6269\u5c55",
       "\u9694\u79bb\u6d4f\u89c8\u5668",
@@ -98,6 +105,9 @@ export const SETTINGS_TOOLS_REGISTRY: readonly SettingsToolDefinition[] = [
       "baidu",
       "duckduckgo",
       "local search",
+      "wangluosousuo",
+      "wlss",
+      "sousuo",
       "\u7f51\u7edc\u641c\u7d22",
       "\u641c\u7d22\u5f15\u64ce",
       "\u767e\u5ea6",
@@ -119,6 +129,9 @@ export const SETTINGS_TOOLS_REGISTRY: readonly SettingsToolDefinition[] = [
       "pdf",
       "office",
       "index",
+      "bendizhishiku",
+      "zhishiku",
+      "zsk",
       "\u672c\u5730\u77e5\u8bc6\u5e93",
       "\u77e5\u8bc6\u5e93",
       "\u6587\u6863\u89e3\u6790",
@@ -138,6 +151,9 @@ export const SETTINGS_TOOLS_REGISTRY: readonly SettingsToolDefinition[] = [
       "living ui",
       "tear off",
       "hud island",
+      "jiemianzujian",
+      "huomianban",
+      "jmzj",
       "\u754c\u9762\u7ec4\u4ef6",
       "\u6d3b\u9762\u677f",
       "\u7f6e\u9876\u5361\u7247",
@@ -150,6 +166,7 @@ export const SETTINGS_TOOLS_REGISTRY: readonly SettingsToolDefinition[] = [
     icon: WebhookIcon,
     label: tm.toolConnectors,
     description: tm.toolConnectorsDescription,
+    requiredCoreModule: "external-connectors",
     keywords: [
       "connectors",
       "webhooks",
@@ -158,6 +175,8 @@ export const SETTINGS_TOOLS_REGISTRY: readonly SettingsToolDefinition[] = [
       "google",
       "integrations",
       "apps",
+      "lianjieqi",
+      "ljq",
       "\u8fde\u63a5\u5668",
       "\u7b2c\u4e09\u65b9",
       "\u5e94\u7528\u96c6\u6210",
@@ -176,6 +195,8 @@ export const SETTINGS_TOOLS_REGISTRY: readonly SettingsToolDefinition[] = [
       "secrets",
       "totp",
       "passwords",
+      "pingjujinku",
+      "pjjk",
       "\u51ed\u636e\u91d1\u5e93",
       "\u51ed\u636e",
       "\u94a5\u5319\u4e32",

@@ -11,6 +11,7 @@ import { NavLink, Outlet, useLocation, useParams } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useCoreModules } from "@/features/core-modules";
 import { summarizeComputerPermissions } from "@/features/local-computer/computer-can-do";
 import {
   computerPermissionsQueryKey,
@@ -58,7 +59,13 @@ export function SettingsToolsLayout() {
   const { pathname, hash } = useLocation();
   const tenantId = useParams().tenantId;
   const runtime = useOptionalTeamHubRuntime();
+  const coreModules = useCoreModules();
   const activeComputer = useActiveComputer();
+  const visibleTools = SETTINGS_TOOLS_REGISTRY.filter(
+    (tool) =>
+      !tool.requiredCoreModule ||
+      coreModules.isEnabled(tool.requiredCoreModule),
+  );
   const subnavRef = useRef<HTMLElement>(null);
   const viewportRef = useRef<HTMLElement>(null);
   const linkRefs = useRef<Array<HTMLAnchorElement | null>>([]);
@@ -145,7 +152,7 @@ export function SettingsToolsLayout() {
     event: KeyboardEvent<HTMLAnchorElement>,
     index: number,
   ) {
-    const count = SETTINGS_TOOLS_REGISTRY.length;
+    const count = visibleTools.length;
     if (count === 0) return;
     let nextIndex: number | undefined;
     if (event.key === "ArrowDown" || event.key === "ArrowRight") {
@@ -179,7 +186,7 @@ export function SettingsToolsLayout() {
         onScroll={syncScrollFade}
         ref={subnavRef}
       >
-        {SETTINGS_TOOLS_REGISTRY.map((tool, index) => {
+        {visibleTools.map((tool, index) => {
           const needsAttention =
             tool.id === "computer-use" && computerUseNeedsAttention;
           return (

@@ -1,11 +1,20 @@
+import Layers01Icon from "@hugeicons/core-free-icons/Layers01Icon";
 import { lazy, Suspense } from "react";
-import { Navigate, useLocation, useParams } from "react-router";
+import { Navigate, useLocation, useNavigate, useParams } from "react-router";
 
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useCoreModules } from "@/features/core-modules";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
-import { DEFAULT_SETTINGS_TOOL_ID, isSettingsToolId } from "./tools-registry";
+import { settingsToolsMessages as tm } from "./settings-tools.messages";
+import {
+  DEFAULT_SETTINGS_TOOL_ID,
+  getSettingsToolDefinition,
+  isSettingsToolId,
+} from "./tools-registry";
 
 const LazyComputerUsePanel = lazy(() =>
   import("./panels/tool-computer-use-panel").then((mod) => ({
@@ -59,12 +68,15 @@ function ToolDetailFallback({ label }: { readonly label: string }) {
 /**
  * Resolves `/t/:tenantId/settings/tools/:toolId` into the corresponding
  * lazy-loaded Tool configuration panel. Unknown tool IDs redirect safely to the
- * default tool (`computer-use`) instead of hitting a dead end.
+ * default tool (`computer-use`), and tools gated by a disabled Core Module
+ * render an inline re-enable surface before mounting any child queries.
  */
 export function SettingsToolDetailPage() {
   const t = useT();
+  const navigate = useNavigate();
   const { tenantId, toolId } = useParams();
   const location = useLocation();
+  const coreModules = useCoreModules();
 
   if (!isSettingsToolId(toolId)) {
     const encodedTenant = tenantId ? encodeURIComponent(tenantId) : "";
@@ -76,6 +88,53 @@ export function SettingsToolDetailPage() {
         replace
         to={{ pathname: target, search: location.search, hash: location.hash }}
       />
+    );
+  }
+
+  const toolDef = getSettingsToolDefinition(toolId);
+  if (
+    toolDef.requiredCoreModule &&
+    !coreModules.isEnabled(toolDef.requiredCoreModule)
+  ) {
+    const moduleId = toolDef.requiredCoreModule;
+    return (
+      <section
+        className="mx-auto flex max-w-md flex-col items-center justify-center px-4 py-16 text-center"
+        data-testid={`tool-module-disabled-gate-${moduleId}`}
+      >
+        <span className="flex size-12 items-center justify-center rounded-2xl border border-border bg-muted/60 text-foreground/80">
+          <Icon icon={Layers01Icon} size={22} />
+        </span>
+        <h1 className="mt-4 text-lg font-semibold text-foreground">
+          {t(tm.connectorsModuleDisabledTitle)}
+        </h1>
+        <p className="mt-2 text-sm leading-6 text-muted-foreground">
+          {t(tm.connectorsModuleDisabledDescription)}
+        </p>
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+          <Button
+            data-testid={`tool-module-enable-${moduleId}`}
+            onClick={() => void coreModules.setEnabled(moduleId, true)}
+            tone="primary"
+            type="button"
+          >
+            {t(tm.connectorsModuleEnableAction)}
+          </Button>
+          {tenantId ? (
+            <Button
+              onClick={() =>
+                void navigate(
+                  `/t/${encodeURIComponent(tenantId)}/settings/modules`,
+                )
+              }
+              tone="secondary"
+              type="button"
+            >
+              {t(tm.connectorsModuleManageAction)}
+            </Button>
+          ) : null}
+        </div>
+      </section>
     );
   }
 

@@ -1,14 +1,20 @@
 import "@/app/library-surface.css";
-import { Tick02Icon } from "@hugeicons/core-free-icons";
+import { RefreshIcon, Tick02Icon } from "@hugeicons/core-free-icons";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { WebSearchSection } from "@/features/apps/web-search-connectors";
+import {
+  canMutateEnterpriseConsole,
+  enterpriseSecurityPolicyQueryOptions,
+  enterpriseStatusQueryOptions,
+} from "@/features/enterprise/enterprise-discovery";
 import {
   SettingRow,
   SettingsCard,
@@ -16,11 +22,13 @@ import {
 } from "@/features/settings/settings-ui";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubWebSearchBackendList } from "@/features/teamhub/teamhub-types";
 import {
   shownWebSearchBackends,
+  webSearchBackendsQueryKey,
   webSearchBackendsQueryOptions,
-  webSearchQueryKey,
 } from "@/features/web-search/web-search-backends";
+import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -49,13 +57,23 @@ const FREE_SOURCE_LABELS: Readonly<
   you: tm.webSearchFreeYou,
 };
 
-const LIMIT_CHOICES = [5, 10, 15, 20] as const;
+const LIMIT_CHOICES: readonly number[] = Array.from(
+  { length: 20 },
+  (_, index) => index + 1,
+);
 
 interface LocalSearchDraft {
   readonly enabled: boolean;
   readonly sources: readonly WebLocalSearchEngine[];
   readonly freeSources: readonly WebFreeSearchSource[];
   readonly limit: number;
+}
+
+interface LocalSearchOverrides {
+  readonly enabled?: boolean;
+  readonly sources?: readonly WebLocalSearchEngine[];
+  readonly freeSources?: readonly WebFreeSearchSource[];
+  readonly limit?: number;
 }
 
 function sameList<T>(left: readonly T[], right: readonly T[]): boolean {
@@ -83,7 +101,38 @@ export function ToolWebSearchPanel() {
   const queryClient = useQueryClient();
   const tenantId = useParams().tenantId;
 
-  const webSearch = useQuery(webSearchBackendsQueryOptions(client));
+  const tenantBackendsKey = useMemo(
+    () => webSearchBackendsQueryKey(tenantId),
+    [tenantId],
+  );
+  const webSearch = useQuery(webSearchBackendsQueryOptions(client, tenantId));
+
+  const enterpriseStatusQuery = useQuery({
+    ...enterpriseStatusQueryOptions(client, tenantId ?? ""),
+    enabled: Boolean(tenantId),
+    retry: false,
+  });
+  const enterprisePolicyQuery = useQuery({
+    ...enterpriseSecurityPolicyQueryOptions(client, tenantId ?? ""),
+    enabled: Boolean(tenantId),
+    retry: false,
+  });
+
+  const enterpriseModeActive = Boolean(
+    enterpriseStatusQuery.data?.enterprise_mode,
+  );
+  const enterprisePolicy = enterprisePolicyQuery.data ?? null;
+  const enterpriseWebSearchBlocked = Boolean(
+    enterprisePolicy &&
+    (enterprisePolicy.airgap_zero_egress ||
+      (enterprisePolicy as { readonly allow_web_search?: boolean })
+        .allow_web_search === false),
+  );
+  const canEditDeploymentReadingSetting = !enterpriseModeActive
+    ? true
+    : canMutateEnterpriseConsole(enterpriseStatusQuery.data) &&
+      !enterpriseWebSearchBlocked;
+
   const rawBackends = webSearch.data?.backends;
   const shownBackends = useMemo(() => {
     const allBackends = Array.isArray(rawBackends)
@@ -99,18 +148,116 @@ export function ToolWebSearchPanel() {
     [serverLocalSearch],
   );
 
-  const [draft, setDraft] = useState<LocalSearchDraft | null>(null);
+  // Store only explicit user dirty overrides so clean server refreshes always
+  // propagate live and switching tenants never leaks stale drafts.
+  const [overrides, setOverrides] = useState<LocalSearchOverrides>({});
   const [localSaved, setLocalSaved] = useState(false);
+  const [pendingConfirmProviderOpen, setPendingConfirmProviderOpen] =
+    useState(false);
+  const [readingRefreshFailed, setReadingRefreshFailed] = useState(false);
   const localSaveInFlightRef = useRef(false);
   const readingSaveInFlightRef = useRef(false);
+  const tenantIdRef = useRef(tenantId);
 
+  const saveLocalSearch = useMutation({
+    mutationFn: ({
+      next,
+      targetTenantId,
+    }: {
+      readonly next: LocalSearchDraft;
+      readonly targetTenantId: string | undefined;
+    }) =>
+      teamHubData(
+        client.api.PUT("/v0/web-search/local-search", {
+          params: targetTenantId
+            ? { query: { tenant_id: targetTenantId } }
+            : undefined,
+          body: {
+            enabled: next.enabled,
+            sources: [...next.sources],
+            free_sources: [...next.freeSources],
+            limit: next.limit,
+          },
+        }),
+      ),
+    onSuccess: async (updated, variables) => {
+      const targetKey = webSearchBackendsQueryKey(variables.targetTenantId);
+      queryClient.setQueryData<TeamHubWebSearchBackendList>(
+        targetKey,
+        (prev) => (prev ? { ...prev, local_search: updated } : prev),
+      );
+      if (variables.targetTenantId === tenantIdRef.current) {
+        setOverrides({});
+        setLocalSaved(true);
+      }
+      await queryClient.invalidateQueries({ queryKey: targetKey });
+    },
+    onSettled: () => {
+      localSaveInFlightRef.current = false;
+    },
+  });
+
+  const updateReadingSettings = useMutation({
+    mutationFn: ({
+      allowProviderOpen,
+    }: {
+      readonly allowProviderOpen: boolean;
+      readonly targetTenantId: string | undefined;
+    }) =>
+      teamHubData(
+        client.api.PUT("/v0/web-search/settings", {
+          body: { allow_provider_open: allowProviderOpen },
+        }),
+      ),
+    onSuccess: async (updated, variables) => {
+      const nextAllow = Boolean(updated.allow_provider_open);
+      const targetKey = webSearchBackendsQueryKey(variables.targetTenantId);
+      queryClient.setQueryData<TeamHubWebSearchBackendList>(
+        targetKey,
+        (prev) => (prev ? { ...prev, allow_provider_open: nextAllow } : prev),
+      );
+      if (variables.targetTenantId === tenantIdRef.current) {
+        setPendingConfirmProviderOpen(false);
+        setReadingRefreshFailed(false);
+        const refreshed = await webSearch.refetch();
+        if (
+          refreshed.isError &&
+          variables.targetTenantId === tenantIdRef.current
+        ) {
+          setReadingRefreshFailed(true);
+        }
+      } else {
+        await queryClient.invalidateQueries({ queryKey: targetKey });
+      }
+    },
+    onSettled: () => {
+      readingSaveInFlightRef.current = false;
+    },
+  });
+
+  // Reset tenant-scoped draft state whenever the active workspace changes.
   useEffect(() => {
-    if (serverDraft && !draft) {
-      setDraft(serverDraft);
-    }
-  }, [draft, serverDraft]);
+    tenantIdRef.current = tenantId;
+    setOverrides({});
+    setLocalSaved(false);
+    setPendingConfirmProviderOpen(false);
+    setReadingRefreshFailed(false);
+    saveLocalSearch.reset();
+    updateReadingSettings.reset();
+    // Mutation reset handles are stable per hook instance; reset strictly on tenant switches.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tenantId]);
 
-  const activeDraft = draft ?? serverDraft;
+  const activeDraft: LocalSearchDraft | null = useMemo(() => {
+    if (!serverDraft) return null;
+    return {
+      enabled: overrides.enabled ?? serverDraft.enabled,
+      sources: overrides.sources ?? serverDraft.sources,
+      freeSources: overrides.freeSources ?? serverDraft.freeSources,
+      limit: overrides.limit ?? serverDraft.limit,
+    };
+  }, [overrides, serverDraft]);
+
   const isDirty = Boolean(
     activeDraft &&
     serverDraft &&
@@ -120,81 +267,51 @@ export function ToolWebSearchPanel() {
       !sameList(activeDraft.freeSources, serverDraft.freeSources)),
   );
 
-  const saveLocalSearch = useMutation({
-    mutationFn: (next: LocalSearchDraft) =>
-      teamHubData(
-        client.api.PUT("/v0/web-search/local-search", {
-          params: tenantId ? { query: { tenant_id: tenantId } } : undefined,
-          body: {
-            enabled: next.enabled,
-            sources: [...next.sources],
-            free_sources: [...next.freeSources],
-            limit: next.limit,
-          },
-        }),
-      ),
-    onSuccess: async (updated) => {
-      setDraft(normalizeLocalSearchDraft(updated));
-      setLocalSaved(true);
-      await queryClient.invalidateQueries({ queryKey: webSearchQueryKey });
-    },
-    onSettled: () => {
-      localSaveInFlightRef.current = false;
-    },
-  });
-
-  const updateReadingSettings = useMutation({
-    mutationFn: (allowProviderOpen: boolean) =>
-      teamHubData(
-        client.api.PUT("/v0/web-search/settings", {
-          body: { allow_provider_open: allowProviderOpen },
-        }),
-      ),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: webSearchQueryKey });
-    },
-    onSettled: () => {
-      readingSaveInFlightRef.current = false;
-    },
-  });
+  const localControlsDisabled = saveLocalSearch.isPending;
 
   function toggleEngine(engine: WebLocalSearchEngine) {
-    if (!activeDraft || !serverLocalSearch) return;
+    if (!activeDraft || !serverLocalSearch || localControlsDisabled) return;
     setLocalSaved(false);
     const exists = activeDraft.sources.includes(engine);
     if (exists) {
       // Backend enforces minItems: 1 for local browser engines.
       if (activeDraft.sources.length <= 1) return;
-      setDraft({
-        ...activeDraft,
+      setOverrides((prev) => ({
+        ...prev,
         sources: activeDraft.sources.filter((item) => item !== engine),
-      });
+      }));
       return;
     }
     if (activeDraft.sources.length >= serverLocalSearch.max_engines) return;
-    setDraft({
-      ...activeDraft,
+    setOverrides((prev) => ({
+      ...prev,
       sources: [...activeDraft.sources, engine],
-    });
+    }));
   }
 
   function toggleFreeSource(source: WebFreeSearchSource) {
-    if (!activeDraft) return;
+    if (!activeDraft || localControlsDisabled) return;
     setLocalSaved(false);
     const exists = activeDraft.freeSources.includes(source);
-    setDraft({
-      ...activeDraft,
+    setOverrides((prev) => ({
+      ...prev,
       freeSources: exists
         ? activeDraft.freeSources.filter((item) => item !== source)
         : [...activeDraft.freeSources, source],
-    });
+    }));
   }
 
-  const limitOptions = useMemo(() => {
-    const set = new Set<number>(LIMIT_CHOICES);
-    if (activeDraft) set.add(activeDraft.limit);
-    return [...set].sort((a, b) => a - b);
-  }, [activeDraft]);
+  function submitAllowProviderOpen(nextAllow: boolean) {
+    if (readingSaveInFlightRef.current || updateReadingSettings.isPending) {
+      return;
+    }
+    readingSaveInFlightRef.current = true;
+    setReadingRefreshFailed(false);
+    updateReadingSettings.mutate({
+      allowProviderOpen: nextAllow,
+      targetTenantId: tenantId,
+    });
+  }
 
   return (
     <ToolPanelShell
@@ -223,7 +340,7 @@ export function ToolWebSearchPanel() {
               disabled={
                 !isDirty ||
                 activeDraft.sources.length === 0 ||
-                saveLocalSearch.isPending
+                localControlsDisabled
               }
               loading={saveLocalSearch.isPending}
               onClick={() => {
@@ -232,7 +349,10 @@ export function ToolWebSearchPanel() {
                 }
                 localSaveInFlightRef.current = true;
                 setLocalSaved(false);
-                saveLocalSearch.mutate(activeDraft);
+                saveLocalSearch.mutate({
+                  next: activeDraft,
+                  targetTenantId: tenantId,
+                });
               }}
               size="compact"
               tone="primary"
@@ -256,9 +376,13 @@ export function ToolWebSearchPanel() {
                 checked={activeDraft.enabled}
                 className="agent-connector-switch"
                 data-testid="web-search-local-enabled-toggle"
+                disabled={localControlsDisabled}
                 onChange={(event) => {
                   setLocalSaved(false);
-                  setDraft({ ...activeDraft, enabled: event.target.checked });
+                  setOverrides((prev) => ({
+                    ...prev,
+                    enabled: event.target.checked,
+                  }));
                 }}
                 role="switch"
                 type="checkbox"
@@ -293,10 +417,11 @@ export function ToolWebSearchPanel() {
                         selected
                           ? "border-foreground/85 bg-foreground text-background"
                           : "border-border bg-card text-muted-foreground hover:border-border-hover hover:bg-muted hover:text-foreground",
-                        lastSelected && "cursor-not-allowed opacity-85",
+                        (lastSelected || localControlsDisabled) &&
+                          "cursor-not-allowed opacity-85",
                       )}
                       data-testid={`web-search-engine-${engine}`}
-                      disabled={!activeDraft.enabled}
+                      disabled={!activeDraft.enabled || localControlsDisabled}
                       key={engine}
                       onClick={() => toggleEngine(engine)}
                       type="button"
@@ -336,7 +461,7 @@ export function ToolWebSearchPanel() {
                             : "border-border bg-card text-muted-foreground hover:border-border-hover hover:bg-muted hover:text-foreground",
                         )}
                         data-testid={`web-search-free-${source}`}
-                        disabled={!activeDraft.enabled}
+                        disabled={!activeDraft.enabled || localControlsDisabled}
                         key={source}
                         onClick={() => toggleFreeSource(source)}
                         type="button"
@@ -357,18 +482,18 @@ export function ToolWebSearchPanel() {
               <Select
                 align="right"
                 aria-label={t(tm.webSearchLocalLimitLabel)}
-                disabled={!activeDraft.enabled}
+                disabled={!activeDraft.enabled || localControlsDisabled}
                 onValueChange={(raw) => {
                   const parsed = Number.parseInt(raw, 10);
                   if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 20) {
                     setLocalSaved(false);
-                    setDraft({ ...activeDraft, limit: parsed });
+                    setOverrides((prev) => ({ ...prev, limit: parsed }));
                   }
                 }}
                 value={String(activeDraft.limit)}
                 variant="pill"
               >
-                {limitOptions.map((limit) => (
+                {LIMIT_CHOICES.map((limit) => (
                   <SelectItem key={limit} value={String(limit)}>
                     {String(limit)}
                   </SelectItem>
@@ -403,11 +528,47 @@ export function ToolWebSearchPanel() {
             <SettingRow
               description={t(tm.webSearchAllowProviderOpenDescription)}
               footer={
-                updateReadingSettings.isError ? (
-                  <p className="mt-2 text-xs text-app-danger" role="alert">
-                    {t(tm.webSearchReadingSaveFailed)}
-                  </p>
-                ) : null
+                <>
+                  {!canEditDeploymentReadingSetting ? (
+                    <p
+                      className="mt-2 text-xs text-muted-foreground"
+                      data-testid="web-search-reading-readonly-hint"
+                      role="status"
+                    >
+                      {t(tm.webSearchAllowProviderOpenReadOnlyHint)}
+                    </p>
+                  ) : null}
+                  {updateReadingSettings.isError ? (
+                    <p className="mt-2 text-xs text-app-danger" role="alert">
+                      {updateReadingSettings.error instanceof Error
+                        ? updateReadingSettings.error.message
+                        : t(tm.webSearchReadingSaveFailed)}
+                    </p>
+                  ) : null}
+                  {readingRefreshFailed ? (
+                    <div
+                      className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-(--app-status-warning-text)"
+                      data-testid="web-search-reading-refresh-error"
+                      role="status"
+                    >
+                      <span>{t(tm.webSearchReadingRefreshFailed)}</span>
+                      <Button
+                        onClick={() => {
+                          setReadingRefreshFailed(false);
+                          void queryClient.refetchQueries({
+                            queryKey: tenantBackendsKey,
+                          });
+                        }}
+                        size="compact"
+                        tone="ghost"
+                        type="button"
+                      >
+                        <Icon icon={RefreshIcon} size={13} />
+                        {t(commonMessages.retry)}
+                      </Button>
+                    </div>
+                  ) : null}
+                </>
               }
               label={t(tm.webSearchAllowProviderOpenLabel)}
             >
@@ -416,16 +577,19 @@ export function ToolWebSearchPanel() {
                 checked={Boolean(webSearch.data.allow_provider_open)}
                 className="agent-connector-switch"
                 data-testid="web-search-allow-provider-open-toggle"
-                disabled={updateReadingSettings.isPending}
+                data-voice-risk="confirm"
+                disabled={
+                  !canEditDeploymentReadingSetting ||
+                  updateReadingSettings.isPending
+                }
                 onChange={(event) => {
-                  if (
-                    readingSaveInFlightRef.current ||
-                    updateReadingSettings.isPending
-                  ) {
+                  const wantEnable = event.target.checked;
+                  if (wantEnable) {
+                    updateReadingSettings.reset();
+                    setPendingConfirmProviderOpen(true);
                     return;
                   }
-                  readingSaveInFlightRef.current = true;
-                  updateReadingSettings.mutate(event.target.checked);
+                  submitAllowProviderOpen(false);
                 }}
                 role="switch"
                 type="checkbox"
@@ -433,6 +597,30 @@ export function ToolWebSearchPanel() {
             </SettingRow>
           </SettingsCard>
         </SettingsSection>
+      ) : null}
+
+      {pendingConfirmProviderOpen ? (
+        <ConfirmDialog
+          confirmLabel={t(tm.webSearchAllowProviderOpenConfirmAction)}
+          confirmTone="primary"
+          description={t(tm.webSearchAllowProviderOpenConfirmDescription)}
+          error={
+            updateReadingSettings.isError
+              ? updateReadingSettings.error instanceof Error
+                ? updateReadingSettings.error.message
+                : t(tm.webSearchReadingSaveFailed)
+              : null
+          }
+          onCancel={() => {
+            if (!updateReadingSettings.isPending) {
+              updateReadingSettings.reset();
+              setPendingConfirmProviderOpen(false);
+            }
+          }}
+          onConfirm={() => submitAllowProviderOpen(true)}
+          pending={updateReadingSettings.isPending}
+          title={t(tm.webSearchAllowProviderOpenConfirmTitle)}
+        />
       ) : null}
     </ToolPanelShell>
   );

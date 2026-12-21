@@ -3,6 +3,7 @@ import {
   ArrowRight01Icon,
   InformationCircleIcon,
   LaptopIcon,
+  RefreshIcon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
@@ -20,6 +21,7 @@ import {
 } from "@/features/local-computer/computer-can-do";
 import { computerPermissionsQueryOptions } from "@/features/local-computer/computer-permissions-api";
 import { StatusDot } from "@/features/local-computer/computer-row";
+import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
 import { ComputerPicker } from "@/features/local-models/computer-picker";
 import { OpenKitchenSessionsSection } from "@/features/open-kitchen/open-kitchen-sessions-section";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
@@ -32,6 +34,7 @@ import {
 } from "@/features/settings/settings-ui";
 import { useActiveComputer } from "@/features/settings/use-active-computer";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -45,6 +48,7 @@ export function ToolComputerUsePanel() {
   const [searchParams, setSearchParams] = useSearchParams();
   const coreModules = useCoreModules();
   const inDesktop = isDesktopShell();
+  const desktop = useDesktopComputer();
 
   const queryComputerId = searchParams.get("computer")?.trim() || undefined;
   const activeComputer = useActiveComputer({
@@ -65,6 +69,22 @@ export function ToolComputerUsePanel() {
   const computerId = activeComputer.computerId;
   const isOnline = computer?.status === "online";
   const isMac = computer?.platform === "darwin";
+
+  const thisComputerId = desktop?.status?.computerId;
+  const hasThisComputerInInventory = Boolean(
+    thisComputerId &&
+    activeComputer.computers.some(
+      (entry) => entry.computer_id === thisComputerId,
+    ),
+  );
+  // Point & Chat controls operate exclusively on the local desktop host. Never
+  // mount the interactive card when inspecting a remote computer.
+  const isThisDesktopComputer = Boolean(
+    inDesktop &&
+    (!computer ||
+      (thisComputerId !== undefined &&
+        computer.computer_id === thisComputerId)),
+  );
 
   const macPermissions = useQuery({
     ...computerPermissionsQueryOptions(
@@ -87,6 +107,15 @@ export function ToolComputerUsePanel() {
   const appGrantCount = Array.isArray(appGrantsQuery.data?.items)
     ? appGrantsQuery.data.items.length
     : 0;
+  const showInlineAppGrants = Boolean(
+    isOnline && (appGrantsQuery.isError || appGrantCount > 0),
+  );
+  // Keep ComputerAppGrants mounted continuously whenever the computer is online
+  // so an error -> mount -> refetchOnMount -> pending -> unmount cycle can never
+  // occur (ComputerAppGrants itself returns null when empty and non-errored).
+  const showFallbackAppGrantsSection = Boolean(
+    !isOnline || (!appGrantsQuery.isError && appGrantCount === 0),
+  );
 
   const automationEnabled = coreModules.isEnabled("computer-automation");
   const automationStatus = coreModules.statuses["computer-automation"];
@@ -142,7 +171,33 @@ export function ToolComputerUsePanel() {
         </SettingsCard>
       </SettingsSection>
 
-      {!computer ? (
+      {activeComputer.isLoading ? (
+        <SettingsCard divided={false}>
+          <p className="px-4 py-5 text-sm text-muted-foreground" role="status">
+            {t(tm.computerUseComputersLoading)}
+          </p>
+        </SettingsCard>
+      ) : activeComputer.isError ? (
+        <SettingsCard divided={false}>
+          <div
+            className="flex flex-wrap items-center justify-between gap-3 px-4 py-4"
+            role="alert"
+          >
+            <p className="text-sm text-app-danger">
+              {t(tm.computerUseComputersLoadFailed)}
+            </p>
+            <Button
+              onClick={() => activeComputer.refetch()}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              <Icon icon={RefreshIcon} size={14} />
+              {t(commonMessages.retry)}
+            </Button>
+          </div>
+        </SettingsCard>
+      ) : !computer ? (
         <SettingsCard divided={false}>
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-5">
             <p className="text-sm text-muted-foreground">
@@ -180,6 +235,24 @@ export function ToolComputerUsePanel() {
                   />
                   <span>{t(tm.computerUsePermissionsOffline)}</span>
                 </div>
+              ) : macPermissions.isError ? (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-4"
+                  role="alert"
+                >
+                  <p className="text-xs text-app-danger">
+                    {t(tm.computerUsePermissionsLoadFailed)}
+                  </p>
+                  <Button
+                    onClick={() => void macPermissions.refetch()}
+                    size="compact"
+                    tone="secondary"
+                    type="button"
+                  >
+                    <Icon icon={RefreshIcon} size={14} />
+                    {t(commonMessages.retry)}
+                  </Button>
+                </div>
               ) : canDoHref ? (
                 <Link
                   className="group/row flex min-h-14 w-full items-center gap-3.5 px-4 py-3 transition-colors duration-150 hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none"
@@ -198,7 +271,14 @@ export function ToolComputerUsePanel() {
                       {computer.display_name}
                     </span>
                   </span>
-                  {permissionSummary ? (
+                  {macPermissions.isPending ? (
+                    <span
+                      className="text-xs text-muted-foreground"
+                      role="status"
+                    >
+                      {t(tm.computerUsePermissionsLoading)}
+                    </span>
+                  ) : permissionSummary ? (
                     <SettingsStatusBadge
                       className={cn(
                         permissionSummary.relaunchRequired ||
@@ -237,8 +317,12 @@ export function ToolComputerUsePanel() {
                   />
                 </Link>
               ) : null}
-              {isOnline && appGrantCount > 0 ? (
-                <div className="border-t border-border">
+              {isOnline ? (
+                <div
+                  className={cn(
+                    showInlineAppGrants && "border-t border-border",
+                  )}
+                >
                   <ComputerAppGrants
                     computerId={computer.computer_id}
                     tenantId={tenantId}
@@ -248,37 +332,74 @@ export function ToolComputerUsePanel() {
             </SettingsCard>
           </SettingsSection>
 
-          {!(isOnline && appGrantCount > 0) ? (
+          {showFallbackAppGrantsSection ? (
             <SettingsSection
               description={t(tm.computerUseAppGrantsDescription)}
               title={t(tm.computerUseAppGrantsTitle)}
             >
               <SettingsCard divided={false}>
-                <p className="px-4 py-4 text-xs text-muted-foreground">
-                  {t(tm.computerUseAppGrantsEmpty)}
-                </p>
+                {!isOnline ? (
+                  <p className="px-4 py-4 text-xs text-muted-foreground">
+                    {t(tm.computerUseAppGrantsOffline)}
+                  </p>
+                ) : appGrantsQuery.isPending ? (
+                  <p
+                    className="px-4 py-4 text-xs text-muted-foreground"
+                    role="status"
+                  >
+                    {t(tm.computerUseAppGrantsLoading)}
+                  </p>
+                ) : (
+                  <p className="px-4 py-4 text-xs text-muted-foreground">
+                    {t(tm.computerUseAppGrantsEmpty)}
+                  </p>
+                )}
               </SettingsCard>
             </SettingsSection>
           ) : null}
         </>
       )}
 
-      <SettingsSection title={t(tm.computerUsePointChatTitle)}>
-        {inDesktop ? (
-          <PointChatSettingsCard />
-        ) : (
+      {isThisDesktopComputer ? (
+        <PointChatSettingsCard />
+      ) : (
+        <SettingsSection title={t(tm.computerUsePointChatTitle)}>
           <SettingsCard divided={false}>
-            <div className="flex items-start gap-2.5 px-4 py-4 text-xs leading-5 text-muted-foreground">
-              <Icon
-                className="mt-0.5 shrink-0"
-                icon={InformationCircleIcon}
-                size={15}
-              />
-              <span>{t(tm.computerUsePointChatWebNote)}</span>
+            <div
+              className="flex flex-wrap items-center justify-between gap-3 px-4 py-4 text-xs leading-5 text-muted-foreground"
+              data-testid={
+                inDesktop
+                  ? "tool-computer-use-point-chat-remote-note"
+                  : "tool-computer-use-point-chat-web-note"
+              }
+            >
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                <Icon
+                  className="mt-0.5 shrink-0"
+                  icon={InformationCircleIcon}
+                  size={15}
+                />
+                <span>
+                  {inDesktop
+                    ? t(tm.computerUsePointChatRemoteNote)
+                    : t(tm.computerUsePointChatWebNote)}
+                </span>
+              </div>
+              {inDesktop && thisComputerId && hasThisComputerInInventory ? (
+                <Button
+                  data-testid="tool-computer-use-switch-local-btn"
+                  onClick={() => activeComputer.selectComputer(thisComputerId)}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  {t(tm.computerUseSwitchToThisComputer)}
+                </Button>
+              ) : null}
             </div>
           </SettingsCard>
-        )}
-      </SettingsSection>
+        </SettingsSection>
+      )}
 
       <OpenKitchenSessionsSection />
     </ToolPanelShell>

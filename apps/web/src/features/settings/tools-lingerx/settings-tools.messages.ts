@@ -79,21 +79,48 @@ export const settingsToolsMessages = defineMessages("settingsToolsMenu", {
   mcpLoading: "Loading MCP servers\u2026",
   mcpLoadFailed: "Could not load shared MCP servers.",
   mcpNameLabel: "Server name",
-  mcpNamePlaceholder: "e.g. GitHub MCP",
+  mcpNamePlaceholder: "e.g. github-mcp",
   mcpNameRequired: "Enter a server name.",
+  mcpNameInvalidFormat:
+    "Server name must start with a letter or digit and use only letters, digits, hyphens, or underscores (1-64 chars).",
+  mcpNameReserved: "This server name is reserved. Choose a different name.",
+  mcpNameNotAllowlisted:
+    "Your organization policy only allows these MCP server names: {patterns}",
   mcpTransportLabel: "Transport",
   mcpTransportStreamableHttp: "Streamable HTTP",
   mcpTransportSse: "SSE",
   mcpTransportStdio: "Stdio (local)",
   mcpUrlLabel: "Server URL",
   mcpUrlPlaceholder: "https://mcp.example.com/mcp",
-  mcpUrlRequired: "Enter a valid server URL.",
+  mcpUrlRequired: "Enter a valid HTTPS server URL.",
+  mcpUrlHttpsRequired: "External MCP server URLs must use https://.",
+  mcpUrlInvalidSyntax: "Enter a valid HTTPS URL without spaces or backslashes.",
+  mcpUrlUserinfoOrFragment:
+    "Server URLs must not include username/password credentials or #fragments.",
+  mcpUrlSecretInQuery:
+    "Do not place tokens or API keys in URL query parameters. Use the Bearer token field instead.",
+  mcpUrlQueryNotice:
+    "Tip: avoid putting API keys or tokens in URL query parameters; enter credentials in the Bearer token field instead.",
   mcpBearerTokenLabel: "Bearer token (optional)",
   mcpBearerTokenPlaceholder: "Paste token if the server requires Bearer auth",
+  mcpSecretPlacementNotice:
+    "Store API keys and tokens in encrypted headers or the Bearer token field, never in URL query strings or CLI arguments.",
   mcpCommandLabel: "Executable command",
   mcpCommandRequired: "Choose a command.",
   mcpArgsLabel: "Arguments (optional)",
-  mcpArgsPlaceholder: "e.g. mcp-server-fetch --port 8080",
+  mcpArgsPlaceholder: "e.g. mcp-server-fetch",
+  mcpArgsAddButton: "Add argument",
+  mcpArgsRemoveButton: "Remove argument {index}",
+  mcpArgsEmptyHint:
+    "Add one CLI argument per row so spaces and paths stay intact.",
+  mcpArgsSecretWarning:
+    "Avoid passing API keys or tokens in CLI arguments; use encrypted environment variables or headers instead.",
+  mcpArgsRedactedCount: "{count} args hidden",
+  mcpUrlQueryRedactedBadge: "Query hidden",
+  mcpReadOnlyAdminNotice:
+    "Only organization administrators can add or remove workspace-shared MCP servers.",
+  mcpAgentsLoading: "Loading workspace Agents\u2026",
+  mcpAgentsLoadFailed: "Could not load workspace Agents.",
   mcpServerCount: "{count} shared",
 
   // Tool -> Computer Use
@@ -116,10 +143,20 @@ export const settingsToolsMessages = defineMessages("settingsToolsMenu", {
     "Desktop applications that Agents are persistently allowed to control on this computer.",
   computerUseAppGrantsEmpty:
     "No desktop apps have persistent grants on this computer yet.",
+  computerUseComputersLoading: "Loading connected computers\u2026",
+  computerUseComputersLoadFailed: "Could not load connected computers.",
+  computerUsePermissionsLoading: "Checking macOS permissions\u2026",
+  computerUsePermissionsLoadFailed: "Could not check macOS permissions.",
+  computerUseAppGrantsLoading: "Loading allowed desktop apps\u2026",
+  computerUseAppGrantsOffline:
+    "This computer is offline. Bring it online to view or revoke allowed desktop apps.",
   computerUseSessionsTitle: "Live sessions & takeover",
   computerUsePointChatTitle: "Point & Chat",
   computerUsePointChatWebNote:
     "Point & Chat global screen selection is available in the LingerX Desktop app.",
+  computerUsePointChatRemoteNote:
+    "Point & Chat controls apply only to this local computer. Switch back to this computer to change Point & Chat settings.",
+  computerUseSwitchToThisComputer: "Switch to this computer",
 
   // Tool -> Browser
   browserConnectionSectionTitle: "Chrome & isolated browser",
@@ -171,8 +208,17 @@ export const settingsToolsMessages = defineMessages("settingsToolsMenu", {
     "Control how Agents read public webpages that cannot be fetched directly from your computer.",
   webSearchAllowProviderOpenLabel: "Allow connected provider fallback",
   webSearchAllowProviderOpenDescription:
-    "Applies only to public URLs that fail local direct fetch (Firecrawl, Tavily, or Exa). Private and intranet addresses are never sent.",
+    "Deployment-wide setting. Applies only to public URLs that fail local direct fetch (Firecrawl, Tavily, or Exa). Private and intranet addresses are never sent.",
+  webSearchAllowProviderOpenReadOnlyHint:
+    "This deployment-wide setting can only be changed by an organization administrator when web search is permitted by policy.",
+  webSearchAllowProviderOpenConfirmTitle:
+    "Allow third-party webpage reading fallback?",
+  webSearchAllowProviderOpenConfirmDescription:
+    "When local direct fetch fails, public webpage URLs across this deployment may be sent to connected search providers (Firecrawl, Tavily, or Exa) to extract content. Private and intranet addresses are never sent.",
+  webSearchAllowProviderOpenConfirmAction: "Enable fallback",
   webSearchReadingSaveFailed: "Could not update webpage reading setting.",
+  webSearchReadingRefreshFailed:
+    "Saved, but refreshing the latest state failed. Retry to sync.",
   webSearchEngineGoogle: "Google",
   webSearchEngineBing: "Bing",
   webSearchEngineBaidu: "Baidu",
@@ -213,6 +259,11 @@ export const settingsToolsMessages = defineMessages("settingsToolsMenu", {
   connectorsWebhooksTitle: "Inbound Webhooks",
   connectorsWebhooksDescription:
     "Receive signed external webhook events and route them directly into Rooms or Agents.",
+  connectorsModuleDisabledTitle: "External Connectors is turned off",
+  connectorsModuleDisabledDescription:
+    "Turn on External Connectors to manage third-party OAuth integrations, Direct Google OAuth, API keys, and inbound webhooks.",
+  connectorsModuleEnableAction: "Enable External Connectors",
+  connectorsModuleManageAction: "Open Core Modules",
 
   // Tool -> Credential Vault
   credentialVaultWebNoteTitle: "Desktop-only local keychain",

@@ -11,10 +11,16 @@ import {
 import { createMemoryRouter, RouterProvider, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { CoreModuleId } from "@/features/core-modules/core-modules";
+import {
+  CoreModulesProvider,
+  type CoreModulesControl,
+} from "@/features/core-modules/core-modules-context";
 import {
   InterfaceContext,
   type useInterfaceMode,
 } from "@/features/rooms/interface-mode/workspace-context";
+import { isSearchPlaceVisibleInSimpleMode } from "@/features/search/global-search-model";
 import { SettingsLayout } from "@/features/settings/settings-page";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -37,7 +43,10 @@ function LocationProbe() {
 
 function renderToolsSettings(
   initialEntry = "/t/tenant-northstar/settings/tools/computer-use",
-  options?: { readonly simple?: boolean },
+  options?: {
+    readonly simple?: boolean;
+    readonly disabledCoreModules?: readonly CoreModuleId[];
+  },
 ) {
   const runtime = createTestTeamHubRuntime();
   runtime.server.on("GET", "/v0/web-search/site-authorizations", () => ({
@@ -106,16 +115,41 @@ function renderToolsSettings(
       } as unknown as NonNullable<ReturnType<typeof useInterfaceMode>>)
     : null;
 
+  const disabledSet = new Set<CoreModuleId>(options?.disabledCoreModules ?? []);
+  const coreModulesOverride: Partial<CoreModulesControl> | undefined =
+    options?.disabledCoreModules
+      ? {
+          disabledIds: [...disabledSet],
+          disabledSet,
+          isEnabled: (id: CoreModuleId) => !disabledSet.has(id),
+          isJumpPlaceVisible: (placeId: string) =>
+            !(
+              disabledSet.has("external-connectors") &&
+              (placeId === "connectors" ||
+                placeId === "services" ||
+                placeId === "tools-connectors")
+            ),
+        }
+      : undefined;
+
+  let content = <RouterProvider router={router} />;
+  if (simpleValue) {
+    content = (
+      <InterfaceContext value={simpleValue}>{content}</InterfaceContext>
+    );
+  }
+  if (coreModulesOverride) {
+    content = (
+      <CoreModulesProvider initialOverride={coreModulesOverride}>
+        {content}
+      </CoreModulesProvider>
+    );
+  }
+
   const tree = (
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
-        {simpleValue ? (
-          <InterfaceContext value={simpleValue}>
-            <RouterProvider router={router} />
-          </InterfaceContext>
-        ) : (
-          <RouterProvider router={router} />
-        )}
+        {content}
       </TeamHubRuntimeProvider>
     </QueryClientProvider>
   );
@@ -273,5 +307,112 @@ describe("Settings Extensions & Tools two-level navigation", () => {
       .getAllByRole("link")
       .map((link) => link.getAttribute("href"));
     expect(new Set(hrefs).size).toBe(hrefs.length);
+  });
+
+  it("hides MCP, Skills, and Tools from Settings search and Cmd+K places while collapsed in Simple Mode (P2-8)", async () => {
+    renderToolsSettings("/t/tenant-northstar/settings/general", {
+      simple: true,
+    });
+
+    const nav = await screen.findByRole("navigation", {
+      name: "Settings sections",
+    });
+    const searchBox = screen.getByRole("searchbox", { name: "Find settings" });
+
+    for (const hiddenQuery of ["mcp", "skill", "tools", "tavily"]) {
+      fireEvent.change(searchBox, { target: { value: hiddenQuery } });
+      expect(within(nav).queryByRole("link")).toBeNull();
+      expect(within(nav).getByRole("status")).toBeVisible();
+    }
+
+    // Essential settings remain searchable in collapsed Simple Mode.
+    fireEvent.change(searchBox, { target: { value: "models" } });
+    expect(within(nav).getByRole("link", { name: "Models" })).toBeVisible();
+
+    // Cmd+K Simple Mode filter also hides mcp, skills, tools, and all tools-*.
+    expect(isSearchPlaceVisibleInSimpleMode("mcp")).toBe(false);
+    expect(isSearchPlaceVisibleInSimpleMode("skills")).toBe(false);
+    expect(isSearchPlaceVisibleInSimpleMode("tools")).toBe(false);
+    expect(isSearchPlaceVisibleInSimpleMode("tools-web-search")).toBe(false);
+    expect(isSearchPlaceVisibleInSimpleMode("models")).toBe(true);
+  });
+
+  it("supports Pinyin queries and ArrowDown/ArrowUp/Enter keyboard selection in Settings search while guarding IME (P2-9)", async () => {
+    renderToolsSettings("/t/tenant-northstar/settings/general");
+
+    const nav = await screen.findByRole("navigation", {
+      name: "Settings sections",
+    });
+    const searchBox = screen.getByRole("searchbox", { name: "Find settings" });
+
+    // Pinyin alias matches secondary tool.
+    fireEvent.change(searchBox, { target: { value: "wangluosousuo" } });
+    const pinyinMatch = within(nav).getByRole("link", {
+      name: "Tools \u203a Web search",
+    });
+    expect(pinyinMatch).toHaveAttribute("data-search-highlighted", "true");
+
+    // IME Enter (keyCode 229) must NOT navigate.
+    fireEvent.keyDown(searchBox, {
+      key: "Enter",
+      isComposing: false,
+      keyCode: 229,
+    });
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "/t/tenant-northstar/settings/general",
+    );
+
+    // Search a multi-hit term ("tools"), cycle highlight with ArrowDown/ArrowUp, then press Enter.
+    fireEvent.change(searchBox, { target: { value: "tools" } });
+    const matches = within(nav).getAllByRole("link");
+    expect(matches.length).toBeGreaterThan(2);
+    expect(matches[0]).toHaveAttribute("data-search-highlighted", "true");
+
+    fireEvent.keyDown(searchBox, { key: "ArrowDown" });
+    expect(matches[1]).toHaveAttribute("data-search-highlighted", "true");
+    fireEvent.keyDown(searchBox, { key: "ArrowDown" });
+    expect(matches[2]).toHaveAttribute("data-search-highlighted", "true");
+    fireEvent.keyDown(searchBox, { key: "ArrowUp" });
+    expect(matches[1]).toHaveAttribute("data-search-highlighted", "true");
+
+    const targetHref = matches[1]!.getAttribute("href");
+    fireEvent.keyDown(searchBox, { key: "Enter" });
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(targetHref!),
+    );
+    expect(searchBox).toHaveValue("");
+  });
+
+  it("hides Connectors & Webhooks and blocks queries when external-connectors Core Module is disabled (P2-10)", async () => {
+    const { runtime } = renderToolsSettings(
+      "/t/tenant-northstar/settings/tools/connectors",
+      { disabledCoreModules: ["external-connectors"] },
+    );
+
+    const subnav = await screen.findByTestId("settings-tools-subnav");
+    expect(
+      within(subnav).queryByRole("link", { name: "Connectors & Webhooks" }),
+    ).toBeNull();
+
+    // Direct navigation renders inline disabled gate with strictly one main landmark and zero connector queries.
+    expect(
+      await screen.findByTestId(
+        "tool-module-disabled-gate-external-connectors",
+      ),
+    ).toBeVisible();
+    expect(screen.getAllByRole("main")).toHaveLength(1);
+    expect(
+      runtime.server.requestsTo("GET", "/v0/external-connections"),
+    ).toHaveLength(0);
+
+    // Settings search also hides Connectors & Webhooks when disabled.
+    const searchBox = screen.getByRole("searchbox", { name: "Find settings" });
+    fireEvent.change(searchBox, { target: { value: "lianjieqi" } });
+    const nav = screen.getByRole("navigation", { name: "Settings sections" });
+    expect(
+      within(nav).queryByRole("link", {
+        name: "Tools \u203a Connectors & Webhooks",
+      }),
+    ).toBeNull();
   });
 });
