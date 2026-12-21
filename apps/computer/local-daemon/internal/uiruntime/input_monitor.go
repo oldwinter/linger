@@ -19,6 +19,8 @@ const (
 // captured, logged, or stored.
 type InputKind string
 
+// InputKind values identify the coarse physical input category without
+// capturing keycodes, characters, or content.
 const (
 	InputKindPointer  InputKind = "pointer"
 	InputKindKeyboard InputKind = "keyboard"

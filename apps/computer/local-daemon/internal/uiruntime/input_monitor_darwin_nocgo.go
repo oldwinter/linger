@@ -266,7 +266,6 @@ func (m *darwinNoCgoMonitor) tryStartSwiftTap(ctx context.Context, onSignal func
 					continue
 				}
 				if msg.Status == "degraded" {
-					sentReady = true
 					readyCh <- false
 					return
 				}

@@ -17,6 +17,8 @@ import (
 // countdown recovery for local Computer Use (desktop + browser).
 type HumanTakeoverStatus string
 
+// HumanTakeoverStatus values represent the lifecycle states of human-input
+// auto-pause and countdown recovery.
 const (
 	HumanTakeoverStatusIdle            HumanTakeoverStatus = "idle"
 	HumanTakeoverStatusMonitoring      HumanTakeoverStatus = "monitoring"
