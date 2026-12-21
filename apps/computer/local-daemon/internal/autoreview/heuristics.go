@@ -453,27 +453,28 @@ func collectConnectedAppInnerSlugs(node any, out *[]string) {
 	}
 }
 
+func classifyNativeTeamHubRunCommunication(toolLower string) ActionClassification {
+	category := "connected_app.teamhub_run"
+	reason := "teamhub_run_communication"
+	rationale := "Native TeamHub Run communication is scoped to the current Room and signed Run capability."
+	if toolLower == "teamhub_run_status" {
+		category = "connected_app.read"
+		reason = "connected_app_read"
+		rationale = "Native TeamHub Run receipt lookup is read-only."
+	}
+	return ActionClassification{
+		Surface:         "connected_app",
+		ActionCategory:  category,
+		RiskTier:        RiskLow,
+		TargetDomain:    "",
+		ReasonCode:      reason,
+		Rationale:       rationale,
+		DefaultDecision: DecisionAllow,
+	}
+}
+
 func classifyConnectedApp(rawTool, rawInput, combined, domain string) ActionClassification {
 	toolLower := strings.ToLower(strings.TrimSpace(rawTool))
-	if toolpermission.IsTeamHubRunCommunicationTool(toolLower) {
-		category := "connected_app.teamhub_run"
-		reason := "teamhub_run_communication"
-		rationale := "Native TeamHub Run communication is scoped to the current Room and signed Run capability."
-		if toolLower == "teamhub_run_status" {
-			category = "connected_app.read"
-			reason = "connected_app_read"
-			rationale = "Native TeamHub Run receipt lookup is read-only."
-		}
-		return ActionClassification{
-			Surface:         "connected_app",
-			ActionCategory:  category,
-			RiskTier:        RiskLow,
-			TargetDomain:    "",
-			ReasonCode:      reason,
-			Rationale:       rationale,
-			DefaultDecision: DecisionAllow,
-		}
-	}
 	toolTokens := normalizeIdentifierTokens(rawTool)
 	innerSlugs := extractConnectedAppInnerSlugs(rawInput)
 	innerTokens := normalizeIdentifierTokens(strings.Join(innerSlugs, " "))
@@ -507,6 +508,8 @@ func classifyConnectedApp(rawTool, rawInput, combined, domain string) ActionClas
 			Rationale:            "Deleting external data or records is permanently locked to Ask First.",
 			DefaultDecision:      DecisionAsk,
 		}
+	case toolpermission.IsTeamHubRunCommunicationTool(toolLower):
+		return classifyNativeTeamHubRunCommunication(toolLower)
 	case connectedAppSendRe.MatchString(matchScope) || strings.Contains(toolLower, "mail_send") || strings.Contains(toolLower, "send_draft") || strings.Contains(toolLower, "post_message"):
 		return ActionClassification{
 			Surface:              "connected_app",
