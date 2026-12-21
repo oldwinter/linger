@@ -3,9 +3,6 @@ import {
   ArrowDown01Icon,
   ArrowRight01Icon,
   CleanIcon,
-  CpuIcon,
-  Layers01Icon,
-  SparklesIcon,
   StopCircleIcon,
 } from "@hugeicons/core-free-icons";
 import { useState } from "react";
@@ -17,11 +14,12 @@ import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { ProcessIcon } from "./process-icon";
+import { resolveProcessIcon } from "./process-icon-resolver";
 import {
-  computeUsagePct,
+  formatCompactMemory,
   formatElapsedTime,
   formatResourceMemory,
-  formatShortGigabytes,
   resourceStatusToneClass,
   type ResourceActionHandler,
   type ResourceFeedback,
@@ -30,11 +28,8 @@ import {
 } from "./resource-manager-client";
 import { formatCoreServiceLabel } from "./resource-manager-format";
 import { resourceManagerMessages as m } from "./resource-manager.messages";
+import { ResourceMemoryHeader } from "./resource-memory-header";
 import {
-  extractSafeAvatarInitial,
-  RESOURCE_ASSISTANT_AVATAR_CLASS,
-  RESOURCE_ORPHAN_ICON_CONTAINER_CLASS,
-  RESOURCE_SEGMENT_CLASSES,
   resolvePressureCalmTone,
   sanitizeAssistantDisplayLabel,
 } from "./town-tokens-lingerx/resource-town-tokens";
@@ -49,6 +44,10 @@ export interface MinimalResourceViewProps {
   readonly tenantId: string;
 }
 
+/**
+ * Serene, flush Orca-inspired Simple Mode resource overview with strictly zero
+ * developer jargon and crisp 16×16 runtime/assistant/model icons.
+ */
 export function MinimalResourceView({
   busyKey,
   feedback,
@@ -58,10 +57,11 @@ export function MinimalResourceView({
   tenantId,
 }: MinimalResourceViewProps) {
   const t = useT();
+  const [tasksExpanded, setTasksExpanded] = useState(true);
+  const [modelsExpanded, setModelsExpanded] = useState(true);
   const [coreExpanded, setCoreExpanded] = useState(false);
 
   const { host, models, summary, tasks, coreServices } = snapshot;
-  const usedPct = computeUsagePct(host.ramUsedBytes, host.ramTotalBytes);
   const pressure = host.memoryPressure;
   const hasOrphans = summary.orphanCount > 0;
   const hasReclaimable =
@@ -70,59 +70,12 @@ export function MinimalResourceView({
     summary.parkedResidentsCount > 0 ||
     models.some((item) => item.canUnload);
 
-  const healthBadge =
+  const healthLabel =
     pressure === "critical"
-      ? {
-          label: t(m.statusCritical),
-          toneClass: resourceStatusToneClass("danger"),
-        }
+      ? t(m.statusCritical)
       : pressure === "warning" || hasOrphans
-        ? {
-            label: t(m.statusBusy),
-            toneClass: resourceStatusToneClass("warning"),
-          }
-        : {
-            label: t(m.statusHealthy),
-            toneClass: resourceStatusToneClass("success"),
-          };
-
-  const segmentDenominator = Math.max(summary.totalLingerXMemoryBytes, 1);
-  const segments = [
-    {
-      id: "active",
-      label: t(m.segActiveTasks),
-      bytes: summary.activeTasksBytes,
-      colorClass: RESOURCE_SEGMENT_CLASSES.active,
-    },
-    {
-      id: "models",
-      label: t(m.segLocalModels),
-      bytes: summary.localModelsBytes,
-      colorClass: RESOURCE_SEGMENT_CLASSES.models,
-    },
-    {
-      id: "cache",
-      label: t(m.segStandbyCache),
-      bytes: summary.parkedResidentsBytes,
-      colorClass: RESOURCE_SEGMENT_CLASSES.cache,
-    },
-    {
-      id: "core",
-      label: t(m.segCoreEngine),
-      bytes: summary.coreEngineBytes,
-      colorClass: RESOURCE_SEGMENT_CLASSES.core,
-    },
-    ...(summary.orphanBytes > 0
-      ? [
-          {
-            id: "leftovers",
-            label: t(m.segLeftovers),
-            bytes: summary.orphanBytes,
-            colorClass: RESOURCE_SEGMENT_CLASSES.leftovers,
-          },
-        ]
-      : []),
-  ].filter((seg) => seg.bytes > 0);
+        ? t(m.statusBusy)
+        : t(m.statusHealthy);
 
   const runningCoreCount = coreServices.filter((svc) => svc.running).length;
 
@@ -141,437 +94,390 @@ export function MinimalResourceView({
 
   return (
     <div
-      className="flex flex-col gap-4"
+      className="overflow-hidden rounded-xl border border-border/65 bg-app-surface"
       data-testid="resource-manager-minimal-view"
     >
-      {/* Top Health Hero Card */}
-      <section className="rounded-xl border border-border/80 bg-app-surface p-5 shadow-xs">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="flex min-w-0 flex-col gap-1.5">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <span
-                className={cn(
-                  "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium",
-                  healthBadge.toneClass,
-                )}
-                data-testid="minimal-health-badge"
-              >
-                <CalmStatusDot
-                  halo={pressure !== "normal" || hasOrphans}
-                  size="xs"
-                  tone={resolvePressureCalmTone(pressure, hasOrphans)}
-                />
-                {healthBadge.label}
-              </span>
-              <span className="text-sm font-medium text-foreground tabular-nums">
-                {t(m.hostUsageLine, {
-                  used: formatShortGigabytes(host.ramUsedBytes),
-                  total: formatShortGigabytes(host.ramTotalBytes),
-                })}
-              </span>
-              <span className="text-xs text-muted-foreground tabular-nums">
-                ({usedPct}%)
-              </span>
-            </div>
-            <p className="text-xs text-muted-foreground tabular-nums">
-              {t(m.lingerXUsingLine, {
-                size: formatResourceMemory(summary.totalLingerXMemoryBytes),
-              })}{" "}
-              ·{" "}
-              {summary.reclaimableEstimateBytes > 0
-                ? t(m.reclaimablePreview, {
+      {/* Flush Top Bar */}
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-4 py-2.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <span
+            className="inline-flex items-center gap-1.5 text-[13px] font-medium text-foreground"
+            data-testid="minimal-health-badge"
+          >
+            <CalmStatusDot
+              halo={pressure !== "normal" || hasOrphans}
+              size="xs"
+              tone={resolvePressureCalmTone(pressure, hasOrphans)}
+            />
+            <span>{healthLabel}</span>
+          </span>
+          <span className="hidden text-xs text-muted-foreground sm:inline">
+            ·{" "}
+            {summary.reclaimableEstimateBytes > 0
+              ? t(m.reclaimablePreview, {
+                  size: formatResourceMemory(summary.reclaimableEstimateBytes),
+                })
+              : t(m.reclaimableZero)}
+          </span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button
+            data-testid="minimal-one-click-relief"
+            data-voice-risk="never"
+            disabled={busyKey !== null || !hasReclaimable}
+            loading={busyKey === "one_click_relief"}
+            onClick={() =>
+              void onRunAction(
+                { action: "one_click_relief" },
+                "one_click_relief",
+              )
+            }
+            size="compact"
+            tone="primary"
+          >
+            <Icon icon={CleanIcon} size={13} />
+            {busyKey === "one_click_relief"
+              ? t(m.oneClickReliefRunning)
+              : summary.reclaimableEstimateBytes > 0
+                ? t(m.oneClickReliefWithSize, {
                     size: formatResourceMemory(
                       summary.reclaimableEstimateBytes,
                     ),
                   })
-                : t(m.reclaimableZero)}
-            </p>
-          </div>
-
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <Button
-              data-testid="minimal-one-click-relief"
-              data-voice-risk="never"
-              disabled={busyKey !== null || !hasReclaimable}
-              loading={busyKey === "one_click_relief"}
-              onClick={() =>
-                void onRunAction(
-                  { action: "one_click_relief" },
-                  "one_click_relief",
-                )
-              }
-              size="compact"
-              tone="primary"
-            >
-              <Icon icon={CleanIcon} size={14} />
-              {busyKey === "one_click_relief"
-                ? t(m.oneClickReliefRunning)
-                : summary.reclaimableEstimateBytes > 0
-                  ? t(m.oneClickReliefWithSize, {
-                      size: formatResourceMemory(
-                        summary.reclaimableEstimateBytes,
-                      ),
-                    })
-                  : t(m.oneClickRelief)}
-            </Button>
-            <Button
-              data-testid="toggle-technical-details"
-              onClick={onExpandTechnical}
-              size="compact"
-              tone="ghost"
-            >
-              {t(m.showTechnicalDetails)}
-            </Button>
-          </div>
-        </div>
-
-        {/* Segmented Memory Bar */}
-        <div className="mt-4 flex flex-col gap-2">
-          <div
-            aria-label={t(polish.telemetryBreakdownLabel)}
-            className="flex h-2.5 w-full overflow-hidden rounded-full bg-muted/70"
-            role="img"
+                : t(m.oneClickRelief)}
+          </Button>
+          <Button
+            data-testid="toggle-technical-details"
+            onClick={onExpandTechnical}
+            size="compact"
+            tone="ghost"
           >
-            {segments.map((seg) => {
-              const widthPct = Math.max(
-                2,
-                Math.round((seg.bytes / segmentDenominator) * 100),
-              );
-              return (
-                <div
-                  className={cn(
-                    "h-full transition-all duration-300",
-                    seg.colorClass,
-                  )}
-                  key={seg.id}
-                  style={{ width: `${widthPct}%` }}
-                  title={`${seg.label}: ${formatResourceMemory(seg.bytes)}`}
-                />
-              );
-            })}
-          </div>
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-            {segments.map((seg) => (
-              <span
-                className="inline-flex items-center gap-1.5 tabular-nums"
-                key={seg.id}
-              >
-                <span
-                  aria-hidden="true"
-                  className={cn("h-2 w-2 rounded-full", seg.colorClass)}
-                />
-                <span>{seg.label}</span>
-                <span className="font-medium text-foreground">
-                  {formatResourceMemory(seg.bytes)}
-                </span>
-              </span>
-            ))}
-          </div>
+            {t(m.showTechnicalDetails)}
+          </Button>
         </div>
+      </header>
 
-        {feedback ? (
-          <div
-            className={cn(
-              "mt-3 rounded-lg border px-3 py-2 text-xs",
-              resourceStatusToneClass(feedback.tone),
-            )}
-            role="status"
-          >
-            {feedback.text}
-          </div>
-        ) : null}
-      </section>
+      {/* Flush Memory Summary & Thin Segmented Bar */}
+      <ResourceMemoryHeader mode="simple" snapshot={snapshot} />
 
-      {/* Card 1: Background Leftovers (pinned on top ONLY when detected) */}
+      {feedback ? (
+        <div
+          className={cn(
+            "border-b px-4 py-2 text-xs",
+            resourceStatusToneClass(feedback.tone),
+          )}
+          role="status"
+        >
+          {feedback.text}
+        </div>
+      ) : null}
+
+      {/* Background Leftovers Notice Strip (only when detected) */}
       {hasOrphans ? (
         <section
-          className="rounded-xl border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] p-4"
+          className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-4 py-2.5"
           data-testid="minimal-orphans-card"
         >
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex min-w-0 items-start gap-3">
-              <div
-                className={cn(
-                  "mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg",
-                  RESOURCE_ORPHAN_ICON_CONTAINER_CLASS,
-                )}
-              >
-                <Icon icon={Alert02Icon} size={16} />
-              </div>
-              <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-foreground">
-                  {t(m.orphansCardTitle)}
-                </h3>
-                <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
-                  {t(m.orphansCardSubtitle, {
-                    count: summary.orphanCount,
-                    size: formatResourceMemory(summary.orphanBytes),
-                  })}
-                </p>
-              </div>
-            </div>
-            <Button
-              data-testid="minimal-clean-orphans"
-              data-voice-risk="never"
-              disabled={busyKey !== null}
-              loading={busyKey === "reap_orphans"}
-              onClick={() =>
-                void onRunAction({ action: "reap_orphans" }, "reap_orphans")
-              }
-              size="compact"
-              tone="primary"
-            >
-              {busyKey === "reap_orphans"
-                ? t(m.orphansCleaning)
-                : t(m.orphansCleanNow)}
-            </Button>
+          <div className="flex min-w-0 items-center gap-2 text-xs">
+            <Icon
+              className="shrink-0 text-[var(--app-status-warning-text)]"
+              icon={Alert02Icon}
+              size={15}
+            />
+            <span className="font-medium text-foreground">
+              {t(m.orphansCardTitle)}
+            </span>
+            <span className="truncate text-muted-foreground tabular-nums">
+              {t(m.orphansCardSubtitle, {
+                count: summary.orphanCount,
+                size: formatResourceMemory(summary.orphanBytes),
+              })}
+            </span>
           </div>
+          <Button
+            data-testid="minimal-clean-orphans"
+            data-voice-risk="never"
+            disabled={busyKey !== null}
+            loading={busyKey === "reap_orphans"}
+            onClick={() =>
+              void onRunAction({ action: "reap_orphans" }, "reap_orphans")
+            }
+            size="compact"
+            tone="secondary"
+          >
+            {busyKey === "reap_orphans"
+              ? t(m.orphansCleaning)
+              : t(m.orphansCleanNow)}
+          </Button>
         </section>
       ) : null}
 
-      {/* Card 2: Active Assistants & Tasks */}
+      {/* Collapsible Group 1: Active Assistants & Tasks */}
       <section
-        className="rounded-xl border border-border/80 bg-app-surface p-4"
+        className="border-b border-border/50"
         data-testid="minimal-active-tasks-card"
       >
-        <div className="mb-3 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+        <button
+          aria-expanded={tasksExpanded}
+          className="flex h-9 w-full cursor-pointer items-center justify-between gap-2 px-4 text-left text-[13px] transition-colors hover:bg-app-hover/70"
+          onClick={() => setTasksExpanded((prev) => !prev)}
+          type="button"
+        >
+          <span className="flex min-w-0 items-center gap-2">
             <Icon
-              className="text-muted-foreground"
-              icon={SparklesIcon}
-              size={16}
+              className="shrink-0 text-muted-foreground"
+              icon={tasksExpanded ? ArrowDown01Icon : ArrowRight01Icon}
+              size={13}
             />
-            <h3 className="text-sm font-semibold text-foreground">
+            <span className="truncate font-medium text-foreground">
               {t(m.activeTasksTitle)}
-            </h3>
-          </div>
-          <span className="text-xs font-medium text-muted-foreground tabular-nums">
-            {formatResourceMemory(summary.activeTasksBytes)}
+            </span>
           </span>
-        </div>
+          <span className="shrink-0 font-medium text-foreground tabular-nums">
+            {formatCompactMemory(summary.activeTasksBytes)}
+          </span>
+        </button>
 
-        {tasks.length === 0 ? (
-          <p className="rounded-lg bg-muted/40 px-3 py-4 text-center text-xs text-muted-foreground">
-            {t(m.activeTasksEmpty)}
-          </p>
-        ) : (
-          <div className="flex flex-col divide-y divide-border/60">
-            {tasks.map((task) => {
-              const displayName = sanitizeAssistantDisplayLabel(
-                task.agentId,
-                t(m.activeTaskHelperFallback),
-              );
-              const stopKey = `stop:${task.operationId}`;
-              return (
-                <div
-                  className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-1 last:pb-1"
-                  key={task.operationId}
-                >
-                  <div className="flex min-w-0 items-center gap-3">
-                    <div
-                      aria-hidden="true"
-                      className={cn(
-                        "flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold",
-                        RESOURCE_ASSISTANT_AVATAR_CLASS,
-                      )}
-                    >
-                      {extractSafeAvatarInitial(displayName)}
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="truncate text-sm font-medium text-foreground">
-                          {displayName}
-                        </span>
-                        {task.staggered ? (
-                          <span className="rounded-full border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-2 py-0.5 text-[11px] text-[var(--app-status-warning-text)]">
-                            {t(m.activeTaskStaggeredHint)}
-                          </span>
-                        ) : null}
-                      </div>
-                      <p className="text-xs text-muted-foreground tabular-nums">
+        {tasksExpanded ? (
+          tasks.length === 0 ? (
+            <p className="px-4 pb-3 pl-9 text-xs text-muted-foreground">
+              {t(m.activeTasksEmpty)}
+            </p>
+          ) : (
+            <div className="pb-1">
+              {tasks.map((task) => {
+                const displayName = sanitizeAssistantDisplayLabel(
+                  task.agentId,
+                  t(m.activeTaskHelperFallback),
+                );
+                const stopKey = `stop:${task.operationId}`;
+                const iconKind = resolveProcessIcon({
+                  agentId: task.agentId,
+                  name: task.runtimeType,
+                  role: "agent",
+                  runtimeType: task.runtimeType,
+                });
+                return (
+                  <div
+                    className="group flex flex-wrap items-center justify-between gap-2 px-4 py-1.5 pl-9 text-[13px] transition-colors hover:bg-app-hover/70"
+                    key={task.operationId}
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <ProcessIcon kind={iconKind} size={16} />
+                      <span className="truncate text-foreground">
+                        {displayName}
+                      </span>
+                      <span className="hidden text-xs text-muted-foreground tabular-nums sm:inline">
+                        ·{" "}
                         {t(m.activeTaskProcessSummary, {
                           count: Math.max(1, task.processCount),
                           elapsed: formatElapsedTime(task.elapsedMs),
                         })}
-                      </p>
+                      </span>
+                      {task.staggered ? (
+                        <span className="rounded-full border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-1.5 py-0.5 text-[10px] text-[var(--app-status-warning-text)]">
+                          {t(m.activeTaskStaggeredHint)}
+                        </span>
+                      ) : null}
                     </div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <span className="text-sm font-semibold text-foreground tabular-nums">
-                      {formatResourceMemory(task.subtreeMemoryBytes)}
-                    </span>
-                    <Link
-                      className="inline-flex h-7 items-center rounded-md border border-border/80 px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover"
-                      to={`/t/${encodeURIComponent(tenantId)}/dashboard`}
-                    >
-                      {t(m.goToTasks)}
-                    </Link>
-                    <Button
-                      data-voice-risk="never"
-                      disabled={busyKey !== null}
-                      loading={busyKey === stopKey}
-                      onClick={() =>
-                        void onRunAction(
-                          {
-                            action: "stop_operation",
-                            operationId: task.operationId,
-                          },
-                          stopKey,
-                        )
-                      }
-                      size="compact"
-                      tone="secondary"
-                    >
-                      <Icon icon={StopCircleIcon} size={13} />
-                      {busyKey === stopKey ? t(m.stoppingTask) : t(m.stopTask)}
-                    </Button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* Card 3: Local Models & Voice Engines */}
-      <section
-        className="rounded-xl border border-border/80 bg-app-surface p-4"
-        data-testid="minimal-models-card"
-      >
-        <div className="mb-3 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Icon className="text-muted-foreground" icon={CpuIcon} size={16} />
-            <h3 className="text-sm font-semibold text-foreground">
-              {t(m.modelsTitle)}
-            </h3>
-          </div>
-          <span className="text-xs font-medium text-muted-foreground tabular-nums">
-            {formatResourceMemory(summary.localModelsBytes)}
-          </span>
-        </div>
-
-        {models.length === 0 ? (
-          <p className="rounded-lg bg-muted/40 px-3 py-4 text-center text-xs text-muted-foreground">
-            {t(m.modelsEmpty)}
-          </p>
-        ) : (
-          <div className="flex flex-col divide-y divide-border/60">
-            {models.map((model) => {
-              const unloadKey = `unload:${model.modelId}`;
-              return (
-                <div
-                  className="flex flex-wrap items-center justify-between gap-3 py-2.5 first:pt-1 last:pb-1"
-                  key={model.modelId}
-                >
-                  <div className="min-w-0">
-                    <div className="truncate text-sm font-medium text-foreground">
-                      {model.name}
-                    </div>
-                    <div className="text-xs text-muted-foreground">
-                      {modelKindLabel(model.kind)}
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2.5">
-                    <span className="text-sm font-semibold text-foreground tabular-nums">
-                      {formatResourceMemory(model.memoryBytes)}
-                    </span>
-                    {model.canUnload ? (
+                    <div className="flex shrink-0 items-center gap-2">
+                      <Link
+                        className="inline-flex h-6 items-center rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground"
+                        to={`/t/${encodeURIComponent(tenantId)}/dashboard`}
+                      >
+                        {t(m.goToTasks)}
+                      </Link>
                       <Button
                         data-voice-risk="never"
                         disabled={busyKey !== null}
-                        loading={busyKey === unloadKey}
+                        loading={busyKey === stopKey}
                         onClick={() =>
                           void onRunAction(
                             {
-                              action: "unload_idle_models",
-                              modelId: model.modelId,
+                              action: "stop_operation",
+                              operationId: task.operationId,
                             },
-                            unloadKey,
+                            stopKey,
                           )
                         }
                         size="compact"
-                        tone="secondary"
+                        tone="ghost"
                       >
-                        {busyKey === unloadKey
-                          ? t(m.unloadingModel)
-                          : t(m.unloadModel)}
+                        <Icon icon={StopCircleIcon} size={12} />
+                        {busyKey === stopKey
+                          ? t(m.stoppingTask)
+                          : t(m.stopTask)}
                       </Button>
-                    ) : null}
+                      <span className="w-16 text-right font-medium text-foreground tabular-nums">
+                        {formatCompactMemory(task.subtreeMemoryBytes)}
+                      </span>
+                    </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
+                );
+              })}
+            </div>
+          )
+        ) : null}
       </section>
 
-      {/* Card 4: LingerX Core Engine (collapsed single row by default) */}
+      {/* Collapsible Group 2: Local Models & Voice Engines */}
       <section
-        className="rounded-xl border border-border/80 bg-app-surface px-4 py-3"
-        data-testid="minimal-core-engine-card"
+        className="border-b border-border/50"
+        data-testid="minimal-models-card"
       >
         <button
+          aria-expanded={modelsExpanded}
+          className="flex h-9 w-full cursor-pointer items-center justify-between gap-2 px-4 text-left text-[13px] transition-colors hover:bg-app-hover/70"
+          onClick={() => setModelsExpanded((prev) => !prev)}
+          type="button"
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <Icon
+              className="shrink-0 text-muted-foreground"
+              icon={modelsExpanded ? ArrowDown01Icon : ArrowRight01Icon}
+              size={13}
+            />
+            <span className="truncate font-medium text-foreground">
+              {t(m.modelsTitle)}
+            </span>
+          </span>
+          <span className="shrink-0 font-medium text-foreground tabular-nums">
+            {formatCompactMemory(summary.localModelsBytes)}
+          </span>
+        </button>
+
+        {modelsExpanded ? (
+          models.length === 0 ? (
+            <p className="px-4 pb-3 pl-9 text-xs text-muted-foreground">
+              {t(m.modelsEmpty)}
+            </p>
+          ) : (
+            <div className="pb-1">
+              {models.map((model) => {
+                const unloadKey = `unload:${model.modelId}`;
+                const iconKind = resolveProcessIcon({
+                  engine: model.engine,
+                  modelKind: model.kind,
+                  name: model.name,
+                });
+                return (
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-2 px-4 py-1.5 pl-9 text-[13px] transition-colors hover:bg-app-hover/70"
+                    key={model.modelId}
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <ProcessIcon kind={iconKind} size={16} />
+                      <span className="truncate text-foreground">
+                        {model.name}
+                      </span>
+                      <span className="hidden text-xs text-muted-foreground sm:inline">
+                        · {modelKindLabel(model.kind)}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      {model.canUnload ? (
+                        <Button
+                          data-voice-risk="never"
+                          disabled={busyKey !== null}
+                          loading={busyKey === unloadKey}
+                          onClick={() =>
+                            void onRunAction(
+                              {
+                                action: "unload_idle_models",
+                                modelId: model.modelId,
+                              },
+                              unloadKey,
+                            )
+                          }
+                          size="compact"
+                          tone="ghost"
+                        >
+                          {busyKey === unloadKey
+                            ? t(m.unloadingModel)
+                            : t(m.unloadModel)}
+                        </Button>
+                      ) : null}
+                      <span className="w-16 text-right font-medium text-foreground tabular-nums">
+                        {formatCompactMemory(model.memoryBytes)}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )
+        ) : null}
+      </section>
+
+      {/* Collapsible Group 3: LingerX Core Engine (collapsed by default) */}
+      <section data-testid="minimal-core-engine-card">
+        <button
           aria-expanded={coreExpanded}
-          className="flex w-full cursor-pointer items-center justify-between gap-2 text-left"
-          data-voice-close
+          className="flex h-9 w-full cursor-pointer items-center justify-between gap-2 px-4 text-left text-[13px] transition-colors hover:bg-app-hover/70"
+          data-voice-close=""
           onClick={() => setCoreExpanded((prev) => !prev)}
           type="button"
         >
-          <div className="flex min-w-0 items-center gap-2">
+          <span className="flex min-w-0 items-center gap-2">
             <Icon
-              className="text-muted-foreground"
-              icon={Layers01Icon}
-              size={15}
+              className="shrink-0 text-muted-foreground"
+              icon={coreExpanded ? ArrowDown01Icon : ArrowRight01Icon}
+              size={13}
             />
-            <span className="text-sm font-medium text-foreground">
+            <span className="font-medium text-foreground">
               {t(m.coreEngineTitle)}
             </span>
             <span className="truncate text-xs text-muted-foreground tabular-nums">
               ·{" "}
               {t(m.coreEngineSummary, {
                 count: runningCoreCount,
-                size: formatResourceMemory(summary.coreEngineBytes),
+                size: formatCompactMemory(summary.coreEngineBytes),
               })}
             </span>
-          </div>
-          <span className="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+          </span>
+          <span className="shrink-0 text-xs text-muted-foreground">
             {coreExpanded ? t(m.coreEngineCollapse) : t(m.coreEngineExpand)}
-            <Icon
-              icon={coreExpanded ? ArrowDown01Icon : ArrowRight01Icon}
-              size={14}
-            />
           </span>
         </button>
 
         {coreExpanded ? (
-          <div className="mt-3 flex flex-col divide-y divide-border/50 border-t border-border/60 pt-2">
-            {coreServices.map((svc) => (
-              <div
-                className="flex items-center justify-between gap-2 py-2 text-xs"
-                key={svc.id}
-              >
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <CalmStatusDot
-                    halo={false}
-                    size="xs"
-                    srLabel={
-                      svc.running
-                        ? t(polish.serviceOnlineLabel)
-                        : t(polish.serviceOfflineLabel)
-                    }
-                    tone={svc.running ? "online" : "error"}
-                  />
-                  <span className="truncate text-foreground">
-                    {formatCoreServiceLabel(svc, t)}
+          <div className="pb-1.5">
+            {coreServices.map((svc) => {
+              const iconKind = resolveProcessIcon({
+                labelKey: svc.labelKey,
+                name: svc.id,
+                source: svc.source,
+              });
+              return (
+                <div
+                  className="flex items-center justify-between gap-2 px-4 py-1.5 pl-9 text-xs transition-colors hover:bg-app-hover/70"
+                  key={svc.id}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <ProcessIcon kind={iconKind} size={15} />
+                    <CalmStatusDot
+                      halo={false}
+                      size="xs"
+                      srLabel={
+                        svc.running
+                          ? t(polish.serviceOnlineLabel)
+                          : t(polish.serviceOfflineLabel)
+                      }
+                      tone={svc.running ? "online" : "error"}
+                    />
+                    <span className="truncate text-foreground">
+                      {formatCoreServiceLabel(svc, t)}
+                    </span>
                   </span>
-                </span>
-                <span className="shrink-0 font-medium text-muted-foreground tabular-nums">
-                  {svc.memoryBytes === null
-                    ? t(m.metricUnavailable)
-                    : formatResourceMemory(svc.memoryBytes)}
-                </span>
-              </div>
-            ))}
+                  <span className="shrink-0 font-medium text-muted-foreground tabular-nums">
+                    {svc.memoryBytes === null
+                      ? t(m.metricUnavailable)
+                      : formatCompactMemory(svc.memoryBytes)}
+                  </span>
+                </div>
+              );
+            })}
           </div>
         ) : null}
       </section>
