@@ -455,13 +455,19 @@ func (s *LocalMediaService) HardwareAccelStatus() multimodal.HardwareAccelStatus
 
 // SetHardwareAccel persists the hardware acceleration toggle on this computer.
 func (s *LocalMediaService) SetHardwareAccel(enabled bool) (multimodal.HardwareAccelStatus, error) {
+	return s.SetHardwareAccelWithSeq(enabled, 0)
+}
+
+// SetHardwareAccelWithSeq persists the hardware acceleration toggle with
+// monotonic sequence protection against out-of-order writes.
+func (s *LocalMediaService) SetHardwareAccelWithSeq(enabled bool, seq int64) (multimodal.HardwareAccelStatus, error) {
 	if s == nil {
-		return multimodal.SetHardwareAccel("", enabled)
+		return multimodal.SetHardwareAccelWithSeq("", enabled, seq)
 	}
 	if s.manager != nil {
-		return s.manager.SetHardwareAccel(enabled)
+		return s.manager.SetHardwareAccelWithSeq(enabled, seq)
 	}
-	return multimodal.SetHardwareAccel(s.stateDirectory, enabled)
+	return multimodal.SetHardwareAccelWithSeq(s.stateDirectory, enabled, seq)
 }
 
 // StatusPayloadContext returns the live local multimodal status payload using ctx.

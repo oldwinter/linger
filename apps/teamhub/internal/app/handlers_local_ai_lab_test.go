@@ -2683,6 +2683,208 @@ func TestLocalComputerHardwareAccelConcurrentGetReconcileAndPutSerialized(t *tes
 	}
 }
 
+func TestLocalComputerHardwareAccelCancelledGetDoesNotReleaseLockOrOverwriteNewPut(t *testing.T) {
+	for iter := range 5 {
+		t.Run(fmt.Sprintf("iter_%d", iter), func(t *testing.T) {
+			var (
+				mu               sync.Mutex
+				daemonEnabled    = true
+				daemonSeq        int64
+				voiceEnabled     = true
+				reconcileSeq     int64
+				putSeq           int64
+				setTrueCalls     = 0
+				blockSetFalse    = true
+				reconcileEntered = make(chan struct{})
+				releaseReconcile = make(chan struct{})
+			)
+
+			applyDaemonSet := func(val bool, seq int64) (bool, int64) {
+				if seq > 0 && daemonSeq > 0 && seq < daemonSeq {
+					return daemonEnabled, daemonSeq
+				}
+				daemonEnabled = val
+				if seq > daemonSeq {
+					daemonSeq = seq
+				}
+				return daemonEnabled, daemonSeq
+			}
+
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Action  string         `json:"action"`
+					Payload map[string]any `json:"payload"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+
+				if body.Action == "hardware_accel_set" {
+					val, _ := body.Payload["enabled"].(bool)
+					seq := parseHardwareAccelRawSeq(body.Payload)
+					mu.Lock()
+					if !val {
+						reconcileSeq = seq
+						shouldBlock := blockSetFalse
+						mu.Unlock()
+						if shouldBlock {
+							close(reconcileEntered)
+							<-releaseReconcile
+						}
+					} else {
+						setTrueCalls++
+						putSeq = seq
+						mu.Unlock()
+					}
+					mu.Lock()
+					cur, curSeq := applyDaemonSet(val, seq)
+					mu.Unlock()
+					effective := "metal"
+					if !cur {
+						effective = "cpu"
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"result": map[string]any{
+							"enabled":             cur,
+							"seq":                 curSeq,
+							"detected_backend":    "metal",
+							"effective_backend":   effective,
+							"available_providers": []string{"metal", "coreml", "cpu"},
+							"device_label":        "Apple Silicon · Metal / CoreML",
+						},
+					})
+					return
+				}
+
+				mu.Lock()
+				cur, curSeq := daemonEnabled, daemonSeq
+				mu.Unlock()
+				effective := "metal"
+				if !cur {
+					effective = "cpu"
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"result": map[string]any{
+						"enabled":             cur,
+						"seq":                 curSeq,
+						"detected_backend":    "metal",
+						"effective_backend":   effective,
+						"available_providers": []string{"metal", "coreml", "cpu"},
+						"device_label":        "Apple Silicon · Metal / CoreML",
+					},
+				})
+			}))
+			defer upstream.Close()
+
+			prevRead := readHardwareAccelVoiceUseGPU
+			prevSync := syncHardwareAccelVoiceUseGPU
+			readHardwareAccelVoiceUseGPU = func(_ context.Context, _ *App, _, _ string) (bool, bool) {
+				mu.Lock()
+				defer mu.Unlock()
+				return voiceEnabled, true
+			}
+			syncHardwareAccelVoiceUseGPU = func(_ context.Context, _ *App, _, _ string, enabled bool) bool {
+				mu.Lock()
+				defer mu.Unlock()
+				voiceEnabled = enabled
+				return true
+			}
+			t.Cleanup(func() {
+				readHardwareAccelVoiceUseGPU = prevRead
+				syncHardwareAccelVoiceUseGPU = prevSync
+			})
+
+			application := newLocalAiLabTestApp(upstream.URL, "secret-token")
+			params := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_cancel_race"}}
+
+			// 1. Offline PUT false queues pending false.
+			stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+				"comp_cancel_race": {
+					ComputerID: "comp_cancel_race",
+					Status:     "offline",
+					Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+				},
+			}, "account_alice")
+			cOff, recOff := localAiTestContext(http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_cancel_race/local-models/hardware-accel", map[string]any{"enabled": false}, params)
+			application.setLocalComputerHardwareAccel(cOff)
+			if recOff.Code != http.StatusOK {
+				t.Fatalf("offline PUT false status=%d", recOff.Code)
+			}
+
+			// 2. Computer reconnects; GET starts reconciling false and blocks inside daemon RPC.
+			now := time.Now().UTC()
+			stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+				"comp_cancel_race": {
+					ComputerID: "comp_cancel_race",
+					Status:     "online",
+					LastSeenAt: &now,
+					Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+				},
+			}, "account_alice")
+
+			getCtx, cancelGet := context.WithCancel(context.Background())
+			defer cancelGet()
+
+			var wg sync.WaitGroup
+			wg.Add(2)
+			var putCode int
+			var putView httpapi.LocalHardwareAccelView
+
+			go func() {
+				defer wg.Done()
+				cGet, _ := localAiTestContext(http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_cancel_race/local-models/hardware-accel", nil, params)
+				cGet.Request = cGet.Request.WithContext(getCtx)
+				application.getLocalComputerHardwareAccel(cGet)
+			}()
+
+			<-reconcileEntered
+			// 3. Cancel the GET request (simulating Web cancelQueries) and immediately issue PUT true.
+			cancelGet()
+
+			go func() {
+				defer wg.Done()
+				cPut, recPut := localAiTestContext(http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_cancel_race/local-models/hardware-accel", map[string]any{"enabled": true}, params)
+				application.setLocalComputerHardwareAccel(cPut)
+				putCode = recPut.Code
+				_ = json.Unmarshal(recPut.Body.Bytes(), &putView)
+			}()
+
+			// 4. Verify GET did NOT prematurely release the per-computer lock while set(false) is still in flight.
+			time.Sleep(50 * time.Millisecond)
+			mu.Lock()
+			earlyPut := setTrueCalls
+			blockSetFalse = false
+			mu.Unlock()
+			if earlyPut != 0 {
+				close(releaseReconcile)
+				t.Fatal("cancelled GET released per-computer lock before in-flight hardware_accel_set(false) completed")
+			}
+
+			// 5. Release the blocked reconcile RPC and wait for both handlers to settle.
+			close(releaseReconcile)
+			wg.Wait()
+
+			if putCode != http.StatusOK || !putView.Enabled || putView.SyncState == nil || *putView.SyncState != httpapi.LocalHardwareAccelSyncSynced {
+				t.Fatalf("PUT true unexpected response: code=%d view=%+v", putCode, putView)
+			}
+			mu.Lock()
+			gotDaemon, gotVoice := daemonEnabled, voiceEnabled
+			rSeq, pSeq := reconcileSeq, putSeq
+			// 6. Even if a late out-of-order set(false, reconcileSeq) somehow arrived after PUT true,
+			// the daemon's monotonic seq guard must keep daemonEnabled == true.
+			afterLate, _ := applyDaemonSet(false, rSeq)
+			mu.Unlock()
+			_, stillPending, _ := application.hardwareAccelPendingSync.Get("tenant_space", "comp_cancel_race")
+			if rSeq <= 0 || pSeq <= rSeq {
+				t.Fatalf("expected strictly monotonic seq (0 < reconcileSeq < putSeq), got reconcileSeq=%d putSeq=%d", rSeq, pSeq)
+			}
+			if !gotDaemon || !afterLate || !gotVoice || stillPending {
+				t.Fatalf("final state drift after cancelled GET + PUT true: daemon=%v afterLate=%v voice=%v pending=%v", gotDaemon, afterLate, gotVoice, stillPending)
+			}
+		})
+	}
+}
+
 func TestProjectLocalMultimodalProjectsPlatformAndArtifactMetadata(t *testing.T) {
 	t.Parallel()
 

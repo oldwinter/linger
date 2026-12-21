@@ -301,10 +301,14 @@ func (a *App) actOnLocalComputerMultimodal(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
+const hardwareAccelReconcileTimeout = 5 * time.Second
+
 type hardwareAccelComputerEntry struct {
 	sem        chan struct{}
 	hasPending bool
 	pendingVal bool
+	pendingSeq int64
+	lastSeq    int64
 	generation uint64
 }
 
@@ -329,6 +333,18 @@ func (s *hardwareAccelPendingStore) entryLocked(key string) *hardwareAccelComput
 		s.entries[key] = entry
 	}
 	return entry
+}
+
+func (e *hardwareAccelComputerEntry) nextSeqLocked() int64 {
+	nowSeq := time.Now().UTC().UnixMicro()
+	if nowSeq <= e.lastSeq {
+		nowSeq = e.lastSeq + 1
+	}
+	if nowSeq <= 0 {
+		nowSeq = 1
+	}
+	e.lastSeq = nowSeq
+	return nowSeq
 }
 
 // Acquire serializes PUT and GET auto-reconciliation for one (tenant, computer)
@@ -357,6 +373,29 @@ func (s *hardwareAccelPendingStore) Acquire(ctx context.Context, tenantID, compu
 	}
 }
 
+func (s *hardwareAccelPendingStore) NextSeq(tenantID, computerID string) int64 {
+	if s == nil {
+		return time.Now().UTC().UnixMicro()
+	}
+	key := hardwareAccelPendingKey(tenantID, computerID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.entryLocked(key).nextSeqLocked()
+}
+
+func (s *hardwareAccelPendingStore) ObserveSeq(tenantID, computerID string, seq int64) {
+	if s == nil || seq <= 0 {
+		return
+	}
+	key := hardwareAccelPendingKey(tenantID, computerID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.entryLocked(key)
+	if seq > entry.lastSeq {
+		entry.lastSeq = seq
+	}
+}
+
 func (s *hardwareAccelPendingStore) Set(tenantID, computerID string, enabled bool) uint64 {
 	if s == nil {
 		return 0
@@ -368,21 +407,27 @@ func (s *hardwareAccelPendingStore) Set(tenantID, computerID string, enabled boo
 	entry.generation++
 	entry.hasPending = true
 	entry.pendingVal = enabled
+	entry.pendingSeq = entry.nextSeqLocked()
 	return entry.generation
 }
 
 func (s *hardwareAccelPendingStore) Get(tenantID, computerID string) (bool, bool, uint64) {
+	val, ok, gen, _ := s.GetWithSeq(tenantID, computerID)
+	return val, ok, gen
+}
+
+func (s *hardwareAccelPendingStore) GetWithSeq(tenantID, computerID string) (bool, bool, uint64, int64) {
 	if s == nil {
-		return false, false, 0
+		return false, false, 0, 0
 	}
 	key := hardwareAccelPendingKey(tenantID, computerID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, ok := s.entries[key]
 	if !ok {
-		return false, false, 0
+		return false, false, 0, 0
 	}
-	return entry.pendingVal, entry.hasPending, entry.generation
+	return entry.pendingVal, entry.hasPending, entry.generation, entry.pendingSeq
 }
 
 func (s *hardwareAccelPendingStore) Clear(tenantID, computerID string) uint64 {
@@ -395,6 +440,7 @@ func (s *hardwareAccelPendingStore) Clear(tenantID, computerID string) uint64 {
 	entry := s.entryLocked(key)
 	entry.generation++
 	entry.hasPending = false
+	entry.pendingSeq = 0
 	return entry.generation
 }
 
@@ -411,7 +457,29 @@ func (s *hardwareAccelPendingStore) ClearIfGen(tenantID, computerID string, expe
 	}
 	entry.generation++
 	entry.hasPending = false
+	entry.pendingSeq = 0
 	return true
+}
+
+func parseHardwareAccelRawSeq(raw map[string]any) int64 {
+	if raw == nil {
+		return 0
+	}
+	switch v := raw["seq"].(type) {
+	case float64:
+		if v > 0 {
+			return int64(v)
+		}
+	case int64:
+		if v > 0 {
+			return v
+		}
+	case int:
+		if v > 0 {
+			return int64(v)
+		}
+	}
+	return 0
 }
 
 func (a *App) getLocalComputerHardwareAccel(c *gin.Context) {
@@ -436,7 +504,7 @@ func (a *App) getLocalComputerHardwareAccel(c *gin.Context) {
 	// Re-read VoiceSettings and pending state AFTER acquiring the per-computer
 	// lock so a concurrent PUT that settled before us is always observed fresh.
 	voiceEnabled, hasVoice := readHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID)
-	pendingEnabled, hasPending, pendingGen := a.hardwareAccelPendingSync.Get(tenantID, computer.ComputerID)
+	pendingEnabled, hasPending, pendingGen, pendingSeq := a.hardwareAccelPendingSync.GetWithSeq(tenantID, computer.ComputerID)
 
 	effectiveFallback := voiceEnabled
 	if hasPending {
@@ -450,14 +518,27 @@ func (a *App) getLocalComputerHardwareAccel(c *gin.Context) {
 	if online {
 		if hasPending {
 			// Automatically reconcile any pending offline preference once the
-			// Local Computer reconnects (serialized per computer).
-			if raw, err := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "hardware_accel_set", map[string]any{
+			// Local Computer reconnects. Use WithoutCancel + bounded timeout so
+			// client cancellation (e.g. Web cancelQueries) never releases the
+			// per-computer lock while an in-flight daemon set RPC is still running.
+			if pendingSeq <= 0 {
+				pendingSeq = a.hardwareAccelPendingSync.NextSeq(tenantID, computer.ComputerID)
+			}
+			reconcileCtx, reconcileCancel := context.WithTimeout(
+				context.WithoutCancel(c.Request.Context()),
+				hardwareAccelReconcileTimeout,
+			)
+			raw, err := a.dispatchLocalGatewayControl(reconcileCtx, computer, "hardware_accel_set", map[string]any{
 				"enabled": pendingEnabled,
-			}); err == nil {
+				"seq":     pendingSeq,
+			})
+			reconcileCancel()
+			if err == nil {
+				a.hardwareAccelPendingSync.ObserveSeq(tenantID, computer.ComputerID, parseHardwareAccelRawSeq(raw))
 				a.hardwareAccelPendingSync.ClearIfGen(tenantID, computer.ComputerID, pendingGen)
 				view = projectLocalHardwareAccelView(computer.ComputerID, true, raw, pendingEnabled)
 				daemonSynced = true
-				a.pushLocalSpeechHardwareAccelBestEffort(c.Request.Context(), tenantID, viewerID, computer.ComputerID, pendingEnabled)
+				a.pushLocalSpeechHardwareAccelBestEffort(context.WithoutCancel(c.Request.Context()), tenantID, viewerID, computer.ComputerID, pendingEnabled)
 				if !hasVoice || voiceEnabled != view.Enabled {
 					voiceSynced = false
 					syncState = httpapi.LocalHardwareAccelSyncPartial
@@ -472,6 +553,7 @@ func (a *App) getLocalComputerHardwareAccel(c *gin.Context) {
 				syncState = httpapi.LocalHardwareAccelSyncPendingReconnect
 			}
 		} else if raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "hardware_accel_get", nil); err == nil {
+			a.hardwareAccelPendingSync.ObserveSeq(tenantID, computer.ComputerID, parseHardwareAccelRawSeq(raw))
 			view = projectLocalHardwareAccelView(computer.ComputerID, true, raw, effectiveFallback)
 			daemonSynced = true
 			if !hasVoice || voiceEnabled != view.Enabled {
@@ -545,8 +627,10 @@ func (a *App) setLocalComputerHardwareAccel(c *gin.Context) {
 	defer release()
 
 	if online {
+		writeSeq := a.hardwareAccelPendingSync.NextSeq(tenantID, computer.ComputerID)
 		raw, err := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "hardware_accel_set", map[string]any{
 			"enabled": enabled,
+			"seq":     writeSeq,
 		})
 		if err != nil {
 			var upErr *localGatewayUpstreamError
@@ -573,6 +657,7 @@ func (a *App) setLocalComputerHardwareAccel(c *gin.Context) {
 			return
 		}
 
+		a.hardwareAccelPendingSync.ObserveSeq(tenantID, computer.ComputerID, parseHardwareAccelRawSeq(raw))
 		a.hardwareAccelPendingSync.Clear(tenantID, computer.ComputerID)
 		view := projectLocalHardwareAccelView(computer.ComputerID, true, raw, enabled)
 		voiceSynced := syncHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID, enabled)

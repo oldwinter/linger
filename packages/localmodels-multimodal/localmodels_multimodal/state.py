@@ -515,24 +515,31 @@ def is_platform_supported(
 def read_hardware_accel_pref(paths: RuntimePaths) -> Dict[str, Any]:
     record = read_json_bounded(paths.hardware_accel_file, trusted_root=paths.state_dir)
     if isinstance(record, dict) and isinstance(record.get("enabled"), bool):
+        raw_seq = record.get("seq")
+        seq = int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0 else 0
         return {
             "version": int(record.get("version") or 1),
             "enabled": bool(record["enabled"]),
+            "seq": seq,
             "updated_at": str(record.get("updated_at") or ""),
         }
     return {
         "version": 1,
         "enabled": True,
+        "seq": 0,
         "updated_at": "",
     }
 
 
 def write_hardware_accel_pref(paths: RuntimePaths, enabled: bool) -> Dict[str, Any]:
-    payload = {
+    existing = read_hardware_accel_pref(paths)
+    payload: Dict[str, Any] = {
         "version": 1,
         "enabled": bool(enabled),
         "updated_at": utc_now_iso(),
     }
+    if existing.get("seq", 0) > 0:
+        payload["seq"] = int(existing["seq"])
     atomic_write_json(paths.hardware_accel_file, payload, trusted_root=paths.state_dir)
     return payload
 
@@ -599,6 +606,9 @@ def detect_hardware_accel(
 
 
 def read_active_job(paths: RuntimePaths, target_type: str, target_id: str) -> Optional[Dict[str, Any]]:
+    """Read-only job status probe. Never mutates disk even when a recorded PID
+    is dead, so concurrent read-only status calls cannot clobber a newly started
+    job written under TargetLock."""
     job_path = paths.job_file(target_type, target_id)
     record = read_json_bounded(job_path, trusted_root=paths.state_dir)
     if not record:
@@ -607,17 +617,13 @@ def read_active_job(paths: RuntimePaths, target_type: str, target_id: str) -> Op
     if status == "running":
         pid = record.get("pid")
         if isinstance(pid, int) and pid > 0 and not is_pid_alive(pid):
-            record = dict(record)
-            record["status"] = "failed"
-            record["error"] = {
+            projected = dict(record)
+            projected["status"] = "failed"
+            projected["error"] = {
                 "code": "INTERRUPTED",
                 "message": "The background task exited unexpectedly before finishing.",
             }
-            record["updated_at"] = utc_now_iso()
-            try:
-                atomic_write_json(job_path, record, trusted_root=paths.state_dir)
-            except (OSError, ValueError):
-                pass
+            return projected
     return record
 
 

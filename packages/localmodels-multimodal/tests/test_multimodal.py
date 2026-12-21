@@ -25,6 +25,7 @@ from unittest import mock
 
 from localmodels_multimodal import SCHEMA_ACTION, SCHEMA_EVENT, SCHEMA_STATUS  # noqa: E402
 from localmodels_multimodal import models as mm_models  # noqa: E402
+from localmodels_multimodal import state as mm_state  # noqa: E402
 from localmodels_multimodal.catalog import (  # noqa: E402
     CROSS_PLATFORM_TARGETS,
     ENGINES,
@@ -1753,6 +1754,198 @@ class MultimodalManagerTests(unittest.TestCase):
             killer.join(timeout=2.0)
             srv.shutdown()
             srv.server_close()
+
+    def test_manifest_mismatch_file_count_or_bytes_total_marks_absent_and_downloadable(self) -> None:
+        spec = [m for m in MODELS if m.id == "qwen3-embedding-0.6b"][0]
+        file_a = b"FILE_A_WEIGHTS" * 64
+        file_b = b"FILE_B_WEIGHTS" * 64
+        srv = MockHFServer({"model.safetensors": file_a, "extra.safetensors": file_b}, spec.repo_id)
+        try:
+            res = download_model(spec.id, self.paths, self.platform_supported, lambda _e: None, hf_endpoint=srv.url)
+            self.assertEqual(res["state"], "installed")
+            self.assertFalse(res["can_download"])
+            model_dir = Path(res["local_path"])
+            manifest_path = self.paths.model_manifest(model_dir)
+            orig_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(orig_manifest["file_count"], 2)
+            self.assertEqual(orig_manifest["bytes_total"], len(file_a) + len(file_b))
+            self.assertEqual(orig_manifest["total_bytes"], len(file_a) + len(file_b))
+
+            # Delete second file and remove its files[] entry while leaving file_count=2.
+            (model_dir / "extra.safetensors").unlink()
+            reduced_files = [f for f in orig_manifest["artifacts"][0]["files"] if f["path"] != "extra.safetensors"]
+
+            # Case 1: file_count mismatch (2 vs 1), even if bytes_total/total_bytes updated to len(file_a).
+            m1 = json.loads(json.dumps(orig_manifest))
+            m1["artifacts"][0]["files"] = reduced_files
+            m1["artifacts"][0]["bytes_total"] = len(file_a)
+            m1["bytes_total"] = len(file_a)
+            m1["total_bytes"] = len(file_a)
+            m1["file_count"] = 2
+            m1["artifacts"][0]["file_count"] = 2
+            atomic_write_json(manifest_path, m1)
+            probe1 = probe_model(spec, self.paths, self.platform_supported)
+            self.assertFalse(probe1["installed"], "mismatched file_count must invalidate v2 manifest")
+            self.assertEqual(probe1["state"], "absent")
+            self.assertTrue(probe1["can_download"])
+
+            # Case 2: bytes_total / total_bytes mismatch (len(a)+len(b) vs len(a)), even if file_count=1.
+            m2 = json.loads(json.dumps(orig_manifest))
+            m2["artifacts"][0]["files"] = reduced_files
+            m2["artifacts"][0]["file_count"] = 1
+            m2["file_count"] = 1
+            m2["artifacts"][0]["bytes_total"] = len(file_a) + len(file_b)
+            m2["bytes_total"] = len(file_a) + len(file_b)
+            m2["total_bytes"] = len(file_a) + len(file_b)
+            atomic_write_json(manifest_path, m2)
+            probe2 = probe_model(spec, self.paths, self.platform_supported)
+            self.assertFalse(probe2["installed"], "mismatched bytes_total/total_bytes must invalidate v2 manifest")
+            self.assertEqual(probe2["state"], "absent")
+            self.assertTrue(probe2["can_download"])
+        finally:
+            srv.close()
+
+    def test_explicit_download_preserves_unmanaged_keep_files_on_legacy_upgrade_and_v2_reuse(self) -> None:
+        spec = [m for m in MODELS if m.id == "z-image-turbo"][0]
+        weight_bytes = b"MANAGED_WEIGHTS_CONTENT" * 64
+        model_dir = self.paths.model_dir(spec.engine, spec.dir_name)
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / "model.safetensors").write_bytes(weight_bytes)
+        (model_dir / "keep.txt").write_text("do-not-delete-me", encoding="utf-8")
+        (model_dir / "notes").mkdir(parents=True, exist_ok=True)
+        (model_dir / "notes" / "user.txt").write_text("nested-keep", encoding="utf-8")
+
+        # 1. Legacy baseline 2d3abbf68 manifest + unmanaged keep files -> explicit download upgrades to v2.
+        atomic_write_json(
+            self.paths.model_manifest(model_dir),
+            {
+                "model_id": spec.id,
+                "repo_id": spec.repo_id,
+                "engine": spec.engine,
+                "source": "huggingface",
+                "file_count": 1,
+                "total_bytes": len(weight_bytes),
+                "downloaded_at": "2026-11-15T08:00:00Z",
+            },
+        )
+        resolve_hits = {"count": 0}
+
+        class CountingHFHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path.startswith(f"/api/models/{spec.repo_id}/tree/main"):
+                    body = json.dumps(
+                        [
+                            {
+                                "type": "file",
+                                "path": "model.safetensors",
+                                "size": len(weight_bytes),
+                                "lfs": {"oid": hashlib.sha256(weight_bytes).hexdigest(), "size": len(weight_bytes)},
+                            }
+                        ]
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith(f"/{spec.repo_id}/resolve/main/model.safetensors"):
+                    resolve_hits["count"] += 1
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(weight_bytes)))
+                    self.end_headers()
+                    self.wfile.write(weight_bytes)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CountingHFHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        host, port = srv.server_address
+        endpoint = f"http://{host}:{port}"
+        try:
+            upgraded = download_model(spec.id, self.paths, self.platform_supported, lambda _e: None, hf_endpoint=endpoint)
+            self.assertEqual(upgraded["state"], "installed")
+            self.assertEqual((model_dir / "keep.txt").read_text(encoding="utf-8"), "do-not-delete-me")
+            self.assertEqual((model_dir / "notes" / "user.txt").read_text(encoding="utf-8"), "nested-keep")
+            v2_manifest = json.loads(self.paths.model_manifest(model_dir).read_text(encoding="utf-8"))
+            self.assertEqual(v2_manifest["schema_version"], 2)
+
+            # 2. v2 full reuse (0 weight requests) -> keep files still preserved.
+            resolve_hits["count"] = 0
+            reused = download_model(spec.id, self.paths, self.platform_supported, lambda _e: None, hf_endpoint=endpoint)
+            self.assertEqual(reused["state"], "installed")
+            self.assertEqual(resolve_hits["count"], 0, "matching v2 file with valid SHA-256 should reuse with 0 weight requests")
+            self.assertEqual((model_dir / "keep.txt").read_text(encoding="utf-8"), "do-not-delete-me")
+            self.assertEqual((model_dir / "notes" / "user.txt").read_text(encoding="utf-8"), "nested-keep")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_readonly_status_never_overwrites_new_live_job_when_checking_stale_pid(self) -> None:
+        spec = [m for m in MODELS if m.id == "flux2-klein-4b"][0]
+        job_path = self.paths.job_file("model", spec.id)
+        atomic_write_json(
+            job_path,
+            {
+                "id": "mdl-old",
+                "pid": 99999999,
+                "target_type": "model",
+                "target_id": spec.id,
+                "action": "download",
+                "status": "running",
+                "phase": "download",
+                "done_bytes": 100,
+                "total_bytes": 1000,
+            },
+        )
+
+        real_is_pid_alive = mm_state.is_pid_alive
+        replaced_during_probe = {"done": False}
+
+        def spy_is_pid_alive(pid: int) -> bool:
+            if pid == 99999999 and not replaced_during_probe["done"]:
+                replaced_during_probe["done"] = True
+                # Simulate a real CLI download starting concurrently under TargetLock
+                # and writing a live job record while read-only status is checking the old dead PID.
+                atomic_write_json(
+                    job_path,
+                    {
+                        "id": "mdl-new",
+                        "pid": os.getpid(),
+                        "target_type": "model",
+                        "target_id": spec.id,
+                        "action": "download",
+                        "status": "running",
+                        "phase": "download",
+                        "done_bytes": 256,
+                        "total_bytes": 4096,
+                    },
+                )
+                return False
+            return real_is_pid_alive(pid)
+
+        with mock.patch.object(mm_state, "is_pid_alive", side_effect=spy_is_pid_alive):
+            first_doc = build_status_document(self.paths, self.platform_supported)
+
+        self.assertTrue(replaced_during_probe["done"])
+        first_model = [m for m in first_doc["models"] if m["id"] == spec.id][0]
+        self.assertEqual(first_model["state"], "failed")
+
+        # Disk job record MUST still hold the live mdl-new job (read-only status must NEVER overwrite disk).
+        disk_rec = json.loads(job_path.read_text(encoding="utf-8"))
+        self.assertEqual(disk_rec["id"], "mdl-new")
+        self.assertEqual(disk_rec["status"], "running")
+
+        # Subsequent status call sees active live mdl-new cleanly (not job=None).
+        second_doc = build_status_document(self.paths, self.platform_supported)
+        second_model = [m for m in second_doc["models"] if m["id"] == spec.id][0]
+        self.assertEqual(second_model["state"], "downloading")
+        self.assertIsNotNone(second_model["job"])
+        self.assertEqual(second_model["job"]["id"], "mdl-new")
 
 
 if __name__ == "__main__":

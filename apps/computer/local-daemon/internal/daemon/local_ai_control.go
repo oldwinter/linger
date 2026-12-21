@@ -1370,11 +1370,12 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 	case "hardware_accel_set":
 		var req struct {
 			Enabled *bool `json:"enabled"`
+			Seq     int64 `json:"seq,omitempty"`
 		}
 		if len(rawPayload) == 0 || json.Unmarshal(rawPayload, &req) != nil || req.Enabled == nil {
 			return nil, errors.New("invalid hardware_accel_set payload")
 		}
-		return c.hardwareAccelSet(*req.Enabled)
+		return c.hardwareAccelSet(*req.Enabled, req.Seq)
 	case "local_gateway_status":
 		c.mu.RLock()
 		svc := c.externalGateway
@@ -1414,7 +1415,7 @@ func (c *LocalAiController) hardwareAccelGet() map[string]any {
 	return hardwareAccelStatusMap(status)
 }
 
-func (c *LocalAiController) hardwareAccelSet(enabled bool) (map[string]any, error) {
+func (c *LocalAiController) hardwareAccelSet(enabled bool, seq int64) (map[string]any, error) {
 	c.mu.RLock()
 	svc := c.localMedia
 	stateDir := c.stateDir
@@ -1424,9 +1425,9 @@ func (c *LocalAiController) hardwareAccelSet(enabled bool) (map[string]any, erro
 		err    error
 	)
 	if svc != nil {
-		status, err = svc.SetHardwareAccel(enabled)
+		status, err = svc.SetHardwareAccelWithSeq(enabled, seq)
 	} else {
-		status, err = multimodal.SetHardwareAccel(stateDir, enabled)
+		status, err = multimodal.SetHardwareAccelWithSeq(stateDir, enabled, seq)
 	}
 	if err != nil {
 		return nil, err
@@ -1451,6 +1452,9 @@ func hardwareAccelStatusMap(status multimodal.HardwareAccelStatus) map[string]an
 	}
 	if len(status.ExcludedEngines) > 0 {
 		res["excluded_engines"] = status.ExcludedEngines
+	}
+	if status.Seq > 0 {
+		res["seq"] = status.Seq
 	}
 	if status.UpdatedAt != "" {
 		res["updated_at"] = status.UpdatedAt

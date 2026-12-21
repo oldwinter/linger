@@ -30,7 +30,7 @@ func TestHardwareAccelDefaultAndPersistenceRoundtrip(t *testing.T) {
 		t.Fatalf("expected explicit applies_to and apple silicon excluded_engines, got %+v", initial)
 	}
 
-	disabled, err := setHardwareAccelForHost(stateDir, false, "darwin", "arm64", func() bool { return false }, fixedNow)
+	disabled, err := setHardwareAccelForHost(stateDir, false, 0, "darwin", "arm64", func() bool { return false }, fixedNow)
 	if err != nil {
 		t.Fatalf("setHardwareAccelForHost(false): %v", err)
 	}
@@ -55,7 +55,7 @@ func TestHardwareAccelDefaultAndPersistenceRoundtrip(t *testing.T) {
 		t.Fatalf("expected persisted disabled preference on reload, got %+v", reloaded)
 	}
 
-	reenabled, err := setHardwareAccelForHost(stateDir, true, "darwin", "arm64", func() bool { return false }, fixedNow)
+	reenabled, err := setHardwareAccelForHost(stateDir, true, 0, "darwin", "arm64", func() bool { return false }, fixedNow)
 	if err != nil {
 		t.Fatalf("setHardwareAccelForHost(true): %v", err)
 	}
@@ -183,5 +183,51 @@ func TestHardwareAccelRejectsParentDirectorySymlink(t *testing.T) {
 	got := GetHardwareAccel(stateDir)
 	if !got.Enabled {
 		t.Fatalf("expected symlinked parent file to be ignored (default enabled=true), got %+v", got)
+	}
+}
+
+func TestHardwareAccelMonotonicSeqRejectsStaleOverwrite(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	newer, err := SetHardwareAccelWithSeq(stateDir, true, 200)
+	if err != nil {
+		t.Fatalf("SetHardwareAccelWithSeq(true, 200): %v", err)
+	}
+	if !newer.Enabled || newer.Seq != 200 {
+		t.Fatalf("expected enabled=true seq=200, got %+v", newer)
+	}
+
+	// Out-of-order stale write with lower seq MUST NOT overwrite disk and must
+	// return the newer persisted state.
+	stale, err := SetHardwareAccelWithSeq(stateDir, false, 100)
+	if err != nil {
+		t.Fatalf("SetHardwareAccelWithSeq(false, 100): %v", err)
+	}
+	if !stale.Enabled || stale.Seq != 200 {
+		t.Fatalf("stale lower seq must not overwrite newer state: got %+v", stale)
+	}
+
+	reloaded := GetHardwareAccel(stateDir)
+	if !reloaded.Enabled || reloaded.Seq != 200 {
+		t.Fatalf("disk state must remain enabled=true seq=200, got %+v", reloaded)
+	}
+
+	// Strictly higher seq updates state cleanly.
+	next, err := SetHardwareAccelWithSeq(stateDir, false, 250)
+	if err != nil {
+		t.Fatalf("SetHardwareAccelWithSeq(false, 250): %v", err)
+	}
+	if next.Enabled || next.Seq != 250 {
+		t.Fatalf("expected enabled=false seq=250, got %+v", next)
+	}
+
+	// Legacy seq=0 callers remain backward compatible without regressing seq.
+	legacy, err := SetHardwareAccel(stateDir, true)
+	if err != nil {
+		t.Fatalf("legacy SetHardwareAccel(true): %v", err)
+	}
+	if !legacy.Enabled || legacy.Seq != 250 {
+		t.Fatalf("legacy write should update enabled=true while preserving seq=250, got %+v", legacy)
 	}
 }

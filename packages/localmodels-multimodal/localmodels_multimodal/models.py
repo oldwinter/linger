@@ -657,6 +657,8 @@ def _manifest_covers_artifacts(
     if not isinstance(raw_artifacts, list) or not raw_artifacts:
         return False
     expected_artifacts = spec.effective_artifacts()
+    if len(raw_artifacts) != len(expected_artifacts):
+        return False
     by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for entry in raw_artifacts:
         if not isinstance(entry, dict):
@@ -667,6 +669,8 @@ def _manifest_covers_artifacts(
             return False
         by_key[(repo, subdir)] = entry
 
+    total_listed_files = 0
+    total_listed_bytes = 0
     for expected in expected_artifacts:
         key = (expected.repo_id, expected.subdir)
         entry = by_key.get(key)
@@ -684,6 +688,7 @@ def _manifest_covers_artifacts(
             return False
         artifact_root = (target / subdir_path) if subdir_path is not None else target
         listed_paths = set()
+        artifact_bytes = 0
         for fitem in files:
             if not isinstance(fitem, dict):
                 return False
@@ -693,6 +698,8 @@ def _manifest_covers_artifacts(
                 return False
             lower_rel = rel.lower()
             if lower_rel.endswith(".part") or lower_rel.endswith(".part.meta.json"):
+                return False
+            if rel in listed_paths:
                 return False
             listed_paths.add(rel)
             file_path = artifact_root / rel_obj
@@ -722,8 +729,30 @@ def _manifest_covers_artifacts(
             )
             if must_hash and _file_sha256(file_path) != declared_sha:
                 return False
+            artifact_bytes += declared_size
+        if "file_count" in entry:
+            art_fc = entry.get("file_count")
+            if not isinstance(art_fc, int) or isinstance(art_fc, bool) or art_fc != len(files):
+                return False
+        for bytes_key in ("bytes_total", "total_bytes"):
+            if bytes_key in entry:
+                art_bt = entry.get(bytes_key)
+                if not isinstance(art_bt, int) or isinstance(art_bt, bool) or art_bt != artifact_bytes:
+                    return False
         for req_file in expected.files:
             if req_file.strip() and req_file.strip() not in listed_paths:
+                return False
+        total_listed_files += len(files)
+        total_listed_bytes += artifact_bytes
+
+    if "file_count" in manifest:
+        top_fc = manifest.get("file_count")
+        if not isinstance(top_fc, int) or isinstance(top_fc, bool) or top_fc != total_listed_files:
+            return False
+    for bytes_key in ("bytes_total", "total_bytes"):
+        if bytes_key in manifest:
+            top_bt = manifest.get(bytes_key)
+            if not isinstance(top_bt, int) or isinstance(top_bt, bool) or top_bt != total_listed_bytes:
                 return False
     return _dir_has_weights(target)
 
@@ -1378,6 +1407,56 @@ def _prior_v2_revisions(
     return out
 
 
+def _preserve_unmanaged_files(
+    final_dir: Path,
+    staging_dir: Path,
+    managed_rel_paths: set[str],
+    trusted_root: Path,
+) -> None:
+    """Copy non-symlink, unmanaged user files (such as keep.txt) from an
+    existing final_dir into staging_dir before atomic swap so upgrades or
+    re-downloads never delete user-added files."""
+    if not final_dir.is_dir() or final_dir.is_symlink():
+        return
+    try:
+        assert_no_symlink_in_tree(final_dir, trusted_root)
+    except ValueError as exc:
+        raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+
+    for root, dirs, files in os.walk(final_dir, followlinks=False):
+        dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
+        for name in files:
+            src = Path(root) / name
+            try:
+                st = src.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            rel = src.relative_to(final_dir)
+            rel_posix = rel.as_posix()
+            lower_name = name.lower()
+            if (
+                rel_posix == ".complete.json"
+                or rel_posix in managed_rel_paths
+                or lower_name.endswith((".part", ".part.meta.json", ".reuse.tmp"))
+            ):
+                continue
+            dest = staging_dir / rel
+            try:
+                assert_no_symlink_in_tree(src, trusted_root)
+                assert_no_symlink_in_tree(dest, trusted_root)
+            except ValueError as exc:
+                raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+            if os.path.lexists(str(dest)):
+                continue
+            try:
+                ensure_private_dir(dest.parent, trusted_root=trusted_root)
+            except ValueError as exc:
+                raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+            shutil.copy2(src, dest)
+
+
 def download_model(
     model_id: str,
     paths: RuntimePaths,
@@ -1654,6 +1733,8 @@ def download_model(
                     "resolved_repo_id": chosen_repo_id,
                     "subdir": artifact.subdir,
                     "revision": expected_rev,
+                    "file_count": len(artifact_files_manifest),
+                    "bytes_total": sum(int(f["size"]) for f in artifact_files_manifest),
                     "files": artifact_files_manifest,
                 }
             )
@@ -1664,7 +1745,8 @@ def download_model(
                 "DOWNLOAD_FAILED",
                 "Refusing to activate staging directory with leftover .part files or symlinks.",
             )
-        actual_bytes = directory_size_bytes(staging_dir)
+        managed_bytes = sum(int(f["size"]) for art in manifest_artifacts for f in art["files"])
+        _preserve_unmanaged_files(final_dir, staging_dir, set(seen_targets.keys()), trusted_root)
         real_hosts = tracker.hosts() or source_hosts
         primary_host = real_hosts[0] if real_hosts else ""
         manifest_payload = {
@@ -1680,7 +1762,8 @@ def download_model(
             "source_host": primary_host,
             "source_hosts": real_hosts,
             "file_count": total_files,
-            "total_bytes": actual_bytes,
+            "bytes_total": managed_bytes,
+            "total_bytes": managed_bytes,
             "downloaded_at": utc_now_iso(),
         }
         atomic_write_json(

@@ -30,12 +30,14 @@ type HardwareAccelStatus struct {
 	DeviceLabel        string   `json:"device_label"`
 	AppliesTo          []string `json:"applies_to,omitempty"`
 	ExcludedEngines    []string `json:"excluded_engines,omitempty"`
+	Seq                int64    `json:"seq,omitempty"`
 	UpdatedAt          string   `json:"updated_at,omitempty"`
 }
 
 type hardwareAccelDiskRecord struct {
 	Version   int    `json:"version"`
 	Enabled   bool   `json:"enabled"`
+	Seq       int64  `json:"seq,omitempty"`
 	UpdatedAt string `json:"updated_at,omitempty"`
 }
 
@@ -62,7 +64,15 @@ func GetHardwareAccel(stateDir string) HardwareAccelStatus {
 // preference under <stateDir>/multimodal/hardware_accel.json (0700 dir, 0600 file)
 // and returns the refreshed HardwareAccelStatus.
 func SetHardwareAccel(stateDir string, enabled bool) (HardwareAccelStatus, error) {
-	return setHardwareAccelForHost(stateDir, enabled, runtime.GOOS, runtime.GOARCH, detectNvidiaGPU, time.Now)
+	return SetHardwareAccelWithSeq(stateDir, enabled, 0)
+}
+
+// SetHardwareAccelWithSeq persists the owner's hardware acceleration preference
+// with an optional monotonic sequence guard. When seq > 0 and a newer sequence
+// (current.Seq > seq) is already persisted on disk, the stale write is ignored
+// and the current persisted status is returned unchanged.
+func SetHardwareAccelWithSeq(stateDir string, enabled bool, seq int64) (HardwareAccelStatus, error) {
+	return setHardwareAccelForHost(stateDir, enabled, seq, runtime.GOOS, runtime.GOARCH, detectNvidiaGPU, time.Now)
 }
 
 func getHardwareAccelForHost(
@@ -79,6 +89,7 @@ func getHardwareAccelForHost(
 func setHardwareAccelForHost(
 	stateDir string,
 	enabled bool,
+	seq int64,
 	goos, goarch string,
 	hasNvidia func() bool,
 	nowFn func() time.Time,
@@ -86,19 +97,40 @@ func setHardwareAccelForHost(
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	if seq < 0 {
+		seq = 0
+	}
+	path := HardwareAccelFilePath(stateDir)
+	hardwareAccelMu.Lock()
+	defer hardwareAccelMu.Unlock()
+
+	if path != "" {
+		current := readHardwareAccelRecordLocked(stateDir, path)
+		if seq > 0 && current.Seq > 0 && seq < current.Seq {
+			// Reject stale out-of-order write and return the newer persisted state.
+			return buildHardwareAccelStatus(current, goos, goarch, hasNvidia), nil
+		}
+		persistedSeq := current.Seq
+		if seq > persistedSeq {
+			persistedSeq = seq
+		}
+		rec := hardwareAccelDiskRecord{
+			Version:   hardwareAccelSchemaVer,
+			Enabled:   enabled,
+			Seq:       persistedSeq,
+			UpdatedAt: nowFn().UTC().Format(time.RFC3339),
+		}
+		if err := writeHardwareAccelRecordLocked(stateDir, path, rec); err != nil {
+			return HardwareAccelStatus{}, err
+		}
+		return buildHardwareAccelStatus(rec, goos, goarch, hasNvidia), nil
+	}
+
 	rec := hardwareAccelDiskRecord{
 		Version:   hardwareAccelSchemaVer,
 		Enabled:   enabled,
+		Seq:       seq,
 		UpdatedAt: nowFn().UTC().Format(time.RFC3339),
-	}
-	path := HardwareAccelFilePath(stateDir)
-	if path != "" {
-		hardwareAccelMu.Lock()
-		err := writeHardwareAccelRecordLocked(stateDir, path, rec)
-		hardwareAccelMu.Unlock()
-		if err != nil {
-			return HardwareAccelStatus{}, err
-		}
 	}
 	return buildHardwareAccelStatus(rec, goos, goarch, hasNvidia), nil
 }
@@ -184,6 +216,7 @@ func readHardwareAccelRecordLocked(stateDir, path string) hardwareAccelDiskRecor
 	var parsed struct {
 		Version   int    `json:"version"`
 		Enabled   *bool  `json:"enabled"`
+		Seq       int64  `json:"seq"`
 		UpdatedAt string `json:"updated_at"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.Enabled == nil {
@@ -193,9 +226,14 @@ func readHardwareAccelRecordLocked(stateDir, path string) hardwareAccelDiskRecor
 	if ver <= 0 {
 		ver = hardwareAccelSchemaVer
 	}
+	seq := parsed.Seq
+	if seq < 0 {
+		seq = 0
+	}
 	return hardwareAccelDiskRecord{
 		Version:   ver,
 		Enabled:   *parsed.Enabled,
+		Seq:       seq,
 		UpdatedAt: strings.TrimSpace(parsed.UpdatedAt),
 	}
 }
@@ -331,6 +369,7 @@ func buildHardwareAccelStatus(
 		DeviceLabel:        label,
 		AppliesTo:          []string{"voice_asr", "voice_tts", "onnx_extensions"},
 		ExcludedEngines:    excluded,
+		Seq:                rec.Seq,
 		UpdatedAt:          rec.UpdatedAt,
 	}
 }
@@ -347,8 +386,14 @@ func (m *Manager) GetHardwareAccel() HardwareAccelStatus {
 // SetHardwareAccel persists the hardware acceleration preference under this
 // Manager's state directory.
 func (m *Manager) SetHardwareAccel(enabled bool) (HardwareAccelStatus, error) {
+	return m.SetHardwareAccelWithSeq(enabled, 0)
+}
+
+// SetHardwareAccelWithSeq persists the hardware acceleration preference under
+// this Manager's state directory with monotonic sequence protection.
+func (m *Manager) SetHardwareAccelWithSeq(enabled bool, seq int64) (HardwareAccelStatus, error) {
 	if m == nil {
-		return SetHardwareAccel("", enabled)
+		return SetHardwareAccelWithSeq("", enabled, seq)
 	}
-	return SetHardwareAccel(m.stateDir, enabled)
+	return SetHardwareAccelWithSeq(m.stateDir, enabled, seq)
 }
