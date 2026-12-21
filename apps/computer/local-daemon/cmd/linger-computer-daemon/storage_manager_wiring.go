@@ -79,9 +79,17 @@ func newDaemonStorageManager(
 					AgentID:     snap.AgentID,
 					ContextKey:  snap.ContextKey,
 					RuntimeHome: snap.RuntimeHome,
+					Parked:      snap.Parked,
 				})
 			}
 			return out
+		},
+		AcquireAgentMigrationLock: func(agentID string) (func(), bool) {
+			localDaemon := getDaemon()
+			if localDaemon == nil {
+				return func() {}, true
+			}
+			return localDaemon.TryAcquireAgentMigrationLock(agentID)
 		},
 		ActiveToolDirs: func() []string {
 			toolManager := getToolManager()

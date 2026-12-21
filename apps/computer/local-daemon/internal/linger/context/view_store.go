@@ -85,11 +85,28 @@ type FileInput struct {
 }
 
 type ViewRecord struct {
-	View                 View
-	WorkspacePath        string
-	VisibleWorkspacePath string
-	Unready              bool
-	Pending              *pendingProjection
+	View                    View
+	WorkspacePath           string
+	VisibleWorkspacePath    string
+	VisibleWorkspacePending bool
+	Unready                 bool
+	Pending                 *pendingProjection
+}
+
+// EffectiveWorkspacePath returns the Context's user-visible workspace directory
+// when bound, falling back to its internal Context View workspace otherwise.
+func (r ViewRecord) EffectiveWorkspacePath() string {
+	if strings.TrimSpace(r.VisibleWorkspacePath) != "" {
+		return r.VisibleWorkspacePath
+	}
+	return r.WorkspacePath
+}
+
+func effectiveWorkspacePath(internalWorkspace, visibleWorkspace string) string {
+	if strings.TrimSpace(visibleWorkspace) != "" {
+		return visibleWorkspace
+	}
+	return internalWorkspace
 }
 
 // AgentContextSnapshot summarizes one retained Context View row for read-only
@@ -161,6 +178,7 @@ type ViewStore struct {
 	connectedMu                sync.Mutex
 	connected                  time.Time
 	assistantWorkspaceResolver func(agentID string) (string, error)
+	visibleCommitFault         func() error
 }
 
 // SetAssistantWorkspaceResolver wires the resolver used when creating a brand
@@ -180,7 +198,8 @@ func (s *ViewStore) AgentContextSnapshots(ctx context.Context) ([]AgentContextSn
 	if s.closed {
 		return nil, ErrContextClosed
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT cv.execution_context_key, cv.view_json, cv.workspace_path, COALESCE(av.visible_workspace_path, '')
+	rows, err := s.db.QueryContext(ctx, `SELECT cv.execution_context_key, cv.view_json, cv.workspace_path,
+		CASE WHEN av.status = 'bound' THEN av.visible_workspace_path ELSE '' END
 		FROM context_views_v3 cv
 		LEFT JOIN assistant_visible_workspaces av ON av.execution_context_key = cv.execution_context_key`)
 	if err != nil {
@@ -338,9 +357,19 @@ func initializeViewSchema(db *sql.DB, root string) error {
 		execution_context_key TEXT PRIMARY KEY,
 		agent_id TEXT NOT NULL,
 		visible_workspace_path TEXT NOT NULL,
+		status TEXT NOT NULL DEFAULT 'bound' CHECK (status IN ('pending', 'bound')),
 		created_at_ms INTEGER NOT NULL
 	) STRICT`); err != nil {
 		return err
+	}
+	hasStatusCol, err := tableHasColumn(tx, "assistant_visible_workspaces", "status")
+	if err != nil {
+		return err
+	}
+	if !hasStatusCol {
+		if _, err := tx.Exec(`ALTER TABLE assistant_visible_workspaces ADD COLUMN status TEXT NOT NULL DEFAULT 'bound'`); err != nil {
+			return err
+		}
 	}
 	var previous int
 	if err := tx.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='context_views_v2'`).Scan(&previous); err != nil {
@@ -645,10 +674,13 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 	}
 	isNewContext := errors.Is(readErr, sql.ErrNoRows)
 	retainedVisibleWorkspace := ""
+	visiblePending := false
 	if readErr == nil {
 		retainedVisibleWorkspace = current.VisibleWorkspacePath
+		visiblePending = current.VisibleWorkspacePending
 	}
 	visibleResolver := s.assistantWorkspaceResolver
+	needsVisibleBinding := (isNewContext || visiblePending) && retainedVisibleWorkspace == "" && visibleResolver != nil
 	workspacePath := contextWorkspace(s.root, view.ExecutionContextKey)
 	projectionPrevious := current
 	if readErr == nil {
@@ -733,10 +765,24 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return ViewRecord{}, err
 	}
+	visibleWorkspacePath := retainedVisibleWorkspace
+	if needsVisibleBinding {
+		resolvedVisible, resolveErr := visibleResolver(view.AgentID)
+		if resolveErr != nil {
+			return ViewRecord{}, fmt.Errorf("resolve assistant visible workspace: %w", resolveErr)
+		}
+		visibleWorkspacePath = strings.TrimSpace(resolvedVisible)
+	}
+	effectivePlaygroundRoot := effectiveWorkspacePath(workspacePath, visibleWorkspacePath)
+	if visibleWorkspacePath != "" && (view.SharedTaskScope != nil || viewHasPlaygroundMapping(view.Mappings)) {
+		if err := ensureRealPlaygroundDirectory(visibleWorkspacePath); err != nil {
+			return ViewRecord{}, err
+		}
+	}
 	if scope := view.SharedTaskScope; scope != nil && scope.Role == sharedTaskRoleAlterEgo {
 		// A conflicting entry fails the activation before any state changes.
 		// Its own pre-upgrade directory is adopted once the scope is linked.
-		if _, _, _, err := s.sharedTaskLinkState(ctx, view.ExecutionContextKey, workspacePath, scope.TaskID); err != nil && !errors.Is(err, errLegacyTaskDirectory) {
+		if _, _, _, err := s.sharedTaskLinkState(ctx, view.ExecutionContextKey, effectivePlaygroundRoot, scope.TaskID); err != nil && !errors.Is(err, errLegacyTaskDirectory) {
 			return ViewRecord{}, err
 		}
 	}
@@ -756,7 +802,7 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 	timing.admit += time.Since(admitStartedAt)
 	admitStartedAt = time.Time{}
 	pendingCommitStartedAt := time.Now()
-	pendingCommitErr := s.write(ctx, pending)
+	pendingCommitErr := s.writePendingTx(ctx, pending, needsVisibleBinding, view.AgentID)
 	timing.pendingCommit = time.Since(pendingCommitStartedAt)
 	if pendingCommitErr != nil {
 		return ViewRecord{}, pendingCommitErr
@@ -773,25 +819,10 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 	timing.publish = time.Since(publishStartedAt)
 	if view.SharedTaskScope != nil {
 		linkStartedAt := time.Now()
-		err := s.linkSharedTasks(ctx, view, workspacePath, sharedTasks)
+		err := s.linkSharedTasks(ctx, view, effectivePlaygroundRoot, sharedTasks)
 		timing.sharedTaskLink = time.Since(linkStartedAt)
 		if err != nil {
 			return ViewRecord{}, err
-		}
-	}
-	visibleWorkspacePath := retainedVisibleWorkspace
-	if isNewContext && visibleWorkspacePath == "" && visibleResolver != nil {
-		if resolvedVisible, resolveErr := visibleResolver(view.AgentID); resolveErr != nil {
-			logger := s.logger
-			if logger == nil {
-				logger = slog.Default()
-			}
-			logger.Warn("runner.context_view.visible_workspace_resolve_failed",
-				"agent_id", view.AgentID,
-				"execution_context_key", view.ExecutionContextKey,
-				"error", resolveErr.Error())
-		} else if resolvedVisible != "" {
-			visibleWorkspacePath = resolvedVisible
 		}
 	}
 	record := ViewRecord{
@@ -800,10 +831,7 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 		VisibleWorkspacePath: visibleWorkspacePath,
 	}
 	readyCommitStartedAt := time.Now()
-	readyCommitErr := s.write(ctx, record)
-	if readyCommitErr == nil && isNewContext && visibleWorkspacePath != "" {
-		readyCommitErr = s.writeVisibleWorkspace(ctx, view.ExecutionContextKey, view.AgentID, visibleWorkspacePath)
-	}
+	readyCommitErr := s.writeReadyTx(ctx, record, needsVisibleBinding && visibleWorkspacePath != "")
 	timing.readyCommit = time.Since(readyCommitStartedAt)
 	if readyCommitErr != nil {
 		return ViewRecord{}, readyCommitErr
@@ -1255,15 +1283,21 @@ func (s *ViewStore) readOnce(ctx context.Context, key string) (ViewRecord, error
 	var ready int
 	var pending sql.NullString
 	var visiblePath string
-	err := s.db.QueryRowContext(ctx, `SELECT cv.view_json, cv.workspace_path, cv.ready, cv.pending_projection_json, COALESCE(av.visible_workspace_path, '')
+	var visibleStatus string
+	err := s.db.QueryRowContext(ctx, `SELECT cv.view_json, cv.workspace_path, cv.ready, cv.pending_projection_json,
+		COALESCE(av.visible_workspace_path, ''), COALESCE(av.status, '')
 		FROM context_views_v3 cv
 		LEFT JOIN assistant_visible_workspaces av ON av.execution_context_key = cv.execution_context_key
 		WHERE cv.execution_context_key=?`, key).
-		Scan(&encoded, &record.WorkspacePath, &ready, &pending, &visiblePath)
+		Scan(&encoded, &record.WorkspacePath, &ready, &pending, &visiblePath, &visibleStatus)
 	if err != nil {
 		return ViewRecord{}, err
 	}
-	record.VisibleWorkspacePath = visiblePath
+	if visibleStatus == "pending" {
+		record.VisibleWorkspacePending = true
+	} else {
+		record.VisibleWorkspacePath = visiblePath
+	}
 	if err := json.Unmarshal([]byte(encoded), &record.View); err != nil {
 		return ViewRecord{}, err
 	}
@@ -1284,6 +1318,128 @@ func (s *ViewStore) readOnce(ctx context.Context, key string) (ViewRecord, error
 	return record, nil
 }
 
+func tableHasColumn(tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func viewHasPlaygroundMapping(mappings []Mapping) bool {
+	for _, mapping := range mappings {
+		target := strings.Trim(strings.TrimSpace(mapping.TargetPath), "/")
+		if target == sharedTaskPlayground || strings.HasPrefix(target, sharedTaskPlayground+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func ensureRealPlaygroundDirectory(visibleRoot string) error {
+	info, err := os.Lstat(visibleRoot)
+	if err != nil || !realDirectory(info) {
+		return fmt.Errorf("%w: visible workspace root %s", ErrSharedTaskPathConflict, visibleRoot)
+	}
+	playground := filepath.Join(visibleRoot, sharedTaskPlayground)
+	if err := os.Mkdir(playground, 0o750); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	pgInfo, err := os.Lstat(playground)
+	if err != nil {
+		return err
+	}
+	if !realDirectory(pgInfo) {
+		return fmt.Errorf("%w: %s", ErrSharedTaskPathConflict, playground)
+	}
+	return nil
+}
+
+func (s *ViewStore) writePendingTx(ctx context.Context, record ViewRecord, markVisiblePending bool, agentID string) error {
+	if !markVisiblePending {
+		return s.write(ctx, record)
+	}
+	encoded, err := json.Marshal(record.View)
+	if err != nil {
+		return err
+	}
+	pending, err := encodePendingProjection(record.Pending)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO context_views_v3(execution_context_key,view_json,workspace_path,ready,pending_projection_json)
+		VALUES(?,?,?,?,?) ON CONFLICT(execution_context_key) DO UPDATE SET view_json=excluded.view_json,
+		workspace_path=excluded.workspace_path,ready=excluded.ready,pending_projection_json=excluded.pending_projection_json`,
+		record.View.ExecutionContextKey, string(encoded), record.WorkspacePath, boolInt(!record.Unready), pending); err != nil {
+		return err
+	}
+	nowMs := s.now().UnixMilli()
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO assistant_visible_workspaces(execution_context_key, agent_id, visible_workspace_path, status, created_at_ms)
+		VALUES(?,?,?,?,?)`, record.View.ExecutionContextKey, agentID, "", "pending", nowMs); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *ViewStore) writeReadyTx(ctx context.Context, record ViewRecord, bindVisible bool) error {
+	if !bindVisible {
+		return s.write(ctx, record)
+	}
+	encoded, err := json.Marshal(record.View)
+	if err != nil {
+		return err
+	}
+	pending, err := encodePendingProjection(record.Pending)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO context_views_v3(execution_context_key,view_json,workspace_path,ready,pending_projection_json)
+		VALUES(?,?,?,?,?) ON CONFLICT(execution_context_key) DO UPDATE SET view_json=excluded.view_json,
+		workspace_path=excluded.workspace_path,ready=excluded.ready,pending_projection_json=excluded.pending_projection_json`,
+		record.View.ExecutionContextKey, string(encoded), record.WorkspacePath, boolInt(!record.Unready), pending); err != nil {
+		return err
+	}
+	if s.visibleCommitFault != nil {
+		if faultErr := s.visibleCommitFault(); faultErr != nil {
+			return faultErr
+		}
+	}
+	nowMs := s.now().UnixMilli()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO assistant_visible_workspaces(execution_context_key, agent_id, visible_workspace_path, status, created_at_ms)
+		VALUES(?,?,?,'bound',?)
+		ON CONFLICT(execution_context_key) DO UPDATE SET
+			visible_workspace_path = CASE WHEN assistant_visible_workspaces.status = 'pending' THEN excluded.visible_workspace_path ELSE assistant_visible_workspaces.visible_workspace_path END,
+			status = 'bound'`,
+		record.View.ExecutionContextKey, record.View.AgentID, record.VisibleWorkspacePath, nowMs); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *ViewStore) write(ctx context.Context, record ViewRecord) error {
 	encoded, err := json.Marshal(record.View)
 	if err != nil {
@@ -1297,13 +1453,6 @@ func (s *ViewStore) write(ctx context.Context, record ViewRecord) error {
 		VALUES(?,?,?,?,?) ON CONFLICT(execution_context_key) DO UPDATE SET view_json=excluded.view_json,
 		workspace_path=excluded.workspace_path,ready=excluded.ready,pending_projection_json=excluded.pending_projection_json`,
 		record.View.ExecutionContextKey, string(encoded), record.WorkspacePath, boolInt(!record.Unready), pending)
-	return err
-}
-
-func (s *ViewStore) writeVisibleWorkspace(ctx context.Context, key, agentID, visiblePath string) error {
-	nowMs := s.now().UnixMilli()
-	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO assistant_visible_workspaces(execution_context_key, agent_id, visible_workspace_path, created_at_ms)
-		VALUES(?,?,?,?)`, key, agentID, visiblePath, nowMs)
 	return err
 }
 

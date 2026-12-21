@@ -329,17 +329,57 @@ export const storageManagerMessages = defineMessages("storageManager", {
 
   assistantDefaultUpdatedToast:
     "Default file save location updated. Applies to new chats and tasks.",
+  assistantDefaultSavedPendingToast:
+    "Saved locally. The new default location will apply once the local helper service reconnects.",
   assistantDefaultResetToast: "Restored default file save location.",
+  assistantDefaultResetPendingToast:
+    "Saved locally. The default location will be restored once the local helper service reconnects.",
   assistantOverrideUpdatedToast:
     "Updated custom location for {name}. Applies to new chats and tasks.",
+  assistantOverrideSavedPendingToast:
+    "Saved custom location for {name} locally. Will apply once the local helper service reconnects.",
   assistantOverrideResetToast:
     "Restored {name} to the default file save location.",
+  assistantOverrideResetPendingToast:
+    "Saved locally. {name} will return to the default location once the local helper service reconnects.",
+  assistantPendingSyncBadge: "Pending sync",
+  assistantFolderUnmanagedHint:
+    "Folder settings unavailable for this assistant",
+  assistantMigrateDialogTargetLabel: "Destination folder",
+  assistantMigrateConflictError:
+    "Folder settings changed while confirming. Please refresh and confirm again.",
   assistantActionErrorToast: "Could not update folder location: {reason}",
   assistantMigrateActiveError:
     "{name} is currently running a task. Wait until it finishes before migrating.",
   assistantMigrateOfflineError:
     "The local helper service is offline. Reconnect to migrate previous files.",
   assistantMigrateFailedError: "Could not migrate previous files: {reason}",
+
+  assistantErrUnsafePath:
+    "This folder is protected by the system or app and cannot be used. Please choose another folder.",
+  assistantErrReadOnlyGrant:
+    "This folder is currently read-only. Choose another folder or allow write access first.",
+  assistantErrSymlinkBlocked:
+    "Linked or shortcut folders are blocked for safety.",
+  assistantErrInvalidAgent:
+    "Assistant information is out of date. Refresh and try again.",
+  assistantErrConfigConflict:
+    "Folder settings changed elsewhere. Refresh and try again.",
+  assistantErrDaemonOffline:
+    "The local helper service is offline. Reconnect and try again.",
+  assistantErrOutcomeUnknown:
+    "Could not confirm the result. Refresh to check the latest folder state.",
+  assistantErrMigrationLimit:
+    "Reached the single-migration size limit. Remaining files stayed safely in the previous folder.",
+  assistantErrPermissionDenied:
+    "Permission was denied while reading or writing some files.",
+  assistantErrReadError: "Some files in the previous folder could not be read.",
+  assistantErrCopyFailed: "Some files could not be copied safely.",
+  assistantErrUnsafeLink: "Skipped linked entries pointing outside the folder.",
+  assistantErrCancelled: "Migration was cancelled before all files finished.",
+  assistantErrNotFound: "This folder does not exist yet.",
+  assistantErrOpenFailed: "Could not open this folder in your file manager.",
+  assistantErrGeneric: "Something went wrong. Please try again.",
 
   assistantDialogSectionLabel: "File location",
   assistantDialogSectionNote:

@@ -33,6 +33,7 @@ type Dependencies struct {
 	AgentContexts                        func(context.Context) ([]AgentContextSnapshot, error)
 	ActiveOperations                     func() []ActiveOperation
 	LiveResidents                        func() []LiveResident
+	AcquireAgentMigrationLock            func(agentID string) (release func(), ok bool)
 	ActiveToolDirs                       func() []string
 	ClaimToolDirForCleanup               func(dir string) (release func(), ok bool)
 	BeforeRemoveRuntimeHome              func(provider, homePath string) error
@@ -42,6 +43,7 @@ type Dependencies struct {
 	ScanTimeout                          time.Duration
 	TransientGraceWindow                 time.Duration
 	MaxScanEntries                       int
+	MaxMigrationBytes                    int64
 	// OnScanExecuted is an optional test hook called once per physical disk scan.
 	OnScanExecuted func()
 }
@@ -67,9 +69,14 @@ type Service struct {
 	cleanupMu sync.Mutex
 
 	awMu      sync.Mutex
-	awLoaded  bool
-	awState   persistedAssistantWorkspaces
 	migrateMu sync.Mutex
+
+	// Unexported test hooks for deterministic fault/race injection.
+	onBeforePublishMigrationFile func(dstRoot *os.Root, cand string) error
+	onMigrationChunkCopied       func(chunkBytes int64) error
+	disableHardlinkPublish       bool
+	injectConfigSyncError        func() error
+	injectStateRenameError       func() error
 }
 
 // NewService creates a Local Daemon Storage Manager service.
@@ -88,6 +95,9 @@ func NewService(deps Dependencies) *Service {
 	}
 	if deps.MaxScanEntries <= 0 {
 		deps.MaxScanEntries = defaultMaxScanEntries
+	}
+	if deps.MaxMigrationBytes <= 0 {
+		deps.MaxMigrationBytes = defaultMaxMigrationBytes
 	}
 	return &Service{deps: deps}
 }

@@ -15,10 +15,19 @@ export const ALLOWED_ASSISTANT_WORKSPACE_OPEN_TARGETS = [
   "default_root",
   "assistant_current",
   "assistant_legacy",
+  "assistant_migrated",
 ] as const;
 
 export type AllowedAssistantWorkspaceOpenTarget =
   (typeof ALLOWED_ASSISTANT_WORKSPACE_OPEN_TARGETS)[number];
+
+export type AssistantWorkspaceSyncState = "synced" | "pending_sync";
+
+export type AssistantWorkspaceMigrationStatus =
+  | "empty"
+  | "completed"
+  | "partial"
+  | "failed";
 
 export interface DesktopAssistantWorkspaceLegacyInfo {
   readonly hasLegacyOutputs: boolean;
@@ -49,6 +58,8 @@ export interface DesktopAssistantWorkspaceItem {
 export interface DesktopAssistantWorkspacesSummary {
   readonly scannedAtMs: number;
   readonly instanceId: string;
+  readonly configRevision: number;
+  readonly hasPendingSync?: boolean;
   readonly daemonStatus: "online" | "offline";
   readonly daemonError?: string;
   readonly defaultRoot: string;
@@ -74,10 +85,13 @@ export interface DesktopAssistantWorkspaceClearOverrideRequest {
 export interface DesktopAssistantWorkspaceActionResult {
   readonly ok: boolean;
   readonly canceled?: boolean;
+  readonly syncState?: AssistantWorkspaceSyncState;
   readonly code?:
     | "CANCELLED"
     | "INVALID_AGENT_ID"
     | "UNSAFE_PATH"
+    | "READ_ONLY_GRANT"
+    | "CONFIG_CONFLICT"
     | "DAEMON_OFFLINE"
     | "FAILED";
   readonly message?: string;
@@ -106,15 +120,22 @@ export interface DesktopAssistantWorkspaceOpenFolderResult {
 export interface DesktopAssistantWorkspaceMigrateRequest {
   readonly agentId: string;
   readonly displayName?: string;
+  readonly expectedConfigRevision?: number;
+  readonly expectedTargetPath?: string;
 }
 
 export interface DesktopAssistantWorkspaceMigrateResult {
   readonly ok: boolean;
+  readonly status?: AssistantWorkspaceMigrationStatus;
   readonly code?:
     | "INVALID_AGENT_ID"
     | "ASSISTANT_ACTIVE"
+    | "CONFIG_CONFLICT"
     | "DAEMON_OFFLINE"
     | "UNSAFE_PATH"
+    | "MIGRATION_LIMIT_EXCEEDED"
+    | "PERMISSION_DENIED"
+    | "READ_ERROR"
     | "OUTCOME_UNKNOWN"
     | "FAILED";
   readonly message?: string;
@@ -122,6 +143,7 @@ export interface DesktopAssistantWorkspaceMigrateResult {
   readonly copiedFiles: number;
   readonly copiedBytes: number;
   readonly skippedItems: number;
+  readonly errorCodes?: readonly string[];
   readonly errors: readonly string[];
   readonly summary?: DesktopAssistantWorkspacesSummary;
 }

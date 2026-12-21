@@ -84,6 +84,8 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				writeJSONError(w, http.StatusBadRequest, "invalid_agent_id", err.Error())
 			case errors.Is(err, ErrUnsafeWorkspacePath):
 				writeJSONError(w, http.StatusBadRequest, "unsafe_workspace_path", err.Error())
+			case errors.Is(err, ErrConfigConflict):
+				writeJSONError(w, http.StatusConflict, "CONFIG_CONFLICT", "Assistant workspace configuration changed concurrently; refresh and retry")
 			case errors.Is(err, ErrInvalidRequest):
 				writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
 			default:
@@ -110,6 +112,8 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				writeJSONError(w, http.StatusBadRequest, "unsafe_workspace_path", err.Error())
 			case errors.Is(err, ErrAssistantActive):
 				writeJSONError(w, http.StatusConflict, "ASSISTANT_ACTIVE", "Assistant currently has an active task; wait until idle before migrating files")
+			case errors.Is(err, ErrConfigConflict):
+				writeJSONError(w, http.StatusConflict, "CONFIG_CONFLICT", "Assistant folder target changed while confirming migration; refresh and retry")
 			default:
 				writeJSONError(w, http.StatusInternalServerError, "assistant_workspaces_migrate_failed", err.Error())
 			}

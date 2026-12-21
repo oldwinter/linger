@@ -60,6 +60,8 @@ const migrateRequestSchema = z
   .object({
     agentId: opaqueAgentIdSchema,
     displayName: optionalDisplayNameSchema,
+    expectedConfigRevision: z.number().int().min(0).optional(),
+    expectedTargetPath: z.string().min(1).max(4096).optional(),
   })
   .strict();
 

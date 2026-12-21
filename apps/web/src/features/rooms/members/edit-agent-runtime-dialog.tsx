@@ -511,7 +511,7 @@ export function EditAgentRuntimeDialog({
             value={selection.reasoningEffort}
           />
           <AssistantFileLocationRow
-            agentId={registration.actor.id}
+            agentId={registration.agent_management_id}
             displayName={registration.actor.display_name}
             tenantId={tenantId}
           />

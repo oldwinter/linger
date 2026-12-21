@@ -68,6 +68,7 @@ const workspaceGrant = z.object({
   label: z.string(),
   access: z.enum(["read_write", "read_only"]),
   createdAt: z.string(),
+  managedBy: z.literal("assistant_workspaces").optional(),
 });
 export type WorkspaceGrant = z.infer<typeof workspaceGrant>;
 
@@ -79,10 +80,32 @@ export type AssistantWorkspaceOverrideConfig = z.infer<
   typeof assistantWorkspaceOverrideConfig
 >;
 
-const assistantWorkspacesConfig = z.object({
+const assistantWorkspacesScopedEntry = z.object({
   defaultRoot: z.string().min(1).max(4096).optional(),
   overrides: z
     .record(z.string().min(1).max(128), assistantWorkspaceOverrideConfig)
+    .optional(),
+  pendingSync: z.boolean().optional(),
+  autoGrantRefs: z
+    .record(z.string().min(1).max(128), z.array(z.string().min(1).max(200)))
+    .optional(),
+});
+export type AssistantWorkspacesScopedConfig = z.infer<
+  typeof assistantWorkspacesScopedEntry
+>;
+
+const assistantWorkspacesConfig = z.object({
+  instanceId: z.string().min(1).max(128).optional(),
+  defaultRoot: z.string().min(1).max(4096).optional(),
+  overrides: z
+    .record(z.string().min(1).max(128), assistantWorkspaceOverrideConfig)
+    .optional(),
+  pendingSync: z.boolean().optional(),
+  autoGrantRefs: z
+    .record(z.string().min(1).max(128), z.array(z.string().min(1).max(200)))
+    .optional(),
+  scoped: z
+    .record(z.string().min(1).max(128), assistantWorkspacesScopedEntry)
     .optional(),
 });
 export type AssistantWorkspacesConfig = z.infer<

@@ -4,6 +4,7 @@ import path from "node:path";
 
 import {
   ALLOWED_ASSISTANT_WORKSPACE_OPEN_TARGETS,
+  type AssistantWorkspaceMigrationStatus,
   type DesktopAssistantWorkspaceActionResult,
   type DesktopAssistantWorkspaceClearOverrideRequest,
   type DesktopAssistantWorkspaceItem,
@@ -17,7 +18,9 @@ import {
   type DesktopAssistantWorkspacesSummary,
 } from "../shared/assistant-workspaces-api.js";
 import type {
+  AssistantWorkspaceOverrideConfig,
   AssistantWorkspacesConfig,
+  AssistantWorkspacesScopedConfig,
   ConfigStore,
   WorkspaceGrant,
 } from "./config.js";
@@ -28,15 +31,20 @@ import {
 import { LOCAL_INSTANCE } from "./modules.js";
 import { hasControlChars } from "./navigation.js";
 import {
+  WorkspaceGrantReadOnlyConflictError,
   isWithinWorkspaceGrant,
   normalizeWorkspacePath,
   validateWorkspaceGrantPath,
+  type EnsureAuthorizedPathResult,
   type ValidateWorkspaceGrantPathOptions,
 } from "./workspace-grants.js";
 
 const DEFAULT_ASSISTANTS_PARENT = "LingerX";
 const DEFAULT_ASSISTANTS_CHILD = "Assistants";
 const MAX_AGENT_ID_LEN = 128;
+const MAX_FOLDER_RUNES = 48;
+const MAX_FOLDER_UTF8_BYTES = 120;
+const OWNER_DEFAULT_ROOT = "__default_root__";
 
 const WINDOWS_RESERVED_NAMES = new Set([
   "CON",
@@ -91,6 +99,7 @@ interface RawDaemonAssistantWorkspaceItem {
 
 interface RawDaemonAssistantWorkspacesSummary {
   readonly scanned_at_ms?: unknown;
+  readonly config_revision?: unknown;
   readonly default_root?: unknown;
   readonly effective_default_root?: unknown;
   readonly is_custom_default_root?: unknown;
@@ -100,15 +109,29 @@ interface RawDaemonAssistantWorkspacesSummary {
 
 interface RawDaemonMigrateResult {
   readonly agent_id?: unknown;
+  readonly status?: unknown;
   readonly destination_path?: unknown;
   readonly copied_files?: unknown;
   readonly copied_bytes?: unknown;
   readonly skipped_items?: unknown;
+  readonly error_codes?: readonly unknown[];
   readonly errors?: readonly unknown[];
 }
 
+interface ScopeRuntimeState {
+  generation: number;
+  confirmedRevision: number;
+  summary?: DesktopAssistantWorkspacesSummary;
+  pendingSync: boolean;
+  readonly lastMigrationDestByAgent: Map<string, string>;
+}
+
 export interface AssistantWorkspacesGrantAuthorizer {
-  ensureAuthorizedPath(directory: string): Promise<WorkspaceGrant>;
+  ensureAuthorizedPath(
+    directory: string,
+    options?: { readonly managedBy?: WorkspaceGrant["managedBy"] },
+  ): Promise<EnsureAuthorizedPathResult>;
+  revokeAutoManaged?(grantId: string): Promise<boolean>;
 }
 
 export interface AssistantWorkspacesBridgeOptions {
@@ -171,23 +194,196 @@ function stripControlChars(input: string): string {
   return out;
 }
 
-function sanitizeOfflineFolderName(displayName: string | undefined): string {
+function truncateFolderName(
+  input: string,
+  maxRunes: number,
+  maxBytes: number,
+): string {
+  if (maxRunes <= 0 || maxBytes <= 0) return "";
+  let out = "";
+  let runes = 0;
+  let bytes = 0;
+  for (const ch of input) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (runes + 1 > maxRunes || bytes + chBytes > maxBytes) {
+      break;
+    }
+    out += ch;
+    runes += 1;
+    bytes += chBytes;
+  }
+  return out;
+}
+
+function isWindowsReservedName(name: string): boolean {
+  const dotIdx = name.indexOf(".");
+  const stem = (dotIdx >= 0 ? name.slice(0, dotIdx) : name)
+    .replace(/\s+$/u, "")
+    .toUpperCase();
+  return WINDOWS_RESERVED_NAMES.has(stem);
+}
+
+function stableShortAgentHash(agentId: string, hexLen: number): string {
+  return createHash("sha256")
+    .update(agentId)
+    .digest("hex")
+    .slice(0, Math.max(6, Math.min(hexLen, 16)));
+}
+
+/**
+ * Mirrors the Daemon's `SanitizeAssistantFolderName` rules: strips control and
+ * forbidden chars, trims dots/spaces, bounds rune/UTF-8 byte length, and
+ * inserts `_1` before the first dot for Windows reserved device names
+ * (e.g. `CON.txt` -> `CON_1.txt`, `lpt1.tar.gz` -> `lpt1_1.tar.gz`, `aux.` -> `aux_1`).
+ */
+export function sanitizeOfflineFolderName(
+  displayName: string | undefined,
+): string {
   const raw = stripControlChars(displayName ?? "")
     .replace(/[/\\:*?"<>|]/gu, " ")
     .replace(/\s+/gu, " ")
     .replace(/^[.\s]+|[.\s]+$/gu, "");
   let cleaned = raw && raw !== "." && raw !== ".." ? raw : "Assistant";
-  if (cleaned.length > 48) {
-    cleaned = cleaned.slice(0, 48).replace(/^[.\s]+|[.\s]+$/gu, "");
-  }
+  cleaned = truncateFolderName(
+    cleaned,
+    MAX_FOLDER_RUNES,
+    MAX_FOLDER_UTF8_BYTES,
+  ).replace(/^[.\s]+|[.\s]+$/gu, "");
   if (!cleaned || cleaned === "." || cleaned === "..") {
     cleaned = "Assistant";
   }
-  const stem = (cleaned.split(".")[0] ?? cleaned).trim().toUpperCase();
-  if (WINDOWS_RESERVED_NAMES.has(stem)) {
-    cleaned = `${cleaned}-folder`;
+  if (isWindowsReservedName(cleaned)) {
+    const suffix = "_1";
+    const dotIdx = cleaned.indexOf(".");
+    if (dotIdx >= 0) {
+      const stem = cleaned.slice(0, dotIdx).replace(/\s+$/u, "") || "Assistant";
+      const rest = cleaned.slice(dotIdx + 1);
+      const stemRunes = [...stem].length;
+      const stemBytes = Buffer.byteLength(stem, "utf8");
+      const maxRestRunes = MAX_FOLDER_RUNES - stemRunes - suffix.length - 1;
+      const maxRestBytes =
+        MAX_FOLDER_UTF8_BYTES - stemBytes - suffix.length - 1;
+      if (maxRestRunes <= 0 || maxRestBytes <= 0) {
+        const trimmedStem =
+          truncateFolderName(
+            stem,
+            MAX_FOLDER_RUNES - suffix.length,
+            MAX_FOLDER_UTF8_BYTES - suffix.length,
+          ).replace(/[.\s]+$/u, "") || "Assistant";
+        cleaned = `${trimmedStem}${suffix}`;
+      } else {
+        const trimmedRest = truncateFolderName(
+          rest,
+          maxRestRunes,
+          maxRestBytes,
+        ).replace(/[.\s]+$/u, "");
+        cleaned = trimmedRest
+          ? `${stem}${suffix}.${trimmedRest}`
+          : `${stem}${suffix}`;
+      }
+    } else {
+      const trimmedStem =
+        truncateFolderName(
+          cleaned,
+          MAX_FOLDER_RUNES - suffix.length,
+          MAX_FOLDER_UTF8_BYTES - suffix.length,
+        ).replace(/[.\s]+$/u, "") || "Assistant";
+      cleaned = `${trimmedStem}${suffix}`;
+    }
   }
   return cleaned;
+}
+
+/**
+ * Guarantees no two distinct `agentId`s share the same case-folded folder name
+ * in offline config, deterministically appending `-${sha256(agentId).slice(0, N)}`.
+ */
+export function reconcileOfflineFolderCollisions(
+  overrides: Readonly<Record<string, AssistantWorkspaceOverrideConfig>>,
+): Record<string, AssistantWorkspaceOverrideConfig> {
+  const out: Record<string, AssistantWorkspaceOverrideConfig> = {};
+  const ids = Object.keys(overrides)
+    .filter((id) => isValidOpaqueAgentId(id))
+    .sort();
+  const claimed = new Map<string, string>();
+  for (const agentId of ids) {
+    const entry = overrides[agentId]!;
+    if (!entry.folderName) {
+      out[agentId] = { ...entry };
+      continue;
+    }
+    const key = entry.folderName.toLowerCase();
+    const owner = claimed.get(key);
+    if (!owner || owner === agentId) {
+      claimed.set(key, agentId);
+      out[agentId] = { ...entry };
+      continue;
+    }
+    const base = sanitizeOfflineFolderName(entry.folderName);
+    let chosen = "";
+    for (let hashLen = 6; hashLen <= 16; hashLen += 2) {
+      const suffix = `-${stableShortAgentHash(agentId, hashLen)}`;
+      const trimmedBase =
+        truncateFolderName(
+          base,
+          MAX_FOLDER_RUNES - suffix.length,
+          MAX_FOLDER_UTF8_BYTES - suffix.length,
+        ).replace(/^[.\s]+|[.\s]+$/gu, "") || "Assistant";
+      const cand = `${trimmedBase}${suffix}`;
+      if (!claimed.has(cand.toLowerCase())) {
+        chosen = cand;
+        break;
+      }
+    }
+    if (!chosen) {
+      chosen = `Assistant-${stableShortAgentHash(agentId, 12)}`;
+    }
+    claimed.set(chosen.toLowerCase(), agentId);
+    out[agentId] = { ...entry, folderName: chosen };
+  }
+  return out;
+}
+
+function allocateOfflineFolderName(
+  overrides: Readonly<Record<string, AssistantWorkspaceOverrideConfig>>,
+  agentId: string,
+  displayName?: string,
+): string {
+  const reconciled = reconcileOfflineFolderCollisions(overrides);
+  const claimedByOther = (cand: string): boolean => {
+    const lower = cand.toLowerCase();
+    for (const [otherId, entry] of Object.entries(reconciled)) {
+      if (otherId === agentId || !entry.folderName) continue;
+      if (entry.folderName.toLowerCase() === lower) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const existingFolder = reconciled[agentId]?.folderName;
+  if (existingFolder && !claimedByOther(existingFolder)) {
+    return existingFolder;
+  }
+
+  const base = sanitizeOfflineFolderName(displayName ?? agentId);
+  if (!claimedByOther(base)) {
+    return base;
+  }
+  for (let hashLen = 6; hashLen <= 16; hashLen += 2) {
+    const suffix = `-${stableShortAgentHash(agentId, hashLen)}`;
+    const trimmedBase =
+      truncateFolderName(
+        base,
+        MAX_FOLDER_RUNES - suffix.length,
+        MAX_FOLDER_UTF8_BYTES - suffix.length,
+      ).replace(/^[.\s]+|[.\s]+$/gu, "") || "Assistant";
+    const cand = `${trimmedBase}${suffix}`;
+    if (!claimedByOther(cand)) {
+      return cand;
+    }
+  }
+  return `Assistant-${stableShortAgentHash(agentId, 12)}`;
 }
 
 function classifyDaemonError(err: unknown): "offline" | "unknown" {
@@ -222,6 +418,43 @@ function extractDaemonError(
     code: `HTTP_${status}`,
     message: `Local service returned HTTP ${status}`,
   };
+}
+
+function parseMigrationStatus(
+  raw: unknown,
+  copiedFiles: number,
+  errorCount: number,
+): AssistantWorkspaceMigrationStatus {
+  if (
+    raw === "empty" ||
+    raw === "completed" ||
+    raw === "partial" ||
+    raw === "failed"
+  ) {
+    return raw;
+  }
+  if (errorCount > 0 && copiedFiles === 0) return "failed";
+  if (errorCount > 0 && copiedFiles > 0) return "partial";
+  if (copiedFiles > 0) return "completed";
+  return "empty";
+}
+
+function mapMigrationFailureCode(
+  errorCodes: readonly string[],
+): NonNullable<DesktopAssistantWorkspaceMigrateResult["code"]> {
+  if (errorCodes.includes("MIGRATION_LIMIT_EXCEEDED")) {
+    return "MIGRATION_LIMIT_EXCEEDED";
+  }
+  if (errorCodes.includes("PERMISSION_DENIED")) {
+    return "PERMISSION_DENIED";
+  }
+  if (errorCodes.includes("READ_ERROR")) {
+    return "READ_ERROR";
+  }
+  if (errorCodes.includes("ASSISTANT_ACTIVE")) {
+    return "ASSISTANT_ACTIVE";
+  }
+  return "FAILED";
 }
 
 function isMacOsSystemAlias(
@@ -302,15 +535,85 @@ async function resolveDeepestExistingPath(candidate: string): Promise<string> {
   }
 }
 
+function ownerKeyForAgent(agentId: string): string {
+  return `agent:${agentId}`;
+}
+
+function cloneAutoGrantRefs(
+  refs: Readonly<Record<string, readonly string[]>> | undefined,
+): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  if (!refs) return out;
+  for (const [grantId, owners] of Object.entries(refs)) {
+    const unique = Array.from(new Set(owners.filter(Boolean)));
+    if (unique.length > 0) {
+      out[grantId] = unique;
+    }
+  }
+  return out;
+}
+
+/**
+ * Updates `autoGrantRefs` when `ownerKey` switches to `nextAutoGrantId` (or
+ * `undefined` when resetting/using a user-owned grant). Returns the updated
+ * refs map plus any `grantId`s whose refcount dropped to zero.
+ */
+function updateOwnerGrantRef(
+  currentRefs: Readonly<Record<string, readonly string[]>> | undefined,
+  ownerKey: string,
+  nextAutoGrantId: string | undefined,
+): {
+  readonly nextRefs: Record<string, string[]>;
+  readonly orphanedGrantIds: readonly string[];
+} {
+  const nextRefs = cloneAutoGrantRefs(currentRefs);
+  const orphaned: string[] = [];
+
+  for (const [grantId, owners] of Object.entries(nextRefs)) {
+    if (grantId === nextAutoGrantId) continue;
+    const filtered = owners.filter((o) => o !== ownerKey);
+    if (filtered.length === 0) {
+      delete nextRefs[grantId];
+      orphaned.push(grantId);
+    } else {
+      nextRefs[grantId] = filtered;
+    }
+  }
+
+  if (nextAutoGrantId) {
+    const existing = nextRefs[nextAutoGrantId] ?? [];
+    if (!existing.includes(ownerKey)) {
+      nextRefs[nextAutoGrantId] = [...existing, ownerKey];
+    }
+  }
+
+  return { nextRefs, orphanedGrantIds: orphaned };
+}
+
 export class AssistantWorkspacesBridge {
   readonly #options: AssistantWorkspacesBridgeOptions;
   readonly #platform: NodeJS.Platform;
   readonly #now: () => number;
+  readonly #scopes = new Map<string, ScopeRuntimeState>();
 
   constructor(options: AssistantWorkspacesBridgeOptions) {
     this.#options = options;
     this.#platform = options.platform ?? process.platform;
     this.#now = options.now ?? (() => Date.now());
+  }
+
+  #getScope(instanceId: string): ScopeRuntimeState {
+    let scope = this.#scopes.get(instanceId);
+    if (!scope) {
+      scope = {
+        generation: 0,
+        confirmedRevision: 0,
+        pendingSync: false,
+        lastMigrationDestByAgent: new Map(),
+      };
+      this.#scopes.set(instanceId, scope);
+    }
+    return scope;
   }
 
   #builtInDefaultRoot(): string {
@@ -378,6 +681,86 @@ export class AssistantWorkspacesBridge {
     return resolved;
   }
 
+  #readScopedConfig(instanceId: string): AssistantWorkspacesScopedConfig {
+    const saved = this.#options.config?.get().assistantWorkspaces;
+    if (!saved) return {};
+    const scopedEntry = saved.scoped?.[instanceId];
+    if (scopedEntry) {
+      return {
+        ...(scopedEntry.defaultRoot
+          ? { defaultRoot: scopedEntry.defaultRoot }
+          : {}),
+        ...(scopedEntry.overrides
+          ? {
+              overrides: reconcileOfflineFolderCollisions(
+                scopedEntry.overrides,
+              ),
+            }
+          : {}),
+        ...(scopedEntry.pendingSync ? { pendingSync: true } : {}),
+        ...(scopedEntry.autoGrantRefs
+          ? { autoGrantRefs: cloneAutoGrantRefs(scopedEntry.autoGrantRefs) }
+          : {}),
+      };
+    }
+    // Legacy top-level fallback applies ONLY when unscoped or matching instanceId.
+    if (!saved.instanceId || saved.instanceId === instanceId) {
+      return {
+        ...(saved.defaultRoot ? { defaultRoot: saved.defaultRoot } : {}),
+        ...(saved.overrides
+          ? { overrides: reconcileOfflineFolderCollisions(saved.overrides) }
+          : {}),
+        ...(saved.pendingSync ? { pendingSync: true } : {}),
+        ...(saved.autoGrantRefs
+          ? { autoGrantRefs: cloneAutoGrantRefs(saved.autoGrantRefs) }
+          : {}),
+      };
+    }
+    return {};
+  }
+
+  #writeScopedConfig(
+    instanceId: string,
+    entry: AssistantWorkspacesScopedConfig,
+  ): void {
+    const configStore = this.#options.config;
+    if (!configStore) return;
+    const prevAll = configStore.get().assistantWorkspaces;
+    const cleanOverrides = entry.overrides
+      ? reconcileOfflineFolderCollisions(entry.overrides)
+      : undefined;
+    const cleanRefs = entry.autoGrantRefs
+      ? cloneAutoGrantRefs(entry.autoGrantRefs)
+      : undefined;
+    const cleanEntry: AssistantWorkspacesScopedConfig = {
+      ...(entry.defaultRoot ? { defaultRoot: entry.defaultRoot } : {}),
+      ...(cleanOverrides && Object.keys(cleanOverrides).length > 0
+        ? { overrides: cleanOverrides }
+        : {}),
+      ...(entry.pendingSync ? { pendingSync: true } : {}),
+      ...(cleanRefs && Object.keys(cleanRefs).length > 0
+        ? { autoGrantRefs: cleanRefs }
+        : {}),
+    };
+    const nextScoped: Record<string, AssistantWorkspacesScopedConfig> = {
+      ...(prevAll?.scoped ?? {}),
+      [instanceId]: cleanEntry,
+    };
+    const next: AssistantWorkspacesConfig = {
+      instanceId,
+      ...(cleanEntry.defaultRoot
+        ? { defaultRoot: cleanEntry.defaultRoot }
+        : {}),
+      ...(cleanEntry.overrides ? { overrides: cleanEntry.overrides } : {}),
+      ...(cleanEntry.pendingSync ? { pendingSync: true } : {}),
+      ...(cleanEntry.autoGrantRefs
+        ? { autoGrantRefs: cleanEntry.autoGrantRefs }
+        : {}),
+      scoped: nextScoped,
+    };
+    configStore.update({ assistantWorkspaces: next });
+  }
+
   #parseDaemonSummary(
     raw: RawDaemonAssistantWorkspacesSummary,
     instanceId: string,
@@ -432,6 +815,8 @@ export class AssistantWorkspacesBridge {
     return {
       scannedAtMs: asNonNegInt(raw.scanned_at_ms) || this.#now(),
       instanceId,
+      configRevision: asNonNegInt(raw.config_revision),
+      hasPendingSync: false,
       daemonStatus: "online",
       defaultRoot,
       effectiveDefaultRoot,
@@ -446,17 +831,20 @@ export class AssistantWorkspacesBridge {
     daemonError?: string,
   ): DesktopAssistantWorkspacesSummary {
     const defaultRoot = this.#builtInDefaultRoot();
-    const saved = this.#options.config?.get().assistantWorkspaces;
-    const effectiveDefaultRoot = saved?.defaultRoot || defaultRoot;
+    const saved = this.#readScopedConfig(instanceId);
+    const scope = this.#getScope(instanceId);
+    const effectiveDefaultRoot = saved.defaultRoot || defaultRoot;
     const isCustomDefaultRoot =
-      Boolean(saved?.defaultRoot) &&
+      Boolean(saved.defaultRoot) &&
       normalizeWorkspacePath(effectiveDefaultRoot, this.#platform) !==
         normalizeWorkspacePath(defaultRoot, this.#platform);
     const pathImpl = this.#platform === "win32" ? path.win32 : path.posix;
+    const overrides = reconcileOfflineFolderCollisions(saved.overrides ?? {});
     const assistants: DesktopAssistantWorkspaceItem[] = [];
-    for (const [agentId, entry] of Object.entries(saved?.overrides ?? {})) {
+    for (const [agentId, entry] of Object.entries(overrides)) {
       if (!isValidOpaqueAgentId(agentId)) continue;
-      const folderName = entry.folderName || sanitizeOfflineFolderName(agentId);
+      const folderName =
+        entry.folderName || allocateOfflineFolderName(overrides, agentId);
       const isCustomOverride = Boolean(entry.customPath);
       const effectivePath =
         entry.customPath || pathImpl.join(effectiveDefaultRoot, folderName);
@@ -482,6 +870,8 @@ export class AssistantWorkspacesBridge {
     return {
       scannedAtMs: this.#now(),
       instanceId,
+      configRevision: scope.confirmedRevision,
+      hasPendingSync: Boolean(saved.pendingSync || scope.pendingSync),
       daemonStatus: "offline",
       ...(daemonError ? { daemonError } : {}),
       defaultRoot,
@@ -492,13 +882,12 @@ export class AssistantWorkspacesBridge {
     };
   }
 
-  #syncConfigFromSummary(summary: DesktopAssistantWorkspacesSummary): void {
-    const configStore = this.#options.config;
-    if (!configStore) return;
-    const prev = configStore.get().assistantWorkspaces;
-    const overrides: NonNullable<AssistantWorkspacesConfig["overrides"]> = {
-      ...(prev?.overrides ?? {}),
-    };
+  #syncConfigFromSummary(
+    summary: DesktopAssistantWorkspacesSummary,
+    instanceId: string,
+  ): void {
+    const prev = this.#readScopedConfig(instanceId);
+    const overrides: Record<string, AssistantWorkspaceOverrideConfig> = {};
     for (const item of summary.assistants) {
       if (!isValidOpaqueAgentId(item.agentId)) continue;
       if (item.isCustomOverride && item.customPath) {
@@ -512,39 +901,45 @@ export class AssistantWorkspacesBridge {
         };
       }
     }
-    const next: AssistantWorkspacesConfig = {
+    this.#writeScopedConfig(instanceId, {
       ...(summary.isCustomDefaultRoot
         ? { defaultRoot: summary.effectiveDefaultRoot }
         : {}),
       ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
-    };
-    configStore.update({ assistantWorkspaces: next });
+      pendingSync: false,
+      ...(prev.autoGrantRefs ? { autoGrantRefs: prev.autoGrantRefs } : {}),
+    });
   }
 
-  #persistLocalConfigPatch(patch: {
-    readonly setDefaultRoot?: string | null;
-    readonly agentId?: string;
-    readonly displayName?: string;
-    readonly setCustomPath?: string | null;
-  }): AssistantWorkspacesConfig | undefined {
-    const configStore = this.#options.config;
-    if (!configStore) return undefined;
-    const previous = configStore.get().assistantWorkspaces;
-    const overrides: Record<
-      string,
-      { readonly customPath?: string; readonly folderName?: string }
-    > = {
-      ...(previous?.overrides ?? {}),
-    };
-    let defaultRoot = previous?.defaultRoot;
+  #persistScopedPatch(
+    instanceId: string,
+    patch: {
+      readonly setDefaultRoot?: string | null;
+      readonly agentId?: string;
+      readonly displayName?: string;
+      readonly setCustomPath?: string | null;
+      readonly ownerKey?: string;
+      readonly nextAutoGrantId?: string;
+      readonly updateGrantRef?: boolean;
+      readonly pendingSync?: boolean;
+    },
+  ): {
+    readonly previous: AssistantWorkspacesScopedConfig;
+    readonly orphanedGrantIds: readonly string[];
+  } {
+    const previous = this.#readScopedConfig(instanceId);
+    const overrides: Record<string, AssistantWorkspaceOverrideConfig> =
+      reconcileOfflineFolderCollisions(previous.overrides ?? {});
+    let defaultRoot = previous.defaultRoot;
     if (patch.setDefaultRoot !== undefined) {
       defaultRoot = patch.setDefaultRoot ?? undefined;
     }
     if (patch.agentId && patch.setCustomPath !== undefined) {
-      const existing = overrides[patch.agentId];
-      const folderName =
-        existing?.folderName ??
-        sanitizeOfflineFolderName(patch.displayName ?? patch.agentId);
+      const folderName = allocateOfflineFolderName(
+        overrides,
+        patch.agentId,
+        patch.displayName,
+      );
       if (patch.setCustomPath) {
         overrides[patch.agentId] = {
           customPath: patch.setCustomPath,
@@ -554,21 +949,50 @@ export class AssistantWorkspacesBridge {
         overrides[patch.agentId] = { folderName };
       }
     }
-    const next: AssistantWorkspacesConfig = {
+
+    let autoGrantRefs = cloneAutoGrantRefs(previous.autoGrantRefs);
+    let orphanedGrantIds: readonly string[] = [];
+    if (patch.updateGrantRef && patch.ownerKey) {
+      const updated = updateOwnerGrantRef(
+        autoGrantRefs,
+        patch.ownerKey,
+        patch.nextAutoGrantId,
+      );
+      autoGrantRefs = updated.nextRefs;
+      orphanedGrantIds = updated.orphanedGrantIds;
+    }
+
+    this.#writeScopedConfig(instanceId, {
       ...(defaultRoot ? { defaultRoot } : {}),
       ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
-    };
-    configStore.update({ assistantWorkspaces: next });
-    return previous;
+      ...(patch.pendingSync !== undefined
+        ? { pendingSync: patch.pendingSync }
+        : previous.pendingSync
+          ? { pendingSync: true }
+          : {}),
+      ...(Object.keys(autoGrantRefs).length > 0 ? { autoGrantRefs } : {}),
+    });
+    return { previous, orphanedGrantIds };
+  }
+
+  async #revokeOrphanedAutoGrants(grantIds: readonly string[]): Promise<void> {
+    if (!this.#options.workspaceGrants?.revokeAutoManaged) return;
+    for (const grantId of grantIds) {
+      await this.#options.workspaceGrants
+        .revokeAutoManaged(grantId)
+        .catch(() => false);
+    }
   }
 
   async getSummary(
     _request?: DesktopAssistantWorkspacesGetSummaryRequest,
   ): Promise<DesktopAssistantWorkspacesSummary> {
-    const instanceId = await this.#computeInstanceId();
+    const reqInstanceId = await this.#computeInstanceId();
+    const scope = this.#getScope(reqInstanceId);
+    const reqGeneration = scope.generation;
     if (!this.#options.requestDaemon) {
       return this.#buildOfflineSummary(
-        instanceId,
+        reqInstanceId,
         "Local helper service is unavailable",
       );
     }
@@ -577,22 +1001,44 @@ export class AssistantWorkspacesBridge {
         "GET",
         "/v1/storage/assistant-workspaces",
       );
+      const currentInstanceId = await this.#computeInstanceId();
+      if (currentInstanceId !== reqInstanceId) {
+        // activeHome switched while GET was in flight; never cross-contaminate caches.
+        const activeScope = this.#getScope(currentInstanceId);
+        return (
+          activeScope.summary ?? this.#buildOfflineSummary(currentInstanceId)
+        );
+      }
       if (
         res.status >= 200 &&
         res.status < 300 &&
         res.body &&
         typeof res.body === "object"
       ) {
-        const parsed = this.#parseDaemonSummary(res.body, instanceId);
-        this.#syncConfigFromSummary(parsed);
+        const parsed = this.#parseDaemonSummary(res.body, reqInstanceId);
+        // Reject stale GET responses that arrived after a newer mutation or
+        // carry a lower configRevision than already confirmed for this scope.
+        if (
+          scope.generation !== reqGeneration ||
+          parsed.configRevision < scope.confirmedRevision
+        ) {
+          return scope.summary ?? parsed;
+        }
+        scope.confirmedRevision = Math.max(
+          scope.confirmedRevision,
+          parsed.configRevision,
+        );
+        scope.pendingSync = false;
+        scope.summary = parsed;
+        this.#syncConfigFromSummary(parsed, reqInstanceId);
         return parsed;
       }
       const errInfo = extractDaemonError(res.body, res.status);
-      return this.#buildOfflineSummary(instanceId, errInfo.message);
+      return this.#buildOfflineSummary(reqInstanceId, errInfo.message);
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : "Local helper service is offline";
-      return this.#buildOfflineSummary(instanceId, msg);
+      return this.#buildOfflineSummary(reqInstanceId, msg);
     }
   }
 
@@ -615,10 +1061,21 @@ export class AssistantWorkspacesBridge {
       };
     }
 
+    let grantResult: EnsureAuthorizedPathResult | undefined;
     if (this.#options.workspaceGrants) {
       try {
-        await this.#options.workspaceGrants.ensureAuthorizedPath(validatedPath);
+        grantResult = await this.#options.workspaceGrants.ensureAuthorizedPath(
+          validatedPath,
+          { managedBy: "assistant_workspaces" },
+        );
       } catch (err) {
+        if (err instanceof WorkspaceGrantReadOnlyConflictError) {
+          return {
+            ok: false,
+            code: "READ_ONLY_GRANT",
+            message: err.message,
+          };
+        }
         return {
           ok: false,
           code: "UNSAFE_PATH",
@@ -630,27 +1087,76 @@ export class AssistantWorkspacesBridge {
       }
     }
 
-    const previous = this.#persistLocalConfigPatch({
-      setDefaultRoot: validatedPath,
-    });
+    const instanceId = await this.#computeInstanceId();
+    const autoGrantId =
+      grantResult &&
+      (grantResult.created ||
+        grantResult.grant.managedBy === "assistant_workspaces")
+        ? grantResult.grant.grantId
+        : undefined;
+    const { previous, orphanedGrantIds } = this.#persistScopedPatch(
+      instanceId,
+      {
+        setDefaultRoot: validatedPath,
+        ownerKey: OWNER_DEFAULT_ROOT,
+        updateGrantRef: true,
+        ...(autoGrantId ? { nextAutoGrantId: autoGrantId } : {}),
+      },
+    );
     return this.#pushConfigUpdate(
+      instanceId,
       { set_default_root: validatedPath },
       previous,
+      orphanedGrantIds,
+      grantResult?.created ? grantResult.grant.grantId : undefined,
     );
   }
 
   async resetDefaultRoot(): Promise<DesktopAssistantWorkspaceActionResult> {
+    const instanceId = await this.#computeInstanceId();
     const defaultRoot = this.#builtInDefaultRoot();
+    let grantResult: EnsureAuthorizedPathResult | undefined;
     if (this.#options.workspaceGrants) {
       await fs
         .mkdir(defaultRoot, { recursive: true, mode: 0o755 })
         .catch(() => undefined);
-      await this.#options.workspaceGrants
-        .ensureAuthorizedPath(defaultRoot)
-        .catch(() => undefined);
+      try {
+        grantResult = await this.#options.workspaceGrants.ensureAuthorizedPath(
+          defaultRoot,
+          { managedBy: "assistant_workspaces" },
+        );
+      } catch (err) {
+        if (err instanceof WorkspaceGrantReadOnlyConflictError) {
+          return {
+            ok: false,
+            code: "READ_ONLY_GRANT",
+            message: err.message,
+          };
+        }
+      }
     }
-    const previous = this.#persistLocalConfigPatch({ setDefaultRoot: null });
-    return this.#pushConfigUpdate({ set_default_root: "" }, previous);
+    const autoGrantId =
+      grantResult &&
+      (grantResult.created ||
+        grantResult.grant.managedBy === "assistant_workspaces")
+        ? grantResult.grant.grantId
+        : undefined;
+    const { previous, orphanedGrantIds } = this.#persistScopedPatch(
+      instanceId,
+      {
+        setDefaultRoot: null,
+        ownerKey: OWNER_DEFAULT_ROOT,
+        updateGrantRef: true,
+        ...(autoGrantId ? { nextAutoGrantId: autoGrantId } : {}),
+      },
+    );
+    return this.#pushConfigUpdate(
+      instanceId,
+      { reset_default_root: true },
+      previous,
+      orphanedGrantIds,
+      grantResult?.created ? grantResult.grant.grantId : undefined,
+    );
   }
 
   async pickAndSetAssistantOverride(
@@ -681,10 +1187,21 @@ export class AssistantWorkspacesBridge {
       };
     }
 
+    let grantResult: EnsureAuthorizedPathResult | undefined;
     if (this.#options.workspaceGrants) {
       try {
-        await this.#options.workspaceGrants.ensureAuthorizedPath(validatedPath);
+        grantResult = await this.#options.workspaceGrants.ensureAuthorizedPath(
+          validatedPath,
+          { managedBy: "assistant_workspaces" },
+        );
       } catch (err) {
+        if (err instanceof WorkspaceGrantReadOnlyConflictError) {
+          return {
+            ok: false,
+            code: "READ_ONLY_GRANT",
+            message: err.message,
+          };
+        }
         return {
           ok: false,
           code: "UNSAFE_PATH",
@@ -696,18 +1213,34 @@ export class AssistantWorkspacesBridge {
       }
     }
 
-    const previous = this.#persistLocalConfigPatch({
-      agentId: request.agentId,
-      ...(request.displayName ? { displayName: request.displayName } : {}),
-      setCustomPath: validatedPath,
-    });
+    const instanceId = await this.#computeInstanceId();
+    const autoGrantId =
+      grantResult &&
+      (grantResult.created ||
+        grantResult.grant.managedBy === "assistant_workspaces")
+        ? grantResult.grant.grantId
+        : undefined;
+    const { previous, orphanedGrantIds } = this.#persistScopedPatch(
+      instanceId,
+      {
+        agentId: request.agentId,
+        ...(request.displayName ? { displayName: request.displayName } : {}),
+        setCustomPath: validatedPath,
+        ownerKey: ownerKeyForAgent(request.agentId),
+        updateGrantRef: true,
+        ...(autoGrantId ? { nextAutoGrantId: autoGrantId } : {}),
+      },
+    );
     return this.#pushConfigUpdate(
+      instanceId,
       {
         agent_id: request.agentId,
         ...(request.displayName ? { display_name: request.displayName } : {}),
         set_custom_path: validatedPath,
       },
       previous,
+      orphanedGrantIds,
+      grantResult?.created ? grantResult.grant.grantId : undefined,
     );
   }
 
@@ -721,31 +1254,64 @@ export class AssistantWorkspacesBridge {
         message: "Invalid assistant identifier",
       };
     }
-    const previous = this.#persistLocalConfigPatch({
-      agentId: request.agentId,
-      setCustomPath: null,
-    });
+    const instanceId = await this.#computeInstanceId();
+    const { previous, orphanedGrantIds } = this.#persistScopedPatch(
+      instanceId,
+      {
+        agentId: request.agentId,
+        setCustomPath: null,
+        ownerKey: ownerKeyForAgent(request.agentId),
+        updateGrantRef: true,
+      },
+    );
     return this.#pushConfigUpdate(
+      instanceId,
       {
         agent_id: request.agentId,
-        set_custom_path: "",
+        clear_custom_path: true,
       },
       previous,
+      orphanedGrantIds,
+      undefined,
     );
   }
 
   async #pushConfigUpdate(
+    instanceId: string,
     payload: Record<string, unknown>,
-    previousConfig: AssistantWorkspacesConfig | undefined,
+    previousScoped: AssistantWorkspacesScopedConfig,
+    orphanedGrantIds: readonly string[],
+    newlyCreatedGrantId: string | undefined,
   ): Promise<DesktopAssistantWorkspaceActionResult> {
-    const instanceId = await this.#computeInstanceId();
+    const scope = this.#getScope(instanceId);
+    scope.generation += 1;
+
+    const rollbackFailure = async () => {
+      this.#writeScopedConfig(instanceId, previousScoped);
+      if (newlyCreatedGrantId) {
+        const stillReferenced =
+          (previousScoped.autoGrantRefs?.[newlyCreatedGrantId]?.length ?? 0) >
+          0;
+        if (!stillReferenced) {
+          await this.#revokeOrphanedAutoGrants([newlyCreatedGrantId]);
+        }
+      }
+    };
+
     if (!this.#options.requestDaemon) {
+      scope.pendingSync = true;
+      const current = this.#readScopedConfig(instanceId);
+      this.#writeScopedConfig(instanceId, { ...current, pendingSync: true });
+      await this.#revokeOrphanedAutoGrants(orphanedGrantIds);
+      const offlineSummary = this.#buildOfflineSummary(
+        instanceId,
+        "Local helper service is offline; saved for next launch",
+      );
+      scope.summary = offlineSummary;
       return {
         ok: true,
-        summary: this.#buildOfflineSummary(
-          instanceId,
-          "Local helper service is offline; saved for next launch",
-        ),
+        syncState: "pending_sync",
+        summary: offlineSummary,
       };
     }
     try {
@@ -761,20 +1327,26 @@ export class AssistantWorkspacesBridge {
         typeof res.body === "object"
       ) {
         const parsed = this.#parseDaemonSummary(res.body, instanceId);
-        this.#syncConfigFromSummary(parsed);
-        return { ok: true, summary: parsed };
+        scope.confirmedRevision = Math.max(
+          scope.confirmedRevision,
+          parsed.configRevision,
+        );
+        scope.pendingSync = false;
+        scope.summary = parsed;
+        this.#syncConfigFromSummary(parsed, instanceId);
+        await this.#revokeOrphanedAutoGrants(orphanedGrantIds);
+        return { ok: true, syncState: "synced", summary: parsed };
       }
       const errInfo = extractDaemonError(res.body, res.status);
-      // Roll back local Desktop config on explicit Daemon 4xx validation rejection.
-      if (res.status >= 400 && res.status < 500 && this.#options.config) {
-        this.#options.config.update({ assistantWorkspaces: previousConfig });
-      }
+      await rollbackFailure();
       const mappedCode =
         errInfo.code === "invalid_agent_id"
           ? "INVALID_AGENT_ID"
           : errInfo.code === "unsafe_workspace_path"
             ? "UNSAFE_PATH"
-            : "FAILED";
+            : errInfo.code === "CONFIG_CONFLICT" || res.status === 409
+              ? "CONFIG_CONFLICT"
+              : "FAILED";
       return {
         ok: false,
         code: mappedCode,
@@ -782,15 +1354,23 @@ export class AssistantWorkspacesBridge {
       };
     } catch (err) {
       if (classifyDaemonError(err) === "offline") {
+        scope.pendingSync = true;
+        const current = this.#readScopedConfig(instanceId);
+        this.#writeScopedConfig(instanceId, { ...current, pendingSync: true });
+        await this.#revokeOrphanedAutoGrants(orphanedGrantIds);
         const msg =
           err instanceof Error
             ? err.message
             : "Local helper service is offline; saved for next launch";
+        const offlineSummary = this.#buildOfflineSummary(instanceId, msg);
+        scope.summary = offlineSummary;
         return {
           ok: true,
-          summary: this.#buildOfflineSummary(instanceId, msg),
+          syncState: "pending_sync",
+          summary: offlineSummary,
         };
       }
+      await rollbackFailure();
       return {
         ok: false,
         code: "FAILED",
@@ -830,10 +1410,42 @@ export class AssistantWorkspacesBridge {
       };
     }
 
+    if (target === "assistant_migrated") {
+      const instanceId = await this.#computeInstanceId();
+      const scope = this.#getScope(instanceId);
+      let migratedPath = scope.lastMigrationDestByAgent.get(request.agentId);
+      if (!migratedPath) {
+        const summary = await this.getSummary();
+        const found = summary.assistants.find(
+          (item) => item.agentId === request.agentId,
+        );
+        migratedPath = found?.legacy.lastMigratedTo;
+      }
+      if (!migratedPath) {
+        return {
+          ok: false,
+          code: "NOT_FOUND",
+          message: "No migrated folder found for this assistant",
+        };
+      }
+      const pathImpl = this.#platform === "win32" ? path.win32 : path.posix;
+      if (!pathImpl.basename(migratedPath).startsWith("Migrated-")) {
+        return {
+          ok: false,
+          code: "UNSAFE_PATH",
+          message: "Migrated destination folder name is invalid",
+        };
+      }
+      return this.#openVerifiedVisibleDirectory(migratedPath, false);
+    }
+
     if (target === "assistant_current") {
+      const instanceId = await this.#computeInstanceId();
+      const scope = this.#getScope(instanceId);
       let targetPath = "";
       if (this.#options.requestDaemon) {
         try {
+          scope.generation += 1;
           const ensured = await this.#options.requestDaemon(
             "PUT",
             "/v1/storage/assistant-workspaces/config",
@@ -851,9 +1463,13 @@ export class AssistantWorkspacesBridge {
             ensured.body &&
             typeof ensured.body === "object"
           ) {
-            const instanceId = await this.#computeInstanceId();
             const parsed = this.#parseDaemonSummary(ensured.body, instanceId);
-            this.#syncConfigFromSummary(parsed);
+            scope.confirmedRevision = Math.max(
+              scope.confirmedRevision,
+              parsed.configRevision,
+            );
+            scope.summary = parsed;
+            this.#syncConfigFromSummary(parsed, instanceId);
             const found = parsed.assistants.find(
               (item) => item.agentId === request.agentId,
             );
@@ -873,11 +1489,14 @@ export class AssistantWorkspacesBridge {
         if (found?.effectivePath) {
           targetPath = found.effectivePath;
         } else {
-          const pathImpl = this.#platform === "win32" ? path.win32 : path.posix;
-          targetPath = pathImpl.join(
-            summary.effectiveDefaultRoot,
-            sanitizeOfflineFolderName(request.displayName ?? request.agentId),
+          const saved = this.#readScopedConfig(instanceId);
+          const folderName = allocateOfflineFolderName(
+            saved.overrides ?? {},
+            request.agentId,
+            request.displayName,
           );
+          const pathImpl = this.#platform === "win32" ? path.win32 : path.posix;
+          targetPath = pathImpl.join(summary.effectiveDefaultRoot, folderName);
         }
       }
       return this.#openVerifiedVisibleDirectory(targetPath, true);
@@ -1054,25 +1673,32 @@ export class AssistantWorkspacesBridge {
     if (!isValidOpaqueAgentId(request.agentId)) {
       return {
         ok: false,
+        status: "failed",
         code: "INVALID_AGENT_ID",
         message: "Invalid assistant identifier",
         copiedFiles: 0,
         copiedBytes: 0,
         skippedItems: 0,
+        errorCodes: ["INVALID_AGENT_ID"],
         errors: [],
       };
     }
     if (!this.#options.requestDaemon) {
       return {
         ok: false,
+        status: "failed",
         code: "DAEMON_OFFLINE",
         message: "Local helper service is unavailable",
         copiedFiles: 0,
         copiedBytes: 0,
         skippedItems: 0,
+        errorCodes: ["DAEMON_OFFLINE"],
         errors: [],
       };
     }
+    const instanceId = await this.#computeInstanceId();
+    const scope = this.#getScope(instanceId);
+    scope.generation += 1;
     try {
       const res = await this.#options.requestDaemon(
         "POST",
@@ -1080,6 +1706,12 @@ export class AssistantWorkspacesBridge {
         {
           agent_id: request.agentId,
           ...(request.displayName ? { display_name: request.displayName } : {}),
+          ...(request.expectedConfigRevision !== undefined
+            ? { expected_config_revision: request.expectedConfigRevision }
+            : {}),
+          ...(request.expectedTargetPath
+            ? { expected_target_path: request.expectedTargetPath }
+            : {}),
         },
         { timeoutMs: 60_000 },
       );
@@ -1093,42 +1725,88 @@ export class AssistantWorkspacesBridge {
         const errors = Array.isArray(raw.errors)
           ? raw.errors.filter((e): e is string => typeof e === "string")
           : [];
+        const errorCodes = Array.isArray(raw.error_codes)
+          ? raw.error_codes.filter((e): e is string => typeof e === "string")
+          : errors;
+        const copiedFiles = asNonNegInt(raw.copied_files);
+        const copiedBytes = asNonNegInt(raw.copied_bytes);
+        const skippedItems = asNonNegInt(raw.skipped_items);
+        const destinationPath = asString(raw.destination_path);
+        const status = parseMigrationStatus(
+          raw.status,
+          copiedFiles,
+          Math.max(errors.length, errorCodes.length),
+        );
+        if (copiedFiles > 0 && destinationPath) {
+          scope.lastMigrationDestByAgent.set(request.agentId, destinationPath);
+        }
         const summary = await this.getSummary({ forceRefresh: true }).catch(
           () => undefined,
         );
+        if (status === "failed") {
+          const failureCode = mapMigrationFailureCode(errorCodes);
+          return {
+            ok: false,
+            status: "failed",
+            code: failureCode,
+            copiedFiles,
+            copiedBytes,
+            skippedItems,
+            errorCodes,
+            errors,
+            ...(summary ? { summary } : {}),
+          };
+        }
         return {
           ok: true,
-          ...(asString(raw.destination_path)
-            ? { destinationPath: asString(raw.destination_path) }
-            : {}),
-          copiedFiles: asNonNegInt(raw.copied_files),
-          copiedBytes: asNonNegInt(raw.copied_bytes),
-          skippedItems: asNonNegInt(raw.skipped_items),
+          status,
+          ...(destinationPath ? { destinationPath } : {}),
+          copiedFiles,
+          copiedBytes,
+          skippedItems,
+          errorCodes,
           errors,
           ...(summary ? { summary } : {}),
         };
       }
       const errInfo = extractDaemonError(res.body, res.status);
+      if (errInfo.code === "CONFIG_CONFLICT") {
+        return {
+          ok: false,
+          status: "failed",
+          code: "CONFIG_CONFLICT",
+          message: errInfo.message,
+          copiedFiles: 0,
+          copiedBytes: 0,
+          skippedItems: 0,
+          errorCodes: ["CONFIG_CONFLICT"],
+          errors: ["CONFIG_CONFLICT"],
+        };
+      }
       if (res.status === 409 || errInfo.code === "ASSISTANT_ACTIVE") {
         return {
           ok: false,
+          status: "failed",
           code: "ASSISTANT_ACTIVE",
           message: errInfo.message,
           copiedFiles: 0,
           copiedBytes: 0,
           skippedItems: 0,
-          errors: [errInfo.message],
+          errorCodes: ["ASSISTANT_ACTIVE"],
+          errors: ["ASSISTANT_ACTIVE"],
         };
       }
       if (res.status >= 500) {
         return {
           ok: false,
+          status: "failed",
           code: "OUTCOME_UNKNOWN",
           message: errInfo.message,
           copiedFiles: 0,
           copiedBytes: 0,
           skippedItems: 0,
-          errors: [errInfo.message],
+          errorCodes: ["OUTCOME_UNKNOWN"],
+          errors: ["OUTCOME_UNKNOWN"],
         };
       }
       const mappedCode =
@@ -1139,25 +1817,30 @@ export class AssistantWorkspacesBridge {
             : "FAILED";
       return {
         ok: false,
+        status: "failed",
         code: mappedCode,
         message: errInfo.message,
         copiedFiles: 0,
         copiedBytes: 0,
         skippedItems: 0,
-        errors: [errInfo.message],
+        errorCodes: [mappedCode],
+        errors: [mappedCode],
       };
     } catch (err) {
       const kind = classifyDaemonError(err);
+      const code = kind === "offline" ? "DAEMON_OFFLINE" : "OUTCOME_UNKNOWN";
       const message =
         err instanceof Error ? err.message : "Migration request failed";
       return {
         ok: false,
-        code: kind === "offline" ? "DAEMON_OFFLINE" : "OUTCOME_UNKNOWN",
+        status: "failed",
+        code,
         message,
         copiedFiles: 0,
         copiedBytes: 0,
         skippedItems: 0,
-        errors: [message],
+        errorCodes: [code],
+        errors: [code],
       };
     }
   }

@@ -4,7 +4,7 @@ import {
   FolderOpenIcon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -17,12 +17,14 @@ import {
   assistantWorkspacesQueryKey,
   formatFriendlyHomePath,
   getDesktopAssistantWorkspacesApi,
+  resolveAssistantWorkspaceErrorMessage,
   type WebDesktopAssistantWorkspacesApi,
 } from "./storage-manager-client";
 import { storageManagerMessages as m } from "./storage-manager.messages";
 
 export interface AssistantFileLocationRowProps {
-  readonly agentId: string;
+  /** Authoritative runtime `agent_management_id` (NEVER `actor.id`). */
+  readonly agentId: string | undefined;
   readonly desktopClient?: WebDesktopAssistantWorkspacesApi | null;
   readonly displayName: string;
   readonly tenantId: string;
@@ -30,8 +32,8 @@ export interface AssistantFileLocationRowProps {
 
 /**
  * Lightweight collapsible "File location" row mounted inside
- * `EditAgentRuntimeDialog`. Automatically hidden in pure Web mode where
- * Desktop folder management IPC is absent.
+ * `EditAgentRuntimeDialog`. Automatically hidden in pure Web mode or when
+ * `agent_management_id` is absent.
  */
 export function AssistantFileLocationRow({
   agentId,
@@ -44,6 +46,8 @@ export function AssistantFileLocationRow({
   const interfaceMode = useInterfaceMode();
   const isExpert = interfaceMode ? !interfaceMode.simple : false;
 
+  const trimmedAgentId = agentId?.trim() ?? "";
+
   const api =
     desktopClient === undefined
       ? getDesktopAssistantWorkspacesApi()
@@ -51,39 +55,74 @@ export function AssistantFileLocationRow({
 
   const [expanded, setExpanded] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [localPendingSync, setLocalPendingSync] = useState(false);
+
+  const scopeRef = useRef({ tenantId, agentId: trimmedAgentId });
+  const requestGenRef = useRef(0);
+  useEffect(() => {
+    scopeRef.current = { tenantId, agentId: trimmedAgentId };
+    requestGenRef.current += 1;
+    setLocalPendingSync(false);
+  }, [tenantId, trimmedAgentId]);
 
   const summaryQuery = useQuery({
-    enabled: Boolean(api),
+    enabled: Boolean(api && trimmedAgentId),
     queryFn: () => api!.getSummary(),
     queryKey: assistantWorkspacesQueryKey(tenantId),
     staleTime: 30_000,
   });
 
-  if (!api) return null;
+  if (!api || !trimmedAgentId) return null;
 
   const summary = summaryQuery.data;
-  const item = summary?.assistants.find((entry) => entry.agentId === agentId);
+  const item = summary?.assistants.find(
+    (entry) => entry.agentId === trimmedAgentId,
+  );
   const isCustom = item?.isCustomOverride === true;
+  const isPendingSync = localPendingSync || summary?.hasPendingSync === true;
   const rawPath =
     item?.effectivePath ??
     (summary?.effectiveDefaultRoot
-      ? `${summary.effectiveDefaultRoot.replace(/[\\/]+$/u, "")}/${displayName.trim() || agentId}`
-      : `~/LingerX/Assistants/${displayName.trim() || agentId}`);
+      ? `${summary.effectiveDefaultRoot.replace(/[\\/]+$/u, "")}/${displayName.trim() || trimmedAgentId}`
+      : `~/LingerX/Assistants/${displayName.trim() || trimmedAgentId}`);
   const displayPath = isExpert ? rawPath : formatFriendlyHomePath(rawPath);
 
   async function handleOpen() {
-    if (!api || busyAction) return;
+    if (!api || !trimmedAgentId || busyAction) return;
+    const reqTenant = tenantId;
+    const reqAgent = trimmedAgentId;
+    const reqGen = ++requestGenRef.current;
     setBusyAction("open");
     try {
       const res = await api.openFolder({
         target: "assistant_current",
-        agentId,
+        agentId: reqAgent,
         displayName,
       });
+      if (
+        scopeRef.current.tenantId !== reqTenant ||
+        scopeRef.current.agentId !== reqAgent ||
+        requestGenRef.current !== reqGen
+      ) {
+        return;
+      }
       if (!res.ok) {
         showToast({
           message: t(m.localEntryOpenFailed, {
-            reason: res.message ?? res.code ?? "unknown",
+            reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
+          }),
+          tone: "danger",
+        });
+      }
+    } catch {
+      if (
+        scopeRef.current.tenantId === reqTenant &&
+        scopeRef.current.agentId === reqAgent &&
+        requestGenRef.current === reqGen
+      ) {
+        showToast({
+          message: t(m.localEntryOpenFailed, {
+            reason: resolveAssistantWorkspaceErrorMessage("OPEN_FAILED", t),
           }),
           tone: "danger",
         });
@@ -94,18 +133,28 @@ export function AssistantFileLocationRow({
   }
 
   async function handleChangeLocation() {
-    if (!api || busyAction) return;
+    if (!api || !trimmedAgentId || busyAction) return;
+    const reqTenant = tenantId;
+    const reqAgent = trimmedAgentId;
+    const reqGen = ++requestGenRef.current;
     setBusyAction("pick");
     try {
       const res = await api.pickAndSetAssistantOverride({
-        agentId,
+        agentId: reqAgent,
         displayName,
       });
+      if (
+        scopeRef.current.tenantId !== reqTenant ||
+        scopeRef.current.agentId !== reqAgent ||
+        requestGenRef.current !== reqGen
+      ) {
+        return;
+      }
       if (res.canceled || res.code === "CANCELLED") return;
       if (!res.ok) {
         showToast({
           message: t(m.assistantActionErrorToast, {
-            reason: res.message ?? res.code ?? "unknown",
+            reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
           }),
           tone: "danger",
         });
@@ -113,32 +162,65 @@ export function AssistantFileLocationRow({
       }
       if (res.summary) {
         queryClient.setQueryData(
-          assistantWorkspacesQueryKey(tenantId),
+          assistantWorkspacesQueryKey(reqTenant),
           res.summary,
         );
       } else {
         await queryClient.invalidateQueries({
-          queryKey: assistantWorkspacesQueryKey(tenantId),
+          queryKey: assistantWorkspacesQueryKey(reqTenant),
         });
       }
+      const pending =
+        res.syncState === "pending_sync" ||
+        res.summary?.hasPendingSync === true ||
+        res.summary?.daemonStatus === "offline";
+      setLocalPendingSync(pending);
       showToast({
-        message: t(m.assistantOverrideUpdatedToast, { name: displayName }),
-        tone: "success",
+        message: t(
+          pending
+            ? m.assistantOverrideSavedPendingToast
+            : m.assistantOverrideUpdatedToast,
+          { name: displayName },
+        ),
+        tone: pending ? "neutral" : "success",
       });
+    } catch {
+      if (
+        scopeRef.current.tenantId === reqTenant &&
+        scopeRef.current.agentId === reqAgent &&
+        requestGenRef.current === reqGen
+      ) {
+        showToast({
+          message: t(m.assistantActionErrorToast, {
+            reason: resolveAssistantWorkspaceErrorMessage(undefined, t),
+          }),
+          tone: "danger",
+        });
+      }
     } finally {
       setBusyAction(null);
     }
   }
 
   async function handleResetLocation() {
-    if (!api || busyAction) return;
+    if (!api || !trimmedAgentId || busyAction) return;
+    const reqTenant = tenantId;
+    const reqAgent = trimmedAgentId;
+    const reqGen = ++requestGenRef.current;
     setBusyAction("reset");
     try {
-      const res = await api.clearAssistantOverride({ agentId });
+      const res = await api.clearAssistantOverride({ agentId: reqAgent });
+      if (
+        scopeRef.current.tenantId !== reqTenant ||
+        scopeRef.current.agentId !== reqAgent ||
+        requestGenRef.current !== reqGen
+      ) {
+        return;
+      }
       if (!res.ok) {
         showToast({
           message: t(m.assistantActionErrorToast, {
-            reason: res.message ?? res.code ?? "unknown",
+            reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
           }),
           tone: "danger",
         });
@@ -146,18 +228,41 @@ export function AssistantFileLocationRow({
       }
       if (res.summary) {
         queryClient.setQueryData(
-          assistantWorkspacesQueryKey(tenantId),
+          assistantWorkspacesQueryKey(reqTenant),
           res.summary,
         );
       } else {
         await queryClient.invalidateQueries({
-          queryKey: assistantWorkspacesQueryKey(tenantId),
+          queryKey: assistantWorkspacesQueryKey(reqTenant),
         });
       }
+      const pending =
+        res.syncState === "pending_sync" ||
+        res.summary?.hasPendingSync === true ||
+        res.summary?.daemonStatus === "offline";
+      setLocalPendingSync(pending);
       showToast({
-        message: t(m.assistantOverrideResetToast, { name: displayName }),
-        tone: "success",
+        message: t(
+          pending
+            ? m.assistantOverrideResetPendingToast
+            : m.assistantOverrideResetToast,
+          { name: displayName },
+        ),
+        tone: pending ? "neutral" : "success",
       });
+    } catch {
+      if (
+        scopeRef.current.tenantId === reqTenant &&
+        scopeRef.current.agentId === reqAgent &&
+        requestGenRef.current === reqGen
+      ) {
+        showToast({
+          message: t(m.assistantActionErrorToast, {
+            reason: resolveAssistantWorkspaceErrorMessage(undefined, t),
+          }),
+          tone: "danger",
+        });
+      }
     } finally {
       setBusyAction(null);
     }
@@ -194,6 +299,14 @@ export function AssistantFileLocationRow({
                   : m.assistantDialogDefaultLocation,
               )}
             </span>
+            {isPendingSync ? (
+              <span
+                className="shrink-0 rounded-full bg-[var(--app-status-warning-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--app-status-warning-text)]"
+                data-testid="assistant-dialog-pending-sync-badge"
+              >
+                {t(m.assistantPendingSyncBadge)}
+              </span>
+            ) : null}
           </span>
           <Icon
             className="shrink-0 text-muted-foreground"

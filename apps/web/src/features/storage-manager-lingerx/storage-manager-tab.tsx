@@ -21,6 +21,7 @@ import { cn } from "@/lib/cn";
 
 import {
   StorageAssistantFoldersPanel,
+  type AssistantMigrationConfirmPayload,
   type AssistantMigrationReceipt,
 } from "./storage-assistant-folders-panel";
 import {
@@ -40,6 +41,7 @@ import {
   getDesktopStorageManagerApi,
   isIndeterminatePurgeError,
   isTrashSnapshotConflict,
+  resolveAssistantWorkspaceErrorMessage,
   shouldAcceptDesktopSummaryForCache,
   unwrapTrashPurgeCall,
   type AllowedAssistantWorkspaceOpenTarget,
@@ -167,6 +169,8 @@ export function StorageManagerTab({
   // cleanup) or from an old activeHome never overwrite fresher views.
   const forceNextDesktopRefreshRef = useRef(false);
   const desktopEpochRef = useRef(0);
+  const activeTenantIdRef = useRef(tenantId);
+  const assistantOpGenRef = useRef(0);
   const latestDesktopWatermarkRef = useRef<{
     readonly epoch: number;
     readonly tenantId: string;
@@ -187,6 +191,10 @@ export function StorageManagerTab({
   }
 
   useEffect(() => {
+    if (activeTenantIdRef.current !== tenantId) {
+      activeTenantIdRef.current = tenantId;
+      assistantOpGenRef.current += 1;
+    }
     if (latestDesktopWatermarkRef.current.tenantId !== tenantId) {
       desktopEpochRef.current += 1;
       latestDesktopWatermarkRef.current = {
@@ -789,13 +797,24 @@ export function StorageManagerTab({
   const handleOpenFolder = useCallback(
     async (target: AllowedStorageFolderTarget) => {
       if (!resolvedDesktopApi) return;
+      const reqTenantId = tenantId;
       setOpeningTarget(target);
       try {
         const res = await resolvedDesktopApi.openFolder({ target });
+        if (activeTenantIdRef.current !== reqTenantId) return;
         if (!res.ok) {
           showToast({
             message: t(m.localEntryOpenFailed, {
-              reason: res.message ?? res.code ?? "unknown",
+              reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
+            }),
+            tone: "danger",
+          });
+        }
+      } catch {
+        if (activeTenantIdRef.current === reqTenantId) {
+          showToast({
+            message: t(m.localEntryOpenFailed, {
+              reason: resolveAssistantWorkspaceErrorMessage("OPEN_FAILED", t),
             }),
             tone: "danger",
           });
@@ -804,19 +823,27 @@ export function StorageManagerTab({
         setOpeningTarget(null);
       }
     },
-    [resolvedDesktopApi, t],
+    [resolvedDesktopApi, t, tenantId],
   );
 
   const handlePickDefaultAssistantRoot = useCallback(async () => {
     if (!resolvedAssistantWorkspacesApi) return;
+    const reqTenantId = tenantId;
+    const reqGen = ++assistantOpGenRef.current;
     setAssistantBusyAction("default:pick");
     try {
       const res = await resolvedAssistantWorkspacesApi.pickAndSetDefaultRoot();
+      if (
+        activeTenantIdRef.current !== reqTenantId ||
+        assistantOpGenRef.current !== reqGen
+      ) {
+        return;
+      }
       if (res.canceled || res.code === "CANCELLED") return;
       if (!res.ok) {
         showToast({
           message: t(m.assistantActionErrorToast, {
-            reason: res.message ?? res.code ?? "unknown",
+            reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
           }),
           tone: "danger",
         });
@@ -824,16 +851,36 @@ export function StorageManagerTab({
       }
       if (res.summary) {
         queryClient.setQueryData(
-          assistantWorkspacesQueryKey(tenantId),
+          assistantWorkspacesQueryKey(reqTenantId),
           res.summary,
         );
       } else {
         await assistantWorkspacesQuery.refetch();
       }
+      const pending =
+        res.syncState === "pending_sync" ||
+        res.summary?.hasPendingSync === true ||
+        res.summary?.daemonStatus === "offline";
       showToast({
-        message: t(m.assistantDefaultUpdatedToast),
-        tone: "success",
+        message: t(
+          pending
+            ? m.assistantDefaultSavedPendingToast
+            : m.assistantDefaultUpdatedToast,
+        ),
+        tone: pending ? "neutral" : "success",
       });
+    } catch {
+      if (
+        activeTenantIdRef.current === reqTenantId &&
+        assistantOpGenRef.current === reqGen
+      ) {
+        showToast({
+          message: t(m.assistantActionErrorToast, {
+            reason: resolveAssistantWorkspaceErrorMessage(undefined, t),
+          }),
+          tone: "danger",
+        });
+      }
     } finally {
       setAssistantBusyAction(null);
     }
@@ -847,13 +894,21 @@ export function StorageManagerTab({
 
   const handleResetDefaultAssistantRoot = useCallback(async () => {
     if (!resolvedAssistantWorkspacesApi) return;
+    const reqTenantId = tenantId;
+    const reqGen = ++assistantOpGenRef.current;
     setAssistantBusyAction("default:reset");
     try {
       const res = await resolvedAssistantWorkspacesApi.resetDefaultRoot();
+      if (
+        activeTenantIdRef.current !== reqTenantId ||
+        assistantOpGenRef.current !== reqGen
+      ) {
+        return;
+      }
       if (!res.ok) {
         showToast({
           message: t(m.assistantActionErrorToast, {
-            reason: res.message ?? res.code ?? "unknown",
+            reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
           }),
           tone: "danger",
         });
@@ -861,16 +916,36 @@ export function StorageManagerTab({
       }
       if (res.summary) {
         queryClient.setQueryData(
-          assistantWorkspacesQueryKey(tenantId),
+          assistantWorkspacesQueryKey(reqTenantId),
           res.summary,
         );
       } else {
         await assistantWorkspacesQuery.refetch();
       }
+      const pending =
+        res.syncState === "pending_sync" ||
+        res.summary?.hasPendingSync === true ||
+        res.summary?.daemonStatus === "offline";
       showToast({
-        message: t(m.assistantDefaultResetToast),
-        tone: "success",
+        message: t(
+          pending
+            ? m.assistantDefaultResetPendingToast
+            : m.assistantDefaultResetToast,
+        ),
+        tone: pending ? "neutral" : "success",
       });
+    } catch {
+      if (
+        activeTenantIdRef.current === reqTenantId &&
+        assistantOpGenRef.current === reqGen
+      ) {
+        showToast({
+          message: t(m.assistantActionErrorToast, {
+            reason: resolveAssistantWorkspaceErrorMessage(undefined, t),
+          }),
+          tone: "danger",
+        });
+      }
     } finally {
       setAssistantBusyAction(null);
     }
@@ -885,6 +960,8 @@ export function StorageManagerTab({
   const handlePickAssistantOverride = useCallback(
     async (agentId: string, displayName: string) => {
       if (!resolvedAssistantWorkspacesApi) return;
+      const reqTenantId = tenantId;
+      const reqGen = ++assistantOpGenRef.current;
       setAssistantBusyAction(`override:pick:${agentId}`);
       try {
         const res =
@@ -892,11 +969,17 @@ export function StorageManagerTab({
             agentId,
             displayName,
           });
+        if (
+          activeTenantIdRef.current !== reqTenantId ||
+          assistantOpGenRef.current !== reqGen
+        ) {
+          return;
+        }
         if (res.canceled || res.code === "CANCELLED") return;
         if (!res.ok) {
           showToast({
             message: t(m.assistantActionErrorToast, {
-              reason: res.message ?? res.code ?? "unknown",
+              reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
             }),
             tone: "danger",
           });
@@ -904,16 +987,37 @@ export function StorageManagerTab({
         }
         if (res.summary) {
           queryClient.setQueryData(
-            assistantWorkspacesQueryKey(tenantId),
+            assistantWorkspacesQueryKey(reqTenantId),
             res.summary,
           );
         } else {
           await assistantWorkspacesQuery.refetch();
         }
+        const pending =
+          res.syncState === "pending_sync" ||
+          res.summary?.hasPendingSync === true ||
+          res.summary?.daemonStatus === "offline";
         showToast({
-          message: t(m.assistantOverrideUpdatedToast, { name: displayName }),
-          tone: "success",
+          message: t(
+            pending
+              ? m.assistantOverrideSavedPendingToast
+              : m.assistantOverrideUpdatedToast,
+            { name: displayName },
+          ),
+          tone: pending ? "neutral" : "success",
         });
+      } catch {
+        if (
+          activeTenantIdRef.current === reqTenantId &&
+          assistantOpGenRef.current === reqGen
+        ) {
+          showToast({
+            message: t(m.assistantActionErrorToast, {
+              reason: resolveAssistantWorkspaceErrorMessage(undefined, t),
+            }),
+            tone: "danger",
+          });
+        }
       } finally {
         setAssistantBusyAction(null);
       }
@@ -930,15 +1034,23 @@ export function StorageManagerTab({
   const handleClearAssistantOverride = useCallback(
     async (agentId: string, displayName: string) => {
       if (!resolvedAssistantWorkspacesApi) return;
+      const reqTenantId = tenantId;
+      const reqGen = ++assistantOpGenRef.current;
       setAssistantBusyAction(`override:clear:${agentId}`);
       try {
         const res = await resolvedAssistantWorkspacesApi.clearAssistantOverride(
           { agentId },
         );
+        if (
+          activeTenantIdRef.current !== reqTenantId ||
+          assistantOpGenRef.current !== reqGen
+        ) {
+          return;
+        }
         if (!res.ok) {
           showToast({
             message: t(m.assistantActionErrorToast, {
-              reason: res.message ?? res.code ?? "unknown",
+              reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
             }),
             tone: "danger",
           });
@@ -946,16 +1058,37 @@ export function StorageManagerTab({
         }
         if (res.summary) {
           queryClient.setQueryData(
-            assistantWorkspacesQueryKey(tenantId),
+            assistantWorkspacesQueryKey(reqTenantId),
             res.summary,
           );
         } else {
           await assistantWorkspacesQuery.refetch();
         }
+        const pending =
+          res.syncState === "pending_sync" ||
+          res.summary?.hasPendingSync === true ||
+          res.summary?.daemonStatus === "offline";
         showToast({
-          message: t(m.assistantOverrideResetToast, { name: displayName }),
-          tone: "success",
+          message: t(
+            pending
+              ? m.assistantOverrideResetPendingToast
+              : m.assistantOverrideResetToast,
+            { name: displayName },
+          ),
+          tone: pending ? "neutral" : "success",
         });
+      } catch {
+        if (
+          activeTenantIdRef.current === reqTenantId &&
+          assistantOpGenRef.current === reqGen
+        ) {
+          showToast({
+            message: t(m.assistantActionErrorToast, {
+              reason: resolveAssistantWorkspaceErrorMessage(undefined, t),
+            }),
+            tone: "danger",
+          });
+        }
       } finally {
         setAssistantBusyAction(null);
       }
@@ -976,6 +1109,7 @@ export function StorageManagerTab({
       displayName?: string,
     ) => {
       if (!resolvedAssistantWorkspacesApi) return;
+      const reqTenantId = tenantId;
       const key = agentId ? `open:${target}:${agentId}` : `open:${target}`;
       setAssistantBusyAction(key);
       try {
@@ -984,10 +1118,20 @@ export function StorageManagerTab({
           ...(agentId ? { agentId } : {}),
           ...(displayName ? { displayName } : {}),
         });
+        if (activeTenantIdRef.current !== reqTenantId) return;
         if (!res.ok) {
           showToast({
             message: t(m.localEntryOpenFailed, {
-              reason: res.message ?? res.code ?? "unknown",
+              reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
+            }),
+            tone: "danger",
+          });
+        }
+      } catch {
+        if (activeTenantIdRef.current === reqTenantId) {
+          showToast({
+            message: t(m.localEntryOpenFailed, {
+              reason: resolveAssistantWorkspaceErrorMessage("OPEN_FAILED", t),
             }),
             tone: "danger",
           });
@@ -996,24 +1140,48 @@ export function StorageManagerTab({
         setAssistantBusyAction(null);
       }
     },
-    [resolvedAssistantWorkspacesApi, t],
+    [resolvedAssistantWorkspacesApi, t, tenantId],
   );
 
   const handleMigrateAssistantLegacy = useCallback(
-    async (agentId: string, displayName: string) => {
+    async (payload: AssistantMigrationConfirmPayload) => {
       if (!resolvedAssistantWorkspacesApi) return;
+      const {
+        agentId,
+        displayName,
+        expectedConfigRevision,
+        expectedTargetPath,
+      } = payload;
+      const reqTenantId = tenantId;
+      const reqGen = ++assistantOpGenRef.current;
       setAssistantBusyAction(`migrate:${agentId}`);
       try {
         const res = await resolvedAssistantWorkspacesApi.migrateLegacyOutputs({
           agentId,
           displayName,
+          ...(expectedConfigRevision !== undefined
+            ? { expectedConfigRevision }
+            : {}),
+          ...(expectedTargetPath ? { expectedTargetPath } : {}),
         });
+        if (
+          activeTenantIdRef.current !== reqTenantId ||
+          assistantOpGenRef.current !== reqGen
+        ) {
+          return;
+        }
         if (!res.ok) {
           if (res.code === "ASSISTANT_ACTIVE") {
             showToast({
               message: t(m.assistantMigrateActiveError, { name: displayName }),
               tone: "danger",
             });
+          } else if (res.code === "CONFIG_CONFLICT") {
+            showToast({
+              message: t(m.assistantMigrateConflictError),
+              tone: "danger",
+            });
+            await assistantWorkspacesQuery.refetch();
           } else if (res.code === "DAEMON_OFFLINE") {
             showToast({
               message: t(m.assistantMigrateOfflineError),
@@ -1022,7 +1190,7 @@ export function StorageManagerTab({
           } else {
             showToast({
               message: t(m.assistantMigrateFailedError, {
-                reason: res.message ?? res.code ?? "unknown",
+                reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
               }),
               tone: "danger",
             });
@@ -1031,23 +1199,43 @@ export function StorageManagerTab({
         }
         if (res.summary) {
           queryClient.setQueryData(
-            assistantWorkspacesQueryKey(tenantId),
+            assistantWorkspacesQueryKey(reqTenantId),
             res.summary,
           );
         } else {
           await assistantWorkspacesQuery.refetch();
         }
+        if (
+          activeTenantIdRef.current !== reqTenantId ||
+          assistantOpGenRef.current !== reqGen
+        ) {
+          return;
+        }
         setMigrationReceipt({
           agentId,
           agentName: displayName,
+          ...(res.status ? { status: res.status } : {}),
           ...(res.destinationPath
             ? { destinationPath: res.destinationPath }
             : {}),
           copiedFiles: res.copiedFiles,
           copiedBytes: res.copiedBytes,
           skippedItems: res.skippedItems,
+          errorCodes: res.errorCodes ?? res.errors,
           errors: res.errors,
         });
+      } catch {
+        if (
+          activeTenantIdRef.current === reqTenantId &&
+          assistantOpGenRef.current === reqGen
+        ) {
+          showToast({
+            message: t(m.assistantMigrateFailedError, {
+              reason: resolveAssistantWorkspaceErrorMessage(undefined, t),
+            }),
+            tone: "danger",
+          });
+        }
       } finally {
         setAssistantBusyAction(null);
       }
@@ -1237,6 +1425,7 @@ export function StorageManagerTab({
           onResetDefaultRoot={() => void handleResetDefaultAssistantRoot()}
           onRetry={() => void assistantWorkspacesQuery.refetch()}
           summary={assistantWorkspacesQuery.data}
+          tenantId={tenantId}
         />
       ) : activeSection === "large-files" ? (
         <StorageLargeFilesPanel

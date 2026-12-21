@@ -11,8 +11,10 @@ import {
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { clearToasts } from "@/components/ui/toast-store";
+import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
+import { EditAgentRuntimeDialog } from "@/features/rooms/members/edit-agent-runtime-dialog";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhStorageShard from "@/i18n/locales/lingerx/storage-manager.zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -68,6 +70,8 @@ function makeAssistantWorkspacesSummary(
   return {
     scannedAtMs: Date.now(),
     instanceId: "inst-aw-test",
+    configRevision: 4,
+    hasPendingSync: false,
     daemonStatus: "online",
     defaultRoot: "/Users/alice/LingerX/Assistants",
     effectiveDefaultRoot: "/Users/alice/LingerX/Assistants",
@@ -367,6 +371,8 @@ describe("StorageAssistantFoldersPanel (Phase 3)", () => {
     expect(awClient.migrateLegacyOutputs).toHaveBeenCalledWith({
       agentId: "actor-codex",
       displayName: "Codex",
+      expectedConfigRevision: 4,
+      expectedTargetPath: "/Users/alice/LingerX/Assistants/Codex",
     });
 
     fireEvent.click(
@@ -374,7 +380,7 @@ describe("StorageAssistantFoldersPanel (Phase 3)", () => {
     );
     await waitFor(() =>
       expect(awClient.openFolder).toHaveBeenCalledWith({
-        target: "assistant_current",
+        target: "assistant_migrated",
         agentId: "actor-codex",
         displayName: "Codex",
       }),
@@ -446,6 +452,342 @@ describe("StorageAssistantFoldersPanel (Phase 3)", () => {
       /\b(?:git|worktree|project|grant|daemon|context-views|cwd|symlink)\b/i,
     );
   });
+
+  it("uses agent_management_id (never actor.id) across folder list actions and omits actions when agent_management_id is missing (P1-1)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/storage/summary", () => ({
+      active_documents_count: 0,
+      active_logical_bytes: 0,
+      active_unique_bytes: 0,
+      owned: { documents_count: 0, logical_bytes: 0, unique_bytes: 0 },
+      shared: { documents_count: 0, logical_bytes: 0, unique_bytes: 0 },
+      trash_documents_count: 0,
+      trash_reclaimable_bytes: 0,
+      trash_logical_bytes: 0,
+      trash_snapshot_token: "snap-1",
+      top_large_documents: [],
+      by_owner: [],
+      database_size_bytes: 0,
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      tenant_id: TENANT_ID,
+      items: [
+        {
+          actor: {
+            id: "actor-chat-only-999",
+            tenant_id: TENANT_ID,
+            actor_type: "agent",
+            display_name: "Researcher",
+          },
+          agent_management_id: "mgmt-runtime-42",
+          agent_type: "custom",
+          description: "",
+          configuration_revision: 1,
+          instructions: "",
+          runtime: {
+            kind: "local_computer",
+            computer_id: "comp-1",
+            local_runtime_type: "pi",
+            model: "m1",
+          },
+          skill_bindings: [],
+          created_by: {
+            id: "u1",
+            tenant_id: TENANT_ID,
+            actor_type: "human",
+            display_name: "Alice",
+          },
+          created_at: "2026-12-20T00:00:00Z",
+          updated_at: "2026-12-20T00:00:00Z",
+          visibility_scope: "private",
+        },
+        {
+          actor: {
+            id: "actor-no-mgmt-id",
+            tenant_id: TENANT_ID,
+            actor_type: "agent",
+            display_name: "Legacy Unmanaged",
+          },
+          agent_management_id: "",
+          agent_type: "custom",
+          description: "",
+          configuration_revision: 1,
+          instructions: "",
+          runtime: {
+            kind: "local_computer",
+            computer_id: "comp-1",
+            local_runtime_type: "pi",
+            model: "m1",
+          },
+          skill_bindings: [],
+          created_by: {
+            id: "u1",
+            tenant_id: TENANT_ID,
+            actor_type: "human",
+            display_name: "Alice",
+          },
+          created_at: "2026-12-20T00:00:00Z",
+          updated_at: "2026-12-20T00:00:00Z",
+          visibility_scope: "private",
+        },
+      ],
+      page: { has_more: false },
+    }));
+
+    const awClient = makeAssistantWorkspacesClient(
+      makeAssistantWorkspacesSummary({
+        configRevision: 7,
+        assistants: [
+          {
+            agentId: "mgmt-runtime-42",
+            displayName: "Researcher",
+            folderName: "Researcher",
+            effectivePath: "/Users/alice/LingerX/Assistants/Researcher",
+            isCustomOverride: false,
+            exists: true,
+            bytes: 4 * MB,
+            entryCount: 3,
+            incomplete: false,
+            activeTask: false,
+            legacy: {
+              hasLegacyOutputs: true,
+              bytes: 2 * MB,
+              fileCount: 2,
+              incomplete: false,
+              legacyPath: "/state/context-views/c1/workspace/playground",
+            },
+          },
+        ],
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <StorageManagerTab
+              assistantWorkspacesClient={awClient}
+              desktopClient={makeStorageClient()}
+              initialView="simple"
+              tenantId={TENANT_ID}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(
+      await screen.findByTestId("storage-subtab-assistant-folders"),
+    );
+
+    // Managed row must be keyed by agent_management_id, NOT actor.id!
+    const managedRow = await screen.findByTestId(
+      "assistant-folder-row-mgmt-runtime-42",
+    );
+    expect(
+      screen.queryByTestId("assistant-folder-row-actor-chat-only-999"),
+    ).toBeNull();
+    fireEvent.click(
+      within(managedRow).getByRole("button", { name: "Custom location" }),
+    );
+    await waitFor(() =>
+      expect(awClient.pickAndSetAssistantOverride).toHaveBeenCalledWith({
+        agentId: "mgmt-runtime-42",
+        displayName: "Researcher",
+      }),
+    );
+
+    // Unmanaged row lacking agent_management_id must NOT expose mutation buttons or pass actor.id.
+    const unmanagedRow = await screen.findByTestId(
+      "assistant-folder-row-unmanaged:actor-no-mgmt-id",
+    );
+    expect(
+      within(unmanagedRow).queryByRole("button", { name: "Custom location" }),
+    ).toBeNull();
+    expect(
+      within(unmanagedRow).queryByRole("button", { name: "Open folder" }),
+    ).toBeNull();
+  });
+
+  it("handles frozen migration CONFIG_CONFLICT, drops cross-tenant stale migration receipts, catches IPC rejections, and localizes error codes without raw English text (P1-10, P1-12, P2-4)", async () => {
+    // 1. Partial receipt with errorCodes renders localized copy (EN & ZH), never raw English message.
+    await setLanguage("zh-CN");
+    const awClient = makeAssistantWorkspacesClient(
+      makeAssistantWorkspacesSummary({
+        configRevision: 9,
+      }),
+    );
+    (
+      awClient.migrateLegacyOutputs as ReturnType<typeof vi.fn>
+    ).mockResolvedValueOnce({
+      ok: true,
+      status: "partial",
+      destinationPath:
+        "/Users/alice/LingerX/Assistants/Codex/Migrated-20261222-040000",
+      copiedFiles: 2,
+      copiedBytes: 512,
+      skippedItems: 1,
+      errorCodes: ["PERMISSION_DENIED"],
+      errors: ["RAW_ENGLISH_SHOULD_NEVER_RENDER"],
+      summary: makeAssistantWorkspacesSummary({ configRevision: 10 }),
+    });
+
+    const { rerender } = renderStorageTab({
+      assistantClient: awClient,
+      desktopClient: makeStorageClient(),
+      initialView: "simple",
+    });
+
+    fireEvent.click(
+      await screen.findByTestId("storage-subtab-assistant-folders"),
+    );
+    fireEvent.click(
+      await screen.findByTestId("assistant-migrate-btn-actor-codex"),
+    );
+    expect(
+      await screen.findByTestId("assistant-migrate-frozen-target"),
+    ).toHaveTextContent("~/LingerX/Assistants/Codex");
+    fireEvent.click(screen.getByTestId("assistant-migrate-confirm-btn"));
+
+    const receipt = await screen.findByTestId("assistant-migration-receipt");
+    expect(receipt.textContent ?? "").not.toContain(
+      "RAW_ENGLISH_SHOULD_NEVER_RENDER",
+    );
+    expect(
+      within(receipt).getByTestId("assistant-migration-receipt-errors"),
+    ).toHaveTextContent(
+      zhStorageShard.storageManager.assistantErrPermissionDenied,
+    );
+
+    // 2. IPC rejection is caught cleanly (no unhandled rejection) and shows danger toast.
+    clearToasts();
+    (
+      awClient.pickAndSetDefaultRoot as ReturnType<typeof vi.fn>
+    ).mockRejectedValueOnce(new Error("RAW_IPC_CRASH_DO_NOT_LEAK"));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: zhStorageShard.storageManager.assistantChangeDefaultAction,
+      }),
+    );
+    await waitFor(() => expect(getToastsSnapshot().length).toBeGreaterThan(0));
+    expect(getToastsSnapshot()[0]?.message).not.toContain(
+      "RAW_IPC_CRASH_DO_NOT_LEAK",
+    );
+    expect(getToastsSnapshot()[0]?.tone).toBe("danger");
+
+    // 3. Offline pending_sync save shows pending toast and badge (never falsely reports active/synced).
+    clearToasts();
+    (
+      awClient.pickAndSetDefaultRoot as ReturnType<typeof vi.fn>
+    ).mockResolvedValueOnce({
+      ok: true,
+      syncState: "pending_sync",
+      summary: makeAssistantWorkspacesSummary({
+        daemonStatus: "offline",
+        hasPendingSync: true,
+        isCustomDefaultRoot: true,
+        effectiveDefaultRoot: "/Users/alice/Documents/PendingRoot",
+      }),
+    });
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: zhStorageShard.storageManager.assistantChangeDefaultAction,
+      }),
+    );
+    await waitFor(() =>
+      expect(getToastsSnapshot()[0]?.message).toBe(
+        zhStorageShard.storageManager.assistantDefaultSavedPendingToast,
+      ),
+    );
+    expect(
+      await screen.findByTestId("assistant-folders-pending-sync-badge"),
+    ).toHaveTextContent(
+      zhStorageShard.storageManager.assistantPendingSyncBadge,
+    );
+
+    // 4. Cross-tenant switch while migration is in flight drops the stale tenant receipt.
+    resetLanguageForTest();
+    let resolveInFlightMigrate!: (val: unknown) => void;
+    const tenantSwitchClient = makeAssistantWorkspacesClient(
+      makeAssistantWorkspacesSummary({ configRevision: 11 }),
+    );
+    vi.mocked(tenantSwitchClient.migrateLegacyOutputs).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveInFlightMigrate = resolve as (val: unknown) => void;
+        }),
+    );
+    const runtime2 = createTestTeamHubRuntime();
+    runtime2.server.on("GET", "/v0/tenants/{tenantId}/storage/summary", () => ({
+      active_documents_count: 0,
+      active_logical_bytes: 0,
+      active_unique_bytes: 0,
+      owned: { documents_count: 0, logical_bytes: 0, unique_bytes: 0 },
+      shared: { documents_count: 0, logical_bytes: 0, unique_bytes: 0 },
+      trash_documents_count: 0,
+      trash_reclaimable_bytes: 0,
+      trash_logical_bytes: 0,
+      trash_snapshot_token: "snap-1",
+      top_large_documents: [],
+      by_owner: [],
+      database_size_bytes: 0,
+    }));
+    const qc2 = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    rerender(
+      <MemoryRouter>
+        <QueryClientProvider client={qc2}>
+          <TeamHubRuntimeProvider runtime={runtime2}>
+            <StorageManagerTab
+              assistantWorkspacesClient={tenantSwitchClient}
+              desktopClient={makeStorageClient()}
+              initialView="simple"
+              tenantId="tenant-A"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    fireEvent.click(
+      await screen.findByTestId("storage-subtab-assistant-folders"),
+    );
+    fireEvent.click(
+      await screen.findByTestId("assistant-migrate-btn-actor-codex"),
+    );
+    fireEvent.click(screen.getByTestId("assistant-migrate-confirm-btn"));
+
+    // Switch tenant BEFORE migration resolves!
+    rerender(
+      <MemoryRouter>
+        <QueryClientProvider client={qc2}>
+          <TeamHubRuntimeProvider runtime={runtime2}>
+            <StorageManagerTab
+              assistantWorkspacesClient={tenantSwitchClient}
+              desktopClient={makeStorageClient()}
+              initialView="simple"
+              tenantId="tenant-B"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    resolveInFlightMigrate({
+      ok: true,
+      status: "completed",
+      destinationPath: "/Users/alice/LingerX/Assistants/Codex/Migrated-1",
+      copiedFiles: 3,
+      copiedBytes: 1024,
+      skippedItems: 0,
+      errorCodes: [],
+      errors: [],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByTestId("assistant-migration-receipt")).toBeNull();
+  });
 });
 
 describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => {
@@ -516,5 +858,163 @@ describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => 
         within(expanded).getByRole("button", { name: "Reset to default" }),
       ).toHaveAttribute("data-voice-risk", "confirm"),
     );
+  });
+
+  it("wires registration.agent_management_id (not actor.id) from EditAgentRuntimeDialog and handles IPC rejections + pending_sync (P1-1, P1-12)", async () => {
+    const awClient = makeAssistantWorkspacesClient(
+      makeAssistantWorkspacesSummary({
+        assistants: [
+          {
+            agentId: "mgmt-dialog-77",
+            displayName: "Coder",
+            folderName: "Coder",
+            effectivePath: "/Users/alice/LingerX/Assistants/Coder",
+            isCustomOverride: false,
+            exists: true,
+            bytes: 0,
+            entryCount: 0,
+            incomplete: false,
+            activeTask: false,
+            legacy: {
+              hasLegacyOutputs: false,
+              bytes: 0,
+              fileCount: 0,
+              incomplete: false,
+            },
+          },
+        ],
+      }),
+    );
+    const prevDesktop = (window as { lingerDesktop?: unknown }).lingerDesktop;
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      assistantWorkspaces: awClient,
+    };
+    try {
+      const registration = {
+        actor: {
+          id: "actor-ui-mismatch-999",
+          actor_type: "agent",
+          display_name: "Coder",
+        },
+        agent_management_id: "mgmt-dialog-77",
+        agent_type: "custom",
+        description: "",
+        configuration_revision: 1,
+        instructions: "",
+        runtime: {
+          kind: "local_computer",
+          computer_id: "comp-1",
+          local_runtime_type: "pi",
+          model: "m1",
+        },
+        skill_bindings: [],
+        created_by: {
+          id: "u1",
+          actor_type: "human",
+          display_name: "Alice",
+        },
+        created_at: "2026-12-20T00:00:00Z",
+        updated_at: "2026-12-20T00:00:00Z",
+        visibility_scope: "private",
+      } as unknown as TeamHubTenantAgent;
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <MemoryRouter>
+          <QueryClientProvider client={queryClient}>
+            <EditAgentRuntimeDialog
+              client={{
+                listTenantLocalComputers: vi.fn(async () => ({ items: [] })),
+              }}
+              isPending={false}
+              onClose={vi.fn()}
+              onSave={vi.fn()}
+              registration={registration}
+              tenantId={TENANT_ID}
+            />
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+
+      fireEvent.click(
+        await screen.findByTestId("assistant-dialog-file-location-toggle"),
+      );
+      const panel = await screen.findByTestId(
+        "assistant-dialog-file-location-panel",
+      );
+      fireEvent.click(
+        within(panel).getByRole("button", { name: "Open folder" }),
+      );
+      await waitFor(() =>
+        expect(awClient.openFolder).toHaveBeenCalledWith({
+          target: "assistant_current",
+          agentId: "mgmt-dialog-77",
+          displayName: "Coder",
+        }),
+      );
+
+      // IPC rejection is caught cleanly and shows danger toast without leaking raw error text.
+      clearToasts();
+      (
+        awClient.pickAndSetAssistantOverride as ReturnType<typeof vi.fn>
+      ).mockRejectedValueOnce(new Error("RAW_DIALOG_IPC_ERR"));
+      fireEvent.click(
+        within(panel).getByRole("button", { name: "Change location" }),
+      );
+      await waitFor(() =>
+        expect(getToastsSnapshot().length).toBeGreaterThan(0),
+      );
+      expect(getToastsSnapshot()[0]?.tone).toBe("danger");
+      expect(getToastsSnapshot()[0]?.message).not.toContain(
+        "RAW_DIALOG_IPC_ERR",
+      );
+
+      // Offline pending_sync response displays pending_sync badge and honest pending toast.
+      clearToasts();
+      (
+        awClient.pickAndSetAssistantOverride as ReturnType<typeof vi.fn>
+      ).mockResolvedValueOnce({
+        ok: true,
+        syncState: "pending_sync",
+        summary: makeAssistantWorkspacesSummary({
+          daemonStatus: "offline",
+          hasPendingSync: true,
+          assistants: [
+            {
+              agentId: "mgmt-dialog-77",
+              displayName: "Coder",
+              folderName: "Coder",
+              effectivePath: "/Users/alice/Documents/CoderPending",
+              isCustomOverride: true,
+              customPath: "/Users/alice/Documents/CoderPending",
+              exists: false,
+              bytes: 0,
+              entryCount: 0,
+              incomplete: true,
+              activeTask: false,
+              legacy: {
+                hasLegacyOutputs: false,
+                bytes: 0,
+                fileCount: 0,
+                incomplete: true,
+              },
+            },
+          ],
+        }),
+      });
+      fireEvent.click(
+        within(panel).getByRole("button", { name: "Change location" }),
+      );
+      await waitFor(() =>
+        expect(getToastsSnapshot()[0]?.message).toMatch(/reconnects/i),
+      );
+      expect(
+        await screen.findByTestId("assistant-dialog-pending-sync-badge"),
+      ).toBeVisible();
+    } finally {
+      (window as { lingerDesktop?: unknown }).lingerDesktop = prevDesktop;
+    }
   });
 });

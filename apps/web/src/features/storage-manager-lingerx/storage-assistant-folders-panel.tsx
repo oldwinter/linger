@@ -7,7 +7,7 @@ import {
   FolderOpenIcon,
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -24,7 +24,9 @@ import { cn } from "@/lib/cn";
 import {
   formatFriendlyHomePath,
   formatStorageBytes,
+  resolveAssistantWorkspaceErrorMessage,
   type AllowedAssistantWorkspaceOpenTarget,
+  type AssistantWorkspaceMigrationStatus,
   type DesktopAssistantWorkspaceItem,
   type DesktopAssistantWorkspacesSummary,
 } from "./storage-manager-client";
@@ -33,15 +35,29 @@ import { storageManagerMessages as m } from "./storage-manager.messages";
 export interface AssistantMigrationReceipt {
   readonly agentId: string;
   readonly agentName: string;
+  readonly status?: AssistantWorkspaceMigrationStatus;
   readonly destinationPath?: string;
   readonly copiedFiles: number;
   readonly copiedBytes: number;
   readonly skippedItems: number;
+  readonly errorCodes: readonly string[];
   readonly errors: readonly string[];
 }
 
-interface MergedAssistantRow {
+export interface AssistantMigrationConfirmPayload {
   readonly agentId: string;
+  readonly displayName: string;
+  readonly expectedConfigRevision?: number;
+  readonly expectedTargetPath: string;
+}
+
+interface MergedAssistantRow {
+  readonly rowKey: string;
+  /** Runtime `agent_management_id` used for all Daemon/Desktop folder calls; empty if unavailable. */
+  readonly agentId: string;
+  /** Actor ID used exclusively for avatar display lookup (NEVER sent as runtime agentId). */
+  readonly avatarActorId: string;
+  readonly canManageFolder: boolean;
   readonly displayName: string;
   readonly folderName: string;
   readonly effectivePath: string;
@@ -61,6 +77,13 @@ interface MergedAssistantRow {
   };
 }
 
+interface FrozenMigrationTarget {
+  readonly row: MergedAssistantRow;
+  readonly expectedConfigRevision?: number;
+  readonly expectedTargetPath: string;
+  readonly tenantId: string;
+}
+
 export interface StorageAssistantFoldersPanelProps {
   readonly agents: readonly TeamHubTenantAgent[];
   readonly busyActionKey: string | null;
@@ -72,8 +95,7 @@ export interface StorageAssistantFoldersPanelProps {
   readonly onClearOverride: (agentId: string, displayName: string) => void;
   readonly onDismissMigrationReceipt: () => void;
   readonly onMigrateLegacy: (
-    agentId: string,
-    displayName: string,
+    payload: AssistantMigrationConfirmPayload,
   ) => Promise<void>;
   readonly onOpenFolder: (
     target: AllowedAssistantWorkspaceOpenTarget,
@@ -85,18 +107,19 @@ export interface StorageAssistantFoldersPanelProps {
   readonly onResetDefaultRoot: () => void;
   readonly onRetry: () => void;
   readonly summary: DesktopAssistantWorkspacesSummary | undefined;
+  readonly tenantId: string;
 }
 
 function AssistantRowAvatar({
-  agentId,
+  actorId,
   displayName,
 }: {
-  readonly agentId: string;
+  readonly actorId: string;
   readonly displayName: string;
 }) {
-  const record = useAgentAvatarRecord(agentId);
+  const record = useAgentAvatarRecord(actorId);
   const avatarKey = resolveAgentAvatarKey({
-    actorId: agentId,
+    actorId,
     name: displayName,
     storedKey: record?.avatarKey,
   });
@@ -105,7 +128,7 @@ function AssistantRowAvatar({
       <AgentAvatarPortrait
         avatarKey={avatarKey}
         className="size-full"
-        fallbackSeed={agentId}
+        fallbackSeed={actorId}
         image={record?.image}
       />
     </span>
@@ -135,32 +158,72 @@ export function StorageAssistantFoldersPanel({
   onResetDefaultRoot,
   onRetry,
   summary,
+  tenantId,
 }: StorageAssistantFoldersPanelProps) {
   const t = useT();
-  const [expandedAgentIds, setExpandedAgentIds] = useState<
+  const [expandedRowKeys, setExpandedRowKeys] = useState<
     Readonly<Record<string, boolean>>
   >({});
-  const [confirmMigrateRow, setConfirmMigrateRow] =
-    useState<MergedAssistantRow | null>(null);
+  const [frozenMigrate, setFrozenMigrate] =
+    useState<FrozenMigrationTarget | null>(null);
   const [migratingInDialog, setMigratingInDialog] = useState(false);
 
+  // Close any open migration confirmation dialog immediately if tenant changes.
+  useEffect(() => {
+    setFrozenMigrate(null);
+    setMigratingInDialog(false);
+  }, [tenantId]);
+
   const mergedRows = useMemo<readonly MergedAssistantRow[]>(() => {
-    const byId = new Map<string, DesktopAssistantWorkspaceItem>();
+    const byManagementId = new Map<string, DesktopAssistantWorkspaceItem>();
     for (const item of summary?.assistants ?? []) {
-      byId.set(item.agentId, item);
+      byManagementId.set(item.agentId, item);
     }
     const defaultRoot = summary?.effectiveDefaultRoot ?? "~/LingerX/Assistants";
     const rows: MergedAssistantRow[] = [];
-    const seen = new Set<string>();
+    const seenManagementIds = new Set<string>();
 
     for (const agent of agents) {
-      const agentId = agent.actor.id;
-      seen.add(agentId);
+      const managementId =
+        typeof agent.agent_management_id === "string"
+          ? agent.agent_management_id.trim()
+          : "";
       const displayName = actorDisplayName(agent.actor, t);
-      const local = byId.get(agentId);
-      const fallbackFolder = displayName.trim() || agentId;
+      if (!managementId) {
+        // Never fall back to actor.id for runtime/folder operations.
+        const fallbackFolder = displayName.trim() || agent.actor.id;
+        rows.push({
+          rowKey: `unmanaged:${agent.actor.id}`,
+          agentId: "",
+          avatarActorId: agent.actor.id,
+          canManageFolder: false,
+          displayName,
+          folderName: fallbackFolder,
+          effectivePath: joinFriendlyChildPath(defaultRoot, fallbackFolder),
+          isCustomOverride: false,
+          exists: false,
+          bytes: 0,
+          entryCount: 0,
+          incomplete: false,
+          activeTask: false,
+          legacy: {
+            hasLegacyOutputs: false,
+            bytes: 0,
+            fileCount: 0,
+            incomplete: false,
+          },
+        });
+        continue;
+      }
+
+      seenManagementIds.add(managementId);
+      const local = byManagementId.get(managementId);
+      const fallbackFolder = displayName.trim() || managementId;
       rows.push({
-        agentId,
+        rowKey: managementId,
+        agentId: managementId,
+        avatarActorId: agent.actor.id,
+        canManageFolder: true,
         displayName,
         folderName: local?.folderName || fallbackFolder,
         effectivePath:
@@ -188,9 +251,12 @@ export function StorageAssistantFoldersPanel({
     }
 
     for (const local of summary?.assistants ?? []) {
-      if (seen.has(local.agentId)) continue;
+      if (seenManagementIds.has(local.agentId)) continue;
       rows.push({
+        rowKey: local.agentId,
         agentId: local.agentId,
+        avatarActorId: local.agentId,
+        canManageFolder: true,
         displayName: local.displayName || local.folderName || local.agentId,
         folderName: local.folderName,
         effectivePath: local.effectivePath,
@@ -275,6 +341,7 @@ export function StorageAssistantFoldersPanel({
   }
 
   const daemonOffline = summary?.daemonStatus === "offline";
+  const hasPendingSync = summary?.hasPendingSync === true;
   const effectiveDefaultPath =
     summary?.effectiveDefaultRoot ?? "~/LingerX/Assistants";
   const displayDefaultPath =
@@ -282,23 +349,51 @@ export function StorageAssistantFoldersPanel({
       ? effectiveDefaultPath
       : formatFriendlyHomePath(effectiveDefaultPath);
 
-  const toggleExpanded = (agentId: string) => {
-    setExpandedAgentIds((prev) => ({ ...prev, [agentId]: !prev[agentId] }));
+  const toggleExpanded = (rowKey: string) => {
+    setExpandedRowKeys((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }));
+  };
+
+  const openMigrateDialog = (row: MergedAssistantRow) => {
+    if (!row.canManageFolder || !row.agentId) return;
+    setFrozenMigrate({
+      row,
+      ...(summary?.configRevision !== undefined
+        ? { expectedConfigRevision: summary.configRevision }
+        : {}),
+      expectedTargetPath: row.effectivePath,
+      tenantId,
+    });
   };
 
   const handleConfirmMigrate = async () => {
-    if (!confirmMigrateRow || migratingInDialog) return;
+    if (!frozenMigrate || migratingInDialog) return;
     setMigratingInDialog(true);
     try {
-      await onMigrateLegacy(
-        confirmMigrateRow.agentId,
-        confirmMigrateRow.displayName,
-      );
-      setConfirmMigrateRow(null);
+      await onMigrateLegacy({
+        agentId: frozenMigrate.row.agentId,
+        displayName: frozenMigrate.row.displayName,
+        ...(frozenMigrate.expectedConfigRevision !== undefined
+          ? { expectedConfigRevision: frozenMigrate.expectedConfigRevision }
+          : {}),
+        expectedTargetPath: frozenMigrate.expectedTargetPath,
+      });
+      setFrozenMigrate(null);
     } finally {
       setMigratingInDialog(false);
     }
   };
+
+  const localizedReceiptErrors = migrationReceipt
+    ? Array.from(
+        new Set(
+          (migrationReceipt.errorCodes.length > 0
+            ? migrationReceipt.errorCodes
+            : migrationReceipt.errors
+          ).map((code) => resolveAssistantWorkspaceErrorMessage(code, t)),
+        ),
+      )
+    : [];
+  const receiptHasWarnings = localizedReceiptErrors.length > 0;
 
   return (
     <div className="space-y-4 p-4" data-testid="assistant-folders-panel">
@@ -330,6 +425,14 @@ export function StorageAssistantFoldersPanel({
                     : m.assistantDefaultBadge,
                 )}
               </span>
+              {hasPendingSync ? (
+                <span
+                  className="rounded-full bg-[var(--app-status-warning-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--app-status-warning-text)]"
+                  data-testid="assistant-folders-pending-sync-badge"
+                >
+                  {t(m.assistantPendingSyncBadge)}
+                </span>
+              ) : null}
             </div>
             <p
               className="break-all font-mono text-xs text-foreground/90"
@@ -402,7 +505,7 @@ export function StorageAssistantFoldersPanel({
         <section
           className={cn(
             "rounded-xl border px-3.5 py-3 text-xs",
-            migrationReceipt.errors.length > 0
+            receiptHasWarnings
               ? "border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]"
               : "border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] text-[var(--app-status-success-text)]",
           )}
@@ -413,17 +516,13 @@ export function StorageAssistantFoldersPanel({
             <div className="flex min-w-0 flex-1 items-start gap-2">
               <Icon
                 className="mt-0.5 shrink-0"
-                icon={
-                  migrationReceipt.errors.length > 0
-                    ? Alert02Icon
-                    : CheckmarkCircle02Icon
-                }
+                icon={receiptHasWarnings ? Alert02Icon : CheckmarkCircle02Icon}
                 size={15}
               />
               <div className="min-w-0 space-y-1">
                 <p className="font-semibold">
                   {t(
-                    migrationReceipt.errors.length > 0
+                    receiptHasWarnings
                       ? m.assistantMigrateReceiptPartialTitle
                       : m.assistantMigrateReceiptTitle,
                   )}
@@ -455,11 +554,14 @@ export function StorageAssistantFoldersPanel({
                     })}
                   </p>
                 ) : null}
-                {migrationReceipt.errors.length > 0 ? (
-                  <ul className="list-disc space-y-0.5 pl-4">
-                    {migrationReceipt.errors.slice(0, 3).map((err, idx) => (
+                {localizedReceiptErrors.length > 0 ? (
+                  <ul
+                    className="list-disc space-y-0.5 pl-4"
+                    data-testid="assistant-migration-receipt-errors"
+                  >
+                    {localizedReceiptErrors.slice(0, 3).map((msg, idx) => (
                       <li className="break-words" key={idx}>
-                        {err}
+                        {msg}
                       </li>
                     ))}
                   </ul>
@@ -469,10 +571,13 @@ export function StorageAssistantFoldersPanel({
             <div className="flex flex-wrap items-center gap-1.5">
               {migrationReceipt.copiedFiles > 0 ? (
                 <Button
+                  data-testid="assistant-migration-receipt-open-dest"
                   disabled={busyActionKey !== null}
                   onClick={() =>
                     onOpenFolder(
-                      "assistant_current",
+                      migrationReceipt.destinationPath
+                        ? "assistant_migrated"
+                        : "assistant_current",
                       migrationReceipt.agentId,
                       migrationReceipt.agentName,
                     )
@@ -530,24 +635,27 @@ export function StorageAssistantFoldersPanel({
         >
           {mergedRows.map((row) => {
             const expanded =
-              mode === "expert" || Boolean(expandedAgentIds[row.agentId]);
+              mode === "expert" || Boolean(expandedRowKeys[row.rowKey]);
             const displayPath =
               mode === "expert"
                 ? row.effectivePath
                 : formatFriendlyHomePath(row.effectivePath);
             const migrateDisabled =
-              busyActionKey !== null || row.activeTask || daemonOffline;
+              !row.canManageFolder ||
+              busyActionKey !== null ||
+              row.activeTask ||
+              daemonOffline;
 
             return (
               <li
                 className="flex flex-col gap-2.5 p-3.5"
-                data-testid={`assistant-folder-row-${row.agentId}`}
-                key={row.agentId}
+                data-testid={`assistant-folder-row-${row.rowKey}`}
+                key={row.rowKey}
               >
                 <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between">
                   <div className="flex min-w-0 flex-1 items-start gap-2.5">
                     <AssistantRowAvatar
-                      agentId={row.agentId}
+                      actorId={row.avatarActorId}
                       displayName={row.displayName}
                     />
                     <div className="min-w-0 flex-1 space-y-1">
@@ -587,40 +695,48 @@ export function StorageAssistantFoldersPanel({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-muted-foreground">
-                        <span className="tabular-nums">
-                          {row.exists
-                            ? formatStorageBytes(row.bytes)
-                            : t(m.assistantFolderNotCreatedYet)}
-                        </span>
-                        {row.exists && row.entryCount > 0 ? (
-                          <span className="tabular-nums">
-                            {t(m.assistantFolderItemCount, {
-                              count: row.entryCount,
-                            })}
-                          </span>
-                        ) : null}
-                        {row.incomplete ? (
-                          <span>{t(m.assistantPartialSizeHint)}</span>
-                        ) : null}
-                        {mode === "simple" ? (
-                          <button
-                            aria-expanded={expanded}
-                            className="inline-flex items-center gap-0.5 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-                            onClick={() => toggleExpanded(row.agentId)}
-                            type="button"
-                          >
-                            <Icon
-                              icon={
-                                expanded ? ArrowDown01Icon : ArrowRight01Icon
-                              }
-                              size={12}
-                            />
-                            {t(m.assistantPathDetailsAction)}
-                          </button>
-                        ) : null}
+                        {row.canManageFolder ? (
+                          <>
+                            <span className="tabular-nums">
+                              {row.exists
+                                ? formatStorageBytes(row.bytes)
+                                : t(m.assistantFolderNotCreatedYet)}
+                            </span>
+                            {row.exists && row.entryCount > 0 ? (
+                              <span className="tabular-nums">
+                                {t(m.assistantFolderItemCount, {
+                                  count: row.entryCount,
+                                })}
+                              </span>
+                            ) : null}
+                            {row.incomplete ? (
+                              <span>{t(m.assistantPartialSizeHint)}</span>
+                            ) : null}
+                            {mode === "simple" ? (
+                              <button
+                                aria-expanded={expanded}
+                                className="inline-flex items-center gap-0.5 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                                onClick={() => toggleExpanded(row.rowKey)}
+                                type="button"
+                              >
+                                <Icon
+                                  icon={
+                                    expanded
+                                      ? ArrowDown01Icon
+                                      : ArrowRight01Icon
+                                  }
+                                  size={12}
+                                />
+                                {t(m.assistantPathDetailsAction)}
+                              </button>
+                            ) : null}
+                          </>
+                        ) : (
+                          <span>{t(m.assistantFolderUnmanagedHint)}</span>
+                        )}
                       </div>
 
-                      {expanded ? (
+                      {row.canManageFolder && expanded ? (
                         <p className="break-all rounded-md bg-muted/40 px-2 py-1 font-mono text-[11px] text-muted-foreground">
                           {displayPath}
                         </p>
@@ -634,93 +750,97 @@ export function StorageAssistantFoldersPanel({
                     </div>
                   </div>
 
-                  {/* Action Controls */}
-                  <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0 sm:justify-end">
-                    <Button
-                      disabled={busyActionKey !== null}
-                      loading={
-                        busyActionKey ===
-                        `open:assistant_current:${row.agentId}`
-                      }
-                      onClick={() =>
-                        onOpenFolder(
-                          "assistant_current",
-                          row.agentId,
-                          row.displayName,
-                        )
-                      }
-                      size="compact"
-                      type="button"
-                    >
-                      {t(m.assistantOpenFolderAction)}
-                    </Button>
-                    <Button
-                      disabled={busyActionKey !== null}
-                      loading={busyActionKey === `override:pick:${row.agentId}`}
-                      onClick={() =>
-                        onPickOverride(row.agentId, row.displayName)
-                      }
-                      size="compact"
-                      type="button"
-                    >
-                      {t(m.assistantCustomizeLocationAction)}
-                    </Button>
-                    {row.isCustomOverride ? (
+                  {/* Action Controls (only shown when authoritative agent_management_id exists) */}
+                  {row.canManageFolder ? (
+                    <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0 sm:justify-end">
                       <Button
-                        data-voice-risk="confirm"
                         disabled={busyActionKey !== null}
                         loading={
-                          busyActionKey === `override:clear:${row.agentId}`
+                          busyActionKey ===
+                          `open:assistant_current:${row.agentId}`
                         }
                         onClick={() =>
-                          onClearOverride(row.agentId, row.displayName)
+                          onOpenFolder(
+                            "assistant_current",
+                            row.agentId,
+                            row.displayName,
+                          )
                         }
                         size="compact"
                         type="button"
                       >
-                        {t(m.assistantResetDefaultAction)}
+                        {t(m.assistantOpenFolderAction)}
                       </Button>
-                    ) : null}
-                    {row.legacy.hasLegacyOutputs ? (
-                      <>
-                        {expanded ? (
-                          <Button
-                            disabled={busyActionKey !== null || daemonOffline}
-                            loading={
-                              busyActionKey ===
-                              `open:assistant_legacy:${row.agentId}`
-                            }
-                            onClick={() =>
-                              onOpenFolder(
-                                "assistant_legacy",
-                                row.agentId,
-                                row.displayName,
-                              )
-                            }
-                            size="compact"
-                            type="button"
-                          >
-                            {t(m.assistantLegacyOpenAction)}
-                          </Button>
-                        ) : null}
+                      <Button
+                        disabled={busyActionKey !== null}
+                        loading={
+                          busyActionKey === `override:pick:${row.agentId}`
+                        }
+                        onClick={() =>
+                          onPickOverride(row.agentId, row.displayName)
+                        }
+                        size="compact"
+                        type="button"
+                      >
+                        {t(m.assistantCustomizeLocationAction)}
+                      </Button>
+                      {row.isCustomOverride ? (
                         <Button
-                          data-testid={`assistant-migrate-btn-${row.agentId}`}
-                          disabled={migrateDisabled}
-                          onClick={() => setConfirmMigrateRow(row)}
-                          size="compact"
-                          tone="primary"
-                          title={
-                            row.activeTask
-                              ? t(m.assistantMigrateBusyHint)
-                              : undefined
+                          data-voice-risk="confirm"
+                          disabled={busyActionKey !== null}
+                          loading={
+                            busyActionKey === `override:clear:${row.agentId}`
                           }
+                          onClick={() =>
+                            onClearOverride(row.agentId, row.displayName)
+                          }
+                          size="compact"
                           type="button"
                         >
-                          {t(m.assistantMigrateAction)}
+                          {t(m.assistantResetDefaultAction)}
                         </Button>
-                      </>
-                    ) : null}
-                  </div>
+                      ) : null}
+                      {row.legacy.hasLegacyOutputs ? (
+                        <>
+                          {expanded ? (
+                            <Button
+                              disabled={busyActionKey !== null || daemonOffline}
+                              loading={
+                                busyActionKey ===
+                                `open:assistant_legacy:${row.agentId}`
+                              }
+                              onClick={() =>
+                                onOpenFolder(
+                                  "assistant_legacy",
+                                  row.agentId,
+                                  row.displayName,
+                                )
+                              }
+                              size="compact"
+                              type="button"
+                            >
+                              {t(m.assistantLegacyOpenAction)}
+                            </Button>
+                          ) : null}
+                          <Button
+                            data-testid={`assistant-migrate-btn-${row.agentId}`}
+                            disabled={migrateDisabled}
+                            onClick={() => openMigrateDialog(row)}
+                            size="compact"
+                            tone="primary"
+                            title={
+                              row.activeTask
+                                ? t(m.assistantMigrateBusyHint)
+                                : undefined
+                            }
+                            type="button"
+                          >
+                            {t(m.assistantMigrateAction)}
+                          </Button>
+                        </>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </div>
               </li>
             );
@@ -729,10 +849,10 @@ export function StorageAssistantFoldersPanel({
       )}
 
       {/* Safe Migration Confirmation Dialog (root has px-5, cancel has data-voice-close="true") */}
-      {confirmMigrateRow ? (
+      {frozenMigrate ? (
         <ModalDialog
           onClose={() => {
-            if (!migratingInDialog) setConfirmMigrateRow(null);
+            if (!migratingInDialog) setFrozenMigrate(null);
           }}
           size="md"
           title={t(m.assistantMigrateDialogTitle)}
@@ -741,7 +861,7 @@ export function StorageAssistantFoldersPanel({
               <Button
                 data-voice-close="true"
                 disabled={migratingInDialog}
-                onClick={() => setConfirmMigrateRow(null)}
+                onClick={() => setFrozenMigrate(null)}
                 type="button"
               >
                 {t(m.assistantMigrateDialogCancel)}
@@ -769,11 +889,24 @@ export function StorageAssistantFoldersPanel({
           >
             <p>
               {t(m.assistantMigrateDialogBody, {
-                count: confirmMigrateRow.legacy.fileCount,
-                name: confirmMigrateRow.displayName,
-                size: formatStorageBytes(confirmMigrateRow.legacy.bytes),
+                count: frozenMigrate.row.legacy.fileCount,
+                name: frozenMigrate.row.displayName,
+                size: formatStorageBytes(frozenMigrate.row.legacy.bytes),
               })}
             </p>
+            <div className="space-y-1 rounded-lg border border-border/70 bg-muted/30 px-3 py-2">
+              <p className="text-[11px] font-medium text-muted-foreground">
+                {t(m.assistantMigrateDialogTargetLabel)}
+              </p>
+              <p
+                className="break-all font-mono text-[11px] text-foreground"
+                data-testid="assistant-migrate-frozen-target"
+              >
+                {mode === "expert"
+                  ? frozenMigrate.expectedTargetPath
+                  : formatFriendlyHomePath(frozenMigrate.expectedTargetPath)}
+              </p>
+            </div>
             <div className="rounded-lg border border-border/70 bg-muted/40 px-3 py-2.5 text-muted-foreground">
               {t(m.assistantMigrateDialogSafety)}
             </div>

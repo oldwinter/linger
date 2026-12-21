@@ -171,3 +171,259 @@ func TestAssistantVisibleWorkspaceBindsOnlyNewContextsAndPreservesExisting(t *te
 		t.Fatalf("expected 2 snapshots, got %d", len(snaps))
 	}
 }
+
+func TestAssistantVisibleWorkspaceAlignsSharedTaskAndLivePlayground(t *testing.T) {
+	root := t.TempDir()
+	store, err := OpenViewStore(filepath.Join(root, "context-views.sqlite"), filepath.Join(root, "context-views"), nil)
+	if err != nil {
+		t.Fatalf("OpenViewStore: %v", err)
+	}
+	defer store.Close()
+
+	taskRoot := filepath.Join(root, "task-workspaces")
+	if err := store.UseSharedTaskStorage(LocalSharedTaskStorage(taskRoot)); err != nil {
+		t.Fatalf("UseSharedTaskStorage: %v", err)
+	}
+
+	visibleDir := filepath.Join(root, "visible-assistants", "Analyst")
+	if err := os.MkdirAll(visibleDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store.SetAssistantWorkspaceResolver(func(agentID string) (string, error) {
+		return visibleDir, nil
+	})
+
+	metaKeyBytes, _ := json.Marshal([]string{"meta", "agent-analyst", "room", "room-1"})
+	metaKey := string(metaKeyBytes)
+	alterKeyBytes, _ := json.Marshal([]string{"alter_ego", "agent-analyst", "task-1"})
+	alterKey := string(alterKeyBytes)
+
+	makeManifest := func(ctxKey string, scope *SharedTaskScope) ([]byte, string) {
+		doc := map[string]any{
+			"version":               1,
+			"execution_context_key": ctxKey,
+			"runtime_instance_id":   "inst-1",
+			"shared_task_scope":     scope,
+			"mappings": []map[string]any{
+				{"kind": "playground", "target_path": "playground", "access": "read_write", "files": []any{}},
+			},
+			"skills": []any{},
+		}
+		raw, _ := json.Marshal(doc)
+		sum := sha256.Sum256(raw)
+		return raw, hex.EncodeToString(sum[:])
+	}
+
+	metaRaw, metaDigest := makeManifest(metaKey, &SharedTaskScope{
+		Version: 1, TenantID: "ten-1", AgentID: "agent-analyst", OriginRoomID: "room-1", Role: sharedTaskRoleMeta,
+	})
+	alterRaw, alterDigest := makeManifest(alterKey, &SharedTaskScope{
+		Version: 1, TenantID: "ten-1", AgentID: "agent-analyst", OriginRoomID: "room-1", Role: sharedTaskRoleAlterEgo, TaskID: "task-1",
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/views/" + metaDigest:
+			_, _ = w.Write(metaRaw)
+		case "/views/" + alterDigest:
+			_, _ = w.Write(alterRaw)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Ensure alter_ego context -> playground/task-1 link MUST be created inside VisibleWorkspacePath!
+	alterRec, err := store.Ensure(context.Background(), ViewRequest{
+		TenantID: "ten-1", RunnerID: "run-1", AgentID: "agent-analyst",
+		WorkspaceGrantID: "grant-1", ExecutionContextKey: alterKey,
+		RuntimeInstanceID: "inst-1", ViewDigest: alterDigest,
+	}, ContentSource{ContentURL: srv.URL})
+	if err != nil {
+		t.Fatalf("Ensure alter_ego: %v", err)
+	}
+	if alterRec.VisibleWorkspacePath != visibleDir {
+		t.Fatalf("alterRec.VisibleWorkspacePath=%q want %q", alterRec.VisibleWorkspacePath, visibleDir)
+	}
+	visibleTaskLink := filepath.Join(visibleDir, "playground", "task-1")
+	if info, lErr := os.Lstat(visibleTaskLink); lErr != nil || !directoryLink(info) {
+		t.Fatalf("expected shared task link at %s, info=%v err=%v", visibleTaskLink, info, lErr)
+	}
+	// Writing through WorkingDirectory/playground/task-1 MUST be readable via PlaygroundDirectory!
+	if err := os.WriteFile(filepath.Join(visibleTaskLink, "deliverable.md"), []byte("TASK-OUTPUT"), 0o600); err != nil {
+		t.Fatalf("write deliverable through visible task link: %v", err)
+	}
+	taskPGDir, err := store.PlaygroundDirectory(context.Background(), "ten-1", "agent-analyst", PlaygroundFolder{
+		TaskID: "task-1", OriginRoomID: "room-1",
+	})
+	if err != nil {
+		t.Fatalf("PlaygroundDirectory(task): %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(taskPGDir, "deliverable.md")); err != nil || string(data) != "TASK-OUTPUT" {
+		t.Fatalf("task playground mismatch: data=%q err=%v", string(data), err)
+	}
+
+	// 2. Ensure meta context -> room playground under VisibleWorkspacePath/playground/room-1 aligns with live_playground!
+	metaRec, err := store.Ensure(context.Background(), ViewRequest{
+		TenantID: "ten-1", RunnerID: "run-1", AgentID: "agent-analyst",
+		WorkspaceGrantID: "grant-1", ExecutionContextKey: metaKey,
+		RuntimeInstanceID: "inst-1", ViewDigest: metaDigest,
+	}, ContentSource{ContentURL: srv.URL})
+	if err != nil {
+		t.Fatalf("Ensure meta: %v", err)
+	}
+	roomDir := filepath.Join(visibleDir, "playground", "room-1")
+	if err := os.MkdirAll(roomDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(roomDir, "summary.md"), []byte("ROOM-OUTPUT"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resolvedRoomPG, err := store.PlaygroundDirectory(context.Background(), "ten-1", "agent-analyst", PlaygroundFolder{RoomID: "room-1"})
+	if err != nil {
+		t.Fatalf("PlaygroundDirectory(room): %v", err)
+	}
+	if resolvedRoomPG != roomDir {
+		t.Fatalf("room playground=%q want %q", resolvedRoomPG, roomDir)
+	}
+	if data, err := os.ReadFile(filepath.Join(resolvedRoomPG, "summary.md")); err != nil || string(data) != "ROOM-OUTPUT" {
+		t.Fatalf("room playground file mismatch: data=%q err=%v", string(data), err)
+	}
+
+	// 3. ExecutionResolver sets WorkingDirectory = visibleDir, SharedTask.WritableTaskLink = playground/task-1,
+	// while keeping CLIWorkspaceDirectory inside hidden StateDirectory.
+	resolver := ExecutionResolver{
+		Providers: map[string]ProviderInstallation{"pi": {Type: "pi", ExecutablePath: "/usr/bin/pi"}},
+		WorkspaceGrants: map[string]WorkspaceGrant{
+			"grant-1": {GrantID: "grant-1", TenantID: "ten-1", Path: root},
+		},
+		Registrations: map[string]RegistrationBinding{
+			"reg-1": {RegistrationID: "reg-1", TenantID: "ten-1", OwnerActorID: "owner-1", ProviderType: "pi", Status: registration.StatusOnline},
+		},
+		Views: store,
+	}
+	alterRefJSON, _ := json.Marshal(ViewRef{ViewDigest: alterDigest})
+	spec, err := resolver.Resolve(context.Background(), protocol.Command{
+		TenantID: "ten-1", RunnerID: "run-1", AgentID: "agent-analyst",
+		RegistrationID: "reg-1", AssignmentRevision: 1, RuntimeType: "pi",
+		WorkspaceGrantID: "grant-1", ExecutionContextKey: alterKey, ContextViewRef: alterRefJSON,
+	}, json.RawMessage(`{"kind":"run.start","runtime":{"type":"pi","model":"m1"},"input":{"text":"hi"}}`))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if spec.WorkingDirectory != visibleDir {
+		t.Fatalf("WorkingDirectory=%q want %q", spec.WorkingDirectory, visibleDir)
+	}
+	if spec.CLIWorkspaceDirectory != alterRec.WorkspacePath {
+		t.Fatalf("CLIWorkspaceDirectory=%q want hidden %q", spec.CLIWorkspaceDirectory, alterRec.WorkspacePath)
+	}
+	if spec.SharedTask.WritableTaskLink != filepath.Join("playground", "task-1") {
+		t.Fatalf("WritableTaskLink=%q want playground/task-1", spec.SharedTask.WritableTaskLink)
+	}
+	if metaRec.WorkspacePath == visibleDir {
+		t.Fatal("internal WorkspacePath must remain isolated inside StateDirectory")
+	}
+}
+
+func TestAssistantVisibleWorkspaceRetriesPendingBindingAfterInterruptWithoutMovingLegacy(t *testing.T) {
+	root := t.TempDir()
+	store, err := OpenViewStore(filepath.Join(root, "context-views.sqlite"), filepath.Join(root, "context-views"), nil)
+	if err != nil {
+		t.Fatalf("OpenViewStore: %v", err)
+	}
+	defer store.Close()
+
+	visibleDir := filepath.Join(root, "visible", "Research")
+	if err := os.MkdirAll(visibleDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	makeManifest := func(ctxKey string) ([]byte, string) {
+		doc := map[string]any{
+			"version": 1, "execution_context_key": ctxKey, "runtime_instance_id": "inst-1",
+			"mappings": []any{}, "skills": []any{},
+		}
+		raw, _ := json.Marshal(doc)
+		sum := sha256.Sum256(raw)
+		return raw, hex.EncodeToString(sum[:])
+	}
+	legacyRaw, legacyDigest := makeManifest("ctx-legacy-preexisting")
+	retryRaw, retryDigest := makeManifest("ctx-retry-pending")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/views/" + legacyDigest:
+			_, _ = w.Write(legacyRaw)
+		case "/views/" + retryDigest:
+			_, _ = w.Write(retryRaw)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Pre-existing legacy context created when visible resolver was nil stays unbound forever.
+	legacyRec, err := store.Ensure(context.Background(), ViewRequest{
+		TenantID: "ten-1", RunnerID: "run-1", AgentID: "agent-r",
+		WorkspaceGrantID: "grant-1", ExecutionContextKey: "ctx-legacy-preexisting",
+		RuntimeInstanceID: "inst-1", ViewDigest: legacyDigest,
+	}, ContentSource{ContentURL: srv.URL})
+	if err != nil || legacyRec.VisibleWorkspacePath != "" {
+		t.Fatalf("legacyRec=%+v err=%v", legacyRec, err)
+	}
+
+	// 2. Enable resolver, but fail first attempt during ready commit AFTER pending row is written!
+	failResolver := true
+	store.SetAssistantWorkspaceResolver(func(agentID string) (string, error) {
+		if failResolver {
+			return "", os.ErrPermission
+		}
+		return visibleDir, nil
+	})
+
+	if _, err := store.Ensure(context.Background(), ViewRequest{
+		TenantID: "ten-1", RunnerID: "run-1", AgentID: "agent-r",
+		WorkspaceGrantID: "grant-1", ExecutionContextKey: "ctx-retry-pending",
+		RuntimeInstanceID: "inst-1", ViewDigest: retryDigest,
+	}, ContentSource{ContentURL: srv.URL}); err == nil {
+		t.Fatal("expected first attempt to fail when visible resolver fails")
+	}
+
+	// Attempt 2: resolver succeeds, but ready SQLite commit faults (simulating crash after pending write).
+	failResolver = false
+	store.visibleCommitFault = func() error { return os.ErrDeadlineExceeded }
+	if _, err := store.Ensure(context.Background(), ViewRequest{
+		TenantID: "ten-1", RunnerID: "run-1", AgentID: "agent-r",
+		WorkspaceGrantID: "grant-1", ExecutionContextKey: "ctx-retry-pending",
+		RuntimeInstanceID: "inst-1", ViewDigest: retryDigest,
+	}, ContentSource{ContentURL: srv.URL}); err == nil {
+		t.Fatal("expected second attempt to fail on injected ready-commit fault")
+	}
+
+	// Attempt 3: fault cleared -> retry MUST complete atomic binding to visibleDir!
+	store.visibleCommitFault = nil
+	boundRec, err := store.Ensure(context.Background(), ViewRequest{
+		TenantID: "ten-1", RunnerID: "run-1", AgentID: "agent-r",
+		WorkspaceGrantID: "grant-1", ExecutionContextKey: "ctx-retry-pending",
+		RuntimeInstanceID: "inst-1", ViewDigest: retryDigest,
+	}, ContentSource{ContentURL: srv.URL})
+	if err != nil {
+		t.Fatalf("retry Ensure failed: %v", err)
+	}
+	if boundRec.VisibleWorkspacePath != visibleDir {
+		t.Fatalf("retried context lost visible binding: got %q want %q", boundRec.VisibleWorkspacePath, visibleDir)
+	}
+
+	// 3. Re-ensuring pre-existing legacy context MUST still remain unbound (cut-new, never move legacy).
+	legacyAgain, err := store.Ensure(context.Background(), ViewRequest{
+		TenantID: "ten-1", RunnerID: "run-1", AgentID: "agent-r",
+		WorkspaceGrantID: "grant-1", ExecutionContextKey: "ctx-legacy-preexisting",
+		RuntimeInstanceID: "inst-1", ViewDigest: legacyDigest,
+	}, ContentSource{ContentURL: srv.URL})
+	if err != nil {
+		t.Fatalf("Ensure legacy again: %v", err)
+	}
+	if legacyAgain.VisibleWorkspacePath != "" {
+		t.Fatalf("pre-existing legacy context was unexpectedly moved to %q", legacyAgain.VisibleWorkspacePath)
+	}
+}
