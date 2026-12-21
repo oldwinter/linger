@@ -714,7 +714,7 @@ export function StorageCleanupPanel({
           size="sm"
           title={t(m.confirmCleanupTitle)}
         >
-          <div className="space-y-2.5 text-xs">
+          <div className="space-y-2.5 px-5 py-4 text-xs">
             <ul className="divide-y divide-border/50 rounded-lg border border-border/70">
               {confirmSnapshot.items.map((item) => (
                 <li
