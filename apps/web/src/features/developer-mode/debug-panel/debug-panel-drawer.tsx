@@ -24,7 +24,7 @@ import { StatusPill } from "@/components/ui/status-pill";
 import { showToast } from "@/components/ui/toast-store";
 import { useAirgap } from "@/features/airgap/airgap-context";
 import { triggerArtifactDownload } from "@/features/rooms/files/artifact-preview-loader";
-import { roomRunStatusesQueryOptions } from "@/features/rooms/room-queries";
+import { runtimeStoppedEvent } from "@/features/rooms/runtime-status/runtime-presentation-events";
 import { roomRuntimePresentationEventsQueryOptions } from "@/features/rooms/runtime-status/runtime-presentation-events-query";
 import { SaveDiagnosticsButton } from "@/features/settings/save-diagnostics-button";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -160,9 +160,17 @@ export function DebugPanelDrawer() {
     staleTime: 10_000,
   });
 
-  // Load recent runs for the currently viewed Room via the real listRoomRunStatuses API (P1-5).
+  // Load recent runs for the currently viewed Room via the real listRoomRunStatuses API,
+  // forwarding AbortSignal so drawer close/unmount cancels in-flight requests (P1-5, P1-6).
   const roomRunsQuery = useQuery({
-    ...roomRunStatusesQueryOptions(client, tenantId, activeRoomId ?? ""),
+    queryKey: [
+      "developer-mode",
+      tenantId,
+      "room-run-statuses",
+      activeRoomId ?? "",
+    ],
+    queryFn: ({ signal }) =>
+      client.listRoomRunStatuses(activeRoomId!, { signal }),
     enabled:
       isDrawerVisible &&
       Boolean(tenantId) &&
@@ -274,23 +282,17 @@ export function DebugPanelDrawer() {
     },
     retry: false,
     staleTime: 15_000,
-    refetchInterval: (query) => {
-      if (!isDrawerVisible || activeTab !== "traces") return false;
-      const runIdForCheck = effectiveTarget?.runId ?? query.state.data?.run_id;
-      const liveRun = runIdForCheck
-        ? roomRuns.find((r) => r.run_id === runIdForCheck)
-        : undefined;
-      return liveRun?.status === "active" ? 1_500 : false;
-    },
-    refetchIntervalInBackground: false,
   });
 
-  const serverLinkedRunId =
-    effectiveTarget?.runId ?? activityLogQuery.data?.run_id;
+  // P1-4: For message targets, ONLY server-authoritative activityLog.run_id is
+  // confirmed immediately. Never let an unverified caller runId override
+  // activityLog.run_id or bind an active room run while activityLog is pending.
+  const serverLinkedRunId = effectiveTarget?.messageId
+    ? activityLogQuery.data?.run_id
+    : effectiveTarget?.runId;
 
   // Fallback message -> run lookup ONLY when older server omits activityLog.run_id.
-  // Never blindly pick items.at(-1) because runtime-presentation-runs also returns
-  // unrelated queued/running room runs (P1-6).
+  // Passes AbortSignal so unmount/close cancels in-flight lookup (P1-6).
   const linkedMessageRunsQuery = useQuery({
     enabled:
       isDrawerVisible &&
@@ -307,70 +309,73 @@ export function DebugPanelDrawer() {
       effectiveTarget?.roomId ?? "",
       effectiveTarget?.messageId ?? "",
     ],
-    queryFn: () =>
-      client.listRoomRuntimePresentationRuns(effectiveTarget!.roomId, [
-        effectiveTarget!.messageId!,
-      ]),
+    queryFn: ({ signal }) =>
+      client.listRoomRuntimePresentationRuns(
+        effectiveTarget!.roomId,
+        [effectiveTarget!.messageId!],
+        undefined,
+        { signal },
+      ),
     retry: false,
     staleTime: 10_000,
   });
 
-  const fallbackCandidateRuns = useMemo(() => {
+  const fallbackCandidateRun = useMemo(() => {
+    if (
+      serverLinkedRunId ||
+      !effectiveTarget?.messageId ||
+      activityLogQuery.isPending
+    ) {
+      return undefined;
+    }
     const items = linkedMessageRunsQuery.data?.items;
-    if (!Array.isArray(items) || items.length === 0) return [];
-    // If an unambiguous single terminal run came back, it belongs to this message.
-    const nonActive = items.filter((item) => item.status !== "active");
-    if (items.length === 1) return items;
-    if (nonActive.length === 1) return nonActive;
-    return [];
-  }, [linkedMessageRunsQuery.data?.items]);
+    if (Array.isArray(items) && items.length > 0) {
+      const nonActive = items.filter((item) => item.status !== "active");
+      if (nonActive.length === 1) return nonActive[0];
+      if (items.length === 1) return items[0];
+    }
+    return undefined;
+  }, [
+    activityLogQuery.isPending,
+    effectiveTarget?.messageId,
+    linkedMessageRunsQuery.data?.items,
+    serverLinkedRunId,
+  ]);
 
-  const fallbackCandidateRun = fallbackCandidateRuns[0];
-  const resolvedRunId = serverLinkedRunId ?? fallbackCandidateRun?.run_id;
-  const matchedRun = useMemo(() => {
-    if (!resolvedRunId) return undefined;
-    return (
-      roomRuns.find((r) => r.run_id === resolvedRunId) ??
-      (fallbackCandidateRun?.run_id === resolvedRunId
-        ? fallbackCandidateRun
-        : undefined)
-    );
-  }, [fallbackCandidateRun, resolvedRunId, roomRuns]);
-
-  const isTargetRunning = matchedRun?.status === "active";
+  // Only probe a fallback runId (or caller hint on a message target after
+  // activityLog resolved without run_id) to verify output_id === messageId.
+  const probeRunId =
+    serverLinkedRunId ??
+    fallbackCandidateRun?.run_id ??
+    (!activityLogQuery.isPending && effectiveTarget?.messageId
+      ? effectiveTarget.runId
+      : undefined);
 
   const presentationEventsQuery = useQuery({
     ...roomRuntimePresentationEventsQueryOptions(
       client,
       tenantId,
       effectiveTarget?.roomId ?? "",
-      resolvedRunId ?? "",
+      probeRunId ?? "",
     ),
     enabled:
       isDrawerVisible &&
       activeTab === "traces" &&
       Boolean(effectiveTarget?.roomId) &&
-      Boolean(resolvedRunId) &&
+      Boolean(probeRunId) &&
       typeof client.api?.GET === "function",
     retry: false,
-    refetchInterval:
-      isDrawerVisible && activeTab === "traces" && isTargetRunning
-        ? 1_500
-        : false,
+    refetchInterval: false,
     refetchIntervalInBackground: false,
   });
 
-  // When resolved via fallback (without server run_id), verify that the presentation
-  // events do not belong to a completely different output message (P1-6).
+  // When resolved via fallback (without server activityLog.run_id), require strict
+  // output_id === messageId confirmation before treating the run as linked (P1-4).
   const fallbackEventsVerified = useMemo(() => {
     if (serverLinkedRunId || !effectiveTarget?.messageId) return true;
     const items = presentationEventsQuery.data?.items;
     if (!items || items.length === 0) return false;
-    const outputs = items.filter(
-      (rec) => rec.event.type === "presentation.output_created",
-    );
-    if (outputs.length === 0) return false;
-    return outputs.some(
+    return items.some(
       (rec) =>
         rec.event.type === "presentation.output_created" &&
         rec.event.output_id === effectiveTarget.messageId,
@@ -381,50 +386,189 @@ export function DebugPanelDrawer() {
     serverLinkedRunId,
   ]);
 
-  const safePresentationEvents = fallbackEventsVerified
-    ? presentationEventsQuery.data?.items
-    : undefined;
+  const confirmedRunId =
+    serverLinkedRunId ?? (fallbackEventsVerified ? probeRunId : undefined);
+  const safePresentationEvents =
+    Boolean(confirmedRunId) &&
+    (Boolean(serverLinkedRunId) || fallbackEventsVerified)
+      ? presentationEventsQuery.data?.items
+      : undefined;
+
+  // P1-6: Track exact (targetRoomId, confirmedRunId) status independently of the
+  // active room's top-25 roomRuns list, forwarding AbortSignal.
+  const targetRunStatusQuery = useQuery({
+    enabled:
+      isDrawerVisible &&
+      activeTab === "traces" &&
+      Boolean(effectiveTarget?.roomId) &&
+      Boolean(confirmedRunId) &&
+      typeof client.listRoomRuntimePresentationRuns === "function",
+    queryKey: [
+      "developer-mode",
+      tenantId,
+      "target-run-status",
+      effectiveTarget?.roomId ?? "",
+      confirmedRunId ?? "",
+    ],
+    queryFn: ({ signal }) =>
+      client.listRoomRuntimePresentationRuns(
+        effectiveTarget!.roomId,
+        [],
+        confirmedRunId,
+        { signal },
+      ),
+    retry: false,
+    staleTime: 5_000,
+  });
+
+  const matchedRun = useMemo(() => {
+    if (!confirmedRunId) return undefined;
+    const targetItems = Array.isArray(targetRunStatusQuery.data?.items)
+      ? targetRunStatusQuery.data.items
+      : [];
+    return (
+      targetItems.find((r) => r.run_id === confirmedRunId) ??
+      roomRuns.find(
+        (r) =>
+          r.run_id === confirmedRunId && r.room_id === effectiveTarget?.roomId,
+      ) ??
+      (fallbackCandidateRun?.run_id === confirmedRunId
+        ? fallbackCandidateRun
+        : undefined)
+    );
+  }, [
+    confirmedRunId,
+    effectiveTarget?.roomId,
+    fallbackCandidateRun,
+    roomRuns,
+    targetRunStatusQuery.data?.items,
+  ]);
+
+  const stoppedEvent = useMemo(
+    () =>
+      safePresentationEvents
+        ? runtimeStoppedEvent(safePresentationEvents)
+        : undefined,
+    [safePresentationEvents],
+  );
+  const isTargetTerminal =
+    Boolean(stoppedEvent) ||
+    matchedRun?.status === "completed" ||
+    matchedRun?.status === "aborted";
+  const hasContinuingOutput = useMemo(
+    () =>
+      Boolean(
+        safePresentationEvents?.some(
+          (rec) =>
+            rec.event.type === "presentation.output_created" &&
+            rec.event.continues === true,
+        ),
+      ),
+    [safePresentationEvents],
+  );
+  const isTargetPollingActive =
+    isDrawerVisible &&
+    activeTab === "traces" &&
+    Boolean(effectiveTarget?.roomId) &&
+    Boolean(confirmedRunId) &&
+    !isTargetTerminal &&
+    (matchedRun?.status === "active" || hasContinuingOutput);
+
+  const refetchActivityLog = activityLogQuery.refetch;
+  const refetchPresentationEvents = presentationEventsQuery.refetch;
+  const refetchTargetRunStatus = targetRunStatusQuery.refetch;
+  const hadActiveTargetKeyRef = useRef<string | null>(null);
+  const terminalRefetchedKeyRef = useRef<string | null>(null);
+  const targetPollingKey =
+    effectiveTarget?.roomId && confirmedRunId
+      ? `${effectiveTarget.roomId}:${confirmedRunId}`
+      : null;
+
+  // P1-6: Poll exact (targetRoomId, confirmedRunId) only while active; stop
+  // immediately upon terminal stopped event or terminal status, performing at
+  // most one final activity refetch to capture final persisted records.
+  useEffect(() => {
+    if (!isTargetPollingActive || !targetPollingKey) return;
+    hadActiveTargetKeyRef.current = targetPollingKey;
+    const timer = window.setInterval(() => {
+      void refetchPresentationEvents();
+      void refetchActivityLog();
+      void refetchTargetRunStatus();
+    }, 1_500);
+    return () => window.clearInterval(timer);
+  }, [
+    isTargetPollingActive,
+    refetchActivityLog,
+    refetchPresentationEvents,
+    refetchTargetRunStatus,
+    targetPollingKey,
+  ]);
+
+  useEffect(() => {
+    if (
+      !isDrawerVisible ||
+      activeTab !== "traces" ||
+      !targetPollingKey ||
+      !isTargetTerminal
+    ) {
+      return;
+    }
+    if (
+      hadActiveTargetKeyRef.current === targetPollingKey &&
+      terminalRefetchedKeyRef.current !== targetPollingKey
+    ) {
+      terminalRefetchedKeyRef.current = targetPollingKey;
+      void refetchActivityLog();
+    }
+  }, [
+    activeTab,
+    isDrawerVisible,
+    isTargetTerminal,
+    refetchActivityLog,
+    targetPollingKey,
+  ]);
+
   const unlinkedRunNotice = Boolean(
     effectiveTarget?.messageId &&
     !serverLinkedRunId &&
+    !activityLogQuery.isPending &&
     !linkedMessageRunsQuery.isPending &&
-    (!resolvedRunId || !fallbackEventsVerified),
+    (!probeRunId ||
+      (!presentationEventsQuery.isPending && !fallbackEventsVerified)),
   );
 
   const builtTrace = useMemo(() => {
     if (!effectiveTarget) return null;
     return buildRunTraceView({
       traceId:
-        (fallbackEventsVerified ? resolvedRunId : undefined) ??
-        effectiveTarget.messageId ??
-        effectiveTarget.id,
+        confirmedRunId ?? effectiveTarget.messageId ?? effectiveTarget.id,
       roomId: effectiveTarget.roomId,
       messageId: effectiveTarget.messageId,
       agentName: effectiveTarget.agentName,
-      runCreatedAt: fallbackEventsVerified
+      runCreatedAt: confirmedRunId
         ? (matchedRun?.created_at ?? effectiveTarget.createdAt)
         : effectiveTarget.createdAt,
-      runUpdatedAt: fallbackEventsVerified
+      runUpdatedAt: confirmedRunId
         ? (matchedRun?.finished_at ?? matchedRun?.updated_at)
         : undefined,
-      runStatus: fallbackEventsVerified ? matchedRun?.status : undefined,
+      runStatus: confirmedRunId ? matchedRun?.status : undefined,
       presentationEvents: safePresentationEvents,
       activityLog: activityLogQuery.data,
       activityLoadError: activityLogQuery.isError,
-      eventsLoadError: presentationEventsQuery.isError,
+      eventsLoadError:
+        Boolean(confirmedRunId) && presentationEventsQuery.isError,
       clientId: state.clientId,
     });
   }, [
     activityLogQuery.data,
     activityLogQuery.isError,
+    confirmedRunId,
     effectiveTarget,
-    fallbackEventsVerified,
     matchedRun?.created_at,
     matchedRun?.finished_at,
     matchedRun?.status,
     matchedRun?.updated_at,
     presentationEventsQuery.isError,
-    resolvedRunId,
     safePresentationEvents,
     state.clientId,
   ]);
@@ -540,10 +684,10 @@ export function DebugPanelDrawer() {
 
   const traceBothFailed =
     activityLogQuery.isError &&
-    (!resolvedRunId || presentationEventsQuery.isError);
+    (!confirmedRunId || presentationEventsQuery.isError);
   const traceStillLoading =
     activityLogQuery.isPending &&
-    (!resolvedRunId || presentationEventsQuery.isPending);
+    (!confirmedRunId || presentationEventsQuery.isPending);
 
   return (
     <div

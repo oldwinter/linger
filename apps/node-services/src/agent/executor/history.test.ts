@@ -9,13 +9,23 @@ describe("redactRuntimeHistoryPage (P0-3)", () => {
   it("redacts th_svc tokens, Basic auth, short/standard JWTs, PEM blocks, and multi-item Cookie headers in instructions and records", () => {
     const rawSecretText = [
       "service token: th_svc_liveSecretToken12345.part99",
-      "auth header: Basic dXNlcjpzZWNyZXQ=",
+      "Authorization: Basic dXNlcjpzZWNyZXQ=",
+      "proxy token: Basic cHJveHk6c2VjcmV0",
+      "Authorization=[REDACTED] legacyTailSecret44",
       "short jwt: eyJhbGc.eyJzdWI.c2lnMTIz",
       "std jwt: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
       "Cookie: sid=alpha123; csrf=beta456; remember=gamma789",
+      "Cookie=[REDACTED]; b=legacyCookieTail55",
       "Set-Cookie: session=topsecret; HttpOnly; Path=/",
+      'embedded: {"authorization":"Bearer jsonBearer99","cookie":"c1=v1; c2=jsonCookie88","api_key":"jsonKey77"}',
       "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA123456\n-----END RSA PRIVATE KEY-----",
     ].join("\n");
+    const rawJsonPayload = JSON.stringify({
+      authorization: "Basic c3RhbmRhbG9uZTpzZWNyZXQ=",
+      cookie: "k1=v1; k2=standaloneCookie66",
+      secret: "standaloneSecret33",
+      safe: "keep-me",
+    });
 
     const page: RuntimeHistoryPage = {
       status: "available",
@@ -38,6 +48,12 @@ describe("redactRuntimeHistoryPage (P0-3)", () => {
             field: "base_instructions",
             text: rawSecretText,
           },
+          {
+            recordOrdinal: 1,
+            recordType: "response_item",
+            field: "developer_message",
+            text: rawJsonPayload,
+          },
         ],
       },
       records: [
@@ -47,6 +63,7 @@ describe("redactRuntimeHistoryPage (P0-3)", () => {
           nativeType: "tool_result",
           nativeRecord: {
             output: rawSecretText,
+            jsonString: rawJsonPayload,
           },
           redactedFields: [],
         },
@@ -57,25 +74,38 @@ describe("redactRuntimeHistoryPage (P0-3)", () => {
     expect(redacted.instructions.status).toBe("available");
     if (redacted.instructions.status !== "available") return;
     const instructionText = redacted.instructions.blocks[0]!.text;
+    const jsonInstructionText = redacted.instructions.blocks[1]!.text;
     const serialized = JSON.stringify(redacted);
 
     for (const forbidden of [
       "th_svc_liveSecretToken12345",
       "dXNlcjpzZWNyZXQ=",
+      "cHJveHk6c2VjcmV0",
+      "legacyTailSecret44",
       "eyJhbGc.eyJzdWI.c2lnMTIz",
       "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
       "alpha123",
       "beta456",
       "gamma789",
+      "legacyCookieTail55",
       "topsecret",
+      "jsonBearer99",
+      "jsonCookie88",
+      "jsonKey77",
+      "c3RhbmRhbG9uZTpzZWNyZXQ=",
+      "standaloneCookie66",
+      "standaloneSecret33",
       "MIIEpAIBAAKCAQEA123456",
     ]) {
       expect(instructionText).not.toContain(forbidden);
+      expect(jsonInstructionText).not.toContain(forbidden);
       expect(serialized).not.toContain(forbidden);
     }
     expect(instructionText).toContain("[REDACTED_PRIVATE_KEY]");
+    expect(instructionText).toContain("Authorization: [REDACTED]");
     expect(instructionText).toContain("Basic [REDACTED]");
     expect(instructionText).toMatch(/Cookie[:=]\s*\[REDACTED\]/);
     expect(instructionText).toMatch(/Set-Cookie[:=]\s*\[REDACTED\]/);
+    expect(jsonInstructionText).toContain('"safe":"keep-me"');
   });
 });

@@ -7,7 +7,8 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import type http from "node:http";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 
@@ -275,6 +276,41 @@ describe("resolveStartupCdpDecision schema parity (P0-2)", () => {
     expect(
       resolveStartupCdpDecision({ argv: [], userDataDir: badPortDir }).active,
     ).toBe(false);
+
+    // P0-3: Known fields that desktopConfig wraps with `.catch(...)` MUST fail
+    // closed during pre-ready CDP startup validation (installId, airgap.enabled, theme).
+    for (const invalidKnownConfig of [
+      {
+        installId: 12345,
+        developerMode: { enabled: true, cdpEnabled: true, cdpPort: 9222 },
+      },
+      {
+        airgap: { enabled: "true" },
+        developerMode: { enabled: true, cdpEnabled: true, cdpPort: 9222 },
+      },
+      {
+        theme: 42,
+        developerMode: { enabled: true, cdpEnabled: true, cdpPort: 9222 },
+      },
+      {
+        shortcuts: { worldRadioNextEnabled: "yes" },
+        developerMode: { enabled: true, cdpEnabled: true, cdpPort: 9222 },
+      },
+    ]) {
+      const invalidFieldDir = makeTempDir();
+      writeFileSync(
+        path.join(invalidFieldDir, "config.json"),
+        JSON.stringify(invalidKnownConfig),
+        "utf8",
+      );
+      expect(readPersistedDeveloperModeSync(invalidFieldDir)).toEqual(
+        DEFAULT_DEVELOPER_MODE_CONFIG,
+      );
+      expect(
+        resolveStartupCdpDecision({ argv: [], userDataDir: invalidFieldDir })
+          .active,
+      ).toBe(false);
+    }
   });
 
   it("keeps enabled and cdpEnabled independent when config is valid", () => {
@@ -507,6 +543,57 @@ describe("probeLoopbackCdpEndpoint (P1-2)", () => {
     controller.abort();
     expect(await pending).toBe("probe_failed");
     expect(destroySpy).toHaveBeenCalled();
+  });
+
+  it("immediately destroys transport on non-200 slow-drip responses without leaking the connection (P1-1)", async () => {
+    let serverClosedAt: number | undefined;
+    let dripTimer: ReturnType<typeof setInterval> | undefined;
+    const server = http.createServer();
+    const serverClosed = new Promise<void>((resolve) => {
+      server.on("request", (_req, res) => {
+        res.writeHead(404, { "Content-Type": "text/plain" });
+        res.write("not found");
+        dripTimer = setInterval(() => {
+          if (!res.destroyed) {
+            res.write("drip");
+          }
+        }, 50);
+        res.on("close", () => {
+          serverClosedAt = Date.now();
+          if (dripTimer) clearInterval(dripTimer);
+          resolve();
+        });
+      });
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const port = (server.address() as AddressInfo).port;
+
+    try {
+      const settledAt = await probeLoopbackCdpEndpoint(port, {
+        timeoutMs: 2_000,
+      }).then((state) => {
+        expect(state).toBe("port_in_use");
+        return Date.now();
+      });
+
+      await Promise.race([
+        serverClosed,
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(
+            () => reject(new Error("server socket stayed open after non-200")),
+            500,
+          ),
+        ),
+      ]);
+      expect(serverClosedAt).toBeDefined();
+      expect(Math.abs((serverClosedAt ?? 0) - settledAt)).toBeLessThan(300);
+    } finally {
+      if (dripTimer) clearInterval(dripTimer);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
 

@@ -17,7 +17,7 @@ import {
   type DesktopCdpRuntimeStatus,
   type DesktopDeveloperModeState,
 } from "../shared/developer-mode-api.js";
-import { desktopConfig, developerModeConfigSchema } from "./config.js";
+import { strictDesktopConfig } from "./config.js";
 
 export interface PersistedDeveloperModeConfig {
   readonly enabled: boolean;
@@ -159,10 +159,11 @@ export function parseCliCdpArgs(argv: readonly string[]): ParsedCliCdpArgs {
 
 /**
  * Synchronously reads and validates persisted developerMode config before
- * `app.whenReady()`, using the exact same `desktopConfig` schema as
- * `ConfigStore`. Fails closed (CDP disabled) if `config.json` is missing,
- * unreadable, corrupt, has any invalid top-level field, or has any invalid
- * `developerMode` field.
+ * `app.whenReady()`, using the strict pre-ready `strictDesktopConfig` schema
+ * (which shares all field definitions with `desktopConfig` without `.catch(...)`
+ * fallbacks). Fails closed (CDP disabled) if `config.json` is missing,
+ * unreadable, corrupt, or has any invalid known field type (including
+ * `installId`, `airgap`, `theme`, `serverUrl`, or `developerMode`).
  */
 export function readPersistedDeveloperModeSync(
   userDataDir: string,
@@ -184,25 +185,14 @@ export function readPersistedDeveloperModeSync(
     return DEFAULT_DEVELOPER_MODE_CONFIG;
   }
 
-  // Must match ConfigStore's top-level schema so an unreadable config never
-  // activates CDP before ConfigStore rejects it.
-  const fullConfig = desktopConfig.safeParse(parsed);
+  // Strictly validate EVERY known field without `.catch(...)` swallowing
+  // invalid types before `app.whenReady()` decides whether to open CDP.
+  const fullConfig = strictDesktopConfig.safeParse(parsed);
   if (!fullConfig.success) {
     return DEFAULT_DEVELOPER_MODE_CONFIG;
   }
 
-  const rawDeveloperMode = (parsed as Record<string, unknown>).developerMode;
-  if (rawDeveloperMode === undefined) {
-    return DEFAULT_DEVELOPER_MODE_CONFIG;
-  }
-
-  // Validate developerMode strictly without `.catch(undefined)` masking bad types.
-  const devResult = developerModeConfigSchema.safeParse(rawDeveloperMode);
-  if (!devResult.success) {
-    return DEFAULT_DEVELOPER_MODE_CONFIG;
-  }
-
-  return devResult.data;
+  return fullConfig.data.developerMode ?? DEFAULT_DEVELOPER_MODE_CONFIG;
 }
 
 export interface StartupCdpDecision {
@@ -429,6 +419,8 @@ export function probeLoopbackCdpEndpoint(
 
     const abortTransport = (state: DesktopCdpBindState): void => {
       if (settled) return;
+      settled = true;
+      cleanup();
       try {
         activeRes?.destroy();
       } catch {
@@ -439,7 +431,7 @@ export function probeLoopbackCdpEndpoint(
       } catch {
         // ignore
       }
-      finish(state);
+      resolve(state);
     };
 
     const onAbort = (): void => {
@@ -473,8 +465,7 @@ export function probeLoopbackCdpEndpoint(
             return;
           }
           if (res.statusCode !== 200) {
-            res.resume();
-            finish("port_in_use");
+            abortTransport("port_in_use");
             return;
           }
           const chunks: Buffer[] = [];

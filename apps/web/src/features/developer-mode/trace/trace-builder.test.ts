@@ -289,7 +289,7 @@ describe("trace-builder", () => {
           created_at: new Date(turnStart + 100).toISOString(),
           event: {
             type: "activity.started",
-            activity_id: "opaque-hash-1",
+            activity_id: "dup-call-id",
             kind: "tool",
             title: "Run tests",
           },
@@ -380,8 +380,439 @@ describe("trace-builder", () => {
     expect(toolSpans[1]?.status).not.toBe("ok");
     expect(toolSpans[1]?.status).toBe("incomplete");
 
-    // No double counting from opaque-hash-1 live tool activity when native tools exist.
+    // Matching activity_id ("dup-call-id") is deduplicated per-call against native tool calls.
     expect(trace.totals.toolCount).toBe(2);
+  });
+
+  it("anonymizes dynamic keys, nested ID aliases, JSON string IDs, oversized payloads before UTF-8 truncation, and snapshot failure.detail (P1-2)", () => {
+    const start = Date.parse("2026-12-21T09:00:00.000Z");
+    const nestedSessionId = "sess-nested-alias-771";
+    const jsonRoomId = "room-inside-json-882";
+    const dynamicKeyRoomId = "room-secret-dyn-993";
+    const tailAliasId = "custom-tail-alias-445";
+    const embeddedUuid = "550e8400-e29b-41d4-a716-446655440000";
+
+    const hugeJsonArgs = JSON.stringify({
+      room_id: jsonRoomId,
+      local_run_id: "lrun-nested-554",
+      nested: {
+        session_id: nestedSessionId,
+        note: `references ${nestedSessionId} and ${jsonRoomId}`,
+        [dynamicKeyRoomId]: {
+          ref: dynamicKeyRoomId,
+        },
+      },
+      // Oversized multibyte UTF-8 payload pushing tail_id well past 64 KiB boundary.
+      blob: "\u4e2d".repeat(25_000),
+      tail_custom_id: tailAliasId,
+      tailNote: `tail references ${tailAliasId} and ${embeddedUuid}`,
+    });
+
+    const trace = buildRunTraceView({
+      traceId: "run-anon-101",
+      roomId: dynamicKeyRoomId,
+      messageId: "msg-anon-202",
+      agentName: "Analyst",
+      clientId: "client-anon-303",
+      runStatus: "completed",
+      activityLog: {
+        status: "available",
+        provider_kind: "codex",
+        has_native_turn: true,
+        truncated: false,
+        records: [
+          {
+            ordinal: 1,
+            timestamp: new Date(start + 100).toISOString(),
+            category: "tool_call",
+            native_type: "function_call",
+            tool_call_id: "call-anon-1",
+            tool_name: "inspect",
+            native_record: {
+              payload: {
+                arguments: hugeJsonArgs,
+              },
+            },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 2,
+            timestamp: new Date(start + 200).toISOString(),
+            category: "tool_result",
+            native_type: "function_call_output",
+            tool_call_id: "call-anon-1",
+            tool_name: "inspect",
+            native_record: {
+              payload: {
+                output: {
+                  [dynamicKeyRoomId]: `seen ${nestedSessionId} and ${tailAliasId}`,
+                  session_id: nestedSessionId,
+                  custom_vendor_raw: "keep-only-safe-fields",
+                },
+              },
+            },
+            redacted_fields: [],
+          },
+        ],
+      },
+    });
+
+    const exported = buildExportableTraceJson(trace, {
+      includeIdentifiers: false,
+    });
+    expect(exported.safety.credentials_redacted).toBe(true);
+    expect(exported.trace.root_span.children[0]?.rawPayload).toBeUndefined();
+
+    const serialized = JSON.stringify(exported);
+    for (const forbidden of [
+      "run-anon-101",
+      "msg-anon-202",
+      "client-anon-303",
+      "call-anon-1",
+      nestedSessionId,
+      jsonRoomId,
+      dynamicKeyRoomId,
+      "lrun-nested-554",
+      tailAliasId,
+      embeddedUuid,
+      "custom-tail-alias",
+    ]) {
+      expect(serialized).not.toContain(forbidden);
+    }
+
+    // Snapshot failure.detail must scrub JSON-encoded IDs, aliases, and UUIDs before UTF-8 truncation.
+    const snapshot = buildExportableDebugSnapshot({
+      includeIdentifiers: false,
+      clientId: "client-snap-1",
+      developerMode: {
+        enabled: true,
+        isDesktop: true,
+        cdpEnabled: false,
+        cdpPort: 9222,
+        cdpRuntime: {
+          active: false,
+          host: "127.0.0.1",
+          source: "disabled",
+          bindState: "inactive",
+        },
+      },
+      airgapEnabled: false,
+      about: { appVersion: "0.16.20" },
+      recentTraceCount: 1,
+      failedRuns: [
+        {
+          run_id: "run-snap-fail-777",
+          status: "aborted",
+          failure: {
+            code: "RUNTIME_ERROR",
+            detail: `Failed for ${embeddedUuid}: {"room_id":"room-detail-888","session_id":"sess-detail-999","msg":"run-snap-fail-777"}`,
+          },
+        },
+      ],
+    });
+    expect(snapshot.safety.credentials_redacted).toBe(true);
+    const snapJson = JSON.stringify(snapshot);
+    for (const forbidden of [
+      "client-snap-1",
+      "run-snap-fail-777",
+      "room-detail-888",
+      "sess-detail-999",
+      embeddedUuid,
+    ]) {
+      expect(snapJson).not.toContain(forbidden);
+    }
+  });
+
+  it("bounded-parses JSON strings for cookie/authorization, scrubs sensitive key names, and redacts non-numeric tokens arrays (P1-3)", () => {
+    const trace = buildRunTraceView({
+      traceId: "run-p1-3",
+      roomId: "room-1",
+      agentName: "Analyst",
+      runStatus: "completed",
+      activityLog: {
+        status: "available",
+        provider_kind: "codex",
+        has_native_turn: true,
+        truncated: false,
+        records: [
+          {
+            ordinal: 1,
+            category: "tool_call",
+            native_type: "function_call",
+            tool_call_id: "call-sec-1",
+            tool_name: "http_fetch",
+            native_record: {
+              payload: {
+                arguments: JSON.stringify({
+                  cookie: "sid=cookieAlpha11; csrf=cookieBeta22",
+                  authorization: "Basic dXNlcjpzZWNyZXQ=",
+                  tokens: ["tok-array-secret-1", "tok-array-secret-2"],
+                  "Bearer leakedKeyName99": "secret-val",
+                  safe: "visible-value",
+                }),
+              },
+            },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 2,
+            category: "tool_result",
+            native_type: "function_call_output",
+            tool_call_id: "call-sec-1",
+            tool_name: "http_fetch",
+            native_record: {
+              payload: {
+                output: {
+                  tokens: ["tok-result-secret-3"],
+                  credentials_redacted: "forged-string",
+                  safe: "ok",
+                },
+              },
+            },
+            redacted_fields: [],
+          },
+        ],
+      },
+    });
+
+    const exported = buildExportableTraceJson(trace, {
+      includeIdentifiers: false,
+    });
+    expect(exported.safety.credentials_redacted).toBe(true);
+    const serialized = JSON.stringify(exported);
+    for (const forbidden of [
+      "cookieAlpha11",
+      "cookieBeta22",
+      "dXNlcjpzZWNyZXQ=",
+      "tok-array-secret-1",
+      "tok-array-secret-2",
+      "leakedKeyName99",
+      "tok-result-secret-3",
+      "forged-string",
+    ]) {
+      expect(serialized).not.toContain(forbidden);
+    }
+    expect(serialized).toContain("visible-value");
+
+    // Debug Snapshot detail with embedded JSON credentials & tokens array must also be redacted.
+    const snapshot = buildExportableDebugSnapshot({
+      includeIdentifiers: false,
+      developerMode: {
+        enabled: true,
+        isDesktop: false,
+        cdpEnabled: false,
+        cdpPort: 9222,
+        cdpRuntime: {
+          active: false,
+          host: "127.0.0.1",
+          source: "disabled",
+          bindState: "inactive",
+        },
+      },
+      airgapEnabled: false,
+      recentTraceCount: 0,
+      failedRuns: [
+        {
+          run_id: "run-err-json",
+          status: "aborted",
+          failure: {
+            code: "HTTP_401",
+            detail:
+              'Upstream rejected: {"cookie":"c1=snapCookie1; c2=snapCookie2","authorization":"Bearer snapBearer9","tokens":["snap-tok-1"]}',
+          },
+        },
+      ],
+    });
+    expect(snapshot.safety.credentials_redacted).toBe(true);
+    const snapJson = JSON.stringify(snapshot);
+    for (const forbidden of [
+      "snapCookie1",
+      "snapCookie2",
+      "snapBearer9",
+      "snap-tok-1",
+    ]) {
+      expect(snapJson).not.toContain(forbidden);
+    }
+  });
+
+  it("keeps trace running and preserves in-progress tools after output_created with continues=true (P1-5)", () => {
+    const start = Date.parse("2026-12-21T09:00:00.000Z");
+    const trace = buildRunTraceView({
+      traceId: "run-continues-1",
+      roomId: "room-1",
+      agentName: "Researcher",
+      // runStatus omitted to prove we do NOT fabricate completed from output_created.
+      presentationEvents: [
+        {
+          event_ordinal: "1",
+          segment_id: "seg-1",
+          created_at: new Date(start + 100).toISOString(),
+          event: {
+            type: "presentation.output_created",
+            output_id: "msg-interim-1",
+            output_kind: "message",
+            surface: "room_timeline",
+            continues: true,
+          },
+        },
+        {
+          event_ordinal: "2",
+          segment_id: "seg-1",
+          created_at: new Date(start + 200).toISOString(),
+          event: {
+            type: "activity.started",
+            activity_id: "live-search-2",
+            kind: "search",
+            title: "Searching follow-up docs",
+          },
+        },
+      ] as never,
+      activityLog: {
+        status: "available",
+        provider_kind: "codex",
+        has_native_turn: true,
+        truncated: false,
+        records: [
+          {
+            ordinal: 5,
+            timestamp: new Date(start + 250).toISOString(),
+            category: "tool_call",
+            native_type: "function_call",
+            tool_call_id: "native-tool-running-1",
+            tool_name: "web_search",
+            native_record: { payload: { query: "follow-up" } },
+            redacted_fields: [],
+          },
+        ],
+      },
+    });
+
+    expect(trace.status).toBe("running");
+    expect(trace.rootSpan.status).toBe("running");
+    const liveSpan = trace.rootSpan.children.find(
+      (s) => s.id === "live-activity:live-search-2",
+    );
+    const nativeSpan = trace.rootSpan.children.find(
+      (s) => s.id === "native-tool:native-tool-running-1#1",
+    );
+    expect(liveSpan?.status).toBe("running");
+    expect(nativeSpan?.status).toBe("running");
+
+    // Bare output_created without terminal evidence must stay unknown, never completed.
+    const unconfirmedOutput = buildRunTraceView({
+      traceId: "run-no-terminal-1",
+      roomId: "room-1",
+      agentName: "Researcher",
+      presentationEvents: [
+        {
+          event_ordinal: "1",
+          segment_id: "seg-1",
+          created_at: new Date(start + 100).toISOString(),
+          event: {
+            type: "presentation.output_created",
+            output_id: "msg-1",
+            output_kind: "message",
+            surface: "room_timeline",
+          },
+        },
+      ] as never,
+    });
+    expect(unconfirmedOutput.status).toBe("unknown");
+  });
+
+  it("reconciles tools per-call so independent failed live tool B is retained alongside truncated native tool A (P1-7)", () => {
+    const start = Date.parse("2026-12-21T09:00:00.000Z");
+    const trace = buildRunTraceView({
+      traceId: "run-per-call-1",
+      roomId: "room-1",
+      agentName: "Builder",
+      runStatus: "completed",
+      presentationEvents: [
+        {
+          event_ordinal: "1",
+          segment_id: "seg-1",
+          created_at: new Date(start + 100).toISOString(),
+          event: {
+            type: "activity.started",
+            activity_id: "call-A",
+            kind: "tool",
+            title: "Tool A (matches native)",
+          },
+        },
+        {
+          event_ordinal: "2",
+          segment_id: "seg-1",
+          created_at: new Date(start + 200).toISOString(),
+          event: {
+            type: "activity.finished",
+            activity_id: "call-A",
+            outcome: "succeeded",
+          },
+        },
+        {
+          event_ordinal: "3",
+          segment_id: "seg-1",
+          created_at: new Date(start + 300).toISOString(),
+          event: {
+            type: "activity.started",
+            activity_id: "call-B",
+            kind: "command",
+            title: "Tool B (truncated from native)",
+          },
+        },
+        {
+          event_ordinal: "4",
+          segment_id: "seg-1",
+          created_at: new Date(start + 450).toISOString(),
+          event: {
+            type: "activity.finished",
+            activity_id: "call-B",
+            outcome: "failed",
+          },
+        },
+      ] as never,
+      activityLog: {
+        status: "available",
+        provider_kind: "codex",
+        has_native_turn: true,
+        truncated: true,
+        records: [
+          {
+            ordinal: 1,
+            timestamp: new Date(start + 100).toISOString(),
+            category: "tool_call",
+            native_type: "function_call",
+            tool_call_id: "call-A",
+            tool_name: "read_file",
+            native_record: { payload: { path: "README.md" } },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 2,
+            timestamp: new Date(start + 200).toISOString(),
+            category: "tool_result",
+            native_type: "function_call_output",
+            tool_call_id: "call-A",
+            tool_name: "read_file",
+            native_record: { payload: { output: "ok" } },
+            redacted_fields: [],
+          },
+        ],
+      },
+    });
+
+    const toolSpans = trace.rootSpan.children.filter(
+      (s) => s.kind === "tool_call",
+    );
+    expect(toolSpans).toHaveLength(2);
+    expect(toolSpans.map((s) => s.id)).toEqual([
+      "native-tool:call-A#1",
+      "live-activity:call-B",
+    ]);
+    expect(toolSpans[0]?.status).toBe("ok");
+    expect(toolSpans[1]?.status).toBe("error");
+    expect(trace.totals.toolCount).toBe(2);
+    expect(trace.totals.toolErrorCount).toBe(1);
   });
 
   it("never fabricates completed status when data failed to load or is empty (P1-7)", () => {

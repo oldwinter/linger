@@ -31,15 +31,19 @@ import type {
 } from "./trace-types";
 
 export const MAX_SPAN_PAYLOAD_BYTES = 64 * 1024;
-const MAX_STRING_LEAF_CHARS = 32 * 1024;
+const MAX_STRING_LEAF_BYTES = 32 * 1024;
+const MAX_JSON_PARSE_CHARS = 512 * 1024;
+const MAX_JSON_PARSE_DEPTH = 4;
+const MAX_EMBEDDED_JSON_FRAGMENTS = 16;
+const MAX_ID_COLLECTION_JSON_CHARS = 2 * 1024 * 1024;
+const MAX_SNAPSHOT_DETAIL_BYTES = 8 * 1024;
+
+const UTF8_ENCODER = new TextEncoder();
 
 const SECRET_KEY_RE =
   /(?:token|secret|password|passwd|passphrase|cookie|credential|api[_-]?key|apikey|authorization|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|jwt)/i;
 
-const NON_SECRET_KEY_NAMES = new Set([
-  "credentialsredacted",
-  "redactedfields",
-  "redacted",
+const NUMERIC_TOKEN_METRIC_KEYS = new Set([
   "input",
   "output",
   "cacheread",
@@ -50,26 +54,68 @@ const NON_SECRET_KEY_NAMES = new Set([
   "totaltokens",
   "pretokens",
   "posttokens",
+  "cachedinputtokens",
+  "reasoningoutputtokens",
+]);
+
+const TOKEN_EXEMPTION_KEYS = new Set([
   "tokens",
+  "inputtokens",
+  "outputtokens",
+  "totaltokens",
+  "pretokens",
+  "posttokens",
+  "cachedinputtokens",
+  "reasoningoutputtokens",
 ]);
 
 const IDENTIFIER_KEY_NAMES = new Set([
+  "id",
   "runid",
+  "localrunid",
   "roomid",
+  "sourceroomid",
+  "targetroomid",
+  "room",
   "messageid",
   "clientid",
   "installid",
   "computerid",
+  "deviceid",
+  "daemonid",
   "tenantid",
   "threadid",
+  "sessionid",
+  "conversationid",
   "turnid",
   "toolcallid",
+  "callid",
+  "tooluseid",
   "outputid",
   "activityid",
+  "operationid",
+  "invocationid",
   "traceid",
+  "spanid",
+  "parentid",
   "actorid",
+  "agentid",
   "agentactorid",
   "accountid",
+  "userid",
+  "ownerid",
+  "authorid",
+  "memberid",
+  "taskid",
+  "workitemid",
+  "workspaceid",
+  "documentid",
+  "artifactid",
+  "segmentid",
+  "eventid",
+  "requestid",
+  "correlationid",
+  "contextkey",
   "serverurl",
   "updatefeedurl",
   "defaultupdatefeedurl",
@@ -79,33 +125,331 @@ const IDENTIFIER_KEY_NAMES = new Set([
   "logsdir",
   "updatesdir",
   "localhome",
+  "cwd",
+  "workdir",
+  "workspacepath",
+]);
+
+const IDENTIFIER_KEY_SUFFIX_RE =
+  /(?:(?:^|[_-])(?:id|ids|uuid|uuids|guid|guids)|[a-z](?:Id|Ids|Uuid|Uuids|Guid|Guids))$/u;
+
+const UUID_RE =
+  /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/giu;
+
+const SAFE_ANONYMOUS_METADATA_KEYS = new Set([
+  "sequence",
+  "granularity",
+  "cumulativeKvHitRatio",
+  "ordinal",
+  "nativeType",
+  "mcpServer",
+  "missingResult",
+  "preTokens",
+  "postTokens",
+  "outputKind",
+  "surface",
+  "continues",
+  "code",
+  "runtimeType",
+  "activityKind",
+  "status",
+  "source",
+  "blockCount",
+  "totalChars",
+  "truncated",
+  "reason",
+  "agentName",
+  "instructionsStatus",
+  "spanCount",
 ]);
 
 const LOCAL_MODEL_HINT_RE =
   /(?:^|[:/_-])(?:ollama|omlx|mlx|llama\.cpp|lmstudio|gguf|q4_k|q8_0|local)(?:$|[:/_-])/i;
 
-export function redactTraceText(text: string): string {
+interface SpanUnclippedPayloads {
+  readonly inputPreview?: unknown;
+  readonly outputPreview?: unknown;
+  readonly rawPayload?: unknown;
+}
+
+interface UnclippedTraceExportSource {
+  readonly rawInput: BuildRunTraceInput;
+  readonly spanPayloads: ReadonlyMap<string, SpanUnclippedPayloads>;
+}
+
+const UNCLIPPED_TRACE_SOURCES = new WeakMap<
+  RunTraceView,
+  UnclippedTraceExportSource
+>();
+
+function utf8ByteLength(text: string): number {
+  return UTF8_ENCODER.encode(text).byteLength;
+}
+
+function truncateUtf8String(
+  text: string,
+  maxBytes: number,
+): { readonly value: string; readonly truncated: boolean } {
+  if (utf8ByteLength(text) <= maxBytes) {
+    return { value: text, truncated: false };
+  }
+  const suffix = "\n...[TRUNCATED]";
+  const suffixBytes = utf8ByteLength(suffix);
+  const budget = Math.max(0, maxBytes - suffixBytes);
+  let bytes = 0;
+  let endIndex = 0;
+  for (const ch of text) {
+    const chBytes = utf8ByteLength(ch);
+    if (bytes + chBytes > budget) break;
+    bytes += chBytes;
+    endIndex += ch.length;
+  }
+  return {
+    value: `${text.slice(0, endIndex)}${suffix}`,
+    truncated: true,
+  };
+}
+
+function clipStructuredUtf8Payload(
+  value: unknown,
+  maxBytes = MAX_SPAN_PAYLOAD_BYTES,
+): { readonly value: unknown; readonly truncated: boolean } {
+  if (value === undefined) return { value: undefined, truncated: false };
+  const budget = { remaining: maxBytes, truncated: false };
+
+  const walk = (item: unknown, depth: number): unknown => {
+    if (depth > 16) {
+      budget.truncated = true;
+      return "[TRUNCATED_DEPTH]";
+    }
+    if (
+      item === null ||
+      typeof item === "boolean" ||
+      typeof item === "number"
+    ) {
+      budget.remaining -= utf8ByteLength(String(item)) + 2;
+      return item;
+    }
+    if (typeof item === "string") {
+      const limit = Math.min(
+        MAX_STRING_LEAF_BYTES,
+        Math.max(32, budget.remaining),
+      );
+      const clipped = truncateUtf8String(item, limit);
+      if (clipped.truncated) budget.truncated = true;
+      budget.remaining -= utf8ByteLength(clipped.value) + 2;
+      return clipped.value;
+    }
+    if (Array.isArray(item)) {
+      const out: unknown[] = [];
+      for (const el of item) {
+        if (budget.remaining <= 64) {
+          budget.truncated = true;
+          out.push("...[TRUNCATED_ITEMS]");
+          break;
+        }
+        out.push(walk(el, depth + 1));
+      }
+      return out;
+    }
+    if (typeof item === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(item as Record<string, unknown>)) {
+        if (budget.remaining <= 64) {
+          budget.truncated = true;
+          out._truncated = true;
+          break;
+        }
+        budget.remaining -= utf8ByteLength(k) + 4;
+        out[k] = walk(v, depth + 1);
+      }
+      return out;
+    }
+    return "[UNSERIALIZABLE_PAYLOAD]";
+  };
+
+  return {
+    value: walk(value, 0),
+    truncated: budget.truncated,
+  };
+}
+
+function isIdentifierKey(key: string): boolean {
+  const collapsed = key.toLowerCase().replaceAll(/[-_]/g, "");
+  if (IDENTIFIER_KEY_NAMES.has(collapsed)) return true;
+  return IDENTIFIER_KEY_SUFFIX_RE.test(key);
+}
+
+function isNumericTokenCountObject(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length === 0) return false;
+  return entries.every(([k, v]) => {
+    const collapsed = k.toLowerCase().replaceAll(/[-_]/g, "");
+    return (
+      NUMERIC_TOKEN_METRIC_KEYS.has(collapsed) &&
+      typeof v === "number" &&
+      Number.isFinite(v)
+    );
+  });
+}
+
+function isSafeSecretExemption(collapsedKey: string, item: unknown): boolean {
+  if (collapsedKey === "credentialsredacted" || collapsedKey === "redacted") {
+    return typeof item === "boolean";
+  }
+  if (collapsedKey === "redactedfields") {
+    return Array.isArray(item);
+  }
+  if (TOKEN_EXEMPTION_KEYS.has(collapsedKey)) {
+    return (
+      (typeof item === "number" && Number.isFinite(item)) ||
+      isNumericTokenCountObject(item)
+    );
+  }
+  return false;
+}
+
+function transformEmbeddedJsonStrings(
+  text: string,
+  transform: (parsed: unknown, nextJsonDepth: number) => unknown,
+  jsonDepth: number,
+  maxChars: number,
+): { readonly transformedWholeJson: boolean; readonly text: string } {
+  if (jsonDepth >= MAX_JSON_PARSE_DEPTH || text.length > maxChars) {
+    return { transformedWholeJson: false, text };
+  }
+  const trimmed = text.trim();
+  if (
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") {
+        return {
+          transformedWholeJson: true,
+          text: JSON.stringify(transform(parsed, jsonDepth + 1)),
+        };
+      }
+    } catch {
+      // Fall through to embedded fragment scan.
+    }
+  }
+
+  if (!text.includes("{")) {
+    return { transformedWholeJson: false, text };
+  }
+
+  let out = "";
+  let cursor = 0;
+  let fragments = 0;
+  for (
+    let i = 0;
+    i < text.length && fragments < MAX_EMBEDDED_JSON_FRAGMENTS;
+    i += 1
+  ) {
+    if (text[i] !== "{") continue;
+    let depth = 0;
+    let inString = false;
+    let escape = false;
+    let end = -1;
+    for (let j = i; j < text.length; j += 1) {
+      const ch = text[j];
+      if (inString) {
+        if (escape) {
+          escape = false;
+        } else if (ch === "\\") {
+          escape = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          end = j;
+          break;
+        }
+      }
+    }
+    if (end === -1) continue;
+    const slice = text.slice(i, end + 1);
+    if (!slice.includes(":")) continue;
+    try {
+      const parsed: unknown = JSON.parse(slice);
+      if (parsed && typeof parsed === "object") {
+        out += text.slice(cursor, i);
+        out += JSON.stringify(transform(parsed, jsonDepth + 1));
+        cursor = end + 1;
+        i = end;
+        fragments += 1;
+      }
+    } catch {
+      // Ignore non-JSON brace blocks.
+    }
+  }
+
+  if (cursor === 0) {
+    return { transformedWholeJson: false, text };
+  }
+  out += text.slice(cursor);
+  return { transformedWholeJson: false, text: out };
+}
+
+function redactPlainTraceText(text: string): string {
   let out = text
+    // 1. PEM private keys.
     .replace(
       /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/giu,
       "[REDACTED_PRIVATE_KEY]",
     )
+    // 2. Full authentication & cookie headers FIRST (including legacy half-redacted forms).
+    .replace(
+      /(^|[\r\n])\s*(proxy-authorization|authorization|set-cookie|cookie)\s*[:=]\s*[^\r\n]+/giu,
+      "$1$2: [REDACTED]",
+    )
     .replace(/\b(set-cookie|cookie)\s*:\s*[^\r\n]+/giu, "$1: [REDACTED]")
+    .replace(
+      /\b(proxy-authorization|authorization)\s*[:=]\s*(?:(?:Bearer|Basic|Digest|Token|ApiKey)\s+\S+|\[REDACTED\][^\r\n,;}\]"']*)/giu,
+      "$1: [REDACTED]",
+    )
+    .replace(
+      /\b(set-cookie|cookie)\s*=\s*\[REDACTED\][^\r\n]*/giu,
+      "$1=[REDACTED]",
+    )
+    // 3. Fallback redaction for malformed/truncated embedded JSON secret strings or arrays.
+    .replace(
+      /("(?:[^"\\]*(?:token|secret|password|passwd|passphrase|cookie|set[-_]?cookie|credential|api[-_]?key|apikey|authorization|proxy[-_]?authorization|private[-_]?key|access[-_]?key|signing[-_]?key|encryption[-_]?key|master[-_]?key|jwt)[^"\\]*)"\s*:\s*)("(?:\\.|[^"\\])*"|\[[^\]]*\])/giu,
+      '$1"[REDACTED]"',
+    )
+    // 4. Standalone Bearer / Basic schemes.
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/giu, "$1 [REDACTED]")
+    // 5. Linger prefixed tokens.
     .replace(
       /\b(?:th_(?:svc|agent|run|sess|usr|api|pat)|thk|lng|lmc|mcp_ctx|cli_ctx)_[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{3,})?/gu,
       "[REDACTED]",
     )
+    // 6. Short and standard JWTs.
     .replace(
       /\beyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\b/gu,
       "[REDACTED]",
     )
+    // 7. Vendor API keys.
     .replace(
       /\b(?:sk-[A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b/gu,
       "[REDACTED]",
     )
+    // 8. Generic non-header key=value secrets (including quoted values and cookie=).
     .replace(
-      /\b(authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password)\s*[:=]\s*[^\s,;]+/giu,
+      /\b(authorization|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|access[_-]?key|signing[_-]?key|cookie|set[-_]?cookie|credential|secret|password|passwd|passphrase|token|jwt)\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;'"}\]]+)/giu,
       "$1=[REDACTED]",
     );
   out = redactDiagnosticText(out);
@@ -118,65 +462,48 @@ export function redactTraceText(text: string): string {
   return out;
 }
 
-export function redactTracePayload(value: unknown, depth = 0): unknown {
+export function redactTraceText(text: string, jsonDepth = 0): string {
+  const jsonPass = transformEmbeddedJsonStrings(
+    text,
+    (parsed, nextDepth) => redactTracePayload(parsed, 0, nextDepth),
+    jsonDepth,
+    MAX_JSON_PARSE_CHARS,
+  );
+  if (jsonPass.transformedWholeJson) {
+    return jsonPass.text;
+  }
+  return redactPlainTraceText(jsonPass.text);
+}
+
+export function redactTracePayload(
+  value: unknown,
+  depth = 0,
+  jsonDepth = 0,
+): unknown {
   if (depth > 16) return "[TRUNCATED_DEPTH]";
-  if (typeof value === "string") return redactTraceText(value);
+  if (typeof value === "string") return redactTraceText(value, jsonDepth);
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) {
-    return value.map((item) => redactTracePayload(item, depth + 1));
+    return value.map((item) => redactTracePayload(item, depth + 1, jsonDepth));
   }
   const result: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
     const collapsed = key.toLowerCase().replaceAll(/[-_]/g, "");
-    if (!NON_SECRET_KEY_NAMES.has(collapsed) && SECRET_KEY_RE.test(key)) {
-      result[key] = "[REDACTED]";
+    const scrubbedKey = redactTraceText(key, jsonDepth);
+    const safeKey =
+      scrubbedKey in result
+        ? `${scrubbedKey}#${Object.keys(result).length}`
+        : scrubbedKey;
+    if (
+      !isSafeSecretExemption(collapsed, item) &&
+      (SECRET_KEY_RE.test(key) || scrubbedKey !== key)
+    ) {
+      result[safeKey] = "[REDACTED]";
     } else {
-      result[key] = redactTracePayload(item, depth + 1);
+      result[safeKey] = redactTracePayload(item, depth + 1, jsonDepth);
     }
   }
   return result;
-}
-
-function estimateUtf8Bytes(text: string): number {
-  return text.length * 2;
-}
-
-function clipBoundedPayload(
-  value: unknown,
-  maxBytes = MAX_SPAN_PAYLOAD_BYTES,
-): { readonly value: unknown; readonly truncated: boolean } {
-  if (value === undefined) return { value: undefined, truncated: false };
-  if (typeof value === "string") {
-    if (
-      value.length <= MAX_STRING_LEAF_CHARS &&
-      estimateUtf8Bytes(value) <= maxBytes
-    ) {
-      return { value, truncated: false };
-    }
-    const maxChars = Math.min(MAX_STRING_LEAF_CHARS, Math.floor(maxBytes / 2));
-    return {
-      value: `${value.slice(0, maxChars)}\n...[TRUNCATED]`,
-      truncated: true,
-    };
-  }
-  let serialized: string;
-  try {
-    serialized = JSON.stringify(value);
-  } catch {
-    return { value: "[UNSERIALIZABLE_PAYLOAD]", truncated: true };
-  }
-  if (serialized.length <= maxBytes) {
-    return { value, truncated: false };
-  }
-  const preview = serialized.slice(0, Math.min(maxBytes, 16 * 1024));
-  return {
-    value: {
-      truncated: true,
-      original_bytes: serialized.length,
-      preview: `${preview}...[TRUNCATED]`,
-    },
-    truncated: true,
-  };
 }
 
 function parseMs(iso?: string): number | undefined {
@@ -284,6 +611,7 @@ function mapRedactedFields(
 function buildModelRequestSpans(
   usageEvent: TeamHubUsageUpdatedEvent | undefined,
   parentId: string,
+  unclippedPayloads: Map<string, SpanUnclippedPayloads>,
 ): TraceSpan[] {
   if (!usageEvent) return [];
   const steps = usageEvent.steps ?? [];
@@ -299,9 +627,12 @@ function buildModelRequestSpans(
         startedAtMs !== undefined && step.first_item_at_unix_ms !== undefined
           ? Math.max(0, step.first_item_at_unix_ms - startedAtMs)
           : undefined;
-      const boundedRaw = clipBoundedPayload(redactTracePayload(step));
+      const spanId = `model-step:${step.sequence}:${index}`;
+      const unclippedRaw = redactTracePayload(step);
+      unclippedPayloads.set(spanId, { rawPayload: unclippedRaw });
+      const boundedRaw = clipStructuredUtf8Payload(unclippedRaw);
       return {
-        id: `model-step:${step.sequence}:${index}`,
+        id: spanId,
         parentId,
         kind: "model_request",
         name: step.model
@@ -353,10 +684,13 @@ function buildModelRequestSpans(
       ? Math.max(0, usageEvent.first_item_at_unix_ms - startedAtMs)
       : undefined;
   const counts = usageEvent.cumulative_usage ?? usageEvent.last_usage;
-  const boundedRaw = clipBoundedPayload(redactTracePayload(usageEvent));
+  const spanId = "model-step:1:0";
+  const unclippedRaw = redactTracePayload(usageEvent);
+  unclippedPayloads.set(spanId, { rawPayload: unclippedRaw });
+  const boundedRaw = clipStructuredUtf8Payload(unclippedRaw);
   return [
     {
-      id: "model-step:1:0",
+      id: spanId,
       parentId,
       kind: "model_request",
       name: usageEvent.model
@@ -411,25 +745,53 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
   const usageEvent = latestRuntimeUsageEvent(events);
   const stoppedEvent = runtimeStoppedEvent(events);
   const children: TraceSpan[] = [];
+  const unclippedPayloads = new Map<string, SpanUnclippedPayloads>();
   let anyTruncated = Boolean(
     input.activityLog?.truncated || input.activityLog?.instructions?.truncated,
   );
 
-  // Determine run status strictly from explicit evidence (P1-7: never fabricate "completed").
-  const hasOutputDelivery = events.some(
-    (record) => record.event.type === "presentation.output_created",
+  // P1-5: Check explicit continuing / active runtime signals strictly in accordance
+  // with AgentRuntimePresentationOutputCreatedEvent.continues === true.
+  const hasContinuingOutput = events.some(
+    (record) =>
+      record.event.type === "presentation.output_created" &&
+      record.event.continues === true,
   );
-  const hasNativeRecords =
-    input.activityLog?.status === "available" &&
-    input.activityLog.records.length > 0;
+  const openLiveActivityIds = new Set<string>();
+  for (const record of events) {
+    if (record.event.type === "activity.started") {
+      openLiveActivityIds.add(record.event.activity_id);
+    } else if (record.event.type === "activity.finished") {
+      openLiveActivityIds.delete(record.event.activity_id);
+    }
+  }
+  const latestStatusEvent = [...events]
+    .reverse()
+    .find((record) => record.event.type === "status.changed");
+  const hasActiveStatusEvent =
+    latestStatusEvent?.event.type === "status.changed" &&
+    latestStatusEvent.event.status !== "stopped";
+  const hasActiveRuntimeSignal =
+    !stoppedEvent &&
+    input.runStatus !== "completed" &&
+    input.runStatus !== "aborted" &&
+    (input.runStatus === "active" ||
+      hasContinuingOutput ||
+      openLiveActivityIds.size > 0 ||
+      hasActiveStatusEvent);
+
   const activityUnavailable =
     input.activityLog !== undefined && input.activityLog.status !== "available";
 
   // 1. Model request step spans from usage.updated.
-  const modelSpans = buildModelRequestSpans(usageEvent, rootId);
+  const modelSpans = buildModelRequestSpans(
+    usageEvent,
+    rootId,
+    unclippedPayloads,
+  );
   children.push(...modelSpans);
 
-  // 2. Native runtime records (reasoning, tools, MCP, compaction) with deterministic unique span IDs (P1-8).
+  // 2. Native runtime records (reasoning, tools, MCP, compaction) with unique span IDs.
   const seenToolIds = new Set<string>();
   const toolIdOccurrence = new Map<string, number>();
   let nativeToolCount = 0;
@@ -438,19 +800,54 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
   const nativeRecords =
     input.activityLog?.status === "available" ? input.activityLog.records : [];
   const indexed = indexToolCalls(nativeRecords);
-  const provisionalRunActive = !stoppedEvent && input.runStatus === "active";
+
+  // Index live activity.finished outcomes so a native tool call truncated before
+  // its native tool_result can still inherit its matching live outcome/end time.
+  const liveFinishedById = new Map<
+    string,
+    {
+      readonly outcome:
+        | "completed"
+        | "succeeded"
+        | "failed"
+        | "canceled"
+        | "declined";
+      readonly endedAtMs?: number;
+    }
+  >();
+  for (const record of events) {
+    if (record.event.type === "activity.finished") {
+      liveFinishedById.set(record.event.activity_id, {
+        outcome: record.event.outcome,
+        endedAtMs: parseMs(record.created_at),
+      });
+    }
+  }
 
   for (const entry of indexed) {
     const { record, result, position } = entry;
     if (record.category === "tool_call") {
       nativeToolCount += 1;
-      if (record.tool_call_id) seenToolIds.add(record.tool_call_id);
+      const payload = nativePayload(record);
+      const nativeRecordObj = asObject(record.native_record);
+      const candidateIds = [
+        record.tool_call_id,
+        stringValue(payload?.call_id),
+        stringValue(payload?.id),
+        stringValue(nativeRecordObj?.id),
+      ].filter((id): id is string => Boolean(id));
+      for (const candidateId of candidateIds) {
+        seenToolIds.add(candidateId);
+      }
+      const matchedLiveFinish = candidateIds
+        .map((id) => liveFinishedById.get(id))
+        .find((item) => item !== undefined);
+
       const occKey = record.tool_call_id ?? `pos:${position}`;
       const occ = (toolIdOccurrence.get(occKey) ?? 0) + 1;
       toolIdOccurrence.set(occKey, occ);
 
       const kind = inferToolSpanKindFromRecord(record);
-      const payload = nativePayload(record);
       const invocation = asObject(payload?.invocation);
       const server = stringValue(invocation?.server);
       const toolName =
@@ -459,35 +856,58 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
         server ? `${server}.${toolName}` : toolName,
       );
       const startedAtMs = parseMs(record.timestamp);
-      const endedAtMs = parseMs(result?.timestamp);
-      const durationMs = pairDurationMs(record, result);
+      const endedAtMs =
+        parseMs(result?.timestamp) ?? matchedLiveFinish?.endedAtMs;
+      const durationMs =
+        pairDurationMs(record, result) ??
+        (startedAtMs !== undefined && endedAtMs !== undefined
+          ? Math.max(0, endedAtMs - startedAtMs)
+          : undefined);
       const failed = result
         ? nativeToolResultFailed(result)
         : nativeToolResultFailed(record);
 
-      // P1-8: Missing tool result must NEVER be marked "ok".
       const spanStatus: TraceSpanStatus = failed
         ? "error"
         : result !== undefined
           ? "ok"
-          : provisionalRunActive
-            ? "running"
-            : "incomplete";
+          : matchedLiveFinish !== undefined
+            ? mapOutcomeStatus(matchedLiveFinish.outcome)
+            : hasActiveRuntimeSignal
+              ? "running"
+              : "incomplete";
       if (spanStatus === "error") nativeToolErrorCount += 1;
 
       const redacted = [
         ...mapRedactedFields(record.redacted_fields),
         ...mapRedactedFields(result?.redacted_fields),
       ];
-      const boundedInput = clipBoundedPayload(extractToolInput(record));
-      const boundedOutput = result
-        ? clipBoundedPayload(
-            redactTracePayload(nativeOutput(result) ?? result.native_record),
-          )
-        : { value: undefined, truncated: false };
-      const boundedRaw = clipBoundedPayload(
-        redactTracePayload(result ? { call: record, result } : record),
+      const spanId = record.tool_call_id
+        ? `native-tool:${record.tool_call_id}#${occ}`
+        : `native-tool:ord:${record.ordinal}:pos:${position}`;
+      const unclippedInput = extractToolInput(record);
+      const unclippedOutput = result
+        ? redactTracePayload(nativeOutput(result) ?? result.native_record)
+        : undefined;
+      const unclippedRaw = redactTracePayload(
+        result ? { call: record, result } : record,
       );
+      unclippedPayloads.set(spanId, {
+        ...(unclippedInput !== undefined
+          ? { inputPreview: unclippedInput }
+          : {}),
+        ...(unclippedOutput !== undefined
+          ? { outputPreview: unclippedOutput }
+          : {}),
+        rawPayload: unclippedRaw,
+      });
+
+      const boundedInput = clipStructuredUtf8Payload(unclippedInput);
+      const boundedOutput =
+        unclippedOutput !== undefined
+          ? clipStructuredUtf8Payload(unclippedOutput)
+          : { value: undefined, truncated: false };
+      const boundedRaw = clipStructuredUtf8Payload(unclippedRaw);
       const spanTruncated =
         boundedInput.truncated ||
         boundedOutput.truncated ||
@@ -495,9 +915,7 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
       if (spanTruncated) anyTruncated = true;
 
       children.push({
-        id: record.tool_call_id
-          ? `native-tool:${record.tool_call_id}#${occ}`
-          : `native-tool:ord:${record.ordinal}:pos:${position}`,
+        id: spanId,
         parentId: rootId,
         kind,
         name: displayName,
@@ -526,12 +944,16 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
     } else if (record.category === "reasoning") {
       const startedAtMs = parseMs(record.timestamp);
       const redacted = mapRedactedFields(record.redacted_fields);
-      const boundedOutput = clipBoundedPayload(
-        redactTracePayload(record.native_record),
-      );
+      const spanId = `native-reasoning:${record.ordinal}:${position}`;
+      const unclippedOutput = redactTracePayload(record.native_record);
+      unclippedPayloads.set(spanId, {
+        outputPreview: unclippedOutput,
+        rawPayload: unclippedOutput,
+      });
+      const boundedOutput = clipStructuredUtf8Payload(unclippedOutput);
       if (boundedOutput.truncated) anyTruncated = true;
       children.push({
-        id: `native-reasoning:${record.ordinal}:${position}`,
+        id: spanId,
         parentId: rootId,
         kind: "reasoning",
         name: `#${record.ordinal}`,
@@ -546,14 +968,26 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
     } else if (record.category === "compaction") {
       const info = extractCompactionInfo(record);
       const startedAtMs = parseMs(record.timestamp);
-      const boundedOutput = info.summary
-        ? clipBoundedPayload(redactTraceText(info.summary))
-        : { value: undefined, truncated: false };
-      const boundedRaw = clipBoundedPayload(redactTracePayload(record));
+      const spanId = `native-compaction:${record.ordinal}:${position}`;
+      const unclippedOutput = info.summary
+        ? redactTraceText(info.summary)
+        : undefined;
+      const unclippedRaw = redactTracePayload(record);
+      unclippedPayloads.set(spanId, {
+        ...(unclippedOutput !== undefined
+          ? { outputPreview: unclippedOutput }
+          : {}),
+        rawPayload: unclippedRaw,
+      });
+      const boundedOutput =
+        unclippedOutput !== undefined
+          ? clipStructuredUtf8Payload(unclippedOutput)
+          : { value: undefined, truncated: false };
+      const boundedRaw = clipStructuredUtf8Payload(unclippedRaw);
       const spanTruncated = boundedOutput.truncated || boundedRaw.truncated;
       if (spanTruncated) anyTruncated = true;
       children.push({
-        id: `native-compaction:${record.ordinal}:${position}`,
+        id: spanId,
         parentId: rootId,
         kind: "compaction",
         name: `#${record.ordinal}`,
@@ -577,9 +1011,10 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
     }
   }
 
-  // 3. Presentation events for live/non-transcript activities, delivery, and failures.
-  // When native tool records are already present, avoid double-counting opaque
-  // hashed local-computer activity IDs against native tool_calls (P1-8).
+  // 3. Presentation events with per-call tool reconciliation (P1-7):
+  // Deduplicate ONLY live activities whose activity_id matches a native
+  // tool_call_id in seenToolIds; retain every independent unmatched live tool
+  // span (including failures) and count both in toolCount / toolErrorCount.
   const activityStarts = new Map<
     string,
     {
@@ -587,11 +1022,10 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
       readonly rawKind: string;
       readonly name: string;
       readonly startedAtMs?: number;
-      readonly content?: unknown;
-      detail?: string;
+      readonly unclippedContent?: unknown;
+      unclippedDetail?: unknown;
       endedAtMs?: number;
       outcome?: "completed" | "succeeded" | "failed" | "canceled" | "declined";
-      truncated?: boolean;
     }
   >();
 
@@ -600,51 +1034,36 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
     const evTimeMs = parseMs(record.created_at);
     if (ev.type === "activity.started") {
       if (seenToolIds.has(ev.activity_id)) continue;
-      const isToolLikeActivity =
-        ev.kind === "tool" ||
-        ev.kind === "command" ||
-        ev.kind === "read" ||
-        ev.kind === "file_change" ||
-        ev.kind === "search" ||
-        ev.kind === "browse" ||
-        ev.kind === "image";
-      if (nativeToolCount > 0 && isToolLikeActivity) {
-        continue;
-      }
-      const boundedContent = ev.content
-        ? clipBoundedPayload(redactTracePayload(ev.content))
-        : { value: undefined, truncated: false };
-      if (boundedContent.truncated) anyTruncated = true;
       activityStarts.set(ev.activity_id, {
         kind: inferLiveActivitySpanKind(ev.kind),
         rawKind: ev.kind,
         name: redactTraceText(ev.title),
         startedAtMs: evTimeMs,
-        content: boundedContent.value,
-        truncated: boundedContent.truncated,
+        unclippedContent: ev.content
+          ? redactTracePayload(ev.content)
+          : undefined,
       });
     } else if (ev.type === "activity.updated") {
       const existing = activityStarts.get(ev.activity_id);
       if (existing && ev.detail) {
-        const boundedDetail = clipBoundedPayload(redactTraceText(ev.detail));
-        if (boundedDetail.truncated) {
-          existing.truncated = true;
-          anyTruncated = true;
-        }
-        existing.detail =
-          typeof boundedDetail.value === "string"
-            ? boundedDetail.value
-            : JSON.stringify(boundedDetail.value);
+        existing.unclippedDetail = redactTraceText(ev.detail);
       }
     } else if (ev.type === "activity.finished") {
       const existing = activityStarts.get(ev.activity_id);
       if (existing) {
         existing.endedAtMs = evTimeMs;
         existing.outcome = ev.outcome;
+        if (existing.unclippedDetail === undefined && ev.content) {
+          existing.unclippedDetail = redactTracePayload(ev.content);
+        }
       }
     } else if (ev.type === "presentation.output_created") {
+      const spanId = `delivery:${record.event_ordinal}`;
+      const unclippedRaw = redactTracePayload(record);
+      unclippedPayloads.set(spanId, { rawPayload: unclippedRaw });
+      const boundedRaw = clipStructuredUtf8Payload(unclippedRaw);
       children.push({
-        id: `delivery:${record.event_ordinal}`,
+        id: spanId,
         parentId: rootId,
         kind: "delivery",
         name: ev.output_kind,
@@ -654,8 +1073,10 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
           outputId: ev.output_id,
           outputKind: ev.output_kind,
           surface: ev.surface,
+          ...(ev.continues ? { continues: true } : {}),
         },
-        rawPayload: redactTracePayload(record),
+        rawPayload: boundedRaw.value,
+        ...(boundedRaw.truncated ? { truncated: true } : {}),
         children: [],
       });
     } else if (
@@ -663,16 +1084,32 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
       ev.status === "stopped" &&
       ev.outcome === "failed"
     ) {
+      const spanId = `error:${record.event_ordinal}`;
+      const unclippedOutput = ev.failure?.detail
+        ? redactTraceText(ev.failure.detail)
+        : undefined;
+      const unclippedRaw = redactTracePayload(record);
+      unclippedPayloads.set(spanId, {
+        ...(unclippedOutput !== undefined
+          ? { outputPreview: unclippedOutput }
+          : {}),
+        rawPayload: unclippedRaw,
+      });
+      const boundedOutput =
+        unclippedOutput !== undefined
+          ? clipStructuredUtf8Payload(unclippedOutput)
+          : { value: undefined, truncated: false };
+      const boundedRaw = clipStructuredUtf8Payload(unclippedRaw);
       children.push({
-        id: `error:${record.event_ordinal}`,
+        id: spanId,
         parentId: rootId,
         kind: "error",
         name: ev.failure?.code ?? "failed",
         status: "error",
         ...(evTimeMs !== undefined ? { startedAtMs: evTimeMs } : {}),
-        outputPreview: ev.failure?.detail
-          ? redactTraceText(ev.failure.detail)
-          : undefined,
+        ...(boundedOutput.value !== undefined
+          ? { outputPreview: boundedOutput.value }
+          : {}),
         metadata: ev.failure
           ? {
               code: ev.failure.code,
@@ -681,7 +1118,10 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
                 : {}),
             }
           : undefined,
-        rawPayload: redactTracePayload(record),
+        rawPayload: boundedRaw.value,
+        ...(boundedOutput.truncated || boundedRaw.truncated
+          ? { truncated: true }
+          : {}),
         children: [],
       });
     }
@@ -697,8 +1137,28 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
     const status = mapOutcomeStatus(act.outcome);
     liveToolCount += 1;
     if (status === "error") liveToolErrorCount += 1;
+    const spanId = `live-activity:${activityId}`;
+    unclippedPayloads.set(spanId, {
+      ...(act.unclippedContent !== undefined
+        ? { inputPreview: act.unclippedContent }
+        : {}),
+      ...(act.unclippedDetail !== undefined
+        ? { outputPreview: act.unclippedDetail }
+        : {}),
+    });
+    const boundedInput =
+      act.unclippedContent !== undefined
+        ? clipStructuredUtf8Payload(act.unclippedContent)
+        : { value: undefined, truncated: false };
+    const boundedOutput =
+      act.unclippedDetail !== undefined
+        ? clipStructuredUtf8Payload(act.unclippedDetail)
+        : { value: undefined, truncated: false };
+    const spanTruncated = boundedInput.truncated || boundedOutput.truncated;
+    if (spanTruncated) anyTruncated = true;
+
     children.push({
-      id: `live-activity:${activityId}`,
+      id: spanId,
       parentId: rootId,
       kind: act.kind,
       name: act.name,
@@ -708,16 +1168,20 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
         : {}),
       ...(act.endedAtMs !== undefined ? { endedAtMs: act.endedAtMs } : {}),
       ...(durationMs !== undefined ? { durationMs } : {}),
-      ...(act.content !== undefined ? { inputPreview: act.content } : {}),
-      ...(act.detail !== undefined ? { outputPreview: act.detail } : {}),
+      ...(boundedInput.value !== undefined
+        ? { inputPreview: boundedInput.value }
+        : {}),
+      ...(boundedOutput.value !== undefined
+        ? { outputPreview: boundedOutput.value }
+        : {}),
       metadata: { activityId, activityKind: act.rawKind },
-      ...(act.truncated ? { truncated: true } : {}),
+      ...(spanTruncated ? { truncated: true } : {}),
       children: [],
     });
   }
 
-  // Compute turn-scoped timing BEFORE adding session-level prompt_assembly (P1-8:
-  // excludes previous-day session_meta timestamps so a 2s turn stays 2s).
+  // Compute turn-scoped timing BEFORE adding session-level prompt_assembly
+  // so previous-day session_meta timestamps never skew totalDurationMs.
   const turnStartCandidates = [
     parseMs(input.runCreatedAt),
     usageEvent?.started_at_unix_ms,
@@ -743,8 +1207,6 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
       : undefined;
 
   // 4. Prompt assembly / sanitized Instructions block span.
-  // Keep timestamp only when it falls within the turn window (never let day-0
-  // session_meta timestamps skew the waterfall or total duration).
   const instructions = input.activityLog?.instructions;
   const instructionsStatus = instructions
     ? instructions.status === "available"
@@ -762,15 +1224,20 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
           ts !== undefined &&
           (startedAtMs === undefined || ts >= startedAtMs - 5_000),
       );
-    const boundedInput = clipBoundedPayload(
-      blocks.map((block) => ({
-        record_ordinal: block.record_ordinal,
-        record_type: block.record_type,
-        field: block.field,
-        text: redactTraceText(block.text),
-      })),
-    );
-    const boundedRaw = clipBoundedPayload(redactTracePayload(instructions));
+    const spanId = `${rootId}:prompt`;
+    const unclippedInput = blocks.map((block) => ({
+      record_ordinal: block.record_ordinal,
+      record_type: block.record_type,
+      field: block.field,
+      text: redactTraceText(block.text),
+    }));
+    const unclippedRaw = redactTracePayload(instructions);
+    unclippedPayloads.set(spanId, {
+      inputPreview: unclippedInput,
+      rawPayload: unclippedRaw,
+    });
+    const boundedInput = clipStructuredUtf8Payload(unclippedInput);
+    const boundedRaw = clipStructuredUtf8Payload(unclippedRaw);
     const spanTruncated =
       Boolean(instructions.truncated) ||
       boundedInput.truncated ||
@@ -778,7 +1245,7 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
     if (spanTruncated) anyTruncated = true;
 
     children.push({
-      id: `${rootId}:prompt`,
+      id: spanId,
       parentId: rootId,
       kind: "prompt_assembly",
       name: `${blocks.length}`,
@@ -803,27 +1270,27 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
     });
   }
 
-  // Resolve final RunTraceStatus strictly from explicit evidence (P1-7).
+  // P1-5: Resolve terminal RunTraceStatus STRICTLY from explicit terminal evidence.
+  // Never treat presentation.output_created (with or without continues=true) as
+  // terminal completion without a stopped event or terminal runStatus.
   const status: RunTraceStatus = (() => {
     if (stoppedEvent?.outcome === "failed") return "failed";
     if (stoppedEvent?.outcome === "canceled") return "canceled";
     if (stoppedEvent?.outcome === "completed") return "completed";
     if (input.runStatus === "completed") return "completed";
     if (input.runStatus === "aborted") return "failed";
-    if (input.runStatus === "active") return "running";
+    if (hasActiveRuntimeSignal) return "running";
     if (input.activityLoadError || input.eventsLoadError) {
       return children.some((c) => c.status === "error")
         ? "failed"
         : "unavailable";
     }
     if (children.some((c) => c.status === "error")) return "failed";
-    if (hasOutputDelivery) return "completed";
     if (activityUnavailable && events.length === 0) return "unavailable";
-    if (!hasNativeRecords && events.length === 0) return "unknown";
     return "unknown";
   })();
 
-  // Reconcile any lingering `running` child spans once the run is terminal (P1-8).
+  // Reconcile lingering `running` child spans ONLY when the run has explicit terminal status.
   const reconciledChildren: TraceSpan[] = children.map((child) => {
     if (child.status !== "running") return child;
     if (status === "canceled") return { ...child, status: "canceled" };
@@ -834,7 +1301,6 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
   });
 
   reconciledChildren.sort((a, b) => {
-    // Keep prompt_assembly first when tied at turn start.
     const left = a.startedAtMs ?? Number.MAX_SAFE_INTEGER;
     const right = b.startedAtMs ?? Number.MAX_SAFE_INTEGER;
     if (left !== right) return left - right;
@@ -862,10 +1328,9 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
       : stoppedEvent?.failure?.runtime_type;
   const isLocalModel = Boolean(model && LOCAL_MODEL_HINT_RE.test(model));
 
-  const observedToolCount =
-    nativeToolCount > 0 ? nativeToolCount : liveToolCount;
-  const observedToolErrorCount =
-    nativeToolCount > 0 ? nativeToolErrorCount : liveToolErrorCount;
+  // P1-7: Per-call reconciled totals include both native and unmatched live tools.
+  const observedToolCount = nativeToolCount + liveToolCount;
+  const observedToolErrorCount = nativeToolErrorCount + liveToolErrorCount;
 
   const totals = {
     input: Math.max(0, counts?.input ?? 0),
@@ -927,7 +1392,7 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
     children: reconciledChildren,
   };
 
-  return {
+  const view: RunTraceView = {
     traceId: input.traceId,
     roomId: input.roomId,
     ...(input.messageId ? { messageId: input.messageId } : {}),
@@ -945,6 +1410,13 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
     rootSpan,
     ...(input.clientId ? { clientId: input.clientId } : {}),
   };
+
+  UNCLIPPED_TRACE_SOURCES.set(view, {
+    rawInput: input,
+    spanPayloads: unclippedPayloads,
+  });
+
+  return view;
 }
 
 export function flattenTraceSpans(root: TraceSpan): TraceSpan[] {
@@ -959,39 +1431,94 @@ export function flattenTraceSpans(root: TraceSpan): TraceSpan[] {
   return result;
 }
 
-function collectKnownIdentifiers(trace: RunTraceView): string[] {
-  const ids = new Set<string>();
-  const add = (value: unknown) => {
-    if (typeof value === "string" && value.trim().length >= 4) {
-      ids.add(value.trim());
-    }
-  };
-  add(trace.traceId);
-  add(trace.roomId);
-  add(trace.messageId);
-  add(trace.clientId);
-  for (const span of flattenTraceSpans(trace.rootSpan)) {
-    if (span.metadata) {
-      for (const [k, v] of Object.entries(span.metadata)) {
-        const collapsed = k.toLowerCase().replaceAll(/[-_]/g, "");
-        if (IDENTIFIER_KEY_NAMES.has(collapsed)) {
-          add(v);
-        }
-      }
+function addIdentifierValue(value: unknown, ids: Set<string>): void {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.length >= 4) ids.add(trimmed);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      addIdentifierValue(item, ids);
     }
   }
+}
+
+function collectIdentifiersRecursive(
+  value: unknown,
+  ids: Set<string>,
+  depth = 0,
+  jsonDepth = 0,
+): void {
+  if (depth > 16 || value === null || value === undefined) return;
+  if (typeof value === "string") {
+    if (
+      jsonDepth < MAX_JSON_PARSE_DEPTH &&
+      value.length <= MAX_ID_COLLECTION_JSON_CHARS
+    ) {
+      transformEmbeddedJsonStrings(
+        value,
+        (parsed, nextDepth) => {
+          collectIdentifiersRecursive(parsed, ids, 0, nextDepth);
+          return parsed;
+        },
+        jsonDepth,
+        MAX_ID_COLLECTION_JSON_CHARS,
+      );
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectIdentifiersRecursive(item, ids, depth + 1, jsonDepth);
+    }
+    return;
+  }
+  if (typeof value === "object") {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (isIdentifierKey(k)) {
+        addIdentifierValue(v, ids);
+      }
+      collectIdentifiersRecursive(v, ids, depth + 1, jsonDepth);
+    }
+  }
+}
+
+function collectKnownIdentifiersFromTrace(
+  trace: RunTraceView,
+  unclipped?: UnclippedTraceExportSource,
+): string[] {
+  const ids = new Set<string>();
+  addIdentifierValue(trace.traceId, ids);
+  addIdentifierValue(trace.roomId, ids);
+  addIdentifierValue(trace.messageId, ids);
+  addIdentifierValue(trace.clientId, ids);
+  if (unclipped) {
+    collectIdentifiersRecursive(unclipped.rawInput, ids);
+  }
+  collectIdentifiersRecursive(trace.rootSpan, ids);
   return [...ids].sort((a, b) => b.length - a.length);
 }
 
 function scrubIdentifierStrings(
   text: string,
   knownIds: readonly string[],
+  jsonDepth = 0,
 ): string {
-  let out = text;
-  for (const id of knownIds) {
-    if (id.length >= 4 && out.includes(id)) {
-      out = out.replaceAll(id, "[REDACTED_ID]");
+  const jsonPass = transformEmbeddedJsonStrings(
+    text,
+    (parsed, nextDepth) => stripIdentifiersDeep(parsed, knownIds, 0, nextDepth),
+    jsonDepth,
+    MAX_ID_COLLECTION_JSON_CHARS,
+  );
+  let out = jsonPass.text;
+  if (!jsonPass.transformedWholeJson) {
+    for (const id of knownIds) {
+      if (id.length >= 4 && out.includes(id)) {
+        out = out.replaceAll(id, "[REDACTED_ID]");
+      }
     }
+    out = out.replace(UUID_RE, "[REDACTED_ID]");
   }
   return out;
 }
@@ -1000,86 +1527,255 @@ function stripIdentifiersDeep(
   value: unknown,
   knownIds: readonly string[],
   depth = 0,
+  jsonDepth = 0,
 ): unknown {
   if (depth > 16) return "[TRUNCATED_DEPTH]";
   if (typeof value === "string") {
-    return scrubIdentifierStrings(value, knownIds);
+    return scrubIdentifierStrings(value, knownIds, jsonDepth);
   }
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) {
-    return value.map((item) => stripIdentifiersDeep(item, knownIds, depth + 1));
+    return value.map((item) =>
+      stripIdentifiersDeep(item, knownIds, depth + 1, jsonDepth),
+    );
   }
   const out: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-    const collapsed = key.toLowerCase().replaceAll(/[-_]/g, "");
-    if (IDENTIFIER_KEY_NAMES.has(collapsed)) {
+    if (isIdentifierKey(key)) {
       continue;
     }
-    out[key] = stripIdentifiersDeep(item, knownIds, depth + 1);
+    const scrubbedKey = scrubIdentifierStrings(key, knownIds, jsonDepth);
+    const safeKey =
+      scrubbedKey in out
+        ? `${scrubbedKey}#${Object.keys(out).length}`
+        : scrubbedKey;
+    out[safeKey] = stripIdentifiersDeep(item, knownIds, depth + 1, jsonDepth);
   }
   return out;
 }
 
-function anonymizeSpanTree(
-  root: TraceSpan,
+function filterAnonymousMetadata(
+  metadata: Readonly<Record<string, unknown>> | undefined,
   knownIds: readonly string[],
-): TraceSpan {
+): Record<string, unknown> | undefined {
+  if (!metadata) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(metadata)) {
+    if (!SAFE_ANONYMOUS_METADATA_KEYS.has(key)) continue;
+    out[key] = stripIdentifiersDeep(value, knownIds);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function prepareExportSpanTree(
+  root: TraceSpan,
+  options: {
+    readonly includeIdentifiers: boolean;
+    readonly knownIds: readonly string[];
+    readonly unclippedPayloads?: ReadonlyMap<string, SpanUnclippedPayloads>;
+  },
+): { readonly rootSpan: TraceSpan; readonly anyTruncated: boolean } {
   const idMap = new Map<string, string>();
   let nextNum = 1;
-  const assignIds = (span: TraceSpan) => {
-    idMap.set(span.id, `span-${nextNum}`);
-    nextNum += 1;
-    for (const child of span.children) {
-      assignIds(child);
-    }
+  if (!options.includeIdentifiers) {
+    const assignIds = (span: TraceSpan) => {
+      idMap.set(span.id, `span-${nextNum}`);
+      nextNum += 1;
+      for (const child of span.children) {
+        assignIds(child);
+      }
+    };
+    assignIds(root);
+  }
+
+  let anyTruncated = false;
+
+  const transform = (span: TraceSpan): TraceSpan => {
+    const unclipped = options.unclippedPayloads?.get(span.id);
+    const rawInputPreview =
+      unclipped && unclipped.inputPreview !== undefined
+        ? unclipped.inputPreview
+        : span.inputPreview;
+    const rawOutputPreview =
+      unclipped && unclipped.outputPreview !== undefined
+        ? unclipped.outputPreview
+        : span.outputPreview;
+    const rawPayloadSource =
+      unclipped && unclipped.rawPayload !== undefined
+        ? unclipped.rawPayload
+        : span.rawPayload;
+
+    // Step 1 & 2: Scrub identifiers & redact secrets BEFORE UTF-8 truncation (P1-2, P1-3).
+    const sanitizedInput =
+      rawInputPreview !== undefined
+        ? redactTracePayload(
+            options.includeIdentifiers
+              ? rawInputPreview
+              : stripIdentifiersDeep(rawInputPreview, options.knownIds),
+          )
+        : undefined;
+    const sanitizedOutput =
+      rawOutputPreview !== undefined
+        ? redactTracePayload(
+            options.includeIdentifiers
+              ? rawOutputPreview
+              : stripIdentifiersDeep(rawOutputPreview, options.knownIds),
+          )
+        : undefined;
+    // Omit arbitrary non-allowlisted rawPayload in anonymous mode (P1-2).
+    const sanitizedRaw =
+      options.includeIdentifiers && rawPayloadSource !== undefined
+        ? redactTracePayload(rawPayloadSource)
+        : undefined;
+
+    // Step 3: Apply UTF-8 byte truncation AFTER scrubbing & redaction (P1-2).
+    const boundedInput =
+      sanitizedInput !== undefined
+        ? clipStructuredUtf8Payload(sanitizedInput)
+        : { value: undefined, truncated: false };
+    const boundedOutput =
+      sanitizedOutput !== undefined
+        ? clipStructuredUtf8Payload(sanitizedOutput)
+        : { value: undefined, truncated: false };
+    const boundedRaw =
+      sanitizedRaw !== undefined
+        ? clipStructuredUtf8Payload(sanitizedRaw)
+        : { value: undefined, truncated: false };
+
+    const spanTruncated = Boolean(
+      span.truncated ||
+      boundedInput.truncated ||
+      boundedOutput.truncated ||
+      boundedRaw.truncated,
+    );
+    if (spanTruncated) anyTruncated = true;
+
+    const sanitizedMetadata = options.includeIdentifiers
+      ? span.metadata !== undefined
+        ? (redactTracePayload(span.metadata) as Record<string, unknown>)
+        : undefined
+      : filterAnonymousMetadata(span.metadata, options.knownIds);
+
+    const sanitizedRedactedFields = span.redactedFields?.map((field) => ({
+      path: redactTraceText(
+        options.includeIdentifiers
+          ? field.path
+          : scrubIdentifierStrings(field.path, options.knownIds),
+      ),
+      reason: redactTraceText(
+        options.includeIdentifiers
+          ? field.reason
+          : scrubIdentifierStrings(field.reason, options.knownIds),
+      ),
+      ...(field.byteCount !== undefined ? { byteCount: field.byteCount } : {}),
+    }));
+
+    const name = redactTraceText(
+      options.includeIdentifiers
+        ? span.name
+        : scrubIdentifierStrings(span.name, options.knownIds),
+    );
+    const model = span.model
+      ? redactTraceText(
+          options.includeIdentifiers
+            ? span.model
+            : scrubIdentifierStrings(span.model, options.knownIds),
+        )
+      : undefined;
+
+    return {
+      id: options.includeIdentifiers
+        ? span.id
+        : (idMap.get(span.id) ?? "span-0"),
+      parentId: options.includeIdentifiers
+        ? span.parentId
+        : span.parentId
+          ? (idMap.get(span.parentId) ?? null)
+          : null,
+      kind: span.kind,
+      name,
+      status: span.status,
+      ...(span.startedAtMs !== undefined
+        ? { startedAtMs: span.startedAtMs }
+        : {}),
+      ...(span.endedAtMs !== undefined ? { endedAtMs: span.endedAtMs } : {}),
+      ...(span.durationMs !== undefined ? { durationMs: span.durationMs } : {}),
+      ...(span.ttftMs !== undefined ? { ttftMs: span.ttftMs } : {}),
+      ...(model ? { model } : {}),
+      ...(span.tokens ? { tokens: span.tokens } : {}),
+      ...(span.kvHitRatio !== undefined ? { kvHitRatio: span.kvHitRatio } : {}),
+      ...(span.kvDegradedReason
+        ? { kvDegradedReason: span.kvDegradedReason }
+        : {}),
+      ...(boundedInput.value !== undefined
+        ? { inputPreview: boundedInput.value }
+        : {}),
+      ...(boundedOutput.value !== undefined
+        ? { outputPreview: boundedOutput.value }
+        : {}),
+      ...(sanitizedMetadata !== undefined
+        ? { metadata: sanitizedMetadata }
+        : {}),
+      ...(sanitizedRedactedFields && sanitizedRedactedFields.length > 0
+        ? { redactedFields: sanitizedRedactedFields }
+        : {}),
+      ...(boundedRaw.value !== undefined
+        ? { rawPayload: boundedRaw.value }
+        : {}),
+      ...(spanTruncated ? { truncated: true } : {}),
+      children: span.children.map(transform),
+    };
   };
-  assignIds(root);
 
-  const transform = (span: TraceSpan): TraceSpan => ({
-    ...span,
-    id: idMap.get(span.id) ?? "span-0",
-    parentId: span.parentId ? (idMap.get(span.parentId) ?? null) : null,
-    name: scrubIdentifierStrings(span.name, knownIds),
-    ...(span.inputPreview !== undefined
-      ? { inputPreview: stripIdentifiersDeep(span.inputPreview, knownIds) }
-      : {}),
-    ...(span.outputPreview !== undefined
-      ? { outputPreview: stripIdentifiersDeep(span.outputPreview, knownIds) }
-      : {}),
-    ...(span.metadata !== undefined
-      ? {
-          metadata: stripIdentifiersDeep(span.metadata, knownIds) as Record<
-            string,
-            unknown
-          >,
-        }
-      : {}),
-    ...(span.rawPayload !== undefined
-      ? { rawPayload: stripIdentifiersDeep(span.rawPayload, knownIds) }
-      : {}),
-    children: span.children.map(transform),
-  });
-
-  return transform(root);
+  return {
+    rootSpan: transform(root),
+    anyTruncated,
+  };
 }
 
 /**
- * Exports a strictly redacted JSON document for a trace (P1-3, P1-4).
- * - Default (`includeIdentifiers: false`) strips all local/room/run/message/
- *   tool/turn identifiers recursively and renumbers all span IDs (`span-1..N`).
- * - Redacts the ENTIRE exported structure while preserving primitive types
- *   such as `safety.credentials_redacted === true`.
+ * Exports a strictly redacted JSON document for a trace (P1-2, P1-3).
+ * - Default (`includeIdentifiers: false`) recursively collects ALL identifiers
+ *   (including nested aliases, dynamic keys, and JSON-encoded strings) BEFORE
+ *   any truncation, strips identifier keys and scrubs keys & values, omits
+ *   non-allowlisted rawPayload/metadata, renumbers span IDs (`span-1..N`),
+ *   redacts all secrets, and ONLY THEN applies UTF-8 byte truncation.
+ * - Preserves primitive types such as `safety.credentials_redacted === true`.
  */
 export function buildExportableTraceJson(
   trace: RunTraceView,
   options: TraceExportOptions = { includeIdentifiers: false },
 ) {
+  const unclipped = UNCLIPPED_TRACE_SOURCES.get(trace);
   const knownIds = options.includeIdentifiers
     ? []
-    : collectKnownIdentifiers(trace);
-  const preparedRoot = options.includeIdentifiers
-    ? trace.rootSpan
-    : anonymizeSpanTree(trace.rootSpan, knownIds);
+    : collectKnownIdentifiersFromTrace(trace, unclipped);
+
+  const prepared = prepareExportSpanTree(trace.rootSpan, {
+    includeIdentifiers: options.includeIdentifiers,
+    knownIds,
+    unclippedPayloads: unclipped?.spanPayloads,
+  });
+
+  const agent = redactTraceText(
+    options.includeIdentifiers
+      ? trace.agentName
+      : scrubIdentifierStrings(trace.agentName, knownIds),
+  );
+  const model = trace.model
+    ? redactTraceText(
+        options.includeIdentifiers
+          ? trace.model
+          : scrubIdentifierStrings(trace.model, knownIds),
+      )
+    : undefined;
+  const runtimeType = trace.runtimeType
+    ? redactTraceText(
+        options.includeIdentifiers
+          ? trace.runtimeType
+          : scrubIdentifierStrings(trace.runtimeType, knownIds),
+      )
+    : undefined;
 
   const rawExport = {
     schema_version: 1,
@@ -1099,18 +1795,18 @@ export function buildExportableTraceJson(
             ...(trace.clientId ? { client_id: trace.clientId } : {}),
           }
         : {}),
-      agent: trace.agentName,
-      ...(trace.runtimeType ? { runtime_type: trace.runtimeType } : {}),
-      ...(trace.model ? { model: trace.model } : {}),
+      agent,
+      ...(runtimeType ? { runtime_type: runtimeType } : {}),
+      ...(model ? { model } : {}),
       status: trace.status,
       ...(trace.totalDurationMs !== undefined
         ? { total_duration_ms: trace.totalDurationMs }
         : {}),
       ...(trace.ttftMs !== undefined ? { ttft_ms: trace.ttftMs } : {}),
       instructions_status: trace.instructionsStatus,
-      ...(trace.truncated ? { truncated: true } : {}),
+      ...(trace.truncated || prepared.anyTruncated ? { truncated: true } : {}),
       totals: trace.totals,
-      root_span: preparedRoot,
+      root_span: prepared.rootSpan,
     },
   };
 
@@ -1166,22 +1862,20 @@ export interface BuildDebugSnapshotInput {
 
 /**
  * Builds a strictly allowlisted and recursively redacted Debug Panel snapshot
- * (P1-3, P1-4). Omits local paths, server URLs, install/computer/client/run IDs
- * unless `includeIdentifiers: true` is explicitly passed.
+ * (P1-2, P1-3). Collects and scrubs all identifiers (including nested IDs and
+ * JSON strings inside `failure.detail`) and redacts credentials BEFORE applying
+ * UTF-8 byte truncation.
  */
 export function buildExportableDebugSnapshot(input: BuildDebugSnapshotInput) {
   const includeIds = Boolean(input.includeIdentifiers);
-  const knownIds: string[] = [];
+  const idSet = new Set<string>();
   if (!includeIds) {
-    if (input.clientId && input.clientId.length >= 4) {
-      knownIds.push(input.clientId);
-    }
-    for (const run of input.failedRuns) {
-      if (run.run_id && run.run_id.length >= 4) knownIds.push(run.run_id);
-    }
+    addIdentifierValue(input.clientId, idSet);
+    collectIdentifiersRecursive(input.about, idSet);
+    collectIdentifiersRecursive(input.failedRuns, idSet);
   }
+  const knownIds = [...idSet].sort((a, b) => b.length - a.length);
 
-  // Strict allowlist of non-sensitive runtime metadata from Desktop About.
   const safeAbout = input.about
     ? {
         ...(input.about.appVersion
@@ -1215,6 +1909,14 @@ export function buildExportableDebugSnapshot(input: BuildDebugSnapshotInput) {
           : {}),
       }
     : null;
+
+  const sanitizeFailureDetail = (detail: string): string => {
+    const scrubbed = includeIds
+      ? detail
+      : scrubIdentifierStrings(detail, knownIds);
+    const redacted = redactTraceText(scrubbed);
+    return truncateUtf8String(redacted, MAX_SNAPSHOT_DETAIL_BYTES).value;
+  };
 
   const rawSnapshot = {
     schema_version: 1,
@@ -1253,7 +1955,9 @@ export function buildExportableDebugSnapshot(input: BuildDebugSnapshotInput) {
         ? {
             failure: {
               ...(run.failure.code ? { code: run.failure.code } : {}),
-              ...(run.failure.detail ? { detail: run.failure.detail } : {}),
+              ...(run.failure.detail
+                ? { detail: sanitizeFailureDetail(run.failure.detail) }
+                : {}),
               ...(run.failure.runtime_type
                 ? { runtime_type: run.failure.runtime_type }
                 : {}),

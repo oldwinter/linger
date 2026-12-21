@@ -241,9 +241,11 @@ describe("DebugPanelDrawer", () => {
       expect(screen.getByTestId("developer-debug-panel")).toBeInTheDocument();
     });
 
-    // P1-5: Uses listRoomRunStatuses (not broken listRoomRuntimePresentationRuns({ limit: 25 })).
+    // P1-5 & P1-6: Uses listRoomRunStatuses with AbortSignal.
     await waitFor(() => {
-      expect(listRoomRunStatuses).toHaveBeenCalledWith("room-1");
+      expect(listRoomRunStatuses).toHaveBeenCalledWith("room-1", {
+        signal: expect.any(AbortSignal),
+      });
     });
 
     // Trace tab renders Prompt span from include_instructions=true.
@@ -378,5 +380,333 @@ describe("DebugPanelDrawer", () => {
         String(p).includes("runtime-presentation-events"),
       ),
     ).toBe(false);
+  });
+
+  it("ignores stale/unverified runId while Message A activities are pending and strictly uses authoritative run_id once returned (P1-4)", async () => {
+    window.localStorage.setItem(
+      "linger.developerMode.v1",
+      JSON.stringify({ version: 1, enabled: true }),
+    );
+    let resolveActivities: ((value: unknown) => void) | undefined;
+    const activitiesPromise = new Promise((resolve) => {
+      resolveActivities = resolve;
+    });
+    const fetchedEventRunIds: string[] = [];
+
+    const getApi = vi.fn(
+      async (
+        path: string,
+        opts?: { params?: { path?: { runId?: string } } },
+      ) => {
+        if (path.includes("/messages/{messageId}/activities")) {
+          return { data: await activitiesPromise };
+        }
+        if (path.includes("runtime-presentation-events")) {
+          if (opts?.params?.path?.runId) {
+            fetchedEventRunIds.push(opts.params.path.runId);
+          }
+          return {
+            data: {
+              has_more: false,
+              published_through_ordinal: "1",
+              items: [
+                {
+                  event_ordinal: "1",
+                  segment_id: "seg-A",
+                  created_at: "2026-12-21T09:00:00Z",
+                  event: {
+                    type: "status.changed",
+                    status: "stopped",
+                    outcome: "completed",
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return { data: { items: [] } };
+      },
+    );
+
+    const mockClient = {
+      api: { GET: getApi },
+      listRoomRunStatuses: vi.fn(async () => ({
+        items: [
+          {
+            id: "run-active-B",
+            run_id: "run-active-B",
+            room_id: "room-1",
+            status: "active",
+          },
+        ],
+      })),
+      listRoomRuntimePresentationRuns: vi.fn(async () => ({
+        items: [
+          {
+            id: "run-active-B",
+            run_id: "run-active-B",
+            room_id: "room-1",
+            status: "active",
+          },
+        ],
+      })),
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider
+          runtime={{ client: mockClient } as unknown as never}
+        >
+          <MemoryRouter initialEntries={["/t/tenant-1/rooms/room-1/chat"]}>
+            <Routes>
+              <Route
+                element={
+                  <DeveloperModeProvider>
+                    {/* Even if caller passed stale run-active-B, activityLog.run_id must win! */}
+                    <TriggerOpener messageId="msg-A" runId="run-active-B" />
+                    <DebugPanelDrawer />
+                  </DeveloperModeProvider>
+                }
+                path="/t/:tenantId/rooms/:roomId/chat"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Open trace" }));
+    await waitFor(() => {
+      expect(mockClient.listRoomRunStatuses).toHaveBeenCalled();
+    });
+
+    // While activities is pending, Run B must NOT be fetched or bound.
+    expect(fetchedEventRunIds).toEqual([]);
+
+    // Resolve Message A with authoritative run_id = "run-A".
+    resolveActivities?.({
+      status: "available",
+      provider_kind: "codex",
+      run_id: "run-A",
+      has_native_turn: true,
+      truncated: false,
+      records: [],
+    });
+
+    await waitFor(() => {
+      expect(fetchedEventRunIds).toEqual(["run-A"]);
+    });
+    expect(fetchedEventRunIds).not.toContain("run-active-B");
+  });
+
+  it("stops polling immediately after terminal stopped event and aborts in-flight fallback/list queries on unmount (P1-6)", async () => {
+    window.localStorage.setItem(
+      "linger.developerMode.v1",
+      JSON.stringify({ version: 1, enabled: true }),
+    );
+
+    let eventCallCount = 0;
+    const getApi = vi.fn(async (path: string) => {
+      if (path.includes("activities")) {
+        return {
+          data: {
+            status: "available",
+            provider_kind: "codex",
+            run_id: "run-poll-1",
+            has_native_turn: true,
+            truncated: false,
+            records: [],
+          },
+        };
+      }
+      if (path.includes("runtime-presentation-events")) {
+        eventCallCount += 1;
+        // First response: still active; second response: terminal stopped!
+        return {
+          data: {
+            has_more: false,
+            published_through_ordinal: "1",
+            items:
+              eventCallCount === 1
+                ? [
+                    {
+                      event_ordinal: "1",
+                      segment_id: "seg-1",
+                      created_at: "2026-12-21T09:00:00Z",
+                      event: {
+                        type: "status.changed",
+                        status: "working",
+                      },
+                    },
+                  ]
+                : [
+                    {
+                      event_ordinal: "1",
+                      segment_id: "seg-1",
+                      created_at: "2026-12-21T09:00:00Z",
+                      event: {
+                        type: "status.changed",
+                        status: "stopped",
+                        outcome: "completed",
+                      },
+                    },
+                  ],
+          },
+        };
+      }
+      return { data: { items: [] } };
+    });
+
+    // Stale room list keeps status="active" to prove stopped event STILL stops polling!
+    const listRoomRunStatuses = vi.fn(async () => ({
+      items: [
+        {
+          id: "run-poll-1",
+          run_id: "run-poll-1",
+          room_id: "room-1",
+          status: "active",
+        },
+      ],
+    }));
+    const listRoomRuntimePresentationRuns = vi.fn(async () => ({
+      items: [
+        {
+          id: "run-poll-1",
+          run_id: "run-poll-1",
+          room_id: "room-1",
+          status: "active",
+        },
+      ],
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider
+          runtime={
+            {
+              client: {
+                api: { GET: getApi },
+                listRoomRunStatuses,
+                listRoomRuntimePresentationRuns,
+              },
+            } as unknown as never
+          }
+        >
+          <MemoryRouter initialEntries={["/t/tenant-1/rooms/room-1/chat"]}>
+            <Routes>
+              <Route
+                element={
+                  <DeveloperModeProvider>
+                    <TriggerOpener messageId="msg-poll-1" runId={null} />
+                    <DebugPanelDrawer />
+                  </DeveloperModeProvider>
+                }
+                path="/t/:tenantId/rooms/:roomId/chat"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Open trace" }));
+
+    // Wait for first poll + second poll returning stopped event.
+    await waitFor(
+      () => {
+        expect(eventCallCount).toBe(2);
+      },
+      { timeout: 3_500 },
+    );
+
+    // Wait longer than one 1.5s poll cycle: count must NOT increase once stopped!
+    await new Promise((resolve) => setTimeout(resolve, 1_900));
+    expect(eventCallCount).toBe(2);
+    unmount();
+
+    // Part 2: Verify AbortSignal cancels in-flight fallback query immediately on unmount.
+    let fallbackSignal: AbortSignal | undefined;
+    let roomRunsSignal: AbortSignal | undefined;
+    const abortTestClient = {
+      api: {
+        GET: vi.fn(async (path: string) => {
+          if (path.includes("activities")) {
+            return {
+              data: {
+                status: "available",
+                provider_kind: "codex",
+                has_native_turn: true,
+                truncated: false,
+                records: [],
+              },
+            };
+          }
+          return { data: { items: [] } };
+        }),
+      },
+      listRoomRunStatuses: vi.fn(
+        (_roomId: string, opts?: { signal?: AbortSignal }) => {
+          roomRunsSignal = opts?.signal;
+          return new Promise(() => {});
+        },
+      ),
+      listRoomRuntimePresentationRuns: vi.fn(
+        (
+          _roomId: string,
+          _messageIds: readonly string[],
+          _runId?: string,
+          opts?: { signal?: AbortSignal },
+        ) => {
+          fallbackSignal = opts?.signal;
+          return new Promise(() => {});
+        },
+      ),
+    };
+
+    const queryClient2 = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const view2 = render(
+      <QueryClientProvider client={queryClient2}>
+        <TeamHubRuntimeProvider
+          runtime={{ client: abortTestClient } as unknown as never}
+        >
+          <MemoryRouter initialEntries={["/t/tenant-1/rooms/room-1/chat"]}>
+            <Routes>
+              <Route
+                element={
+                  <DeveloperModeProvider>
+                    <TriggerOpener messageId="msg-abort-1" runId={null} />
+                    <DebugPanelDrawer />
+                  </DeveloperModeProvider>
+                }
+                path="/t/:tenantId/rooms/:roomId/chat"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Open trace" }));
+    await waitFor(() => {
+      expect(fallbackSignal).toBeInstanceOf(AbortSignal);
+      expect(roomRunsSignal).toBeInstanceOf(AbortSignal);
+    });
+    expect(fallbackSignal?.aborted).toBe(false);
+    expect(roomRunsSignal?.aborted).toBe(false);
+
+    view2.unmount();
+    expect(fallbackSignal?.aborted).toBe(true);
+    expect(roomRunsSignal?.aborted).toBe(true);
   });
 });

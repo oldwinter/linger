@@ -332,13 +332,57 @@ const redactHistoryValue = (
   return Object.freeze(output);
 };
 
-const redactString = (value: string): string =>
-  value
+const MAX_EMBEDDED_JSON_BYTES = 512 * 1024;
+
+const redactEmbeddedJsonValue = (value: unknown, depth: number): unknown => {
+  if (depth > 16) return "[TRUNCATED_DEPTH]";
+  if (typeof value === "string") return redactString(value, depth);
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => redactEmbeddedJsonValue(item, depth + 1));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (
+      isSecretField(key) ||
+      normalizeFieldName(key) === "proxy_authorization"
+    ) {
+      out[key] = "[REDACTED]";
+    } else {
+      out[key] = redactEmbeddedJsonValue(item, depth + 1);
+    }
+  }
+  return out;
+};
+
+const redactString = (value: string, jsonDepth = 0): string => {
+  if (jsonDepth <= 4 && value.length <= MAX_EMBEDDED_JSON_BYTES) {
+    const trimmed = value.trim();
+    if (
+      trimmed.length >= 2 &&
+      (trimmed.startsWith("{") || trimmed.startsWith("["))
+    ) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        return JSON.stringify(redactEmbeddedJsonValue(parsed, jsonDepth + 1));
+      } catch {
+        // Not valid JSON; continue with text redaction.
+      }
+    }
+  }
+  return value
     .replace(
       /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/giu,
       "[REDACTED_PRIVATE_KEY]",
     )
-    .replace(/\b(set-cookie|cookie)\s*:\s*[^\r\n]+/giu, "$1: [REDACTED]")
+    .replace(
+      /"(proxy-authorization|authorization|set-cookie|cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|secret|password|passwd|passphrase|private[_-]?key|token|credential|credentials)"\s*:\s*"(?:\\.|[^"\\])*"/giu,
+      '"$1":"[REDACTED]"',
+    )
+    .replace(
+      /\b(proxy-authorization|authorization|set-cookie|cookie)\s*[:=]\s*[^\r\n]+/giu,
+      "$1: [REDACTED]",
+    )
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/giu, "$1 [REDACTED]")
     .replace(
       /\b(?:th_(?:svc|agent|run|sess|usr|api|pat)|thk|lng|lmc|mcp_ctx|cli_ctx)_[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{3,})?/gu,
@@ -353,7 +397,7 @@ const redactString = (value: string): string =>
       "[REDACTED]",
     )
     .replace(
-      /\b(authorization|cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password)\s*[:=]\s*[^\s,;]+/giu,
+      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|secret|password|passwd|passphrase)\s*[:=]\s*[^\s,;'"}\]]+/giu,
       "$1=[REDACTED]",
     )
     .replace(
@@ -361,6 +405,7 @@ const redactString = (value: string): string =>
       "[REDACTED_PATH]",
     )
     .replace(/[A-Za-z]:\\Users\\[^\s"'`<>]*/gu, "[REDACTED_PATH]");
+};
 
 const deduplicateRedactions = (
   values: readonly RuntimeHistoryRedactedField[],

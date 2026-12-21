@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -33,12 +34,13 @@ const maxMessageActivityInstructionsBytes = 128 * 1024
 
 var (
 	instructionPEMRe          = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	instructionCookieHeaderRe = regexp.MustCompile(`(?im)\b(set-cookie|cookie)\s*:\s*[^\r\n]+`)
+	instructionJSONSecretRe   = regexp.MustCompile(`(?i)"(proxy-authorization|authorization|set-cookie|cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|secret|password|passwd|passphrase|private[_-]?key|token|credential|credentials)"\s*:\s*"(?:\\.|[^"\\])*"`)
+	instructionHeaderSecretRe = regexp.MustCompile(`(?im)\b(proxy-authorization|authorization|set-cookie|cookie)\s*[:=]\s*[^\r\n]+`)
 	instructionAuthSchemeRe   = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+`)
 	instructionLingerTokenRe  = regexp.MustCompile(`\b(?:th_(?:svc|agent|run|sess|usr|api|pat)|thk|lng|lmc|mcp_ctx|cli_ctx)_[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{3,})?`)
 	instructionJWTRe          = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\b`)
 	instructionVendorKeyRe    = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b`)
-	instructionKVSecretRe     = regexp.MustCompile(`(?i)\b(authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password)\s*[:=]\s*[^\s,;]+`)
+	instructionKVSecretRe     = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|secret|password|passwd|passphrase)\s*[:=]\s*[^\s,;'"}\]]+`)
 	instructionPosixPathRe    = regexp.MustCompile(`(?:/Users/[^/\s"'` + "`" + `]+|/home/[^/\s"'` + "`" + `]+|/(?:private/)?tmp|/private/var|/var/(?:lib|folders))(?:/[^\s"'` + "`" + `<>]*)?`)
 	instructionWinPathRe      = regexp.MustCompile(`[A-Za-z]:\\Users\\[^\s"'` + "`" + `<>]*`)
 )
@@ -361,7 +363,7 @@ func messageActivityLogFromIdentity(
 		identity.status == httpapi.MessageActivityLogStatusAvailable &&
 		len(records) > 0 &&
 		identity.instructions != nil {
-		model.Instructions = messageActivityInstructionsModel(*identity.instructions, records, len(identity.turnIDs) > 0)
+		model.Instructions = messageActivityInstructionsModel(*identity.instructions, records)
 	}
 	for _, record := range records {
 		model.Records = append(model.Records, messageActivityRecordModel(record))
@@ -369,24 +371,85 @@ func messageActivityLogFromIdentity(
 	return model
 }
 
-func isSessionBaseInstructionBlock(block roomagent.RuntimeHistoryInstructionBlock, minMatchedOrdinal int) bool {
+func isSessionBaseInstructionBlock(block roomagent.RuntimeHistoryInstructionBlock) bool {
+	if block.RecordOrdinal != 0 {
+		return false
+	}
 	recordType := strings.ToLower(strings.TrimSpace(block.RecordType))
 	field := strings.ToLower(strings.TrimSpace(block.Field))
+	if field == "developer_message" || recordType == "response_item" {
+		return false
+	}
 	if recordType == "session_meta" && (field == "base_instructions" || field == "") {
 		return true
 	}
-	if (recordType == "system_prompt" || field == "system" || field == "base_instructions") &&
-		field != "developer_message" &&
-		recordType != "response_item" &&
-		block.RecordOrdinal <= minMatchedOrdinal {
+	if recordType == "system_prompt" && (field == "system" || field == "base_instructions" || field == "") {
 		return true
 	}
 	return false
 }
 
+func isInstructionSecretKey(key string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(key))
+	normalized = strings.ReplaceAll(normalized, "-", "_")
+	switch normalized {
+	case "authorization", "proxy_authorization", "cookie", "set_cookie",
+		"api_key", "apikey", "access_token", "refresh_token", "session_token",
+		"id_token", "bearer_token", "token", "secret", "client_secret",
+		"password", "passwd", "passphrase", "private_key", "credential", "credentials":
+		return true
+	default:
+		return false
+	}
+}
+
+func redactInstructionJSONValue(value any, depth int) any {
+	if depth > 16 {
+		return "[TRUNCATED_DEPTH]"
+	}
+	switch typed := value.(type) {
+	case string:
+		return redactMessageActivityInstructionTextDepth(typed, depth)
+	case []any:
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = redactInstructionJSONValue(item, depth+1)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for k, v := range typed {
+			if isInstructionSecretKey(k) {
+				out[k] = "[REDACTED]"
+			} else {
+				out[k] = redactInstructionJSONValue(v, depth+1)
+			}
+		}
+		return out
+	default:
+		return value
+	}
+}
+
 func redactMessageActivityInstructionText(text string) string {
+	return redactMessageActivityInstructionTextDepth(text, 0)
+}
+
+func redactMessageActivityInstructionTextDepth(text string, depth int) string {
+	if depth <= 4 && len(text) <= 512*1024 {
+		trimmed := strings.TrimSpace(text)
+		if len(trimmed) >= 2 && (trimmed[0] == '{' || trimmed[0] == '[') {
+			var parsed any
+			if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+				if encoded, err := json.Marshal(redactInstructionJSONValue(parsed, depth+1)); err == nil {
+					return string(encoded)
+				}
+			}
+		}
+	}
 	out := instructionPEMRe.ReplaceAllString(text, "[REDACTED_PRIVATE_KEY]")
-	out = instructionCookieHeaderRe.ReplaceAllString(out, "$1: [REDACTED]")
+	out = instructionJSONSecretRe.ReplaceAllString(out, `"$1":"[REDACTED]"`)
+	out = instructionHeaderSecretRe.ReplaceAllString(out, "$1: [REDACTED]")
 	out = instructionAuthSchemeRe.ReplaceAllString(out, "$1 [REDACTED]")
 	out = instructionLingerTokenRe.ReplaceAllString(out, "[REDACTED]")
 	out = instructionJWTRe.ReplaceAllString(out, "[REDACTED]")
@@ -426,7 +489,6 @@ func boolPointer(value bool) *bool {
 func messageActivityInstructionsModel(
 	instructions roomagent.RuntimeHistoryInstructions,
 	matchedRecords []roomagent.RuntimeHistoryRecord,
-	hasNativeTurn bool,
 ) *httpapi.MessageActivityInstructions {
 	source := instructions.Source
 	if source == "" {
@@ -445,25 +507,20 @@ func messageActivityInstructionsModel(
 	}
 
 	matchedOrdinals := make(map[int]struct{}, len(matchedRecords))
-	minOrdinal := matchedRecords[0].Ordinal
-	maxOrdinal := matchedRecords[0].Ordinal
 	for _, rec := range matchedRecords {
 		matchedOrdinals[rec.Ordinal] = struct{}{}
-		if rec.Ordinal < minOrdinal {
-			minOrdinal = rec.Ordinal
-		}
-		if rec.Ordinal > maxOrdinal {
-			maxOrdinal = rec.Ordinal
-		}
 	}
 
 	filtered := make([]httpapi.MessageActivityInstructionBlock, 0, len(instructions.Blocks))
 	usedBytes := 0
 	truncated := false
 	for _, block := range instructions.Blocks {
+		// P0-1: Only allow blocks whose RecordOrdinal is explicitly in the
+		// matched record set, plus the initial ordinal-0 session_meta /
+		// system_prompt base instruction. Never allow an unmatched gap ordinal
+		// inside [min, max].
 		_, directMatch := matchedOrdinals[block.RecordOrdinal]
-		inMatchedTurnWindow := hasNativeTurn && block.RecordOrdinal >= minOrdinal && block.RecordOrdinal <= maxOrdinal
-		if !directMatch && !inMatchedTurnWindow && !isSessionBaseInstructionBlock(block, minOrdinal) {
+		if !directMatch && !isSessionBaseInstructionBlock(block) {
 			continue
 		}
 		sanitized := redactMessageActivityInstructionText(block.Text)

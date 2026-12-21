@@ -51,14 +51,19 @@ const (
 )
 
 var (
-	cursorSecret  = newCursorSecret()
-	threadIDRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$`)
-	timestampRE   = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$`)
-	bearerRE      = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
-	openAIKeyRE   = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{8,}\b`)
-	inlineSecret  = regexp.MustCompile(`(?i)\b(authorization|cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password)\s*[:=]\s*[^\s,;]+`)
-	unixPathRE    = regexp.MustCompile(`(?:/Users/[^/\s"'` + "`" + `]+|/home/[^/\s"'` + "`" + `]+|/(?:private/)?tmp|/private/var|/var/(?:lib|folders))(?:/[^\s"'` + "`" + `<>]*)?`)
-	windowsPathRE = regexp.MustCompile(`[A-Za-z]:\\{1,2}Users\\{1,2}[^\s"'` + "`" + `<>]*`)
+	cursorSecret       = newCursorSecret()
+	threadIDRE         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$`)
+	timestampRE        = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$`)
+	pemPrivateKeyRE    = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	jsonQuotedSecretRE = regexp.MustCompile(`(?i)"(proxy-authorization|authorization|set-cookie|cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|secret|password|passwd|passphrase|private[_-]?key|token|credential|credentials)"\s*:\s*"(?:\\.|[^"\\])*"`)
+	headerSecretLineRE = regexp.MustCompile(`(?im)\b(proxy-authorization|authorization|set-cookie|cookie)\s*[:=]\s*[^\r\n]+`)
+	authSchemeRE       = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+`)
+	lingerTokenRE      = regexp.MustCompile(`\b(?:th_(?:svc|agent|run|sess|usr|api|pat)|thk|lng|lmc|mcp_ctx|cli_ctx)_[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{3,})?`)
+	jwtRE              = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\b`)
+	vendorKeyRE        = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b`)
+	inlineSecret       = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|secret|password|passwd|passphrase)\s*[:=]\s*[^\s,;'"}\]]+`)
+	unixPathRE         = regexp.MustCompile(`(?:/Users/[^/\s"'` + "`" + `]+|/home/[^/\s"'` + "`" + `]+|/(?:private/)?tmp|/private/var|/var/(?:lib|folders))(?:/[^\s"'` + "`" + `<>]*)?`)
+	windowsPathRE      = regexp.MustCompile(`[A-Za-z]:\\{1,2}Users\\{1,2}[^\s"'` + "`" + `<>]*`)
 )
 
 type Request struct {
@@ -580,19 +585,86 @@ func sanitizeString(value, home, pointer string, redactions *[]RedactedField) st
 	return sanitizeStringWithRoots(value, buildSanitizeRoots(home), pointer, redactions)
 }
 
-func sanitizeStringWithRoots(value string, roots []string, pointer string, redactions *[]RedactedField) string {
+func sanitizeEmbeddedJSONString(value string, roots []string, depth int) (string, bool) {
+	if depth > 4 || len(value) > 512*1024 {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(value)
+	if len(trimmed) < 2 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return "", false
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return "", false
+	}
+	redacted := sanitizeEmbeddedJSONValue(parsed, roots, depth+1)
+	encoded, err := json.Marshal(redacted)
+	if err != nil {
+		return "", false
+	}
+	return string(encoded), true
+}
+
+func sanitizeEmbeddedJSONValue(value any, roots []string, depth int) any {
+	if depth > 16 {
+		return "[TRUNCATED_DEPTH]"
+	}
+	switch typed := value.(type) {
+	case string:
+		return sanitizePlainStringWithRoots(typed, roots, depth)
+	case []any:
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = sanitizeEmbeddedJSONValue(item, roots, depth+1)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for k, v := range typed {
+			normalized := normalizeField(k)
+			if isSecretField(normalized) || normalized == "proxy_authorization" {
+				out[k] = "[REDACTED]"
+			} else {
+				out[k] = sanitizeEmbeddedJSONValue(v, roots, depth+1)
+			}
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+func sanitizePlainStringWithRoots(value string, roots []string, jsonDepth int) string {
+	if structured, ok := sanitizeEmbeddedJSONString(value, roots, jsonDepth); ok {
+		return structured
+	}
 	result := value
 	for _, root := range roots {
 		result = strings.ReplaceAll(result, root, "[REDACTED_PATH]")
 	}
-	result = bearerRE.ReplaceAllString(result, "Bearer [REDACTED]")
-	result = openAIKeyRE.ReplaceAllString(result, "[REDACTED]")
+	// Redact PEM blocks and embedded JSON quoted secret fields before header lines,
+	// and redact full auth/cookie header lines before generic token regexes so
+	// downstream layers never see half-redacted fragments (P0-2).
+	result = pemPrivateKeyRE.ReplaceAllString(result, "[REDACTED_PRIVATE_KEY]")
+	result = jsonQuotedSecretRE.ReplaceAllString(result, `"$1":"[REDACTED]"`)
+	result = headerSecretLineRE.ReplaceAllString(result, "$1: [REDACTED]")
+	result = authSchemeRE.ReplaceAllString(result, "$1 [REDACTED]")
+	result = lingerTokenRE.ReplaceAllString(result, "[REDACTED]")
+	result = jwtRE.ReplaceAllString(result, "[REDACTED]")
+	result = vendorKeyRE.ReplaceAllString(result, "[REDACTED]")
 	result = inlineSecret.ReplaceAllString(result, "$1=[REDACTED]")
 	result = unixPathRE.ReplaceAllString(result, "[REDACTED_PATH]")
 	result = windowsPathRE.ReplaceAllString(result, "[REDACTED_PATH]")
+	return result
+}
+
+func sanitizeStringWithRoots(value string, roots []string, pointer string, redactions *[]RedactedField) string {
+	result := sanitizePlainStringWithRoots(value, roots, 0)
 	if result != value {
 		reason := "secret"
-		if strings.Contains(result, "[REDACTED_PATH]") {
+		if strings.Contains(result, "[REDACTED_PATH]") &&
+			!strings.Contains(result, "[REDACTED]") &&
+			!strings.Contains(result, "[REDACTED_PRIVATE_KEY]") {
 			reason = "physical_path"
 		}
 		*redactions = append(*redactions, RedactedField{Path: manifestPath(pointer), Reason: reason})

@@ -427,14 +427,48 @@ func TestMessageActivityHistoryLinksPiAndAntigravityHashedCallsAndMultiTurnIsola
 		}
 	})
 
-	t.Run("includeInstructions applies defense-in-depth redaction and byte budget truncation (P0-3)", func(t *testing.T) {
+	t.Run("includeInstructions excludes unmatched gap ordinal 6 when matched records are 5 and 7 (P0-1)", func(t *testing.T) {
+		identity := messageActivityIdentity{
+			status:       "available",
+			providerKind: "codex",
+			turnIDs:      map[string]struct{}{"turn-A": {}},
+			instructions: &roomagent.RuntimeHistoryInstructions{
+				Status: "available",
+				Source: "codex_rollout",
+				Blocks: []roomagent.RuntimeHistoryInstructionBlock{
+					{RecordOrdinal: 0, RecordType: "session_meta", Field: "base_instructions", Text: "Session base"},
+					{RecordOrdinal: 5, RecordType: "response_item", Field: "developer_message", Text: "Authorized turn A prompt"},
+					{RecordOrdinal: 6, RecordType: "response_item", Field: "developer_message", Text: "Interleaved turn B SECRET prompt"},
+					{RecordOrdinal: 7, RecordType: "response_item", Field: "developer_message", Text: "Authorized turn A follow-up"},
+				},
+			},
+		}
+		matched := []roomagent.RuntimeHistoryRecord{
+			{Ordinal: 5, TurnID: "turn-A", Category: "message"},
+			{Ordinal: 7, TurnID: "turn-A", Category: "tool_call"},
+		}
+		out := messageActivityLogFromIdentity(identity, matched, false, true, "run-gap")
+		if out.Instructions == nil || len(out.Instructions.Blocks) != 3 {
+			t.Fatalf("expected 3 blocks (0, 5, 7) excluding gap 6, got %+v", out.Instructions)
+		}
+		for _, block := range out.Instructions.Blocks {
+			if block.RecordOrdinal == 6 || strings.Contains(block.Text, "Interleaved turn B SECRET") {
+				t.Fatalf("gap ordinal 6 leaked into response: %+v", block)
+			}
+		}
+	})
+
+	t.Run("includeInstructions applies defense-in-depth redaction for headers, legacy half-redacted forms, JSON credentials, and byte budget (P0-2, P0-3)", func(t *testing.T) {
 		hugeTail := strings.Repeat("x", maxMessageActivityInstructionsBytes+4096)
 		secretPrompt := strings.Join([]string{
 			"svc=th_svc_superSecretValue999.sig123",
-			"auth=Basic dXNlcjpwYXNz",
+			"Authorization: Basic dXNlcjpwYXNz",
+			"Authorization=[REDACTED] legacyAuthTail444",
 			"jwt=eyJhbGc.eyJzdWI.c2lnMTIz",
 			"Cookie: a=1; session=secretCookieVal; c=3",
+			"Cookie=[REDACTED]; b=legacyCookieTail555",
 			"Set-Cookie: sid=anotherSecret; HttpOnly",
+			`{"authorization":"Bearer jsonAuth666","cookie":"k=v; s=jsonCookie777","api_key":"jsonKey888"}`,
 			"-----BEGIN PRIVATE KEY-----\nSECRET_PEM_BODY\n-----END PRIVATE KEY-----",
 			hugeTail,
 		}, "\n")
@@ -465,9 +499,14 @@ func TestMessageActivityHistoryLinksPiAndAntigravityHashedCallsAndMultiTurnIsola
 		for _, secret := range []string{
 			"th_svc_superSecretValue999",
 			"dXNlcjpwYXNz",
+			"legacyAuthTail444",
 			"eyJhbGc.eyJzdWI.c2lnMTIz",
 			"secretCookieVal",
+			"legacyCookieTail555",
 			"anotherSecret",
+			"jsonAuth666",
+			"jsonCookie777",
+			"jsonKey888",
 			"SECRET_PEM_BODY",
 		} {
 			if strings.Contains(text, secret) {

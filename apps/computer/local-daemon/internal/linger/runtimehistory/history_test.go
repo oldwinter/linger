@@ -323,3 +323,44 @@ func record(recordType, payloadType string, fields map[string]any) map[string]an
 	}
 	return map[string]any{"timestamp": "2026-08-24T12:00:01Z", "type": recordType, "payload": payload}
 }
+
+func TestSanitizeStringRedactsFullHeadersLegacyFragmentsAndJSONCredentials(t *testing.T) {
+	input := strings.Join([]string{
+		"Authorization: Basic dXNlcjpzZWNyZXQ=",
+		"Proxy-Authorization: Basic cHJveHk6c2VjcmV0",
+		"Cookie: a=1; session=secretCookieTwo; csrf=secretCookieThree",
+		"Set-Cookie: sid=topSecretFour; HttpOnly; Path=/",
+		"Authorization=[REDACTED] legacyBasicTail999",
+		"Cookie=[REDACTED]; b=legacyCookieTail888",
+		`embedded json: {"authorization":"Bearer jsonBearer777","cookie":"x=1; y=jsonCookie666","api_key":"jsonKey555"}`,
+	}, "\n")
+
+	var redactions []RedactedField
+	got := sanitizeStringWithRoots(input, nil, "/instructions/0", &redactions)
+	for _, secret := range []string{
+		"dXNlcjpzZWNyZXQ=",
+		"cHJveHk6c2VjcmV0",
+		"secretCookieTwo",
+		"secretCookieThree",
+		"topSecretFour",
+		"legacyBasicTail999",
+		"legacyCookieTail888",
+		"jsonBearer777",
+		"jsonCookie666",
+		"jsonKey555",
+	} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("leaked secret %q in daemon sanitized output: %s", secret, got)
+		}
+	}
+
+	// Standalone JSON string input is also redacted structurally.
+	jsonOnly := `{"authorization":"Basic am9objpzZWNyZXQ=","cookie":"a=1; b=2","safe":"ok"}`
+	gotJSON := sanitizeStringWithRoots(jsonOnly, nil, "/payload/arguments", &redactions)
+	if strings.Contains(gotJSON, "am9objpzZWNyZXQ=") || strings.Contains(gotJSON, "a=1") {
+		t.Fatalf("leaked JSON credential in standalone JSON string: %s", gotJSON)
+	}
+	if !strings.Contains(gotJSON, `"safe":"ok"`) {
+		t.Fatalf("expected non-secret JSON field to be preserved: %s", gotJSON)
+	}
+}

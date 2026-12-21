@@ -88,37 +88,62 @@ export function MessageActivitiesPanelTab({
   const linkedItems = Array.isArray(linkedRuns.data?.items)
     ? linkedRuns.data.items
     : [];
-  // Prefer server-authoritative activity.run_id; never blindly pick items.at(-1)
-  // when multiple active runs are present in the same Room (P1-6).
-  const matchedRun = (() => {
-    const exactRunId = activities.data?.run_id;
-    if (exactRunId) {
-      return linkedItems.find((item) => item.run_id === exactRunId);
-    }
-    if (linkedItems.length === 1) return linkedItems[0];
+  // Prefer server-authoritative activity.run_id; while activities are pending,
+  // NEVER bind an unrelated active room run onto this message (P1-4).
+  const authoritativeRunId = activities.data?.run_id;
+  const fallbackCandidateRun = (() => {
+    if (authoritativeRunId || activities.isPending) return undefined;
     const nonActive = linkedItems.filter((item) => item.status !== "active");
-    return nonActive.length === 1 ? nonActive[0] : undefined;
+    if (nonActive.length === 1) return nonActive[0];
+    return undefined;
   })();
-  const exactTraceRunId = activities.data?.run_id ?? matchedRun?.run_id;
+  const candidateRunForEvents = authoritativeRunId
+    ? (linkedItems.find((item) => item.run_id === authoritativeRunId) ?? {
+        id: authoritativeRunId,
+        run_id: authoritativeRunId,
+        created_at: undefined as string | undefined,
+      })
+    : fallbackCandidateRun;
   const linkedPresentationEvents = useQuery({
     ...roomRuntimePresentationEventsQueryOptions(
       client,
       tenantId,
       roomId,
-      matchedRun?.id ?? "",
+      candidateRunForEvents?.id ?? "",
     ),
     enabled:
       !hidden &&
-      Boolean(matchedRun?.id) &&
+      Boolean(candidateRunForEvents?.id) &&
       typeof client.api?.GET === "function",
     retry: false,
   });
+  const fallbackEventsVerified = useMemo(() => {
+    if (authoritativeRunId) return true;
+    const items = linkedPresentationEvents.data?.items;
+    if (!Array.isArray(items) || items.length === 0) return false;
+    return items.some(
+      (rec) =>
+        rec.event.type === "presentation.output_created" &&
+        rec.event.output_id === message.id,
+    );
+  }, [authoritativeRunId, linkedPresentationEvents.data?.items, message.id]);
+  const matchedRun = authoritativeRunId
+    ? linkedItems.find((item) => item.run_id === authoritativeRunId)
+    : fallbackEventsVerified
+      ? fallbackCandidateRun
+      : undefined;
+  // Pass runId to Trace Inspector ONLY when confirmed by server activity.run_id
+  // or strictly verified via output_id === message.id (P1-4).
+  const exactTraceRunId =
+    authoritativeRunId ??
+    (fallbackEventsVerified ? fallbackCandidateRun?.run_id : undefined);
   const linkedUsage = useMemo(
     () =>
+      fallbackEventsVerified &&
       Array.isArray(linkedPresentationEvents.data?.items)
         ? latestRuntimeUsageEvent(linkedPresentationEvents.data.items)
         : undefined,
-    [linkedPresentationEvents.data?.items],
+    [fallbackEventsVerified, linkedPresentationEvents.data?.items],
   );
   const loading = activities.isPending;
   const availableRecords =
