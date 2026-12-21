@@ -119,7 +119,7 @@ export function ComputerDetail({
   /** Navigates to the macOS permissions page from summary status chips. */
   onOpenCanDo?: () => void;
   /** Refreshes TeamHub computer queries alongside live desktop status checks. */
-  onRefreshStatus?: () => Promise<void> | void;
+  onRefreshStatus?: () => Promise<boolean | void> | boolean | void;
   onRemove?: () => void;
   /** Summarized macOS permission status when known. */
   permissionSummary?: ComputerPermissionSummary;
@@ -797,7 +797,7 @@ function HarnessRailItems({
   computer: LocalComputer;
   modelsHref?: string;
   onSetUp: (app: TeamHubLocalRuntimeType) => void;
-  onRefreshHealth?: () => Promise<void> | void;
+  onRefreshHealth?: () => Promise<boolean | void> | boolean | void;
   online: boolean;
 }) {
   const ordered = [...appOrder].sort((left, right) => {
@@ -850,7 +850,7 @@ function HarnessTile({
   computer: LocalComputer;
   modelsHref?: string;
   onSetUp: () => void;
-  onRefreshHealth?: () => Promise<void> | void;
+  onRefreshHealth?: () => Promise<boolean | void> | boolean | void;
   online: boolean;
 }) {
   const t = useT();
@@ -1042,9 +1042,10 @@ function RuntimeHealthSummary({
   onRefresh,
 }: {
   health: NonNullable<LocalComputer["runtimes"][number]["health"]>;
-  onRefresh?: () => Promise<void> | void;
+  onRefresh?: () => Promise<boolean | void> | boolean | void;
 }) {
   const t = useT();
+  const [controlPlaneUnavailable, setControlPlaneUnavailable] = useState(false);
   const probes = [
     [computersMessages.runtimeHealthProbeModel, health.model],
     [computersMessages.runtimeHealthProbeCommunication, health.communication],
@@ -1148,15 +1149,27 @@ function RuntimeHealthSummary({
         </p>
       ) : null}
       {onRefresh ? (
-        <Button
-          className="h-6 px-1.5 text-[10px]"
-          onClick={() => void Promise.resolve(onRefresh())}
-          size="compact"
-          tone="subtle"
-        >
-          <Icon icon={RefreshIcon} size={11} />
-          {t(computersMessages.runtimeHealthRecheck)}
-        </Button>
+        <>
+          <Button
+            className="h-6 px-1.5 text-[10px]"
+            onClick={() => {
+              void (async () => {
+                const daemonRechecked = await onRefresh();
+                setControlPlaneUnavailable(daemonRechecked === false);
+              })();
+            }}
+            size="compact"
+            tone="subtle"
+          >
+            <Icon icon={RefreshIcon} size={11} />
+            {t(computersMessages.runtimeHealthRecheck)}
+          </Button>
+          {controlPlaneUnavailable ? (
+            <p className="text-[10px] text-muted-foreground">
+              {t(computersMessages.runtimeHealthRecheckFallback)}
+            </p>
+          ) : null}
+        </>
       ) : null}
     </div>
   );

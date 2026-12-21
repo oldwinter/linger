@@ -14,6 +14,7 @@ import {
   type DesktopPocketNoteUpdateEvent,
   type DesktopQuickNoteShortcutState,
   type DesktopSettings,
+  type DesktopRuntimeHealthRecheckResult,
   type DesktopUpdateOpenPanelPayload,
   type DesktopUpdateState,
   type IMessageStatus,
@@ -56,6 +57,8 @@ const api: LingerDesktopApi = {
     },
     enroll: () => ipcRenderer.invoke(IPC.computerEnroll),
     unenroll: () => ipcRenderer.invoke(IPC.computerUnenroll),
+    recheckRuntimeHealth: (): Promise<DesktopRuntimeHealthRecheckResult> =>
+      ipcRenderer.invoke(IPC.computerRuntimeHealthRecheck),
   },
   workspace: {
     pick: () => ipcRenderer.invoke(IPC.workspacePick),

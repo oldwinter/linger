@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { IPC } from "../shared/api.js";
+import { IPC, type DesktopRuntimeHealthRecheckResult } from "../shared/api.js";
 import type { AgentPackagesHost } from "./agent-packages.js";
 import type { SafeStorageBackend } from "./companion-vault-keys.js";
 import type { DeepLinkRouter } from "./deep-link.js";
@@ -23,6 +23,7 @@ export interface DesktopLocalVaultsIpcHost {
   readonly resourceManager?: ResourceManagerBridge;
   readonly setDeepLinkDeliverer: (deliver: (event: unknown) => boolean) => void;
   readonly markDaemonReady?: () => void;
+  readonly recheckRuntimeHealth?: () => Promise<DesktopRuntimeHealthRecheckResult>;
   readonly createCredentialVault?: (
     safeStorage?: SafeStorageBackend,
   ) => CredentialVaultIpcTarget;
@@ -154,6 +155,12 @@ export function registerLocalVaultsIpcHandlers(
   );
   handleMainFrame(IPC.localVaultsCliStatus, () => localVaults.getCliStatus());
   handleMainFrame(IPC.localVaultsCliInstall, () => localVaults.installCli());
+  handleMainFrame(IPC.computerRuntimeHealthRecheck, () => {
+    if (!host.recheckRuntimeHealth) {
+      throw new Error("Local Computer Daemon control is unavailable");
+    }
+    return host.recheckRuntimeHealth();
+  });
 
   // Gate push delivery on an explicit renderer handshake (`consumePending`) so
   // deep links arriving while the SPA is still booting stay buffered instead of

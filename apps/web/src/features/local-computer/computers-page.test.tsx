@@ -17,6 +17,7 @@ import {
 } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubLocalComputerPage,
+  TeamHubLocalRuntimeHealth,
   TeamHubTenantAgent,
   TeamHubTenantAgentAvailabilitySnapshot,
 } from "@/features/teamhub/teamhub-types";
@@ -148,6 +149,72 @@ describe("ComputersPage", () => {
         await screen.findByRole("region", { name: "Offline Lab Mac details" }),
       ).toBeVisible();
       expect(screen.queryByText("Jenny's Mac")).toBeNull();
+    } finally {
+      delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    }
+  });
+
+  it("re-checks online desktop health through the daemon control action", async () => {
+    const recheckRuntimeHealth = vi.fn(async () => ({
+      queued: true,
+      outboundMessages: false,
+    }));
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      computer: {
+        getStatus: vi.fn(async () => ({ computerId: "computer-jenny-mac" })),
+        onStatus: vi.fn(() => () => undefined),
+        recheckRuntimeHealth,
+      },
+    };
+    try {
+      const runtime = await authenticatedFixture();
+      const local = runtime.seed.localComputers.find(
+        (computer) => computer.computer_id === "computer-jenny-mac",
+      )!;
+      local.runtimes[0]!.health = {
+        overall_state: "unknown",
+        trigger: "automatic",
+        model: {
+          state: "healthy",
+          evidence: "catalog_available",
+          failure_reason: "none",
+          next: "none",
+        },
+        communication: {
+          state: "unknown",
+          evidence: "isolated_channel_only",
+          failure_reason: "unknown",
+          next: "verify_teamhub_channel_readiness",
+        },
+        execution: {
+          state: "unknown",
+          evidence: "insufficient_terminal_evidence",
+          failure_reason: "unknown",
+          next: "retry_isolated_default_execution_probe",
+        },
+        files: {
+          state: "healthy",
+          evidence: "scratch_round_trip",
+          failure_reason: "none",
+          next: "none",
+        },
+        permissions: {
+          state: "healthy",
+          evidence: "read_only_denial",
+          failure_reason: "none",
+          next: "none",
+        },
+      } satisfies TeamHubLocalRuntimeHealth;
+      await renderPage(runtime);
+      const detail = await screen.findByRole("region", {
+        name: "Jenny's Mac details",
+      });
+      fireEvent.click(
+        within(detail).getByRole("button", { name: "Re-check health" }),
+      );
+      await vi.waitFor(() =>
+        expect(recheckRuntimeHealth).toHaveBeenCalledOnce(),
+      );
     } finally {
       delete (window as { lingerDesktop?: unknown }).lingerDesktop;
     }

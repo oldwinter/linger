@@ -4148,6 +4148,7 @@
     "runtimeHealthProbeFiles": "文件",
     "runtimeHealthProbePermissions": "权限",
     "runtimeHealthRecheck": "重新检查健康状态",
+    "runtimeHealthRecheckFallback": "本机守护进程控制不可用，已刷新最近一次报告的状态。",
     "runtimeHealthNextStep": "下一步：{step}",
     "runtimeHealthNextNone": "无需操作",
     "runtimeHealthNextRuntimeSetup": "检查 Runtime 设置",

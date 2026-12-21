@@ -1325,6 +1325,12 @@ func filterGatewayDiagnosticObjectJSON(raw json.RawMessage, allowDynamicEfforts,
 			}
 		}
 	}
+	if !allowRuntimeHealth {
+		if _, exists := fields["health"]; exists {
+			delete(fields, "health")
+			changed = true
+		}
+	}
 	if !changed {
 		return raw, false
 	}

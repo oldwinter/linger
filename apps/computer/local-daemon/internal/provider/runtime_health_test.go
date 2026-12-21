@@ -122,6 +122,26 @@ func TestAuthorizedExecutionRejectsContradictoryTerminalEvidence(t *testing.T) {
 	}
 }
 
+func TestAuthorizedExecutionRejectsNonDefaultCapabilityBeforeBatchAmbiguity(t *testing.T) {
+	got := EvaluateAuthorizedExecution("review_read", []SyntheticOperationEvent{
+		{OperationID: "one", Scope: "operation", Kind: "completed", Official: true},
+		{OperationID: "two", Scope: "operation", Kind: "completed", Official: true},
+	})
+	if got.State != HealthStateUnknown || got.Evidence != "capability_not_default" {
+		t.Fatalf("non-default capability was hidden by multiple operations: %#v", got)
+	}
+}
+
+func TestAuthorizedExecutionRequiresTerminalTupleForCompletedKind(t *testing.T) {
+	got := EvaluateAuthorizedExecution(DefaultExecutionCapability, []SyntheticOperationEvent{{
+		OperationID: "same", Scope: "operation", Kind: "completed", Official: true,
+		CompletionStatus: "succeeded",
+	}})
+	if got.State != HealthStateUnknown || got.Evidence != "insufficient_terminal_evidence" {
+		t.Fatalf("completed kind inferred success without terminal tuple: %#v", got)
+	}
+}
+
 func TestRuntimeHealthPersistenceIsSanitized(t *testing.T) {
 	h := RuntimeHealth{
 		Overall: HealthStateFailed, Trigger: HealthTriggerManual,

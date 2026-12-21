@@ -89,6 +89,8 @@ export const computersMessages = defineMessages("computers", {
   runtimeHealthProbeFiles: "Files",
   runtimeHealthProbePermissions: "Permissions",
   runtimeHealthRecheck: "Re-check health",
+  runtimeHealthRecheckFallback:
+    "Local daemon control is unavailable. Refreshed the last reported status.",
   runtimeHealthNextStep: "Next step: {step}",
   runtimeHealthNextNone: "No action needed",
   runtimeHealthNextRuntimeSetup: "Check runtime setup",

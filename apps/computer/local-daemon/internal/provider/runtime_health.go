@@ -70,6 +70,9 @@ type SyntheticOperationEvent struct {
 // different operation cannot make the default capability healthy or provide a
 // guessed failure reason.
 func EvaluateAuthorizedExecution(capability string, events []SyntheticOperationEvent) HealthObservation {
+	if !strings.EqualFold(strings.TrimSpace(capability), DefaultExecutionCapability) {
+		return HealthObservation{HealthStateUnknown, "capability_not_default", "unknown", "verify_default_execution_capability"}
+	}
 	ids := make(map[string]struct{})
 	for _, event := range events {
 		if strings.TrimSpace(event.OperationID) != "" && strings.EqualFold(strings.TrimSpace(event.Scope), "operation") && strings.TrimSpace(event.TurnID) == "" && event.Official && isTerminalSyntheticEvent(event) {
@@ -99,7 +102,6 @@ func evaluateAuthorizedExecutionFor(capability, operationID string, events []Syn
 	if !strings.EqualFold(strings.TrimSpace(capability), DefaultExecutionCapability) {
 		return HealthObservation{HealthStateUnknown, "capability_not_default", "unknown", "verify_default_execution_capability"}
 	}
-
 	terminals := make(map[string][]SyntheticOperationEvent)
 	for _, event := range events {
 		if strings.TrimSpace(event.OperationID) == "" || !strings.EqualFold(strings.TrimSpace(event.Scope), "operation") || strings.TrimSpace(event.TurnID) != "" || (operationID != "" && event.OperationID != operationID) {
@@ -118,9 +120,11 @@ func evaluateAuthorizedExecutionFor(capability, operationID string, events []Syn
 	}
 	for _, items := range terminals {
 		var outcome string
+		unknownEvidence := false
 		for _, event := range items {
 			current := syntheticTerminalOutcome(event)
 			if current == "unknown" {
+				unknownEvidence = true
 				continue
 			}
 			if outcome != "" && outcome != current {
@@ -129,6 +133,9 @@ func evaluateAuthorizedExecutionFor(capability, operationID string, events []Syn
 			outcome = current
 		}
 		if outcome == "" {
+			return HealthObservation{HealthStateUnknown, "insufficient_terminal_evidence", "unknown", "retry_isolated_default_execution_probe"}
+		}
+		if unknownEvidence {
 			return HealthObservation{HealthStateUnknown, "insufficient_terminal_evidence", "unknown", "retry_isolated_default_execution_probe"}
 		}
 		for _, event := range items {
@@ -149,18 +156,21 @@ func isTerminalSyntheticEvent(event SyntheticOperationEvent) bool {
 }
 
 func syntheticTerminalOutcome(event SyntheticOperationEvent) string {
-	switch strings.ToLower(strings.TrimSpace(event.Kind)) {
-	case "operation.failed", "failed":
+	status := strings.ToLower(strings.TrimSpace(event.CompletionStatus))
+	exitKnown := event.ExitCode != nil
+	markerKnown := event.ExpectedMarkerHit != nil
+	errorCategory := strings.ToLower(strings.TrimSpace(event.ErrorCategory))
+	failureSignal := status == "failed" ||
+		(exitKnown && *event.ExitCode != 0) ||
+		(markerKnown && !*event.ExpectedMarkerHit) ||
+		(errorCategory != "" && errorCategory != "none" && errorCategory != "unknown")
+	successSignal := (status == "succeeded" || status == "completed") &&
+		exitKnown && *event.ExitCode == 0 && markerKnown && *event.ExpectedMarkerHit
+	if failureSignal {
 		return "failed"
-	case "operation.completed", "completed":
+	}
+	if successSignal {
 		return "succeeded"
-	case "terminal":
-		switch strings.ToLower(strings.TrimSpace(event.CompletionStatus)) {
-		case "succeeded":
-			return "succeeded"
-		case "failed":
-			return "failed"
-		}
 	}
 	return "unknown"
 }
@@ -183,7 +193,7 @@ func classifySyntheticTerminal(event SyntheticOperationEvent, outcome string) He
 		}
 		return HealthObservation{HealthStateFailed, "terminal_evidence", reason, "inspect_runtime_setup_and_retry"}
 	}
-	if outcome != "succeeded" || status != "succeeded" || !exitKnown || !pidKnown || !markerKnown {
+	if outcome != "succeeded" || (status != "succeeded" && status != "completed") || !exitKnown || !pidKnown || !markerKnown {
 		return HealthObservation{HealthStateUnknown, "insufficient_terminal_evidence", "unknown", "retry_isolated_default_execution_probe"}
 	}
 	return HealthObservation{HealthStateHealthy, "default_execution_marker", "none", "none"}

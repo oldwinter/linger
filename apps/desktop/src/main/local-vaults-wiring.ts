@@ -18,6 +18,7 @@ import type { OptionalPackState } from "../shared/optional-packs-api.js";
 import type { DesktopCoreServiceRestartId } from "../shared/resource-manager-api.js";
 import type { DesktopAboutHost } from "./desktop-ipc.js";
 import type { DesktopLocalVaultsIpcHost } from "./desktop-ipc-local-vaults.js";
+import type { DesktopRuntimeHealthRecheckResult } from "../shared/api.js";
 import { dialogMessages } from "./dialogs.messages.js";
 import type { EnrollmentModule } from "./enrollment.js";
 import { FileOrganizerBridge } from "./file-organizer.js";
@@ -377,6 +378,28 @@ export function createDesktopLocalVaultsHost(options: {
     deepLinkRouter,
     openKitchen,
     resourceManager,
+    recheckRuntimeHealth:
+      async (): Promise<DesktopRuntimeHealthRecheckResult> => {
+        const response = await requestDaemon("POST", "/runtime-health");
+        const envelope = response.body as {
+          ok?: unknown;
+          data?: { queued?: unknown; outbound_messages?: unknown };
+        } | null;
+        if (
+          response.status < 200 ||
+          response.status >= 300 ||
+          envelope?.ok !== true ||
+          envelope.data?.queued !== true
+        ) {
+          throw new Error(
+            "Local Computer Daemon rejected the runtime health re-check",
+          );
+        }
+        return {
+          queued: true,
+          outboundMessages: envelope.data.outbound_messages === true,
+        };
+      },
     setDeepLinkDeliverer: (fn) => {
       deliverDeepLink = fn;
     },
