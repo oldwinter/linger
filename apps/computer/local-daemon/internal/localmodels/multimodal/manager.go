@@ -513,7 +513,9 @@ func (m *Manager) buildCommand(ctx context.Context, subArgs []string) (*exec.Cmd
 	argv = append(argv, subArgs...)
 	cmd := exec.CommandContext(ctx, py, argv...)
 	cmd.Cancel = func() error { return process.Signal(cmd, syscall.SIGKILL) }
-	return m.configureCommand(cmd, py, modDir), nil
+	m.configureCommand(cmd, py, modDir)
+	process.Prepare(cmd)
+	return cmd, nil
 }
 
 func (m *Manager) buildAsyncCommand(subArgs []string) (*exec.Cmd, error) {
@@ -529,10 +531,12 @@ func (m *Manager) buildAsyncCommand(subArgs []string) (*exec.Cmd, error) {
 	argv = append(argv, "-P", "-s", "-m", "localmodels_multimodal")
 	argv = append(argv, subArgs...)
 	cmd := exec.Command(py, argv...)
-	return m.configureCommand(cmd, py, modDir), nil
+	m.configureCommand(cmd, py, modDir)
+	process.Prepare(cmd)
+	return cmd, nil
 }
 
-func (m *Manager) configureCommand(cmd *exec.Cmd, py, modDir string) *exec.Cmd {
+func (m *Manager) configureCommand(cmd *exec.Cmd, py, modDir string) {
 	cmd.Dir = modDir
 	extraEnv := []string{
 		"PYTHONNOUSERSITE=1",
@@ -563,8 +567,6 @@ func (m *Manager) configureCommand(cmd *exec.Cmd, py, modDir string) *exec.Cmd {
 		process.EnvOperationID+"="+randomMultimodalOpID(),
 	)
 	cmd.Env = env
-	process.Prepare(cmd)
-	return cmd
 }
 
 // Status probes all non-LLM multimodal engines and models via the companion package.
