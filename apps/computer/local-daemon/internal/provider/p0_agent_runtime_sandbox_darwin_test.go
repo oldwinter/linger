@@ -43,7 +43,7 @@ func TestP0AgentRuntimeSeatbeltPermissionMatrix(t *testing.T) {
 	}
 
 	probeScript := `
-import errno, json, os, pty, select, socket, subprocess, sys
+import errno, json, os, pty, select, socket, subprocess, sys, time
 
 cfg = json.loads(sys.argv[1])
 report = {"checks": {}}
@@ -80,6 +80,24 @@ if cfg.get("check_pty"):
         proc = None
         buf = []
         read_err = None
+        rc = None
+        tty_name = ""
+        deadline = time.monotonic() + 10.0
+
+        def drain_nonblocking():
+            while True:
+                try:
+                    chunk = os.read(m_fd, 4096)
+                except BlockingIOError:
+                    return None, False
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        return None, True
+                    return f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}", True
+                if not chunk:
+                    return None, True
+                buf.append(chunk)
+
         try:
             tty_name = os.ttyname(s_fd)
             os.set_blocking(m_fd, False)
@@ -91,44 +109,73 @@ if cfg.get("check_pty"):
                 close_fds=True,
             )
 
-            def drain(wait_for_exit):
-                while True:
-                    timeout = 0.02 if wait_for_exit else 0.05
-                    ready, _, _ = select.select([m_fd], [], [], timeout)
-                    if ready:
-                        try:
-                            chunk = os.read(m_fd, 4096)
-                        except BlockingIOError:
-                            if not wait_for_exit:
-                                return None
-                            continue
-                        except OSError as exc:
-                            if exc.errno != errno.EIO:
-                                return f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}"
-                            return None
-                        if not chunk:
-                            return None
-                        buf.append(chunk)
-                        continue
-                    if not wait_for_exit or proc.poll() is not None:
-                        return None
+            # Phase 1: keep s_fd open while draining m_fd until child exits.
+            # Check proc.poll() before draining so once exited=True we always
+            # drain m_fd non-blockingly to EAGAIN/EOF/EIO while still holding
+            # s_fd, preventing macOS XNU's ptsclose()/ttywait() from flushing
+            # unread t_outq bytes on last slave close.
+            eof_seen = False
+            while True:
+                exited = proc.poll() is not None
+                read_err, eof_seen = drain_nonblocking()
+                if read_err is not None or eof_seen or exited:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    read_err = "timed out waiting for PTY child output"
+                    break
+                select.select([m_fd], [], [], min(0.02, remaining))
 
-            # Keep s_fd open while draining m_fd so macOS XNU's ptsclose()
-            # never races with child exit to time out in ttywait() and flush
-            # unread t_outq bytes before the parent starts reading.
-            read_err = drain(wait_for_exit=True)
-            os.close(s_fd)
-            s_fd = None
+            # Phase 2: close s_fd and drain until genuine EOF/EIO or deadline
+            # (never treating a brief select idle as EOF).
             if read_err is None:
-                read_err = drain(wait_for_exit=False)
-            rc = proc.wait()
+                fd, s_fd = s_fd, None
+                os.close(fd)
+                while not eof_seen:
+                    read_err, eof_seen = drain_nonblocking()
+                    if read_err is not None or eof_seen:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        read_err = "timed out waiting for PTY EOF after slave close"
+                        break
+                    select.select([m_fd], [], [], min(0.05, remaining))
+
+            if read_err is not None and proc.poll() is None:
+                proc.kill()
+                try:
+                    rc = proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    rc = -1
+            else:
+                try:
+                    rc = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    read_err = "timed out waiting for PTY child exit"
+                    proc.kill()
+                    try:
+                        rc = proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        rc = -1
         finally:
             if proc is not None and proc.poll() is None:
-                proc.kill()
-                proc.wait()
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
             if s_fd is not None:
-                os.close(s_fd)
-            os.close(m_fd)
+                fd, s_fd = s_fd, None
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if m_fd is not None:
+                fd, m_fd = m_fd, None
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         raw = b"".join(buf)
         record(
             "pty_exec",
