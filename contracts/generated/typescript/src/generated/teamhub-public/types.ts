@@ -1339,6 +1339,33 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read local hardware acceleration preference and detected accelerator backend for an owned Local Computer.
+     * @description Only the Computer owner may read hardware acceleration settings. When the Computer is offline, returns the persisted voice GPU preference with a safe CPU fallback label.
+     */
+    get: operations["getLocalComputerHardwareAccel"];
+    /**
+     * Enable or disable local hardware acceleration on an owned Local Computer.
+     * @description Persists the owner preference on the Local Computer daemon and synchronizes VoiceSettings.use_gpu so speech, vision, retrieval, and media inference follow a single unified acceleration switch.
+     */
+    put: operations["setLocalComputerHardwareAccel"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models": {
     parameters: {
       query?: never;
@@ -13927,11 +13954,15 @@ export interface components {
       origin: "none" | "managed" | "external";
       installed: boolean;
       running: boolean;
+      supported?: boolean;
+      unsupported_reason?: string;
+      supported_platforms?: string[];
       can_install: boolean;
       can_uninstall: boolean;
       supports_service_control: boolean;
       version?: string;
       install_hint?: string;
+      description?: string;
       job?: components["schemas"]["LocalMultimodalJobStatus"];
       error?: components["schemas"]["LocalMultimodalError"];
     };
@@ -13947,6 +13978,12 @@ export interface components {
       license: string;
       quantization: string;
       repo_id: string;
+      upstream_repo_id?: string;
+      artifact_repo_id?: string;
+      artifacts_count?: number;
+      supported?: boolean;
+      unsupported_reason?: string;
+      supported_platforms?: string[];
       /** Format: int64 */
       estimated_disk_bytes: number;
       /** Format: int64 */
@@ -13963,6 +14000,7 @@ export interface components {
       resident: boolean;
       supports_edit: boolean;
       requires_exclusive_lease: boolean;
+      description?: string;
       job?: components["schemas"]["LocalMultimodalJobStatus"];
       error?: components["schemas"]["LocalMultimodalError"];
     };
@@ -13998,6 +14036,24 @@ export interface components {
     LocalMultimodalActionResponse: {
       accepted: boolean;
       status: components["schemas"]["LocalMultimodalStatusView"];
+    };
+    /** @description Local hardware acceleration preference and detected backend for a Local Computer. */
+    LocalHardwareAccelView: {
+      computer_id: components["schemas"]["Id"];
+      online: boolean;
+      enabled: boolean;
+      /** @enum {string} */
+      detected_backend: "metal" | "coreml" | "cuda" | "directml" | "cpu";
+      /** @enum {string} */
+      effective_backend: "metal" | "coreml" | "cuda" | "directml" | "cpu";
+      available_providers: string[];
+      device_label: string;
+      updated_at?: string;
+      voice_use_gpu_synced?: boolean;
+    };
+    /** @description Toggle local hardware acceleration on or off for a Local Computer. */
+    LocalHardwareAccelUpdateRequest: {
+      enabled: boolean;
     };
     LocalModelGpu: {
       index: number;
@@ -30880,6 +30936,66 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getLocalComputerHardwareAccel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current hardware acceleration preference and detected host accelerator. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalHardwareAccelView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  setLocalComputerHardwareAccel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalHardwareAccelUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated hardware acceleration preference and detected accelerator backend. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalHardwareAccelView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
     };

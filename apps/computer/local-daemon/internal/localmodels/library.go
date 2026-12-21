@@ -538,6 +538,16 @@ func (l *Library) currentTool() *Tool {
 	return l.toolHandle.Current()
 }
 
+// ManagedPythonPath returns the active Desktop-managed localmodels-python
+// interpreter path when installed, or "" otherwise.
+func (l *Library) ManagedPythonPath() string {
+	tool := l.currentTool()
+	if tool == nil {
+		return ""
+	}
+	return strings.TrimSpace(tool.Python)
+}
+
 // Close stops supervision and polling, and returns only after the Library's
 // goroutines have returned, so nothing it started writes into the job
 // directory afterwards. Running jobs (the tool's download and load

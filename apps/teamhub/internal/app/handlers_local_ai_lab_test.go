@@ -1993,3 +1993,235 @@ func TestApplyPrivacyPolicyUpdateSyncsClassifierEngineWithLocalClassifierEnabled
 		t.Fatalf("expected local_classifier_enabled=false & classifier_engine=l1_only, got %+v", saved2)
 	}
 }
+
+func TestLocalComputerHardwareAccelGetSetAndVoiceSync(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		lastAction     string
+		lastPayload    map[string]any
+		daemonEnabled  = true
+		syncedVoiceGPU = true
+		voiceSyncCalls int
+	)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		action, _ := body["action"].(string)
+		payload, _ := body["payload"].(map[string]any)
+
+		mu.Lock()
+		lastAction = action
+		lastPayload = payload
+		if action == "hardware_accel_set" {
+			if enabled, ok := payload["enabled"].(bool); ok {
+				daemonEnabled = enabled
+			}
+		}
+		cur := daemonEnabled
+		mu.Unlock()
+
+		effective := "cpu"
+		if cur {
+			effective = "metal"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"action": action,
+			"result": map[string]any{
+				"enabled":             cur,
+				"detected_backend":    "metal",
+				"effective_backend":   effective,
+				"available_providers": []string{"metal", "coreml", "cpu"},
+				"device_label":        "Apple Silicon · Metal / CoreML",
+				"updated_at":          "2026-12-21T09:45:00Z",
+			},
+		})
+	}))
+	defer upstream.Close()
+
+	prevRead := readHardwareAccelVoiceUseGPU
+	prevSync := syncHardwareAccelVoiceUseGPU
+	readHardwareAccelVoiceUseGPU = func(_ context.Context, _ *App, _, _ string) (bool, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return syncedVoiceGPU, true
+	}
+	syncHardwareAccelVoiceUseGPU = func(_ context.Context, _ *App, _, _ string, enabled bool) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		syncedVoiceGPU = enabled
+		voiceSyncCalls++
+		return true
+	}
+	t.Cleanup(func() {
+		readHardwareAccelVoiceUseGPU = prevRead
+		syncHardwareAccelVoiceUseGPU = prevSync
+	})
+
+	now := time.Now().UTC()
+	application := newLocalAiLabTestApp(upstream.URL, "secret-token")
+	stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+		"comp_hw": {
+			ComputerID: "comp_hw",
+			Status:     "online",
+			LastSeenAt: &now,
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+		"comp_offline": {
+			ComputerID: "comp_offline",
+			Status:     "offline",
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+	}, "account_alice")
+
+	params := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_hw"}}
+
+	// 1. Non-owner is forbidden.
+	otherSession := localAiTestSessionFor("account_bob", "actor_bob", "tenant_space")
+	cForbidden, recForbidden := localAiTestContextWithSession(
+		http.MethodGet,
+		"/v0/tenants/tenant_space/local-computers/comp_hw/local-models/hardware-accel",
+		nil,
+		params,
+		otherSession,
+	)
+	application.getLocalComputerHardwareAccel(cForbidden)
+	if recForbidden.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-owner, got %d body=%s", recForbidden.Code, recForbidden.Body.String())
+	}
+
+	// 2. Owner GET reads live hardware acceleration status from daemon.
+	cGet, recGet := localAiTestContext(
+		http.MethodGet,
+		"/v0/tenants/tenant_space/local-computers/comp_hw/local-models/hardware-accel",
+		nil,
+		params,
+	)
+	application.getLocalComputerHardwareAccel(cGet)
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("GET hardware-accel status=%d body=%s", recGet.Code, recGet.Body.String())
+	}
+	var gotView httpapi.LocalHardwareAccelView
+	if err := json.Unmarshal(recGet.Body.Bytes(), &gotView); err != nil {
+		t.Fatalf("decode GET view: %v", err)
+	}
+	if !gotView.Online || !gotView.Enabled || gotView.DetectedBackend != httpapi.LocalHardwareAccelBackendMetal || gotView.EffectiveBackend != httpapi.LocalHardwareAccelEffectiveMetal {
+		t.Fatalf("unexpected GET view: %+v", gotView)
+	}
+	mu.Lock()
+	if lastAction != "hardware_accel_get" {
+		mu.Unlock()
+		t.Fatalf("lastAction=%q want hardware_accel_get", lastAction)
+	}
+	mu.Unlock()
+
+	// 3. Owner PUT disables hardware acceleration, updates daemon, and syncs VoiceSettings.use_gpu.
+	cPut, recPut := localAiTestContext(
+		http.MethodPut,
+		"/v0/tenants/tenant_space/local-computers/comp_hw/local-models/hardware-accel",
+		map[string]any{"enabled": false},
+		params,
+	)
+	application.setLocalComputerHardwareAccel(cPut)
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("PUT hardware-accel status=%d body=%s", recPut.Code, recPut.Body.String())
+	}
+	var putView httpapi.LocalHardwareAccelView
+	if err := json.Unmarshal(recPut.Body.Bytes(), &putView); err != nil {
+		t.Fatalf("decode PUT view: %v", err)
+	}
+	if putView.Enabled || putView.EffectiveBackend != httpapi.LocalHardwareAccelEffectiveCpu || putView.VoiceUseGpuSynced == nil || !*putView.VoiceUseGpuSynced {
+		t.Fatalf("unexpected PUT view: %+v", putView)
+	}
+	mu.Lock()
+	if lastAction != "hardware_accel_set" || lastPayload["enabled"] != false || syncedVoiceGPU || voiceSyncCalls != 1 {
+		t.Fatalf("expected daemon + voice sync false: action=%q payload=%v voiceGPU=%v calls=%d", lastAction, lastPayload, syncedVoiceGPU, voiceSyncCalls)
+	}
+	mu.Unlock()
+
+	// 4. PUT missing enabled boolean returns 400.
+	cBad, recBad := localAiTestContext(
+		http.MethodPut,
+		"/v0/tenants/tenant_space/local-computers/comp_hw/local-models/hardware-accel",
+		map[string]any{},
+		params,
+	)
+	application.setLocalComputerHardwareAccel(cBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing enabled field, got %d body=%s", recBad.Code, recBad.Body.String())
+	}
+
+	// 5. Offline computer falls back cleanly to persisted voice GPU preference.
+	offParams := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_offline"}}
+	cOff, recOff := localAiTestContext(
+		http.MethodGet,
+		"/v0/tenants/tenant_space/local-computers/comp_offline/local-models/hardware-accel",
+		nil,
+		offParams,
+	)
+	application.getLocalComputerHardwareAccel(cOff)
+	if recOff.Code != http.StatusOK {
+		t.Fatalf("offline GET status=%d body=%s", recOff.Code, recOff.Body.String())
+	}
+	var offView httpapi.LocalHardwareAccelView
+	if err := json.Unmarshal(recOff.Body.Bytes(), &offView); err != nil {
+		t.Fatalf("decode offline view: %v", err)
+	}
+	if offView.Online || offView.Enabled || offView.DetectedBackend != httpapi.LocalHardwareAccelBackendCpu {
+		t.Fatalf("unexpected offline fallback view: %+v", offView)
+	}
+}
+
+func TestProjectLocalMultimodalProjectsPlatformAndArtifactMetadata(t *testing.T) {
+	t.Parallel()
+
+	engines := projectLocalMultimodalEngines([]any{
+		map[string]any{
+			"id":                  "omlx",
+			"name":                "oMLX",
+			"modality":            "retrieval",
+			"state":               "absent",
+			"origin":              "none",
+			"supported":           false,
+			"unsupported_reason":  "Requires Apple Silicon macOS (darwin/arm64); current host is windows/x86_64.",
+			"supported_platforms": []any{"darwin/arm64"},
+			"description":         "Apple Silicon MLX server.",
+		},
+	})
+	if len(engines) != 1 || engines[0].Supported == nil || *engines[0].Supported {
+		t.Fatalf("expected supported=false on projected engine: %+v", engines)
+	}
+	if engines[0].UnsupportedReason == nil || !strings.Contains(*engines[0].UnsupportedReason, "darwin/arm64") {
+		t.Fatalf("missing unsupported_reason on engine: %+v", engines[0])
+	}
+	if engines[0].SupportedPlatforms == nil || len(*engines[0].SupportedPlatforms) != 1 {
+		t.Fatalf("missing supported_platforms on engine: %+v", engines[0])
+	}
+
+	models := projectLocalMultimodalModels([]any{
+		map[string]any{
+			"id":                  "qwen3-embedding-0.6b",
+			"name":                "Qwen3-Embedding-0.6B",
+			"engine":              "omlx",
+			"modality":            "retrieval",
+			"role":                "embedding",
+			"license":             "Apache-2.0",
+			"quantization":        "8-bit MLX",
+			"repo_id":             "mlx-community/Qwen3-Embedding-0.6B-8bit",
+			"upstream_repo_id":    "Qwen/Qwen3-Embedding-0.6B",
+			"artifact_repo_id":    "mlx-community/Qwen3-Embedding-0.6B-8bit",
+			"artifacts_count":     float64(2),
+			"supported":           true,
+			"supported_platforms": []any{"darwin/arm64"},
+			"state":               "absent",
+			"origin":              "none",
+		},
+	})
+	if len(models) != 1 || models[0].UpstreamRepoId == nil || *models[0].UpstreamRepoId != "Qwen/Qwen3-Embedding-0.6B" {
+		t.Fatalf("expected upstream_repo_id projected: %+v", models)
+	}
+	if models[0].ArtifactsCount == nil || *models[0].ArtifactsCount != 2 {
+		t.Fatalf("expected artifacts_count=2 projected: %+v", models[0])
+	}
+}

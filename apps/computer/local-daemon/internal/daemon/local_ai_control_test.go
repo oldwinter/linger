@@ -1982,3 +1982,44 @@ func TestLocalAiControllerPurgeVaultClearsNonWaitingPendingDecisions(t *testing.
 		t.Fatalf("purge all should clear all non-waiting pending decisions: remaining=%d orderLen=%d", remaining, orderLen)
 	}
 }
+
+func TestLocalAiControllerHardwareAccelRoundtrip(t *testing.T) {
+	t.Parallel()
+
+	ctrl := NewLocalAiController("comp-hw-accel")
+	ctrl.SetStateDir(t.TempDir())
+
+	initial, err := ctrl.Execute("hardware_accel_get", nil)
+	if err != nil {
+		t.Fatalf("hardware_accel_get: %v", err)
+	}
+	if enabled, _ := initial["enabled"].(bool); !enabled {
+		t.Fatalf("expected enabled=true by default, got %+v", initial)
+	}
+	if label, _ := initial["device_label"].(string); label == "" {
+		t.Fatalf("expected non-empty device_label, got %+v", initial)
+	}
+
+	disabled, err := ctrl.Execute("hardware_accel_set", mustJSON(map[string]any{"enabled": false}))
+	if err != nil {
+		t.Fatalf("hardware_accel_set(false): %v", err)
+	}
+	if enabled, _ := disabled["enabled"].(bool); enabled {
+		t.Fatalf("expected enabled=false after set, got %+v", disabled)
+	}
+	if eff, _ := disabled["effective_backend"].(string); eff != "cpu" {
+		t.Fatalf("expected effective_backend=cpu when disabled, got %+v", disabled)
+	}
+
+	if _, err := ctrl.Execute("hardware_accel_set", mustJSON(map[string]any{})); err == nil {
+		t.Fatal("expected error when enabled field is missing")
+	}
+
+	reloaded, err := ctrl.Execute("hardware_accel_get", nil)
+	if err != nil {
+		t.Fatalf("hardware_accel_get after disable: %v", err)
+	}
+	if enabled, _ := reloaded["enabled"].(bool); enabled {
+		t.Fatalf("expected persisted enabled=false, got %+v", reloaded)
+	}
+}

@@ -13,7 +13,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
     import fcntl
@@ -53,6 +53,10 @@ class RuntimePaths:
     @property
     def locks_dir(self) -> Path:
         return self.multimodal_state_root / "locks"
+
+    @property
+    def hardware_accel_file(self) -> Path:
+        return self.multimodal_state_root / "hardware_accel.json"
 
     def resolved_home(self) -> Path:
         if self.home_dir is not None:
@@ -232,15 +236,151 @@ def terminate_process_group(pid: int, grace_seconds: float = 2.0) -> bool:
     return True
 
 
+def normalize_os_name(raw_os: str) -> str:
+    lower = raw_os.strip().lower()
+    if lower.startswith("darwin"):
+        return "darwin"
+    if lower.startswith("win") or lower in ("cygwin", "msys"):
+        return "windows"
+    if lower.startswith("linux"):
+        return "linux"
+    return lower or "unknown"
+
+
+def normalize_arch_name(raw_arch: str) -> str:
+    lower = raw_arch.strip().lower()
+    if lower in ("arm64", "aarch64"):
+        return "arm64"
+    if lower in ("x86_64", "amd64", "x64"):
+        return "x86_64"
+    return lower or "unknown"
+
+
 def detect_platform(allow_unsupported: bool = False) -> Dict[str, Any]:
     os_name = sys.platform
-    arch = platform.machine().lower()
-    apple_silicon = os_name == "darwin" and arch in ("arm64", "aarch64")
+    norm_os = normalize_os_name(os_name)
+    raw_arch = platform.machine().lower()
+    norm_arch = normalize_arch_name(raw_arch)
+    apple_silicon = norm_os == "darwin" and norm_arch == "arm64"
+    platform_key = f"{norm_os}/{norm_arch}"
+    desktop_supported = norm_os in ("darwin", "linux", "windows")
     return {
         "os": os_name,
-        "arch": arch,
+        "arch": raw_arch,
+        "platform_key": platform_key,
         "apple_silicon": apple_silicon,
-        "supported": apple_silicon or allow_unsupported,
+        "allow_unsupported": bool(allow_unsupported),
+        "supported": desktop_supported or bool(allow_unsupported),
+    }
+
+
+def is_platform_supported(
+    supported_platforms: Sequence[str],
+    platform_info: Dict[str, Any],
+) -> Tuple[bool, str]:
+    """Evaluate per-engine or per-model platform compatibility."""
+    if bool(platform_info.get("allow_unsupported")):
+        return True, ""
+    if not supported_platforms:
+        return True, ""
+    normalized_targets = [str(p).strip().lower() for p in supported_platforms if str(p).strip()]
+    if not normalized_targets or "all" in normalized_targets or "*" in normalized_targets:
+        return True, ""
+
+    key = str(platform_info.get("platform_key") or "").strip().lower()
+    if not key:
+        norm_os = normalize_os_name(str(platform_info.get("os") or sys.platform))
+        norm_arch = normalize_arch_name(str(platform_info.get("arch") or platform.machine()))
+        key = f"{norm_os}/{norm_arch}"
+    host_os = key.split("/", 1)[0]
+
+    if key in normalized_targets or host_os in normalized_targets:
+        return True, ""
+    if normalized_targets == ["darwin/arm64"]:
+        return False, f"Requires Apple Silicon macOS (darwin/arm64); current host is {key}."
+    return False, f"Supported on {', '.join(normalized_targets)}; current host is {key}."
+
+
+def read_hardware_accel_pref(paths: RuntimePaths) -> Dict[str, Any]:
+    record = read_json_bounded(paths.hardware_accel_file)
+    if isinstance(record, dict) and isinstance(record.get("enabled"), bool):
+        return {
+            "version": int(record.get("version") or 1),
+            "enabled": bool(record["enabled"]),
+            "updated_at": str(record.get("updated_at") or ""),
+        }
+    return {
+        "version": 1,
+        "enabled": True,
+        "updated_at": "",
+    }
+
+
+def write_hardware_accel_pref(paths: RuntimePaths, enabled: bool) -> Dict[str, Any]:
+    payload = {
+        "version": 1,
+        "enabled": bool(enabled),
+        "updated_at": utc_now_iso(),
+    }
+    atomic_write_json(paths.hardware_accel_file, payload)
+    return payload
+
+
+def _has_nvidia_gpu() -> bool:
+    if shutil.which("nvidia-smi"):
+        return True
+    if os.name != "nt" and Path("/dev/nvidia0").exists():
+        return True
+    return False
+
+
+def detect_hardware_accel(
+    paths: RuntimePaths,
+    platform_info: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    info = platform_info or detect_platform()
+    pref = read_hardware_accel_pref(paths)
+    key = str(info.get("platform_key") or "").strip().lower()
+    if not key:
+        norm_os = normalize_os_name(str(info.get("os") or sys.platform))
+        norm_arch = normalize_arch_name(str(info.get("arch") or platform.machine()))
+        key = f"{norm_os}/{norm_arch}"
+    host_os, host_arch = (key.split("/", 1) + [""])[:2]
+
+    if host_os == "darwin" and host_arch == "arm64":
+        detected_backend = "metal"
+        providers = ["metal", "coreml", "cpu"]
+        device_label = "Apple Silicon · Metal / CoreML"
+    elif host_os == "darwin":
+        detected_backend = "coreml"
+        providers = ["coreml", "cpu"]
+        device_label = "macOS Intel · CoreML"
+    elif host_os == "windows":
+        if _has_nvidia_gpu():
+            detected_backend = "cuda"
+            providers = ["cuda", "directml", "cpu"]
+            device_label = "NVIDIA CUDA / DirectML"
+        else:
+            detected_backend = "directml"
+            providers = ["directml", "cpu"]
+            device_label = "Windows DirectML"
+    elif host_os == "linux" and _has_nvidia_gpu():
+        detected_backend = "cuda"
+        providers = ["cuda", "cpu"]
+        device_label = "NVIDIA CUDA"
+    else:
+        detected_backend = "cpu"
+        providers = ["cpu"]
+        device_label = "CPU"
+
+    enabled = bool(pref["enabled"])
+    return {
+        "enabled": enabled,
+        "detected_backend": detected_backend,
+        "effective_backend": detected_backend if enabled else "cpu",
+        "available_providers": providers,
+        "device_label": device_label,
+        "updated_at": str(pref.get("updated_at") or ""),
     }
 
 

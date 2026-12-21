@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -20,6 +22,8 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	localmodelsmultimodal "github.com/simplexai-labs/linger/localmodels-multimodal"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -48,10 +52,11 @@ func (e *ManagerActionError) Error() string {
 	return e.Code
 }
 
-// ManagerPlatform describes host platform capability for Apple Silicon MLX workloads.
+// ManagerPlatform describes host platform capability for local multimodal workloads.
 type ManagerPlatform struct {
 	OS           string `json:"os"`
 	Arch         string `json:"arch"`
+	PlatformKey  string `json:"platform_key,omitempty"`
 	AppleSilicon bool   `json:"apple_silicon"`
 	Supported    bool   `json:"supported"`
 }
@@ -85,6 +90,9 @@ type ManagedEngineStatus struct {
 	Origin                 string            `json:"origin"`
 	Installed              bool              `json:"installed"`
 	Running                bool              `json:"running"`
+	Supported              *bool             `json:"supported,omitempty"`
+	UnsupportedReason      string            `json:"unsupported_reason,omitempty"`
+	SupportedPlatforms     []string          `json:"supported_platforms,omitempty"`
 	CanInstall             bool              `json:"can_install"`
 	CanUninstall           bool              `json:"can_uninstall"`
 	SupportsServiceControl bool              `json:"supports_service_control"`
@@ -108,6 +116,12 @@ type ManagedModelStatus struct {
 	License                string            `json:"license"`
 	Quantization           string            `json:"quantization"`
 	RepoID                 string            `json:"repo_id"`
+	UpstreamRepoID         string            `json:"upstream_repo_id,omitempty"`
+	ArtifactRepoID         string            `json:"artifact_repo_id,omitempty"`
+	ArtifactsCount         int               `json:"artifacts_count,omitempty"`
+	Supported              *bool             `json:"supported,omitempty"`
+	UnsupportedReason      string            `json:"unsupported_reason,omitempty"`
+	SupportedPlatforms     []string          `json:"supported_platforms,omitempty"`
 	EstimatedDiskBytes     int64             `json:"estimated_disk_bytes"`
 	EstimatedPeakBytes     int64             `json:"estimated_peak_bytes"`
 	DiskBytes              int64             `json:"disk_bytes"`
@@ -127,12 +141,13 @@ type ManagedModelStatus struct {
 
 // ManagerStatus is the JSON document returned by `localmodels_multimodal status --json`.
 type ManagerStatus struct {
-	Schema     string                `json:"schema"`
-	Version    string                `json:"version"`
-	ObservedAt string                `json:"observed_at"`
-	Platform   ManagerPlatform       `json:"platform"`
-	Engines    []ManagedEngineStatus `json:"engines"`
-	Models     []ManagedModelStatus  `json:"models"`
+	Schema        string                `json:"schema"`
+	Version       string                `json:"version"`
+	ObservedAt    string                `json:"observed_at"`
+	Platform      ManagerPlatform       `json:"platform"`
+	HardwareAccel *HardwareAccelStatus  `json:"hardware_accel,omitempty"`
+	Engines       []ManagedEngineStatus `json:"engines"`
+	Models        []ManagedModelStatus  `json:"models"`
 }
 
 // ManagerActionRequest describes one owner-initiated non-LLM engine or model mutation.
@@ -149,12 +164,14 @@ type ManagerConfig struct {
 	ToolsDirectory           string
 	OMLXModelDir             string
 	PythonPath               string
+	PythonResolver           func() string
 	ModuleDirectory          string
 	HomeDirectory            string
 	ExtraPathDirs            []string
 	Region                   string
 	HFEndpoint               string
 	AllowUnsupportedPlatform bool
+	ActivityLedger           *networkactivity.Ledger
 	OnOMLXServiceControl     func(ctx context.Context, action string) error
 	OMLXRunningProbe         func() bool
 }
@@ -257,7 +274,78 @@ func (m *Manager) ManagedBinDirs() []string {
 	}
 }
 
+func (m *Manager) activityLedger() *networkactivity.Ledger {
+	if m != nil && m.cfg.ActivityLedger != nil {
+		return m.cfg.ActivityLedger
+	}
+	return &networkactivity.Device
+}
+
+func (m *Manager) findManagedPython() string {
+	if m == nil {
+		return ""
+	}
+	if m.cfg.PythonResolver != nil {
+		if candidate := strings.TrimSpace(m.cfg.PythonResolver()); candidate != "" && isExecutableFile(candidate) {
+			return candidate
+		}
+	}
+	roots := dedupeCleanDirs([]string{
+		filepath.Join(m.toolsDir, "python"),
+		filepath.Join(m.toolsDir, "localmodels-python"),
+		filepath.Join(m.stateDir, "..", "localmodels", "tools", "python"),
+		filepath.Join(m.stateDir, "..", "tools", "python"),
+	})
+	relCandidates := []string{
+		filepath.Join("bin", "python3"),
+		filepath.Join("bin", "python"),
+		"python3",
+		"python",
+	}
+	if runtime.GOOS == "windows" {
+		relCandidates = []string{
+			"python.exe",
+			filepath.Join("Scripts", "python.exe"),
+			filepath.Join("bin", "python.exe"),
+		}
+	}
+	for _, root := range roots {
+		for _, rel := range relCandidates {
+			direct := filepath.Join(root, rel)
+			if isExecutableFile(direct) {
+				return direct
+			}
+		}
+		entries, err := os.ReadDir(root)
+		if err != nil || len(entries) == 0 {
+			continue
+		}
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			if entry.IsDir() {
+				names = append(names, entry.Name())
+			}
+		}
+		sort.Sort(sort.Reverse(sort.StringSlice(names)))
+		for _, name := range names {
+			sub := filepath.Join(root, name)
+			for _, rel := range relCandidates {
+				cand := filepath.Join(sub, rel)
+				if isExecutableFile(cand) {
+					return cand
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func (m *Manager) resolvePython() (string, error) {
+	// Prefer Desktop-managed localmodels-python runtime before falling back to
+	// system Python (Route C slimming with zero manual Python environment setup).
+	if managed := m.findManagedPython(); managed != "" {
+		return managed, nil
+	}
 	if m.pythonPath != "" {
 		if isExecutableFile(m.pythonPath) {
 			return m.pythonPath, nil
@@ -502,6 +590,14 @@ func (m *Manager) Act(ctx context.Context, rawReq ManagerActionRequest) (Manager
 	isAsync := (req.TargetType == "engine" && req.Action == "install") ||
 		(req.TargetType == "model" && req.Action == "download")
 	if isAsync {
+		if airgap.Enabled() {
+			kind, host := m.outboundTargetForAction(req)
+			airgap.RecordBlocked(m.activityLedger(), networkactivity.Scope{}, networkactivity.SourceModel, kind, host)
+			return ManagerStatus{}, &ManagerActionError{
+				Code:    airgap.ErrorCodeBlocked,
+				Message: "Air-Gapped Mode is active: downloading local engines or models is blocked.",
+			}
+		}
 		if err := m.startAsyncAction(ctx, req); err != nil {
 			return ManagerStatus{}, err
 		}
@@ -552,6 +648,28 @@ func (m *Manager) runSyncAction(ctx context.Context, req ManagerActionRequest) e
 		}
 	}
 	return nil
+}
+
+func (m *Manager) outboundTargetForAction(req ManagerActionRequest) (kind, host string) {
+	if req.TargetType == "engine" {
+		if req.TargetID == "mlx-video" {
+			return "engine_install", "github.com"
+		}
+		return "engine_install", "pypi.org"
+	}
+	if raw := strings.TrimSpace(m.cfg.HFEndpoint); raw != "" {
+		if parsed, err := url.Parse(raw); err == nil && parsed.Hostname() != "" {
+			return "model_download", strings.ToLower(parsed.Hostname())
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(m.cfg.Region)) {
+	case "cn":
+		return "model_download", "hf-mirror.com"
+	case "modelscope":
+		return "model_download", "modelscope.cn"
+	default:
+		return "model_download", "huggingface.co"
+	}
 }
 
 func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest) error {
@@ -613,19 +731,45 @@ func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest
 		scanner := bufio.NewScanner(stdoutPipe)
 		scanner.Buffer(make([]byte, 4096), maxManagerEventLineBytes)
 		sentAck := false
+		activityKind, fallbackHost := m.outboundTargetForAction(req)
 		for scanner.Scan() {
 			line := bytes.TrimSpace(scanner.Bytes())
 			if len(line) == 0 {
 				continue
 			}
 			var ev struct {
-				Event   string `json:"event"`
-				Code    string `json:"code"`
-				Message string `json:"message"`
+				Event            string   `json:"event"`
+				Code             string   `json:"code"`
+				Message          string   `json:"message"`
+				SourceHost       string   `json:"source_host"`
+				SourceHosts      []string `json:"source_hosts"`
+				TransferredBytes int64    `json:"transferred_bytes"`
+				Estimated        bool     `json:"estimated"`
 			}
-			if jsonErr := json.Unmarshal(line, &ev); jsonErr == nil && !sentAck {
-				sentAck = true
-				ackCh <- firstEvent{event: ev.Event, code: ev.Code, message: ev.Message}
+			if jsonErr := json.Unmarshal(line, &ev); jsonErr == nil {
+				if !sentAck {
+					sentAck = true
+					ackCh <- firstEvent{event: ev.Event, code: ev.Code, message: ev.Message}
+				}
+				if ev.Event == "result" && (ev.TransferredBytes > 0 || strings.TrimSpace(ev.SourceHost) != "") {
+					host := strings.TrimSpace(ev.SourceHost)
+					if host == "" && len(ev.SourceHosts) > 0 {
+						host = strings.TrimSpace(ev.SourceHosts[0])
+					}
+					if host == "" {
+						host = fallbackHost
+					}
+					m.activityLedger().RecordTransfer(
+						networkactivity.Scope{},
+						networkactivity.SourceModel,
+						activityKind,
+						host,
+						0,
+						ev.TransferredBytes,
+						ev.Estimated,
+						"complete",
+					)
+				}
 			}
 		}
 		if !sentAck {

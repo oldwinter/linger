@@ -100,6 +100,7 @@ type LocalMediaOptions struct {
 	BaseDirectory       string
 	ToolsDirectory      string
 	PythonPath          string
+	PythonResolver      func() string
 	OMLXRunningProbe    func() bool
 	OnOMLXControl       func(ctx context.Context, action string) error
 	ListenAddress       string
@@ -151,6 +152,10 @@ type localModelSnapshotReader interface {
 	Snapshot() *wire.LocalModelsSnapshot
 }
 
+type localModelPythonProvider interface {
+	ManagedPythonPath() string
+}
+
 // NewLocalMediaService builds a LocalMediaService with safe 24 GiB defaults.
 func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 	arbiter := opts.Arbiter
@@ -170,6 +175,7 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 			BaseDirectory:        opts.BaseDirectory,
 			ToolsDirectory:       opts.ToolsDirectory,
 			PythonPath:           opts.PythonPath,
+			PythonResolver:       opts.PythonResolver,
 			ExtraPathDirs:        extraPathDirs,
 			OMLXRunningProbe:     opts.OMLXRunningProbe,
 			OnOMLXServiceControl: opts.OnOMLXControl,
@@ -313,9 +319,16 @@ func resolveDefaultLocalMedia(explicit *LocalMediaService, stateDirectory string
 		PinnedBytes:              multimodal.DefaultPinnedReserveBytes,
 		LLM:                      llmCtrl,
 	})
+	var pythonResolver func() string
+	if lib != nil {
+		if pyProvider, ok := lib.(localModelPythonProvider); ok {
+			pythonResolver = pyProvider.ManagedPythonPath
+		}
+	}
 	svc, err := NewLocalMediaService(LocalMediaOptions{
 		Arbiter:        arbiter,
 		StateDirectory: stateDirectory,
+		PythonResolver: pythonResolver,
 	})
 	if err != nil {
 		slog.Warn("local_media.init_failed", "error", err)
@@ -428,6 +441,29 @@ func (s *LocalMediaService) SetArbiterEventSink(fn func(multimodal.ArbiterEvent)
 	s.arbiter.SetOnEvent(fn)
 }
 
+// HardwareAccelStatus returns the current hardware acceleration preference and
+// host accelerator probe without spawning Python.
+func (s *LocalMediaService) HardwareAccelStatus() multimodal.HardwareAccelStatus {
+	if s == nil {
+		return multimodal.GetHardwareAccel("")
+	}
+	if s.manager != nil {
+		return s.manager.GetHardwareAccel()
+	}
+	return multimodal.GetHardwareAccel(s.stateDirectory)
+}
+
+// SetHardwareAccel persists the hardware acceleration toggle on this computer.
+func (s *LocalMediaService) SetHardwareAccel(enabled bool) (multimodal.HardwareAccelStatus, error) {
+	if s == nil {
+		return multimodal.SetHardwareAccel("", enabled)
+	}
+	if s.manager != nil {
+		return s.manager.SetHardwareAccel(enabled)
+	}
+	return multimodal.SetHardwareAccel(s.stateDirectory, enabled)
+}
+
 // StatusPayloadContext returns the live local multimodal status payload using ctx.
 func (s *LocalMediaService) StatusPayloadContext(ctx context.Context) map[string]any {
 	return s.statusPayloadWithManagerStatus(ctx, nil)
@@ -460,7 +496,8 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 		"arbiter":              arb,
 		"models":               mf.Presets,
 		"management_available": false,
-		"platform_supported":   runtime.GOOS == "darwin" && runtime.GOARCH == "arm64",
+		"platform_supported":   runtime.GOOS == "darwin" || runtime.GOOS == "linux" || runtime.GOOS == "windows",
+		"hardware_accel":       s.HardwareAccelStatus(),
 		"video": map[string]any{
 			"installed":    wv.Installed,
 			"install_hint": wv.InstallHint,

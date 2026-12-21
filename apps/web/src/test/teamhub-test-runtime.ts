@@ -1504,6 +1504,50 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     )
     .on(
       "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel",
+      ({ params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        return {
+          available_providers: ["metal", "coreml", "cpu"],
+          computer_id: computer.computer_id,
+          detected_backend: "metal" as const,
+          device_label: "Apple Silicon · Metal / CoreML",
+          effective_backend: "metal" as const,
+          enabled: true,
+          online: computer.status === "online",
+        };
+      },
+    )
+    .on(
+      "PUT",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel",
+      ({ body, params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        const enabled =
+          typeof body === "object" &&
+          body !== null &&
+          "enabled" in body &&
+          Boolean(body.enabled);
+        return {
+          available_providers: ["metal", "coreml", "cpu"],
+          computer_id: computer.computer_id,
+          detected_backend: "metal" as const,
+          device_label: "Apple Silicon · Metal / CoreML",
+          effective_backend: enabled ? "metal" : "cpu",
+          enabled,
+          online: computer.status === "online",
+          voice_use_gpu_synced: true,
+        };
+      },
+    )
+    .on(
+      "GET",
       "/v0/tenants/{tenantId}/local-computers/{computerId}/local-speech",
       ({ params }) => {
         const computer = seed.localComputers.find(

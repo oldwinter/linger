@@ -302,3 +302,24 @@ func TestSourceSocketRecordsRelayFramesAndBlocked(t *testing.T) {
 		t.Fatalf("unexpected blocked socket event: %+v", events[2])
 	}
 }
+
+func TestRecordTransferRecordsKnownModelHostsAndBytes(t *testing.T) {
+	l := &Ledger{}
+	l.RecordTransfer(Scope{}, SourceModel, "model_download", "hf-mirror.com", 0, 4096, false, "complete")
+	l.RecordTransfer(Scope{}, SourceModel, "model_download", "modelscope.cn", 0, 8192, false, "complete")
+	l.RecordTransfer(Scope{}, SourceModel, "model_download", "unlisted.example.com", 0, 128, true, "complete")
+
+	events := l.Snapshot("")
+	if len(events) != 3 {
+		t.Fatalf("got %d events, want 3: %+v", len(events), events)
+	}
+	if events[0].Target != "hf-mirror.com" || events[0].Received != 4096 || events[0].Boundary != "internet" || events[0].State != "complete" {
+		t.Fatalf("unexpected hf-mirror transfer event: %+v", events[0])
+	}
+	if events[1].Target != "modelscope.cn" || events[1].Received != 8192 || events[1].Estimated {
+		t.Fatalf("unexpected modelscope transfer event: %+v", events[1])
+	}
+	if events[2].Target != "…" || !events[2].Estimated {
+		t.Fatalf("expected unlisted host redacted to ellipsis: %+v", events[2])
+	}
+}

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import SCHEMA_EVENT
-from .catalog import MODELS, MODELS_BY_ID, ModelSpec
+from .catalog import MODELS, MODELS_BY_ID, ArtifactSpec, ModelSpec
 from .engines import MultimodalError
 from .state import (
     RuntimePaths,
@@ -25,6 +25,7 @@ from .state import (
     clear_job_record,
     directory_size_bytes,
     ensure_private_dir,
+    is_platform_supported,
     read_active_job,
     read_json_bounded,
     safe_rmtree,
@@ -48,7 +49,20 @@ ALLOWED_HF_HOSTS = frozenset(
         "www.huggingface.co",
         "hf-mirror.com",
         "www.hf-mirror.com",
+        "modelscope.cn",
+        "www.modelscope.cn",
     }
+)
+
+WEIGHT_FILE_SUFFIXES = (
+    ".safetensors",
+    ".onnx",
+    ".ort",
+    ".gguf",
+    ".bin",
+    ".pth",
+    ".npz",
+    ".mlx",
 )
 
 
@@ -57,46 +71,75 @@ def _is_loopback_host(host: str) -> bool:
     return lower in ("127.0.0.1", "localhost", "::1")
 
 
+def _source_for_host(host: str) -> str:
+    lower = host.strip().lower()
+    if "modelscope.cn" in lower:
+        return "modelscope"
+    if "hf-mirror" in lower:
+        return "hf-mirror"
+    return "huggingface"
+
+
 def _validate_hf_endpoint(raw_url: str, allow_loopback: bool = False) -> Tuple[str, str]:
     parsed = urllib.parse.urlparse(raw_url.strip())
     host = (parsed.hostname or "").lower()
     if parsed.username or parsed.password:
         raise MultimodalError("INVALID_ENDPOINT", "Download endpoint must not embed credentials.")
     if allow_loopback and _is_loopback_host(host) and parsed.scheme in ("http", "https"):
-        source = "huggingface"
+        source = _source_for_host(host)
         return raw_url.rstrip("/"), source
     if parsed.scheme != "https" or host not in ALLOWED_HF_HOSTS:
         raise MultimodalError("INVALID_ENDPOINT", f"Disallowed download endpoint host: {host or 'empty'}")
-    source = "hf-mirror" if "hf-mirror" in host else "huggingface"
+    source = _source_for_host(host)
     return f"https://{host}", source
 
 
 def resolve_region(explicit_region: Optional[str] = None) -> str:
-    if explicit_region and explicit_region.strip().lower() in ("cn", "global"):
-        return explicit_region.strip().lower()
+    valid = ("cn", "global", "modelscope", "auto")
+    if explicit_region and explicit_region.strip().lower() in valid:
+        val = explicit_region.strip().lower()
+        return "global" if val == "auto" else val
     env_region = os.environ.get("SIMPLEX_REGION", "").strip().lower()
-    if env_region in ("cn", "global"):
+    if env_region in valid and env_region != "auto":
         return env_region
     region_file = os.environ.get("SIMPLEX_REGION_FILE", "").strip()
     if region_file:
         rec = read_json_bounded(Path(region_file), max_bytes=64 * 1024)
-        if isinstance(rec, dict) and str(rec.get("region", "")).lower() in ("cn", "global"):
-            return str(rec["region"]).lower()
+        if isinstance(rec, dict):
+            file_val = str(rec.get("region", "")).strip().lower()
+            if file_val in ("cn", "global", "modelscope"):
+                return file_val
     return "global"
 
 
-def ordered_endpoints(region: str, explicit_endpoint: Optional[str] = None) -> List[Tuple[str, str]]:
+def ordered_endpoints(
+    region: str,
+    explicit_endpoint: Optional[str] = None,
+    *,
+    include_modelscope: bool = False,
+) -> List[Tuple[str, str]]:
     if explicit_endpoint and explicit_endpoint.strip():
         return [_validate_hf_endpoint(explicit_endpoint.strip(), allow_loopback=True)]
-    if region == "cn":
+    norm = region.strip().lower()
+    if norm == "modelscope":
         return [
+            ("https://modelscope.cn", "modelscope"),
             ("https://hf-mirror.com", "hf-mirror"),
             ("https://huggingface.co", "huggingface"),
         ]
-    return [
+    if norm == "cn":
+        endpoints: List[Tuple[str, str]] = [("https://hf-mirror.com", "hf-mirror")]
+        if include_modelscope:
+            endpoints.append(("https://modelscope.cn", "modelscope"))
+        endpoints.append(("https://huggingface.co", "huggingface"))
+        return endpoints
+    endpoints = [
         ("https://huggingface.co", "huggingface"),
         ("https://hf-mirror.com", "hf-mirror"),
     ]
+    if include_modelscope:
+        endpoints.append(("https://modelscope.cn", "modelscope"))
+    return endpoints
 
 
 def _safe_rel_path(raw: str) -> Optional[Path]:
@@ -117,7 +160,7 @@ def _dir_has_weights(directory: Path) -> bool:
         dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
         for name in files:
             lower = name.lower()
-            if lower.endswith((".safetensors", ".bin", ".pth", ".gguf", ".npz", ".mlx")):
+            if lower.endswith(WEIGHT_FILE_SUFFIXES):
                 return True
     return False
 
@@ -235,7 +278,7 @@ def probe_model(
         }
 
     busy = state in ("downloading", "removing")
-    supported = bool(platform_info.get("supported"))
+    supported, unsupported_reason = is_platform_supported(spec.supported_platforms, platform_info)
     return {
         "id": spec.id,
         "name": spec.name,
@@ -245,6 +288,12 @@ def probe_model(
         "license": spec.license,
         "quantization": spec.quantization,
         "repo_id": spec.repo_id,
+        "upstream_repo_id": spec.effective_upstream_repo_id(),
+        "artifact_repo_id": spec.effective_artifact_repo_id(),
+        "artifacts_count": len(spec.effective_artifacts()),
+        "supported": supported,
+        "unsupported_reason": unsupported_reason,
+        "supported_platforms": list(spec.supported_platforms),
         "estimated_disk_bytes": spec.estimated_disk_bytes,
         "estimated_peak_bytes": spec.estimated_peak_bytes,
         "disk_bytes": disk_bytes,
@@ -267,36 +316,67 @@ def probe_all_models(paths: RuntimePaths, platform_info: Dict[str, Any]) -> List
     return [probe_model(spec, paths, platform_info) for spec in MODELS]
 
 
-def _fetch_repo_tree(endpoint: str, repo_id: str) -> List[Dict[str, Any]]:
-    url = f"{endpoint}/api/models/{repo_id}/tree/main?recursive=1"
+def _fetch_repo_tree(
+    endpoint: str,
+    repo_id: str,
+    *,
+    source: str = "huggingface",
+    revision: str = "main",
+) -> List[Dict[str, Any]]:
+    rev = urllib.parse.quote(revision or "main", safe="")
+    if source == "modelscope":
+        url = f"{endpoint}/api/v1/models/{repo_id}/repo/files?Revision={rev}&Recursive=True"
+    else:
+        url = f"{endpoint}/api/models/{repo_id}/tree/{rev}?recursive=1"
     req = urllib.request.Request(url, headers={"User-Agent": "linger-localmodels-multimodal/0.1"})
     with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
         raw = resp.read(MAX_TREE_RESPONSE_BYTES + 1)
         if len(raw) > MAX_TREE_RESPONSE_BYTES:
             raise MultimodalError("DOWNLOAD_FAILED", "Repository metadata response exceeded size cap.")
         parsed = json.loads(raw.decode("utf-8"))
-        if not isinstance(parsed, list):
-            raise MultimodalError("DOWNLOAD_FAILED", "Unexpected repository tree response shape.")
         files: List[Dict[str, Any]] = []
-        for item in parsed:
-            if not isinstance(item, dict):
-                continue
-            if item.get("type") != "file":
-                continue
-            rel = str(item.get("path") or "")
-            if not rel or rel.startswith(".git"):
-                continue
-            if _safe_rel_path(rel) is None:
-                raise MultimodalError("DOWNLOAD_FAILED", f"Unsafe repository file path: {rel}")
-            size = int(item.get("size") or 0)
-            lfs = item.get("lfs")
-            sha256 = ""
-            if isinstance(lfs, dict):
-                if isinstance(lfs.get("size"), int) and lfs["size"] > 0:
-                    size = int(lfs["size"])
-                if isinstance(lfs.get("oid"), str) and len(lfs["oid"]) == 64:
-                    sha256 = lfs["oid"].lower()
-            files.append({"path": rel, "size": max(0, size), "sha256": sha256})
+        if source == "modelscope":
+            data = parsed.get("Data") if isinstance(parsed, dict) else None
+            entries = data.get("Files") if isinstance(data, dict) else None
+            if not isinstance(entries, list):
+                raise MultimodalError("DOWNLOAD_FAILED", "Unexpected ModelScope repository response shape.")
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                item_type = str(item.get("Type") or "blob").lower()
+                if item_type == "tree":
+                    continue
+                rel = str(item.get("Path") or "")
+                if not rel or rel.startswith(".git"):
+                    continue
+                if _safe_rel_path(rel) is None:
+                    raise MultimodalError("DOWNLOAD_FAILED", f"Unsafe repository file path: {rel}")
+                size = int(item.get("Size") or 0)
+                sha256_raw = str(item.get("Sha256") or "").strip().lower()
+                sha256 = sha256_raw if len(sha256_raw) == 64 else ""
+                files.append({"path": rel, "size": max(0, size), "sha256": sha256})
+        else:
+            if not isinstance(parsed, list):
+                raise MultimodalError("DOWNLOAD_FAILED", "Unexpected repository tree response shape.")
+            for item in parsed:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") != "file":
+                    continue
+                rel = str(item.get("path") or "")
+                if not rel or rel.startswith(".git"):
+                    continue
+                if _safe_rel_path(rel) is None:
+                    raise MultimodalError("DOWNLOAD_FAILED", f"Unsafe repository file path: {rel}")
+                size = int(item.get("size") or 0)
+                lfs = item.get("lfs")
+                sha256 = ""
+                if isinstance(lfs, dict):
+                    if isinstance(lfs.get("size"), int) and lfs["size"] > 0:
+                        size = int(lfs["size"])
+                    if isinstance(lfs.get("oid"), str) and len(lfs["oid"]) == 64:
+                        sha256 = lfs["oid"].lower()
+                files.append({"path": rel, "size": max(0, size), "sha256": sha256})
         if not files:
             raise MultimodalError("DOWNLOAD_FAILED", f"Repository {repo_id} returned no downloadable files.")
         return files
@@ -323,9 +403,16 @@ def _download_file(
     expected_size: int,
     expected_sha256: str,
     on_bytes: Callable[[int], None],
+    *,
+    source: str = "huggingface",
+    revision: str = "main",
 ) -> int:
     encoded = "/".join(urllib.parse.quote(part, safe="") for part in rel_path.split("/"))
-    url = f"{endpoint}/{repo_id}/resolve/main/{encoded}?download=true"
+    rev = urllib.parse.quote(revision or "main", safe="")
+    if source == "modelscope":
+        url = f"{endpoint}/models/{repo_id}/resolve/{rev}/{encoded}"
+    else:
+        url = f"{endpoint}/{repo_id}/resolve/{rev}/{encoded}?download=true"
     dest.parent.mkdir(parents=True, exist_ok=True)
     part_path = dest.with_name(dest.name + ".part")
 
@@ -404,6 +491,32 @@ def _download_file(
     return written
 
 
+def _filter_artifact_files(
+    artifact: ArtifactSpec,
+    files: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    if not artifact.files:
+        return files
+    wanted = [f.strip() for f in artifact.files if f.strip()]
+    by_path = {str(item["path"]): item for item in files}
+    selected: List[Dict[str, Any]] = []
+    missing: List[str] = []
+    for rel in wanted:
+        if _safe_rel_path(rel) is None:
+            raise MultimodalError("DOWNLOAD_FAILED", f"Unsafe artifact file path: {rel}")
+        entry = by_path.get(rel)
+        if entry is None:
+            missing.append(rel)
+        else:
+            selected.append(entry)
+    if missing:
+        raise MultimodalError(
+            "DOWNLOAD_FAILED",
+            f"Repository {artifact.repo_id} is missing required files: {', '.join(missing)}",
+        )
+    return selected
+
+
 def download_model(
     model_id: str,
     paths: RuntimePaths,
@@ -412,20 +525,32 @@ def download_model(
     *,
     region: Optional[str] = None,
     hf_endpoint: Optional[str] = None,
+    spec_override: Optional[ModelSpec] = None,
 ) -> Dict[str, Any]:
-    spec = MODELS_BY_ID.get(model_id)
+    spec = spec_override if spec_override is not None else MODELS_BY_ID.get(model_id)
     if spec is None:
         raise MultimodalError("MODEL_UNKNOWN", f"Unknown model: {model_id}")
-    if not platform_info.get("supported"):
+    supported, unsupported_reason = is_platform_supported(spec.supported_platforms, platform_info)
+    if not supported:
         raise MultimodalError(
             "PLATFORM_UNSUPPORTED",
-            f"Model {spec.name} requires Apple Silicon macOS (arm64).",
+            f"Model {spec.name} is not supported on this computer: {unsupported_reason}",
         )
 
     existing_managed, _ = _probe_managed_model(spec, paths)
     if existing_managed is not None:
         status = probe_model(spec, paths, platform_info)
-        emit({"schema": SCHEMA_EVENT, "event": "result", "target_type": "model", "target_id": spec.id, "model": status})
+        emit(
+            {
+                "schema": SCHEMA_EVENT,
+                "event": "result",
+                "target_type": "model",
+                "target_id": spec.id,
+                "source_host": "",
+                "transferred_bytes": 0,
+                "model": status,
+            }
+        )
         return status
 
     lock = TargetLock(paths, "model", spec.id)
@@ -439,8 +564,14 @@ def download_model(
     ensure_private_dir(managed_root)
     staging_dir = managed_root / f".{spec.dir_name}.tmp-{job_id}"
 
+    artifacts = spec.effective_artifacts()
+    has_modelscope = any(bool(a.modelscope_repo_id) for a in artifacts)
     resolved_region = resolve_region(region)
-    endpoints = ordered_endpoints(resolved_region, explicit_endpoint=hf_endpoint)
+    endpoints = ordered_endpoints(
+        resolved_region,
+        explicit_endpoint=hf_endpoint,
+        include_modelscope=has_modelscope,
+    )
 
     last_emit = 0.0
     started_mono = time.monotonic()
@@ -498,65 +629,100 @@ def download_model(
     try:
         record_progress("resolve", 0, spec.estimated_disk_bytes, endpoints[0][1], force=True)
 
-        chosen_endpoint = ""
-        chosen_source = ""
-        files: List[Dict[str, Any]] = []
-        fetch_errors: List[str] = []
-        for endpoint, source in endpoints:
-            try:
-                files = _fetch_repo_tree(endpoint, spec.repo_id)
-                chosen_endpoint = endpoint
-                chosen_source = source
-                break
-            except (urllib.error.URLError, OSError, MultimodalError) as exc:
-                fetch_errors.append(f"{source}: {exc}")
+        resolved_plan: List[Tuple[ArtifactSpec, str, str, str, List[Dict[str, Any]]]] = []
+        source_hosts: List[str] = []
+        for artifact in artifacts:
+            if artifact.subdir and _safe_rel_path(artifact.subdir) is None:
+                raise MultimodalError("DOWNLOAD_FAILED", f"Unsafe artifact subdir: {artifact.subdir}")
+            chosen_endpoint = ""
+            chosen_source = ""
+            chosen_repo_id = artifact.repo_id
+            files: List[Dict[str, Any]] = []
+            fetch_errors: List[str] = []
+            for endpoint, source in endpoints:
+                repo_for_endpoint = (
+                    artifact.modelscope_repo_id
+                    if source == "modelscope" and artifact.modelscope_repo_id
+                    else artifact.repo_id
+                )
+                try:
+                    raw_files = _fetch_repo_tree(
+                        endpoint,
+                        repo_for_endpoint,
+                        source=source,
+                        revision=artifact.revision,
+                    )
+                    files = _filter_artifact_files(artifact, raw_files)
+                    chosen_endpoint = endpoint
+                    chosen_source = source
+                    chosen_repo_id = repo_for_endpoint
+                    break
+                except (urllib.error.URLError, OSError, MultimodalError) as exc:
+                    fetch_errors.append(f"{source}: {exc}")
 
-        if not files or not chosen_endpoint:
-            raise MultimodalError(
-                "NETWORK_UNAVAILABLE",
-                f"Could not fetch file list for {spec.repo_id} ({'; '.join(fetch_errors)})",
-            )
+            if not files or not chosen_endpoint:
+                raise MultimodalError(
+                    "NETWORK_UNAVAILABLE",
+                    f"Could not fetch file list for {artifact.repo_id} ({'; '.join(fetch_errors)})",
+                )
+            host = (urllib.parse.urlparse(chosen_endpoint).hostname or "").lower()
+            if host and host not in source_hosts:
+                source_hosts.append(host)
+            resolved_plan.append((artifact, chosen_endpoint, chosen_source, chosen_repo_id, files))
 
-        total_bytes = sum(int(f["size"]) for f in files)
+        total_bytes = sum(int(f["size"]) for _, _, _, _, flist in resolved_plan for f in flist)
+        total_files = sum(len(flist) for _, _, _, _, flist in resolved_plan)
+        primary_source = resolved_plan[0][2]
+        primary_host = source_hosts[0] if source_hosts else ""
         if total_bytes <= 0:
             total_bytes = spec.estimated_disk_bytes
         _check_disk_space(managed_root, total_bytes)
 
         ensure_private_dir(staging_dir)
         done_bytes = 0
-        record_progress("download", 0, total_bytes, chosen_source, force=True)
+        record_progress("download", 0, total_bytes, primary_source, force=True)
 
-        for file_entry in files:
-            rel_obj = _safe_rel_path(str(file_entry["path"]))
-            if rel_obj is None:
-                raise MultimodalError("DOWNLOAD_FAILED", f"Unsafe path in repo: {file_entry['path']}")
-            dest = staging_dir / rel_obj
+        for artifact, chosen_endpoint, chosen_source, chosen_repo_id, files in resolved_plan:
+            subdir_path = _safe_rel_path(artifact.subdir) if artifact.subdir else None
+            artifact_root = (staging_dir / subdir_path) if subdir_path is not None else staging_dir
+            for file_entry in files:
+                rel_obj = _safe_rel_path(str(file_entry["path"]))
+                if rel_obj is None:
+                    raise MultimodalError("DOWNLOAD_FAILED", f"Unsafe path in repo: {file_entry['path']}")
+                dest = artifact_root / rel_obj
 
-            def on_chunk(delta: int) -> None:
-                nonlocal done_bytes
-                done_bytes += delta
-                record_progress("download", min(done_bytes, total_bytes), total_bytes, chosen_source)
+                def on_chunk(delta: int, src: str = chosen_source) -> None:
+                    nonlocal done_bytes
+                    done_bytes += delta
+                    record_progress("download", min(done_bytes, total_bytes), total_bytes, src)
 
-            _download_file(
-                chosen_endpoint,
-                spec.repo_id,
-                str(file_entry["path"]),
-                dest,
-                int(file_entry["size"]),
-                str(file_entry["sha256"]),
-                on_chunk,
-            )
+                _download_file(
+                    chosen_endpoint,
+                    chosen_repo_id,
+                    str(file_entry["path"]),
+                    dest,
+                    int(file_entry["size"]),
+                    str(file_entry["sha256"]),
+                    on_chunk,
+                    source=chosen_source,
+                    revision=artifact.revision,
+                )
 
-        record_progress("verify", total_bytes, total_bytes, chosen_source, force=True)
+        record_progress("verify", total_bytes, total_bytes, primary_source, force=True)
         actual_bytes = directory_size_bytes(staging_dir)
         atomic_write_json(
             paths.model_manifest(staging_dir),
             {
                 "model_id": spec.id,
                 "repo_id": spec.repo_id,
+                "upstream_repo_id": spec.effective_upstream_repo_id(),
+                "artifact_repo_id": spec.effective_artifact_repo_id(),
+                "artifacts_count": len(artifacts),
                 "engine": spec.engine,
-                "source": chosen_source,
-                "file_count": len(files),
+                "source": primary_source,
+                "source_host": primary_host,
+                "source_hosts": source_hosts,
+                "file_count": total_files,
                 "total_bytes": actual_bytes,
                 "downloaded_at": utc_now_iso(),
             },
@@ -575,6 +741,9 @@ def download_model(
                 "target_type": "model",
                 "target_id": spec.id,
                 "job_id": job_id,
+                "source_host": primary_host,
+                "source_hosts": source_hosts,
+                "transferred_bytes": done_bytes if done_bytes > 0 else actual_bytes,
                 "model": status,
             }
         )

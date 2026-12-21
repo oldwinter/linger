@@ -1489,6 +1489,64 @@ paths:
           $ref: '../components/common.yaml#/components/responses/BadGateway'
         '503':
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    get:
+      tags: [Local Computers]
+      operationId: getLocalComputerHardwareAccel
+      summary: Read local hardware acceleration preference and detected accelerator backend for an owned Local Computer.
+      description: >-
+        Only the Computer owner may read hardware acceleration settings. When the Computer is offline,
+        returns the persisted voice GPU preference with a safe CPU fallback label.
+      responses:
+        '200':
+          description: Current hardware acceleration preference and detected host accelerator.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-models.yaml#/components/schemas/LocalHardwareAccelView'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+    put:
+      tags: [Local Computers]
+      operationId: setLocalComputerHardwareAccel
+      summary: Enable or disable local hardware acceleration on an owned Local Computer.
+      description: >-
+        Persists the owner preference on the Local Computer daemon and synchronizes VoiceSettings.use_gpu
+        so speech, vision, retrieval, and media inference follow a single unified acceleration switch.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-models.yaml#/components/schemas/LocalHardwareAccelUpdateRequest'
+      responses:
+        '200':
+          description: Updated hardware acceleration preference and detected accelerator backend.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-models.yaml#/components/schemas/LocalHardwareAccelView'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/tenants/{tenantId}/local-computers/{computerId}/local-models:
     parameters:
       - $ref: '#/components/parameters/TenantId'

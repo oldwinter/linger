@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -19,7 +20,9 @@ from .state import (
     atomic_write_json,
     clear_job_record,
     default_user_bin_dirs,
+    directory_size_bytes,
     ensure_private_dir,
+    is_platform_supported,
     read_active_job,
     read_json_bounded,
     safe_rmtree,
@@ -157,7 +160,7 @@ def probe_engine(
         }
 
     busy = state in ("installing", "uninstalling")
-    supported = bool(platform_info.get("supported"))
+    supported, unsupported_reason = is_platform_supported(spec.supported_platforms, platform_info)
     return {
         "id": spec.id,
         "name": spec.name,
@@ -166,6 +169,9 @@ def probe_engine(
         "origin": origin,
         "installed": installed,
         "running": False,
+        "supported": supported,
+        "unsupported_reason": unsupported_reason,
+        "supported_platforms": list(spec.supported_platforms),
         "can_install": supported and not installed and not busy,
         "can_uninstall": origin == "managed" and not busy,
         "supports_service_control": spec.supports_service_control,
@@ -243,6 +249,21 @@ def _probe_installed_package_version(venv_python: Path, package_name: str, env: 
     return ""
 
 
+def _resolve_install_host(pkg_spec: str, env: Dict[str, str]) -> str:
+    trimmed = pkg_spec.strip()
+    if trimmed.startswith("git+"):
+        parsed = urllib.parse.urlparse(trimmed[4:])
+        if parsed.hostname:
+            return parsed.hostname.lower()
+    for env_key in ("UV_DEFAULT_INDEX", "PIP_INDEX_URL"):
+        raw = env.get(env_key, "").strip()
+        if raw:
+            parsed = urllib.parse.urlparse(raw)
+            if parsed.hostname:
+                return parsed.hostname.lower()
+    return "pypi.org"
+
+
 def install_engine(
     engine_id: str,
     paths: RuntimePaths,
@@ -256,10 +277,11 @@ def install_engine(
     spec = ENGINES_BY_ID.get(engine_id)
     if spec is None:
         raise MultimodalError("ENGINE_UNKNOWN", f"Unknown engine: {engine_id}")
-    if not platform_info.get("supported"):
+    supported, unsupported_reason = is_platform_supported(spec.supported_platforms, platform_info)
+    if not supported:
         raise MultimodalError(
             "PLATFORM_UNSUPPORTED",
-            f"Engine {spec.name} requires Apple Silicon macOS (arm64).",
+            f"Engine {spec.name} is not supported on this computer: {unsupported_reason}",
         )
 
     existing_managed, _ = _probe_managed_binary(spec, paths)
@@ -362,6 +384,8 @@ def install_engine(
         os.replace(staging_root, final_root)
         clear_job_record(paths, "engine", spec.id)
 
+        installed_bytes = directory_size_bytes(final_root)
+        source_host = _resolve_install_host(pkg_spec, env)
         status = probe_engine(spec, paths, platform_info)
         emit(
             {
@@ -370,6 +394,9 @@ def install_engine(
                 "target_type": "engine",
                 "target_id": spec.id,
                 "job_id": job_id,
+                "source_host": source_host,
+                "transferred_bytes": installed_bytes,
+                "estimated": True,
                 "engine": status,
             }
         )

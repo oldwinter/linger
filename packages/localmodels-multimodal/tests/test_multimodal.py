@@ -22,10 +22,33 @@ if str(PACKAGE_ROOT) not in sys.path:
 from unittest import mock
 
 from localmodels_multimodal import SCHEMA_ACTION, SCHEMA_EVENT, SCHEMA_STATUS  # noqa: E402
-from localmodels_multimodal.catalog import ENGINES, MODELS  # noqa: E402
+from localmodels_multimodal.catalog import (  # noqa: E402
+    CROSS_PLATFORM_TARGETS,
+    ENGINES,
+    MODELS,
+    ArtifactSpec,
+    EngineSpec,
+    ModelSpec,
+)
 from localmodels_multimodal.engines import MultimodalError, probe_engine, uninstall_engine  # noqa: E402
-from localmodels_multimodal.models import _download_file, download_model, probe_model, remove_model  # noqa: E402
-from localmodels_multimodal.state import RuntimePaths, atomic_write_json, detect_platform  # noqa: E402
+from localmodels_multimodal.models import (  # noqa: E402
+    ALLOWED_HF_HOSTS,
+    _dir_has_weights,
+    _download_file,
+    _validate_hf_endpoint,
+    download_model,
+    ordered_endpoints,
+    probe_model,
+    remove_model,
+)
+from localmodels_multimodal.state import (  # noqa: E402
+    RuntimePaths,
+    atomic_write_json,
+    detect_hardware_accel,
+    detect_platform,
+    is_platform_supported,
+    write_hardware_accel_pref,
+)
 
 
 def _make_executable(path: Path, content: str = "#!/bin/sh\necho ok\n") -> None:
@@ -514,6 +537,244 @@ class MultimodalManagerTests(unittest.TestCase):
             self.assertFalse(bad_dest.exists())
         finally:
             srv.close()
+
+    def test_per_item_platform_support_allows_cross_platform_without_host_failure(self) -> None:
+        win_platform = {
+            "os": "win32",
+            "arch": "amd64",
+            "platform_key": "windows/x86_64",
+            "apple_silicon": False,
+            "allow_unsupported": False,
+            "supported": True,
+        }
+        omlx_spec = [e for e in ENGINES if e.id == "omlx"][0]
+        omlx_view = probe_engine(omlx_spec, self.paths, win_platform)
+        self.assertFalse(omlx_view["supported"])
+        self.assertFalse(omlx_view["can_install"])
+        self.assertIn("darwin/arm64", omlx_view["unsupported_reason"])
+        self.assertEqual(omlx_view["supported_platforms"], ["darwin/arm64"])
+
+        onnx_engine = EngineSpec(
+            id="onnx-runtime",
+            name="ONNX Runtime",
+            modality="ocr",
+            package_spec="onnxruntime",
+            executables=("onnxruntime-worker",),
+            external_paths=(),
+            install_hint="Install ONNX Runtime.",
+            supported_platforms=CROSS_PLATFORM_TARGETS,
+        )
+        onnx_view = probe_engine(onnx_engine, self.paths, win_platform)
+        self.assertTrue(onnx_view["supported"])
+        self.assertEqual(onnx_view["unsupported_reason"], "")
+        self.assertTrue(onnx_view["can_install"])
+
+        ok_linux, reason_linux = is_platform_supported(
+            ("darwin", "linux", "windows"),
+            {"platform_key": "linux/x86_64", "allow_unsupported": False},
+        )
+        self.assertTrue(ok_linux)
+        self.assertEqual(reason_linux, "")
+
+    def test_dir_has_weights_recognizes_onnx_and_ort(self) -> None:
+        empty_dir = Path(self._tmp.name) / "no-weights"
+        empty_dir.mkdir(parents=True, exist_ok=True)
+        (empty_dir / "README.md").write_text("hello", encoding="utf-8")
+        self.assertFalse(_dir_has_weights(empty_dir))
+
+        onnx_dir = Path(self._tmp.name) / "onnx-weights"
+        (onnx_dir / "det").mkdir(parents=True, exist_ok=True)
+        (onnx_dir / "det" / "model.onnx").write_bytes(b"ONNX")
+        self.assertTrue(_dir_has_weights(onnx_dir))
+
+        ort_dir = Path(self._tmp.name) / "ort-weights"
+        ort_dir.mkdir(parents=True, exist_ok=True)
+        (ort_dir / "model.ort").write_bytes(b"ORT")
+        self.assertTrue(_dir_has_weights(ort_dir))
+
+    def test_modelscope_endpoint_validation_and_mirror_ordering(self) -> None:
+        self.assertIn("modelscope.cn", ALLOWED_HF_HOSTS)
+        self.assertIn("www.modelscope.cn", ALLOWED_HF_HOSTS)
+
+        url, source = _validate_hf_endpoint("https://modelscope.cn/models/foo")
+        self.assertEqual(url, "https://modelscope.cn")
+        self.assertEqual(source, "modelscope")
+
+        with self.assertRaises(MultimodalError) as http_err:
+            _validate_hf_endpoint("http://modelscope.cn")
+        self.assertEqual(http_err.exception.code, "INVALID_ENDPOINT")
+
+        with self.assertRaises(MultimodalError) as cred_err:
+            _validate_hf_endpoint("https://user:pass@modelscope.cn")
+        self.assertEqual(cred_err.exception.code, "INVALID_ENDPOINT")
+
+        with self.assertRaises(MultimodalError) as ssrf_err:
+            _validate_hf_endpoint("https://evil.example.com")
+        self.assertEqual(ssrf_err.exception.code, "INVALID_ENDPOINT")
+
+        ms_order = ordered_endpoints("modelscope")
+        self.assertEqual(ms_order[0], ("https://modelscope.cn", "modelscope"))
+        cn_order = ordered_endpoints("cn", include_modelscope=True)
+        self.assertEqual([s for _, s in cn_order], ["hf-mirror", "modelscope", "huggingface"])
+
+    def test_multi_artifact_composite_model_download_and_metadata(self) -> None:
+        det_repo = "PaddlePaddle/PP-OCRv6_medium_det_onnx"
+        rec_repo = "PaddlePaddle/PP-OCRv6_medium_rec_onnx"
+        det_bytes = b"DET_ONNX_WEIGHTS" * 64
+        rec_bytes = b"REC_ONNX_WEIGHTS" * 64
+        repos = {
+            det_repo: {"inference.onnx": det_bytes, "config.json": b"{}"},
+            rec_repo: {"inference.onnx": rec_bytes, "ppocr_keys.txt": b"abc\n"},
+        }
+
+        class MultiRepoHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                for repo_id, file_map in repos.items():
+                    tree_prefix = f"/api/models/{repo_id}/tree/main"
+                    if self.path.startswith(tree_prefix):
+                        items = [
+                            {
+                                "type": "file",
+                                "path": rel,
+                                "size": len(data),
+                                "lfs": {"oid": hashlib.sha256(data).hexdigest(), "size": len(data)},
+                            }
+                            for rel, data in file_map.items()
+                        ]
+                        body = json.dumps(items).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    resolve_prefix = f"/{repo_id}/resolve/main/"
+                    if self.path.startswith(resolve_prefix):
+                        rel = self.path[len(resolve_prefix) :].split("?", 1)[0]
+                        if rel in file_map:
+                            data = file_map[rel]
+                            self.send_response(200)
+                            self.send_header("Content-Length", str(len(data)))
+                            self.end_headers()
+                            self.wfile.write(data)
+                            return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MultiRepoHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        host, port = srv.server_address
+        endpoint = f"http://{host}:{port}"
+
+        composite_spec = ModelSpec(
+            id="pp-ocrv6-medium-onnx",
+            name="PP-OCRv6 Medium (ONNX)",
+            engine="onnx-runtime",
+            modality="ocr",
+            role="ocr",
+            license="Apache-2.0",
+            quantization="FP32 ONNX",
+            repo_id=det_repo,
+            upstream_repo_id=det_repo,
+            artifact_repo_id=det_repo,
+            dir_name="pp-ocrv6-medium-onnx",
+            estimated_disk_bytes=len(det_bytes) + len(rec_bytes),
+            estimated_peak_bytes=256 * 1024 * 1024,
+            supported_platforms=CROSS_PLATFORM_TARGETS,
+            artifacts=(
+                ArtifactSpec(repo_id=det_repo, subdir="det", files=("inference.onnx",)),
+                ArtifactSpec(repo_id=rec_repo, subdir="rec", files=("inference.onnx", "ppocr_keys.txt")),
+            ),
+        )
+        events: List[Dict[str, Any]] = []
+        try:
+            win_platform = {
+                "os": "win32",
+                "arch": "amd64",
+                "platform_key": "windows/x86_64",
+                "apple_silicon": False,
+                "allow_unsupported": False,
+                "supported": True,
+            }
+            result = download_model(
+                composite_spec.id,
+                self.paths,
+                win_platform,
+                events.append,
+                hf_endpoint=endpoint,
+                spec_override=composite_spec,
+            )
+            self.assertEqual(result["state"], "installed")
+            self.assertEqual(result["artifacts_count"], 2)
+            self.assertEqual(result["upstream_repo_id"], det_repo)
+            self.assertTrue(result["supported"])
+            root = Path(result["local_path"])
+            self.assertEqual((root / "det" / "inference.onnx").read_bytes(), det_bytes)
+            self.assertEqual((root / "rec" / "inference.onnx").read_bytes(), rec_bytes)
+            self.assertEqual((root / "rec" / "ppocr_keys.txt").read_bytes(), b"abc\n")
+            self.assertFalse((root / "det" / "config.json").exists(), "files filter should exclude unlisted files")
+
+            result_ev = [ev for ev in events if ev.get("event") == "result"][-1]
+            self.assertEqual(result_ev["source_host"], "127.0.0.1")
+            self.assertEqual(result_ev["transferred_bytes"], len(det_bytes) + len(rec_bytes) + 4)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_hardware_accel_persistence_and_cli_roundtrip(self) -> None:
+        mac_platform = {
+            "os": "darwin",
+            "arch": "arm64",
+            "platform_key": "darwin/arm64",
+            "apple_silicon": True,
+            "allow_unsupported": False,
+            "supported": True,
+        }
+        initial = detect_hardware_accel(self.paths, mac_platform)
+        self.assertTrue(initial["enabled"])
+        self.assertEqual(initial["detected_backend"], "metal")
+        self.assertEqual(initial["effective_backend"], "metal")
+        self.assertIn("coreml", initial["available_providers"])
+
+        write_hardware_accel_pref(self.paths, False)
+        disabled = detect_hardware_accel(self.paths, mac_platform)
+        self.assertFalse(disabled["enabled"])
+        self.assertEqual(disabled["detected_backend"], "metal")
+        self.assertEqual(disabled["effective_backend"], "cpu")
+        self.assertTrue(disabled["updated_at"])
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-P",
+                "-s",
+                "-m",
+                "localmodels_multimodal",
+                "hardware-accel",
+                "set",
+                "--enabled",
+                "true",
+                "--base-dir",
+                str(self.paths.base_dir),
+                "--state-dir",
+                str(self.paths.state_dir),
+                "--tools-dir",
+                str(self.paths.tools_dir),
+                "--json",
+            ],
+            env={"PYTHONPATH": str(PACKAGE_ROOT)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=True,
+        )
+        doc = json.loads(proc.stdout)
+        self.assertTrue(doc["ok"])
+        self.assertTrue(doc["hardware_accel"]["enabled"])
 
 
 if __name__ == "__main__":

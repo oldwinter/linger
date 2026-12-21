@@ -92,6 +92,23 @@ import { ModelRow } from "./local-model-row";
 import { StorageFootprintBar } from "./viz";
 import { hasUnifiedMultimodalHost } from "./multimodal-budget";
 import { MultimodalBudgetSection } from "./multimodal-budget-section";
+import { HardwareAccelCard } from "./multi-angle/hardware-accel-card";
+import {
+  type LocalModelAngle,
+  type LocalModelAngleCounts,
+  ModelAngleTabs,
+} from "./multi-angle/model-angle-tabs";
+import {
+  ChatVisionEmptyState,
+  ChatVisionFilterBar,
+  CustomModelsAnglePanel,
+  isVisionModelGroup,
+  MultiAngleMultimodalPanel,
+  OcrComingNextCard,
+  useVoiceModelCounts,
+  VoiceModelsOverviewCard,
+  VoiceModelsUnifiedSection,
+} from "./multi-angle/multi-angle-sections";
 import { useAutoDownloadSource } from "./use-auto-download-source";
 import {
   MakeRoomDialog,
@@ -1433,10 +1450,16 @@ function Library({
       ),
     [assignableAgents, computerId, entries, view],
   );
+  const [selectedAngle, setSelectedAngle] = useState<LocalModelAngle>("all");
+  const [visionOnly, setVisionOnly] = useState(false);
   const multimodalStatusQuery = useQuery({
     ...localMultimodalStatusQueryOptions(client, tenantId, computerId),
-    enabled:
-      view.available && view.viewer_is_owner && hasUnifiedMultimodalHost(view),
+    enabled: view.available && view.viewer_is_owner,
+  });
+  const voiceCounts = useVoiceModelCounts({
+    computerId,
+    enabled: view.available && view.viewer_is_owner,
+    tenantId,
   });
   const [multimodalError, setMultimodalError] = useState<string | null>(null);
   const [multimodalPendingKey, setMultimodalPendingKey] = useState<
@@ -2040,6 +2063,73 @@ function Library({
       ? [looseFeatured, ...sections.blocked]
       : sections.blocked;
 
+  const isUnifiedHost = hasUnifiedMultimodalHost(view);
+  const allChatGroups = [
+    ...sections.myModels,
+    ...(spotlightNode && sections.spotlight ? [sections.spotlight] : []),
+    ...marketGroups,
+  ];
+  const visionGroupCount = allChatGroups.filter(isVisionModelGroup).length;
+  const liveMultimodalModels = multimodalStatusQuery.data?.available
+    ? (multimodalStatusQuery.data.models ?? [])
+    : [];
+  const retrievalCount =
+    liveMultimodalModels.length > 0
+      ? liveMultimodalModels.filter((item) => item.modality === "retrieval")
+          .length
+      : isUnifiedHost
+        ? 2
+        : 0;
+  const mediaCount =
+    liveMultimodalModels.length > 0
+      ? liveMultimodalModels.filter(
+          (item) => item.modality === "image" || item.modality === "video",
+        ).length
+      : isUnifiedHost
+        ? 3
+        : 0;
+  const asrCount = voiceCounts.asrTotal ?? 0;
+  const ttsCount = voiceCounts.ttsTotal ?? 0;
+  const angleCounts: LocalModelAngleCounts = {
+    all:
+      allChatGroups.length + asrCount + ttsCount + retrievalCount + mediaCount,
+    asr: voiceCounts.asrTotal,
+    chat_vision: allChatGroups.length,
+    custom: null,
+    media: mediaCount,
+    ocr: 0,
+    retrieval: retrievalCount,
+    tts: voiceCounts.ttsTotal,
+  };
+  const showCrossPlatformInAll =
+    !isUnifiedHost &&
+    Boolean(
+      multimodalStatusQuery.data?.available &&
+      ((multimodalStatusQuery.data.engines?.length ?? 0) > 0 ||
+        (multimodalStatusQuery.data.models?.length ?? 0) > 0),
+    );
+  const filteredMyModels =
+    selectedAngle === "chat_vision" && visionOnly
+      ? sections.myModels.filter(isVisionModelGroup)
+      : sections.myModels;
+  const filteredMarketGroups =
+    selectedAngle === "chat_vision" && visionOnly
+      ? marketGroups.filter(isVisionModelGroup)
+      : marketGroups;
+  const filteredBlockedGroups =
+    selectedAngle === "chat_vision" && visionOnly
+      ? blockedGroups.filter(isVisionModelGroup)
+      : blockedGroups;
+  const filteredSpotlightNode =
+    selectedAngle === "chat_vision" && visionOnly
+      ? sections.spotlight && isVisionModelGroup(sections.spotlight)
+        ? spotlightNode
+        : null
+      : spotlightNode;
+  const showAllOverview = selectedAngle === "all";
+  const showChatList =
+    selectedAngle === "all" || selectedAngle === "chat_vision";
+
   return (
     <>
       {offline ? (
@@ -2099,16 +2189,38 @@ function Library({
         </EmptyState>
       ) : (
         <>
-          <LiveHardwareBudgetBar
-            client={client}
-            computerId={computerId}
-            liveMultimodalStatus={multimodalStatusQuery.data}
-            offline={offline}
-            tenantId={tenantId}
-            view={view}
-          />
-          {storage.diskFreeBytes !== undefined ||
-          storage.downloadedCount > 0 ? (
+          <div className="space-y-3">
+            <HardwareAccelCard
+              computerId={computerId}
+              offline={offline}
+              readOnly={readOnly}
+              tenantId={tenantId}
+              view={view}
+            />
+            <ModelAngleTabs
+              activeAngle={selectedAngle}
+              counts={angleCounts}
+              onSelectAngle={(nextAngle) => {
+                setSelectedAngle(nextAngle);
+                if (nextAngle !== "chat_vision") {
+                  setVisionOnly(false);
+                }
+              }}
+            />
+          </div>
+          {showChatList ? (
+            <LiveHardwareBudgetBar
+              client={client}
+              computerId={computerId}
+              liveMultimodalStatus={multimodalStatusQuery.data}
+              offline={offline}
+              tenantId={tenantId}
+              view={view}
+            />
+          ) : null}
+          {showAllOverview &&
+          (storage.diskFreeBytes !== undefined ||
+            storage.downloadedCount > 0) ? (
             <section
               aria-label={t(m.storageSummaryRegion)}
               className={cn(
@@ -2247,34 +2359,116 @@ function Library({
               ) : null}
             </section>
           ) : null}
-          <MultimodalBudgetSection
-            actionError={multimodalError}
-            hideSummaryBar
-            liveStatus={multimodalStatusQuery.data}
-            offline={offline}
-            onManageAction={(request) => multimodalAction.mutate(request)}
-            pendingTargetKey={multimodalPendingKey}
-            readOnly={readOnly}
-            view={view}
-          />
-          {computerId ? (
-            <LocalAiTopologyPanel
+          {showAllOverview ? (
+            <>
+              <MultimodalBudgetSection
+                actionError={multimodalError}
+                hideSummaryBar
+                liveStatus={multimodalStatusQuery.data}
+                offline={offline}
+                onManageAction={(request) => multimodalAction.mutate(request)}
+                pendingTargetKey={multimodalPendingKey}
+                readOnly={readOnly}
+                view={view}
+              />
+              {showCrossPlatformInAll ? (
+                <MultiAngleMultimodalPanel
+                  actionError={multimodalError}
+                  focus="all"
+                  liveStatus={multimodalStatusQuery.data}
+                  offline={offline}
+                  onManageAction={(request) => multimodalAction.mutate(request)}
+                  pendingTargetKey={multimodalPendingKey}
+                  readOnly={readOnly}
+                />
+              ) : null}
+              {voiceCounts.asrTotal !== null ||
+              voiceCounts.ttsTotal !== null ? (
+                <VoiceModelsOverviewCard
+                  asrInstalled={voiceCounts.asrInstalled}
+                  asrTotal={voiceCounts.asrTotal}
+                  onSelectAngle={(angle) => setSelectedAngle(angle)}
+                  tenantId={tenantId}
+                  ttsInstalled={voiceCounts.ttsInstalled}
+                  ttsTotal={voiceCounts.ttsTotal}
+                />
+              ) : null}
+              {computerId ? (
+                <LocalAiTopologyPanel
+                  computerId={computerId}
+                  liveMultimodalStatus={multimodalStatusQuery.data}
+                  offline={offline}
+                  status={status}
+                  tenantId={tenantId}
+                  view={view}
+                />
+              ) : null}
+              {!readOnly ? (
+                <div className="mt-6">
+                  <ComputeMeshSection
+                    computerId={computerId}
+                    online={!offline}
+                    teamHubApi={client.api}
+                  />
+                </div>
+              ) : null}
+            </>
+          ) : null}
+          {selectedAngle === "asr" ? (
+            <VoiceModelsUnifiedSection
               computerId={computerId}
-              liveMultimodalStatus={multimodalStatusQuery.data}
-              offline={offline}
-              status={status}
+              computerName={name}
+              computerOffline={offline}
+              mode="asr"
               tenantId={tenantId}
-              view={view}
             />
           ) : null}
-          {!readOnly ? (
-            <div className="mt-6">
-              <ComputeMeshSection
-                computerId={computerId}
-                online={!offline}
-                teamHubApi={client.api}
-              />
-            </div>
+          {selectedAngle === "tts" ? (
+            <VoiceModelsUnifiedSection
+              computerId={computerId}
+              computerName={name}
+              computerOffline={offline}
+              mode="tts"
+              tenantId={tenantId}
+            />
+          ) : null}
+          {selectedAngle === "retrieval" ? (
+            <MultiAngleMultimodalPanel
+              actionError={multimodalError}
+              focus="retrieval"
+              liveStatus={multimodalStatusQuery.data}
+              offline={offline}
+              onManageAction={(request) => multimodalAction.mutate(request)}
+              pendingTargetKey={multimodalPendingKey}
+              readOnly={readOnly}
+            />
+          ) : null}
+          {selectedAngle === "ocr" ? (
+            <OcrComingNextCard
+              onOpenVisionModels={() => {
+                setSelectedAngle("chat_vision");
+                setVisionOnly(true);
+              }}
+            />
+          ) : null}
+          {selectedAngle === "media" ? (
+            <MultiAngleMultimodalPanel
+              actionError={multimodalError}
+              focus="media"
+              liveStatus={multimodalStatusQuery.data}
+              offline={offline}
+              onManageAction={(request) => multimodalAction.mutate(request)}
+              pendingTargetKey={multimodalPendingKey}
+              readOnly={readOnly}
+            />
+          ) : null}
+          {selectedAngle === "custom" ? (
+            <CustomModelsAnglePanel
+              computerId={computerId}
+              onSwitchToByok={onSwitchToByok}
+              readOnly={readOnly}
+              tenantId={tenantId}
+            />
           ) : null}
           {failure ? (
             <div className="mt-6">
@@ -2534,67 +2728,99 @@ function Library({
               ) : null}
             </aside>
           ) : null}
-          {entries.length === 0 ? (
-            <EmptyState title={t(m.noModelsTitle)}>
-              {t(m.noModelsBody, { name })}
-            </EmptyState>
-          ) : (
-            <section aria-label={t(m.title)} className="flex flex-col gap-8">
-              {sections.myModels.length > 0 ? (
-                <SettingsSection title={t(m.sectionMyModels)}>
-                  <div className={cn(settingsCardClassName, "overflow-hidden")}>
-                    {sections.myModels.map((group) => renderModelGroup(group))}
-                  </div>
-                </SettingsSection>
+          {showChatList ? (
+            <>
+              {selectedAngle === "chat_vision" ? (
+                <ChatVisionFilterBar
+                  onChangeVisionOnly={setVisionOnly}
+                  totalCount={allChatGroups.length}
+                  visionCount={visionGroupCount}
+                  visionOnly={visionOnly}
+                />
               ) : null}
-              {spotlightNode}
-              {marketGroups.length > 0 || blockedGroups.length > 0 ? (
-                <SettingsSection title={t(m.sectionModelMarket)}>
-                  {marketGroups.length > 0 ? (
-                    <div
-                      className={cn(settingsCardClassName, "overflow-hidden")}
-                    >
-                      {marketGroups.map((group) => renderModelGroup(group))}
-                    </div>
-                  ) : null}
-                  {blockedGroups.length > 0 ? (
-                    <div className="grid gap-2">
-                      <button
-                        aria-expanded={blockedOpen}
-                        className="flex w-fit items-center gap-1 rounded-md px-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        onClick={() => setBlockedOpen((open) => !open)}
-                        type="button"
+              {entries.length === 0 ? (
+                <EmptyState title={t(m.noModelsTitle)}>
+                  {t(m.noModelsBody, { name })}
+                </EmptyState>
+              ) : selectedAngle === "chat_vision" &&
+                visionOnly &&
+                filteredMyModels.length === 0 &&
+                !filteredSpotlightNode &&
+                filteredMarketGroups.length === 0 &&
+                filteredBlockedGroups.length === 0 ? (
+                <ChatVisionEmptyState onReset={() => setVisionOnly(false)} />
+              ) : (
+                <section
+                  aria-label={t(m.title)}
+                  className="flex flex-col gap-8"
+                >
+                  {filteredMyModels.length > 0 ? (
+                    <SettingsSection title={t(m.sectionMyModels)}>
+                      <div
+                        className={cn(settingsCardClassName, "overflow-hidden")}
                       >
-                        <Icon
-                          className={cn(
-                            "transition-transform duration-150 motion-reduce:transition-none",
-                            blockedOpen && "rotate-90",
-                          )}
-                          icon={ArrowRight01Icon}
-                          size={14}
-                        />
-                        {t(m.sectionBlocked, {
-                          count: blockedGroups.length,
-                        })}
-                      </button>
-                      <AutoHeight open={blockedOpen}>
+                        {filteredMyModels.map((group) =>
+                          renderModelGroup(group),
+                        )}
+                      </div>
+                    </SettingsSection>
+                  ) : null}
+                  {filteredSpotlightNode}
+                  {filteredMarketGroups.length > 0 ||
+                  filteredBlockedGroups.length > 0 ? (
+                    <SettingsSection title={t(m.sectionModelMarket)}>
+                      {filteredMarketGroups.length > 0 ? (
                         <div
                           className={cn(
                             settingsCardClassName,
                             "overflow-hidden",
                           )}
                         >
-                          {blockedGroups.map((group) =>
+                          {filteredMarketGroups.map((group) =>
                             renderModelGroup(group),
                           )}
                         </div>
-                      </AutoHeight>
-                    </div>
+                      ) : null}
+                      {filteredBlockedGroups.length > 0 ? (
+                        <div className="grid gap-2">
+                          <button
+                            aria-expanded={blockedOpen}
+                            className="flex w-fit items-center gap-1 rounded-md px-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            onClick={() => setBlockedOpen((open) => !open)}
+                            type="button"
+                          >
+                            <Icon
+                              className={cn(
+                                "transition-transform duration-150 motion-reduce:transition-none",
+                                blockedOpen && "rotate-90",
+                              )}
+                              icon={ArrowRight01Icon}
+                              size={14}
+                            />
+                            {t(m.sectionBlocked, {
+                              count: filteredBlockedGroups.length,
+                            })}
+                          </button>
+                          <AutoHeight open={blockedOpen}>
+                            <div
+                              className={cn(
+                                settingsCardClassName,
+                                "overflow-hidden",
+                              )}
+                            >
+                              {filteredBlockedGroups.map((group) =>
+                                renderModelGroup(group),
+                              )}
+                            </div>
+                          </AutoHeight>
+                        </div>
+                      ) : null}
+                    </SettingsSection>
                   ) : null}
-                </SettingsSection>
-              ) : null}
-            </section>
-          )}
+                </section>
+              )}
+            </>
+          ) : null}
         </>
       )}
 

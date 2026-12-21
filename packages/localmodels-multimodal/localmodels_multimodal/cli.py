@@ -22,7 +22,13 @@ from .models import (
     probe_all_models,
     remove_model,
 )
-from .state import RuntimePaths, detect_platform, utc_now_iso
+from .state import (
+    RuntimePaths,
+    detect_hardware_accel,
+    detect_platform,
+    utc_now_iso,
+    write_hardware_accel_pref,
+)
 
 
 def _emit_json(payload: Dict[str, Any]) -> None:
@@ -55,6 +61,7 @@ def build_status_document(
         "version": VERSION,
         "observed_at": utc_now_iso(),
         "platform": platform_info,
+        "hardware_accel": detect_hardware_accel(paths, platform_info),
         "engines": probe_all_engines(paths, platform_info, extra_path_dirs),
         "models": probe_all_models(paths, platform_info),
     }
@@ -111,6 +118,14 @@ def build_parser() -> argparse.ArgumentParser:
         if act == "download":
             p.add_argument("--region", default="")
             p.add_argument("--hf-endpoint", default="")
+
+    accel_cmd = sub.add_parser("hardware-accel", help="Get or set hardware acceleration preference.")
+    accel_sub = accel_cmd.add_subparsers(dest="action", required=True)
+    accel_get = accel_sub.add_parser("get")
+    _add_common_flags(accel_get)
+    accel_set = accel_sub.add_parser("set")
+    accel_set.add_argument("--enabled", required=True, choices=("true", "false"))
+    _add_common_flags(accel_set)
 
     return parser
 
@@ -200,6 +215,29 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "target_id": args.model_id,
                         "action": "cancel",
                         "model": model_view,
+                    }
+                )
+                return 0
+
+        if args.command == "hardware-accel":
+            if args.action == "get":
+                _emit_json(
+                    {
+                        "schema": SCHEMA_ACTION,
+                        "ok": True,
+                        "action": "get",
+                        "hardware_accel": detect_hardware_accel(paths, platform_info),
+                    }
+                )
+                return 0
+            if args.action == "set":
+                write_hardware_accel_pref(paths, args.enabled == "true")
+                _emit_json(
+                    {
+                        "schema": SCHEMA_ACTION,
+                        "ok": True,
+                        "action": "set",
+                        "hardware_accel": detect_hardware_accel(paths, platform_info),
                     }
                 )
                 return 0

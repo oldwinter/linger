@@ -18,7 +18,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/benchmark"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localailab"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/voice"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -51,6 +54,33 @@ var (
 			return "", errLocalAiHostOwnerUnavailable
 		}
 		return a.sessions.OwnerAccountID(ctx)
+	}
+
+	readHardwareAccelVoiceUseGPU = func(ctx context.Context, a *App, accountID, tenantID string) (bool, bool) {
+		if a == nil || a.voice == nil || strings.TrimSpace(accountID) == "" || strings.TrimSpace(tenantID) == "" {
+			return true, false
+		}
+		settings, err := a.voice.VoiceSettings(ctx, accountID, tenantID)
+		if err != nil {
+			return true, false
+		}
+		return settings.UseGPU, true
+	}
+
+	syncHardwareAccelVoiceUseGPU = func(ctx context.Context, a *App, accountID, tenantID string, enabled bool) bool {
+		if a == nil || a.voice == nil || strings.TrimSpace(accountID) == "" || strings.TrimSpace(tenantID) == "" {
+			return false
+		}
+		_, err := a.voice.UpdateVoiceSettings(ctx, accountID, tenantID, voice.SettingsUpdate{
+			UseGPU: &enabled,
+		})
+		if err != nil {
+			if a.logger != nil {
+				a.logger.Warn("local_models.hardware_accel_voice_sync_failed", "tenant_id", tenantID, "error", err)
+			}
+			return false
+		}
+		return true
 	}
 )
 
@@ -270,6 +300,162 @@ func (a *App) actOnLocalComputerMultimodal(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
+func (a *App) getLocalComputerHardwareAccel(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+
+	accountID := currentPrincipal(c).Session.AccountID
+	fallbackEnabled, _ := readHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID)
+	view := defaultLocalHardwareAccelView(computer.ComputerID, online, fallbackEnabled)
+	if online {
+		if raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "hardware_accel_get", nil); err == nil {
+			view = projectLocalHardwareAccelView(computer.ComputerID, true, raw, fallbackEnabled)
+		}
+	}
+
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, view)
+}
+
+func (a *App) setLocalComputerHardwareAccel(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	viewerID, ok := a.spaceHuman(c, tenantID)
+	if !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if !a.decodeLocalAiLabJSON(c, &req, "Invalid hardware acceleration payload.") || req.Enabled == nil {
+		if req.Enabled == nil && !c.IsAborted() && c.Writer.Status() < 400 {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "enabled boolean is required")
+		}
+		return
+	}
+	enabled := *req.Enabled
+	accountID := currentPrincipal(c).Session.AccountID
+	voiceSynced := syncHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID, enabled)
+
+	view := defaultLocalHardwareAccelView(computer.ComputerID, online, enabled)
+	if online {
+		raw, err := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "hardware_accel_set", map[string]any{
+			"enabled": enabled,
+		})
+		if err != nil {
+			var upErr *localGatewayUpstreamError
+			if errors.As(err, &upErr) && isUnsupportedLocalGatewayDaemonError(upErr) {
+				// Older daemon without hardware_accel_set still honors synced VoiceSettings.use_gpu.
+				view.VoiceUseGpuSynced = &voiceSynced
+				c.Header("Cache-Control", "no-store")
+				c.JSON(http.StatusOK, view)
+				return
+			}
+			a.writeLocalGatewayError(c, err)
+			return
+		}
+		view = projectLocalHardwareAccelView(computer.ComputerID, true, raw, enabled)
+
+		// Best-effort sync to live local speech worker when online and enabled.
+		if a.voiceLocalSpeech {
+			if speechGateway, hasGateway := a.localComputers.(roomagent.LocalSpeechManagement); hasGateway {
+				pushCtx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+				_, _ = speechGateway.ActOnLocalSpeech(pushCtx, roomagent.LocalSpeechActionCommand{
+					TenantID:     tenantID,
+					OwnerActorID: viewerID,
+					ComputerID:   computer.ComputerID,
+					RequestID:    ids.New("local_speech_action"),
+					ExpiresAt:    time.Now().UTC().Add(localSpeechActionLifetime),
+					Action:       "configure",
+					UseGPU:       &enabled,
+				})
+				cancel()
+			}
+		}
+	}
+	view.VoiceUseGpuSynced = &voiceSynced
+
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, view)
+}
+
+func defaultLocalHardwareAccelView(computerID string, online, enabled bool) httpapi.LocalHardwareAccelView {
+	return httpapi.LocalHardwareAccelView{
+		ComputerId:         computerID,
+		Online:             online,
+		Enabled:            enabled,
+		DetectedBackend:    httpapi.LocalHardwareAccelBackendCpu,
+		EffectiveBackend:   httpapi.LocalHardwareAccelEffectiveCpu,
+		AvailableProviders: []string{"cpu"},
+		DeviceLabel:        "CPU",
+	}
+}
+
+func parseHardwareAccelDetectedBackend(raw string) httpapi.LocalHardwareAccelViewDetectedBackend {
+	val := httpapi.LocalHardwareAccelViewDetectedBackend(strings.ToLower(strings.TrimSpace(raw)))
+	if val.Valid() {
+		return val
+	}
+	return httpapi.LocalHardwareAccelBackendCpu
+}
+
+func parseHardwareAccelEffectiveBackend(raw string, enabled bool, detected httpapi.LocalHardwareAccelViewDetectedBackend) httpapi.LocalHardwareAccelViewEffectiveBackend {
+	val := httpapi.LocalHardwareAccelViewEffectiveBackend(strings.ToLower(strings.TrimSpace(raw)))
+	if val.Valid() {
+		return val
+	}
+	if !enabled {
+		return httpapi.LocalHardwareAccelEffectiveCpu
+	}
+	fallback := httpapi.LocalHardwareAccelViewEffectiveBackend(detected)
+	if fallback.Valid() {
+		return fallback
+	}
+	return httpapi.LocalHardwareAccelEffectiveCpu
+}
+
+func projectLocalHardwareAccelView(
+	computerID string,
+	online bool,
+	raw map[string]any,
+	fallbackEnabled bool,
+) httpapi.LocalHardwareAccelView {
+	enabled := fallbackEnabled
+	if v, ok := raw["enabled"].(bool); ok {
+		enabled = v
+	}
+	detected := parseHardwareAccelDetectedBackend(localAiTrimmedString(raw, "detected_backend", 32))
+	effective := parseHardwareAccelEffectiveBackend(localAiTrimmedString(raw, "effective_backend", 32), enabled, detected)
+	providers := []string{"cpu"}
+	if parsed := localAiOptStringSlice(raw, "available_providers", 8, 32); parsed != nil && len(*parsed) > 0 {
+		providers = *parsed
+	}
+	label := localAiTrimmedString(raw, "device_label", 128)
+	if label == "" {
+		label = "CPU"
+	}
+	return httpapi.LocalHardwareAccelView{
+		ComputerId:         computerID,
+		Online:             online,
+		Enabled:            enabled,
+		DetectedBackend:    detected,
+		EffectiveBackend:   effective,
+		AvailableProviders: providers,
+		DeviceLabel:        label,
+		UpdatedAt:          localAiOptString(raw, "updated_at", 64),
+	}
+}
+
 func validMultimodalActionRequest(targetType, targetID, action string) bool {
 	switch targetType {
 	case "engine":
@@ -481,7 +667,7 @@ func projectLocalMultimodalEngines(raw any) []httpapi.LocalMultimodalEngineView 
 		default:
 			origin = httpapi.LocalMultimodalEngineViewOriginNone
 		}
-		out = append(out, httpapi.LocalMultimodalEngineView{
+		engineView := httpapi.LocalMultimodalEngineView{
 			Id:                     id,
 			Name:                   localAiTrimmedString(m, "name", 64),
 			Modality:               modality,
@@ -494,9 +680,16 @@ func projectLocalMultimodalEngines(raw any) []httpapi.LocalMultimodalEngineView 
 			SupportsServiceControl: localAiBool(m, "supports_service_control"),
 			Version:                localAiOptString(m, "version", 64),
 			InstallHint:            localAiOptString(m, "install_hint", 512),
+			Description:            localAiOptString(m, "description", 512),
+			UnsupportedReason:      localAiOptString(m, "unsupported_reason", 256),
+			SupportedPlatforms:     localAiOptStringSlice(m, "supported_platforms", 16, 32),
 			Job:                    projectLocalMultimodalJob(m["job"]),
 			Error:                  projectLocalMultimodalError(m["error"]),
-		})
+		}
+		if v, ok := m["supported"].(bool); ok {
+			engineView.Supported = &v
+		}
+		out = append(out, engineView)
 	}
 	return out
 }
@@ -553,7 +746,7 @@ func projectLocalMultimodalModels(raw any) []httpapi.LocalMultimodalModelView {
 		default:
 			origin = httpapi.LocalMultimodalModelViewOriginNone
 		}
-		out = append(out, httpapi.LocalMultimodalModelView{
+		modelView := httpapi.LocalMultimodalModelView{
 			Id:                     id,
 			Name:                   localAiTrimmedString(m, "name", 128),
 			Engine:                 engine,
@@ -562,6 +755,11 @@ func projectLocalMultimodalModels(raw any) []httpapi.LocalMultimodalModelView {
 			License:                localAiTrimmedString(m, "license", 64),
 			Quantization:           localAiTrimmedString(m, "quantization", 64),
 			RepoId:                 localAiTrimmedString(m, "repo_id", 256),
+			UpstreamRepoId:         localAiOptString(m, "upstream_repo_id", 256),
+			ArtifactRepoId:         localAiOptString(m, "artifact_repo_id", 256),
+			UnsupportedReason:      localAiOptString(m, "unsupported_reason", 256),
+			SupportedPlatforms:     localAiOptStringSlice(m, "supported_platforms", 16, 32),
+			Description:            localAiOptString(m, "description", 512),
 			EstimatedDiskBytes:     localAiNonNegInt64(m, "estimated_disk_bytes"),
 			EstimatedPeakBytes:     localAiNonNegInt64(m, "estimated_peak_bytes"),
 			DiskBytes:              localAiNonNegInt64(m, "disk_bytes"),
@@ -575,7 +773,14 @@ func projectLocalMultimodalModels(raw any) []httpapi.LocalMultimodalModelView {
 			RequiresExclusiveLease: localAiBool(m, "requires_exclusive_lease"),
 			Job:                    projectLocalMultimodalJob(m["job"]),
 			Error:                  projectLocalMultimodalError(m["error"]),
-		})
+		}
+		if v, ok := m["supported"].(bool); ok {
+			modelView.Supported = &v
+		}
+		if count, ok := localAiOptNonNegInt(m, "artifacts_count"); ok && count >= 1 {
+			modelView.ArtifactsCount = &count
+		}
+		out = append(out, modelView)
 	}
 	return out
 }
