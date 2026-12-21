@@ -49,7 +49,9 @@ export const phonesMessages = defineMessages("phones", {
     "3. Return here — LingerX detects your computer's 100.x.x.x address automatically and connects directly without a Relay.",
   relayLabel: "Relay",
   relayConnected: "Connected",
-  relayConnecting: "Connecting",
+  relayDisconnected:
+    "Not connected. Relay will retry automatically. Check this computer’s network and DNS settings.",
+  relayPaused: "Paused by Air-Gapped Mode",
   relayOff: "Off",
   relayUnavailable: "Unavailable",
   relayToggle: "Use Relay",
