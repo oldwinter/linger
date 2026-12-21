@@ -993,11 +993,11 @@ func (s *Service) streamAnthropicFromChatSSE(
 		if cw.writeErr != nil {
 			return cw.writeErr
 		}
-		deltaProgress, valErr := validateStreamChunkChoicesRaw(data)
+		chunkVal, valErr := validateStreamChunkChoicesRaw(data)
 		if valErr != nil {
 			return valErr
 		}
-		if deltaProgress {
+		if chunkVal.firstChoiceDeltaProgress {
 			sawChoice = true
 		}
 		var chunk openAIStreamChunk
@@ -1011,9 +1011,17 @@ func (s *Service) streamAnthropicFromChatSSE(
 		if len(chunk.Choices) == 0 {
 			return nil
 		}
+		for _, c := range chunk.Choices {
+			if c == nil {
+				return errUpstreamMalformedJSON
+			}
+		}
 		ch := chunk.Choices[0]
-		if ch.FinishReason != nil && *ch.FinishReason != "" {
+		if ch.FinishReason != nil && strings.TrimSpace(*ch.FinishReason) != "" {
 			finishReason = *ch.FinishReason
+			if !sawChoice {
+				return errUpstreamEmptyStream
+			}
 		}
 		if ch.Delta == nil {
 			return nil

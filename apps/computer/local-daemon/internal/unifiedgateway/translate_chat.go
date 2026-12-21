@@ -314,11 +314,11 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		if cw.writeErr != nil {
 			return cw.writeErr
 		}
-		deltaProgress, valErr := validateStreamChunkChoicesRaw(data)
+		chunkVal, valErr := validateStreamChunkChoicesRaw(data)
 		if valErr != nil {
 			return valErr
 		}
-		if deltaProgress {
+		if chunkVal.anyChoiceDeltaProgress {
 			sawChoice = true
 		}
 		var chunk map[string]any
@@ -332,114 +332,125 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		if idStr, _ := chunk["id"].(string); idStr != "" {
 			lastChunkID = idStr
 		}
-		if usageMap, ok := chunk["usage"].(map[string]any); ok {
-			if pt, ok := jsonNumberInt(usageMap["prompt_tokens"]); ok {
-				promptTok = pt
-			}
-			if ct, ok := jsonNumberInt(usageMap["completion_tokens"]); ok {
-				compTok = ct
+		if usageVal, ok := lookupJSONKeyFold(chunk, "usage"); ok {
+			if usageMap, ok := usageVal.(map[string]any); ok {
+				if pt, ok := jsonNumberInt(usageMap["prompt_tokens"]); ok {
+					promptTok = pt
+				}
+				if ct, ok := jsonNumberInt(usageMap["completion_tokens"]); ok {
+					compTok = ct
+				}
 			}
 		}
-		if choices, ok := chunk["choices"].([]any); ok && len(choices) > 0 {
-			first := choices[0].(map[string]any)
-			if fr, ok := first["finish_reason"].(string); ok && strings.TrimSpace(fr) != "" {
-				finishReason = fr
-			}
-			if delta, ok := first["delta"].(map[string]any); ok {
-				// Normalize inline <think> tags when backend didn't separate reasoning_content.
-				if content, ok := delta["content"].(string); ok && content != "" {
-					if _, hasRC := delta["reasoning_content"]; !hasRC {
-						rDelta, cDelta := splitter.Push(content)
-						if rDelta != "" {
-							delta["reasoning_content"] = rDelta
-						}
-						delta["content"] = cDelta
+		if choicesVal, ok := lookupJSONKeyFold(chunk, "choices"); ok {
+			if choices, ok := choicesVal.([]any); ok && len(choices) > 0 {
+				first, ok := choices[0].(map[string]any)
+				if !ok || first == nil {
+					return errUpstreamMalformedJSON
+				}
+				if frVal, ok := lookupJSONKeyFold(first, "finish_reason"); ok {
+					if fr, ok := frVal.(string); ok && strings.TrimSpace(fr) != "" {
+						finishReason = fr
 					}
 				}
-				if firstTokenAt.IsZero() && (hasNonEmptyString(delta["content"]) || hasNonEmptyString(delta["reasoning_content"]) || delta["tool_calls"] != nil) {
-					firstTokenAt = s.now()
-				}
-				// Buffer tool_calls lacking a real ID until identity arrives (or flush
-				// at finish/end) so late real IDs are preserved and dual IDs never occur.
-				if tcs, ok := delta["tool_calls"].([]any); ok {
-					readyTCs := make([]any, 0, len(tcs))
-					for _, rawTC := range tcs {
-						tc, ok := rawTC.(map[string]any)
-						if !ok {
-							continue
+				if deltaVal, ok := lookupJSONKeyFold(first, "delta"); ok {
+					if delta, ok := deltaVal.(map[string]any); ok {
+						// Normalize inline <think> tags when backend didn't separate reasoning_content.
+						if content, ok := delta["content"].(string); ok && content != "" {
+							if _, hasRC := delta["reasoning_content"]; !hasRC {
+								rDelta, cDelta := splitter.Push(content)
+								if rDelta != "" {
+									delta["reasoning_content"] = rDelta
+								}
+								delta["content"] = cDelta
+							}
 						}
-						tcIdx, _ := jsonNumberInt(tc["index"])
-						st, exists := toolsByIdx[tcIdx]
-						if !exists {
-							st = &chatStreamTool{}
-							toolsByIdx[tcIdx] = st
+						if firstTokenAt.IsZero() && (hasNonEmptyString(delta["content"]) || hasNonEmptyString(delta["reasoning_content"]) || delta["tool_calls"] != nil) {
+							firstTokenAt = s.now()
 						}
-						if typStr, _ := tc["type"].(string); typStr != "" && st.typ == "" {
-							st.typ = typStr
-						}
-						if idStr, _ := tc["id"].(string); idStr != "" && !st.emitted {
-							st.id = idStr
-						}
-						fn, _ := tc["function"].(map[string]any)
-						fnName, _ := fn["name"].(string)
-						fnArgs, _ := fn["arguments"].(string)
-						if fnName != "" && st.name == "" {
-							st.name = fnName
-						}
-						if fnArgs != "" {
-							st.allArgs.WriteString(fnArgs)
-						}
+						// Buffer tool_calls lacking a real ID until identity arrives (or flush
+						// at finish/end) so late real IDs are preserved and dual IDs never occur.
+						if tcs, ok := delta["tool_calls"].([]any); ok {
+							readyTCs := make([]any, 0, len(tcs))
+							for _, rawTC := range tcs {
+								tc, ok := rawTC.(map[string]any)
+								if !ok {
+									continue
+								}
+								tcIdx, _ := jsonNumberInt(tc["index"])
+								st, exists := toolsByIdx[tcIdx]
+								if !exists {
+									st = &chatStreamTool{}
+									toolsByIdx[tcIdx] = st
+								}
+								if typStr, _ := tc["type"].(string); typStr != "" && st.typ == "" {
+									st.typ = typStr
+								}
+								if idStr, _ := tc["id"].(string); idStr != "" && !st.emitted {
+									st.id = idStr
+								}
+								fn, _ := tc["function"].(map[string]any)
+								fnName, _ := fn["name"].(string)
+								fnArgs, _ := fn["arguments"].(string)
+								if fnName != "" && st.name == "" {
+									st.name = fnName
+								}
+								if fnArgs != "" {
+									st.allArgs.WriteString(fnArgs)
+								}
 
-						if st.emitted {
-							// Keep ID consistent if upstream repeats/changes it later.
-							if hasNonEmptyString(tc["id"]) {
-								tc["id"] = st.id
-							}
-							readyTCs = append(readyTCs, tc)
-							continue
-						}
+								if st.emitted {
+									// Keep ID consistent if upstream repeats/changes it later.
+									if hasNonEmptyString(tc["id"]) {
+										tc["id"] = st.id
+									}
+									readyTCs = append(readyTCs, tc)
+									continue
+								}
 
-						if fnArgs != "" {
-							st.pendingArgs.WriteString(fnArgs)
-						}
-						if st.id != "" && st.name != "" {
-							st.emitted = true
-							typ := st.typ
-							if typ == "" {
-								typ = "function"
+								if fnArgs != "" {
+									st.pendingArgs.WriteString(fnArgs)
+								}
+								if st.id != "" && st.name != "" {
+									st.emitted = true
+									typ := st.typ
+									if typ == "" {
+										typ = "function"
+									}
+									outTC := map[string]any{
+										"index": tcIdx,
+										"id":    st.id,
+										"type":  typ,
+										"function": map[string]any{
+											"name":      st.name,
+											"arguments": st.pendingArgs.String(),
+										},
+									}
+									st.pendingArgs.Reset()
+									readyTCs = append(readyTCs, outTC)
+								}
 							}
-							outTC := map[string]any{
-								"index": tcIdx,
-								"id":    st.id,
-								"type":  typ,
-								"function": map[string]any{
-									"name":      st.name,
-									"arguments": st.pendingArgs.String(),
-								},
+							if len(readyTCs) > 0 {
+								delta["tool_calls"] = readyTCs
+							} else {
+								delete(delta, "tool_calls")
+								hasOtherDelta := hasNonEmptyString(delta["role"]) ||
+									hasNonEmptyString(delta["content"]) ||
+									hasNonEmptyString(delta["reasoning_content"]) ||
+									hasNonEmptyString(delta["reasoning"]) ||
+									hasNonEmptyString(delta["refusal"])
+								hasFinish := first["finish_reason"] != nil
+								if !hasOtherDelta && !hasFinish {
+									return nil
+								}
 							}
-							st.pendingArgs.Reset()
-							readyTCs = append(readyTCs, outTC)
-						}
-					}
-					if len(readyTCs) > 0 {
-						delta["tool_calls"] = readyTCs
-					} else {
-						delete(delta, "tool_calls")
-						hasOtherDelta := hasNonEmptyString(delta["role"]) ||
-							hasNonEmptyString(delta["content"]) ||
-							hasNonEmptyString(delta["reasoning_content"]) ||
-							hasNonEmptyString(delta["reasoning"]) ||
-							hasNonEmptyString(delta["refusal"])
-						hasFinish := first["finish_reason"] != nil
-						if !hasOtherDelta && !hasFinish {
-							return nil
 						}
 					}
 				}
-			}
-			if first["finish_reason"] != nil {
-				if err := flushBufferedTools(true); err != nil {
-					return err
+				if first["finish_reason"] != nil {
+					if err := flushBufferedTools(true); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -650,16 +661,35 @@ func normalizeNonStreamChatResponse(raw []byte, exposedModelID string) ([]byte, 
 	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
 		return nil, 0, 0, errors.New("upstream returned invalid JSON")
 	}
-	choices := doc["choices"].([]any)
+	choicesVal, ok := lookupJSONKeyFold(doc, "choices")
+	if !ok {
+		return nil, 0, 0, errors.New("upstream returned response with no choices")
+	}
+	choices, ok := choicesVal.([]any)
+	if !ok || len(choices) == 0 {
+		return nil, 0, 0, errors.New("upstream returned response with no choices")
+	}
 	doc["model"] = exposedModelID
 	var promptTok, compTok int
-	if usage, ok := doc["usage"].(map[string]any); ok {
-		promptTok, _ = jsonNumberInt(usage["prompt_tokens"])
-		compTok, _ = jsonNumberInt(usage["completion_tokens"])
+	if usageVal, ok := lookupJSONKeyFold(doc, "usage"); ok {
+		if usage, ok := usageVal.(map[string]any); ok {
+			promptTok, _ = jsonNumberInt(usage["prompt_tokens"])
+			compTok, _ = jsonNumberInt(usage["completion_tokens"])
+		}
 	}
 	for _, rawChoice := range choices {
-		choice := rawChoice.(map[string]any)
-		msg := choice["message"].(map[string]any)
+		choice, ok := rawChoice.(map[string]any)
+		if !ok || choice == nil {
+			return nil, 0, 0, errors.New("upstream returned malformed choice")
+		}
+		msgVal, ok := lookupJSONKeyFold(choice, "message")
+		if !ok {
+			return nil, 0, 0, errors.New("upstream returned choice without a valid message object")
+		}
+		msg, ok := msgVal.(map[string]any)
+		if !ok || msg == nil {
+			return nil, 0, 0, errors.New("upstream returned choice without a valid message object")
+		}
 		// Split inline <think> tags if reasoning_content wasn't already extracted.
 		if content, ok := msg["content"].(string); ok && content != "" {
 			if !hasNonEmptyString(msg["reasoning_content"]) && !hasNonEmptyString(msg["reasoning"]) {

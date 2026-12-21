@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -539,23 +538,19 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 	}, nil
 }
 
-// normalizeComparableBaseURL normalizes only scheme and host case while
-// preserving exact URL path case (trimming trailing slashes), so a path case
-// change such as /v1 -> /V1 is detected as endpoint drift.
+// normalizeComparableBaseURL delegates directly to the authoritative
+// chatCompletionsURL builder so locked endpoint identity matches the exact
+// upstream request URI byte-for-byte (preserving escaped paths like %2F/%2f,
+// path case like /v1 vs /V1, and rejecting query/fragment drift).
 func normalizeComparableBaseURL(raw string) string {
-	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
 	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return trimmed
+	if endpoint, err := chatCompletionsURL(trimmed); err == nil {
+		return endpoint
 	}
-	parsed.Scheme = strings.ToLower(parsed.Scheme)
-	parsed.Host = strings.ToLower(parsed.Host)
-	parsed.Path = strings.TrimRight(parsed.Path, "/")
-	parsed.RawPath = strings.TrimRight(parsed.RawPath, "/")
-	return parsed.String()
+	return trimmed
 }
 
 func (s *Service) ensureModelLoadedWithKeepalive(ctx context.Context, modelID string, onKeepalive func()) error {

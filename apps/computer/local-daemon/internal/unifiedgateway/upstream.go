@@ -90,25 +90,42 @@ func newLoopbackHTTPClient() *http.Client {
 }
 
 // validateLoopbackBaseURL verifies that baseURL is a direct loopback HTTP URL
-// before forwarding any inference request.
+// (with no userinfo, query string, or fragment) and returns a canonical string
+// that lowercases ONLY scheme and host while preserving exact escaped path
+// semantics (never decoding %2F or altering path case).
 func validateLoopbackBaseURL(raw string) (string, error) {
-	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("upstream model endpoint is empty")
+	}
+	if strings.ContainsAny(trimmed, "?#") {
+		return "", errors.New("upstream model endpoint must not include query parameters or fragments")
+	}
+	// Strip only literal trailing '/' bytes — never decode percent-escapes like %2F.
+	trimmed = strings.TrimRight(trimmed, "/")
 	if trimmed == "" {
 		return "", errors.New("upstream model endpoint is empty")
 	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Scheme != "http" || parsed.Host == "" || parsed.User != nil {
+	if err != nil || !strings.EqualFold(parsed.Scheme, "http") || parsed.Host == "" || parsed.User != nil {
 		return "", errors.New("upstream model endpoint must be a direct loopback HTTP URL")
+	}
+	if parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		return "", errors.New("upstream model endpoint must not include query parameters or fragments")
 	}
 	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
 	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
 		return "", errors.New("upstream model endpoint must bind a loopback address")
 	}
-	return trimmed, nil
+	// Reassemble using EscapedPath() so raw percent-encodings (%2F / %2f) and
+	// path case (/v1 vs /V1) are preserved identically to the HTTP wire request.
+	return strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host) + parsed.EscapedPath(), nil
 }
 
-// chatCompletionsURL builds the loopback /chat/completions target from a
-// DirectPiModelSpec baseURL (which may already end with /v1).
+// chatCompletionsURL builds the authoritative loopback /chat/completions target
+// URI from a model's baseURL. Both upstream forwarding and endpoint-drift
+// locking share this exact function so equal normalized keys guarantee
+// byte-identical upstream request URIs.
 func chatCompletionsURL(baseURL string) (string, error) {
 	clean, err := validateLoopbackBaseURL(baseURL)
 	if err != nil {
@@ -469,35 +486,82 @@ type openAIStreamChunk struct {
 	Usage   *openAIUsage          `json:"usage,omitempty"`
 }
 
+// findJSONKeysFold collects every entry in m whose key matches target
+// case-insensitively, matching Go encoding/json struct decoding semantics and
+// exposing duplicate differently-cased keys (e.g. "choices" + "Choices").
+func findJSONKeysFold(m map[string]any, target string) ([]any, bool) {
+	if m == nil {
+		return nil, false
+	}
+	var matches []any
+	for k, v := range m {
+		if strings.EqualFold(k, target) {
+			matches = append(matches, v)
+		}
+	}
+	return matches, len(matches) > 0
+}
+
+// lookupJSONKeyFold resolves target in m using exact match first, falling back
+// to case-insensitive match (matching Go encoding/json struct decoding).
+func lookupJSONKeyFold(m map[string]any, target string) (any, bool) {
+	if m == nil {
+		return nil, false
+	}
+	if v, ok := m[target]; ok {
+		return v, true
+	}
+	for k, v := range m {
+		if strings.EqualFold(k, target) {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
 func hasSubstantiveStreamDeltaMap(delta map[string]any) bool {
 	if delta == nil {
 		return false
 	}
-	if role, ok := delta["role"].(string); ok && strings.TrimSpace(role) != "" {
-		return true
+	if roleVal, ok := lookupJSONKeyFold(delta, "role"); ok {
+		if role, ok := roleVal.(string); ok && strings.TrimSpace(role) != "" {
+			return true
+		}
 	}
 	// Explicitly present string content (including legitimate empty string ""
 	// paired with finish_reason: "stop") counts as valid delta progress.
-	if _, ok := delta["content"].(string); ok {
-		return true
+	if contentVal, ok := lookupJSONKeyFold(delta, "content"); ok {
+		if _, ok := contentVal.(string); ok {
+			return true
+		}
 	}
-	if hasNonEmptyString(delta["reasoning_content"]) ||
-		hasNonEmptyString(delta["reasoning"]) ||
-		hasNonEmptyString(delta["refusal"]) {
-		return true
+	for _, field := range []string{"reasoning_content", "reasoning", "refusal"} {
+		if v, ok := lookupJSONKeyFold(delta, field); ok && hasNonEmptyString(v) {
+			return true
+		}
 	}
-	if tcs, ok := delta["tool_calls"].([]any); ok {
-		for _, rawTC := range tcs {
-			tc, ok := rawTC.(map[string]any)
-			if !ok || tc == nil {
-				continue
-			}
-			if hasNonEmptyString(tc["id"]) || hasNonEmptyString(tc["type"]) {
-				return true
-			}
-			if fn, ok := tc["function"].(map[string]any); ok {
-				if hasNonEmptyString(fn["name"]) || hasNonEmptyString(fn["arguments"]) {
+	if rawTCs, ok := lookupJSONKeyFold(delta, "tool_calls"); ok {
+		if tcs, ok := rawTCs.([]any); ok {
+			for _, rawTC := range tcs {
+				tc, ok := rawTC.(map[string]any)
+				if !ok || tc == nil {
+					continue
+				}
+				if idVal, ok := lookupJSONKeyFold(tc, "id"); ok && hasNonEmptyString(idVal) {
 					return true
+				}
+				if typVal, ok := lookupJSONKeyFold(tc, "type"); ok && hasNonEmptyString(typVal) {
+					return true
+				}
+				if fnVal, ok := lookupJSONKeyFold(tc, "function"); ok {
+					if fn, ok := fnVal.(map[string]any); ok {
+						if nameVal, ok := lookupJSONKeyFold(fn, "name"); ok && hasNonEmptyString(nameVal) {
+							return true
+						}
+						if argsVal, ok := lookupJSONKeyFold(fn, "arguments"); ok && hasNonEmptyString(argsVal) {
+							return true
+						}
+					}
 				}
 			}
 		}
@@ -505,66 +569,92 @@ func hasSubstantiveStreamDeltaMap(delta map[string]any) bool {
 	return false
 }
 
+type streamChunkValidation struct {
+	firstChoiceDeltaProgress bool
+	anyChoiceDeltaProgress   bool
+}
+
 // validateStreamChunkChoicesRaw validates every SSE chunk's choices array
-// per-frame across all three protocols:
+// per-frame using case-insensitive key matching aligned with Go encoding/json:
+//   - Rejects duplicate differently-cased protocol keys (e.g. "choices" + "Choices").
 //   - Every choice element must be a non-null JSON object.
-//   - Streaming choices must NEVER carry a "message" field masquerading as delta.
+//   - Streaming choices must NEVER carry a "message" field (any casing).
 //   - Every streaming choice must include a valid "delta" object or a valid
 //     non-empty "finish_reason" string (hollow choices:[{}] fails immediately!).
-//   - Returns hasDeltaProgress=true only when a choice carries substantive delta
-//     fields (role, explicit string content, reasoning, refusal, or tool_calls),
-//     so a bare finish_reason frame alone without any prior/current delta still
-//     fails completion.
-func validateStreamChunkChoicesRaw(raw []byte) (hasDeltaProgress bool, err error) {
+//   - Tracks choices[0] delta progress separately from any-choice progress so
+//     single-choice translators (Responses, Anthropic) never let choices[1:]
+//     mask an empty choices[0].
+func validateStreamChunkChoicesRaw(raw []byte) (streamChunkValidation, error) {
+	var out streamChunkValidation
 	var doc map[string]any
 	if jsonErr := json.Unmarshal(raw, &doc); jsonErr != nil || doc == nil {
-		return false, errUpstreamMalformedJSON
+		return out, errUpstreamMalformedJSON
 	}
-	rawChoices, hasChoices := doc["choices"]
-	if !hasChoices || rawChoices == nil {
-		return false, nil
+	choiceVals, hasChoices := findJSONKeysFold(doc, "choices")
+	if !hasChoices {
+		return out, nil
+	}
+	if len(choiceVals) > 1 {
+		return out, errUpstreamMalformedJSON
+	}
+	rawChoices := choiceVals[0]
+	if rawChoices == nil {
+		return out, nil
 	}
 	choices, ok := rawChoices.([]any)
 	if !ok {
-		return false, errUpstreamMalformedJSON
+		return out, errUpstreamMalformedJSON
 	}
 	if len(choices) == 0 {
-		return false, nil
+		return out, nil
 	}
-	for _, rc := range choices {
+	for i, rc := range choices {
 		choice, ok := rc.(map[string]any)
 		if !ok || choice == nil {
-			return false, errUpstreamMalformedJSON
+			return out, errUpstreamMalformedJSON
 		}
-		if _, hasMsg := choice["message"]; hasMsg {
-			return false, errUpstreamMalformedJSON
+		if _, hasMsg := findJSONKeysFold(choice, "message"); hasMsg {
+			return out, errUpstreamMalformedJSON
 		}
 		hasValidDeltaObj := false
-		if rawDelta, hasDelta := choice["delta"]; hasDelta && rawDelta != nil {
-			deltaMap, ok := rawDelta.(map[string]any)
-			if !ok {
-				return false, errUpstreamMalformedJSON
+		if deltaVals, hasDelta := findJSONKeysFold(choice, "delta"); hasDelta {
+			if len(deltaVals) > 1 {
+				return out, errUpstreamMalformedJSON
 			}
-			hasValidDeltaObj = true
-			if hasSubstantiveStreamDeltaMap(deltaMap) {
-				hasDeltaProgress = true
+			if rawDelta := deltaVals[0]; rawDelta != nil {
+				deltaMap, ok := rawDelta.(map[string]any)
+				if !ok {
+					return out, errUpstreamMalformedJSON
+				}
+				hasValidDeltaObj = true
+				if hasSubstantiveStreamDeltaMap(deltaMap) {
+					out.anyChoiceDeltaProgress = true
+					if i == 0 {
+						out.firstChoiceDeltaProgress = true
+					}
+				}
 			}
 		}
 		hasValidFinish := false
-		if rawFR, hasFR := choice["finish_reason"]; hasFR && rawFR != nil {
-			fr, ok := rawFR.(string)
-			if !ok {
-				return false, errUpstreamMalformedJSON
+		if frVals, hasFR := findJSONKeysFold(choice, "finish_reason"); hasFR {
+			if len(frVals) > 1 {
+				return out, errUpstreamMalformedJSON
 			}
-			if strings.TrimSpace(fr) != "" {
-				hasValidFinish = true
+			if rawFR := frVals[0]; rawFR != nil {
+				fr, ok := rawFR.(string)
+				if !ok {
+					return out, errUpstreamMalformedJSON
+				}
+				if strings.TrimSpace(fr) != "" {
+					hasValidFinish = true
+				}
 			}
 		}
 		if !hasValidDeltaObj && !hasValidFinish {
-			return false, errUpstreamMalformedJSON
+			return out, errUpstreamMalformedJSON
 		}
 	}
-	return hasDeltaProgress, nil
+	return out, nil
 }
 
 func hasSubstantiveNonStreamMessage(msg map[string]any) bool {
@@ -573,38 +663,41 @@ func hasSubstantiveNonStreamMessage(msg map[string]any) bool {
 	}
 	// Explicitly present string content (including legitimate empty string ""
 	// paired with finish_reason: "stop") counts as substantive structure.
-	if _, ok := msg["content"].(string); ok {
-		return true
+	if contentVal, ok := lookupJSONKeyFold(msg, "content"); ok {
+		if _, ok := contentVal.(string); ok {
+			return true
+		}
+		if parts, ok := contentVal.([]any); ok && len(parts) > 0 {
+			return true
+		}
 	}
-	if parts, ok := msg["content"].([]any); ok && len(parts) > 0 {
-		return true
+	if tcsVal, ok := lookupJSONKeyFold(msg, "tool_calls"); ok {
+		if tcs, ok := tcsVal.([]any); ok && len(tcs) > 0 {
+			return true
+		}
 	}
-	if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 {
-		return true
-	}
-	if hasNonEmptyString(msg["reasoning_content"]) || hasNonEmptyString(msg["reasoning"]) {
-		return true
-	}
-	if hasNonEmptyString(msg["refusal"]) {
-		return true
+	for _, field := range []string{"reasoning_content", "reasoning", "refusal"} {
+		if v, ok := lookupJSONKeyFold(msg, field); ok && hasNonEmptyString(v) {
+			return true
+		}
 	}
 	return false
 }
 
 // validateNonStreamChoices enforces strict upstream response structure across
-// all three protocols so `choices: [null]`, `choices: [{}]`, and hollow
-// `choices: [{"message":{}}]` are rejected as 502 upstream errors rather than
-// reported as HTTP 200 success.
+// all three protocols using case-insensitive key matching aligned with Go
+// encoding/json so `"Choices": [null]`, `"CHOICES": [{}]`, and hollow
+// `choices: [{"Message":{}}]` are rejected as 502 upstream errors.
 func validateNonStreamChoices(raw []byte) error {
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
 		return errors.New("upstream returned invalid JSON")
 	}
-	rawChoices, exists := doc["choices"]
-	if !exists || rawChoices == nil {
+	choiceVals, exists := findJSONKeysFold(doc, "choices")
+	if !exists || len(choiceVals) != 1 || choiceVals[0] == nil {
 		return errors.New("upstream returned response with no choices")
 	}
-	choices, ok := rawChoices.([]any)
+	choices, ok := choiceVals[0].([]any)
 	if !ok || len(choices) == 0 {
 		return errors.New("upstream returned response with no choices")
 	}
@@ -613,7 +706,11 @@ func validateNonStreamChoices(raw []byte) error {
 		if !ok || choice == nil {
 			return errors.New("upstream returned malformed null or non-object choice")
 		}
-		msg, ok := choice["message"].(map[string]any)
+		msgVals, hasMsg := findJSONKeysFold(choice, "message")
+		if !hasMsg || len(msgVals) != 1 || msgVals[0] == nil {
+			return errors.New("upstream returned choice without a valid message object")
+		}
+		msg, ok := msgVals[0].(map[string]any)
 		if !ok || msg == nil {
 			return errors.New("upstream returned choice without a valid message object")
 		}
@@ -668,46 +765,62 @@ func extractUpstreamErrorFromPayload(payload []byte) *upstreamStreamError {
 func parseUpstreamErrorFields(payload []byte) (errType, errCode, errMsg string, found bool) {
 	var raw map[string]any
 	if json.Unmarshal(payload, &raw) == nil && raw != nil {
-		topMsg, _ := raw["message"].(string)
-		topMsg = strings.TrimSpace(topMsg)
+		topMsg := ""
+		if msgVal, ok := lookupJSONKeyFold(raw, "message"); ok {
+			topMsg, _ = msgVal.(string)
+			topMsg = strings.TrimSpace(topMsg)
+		}
 
-		if errVal, exists := raw["error"]; exists && errVal != nil {
-			switch ev := errVal.(type) {
-			case map[string]any:
-				msg, _ := ev["message"].(string)
-				msg = strings.TrimSpace(msg)
-				if msg == "" {
-					msg = topMsg
+		if errVals, exists := findJSONKeysFold(raw, "error"); exists {
+			for _, errVal := range errVals {
+				if errVal == nil {
+					continue
 				}
-				if msg == "" {
-					msg = "local model backend returned a stream error"
+				switch ev := errVal.(type) {
+				case map[string]any:
+					msg := ""
+					if mv, ok := lookupJSONKeyFold(ev, "message"); ok {
+						msg, _ = mv.(string)
+						msg = strings.TrimSpace(msg)
+					}
+					if msg == "" {
+						msg = topMsg
+					}
+					if msg == "" {
+						msg = "local model backend returned a stream error"
+					}
+					typ := ""
+					if tv, ok := lookupJSONKeyFold(ev, "type"); ok {
+						typ, _ = tv.(string)
+					}
+					codeStr := ""
+					if cv, ok := lookupJSONKeyFold(ev, "code"); ok && cv != nil {
+						codeStr = fmt.Sprintf("%v", cv)
+					}
+					return strings.TrimSpace(typ), codeStr, msg, true
+				case string:
+					msg := strings.TrimSpace(ev)
+					if msg == "" {
+						msg = topMsg
+					}
+					if msg == "" {
+						msg = "local model backend returned an error"
+					}
+					return "api_error", "", msg, true
+				default:
+					return "api_error", "", fmt.Sprintf("local model backend returned error: %v", ev), true
 				}
-				typ, _ := ev["type"].(string)
-				codeStr := ""
-				if ev["code"] != nil {
-					codeStr = fmt.Sprintf("%v", ev["code"])
-				}
-				return strings.TrimSpace(typ), codeStr, msg, true
-			case string:
-				msg := strings.TrimSpace(ev)
-				if msg == "" {
-					msg = topMsg
-				}
-				if msg == "" {
-					msg = "local model backend returned an error"
-				}
-				return "api_error", "", msg, true
-			default:
-				return "api_error", "", fmt.Sprintf("local model backend returned error: %v", ev), true
 			}
 		}
 
-		if typ, _ := raw["type"].(string); strings.EqualFold(strings.TrimSpace(typ), "error") {
-			msg := topMsg
-			if msg == "" {
-				msg = "local model backend returned an error event"
+		if typVal, ok := lookupJSONKeyFold(raw, "type"); ok {
+			if typ, _ := typVal.(string); strings.EqualFold(strings.TrimSpace(typ), "error") {
+				msg := topMsg
+				if msg == "" {
+					msg = "local model backend returned an error event"
+				}
+				return "error", "", msg, true
 			}
-			return "error", "", msg, true
 		}
 	}
 	return "", "", "", false
