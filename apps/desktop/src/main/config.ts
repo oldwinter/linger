@@ -12,7 +12,23 @@ import { z } from "zod";
 
 import { LANGUAGES } from "../i18n/language.js";
 import { CORE_MODULE_IDS } from "../shared/airgap-core-modules.js";
-import { DEFAULT_POINT_CHAT_ACCELERATOR } from "../shared/point-chat.js";
+import {
+  DEFAULT_POINT_CHAT_ACCELERATOR,
+  DEFAULT_POINT_CHAT_QUICK_ACTIONS,
+  POINT_CHAT_AUTO_CLOSE_MODES,
+  POINT_CHAT_MAX_ACTION_LABEL_CHARS,
+  POINT_CHAT_MAX_ACTION_PROMPT_CHARS,
+  POINT_CHAT_MAX_EXCLUSION_PATTERN_CHARS,
+  POINT_CHAT_MAX_OPACITY,
+  POINT_CHAT_MAX_PRIVACY_EXCLUSIONS,
+  POINT_CHAT_MAX_QUICK_ACTIONS,
+  POINT_CHAT_MIN_OPACITY,
+  POINT_CHAT_PRIVACY_EXCLUSION_POLICIES,
+  POINT_CHAT_QUICK_ACTION_ICONS,
+  POINT_CHAT_QUICK_ACTION_KINDS,
+  POINT_CHAT_QUICK_ACTION_SUBMIT_MODES,
+  POINT_CHAT_REASONING_EFFORTS,
+} from "../shared/point-chat.js";
 import { isUploadUrl } from "./diagnostics-upload.js";
 import type { Logger } from "./log.js";
 import {
@@ -75,17 +91,81 @@ const hudIslandConfig = z.object({
 });
 export type HudIslandConfig = z.infer<typeof hudIslandConfig>;
 
-const pointChatConfig = z.object({
+const pointChatCardSizeConfig = z.object({
+  width: z.number().int().min(320).max(1600),
+  height: z.number().int().min(200).max(1600),
+});
+
+const pointChatQuickActionConfig = z.object({
+  id: z.string().trim().min(1).max(64),
+  kind: z.enum(POINT_CHAT_QUICK_ACTION_KINDS),
+  label: z.string().trim().max(POINT_CHAT_MAX_ACTION_LABEL_CHARS),
+  icon: z.enum(POINT_CHAT_QUICK_ACTION_ICONS).default("sparkles"),
   enabled: z.boolean().default(true),
+  builtIn: z.boolean().optional(),
+  prompt: z.string().trim().max(POINT_CHAT_MAX_ACTION_PROMPT_CHARS).optional(),
+  submitMode: z.enum(POINT_CHAT_QUICK_ACTION_SUBMIT_MODES).optional(),
+  targetAgentActorId: z.string().trim().min(1).max(128).optional(),
+  reasoningEffort: z.enum(POINT_CHAT_REASONING_EFFORTS).optional(),
+});
+
+const pointChatPrivacyExclusionConfig = z.object({
+  id: z.string().trim().min(1).max(64),
+  pattern: z.string().trim().min(1).max(POINT_CHAT_MAX_EXCLUSION_PATTERN_CHARS),
+  policy: z.enum(POINT_CHAT_PRIVACY_EXCLUSION_POLICIES),
+});
+
+const pointChatConfig = z.object({
+  enabled: z.boolean().default(true).catch(true),
   shortcut: z
     .string()
     .trim()
     .min(1)
     .max(64)
-    .default(DEFAULT_POINT_CHAT_ACCELERATOR),
-  includeScreenshot: z.boolean().default(true),
-  includeSurroundingContext: z.boolean().default(true),
-  defaultAgentActorId: z.string().trim().min(1).max(128).default("another-me"),
+    .default(DEFAULT_POINT_CHAT_ACCELERATOR)
+    .catch(DEFAULT_POINT_CHAT_ACCELERATOR),
+  includeScreenshot: z.boolean().default(true).catch(true),
+  includeSurroundingContext: z.boolean().default(true).catch(true),
+  defaultAgentActorId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .default("another-me")
+    .catch("another-me"),
+  compactMode: z.boolean().default(false).catch(false),
+  rememberWindowSize: z.boolean().default(true).catch(true),
+  cardSize: pointChatCardSizeConfig.optional().catch(undefined),
+  autoPin: z.boolean().default(true).catch(true),
+  autoCloseOnBlur: z
+    .enum(POINT_CHAT_AUTO_CLOSE_MODES)
+    .default("off")
+    .catch("off"),
+  opacity: z
+    .number()
+    .finite()
+    .min(POINT_CHAT_MIN_OPACITY)
+    .max(POINT_CHAT_MAX_OPACITY)
+    .default(POINT_CHAT_MAX_OPACITY)
+    .catch(POINT_CHAT_MAX_OPACITY),
+  opaqueOnHover: z.boolean().default(true).catch(true),
+  reasoningEffort: z
+    .enum(POINT_CHAT_REASONING_EFFORTS)
+    .default("low")
+    .catch("low"),
+  quickActions: z
+    .array(pointChatQuickActionConfig)
+    .max(POINT_CHAT_MAX_QUICK_ACTIONS)
+    .default(() =>
+      DEFAULT_POINT_CHAT_QUICK_ACTIONS.map((item) => ({ ...item })),
+    )
+    .catch(() => DEFAULT_POINT_CHAT_QUICK_ACTIONS.map((item) => ({ ...item }))),
+  smartActionOrdering: z.boolean().default(true).catch(true),
+  privacyExclusions: z
+    .array(pointChatPrivacyExclusionConfig)
+    .max(POINT_CHAT_MAX_PRIVACY_EXCLUSIONS)
+    .default([])
+    .catch([]),
 });
 export type PointChatConfig = z.infer<typeof pointChatConfig>;
 

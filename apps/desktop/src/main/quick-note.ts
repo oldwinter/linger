@@ -1276,6 +1276,37 @@ export class QuickNoteModule implements Module {
     }
   }
 
+  /**
+   * Appends a sanitized note to today's Pocket Note using the same serialized
+   * submit queue and conflict-retry path, without altering Quick Note window
+   * visibility. Used by Point & Chat's local zero-token quick action.
+   */
+  savePocketNote(text: string): Promise<QuickNoteResult> {
+    const run = this.#submitQueue.then(async (): Promise<QuickNoteResult> => {
+      if (!this.#ctx || this.#stopping) {
+        return { ok: false, message: "Pocket Notes are unavailable." };
+      }
+      const parsed = noteInput.safeParse(text);
+      if (!parsed.success) {
+        return { ok: false, message: this.#t(quickNoteMessages.tooLong) };
+      }
+      const note = parsed.data.trim();
+      if (!note) {
+        return { ok: false, message: this.#t(quickNoteMessages.empty) };
+      }
+      try {
+        return await this.#appendToToday(note);
+      } catch (error) {
+        this.#ctx?.log.warn("quick_note.external_save_failed", {
+          error: String(error),
+        });
+        return { ok: false, message: this.#t(quickNoteMessages.saveFailed) };
+      }
+    });
+    this.#submitQueue = run.catch(() => undefined);
+    return run;
+  }
+
   #submit(value: unknown): Promise<QuickNoteResult> {
     const run = this.#submitQueue.then(async (): Promise<QuickNoteResult> => {
       const parsed = noteInput.safeParse(value);

@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import type { useT } from "@/i18n/use-translation";
 import { actionReceiptMessages } from "../rooms/chat/action-receipt/action-receipt.messages";
 import { networkMessages } from "../system-monitor/network-activity.messages";
+import { pointChatSettingsMessages } from "./point-chat-settings.messages";
 
 export interface SettingsNavItem {
   readonly count?: number;
@@ -34,7 +35,26 @@ export function searchSettings(
       },
     );
   }
-  return destinations.filter((item) =>
-    item.label.toLocaleLowerCase().includes(term),
-  );
+  const pointChat = items.find((item) => item.to === "point-chat");
+  const pointChatSearchHaystack = pointChat
+    ? [
+        t(pointChatSettingsMessages.title),
+        t(pointChatSettingsMessages.windowSectionTitle),
+        t(pointChatSettingsMessages.quickActionsSectionTitle),
+        t(pointChatSettingsMessages.privacySectionTitle),
+        t(pointChatSettingsMessages.compactModeLabel),
+        t(pointChatSettingsMessages.opacityLabel),
+        "point & chat",
+        "point-chat",
+      ]
+        .join(" ")
+        .toLocaleLowerCase()
+    : "";
+  return destinations.filter((item) => {
+    if (item.label.toLocaleLowerCase().includes(term)) return true;
+    if (item.to === "point-chat" && pointChatSearchHaystack.includes(term)) {
+      return true;
+    }
+    return false;
+  });
 }

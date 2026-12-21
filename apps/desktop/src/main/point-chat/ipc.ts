@@ -2,11 +2,27 @@ import { ipcMain, type IpcMainEvent, type IpcMainInvokeEvent } from "electron";
 import { z } from "zod";
 
 import {
+  POINT_CHAT_AUTO_CLOSE_MODES,
   POINT_CHAT_IPC,
+  POINT_CHAT_MAX_ACTION_LABEL_CHARS,
+  POINT_CHAT_MAX_ACTION_PROMPT_CHARS,
+  POINT_CHAT_MAX_EXCLUSION_PATTERN_CHARS,
+  POINT_CHAT_MAX_OPACITY,
+  POINT_CHAT_MAX_PRIVACY_EXCLUSIONS,
+  POINT_CHAT_MAX_QUICK_ACTIONS,
+  POINT_CHAT_MIN_OPACITY,
+  POINT_CHAT_PRIVACY_EXCLUSION_POLICIES,
+  POINT_CHAT_QUICK_ACTION_ICONS,
+  POINT_CHAT_QUICK_ACTION_KINDS,
+  POINT_CHAT_QUICK_ACTION_SUBMIT_MODES,
+  POINT_CHAT_REASONING_EFFORTS,
   type PointChatBounds,
+  type PointChatCardInteractionState,
   type PointChatCardState,
   type PointChatHoverPayload,
+  type PointChatLocalActionResult,
   type PointChatOverlayState,
+  type PointChatReasoningEffort,
   type PointChatSettingsPatch,
   type PointChatSettingsState,
 } from "../../shared/point-chat.js";
@@ -18,6 +34,7 @@ export const POINT_CHAT_OVERLAY_URL = `${POINT_CHAT_BASE_URL}/overlay`;
 export const POINT_CHAT_CARD_URL = `${POINT_CHAT_BASE_URL}/chat`;
 
 const SAFE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/u;
+const SAFE_ACTION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/u;
 
 const boundsSchema: z.ZodType<PointChatBounds> = z
   .object({
@@ -65,13 +82,93 @@ const cardPermissionSchema = z.enum([
   "microphone",
 ]);
 
-const settingsPatchSchema = z
+const cardSizeSchema = z
+  .object({
+    width: z.number().finite().int().min(320).max(1_600),
+    height: z.number().finite().int().min(200).max(1_600),
+  })
+  .strict();
+
+const quickActionSchema = z
+  .object({
+    id: z.string().trim().regex(SAFE_ACTION_ID_RE),
+    kind: z.enum(POINT_CHAT_QUICK_ACTION_KINDS),
+    label: z.string().trim().max(POINT_CHAT_MAX_ACTION_LABEL_CHARS),
+    icon: z.enum(POINT_CHAT_QUICK_ACTION_ICONS),
+    enabled: z.boolean(),
+    builtIn: z.boolean().optional(),
+    prompt: z
+      .string()
+      .trim()
+      .max(POINT_CHAT_MAX_ACTION_PROMPT_CHARS)
+      .optional(),
+    submitMode: z.enum(POINT_CHAT_QUICK_ACTION_SUBMIT_MODES).optional(),
+    targetAgentActorId: z.string().trim().regex(SAFE_ID_RE).optional(),
+    reasoningEffort: z.enum(POINT_CHAT_REASONING_EFFORTS).optional(),
+  })
+  .strict()
+  .superRefine((action, ctx) => {
+    if (!action.builtIn && action.label.length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["label"],
+        message: "Custom quick action requires a non-empty label.",
+      });
+    }
+    if (
+      !action.builtIn &&
+      action.kind === "prompt" &&
+      (!action.prompt || action.prompt.length === 0)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["prompt"],
+        message: "Custom prompt quick action requires a non-empty prompt.",
+      });
+    }
+  });
+
+const privacyExclusionSchema = z
+  .object({
+    id: z.string().trim().regex(SAFE_ACTION_ID_RE),
+    pattern: z
+      .string()
+      .trim()
+      .min(1)
+      .max(POINT_CHAT_MAX_EXCLUSION_PATTERN_CHARS),
+    policy: z.enum(POINT_CHAT_PRIVACY_EXCLUSION_POLICIES),
+  })
+  .strict();
+
+export const pointChatSettingsPatchSchema = z
   .object({
     enabled: z.boolean().optional(),
     shortcut: z.string().trim().min(1).max(64).optional(),
     includeScreenshot: z.boolean().optional(),
     includeSurroundingContext: z.boolean().optional(),
     defaultAgentActorId: z.string().trim().regex(SAFE_ID_RE).optional(),
+    compactMode: z.boolean().optional(),
+    rememberWindowSize: z.boolean().optional(),
+    cardSize: cardSizeSchema.nullable().optional(),
+    autoPin: z.boolean().optional(),
+    autoCloseOnBlur: z.enum(POINT_CHAT_AUTO_CLOSE_MODES).optional(),
+    opacity: z
+      .number()
+      .finite()
+      .min(POINT_CHAT_MIN_OPACITY)
+      .max(POINT_CHAT_MAX_OPACITY)
+      .optional(),
+    opaqueOnHover: z.boolean().optional(),
+    reasoningEffort: z.enum(POINT_CHAT_REASONING_EFFORTS).optional(),
+    quickActions: z
+      .array(quickActionSchema)
+      .max(POINT_CHAT_MAX_QUICK_ACTIONS)
+      .optional(),
+    smartActionOrdering: z.boolean().optional(),
+    privacyExclusions: z
+      .array(privacyExclusionSchema)
+      .max(POINT_CHAT_MAX_PRIVACY_EXCLUSIONS)
+      .optional(),
   })
   .strict();
 
@@ -84,9 +181,29 @@ const toggleOptionSchema = z
   })
   .strict();
 
+const setPinnedSchema = z.boolean();
+
+const interactionStateSchema: z.ZodType<PointChatCardInteractionState> = z
+  .object({
+    hasDraft: z.boolean().optional(),
+    popoverOpen: z.boolean().optional(),
+    recording: z.boolean().optional(),
+    hovered: z.boolean().optional(),
+    focused: z.boolean().optional(),
+  })
+  .strict();
+
 const submitSchema = z
   .object({
     prompt: z.string().trim().min(1).max(20_000),
+    targetAgentActorId: z.string().trim().regex(SAFE_ID_RE).optional(),
+    reasoningEffort: z.enum(POINT_CHAT_REASONING_EFFORTS).optional(),
+  })
+  .strict();
+
+const localActionSchema = z
+  .object({
+    kind: z.enum(["local_copy", "local_note"]),
   })
   .strict();
 
@@ -150,12 +267,20 @@ export interface PointChatWindowIpcHost {
     includeScreenshot?: boolean;
     includeSurrounding?: boolean;
   }): Promise<void>;
+  setPinned(pinned: boolean): Promise<void>;
+  setInteractionState(state: PointChatCardInteractionState): void;
   submit(input: {
     prompt: string;
+    targetAgentActorId?: string;
+    reasoningEffort?: PointChatReasoningEffort;
   }): Promise<{ readonly ok: boolean; readonly error?: string }>;
+  runLocalAction(input: {
+    kind: "local_copy" | "local_note";
+  }): Promise<PointChatLocalActionResult>;
   cancelRun(): Promise<void>;
   repoint(): Promise<void>;
   openInMain(): Promise<{ readonly ok: boolean; readonly error?: string }>;
+  openSettings(): void;
   signIn(): void;
   armDictation(): boolean;
   openExternalUrl(url: string): Promise<boolean>;
@@ -175,6 +300,7 @@ export interface RegisterPointChatDesktopIpcOptions {
     channel: string,
     handler: (...args: unknown[]) => unknown,
   ) => void;
+  readonly sendToWindow?: (channel: string, ...args: unknown[]) => boolean;
   readonly ctx: ModuleContext;
   readonly host?: PointChatDesktopHost;
 }
@@ -195,8 +321,8 @@ function optionalPointChatHost(
  */
 export function registerPointChatDesktopIpc(
   options: RegisterPointChatDesktopIpcOptions,
-): void {
-  const { handle, ctx } = options;
+): () => void {
+  const { handle, sendToWindow, ctx } = options;
   const resolveHost = (): PointChatDesktopHost | undefined =>
     options.host ?? optionalPointChatHost(ctx);
 
@@ -209,7 +335,9 @@ export function registerPointChatDesktopIpc(
   handle(POINT_CHAT_IPC.updateSettings, (rawPatch) => {
     const host = resolveHost();
     if (!host) throw new Error("Point & Chat is unavailable");
-    const parsed = settingsPatchSchema.parse(rejectForbiddenKeys(rawPatch));
+    const parsed = pointChatSettingsPatchSchema.parse(
+      rejectForbiddenKeys(rawPatch),
+    );
     return host.updateSettings(parsed);
   });
 
@@ -217,6 +345,15 @@ export function registerPointChatDesktopIpc(
     const host = resolveHost();
     if (!host) return { ok: false, error: "Point & Chat is unavailable." };
     return host.startSession();
+  });
+
+  if (!sendToWindow) {
+    return () => undefined;
+  }
+  return ctx.bus.on("point-chat.state-changed", () => {
+    const host = resolveHost();
+    if (!host) return;
+    sendToWindow(POINT_CHAT_IPC.settingsChanged, host.getSettings());
   });
 }
 
@@ -323,6 +460,13 @@ export function registerPointChatWindowIpc(
     },
   );
 
+  ipcMain.handle(POINT_CHAT_IPC.cardSetPinned, (event, rawPinned: unknown) => {
+    requireCard(event);
+    const parsed = setPinnedSchema.safeParse(rawPinned);
+    if (!parsed.success) return;
+    return host.setPinned(parsed.data);
+  });
+
   ipcMain.handle(POINT_CHAT_IPC.cardSubmit, (event, rawInput: unknown) => {
     requireCard(event);
     const parsed = submitSchema.safeParse(rawInput);
@@ -331,6 +475,18 @@ export function registerPointChatWindowIpc(
     }
     return host.submit(parsed.data);
   });
+
+  ipcMain.handle(
+    POINT_CHAT_IPC.cardRunLocalAction,
+    (event, rawInput: unknown) => {
+      requireCard(event);
+      const parsed = localActionSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        return { ok: false, error: "Invalid quick action." };
+      }
+      return host.runLocalAction(parsed.data);
+    },
+  );
 
   ipcMain.handle(POINT_CHAT_IPC.cardCancelRun, (event) => {
     requireCard(event);
@@ -388,6 +544,19 @@ export function registerPointChatWindowIpc(
     if (!host.isCardSender(event)) return;
     host.signIn();
   };
+  const onCardOpenSettings = (event: IpcMainEvent): void => {
+    if (!host.isCardSender(event)) return;
+    host.openSettings();
+  };
+  const onCardInteractionState = (
+    event: IpcMainEvent,
+    rawState: unknown,
+  ): void => {
+    if (!host.isCardSender(event)) return;
+    const parsed = interactionStateSchema.safeParse(rawState);
+    if (!parsed.success) return;
+    host.setInteractionState(parsed.data);
+  };
   const onCardResize = (event: IpcMainEvent, rawSize: unknown): void => {
     if (!host.isCardSender(event)) return;
     const parsed = resizeSchema.safeParse(rawSize);
@@ -400,6 +569,8 @@ export function registerPointChatWindowIpc(
   };
 
   ipcMain.on(POINT_CHAT_IPC.cardSignIn, onCardSignIn);
+  ipcMain.on(POINT_CHAT_IPC.cardOpenSettings, onCardOpenSettings);
+  ipcMain.on(POINT_CHAT_IPC.cardSetInteractionState, onCardInteractionState);
   ipcMain.on(POINT_CHAT_IPC.cardResize, onCardResize);
   ipcMain.on(POINT_CHAT_IPC.cardClose, onCardClose);
 
@@ -414,7 +585,9 @@ export function registerPointChatWindowIpc(
     ipcMain.removeHandler(POINT_CHAT_IPC.cardGetState);
     ipcMain.removeHandler(POINT_CHAT_IPC.cardSelectAgent);
     ipcMain.removeHandler(POINT_CHAT_IPC.cardToggleOption);
+    ipcMain.removeHandler(POINT_CHAT_IPC.cardSetPinned);
     ipcMain.removeHandler(POINT_CHAT_IPC.cardSubmit);
+    ipcMain.removeHandler(POINT_CHAT_IPC.cardRunLocalAction);
     ipcMain.removeHandler(POINT_CHAT_IPC.cardCancelRun);
     ipcMain.removeHandler(POINT_CHAT_IPC.cardRepoint);
     ipcMain.removeHandler(POINT_CHAT_IPC.cardOpenInMain);
@@ -423,6 +596,11 @@ export function registerPointChatWindowIpc(
     ipcMain.removeHandler(POINT_CHAT_IPC.cardOpenExternalUrl);
     ipcMain.removeHandler(POINT_CHAT_IPC.cardTranscribeWav);
     ipcMain.removeListener(POINT_CHAT_IPC.cardSignIn, onCardSignIn);
+    ipcMain.removeListener(POINT_CHAT_IPC.cardOpenSettings, onCardOpenSettings);
+    ipcMain.removeListener(
+      POINT_CHAT_IPC.cardSetInteractionState,
+      onCardInteractionState,
+    );
     ipcMain.removeListener(POINT_CHAT_IPC.cardResize, onCardResize);
     ipcMain.removeListener(POINT_CHAT_IPC.cardClose, onCardClose);
   };

@@ -7,6 +7,7 @@ import type {
   PointChatActivityKind,
   PointChatAgentOption,
   PointChatEnvelopeV1,
+  PointChatReasoningEffort,
   PointChatTurnMessage,
 } from "../../shared/point-chat.js";
 import { parseSse } from "../imessage-teamhub.js";
@@ -43,6 +44,9 @@ type LocalModelsView = Schemas["LocalModelsView"];
 type MessageAttachmentUpload = Schemas["MessageAttachmentUpload"];
 type MessageCreateRequest = Schemas["MessageCreateRequest"];
 type MessagePage = Schemas["MessagePage"];
+type PocketNote = Schemas["PocketNote"];
+type PocketNotePage = Schemas["PocketNotePage"];
+type PocketNoteUpdateRequest = Schemas["PocketNoteUpdateRequest"];
 type Room = Schemas["Room"];
 type RoomEventPage = Schemas["RoomEventPage"];
 type RoomRunStatus = Schemas["RoomRunStatus"];
@@ -534,6 +538,7 @@ export class PointChatService {
     readonly envelope: PointChatEnvelopeV1;
     readonly attachment?: PointChatAttachmentPayload;
     readonly title?: string;
+    readonly reasoningEffort?: PointChatReasoningEffort;
   }): Promise<PointChatStartTurnResult> {
     const trimmedPrompt = input.prompt.trim();
     if (!trimmedPrompt) {
@@ -584,10 +589,17 @@ export class PointChatService {
       // Direct Room Side Chats inherit their peer Agent from `parentResult.roomId`
       // and MUST omit `target_agent_actor_id` (TeamHub rejects it on non-/btw).
       const trimmedTitle = input.title?.trim();
+      const effortOverride =
+        input.reasoningEffort && input.reasoningEffort !== "default"
+          ? input.reasoningEffort
+          : undefined;
       const createBody: SideChatCreateRequest = {
         ephemeral: true,
         ...(trimmedTitle
           ? { title: truncateCodePoints(trimmedTitle, 120) }
+          : {}),
+        ...(effortOverride
+          ? { reasoning_effort_override: effortOverride }
           : {}),
       };
       const createRes = await this.#request(
@@ -1209,5 +1221,119 @@ export class PointChatService {
     };
 
     return streamLoop().finally(cleanup);
+  }
+
+  /**
+   * Fallback Pocket Note persistence when QuickNoteModule is not mounted.
+   * Calls TeamHub's `/v0/tenants/{tenantId}/me/pocket-notes/today` with
+   * optimistic concurrency retries and never fakes success when offline or
+   * unauthenticated.
+   */
+  async appendPocketNote(rawNote: string): Promise<
+    | {
+        readonly ok: true;
+        readonly tenantId: string;
+        readonly date: string;
+        readonly updatedAt?: string;
+      }
+    | { readonly ok: false; readonly error: string }
+  > {
+    const note = rawNote.trim();
+    if (!note) {
+      return { ok: false, error: "Nothing to save." };
+    }
+    const authResult = await this.#resolveAuth();
+    if (!authResult.ok) {
+      return { ok: false, error: authResult.message };
+    }
+    const { auth } = authResult;
+    const base = `/v0/tenants/${encodeURIComponent(auth.tenantId)}/me/pocket-notes`;
+    const MAX_RETRIES = 2;
+    const MAX_NOTE_LENGTH = 50_000;
+    try {
+      for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
+        const pageRes = await this.#request(auth, base);
+        if (pageRes.status === 401) {
+          return {
+            ok: false,
+            error: "Your LingerX session expired. Sign in again.",
+          };
+        }
+        if (!pageRes.ok) {
+          return { ok: false, error: "Could not read today's Pocket Note." };
+        }
+        const page = (await pageRes.json()) as Partial<PocketNotePage>;
+        if (typeof page.today !== "string" || !Array.isArray(page.items)) {
+          return { ok: false, error: "Could not read today's Pocket Note." };
+        }
+        const todayItem = page.items.find((item) => item.date === page.today);
+        const todayText = todayItem?.text ?? "";
+        const expectedUpdatedAt =
+          !todayItem || todayText === ""
+            ? ""
+            : todayItem.updated_at || undefined;
+        const text = todayText ? `${todayText.trimEnd()}\n\n${note}` : note;
+        if (text.length > MAX_NOTE_LENGTH) {
+          return {
+            ok: false,
+            error: "Today's Pocket Note is too long to append.",
+          };
+        }
+        const updateBody: PocketNoteUpdateRequest = {
+          text,
+          ...(expectedUpdatedAt !== undefined
+            ? { expected_updated_at: expectedUpdatedAt }
+            : {}),
+        };
+        const savedRes = await this.#request(auth, `${base}/today`, {
+          method: "PUT",
+          body: updateBody,
+        });
+        if (savedRes.status === 401) {
+          return {
+            ok: false,
+            error: "Your LingerX session expired. Sign in again.",
+          };
+        }
+        if (savedRes.status === 409) {
+          if (attempt < MAX_RETRIES) continue;
+          return {
+            ok: false,
+            error: "Pocket Note changed concurrently. Try again.",
+          };
+        }
+        if (!savedRes.ok) {
+          return { ok: false, error: "Could not save to Pocket Note." };
+        }
+        let savedDate = page.today;
+        let updatedAt: string | undefined;
+        try {
+          const saved = (await savedRes.json()) as Partial<PocketNote>;
+          if (typeof saved.date === "string" && saved.date) {
+            savedDate = saved.date;
+          }
+          if (typeof saved.updated_at === "string" && saved.updated_at) {
+            updatedAt = saved.updated_at;
+          }
+        } catch {
+          // Responses without JSON body still saved successfully.
+        }
+        return {
+          ok: true,
+          tenantId: auth.tenantId,
+          date: savedDate,
+          ...(updatedAt ? { updatedAt } : {}),
+        };
+      }
+      return {
+        ok: false,
+        error: "Pocket Note changed concurrently. Try again.",
+      };
+    } catch (error) {
+      this.#options.log?.warn("point_chat.pocket_note_failed", {
+        error: String(error),
+      });
+      return { ok: false, error: "Could not save to Pocket Note." };
+    }
   }
 }

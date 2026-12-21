@@ -1,6 +1,9 @@
 import { app, desktopCapturer, screen, type Display } from "electron";
 
-import type { PointChatBounds } from "../../shared/point-chat.js";
+import {
+  clampPointChatOpacity,
+  type PointChatBounds,
+} from "../../shared/point-chat.js";
 
 export const POINT_CHAT_MAX_SCREENSHOT_EDGE = 1440;
 export const POINT_CHAT_MAX_PNG_BYTES = Math.floor(1.5 * 1024 * 1024);
@@ -300,6 +303,7 @@ export async function captureScreenRegionHidingWindows(options: {
   readonly hideDelayMs: number;
   readonly overlays: readonly HideablePanelWindow[];
   readonly card?: HideablePanelWindow;
+  readonly cardRestoreOpacity?: number;
   readonly deps?: ScreenCropDeps;
   readonly isAborted?: () => boolean;
   readonly restoreAfter?: boolean;
@@ -331,6 +335,11 @@ export async function captureScreenRegionHidingWindows(options: {
       }
     }
     if (options.card && !options.card.isDestroyed()) {
+      if (options.cardRestoreOpacity !== undefined) {
+        options.card.setOpacity?.(
+          clampPointChatOpacity(options.cardRestoreOpacity),
+        );
+      }
       options.card.show?.();
       options.card.focus?.();
     }

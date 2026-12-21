@@ -1458,4 +1458,280 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     expect(popTop).toBeLessThanOrEqual(90);
     expect(popTop + popMaxH).toBeLessThanOrEqual(440);
   });
+
+  it("supports Stage 1 compact mode, pin toggles, configurable send/fill/zero-token quick actions, overflow settings entry, interaction state, and Stage 2 resize preservation", async () => {
+    let stateCb: ((next: unknown) => void) | undefined;
+    const submit = vi.fn(async () => ({ ok: true }));
+    const setPinned = vi.fn(async () => ({ ok: true }));
+    const setInteractionState = vi.fn();
+    const runLocalAction = vi.fn<
+      (req: { kind: "local_copy" | "local_note" }) => Promise<{
+        ok: boolean;
+        copiedKind?: "text" | "image";
+        error?: string;
+      }>
+    >(async ({ kind }) => ({
+      ok: true,
+      copiedKind: kind === "local_copy" ? "text" : undefined,
+    }));
+    const openSettings = vi.fn(async () => ({ ok: true }));
+    const resize = vi.fn();
+
+    const baseState = {
+      stage: "composer",
+      theme: "dark",
+      platform: "darwin",
+      surface: "vibrant",
+      shadowInset: 0,
+      connected: true,
+      signedIn: true,
+      airgapEnabled: false,
+      accessibilityGranted: true,
+      screenRecordingGranted: true,
+      screenRecordingRelaunchRequired: false,
+      voiceAvailable: false,
+      compactMode: true,
+      pinned: true,
+      opacity: 0.9,
+      opaqueOnHover: true,
+      opacitySupported: true,
+      reasoningEffort: "low",
+      smartActionOrdering: true,
+      quickActions: [
+        {
+          id: "custom-sql",
+          kind: "prompt",
+          label: "Inspect SQL",
+          icon: "code",
+          enabled: true,
+          builtIn: false,
+          prompt: "Inspect the SQL query plan.",
+          submitMode: "send",
+          targetAgentActorId: "agent-local",
+          reasoningEffort: "high",
+        },
+        {
+          id: "custom-fill",
+          kind: "prompt",
+          label: "Draft follow-up",
+          icon: "edit",
+          enabled: true,
+          builtIn: false,
+          prompt: "Rewrite concisely: ",
+          submitMode: "fill",
+        },
+        {
+          id: "copy_capture",
+          kind: "local_copy",
+          label: "",
+          icon: "copy",
+          enabled: true,
+          builtIn: true,
+          prompt: "",
+          submitMode: "send",
+        },
+        {
+          id: "save_note",
+          kind: "local_note",
+          label: "",
+          icon: "note",
+          enabled: true,
+          builtIn: true,
+          prompt: "",
+          submitMode: "send",
+        },
+      ],
+      capture: {
+        captureId: "cap-p2-1",
+        mode: "element",
+        bounds: { x: 100, y: 100, width: 220, height: 60 },
+        appName: "Ghostty",
+        windowTitle: "zsh",
+        role: "AXTextArea",
+        label: "Terminal",
+        text: "SELECT * FROM events WHERE created_at > now() - interval '1 day';",
+        isSecure: false,
+        privacyExclusionPolicy: "no_screenshot",
+        screenshotUnavailableReason: "privacy_exclusion",
+        redactedFieldCount: 0,
+        secretPatternsRedacted: 0,
+      },
+      includeScreenshot: true,
+      includeSurrounding: true,
+      agents: [
+        {
+          actorId: "agent-local",
+          displayName: "Local Qwen",
+          isAnotherMe: true,
+          modelLabel: "qwen3-8b",
+          isLocal: true,
+          supportsVision: false,
+          blockedByAirgap: false,
+        },
+      ],
+      selectedAgentActorId: "agent-local",
+      sideChatId: null,
+      messages: [],
+      activeRun: null,
+      error: null,
+    };
+
+    Object.defineProperty(window, "lingerPointChatCard", {
+      configurable: true,
+      value: {
+        platform: "darwin",
+        surface: "vibrant",
+        shadowInset: 0,
+        getState: vi.fn(async () => baseState),
+        onState: (cb: (next: unknown) => void) => {
+          stateCb = cb;
+          return () => undefined;
+        },
+        onLanguageChanged: () => () => undefined,
+        selectAgent: vi.fn(),
+        toggleOption: vi.fn(),
+        setPinned,
+        setInteractionState,
+        runLocalAction,
+        openSettings,
+        submit,
+        cancelRun: vi.fn(),
+        repoint: vi.fn(),
+        openInMain: vi.fn(async () => ({ ok: true })),
+        signIn: vi.fn(),
+        openPermission: vi.fn(),
+        armDictation: vi.fn(async () => true),
+        openExternalUrl: vi.fn(async () => true),
+        transcribeWav: vi.fn(async () => ({ ok: false })),
+        resize,
+        close: vi.fn(),
+      },
+    });
+
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+
+    mountShellHtml(rawCard, "zh-CN");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const panel = document.getElementById("panel")!;
+    expect(panel.dataset.compact).toBe("true");
+    expect(
+      (document.getElementById("btn-toggle-screenshot") as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    // Stage 1 pin toggle calls setPinned(false) then setPinned(true)
+    const composerPin = document.getElementById("btn-composer-pin")!;
+    expect(composerPin.dataset.pinned).toBe("true");
+    composerPin.click();
+    expect(setPinned).toHaveBeenCalledWith(false);
+    expect(composerPin.dataset.pinned).toBe("false");
+
+    // Stage 1 overflow menu includes Point & Chat settings entry in zh-CN
+    document.getElementById("btn-composer-more")!.click();
+    expect(setInteractionState).toHaveBeenCalledWith(
+      expect.objectContaining({ popoverOpen: true }),
+    );
+    const moreButtons = [
+      ...document.querySelectorAll<HTMLButtonElement>(
+        "#more-popover .popover-item",
+      ),
+    ];
+    const settingsBtn = moreButtons.find((btn) =>
+      btn.textContent?.includes(zhCN.pointChat.actionOpenSettings),
+    );
+    expect(settingsBtn).toBeDefined();
+    settingsBtn!.click();
+    expect(openSettings).toHaveBeenCalledOnce();
+
+    // Custom "fill" action populates input without calling submit and reports hasDraft: true
+    const fillChip = document.querySelector<HTMLButtonElement>(
+      '.quick-chip[data-action-id="custom-fill"]',
+    )!;
+    fillChip.click();
+    const input = document.getElementById(
+      "prompt-input",
+    ) as HTMLTextAreaElement;
+    expect(input.value).toBe("Rewrite concisely:");
+    expect(submit).not.toHaveBeenCalled();
+    expect(setInteractionState).toHaveBeenCalledWith(
+      expect.objectContaining({ hasDraft: true }),
+    );
+
+    // Custom "send" action passes targetAgentActorId and reasoningEffort
+    const sendChip = document.querySelector<HTMLButtonElement>(
+      '.quick-chip[data-action-id="custom-sql"]',
+    )!;
+    sendChip.click();
+    await Promise.resolve();
+    expect(submit).toHaveBeenCalledWith({
+      prompt: "Inspect the SQL query plan.",
+      targetAgentActorId: "agent-local",
+      reasoningEffort: "high",
+    });
+
+    // Zero-token local_copy remains clickable offline and shows toast
+    stateCb?.({
+      ...baseState,
+      connected: false,
+      airgapEnabled: true,
+    });
+    const copyChip = document.querySelector<HTMLButtonElement>(
+      '.quick-chip[data-action-id="copy_capture"]',
+    )!;
+    expect(copyChip.disabled).toBe(false);
+    copyChip.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(runLocalAction).toHaveBeenCalledWith({ kind: "local_copy" });
+    expect(document.getElementById("toast-pill")?.hidden).toBe(false);
+
+    // Zero-token local_note surfaces real error instead of faking success
+    stateCb?.({ ...baseState, connected: true, airgapEnabled: false });
+    runLocalAction.mockResolvedValueOnce({
+      ok: false,
+      error: "Quick Note storage unavailable",
+    });
+    const noteChip = document.querySelector<HTMLButtonElement>(
+      '.quick-chip[data-action-id="save_note"]',
+    )!;
+    expect(noteChip.disabled).toBe(false);
+    noteChip.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(runLocalAction).toHaveBeenCalledWith({ kind: "local_note" });
+    expect(document.getElementById("guard-banner")?.hidden).toBe(false);
+    expect(document.getElementById("guard-banner")?.textContent).toContain(
+      "Quick Note storage unavailable",
+    );
+
+    // Stage 2 switches off compact mode, exposes chat pin toggle, and never calls api.resize
+    resize.mockClear();
+    stateCb?.({
+      ...baseState,
+      stage: "chat",
+      pinned: false,
+      sideChatId: "chat-p2-1",
+      messages: [
+        {
+          id: "m1",
+          role: "human",
+          body: "Inspect the SQL query plan.",
+          createdAt: "2026-12-21T10:00:00Z",
+        },
+      ],
+    });
+    expect(panel.dataset.stage).toBe("chat");
+    expect(panel.dataset.compact).toBe("false");
+    expect(resize).not.toHaveBeenCalled();
+
+    const chatPin = document.getElementById("btn-chat-pin")!;
+    expect(chatPin.dataset.pinned).toBe("false");
+    chatPin.click();
+    expect(setPinned).toHaveBeenCalledWith(true);
+  });
 });

@@ -34,6 +34,7 @@ import {
 } from "react";
 import { NavLink, Outlet, useLocation, useParams } from "react-router";
 
+import { isDesktopShell } from "@/app/desktop-shell";
 import { Icon } from "@/components/ui/icon";
 import { useMobileViewport } from "@/components/ui/navigation-drawer";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -102,6 +103,7 @@ const ROUTES_WITH_OWN_MAIN = new Set([
   "recovery",
   "modules",
   "labs",
+  "point-chat",
 ]);
 
 /** Settings is a page in the Space shell: its own grouped sections beside the rail. */
@@ -298,6 +300,15 @@ export function SettingsLayout() {
       label: t(settingsMessages.shortcuts),
       to: "shortcuts",
     },
+    ...(isDesktopShell()
+      ? [
+          {
+            icon: <Icon icon={SparklesIcon} size={14} />,
+            label: t(settingsMessages.pointChat),
+            to: "point-chat",
+          },
+        ]
+      : []),
   ];
   const groups: { id: string; label: string; items: SettingsNavItem[] }[] = [
     {

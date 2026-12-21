@@ -8,9 +8,12 @@ import {
   type PointChatAgentOption,
   type PointChatBounds,
   type PointChatCaptureMode,
+  type PointChatCardInteractionState,
   type PointChatCardState,
   type PointChatHoverPayload,
+  type PointChatLocalActionResult,
   type PointChatPlatform,
+  type PointChatReasoningEffort,
   type PointChatSettings,
   type PointChatSettingsPatch,
   type PointChatSettingsState,
@@ -22,6 +25,7 @@ import {
   attachAirgapSessionGuard,
   isDesktopAirgapEnabled,
 } from "../airgap-guard.js";
+import type { PointChatConfig } from "../config.js";
 import { headlessDisplay } from "../headless.js";
 import type { LanguageModule } from "../language.js";
 import type { Module, ModuleContext } from "../modules.js";
@@ -29,6 +33,7 @@ import { onShellThemeChange } from "../shell-theme.js";
 import type { DesktopPermissionHost } from "../system-permissions.js";
 import {
   buildOptimisticTurnMessage,
+  formatPointChatCaptureForPocketNote,
   type SanitizedPointChatCaptureFields,
 } from "./context-envelope.js";
 import * as ch from "./controller-helpers.js";
@@ -38,12 +43,20 @@ import type {
 } from "./controller-helpers.js";
 import {
   FALLBACK_POINT_CHAT_WORK_AREA,
+  POINT_CHAT_BLUR_DISMISS_GRACE_MS,
+  POINT_CHAT_CARD_COMPACT_BAR_DEFAULT_HEIGHT,
   POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT,
   POINT_CHAT_CARD_COMPACT_WIDTH,
   POINT_CHAT_CARD_EXPANDED_DEFAULT_HEIGHT,
   POINT_CHAT_CARD_EXPANDED_WIDTH,
+  clampResizableChatCardSize,
+  computeStage2WindowSizeBounds,
+  isPointChatOpacitySupported,
   normalizePointChatPlatform,
+  pointChatCardShadowInset,
   pointChatCardUsesTransparency,
+  resolveEffectivePointChatOpacity,
+  shouldAutoClosePointChatOnBlur,
   type PointChatAnchorPlacement,
 } from "./geometry.js";
 import {
@@ -51,6 +64,7 @@ import {
   type PointChatDesktopHost,
 } from "./ipc.js";
 import {
+  applyPointChatAlwaysOnTop,
   installPointChatPermissionHandlers,
   servePointChatProtocolRequest,
 } from "./panel-helpers.js";
@@ -76,6 +90,23 @@ const CAPTURE_HIDE_DELAY_MS = 18;
 const OPTIMISTIC_PENDING_GRACE_MS = 6_000;
 const DICTATION_ARM_WINDOW_MS = 10_000;
 const MAX_HOVER_CACHE = 16;
+const DEFAULT_RESIZE_PERSIST_DEBOUNCE_MS = 250;
+
+export interface PointChatClipboardWriter {
+  writeText(text: string): void | Promise<void>;
+  writeImageBuffer(
+    bytes: Buffer,
+    mediaType: "image/png" | "image/jpeg",
+  ): void | Promise<void>;
+}
+
+function toPointChatConfig(settings: PointChatSettings): PointChatConfig {
+  return {
+    ...settings,
+    quickActions: settings.quickActions.map((item) => ({ ...item })),
+    privacyExclusions: settings.privacyExclusions.map((item) => ({ ...item })),
+  };
+}
 
 export interface PointChatControllerOptions {
   readonly overlayPreload: string;
@@ -83,17 +114,22 @@ export interface PointChatControllerOptions {
   readonly sessionCookie: (serverUrl: string) => Promise<string | undefined>;
   readonly permissions?: DesktopPermissionHost;
   readonly platform?: NodeJS.Platform;
+  readonly env?: NodeJS.ProcessEnv;
   readonly fetcher?: typeof fetch;
   readonly nativeBridge?: PointNativeBridge;
   readonly nativeBridgeOptions?: PointNativeBridgeLoadOptions;
   readonly service?: PointChatService;
   readonly screenCropDeps?: ScreenCropDeps;
   readonly iconCache?: AppIconCache;
+  readonly clipboard?: PointChatClipboardWriter;
   readonly captureHideDelayMs?: number;
+  readonly blurDismissGraceMs?: number;
+  readonly resizePersistDebounceMs?: number;
   readonly isAirgapEnabled?: () => boolean;
   readonly now?: () => number;
   readonly uuid?: () => string;
   readonly openInMainWindow?: (roomId: string) => void;
+  readonly openSettingsInMainWindow?: () => void;
   readonly showMainWindowForSignIn?: () => void;
 }
 
@@ -104,7 +140,10 @@ export class PointChatController implements Module, PointChatDesktopHost {
 
   readonly #options: PointChatControllerOptions;
   readonly #platform: PointChatPlatform;
+  readonly #opacitySupported: boolean;
   readonly #captureHideDelayMs: number;
+  readonly #blurDismissGraceMs: number;
+  readonly #resizePersistDebounceMs: number;
   readonly #iconCache: AppIconCache;
   readonly #now: () => number;
   readonly #uuid: () => string;
@@ -126,6 +165,19 @@ export class PointChatController implements Module, PointChatDesktopHost {
   #cardWindow: BrowserWindow | undefined;
   #cardAnchorPlacement: PointChatAnchorPlacement = "below";
   #cardWorkArea: PointChatBounds = FALLBACK_POINT_CHAT_WORK_AREA;
+  #cardPinned = DEFAULT_POINT_CHAT_SETTINGS.autoPin;
+  #manuallyPinned = false;
+  #cardShownAtMs = 0;
+  #screenshotHideInFlight = false;
+  #suppressResizePersist = false;
+  #resizePersistTimer: ReturnType<typeof setTimeout> | undefined;
+  #cardInteraction = {
+    hasDraft: false,
+    popoverOpen: false,
+    recording: false,
+    hovered: false,
+    focused: true,
+  };
 
   #connected = false;
   #signedIn = false;
@@ -166,8 +218,16 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#platform = normalizePointChatPlatform(
       options.platform ?? process.platform,
     );
+    this.#opacitySupported = isPointChatOpacitySupported(
+      this.#platform,
+      options.env,
+    );
     this.#captureHideDelayMs =
       options.captureHideDelayMs ?? CAPTURE_HIDE_DELAY_MS;
+    this.#blurDismissGraceMs =
+      options.blurDismissGraceMs ?? POINT_CHAT_BLUR_DISMISS_GRACE_MS;
+    this.#resizePersistDebounceMs =
+      options.resizePersistDebounceMs ?? DEFAULT_RESIZE_PERSIST_DEBOUNCE_MS;
     this.#iconCache = options.iconCache ?? new AppIconCache();
     this.#now = options.now ?? (() => Date.now());
     this.#uuid = options.uuid ?? (() => randomUUID());
@@ -184,6 +244,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#includeScreenshot = saved.includeScreenshot;
     this.#includeSurrounding = saved.includeSurroundingContext;
     this.#selectedAgentActorId = saved.defaultAgentActorId;
+    this.#cardPinned = saved.autoPin;
 
     this.#service =
       this.#options.service ??
@@ -234,10 +295,14 @@ export class PointChatController implements Module, PointChatDesktopHost {
       getCardState: () => this.getCardState(),
       selectAgent: (actorId) => this.#handleSelectAgent(actorId),
       toggleOption: (patch) => this.#handleToggleOption(patch),
+      setPinned: (pinned) => this.#handleSetPinned(pinned),
+      setInteractionState: (state) => this.#handleSetInteractionState(state),
       submit: (input) => this.#handleSubmit(input),
+      runLocalAction: (input) => this.#handleRunLocalAction(input),
       cancelRun: () => this.#handleCancelRun(),
       repoint: () => this.#handleRepoint(),
       openInMain: () => this.#handleOpenInMain(),
+      openSettings: () => this.#handleOpenSettings(),
       signIn: () => this.#handleSignIn(),
       armDictation: () => this.#handleArmDictation(),
       openExternalUrl: (url) =>
@@ -249,12 +314,10 @@ export class PointChatController implements Module, PointChatDesktopHost {
               ok: false as const,
               error: "Voice transcription is unavailable.",
             }),
-      resizeCard: (size) =>
-        this.#applyCardMorph(
-          this.#stage === "chat" ? "chat" : "composer",
-          size.height,
-          size.width,
-        ),
+      resizeCard: (size) => {
+        if (this.#stage === "chat") return;
+        this.#applyCardMorph("composer", size.height, size.width);
+      },
       close: () => this.cancelSession(),
     });
 
@@ -349,9 +412,26 @@ export class PointChatController implements Module, PointChatDesktopHost {
     if (this.#stage === "idle" || this.#stage === "picking") {
       this.#selectedAgentActorId = next.defaultAgentActorId;
     }
-    this.#ctx?.config.update({ pointChat: next });
+    if (patch.autoPin !== undefined) {
+      this.#cardPinned = next.autoPin;
+      if (this.#cardWindow && !this.#cardWindow.isDestroyed()) {
+        applyPointChatAlwaysOnTop(
+          this.#cardWindow,
+          this.#platform,
+          this.#cardPinned,
+          "floating",
+        );
+      }
+    }
+    if (patch.rememberWindowSize === false) {
+      this.#clearResizePersistTimer();
+    }
+    this.#ctx?.config.update({ pointChat: toPointChatConfig(next) });
     if (!next.enabled && this.#stage !== "idle") {
       this.cancelSession();
+    } else if (this.#cardWindow && !this.#cardWindow.isDestroyed()) {
+      this.#syncCardOpacity();
+      this.#pushCardState();
     }
     ch.syncGlobalPointChatShortcut(this.#ctx);
     this.#ctx?.bus.emit("point-chat.state-changed");
@@ -403,6 +483,8 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#includeScreenshot = saved.includeScreenshot;
     this.#includeSurrounding = saved.includeSurroundingContext;
     this.#selectedAgentActorId = saved.defaultAgentActorId;
+    this.#cardPinned = saved.autoPin;
+    this.#manuallyPinned = false;
     this.#resetTransientSessionState("picking");
 
     this.#openPickingOverlays();
@@ -419,6 +501,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#commitInFlight = false;
     this.#submitInFlight = false;
     this.#repointing = false;
+    this.#clearResizePersistTimer();
     void this.#nativeBridge?.endSession?.().catch(() => undefined);
     this.#stopWatching();
     this.#destroyAllOverlays();
@@ -441,6 +524,9 @@ export class PointChatController implements Module, PointChatDesktopHost {
       this.#destroyAllOverlays();
       void this.#nativeBridge?.endSession?.().catch(() => undefined);
       this.#stage = this.#sideChatId ? "chat" : this.#preRepointStage;
+      this.#cardShownAtMs = this.#now();
+      this.#cardInteraction.focused = true;
+      this.#syncCardOpacity();
       this.#cardWindow.show();
       this.#cardWindow.focus();
       this.#pushCardState();
@@ -451,6 +537,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
   }
 
   getCardState(): PointChatCardState {
+    const saved = this.#readSettings();
     return ch.buildPointChatCardState({
       stage: this.#stage,
       platform: this.#platform,
@@ -458,6 +545,14 @@ export class PointChatController implements Module, PointChatDesktopHost {
       signedIn: this.#signedIn,
       airgapEnabled: this.#isAirgapEnabled(),
       perms: this.#probePermissions(),
+      compactMode: saved.compactMode,
+      pinned: this.#cardPinned,
+      opacity: saved.opacity,
+      opaqueOnHover: saved.opaqueOnHover,
+      opacitySupported: this.#opacitySupported,
+      reasoningEffort: saved.reasoningEffort,
+      quickActions: saved.quickActions,
+      smartActionOrdering: saved.smartActionOrdering,
       capture: this.#capture,
       isTextOnly: this.#selectedAgent()?.supportsVision === false,
       includeScreenshot: this.#includeScreenshot,
@@ -483,6 +578,15 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#sideChatAgentActorId = null;
     this.#submitInFlight = false;
     this.#repointing = false;
+    this.#manuallyPinned = false;
+    this.#screenshotHideInFlight = false;
+    this.#cardInteraction = {
+      hasDraft: false,
+      popoverOpen: false,
+      recording: false,
+      hovered: false,
+      focused: true,
+    };
     this.#clearHoverState();
     this.#pendingRunSinceMs = null;
     this.#pendingRunMinAgentMsgs = 0;
@@ -603,6 +707,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     const payload = ch.buildHoverPayload(
       hit,
       await this.#iconCache.getIconDataUrl(hit.appPath),
+      this.#readSettings().privacyExclusions,
     );
     if (!this.#isPickingGen(gen)) return null;
     this.#rememberHover(payload);
@@ -626,6 +731,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     const payload = ch.buildHoverPayload(
       hit,
       await this.#iconCache.getIconDataUrl(hit.appPath),
+      this.#readSettings().privacyExclusions,
     );
     if (!this.#isPickingGen(gen)) return null;
     this.#rememberHover(payload);
@@ -684,6 +790,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
         inputMode: input.mode,
         inputBounds: input.bounds,
         hoverWasSecure,
+        privacyExclusions: this.#readSettings().privacyExclusions,
       });
       const appIconDataUrl =
         (await this.#iconCache.getIconDataUrl(inspected?.appPath)) ??
@@ -724,7 +831,11 @@ export class PointChatController implements Module, PointChatDesktopHost {
       if (gen !== this.#sessionGen || this.#stopping) {
         return { ok: false, error: "Session cancelled." };
       }
-      const sanitized = ch.sanitizeRegionCaptureHint(hint, input.bounds);
+      const sanitized = ch.sanitizeRegionCaptureHint(
+        hint,
+        input.bounds,
+        this.#readSettings().privacyExclusions,
+      );
       const appIconDataUrl = await this.#iconCache.getIconDataUrl(
         hint?.appPath,
       );
@@ -740,6 +851,11 @@ export class PointChatController implements Module, PointChatDesktopHost {
         appIconDataUrl,
         scopeDepth: 0,
         maxScopeDepth: 0,
+        ...(sanitized.privacyExclusionPolicy === "no_screenshot"
+          ? { suppressScreenshotReason: "privacy_exclusion" as const }
+          : sanitized.isSecure
+            ? { suppressScreenshotReason: "secure_field" as const }
+            : {}),
       });
     } finally {
       if (gen === this.#sessionGen) {
@@ -774,6 +890,9 @@ export class PointChatController implements Module, PointChatDesktopHost {
         bounds: input.bounds,
         mode: input.mode,
         isSecure: input.sanitized.isSecure,
+        ...(input.sanitized.privacyExclusionPolicy
+          ? { privacyExclusionPolicy: input.sanitized.privacyExclusionPolicy }
+          : {}),
         suppressReason: input.suppressScreenshotReason,
         includeScreenshot: this.#includeScreenshot,
         isTextOnly: this.#selectedAgent()?.supportsVision === false,
@@ -837,17 +956,34 @@ export class PointChatController implements Module, PointChatDesktopHost {
     workArea: PointChatBounds,
     stage: "composer" | "chat",
   ): void {
+    const saved = this.#readSettings();
     const anchored = ch.resolveAnchoredCardLayout({
       target: targetBounds,
       workArea,
       stage,
       platform: this.#platform,
+      compactMode: saved.compactMode,
+      ...(stage === "chat" && saved.rememberWindowSize && saved.cardSize
+        ? { rememberedChatSize: saved.cardSize }
+        : {}),
     });
     this.#cardAnchorPlacement = anchored.placement;
     this.#cardWorkArea = { ...workArea };
+    this.#cardShownAtMs = this.#now();
+    this.#cardInteraction.focused = true;
 
     if (this.#cardWindow && !this.#cardWindow.isDestroyed()) {
-      this.#cardWindow.setBounds?.(anchored.bounds);
+      this.#withSuppressedResizePersist(() => {
+        this.#configureCardWindowResizability(stage);
+        this.#cardWindow?.setBounds?.(anchored.bounds);
+      });
+      applyPointChatAlwaysOnTop(
+        this.#cardWindow,
+        this.#platform,
+        this.#cardPinned,
+        "floating",
+      );
+      this.#syncCardOpacity();
       this.#cardWindow.show();
       this.#cardWindow.focus();
       return;
@@ -856,13 +992,25 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#cardWindow = ch.createPointChatCardWindow({
       platform: this.#platform,
       bounds: anchored.bounds,
+      workArea,
       preload: this.#options.cardPreload,
       session: this.#session(),
+      alwaysOnTop: this.#cardPinned,
+      resizable: stage === "chat",
+      initialOpacity: this.#effectiveCardOpacity(),
       isCurrent: (w) => this.#cardWindow === w,
       isStopping: () => this.#stopping,
       getCardState: () => this.getCardState(),
+      onShown: () => {
+        this.#cardShownAtMs = this.#now();
+        this.#cardInteraction.focused = true;
+        this.#syncCardOpacity();
+      },
+      onBlur: (w) => this.#handleCardBlur(w),
+      onResize: (w) => this.#handleCardUserResize(w),
       onClosed: (w) => {
         if (this.#cardWindow !== w) return;
+        this.#clearResizePersistTimer();
         this.#cardWindow = undefined;
         this.#sessionGen += 1;
         this.#commitInFlight = false;
@@ -872,6 +1020,293 @@ export class PointChatController implements Module, PointChatDesktopHost {
         this.#resetTransientSessionState("idle");
         this.#ctx?.bus.emit("point-chat.state-changed");
       },
+    });
+  }
+
+  #effectiveCardOpacity(): number {
+    const saved = this.#readSettings();
+    return resolveEffectivePointChatOpacity({
+      configuredOpacity: saved.opacity,
+      opaqueOnHover: saved.opaqueOnHover,
+      hovered: this.#cardInteraction.hovered,
+      focused: this.#cardInteraction.focused,
+      opacitySupported: this.#opacitySupported,
+    });
+  }
+
+  #syncCardOpacity(): void {
+    const win = this.#cardWindow;
+    if (!win || win.isDestroyed()) return;
+    if (!this.#opacitySupported) return;
+    try {
+      win.setOpacity?.(this.#effectiveCardOpacity());
+    } catch {
+      // Non-composited desktops degrade cleanly without error.
+    }
+  }
+
+  #configureCardWindowResizability(stage: "composer" | "chat"): void {
+    const win = this.#cardWindow;
+    if (!win || win.isDestroyed()) return;
+    const isChat = stage === "chat";
+    win.setResizable?.(isChat);
+    if (isChat) {
+      const limits = computeStage2WindowSizeBounds(
+        this.#cardWorkArea,
+        pointChatCardShadowInset(this.#platform),
+      );
+      win.setMinimumSize?.(limits.minWidth, limits.minHeight);
+      win.setMaximumSize?.(limits.maxWidth, limits.maxHeight);
+    }
+  }
+
+  #withSuppressedResizePersist(fn: () => void): void {
+    const prev = this.#suppressResizePersist;
+    this.#suppressResizePersist = true;
+    try {
+      fn();
+    } finally {
+      this.#suppressResizePersist = prev;
+    }
+  }
+
+  #clearResizePersistTimer(): void {
+    if (this.#resizePersistTimer) {
+      clearTimeout(this.#resizePersistTimer);
+      this.#resizePersistTimer = undefined;
+    }
+  }
+
+  #handleCardUserResize(win: BrowserWindow): void {
+    if (
+      this.#stopping ||
+      this.#suppressResizePersist ||
+      this.#cardWindow !== win ||
+      win.isDestroyed() ||
+      this.#stage !== "chat"
+    ) {
+      return;
+    }
+    const saved = this.#readSettings();
+    if (!saved.rememberWindowSize) return;
+    if (typeof win.getBounds !== "function") return;
+    const outer = win.getBounds();
+    const inset = pointChatCardShadowInset(this.#platform);
+    const clamped = clampResizableChatCardSize(
+      {
+        width: outer.width - inset * 2,
+        height: outer.height - inset * 2,
+      },
+      this.#cardWorkArea,
+    );
+    this.#clearResizePersistTimer();
+    const persist = (): void => {
+      this.#resizePersistTimer = undefined;
+      if (this.#stopping) return;
+      const latest = this.#readSettings();
+      if (!latest.rememberWindowSize) return;
+      if (
+        latest.cardSize &&
+        latest.cardSize.width === clamped.width &&
+        latest.cardSize.height === clamped.height
+      ) {
+        return;
+      }
+      const next = ch.mergePointChatSettingsPatch(latest, {
+        cardSize: clamped,
+      });
+      this.#ctx?.config.update({ pointChat: toPointChatConfig(next) });
+      this.#ctx?.bus.emit("point-chat.state-changed");
+    };
+    if (this.#resizePersistDebounceMs <= 0) {
+      persist();
+      return;
+    }
+    this.#resizePersistTimer = setTimeout(
+      persist,
+      this.#resizePersistDebounceMs,
+    );
+    this.#resizePersistTimer.unref?.();
+  }
+
+  #handleCardBlur(win: BrowserWindow): void {
+    if (this.#stopping || this.#cardWindow !== win || win.isDestroyed()) return;
+    this.#cardInteraction.focused = false;
+    this.#syncCardOpacity();
+    const saved = this.#readSettings();
+    const shouldClose = shouldAutoClosePointChatOnBlur({
+      mode: saved.autoCloseOnBlur,
+      stage: this.#stage,
+      hasActiveRun: Boolean(this.#activeRun || this.#submitInFlight),
+      isRecording: this.#cardInteraction.recording,
+      hasDraft: this.#cardInteraction.hasDraft,
+      popoverOpen: this.#cardInteraction.popoverOpen,
+      manuallyPinned: this.#manuallyPinned,
+      screenshotHideInFlight: this.#screenshotHideInFlight,
+      nowMs: this.#now(),
+      shownAtMs: this.#cardShownAtMs,
+      graceMs: this.#blurDismissGraceMs,
+    });
+    if (shouldClose) {
+      this.cancelSession();
+    }
+  }
+
+  async #handleSetPinned(pinned: boolean): Promise<void> {
+    this.#cardPinned = pinned;
+    this.#manuallyPinned = pinned;
+    if (this.#cardWindow && !this.#cardWindow.isDestroyed()) {
+      applyPointChatAlwaysOnTop(
+        this.#cardWindow,
+        this.#platform,
+        pinned,
+        "floating",
+      );
+    }
+    const next = ch.mergePointChatSettingsPatch(this.#readSettings(), {
+      autoPin: pinned,
+    });
+    this.#ctx?.config.update({ pointChat: toPointChatConfig(next) });
+    this.#pushCardState();
+    this.#ctx?.bus.emit("point-chat.state-changed");
+  }
+
+  #handleSetInteractionState(patch: PointChatCardInteractionState): void {
+    if (patch.hasDraft !== undefined) {
+      this.#cardInteraction.hasDraft = patch.hasDraft;
+    }
+    if (patch.popoverOpen !== undefined) {
+      this.#cardInteraction.popoverOpen = patch.popoverOpen;
+    }
+    if (patch.recording !== undefined) {
+      this.#cardInteraction.recording = patch.recording;
+    }
+    if (patch.hovered !== undefined) {
+      this.#cardInteraction.hovered = patch.hovered;
+    }
+    if (patch.focused !== undefined) {
+      this.#cardInteraction.focused = patch.focused;
+    }
+    this.#syncCardOpacity();
+  }
+
+  async #writeClipboardText(text: string): Promise<void> {
+    if (this.#options.clipboard) {
+      await this.#options.clipboard.writeText(text);
+      return;
+    }
+    const electron = await import("electron");
+    await electron.clipboard?.writeText(text);
+  }
+
+  async #writeClipboardImage(
+    bytes: Buffer,
+    mediaType: "image/png" | "image/jpeg",
+  ): Promise<void> {
+    if (this.#options.clipboard) {
+      await this.#options.clipboard.writeImageBuffer(bytes, mediaType);
+      return;
+    }
+    const electron = await import("electron");
+    const copied = new Uint8Array(bytes.byteLength);
+    copied.set(bytes);
+    const blob = new Blob([copied], { type: mediaType });
+    await electron.clipboard?.write([
+      new electron.ClipboardItem({ [mediaType]: blob }),
+    ]);
+  }
+
+  async #handleRunLocalAction(input: {
+    readonly kind: "local_copy" | "local_note";
+  }): Promise<PointChatLocalActionResult> {
+    const capture = this.#capture;
+    if (!capture) {
+      return { ok: false, error: "Select a target on screen first." };
+    }
+    if (capture.isSecure || capture.privacyExclusionPolicy === "block_all") {
+      return {
+        ok: false,
+        error: "Protected content is blocked by local privacy guardrails.",
+      };
+    }
+
+    if (input.kind === "local_copy") {
+      const sanitizedText = (capture.selectedText || capture.text || "").trim();
+      if (sanitizedText) {
+        try {
+          await this.#writeClipboardText(sanitizedText);
+          return { ok: true, copiedKind: "text" };
+        } catch {
+          return { ok: false, error: "Could not copy captured text." };
+        }
+      }
+      if (
+        this.#pendingScreenshot &&
+        capture.privacyExclusionPolicy !== "no_screenshot"
+      ) {
+        try {
+          await this.#writeClipboardImage(
+            this.#pendingScreenshot.bytes,
+            this.#pendingScreenshot.mediaType,
+          );
+          return { ok: true, copiedKind: "image" };
+        } catch {
+          return { ok: false, error: "Could not copy captured screenshot." };
+        }
+      }
+      return {
+        ok: false,
+        error: "No text or screenshot is available to copy.",
+      };
+    }
+
+    // Zero-token local_note: reuse QuickNoteModule / Pocket Notes endpoint and
+    // never fake success when offline, unauthenticated, or failing.
+    const noteBody = formatPointChatCaptureForPocketNote(capture);
+    if (!noteBody) {
+      return {
+        ok: false,
+        error: "Protected or empty capture cannot be saved.",
+      };
+    }
+
+    try {
+      const quickNote = this.#ctx?.get<
+        Module & {
+          savePocketNote?: (
+            text: string,
+          ) => Promise<{ readonly ok: boolean; readonly message?: string }>;
+        }
+      >("QuickNote");
+      if (typeof quickNote?.savePocketNote === "function") {
+        const res = await quickNote.savePocketNote(noteBody);
+        return res.ok
+          ? { ok: true }
+          : { ok: false, error: res.message || "Could not save Pocket Note." };
+      }
+    } catch {
+      // QuickNote module may be absent in isolated tests; fall through to service.
+    }
+
+    if (!this.#service) {
+      return { ok: false, error: "Pocket Notes are unavailable." };
+    }
+    const saved = await this.#service.appendPocketNote(noteBody);
+    if (!saved.ok) {
+      return { ok: false, error: saved.error };
+    }
+    this.#ctx?.bus.emit("pocket-note.updated", {
+      tenantId: saved.tenantId,
+      date: saved.date,
+      ...(saved.updatedAt ? { updatedAt: saved.updatedAt } : {}),
+    });
+    return { ok: true };
+  }
+
+  #handleOpenSettings(): void {
+    ch.openPointChatSettingsInMainWindow({
+      ctx: this.#ctx,
+      openSettingsInMainWindow: this.#options.openSettingsInMainWindow,
     });
   }
 
@@ -963,15 +1398,20 @@ export class PointChatController implements Module, PointChatDesktopHost {
   }): Promise<void> {
     const gen = this.#sessionGen;
     if (patch.includeScreenshot !== undefined) {
+      const blockedByPolicy =
+        this.#capture?.isSecure === true ||
+        this.#capture?.privacyExclusionPolicy === "no_screenshot" ||
+        this.#capture?.privacyExclusionPolicy === "block_all";
       this.#includeScreenshot =
-        this.#selectedAgent()?.supportsVision === false
+        this.#selectedAgent()?.supportsVision === false || blockedByPolicy
           ? false
           : patch.includeScreenshot;
       if (
         this.#includeScreenshot &&
         !this.#pendingScreenshot &&
         this.#capture &&
-        !this.#capture.isSecure
+        !this.#capture.isSecure &&
+        !blockedByPolicy
       ) {
         await this.#captureScreenshotOnDemand(gen);
         if (this.#stopping || gen !== this.#sessionGen) return;
@@ -986,21 +1426,45 @@ export class PointChatController implements Module, PointChatDesktopHost {
   async #captureScreenshotOnDemand(gen: number): Promise<void> {
     const capture = this.#capture;
     if (!capture) return;
-    const outcome = await ch.captureScreenshotOnDemandForCard({
-      capture,
-      platform: this.#platform,
-      screenRecordingGranted: this.#probePermissions().screenRecordingGranted,
-      hideDelayMs: this.#captureHideDelayMs,
-      overlays: this.#overlays,
-      cardWindow: this.#cardWindow,
-      deps: this.#options.screenCropDeps,
-      nativeWindowTarget: ch.buildNativeWindowCaptureTarget({
-        captureWindow: this.#nativeBridge?.captureWindow,
-        windowId: this.#captureWindowMeta?.windowId,
-        pid: this.#captureWindowMeta?.pid,
-      }),
-      isAborted: () => this.#stopping || gen !== this.#sessionGen,
-    });
+    const restoreOpacity = this.#effectiveCardOpacity();
+    this.#screenshotHideInFlight = true;
+    let outcome: Awaited<
+      ReturnType<typeof ch.captureScreenshotOnDemandForCard>
+    >;
+    try {
+      outcome = await ch.captureScreenshotOnDemandForCard({
+        capture,
+        platform: this.#platform,
+        screenRecordingGranted: this.#probePermissions().screenRecordingGranted,
+        hideDelayMs: this.#captureHideDelayMs,
+        overlays: this.#overlays,
+        cardWindow: this.#cardWindow,
+        ...(this.#opacitySupported
+          ? { cardRestoreOpacity: restoreOpacity }
+          : {}),
+        deps: this.#options.screenCropDeps,
+        nativeWindowTarget: ch.buildNativeWindowCaptureTarget({
+          captureWindow: this.#nativeBridge?.captureWindow,
+          windowId: this.#captureWindowMeta?.windowId,
+          pid: this.#captureWindowMeta?.pid,
+        }),
+        isAborted: () => this.#stopping || gen !== this.#sessionGen,
+      });
+    } finally {
+      this.#screenshotHideInFlight = false;
+      this.#cardShownAtMs = this.#now();
+      this.#syncCardOpacity();
+    }
+    if (outcome.kind === "blocked_by_policy") {
+      this.#capture = {
+        ...capture,
+        screenshotUnavailableReason:
+          capture.privacyExclusionPolicy === "no_screenshot"
+            ? "privacy_exclusion"
+            : "secure_field",
+      };
+      return;
+    }
     if (outcome.kind === "permission_denied") {
       this.#capture = {
         ...capture,
@@ -1029,6 +1493,8 @@ export class PointChatController implements Module, PointChatDesktopHost {
 
   async #handleSubmit(input: {
     prompt: string;
+    targetAgentActorId?: string;
+    reasoningEffort?: PointChatReasoningEffort;
   }): Promise<{ readonly ok: boolean; readonly error?: string }> {
     const prompt = input.prompt.trim();
     if (!prompt) return { ok: false, error: "Enter a question first." };
@@ -1044,7 +1510,14 @@ export class PointChatController implements Module, PointChatDesktopHost {
 
     const gen = this.#sessionGen;
     const submitSeq = ++this.#submitSeq;
-    const selected = this.#selectedAgent();
+    const effectiveActorId =
+      input.targetAgentActorId && input.targetAgentActorId.trim()
+        ? input.targetAgentActorId.trim()
+        : this.#selectedAgentActorId;
+    const selected = ch.resolveSelectedAgentOption(
+      this.#agents,
+      effectiveActorId,
+    );
     if (this.#isAirgapEnabled() && (!selected || selected.blockedByAirgap)) {
       const msg =
         "Air-Gapped Mode blocks cloud agents. Select a local model agent instead.";
@@ -1053,6 +1526,17 @@ export class PointChatController implements Module, PointChatDesktopHost {
       return { ok: false, error: msg };
     }
 
+    if (input.targetAgentActorId && input.targetAgentActorId.trim()) {
+      this.#selectedAgentActorId = effectiveActorId;
+      if (selected?.supportsVision === false) {
+        this.#includeScreenshot = false;
+      }
+    }
+
+    const saved = this.#readSettings();
+    const effectiveReasoningEffort =
+      input.reasoningEffort ?? saved.reasoningEffort;
+
     this.#submitInFlight = true;
     const isStaleSubmit = (): boolean =>
       this.#stopping ||
@@ -1060,9 +1544,8 @@ export class PointChatController implements Module, PointChatDesktopHost {
       submitSeq !== this.#submitSeq;
 
     try {
-      const canonicalSelectedId = this.#resolveCanonicalActorId(
-        this.#selectedAgentActorId,
-      );
+      const canonicalSelectedId =
+        this.#resolveCanonicalActorId(effectiveActorId);
       if (
         this.#sideChatId &&
         this.#sideChatAgentActorId !== null &&
@@ -1106,11 +1589,16 @@ export class PointChatController implements Module, PointChatDesktopHost {
         this.#activeRun = null;
         if (wasComposer) {
           this.#stage = "composer";
-          this.#applyCardMorph(
-            "composer",
-            POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT,
-            POINT_CHAT_CARD_COMPACT_WIDTH,
-          );
+          this.#withSuppressedResizePersist(() => {
+            this.#configureCardWindowResizability("composer");
+            this.#applyCardMorph(
+              "composer",
+              saved.compactMode
+                ? POINT_CHAT_CARD_COMPACT_BAR_DEFAULT_HEIGHT
+                : POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT,
+              POINT_CHAT_CARD_COMPACT_WIDTH,
+            );
+          });
         }
         this.#error = { code, message };
         this.#pushCardState();
@@ -1146,9 +1634,10 @@ export class PointChatController implements Module, PointChatDesktopHost {
           );
         }
         const res = await this.#service.startSideChatTurn({
-          actorId: this.#selectedAgentActorId,
+          actorId: effectiveActorId,
           prompt,
           envelope,
+          reasoningEffort: effectiveReasoningEffort,
           ...(attachment ? { attachment } : {}),
           ...(captureSnapshot
             ? { title: `${captureSnapshot.appName}: ${captureSnapshot.label}` }
@@ -1328,40 +1817,62 @@ export class PointChatController implements Module, PointChatDesktopHost {
       this.#openPickingOverlays();
       return;
     }
-    ch.reconcileActiveCardDisplays({
-      platform: this.#platform,
-      stage: this.#stage,
-      overlays: this.#overlays,
-      cardWindow: this.#cardWindow,
-      capture: this.#capture,
-      placement: this.#cardAnchorPlacement,
-      onWorkAreaUpdated: (workArea) => {
-        this.#cardWorkArea = workArea;
-      },
+    this.#withSuppressedResizePersist(() => {
+      ch.reconcileActiveCardDisplays({
+        platform: this.#platform,
+        stage: this.#stage,
+        overlays: this.#overlays,
+        cardWindow: this.#cardWindow,
+        capture: this.#capture,
+        placement: this.#cardAnchorPlacement,
+        onWorkAreaUpdated: (workArea) => {
+          this.#cardWorkArea = workArea;
+          if (this.#stage === "chat") {
+            this.#configureCardWindowResizability("chat");
+          }
+        },
+      });
     });
   }
 
   #morphCardToExpanded(): void {
-    this.#applyCardMorph(
-      "chat",
-      POINT_CHAT_CARD_EXPANDED_DEFAULT_HEIGHT,
-      POINT_CHAT_CARD_EXPANDED_WIDTH,
-    );
+    const saved = this.#readSettings();
+    const remembered =
+      saved.rememberWindowSize && saved.cardSize
+        ? clampResizableChatCardSize(saved.cardSize, this.#cardWorkArea)
+        : undefined;
+    this.#withSuppressedResizePersist(() => {
+      this.#configureCardWindowResizability("chat");
+      this.#applyCardMorph(
+        "chat",
+        remembered?.height ?? POINT_CHAT_CARD_EXPANDED_DEFAULT_HEIGHT,
+        remembered?.width ?? POINT_CHAT_CARD_EXPANDED_WIDTH,
+        Boolean(remembered),
+      );
+    });
   }
 
   #applyCardMorph(
     stage: "composer" | "chat",
     targetHeight: number,
     targetWidth?: number,
+    allowUserResize = false,
   ): void {
-    ch.applyMorphBoundsToWindow({
-      win: this.#cardWindow,
-      platform: this.#platform,
-      placement: this.#cardAnchorPlacement,
-      workArea: this.#cardWorkArea,
-      stage,
-      targetHeight,
-      ...(targetWidth !== undefined ? { targetWidth } : {}),
+    const saved = this.#readSettings();
+    this.#withSuppressedResizePersist(() => {
+      ch.applyMorphBoundsToWindow({
+        win: this.#cardWindow,
+        platform: this.#platform,
+        placement: this.#cardAnchorPlacement,
+        workArea: this.#cardWorkArea,
+        stage,
+        targetHeight,
+        ...(targetWidth !== undefined ? { targetWidth } : {}),
+        ...(allowUserResize ? { allowUserResize: true } : {}),
+        ...(stage === "composer" && saved.compactMode
+          ? { compactMode: true }
+          : {}),
+      });
     });
   }
 
