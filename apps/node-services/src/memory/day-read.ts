@@ -31,7 +31,8 @@ import { memoryDatabase } from "./database.js";
 import { memoryContextWindow, runMemoryModelChain } from "./llm.js";
 import { promptRoot } from "./paths.js";
 import type { MemoryUpdateOutput } from "./types.js";
-import { writeMemoryLog } from "./run-telemetry.js";
+import { memoryLogger, writeMemoryLog } from "./run-telemetry.js";
+import { sanitizeStructuredOutput } from "../structured-output-sanitize.js";
 import {
   applyUserMemoryEdits,
   emptyUserMemory,
@@ -122,8 +123,43 @@ export async function runDayRead(
   } = {};
   const environment: AgentEnvironment = {
     runTool: async (name) => ({ ok: false, content: `Unknown tool ${name}` }),
-    propose: async (object, _target, payload): Promise<AgentObservation> => {
+    propose: async (object, _target, rawPayload): Promise<AgentObservation> => {
       try {
+        const sanitized = sanitizeStructuredOutput(rawPayload, {
+          shouldSanitize: ({ fieldPath, parent }) => {
+            if (object === "memory.md") {
+              if (fieldPath === "change_note") return true;
+              return (
+                /^edits\[\d+\]\.text$/u.test(fieldPath) &&
+                (parent?.op === "add" || parent?.op === "replace")
+              );
+            }
+            if (object === "daily") {
+              return (
+                fieldPath === "title" ||
+                fieldPath === "description" ||
+                /^daily_work\[\d+\]\.(?:topic|text)$/u.test(fieldPath) ||
+                /^(?:resolved_items|unresolved_items|changes_compared_to_yesterday|pattern)\[\d+\]$/u.test(
+                  fieldPath,
+                ) ||
+                /^tomorrow_focus\[\d+\]\.text$/u.test(fieldPath)
+              );
+            }
+            return false;
+          },
+        });
+        if (sanitized.strippedCount > 0) {
+          memoryLogger().log("warn", "memory.tool_call_leak_sanitized", {
+            memory_subject_key: options.subject.memorySubjectKey,
+            schemaName: `day_read:${object}`,
+            strippedCount: sanitized.strippedCount,
+            removedBytes: sanitized.removedBytes,
+            affectedFields: sanitized.affectedFields,
+            matchedTags: sanitized.matchedTags,
+            matchedTagCounts: sanitized.matchedTagCounts,
+          });
+        }
+        const payload = sanitized.value;
         if (object === "memory.md") {
           const edits = payload.edits as UserMemoryEdit[];
           const stage = (skipInvalid: boolean) => {

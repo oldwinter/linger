@@ -65,7 +65,9 @@ export function applyMemoryEdits(memory: string, edits: unknown): string {
   const head = memory ? preamble : [];
   let current: Section[] = sections;
   const touched = new Set<string>();
-  for (const edit of edits as unknown[]) {
+  const problems: string[] = [];
+  for (let index = 0; index < edits.length; index += 1) {
+    const edit = (edits as unknown[])[index];
     const {
       op,
       heading: raw,
@@ -75,38 +77,51 @@ export function applyMemoryEdits(memory: string, edits: unknown): string {
       !(MEMORY_EDIT_OPS as readonly unknown[]).includes(op) ||
       typeof raw !== "string" ||
       typeof content !== "string"
-    )
-      throw new InvalidMemoryOutputError("Invalid memory edit");
+    ) {
+      problems.push(
+        `edits[${index}]: Invalid memory edit (op must be one of ${MEMORY_EDIT_OPS.join("/")}, heading and content must be strings)`,
+      );
+      continue;
+    }
     const heading = raw
       .trim()
       .replace(/^#+\s*/u, "")
       .trim();
-    if (!heading || heading.includes("\n"))
-      throw new InvalidMemoryOutputError(
-        `Invalid memory section heading: ${raw}`,
+    if (!heading || heading.includes("\n")) {
+      problems.push(`edits[${index}]: Invalid memory section heading: ${raw}`);
+      continue;
+    }
+    if (touched.has(heading)) {
+      problems.push(
+        `edits[${index}]: Memory section edited twice: "${heading}" — combine all changes for "${heading}" into a single edit object`,
       );
-    if (touched.has(heading))
-      throw new InvalidMemoryOutputError(
-        `Memory section edited twice: ${heading}`,
-      );
+      continue;
+    }
     touched.add(heading);
     const exists = current.some((section) => section.heading === heading);
     if (op !== "delete") {
       const parsedContent = parse(content);
-      if (parsedContent.sections.length)
-        throw new InvalidMemoryOutputError(
-          `Memory section content starts another section: ${heading}`,
+      if (parsedContent.sections.length) {
+        const nested = parsedContent.sections[0]!.heading;
+        problems.push(
+          `edits[${index}]: Memory section content starts another section: "${heading}" (found nested "## ${nested}") — remove "## " lines from content (use "### " or bullets, or move "${nested}" into its own edit)`,
         );
-      if (op !== "forget" && parsedContent.unclosedFence)
-        throw new InvalidMemoryOutputError(
-          `Memory section content has an unclosed fenced code block: ${heading}`,
+        continue;
+      }
+      if (op !== "forget" && parsedContent.unclosedFence) {
+        problems.push(
+          `edits[${index}]: Memory section content has an unclosed fenced code block: "${heading}" — close every opening code fence inside content`,
         );
+        continue;
+      }
     }
     if (op === "add") {
-      if (exists)
-        throw new InvalidMemoryOutputError(
-          `Memory section already exists: ${heading}`,
+      if (exists) {
+        problems.push(
+          `edits[${index}]: Memory section already exists: "${heading}" — change op from "add" to "replace" (keeping all existing durable lines you want to retain) or choose a new heading not in memory_sections`,
         );
+        continue;
+      }
       // A blank line separates the new section from text that has none.
       const last = (current.at(-1)?.lines ?? head).at(-1);
       const lines = sectionLines(heading, content);
@@ -114,18 +129,22 @@ export function applyMemoryEdits(memory: string, edits: unknown): string {
       continue;
     }
     if (op === "forget") {
-      if (!exists)
-        throw new InvalidMemoryOutputError(
-          `Memory section not found: ${heading}`,
+      if (!exists) {
+        problems.push(
+          `edits[${index}]: Memory section not found: "${heading}" — use an exact existing heading from memory_sections`,
         );
+        continue;
+      }
       const targets = content
         .split("\n")
         .map((line) => line.trim())
         .filter(Boolean);
-      if (targets.length === 0)
-        throw new InvalidMemoryOutputError(
-          `Memory forget edit requires target lines or '*': ${heading}`,
+      if (targets.length === 0) {
+        problems.push(
+          `edits[${index}]: Memory forget edit requires target lines or '*': "${heading}"`,
         );
+        continue;
+      }
       if (targets.length === 1 && targets[0] === "*") {
         current = current.filter((section) => section.heading !== heading);
         continue;
@@ -154,10 +173,12 @@ export function applyMemoryEdits(memory: string, edits: unknown): string {
       });
       continue;
     }
-    if (!exists)
-      throw new InvalidMemoryOutputError(
-        `Memory section not found: ${heading}`,
+    if (!exists) {
+      problems.push(
+        `edits[${index}]: Memory section not found: "${heading}" — use op "add" for a new section, or use an exact existing heading from memory_sections`,
       );
+      continue;
+    }
     let replaced = false;
     current = current.flatMap((section) => {
       if (section.heading !== heading) return [section];
@@ -165,6 +186,9 @@ export function applyMemoryEdits(memory: string, edits: unknown): string {
       replaced = true;
       return [{ heading, lines: sectionLines(heading, content) }];
     });
+  }
+  if (problems.length > 0) {
+    throw new InvalidMemoryOutputError(problems.slice(0, 5).join("; "));
   }
   // Untouched text, including a missing final newline, stays byte for byte.
   return [...head, ...current.flatMap((section) => section.lines)].join("\n");

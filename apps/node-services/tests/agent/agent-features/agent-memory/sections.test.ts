@@ -160,4 +160,25 @@ describe("Agent memory section edits", () => {
       1,
     );
   });
+
+  it("reports actionable per-edit feedback including multiple issues in one error", () => {
+    let error: unknown;
+    try {
+      applyMemoryEdits(memory, [
+        { op: "add", heading: "Tooling", content: "- extra" },
+        {
+          op: "replace",
+          heading: "Releases",
+          content: "- ok\n## Nested Heading\n- bad",
+        },
+      ]);
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(InvalidMemoryOutputError);
+    const message = (error as Error).message;
+    expect(message).toContain('Memory section already exists: "Tooling"');
+    expect(message).toContain('change op from "add" to "replace"');
+    expect(message).toContain('found nested "## Nested Heading"');
+  });
 });

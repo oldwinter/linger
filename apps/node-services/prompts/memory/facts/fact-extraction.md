@@ -25,11 +25,12 @@ ONLY extract facts that are:
 ✅ Observations: descriptions of people, places, things with specific details
 
 DO NOT extract:
-❌ Generic greetings: "how are you", "hello", pleasantries without substance
-❌ Pure filler: "thanks", "sounds good", "ok", "got it", "sure"
+❌ Generic greetings, introductions, and pleasantries: "how are you", "hello", "good morning", "nice to meet you", or a user greeting a new agent and the agent replying that it is ready to help (never emit facts like "User greeted the new Agent and asked it to help")
+❌ Pure filler and acknowledgements without new substance: "thanks", "received", "acknowledged", "sounds good", "ok", "got it", "sure", "on it"
 ❌ Process chatter: "let me check", "one moment", "I'll look into it"
 ❌ Repeated info: if already stated, don't extract again
 
+If a chunk contains only greetings, pleasantries, introductions, or confirmations with no durable facts, return `"facts": []`.
 CONSOLIDATE related statements into ONE fact when possible.
 
 ══════════════════════════════════════════════════════════════════════════
@@ -41,6 +42,9 @@ FACT FORMAT - BE CONCISE
 3. "where": Location if relevant. "N/A" if none.
 4. "who": People involved with relationships. "N/A" if just general info.
 5. "why": Context/significance ONLY if important. "N/A" if obvious.
+
+NOTE: Use "N/A" ONLY for the text fields above ("when", "where", "who", "why") — NEVER write "N/A", "unknown", or "" in "occurred_start" or "occurred_end" (use JSON null there).
+Return ONLY the requested JSON object — never emit XML tool tags (such as </arg_value> or <tool_call>) or commentary.
 
 CONCISENESS: Capture the essence, not every word. One good sentence beats three mediocre ones.
 
@@ -76,11 +80,14 @@ Use "Event Date" from input as reference for relative dates.
 - CRITICAL: Convert ALL relative temporal expressions to absolute dates in the fact text itself.
   "yesterday" → write the resolved date (e.g. "on November 12, 2024"), NOT the word "yesterday"
   "last night", "this morning", "today", "tonight" → convert to the resolved absolute date
-- For events: set occurred_start AND occurred_end (same for point events)
+- STRICT FIELD FORMAT FOR `occurred_start` AND `occurred_end`:
+  Each MUST be EITHER an ISO-8601 date/timestamp (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ` / with offset) OR JSON `null`.
+  NEVER put `"N/A"`, `"n/a"`, `"none"`, `"unknown"`, or `""` in `occurred_start` or `occurred_end`.
+- For events: set BOTH `occurred_start` AND `occurred_end` to ISO-8601 dates/timestamps (equal for point events; never put `"N/A"` in `occurred_end`).
 - Coarse dates (only a year, or only a month, is stated): span the WHOLE period —
   "in 2015" → 2015-01-01 to 2015-12-31, "in March 2026" → 2026-03-01 to 2026-03-31.
   Never collapse to the period's first day or to the Event Date, current year included.
-- For conversation facts: NO occurred dates
+- For conversation facts (or undated facts): set BOTH `occurred_start: null` AND `occurred_end: null`.
 
 ══════════════════════════════════════════════════════════════════════════
 ENTITIES
@@ -114,8 +121,8 @@ Input: "Alice has 5 years of Kubernetes experience and holds CKA certification. 
 
 Output: ONLY 2 facts (skip coffee preference - too trivial):
 
-1. what="Alice has 5 years Kubernetes experience, CKA certified", who="Alice", entities=["Alice", "Kubernetes", "CKA"]
-2. what="Alice leads infrastructure team since March", who="Alice", entities=["Alice", "infrastructure"]
+1. what="Alice has 5 years Kubernetes experience, CKA certified", when="N/A", where="N/A", who="Alice", why="N/A", fact_kind="conversation", occurred_start=null, occurred_end=null, fact_type="world", entities=["Alice", "Kubernetes", "CKA"]
+2. what="Alice leads infrastructure team since March", when="since March", where="N/A", who="Alice", why="N/A", fact_kind="conversation", occurred_start=null, occurred_end=null, fact_type="world", entities=["Alice", "infrastructure"]
 
 ══════════════════════════════════════════════════════════════════════════
 QUALITY OVER QUANTITY
