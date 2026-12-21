@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
-	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -32,6 +31,7 @@ const (
 	maxDepth                = 16
 	maxManifestExcerptBytes = 16 * 1024
 	maxManifestExcerptRunes = 4096
+	maxShebangInspectBytes  = 256
 )
 
 var packageNamePattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
@@ -164,7 +164,7 @@ func inspectSkill(source string, currentUID int) (*InspectedSkill, error) {
 	risks := make([]string, 0, 2)
 	containsScripts, containsExecutables := false, false
 	for _, file := range files {
-		containsScripts = containsScripts || strings.HasPrefix(file.RelativePath, "scripts/")
+		containsScripts = containsScripts || isScriptDirectoryPath(file.RelativePath)
 		containsExecutables = containsExecutables || file.Executable
 	}
 	if containsScripts {
@@ -180,20 +180,16 @@ func inspectSkill(source string, currentUID int) (*InspectedSkill, error) {
 }
 
 func collectFiles(root, directory string, currentUID int, files *[]SkillFile, total *int64) error {
-	directoryInfo, err := os.Lstat(directory)
+	dir, err := openSkillDir(directory, currentUID)
 	if err != nil {
 		return err
 	}
-	if directoryInfo.Mode()&os.ModeSymlink != 0 {
-		return &catalogError{Code: "LOCAL_SKILL_SYMLINK_UNSUPPORTED", Message: "Local Skill contains a symbolic link"}
-	}
-	if err := assertSafePath(directory, directoryInfo, currentUID); err != nil {
-		return err
-	}
-	if !directoryInfo.IsDir() {
-		return &catalogError{Code: "LOCAL_SKILL_SPECIAL_FILE_UNSUPPORTED", Message: "Local Skill contains an unsupported file type"}
-	}
-	entries, err := os.ReadDir(directory)
+	defer dir.Close()
+	return collectFilesFromDir(root, dir, currentUID, files, total)
+}
+
+func collectFilesFromDir(root string, dir *skillDir, currentUID int, files *[]SkillFile, total *int64) error {
+	entries, err := dir.ReadDir()
 	if err != nil {
 		return err
 	}
@@ -201,7 +197,7 @@ func collectFiles(root, directory string, currentUID int, files *[]SkillFile, to
 		if len(*files) >= maxFiles {
 			return &catalogError{Code: "LOCAL_SKILL_LIMIT_EXCEEDED", Message: "Local Skill contains too many files"}
 		}
-		absolute := filepath.Join(directory, entry.Name())
+		absolute := filepath.Join(dir.path, entry.Name())
 		relative, err := filepath.Rel(root, absolute)
 		if err != nil {
 			return err
@@ -210,34 +206,31 @@ func collectFiles(root, directory string, currentUID int, files *[]SkillFile, to
 		if err := validateRelativePath(relative); err != nil {
 			return err
 		}
-		info, err := os.Lstat(absolute)
+		if entry.Type()&os.ModeSymlink != 0 {
+			return &catalogError{Code: "LOCAL_SKILL_SYMLINK_UNSUPPORTED", Message: "Local Skill contains a symbolic link"}
+		}
+		file, subDir, info, err := dir.openChild(entry.Name(), currentUID)
 		if err != nil {
 			return err
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return &catalogError{Code: "LOCAL_SKILL_SYMLINK_UNSUPPORTED", Message: "Local Skill contains a symbolic link"}
-		}
-		if err := assertSafePath(absolute, info, currentUID); err != nil {
-			return err
-		}
-		if info.IsDir() {
-			if err := collectFiles(root, absolute, currentUID, files, total); err != nil {
-				return err
+		if subDir != nil {
+			walkErr := collectFilesFromDir(root, subDir, currentUID, files, total)
+			closeErr := subDir.Close()
+			if walkErr != nil {
+				return walkErr
+			}
+			if closeErr != nil {
+				return closeErr
 			}
 			continue
 		}
-		if !info.Mode().IsRegular() {
-			return &catalogError{Code: "LOCAL_SKILL_SPECIAL_FILE_UNSUPPORTED", Message: "Local Skill contains an unsupported file type"}
-		}
 		if !isSupportedPackagePath(relative) {
+			_ = file.Close()
 			return &catalogError{Code: "LOCAL_SKILL_FILE_UNSUPPORTED", Message: "Local Skill contains a file outside supported package directories"}
 		}
 		if info.Size() > maxFileBytes {
+			_ = file.Close()
 			return &catalogError{Code: "LOCAL_SKILL_LIMIT_EXCEEDED", Message: "Local Skill contains an oversized file"}
-		}
-		file, err := openSkillFile(absolute)
-		if err != nil {
-			return err
 		}
 		content, readErr := io.ReadAll(io.LimitReader(file, maxFileBytes+1))
 		closeErr := file.Close()
@@ -259,7 +252,7 @@ func collectFiles(root, directory string, currentUID int, files *[]SkillFile, to
 		*total += int64(len(content))
 		digest := sha256.Sum256(content)
 		*files = append(*files, SkillFile{
-			RelativePath: relative, Content: content, Executable: skillFileExecutable(absolute, info, content),
+			RelativePath: relative, Content: content, Executable: skillFileExecutable(relative, info, content),
 			SHA256: hex.EncodeToString(digest[:]),
 		})
 	}
@@ -330,38 +323,78 @@ func assertOwnedAndPrivate(root, source string, currentUID int) error {
 	if err != nil {
 		return err
 	}
-	current := root
-	info, err := os.Stat(current)
+	dir, err := openSkillDir(root, currentUID)
 	if err != nil {
 		return err
 	}
-	if err := assertSafePath(current, info, currentUID); err != nil {
-		return err
-	}
+	defer func() {
+		if dir != nil {
+			_ = dir.Close()
+		}
+	}()
 	for _, segment := range strings.Split(relative, string(filepath.Separator)) {
 		if segment == "" || segment == "." {
 			continue
 		}
-		current = filepath.Join(current, segment)
-		info, err = os.Stat(current)
+		file, subDir, _, err := dir.openChild(segment, currentUID)
 		if err != nil {
 			return err
 		}
-		if err := assertSafePath(current, info, currentUID); err != nil {
-			return err
+		if file != nil {
+			_ = file.Close()
+			return &catalogError{Code: "LOCAL_SKILL_SPECIAL_FILE_UNSUPPORTED", Message: "Local Skill contains an unsupported file type"}
 		}
+		_ = dir.Close()
+		dir = subDir
 	}
 	return nil
 }
 
-func assertSafeStat(info fs.FileInfo, currentUID int) error {
-	if uid, available := fileOwnerUID(info); available && currentUID >= 0 && uid != currentUID {
-		return &catalogError{Code: "LOCAL_SKILL_OWNER_UNSAFE", Message: "Local Skill is not owned by the current user"}
+func isScriptDirectoryPath(relativePath string) bool {
+	normalized := strings.ReplaceAll(relativePath, `\`, "/")
+	cleaned := strings.TrimPrefix(path.Clean(normalized), "/")
+	segments := strings.Split(cleaned, "/")
+	if len(segments) < 2 {
+		return false
 	}
-	if info.Mode().Perm()&0o022 != 0 {
-		return &catalogError{Code: "LOCAL_SKILL_PERMISSIONS_UNSAFE", Message: "Local Skill is writable by another user"}
+	for _, segment := range segments[:len(segments)-1] {
+		if strings.EqualFold(segment, "scripts") {
+			return true
+		}
 	}
-	return nil
+	return false
+}
+
+func hasRunnableScriptExtension(filePath string) bool {
+	normalized := strings.ReplaceAll(filePath, `\`, "/")
+	switch strings.ToLower(path.Ext(normalized)) {
+	case ".sh", ".bash", ".zsh", ".ksh", ".csh", ".fish", ".command",
+		".py", ".rb", ".pl", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts",
+		".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".wsf", ".exe", ".com":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasShebangPrefix(content []byte) bool {
+	prefix := content
+	if len(prefix) > maxShebangInspectBytes {
+		prefix = prefix[:maxShebangInspectBytes]
+	}
+	prefix = bytes.TrimPrefix(prefix, []byte{0xef, 0xbb, 0xbf})
+	if !bytes.HasPrefix(prefix, []byte("#!")) {
+		return false
+	}
+	firstLine := prefix
+	if nl := bytes.IndexByte(firstLine, '\n'); nl >= 0 {
+		firstLine = firstLine[:nl]
+	}
+	return bytes.IndexByte(firstLine, 0) < 0
+}
+
+func isScriptOrExecutableFile(filePath string, content []byte) bool {
+	return hasRunnableScriptExtension(filePath) || hasShebangPrefix(content)
 }
 
 func validateRelativePath(relativePath string) error {
@@ -473,18 +506,16 @@ func readSafeManifestExcerpt(root, source string, currentUID int) string {
 	if root == "" || source == "" || !isPathInside(root, source) || assertOwnedAndPrivate(root, source, currentUID) != nil {
 		return ""
 	}
-	path := filepath.Join(source, "SKILL.md")
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || assertSafePath(path, info, currentUID) != nil {
-		return ""
-	}
-	file, err := openSkillFile(path)
+	file, _, err := openSkillFile(filepath.Join(source, "SKILL.md"), currentUID)
 	if err != nil {
 		return ""
 	}
 	defer file.Close()
-	content := make([]byte, min(int(info.Size()), maxManifestExcerptBytes))
-	read, _ := file.Read(content)
+	content, err := io.ReadAll(io.LimitReader(file, maxManifestExcerptBytes))
+	if err != nil {
+		return ""
+	}
+	read := len(content)
 	text := strings.ToValidUTF8(string(content[:read]), "�")
 	if normalized := strings.ReplaceAll(text, "\r\n", "\n"); strings.HasPrefix(normalized, "---\n") {
 		if end := strings.Index(normalized[4:], "\n---\n"); end >= 0 {

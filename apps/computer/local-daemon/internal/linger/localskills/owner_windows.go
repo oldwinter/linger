@@ -3,7 +3,6 @@
 package localskills
 
 import (
-	"bytes"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -12,7 +11,10 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
 
-func fileOwnerUID(fs.FileInfo) (int, bool) { return 0, false }
+type skillDir struct {
+	path string
+}
+
 func assertSafePath(path string, info fs.FileInfo, _ int) error {
 	kind := "file"
 	if info.IsDir() {
@@ -24,11 +26,72 @@ func assertSafePath(path string, info fs.FileInfo, _ int) error {
 	return nil
 }
 
-func openSkillFile(path string) (*os.File, error) { return privatefs.OpenRead(path, false) }
-func skillFileExecutable(path string, _ fs.FileInfo, content []byte) bool {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".exe", ".com", ".bat", ".cmd", ".ps1":
-		return true
+func openSkillDir(path string, currentUID int) (*skillDir, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
 	}
-	return bytes.HasPrefix(content, []byte("#!"))
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, &catalogError{Code: "LOCAL_SKILL_SYMLINK_UNSUPPORTED", Message: "Local Skill contains a symbolic link"}
+	}
+	if err := assertSafePath(path, info, currentUID); err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, &catalogError{Code: "LOCAL_SKILL_SPECIAL_FILE_UNSUPPORTED", Message: "Local Skill contains an unsupported file type"}
+	}
+	return &skillDir{path: path}, nil
+}
+
+func (d *skillDir) Close() error { return nil }
+
+func (d *skillDir) ReadDir() ([]os.DirEntry, error) { return os.ReadDir(d.path) }
+
+func (d *skillDir) openChild(name string, currentUID int) (*os.File, *skillDir, fs.FileInfo, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0) {
+		return nil, nil, nil, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
+	}
+	childPath := filepath.Join(d.path, name)
+	info, err := os.Lstat(childPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, nil, &catalogError{Code: "LOCAL_SKILL_SYMLINK_UNSUPPORTED", Message: "Local Skill contains a symbolic link"}
+	}
+	if err := assertSafePath(childPath, info, currentUID); err != nil {
+		return nil, nil, nil, err
+	}
+	if info.IsDir() {
+		return nil, &skillDir{path: childPath}, info, nil
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, nil, &catalogError{Code: "LOCAL_SKILL_SPECIAL_FILE_UNSUPPORTED", Message: "Local Skill contains an unsupported file type"}
+	}
+	file, openedInfo, err := openSkillFile(childPath, currentUID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return file, nil, openedInfo, nil
+}
+
+func openSkillFile(path string, _ int) (*os.File, fs.FileInfo, error) {
+	file, err := privatefs.OpenRead(path, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, nil, &catalogError{Code: "LOCAL_SKILL_SPECIAL_FILE_UNSUPPORTED", Message: "Local Skill contains an unsupported file type"}
+	}
+	return file, info, nil
+}
+
+func skillFileExecutable(filePath string, _ fs.FileInfo, content []byte) bool {
+	return isScriptOrExecutableFile(filePath, content)
 }
