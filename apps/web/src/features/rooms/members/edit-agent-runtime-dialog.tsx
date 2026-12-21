@@ -46,6 +46,7 @@ import {
 } from "@/features/local-models/local-gateway-queries";
 import { localModelsQueryOptions } from "@/features/local-models/local-models-queries";
 import { magpieGatewayMessages } from "@/features/local-models/magpie-gateway.messages";
+import { AssistantFileLocationRow } from "@/features/storage-manager-lingerx/assistant-file-location-row";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubAgentReasoningEffort,
@@ -508,6 +509,11 @@ export function EditAgentRuntimeDialog({
             onChange={selection.selectReasoningEffort}
             savedUnavailableEffort={selection.savedUnavailableEffort}
             value={selection.reasoningEffort}
+          />
+          <AssistantFileLocationRow
+            agentId={registration.actor.id}
+            displayName={registration.actor.display_name}
+            tenantId={tenantId}
           />
           {showMagpieAttribution ? (
             <div

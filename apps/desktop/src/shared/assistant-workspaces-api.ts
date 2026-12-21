@@ -1,0 +1,147 @@
+export const ASSISTANT_WORKSPACES_IPC = {
+  assistantWorkspacesGetSummary: "assistant-workspaces.get-summary",
+  assistantWorkspacesPickAndSetDefaultRoot:
+    "assistant-workspaces.pick-and-set-default-root",
+  assistantWorkspacesResetDefaultRoot:
+    "assistant-workspaces.reset-default-root",
+  assistantWorkspacesPickAndSetOverride:
+    "assistant-workspaces.pick-and-set-override",
+  assistantWorkspacesClearOverride: "assistant-workspaces.clear-override",
+  assistantWorkspacesOpenFolder: "assistant-workspaces.open-folder",
+  assistantWorkspacesMigrateLegacy: "assistant-workspaces.migrate-legacy",
+} as const;
+
+export const ALLOWED_ASSISTANT_WORKSPACE_OPEN_TARGETS = [
+  "default_root",
+  "assistant_current",
+  "assistant_legacy",
+] as const;
+
+export type AllowedAssistantWorkspaceOpenTarget =
+  (typeof ALLOWED_ASSISTANT_WORKSPACE_OPEN_TARGETS)[number];
+
+export interface DesktopAssistantWorkspaceLegacyInfo {
+  readonly hasLegacyOutputs: boolean;
+  readonly bytes: number;
+  readonly fileCount: number;
+  readonly incomplete: boolean;
+  readonly legacyPath?: string;
+  readonly lastMigratedAtMs?: number;
+  readonly lastMigratedTo?: string;
+}
+
+export interface DesktopAssistantWorkspaceItem {
+  readonly agentId: string;
+  readonly displayName?: string;
+  readonly folderName: string;
+  readonly effectivePath: string;
+  readonly isCustomOverride: boolean;
+  readonly customPath?: string;
+  readonly exists: boolean;
+  readonly bytes: number;
+  readonly entryCount: number;
+  readonly incomplete: boolean;
+  readonly lastActiveAtMs?: number;
+  readonly activeTask: boolean;
+  readonly legacy: DesktopAssistantWorkspaceLegacyInfo;
+}
+
+export interface DesktopAssistantWorkspacesSummary {
+  readonly scannedAtMs: number;
+  readonly instanceId: string;
+  readonly daemonStatus: "online" | "offline";
+  readonly daemonError?: string;
+  readonly defaultRoot: string;
+  readonly effectiveDefaultRoot: string;
+  readonly isCustomDefaultRoot: boolean;
+  readonly incomplete: boolean;
+  readonly assistants: readonly DesktopAssistantWorkspaceItem[];
+}
+
+export interface DesktopAssistantWorkspacesGetSummaryRequest {
+  readonly forceRefresh?: boolean;
+}
+
+export interface DesktopAssistantWorkspacePickOverrideRequest {
+  readonly agentId: string;
+  readonly displayName?: string;
+}
+
+export interface DesktopAssistantWorkspaceClearOverrideRequest {
+  readonly agentId: string;
+}
+
+export interface DesktopAssistantWorkspaceActionResult {
+  readonly ok: boolean;
+  readonly canceled?: boolean;
+  readonly code?:
+    | "CANCELLED"
+    | "INVALID_AGENT_ID"
+    | "UNSAFE_PATH"
+    | "DAEMON_OFFLINE"
+    | "FAILED";
+  readonly message?: string;
+  readonly summary?: DesktopAssistantWorkspacesSummary;
+}
+
+export interface DesktopAssistantWorkspaceOpenFolderRequest {
+  readonly target: AllowedAssistantWorkspaceOpenTarget;
+  readonly agentId?: string;
+  readonly displayName?: string;
+}
+
+export interface DesktopAssistantWorkspaceOpenFolderResult {
+  readonly ok: boolean;
+  readonly code?:
+    | "INVALID_TARGET"
+    | "INVALID_AGENT_ID"
+    | "NOT_FOUND"
+    | "SYMLINK_BLOCKED"
+    | "UNSAFE_PATH"
+    | "OPEN_FAILED";
+  readonly path?: string;
+  readonly message?: string;
+}
+
+export interface DesktopAssistantWorkspaceMigrateRequest {
+  readonly agentId: string;
+  readonly displayName?: string;
+}
+
+export interface DesktopAssistantWorkspaceMigrateResult {
+  readonly ok: boolean;
+  readonly code?:
+    | "INVALID_AGENT_ID"
+    | "ASSISTANT_ACTIVE"
+    | "DAEMON_OFFLINE"
+    | "UNSAFE_PATH"
+    | "OUTCOME_UNKNOWN"
+    | "FAILED";
+  readonly message?: string;
+  readonly destinationPath?: string;
+  readonly copiedFiles: number;
+  readonly copiedBytes: number;
+  readonly skippedItems: number;
+  readonly errors: readonly string[];
+  readonly summary?: DesktopAssistantWorkspacesSummary;
+}
+
+export interface DesktopAssistantWorkspacesApi {
+  getSummary(
+    request?: DesktopAssistantWorkspacesGetSummaryRequest,
+  ): Promise<DesktopAssistantWorkspacesSummary>;
+  pickAndSetDefaultRoot(): Promise<DesktopAssistantWorkspaceActionResult>;
+  resetDefaultRoot(): Promise<DesktopAssistantWorkspaceActionResult>;
+  pickAndSetAssistantOverride(
+    request: DesktopAssistantWorkspacePickOverrideRequest,
+  ): Promise<DesktopAssistantWorkspaceActionResult>;
+  clearAssistantOverride(
+    request: DesktopAssistantWorkspaceClearOverrideRequest,
+  ): Promise<DesktopAssistantWorkspaceActionResult>;
+  openFolder(
+    request: DesktopAssistantWorkspaceOpenFolderRequest,
+  ): Promise<DesktopAssistantWorkspaceOpenFolderResult>;
+  migrateLegacyOutputs(
+    request: DesktopAssistantWorkspaceMigrateRequest,
+  ): Promise<DesktopAssistantWorkspaceMigrateResult>;
+}

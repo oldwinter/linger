@@ -60,6 +60,24 @@ const workspaceGrant = z.object({
 });
 export type WorkspaceGrant = z.infer<typeof workspaceGrant>;
 
+const assistantWorkspaceOverrideConfig = z.object({
+  customPath: z.string().min(1).max(4096).optional(),
+  folderName: z.string().min(1).max(255).optional(),
+});
+export type AssistantWorkspaceOverrideConfig = z.infer<
+  typeof assistantWorkspaceOverrideConfig
+>;
+
+const assistantWorkspacesConfig = z.object({
+  defaultRoot: z.string().min(1).max(4096).optional(),
+  overrides: z
+    .record(z.string().min(1).max(128), assistantWorkspaceOverrideConfig)
+    .optional(),
+});
+export type AssistantWorkspacesConfig = z.infer<
+  typeof assistantWorkspacesConfig
+>;
+
 const savedEnrollment = z.object({
   computerId: z.string().min(1),
   tenantId: z.string().min(1).optional(),
@@ -594,6 +612,7 @@ export const strictDesktopConfig = z.object({
   companionEndpoint: desktopCompanionEndpointField,
   companionAutoSync: desktopCompanionAutoSyncField,
   developerMode: developerModeConfigSchema.optional(),
+  assistantWorkspaces: assistantWorkspacesConfig.optional(),
 });
 
 // Non-secret desktop settings. The Gateway credential is kept apart
@@ -673,6 +692,8 @@ export const desktopConfig = z.object({
   companionAutoSync: desktopCompanionAutoSyncField.catch(undefined),
   // LingerX Developer Mode preferences and opt-in loopback CDP port.
   developerMode: developerModeConfigSchema.optional().catch(undefined),
+  // LingerX Assistant visible working folder root and per-assistant overrides.
+  assistantWorkspaces: assistantWorkspacesConfig.optional().catch(undefined),
 });
 export type DesktopConfig = z.infer<typeof desktopConfig>;
 

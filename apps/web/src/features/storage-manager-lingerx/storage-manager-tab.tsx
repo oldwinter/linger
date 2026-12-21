@@ -13,11 +13,16 @@ import {
   sharedDocumentTreeQueryKey,
 } from "@/features/library/library-queries";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
+import { tenantAgentsQueryOptions } from "@/features/rooms/bootstrap-queries";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import {
+  StorageAssistantFoldersPanel,
+  type AssistantMigrationReceipt,
+} from "./storage-assistant-folders-panel";
 import {
   StorageCleanupPanel,
   type CleanupExecutionReceipt,
@@ -28,27 +33,37 @@ import {
 import { StorageLargeFilesPanel } from "./storage-large-files-panel";
 import { StorageLocalDetailsPanel } from "./storage-local-details-panel";
 import {
+  assistantWorkspacesQueryKey,
   computeStorageOverviewMetrics,
   formatSafeStorageError,
+  getDesktopAssistantWorkspacesApi,
   getDesktopStorageManagerApi,
   isIndeterminatePurgeError,
   isTrashSnapshotConflict,
   shouldAcceptDesktopSummaryForCache,
   unwrapTrashPurgeCall,
+  type AllowedAssistantWorkspaceOpenTarget,
   type AllowedStorageFolderTarget,
   type DesktopCleanupGenerationFloor,
   type DesktopStorageSummary,
   type StorageCleanupCategory,
   type StorageSegmentDescriptor,
   type StorageSegmentId,
+  type WebDesktopAssistantWorkspacesApi,
   type WebDesktopStorageManagerApi,
 } from "./storage-manager-client";
 import { storageManagerMessages as m } from "./storage-manager.messages";
 import { StorageOverviewHeader } from "./storage-overview-header";
 
-export type StorageManagerSection = "overview" | "large-files" | "local";
+export type StorageManagerSection =
+  | "overview"
+  | "assistant-folders"
+  | "large-files"
+  | "local";
 
 export interface StorageManagerTabProps {
+  /** Optional Desktop Assistant Workspaces IPC override for tests and visual verification. */
+  readonly assistantWorkspacesClient?: WebDesktopAssistantWorkspacesApi | null;
   /** Optional Desktop IPC override for unit tests and visual verification. */
   readonly desktopClient?: WebDesktopStorageManagerApi | null;
   /** Optional initial detail mode override for unit tests. */
@@ -98,6 +113,7 @@ function setCleanupFloor(
 }
 
 export function StorageManagerTab({
+  assistantWorkspacesClient,
   desktopClient,
   initialView,
   tenantId,
@@ -112,6 +128,14 @@ export function StorageManagerTab({
       ? getDesktopStorageManagerApi()
       : (desktopClient ?? undefined);
   const isDesktopAvailable = Boolean(resolvedDesktopApi);
+
+  const resolvedAssistantWorkspacesApi =
+    assistantWorkspacesClient === undefined
+      ? getDesktopAssistantWorkspacesApi()
+      : (assistantWorkspacesClient ?? undefined);
+  const isAssistantWorkspacesAvailable = Boolean(
+    resolvedAssistantWorkspacesApi,
+  );
 
   const defaultMode: "simple" | "expert" = initialView
     ? initialView
@@ -131,6 +155,11 @@ export function StorageManagerTab({
   const [openingTarget, setOpeningTarget] =
     useState<AllowedStorageFolderTarget | null>(null);
   const [receipt, setReceipt] = useState<CleanupExecutionReceipt | null>(null);
+  const [assistantBusyAction, setAssistantBusyAction] = useState<string | null>(
+    null,
+  );
+  const [migrationReceipt, setMigrationReceipt] =
+    useState<AssistantMigrationReceipt | null>(null);
 
   // P2-1 & P2-5: Stable query key + monotonic request epoch, (instanceId,
   // scanGeneration) watermark, and cleanup generation floor so late responses
@@ -148,6 +177,7 @@ export function StorageManagerTab({
   if (trackedTenantId !== tenantId) {
     setTrackedTenantId(tenantId);
     setReceipt(null);
+    setMigrationReceipt(null);
     setSelectedSegmentId(null);
     setActiveSection("overview");
   }
@@ -281,6 +311,19 @@ export function StorageManagerTab({
     staleTime: 30_000,
   });
 
+  const agentsQuery = useQuery({
+    ...tenantAgentsQueryOptions(client, tenantId),
+    enabled: activeSection === "assistant-folders",
+    retry: false,
+  });
+
+  const assistantWorkspacesQuery = useQuery({
+    enabled: isAssistantWorkspacesAvailable,
+    queryFn: () => resolvedAssistantWorkspacesApi!.getSummary(),
+    queryKey: assistantWorkspacesQueryKey(tenantId),
+    staleTime: 30_000,
+  });
+
   const desktopQuery = useQuery({
     enabled: isDesktopAvailable,
     queryFn: async () => {
@@ -326,8 +369,19 @@ export function StorageManagerTab({
         .cancelQueries({ queryKey: desktopStorageSummaryQueryKey(tenantId) })
         .then(() => desktopQuery.refetch());
     }
+    if (isAssistantWorkspacesAvailable) {
+      void assistantWorkspacesQuery.refetch();
+    }
     void tenantQuery.refetch();
-  }, [desktopQuery, isDesktopAvailable, queryClient, tenantId, tenantQuery]);
+  }, [
+    assistantWorkspacesQuery,
+    desktopQuery,
+    isAssistantWorkspacesAvailable,
+    isDesktopAvailable,
+    queryClient,
+    tenantId,
+    tenantQuery,
+  ]);
 
   const handleSelectSegment = useCallback((seg: StorageSegmentDescriptor) => {
     setSelectedSegmentId((prev) => (prev === seg.id ? null : seg.id));
@@ -753,6 +807,260 @@ export function StorageManagerTab({
     [resolvedDesktopApi, t],
   );
 
+  const handlePickDefaultAssistantRoot = useCallback(async () => {
+    if (!resolvedAssistantWorkspacesApi) return;
+    setAssistantBusyAction("default:pick");
+    try {
+      const res = await resolvedAssistantWorkspacesApi.pickAndSetDefaultRoot();
+      if (res.canceled || res.code === "CANCELLED") return;
+      if (!res.ok) {
+        showToast({
+          message: t(m.assistantActionErrorToast, {
+            reason: res.message ?? res.code ?? "unknown",
+          }),
+          tone: "danger",
+        });
+        return;
+      }
+      if (res.summary) {
+        queryClient.setQueryData(
+          assistantWorkspacesQueryKey(tenantId),
+          res.summary,
+        );
+      } else {
+        await assistantWorkspacesQuery.refetch();
+      }
+      showToast({
+        message: t(m.assistantDefaultUpdatedToast),
+        tone: "success",
+      });
+    } finally {
+      setAssistantBusyAction(null);
+    }
+  }, [
+    assistantWorkspacesQuery,
+    queryClient,
+    resolvedAssistantWorkspacesApi,
+    t,
+    tenantId,
+  ]);
+
+  const handleResetDefaultAssistantRoot = useCallback(async () => {
+    if (!resolvedAssistantWorkspacesApi) return;
+    setAssistantBusyAction("default:reset");
+    try {
+      const res = await resolvedAssistantWorkspacesApi.resetDefaultRoot();
+      if (!res.ok) {
+        showToast({
+          message: t(m.assistantActionErrorToast, {
+            reason: res.message ?? res.code ?? "unknown",
+          }),
+          tone: "danger",
+        });
+        return;
+      }
+      if (res.summary) {
+        queryClient.setQueryData(
+          assistantWorkspacesQueryKey(tenantId),
+          res.summary,
+        );
+      } else {
+        await assistantWorkspacesQuery.refetch();
+      }
+      showToast({
+        message: t(m.assistantDefaultResetToast),
+        tone: "success",
+      });
+    } finally {
+      setAssistantBusyAction(null);
+    }
+  }, [
+    assistantWorkspacesQuery,
+    queryClient,
+    resolvedAssistantWorkspacesApi,
+    t,
+    tenantId,
+  ]);
+
+  const handlePickAssistantOverride = useCallback(
+    async (agentId: string, displayName: string) => {
+      if (!resolvedAssistantWorkspacesApi) return;
+      setAssistantBusyAction(`override:pick:${agentId}`);
+      try {
+        const res =
+          await resolvedAssistantWorkspacesApi.pickAndSetAssistantOverride({
+            agentId,
+            displayName,
+          });
+        if (res.canceled || res.code === "CANCELLED") return;
+        if (!res.ok) {
+          showToast({
+            message: t(m.assistantActionErrorToast, {
+              reason: res.message ?? res.code ?? "unknown",
+            }),
+            tone: "danger",
+          });
+          return;
+        }
+        if (res.summary) {
+          queryClient.setQueryData(
+            assistantWorkspacesQueryKey(tenantId),
+            res.summary,
+          );
+        } else {
+          await assistantWorkspacesQuery.refetch();
+        }
+        showToast({
+          message: t(m.assistantOverrideUpdatedToast, { name: displayName }),
+          tone: "success",
+        });
+      } finally {
+        setAssistantBusyAction(null);
+      }
+    },
+    [
+      assistantWorkspacesQuery,
+      queryClient,
+      resolvedAssistantWorkspacesApi,
+      t,
+      tenantId,
+    ],
+  );
+
+  const handleClearAssistantOverride = useCallback(
+    async (agentId: string, displayName: string) => {
+      if (!resolvedAssistantWorkspacesApi) return;
+      setAssistantBusyAction(`override:clear:${agentId}`);
+      try {
+        const res = await resolvedAssistantWorkspacesApi.clearAssistantOverride(
+          { agentId },
+        );
+        if (!res.ok) {
+          showToast({
+            message: t(m.assistantActionErrorToast, {
+              reason: res.message ?? res.code ?? "unknown",
+            }),
+            tone: "danger",
+          });
+          return;
+        }
+        if (res.summary) {
+          queryClient.setQueryData(
+            assistantWorkspacesQueryKey(tenantId),
+            res.summary,
+          );
+        } else {
+          await assistantWorkspacesQuery.refetch();
+        }
+        showToast({
+          message: t(m.assistantOverrideResetToast, { name: displayName }),
+          tone: "success",
+        });
+      } finally {
+        setAssistantBusyAction(null);
+      }
+    },
+    [
+      assistantWorkspacesQuery,
+      queryClient,
+      resolvedAssistantWorkspacesApi,
+      t,
+      tenantId,
+    ],
+  );
+
+  const handleOpenAssistantFolder = useCallback(
+    async (
+      target: AllowedAssistantWorkspaceOpenTarget,
+      agentId?: string,
+      displayName?: string,
+    ) => {
+      if (!resolvedAssistantWorkspacesApi) return;
+      const key = agentId ? `open:${target}:${agentId}` : `open:${target}`;
+      setAssistantBusyAction(key);
+      try {
+        const res = await resolvedAssistantWorkspacesApi.openFolder({
+          target,
+          ...(agentId ? { agentId } : {}),
+          ...(displayName ? { displayName } : {}),
+        });
+        if (!res.ok) {
+          showToast({
+            message: t(m.localEntryOpenFailed, {
+              reason: res.message ?? res.code ?? "unknown",
+            }),
+            tone: "danger",
+          });
+        }
+      } finally {
+        setAssistantBusyAction(null);
+      }
+    },
+    [resolvedAssistantWorkspacesApi, t],
+  );
+
+  const handleMigrateAssistantLegacy = useCallback(
+    async (agentId: string, displayName: string) => {
+      if (!resolvedAssistantWorkspacesApi) return;
+      setAssistantBusyAction(`migrate:${agentId}`);
+      try {
+        const res = await resolvedAssistantWorkspacesApi.migrateLegacyOutputs({
+          agentId,
+          displayName,
+        });
+        if (!res.ok) {
+          if (res.code === "ASSISTANT_ACTIVE") {
+            showToast({
+              message: t(m.assistantMigrateActiveError, { name: displayName }),
+              tone: "danger",
+            });
+          } else if (res.code === "DAEMON_OFFLINE") {
+            showToast({
+              message: t(m.assistantMigrateOfflineError),
+              tone: "danger",
+            });
+          } else {
+            showToast({
+              message: t(m.assistantMigrateFailedError, {
+                reason: res.message ?? res.code ?? "unknown",
+              }),
+              tone: "danger",
+            });
+          }
+          return;
+        }
+        if (res.summary) {
+          queryClient.setQueryData(
+            assistantWorkspacesQueryKey(tenantId),
+            res.summary,
+          );
+        } else {
+          await assistantWorkspacesQuery.refetch();
+        }
+        setMigrationReceipt({
+          agentId,
+          agentName: displayName,
+          ...(res.destinationPath
+            ? { destinationPath: res.destinationPath }
+            : {}),
+          copiedFiles: res.copiedFiles,
+          copiedBytes: res.copiedBytes,
+          skippedItems: res.skippedItems,
+          errors: res.errors,
+        });
+      } finally {
+        setAssistantBusyAction(null);
+      }
+    },
+    [
+      assistantWorkspacesQuery,
+      queryClient,
+      resolvedAssistantWorkspacesApi,
+      t,
+      tenantId,
+    ],
+  );
+
   const initialLoading =
     tenantQuery.isPending &&
     !tenantQuery.data &&
@@ -800,12 +1108,21 @@ export function StorageManagerTab({
     );
   }
 
+  const legacyAssistantsCount = (
+    assistantWorkspacesQuery.data?.assistants ?? []
+  ).filter((item) => item.legacy.hasLegacyOutputs).length;
+
   const sections: ReadonlyArray<{
     readonly id: StorageManagerSection;
     readonly label: string;
     readonly badge?: number;
   }> = [
     { id: "overview", label: t(m.sectionOverview) },
+    {
+      id: "assistant-folders",
+      label: t(m.sectionAssistantFolders),
+      ...(legacyAssistantsCount > 0 ? { badge: legacyAssistantsCount } : {}),
+    },
     {
       id: "large-files",
       label: t(m.sectionLargeFiles),
@@ -815,7 +1132,9 @@ export function StorageManagerTab({
   ];
 
   const isRefreshing =
-    tenantQuery.isFetching || (isDesktopAvailable && desktopQuery.isFetching);
+    tenantQuery.isFetching ||
+    (isDesktopAvailable && desktopQuery.isFetching) ||
+    (isAssistantWorkspacesAvailable && assistantWorkspacesQuery.isFetching);
 
   return (
     <div
@@ -889,6 +1208,35 @@ export function StorageManagerTab({
           tenantId={tenantId}
           tenantLoading={tenantQuery.isPending}
           tenantSummary={tenantQuery.data}
+        />
+      ) : activeSection === "assistant-folders" ? (
+        <StorageAssistantFoldersPanel
+          agents={agentsQuery.data?.items ?? []}
+          busyActionKey={assistantBusyAction}
+          isDesktopAvailable={isAssistantWorkspacesAvailable}
+          loadError={
+            isAssistantWorkspacesAvailable && assistantWorkspacesQuery.isError
+          }
+          loading={
+            isAssistantWorkspacesAvailable && assistantWorkspacesQuery.isPending
+          }
+          migrationReceipt={migrationReceipt}
+          mode={mode}
+          onClearOverride={(id, name) =>
+            void handleClearAssistantOverride(id, name)
+          }
+          onDismissMigrationReceipt={() => setMigrationReceipt(null)}
+          onMigrateLegacy={handleMigrateAssistantLegacy}
+          onOpenFolder={(target, id, name) =>
+            void handleOpenAssistantFolder(target, id, name)
+          }
+          onPickDefaultRoot={() => void handlePickDefaultAssistantRoot()}
+          onPickOverride={(id, name) =>
+            void handlePickAssistantOverride(id, name)
+          }
+          onResetDefaultRoot={() => void handleResetDefaultAssistantRoot()}
+          onRetry={() => void assistantWorkspacesQuery.refetch()}
+          summary={assistantWorkspacesQuery.data}
         />
       ) : activeSection === "large-files" ? (
         <StorageLargeFilesPanel

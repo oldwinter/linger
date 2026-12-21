@@ -57,6 +57,65 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, res)
+	case "/v1/storage/assistant-workspaces":
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+			return
+		}
+		summary, err := s.AssistantWorkspacesSummary(r.Context())
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "assistant_workspaces_summary_failed", "Failed to collect assistant workspaces summary")
+			return
+		}
+		writeJSON(w, http.StatusOK, summary)
+	case "/v1/storage/assistant-workspaces/config":
+		if r.Method != http.MethodPut {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+			return
+		}
+		var req AssistantWorkspaceConfigUpdateRequest
+		if !decodeStrictJSON(w, r, &req) {
+			return
+		}
+		summary, err := s.UpdateAssistantWorkspaceConfig(r.Context(), req)
+		if err != nil {
+			switch {
+			case errors.Is(err, ErrInvalidAgentID):
+				writeJSONError(w, http.StatusBadRequest, "invalid_agent_id", err.Error())
+			case errors.Is(err, ErrUnsafeWorkspacePath):
+				writeJSONError(w, http.StatusBadRequest, "unsafe_workspace_path", err.Error())
+			case errors.Is(err, ErrInvalidRequest):
+				writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			default:
+				writeJSONError(w, http.StatusInternalServerError, "assistant_workspaces_config_failed", err.Error())
+			}
+			return
+		}
+		writeJSON(w, http.StatusOK, summary)
+	case "/v1/storage/assistant-workspaces/migrate":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+			return
+		}
+		var req AssistantWorkspaceMigrateRequest
+		if !decodeStrictJSON(w, r, &req) {
+			return
+		}
+		res, err := s.MigrateAssistantLegacyOutputs(r.Context(), req)
+		if err != nil {
+			switch {
+			case errors.Is(err, ErrInvalidAgentID):
+				writeJSONError(w, http.StatusBadRequest, "invalid_agent_id", err.Error())
+			case errors.Is(err, ErrUnsafeWorkspacePath):
+				writeJSONError(w, http.StatusBadRequest, "unsafe_workspace_path", err.Error())
+			case errors.Is(err, ErrAssistantActive):
+				writeJSONError(w, http.StatusConflict, "ASSISTANT_ACTIVE", "Assistant currently has an active task; wait until idle before migrating files")
+			default:
+				writeJSONError(w, http.StatusInternalServerError, "assistant_workspaces_migrate_failed", err.Error())
+			}
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	default:
 		writeJSONError(w, http.StatusNotFound, "not_found", "Storage manager route not found")
 	}

@@ -154,6 +154,161 @@ export interface WebDesktopStorageManagerApi {
   }): Promise<DesktopStorageOpenFolderResult>;
 }
 
+export type AllowedAssistantWorkspaceOpenTarget =
+  | "default_root"
+  | "assistant_current"
+  | "assistant_legacy";
+
+export interface DesktopAssistantWorkspaceLegacyInfo {
+  readonly hasLegacyOutputs: boolean;
+  readonly bytes: number;
+  readonly fileCount: number;
+  readonly incomplete: boolean;
+  readonly legacyPath?: string;
+  readonly lastMigratedAtMs?: number;
+  readonly lastMigratedTo?: string;
+}
+
+export interface DesktopAssistantWorkspaceItem {
+  readonly agentId: string;
+  readonly displayName?: string;
+  readonly folderName: string;
+  readonly effectivePath: string;
+  readonly isCustomOverride: boolean;
+  readonly customPath?: string;
+  readonly exists: boolean;
+  readonly bytes: number;
+  readonly entryCount: number;
+  readonly incomplete: boolean;
+  readonly lastActiveAtMs?: number;
+  readonly activeTask: boolean;
+  readonly legacy: DesktopAssistantWorkspaceLegacyInfo;
+}
+
+export interface DesktopAssistantWorkspacesSummary {
+  readonly scannedAtMs: number;
+  readonly instanceId?: string;
+  readonly daemonStatus: "online" | "offline";
+  readonly daemonError?: string;
+  readonly defaultRoot: string;
+  readonly effectiveDefaultRoot: string;
+  readonly isCustomDefaultRoot: boolean;
+  readonly incomplete: boolean;
+  readonly assistants: readonly DesktopAssistantWorkspaceItem[];
+}
+
+export interface DesktopAssistantWorkspaceActionResult {
+  readonly ok: boolean;
+  readonly canceled?: boolean;
+  readonly code?:
+    | "CANCELLED"
+    | "INVALID_AGENT_ID"
+    | "UNSAFE_PATH"
+    | "DAEMON_OFFLINE"
+    | "FAILED";
+  readonly message?: string;
+  readonly summary?: DesktopAssistantWorkspacesSummary;
+}
+
+export interface DesktopAssistantWorkspaceOpenFolderResult {
+  readonly ok: boolean;
+  readonly code?:
+    | "INVALID_TARGET"
+    | "INVALID_AGENT_ID"
+    | "NOT_FOUND"
+    | "SYMLINK_BLOCKED"
+    | "UNSAFE_PATH"
+    | "OPEN_FAILED";
+  readonly path?: string;
+  readonly message?: string;
+}
+
+export interface DesktopAssistantWorkspaceMigrateResult {
+  readonly ok: boolean;
+  readonly code?:
+    | "INVALID_AGENT_ID"
+    | "ASSISTANT_ACTIVE"
+    | "DAEMON_OFFLINE"
+    | "UNSAFE_PATH"
+    | "OUTCOME_UNKNOWN"
+    | "FAILED";
+  readonly message?: string;
+  readonly destinationPath?: string;
+  readonly copiedFiles: number;
+  readonly copiedBytes: number;
+  readonly skippedItems: number;
+  readonly errors: readonly string[];
+  readonly summary?: DesktopAssistantWorkspacesSummary;
+}
+
+export interface WebDesktopAssistantWorkspacesApi {
+  getSummary(request?: {
+    readonly forceRefresh?: boolean;
+  }): Promise<DesktopAssistantWorkspacesSummary>;
+  pickAndSetDefaultRoot(): Promise<DesktopAssistantWorkspaceActionResult>;
+  resetDefaultRoot(): Promise<DesktopAssistantWorkspaceActionResult>;
+  pickAndSetAssistantOverride(request: {
+    readonly agentId: string;
+    readonly displayName?: string;
+  }): Promise<DesktopAssistantWorkspaceActionResult>;
+  clearAssistantOverride(request: {
+    readonly agentId: string;
+  }): Promise<DesktopAssistantWorkspaceActionResult>;
+  openFolder(request: {
+    readonly target: AllowedAssistantWorkspaceOpenTarget;
+    readonly agentId?: string;
+    readonly displayName?: string;
+  }): Promise<DesktopAssistantWorkspaceOpenFolderResult>;
+  migrateLegacyOutputs(request: {
+    readonly agentId: string;
+    readonly displayName?: string;
+  }): Promise<DesktopAssistantWorkspaceMigrateResult>;
+}
+
+export function assistantWorkspacesQueryKey(tenantId: string) {
+  return ["desktop-assistant-workspaces", tenantId] as const;
+}
+
+export function getDesktopAssistantWorkspacesApi():
+  | WebDesktopAssistantWorkspacesApi
+  | undefined {
+  if (typeof window === "undefined") return undefined;
+  const candidate = (
+    window as {
+      lingerDesktop?: {
+        assistantWorkspaces?: WebDesktopAssistantWorkspacesApi;
+      };
+    }
+  ).lingerDesktop?.assistantWorkspaces;
+  if (
+    candidate &&
+    typeof candidate.getSummary === "function" &&
+    typeof candidate.pickAndSetDefaultRoot === "function" &&
+    typeof candidate.resetDefaultRoot === "function" &&
+    typeof candidate.pickAndSetAssistantOverride === "function" &&
+    typeof candidate.clearAssistantOverride === "function" &&
+    typeof candidate.openFolder === "function" &&
+    typeof candidate.migrateLegacyOutputs === "function"
+  ) {
+    return candidate;
+  }
+  return undefined;
+}
+
+/**
+ * Formats an OS home directory prefix cleanly as `~` for scannable display
+ * while preserving the exact full path when needed.
+ */
+export function formatFriendlyHomePath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return "";
+  const macMatch = /^\/Users\/[^/]+(\/.*)?$/u.exec(trimmed);
+  if (macMatch) return `~${macMatch[1] ?? ""}`;
+  const linuxMatch = /^\/home\/[^/]+(\/.*)?$/u.exec(trimmed);
+  if (linuxMatch) return `~${linuxMatch[1] ?? ""}`;
+  return trimmed;
+}
+
 export type StorageSegmentId =
   | "library"
   | "assistants"

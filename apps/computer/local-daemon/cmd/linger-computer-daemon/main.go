@@ -551,16 +551,30 @@ func run(args []string) (resultErr error) {
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, webAccessBridge.Close()) }()
+	var toolManager *localtools.Manager
+	storageManager := newDaemonStorageManager(
+		computer,
+		absoluteConfig,
+		hostEnvironment["HOME"],
+		views,
+		func() *daemon.Daemon { return localDaemon },
+		func() *localtools.Manager { return toolManager },
+	)
+	views.SetAssistantWorkspaceResolver(storageManager.ResolveOrCreateAssistantWorkspaceForNewContext)
 	resolver := lingercontext.ExecutionResolver{
-		ServiceCommand:        serviceCommand,
-		TeamHubCLIBin:         teamhubBin,
-		TeamHubCLINodePath:    teamhubCLINodePath,
-		ToolsNodePath:         toolsNodePath,
-		WebAccessConfigPath:   webAccessBridge.ConfigPath(),
-		HostEnvironmentGuide:  hostEnvironmentGuide(runtime.GOOS),
-		WindowsGitBashEnabled: windowsGitBashEnabled,
-		ProviderLookup:        providerCatalog.Lookup, WorkspaceGrants: workspaceGrants, Views: views,
-		CLICredentials: cliCredentials, Worktrees: sharedWorktrees,
+		ServiceCommand:           serviceCommand,
+		TeamHubCLIBin:            teamhubBin,
+		TeamHubCLINodePath:       teamhubCLINodePath,
+		ToolsNodePath:            toolsNodePath,
+		WebAccessConfigPath:      webAccessBridge.ConfigPath(),
+		HostEnvironmentGuide:     hostEnvironmentGuide(runtime.GOOS),
+		WindowsGitBashEnabled:    windowsGitBashEnabled,
+		ProviderLookup:           providerCatalog.Lookup,
+		WorkspaceGrants:          workspaceGrants,
+		Views:                    views,
+		CLICredentials:           cliCredentials,
+		Worktrees:                sharedWorktrees,
+		ValidateVisibleWorkspace: storageManager.EnsureSafeExistingVisibleWorkspace,
 		RegistrationLookup: func(ctx context.Context, registrationID string) (lingercontext.RegistrationBinding, bool, error) {
 			items, err := registrationStore.List(ctx)
 			if err != nil {
@@ -578,7 +592,6 @@ func run(args []string) (resultErr error) {
 			return lingercontext.RegistrationBinding{}, false, nil
 		},
 	}
-	var toolManager *localtools.Manager
 	var toolBinder daemon.LocalToolBinder
 	var piExtension string
 	var browserConnections daemon.BrowserConnections
@@ -1144,7 +1157,7 @@ func run(args []string) (resultErr error) {
 			unifiedGateway.Close(closeCtx)
 		}()
 	}
-	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), newDaemonStorageManager(computer.StateDirectory, localDaemon, toolManager).HTTPHandler(), unifiedGatewayHandler)
+	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), storageManager.HTTPHandler(), unifiedGatewayHandler)
 	if err != nil {
 		return err
 	}

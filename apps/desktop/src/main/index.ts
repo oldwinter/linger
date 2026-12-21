@@ -1238,6 +1238,15 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       credentials: "include",
       signal,
     });
+  const workspaceGrants = new WorkspaceGrantsModule({
+    pickDirectory: async () => {
+      const result = await dialog.showOpenDialog({
+        properties: ["openDirectory", "createDirectory"],
+      });
+      return result.canceled ? undefined : result.filePaths[0];
+    },
+    defaultDirectory: path.join(app.getPath("home"), "LingerX"),
+  });
   const localVaultsHost = localVaultsWiring.createDesktopLocalVaultsHost({
     electron: { app, dialog, shell },
     daemonDirectory,
@@ -1255,6 +1264,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       optionalPacks,
       enrollment,
       updater,
+      workspaceGrants,
     },
     log,
   });
@@ -1286,15 +1296,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     language,
     herdrCoreBridge,
     enrollment,
-    new WorkspaceGrantsModule({
-      pickDirectory: async () => {
-        const result = await dialog.showOpenDialog({
-          properties: ["openDirectory", "createDirectory"],
-        });
-        return result.canceled ? undefined : result.filePaths[0];
-      },
-      defaultDirectory: path.join(app.getPath("home"), "LingerX"),
-    }),
+    workspaceGrants,
     daemon,
     deferredUpgrade,
     status,

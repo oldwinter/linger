@@ -618,6 +618,22 @@ const api: LingerDesktopApi = {
     openFolder: (request) =>
       ipcRenderer.invoke(IPC.storageManagerOpenFolder, request),
   },
+  assistantWorkspaces: {
+    getSummary: (request) =>
+      ipcRenderer.invoke(IPC.assistantWorkspacesGetSummary, request),
+    pickAndSetDefaultRoot: () =>
+      ipcRenderer.invoke(IPC.assistantWorkspacesPickAndSetDefaultRoot),
+    resetDefaultRoot: () =>
+      ipcRenderer.invoke(IPC.assistantWorkspacesResetDefaultRoot),
+    pickAndSetAssistantOverride: (request) =>
+      ipcRenderer.invoke(IPC.assistantWorkspacesPickAndSetOverride, request),
+    clearAssistantOverride: (request) =>
+      ipcRenderer.invoke(IPC.assistantWorkspacesClearOverride, request),
+    openFolder: (request) =>
+      ipcRenderer.invoke(IPC.assistantWorkspacesOpenFolder, request),
+    migrateLegacyOutputs: (request) =>
+      ipcRenderer.invoke(IPC.assistantWorkspacesMigrateLegacy, request),
+  },
   unifiedGateway: {
     getStatus: () => ipcRenderer.invoke(IPC.unifiedGatewayStatus),
     getSecret: () => ipcRenderer.invoke(IPC.unifiedGatewaySecret),

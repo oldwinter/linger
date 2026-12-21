@@ -413,6 +413,47 @@ export const daemonConfig = (
     if (value && platformPath.isAbsolute(value)) runtimePaths[runtime] = value;
   }
   const localModels = localmodelsToolFromEnvironment(options.env, platformPath);
+  const assistantOverrides: Record<
+    string,
+    { readonly custom_path?: string; readonly folder_name?: string }
+  > = {};
+  if (config.assistantWorkspaces?.overrides) {
+    for (const [agentId, entry] of Object.entries(
+      config.assistantWorkspaces.overrides,
+    )) {
+      if (
+        !agentId ||
+        agentId.length > 128 ||
+        agentId.includes("/") ||
+        agentId.includes("\\") ||
+        agentId.includes("..") ||
+        agentId.includes("\0")
+      ) {
+        continue;
+      }
+      const mapped: { custom_path?: string; folder_name?: string } = {};
+      if (entry.customPath && platformPath.isAbsolute(entry.customPath)) {
+        mapped.custom_path = entry.customPath;
+      }
+      if (
+        entry.folderName &&
+        !entry.folderName.includes("/") &&
+        !entry.folderName.includes("\\") &&
+        entry.folderName !== "." &&
+        entry.folderName !== ".."
+      ) {
+        mapped.folder_name = entry.folderName;
+      }
+      if (mapped.custom_path || mapped.folder_name) {
+        assistantOverrides[agentId] = mapped;
+      }
+    }
+  }
+  const defaultAssistantRoot =
+    config.assistantWorkspaces?.defaultRoot &&
+    platformPath.isAbsolute(config.assistantWorkspaces.defaultRoot)
+      ? config.assistantWorkspaces.defaultRoot
+      : undefined;
   return {
     runner_id: credential.computerId,
     display_name:
@@ -433,6 +474,12 @@ export const daemonConfig = (
       mode: g.access === "read_only" ? "read-only" : "workspace-write",
       scope: "owner",
     })),
+    ...(defaultAssistantRoot
+      ? { default_assistant_workspace_root: defaultAssistantRoot }
+      : {}),
+    ...(Object.keys(assistantOverrides).length > 0
+      ? { assistant_workspace_overrides: assistantOverrides }
+      : {}),
     desktop: {
       ...(options.teamhubCliDirectory
         ? { teamhub_cli_directory: options.teamhubCliDirectory }

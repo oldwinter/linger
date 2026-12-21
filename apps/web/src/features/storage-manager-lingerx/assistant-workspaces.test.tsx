@@ -1,0 +1,520 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { clearToasts } from "@/components/ui/toast-store";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhStorageShard from "@/i18n/locales/lingerx/storage-manager.zh-CN.json";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
+import { AssistantFileLocationRow } from "./assistant-file-location-row";
+import {
+  type DesktopAssistantWorkspacesSummary,
+  type DesktopStorageSummary,
+  type WebDesktopAssistantWorkspacesApi,
+  type WebDesktopStorageManagerApi,
+} from "./storage-manager-client";
+import { StorageManagerTab } from "./storage-manager-tab";
+
+const TENANT_ID = "tenant-northstar";
+const MB = 1024 * 1024;
+const GB = 1024 * MB;
+
+function makeDesktopStorageSummary(): DesktopStorageSummary {
+  return {
+    scannedAtMs: Date.now(),
+    instanceId: "inst-aw-test",
+    scanGeneration: 1,
+    cached: false,
+    truncated: false,
+    disk: {
+      available: true,
+      totalBytes: 512 * GB,
+      freeBytes: 200 * GB,
+      availableBytes: 195 * GB,
+      usedBytes: 312 * GB,
+    },
+    totalLingerBytes: 2 * GB,
+    totalReclaimableBytes: 50 * MB,
+    daemonStatus: "online",
+    activeOperationsCount: 0,
+    buckets: {
+      libraryBytes: 500 * MB,
+      assistantsBytes: 400 * MB,
+      modelsBytes: 1 * GB,
+      databaseBackupsBytes: 100 * MB,
+      logsPreviewsBytes: 50 * MB,
+      reclaimableBytes: 50 * MB,
+      userWorkspaceBytes: 100 * MB,
+    },
+    entries: [],
+    daemonContexts: [],
+  };
+}
+
+function makeAssistantWorkspacesSummary(
+  overrides: Partial<DesktopAssistantWorkspacesSummary> = {},
+): DesktopAssistantWorkspacesSummary {
+  return {
+    scannedAtMs: Date.now(),
+    instanceId: "inst-aw-test",
+    daemonStatus: "online",
+    defaultRoot: "/Users/alice/LingerX/Assistants",
+    effectiveDefaultRoot: "/Users/alice/LingerX/Assistants",
+    isCustomDefaultRoot: false,
+    incomplete: false,
+    assistants: [
+      {
+        agentId: "actor-codex",
+        displayName: "Codex",
+        folderName: "Codex",
+        effectivePath: "/Users/alice/LingerX/Assistants/Codex",
+        isCustomOverride: false,
+        exists: true,
+        bytes: 42 * MB,
+        entryCount: 12,
+        incomplete: false,
+        activeTask: false,
+        legacy: {
+          hasLegacyOutputs: true,
+          bytes: 18 * MB,
+          fileCount: 5,
+          incomplete: false,
+          legacyPath:
+            "/Users/alice/Library/Application Support/LingerX/computer/state/context-views/abc123/workspace/playground",
+        },
+      },
+      {
+        agentId: "actor-delegate",
+        displayName: "Jenny's Delegate",
+        folderName: "Delegate",
+        effectivePath: "/Users/alice/Documents/DelegateCustom",
+        isCustomOverride: true,
+        customPath: "/Users/alice/Documents/DelegateCustom",
+        exists: true,
+        bytes: 12 * MB,
+        entryCount: 4,
+        incomplete: false,
+        activeTask: true,
+        legacy: {
+          hasLegacyOutputs: true,
+          bytes: 6 * MB,
+          fileCount: 2,
+          incomplete: false,
+          legacyPath:
+            "/Users/alice/Library/Application Support/LingerX/computer/state/context-views/def456/workspace/playground",
+        },
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function makeStorageClient(): WebDesktopStorageManagerApi {
+  const ds = makeDesktopStorageSummary();
+  return {
+    getSummary: vi.fn(async () => ds),
+    cleanup: vi.fn(async () => ({
+      beforeBytes: ds.totalLingerBytes,
+      afterBytes: ds.totalLingerBytes,
+      freedBytes: 0,
+      cleanedItems: 0,
+      skippedItems: 0,
+      skippedActiveItems: 0,
+      errors: [],
+      items: [],
+      daemonOfflineSkippedCategories: [],
+      summary: ds,
+    })),
+    openFolder: vi.fn(async () => ({ ok: true })),
+  };
+}
+
+function makeAssistantWorkspacesClient(
+  initialSummary = makeAssistantWorkspacesSummary(),
+): WebDesktopAssistantWorkspacesApi {
+  let current = initialSummary;
+  return {
+    getSummary: vi.fn(async () => current),
+    pickAndSetDefaultRoot: vi.fn(async () => {
+      current = {
+        ...current,
+        effectiveDefaultRoot: "/Users/alice/Documents/CustomAssistants",
+        isCustomDefaultRoot: true,
+      };
+      return { ok: true, summary: current };
+    }),
+    resetDefaultRoot: vi.fn(async () => {
+      current = {
+        ...current,
+        effectiveDefaultRoot: current.defaultRoot,
+        isCustomDefaultRoot: false,
+      };
+      return { ok: true, summary: current };
+    }),
+    pickAndSetAssistantOverride: vi.fn(async ({ agentId }) => {
+      current = {
+        ...current,
+        assistants: current.assistants.map((item) =>
+          item.agentId === agentId
+            ? {
+                ...item,
+                isCustomOverride: true,
+                customPath: "/Users/alice/Documents/CustomOne",
+                effectivePath: "/Users/alice/Documents/CustomOne",
+              }
+            : item,
+        ),
+      };
+      return { ok: true, summary: current };
+    }),
+    clearAssistantOverride: vi.fn(async ({ agentId }) => {
+      current = {
+        ...current,
+        assistants: current.assistants.map((item) =>
+          item.agentId === agentId
+            ? {
+                ...item,
+                isCustomOverride: false,
+                customPath: undefined,
+                effectivePath: `${current.effectiveDefaultRoot}/${item.folderName}`,
+              }
+            : item,
+        ),
+      };
+      return { ok: true, summary: current };
+    }),
+    openFolder: vi.fn(async () => ({ ok: true })),
+    migrateLegacyOutputs: vi.fn(async ({ agentId }) => {
+      current = {
+        ...current,
+        assistants: current.assistants.map((item) =>
+          item.agentId === agentId
+            ? {
+                ...item,
+                legacy: {
+                  ...item.legacy,
+                  lastMigratedAtMs: Date.now(),
+                  lastMigratedTo:
+                    "/Users/alice/LingerX/Assistants/Codex/Migrated-20261222-030000",
+                },
+              }
+            : item,
+        ),
+      };
+      return {
+        ok: true,
+        destinationPath:
+          "/Users/alice/LingerX/Assistants/Codex/Migrated-20261222-030000",
+        copiedFiles: 5,
+        copiedBytes: 18 * MB,
+        skippedItems: 2,
+        errors: [],
+        summary: current,
+      };
+    }),
+  };
+}
+
+function renderStorageTab(options: {
+  readonly assistantClient?: WebDesktopAssistantWorkspacesApi | null;
+  readonly desktopClient?: WebDesktopStorageManagerApi | null;
+  readonly initialView?: "simple" | "expert";
+}) {
+  const runtime = createTestTeamHubRuntime();
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/storage/summary", () => ({
+    active_documents_count: 1,
+    active_logical_bytes: 10 * MB,
+    active_unique_bytes: 10 * MB,
+    owned: {
+      documents_count: 1,
+      logical_bytes: 10 * MB,
+      unique_bytes: 10 * MB,
+    },
+    shared: { documents_count: 0, logical_bytes: 0, unique_bytes: 0 },
+    trash_documents_count: 0,
+    trash_reclaimable_bytes: 0,
+    trash_logical_bytes: 0,
+    trash_snapshot_token: "snap-1",
+    top_large_documents: [],
+    by_owner: [],
+    database_size_bytes: 20 * MB,
+  }));
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <MemoryRouter>
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <StorageManagerTab
+            assistantWorkspacesClient={options.assistantClient}
+            desktopClient={options.desktopClient}
+            initialView={options.initialView ?? "simple"}
+            tenantId={TENANT_ID}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+}
+
+afterEach(() => {
+  cleanup();
+  clearToasts();
+  resetLanguageForTest();
+});
+
+describe("StorageAssistantFoldersPanel (Phase 3)", () => {
+  it("renders assistant folders tab in Simple mode with zero developer jargon and supports default root update/reset", async () => {
+    const awClient = makeAssistantWorkspacesClient();
+    renderStorageTab({
+      assistantClient: awClient,
+      desktopClient: makeStorageClient(),
+      initialView: "simple",
+    });
+
+    const tab = await screen.findByTestId("storage-subtab-assistant-folders");
+    fireEvent.click(tab);
+
+    const panel = await screen.findByTestId("assistant-folders-panel");
+    expect(screen.getByTestId("assistant-default-root-path")).toHaveTextContent(
+      "~/LingerX/Assistants",
+    );
+
+    // Zero developer jargon in Simple mode copy.
+    const visibleText = panel.textContent ?? "";
+    expect(visibleText).not.toMatch(
+      /\b(?:git|worktree|project|grant|daemon|context-views|cwd|symlink)\b/i,
+    );
+
+    // Change default root -> updates path & reveals Reset to default button.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Change default location" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("assistant-default-root-path"),
+      ).toHaveTextContent("~/Documents/CustomAssistants"),
+    );
+
+    // Reset default root restores ~/LingerX/Assistants.
+    const resetBtn = within(
+      screen.getByTestId("assistant-default-root-card"),
+    ).getByRole("button", { name: "Reset to default" });
+    expect(resetBtn).toHaveAttribute("data-voice-risk", "confirm");
+    fireEvent.click(resetBtn);
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("assistant-default-root-path"),
+      ).toHaveTextContent("~/LingerX/Assistants"),
+    );
+  });
+
+  it("blocks migration while active, confirms and migrates idle assistant with receipt and open-folder action", async () => {
+    const awClient = makeAssistantWorkspacesClient();
+    renderStorageTab({
+      assistantClient: awClient,
+      desktopClient: makeStorageClient(),
+      initialView: "simple",
+    });
+
+    fireEvent.click(
+      await screen.findByTestId("storage-subtab-assistant-folders"),
+    );
+    await screen.findByTestId("assistant-folders-list");
+
+    // Active assistant (actor-delegate) has migration disabled with clear busy hint.
+    const activeMigrateBtn = screen.getByTestId(
+      "assistant-migrate-btn-actor-delegate",
+    );
+    expect(activeMigrateBtn).toBeDisabled();
+    expect(
+      screen.getByText(/Wait for this assistant to finish its active task/i),
+    ).toBeVisible();
+
+    // Idle assistant (actor-codex) shows legacy badge and opens confirmation ModalDialog.
+    expect(
+      screen.getByTestId("assistant-legacy-badge-actor-codex"),
+    ).toHaveTextContent("18 MB");
+    const idleMigrateBtn = screen.getByTestId(
+      "assistant-migrate-btn-actor-codex",
+    );
+    expect(idleMigrateBtn).toBeEnabled();
+    fireEvent.click(idleMigrateBtn);
+
+    const dialogBody = await screen.findByTestId(
+      "assistant-migrate-confirm-dialog",
+    );
+    expect(dialogBody.className).toContain("px-5");
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    expect(cancelBtn).toHaveAttribute("data-voice-close", "true");
+
+    fireEvent.click(screen.getByTestId("assistant-migrate-confirm-btn"));
+    const receipt = await screen.findByTestId("assistant-migration-receipt");
+    expect(receipt).toHaveTextContent("5 file(s)");
+    expect(receipt).toHaveTextContent("18 MB");
+    expect(awClient.migrateLegacyOutputs).toHaveBeenCalledWith({
+      agentId: "actor-codex",
+      displayName: "Codex",
+    });
+
+    fireEvent.click(
+      within(receipt).getByRole("button", { name: "Open destination folder" }),
+    );
+    await waitFor(() =>
+      expect(awClient.openFolder).toHaveBeenCalledWith({
+        target: "assistant_current",
+        agentId: "actor-codex",
+        displayName: "Codex",
+      }),
+    );
+
+    const dismissBtn = within(receipt).getByRole("button", { name: "Dismiss" });
+    expect(dismissBtn).toHaveAttribute("data-voice-close", "true");
+    fireEvent.click(dismissBtn);
+    expect(screen.queryByTestId("assistant-migration-receipt")).toBeNull();
+  });
+
+  it("degrades gracefully in pure Web mode and when Daemon is offline", async () => {
+    const { unmount } = renderStorageTab({
+      assistantClient: null,
+      desktopClient: null,
+    });
+    fireEvent.click(
+      await screen.findByTestId("storage-subtab-assistant-folders"),
+    );
+    expect(
+      await screen.findByTestId("assistant-folders-web-only"),
+    ).toBeVisible();
+    unmount();
+
+    const offlineClient = makeAssistantWorkspacesClient(
+      makeAssistantWorkspacesSummary({
+        daemonStatus: "offline",
+        daemonError: "Local helper service is offline",
+      }),
+    );
+    renderStorageTab({
+      assistantClient: offlineClient,
+      desktopClient: makeStorageClient(),
+    });
+    fireEvent.click(
+      await screen.findByTestId("storage-subtab-assistant-folders"),
+    );
+    expect(
+      await screen.findByTestId("assistant-folders-offline-banner"),
+    ).toBeVisible();
+  });
+
+  it("renders Chinese copy cleanly without developer jargon", async () => {
+    await setLanguage("zh-CN");
+    const awClient = makeAssistantWorkspacesClient();
+    renderStorageTab({
+      assistantClient: awClient,
+      desktopClient: makeStorageClient(),
+      initialView: "simple",
+    });
+
+    const tab = await screen.findByTestId("storage-subtab-assistant-folders");
+    expect(tab).toHaveTextContent(
+      zhStorageShard.storageManager.sectionAssistantFolders,
+    );
+    fireEvent.click(tab);
+
+    const panel = await screen.findByTestId("assistant-folders-panel");
+    expect(panel).toHaveTextContent(
+      zhStorageShard.storageManager.assistantDefaultLocationTitle,
+    );
+    expect(panel).toHaveTextContent(
+      zhStorageShard.storageManager.assistantFoldersListTitle,
+    );
+    expect(panel).toHaveTextContent(
+      zhStorageShard.storageManager.assistantLegacyFoundBadge.split("{")[0]!,
+    );
+    expect(panel.textContent ?? "").not.toMatch(
+      /\b(?:git|worktree|project|grant|daemon|context-views|cwd|symlink)\b/i,
+    );
+  });
+});
+
+describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => {
+  it("hides completely in pure Web mode and expands with actions in Desktop mode", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <AssistantFileLocationRow
+          agentId="actor-codex"
+          desktopClient={null}
+          displayName="Codex"
+          tenantId={TENANT_ID}
+        />
+      </QueryClientProvider>,
+    );
+    expect(
+      screen.queryByTestId("assistant-dialog-file-location-row"),
+    ).toBeNull();
+    unmount();
+
+    const awClient = makeAssistantWorkspacesClient();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AssistantFileLocationRow
+          agentId="actor-codex"
+          desktopClient={awClient}
+          displayName="Codex"
+          tenantId={TENANT_ID}
+        />
+      </QueryClientProvider>,
+    );
+
+    const toggle = await screen.findByTestId(
+      "assistant-dialog-file-location-toggle",
+    );
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+
+    const expanded = await screen.findByTestId(
+      "assistant-dialog-file-location-panel",
+    );
+    expect(expanded).toHaveTextContent("~/LingerX/Assistants/Codex");
+
+    fireEvent.click(
+      within(expanded).getByRole("button", { name: "Open folder" }),
+    );
+    await waitFor(() =>
+      expect(awClient.openFolder).toHaveBeenCalledWith({
+        target: "assistant_current",
+        agentId: "actor-codex",
+        displayName: "Codex",
+      }),
+    );
+
+    fireEvent.click(
+      within(expanded).getByRole("button", { name: "Change location" }),
+    );
+    await waitFor(() =>
+      expect(awClient.pickAndSetAssistantOverride).toHaveBeenCalledWith({
+        agentId: "actor-codex",
+        displayName: "Codex",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        within(expanded).getByRole("button", { name: "Reset to default" }),
+      ).toHaveAttribute("data-voice-risk", "confirm"),
+    );
+  });
+});

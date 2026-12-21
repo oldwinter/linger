@@ -418,6 +418,28 @@ export class WorkspaceGrantsModule implements Module {
     return run;
   }
 
+  /**
+   * Ensures `directory` is covered by a writable workspace grant so an
+   * assistant configured to save outputs there is never blocked by grant checks.
+   * When an existing `read_write` grant already encloses `directory`, returns
+   * that existing grant without mutating config or emitting `grants.changed`.
+   */
+  async ensureAuthorizedPath(directory: string): Promise<WorkspaceGrant> {
+    const resolved = normalizeWorkspacePath(
+      await realpath(directory).catch(() => directory),
+      process.platform,
+    );
+    const covering = this.list().find(
+      (grant) =>
+        grant.access === "read_write" &&
+        isWithinWorkspaceGrant(grant.path, resolved, process.platform),
+    );
+    if (covering) {
+      return covering;
+    }
+    return this.add(directory, { access: "read_write" });
+  }
+
   async #addSerialized(
     directory: string,
     options?: { readonly access?: WorkspaceGrant["access"] },

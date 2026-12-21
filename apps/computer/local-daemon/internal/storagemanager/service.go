@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computerconfig"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
@@ -23,18 +24,24 @@ const (
 // Dependencies wires Local Daemon state and active-operation inspectors into
 // the Storage Manager service.
 type Dependencies struct {
-	StateDirectory          string
-	ActiveOperations        func() []ActiveOperation
-	LiveResidents           func() []LiveResident
-	ActiveToolDirs          func() []string
-	ClaimToolDirForCleanup  func(dir string) (release func(), ok bool)
-	BeforeRemoveRuntimeHome func(provider, homePath string) error
-	Logger                  *slog.Logger
-	Now                     func() time.Time
-	CacheTTL                time.Duration
-	ScanTimeout             time.Duration
-	TransientGraceWindow    time.Duration
-	MaxScanEntries          int
+	StateDirectory                       string
+	ConfigPath                           string
+	HomeDirectory                        string
+	ProtectedPaths                       []string
+	InitialDefaultAssistantWorkspaceRoot string
+	InitialAssistantWorkspaceOverrides   map[string]computerconfig.AssistantWorkspaceOverride
+	AgentContexts                        func(context.Context) ([]AgentContextSnapshot, error)
+	ActiveOperations                     func() []ActiveOperation
+	LiveResidents                        func() []LiveResident
+	ActiveToolDirs                       func() []string
+	ClaimToolDirForCleanup               func(dir string) (release func(), ok bool)
+	BeforeRemoveRuntimeHome              func(provider, homePath string) error
+	Logger                               *slog.Logger
+	Now                                  func() time.Time
+	CacheTTL                             time.Duration
+	ScanTimeout                          time.Duration
+	TransientGraceWindow                 time.Duration
+	MaxScanEntries                       int
 	// OnScanExecuted is an optional test hook called once per physical disk scan.
 	OnScanExecuted func()
 }
@@ -58,6 +65,11 @@ type Service struct {
 	inFlight   *inFlightScan
 
 	cleanupMu sync.Mutex
+
+	awMu      sync.Mutex
+	awLoaded  bool
+	awState   persistedAssistantWorkspaces
+	migrateMu sync.Mutex
 }
 
 // NewService creates a Local Daemon Storage Manager service.
