@@ -969,6 +969,17 @@
           </span>
         </div>
         <div class="topbar-right">
+          <button
+            type="button"
+            class="btn btn-sm hidden"
+            id="btn-power-awake-top"
+            data-testid="topbar-power-awake-pill"
+          >
+            <span class="dot ok" id="power-awake-top-dot"></span>
+            <span id="power-awake-top-label" data-t="powerAwakePillActive"
+              >Running · Awake</span
+            >
+          </button>
           <div
             class="memory-capsule"
             id="memory-capsule"
@@ -1703,6 +1714,71 @@
                   ></button>
                 </div>
 
+                <div class="row-item" id="row-power-awake-mode">
+                  <div class="row-meta">
+                    <strong data-t="settingsPowerAwakeLabel"
+                      >Keep computer awake while models work</strong
+                    >
+                    <div class="subtext" data-t="settingsPowerAwakeDesc">
+                      Automatically prevents sleep while local models are busy,
+                      then returns to normal power saving once finished.
+                    </div>
+                  </div>
+                  <div
+                    class="segmented"
+                    id="power-awake-segmented"
+                    data-testid="gateway-power-awake-segmented"
+                  >
+                    <button
+                      type="button"
+                      class="seg-btn active"
+                      data-power-awake-mode="prevent-app-suspension"
+                      data-t="settingsPowerAwakeModeSleep"
+                    >
+                      Prevent computer sleep (Recommended)
+                    </button>
+                    <button
+                      type="button"
+                      class="seg-btn"
+                      data-power-awake-mode="prevent-display-sleep"
+                      data-t="settingsPowerAwakeModeDisplay"
+                    >
+                      Keep screen awake too
+                    </button>
+                    <button
+                      type="button"
+                      class="seg-btn"
+                      data-power-awake-mode="off"
+                      data-t="settingsPowerAwakeModeOff"
+                    >
+                      Off
+                    </button>
+                  </div>
+                </div>
+
+                <div class="row-item" id="row-power-awake-battery">
+                  <div class="row-meta">
+                    <strong data-t="settingsPowerAwakeLowBatteryLabel"
+                      >Pause automatically on low battery</strong
+                    >
+                    <div
+                      class="subtext"
+                      data-t="settingsPowerAwakeLowBatteryDesc"
+                    >
+                      Pause stay-awake when unplugged and below 20% battery to
+                      protect laptop power.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked="true"
+                    class="switch"
+                    id="switch-power-awake-low-battery"
+                    data-testid="gateway-power-awake-low-battery"
+                  ></button>
+                </div>
+
                 <div class="row-item">
                   <div class="row-meta">
                     <strong data-t="settingsDiagnosticsLabel"
@@ -1864,6 +1940,7 @@
           resourcesAttempted: false,
           settings: null,
           airgap: { enabled: false, blockedCount: 0 },
+          powerAwake: null,
           revealedKey: null,
           docsRevealedKey: null,
           docsPreset: "claude-code",
@@ -2337,6 +2414,31 @@
           airgapBtn.textContent = state.airgap.enabled
             ? t("airgapActive")
             : t("airgapToggle");
+
+          const awakeBtn = $("btn-power-awake-top");
+          const awakeLabel = $("power-awake-top-label");
+          const awakeDot = $("power-awake-top-dot");
+          if (awakeBtn && awakeLabel && awakeDot) {
+            const awakeState = state.powerAwake?.effectiveState;
+            if (awakeState === "blocking") {
+              awakeBtn.classList.remove("hidden");
+              awakeDot.className = "dot ok";
+              awakeLabel.textContent = t("powerAwakePillActive");
+              awakeBtn.title = t("powerAwakePillPauseHint");
+            } else if (awakeState === "paused_manual") {
+              awakeBtn.classList.remove("hidden");
+              awakeDot.className = "dot";
+              awakeLabel.textContent = t("powerAwakePillPaused");
+              awakeBtn.title = t("powerAwakePillResumeHint");
+            } else if (awakeState === "paused_low_battery") {
+              awakeBtn.classList.remove("hidden");
+              awakeDot.className = "dot warn";
+              awakeLabel.textContent = t("powerAwakePillLowBattery");
+              awakeBtn.title = t("powerAwakePillSettingsHint");
+            } else {
+              awakeBtn.classList.add("hidden");
+            }
+          }
 
           const exitBtn = $("btn-return-full");
           const exitLabel = $("btn-return-full-label");
@@ -3036,6 +3138,25 @@
             "aria-checked",
             String(cfg.autoStartGateway !== false),
           );
+          const pa = state.powerAwake;
+          if (pa) {
+            for (const btn of document.querySelectorAll(
+              "[data-power-awake-mode]",
+            )) {
+              btn.classList.toggle(
+                "active",
+                btn.getAttribute("data-power-awake-mode") === pa.mode,
+              );
+            }
+            const lowBattSwitch = $("switch-power-awake-low-battery");
+            if (lowBattSwitch) {
+              lowBattSwitch.setAttribute(
+                "aria-checked",
+                String(pa.pauseOnLowBattery !== false),
+              );
+              lowBattSwitch.disabled = pa.mode === "off";
+            }
+          }
           $("select-idle-ttl").value = String(cfg.idleUnloadTtlSec ?? 0);
           $("sidebar-version").textContent = t("sidebarVersion", {
             version: cfg.appVersion || "0.0.0",
@@ -3205,15 +3326,18 @@
         }
 
         async function bootstrap() {
-          const [gm, settings, airgap] = await Promise.all([
+          const [gm, settings, airgap, powerAwake] = await Promise.all([
             api.gatewayMode.getState(),
             api.settings.get(),
             api.airgap.getState(),
+            api.powerAwake?.getState?.().catch(() => null) ??
+              Promise.resolve(null),
           ]);
           state.gatewayMode = gm;
           syncControllerSnapshotSeq(gm);
           state.settings = settings;
           state.airgap = airgap;
+          state.powerAwake = powerAwake;
           renderSettingsSection();
           renderTopBar();
           await Promise.all([
@@ -3496,6 +3620,42 @@
           });
           renderSettingsSection();
         });
+        for (const btn of document.querySelectorAll(
+          "[data-power-awake-mode]",
+        )) {
+          btn.addEventListener("click", async () => {
+            if (!api.powerAwake) return;
+            const mode = btn.getAttribute("data-power-awake-mode");
+            if (!mode) return;
+            state.powerAwake = await api.powerAwake.update({ mode });
+            renderTopBar();
+            renderSettingsSection();
+          });
+        }
+        $("switch-power-awake-low-battery")?.addEventListener(
+          "click",
+          async () => {
+            if (!api.powerAwake || state.powerAwake?.mode === "off") return;
+            const next = state.powerAwake?.pauseOnLowBattery === false;
+            state.powerAwake = await api.powerAwake.update({
+              pauseOnLowBattery: next,
+            });
+            renderTopBar();
+            renderSettingsSection();
+          },
+        );
+        $("btn-power-awake-top")?.addEventListener("click", async () => {
+          if (!api.powerAwake || !state.powerAwake) return;
+          if (state.powerAwake.effectiveState === "paused_low_battery") {
+            setTab("settings");
+            return;
+          }
+          state.powerAwake = await api.powerAwake.setTemporaryPause(
+            !state.powerAwake.temporarilyPaused,
+          );
+          renderTopBar();
+          renderSettingsSection();
+        });
         $("btn-save-diag").addEventListener("click", async () => {
           try {
             await api.settings.saveDiagnostics();
@@ -3517,6 +3677,11 @@
           renderTopBar();
           renderSettingsSection();
           void refreshGatewayData();
+        });
+        api.powerAwake?.onState?.((next) => {
+          state.powerAwake = next;
+          renderTopBar();
+          renderSettingsSection();
         });
 
         // Periodic lightweight poll (5s)

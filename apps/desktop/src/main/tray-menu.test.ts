@@ -1999,6 +1999,89 @@ describe("trayMenu icon completeness and macOS SF Symbol invariants", () => {
         airgapBlockedCount: 3,
       },
     },
+    {
+      name: "full mode with active power-awake guard blocking",
+      state: {
+        status: { tone: "busy", label: "Running 1 Task", running: 1 },
+        preventSleep: false,
+        enrolled: true,
+        powerAwake: {
+          mode: "prevent-app-suspension",
+          pauseOnLowBattery: true,
+          lowBatteryThresholdPercent: 20,
+          effectiveState: "blocking",
+          blocking: true,
+          blockingMode: "prevent-app-suspension",
+          activeRunCount: 1,
+          temporarilyPaused: false,
+          battery: {
+            supported: true,
+            onBattery: false,
+            percent: 90,
+            isLow: false,
+          },
+          debouncingRelease: false,
+        },
+      },
+    },
+    {
+      name: "full mode with power-awake temporarily paused for run",
+      state: {
+        status: { tone: "busy", label: "Running 1 Task", running: 1 },
+        preventSleep: false,
+        enrolled: true,
+        powerAwake: {
+          mode: "prevent-display-sleep",
+          pauseOnLowBattery: true,
+          lowBatteryThresholdPercent: 20,
+          effectiveState: "paused_manual",
+          blocking: false,
+          blockingMode: null,
+          activeRunCount: 1,
+          temporarilyPaused: true,
+          battery: {
+            supported: true,
+            onBattery: false,
+            percent: 75,
+            isLow: false,
+          },
+          debouncingRelease: false,
+        },
+      },
+    },
+    {
+      name: "gateway mode with power-awake paused on low battery",
+      state: {
+        status: { tone: "online", label: "Online · Idle", running: 0 },
+        preventSleep: false,
+        enrolled: true,
+        appMode: "gateway",
+        gatewayStatus: {
+          running: true,
+          port: 23333,
+          baseUrl: "http://127.0.0.1:23333/v1",
+          loadedModelCount: 1,
+        },
+        airgapEnabled: false,
+        powerAwake: {
+          mode: "prevent-app-suspension",
+          pauseOnLowBattery: true,
+          lowBatteryThresholdPercent: 20,
+          effectiveState: "paused_low_battery",
+          blocking: false,
+          blockingMode: null,
+          activeRunCount: 1,
+          temporarilyPaused: false,
+          battery: {
+            supported: true,
+            onBattery: true,
+            percent: 15,
+            isLow: true,
+          },
+          debouncingRelease: false,
+        },
+      },
+    },
   ];
 
   it("assigns a valid icon to every action and submenu across all state combinations, enforces <= 8 top-level items, eliminates duplicate Pair Phone, and leaves zero dead SF Symbols", () => {
@@ -2172,4 +2255,114 @@ describe("trayMenu icon completeness and macOS SF Symbol invariants", () => {
       expect(missingSymbols).toEqual([]);
     },
   );
+});
+
+describe("trayMenu powerAwake quiet status visibility (Full & Gateway modes)", () => {
+  const baseBattery = {
+    supported: true,
+    onBattery: false,
+    percent: 85,
+    isLow: false,
+  } as const;
+
+  it("hides powerAwake items completely when idle or off in both Full and Gateway modes", () => {
+    for (const appMode of ["full", "gateway"] as const) {
+      for (const effectiveState of ["idle", "off"] as const) {
+        const items = menu({
+          status: { tone: "online", label: "Online · Idle", running: 0 },
+          preventSleep: false,
+          enrolled: true,
+          appMode,
+          powerAwake: {
+            mode: effectiveState === "off" ? "off" : "prevent-app-suspension",
+            pauseOnLowBattery: true,
+            lowBatteryThresholdPercent: 20,
+            effectiveState,
+            blocking: false,
+            blockingMode: null,
+            activeRunCount: 0,
+            temporarilyPaused: false,
+            battery: baseBattery,
+            debouncingRelease: false,
+          },
+        });
+        const all = flattenItems(items);
+        expect(
+          all.some(
+            (i) =>
+              i.kind === "action" &&
+              (i.action === "toggle-power-awake-pause" ||
+                i.action === "open-power-awake-settings"),
+          ),
+        ).toBe(false);
+      }
+    }
+  });
+
+  it("shows interactive icon-equipped awake status items when blocking or paused in Full and Gateway modes", () => {
+    const fullBlocking = menu({
+      status: { tone: "busy", label: "Running 1 Task", running: 1 },
+      preventSleep: false,
+      enrolled: true,
+      appMode: "full",
+      powerAwake: {
+        mode: "prevent-app-suspension",
+        pauseOnLowBattery: true,
+        lowBatteryThresholdPercent: 20,
+        effectiveState: "blocking",
+        blocking: true,
+        blockingMode: "prevent-app-suspension",
+        activeRunCount: 1,
+        temporarilyPaused: false,
+        battery: baseBattery,
+        debouncingRelease: false,
+      },
+    });
+    expect(flattenItems(fullBlocking)).toContainEqual({
+      kind: "action",
+      action: "toggle-power-awake-pause",
+      icon: "power-awake-active",
+      label: "Running · Awake",
+      sublabel: "Click to pause for this run",
+    });
+
+    const gatewayBlockingZh = trayMenu(
+      {
+        platform: "darwin",
+        status: { tone: "online", label: "Online · Idle", running: 0 },
+        preventSleep: false,
+        enrolled: true,
+        appMode: "gateway",
+        gatewayStatus: {
+          running: true,
+          port: 23333,
+          baseUrl: "http://127.0.0.1:23333/v1",
+          loadedModelCount: 1,
+        },
+        powerAwake: {
+          mode: "prevent-app-suspension",
+          pauseOnLowBattery: true,
+          lowBatteryThresholdPercent: 20,
+          effectiveState: "blocking",
+          blocking: true,
+          blockingMode: "prevent-app-suspension",
+          activeRunCount: 2,
+          temporarilyPaused: false,
+          battery: baseBattery,
+          debouncingRelease: false,
+        },
+      },
+      zh,
+    );
+    expect(topLevelNonSeparators(gatewayBlockingZh).length).toBeLessThanOrEqual(
+      8,
+    );
+    expect(flattenItems(gatewayBlockingZh)).toContainEqual({
+      kind: "action",
+      action: "toggle-power-awake-pause",
+      icon: "power-awake-active",
+      label: zhCN.tray.powerAwakeRunning,
+      sublabel: zhCN.tray.powerAwakeClickToPause,
+    });
+  });
 });

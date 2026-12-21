@@ -11,6 +11,11 @@ import {
   type GatewayConsoleSettingsPatch,
 } from "../shared/gateway-mode-api.js";
 import {
+  POWER_AWAKE_IPC,
+  type GatewayConsolePowerAwakeApi,
+  type PowerAwakeStateSnapshot,
+} from "../shared/power-awake-api.js";
+import {
   RESOURCE_MANAGER_IPC,
   type DesktopResourceActionRequest,
   type DesktopResourceActionResult,
@@ -92,6 +97,7 @@ export interface LingerGatewayConsoleApi {
   readonly clipboard: {
     writeText(text: string): Promise<boolean>;
   };
+  readonly powerAwake: GatewayConsolePowerAwakeApi;
 }
 
 // Dedicated, least-privilege sandboxed preload loaded ONLY for
@@ -235,6 +241,29 @@ const api: LingerGatewayConsoleApi = {
         GATEWAY_MODE_IPC.consoleCopyClipboard,
         text,
       ) as Promise<boolean>,
+  },
+  powerAwake: {
+    getState: () =>
+      ipcRenderer.invoke(
+        POWER_AWAKE_IPC.powerAwakeGetState,
+      ) as Promise<PowerAwakeStateSnapshot>,
+    update: (patch) =>
+      ipcRenderer.invoke(
+        POWER_AWAKE_IPC.powerAwakeUpdate,
+        patch,
+      ) as Promise<PowerAwakeStateSnapshot>,
+    setTemporaryPause: (paused) =>
+      ipcRenderer.invoke(
+        POWER_AWAKE_IPC.powerAwakeSetTemporaryPause,
+        paused,
+      ) as Promise<PowerAwakeStateSnapshot>,
+    onState: (callback) => {
+      const listener = (_event: unknown, state: PowerAwakeStateSnapshot) =>
+        callback(state);
+      ipcRenderer.on(POWER_AWAKE_IPC.powerAwakeStateEvent, listener);
+      return () =>
+        ipcRenderer.off(POWER_AWAKE_IPC.powerAwakeStateEvent, listener);
+    },
   },
 };
 

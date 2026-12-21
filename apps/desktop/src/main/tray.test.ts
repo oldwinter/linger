@@ -1891,4 +1891,130 @@ describe("TrayModule availability", () => {
       await host.stop("quit");
     }
   });
+
+  it("toggles single-run temporary pause and opens sleep settings from tray powerAwake items", async () => {
+    const bus = new EventBus();
+    const navigate = vi.fn();
+    let awakeSnapshot = {
+      mode: "prevent-app-suspension" as const,
+      pauseOnLowBattery: true,
+      lowBatteryThresholdPercent: 20,
+      effectiveState: "blocking" as
+        | "blocking"
+        | "paused_manual"
+        | "paused_low_battery",
+      blocking: true,
+      blockingMode: "prevent-app-suspension" as "prevent-app-suspension" | null,
+      activeRunCount: 1,
+      temporarilyPaused: false,
+      battery: {
+        supported: true,
+        onBattery: false,
+        percent: 80,
+        isLow: false,
+      },
+      debouncingRelease: false,
+    };
+    const setTemporaryPause = vi.fn((paused: boolean) => {
+      awakeSnapshot = {
+        ...awakeSnapshot,
+        temporarilyPaused: paused,
+        effectiveState: paused ? "paused_manual" : "blocking",
+        blocking: !paused,
+        blockingMode: paused ? null : "prevent-app-suspension",
+      };
+      bus.emit("power-awake.changed", awakeSnapshot);
+      return awakeSnapshot;
+    });
+
+    const tray = new TrayModule({ quit: () => {} });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [],
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({
+            tone: "busy",
+            label: "Running 1 Task",
+            running: 1,
+          }),
+        } as never,
+        { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
+        {
+          ...stubModule("PowerAwakeGuard"),
+          snapshot: () => awakeSnapshot,
+          setTemporaryPause,
+        } as never,
+        {
+          ...stubModule("WindowManager"),
+          show: vi.fn(),
+          navigate,
+        } as never,
+        {
+          ...stubModule("PocketHandoff"),
+          snapshot: () => ({ trayActivity: null }),
+        } as never,
+        stubModule("Enrollment"),
+        stubModule("QuickNote"),
+        {
+          ...stubModule("Updater"),
+          state: () => ({ kind: "idle" }),
+        } as never,
+        { ...stubModule("Diagnostics"), uploadUrl: () => undefined } as never,
+        tray,
+      ],
+      { computerId: "cmp-1" },
+      bus,
+    );
+
+    await host.start();
+    try {
+      const items1 = flattenElectronMenu(
+        state.builtMenus.at(-1)!.template as MenuItemConstructorOptions[],
+      );
+      const awakeItem = items1.find((item) => item.label === "Running · Awake");
+      expect(awakeItem).toBeDefined();
+      awakeItem?.click?.(undefined as never, undefined, undefined as never);
+      expect(setTemporaryPause).toHaveBeenCalledWith(true);
+
+      const items2 = flattenElectronMenu(
+        state.builtMenus.at(-1)!.template as MenuItemConstructorOptions[],
+      );
+      expect(
+        items2.find((item) => item.label === "Awake Paused for Run"),
+      ).toBeDefined();
+
+      // Low-battery state item opens Settings > General #power-awake directly.
+      awakeSnapshot = {
+        ...awakeSnapshot,
+        effectiveState: "paused_low_battery",
+        blocking: false,
+        blockingMode: null,
+        temporarilyPaused: false,
+        battery: {
+          supported: true,
+          onBattery: true,
+          percent: 15,
+          isLow: true,
+        },
+      };
+      bus.emit("power-awake.changed", awakeSnapshot);
+      const items3 = flattenElectronMenu(
+        state.builtMenus.at(-1)!.template as MenuItemConstructorOptions[],
+      );
+      const lowBattItem = items3.find(
+        (item) => item.label === "Low Battery · Awake Paused",
+      );
+      expect(lowBattItem).toBeDefined();
+      lowBattItem?.click?.(undefined as never, undefined, undefined as never);
+      expect(navigate).toHaveBeenCalledWith("/settings#power-awake");
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

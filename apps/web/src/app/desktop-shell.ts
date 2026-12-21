@@ -1383,3 +1383,72 @@ export function desktopUnifiedGateway(): DesktopUnifiedGatewayApi | undefined {
     ? candidate
     : undefined;
 }
+
+export type DesktopPowerAwakeMode =
+  | "prevent-app-suspension"
+  | "prevent-display-sleep"
+  | "off";
+
+export type DesktopPowerAwakeEffectiveState =
+  | "idle"
+  | "off"
+  | "blocking"
+  | "paused_manual"
+  | "paused_low_battery";
+
+export interface DesktopPowerAwakeBatterySnapshot {
+  readonly supported: boolean;
+  readonly onBattery: boolean;
+  readonly percent: number | null;
+  readonly isLow: boolean;
+}
+
+export interface DesktopPowerAwakeStateSnapshot {
+  readonly mode: DesktopPowerAwakeMode;
+  readonly pauseOnLowBattery: boolean;
+  readonly lowBatteryThresholdPercent: number;
+  readonly effectiveState: DesktopPowerAwakeEffectiveState;
+  readonly blocking: boolean;
+  readonly blockingMode: Exclude<DesktopPowerAwakeMode, "off"> | null;
+  readonly activeRunCount: number;
+  readonly temporarilyPaused: boolean;
+  readonly battery: DesktopPowerAwakeBatterySnapshot;
+  readonly debouncingRelease: boolean;
+}
+
+export interface DesktopPowerAwakePreferencesPatch {
+  readonly mode?: DesktopPowerAwakeMode;
+  readonly pauseOnLowBattery?: boolean;
+}
+
+export interface DesktopPowerAwakeBridge {
+  getState(): Promise<DesktopPowerAwakeStateSnapshot>;
+  update(
+    patch: DesktopPowerAwakePreferencesPatch,
+  ): Promise<DesktopPowerAwakeStateSnapshot>;
+  setTemporaryPause(paused: boolean): Promise<DesktopPowerAwakeStateSnapshot>;
+  syncActiveRuns?(
+    runIds: readonly string[],
+  ): Promise<DesktopPowerAwakeStateSnapshot>;
+  onState?(
+    callback: (state: DesktopPowerAwakeStateSnapshot) => void,
+  ): () => void;
+}
+
+/**
+ * Smart Power Awake Guard bridge exposed by LingerX Desktop.
+ * Absent in pure Web browser sessions and older desktop shells.
+ */
+export function desktopPowerAwake(): DesktopPowerAwakeBridge | undefined {
+  if (typeof window === "undefined") return undefined;
+  const candidate = (
+    window as {
+      lingerDesktop?: { powerAwake?: DesktopPowerAwakeBridge };
+    }
+  ).lingerDesktop?.powerAwake;
+  return typeof candidate?.getState === "function" &&
+    typeof candidate?.update === "function" &&
+    typeof candidate?.setTemporaryPause === "function"
+    ? candidate
+    : undefined;
+}

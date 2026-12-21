@@ -254,6 +254,21 @@ export const gatewayMessages = defineMessages("gatewayConsole", {
   settingsAutoStartLabel: "Auto-start Unified Gateway",
   settingsAutoStartDesc:
     "Automatically start the Unified Gateway HTTP server whenever entering Gateway Mode.",
+  settingsPowerAwakeLabel: "Keep computer awake while models work",
+  settingsPowerAwakeDesc:
+    "Automatically prevents sleep while local models are busy, then returns to normal power saving once finished.",
+  settingsPowerAwakeModeSleep: "Prevent computer sleep (Recommended)",
+  settingsPowerAwakeModeDisplay: "Keep screen awake too",
+  settingsPowerAwakeModeOff: "Off",
+  settingsPowerAwakeLowBatteryLabel: "Pause automatically on low battery",
+  settingsPowerAwakeLowBatteryDesc:
+    "Pause stay-awake when unplugged and below 20% battery to protect laptop power.",
+  powerAwakePillActive: "Running · Awake",
+  powerAwakePillPaused: "Awake paused",
+  powerAwakePillLowBattery: "Low battery · Awake paused",
+  powerAwakePillPauseHint: "Click to pause stay-awake for this run",
+  powerAwakePillResumeHint: "Click to resume stay-awake for this run",
+  powerAwakePillSettingsHint: "Open Quick Settings",
   settingsDiagnosticsLabel: "Redacted Diagnostics",
   settingsDiagnosticsDesc:
     "Save a sanitized local support bundle with API keys and credentials stripped.",

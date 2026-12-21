@@ -146,6 +146,7 @@ async function mountGatewayConsoleScript(options: {
   networkSnapshot?: () => Promise<unknown[]>;
   resourcesSnapshot?: () => Promise<unknown>;
   exitGateway?: () => Promise<unknown>;
+  powerAwakeState?: Record<string, unknown>;
 }) {
   const lang = options.language ?? "en";
   const localizedHtml = localizePage(
@@ -205,6 +206,16 @@ async function mountGatewayConsoleScript(options: {
     panel.classList.add("section-panel");
     return panel;
   });
+  const powerAwakeModeButtons: FakeElement[] = [
+    "prevent-app-suspension",
+    "prevent-display-sleep",
+    "off",
+  ].map((mode) => {
+    const btn = createFakeElement("button", `power-awake-mode-${mode}`);
+    btn.classList.add("seg-btn");
+    btn.setAttribute("data-power-awake-mode", mode);
+    return btn;
+  });
   const documentElement = createFakeElement("html");
   const document = {
     documentElement,
@@ -212,6 +223,7 @@ async function mountGatewayConsoleScript(options: {
     querySelectorAll: (selector: string) => {
       if (selector === ".nav-item") return navItems;
       if (selector === ".section-panel") return sectionPanels;
+      if (selector === "[data-power-awake-mode]") return powerAwakeModeButtons;
       return [];
     },
     createElement: (tag: string) => createFakeElement(tag),
@@ -361,6 +373,24 @@ async function mountGatewayConsoleScript(options: {
     clipboard: {
       writeText: vi.fn(async () => true),
     },
+    ...(options.powerAwakeState
+      ? {
+          powerAwake: {
+            getState: vi.fn(async () => options.powerAwakeState!),
+            update: vi.fn(async (patch: Record<string, unknown>) => ({
+              ...options.powerAwakeState!,
+              ...patch,
+            })),
+            setTemporaryPause: vi.fn(async (paused: boolean) => ({
+              ...options.powerAwakeState!,
+              temporarilyPaused: paused,
+              effectiveState: paused ? "paused_manual" : "blocking",
+              blocking: !paused,
+            })),
+            onState: vi.fn(() => () => {}),
+          },
+        }
+      : {}),
   };
 
   const sandboxWindow: Record<string, unknown> = {
@@ -1902,5 +1932,46 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     expect(mounted.byId.get("memory-capsule-text")!.textContent).not.toContain(
       "720 MB",
     );
+  });
+
+  it("renders quiet awake guard pill in Gateway Console topbar and syncs Quick Settings controls", async () => {
+    const mounted = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      powerAwakeState: {
+        mode: "prevent-app-suspension",
+        pauseOnLowBattery: true,
+        lowBatteryThresholdPercent: 20,
+        effectiveState: "blocking",
+        blocking: true,
+        blockingMode: "prevent-app-suspension",
+        activeRunCount: 1,
+        temporarilyPaused: false,
+        battery: {
+          supported: true,
+          onBattery: false,
+          percent: 80,
+          isLow: false,
+        },
+        debouncingRelease: false,
+      },
+    });
+
+    const topBtn = mounted.byId.get("btn-power-awake-top")!;
+    expect(topBtn.classList.contains("hidden")).toBe(false);
+    expect(mounted.byId.get("power-awake-top-label")!.textContent).toBe(
+      zhCN.gatewayConsole.powerAwakePillActive,
+    );
+
+    // Click topbar pill to pause stay-awake for the current run.
+    await topBtn.dispatch("click");
+    expect(mounted.byId.get("power-awake-top-label")!.textContent).toBe(
+      zhCN.gatewayConsole.powerAwakePillPaused,
+    );
+
+    // Toggle low-battery switch in Quick Settings.
+    const lowBatt = mounted.byId.get("switch-power-awake-low-battery")!;
+    expect(lowBatt.getAttribute("aria-checked")).toBe("true");
+    await lowBatt.dispatch("click");
+    expect(lowBatt.getAttribute("aria-checked")).toBe("false");
   });
 });

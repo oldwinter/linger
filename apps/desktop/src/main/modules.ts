@@ -5,6 +5,7 @@ import type {
   ConfiguredUpdateChannel,
   DesktopUpdateOpenPanelPayload,
   IMessageStatus,
+  PowerAwakeStateSnapshot,
 } from "../shared/api.js";
 import type { TeachTaskSessionSnapshot } from "../shared/teach-task.js";
 import type {
@@ -94,6 +95,7 @@ export interface BusEvents {
   "power.changed": [];
   "power.suspend": [];
   "power.resume": [];
+  "power-awake.changed": [state: PowerAwakeStateSnapshot];
   "runtime.activity": [running: number];
   "runtime.model_activity": [running: number];
   "runtime.state": [state: string];
