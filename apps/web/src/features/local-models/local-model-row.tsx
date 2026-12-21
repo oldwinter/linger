@@ -5,7 +5,7 @@ import {
   InformationCircleIcon,
 } from "@hugeicons/core-free-icons";
 import { isInkling2MiniModelId } from "@linger/service-kit/featured-models";
-import { useId, type MouseEvent } from "react";
+import { useId, useState, type MouseEvent } from "react";
 
 import { AutoHeight } from "@/components/ui/auto-height";
 import { Button } from "@/components/ui/button";
@@ -15,6 +15,7 @@ import { Hint } from "@/features/local-computer/computer-hint";
 import { systemTownPolishMessages } from "@/features/resource-manager/town-tokens-lingerx/system-town-polish.messages";
 import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
 import type { CalmStatusTone } from "@/features/rooms/calm-status-lingerx/calm-status-model";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
@@ -62,6 +63,12 @@ import {
   type ModelStatus,
 } from "./local-models-rules";
 import { CapabilityMatrix } from "./viz";
+import {
+  assessModelFluency,
+  FluencyRatingBadge,
+  InlineQuantSelector,
+  localModelsHubUxMessages as hubUxMessages,
+} from "./hub-ux-lingerx";
 
 function recommendationLabel(
   recommendation: ModelRecommendation,
@@ -137,10 +144,6 @@ function stopRowClick(event: MouseEvent) {
   event.stopPropagation();
 }
 
-function formatCompactSpeed(value: number): string {
-  return value >= 100 ? String(Math.round(value)) : value.toFixed(1);
-}
-
 // One short label for the row's state; a model that can simply be
 // downloaded, or sits in standby, needs none.
 function RowStatusLine({
@@ -187,9 +190,11 @@ function RowStatusLine({
 
 function RowSpecStrip({
   model,
+  simpleMode,
   t,
 }: {
   readonly model: LocalModel;
+  readonly simpleMode: boolean;
   readonly t: Translate;
 }) {
   const isMoe =
@@ -211,18 +216,7 @@ function RowSpecStrip({
         ? model.quant
         : null;
   const fidelity = quantFidelityMeta(model.quant_fidelity, t);
-
-  const speedText =
-    model.tokens_per_second !== undefined && model.tokens_per_second > 0
-      ? t(m.speedTokensPerSec, {
-          value: formatCompactSpeed(model.tokens_per_second),
-        })
-      : model.estimated_tokens_per_second !== undefined &&
-          model.estimated_tokens_per_second > 0
-        ? t(m.speedEstimatedShort, {
-            value: formatCompactSpeed(model.estimated_tokens_per_second),
-          })
-        : null;
+  const hasFluency = assessModelFluency(model) !== null;
 
   const qualityText =
     model.quality_score !== undefined && Number.isFinite(model.quality_score)
@@ -234,13 +228,14 @@ function RowSpecStrip({
     model.vision;
 
   const parts: string[] = [];
-  if (archText) parts.push(archText);
-  if (quantText) parts.push(quantText);
-  if (fidelity) parts.push(fidelity.label);
-  if (speedText) parts.push(speedText);
-  if (qualityText) parts.push(qualityText);
+  if (!simpleMode) {
+    if (archText) parts.push(archText);
+    if (quantText) parts.push(quantText);
+    if (fidelity) parts.push(fidelity.label);
+    if (qualityText) parts.push(qualityText);
+  }
 
-  if (parts.length === 0 && !hasCapabilities) return null;
+  if (parts.length === 0 && !hasFluency && !hasCapabilities) return null;
 
   return (
     <span
@@ -256,6 +251,9 @@ function RowSpecStrip({
             </span>
           ))}
         </span>
+      ) : null}
+      {hasFluency ? (
+        <FluencyRatingBadge model={model} simpleMode={simpleMode} />
       ) : null}
       {hasCapabilities ? (
         <CapabilityMatrix
@@ -383,12 +381,15 @@ function DownloadProgress({
  */
 export function ModelRow({
   assignableAgents = [],
+  autoSwitchedForFit = false,
   computer,
   disabled,
   entry,
   expanded,
+  groupKey,
   inSpotlight = false,
   onCancelEngineUpgrade,
+  onSelectVariant,
   onUpdateDriver,
   onUpgradeEngine,
   requested,
@@ -401,14 +402,19 @@ export function ModelRow({
   ...handlers
 }: Handlers & {
   assignableAgents?: readonly AssignableLocalModelAgent[];
+  /** True when the "Fits my computer" filter auto-selected a fitting quantization build. */
+  autoSwitchedForFit?: boolean;
   computer?: TeamHubLocalComputerPage["items"][number];
   /** Actions are off: the Computer is offline, the viewer only reads, or one is pending. */
   disabled: boolean;
   entry: ModelEntry;
   expanded: boolean;
+  /** Stable logical model group identifier for inline quantization selector targeting. */
+  groupKey?: string;
   /** Rendered inside `FeaturedModelSpotlight`, which already carries the partner header. */
   inSpotlight?: boolean;
   onCancelEngineUpgrade?: () => void;
+  onSelectVariant?: (modelId: string) => void;
   onUpdateDriver?: () => void;
   onUpgradeEngine?: () => void;
   /** An action asked for and not yet in a snapshot. */
@@ -426,13 +432,69 @@ export function ModelRow({
   view: LocalModelsView;
 }) {
   const t = useT();
+  const isSimpleMode = useInterfaceMode()?.simple === true;
+  const [localVariantId, setLocalVariantId] = useState<string | undefined>(
+    undefined,
+  );
+  const activeEntry =
+    onSelectVariant || !localVariantId || !variants?.length
+      ? entry
+      : (variants.find((candidate) => candidate.model.id === localVariantId) ??
+        entry);
+  const usingUncontrolledSibling =
+    !onSelectVariant && activeEntry.model.id !== entry.model.id;
+  const handleSelectVariant = (nextModelId: string) => {
+    if (onSelectVariant) {
+      onSelectVariant(nextModelId);
+    } else {
+      setLocalVariantId(nextModelId);
+    }
+  };
+  const effectiveRequested = usingUncontrolledSibling
+    ? variantControls?.requestedOf(activeEntry.model.id)
+    : requested;
+  const effectiveDisabled = usingUncontrolledSibling
+    ? disabled || Boolean(variantControls?.isBusy(activeEntry.model.id))
+    : disabled;
+  const effectiveSelectedForAgents = usingUncontrolledSibling
+    ? Boolean(variantControls?.isSelectedForAgents(activeEntry))
+    : selectedForAgents;
+  const effectiveSwitchingForAgents = usingUncontrolledSibling
+    ? variantControls?.switchingModelId === activeEntry.model.id
+    : switchingForAgents;
+  const effectiveHandlers: Handlers = usingUncontrolledSibling
+    ? {
+        onCancel: () =>
+          variantControls
+            ? variantControls.onCancel(activeEntry.model.id)
+            : handlers.onCancel(),
+        onDownload: () =>
+          variantControls
+            ? variantControls.onDownload(activeEntry.model.id)
+            : handlers.onDownload(),
+        onLoad: () =>
+          variantControls
+            ? variantControls.onLoad(activeEntry)
+            : handlers.onLoad(),
+        onRemove: handlers.onRemove,
+        onToggle: handlers.onToggle,
+        onUnload: () =>
+          variantControls
+            ? variantControls.onUnload(activeEntry)
+            : handlers.onUnload(),
+        onUseForAgents: variantControls?.canUseForAgents(activeEntry)
+          ? () => variantControls.onUseForAgents(activeEntry)
+          : handlers.onUseForAgents,
+      }
+    : handlers;
+
   const panelId = useId();
   // What is wrong, if anything, shows on the info icon in its color.
-  const issue = modelIssue(entry, view, t, computer);
+  const issue = modelIssue(activeEntry, view, t, computer);
   // The info icon shows the issue on hover; assistive technology reads it as
   // the row button's description.
   const issueId = useId();
-  const { model } = entry;
+  const { model } = activeEntry;
   const { download: steadyDownload } = useSteadyModelDownload(
     model.id,
     model.state,
@@ -446,12 +508,13 @@ export function ModelRow({
   // follows says how it went. A cancel can follow a download no snapshot
   // shows yet.
   const status: ModelStatus =
-    requested === "load"
+    effectiveRequested === "load"
       ? "loading"
-      : requested === "download" ||
-          (requested === "cancel" && entry.status === "available")
+      : effectiveRequested === "download" ||
+          (effectiveRequested === "cancel" &&
+            activeEntry.status === "available")
         ? "downloading"
-        : entry.status;
+        : activeEntry.status;
   const stopped = status === "failed" && downloadStopped(model);
   const standbyNoRoom = status === "idle" && isStandbyNoRoomModel(model);
   const availabilityKind =
@@ -462,13 +525,13 @@ export function ModelRow({
         : standbyNoRoom
           ? "standby_no_room"
           : "active";
-  const ending = requested && endingLabels[requested];
+  const ending = effectiveRequested && endingLabels[effectiveRequested];
   const boundAgentNames = usedByAgentNames(
-    entry,
+    activeEntry,
     assignableAgents,
     view.computer.computer_id,
   );
-  const agentsUse = selectedForAgents || boundAgentNames.length > 0;
+  const agentsUse = effectiveSelectedForAgents || boundAgentNames.length > 0;
   // A stopped model the Agents use resumes; one no Agent uses, or one short
   // of memory (which may never have run), starts, as its info icon says.
   const resumable = status === "idle" && agentsUse && !standbyNoRoom;
@@ -477,7 +540,8 @@ export function ModelRow({
   const tag: RowStatusTag | undefined = ending
     ? {
         dotTone: statusTags[status].dotTone,
-        label: stopped && requested === "cancel" ? m.endingDiscard : ending,
+        label:
+          stopped && effectiveRequested === "cancel" ? m.endingDiscard : ending,
         working: true,
       }
     : stopped
@@ -502,7 +566,7 @@ export function ModelRow({
   const bestForHost =
     (status === "loaded" || status === "idle") && Boolean(model.best_for_host);
   const recommendation =
-    status === "available" ? entry.recommendation : undefined;
+    status === "available" ? activeEntry.recommendation : undefined;
   const recommended = recommendation === "recommended" || bestForHost;
   const highlighted = recommended || recommendation === "fits_now";
   const featured =
@@ -541,48 +605,63 @@ export function ModelRow({
     {
       available: [
         m.actionDownload,
-        handlers.onDownload,
+        effectiveHandlers.onDownload,
         "download",
         m.downloadModel,
       ],
       downloading: [
         commonMessages.cancel,
-        handlers.onCancel,
+        effectiveHandlers.onCancel,
         "cancel",
         m.cancelModel,
       ],
       failed: stopped
         ? ([
             commonMessages.retry,
-            handlers.onDownload,
+            effectiveHandlers.onDownload,
             "download",
             m.resumeDownloadModel,
           ] as const)
         : damagedFiles
           ? ([
               commonMessages.remove,
-              handlers.onRemove,
+              effectiveHandlers.onRemove,
               "remove",
               m.removeModel,
             ] as const)
           : ([
               commonMessages.retry,
-              handlers.onLoad,
+              effectiveHandlers.onLoad,
               "load",
               m.retryModel,
             ] as const),
       idle: resumable
-        ? ([m.actionResume, handlers.onLoad, "load", m.resumeModel] as const)
-        : ([m.actionLoad, handlers.onLoad, "load", m.loadModel] as const),
-      loaded: [m.actionUnload, handlers.onUnload, "unload", m.unloadModel],
+        ? ([
+            m.actionResume,
+            effectiveHandlers.onLoad,
+            "load",
+            m.resumeModel,
+          ] as const)
+        : ([
+            m.actionLoad,
+            effectiveHandlers.onLoad,
+            "load",
+            m.loadModel,
+          ] as const),
+      loaded: [
+        m.actionUnload,
+        effectiveHandlers.onUnload,
+        "unload",
+        m.unloadModel,
+      ],
       loading: null,
       unavailable: null,
     } as const
   )[status];
   const showsSwitchButton =
-    !selectedForAgents &&
+    !effectiveSelectedForAgents &&
     (status === "loaded" || status === "idle") &&
-    Boolean(handlers.onUseForAgents);
+    Boolean(effectiveHandlers.onUseForAgents);
   const action =
     showsSwitchButton && useReplacesStart && status === "idle"
       ? null
@@ -688,7 +767,22 @@ export function ModelRow({
                   {rowPostureAlert}
                 </StatusPill>
               ) : null}
-              {variantCount > 1 ? (
+              {autoSwitchedForFit ? (
+                <Hint
+                  align="start"
+                  floating
+                  placement="top"
+                  text={t(hubUxMessages.fitFilterAutoSwitchedHint)}
+                >
+                  <span
+                    className="town-badge town-badge-success"
+                    data-auto-matched-badge=""
+                  >
+                    {t(hubUxMessages.fitFilterAutoSwitchedBadge)}
+                  </span>
+                </Hint>
+              ) : null}
+              {variantCount > 1 && !isSimpleMode ? (
                 <span
                   className="town-badge town-badge-neutral tabular-nums"
                   data-variant-count-badge=""
@@ -727,7 +821,7 @@ export function ModelRow({
                 tag={tag}
               />
             )}
-            <RowSpecStrip model={model} t={t} />
+            <RowSpecStrip model={model} simpleMode={isSimpleMode} t={t} />
           </span>
         </button>
         {issue ? (
@@ -745,16 +839,29 @@ export function ModelRow({
             inlineMeta && "@2xl:col-start-3",
           )}
         >
+          {variants && variants.length >= 2 ? (
+            <InlineQuantSelector
+              autoSwitchedForFit={autoSwitchedForFit}
+              disabled={Boolean(effectiveRequested)}
+              groupKey={groupKey}
+              modelDisplayName={displayName}
+              onSelect={handleSelectVariant}
+              selectedEntry={activeEntry}
+              simpleMode={isSimpleMode}
+              variants={variants}
+              view={view}
+            />
+          ) : null}
           {showsSwitchButton ? (
             <Button
               aria-label={t(m.useModelNamed, { name: model.name })}
               className="px-2.5"
               data-voice-risk="never"
-              disabled={disabled}
-              loading={switchingForAgents}
+              disabled={effectiveDisabled}
+              loading={effectiveSwitchingForAgents}
               onClick={(event) => {
                 stopRowClick(event);
-                handlers.onUseForAgents?.();
+                effectiveHandlers.onUseForAgents?.();
               }}
               size="compact"
               tone="primary"
@@ -764,12 +871,12 @@ export function ModelRow({
           ) : null}
           {/* While a cancel, unload or remove is under way the status line says
               so; the button would only repeat it. */}
-          {action && !(ending && requested === action[2]) ? (
+          {action && !(ending && effectiveRequested === action[2]) ? (
             <Button
               aria-label={t(action[3], { name: model.name })}
               className="px-2.5"
               data-voice-risk="never"
-              disabled={disabled}
+              disabled={effectiveDisabled}
               onClick={(event) => {
                 stopRowClick(event);
                 action[1]();
@@ -809,7 +916,7 @@ export function ModelRow({
           </button>
         </div>
       </div>
-      {entry.status === "downloading" ? (
+      {activeEntry.status === "downloading" ? (
         <DownloadProgress model={steadyModel} progress={progress} />
       ) : null}
       <AutoHeight open={expanded}>
@@ -823,10 +930,13 @@ export function ModelRow({
         >
           <ModelFacts
             boundAgentNames={boundAgentNames}
-            disabled={disabled}
-            entry={entry}
+            disabled={effectiveDisabled}
+            entry={activeEntry}
             expanded={expanded}
             onCancelEngineUpgrade={onCancelEngineUpgrade}
+            onSelectVariant={
+              variants && variants.length >= 2 ? handleSelectVariant : undefined
+            }
             onUpdateDriver={onUpdateDriver}
             onUpgradeEngine={onUpgradeEngine}
             variantControls={variantControls}
@@ -848,9 +958,15 @@ export function ModelRow({
                 <Button
                   className="-mr-2.5 text-app-danger! hover:bg-[var(--app-status-danger-surface)]!"
                   data-voice-risk="never"
-                  disabled={disabled}
-                  loading={requested === (removable ? "remove" : "cancel")}
-                  onClick={removable ? handlers.onRemove : handlers.onCancel}
+                  disabled={effectiveDisabled}
+                  loading={
+                    effectiveRequested === (removable ? "remove" : "cancel")
+                  }
+                  onClick={
+                    removable
+                      ? effectiveHandlers.onRemove
+                      : effectiveHandlers.onCancel
+                  }
                   size="compact"
                   tone="ghost"
                 >

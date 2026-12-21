@@ -110,6 +110,16 @@ import {
   VoiceModelsOverviewCard,
   VoiceModelsUnifiedSection,
 } from "./multi-angle/multi-angle-sections";
+import {
+  countMatchingFitGroups,
+  FitFilterBar,
+  groupHasFittingVariant,
+  HubFilterEmptyState,
+  isEntryFitsNow,
+  readSessionFitFilter,
+  resolveActiveVariant,
+  writeSessionFitFilter,
+} from "./hub-ux-lingerx";
 import { useAutoDownloadSource } from "./use-auto-download-source";
 import {
   MakeRoomDialog,
@@ -1453,6 +1463,12 @@ function Library({
   );
   const [selectedAngle, setSelectedAngle] = useState<LocalModelAngle>("all");
   const [visionOnly, setVisionOnly] = useState(false);
+  const [fitsOnly, setFitsOnly] = useState<boolean>(() =>
+    readSessionFitFilter(computerId),
+  );
+  const [selectedVariants, setSelectedVariants] = useState<
+    Record<string, string>
+  >({});
   const multimodalStatusQuery = useQuery({
     ...localMultimodalStatusQueryOptions(client, tenantId, computerId),
     enabled: view.available && view.viewer_is_owner,
@@ -1982,8 +1998,32 @@ function Library({
     t,
   );
 
+  function handleToggleFitsOnly(next: boolean) {
+    setFitsOnly(next);
+    writeSessionFitFilter(computerId, next);
+    if (next) {
+      setSelectedVariants((current) => {
+        let changed = false;
+        const nextMap: Record<string, string> = {};
+        for (const [groupKey, modelId] of Object.entries(current)) {
+          const chosen = find(modelId);
+          if (chosen && isEntryFitsNow(view, chosen)) {
+            nextMap[groupKey] = modelId;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? nextMap : current;
+      });
+    }
+  }
+
   const renderModelGroup = (group: ModelCardGroup, inSpotlight = false) => {
-    const entry = group.defaultEntry;
+    const { autoSwitchedForFit, entry } = resolveActiveVariant(
+      group,
+      selectedVariants[group.key],
+      { fitsOnly, view },
+    );
     const modelId = entry.model.id;
     const selectedForAgents = isModelSelected(entry);
     const canUseForAgents = canUseModelForAgents(entry);
@@ -1997,10 +2037,12 @@ function Library({
     return (
       <ModelRow
         assignableAgents={assignableAgents}
+        autoSwitchedForFit={autoSwitchedForFit}
         computer={computer}
         disabled={offline || readOnly || switching || busy(modelId)}
         entry={entry}
         expanded={expandedKeys.has(group.key)}
+        groupKey={group.key}
         inSpotlight={inSpotlight}
         key={group.key}
         onCancel={() => act({ action: "cancel", modelId })}
@@ -2008,6 +2050,12 @@ function Library({
         onDownload={() => act({ action: "download", modelId })}
         onLoad={() => load(entry)}
         onRemove={() => setDialog({ kind: "remove", modelId })}
+        onSelectVariant={(nextModelId) =>
+          setSelectedVariants((current) => ({
+            ...current,
+            [group.key]: nextModelId,
+          }))
+        }
         onToggle={() =>
           setExpandedKeys((current) => {
             const next = new Set(current);
@@ -2122,24 +2170,32 @@ function Library({
       ((multimodalStatusQuery.data.engines?.length ?? 0) > 0 ||
         (multimodalStatusQuery.data.models?.length ?? 0) > 0),
     );
-  const filteredMyModels =
-    selectedAngle === "chat_vision" && visionOnly
-      ? sections.myModels.filter(isVisionModelGroup)
-      : sections.myModels;
-  const filteredMarketGroups =
-    selectedAngle === "chat_vision" && visionOnly
-      ? marketGroups.filter(isVisionModelGroup)
-      : marketGroups;
-  const filteredBlockedGroups =
-    selectedAngle === "chat_vision" && visionOnly
-      ? blockedGroups.filter(isVisionModelGroup)
-      : blockedGroups;
-  const filteredSpotlightNode =
-    selectedAngle === "chat_vision" && visionOnly
-      ? sections.spotlight && isVisionModelGroup(sections.spotlight)
-        ? spotlightNode
-        : null
-      : spotlightNode;
+  const applyVisionFilter = selectedAngle === "chat_vision" && visionOnly;
+  const matchesChatFilters = (group: ModelCardGroup) => {
+    if (applyVisionFilter && !isVisionModelGroup(group)) return false;
+    if (fitsOnly && !groupHasFittingVariant(view, group)) return false;
+    return true;
+  };
+  const visionScopedChatGroups = applyVisionFilter
+    ? allChatGroups.filter(isVisionModelGroup)
+    : allChatGroups;
+  const fitMatchCount = countMatchingFitGroups(view, visionScopedChatGroups);
+  const hasChatFilter = applyVisionFilter || fitsOnly;
+
+  const filteredMyModels = hasChatFilter
+    ? sections.myModels.filter(matchesChatFilters)
+    : sections.myModels;
+  const filteredMarketGroups = hasChatFilter
+    ? marketGroups.filter(matchesChatFilters)
+    : marketGroups;
+  const filteredBlockedGroups = hasChatFilter
+    ? blockedGroups.filter(matchesChatFilters)
+    : blockedGroups;
+  const filteredSpotlightNode = hasChatFilter
+    ? sections.spotlight && matchesChatFilters(sections.spotlight)
+      ? spotlightNode
+      : null
+    : spotlightNode;
   const showAllOverview = selectedAngle === "all";
   const showChatList =
     selectedAngle === "all" || selectedAngle === "chat_vision";
@@ -2756,25 +2812,43 @@ function Library({
           ) : null}
           {showChatList ? (
             <>
-              {selectedAngle === "chat_vision" ? (
-                <ChatVisionFilterBar
-                  onChangeVisionOnly={setVisionOnly}
-                  totalCount={allChatGroups.length}
-                  visionCount={visionGroupCount}
-                  visionOnly={visionOnly}
+              {entries.length > 0 ? (
+                <FitFilterBar
+                  fitsOnly={fitsOnly}
+                  leading={
+                    selectedAngle === "chat_vision" ? (
+                      <ChatVisionFilterBar
+                        onChangeVisionOnly={setVisionOnly}
+                        totalCount={allChatGroups.length}
+                        visionCount={visionGroupCount}
+                        visionOnly={visionOnly}
+                      />
+                    ) : undefined
+                  }
+                  matchCount={fitMatchCount}
+                  onToggleFitsOnly={handleToggleFitsOnly}
                 />
               ) : null}
               {entries.length === 0 ? (
                 <EmptyState title={t(m.noModelsTitle)}>
                   {t(m.noModelsBody, { name })}
                 </EmptyState>
-              ) : selectedAngle === "chat_vision" &&
-                visionOnly &&
+              ) : hasChatFilter &&
                 filteredMyModels.length === 0 &&
                 !filteredSpotlightNode &&
                 filteredMarketGroups.length === 0 &&
                 filteredBlockedGroups.length === 0 ? (
-                <ChatVisionEmptyState onReset={() => setVisionOnly(false)} />
+                fitsOnly ? (
+                  <HubFilterEmptyState
+                    combinedWithVision={applyVisionFilter}
+                    onClearFilters={() => {
+                      handleToggleFitsOnly(false);
+                      setVisionOnly(false);
+                    }}
+                  />
+                ) : (
+                  <ChatVisionEmptyState onReset={() => setVisionOnly(false)} />
+                )
               ) : (
                 <section
                   aria-label={t(m.title)}

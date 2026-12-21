@@ -18,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { StatusPill } from "@/components/ui/status-pill";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
@@ -74,6 +75,10 @@ import {
   SegmentedBar,
   type ComparisonBarItem,
 } from "./viz";
+import {
+  FluencyRatingBadge,
+  localModelsHubUxMessages as hubUxMessages,
+} from "./hub-ux-lingerx";
 
 /** Category colors from the Nature palette, one per model holding memory. */
 const segmentColors = ["bg-rain-500", "bg-lichen-500", "bg-sun-500"] as const;
@@ -437,12 +442,16 @@ function VariantComparisonTable({
   controls,
   defaultModelId,
   disabled,
+  onSelectVariant,
+  simpleMode = false,
   t,
   variants,
 }: {
   readonly controls?: VariantRowControls;
   readonly defaultModelId: string;
   readonly disabled: boolean;
+  readonly onSelectVariant?: (modelId: string) => void;
+  readonly simpleMode?: boolean;
   readonly t: Translate;
   readonly variants: readonly ModelEntry[];
 }) {
@@ -514,6 +523,7 @@ function VariantComparisonTable({
                     variant.status === "unavailable" && "opacity-60",
                   )}
                   data-variant-row={vm.id}
+                  data-variant-selected={isDefault ? "true" : undefined}
                   key={vm.id}
                 >
                   <td className="px-3 py-2.5 align-middle">
@@ -579,41 +589,59 @@ function VariantComparisonTable({
                     )}
                   </td>
                   <td className="whitespace-nowrap px-3 py-2.5 text-right align-middle font-mono tabular-nums">
-                    {speedValue !== undefined ? (
-                      <div
-                        className={
-                          speedEstimated
-                            ? "text-muted-foreground"
-                            : "text-foreground"
-                        }
-                      >
-                        {speedEstimated
-                          ? t(m.speedEstimatedShort, {
-                              value: formatTokensPerSec(speedValue),
-                            })
-                          : t(m.speedTokensPerSec, {
-                              value: formatTokensPerSec(speedValue),
-                            })}
-                      </div>
-                    ) : null}
-                    {vm.quality_score !== undefined ? (
-                      <div className="text-[11px] text-muted-foreground">
-                        {t(m.qualityScoreShort, {
-                          score: Math.round(vm.quality_score),
-                        })}
-                      </div>
-                    ) : speedValue === undefined ? (
-                      <span className="text-muted-foreground/60">—</span>
-                    ) : null}
+                    <div className="flex flex-col items-end gap-0.5">
+                      <FluencyRatingBadge
+                        compact
+                        interactiveTooltip={false}
+                        model={vm}
+                        simpleMode={simpleMode}
+                      />
+                      {!simpleMode && speedValue !== undefined ? (
+                        <div
+                          className={
+                            speedEstimated
+                              ? "text-[11px] text-muted-foreground/70"
+                              : "text-foreground"
+                          }
+                        >
+                          {speedEstimated
+                            ? t(m.speedEstimatedShort, {
+                                value: formatTokensPerSec(speedValue),
+                              })
+                            : t(m.speedTokensPerSec, {
+                                value: formatTokensPerSec(speedValue),
+                              })}
+                        </div>
+                      ) : null}
+                      {vm.quality_score !== undefined ? (
+                        <div className="text-[11px] text-muted-foreground">
+                          {t(m.qualityScoreShort, {
+                            score: Math.round(vm.quality_score),
+                          })}
+                        </div>
+                      ) : speedValue === undefined ? (
+                        <span className="text-muted-foreground/60">—</span>
+                      ) : null}
+                    </div>
                   </td>
                   <td className="whitespace-nowrap px-3 py-2.5 text-right align-middle">
                     {isDefault ? (
                       <span className="text-[11px] font-medium text-muted-foreground">
                         {t(m.variantsCurrentBadge)}
                       </span>
-                    ) : controls ? (
+                    ) : controls || onSelectVariant ? (
                       <div className="inline-flex items-center justify-end gap-1.5">
-                        {canUse ? (
+                        {onSelectVariant ? (
+                          <Button
+                            data-variant-select-button={vm.id}
+                            onClick={() => onSelectVariant(vm.id)}
+                            size="compact"
+                            tone="ghost"
+                          >
+                            {t(hubUxMessages.quantVariantSelectAction)}
+                          </Button>
+                        ) : null}
+                        {controls && canUse ? (
                           <Button
                             aria-label={t(m.useModelNamed, { name: vm.name })}
                             disabled={rowDisabled}
@@ -625,7 +653,7 @@ function VariantComparisonTable({
                             {t(m.useModel)}
                           </Button>
                         ) : null}
-                        {variant.status === "available" ? (
+                        {!controls ? null : variant.status === "available" ? (
                           <Button
                             aria-label={t(m.downloadModel, { name: vm.name })}
                             disabled={rowDisabled}
@@ -702,6 +730,7 @@ export function ModelFacts({
   entry,
   expanded = true,
   onCancelEngineUpgrade,
+  onSelectVariant,
   onUpdateDriver,
   onUpgradeEngine,
   variantControls,
@@ -713,6 +742,7 @@ export function ModelFacts({
   entry: ModelEntry;
   expanded?: boolean;
   onCancelEngineUpgrade?: () => void;
+  onSelectVariant?: (modelId: string) => void;
   onUpdateDriver?: () => void;
   onUpgradeEngine?: () => void;
   variantControls?: VariantRowControls;
@@ -720,6 +750,7 @@ export function ModelFacts({
   view: LocalModelsView;
 }) {
   const t = useT();
+  const isSimpleMode = useInterfaceMode()?.simple === true;
   const { model, status } = entry;
   // A stopped download holds only a partial file, so it reads like a model
   // not yet on the Computer.
@@ -1021,10 +1052,13 @@ export function ModelFacts({
               className="space-y-2.5 rounded-xl border border-border/70 bg-card/70 px-3.5 py-3"
               data-model-performance=""
             >
-              <span className="block text-xs font-medium text-foreground">
-                {t(m.performanceHeading)}
-              </span>
-              {speedItems.length > 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-foreground">
+                  {t(m.performanceHeading)}
+                </span>
+                <FluencyRatingBadge model={model} simpleMode={isSimpleMode} />
+              </div>
+              {!isSimpleMode && speedItems.length > 0 ? (
                 <ComparisonBar compact items={speedItems} />
               ) : null}
               {qualityItem ? (
@@ -1264,6 +1298,8 @@ export function ModelFacts({
           controls={variantControls}
           defaultModelId={model.id}
           disabled={disabled}
+          onSelectVariant={onSelectVariant}
+          simpleMode={isSimpleMode}
           t={t}
           variants={variants}
         />
