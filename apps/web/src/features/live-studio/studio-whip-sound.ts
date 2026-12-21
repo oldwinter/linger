@@ -6,11 +6,14 @@
 import { pauseBotFmForExclusiveAudio } from "@/features/bot-fm/store";
 
 const WHIP_SOUND_STORAGE_KEY = "linger.live-studio.whip-sound";
+const IDLE_SUSPEND_DELAY_MS = 3_000;
 
 type AudioContextCtor = typeof AudioContext;
 
 let sharedCtx: AudioContext | null = null;
 let sharedNoiseBuffer: AudioBuffer | null = null;
+let idleSuspendTimer: ReturnType<typeof setTimeout> | null = null;
+let activePlaybackCount = 0;
 
 function resolveAudioContextCtor(): AudioContextCtor | null {
   if (typeof window === "undefined") return null;
@@ -21,7 +24,30 @@ function resolveAudioContextCtor(): AudioContextCtor | null {
   return typeof ctor === "function" ? ctor : null;
 }
 
+function cancelIdleSuspendTimer(): void {
+  if (idleSuspendTimer !== null) {
+    clearTimeout(idleSuspendTimer);
+    idleSuspendTimer = null;
+  }
+}
+
+function scheduleIdleSuspend(ctx: AudioContext): void {
+  cancelIdleSuspendTimer();
+  idleSuspendTimer = setTimeout(() => {
+    idleSuspendTimer = null;
+    if (activePlaybackCount > 0 || sharedCtx !== ctx) return;
+    if (ctx.state === "running" && typeof ctx.suspend === "function") {
+      void ctx.suspend().catch(() => {});
+    }
+  }, IDLE_SUSPEND_DELAY_MS);
+}
+
 function getAudioContext(): AudioContext | null {
+  cancelIdleSuspendTimer();
+  if (sharedCtx && sharedCtx.state === "closed") {
+    sharedCtx = null;
+    sharedNoiseBuffer = null;
+  }
   if (!sharedCtx) {
     const Ctor = resolveAudioContextCtor();
     if (!Ctor) return null;
@@ -31,10 +57,21 @@ function getAudioContext(): AudioContext | null {
       return null;
     }
   }
-  if (sharedCtx.state === "suspended") {
+  if (
+    sharedCtx.state === "suspended" &&
+    typeof sharedCtx.resume === "function"
+  ) {
     void sharedCtx.resume().catch(() => {});
   }
   return sharedCtx;
+}
+
+/** Resets singleton Web Audio state between unit tests. */
+export function resetWhipSoundStateForTest(): void {
+  cancelIdleSuspendTimer();
+  activePlaybackCount = 0;
+  sharedCtx = null;
+  sharedNoiseBuffer = null;
 }
 
 function getNoiseBuffer(ctx: AudioContext): AudioBuffer | null {
@@ -87,7 +124,19 @@ export function playWhipCrackSound(comboCount = 1): void {
   const noiseBuffer = getNoiseBuffer(ctx);
   if (!noiseBuffer) return;
 
+  let playbackTracked = false;
+  let playbackFinished = false;
+  const finishPlayback = () => {
+    if (playbackFinished) return;
+    playbackFinished = true;
+    activePlaybackCount = Math.max(0, activePlaybackCount - 1);
+    if (activePlaybackCount === 0) {
+      scheduleIdleSuspend(ctx);
+    }
+  };
+
   try {
+    cancelIdleSuspendTimer();
     const now = ctx.currentTime;
     const pitchBoost = 1 + Math.min(Math.max(0, comboCount - 1), 6) * 0.045;
 
@@ -130,6 +179,9 @@ export function playWhipCrackSound(comboCount = 1): void {
     snapSrc.connect(snapFilter);
     snapFilter.connect(snapGain);
     snapGain.connect(ctx.destination);
+    activePlaybackCount += 1;
+    playbackTracked = true;
+    snapSrc.onended = finishPlayback;
     snapSrc.start(snapStart);
     snapSrc.stop(snapStart + 0.055);
 
@@ -152,6 +204,11 @@ export function playWhipCrackSound(comboCount = 1): void {
     popOsc.start(snapStart);
     popOsc.stop(snapStart + 0.042);
   } catch {
+    if (playbackTracked) {
+      finishPlayback();
+    } else if (activePlaybackCount === 0) {
+      scheduleIdleSuspend(ctx);
+    }
     // Ignore transient Web Audio scheduling failures.
   }
 }

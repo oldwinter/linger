@@ -86,16 +86,30 @@ export function templateIconForKind(
   }
 }
 
+const MAX_FRESHNESS_FORMATTER_CACHE_SIZE = 32;
+const freshnessFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function getFreshnessFormatter(locale: string): Intl.DateTimeFormat {
+  const cached = freshnessFormatters.get(locale);
+  if (cached) return cached;
+  const formatter = new Intl.DateTimeFormat(locale, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  if (freshnessFormatters.size >= MAX_FRESHNESS_FORMATTER_CACHE_SIZE) {
+    freshnessFormatters.clear();
+  }
+  freshnessFormatters.set(locale, formatter);
+  return formatter;
+}
+
 function formatFreshnessTime(iso: string, locale: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
   try {
-    return new Intl.DateTimeFormat(locale, {
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    }).format(date);
+    return getFreshnessFormatter(locale).format(date);
   } catch {
     return date.toISOString().slice(11, 16);
   }

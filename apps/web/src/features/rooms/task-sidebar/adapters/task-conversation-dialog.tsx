@@ -168,7 +168,8 @@ export function TaskConversationDialog({
   const messages = useInfiniteQuery({
     ...roomMessagesInfiniteQueryOptions(client, tenantId, data.roomId ?? ""),
     enabled: Boolean(data.roomId),
-    refetchInterval: live ? 2_000 : false,
+    refetchInterval: live && !data.connected ? 2_000 : false,
+    refetchIntervalInBackground: false,
   });
   const publicMessages = messages.data?.pages.flatMap((page) => page.items);
   const conversation = useQuery({
@@ -179,7 +180,8 @@ export function TaskConversationDialog({
           params: { path: { taskId } },
         }),
       ),
-    refetchInterval: live ? 3_000 : false,
+    refetchInterval: live && !data.connected ? 3_000 : false,
+    refetchIntervalInBackground: false,
   });
   const entries = useMemo(
     () =>
@@ -289,6 +291,7 @@ export function TaskConversationDialog({
                   onSelectMessage={selectMessage}
                   roomId={data.roomId ?? ""}
                   runStatus={entry.runStatus}
+                  streamConnected={data.connected}
                   tenantId={tenantId}
                 />
               ) : (
@@ -319,6 +322,7 @@ export function TaskConversationRun({
   onSelectMessage,
   roomId,
   runStatus,
+  streamConnected = false,
   tenantId,
 }: {
   backgroundTask?: TeamHubRoomBackgroundTask;
@@ -327,6 +331,7 @@ export function TaskConversationRun({
   onSelectMessage: (messageId: string, roomId?: string) => void;
   roomId: string;
   runStatus: TeamHubRunStatus;
+  streamConnected?: boolean;
   tenantId: string;
 }) {
   const t = useT();
@@ -349,7 +354,8 @@ export function TaskConversationRun({
         }),
       );
     },
-    refetchInterval: active && roomId ? 3_000 : false,
+    refetchInterval: active && roomId && !streamConnected ? 3_000 : false,
+    refetchIntervalInBackground: false,
     retry: false,
   });
   const refresh = useEffectEvent((cancelRefetch = false) => {

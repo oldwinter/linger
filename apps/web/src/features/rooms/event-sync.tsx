@@ -62,6 +62,8 @@ import {
   tenantRoutinesQueryKey,
 } from "./room-queries";
 
+export const EVENT_SIGNAL_BATCH_WINDOW_MS = 60;
+
 /**
  * Applies the /v0/events signals to TanStack Query: Room Events and
  * invalidation hints refresh the queries they name, and a resync refreshes
@@ -72,23 +74,180 @@ export function TeamHubEventSync() {
   const { events } = useTeamHubRuntime();
   const queryClient = useQueryClient();
 
-  useEffect(
-    () =>
-      events.subscribeSignals((signal) => {
-        void applyTeamHubEventSignal(queryClient, signal);
-      }),
-    [events, queryClient],
-  );
+  useEffect(() => {
+    const batcher = createTeamHubEventSignalBatcher(queryClient);
+    const unsubscribe = events.subscribeSignals((signal) => {
+      batcher.enqueue(signal);
+    });
+    return () => {
+      unsubscribe();
+      batcher.dispose();
+    };
+  }, [events, queryClient]);
 
   return null;
+}
+
+export interface TeamHubEventSignalBatcher {
+  readonly dispose: () => void;
+  readonly enqueue: (signal: TeamHubEventSignal) => void;
+  readonly flush: () => Promise<void>;
+}
+
+/**
+ * Coalesces burst SSE invalidation signals over a short batching window so
+ * multi-agent event bursts deduplicate overlapping query refreshes before
+ * hitting TanStack Query. Security-critical cache clears and synchronous local
+ * sidebar notifications still happen immediately on arrival.
+ */
+export function createTeamHubEventSignalBatcher(
+  queryClient: QueryClient,
+  windowMs = EVENT_SIGNAL_BATCH_WINDOW_MS,
+): TeamHubEventSignalBatcher {
+  let pending: TeamHubEventSignal[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
+
+  const flush = async () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    if (disposed || pending.length === 0) {
+      pending = [];
+      return;
+    }
+    const batch = pending;
+    pending = [];
+    await applyTeamHubEventSignals(queryClient, batch);
+  };
+
+  const enqueue = (signal: TeamHubEventSignal) => {
+    if (disposed) return;
+    if (signal.type === "resource.invalidated") {
+      if (signal.hint.resource === "document-access") {
+        // Access may have been revoked: clear retained preview bytes immediately.
+        artifactPreviewCache.clear();
+      } else if (signal.hint.resource === "sidebar-organization") {
+        notifySidebarOrganizationInvalidated(
+          signal.hint.id || signal.hint.tenant_id,
+        );
+        return;
+      }
+    }
+    pending.push(signal);
+    if (timer === undefined) {
+      timer = setTimeout(() => {
+        timer = undefined;
+        void flush();
+      }, windowMs);
+    }
+  };
+
+  const dispose = () => {
+    disposed = true;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    pending = [];
+  };
+
+  return { dispose, enqueue, flush };
 }
 
 export async function applyTeamHubEventSignal(
   queryClient: QueryClient,
   signal: TeamHubEventSignal,
 ) {
-  if (signal.type === "stream.resync") {
-    notifySidebarOrganizationInvalidated();
+  await applyTeamHubEventSignals(queryClient, [signal]);
+}
+
+interface SignalRefreshCollector {
+  readonly antigravityKeys: Map<string, QueryKey>;
+  readonly documentIds: Set<string>;
+  readonly exactKeys: Map<string, QueryKey>;
+  readonly invalidateRoomQueriesTenants: Set<string>;
+  readonly prefixKeys: Map<string, QueryKey>;
+  readonly refreshBackgroundTasksTenants: Set<string>;
+  readonly sidebarOrgTargets: Set<string | undefined>;
+  clearArtifactPreviews: boolean;
+  refreshAllDocuments: boolean;
+  streamResync: boolean;
+}
+
+function createCollector(): SignalRefreshCollector {
+  return {
+    antigravityKeys: new Map(),
+    clearArtifactPreviews: false,
+    documentIds: new Set(),
+    exactKeys: new Map(),
+    invalidateRoomQueriesTenants: new Set(),
+    prefixKeys: new Map(),
+    refreshAllDocuments: false,
+    refreshBackgroundTasksTenants: new Set(),
+    sidebarOrgTargets: new Set(),
+    streamResync: false,
+  };
+}
+
+function serializeQueryKey(queryKey: QueryKey): string {
+  return JSON.stringify(queryKey);
+}
+
+function addExactKey(collector: SignalRefreshCollector, queryKey: QueryKey) {
+  const id = serializeQueryKey(queryKey);
+  if (!collector.prefixKeys.has(id)) {
+    collector.exactKeys.set(id, queryKey);
+  }
+}
+
+function addPrefixKey(collector: SignalRefreshCollector, queryKey: QueryKey) {
+  const id = serializeQueryKey(queryKey);
+  collector.exactKeys.delete(id);
+  collector.prefixKeys.set(id, queryKey);
+}
+
+function addPrefixKeys(
+  collector: SignalRefreshCollector,
+  queryKeys: readonly QueryKey[],
+) {
+  for (const queryKey of queryKeys) {
+    addPrefixKey(collector, queryKey);
+  }
+}
+
+function addAntigravityKey(
+  collector: SignalRefreshCollector,
+  queryKey: QueryKey,
+) {
+  collector.antigravityKeys.set(serializeQueryKey(queryKey), queryKey);
+}
+
+export async function applyTeamHubEventSignals(
+  queryClient: QueryClient,
+  signals: readonly TeamHubEventSignal[],
+) {
+  if (signals.length === 0) return;
+  const collector = createCollector();
+
+  for (const signal of signals) {
+    collectSignal(queryClient, signal, collector);
+  }
+
+  if (collector.clearArtifactPreviews) {
+    // Access may have been revoked: no retained preview bytes outlive it.
+    artifactPreviewCache.clear();
+  }
+
+  for (const target of collector.sidebarOrgTargets) {
+    notifySidebarOrganizationInvalidated(target);
+  }
+
+  if (collector.streamResync) {
+    if (!collector.sidebarOrgTargets.has(undefined)) {
+      notifySidebarOrganizationInvalidated();
+    }
     // Inactive queries are marked stale and reload when they mount again.
     await refreshQueriesInBackground(queryClient, {
       predicate: (query) =>
@@ -97,23 +256,76 @@ export async function applyTeamHubEventSignal(
     });
     return;
   }
+
+  const tasks: Promise<unknown>[] = [];
+
+  for (const tenantId of collector.invalidateRoomQueriesTenants) {
+    tasks.push(
+      queryClient.invalidateQueries({ queryKey: roomQueriesKey(tenantId) }),
+    );
+  }
+  for (const queryKey of collector.exactKeys.values()) {
+    tasks.push(
+      refreshQueriesInBackground(queryClient, {
+        exact: true,
+        queryKey,
+      }),
+    );
+  }
+  for (const queryKey of collector.prefixKeys.values()) {
+    tasks.push(refreshQueriesInBackground(queryClient, { queryKey }));
+  }
+  for (const queryKey of collector.antigravityKeys.values()) {
+    tasks.push(
+      refreshQueriesInBackground(queryClient, {
+        queryKey,
+        predicate: (query) =>
+          !isPermanentBackgroundRefreshError(query.state.error),
+      }),
+    );
+  }
+  if (collector.refreshAllDocuments) {
+    tasks.push(
+      refreshQueriesInBackground(queryClient, {
+        queryKey: teamHubDocumentsQueryKey,
+      }),
+    );
+  }
+  for (const documentId of collector.documentIds) {
+    tasks.push(
+      refreshQueriesInBackground(queryClient, {
+        predicate: (query) => query.queryKey.includes(documentId),
+      }),
+    );
+  }
+  for (const tenantId of collector.refreshBackgroundTasksTenants) {
+    tasks.push(refreshActiveBackgroundTasks(queryClient, tenantId));
+  }
+
+  await Promise.all(tasks);
+}
+
+function collectSignal(
+  queryClient: QueryClient,
+  signal: TeamHubEventSignal,
+  collector: SignalRefreshCollector,
+) {
+  if (signal.type === "stream.resync") {
+    collector.streamResync = true;
+    return;
+  }
   if (signal.type === "room.event") {
-    await applyRoomEvent(queryClient, signal.event);
+    collectRoomEvent(signal.event, collector);
     return;
   }
   if (signal.type === "room.resync") {
     const tenantId = signal.resync.tenant_id;
-    await Promise.all([
-      refreshQueriesInBackground(queryClient, {
-        exact: true,
-        queryKey: tenantRoomsQueryKey(tenantId),
-      }),
-      refreshActiveQueries(queryClient, [tenantRoomActivityQueryKey(tenantId)]),
-      refreshWorkItems(queryClient, tenantId),
-    ]);
+    addExactKey(collector, tenantRoomsQueryKey(tenantId));
+    addPrefixKey(collector, tenantRoomActivityQueryKey(tenantId));
+    collectWorkItems(tenantId, collector);
     return;
   }
-  await applyInvalidation(queryClient, signal.hint);
+  collectInvalidation(queryClient, signal.hint, collector);
 }
 
 const roomDirectoryEventKinds = new Set([
@@ -128,85 +340,74 @@ const roomDirectoryEventKinds = new Set([
 ]);
 
 // Room Events of a displayed Room; other Rooms arrive as room hints.
-async function applyRoomEvent(
-  queryClient: QueryClient,
+function collectRoomEvent(
   event: TeamHubRoomEvent,
+  collector: SignalRefreshCollector,
 ) {
   const tenantId = event.tenant_id;
-  await Promise.all([
-    event.event_type === "room.participation.changed"
-      ? queryClient.invalidateQueries({ queryKey: roomQueriesKey(tenantId) })
-      : undefined,
-    roomDirectoryEventKinds.has(event.event_type)
-      ? Promise.all([
-          refreshQueriesInBackground(queryClient, {
-            exact: true,
-            queryKey: tenantRoomsQueryKey(tenantId),
-          }),
-          refreshQueriesInBackground(queryClient, {
-            exact: true,
-            queryKey: tenantSideChatsQueryKey(tenantId),
-          }),
-        ])
-      : undefined,
-    // A message, Run status, or Work Item change updates the Tenant's Room
-    // activity immediately so the sidebar stays aligned with active Room Runs
-    // and background Tasks.
+  if (event.event_type === "room.participation.changed") {
+    collector.invalidateRoomQueriesTenants.add(tenantId);
+  }
+  if (roomDirectoryEventKinds.has(event.event_type)) {
+    addExactKey(collector, tenantRoomsQueryKey(tenantId));
+    addExactKey(collector, tenantSideChatsQueryKey(tenantId));
+  }
+  // A message, Run status, or Work Item change updates the Tenant's Room
+  // activity immediately so the sidebar stays aligned with active Room Runs
+  // and background Tasks.
+  if (
     event.event_type === "message.created" ||
     event.event_type === "agent_run.status_changed" ||
     event.event_type === "work_item.changed"
-      ? refreshActiveQueries(queryClient, [
-          tenantRoomActivityQueryKey(tenantId),
-          tenantSideChatsQueryKey(tenantId),
-          ...(event.event_type === "work_item.changed"
-            ? []
-            : [
-                needsYouInboxQueryKey(tenantId),
-                actionHomeFeedQueryKey(tenantId),
-              ]),
-        ])
-      : undefined,
-    event.event_type === "agent_run.status_changed"
-      ? Promise.all([
-          refreshQueriesInBackground(queryClient, {
-            queryKey: privacyRouterTenantQueryKey(tenantId),
-          }),
-          refreshQueriesInBackground(queryClient, {
-            queryKey: roomContextTelemetryQueryKey(tenantId, event.room_id),
-          }),
-          refreshQueriesInBackground(queryClient, {
-            queryKey: routineRunsQueryPrefix(tenantId),
-          }),
-        ])
-      : undefined,
-    event.event_type === "card.changed"
-      ? refreshActiveQueries(queryClient, [
-          needsYouInboxQueryKey(tenantId),
-          actionHomeFeedQueryKey(tenantId),
-        ])
-      : undefined,
-    event.event_type === "work_item.changed"
-      ? refreshWorkItems(queryClient, tenantId)
-      : undefined,
-    event.event_type === "routine.changed"
-      ? refreshActiveQueries(queryClient, [
-          roomRoutinesQueryKey(tenantId, event.room_id),
-          tenantRoutinesQueryKey(tenantId),
-          event.payload.kind === "routine.changed" && event.payload.routine_id
-            ? routineRunsQueryKey(tenantId, event.payload.routine_id)
-            : routineRunsQueryPrefix(tenantId),
-        ])
-      : event.event_type === "room.updated" ||
-          event.event_type === "room.deleted" ||
-          event.event_type === "room.participation.changed"
-        ? refreshActiveQueries(queryClient, [tenantRoutinesQueryKey(tenantId)])
-        : undefined,
-  ]);
+  ) {
+    addPrefixKey(collector, tenantRoomActivityQueryKey(tenantId));
+    if (event.event_type !== "message.created") {
+      addPrefixKey(collector, tenantSideChatsQueryKey(tenantId));
+    }
+    if (event.event_type !== "work_item.changed") {
+      addPrefixKeys(collector, [
+        needsYouInboxQueryKey(tenantId),
+        actionHomeFeedQueryKey(tenantId),
+      ]);
+    }
+  }
+  if (event.event_type === "agent_run.status_changed") {
+    addPrefixKeys(collector, [
+      privacyRouterTenantQueryKey(tenantId),
+      roomContextTelemetryQueryKey(tenantId, event.room_id),
+      routineRunsQueryPrefix(tenantId),
+    ]);
+  }
+  if (event.event_type === "card.changed") {
+    addPrefixKeys(collector, [
+      needsYouInboxQueryKey(tenantId),
+      actionHomeFeedQueryKey(tenantId),
+    ]);
+  }
+  if (event.event_type === "work_item.changed") {
+    collectWorkItems(tenantId, collector);
+  }
+  if (event.event_type === "routine.changed") {
+    addPrefixKeys(collector, [
+      roomRoutinesQueryKey(tenantId, event.room_id),
+      tenantRoutinesQueryKey(tenantId),
+      event.payload.kind === "routine.changed" && event.payload.routine_id
+        ? routineRunsQueryKey(tenantId, event.payload.routine_id)
+        : routineRunsQueryPrefix(tenantId),
+    ]);
+  } else if (
+    event.event_type === "room.updated" ||
+    event.event_type === "room.deleted" ||
+    event.event_type === "room.participation.changed"
+  ) {
+    addPrefixKey(collector, tenantRoutinesQueryKey(tenantId));
+  }
 }
 
-async function applyInvalidation(
+function collectInvalidation(
   queryClient: QueryClient,
   hint: TeamHubResourceInvalidation,
+  collector: SignalRefreshCollector,
 ) {
   const tenantId = hint.tenant_id;
   switch (hint.resource) {
@@ -214,52 +415,39 @@ async function applyInvalidation(
       // A Room the stream follows by cursor sends Room Events, not hints, so
       // a hint names a Room shown without one, such as a Room the Account
       // left; rereading it is how that view learns of a rejoin.
-      await Promise.all([
-        refreshQueriesInBackground(queryClient, {
-          exact: true,
-          queryKey: tenantRoomsQueryKey(tenantId),
-        }),
-        refreshQueriesInBackground(queryClient, {
-          exact: true,
-          queryKey: tenantSideChatsQueryKey(tenantId),
-        }),
-        refreshQueriesInBackground(queryClient, {
-          exact: true,
-          queryKey: roomQueryKey(tenantId, hint.id),
-        }),
-        refreshAgentStatus(queryClient, tenantId),
-        refreshWorkItems(queryClient, tenantId),
-        refreshActiveQueries(queryClient, [
-          tenantRoutinesQueryKey(tenantId),
-          ...(hint.id ? [roomRoutinesQueryKey(tenantId, hint.id)] : []),
-        ]),
-        refreshActiveBackgroundTasks(queryClient, tenantId),
-      ]);
+      addExactKey(collector, tenantRoomsQueryKey(tenantId));
+      addExactKey(collector, tenantSideChatsQueryKey(tenantId));
+      addExactKey(collector, roomQueryKey(tenantId, hint.id));
+      collectAgentStatus(tenantId, collector);
+      collectWorkItems(tenantId, collector);
+      addPrefixKey(collector, tenantRoutinesQueryKey(tenantId));
+      if (hint.id) {
+        addPrefixKey(collector, roomRoutinesQueryKey(tenantId, hint.id));
+      }
+      collector.refreshBackgroundTasksTenants.add(tenantId);
       return;
     case "directory":
-      await Promise.all([
-        refreshActiveQueries(queryClient, [
-          tenantActorsQueryKey(tenantId),
-          tenantAgentsQueryKey(tenantId),
-          // Room rows carry their Direct peer's name, so a renamed Actor
-          // renames its Chat row too.
-          tenantRoomsQueryKey(tenantId),
-          // Local models views list which Agents use each model.
-          tenantLocalModelsQueryKey(tenantId),
-          ...findQueryKeys(
-            queryClient,
-            (queryKey) =>
-              queryKey.length === 5 &&
-              isTenantTeamHubQuery(queryKey, tenantId) &&
-              queryKey[2] === "room" &&
-              queryKey[4] === "members",
-          ),
-        ]),
-        refreshAgentStatus(queryClient, tenantId),
+      addPrefixKeys(collector, [
+        tenantActorsQueryKey(tenantId),
+        tenantAgentsQueryKey(tenantId),
+        // Room rows carry their Direct peer's name, so a renamed Actor
+        // renames its Chat row too.
+        tenantRoomsQueryKey(tenantId),
+        // Local models views list which Agents use each model.
+        tenantLocalModelsQueryKey(tenantId),
+        ...findQueryKeys(
+          queryClient,
+          (queryKey) =>
+            queryKey.length === 5 &&
+            isTenantTeamHubQuery(queryKey, tenantId) &&
+            queryKey[2] === "room" &&
+            queryKey[4] === "members",
+        ),
       ]);
+      collectAgentStatus(tenantId, collector);
       return;
     case "room-run-status":
-      await refreshActiveQueries(queryClient, [
+      addPrefixKeys(collector, [
         tenantRoomActivityQueryKey(tenantId),
         tenantSideChatsQueryKey(tenantId),
         needsYouInboxQueryKey(tenantId),
@@ -269,14 +457,10 @@ async function applyInvalidation(
       ]);
       return;
     case "herdr-core":
-      await refreshActiveQueries(queryClient, [
-        needsYouInboxQueryKey(tenantId),
-      ]);
+      addPrefixKey(collector, needsYouInboxQueryKey(tenantId));
       return;
     case "room-background-tasks":
-      await refreshActiveQueries(queryClient, [
-        roomBackgroundTasksQueryKey(tenantId, hint.id),
-      ]);
+      addPrefixKey(collector, roomBackgroundTasksQueryKey(tenantId, hint.id));
       return;
     case "agents":
     case "computers": {
@@ -289,48 +473,34 @@ async function applyInvalidation(
           tenantModelSourceQueryKey(tenantId),
           tenantLocalSpeechQueryKey(tenantId),
           tenantLocalTtsQueryKey(tenantId),
+          privacyRouterTenantQueryKey(tenantId),
+        );
+        addAntigravityKey(
+          collector,
+          tenantAntigravityAccountsQueryKey(tenantId),
         );
       }
-      await Promise.all([
-        refreshAgentStatus(queryClient, tenantId),
-        // A Local models view carries its Computer's connection and the
-        // Agents that use each model; only computer hints affect model-source.
-        refreshActiveQueries(queryClient, queries),
-        hint.resource === "computers"
-          ? refreshQueriesInBackground(queryClient, {
-              queryKey: tenantAntigravityAccountsQueryKey(tenantId),
-              predicate: (query) =>
-                !isPermanentBackgroundRefreshError(query.state.error),
-            })
-          : undefined,
-        hint.resource === "computers"
-          ? refreshQueriesInBackground(queryClient, {
-              queryKey: privacyRouterTenantQueryKey(tenantId),
-            })
-          : undefined,
-      ]);
+      collectAgentStatus(tenantId, collector);
+      // A Local models view carries its Computer's connection and the
+      // Agents that use each model; only computer hints affect model-source.
+      addPrefixKeys(collector, queries);
       return;
     }
     case "local-models":
-      await Promise.all([
-        refreshActiveQueries(queryClient, [
-          localModelsQueryKey(tenantId, hint.id),
-        ]),
-        refreshQueriesInBackground(queryClient, {
-          queryKey: antigravityAccountsQueryKey(tenantId, hint.id),
-          predicate: (query) =>
-            !isPermanentBackgroundRefreshError(query.state.error),
-        }),
-      ]);
+      addPrefixKey(collector, localModelsQueryKey(tenantId, hint.id));
+      addAntigravityKey(
+        collector,
+        antigravityAccountsQueryKey(tenantId, hint.id),
+      );
       return;
     case "local-speech":
-      await refreshActiveQueries(queryClient, [
+      addPrefixKeys(collector, [
         localSpeechQueryKey(tenantId, hint.id),
         voiceSettingsQueryKey(tenantId),
       ]);
       return;
     case "local-tts":
-      await refreshActiveQueries(queryClient, [
+      addPrefixKeys(collector, [
         localTtsQueryKey(tenantId, hint.id),
         voiceSettingsQueryKey(tenantId),
       ]);
@@ -338,18 +508,16 @@ async function applyInvalidation(
     case "another-me":
       // A new Another Me joins the directory and brings its Chat; a
       // change in its failed background calls shows in its Chat banner.
-      await Promise.all([
-        refreshActiveQueries(queryClient, [
-          anotherMeQueryKey(tenantId),
-          tenantActorsQueryKey(tenantId),
-          tenantAgentsQueryKey(tenantId),
-          tenantRoomsQueryKey(tenantId),
-        ]),
-        refreshAgentStatus(queryClient, tenantId),
+      addPrefixKeys(collector, [
+        anotherMeQueryKey(tenantId),
+        tenantActorsQueryKey(tenantId),
+        tenantAgentsQueryKey(tenantId),
+        tenantRoomsQueryKey(tenantId),
       ]);
+      collectAgentStatus(tenantId, collector);
       return;
     case "connections":
-      await refreshActiveQueries(queryClient, [
+      addPrefixKeys(collector, [
         externalConnectionsQueryKey(),
         tenantExternalConnectionsQueryKey(tenantId),
         tenantRoutinesQueryKey(tenantId),
@@ -357,48 +525,39 @@ async function applyInvalidation(
       ]);
       return;
     case "work-items":
-      await Promise.all([
-        refreshWorkItems(queryClient, tenantId),
-        refreshActiveBackgroundTasks(queryClient, tenantId),
-        refreshAgentStatus(queryClient, tenantId),
-      ]);
+      collectWorkItems(tenantId, collector);
+      collector.refreshBackgroundTasksTenants.add(tenantId);
+      collectAgentStatus(tenantId, collector);
       return;
     case "document-access":
-      // Access may have been revoked: no retained preview bytes outlive it.
-      artifactPreviewCache.clear();
-      await refreshDocument(queryClient, hint.id);
+      collector.clearArtifactPreviews = true;
+      collector.refreshAllDocuments = true;
+      collector.documentIds.add(hint.id);
       return;
     case "document":
-      await refreshDocument(queryClient, hint.id);
+      collector.refreshAllDocuments = true;
+      collector.documentIds.add(hint.id);
       return;
     case "sidebar-organization":
-      notifySidebarOrganizationInvalidated(hint.id || tenantId);
+      collector.sidebarOrgTargets.add(hint.id || tenantId);
       return;
   }
 }
 
-function refreshDocument(queryClient: QueryClient, documentId: string) {
-  return Promise.all([
-    refreshQueriesInBackground(queryClient, {
-      queryKey: teamHubDocumentsQueryKey,
-    }),
-    refreshQueriesInBackground(queryClient, {
-      predicate: (query) => query.queryKey.includes(documentId),
-    }),
-  ]);
-}
-
 // Agent availability and Room activity.
-function refreshAgentStatus(queryClient: QueryClient, tenantId: string) {
-  return refreshActiveQueries(queryClient, [
+function collectAgentStatus(
+  tenantId: string,
+  collector: SignalRefreshCollector,
+) {
+  addPrefixKeys(collector, [
     tenantAgentAvailabilityQueryKey(tenantId),
     tenantRoomActivityQueryKey(tenantId),
   ]);
 }
 
 // The Work Item dashboard, details, Task lists, Needs You inbox, and Action Desk of the Tenant.
-function refreshWorkItems(queryClient: QueryClient, tenantId: string) {
-  return refreshActiveQueries(queryClient, [
+function collectWorkItems(tenantId: string, collector: SignalRefreshCollector) {
+  addPrefixKeys(collector, [
     ["teamhub", tenantId, "work-items"],
     ["teamhub", tenantId, "tasks"],
     needsYouInboxQueryKey(tenantId),

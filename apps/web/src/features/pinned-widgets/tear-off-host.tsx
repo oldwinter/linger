@@ -98,8 +98,10 @@ function TearOffHostActive({
   if (!active || active.source.tenantId !== tenantId) return null;
   const Card = editor.data;
   const source = active.source;
+  const isPopoutWindow = Boolean(popup && !popup.closed);
   const content = Card ? (
     <Card
+      isPopoutWindow={isPopoutWindow}
       key={"widgetId" in source ? source.widgetId : source.messageId}
       source={source}
       rooms={rooms}

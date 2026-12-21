@@ -1321,6 +1321,11 @@ function IslandButton({ className, ...props }: ComponentProps<"button">) {
 
 const islandBars = [0, 1, 2, 3];
 
+function applyIslandBarScale(bar: HTMLElement, lift: number): void {
+  const scaleY = 1 + lift * 5;
+  bar.style.transform = `scaleY(${scaleY.toFixed(3)})`;
+}
+
 /**
  * Four pill bars that rise from their middle with the voice. The level is
  * eased (a fast rise, a slow fall) so the bars never jitter, each bar sways
@@ -1328,48 +1333,70 @@ const islandBars = [0, 1, 2, 3];
  * dots that bob gently. Frames come from the window the bars are drawn in,
  * so a floated call keeps moving while its tab is hidden.
  */
-function IslandWave({ active }: { active: boolean }) {
+export function IslandWave({ active }: { active: boolean }) {
   const level = useVoiceModeLevel();
   const target = useRef(0);
-  useLayoutEffect(() => {
-    target.current = active ? Math.sqrt(Math.min(1, Math.max(0, level))) : 0;
-  });
   const waveRef = useRef<HTMLSpanElement>(null);
+
+  useLayoutEffect(() => {
+    const goal = active ? Math.sqrt(Math.min(1, Math.max(0, level))) : 0;
+    target.current = goal;
+    const wave = waveRef.current;
+    const view = wave?.ownerDocument.defaultView;
+    if (!wave) return;
+    const still = Boolean(
+      view?.matchMedia?.("(prefers-reduced-motion: reduce)").matches,
+    );
+    if (!active || still) {
+      const bars = [...wave.children] as HTMLElement[];
+      bars.forEach((bar, index) => {
+        const inner = index === 1 || index === 2 ? 1 : 0.7;
+        const lift =
+          !active || goal < 0.04 ? 0 : Math.min(1, goal * inner * 1.15);
+        applyIslandBarScale(bar, lift);
+      });
+    }
+  }, [active, level]);
+
   useEffect(() => {
     const wave = waveRef.current;
     const view = wave?.ownerDocument.defaultView;
-    if (!wave || !view?.requestAnimationFrame) return;
+    if (!wave) return;
     const bars = [...wave.children] as HTMLElement[];
-    const still = view.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const still = Boolean(
+      view?.matchMedia?.("(prefers-reduced-motion: reduce)").matches,
+    );
+    if (!active || still || !view?.requestAnimationFrame) {
+      if (!active) {
+        bars.forEach((bar) => applyIslandBarScale(bar, 0));
+      }
+      return;
+    }
     let eased = 0;
     let frame = 0;
     const draw = (now: number) => {
       const goal = target.current;
-      eased = still
-        ? goal
-        : eased + (goal - eased) * (goal > eased ? 0.35 : 0.08);
+      eased = eased + (goal - eased) * (goal > eased ? 0.35 : 0.08);
       const time = now / 1000;
       bars.forEach((bar, index) => {
         const inner = index === 1 || index === 2 ? 1 : 0.7;
         const lift =
           eased < 0.04
-            ? still
-              ? 0
-              : 0.04 + 0.04 * Math.sin(time * 3 + index * 0.9)
+            ? 0.04 + 0.04 * Math.sin(time * 3 + index * 0.9)
             : Math.min(
                 1,
                 eased *
                   inner *
-                  (still ? 1 : 0.6 + 0.4 * Math.sin(time * 9 + index * 1.7)) *
+                  (0.6 + 0.4 * Math.sin(time * 9 + index * 1.7)) *
                   1.15,
               );
-        bar.style.height = `${4 + lift * 20}px`;
+        applyIslandBarScale(bar, lift);
       });
       frame = view.requestAnimationFrame(draw);
     };
     frame = view.requestAnimationFrame(draw);
     return () => view.cancelAnimationFrame(frame);
-  }, []);
+  }, [active]);
   return (
     <span aria-hidden="true" className={styles.islandWave} ref={waveRef}>
       {islandBars.map((bar) => (

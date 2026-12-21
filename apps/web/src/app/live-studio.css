@@ -480,6 +480,30 @@
   fill: var(--studio-lane-live);
 }
 
+.live-studio-paper-plane-motion {
+  offset-rotate: auto;
+  animation: live-studio-handoff-flight var(--handoff-flight-dur, 3.2s) linear
+    infinite;
+  animation-delay: var(--handoff-flight-delay, 0s);
+  will-change: offset-distance;
+}
+
+.live-studio-handoff-overlay[data-paused="true"]
+  .live-studio-paper-plane-motion,
+.live-studio-handoff-overlay[data-paused="true"] .live-studio-handoff-core,
+.live-studio-handoff-overlay[data-paused="true"] .live-studio-ripple-ring {
+  animation-play-state: paused;
+}
+
+@keyframes live-studio-handoff-flight {
+  from {
+    offset-distance: 0%;
+  }
+  to {
+    offset-distance: 100%;
+  }
+}
+
 .live-studio-paper-plane-wing {
   fill: var(--studio-lane-live);
   stroke: var(--app-surface);
@@ -1123,6 +1147,7 @@
   .live-studio-smoke-puff,
   .live-studio-confetti-dot,
   .live-studio-handoff-core,
+  .live-studio-paper-plane-motion,
   .live-studio-ripple-ring,
   .live-studio-vacuum-bot,
   .live-studio-desk[data-whipped="true"],

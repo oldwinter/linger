@@ -1342,6 +1342,25 @@ export function formatTimeOfDay(value: string) {
   return Number.isNaN(date.getTime()) ? value : clockFormat().format(date);
 }
 
+const MAX_CADENCE_FORMATTER_CACHE_SIZE = 32;
+const cadenceDateFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function getCachedCadenceFormatter(
+  variant: "dayHeading" | "formatWhen" | "formatHour",
+  options: Intl.DateTimeFormatOptions,
+): Intl.DateTimeFormat {
+  const locale = formatLocale();
+  const key = `${locale}|${variant}`;
+  const cached = cadenceDateFormatters.get(key);
+  if (cached) return cached;
+  const formatter = new Intl.DateTimeFormat(locale, options);
+  if (cadenceDateFormatters.size >= MAX_CADENCE_FORMATTER_CACHE_SIZE) {
+    cadenceDateFormatters.clear();
+  }
+  cadenceDateFormatters.set(key, formatter);
+  return formatter;
+}
+
 /** "Today", "Tomorrow", or the date, plus how many days away it is. */
 export function dayHeading(
   date: Date,
@@ -1359,7 +1378,7 @@ export function dayHeading(
   if (days <= 0) return { day: t(m.today), distance: "" };
   if (days === 1) return { day: t(m.tomorrow), distance: "" };
   return {
-    day: new Intl.DateTimeFormat(formatLocale(), {
+    day: getCachedCadenceFormatter("dayHeading", {
       month: "short",
       day: "numeric",
     }).format(date),
@@ -1371,7 +1390,7 @@ export function formatWhen(value: string) {
   if (typeof value !== "string" || !value) return "";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
-  return new Intl.DateTimeFormat(formatLocale(), {
+  return getCachedCadenceFormatter("formatWhen", {
     month: "short",
     day: "numeric",
     hour: "numeric",
@@ -1383,7 +1402,7 @@ export function formatWhen(value: string) {
 export function formatHour(hour: number) {
   const date = new Date();
   date.setHours(hour, 0, 0, 0);
-  return new Intl.DateTimeFormat(formatLocale(), { hour: "numeric" }).format(
+  return getCachedCadenceFormatter("formatHour", { hour: "numeric" }).format(
     date,
   );
 }

@@ -13,11 +13,23 @@ export const WEEKDAYS = [
   "sunday",
 ] as const;
 
-export function clockFormat() {
-  return new Intl.DateTimeFormat(formatLocale(), {
+const MAX_RRULE_FORMATTER_CACHE_SIZE = 32;
+const clockFormatters = new Map<string, Intl.DateTimeFormat>();
+const weekdayFormatters = new Map<string, Intl.DateTimeFormat>();
+
+export function clockFormat(): Intl.DateTimeFormat {
+  const locale = formatLocale();
+  const cached = clockFormatters.get(locale);
+  if (cached) return cached;
+  const formatter = new Intl.DateTimeFormat(locale, {
     hour: "numeric",
     minute: "2-digit",
   });
+  if (clockFormatters.size >= MAX_RRULE_FORMATTER_CACHE_SIZE) {
+    clockFormatters.clear();
+  }
+  clockFormatters.set(locale, formatter);
+  return formatter;
 }
 
 /** The name of a weekday in the language on screen, such as "Monday" or "Mon". */
@@ -25,11 +37,23 @@ export function weekdayName(
   weekday: (typeof WEEKDAYS)[number],
   width: "long" | "short",
 ) {
+  const locale = formatLocale();
+  const key = `${locale}|${width}`;
+  let formatter = weekdayFormatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, {
+      weekday: width,
+      timeZone: "UTC",
+    });
+    if (weekdayFormatters.size >= MAX_RRULE_FORMATTER_CACHE_SIZE) {
+      weekdayFormatters.clear();
+    }
+    weekdayFormatters.set(key, formatter);
+  }
   // 1 January 2024 was a Monday.
-  return new Intl.DateTimeFormat(formatLocale(), {
-    weekday: width,
-    timeZone: "UTC",
-  }).format(new Date(Date.UTC(2024, 0, 1 + WEEKDAYS.indexOf(weekday))));
+  return formatter.format(
+    new Date(Date.UTC(2024, 0, 1 + WEEKDAYS.indexOf(weekday))),
+  );
 }
 
 /** A time of day such as "9:00 AM", in the language on screen. */

@@ -1,5 +1,5 @@
 import { geoCircle, geoGraticule10, geoOrthographic, geoPath } from "d3-geo";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 
 import { computeSubsolarPoint, findNearestStation } from "./geo-math";
 import type {
@@ -91,7 +91,7 @@ function prefersReducedMotion(): boolean {
  * central magnetic reticle snap, click-on-country locking, and strict zero-leak
  * RAF + canvas memory release on unmount, close, or hidden visibility.
  */
-export function WorldRadioGlobe({
+export const WorldRadioGlobe = memo(function WorldRadioGlobe({
   active = true,
   activeStation,
   ariaLabel,
@@ -831,4 +831,4 @@ export function WorldRadioGlobe({
       ) : null}
     </div>
   );
-}
+});

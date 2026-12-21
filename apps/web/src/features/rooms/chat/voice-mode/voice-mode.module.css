@@ -177,6 +177,8 @@
   height: 4px;
   border-radius: 4px;
   background: currentColor;
+  transform-origin: center;
+  will-change: transform;
 }
 
 /* Native drag region for the frameless desktop Voice Mode capsule. */

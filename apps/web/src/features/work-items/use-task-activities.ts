@@ -79,10 +79,17 @@ export function useTaskActivities({
   const { client, runStatuses } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const [connectedRoom, setConnectedRoom] = useState<string>();
+  const isStreamConnected = Boolean(connectedRoom);
+  const itemQueryOptions = tenantWorkItemTargetQueryOptions(
+    client,
+    tenantId,
+    taskId,
+  );
   const item = useQuery({
-    ...tenantWorkItemTargetQueryOptions(client, tenantId, taskId),
+    ...itemQueryOptions,
     enabled,
-    refetchInterval: enabled ? 2_000 : false,
+    refetchInterval: enabled && !isStreamConnected ? 2_000 : false,
+    refetchIntervalInBackground: false,
   });
   const execution = useQuery({
     queryKey: ["teamhub", tenantId, "task-execution", taskId],
@@ -96,12 +103,17 @@ export function useTaskActivities({
       ),
     enabled: enabled && Boolean(item.data),
     // A delegated Task has no terminal state: its Meta can wake an idle,
-    // failed or canceled Task at any time, so those are polled slowly.
+    // failed or canceled Task at any time. While the SSE run-status stream is
+    // connected, skip redundant polling and rely on SSE invalidation; fall back
+    // to polling only while disconnected/reconnecting.
     refetchInterval: (query) => {
-      if (!enabled || query.state.data === null) return false;
+      if (!enabled || query.state.data === null || isStreamConnected) {
+        return false;
+      }
       const { active, paused } = taskExecutionLifecycle(query.state.data);
       return !query.state.data || active || paused ? 2_000 : 10_000;
     },
+    refetchIntervalInBackground: false,
   });
   const activities = useInfiniteQuery({
     queryKey: taskActivitiesQueryKey(tenantId, taskId),
@@ -122,6 +134,7 @@ export function useTaskActivities({
         ? 2_000
         : false;
     },
+    refetchIntervalInBackground: false,
   });
   const roomId = !activities.error
     ? activities.data?.pages[0]?.work_room_id
@@ -132,13 +145,35 @@ export function useTaskActivities({
   useEffect(() => {
     if (!enabled || !roomId) return;
     let refresh: ReturnType<typeof setTimeout> | undefined;
+    let previousFingerprint: string | undefined;
+    let pendingMetadataRefresh = false;
     const key = taskActivitiesQueryKey(tenantId, taskId);
+    const workItemKey = tenantWorkItemTargetQueryOptions(
+      client,
+      tenantId,
+      taskId,
+    ).queryKey;
+    const executionKey = ["teamhub", tenantId, "task-execution", taskId];
+    const conversationKey = ["teamhub", tenantId, "task-conversation", taskId];
     const unsubscribe = runStatuses.subscribe({
       roomId,
       onSessionExpired: reportTeamHubAuthenticationRequired,
       onError: () => setConnectedRoom(undefined),
       onCollection: (items) => {
         setConnectedRoom(roomId);
+        const fingerprint = items
+          .map(
+            (runStatus) =>
+              `${runStatus.id}:${runStatus.status}:${runStatus.revision}:${runStatus.stop_reason ?? ""}`,
+          )
+          .join("|");
+        if (
+          previousFingerprint !== undefined &&
+          previousFingerprint !== fingerprint
+        ) {
+          pendingMetadataRefresh = true;
+        }
+        previousFingerprint = fingerprint;
         const updates = new Map(
           items.map((runStatus) => [runStatus.id, runStatus]),
         );
@@ -163,18 +198,26 @@ export function useTaskActivities({
         if (refresh !== undefined) return;
         refresh = setTimeout(() => {
           refresh = undefined;
+          const shouldRefreshMetadata = pendingMetadataRefresh;
+          pendingMetadataRefresh = false;
           void queryClient.invalidateQueries({ queryKey: key });
           void queryClient.invalidateQueries({
             queryKey: roomMessagesQueryKey(tenantId, roomId),
           });
+          if (shouldRefreshMetadata) {
+            void queryClient.invalidateQueries({ queryKey: workItemKey });
+            void queryClient.invalidateQueries({ queryKey: executionKey });
+            void queryClient.invalidateQueries({ queryKey: conversationKey });
+          }
         }, 100);
       },
     });
     return () => {
       unsubscribe();
       if (refresh !== undefined) clearTimeout(refresh);
+      setConnectedRoom((current) => (current === roomId ? undefined : current));
     };
-  }, [enabled, runStatuses, queryClient, roomId, taskId, tenantId]);
+  }, [client, enabled, runStatuses, queryClient, roomId, taskId, tenantId]);
 
   const runStatusesById = new Map<string, TeamHubRunStatus>();
   for (const page of activities.data?.pages ?? []) {
