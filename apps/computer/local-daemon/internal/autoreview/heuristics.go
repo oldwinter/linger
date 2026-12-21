@@ -206,6 +206,11 @@ func ClassifyAction(req EvalRequest) ActionClassification {
 	domain := ExtractTargetDomain(req)
 	combinedInput := strings.TrimSpace(req.Command + "\n" + req.Input + "\n" + req.TargetName)
 
+	if surface == "connected_app" && strings.TrimSpace(req.Command) == "" &&
+		toolpermission.IsTeamHubRunCommunicationTool(toolLower) {
+		return classifyNativeTeamHubRunCommunication(toolLower)
+	}
+
 	switch surface {
 	case "connected_app":
 		return classifyConnectedApp(req.Tool, req.Input, combinedInput, domain)
@@ -508,8 +513,6 @@ func classifyConnectedApp(rawTool, rawInput, combined, domain string) ActionClas
 			Rationale:            "Deleting external data or records is permanently locked to Ask First.",
 			DefaultDecision:      DecisionAsk,
 		}
-	case toolpermission.IsTeamHubRunCommunicationTool(toolLower):
-		return classifyNativeTeamHubRunCommunication(toolLower)
 	case connectedAppSendRe.MatchString(matchScope) || strings.Contains(toolLower, "mail_send") || strings.Contains(toolLower, "send_draft") || strings.Contains(toolLower, "post_message"):
 		return ActionClassification{
 			Surface:              "connected_app",

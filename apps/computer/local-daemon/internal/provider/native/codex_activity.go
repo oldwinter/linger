@@ -3,6 +3,7 @@ package native
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 )
 
 // codexCommandActivity classifies a started commandExecution from Codex's
@@ -68,11 +69,30 @@ func codexAddInput(input map[string]any, key string, value any) {
 	}
 }
 
-// codexJSONString is raw as a string, or empty when it is not one.
+// codexJSONString accepts Codex command strings and argv arrays. Newer Codex
+// versions may emit commandExecution.command as either shape.
 func codexJSONString(raw json.RawMessage) string {
-	var text string
-	if len(bytes.TrimSpace(raw)) == 0 || json.Unmarshal(raw, &text) != nil {
+	if len(bytes.TrimSpace(raw)) == 0 {
 		return ""
 	}
-	return text
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return ""
+	}
+	var parts []string
+	var collect func(any)
+	collect = func(current any) {
+		switch typed := current.(type) {
+		case string:
+			if strings.TrimSpace(typed) != "" {
+				parts = append(parts, typed)
+			}
+		case []any:
+			for _, item := range typed {
+				collect(item)
+			}
+		}
+	}
+	collect(value)
+	return strings.Join(parts, " ")
 }

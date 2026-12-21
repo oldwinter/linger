@@ -583,6 +583,35 @@ func TestClassifyNativeTeamHubRunCommunicationWithoutOutboundBoundary(t *testing
 			}
 		})
 	}
+	for _, tc := range []struct {
+		name     string
+		command  string
+		boundary IrreversibleBoundary
+	}{
+		{name: "outbound CLI action", command: "teamhub mail send --action teamhub_run_reply", boundary: BoundaryOutboundSend},
+		{name: "security CLI action", command: "teamhub connectors revoke --action teamhub_run_status", boundary: BoundarySecurityPolicyMutation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			class := ClassifyAction(EvalRequest{Surface: "shell", Tool: "bash", Command: tc.command})
+			if class.IrreversibleBoundary != tc.boundary || class.DefaultDecision != DecisionAsk {
+				t.Fatalf("ClassifyAction(%q) = %+v, want boundary %q and ask", tc.command, class, tc.boundary)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		tool string
+		text string
+	}{
+		{tool: "teamhub_run_reply", text: "Please complete checkout billing through Stripe before delete review"},
+		{tool: "teamhub_run_progress", text: "Delete the old billing record after Stripe checkout"},
+	} {
+		t.Run(tc.tool+" body", func(t *testing.T) {
+			class := ClassifyAction(EvalRequest{Surface: "connected_app", Tool: tc.tool, Input: `{"text":"` + tc.text + `"}`})
+			if class.ActionCategory != "connected_app.teamhub_run" || class.RiskTier != RiskLow || class.DefaultDecision != DecisionAllow {
+				t.Fatalf("ClassifyAction(%s body) = %+v, want native low-risk allow", tc.tool, class)
+			}
+		})
+	}
 }
 
 func TestOutboundCircuitBreakerOverflowCapAndHardBucketLimit1511(t *testing.T) {

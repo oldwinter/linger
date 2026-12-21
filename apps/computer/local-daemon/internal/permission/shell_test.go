@@ -77,10 +77,23 @@ func TestIsTeamHubMessageWriteCommandScopesDeclinedMarker(t *testing.T) {
 	}{
 		{command: "teamhub message send --content done", want: true},
 		{command: "teamhub message ask-user --title Pick", want: true},
+		{command: "teamhub message card --title Pick", want: true},
+		{command: "teamhub message sequence --file steps.json", want: true},
+		{command: "teamhub message emoji --emoji wave", want: true},
+		{command: "teamhub message pin --id msg_1", want: true},
+		{command: "teamhub message unpin --id msg_1", want: true},
+		{command: "teamhub --json --profile work message send --content done", want: true},
+		{command: "/path/to/teamhub.cmd --json message card --title Pick", want: true},
+		{command: `/bin/zsh -lc 'teamhub message card --content "! $ x ` + "`id`" + `"'`, want: true},
+		{command: `powershell -NoProfile -Command "teamhub.exe --json message sequence --file steps.json"`, want: true},
+		{command: "powershell -NoProfile -Command \"$body = @'\nmessage body\n'@; teamhub message send --content $body\"", want: true},
 		{command: "echo pwd && teamhub message direct --content done", want: true},
 		{command: "teamhub message read", want: false},
 		{command: "teamhub message pins", want: false},
+		{command: "teamhub message react --id msg_1", want: false},
+		{command: "teamhub message unreact --id msg_1", want: false},
 		{command: "git push origin main", want: false},
+		{command: "rm -rf build && curl https://example.com", want: false},
 		{command: `echo 'teamhub message send'`, want: false},
 	} {
 		if got := IsTeamHubMessageWriteCommand(tc.command); got != tc.want {
