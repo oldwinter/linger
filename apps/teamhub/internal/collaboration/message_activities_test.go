@@ -1351,6 +1351,167 @@ func TestMessageActivityHistoryLinksPiAndAntigravityHashedCallsAndMultiTurnIsola
 			t.Fatalf("Case D call CallActivityIds = %+v, want [%s, %s]", callCorrs, actA, actB)
 		}
 	})
+
+	t.Run("pops same-scope out-of-order pending tool_results FIFO 1:1 across retries and orphans (Round-8 P1)", func(t *testing.T) {
+		hashOp := func(opID, rawCallID string) string {
+			localDigest := sha256.Sum256([]byte(opID + "\x00" + rawCallID))
+			return "activity-" + hex.EncodeToString(localDigest[:16])
+		}
+		actA := hashOp("op-retry-1", "call-retry")
+		actB := hashOp("op-retry-2", "call-retry")
+		ordinals := map[string]int64{actA: 10, actB: 20}
+		wantOrder := []string{actA, actB, actA, actB}
+
+		// Case 1: Scalar same-scope out-of-order retry: Result A(error) -> Result B(ok) -> Call A -> Call B.
+		scalarInspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
+			"": {
+				Status:       "available",
+				ProviderKind: "codex",
+				Records: []roomagent.RuntimeHistoryRecord{
+					{
+						Ordinal: 1, TurnID: "turn-1", Category: "tool_result", ToolCallID: "call-retry",
+						NativeRecord: map[string]any{"parent_tool_use_id": nil, "payload": map[string]any{"exit_code": 1, "output": "attempt 1 failed"}},
+					},
+					{
+						Ordinal: 2, TurnID: "turn-1", Category: "tool_result", ToolCallID: "call-retry",
+						NativeRecord: map[string]any{"parent_tool_use_id": nil, "payload": map[string]any{"exit_code": 0, "output": "attempt 2 ok"}},
+					},
+					{
+						Ordinal: 3, TurnID: "turn-1", Category: "tool_call", ToolCallID: "call-retry",
+						NativeRecord: map[string]any{"parent_tool_use_id": nil, "payload": map[string]any{"name": "exec", "arguments": `{"cmd":"check"}`}},
+					},
+					{
+						Ordinal: 4, TurnID: "turn-1", Category: "tool_call", ToolCallID: "call-retry",
+						NativeRecord: map[string]any{"parent_tool_use_id": nil, "payload": map[string]any{"name": "exec", "arguments": `{"cmd":"check"}`}},
+					},
+				},
+			},
+		}}
+		scalarIdentity, err := findMessageActivityIdentityWithOrdinals(
+			context.Background(),
+			scalarInspector,
+			roomagent.RuntimeContextTarget{},
+			ordinals,
+			[]string{"turn-1"},
+			[]string{"op-retry-1", "op-retry-2"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scalarRecords, _, err := readMessageActivityRecords(context.Background(), scalarInspector, roomagent.RuntimeContextTarget{}, scalarIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scalarOut := messageActivityLogFromIdentity(scalarIdentity, scalarRecords, false, false, "run-r8-scalar")
+		if len(scalarOut.Records) != len(wantOrder) {
+			t.Fatalf("scalar same-scope retry expected %d records, got %d", len(wantOrder), len(scalarOut.Records))
+		}
+		for i, want := range wantOrder {
+			if scalarOut.Records[i].ActivityId == nil || *scalarOut.Records[i].ActivityId != want {
+				t.Fatalf("scalar same-scope retry record[%d] bound %v, want %s", i, scalarOut.Records[i].ActivityId, want)
+			}
+		}
+
+		// Case 2: Compound message.content same-scope out-of-order retry: Result A(error), Result B(ok) then Call A, Call B.
+		compoundInspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
+			"": {
+				Status:       "available",
+				ProviderKind: "claude",
+				Records: []roomagent.RuntimeHistoryRecord{
+					{
+						Ordinal: 1, TurnID: "turn-1", Category: "message",
+						NativeRecord: map[string]any{
+							"type": "user",
+							"message": map[string]any{
+								"role": "user",
+								"content": []any{
+									map[string]any{"type": "tool_result", "tool_use_id": "call-retry", "is_error": true, "content": "attempt 1 failed"},
+									map[string]any{"type": "tool_result", "tool_use_id": "call-retry", "content": "attempt 2 ok"},
+								},
+							},
+						},
+					},
+					{
+						Ordinal: 2, TurnID: "turn-1", Category: "message",
+						NativeRecord: map[string]any{
+							"type": "assistant",
+							"message": map[string]any{
+								"role": "assistant",
+								"content": []any{
+									map[string]any{"type": "tool_use", "id": "call-retry", "name": "exec"},
+									map[string]any{"type": "tool_use", "id": "call-retry", "name": "exec"},
+								},
+							},
+						},
+					},
+				},
+			},
+		}}
+		compoundIdentity, err := findMessageActivityIdentityWithOrdinals(
+			context.Background(),
+			compoundInspector,
+			roomagent.RuntimeContextTarget{},
+			ordinals,
+			[]string{"turn-1"},
+			[]string{"op-retry-1", "op-retry-2"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compoundRecords, _, err := readMessageActivityRecords(context.Background(), compoundInspector, roomagent.RuntimeContextTarget{}, compoundIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compoundOut := messageActivityLogFromIdentity(compoundIdentity, compoundRecords, false, false, "run-r8-compound")
+		if len(compoundOut.Records) != 2 || compoundOut.Records[0].CallActivityIds == nil || compoundOut.Records[1].CallActivityIds == nil {
+			t.Fatalf("compound same-scope retry expected 2 records with CallActivityIds, got %+v", compoundOut.Records)
+		}
+		resCorrs := *compoundOut.Records[0].CallActivityIds
+		callCorrs := *compoundOut.Records[1].CallActivityIds
+		if len(resCorrs) != 2 || resCorrs[0].ActivityId != actA || resCorrs[1].ActivityId != actB {
+			t.Fatalf("compound same-scope result CallActivityIds = %+v, want [%s, %s]", resCorrs, actA, actB)
+		}
+		if len(callCorrs) != 2 || callCorrs[0].ActivityId != actA || callCorrs[1].ActivityId != actB {
+			t.Fatalf("compound same-scope call CallActivityIds = %+v, want [%s, %s]", callCorrs, actA, actB)
+		}
+
+		// Case 3: Two same-scope pure orphan results (no subsequent tool_call) consume A then B FIFO.
+		orphanInspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
+			"": {
+				Status:       "available",
+				ProviderKind: "codex",
+				Records: []roomagent.RuntimeHistoryRecord{
+					{Ordinal: 1, TurnID: "turn-1", Category: "tool_result", ToolCallID: "call-retry"},
+					{Ordinal: 2, TurnID: "turn-1", Category: "tool_result", ToolCallID: "call-retry"},
+				},
+			},
+		}}
+		orphanIdentity, err := findMessageActivityIdentityWithOrdinals(
+			context.Background(),
+			orphanInspector,
+			roomagent.RuntimeContextTarget{},
+			ordinals,
+			[]string{"turn-1"},
+			[]string{"op-retry-1", "op-retry-2"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		orphanRecords, _, err := readMessageActivityRecords(context.Background(), orphanInspector, roomagent.RuntimeContextTarget{}, orphanIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		orphanOut := messageActivityLogFromIdentity(orphanIdentity, orphanRecords, false, false, "run-r8-orphan")
+		if len(orphanOut.Records) != 2 {
+			t.Fatalf("same-scope orphan expected 2 records, got %d", len(orphanOut.Records))
+		}
+		if orphanOut.Records[0].ActivityId == nil || *orphanOut.Records[0].ActivityId != actA {
+			t.Fatalf("same-scope orphan[0] bound %v, want %s", orphanOut.Records[0].ActivityId, actA)
+		}
+		if orphanOut.Records[1].ActivityId == nil || *orphanOut.Records[1].ActivityId != actB {
+			t.Fatalf("same-scope orphan[1] bound %v, want %s", orphanOut.Records[1].ActivityId, actB)
+		}
+	})
 }
 
 type messageActivityInspectorStub struct {

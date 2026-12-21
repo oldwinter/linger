@@ -613,15 +613,29 @@ func (st *activityCorrelationState) resolveSlot(entry recordToolCallEntry) *acti
 			activityID: actID,
 		})
 		if len(st.pendingResults) > 0 {
-			remaining := st.pendingResults[:0]
-			for _, pending := range st.pendingResults {
-				if scopesCompatible(pending.scope, scope) {
-					pending.slot.activityID = actID
-					continue
+			// FIFO pop ONLY the first matching pending out-of-order result:
+			// prefer an exact (turn_id, parent_tool_use_id, call_id) match first,
+			// then fall back to the first compatible turn-missing match so
+			// multiple same-scope out-of-order retries consume 1:1 in order (Round-8 P1).
+			matchIdx := -1
+			for i, pending := range st.pendingResults {
+				if pending.scope == scope {
+					matchIdx = i
+					break
 				}
-				remaining = append(remaining, pending)
 			}
-			st.pendingResults = remaining
+			if matchIdx < 0 {
+				for i, pending := range st.pendingResults {
+					if scopesCompatible(pending.scope, scope) {
+						matchIdx = i
+						break
+					}
+				}
+			}
+			if matchIdx >= 0 {
+				st.pendingResults[matchIdx].slot.activityID = actID
+				st.pendingResults = append(st.pendingResults[:matchIdx], st.pendingResults[matchIdx+1:]...)
+			}
 		}
 		return &activityBindingSlot{callID: entry.callID, activityID: actID}
 	}
@@ -644,21 +658,11 @@ func (st *activityCorrelationState) resolveSlot(entry recordToolCallEntry) *acti
 }
 
 // finalizePendingOrphans assigns remaining unconsumed activity IDs to pure
-// orphan tool_results (whose tool_call was never present in the page) in
-// scope first-appearance order without aliasing distinct scopes onto index 0.
+// orphan tool_results (whose tool_call was never present in the page) in FIFO
+// order so distinct or repeated same-scope orphan results never alias onto one ID.
 func (st *activityCorrelationState) finalizePendingOrphans() {
-	if len(st.pendingResults) == 0 {
-		return
-	}
-	orphanByScope := map[toolCallScopeKey]string{}
 	for _, pending := range st.pendingResults {
-		if actID, ok := orphanByScope[pending.scope]; ok {
-			pending.slot.activityID = actID
-			continue
-		}
-		actID := st.nextActivityID(pending.scope.callID)
-		orphanByScope[pending.scope] = actID
-		pending.slot.activityID = actID
+		pending.slot.activityID = st.nextActivityID(pending.scope.callID)
 	}
 	st.pendingResults = nil
 }

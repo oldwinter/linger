@@ -2166,4 +2166,115 @@ describe("trace-builder", () => {
     expect(trace.totals.toolCount).toBe(2);
     expect(trace.totals.toolErrorCount).toBe(1);
   });
+
+  it("preserves same-scope out-of-order retry Result A(error) -> Result B(ok) -> Call A -> Call B with started-only live events (Round-8 P1)", () => {
+    const start = Date.parse("2026-12-21T09:00:00.000Z");
+    const trace = buildRunTraceView({
+      traceId: "run-r8-same-scope-ooo-retry",
+      roomId: "room-1",
+      agentName: "Codex",
+      runStatus: "completed",
+      presentationEvents: [
+        {
+          event_ordinal: "1",
+          created_at: new Date(start + 100).toISOString(),
+          event: {
+            type: "activity.started",
+            activity_id: "activity-retry-a",
+            kind: "tool",
+            title: "exec_command attempt 1",
+          },
+        },
+        {
+          event_ordinal: "2",
+          created_at: new Date(start + 200).toISOString(),
+          event: {
+            type: "activity.started",
+            activity_id: "activity-retry-b",
+            kind: "tool",
+            title: "exec_command attempt 2",
+          },
+        },
+      ] as never,
+      activityLog: {
+        status: "available",
+        provider_kind: "codex",
+        has_native_turn: true,
+        truncated: false,
+        records: [
+          {
+            ordinal: 1,
+            turn_id: "turn-1",
+            timestamp: new Date(start + 120).toISOString(),
+            category: "tool_result",
+            native_type: "response_item.function_call_output",
+            tool_call_id: "call-retry",
+            activity_id: "activity-retry-a",
+            tool_name: "exec_command",
+            native_record: {
+              parent_tool_use_id: null,
+              payload: { exit_code: 1, output: "attempt 1 failed" },
+            },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 2,
+            turn_id: "turn-1",
+            timestamp: new Date(start + 220).toISOString(),
+            category: "tool_result",
+            native_type: "response_item.function_call_output",
+            tool_call_id: "call-retry",
+            activity_id: "activity-retry-b",
+            tool_name: "exec_command",
+            native_record: {
+              parent_tool_use_id: null,
+              payload: { exit_code: 0, output: "attempt 2 ok" },
+            },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 3,
+            turn_id: "turn-1",
+            timestamp: new Date(start + 100).toISOString(),
+            category: "tool_call",
+            native_type: "response_item.function_call",
+            tool_call_id: "call-retry",
+            activity_id: "activity-retry-a",
+            tool_name: "exec_command",
+            native_record: {
+              parent_tool_use_id: null,
+              payload: { name: "exec_command", arguments: '{"cmd":"check"}' },
+            },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 4,
+            turn_id: "turn-1",
+            timestamp: new Date(start + 200).toISOString(),
+            category: "tool_call",
+            native_type: "response_item.function_call",
+            tool_call_id: "call-retry",
+            activity_id: "activity-retry-b",
+            tool_name: "exec_command",
+            native_record: {
+              parent_tool_use_id: null,
+              payload: { name: "exec_command", arguments: '{"cmd":"check"}' },
+            },
+            redacted_fields: [],
+          },
+        ],
+      },
+    });
+
+    const toolSpans = trace.rootSpan.children.filter(
+      (s) => s.kind === "tool_call",
+    );
+    expect(toolSpans).toHaveLength(2);
+    expect(toolSpans[0]?.metadata?.activityId).toBe("activity-retry-a");
+    expect(toolSpans[0]?.status).toBe("error");
+    expect(toolSpans[1]?.metadata?.activityId).toBe("activity-retry-b");
+    expect(toolSpans[1]?.status).toBe("ok");
+    expect(trace.totals.toolCount).toBe(2);
+    expect(trace.totals.toolErrorCount).toBe(1);
+  });
 });
