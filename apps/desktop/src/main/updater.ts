@@ -15,10 +15,13 @@ import {
   lstat,
   mkdir,
   open,
+  opendir,
   readdir,
   rename,
   rm,
+  rmdir,
   stat,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
@@ -1278,6 +1281,280 @@ function resolveShellReleasePageUrl(
     }
   }
   return releaseNotesUrl ?? releasePageUrl(feed, shellVersion);
+}
+
+export interface UpdaterScanBudget {
+  remainingEntries: number;
+  readonly deadlineMs: number;
+  truncated: boolean;
+}
+
+export interface UpdaterStaleDownloadsInspection {
+  readonly reclaimableBytes: number;
+  readonly cleanableItems: number;
+  readonly protectedItems: number;
+  readonly truncated: boolean;
+}
+
+export interface UpdaterStaleDownloadsPruneResult {
+  readonly freedBytes: number;
+  readonly cleanedItems: number;
+  readonly skippedActiveItems: number;
+  readonly errors: readonly string[];
+}
+
+async function measureRegularBytesNoFollow(
+  targetPath: string,
+  depth = 0,
+  budget?: UpdaterScanBudget,
+  now: () => number = Date.now,
+): Promise<{ readonly bytes: number; readonly truncated: boolean }> {
+  if (depth > 16) {
+    if (budget) budget.truncated = true;
+    return { bytes: 0, truncated: true };
+  }
+  if (budget && (now() > budget.deadlineMs || budget.remainingEntries <= 0)) {
+    budget.truncated = true;
+    return { bytes: 0, truncated: true };
+  }
+  const info = await lstat(targetPath).catch(() => undefined);
+  if (!info || info.isSymbolicLink()) {
+    return { bytes: 0, truncated: false };
+  }
+  if (info.isFile()) {
+    return { bytes: info.size, truncated: false };
+  }
+  if (!info.isDirectory()) {
+    return { bytes: 0, truncated: false };
+  }
+  let total = 0;
+  let truncated = false;
+  try {
+    const dir = await opendir(targetPath, { bufferSize: 128 });
+    try {
+      for await (const entry of dir) {
+        if (budget) {
+          if (now() > budget.deadlineMs || budget.remainingEntries <= 0) {
+            budget.truncated = true;
+            truncated = true;
+            break;
+          }
+          budget.remainingEntries -= 1;
+        }
+        const child = await measureRegularBytesNoFollow(
+          path.join(targetPath, entry.name),
+          depth + 1,
+          budget,
+          now,
+        );
+        total += child.bytes;
+        if (child.truncated) {
+          truncated = true;
+          if (
+            budget &&
+            (now() > budget.deadlineMs || budget.remainingEntries <= 0)
+          ) {
+            break;
+          }
+        }
+      }
+    } finally {
+      await dir.close().catch(() => {});
+    }
+  } catch {
+    return { bytes: total, truncated };
+  }
+  return { bytes: total, truncated };
+}
+
+interface RemoveTreeOptions {
+  readonly shouldContinue?: () => boolean;
+  /**
+   * When true (used ONLY for verified replaced app-bundle cleanup where macOS
+   * `.app` bundles legitimately contain internal framework symlinks), unlinks
+   * the symlink entry itself without ever following its target.
+   */
+  readonly unlinkSymlinks?: boolean;
+}
+
+async function removeTreeNoFollowCounted(
+  targetPath: string,
+  depth = 0,
+  options?: RemoveTreeOptions,
+): Promise<{
+  readonly removed: boolean;
+  readonly freedBytes: number;
+  readonly skippedSymlink: boolean;
+  readonly aborted: boolean;
+}> {
+  const shouldContinue = options?.shouldContinue;
+  const unlinkSymlinks = options?.unlinkSymlinks === true;
+  if (depth > 32) {
+    return {
+      removed: false,
+      freedBytes: 0,
+      skippedSymlink: false,
+      aborted: false,
+    };
+  }
+  if (shouldContinue && !shouldContinue()) {
+    return {
+      removed: false,
+      freedBytes: 0,
+      skippedSymlink: false,
+      aborted: true,
+    };
+  }
+  const info = await lstat(targetPath).catch((err: unknown) => {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+    throw err;
+  });
+  if (info === null) {
+    return {
+      removed: false,
+      freedBytes: 0,
+      skippedSymlink: false,
+      aborted: false,
+    };
+  }
+  if (info.isSymbolicLink()) {
+    // Only unlink symlinks nested INSIDE a verified replaced app bundle (depth > 0),
+    // never a top-level symlink disguised as a bundle root.
+    if (!unlinkSymlinks || depth === 0) {
+      return {
+        removed: false,
+        freedBytes: 0,
+        skippedSymlink: true,
+        aborted: false,
+      };
+    }
+    if (shouldContinue && !shouldContinue()) {
+      return {
+        removed: false,
+        freedBytes: 0,
+        skippedSymlink: false,
+        aborted: true,
+      };
+    }
+    try {
+      // Unlinks ONLY the symlink entry itself; never follows or touches its target.
+      await unlink(targetPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return {
+          removed: false,
+          freedBytes: 0,
+          skippedSymlink: false,
+          aborted: false,
+        };
+      }
+      throw err;
+    }
+    return {
+      removed: true,
+      freedBytes: 0,
+      skippedSymlink: false,
+      aborted: false,
+    };
+  }
+  if (!info.isDirectory()) {
+    if (shouldContinue && !shouldContinue()) {
+      return {
+        removed: false,
+        freedBytes: 0,
+        skippedSymlink: false,
+        aborted: true,
+      };
+    }
+    const size = info.isFile() ? info.size : 0;
+    try {
+      await unlink(targetPath);
+    } catch (err) {
+      // P2-1: ENOENT during unlink means another actor already deleted the file;
+      // succeed idempotently without crediting removed or freedBytes.
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return {
+          removed: false,
+          freedBytes: 0,
+          skippedSymlink: false,
+          aborted: false,
+        };
+      }
+      throw err;
+    }
+    return {
+      removed: true,
+      freedBytes: size,
+      skippedSymlink: false,
+      aborted: false,
+    };
+  }
+
+  let freedBytes = 0;
+  let skippedSymlink = false;
+  let aborted = false;
+  const childNames: string[] = [];
+  let dir;
+  try {
+    dir = await opendir(targetPath, { bufferSize: 128 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return {
+        removed: false,
+        freedBytes: 0,
+        skippedSymlink: false,
+        aborted: false,
+      };
+    }
+    throw err;
+  }
+  try {
+    for await (const entry of dir) {
+      childNames.push(entry.name);
+    }
+  } finally {
+    await dir.close().catch(() => {});
+  }
+  for (const name of childNames) {
+    if (shouldContinue && !shouldContinue()) {
+      aborted = true;
+      break;
+    }
+    const child = await removeTreeNoFollowCounted(
+      path.join(targetPath, name),
+      depth + 1,
+      options,
+    );
+    freedBytes += child.freedBytes;
+    if (child.skippedSymlink) {
+      skippedSymlink = true;
+    }
+    if (child.aborted) {
+      aborted = true;
+      break;
+    }
+  }
+  if (skippedSymlink || aborted) {
+    return { removed: false, freedBytes, skippedSymlink, aborted };
+  }
+  if (shouldContinue && !shouldContinue()) {
+    return { removed: false, freedBytes, skippedSymlink: false, aborted: true };
+  }
+  try {
+    await rmdir(targetPath);
+    return { removed: true, freedBytes, skippedSymlink: false, aborted: false };
+  } catch (err) {
+    // P2-1: ENOENT during rmdir is idempotent and MUST NOT increment removed count.
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return {
+        removed: false,
+        freedBytes,
+        skippedSymlink: false,
+        aborted: false,
+      };
+    }
+    throw err;
+  }
 }
 
 export class UpdaterModule implements Module {
@@ -4147,154 +4424,180 @@ export class UpdaterModule implements Module {
   }
 
   // Checks the setup program again, since it waited on disk, then starts it
-  // detached so it outlives this app, which it replaces.
+  // detached so it outlives this app, which it replaces. Keeps staged paths
+  // pinned in #activePaths until process exit so a concurrent Storage Manager
+  // cleanup can never delete a setup .exe before an isolated daemon proxy
+  // launches it.
   async #runSetup(): Promise<void> {
-    const staged = this.#staged;
-    if (!staged) throw new UpdateError("No update is ready");
-    const setupInfo = await lstat(staged.path).catch(() => undefined);
-    if (!setupInfo || setupInfo.isSymbolicLink() || !setupInfo.isFile()) {
-      throw new UpdateError("Staged setup program is missing or invalid");
-    }
-    await this.#verify(createReadStream(staged.path), staged.pkg);
-    const launch = resolveIsolatedExecutableSpawn({
-      platform: this.#options.platform as NodeJS.Platform,
-      daemonExecutable: this.#options.daemonExecutable,
-      daemonExists: this.#options.daemonExists,
-      executable: staged.path,
-      args: SETUP_ARGS,
-      detached: true,
-      windowed: true,
-      noStdio: true,
+    await this.#withDownloadCleanupLock(async () => {
+      const staged = this.#staged;
+      if (!staged) throw new UpdateError("No update is ready");
+      const untrackStagedPath = this.#trackActivePath(staged.path);
+      const untrackStagedRoot = this.#trackActivePath(
+        this.#stagedRootPath(staged),
+      );
+      let spawned = false;
+      try {
+        const setupInfo = await lstat(staged.path).catch(() => undefined);
+        if (!setupInfo || setupInfo.isSymbolicLink() || !setupInfo.isFile()) {
+          throw new UpdateError("Staged setup program is missing or invalid");
+        }
+        await this.#verify(createReadStream(staged.path), staged.pkg);
+        const launch = resolveIsolatedExecutableSpawn({
+          platform: this.#options.platform as NodeJS.Platform,
+          daemonExecutable: this.#options.daemonExecutable,
+          daemonExists: this.#options.daemonExists,
+          executable: staged.path,
+          args: SETUP_ARGS,
+          detached: true,
+          windowed: true,
+          noStdio: true,
+        });
+        const spawn: SpawnSetup = this.#options.spawn ?? spawnProcess;
+        const child = spawn(launch.command, launch.args, {
+          detached: true,
+          stdio: "ignore",
+          ...(launch.isolatedViaDaemon ? { windowsHide: true } : {}),
+        });
+        await new Promise<void>((resolve, reject) => {
+          child.once("spawn", resolve);
+          child.once("error", reject);
+        });
+        child.unref();
+        spawned = true;
+        this.#staged = undefined;
+      } finally {
+        if (!spawned) {
+          untrackStagedPath();
+          untrackStagedRoot();
+        }
+      }
     });
-    const spawn: SpawnSetup = this.#options.spawn ?? spawnProcess;
-    const child = spawn(launch.command, launch.args, {
-      detached: true,
-      stdio: "ignore",
-      ...(launch.isolatedViaDaemon ? { windowsHide: true } : {}),
-    });
-    await new Promise<void>((resolve, reject) => {
-      child.once("spawn", resolve);
-      child.once("error", reject);
-    });
-    child.unref();
-    this.#staged = undefined;
   }
 
   // Copies the staged daemon binary outside both installDir and stagedDir so
   // the helper holds no handle inside either directory while swapping them.
   async #runWindowsArchiveApply(): Promise<void> {
-    const staged = this.#staged;
-    if (staged?.mode !== "windows-archive")
-      throw new UpdateError("No update is ready");
-    const sourceHelper = path.join(
-      staged.path,
-      "resources",
-      "computer",
-      "linger-computer-daemon.exe",
-    );
-    const nonce = randomUUID();
-    const helperPath = path.join(
-      this.#options.downloadDirectory,
-      `update-helper-${nonce}.exe`,
-    );
-    const configPath = path.join(
-      this.#options.downloadDirectory,
-      `update-apply-${nonce}.json`,
-    );
-    const logDirectory = this.#options.logDirectory;
-    const logPath = path.join(
-      logDirectory,
-      `update-apply-${staged.version}.log`,
-    );
-    const untrackHelper = this.#trackActivePath(helperPath);
-    const untrackConfig = this.#trackActivePath(configPath);
-    let spawned = false;
-    try {
-      await this.#ensureSafeDownloadDirectory();
-      await mkdir(logDirectory, { recursive: true, mode: 0o700 });
-      const verified = await verifyStagedWindowsApp(staged.path);
-      if (!sha256DigestsEqual(verified.helperSha256, staged.helperSha256)) {
-        throw new UpdateError(
-          "Staged Windows update helper does not match its verified checksum",
-        );
-      }
-      if (!sha256DigestsEqual(verified.exeSha256, staged.exeSha256)) {
-        throw new UpdateError(
-          "Staged Windows app executable does not match its verified checksum",
-        );
-      }
-      if (this.#options.verifyWindowsAppSignature) {
-        await this.#options.verifyWindowsAppSignature(staged.path);
-      }
-      await copyFile(sourceHelper, helperPath, fsConstants.COPYFILE_EXCL);
-      const copiedDigest = await sha256RegularFileNoFollow(
-        helperPath,
-        undefined,
+    await this.#withDownloadCleanupLock(async () => {
+      const staged = this.#staged;
+      if (staged?.mode !== "windows-archive")
+        throw new UpdateError("No update is ready");
+      const sourceHelper = path.join(
+        staged.path,
+        "resources",
+        "computer",
+        "linger-computer-daemon.exe",
       );
-      if (!sha256DigestsEqual(copiedDigest.sha256, staged.helperSha256)) {
-        throw new UpdateError(
-          "Copied Windows update helper failed checksum verification",
-        );
-      }
-      await writeFile(
-        configPath,
-        JSON.stringify({
-          parentPid: process.pid,
-          installDir: staged.installDir,
-          stagedDir: staged.path,
-          version: staged.version,
-          logPath,
-        }),
-        { mode: 0o600, flag: "wx" },
+      const nonce = randomUUID();
+      const helperPath = path.join(
+        this.#options.downloadDirectory,
+        `update-helper-${nonce}.exe`,
       );
-      const spawnFn: SpawnSetup = this.#options.spawn ?? spawnProcess;
-      const retryDelayMs =
-        this.#options.spawnRetryDelayMs ?? SPAWN_RETRY_DELAY_MS;
-      let child: SetupProcess | undefined;
-      for (let attempt = 1; attempt <= SPAWN_MAX_ATTEMPTS; attempt++) {
-        try {
-          const candidate = spawnFn(
-            helperPath,
-            [WINDOWS_APPLY_COMMAND, configPath],
-            // Windows refuses to rename a directory that is a process's
-            // cwd, and Linger.exe usually runs with installDir as its cwd.
-            {
-              detached: true,
-              stdio: "ignore",
-              windowsHide: true,
-              cwd: this.#options.downloadDirectory,
-            },
-          );
-          await new Promise<void>((resolve, reject) => {
-            candidate.once("spawn", resolve);
-            candidate.once("error", reject);
-          });
-          child = candidate;
-          break;
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException | undefined)?.code;
-          if (
-            !code ||
-            !SPAWN_RETRY_CODES.has(code) ||
-            attempt === SPAWN_MAX_ATTEMPTS
-          )
-            throw error;
-          await new Promise<void>((resolve) =>
-            setTimeout(resolve, retryDelayMs),
+      const configPath = path.join(
+        this.#options.downloadDirectory,
+        `update-apply-${nonce}.json`,
+      );
+      const logDirectory = this.#options.logDirectory;
+      const logPath = path.join(
+        logDirectory,
+        `update-apply-${staged.version}.log`,
+      );
+      const untrackHelper = this.#trackActivePath(helperPath);
+      const untrackConfig = this.#trackActivePath(configPath);
+      const untrackStagedPath = this.#trackActivePath(staged.path);
+      const untrackStagedRoot = this.#trackActivePath(
+        this.#stagedRootPath(staged),
+      );
+      let spawned = false;
+      try {
+        await this.#ensureSafeDownloadDirectory();
+        await mkdir(logDirectory, { recursive: true, mode: 0o700 });
+        const verified = await verifyStagedWindowsApp(staged.path);
+        if (!sha256DigestsEqual(verified.helperSha256, staged.helperSha256)) {
+          throw new UpdateError(
+            "Staged Windows update helper does not match its verified checksum",
           );
         }
+        if (!sha256DigestsEqual(verified.exeSha256, staged.exeSha256)) {
+          throw new UpdateError(
+            "Staged Windows app executable does not match its verified checksum",
+          );
+        }
+        if (this.#options.verifyWindowsAppSignature) {
+          await this.#options.verifyWindowsAppSignature(staged.path);
+        }
+        await copyFile(sourceHelper, helperPath, fsConstants.COPYFILE_EXCL);
+        const copiedDigest = await sha256RegularFileNoFollow(
+          helperPath,
+          undefined,
+        );
+        if (!sha256DigestsEqual(copiedDigest.sha256, staged.helperSha256)) {
+          throw new UpdateError(
+            "Copied Windows update helper failed checksum verification",
+          );
+        }
+        await writeFile(
+          configPath,
+          JSON.stringify({
+            parentPid: process.pid,
+            installDir: staged.installDir,
+            stagedDir: staged.path,
+            version: staged.version,
+            logPath,
+          }),
+          { mode: 0o600, flag: "wx" },
+        );
+        const spawnFn: SpawnSetup = this.#options.spawn ?? spawnProcess;
+        const retryDelayMs =
+          this.#options.spawnRetryDelayMs ?? SPAWN_RETRY_DELAY_MS;
+        let child: SetupProcess | undefined;
+        for (let attempt = 1; attempt <= SPAWN_MAX_ATTEMPTS; attempt++) {
+          try {
+            const candidate = spawnFn(
+              helperPath,
+              [WINDOWS_APPLY_COMMAND, configPath],
+              // Windows refuses to rename a directory that is a process's
+              // cwd, and Linger.exe usually runs with installDir as its cwd.
+              {
+                detached: true,
+                stdio: "ignore",
+                windowsHide: true,
+                cwd: this.#options.downloadDirectory,
+              },
+            );
+            await new Promise<void>((resolve, reject) => {
+              candidate.once("spawn", resolve);
+              candidate.once("error", reject);
+            });
+            child = candidate;
+            break;
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException | undefined)?.code;
+            if (
+              !code ||
+              !SPAWN_RETRY_CODES.has(code) ||
+              attempt === SPAWN_MAX_ATTEMPTS
+            )
+              throw error;
+            await new Promise<void>((resolve) =>
+              setTimeout(resolve, retryDelayMs),
+            );
+          }
+        }
+        child!.unref();
+        spawned = true;
+        this.#staged = undefined;
+      } finally {
+        if (!spawned) {
+          await rm(helperPath, this.#rmOptions()).catch(() => undefined);
+          await rm(configPath, this.#rmOptions()).catch(() => undefined);
+          untrackHelper();
+          untrackConfig();
+          untrackStagedPath();
+          untrackStagedRoot();
+        }
       }
-      child!.unref();
-      spawned = true;
-    } finally {
-      if (!spawned) {
-        await rm(helperPath, this.#rmOptions()).catch(() => undefined);
-        await rm(configPath, this.#rmOptions()).catch(() => undefined);
-        untrackHelper();
-        untrackConfig();
-      }
-    }
-    this.#staged = undefined;
+    });
   }
 
   // Unpacks the Windows portable zip next to the installed folder so the swap
@@ -4943,6 +5246,259 @@ export class UpdaterModule implements Module {
     return true;
   }
 
+  #downloadCleanupChain: Promise<void> = Promise.resolve();
+
+  async #withDownloadCleanupLock<T>(fn: () => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const previous = this.#downloadCleanupChain;
+    this.#downloadCleanupChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  async #isProtectedDownloadCandidate(
+    downloadDir: string,
+    name: string,
+    candidate: string,
+  ): Promise<boolean> {
+    if (this.#isProtectedCleanupPath(candidate)) {
+      return true;
+    }
+    const preserveVerifiedNewer = this.#allowPreserveStaged;
+    const install = this.#options.install;
+    const isWindows = this.#options.platform === "win32";
+    const normalize = (value: string): string =>
+      isWindows ? value.toLowerCase() : value;
+    const oldPrefixes = [OLD_PREFIX, LEGACY_OLD_PREFIX].map(normalize);
+    const stagedPrefixes = [STAGED_PREFIX, LEGACY_STAGED_PREFIX].map(normalize);
+    const normalized = normalize(name);
+    if (oldPrefixes.some((prefix) => normalized.startsWith(prefix))) {
+      const allowReplaced = this.#options.canCleanupReplacedBundles
+        ? this.#options.canCleanupReplacedBundles()
+        : true;
+      if (!allowReplaced) {
+        this.#deferredReplacedCleanup = true;
+        return true;
+      }
+    }
+    if (
+      preserveVerifiedNewer &&
+      install &&
+      stagedPrefixes.some((prefix) => normalized.startsWith(prefix)) &&
+      (await this.#isPreservableStartupStage(downloadDir, name, install))
+    ) {
+      return true;
+    }
+    if (
+      preserveVerifiedNewer &&
+      (await this.#isPreservablePartialDownload(downloadDir, name))
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  async #collectStaleDownloadPlan(budget?: UpdaterScanBudget): Promise<{
+    readonly cleanable: readonly {
+      readonly name: string;
+      readonly targetPath: string;
+      readonly bytes: number;
+    }[];
+    readonly protectedItems: number;
+    readonly truncated: boolean;
+  }> {
+    const cleanable: Array<{
+      readonly name: string;
+      readonly targetPath: string;
+      readonly bytes: number;
+    }> = [];
+    let protectedItems = 0;
+    let truncated = false;
+    const now = () => this.#now();
+    const downloadDir = this.#options.downloadDirectory;
+    const downloadInfo = await lstat(downloadDir).catch(() => undefined);
+    if (
+      !downloadInfo ||
+      downloadInfo.isSymbolicLink() ||
+      !downloadInfo.isDirectory()
+    ) {
+      return { cleanable, protectedItems, truncated };
+    }
+
+    const names: string[] = [];
+    try {
+      const dir = await opendir(downloadDir, { bufferSize: 128 });
+      try {
+        for await (const entry of dir) {
+          if (budget) {
+            if (now() > budget.deadlineMs || budget.remainingEntries <= 0) {
+              budget.truncated = true;
+              truncated = true;
+              break;
+            }
+            budget.remainingEntries -= 1;
+          }
+          names.push(entry.name);
+        }
+      } finally {
+        await dir.close().catch(() => {});
+      }
+    } catch {
+      return { cleanable, protectedItems, truncated };
+    }
+
+    for (const name of names) {
+      // P2-3: Enforce global scan deadline inside the per-item inspection loop too.
+      if (budget && now() > budget.deadlineMs) {
+        budget.truncated = true;
+        truncated = true;
+        break;
+      }
+      const candidate = path.join(downloadDir, name);
+      if (
+        await this.#isProtectedDownloadCandidate(downloadDir, name, candidate)
+      ) {
+        protectedItems += 1;
+        continue;
+      }
+      if (budget && now() > budget.deadlineMs) {
+        budget.truncated = true;
+        truncated = true;
+        break;
+      }
+      const info = await lstat(candidate).catch(() => undefined);
+      if (!info || info.isSymbolicLink()) {
+        protectedItems += 1;
+        continue;
+      }
+      let bytes = 0;
+      if (info.isFile()) {
+        bytes = info.size;
+      } else if (info.isDirectory()) {
+        const measured = await measureRegularBytesNoFollow(
+          candidate,
+          0,
+          budget,
+          now,
+        );
+        bytes = measured.bytes;
+        if (measured.truncated) {
+          truncated = true;
+        }
+      }
+      cleanable.push({ name, targetPath: candidate, bytes });
+    }
+
+    return { cleanable, protectedItems, truncated };
+  }
+
+  #canCleanupReplacedBundlesNow(): boolean {
+    return this.#options.canCleanupReplacedBundles
+      ? this.#options.canCleanupReplacedBundles()
+      : true;
+  }
+
+  #isReplacedBundleName(name: string): boolean {
+    const isWindows = this.#options.platform === "win32";
+    const normalized = isWindows ? name.toLowerCase() : name;
+    const oldPrefixes = [OLD_PREFIX, LEGACY_OLD_PREFIX].map((prefix) =>
+      isWindows ? prefix.toLowerCase() : prefix,
+    );
+    return oldPrefixes.some((prefix) => normalized.startsWith(prefix));
+  }
+
+  /**
+   * Inspects expired files inside `downloadDirectory` using the updater's own
+   * active, staged (including pending Windows setup `.exe`), and resumable
+   * protection rules while sharing the caller's global scan budget.
+   */
+  async inspectStaleUpdateDownloads(
+    budget?: UpdaterScanBudget,
+  ): Promise<UpdaterStaleDownloadsInspection> {
+    const plan = await this.#collectStaleDownloadPlan(budget);
+    const reclaimableBytes = plan.cleanable.reduce(
+      (sum, item) => sum + item.bytes,
+      0,
+    );
+    return {
+      reclaimableBytes,
+      cleanableItems: plan.cleanable.length,
+      protectedItems: plan.protectedItems,
+      truncated: plan.truncated,
+    };
+  }
+
+  /**
+   * Removes only verified stale update downloads while serialized against
+   * `#cleanup`, `#runSetup`, and `#runWindowsArchiveApply`, re-checking live
+   * active/staged/replaced-bundle protection right before and throughout every
+   * deletion.
+   */
+  async pruneStaleUpdateDownloads(): Promise<UpdaterStaleDownloadsPruneResult> {
+    return await this.#withDownloadCleanupLock(async () => {
+      const downloadDir = this.#options.downloadDirectory;
+      const plan = await this.#collectStaleDownloadPlan();
+      let freedBytes = 0;
+      let cleanedItems = 0;
+      let skippedActiveItems = plan.protectedItems;
+      const errors: string[] = [];
+
+      for (const item of plan.cleanable) {
+        // Re-check ALL live protection rules right before deleting to eliminate
+        // TOCTOU races with canCleanupReplacedBundles, downloads, or staging.
+        if (
+          await this.#isProtectedDownloadCandidate(
+            downloadDir,
+            item.name,
+            item.targetPath,
+          )
+        ) {
+          skippedActiveItems += 1;
+          continue;
+        }
+        const isReplacedBundle = this.#isReplacedBundleName(item.name);
+        const shouldContinue = (): boolean => {
+          if (this.#isProtectedCleanupPath(item.targetPath)) return false;
+          if (isReplacedBundle && !this.#canCleanupReplacedBundlesNow()) {
+            this.#deferredReplacedCleanup = true;
+            return false;
+          }
+          return true;
+        };
+        try {
+          const outcome = await removeTreeNoFollowCounted(item.targetPath, 0, {
+            shouldContinue,
+            unlinkSymlinks: isReplacedBundle,
+          });
+          freedBytes += outcome.freedBytes;
+          if (outcome.removed) {
+            cleanedItems += 1;
+          } else if (outcome.skippedSymlink || outcome.aborted) {
+            skippedActiveItems += 1;
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            skippedActiveItems += 1;
+            errors.push(err instanceof Error ? err.message : String(err));
+          }
+        }
+      }
+
+      return {
+        freedBytes,
+        cleanedItems,
+        skippedActiveItems,
+        errors,
+      };
+    });
+  }
+
   // Leftovers from an earlier update: downloads, the replaced bundle and
   // unused stages in downloadDirectory as well as legacy .LingerX-old-* /
   // .Linger-old-* and .LingerX-update-* / .Linger-update-* entries beside the
@@ -4951,17 +5507,28 @@ export class UpdaterModule implements Module {
   async #cleanup(options?: {
     readonly preserveVerifiedNewer?: boolean;
   }): Promise<void> {
+    await this.#withDownloadCleanupLock(async () => {
+      await this.#cleanupUnlocked(options);
+    });
+  }
+
+  async #cleanupUnlocked(options?: {
+    readonly preserveVerifiedNewer?: boolean;
+  }): Promise<void> {
     const preserveVerifiedNewer =
       options?.preserveVerifiedNewer ?? this.#allowPreserveStaged;
     const seen = new Set<string>();
-    const leftovers: string[] = [];
-    const collect = (candidate: string): void => {
+    const leftovers: Array<{
+      readonly path: string;
+      readonly isReplacedBundle: boolean;
+    }> = [];
+    const collect = (candidate: string, isReplacedBundle: boolean): void => {
       const normalized = this.#normalizeCleanupPath(candidate);
       if (seen.has(normalized) || this.#isProtectedCleanupPath(candidate)) {
         return;
       }
       seen.add(normalized);
-      leftovers.push(candidate);
+      leftovers.push({ path: candidate, isReplacedBundle });
     };
     const install = this.#options.install;
     const isWindows = this.#options.platform === "win32";
@@ -4969,9 +5536,6 @@ export class UpdaterModule implements Module {
       isWindows ? value.toLowerCase() : value;
     const oldPrefixes = [OLD_PREFIX, LEGACY_OLD_PREFIX].map(normalize);
     const stagedPrefixes = [STAGED_PREFIX, LEGACY_STAGED_PREFIX].map(normalize);
-    const allowReplacedBundleCleanup = this.#options.canCleanupReplacedBundles
-      ? this.#options.canCleanupReplacedBundles()
-      : true;
     try {
       const downloadInfo = await lstat(this.#options.downloadDirectory);
       if (downloadInfo.isSymbolicLink() || !downloadInfo.isDirectory()) {
@@ -4981,8 +5545,11 @@ export class UpdaterModule implements Module {
       } else {
         for (const name of await readdir(this.#options.downloadDirectory)) {
           const normalized = normalize(name);
-          if (oldPrefixes.some((prefix) => normalized.startsWith(prefix))) {
-            if (!allowReplacedBundleCleanup) {
+          const isOld = oldPrefixes.some((prefix) =>
+            normalized.startsWith(prefix),
+          );
+          if (isOld) {
+            if (!this.#canCleanupReplacedBundlesNow()) {
               this.#deferredReplacedCleanup = true;
               continue;
             }
@@ -5010,7 +5577,7 @@ export class UpdaterModule implements Module {
             this.#preservedStaged = true;
             continue;
           }
-          collect(path.join(this.#options.downloadDirectory, name));
+          collect(path.join(this.#options.downloadDirectory, name), isOld);
         }
       }
     } catch (error) {
@@ -5028,11 +5595,11 @@ export class UpdaterModule implements Module {
         for (const name of await readdir(swapParent)) {
           const normalized = normalize(name);
           if (oldPrefixes.some((prefix) => normalized.startsWith(prefix))) {
-            if (!allowReplacedBundleCleanup) {
+            if (!this.#canCleanupReplacedBundlesNow()) {
               this.#deferredReplacedCleanup = true;
               continue;
             }
-            collect(path.join(swapParent, name));
+            collect(path.join(swapParent, name), true);
           } else if (
             stagedPrefixes.some((prefix) => normalized.startsWith(prefix))
           ) {
@@ -5044,7 +5611,7 @@ export class UpdaterModule implements Module {
               this.#preservedStaged = true;
               continue;
             }
-            collect(path.join(swapParent, name));
+            collect(path.join(swapParent, name), false);
           }
         }
       }
@@ -5053,13 +5620,33 @@ export class UpdaterModule implements Module {
         this.#ctx?.log.warn("update.cleanup_failed", { error: String(error) });
     }
     for (const leftover of leftovers) {
-      if (this.#isProtectedCleanupPath(leftover)) continue;
+      if (this.#isProtectedCleanupPath(leftover.path)) continue;
+      // P1-3: Re-verify live replaced-bundle permission right before and
+      // throughout every deletion so a mid-cleanup hold stops removal at once.
+      if (leftover.isReplacedBundle && !this.#canCleanupReplacedBundlesNow()) {
+        this.#deferredReplacedCleanup = true;
+        continue;
+      }
       try {
-        const info = await lstat(leftover).catch(() => undefined);
-        if (info?.isSymbolicLink()) {
-          await rm(leftover, { force: true });
+        const info = await lstat(leftover.path).catch(() => undefined);
+        if (!info) continue;
+        if (info.isSymbolicLink()) {
+          await rm(leftover.path, { force: true });
+        } else if (leftover.isReplacedBundle) {
+          const shouldContinue = (): boolean => {
+            if (this.#isProtectedCleanupPath(leftover.path)) return false;
+            if (!this.#canCleanupReplacedBundlesNow()) {
+              this.#deferredReplacedCleanup = true;
+              return false;
+            }
+            return true;
+          };
+          await removeTreeNoFollowCounted(leftover.path, 0, {
+            shouldContinue,
+            unlinkSymlinks: true,
+          });
         } else {
-          await rm(leftover, this.#rmOptions(true));
+          await rm(leftover.path, this.#rmOptions(true));
         }
       } catch (error) {
         this.#ctx?.log.warn("update.cleanup_failed", {
@@ -5067,8 +5654,9 @@ export class UpdaterModule implements Module {
         });
       }
     }
+    // P1-3: Re-verify live replaced-bundle permission right before callback.
     if (this.#options.onCleanupReplacedBundlesAllowed) {
-      if (!allowReplacedBundleCleanup) {
+      if (!this.#canCleanupReplacedBundlesNow()) {
         this.#deferredReplacedCleanup = true;
       } else {
         await Promise.resolve(

@@ -220,12 +220,17 @@ func (c *Catalog) packageSkill(_ context.Context, command Command) (packagedOutc
 			if rootErr != nil || sourceErr != nil || !isPathInside(canonicalRoot, canonicalSource) {
 				return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
 			}
-			if err := assertOwnedAndPrivate(canonicalRoot, canonicalSource, c.currentUID); err != nil {
-				return packagedOutcome{}, err
-			}
-			inspected, err := inspectSkill(canonicalSource, c.currentUID)
+			dir, err := openOwnedAndPrivateSkillDir(canonicalRoot, canonicalSource, c.currentUID)
 			if err != nil {
 				return packagedOutcome{}, err
+			}
+			inspected, inspectErr := inspectSkillDir(dir, c.currentUID)
+			closeErr := dir.Close()
+			if inspectErr != nil {
+				return packagedOutcome{}, inspectErr
+			}
+			if closeErr != nil {
+				return packagedOutcome{}, closeErr
 			}
 			if inspected.Name != command.SkillName {
 				return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_NAME_MISMATCH", Message: "Local Skill name does not match its directory"}

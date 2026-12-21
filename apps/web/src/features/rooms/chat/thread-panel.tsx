@@ -132,6 +132,7 @@ import { ThreadTimeline } from "./thread-timeline";
 import { ThreadCopyAction, ThreadLinkCopyAction } from "./thread-copy";
 import { threadReplyLabel, threadSummary } from "./thread-summary";
 import { roomMessageSender } from "./room-message-sender";
+import { MediaAnnotationHost } from "../media-annotation-lingerx/media-annotation-context";
 
 const emptyAgentStatuses = new Map();
 const emptyActors: TeamHubActorRef[] = [];
@@ -141,6 +142,8 @@ const ignoreProfile = () => undefined;
 
 interface ThreadPanelProps {
   accountId: string;
+  /** True while this keep-alive tab is hidden behind another task sidebar tab. */
+  hidden?: boolean;
   /** Monotonic nonce bumped on repeated explicit source jumps to the same reply. */
   linkedJumpNonce?: number | null;
   /** Keyword matched by global search to highlight in the linked reply. */
@@ -162,6 +165,7 @@ export function ThreadPanel(props: ThreadPanelProps) {
 
 function ThreadPanelContent({
   accountId,
+  hidden = false,
   linkedJumpNonce = null,
   linkedMessageHighlight = null,
   linkedMessageId = null,
@@ -685,199 +689,208 @@ function ThreadPanelContent({
     );
   }
 
+  const canAnnotateThreadMedia = Boolean(
+    !hidden && threadRoomId && participating && !parentRoom.data?.archived_at,
+  );
+
   return (
-    <aside
-      aria-label={t(chatMessages.messageThread)}
-      className="flex h-full min-h-0 w-full min-w-0 flex-1 flex-col app-work-surface"
+    <MediaAnnotationHost
+      composerRef={composerRef}
+      enabled={canAnnotateThreadMedia}
     >
-      <header className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-app-border px-3">
-        <h2
-          className="min-w-0 truncate text-xs font-medium text-app-ink outline-none"
-          ref={headingRef}
-          tabIndex={-1}
-        >
-          {t(chatMessages.thread)}
-        </h2>
-        {headerSummary ? (
-          <p
-            className="min-w-0 flex-1 truncate text-xs text-app-subtle"
-            title={`${threadReplyLabel(headerSummary.replyCount, t)} · ${headerSummary.participants.join(", ")}`}
-          >
-            {`${threadReplyLabel(headerSummary.replyCount, t)} · ${headerSummary.short}`}
-          </p>
-        ) : (
-          <span className="min-w-0 flex-1" />
-        )}
-        <div className="flex shrink-0 items-center gap-1">
-          {threadRoomId && openRoomSearch ? (
-            <Button
-              aria-label={t(chatMessages.searchThread)}
-              className="!rounded-lg border-0 text-app-muted"
-              onClick={() =>
-                openRoomSearch({
-                  id: threadRoomId,
-                  label: `${t(chatMessages.thread)} · ${threadTitle}`,
-                  name: threadTitle,
-                })
-              }
-              size="compactIcon"
-              title={t(chatMessages.searchThread)}
-              tone="ghost"
-            >
-              <Icon icon={Search01Icon} size={16} />
-            </Button>
-          ) : null}
-          <ThreadCopyAction
-            actorDisplayNames={rowContext.actorDisplayNames}
-            messages={messagesQuery.data ? threadMessages : emptyMessages}
-          />
-          <ThreadLinkCopyAction
-            path={
-              threadRoomId ? roomChatPath(tenantId, threadRoomId) : undefined
-            }
-          />
-        </div>
-      </header>
-      <RoomChromeProvider value={threadOutletContext}>
-        <MessageSkillOpenProvider onOpenSkill={setInspectedSkill}>
-          <ThreadTimeline
-            agentWorking={threadAgentWorking}
-            canLoadEarlier={messagesQuery.hasNextPage}
-            currentActorId={currentActorId}
-            hasPending={conversation.pendingMessages.length > 0}
-            isError={messagesQuery.isError}
-            loadingEarlier={messagesQuery.isFetchingNextPage}
-            onLoadEarlier={() => void loadEarlierReplies()}
-            onRetry={() => void messagesQuery.refetch()}
-            onRetryOpen={retryOpenThread}
-            openError={threadOpenError}
-            opening={threadOpening}
-            pendingAnchors={conversation.pendingMessages}
-            renderMessage={renderMessage}
-            renderPendingMessage={(clientId, index, hasLeadingNotice) => {
-              const message = pendingRepliesById.get(clientId);
-              if (!message) return null;
-              return (
-                <PendingMessageRow
-                  actorId={currentActorId}
-                  actorName={
-                    rowContext.actorDisplayNames[currentActorId ?? ""] ??
-                    t(commonMessages.you)
-                  }
-                  directAgentPeer={directPeer}
-                  message={message}
-                  onCancel={conversation.delivery.cancelMessage}
-                  onOpenProfile={onOpenProfile}
-                  onRestoreToDraft={handleRestorePendingReply}
-                  onRetry={conversation.delivery.retryMessage}
-                  startsGroup={
-                    hasLeadingNotice ||
-                    (index === 0 &&
-                      replies.at(-1)?.author.id !== currentActorId)
-                  }
-                />
-              );
-            }}
-            replies={presentedReplies}
-            rootMessage={presentedRoot}
-            terminalRunNotices={threadTerminalRunConfig}
-            timeline={timeline}
-          >
-            {parentRoom.data?.participation === "left" ? (
-              <ChatTimelineNotice role="status">
-                {t(chatMessages.leftRoom)}
-              </ChatTimelineNotice>
-            ) : null}
-          </ThreadTimeline>
-        </MessageSkillOpenProvider>
-      </RoomChromeProvider>
-      {inspectedSkill ? (
-        <Suspense fallback={null}>
-          <LazySkillReferenceModal
-            onClose={() => setInspectedSkill(null)}
-            onOpenAgentSkills={handleOpenSkillAgentDrawer}
-            skill={inspectedSkill}
-            tenantId={tenantId}
-          />
-        </Suspense>
-      ) : null}
-      <ThreadReplyDock
-        dock={threadDock}
-        filePreviewError={filePreviewError}
-        outboxError={conversation.delivery.outboxError}
-        parentRoom={parentRoom.data}
-        parentRoomIsOwner={Boolean(
-          currentActorId && rowContext.ownerIds.has(currentActorId),
-        )}
+      <aside
+        aria-label={t(chatMessages.messageThread)}
+        className="flex h-full min-h-0 w-full min-w-0 flex-1 flex-col app-work-surface"
       >
-        <QueuedMessagesBar
-          actionError={queuedMessages.actionError}
-          actorDisplayNames={rowContext.actorDisplayNames}
-          canManageAll={
-            parentRoom.data?.kind === "direct" ||
-            (Boolean(currentActorId) &&
-              rowContext.ownerIds.has(currentActorId!))
-          }
-          currentActorId={currentActorId}
-          items={queuedMessages.visibleItems}
-          key={threadRoomId ?? rootMessage.id}
-          onCancel={queuedMessages.cancelMessage}
-          onDismissError={queuedMessages.dismissError}
-          onRestoreDraft={insertThreadComposerDraft}
-          onSteer={queuedMessages.steerMessage}
-          pendingActionByMessageId={queuedMessages.pendingActionByMessageId}
-          showTargetAgents={parentRoom.data?.kind !== "direct"}
-        />
-        <MessageComposer
-          agentWorking={threadAgentWorking}
-          ariaLabel={t(chatMessages.replyInThread)}
-          attachmentDraftKey={
-            threadRoomId
-              ? `${accountId}:${tenantId}:${threadRoomId}`
-              : undefined
-          }
-          attachmentEnabled={Boolean(threadRoomId)}
-          directAgent={directAgentPeer}
-          disabled={!threadRoomId}
-          // Threads skip even Another Me and the root author unless they are
-          // mentioned, so a collaboration Thread keeps the warning.
-          hasAgentMembers={shouldWarnNoAgentMentionInThread({
-            direct: parentRoom.data?.kind === "direct",
-            mentionOptionKinds: mentionOptions.map((actor) => actor.kind),
-          })}
-          historyScope={draftScope}
-          initialMentions={initialDraft.mentions}
-          initialMentionTokens={initialDraft.mentionTokens}
-          initialSkillReferences={initialDraft.skillReferences}
-          initialValue={initialDraft.body}
-          mentionComputerIdentities={agentComputerByActorId}
-          mentionOptions={mentionOptions}
-          onCancelAttachment={conversation.delivery.cancelAttachment}
-          onDraftStateChange={(draft) => {
-            const stored = readRoomComposerDraft(draftScope);
-            writeRoomComposerDraft(draftScope, {
-              ...draft,
-              contextMessages: stored.contextMessages,
-              voiceMaterials: stored.voiceMaterials,
-            });
-          }}
-          onManageSkills={openManageSkills}
-          onSend={sendReply}
-          onSkillSelected={handleSkillSelected}
-          onStageAttachment={conversation.delivery.stageAttachment}
-          placeholder={
-            threadRoomId
-              ? t(chatMessages.replyInThisThread)
-              : threadOpenError
-                ? t(chatMessages.threadCouldNotBeOpened)
-                : t(chatMessages.openingThread)
-          }
-          recentSkillKeys={recentSkillKeys}
-          ref={composerRef}
-          skillOptions={threadSkillOptions}
-        />
-      </ThreadReplyDock>
-    </aside>
+        <header className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-app-border px-3">
+          <h2
+            className="min-w-0 truncate text-xs font-medium text-app-ink outline-none"
+            ref={headingRef}
+            tabIndex={-1}
+          >
+            {t(chatMessages.thread)}
+          </h2>
+          {headerSummary ? (
+            <p
+              className="min-w-0 flex-1 truncate text-xs text-app-subtle"
+              title={`${threadReplyLabel(headerSummary.replyCount, t)} · ${headerSummary.participants.join(", ")}`}
+            >
+              {`${threadReplyLabel(headerSummary.replyCount, t)} · ${headerSummary.short}`}
+            </p>
+          ) : (
+            <span className="min-w-0 flex-1" />
+          )}
+          <div className="flex shrink-0 items-center gap-1">
+            {threadRoomId && openRoomSearch ? (
+              <Button
+                aria-label={t(chatMessages.searchThread)}
+                className="!rounded-lg border-0 text-app-muted"
+                onClick={() =>
+                  openRoomSearch({
+                    id: threadRoomId,
+                    label: `${t(chatMessages.thread)} · ${threadTitle}`,
+                    name: threadTitle,
+                  })
+                }
+                size="compactIcon"
+                title={t(chatMessages.searchThread)}
+                tone="ghost"
+              >
+                <Icon icon={Search01Icon} size={16} />
+              </Button>
+            ) : null}
+            <ThreadCopyAction
+              actorDisplayNames={rowContext.actorDisplayNames}
+              messages={messagesQuery.data ? threadMessages : emptyMessages}
+            />
+            <ThreadLinkCopyAction
+              path={
+                threadRoomId ? roomChatPath(tenantId, threadRoomId) : undefined
+              }
+            />
+          </div>
+        </header>
+        <RoomChromeProvider value={threadOutletContext}>
+          <MessageSkillOpenProvider onOpenSkill={setInspectedSkill}>
+            <ThreadTimeline
+              agentWorking={threadAgentWorking}
+              canLoadEarlier={messagesQuery.hasNextPage}
+              currentActorId={currentActorId}
+              hasPending={conversation.pendingMessages.length > 0}
+              isError={messagesQuery.isError}
+              loadingEarlier={messagesQuery.isFetchingNextPage}
+              onLoadEarlier={() => void loadEarlierReplies()}
+              onRetry={() => void messagesQuery.refetch()}
+              onRetryOpen={retryOpenThread}
+              openError={threadOpenError}
+              opening={threadOpening}
+              pendingAnchors={conversation.pendingMessages}
+              renderMessage={renderMessage}
+              renderPendingMessage={(clientId, index, hasLeadingNotice) => {
+                const message = pendingRepliesById.get(clientId);
+                if (!message) return null;
+                return (
+                  <PendingMessageRow
+                    actorId={currentActorId}
+                    actorName={
+                      rowContext.actorDisplayNames[currentActorId ?? ""] ??
+                      t(commonMessages.you)
+                    }
+                    directAgentPeer={directPeer}
+                    message={message}
+                    onCancel={conversation.delivery.cancelMessage}
+                    onOpenProfile={onOpenProfile}
+                    onRestoreToDraft={handleRestorePendingReply}
+                    onRetry={conversation.delivery.retryMessage}
+                    startsGroup={
+                      hasLeadingNotice ||
+                      (index === 0 &&
+                        replies.at(-1)?.author.id !== currentActorId)
+                    }
+                  />
+                );
+              }}
+              replies={presentedReplies}
+              rootMessage={presentedRoot}
+              terminalRunNotices={threadTerminalRunConfig}
+              timeline={timeline}
+            >
+              {parentRoom.data?.participation === "left" ? (
+                <ChatTimelineNotice role="status">
+                  {t(chatMessages.leftRoom)}
+                </ChatTimelineNotice>
+              ) : null}
+            </ThreadTimeline>
+          </MessageSkillOpenProvider>
+        </RoomChromeProvider>
+        {inspectedSkill ? (
+          <Suspense fallback={null}>
+            <LazySkillReferenceModal
+              onClose={() => setInspectedSkill(null)}
+              onOpenAgentSkills={handleOpenSkillAgentDrawer}
+              skill={inspectedSkill}
+              tenantId={tenantId}
+            />
+          </Suspense>
+        ) : null}
+        <ThreadReplyDock
+          dock={threadDock}
+          filePreviewError={filePreviewError}
+          outboxError={conversation.delivery.outboxError}
+          parentRoom={parentRoom.data}
+          parentRoomIsOwner={Boolean(
+            currentActorId && rowContext.ownerIds.has(currentActorId),
+          )}
+        >
+          <QueuedMessagesBar
+            actionError={queuedMessages.actionError}
+            actorDisplayNames={rowContext.actorDisplayNames}
+            canManageAll={
+              parentRoom.data?.kind === "direct" ||
+              (Boolean(currentActorId) &&
+                rowContext.ownerIds.has(currentActorId!))
+            }
+            currentActorId={currentActorId}
+            items={queuedMessages.visibleItems}
+            key={threadRoomId ?? rootMessage.id}
+            onCancel={queuedMessages.cancelMessage}
+            onDismissError={queuedMessages.dismissError}
+            onRestoreDraft={insertThreadComposerDraft}
+            onSteer={queuedMessages.steerMessage}
+            pendingActionByMessageId={queuedMessages.pendingActionByMessageId}
+            showTargetAgents={parentRoom.data?.kind !== "direct"}
+          />
+          <MessageComposer
+            agentWorking={threadAgentWorking}
+            ariaLabel={t(chatMessages.replyInThread)}
+            attachmentDraftKey={
+              threadRoomId
+                ? `${accountId}:${tenantId}:${threadRoomId}`
+                : undefined
+            }
+            attachmentEnabled={Boolean(threadRoomId)}
+            directAgent={directAgentPeer}
+            disabled={!threadRoomId}
+            // Threads skip even Another Me and the root author unless they are
+            // mentioned, so a collaboration Thread keeps the warning.
+            hasAgentMembers={shouldWarnNoAgentMentionInThread({
+              direct: parentRoom.data?.kind === "direct",
+              mentionOptionKinds: mentionOptions.map((actor) => actor.kind),
+            })}
+            historyScope={draftScope}
+            initialMentions={initialDraft.mentions}
+            initialMentionTokens={initialDraft.mentionTokens}
+            initialSkillReferences={initialDraft.skillReferences}
+            initialValue={initialDraft.body}
+            mentionComputerIdentities={agentComputerByActorId}
+            mentionOptions={mentionOptions}
+            onCancelAttachment={conversation.delivery.cancelAttachment}
+            onDraftStateChange={(draft) => {
+              const stored = readRoomComposerDraft(draftScope);
+              writeRoomComposerDraft(draftScope, {
+                ...draft,
+                contextMessages: stored.contextMessages,
+                voiceMaterials: stored.voiceMaterials,
+              });
+            }}
+            onManageSkills={openManageSkills}
+            onSend={sendReply}
+            onSkillSelected={handleSkillSelected}
+            onStageAttachment={conversation.delivery.stageAttachment}
+            placeholder={
+              threadRoomId
+                ? t(chatMessages.replyInThisThread)
+                : threadOpenError
+                  ? t(chatMessages.threadCouldNotBeOpened)
+                  : t(chatMessages.openingThread)
+            }
+            recentSkillKeys={recentSkillKeys}
+            ref={composerRef}
+            skillOptions={threadSkillOptions}
+          />
+        </ThreadReplyDock>
+      </aside>
+    </MediaAnnotationHost>
   );
 }
 

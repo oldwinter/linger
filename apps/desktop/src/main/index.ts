@@ -1273,7 +1273,15 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     userData,
     home,
     lifecycle,
-    deps: { daemon, localServer, tray, bundleStore, optionalPacks, enrollment },
+    deps: {
+      daemon,
+      localServer,
+      tray,
+      bundleStore,
+      optionalPacks,
+      enrollment,
+      updater,
+    },
     log,
   });
   unifiedGatewayDrainRef.current = localVaultsHost.unifiedGateway;

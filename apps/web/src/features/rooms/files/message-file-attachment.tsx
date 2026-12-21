@@ -1,7 +1,12 @@
 import "@/app/room-chat-surface.css";
-import { Cancel01Icon } from "@hugeicons/core-free-icons";
+import {
+  Camera01Icon,
+  Cancel01Icon,
+  PencilEdit02Icon,
+} from "@hugeicons/core-free-icons";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import { withLocalPreloadRetry } from "@/app/vite-preload-recovery";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -37,6 +42,8 @@ import { fileItemDetail, MessageFileItem } from "./message-file-item";
 import { useFileDownload, type FileDownloadState } from "./use-file-download";
 import { chatMessages } from "../chat/chat.messages";
 import { FileVoiceMaterialButton } from "../chat/voice-mode/file-voice-material-button";
+import { useOptionalMediaAnnotationHost } from "../media-annotation-lingerx/media-annotation-context";
+import { mediaAnnotationEntryMessages } from "../media-annotation-lingerx/media-annotation-entry.messages";
 
 /**
  * A Document-backed file in a Message. An image shows itself in the chat
@@ -200,8 +207,12 @@ function MessageVideo({
   versionId: string;
 }) {
   const { client } = useTeamHubRuntime();
+  const t = useT();
+  const mediaAnnotation = useOptionalMediaAnnotationHost();
+  const videoRef = useRef<HTMLVideoElement>(null);
   const [url, setUrl] = useState<string>();
   const [failed, setFailed] = useState(false);
+  const [annotateError, setAnnotateError] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -225,9 +236,61 @@ function MessageVideo({
     };
   }, [client, versionId]);
 
+  async function handleAnnotateFrame() {
+    if (!mediaAnnotation?.canAnnotate || !url) return;
+    setAnnotateError(false);
+    const videoEl = videoRef.current;
+    videoEl?.pause();
+    const currentTime =
+      videoEl && Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
+    const duration =
+      videoEl && Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
+
+    if (!videoEl) {
+      mediaAnnotation.openVideoAnnotation({
+        durationSec: duration,
+        filename,
+        initialTimestampSec: currentTime,
+        videoUrl: url,
+      });
+      return;
+    }
+
+    try {
+      const { captureVideoElementFrame } = await withLocalPreloadRetry(
+        () =>
+          import("../media-annotation-lingerx/media-annotation-video-capture"),
+      );
+      const captured = captureVideoElementFrame(videoEl);
+      if (captured.ok) {
+        mediaAnnotation.openVideoAnnotation({
+          durationSec: duration,
+          filename,
+          initialFrame: captured.frame,
+          initialTimestampSec: captured.frame.timestampSec,
+          videoUrl: url,
+        });
+        return;
+      }
+      mediaAnnotation.openVideoAnnotation({
+        durationSec: duration,
+        filename,
+        ...(captured.reason === "cors_restricted"
+          ? { initialError: "cors_restricted" as const }
+          : {}),
+        initialTimestampSec: currentTime,
+        videoUrl: url,
+      });
+    } catch {
+      // Surface an independent inline alert without relying on another lazy
+      // module chunk that may fail under the same offline/load condition.
+      setAnnotateError(true);
+    }
+  }
+
   if (failed) return fallback;
   return (
-    <div className="w-fit max-w-[28rem] overflow-hidden rounded-xl bg-black">
+    <div className="w-fit max-w-[28rem] overflow-hidden rounded-xl border border-app-border/60 bg-black">
       {/* eslint-disable-next-line jsx-a11y/media-has-caption -- user-provided media has no caption track to reference */}
       <video
         aria-label={filename}
@@ -236,8 +299,47 @@ function MessageVideo({
         onError={() => setFailed(true)}
         playsInline
         preload="metadata"
+        ref={videoRef}
         src={url}
       />
+      {mediaAnnotation?.canAnnotate && url ? (
+        <div className="flex flex-col border-t border-app-border bg-app-surface">
+          <div className="flex items-center justify-end px-2.5 py-1.5">
+            <Button
+              aria-label={t(mediaAnnotationEntryMessages.annotateFrameFor, {
+                name: filename,
+              })}
+              data-testid="message-video-annotate-frame"
+              onClick={() => void handleAnnotateFrame()}
+              size="compact"
+              tone="subtle"
+            >
+              <Icon icon={Camera01Icon} size={14} />
+              <span>{t(mediaAnnotationEntryMessages.annotateFrame)}</span>
+            </Button>
+          </div>
+          {annotateError ? (
+            <div
+              className="flex items-center justify-between gap-2 border-t border-app-danger-border bg-app-status-danger-surface px-2.5 py-1.5 text-xs text-app-danger"
+              data-testid="message-video-annotate-error"
+              role="alert"
+            >
+              <span>
+                {t(mediaAnnotationEntryMessages.videoCaptureUnavailable)}
+              </span>
+              <Button
+                aria-label={t(commonMessages.close)}
+                data-voice-close
+                onClick={() => setAnnotateError(false)}
+                size="compactIcon"
+                tone="ghost"
+              >
+                <Icon icon={Cancel01Icon} size={12} />
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -265,6 +367,7 @@ function MessageImage({
 }) {
   const { client } = useTeamHubRuntime();
   const t = useT();
+  const mediaAnnotation = useOptionalMediaAnnotationHost();
   const container = useRef<HTMLDivElement>(null);
   const localFile = localMessageImage(documentId);
   const local = useDecodedImage(localFile);
@@ -334,27 +437,57 @@ function MessageImage({
     };
   }, [client, documentId, hasLocalFile, versionId]);
 
+  const imageSrc = local?.url ?? objectUrl;
+  const handleAnnotateImage =
+    mediaAnnotation?.canAnnotate && imageSrc
+      ? () => {
+          setViewing(false);
+          mediaAnnotation.openImageAnnotation({
+            filename,
+            src: imageSrc,
+          });
+        }
+      : undefined;
+
   return (
     // Only as wide as the image, so an own Message can align it right.
     <div className="w-fit max-w-full" ref={container}>
       {failed ? (
         fallback
-      ) : local || objectUrl ? (
-        <button
-          aria-label={t(chatMessages.previewFile, { name: filename })}
-          className="block w-fit max-w-[28rem] overflow-hidden rounded-xl transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          onClick={() => setViewing(true)}
-          type="button"
-        >
-          <img
-            alt={filename}
-            className="block h-auto max-h-[360px] max-w-full object-contain"
-            decoding="async"
-            {...(local ? chatImageSize(local) : {})}
-            onError={() => setFailed(true)}
-            src={local?.url ?? objectUrl}
-          />
-        </button>
+      ) : imageSrc ? (
+        <div className="group/img relative w-fit max-w-[28rem]">
+          <button
+            aria-label={t(chatMessages.previewFile, { name: filename })}
+            className="block w-fit max-w-[28rem] overflow-hidden rounded-xl transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={() => setViewing(true)}
+            type="button"
+          >
+            <img
+              alt={filename}
+              className="block h-auto max-h-[360px] max-w-full object-contain"
+              decoding="async"
+              {...(local ? chatImageSize(local) : {})}
+              onError={() => setFailed(true)}
+              src={imageSrc}
+            />
+          </button>
+          {handleAnnotateImage ? (
+            <div className="absolute top-2 right-2 z-10 opacity-0 transition-opacity duration-150 motion-reduce:transition-none group-hover/img:opacity-100 group-focus-within/img:opacity-100 [@media(hover:none)]:opacity-100">
+              <Button
+                aria-label={t(mediaAnnotationEntryMessages.annotateFile, {
+                  name: filename,
+                })}
+                data-testid="message-image-hover-annotate"
+                onClick={handleAnnotateImage}
+                size="compact"
+                tone="surface"
+              >
+                <Icon icon={PencilEdit02Icon} size={13} />
+                <span>{t(mediaAnnotationEntryMessages.annotate)}</span>
+              </Button>
+            </div>
+          ) : null}
+        </div>
       ) : (
         <div
           aria-label={t(chatMessages.loadingFile, { name: filename })}
@@ -364,14 +497,15 @@ function MessageImage({
           {t(chatMessages.loadingImage)}
         </div>
       )}
-      {viewing && (local || objectUrl) ? (
+      {viewing && imageSrc ? (
         <MessageImageViewer
           downloadState={downloadState}
           filename={filename}
+          onAnnotate={handleAnnotateImage}
           onCancelDownload={onCancelDownload}
           onClose={() => setViewing(false)}
           onDownload={onDownload}
-          src={local?.url ?? objectUrl ?? ""}
+          src={imageSrc}
         />
       ) : null}
     </div>
@@ -382,6 +516,7 @@ function MessageImage({
 function MessageImageViewer({
   downloadState,
   filename,
+  onAnnotate,
   onCancelDownload,
   onClose,
   onDownload,
@@ -389,6 +524,7 @@ function MessageImageViewer({
 }: {
   downloadState: FileDownloadState;
   filename: string;
+  onAnnotate?: () => void;
   onCancelDownload?: () => void;
   onClose: () => void;
   onDownload?: () => void;
@@ -427,6 +563,20 @@ function MessageImageViewer({
                 : filePreviewMessages.preparingDownload,
             )}
           </span>
+        ) : null}
+        {onAnnotate ? (
+          <Button
+            aria-label={t(mediaAnnotationEntryMessages.annotateFile, {
+              name: filename,
+            })}
+            data-testid="message-image-viewer-annotate"
+            onClick={onAnnotate}
+            size="compact"
+            tone="subtle"
+          >
+            <Icon icon={PencilEdit02Icon} size={14} />
+            <span>{t(mediaAnnotationEntryMessages.annotate)}</span>
+          </Button>
         ) : null}
         {onDownload ? (
           <FileDownloadActionButton

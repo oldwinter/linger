@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 
@@ -17,14 +18,25 @@ import {
   type DesktopStorageOpenFolderResult,
   type DesktopStorageSummary,
   type StorageCleanupCategory,
+  type StorageCleanupItemStatus,
+  type StorageProtectedReason,
 } from "../shared/storage-manager-api.js";
-import type { DaemonControlRequester } from "./local-vaults.js";
+import {
+  DaemonControlRequestError,
+  type DaemonControlRequester,
+} from "./local-vaults.js";
 import { LOCAL_INSTANCE } from "./modules.js";
+import type {
+  UpdaterScanBudget,
+  UpdaterStaleDownloadsInspection,
+  UpdaterStaleDownloadsPruneResult,
+} from "./updater.js";
 
 const DEFAULT_CACHE_TTL_MS = 30_000;
 const DEFAULT_SCAN_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_DEPTH = 16;
 const DEFAULT_MAX_ENTRIES = 200_000;
+const OPENDIR_BUFFER_SIZE = 128;
 
 const DESKTOP_CATEGORIES = new Set<StorageCleanupCategory>([
   "preview_caches",
@@ -33,11 +45,14 @@ const DESKTOP_CATEGORIES = new Set<StorageCleanupCategory>([
 const DAEMON_CATEGORIES = new Set<StorageCleanupCategory>([
   "runtime_homes_idle",
   "operation_tmp_stale",
-  "stale_worktrees_and_caches",
+  "stale_tool_caches_v2",
 ]);
 
 const DESKTOP_LOG_RE = /^desktop-(\d{8})(?:\.([1-9]\d*))?\.log$/;
-const ROTATED_ARCHIVE_LOG_RE = /\.(?:log\.\d+|log\.gz|log\.old|gz|old)$/i;
+// Matches native-log-rotation.ts rotatedNativeLogPaths (`${base}.${index}${ext}`),
+// e.g. `teamhub.1.log`, `node-services.2.log`, `postgres.1.log`.
+const NATIVE_ROTATED_INDEXED_LOG_RE = /^[a-z0-9][a-z0-9_-]*\.[1-9]\d*\.log$/i;
+const ROTATED_ARCHIVE_LOG_RE = /\.(?:log\.[1-9]\d*|log\.gz|log\.old|gz|old)$/i;
 const DATED_NATIVE_LOG_RE = /-\d{8}(?:[._-]\d+)?\.log$/i;
 const ACTIVE_NATIVE_LOG_NAMES = new Set([
   "teamhub.log",
@@ -48,18 +63,6 @@ const ACTIVE_NATIVE_LOG_NAMES = new Set([
   "rustxng.log",
   "daemon.log",
 ]);
-const INSTALLER_CACHE_EXTENSIONS = [
-  ".dmg",
-  ".zip",
-  ".pkg",
-  ".exe",
-  ".msi",
-  ".appimage",
-  ".tar.gz",
-  ".tar.xz",
-  ".sha256",
-  ".blockmap",
-] as const;
 
 interface RawDaemonDirectoryStat {
   readonly key?: unknown;
@@ -86,6 +89,8 @@ interface RawDaemonContextItem {
 interface RawDaemonStorageSummary {
   readonly scanned_at_ms?: unknown;
   readonly cached?: unknown;
+  readonly truncated?: unknown;
+  readonly incomplete?: unknown;
   readonly state_directory?: unknown;
   readonly total_bytes?: unknown;
   readonly reclaimable_bytes?: unknown;
@@ -96,6 +101,7 @@ interface RawDaemonStorageSummary {
 
 interface RawDaemonCleanupCategoryResult {
   readonly category?: unknown;
+  readonly status?: unknown;
   readonly before_bytes?: unknown;
   readonly after_bytes?: unknown;
   readonly freed_bytes?: unknown;
@@ -109,11 +115,18 @@ interface RawDaemonCleanupResult {
   readonly before_bytes?: unknown;
   readonly after_bytes?: unknown;
   readonly freed_bytes?: unknown;
+  readonly incomplete?: unknown;
   readonly cleaned_items?: unknown;
   readonly skipped_items?: unknown;
   readonly skipped_active_items?: unknown;
   readonly errors?: readonly unknown[];
   readonly results?: readonly RawDaemonCleanupCategoryResult[];
+}
+
+interface ScanBudget {
+  remainingEntries: number;
+  readonly deadlineMs: number;
+  truncated: boolean;
 }
 
 interface TreeScanResult {
@@ -124,11 +137,30 @@ interface TreeScanResult {
   readonly isSymlink: boolean;
 }
 
+export interface StorageManagerUpdateDownloadsAdapter {
+  inspectStaleDownloads(
+    budget?: UpdaterScanBudget,
+  ): Promise<UpdaterStaleDownloadsInspection>;
+  pruneStaleDownloads(): Promise<UpdaterStaleDownloadsPruneResult>;
+}
+
 export interface StorageManagerBridgeOptions {
   readonly requestDaemon?: DaemonControlRequester;
   readonly userDataDir: string;
   readonly homeDir: string;
   readonly lingerHomeDir: string;
+  /**
+   * Resolves the active local installation home (e.g. from
+   * `localServer.activeHome()`) so custom `LINGER_HOME` / custom install paths
+   * are always reflected across scans, cleanup, and `openFolder`.
+   */
+  readonly resolveLingerHome?: () => Promise<string> | string;
+  /**
+   * Delegates stale update download inspection & pruning directly to
+   * `UpdaterModule` so staged Windows `.exe` setups and active downloads stay
+   * 100% protected. When omitted, update downloads fail closed (never deleted).
+   */
+  readonly updateDownloads?: StorageManagerUpdateDownloadsAdapter;
   readonly instanceName?: string;
   readonly userWorkspaceDir?: string;
   readonly resolveDaemonStateDir?: () => string | undefined;
@@ -137,6 +169,7 @@ export interface StorageManagerBridgeOptions {
   readonly now?: () => number;
   readonly cacheTtlMs?: number;
   readonly scanTimeoutMs?: number;
+  readonly maxScanEntries?: number;
   readonly onScanExecuted?: () => void;
 }
 
@@ -218,9 +251,13 @@ async function verifyContainedRealDirectory(
   return { ok: true, realTarget: targetReal };
 }
 
+/**
+ * Scans a directory subtree using batched `fs.opendir` and `lstat` (never
+ * following symlinks) while charging a single shared global entry/time budget.
+ */
 async function scanTreeSafe(
   root: string,
-  deadlineMs: number,
+  budget: ScanBudget,
   now: () => number,
 ): Promise<TreeScanResult> {
   let rootInfo;
@@ -257,57 +294,69 @@ async function scanTreeSafe(
   let bytes = 0;
   let entryCount = 0;
   let truncated = false;
-  let visited = 0;
   const stack: Array<{ dir: string; depth: number }> = [
     { dir: root, depth: 0 },
   ];
 
   while (stack.length > 0) {
-    if (now() > deadlineMs) {
+    if (now() > budget.deadlineMs || budget.remainingEntries <= 0) {
+      budget.truncated = true;
       truncated = true;
       break;
     }
     const current = stack.pop();
     if (!current) break;
 
-    let names: string[];
+    let dirHandle;
     try {
-      names = await fs.readdir(current.dir);
+      dirHandle = await fs.opendir(current.dir, {
+        bufferSize: OPENDIR_BUFFER_SIZE,
+      });
     } catch {
       continue;
     }
 
-    for (const name of names) {
-      if (now() > deadlineMs) {
-        truncated = true;
-        break;
-      }
-      visited += 1;
-      if (visited > DEFAULT_MAX_ENTRIES) {
-        truncated = true;
-        break;
-      }
-      const childPath = path.join(current.dir, name);
-      let info;
-      try {
-        info = await fs.lstat(childPath);
-      } catch {
-        continue;
-      }
-      if (info.isSymbolicLink()) {
-        // Never follow symlinks or attribute outside targets.
-        continue;
-      }
-      if (info.isDirectory()) {
-        if (current.depth < DEFAULT_MAX_DEPTH) {
-          stack.push({ dir: childPath, depth: current.depth + 1 });
-        } else {
+    try {
+      for await (const dirent of dirHandle) {
+        if (now() > budget.deadlineMs) {
+          budget.truncated = true;
           truncated = true;
+          break;
         }
-      } else if (info.isFile()) {
-        bytes += info.size;
-        entryCount += 1;
+        if (budget.remainingEntries <= 0) {
+          budget.truncated = true;
+          truncated = true;
+          break;
+        }
+        budget.remainingEntries -= 1;
+
+        const childPath = path.join(current.dir, dirent.name);
+        let info;
+        try {
+          info = await fs.lstat(childPath);
+        } catch {
+          continue;
+        }
+        if (info.isSymbolicLink()) {
+          // Never follow symlinks or attribute outside targets.
+          continue;
+        }
+        if (info.isDirectory()) {
+          if (current.depth < DEFAULT_MAX_DEPTH) {
+            stack.push({ dir: childPath, depth: current.depth + 1 });
+          } else {
+            budget.truncated = true;
+            truncated = true;
+          }
+        } else if (info.isFile()) {
+          bytes += info.size;
+          entryCount += 1;
+        }
       }
+    } catch {
+      // Skip transient mid-scan errors on individual folders.
+    } finally {
+      await dirHandle.close().catch(() => {});
     }
   }
 
@@ -318,52 +367,6 @@ async function scanTreeSafe(
     truncated,
     isSymlink: false,
   };
-}
-
-async function removeSubtreeNoFollow(targetPath: string): Promise<void> {
-  let info;
-  try {
-    info = await fs.lstat(targetPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return;
-    throw err;
-  }
-  if (info.isSymbolicLink()) {
-    return;
-  }
-  if (!info.isDirectory()) {
-    await fs.unlink(targetPath);
-    return;
-  }
-  const names = await fs.readdir(targetPath);
-  let preservedSymlink = false;
-  for (const name of names) {
-    const child = path.join(targetPath, name);
-    let childInfo;
-    try {
-      childInfo = await fs.lstat(child);
-    } catch {
-      continue;
-    }
-    if (childInfo.isSymbolicLink()) {
-      preservedSymlink = true;
-      continue;
-    }
-    if (childInfo.isDirectory()) {
-      await removeSubtreeNoFollow(child);
-    } else {
-      await fs.unlink(child);
-    }
-  }
-  if (!preservedSymlink) {
-    try {
-      await fs.rmdir(targetPath);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-        throw err;
-      }
-    }
-  }
 }
 
 function isHistoricalDesktopLog(name: string, todayYmd: string): boolean {
@@ -378,29 +381,19 @@ function isHistoricalDesktopLog(name: string, todayYmd: string): boolean {
   return ROTATED_ARCHIVE_LOG_RE.test(name);
 }
 
-function isHistoricalNativeLog(name: string): boolean {
+/**
+ * Matches rotated native service log archives (`teamhub.1.log`, `postgres.2.log`,
+ * `teamhub.log.1`, `*.log.gz`, dated archives) while strictly preserving active
+ * `<service>.log` files and in-flight `*.rotating.tmp` staging files.
+ */
+export function isHistoricalNativeLog(name: string): boolean {
   const lower = name.toLowerCase();
+  if (lower.endsWith(".rotating.tmp")) return false;
   if (ACTIVE_NATIVE_LOG_NAMES.has(lower)) return false;
+  if (NATIVE_ROTATED_INDEXED_LOG_RE.test(name)) return true;
   if (ROTATED_ARCHIVE_LOG_RE.test(name)) return true;
   if (DATED_NATIVE_LOG_RE.test(name)) return true;
   return false;
-}
-
-function isCleanableUpdateArtifact(name: string): boolean {
-  const lower = name.toLowerCase();
-  if (
-    lower === "current.json" ||
-    lower === "state.json" ||
-    lower.endsWith(".part") ||
-    lower.endsWith(".tmp") ||
-    lower.endsWith(".downloading") ||
-    lower.endsWith(".lock") ||
-    lower.startsWith("pending") ||
-    lower.startsWith("staged")
-  ) {
-    return false;
-  }
-  return INSTALLER_CACHE_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
 async function listCleanableFilesInDir(
@@ -408,9 +401,12 @@ async function listCleanableFilesInDir(
   targetDir: string,
   platform: NodeJS.Platform,
   matcher: (name: string) => boolean,
+  budget?: ScanBudget,
+  now: () => number = Date.now,
 ): Promise<{
   readonly files: Array<{ readonly filePath: string; readonly size: number }>;
   readonly skippedActive: number;
+  readonly truncated: boolean;
 }> {
   const verified = await verifyContainedRealDirectory(
     baseDir,
@@ -418,34 +414,51 @@ async function listCleanableFilesInDir(
     platform,
   );
   if (!verified.ok) {
-    return { files: [], skippedActive: 0 };
+    return { files: [], skippedActive: 0, truncated: false };
   }
-  let names: string[];
+  let dirHandle;
   try {
-    names = await fs.readdir(verified.realTarget);
+    dirHandle = await fs.opendir(verified.realTarget, {
+      bufferSize: OPENDIR_BUFFER_SIZE,
+    });
   } catch {
-    return { files: [], skippedActive: 0 };
+    return { files: [], skippedActive: 0, truncated: false };
   }
   const files: Array<{ readonly filePath: string; readonly size: number }> = [];
   let skippedActive = 0;
-  for (const name of names) {
-    const childPath = path.join(verified.realTarget, name);
-    let info;
-    try {
-      info = await fs.lstat(childPath);
-    } catch {
-      continue;
+  let truncated = false;
+  try {
+    for await (const dirent of dirHandle) {
+      if (budget) {
+        if (now() > budget.deadlineMs || budget.remainingEntries <= 0) {
+          budget.truncated = true;
+          truncated = true;
+          break;
+        }
+        budget.remainingEntries -= 1;
+      }
+      const childPath = path.join(verified.realTarget, dirent.name);
+      let info;
+      try {
+        info = await fs.lstat(childPath);
+      } catch {
+        continue;
+      }
+      if (info.isSymbolicLink() || !info.isFile()) {
+        continue;
+      }
+      if (matcher(dirent.name)) {
+        files.push({ filePath: childPath, size: info.size });
+      } else {
+        skippedActive += 1;
+      }
     }
-    if (info.isSymbolicLink() || !info.isFile()) {
-      continue;
-    }
-    if (matcher(name)) {
-      files.push({ filePath: childPath, size: info.size });
-    } else {
-      skippedActive += 1;
-    }
+  } catch {
+    return { files, skippedActive, truncated };
+  } finally {
+    await dirHandle.close().catch(() => {});
   }
-  return { files, skippedActive };
+  return { files, skippedActive, truncated };
 }
 
 function daemonCategoryBucket(key: string): DesktopStorageBucketId {
@@ -474,12 +487,179 @@ function daemonCategoryCleanup(
       return "runtime_homes_idle";
     case "operation_tmp":
       return "operation_tmp_stale";
-    case "worktrees":
     case "computer_tools":
-      return "stale_worktrees_and_caches";
+      return "stale_tool_caches_v2";
+    // Worktrees are strictly read-only / excluded from generic cleanup (P0-3).
+    case "worktrees":
     default:
       return undefined;
   }
+}
+
+function daemonCategoryProtectedReason(
+  key: string,
+): StorageProtectedReason | undefined {
+  if (key === "worktrees") {
+    return "worktrees_excluded";
+  }
+  return undefined;
+}
+
+function classifyReceiptStatus(params: {
+  readonly cleanedItems: number;
+  readonly freedBytes: number;
+  readonly skippedItems: number;
+  readonly skippedActiveItems: number;
+  readonly errors: readonly string[];
+}): StorageCleanupItemStatus {
+  if (params.errors.length > 0) {
+    return params.cleanedItems > 0 || params.freedBytes > 0
+      ? "partial"
+      : "failed";
+  }
+  if (
+    params.cleanedItems === 0 &&
+    (params.skippedItems > 0 || params.skippedActiveItems > 0)
+  ) {
+    return "skipped";
+  }
+  if (
+    params.cleanedItems > 0 &&
+    (params.skippedItems > 0 || params.skippedActiveItems > 0)
+  ) {
+    return "partial";
+  }
+  return "succeeded";
+}
+
+function parseDaemonReceiptStatus(
+  rawStatus: unknown,
+  fallbackParams: {
+    readonly cleanedItems: number;
+    readonly freedBytes: number;
+    readonly skippedItems: number;
+    readonly skippedActiveItems: number;
+    readonly errors: readonly string[];
+  },
+): StorageCleanupItemStatus {
+  if (
+    rawStatus === "succeeded" ||
+    rawStatus === "partial" ||
+    rawStatus === "skipped" ||
+    rawStatus === "failed" ||
+    rawStatus === "outcome_unknown"
+  ) {
+    return rawStatus;
+  }
+  return classifyReceiptStatus(fallbackParams);
+}
+
+/**
+ * Structurally distinguishes Daemon being offline before request submission
+ * (`DaemonControlRequestError.kind === "daemon_offline"` or pre-connect OS
+ * errno codes `ENOENT`/`ECONNREFUSED`/`ENOTSOCK`/`EACCES`) from indeterminate
+ * mid-flight failures (timeout, abort, ECONNRESET, premature close) without
+ * matching prose error strings.
+ */
+function classifyDaemonRequestError(err: unknown): "offline" | "unknown" {
+  const visited = new Set<unknown>();
+  let current: unknown = err;
+  for (let depth = 0; depth < 5 && current && !visited.has(current); depth++) {
+    visited.add(current);
+    if (current instanceof DaemonControlRequestError) {
+      return current.kind === "daemon_offline" ? "offline" : "unknown";
+    }
+    if (typeof current === "object") {
+      const rec = current as {
+        readonly code?: unknown;
+        readonly name?: unknown;
+        readonly cause?: unknown;
+      };
+      const code = typeof rec.code === "string" ? rec.code : "";
+      if (
+        code === "ETIMEDOUT" ||
+        code === "ECONNRESET" ||
+        code === "EPIPE" ||
+        code === "ECONNABORTED" ||
+        code === "ERR_STREAM_PREMATURE_CLOSE" ||
+        rec.name === "AbortError"
+      ) {
+        return "unknown";
+      }
+      if (
+        code === "ENOENT" ||
+        code === "ECONNREFUSED" ||
+        code === "ENOTSOCK" ||
+        code === "EACCES"
+      ) {
+        return "offline";
+      }
+      current = rec.cause;
+      continue;
+    }
+    break;
+  }
+  return "unknown";
+}
+
+const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+function sanitizeSafeToken(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  return SAFE_IDENTIFIER_RE.test(trimmed) ? trimmed : "";
+}
+
+/**
+ * Extracts structured Daemon HTTP error metadata without forwarding raw 5xx
+ * response bodies or stack traces to the renderer (P2-2).
+ */
+function extractDaemonErrorInfo(
+  body: unknown,
+  status: number,
+): {
+  readonly code: string;
+  readonly requestId: string;
+  readonly safeMessage: string;
+} {
+  let code = "";
+  let requestId = "";
+  if (body && typeof body === "object") {
+    const record = body as {
+      readonly request_id?: unknown;
+      readonly error?: {
+        readonly code?: unknown;
+        readonly request_id?: unknown;
+      };
+    };
+    code = sanitizeSafeToken(record.error?.code);
+    requestId =
+      sanitizeSafeToken(record.error?.request_id) ||
+      sanitizeSafeToken(record.request_id);
+  }
+  const refParts = [`HTTP ${status}`];
+  if (status >= 400 && status < 500 && code) {
+    refParts.push(code);
+  }
+  if (requestId) {
+    refParts.push(requestId);
+  }
+  const prefix =
+    status >= 400 && status < 500
+      ? "Local Computer Daemon rejected cleanup"
+      : "Local Computer Daemon cleanup error";
+  return {
+    code,
+    requestId,
+    safeMessage: `${prefix} (${refParts.join(" · ")})`,
+  };
+}
+
+function hashLingerInstanceId(lingerHomeDir: string): string {
+  return createHash("sha256")
+    .update(path.resolve(lingerHomeDir))
+    .digest("hex")
+    .slice(0, 12);
 }
 
 export function isAllowlistedStorageCleanupCategory(
@@ -497,7 +677,8 @@ export function isAllowlistedStorageFolderTarget(
 /**
  * Aggregates local Desktop directories, disk capacity (`statfs`), and Local
  * Computer Daemon `/v1/storage/*` telemetry with a 30s TTL cache, singleflight
- * coalescing, symlink-safe scanning, and strictly allowlisted cleanup.
+ * coalescing, symlink-safe batched scanning, dynamic `activeHome` resolution,
+ * and strictly allowlisted cleanup.
  */
 export class StorageManagerBridge {
   readonly #options: StorageManagerBridgeOptions;
@@ -507,11 +688,15 @@ export class StorageManagerBridge {
   readonly #now: () => number;
   readonly #cacheTtlMs: number;
   readonly #scanTimeoutMs: number;
+  readonly #maxScanEntries: number;
 
   #cachedSummary: DesktopStorageSummary | undefined;
+  #cachedLingerHomeDir: string | undefined;
   #cachedAtMs = 0;
   #generation = 0;
+  #scanSequence = 0;
   #inFlight: Promise<DesktopStorageSummary> | undefined;
+  #inFlightHomeDir: string | undefined;
   #cleanupChain: Promise<void> = Promise.resolve();
 
   constructor(options: StorageManagerBridgeOptions) {
@@ -523,17 +708,24 @@ export class StorageManagerBridge {
     this.#now = options.now ?? Date.now;
     this.#cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
     this.#scanTimeoutMs = options.scanTimeoutMs ?? DEFAULT_SCAN_TIMEOUT_MS;
+    this.#maxScanEntries =
+      options.maxScanEntries && options.maxScanEntries > 0
+        ? Math.floor(options.maxScanEntries)
+        : DEFAULT_MAX_ENTRIES;
   }
 
   async getSummary(
     request?: DesktopStorageGetSummaryRequest,
   ): Promise<DesktopStorageSummary> {
     const forceRefresh = request?.forceRefresh === true;
+    const lingerHomeDir = await this.#resolveLingerHomeDir();
     const currentNow = this.#now();
 
     if (
       !forceRefresh &&
       this.#cachedSummary &&
+      !this.#cachedSummary.truncated &&
+      this.#cachedLingerHomeDir === lingerHomeDir &&
       currentNow - this.#cachedAtMs < this.#cacheTtlMs
     ) {
       return {
@@ -542,30 +734,43 @@ export class StorageManagerBridge {
       };
     }
 
-    if (!forceRefresh && this.#inFlight) {
+    if (
+      !forceRefresh &&
+      this.#inFlight &&
+      this.#inFlightHomeDir === lingerHomeDir
+    ) {
       const result = await this.#inFlight;
       return {
         ...result,
-        cached: true,
+        cached: !result.truncated,
       };
     }
 
     const startGeneration = this.#generation;
-    const scanPromise = this.#scanFresh(forceRefresh);
+    const scanPromise = this.#scanFresh(forceRefresh, lingerHomeDir);
     if (!forceRefresh) {
       this.#inFlight = scanPromise;
+      this.#inFlightHomeDir = lingerHomeDir;
     }
 
     try {
       const summary = await scanPromise;
       if (this.#generation === startGeneration) {
-        this.#cachedSummary = summary;
-        this.#cachedAtMs = this.#now();
+        if (!summary.truncated) {
+          this.#cachedSummary = summary;
+          this.#cachedLingerHomeDir = lingerHomeDir;
+          this.#cachedAtMs = this.#now();
+        } else {
+          // Never cache truncated partial scans as complete summaries (P2-2).
+          this.#cachedSummary = undefined;
+          this.#cachedLingerHomeDir = undefined;
+        }
       }
       return summary;
     } finally {
       if (this.#inFlight === scanPromise) {
         this.#inFlight = undefined;
+        this.#inFlightHomeDir = undefined;
       }
     }
   }
@@ -601,7 +806,8 @@ export class StorageManagerBridge {
     await previous;
 
     try {
-      const beforeSummary = await this.#scanFresh(true);
+      const lingerHomeDir = await this.#resolveLingerHomeDir();
+      const beforeSummary = await this.#scanFresh(true, lingerHomeDir);
       const desktopCategories = deduped.filter((c) =>
         DESKTOP_CATEGORIES.has(c),
       );
@@ -610,12 +816,15 @@ export class StorageManagerBridge {
       const receipts: DesktopStorageCleanupItemReceipt[] = [];
       const errors: string[] = [];
       const daemonOfflineSkippedCategories: StorageCleanupCategory[] = [];
+      const daemonOutcomeUnknownCategories: StorageCleanupCategory[] = [];
+      const daemonOutdatedCategories: StorageCleanupCategory[] = [];
+      let daemonIncomplete = false;
 
       for (const category of desktopCategories) {
         const receipt =
           category === "preview_caches"
-            ? await this.#cleanupPreviewCaches()
-            : await this.#cleanupOldLogsAndUpdates();
+            ? await this.#skipProtectedEditableCopies()
+            : await this.#cleanupOldLogsAndUpdates(lingerHomeDir);
         receipts.push(receipt);
         errors.push(...receipt.errors);
       }
@@ -628,16 +837,31 @@ export class StorageManagerBridge {
         daemonOfflineSkippedCategories.push(
           ...daemonOutcome.offlineSkippedCategories,
         );
+        daemonOutcomeUnknownCategories.push(
+          ...daemonOutcome.outcomeUnknownCategories,
+        );
+        daemonOutdatedCategories.push(...daemonOutcome.outdatedCategories);
+        daemonIncomplete = daemonOutcome.incomplete;
       }
 
       this.#generation += 1;
       this.#cachedSummary = undefined;
+      this.#cachedLingerHomeDir = undefined;
       this.#inFlight = undefined;
+      this.#inFlightHomeDir = undefined;
 
-      const afterSummary = await this.#scanFresh(true);
-      this.#cachedSummary = afterSummary;
-      this.#cachedAtMs = this.#now();
+      const afterSummary = await this.#scanFresh(true, lingerHomeDir);
+      if (!afterSummary.truncated) {
+        this.#cachedSummary = afterSummary;
+        this.#cachedLingerHomeDir = lingerHomeDir;
+        this.#cachedAtMs = this.#now();
+      }
 
+      // Strictly sum confirmed freed bytes across receipts (never global scan diff, P1-3).
+      const freedBytes = receipts.reduce(
+        (sum, item) => sum + item.freedBytes,
+        0,
+      );
       const cleanedItems = receipts.reduce(
         (sum, item) => sum + item.cleanedItems,
         0,
@@ -650,21 +874,21 @@ export class StorageManagerBridge {
         (sum, item) => sum + item.skippedActiveItems,
         0,
       );
-      const freedBytes = Math.max(
-        0,
-        beforeSummary.totalLingerBytes - afterSummary.totalLingerBytes,
-      );
 
       return {
         beforeBytes: beforeSummary.totalLingerBytes,
         afterBytes: afterSummary.totalLingerBytes,
         freedBytes,
+        incomplete:
+          beforeSummary.truncated || afterSummary.truncated || daemonIncomplete,
         cleanedItems,
         skippedItems,
         skippedActiveItems,
         errors,
         items: receipts,
         daemonOfflineSkippedCategories,
+        daemonOutcomeUnknownCategories,
+        daemonOutdatedCategories,
         summary: afterSummary,
       };
     } finally {
@@ -687,7 +911,8 @@ export class StorageManagerBridge {
       };
     }
 
-    const resolved = this.#resolveFolderTarget(request.target);
+    const lingerHomeDir = await this.#resolveLingerHomeDir();
+    const resolved = this.#resolveFolderTarget(request.target, lingerHomeDir);
     if (!resolved) {
       return {
         ok: false,
@@ -737,21 +962,34 @@ export class StorageManagerBridge {
     }
   }
 
-  #instanceRoot(): string {
-    return path.join(
-      this.#options.lingerHomeDir,
-      "instances",
-      this.#instanceName,
-    );
+  async #resolveLingerHomeDir(): Promise<string> {
+    if (this.#options.resolveLingerHome) {
+      try {
+        const resolved = await this.#options.resolveLingerHome();
+        if (typeof resolved === "string" && resolved.trim().length > 0) {
+          return path.resolve(resolved.trim());
+        }
+      } catch {
+        // Fall back to configured default lingerHomeDir if dynamic lookup fails.
+      }
+    }
+    return this.#options.lingerHomeDir;
   }
 
-  #resolveFolderTarget(target: AllowedStorageFolderTarget): string | undefined {
-    const instanceRoot = this.#instanceRoot();
+  #instanceRoot(lingerHomeDir: string): string {
+    return path.join(lingerHomeDir, "instances", this.#instanceName);
+  }
+
+  #resolveFolderTarget(
+    target: AllowedStorageFolderTarget,
+    lingerHomeDir: string,
+  ): string | undefined {
+    const instanceRoot = this.#instanceRoot(lingerHomeDir);
     switch (target) {
       case "userWorkspace":
         return this.#userWorkspaceDir;
       case "localModels":
-        return path.join(this.#options.lingerHomeDir, "runtime", "localmodels");
+        return path.join(lingerHomeDir, "runtime", "localmodels");
       case "logs":
         return path.join(this.#options.userDataDir, "logs");
       case "vaultMirror":
@@ -765,9 +1003,11 @@ export class StorageManagerBridge {
     }
   }
 
-  async #readDiskSpace(): Promise<DesktopStorageDiskSpace> {
+  async #readDiskSpace(
+    lingerHomeDir: string,
+  ): Promise<DesktopStorageDiskSpace> {
     const candidates = [
-      this.#options.lingerHomeDir,
+      lingerHomeDir,
       this.#options.userDataDir,
       this.#options.homeDir,
     ];
@@ -808,6 +1048,7 @@ export class StorageManagerBridge {
   async #fetchDaemonSummary(forceRefresh: boolean): Promise<{
     readonly status: "online" | "offline";
     readonly error?: string;
+    readonly truncated: boolean;
     readonly activeOperationsCount: number;
     readonly entries: readonly DesktopStorageDirectoryEntry[];
     readonly contexts: readonly DesktopStorageContextItem[];
@@ -816,6 +1057,7 @@ export class StorageManagerBridge {
       return {
         status: "offline",
         error: "Local Computer Daemon control socket is unavailable",
+        truncated: false,
         activeOperationsCount: 0,
         entries: [],
         contexts: [],
@@ -835,6 +1077,7 @@ export class StorageManagerBridge {
         return {
           status: "offline",
           error: `Daemon storage summary returned HTTP ${response.status}`,
+          truncated: false,
           activeOperationsCount: 0,
           entries: [],
           contexts: [],
@@ -846,18 +1089,21 @@ export class StorageManagerBridge {
         const key = asString(item?.key);
         if (!key) continue;
         const cleanupCategory = daemonCategoryCleanup(key);
+        const protectedReason = daemonCategoryProtectedReason(key);
         entries.push({
           key: key === "local_models" ? "daemon_local_models" : key,
           bucket: daemonCategoryBucket(key),
           source: "daemon",
           bytes: asNonNegInt(item.bytes),
-          reclaimableBytes: asNonNegInt(item.reclaimable_bytes),
+          reclaimableBytes:
+            key === "worktrees" ? 0 : asNonNegInt(item.reclaimable_bytes),
           entryCount: asNonNegInt(item.entry_count),
           activeCount: asNonNegInt(item.active_count),
           exists: item.exists === true,
           truncated: item.truncated === true,
           path: asString(item.path),
           ...(cleanupCategory ? { cleanupCategory } : {}),
+          ...(protectedReason ? { protectedReason } : {}),
         });
       }
       const contexts: DesktopStorageContextItem[] = [];
@@ -878,6 +1124,7 @@ export class StorageManagerBridge {
       }
       return {
         status: "online",
+        truncated: raw.truncated === true || raw.incomplete === true,
         activeOperationsCount: asNonNegInt(raw.active_operations_count),
         entries,
         contexts,
@@ -886,6 +1133,7 @@ export class StorageManagerBridge {
       return {
         status: "offline",
         error: err instanceof Error ? err.message : String(err),
+        truncated: false,
         activeOperationsCount: 0,
         entries: [],
         contexts: [],
@@ -893,12 +1141,21 @@ export class StorageManagerBridge {
     }
   }
 
-  async #scanFresh(forceRefresh: boolean): Promise<DesktopStorageSummary> {
+  async #scanFresh(
+    forceRefresh: boolean,
+    lingerHomeDir: string,
+  ): Promise<DesktopStorageSummary> {
     this.#options.onScanExecuted?.();
+    const scanGeneration = ++this.#scanSequence;
+    const instanceId = hashLingerInstanceId(lingerHomeDir);
     const startNow = this.#now();
-    const deadlineMs = startNow + this.#scanTimeoutMs;
+    const budget: ScanBudget = {
+      remainingEntries: this.#maxScanEntries,
+      deadlineMs: startNow + this.#scanTimeoutMs,
+      truncated: false,
+    };
     const todayYmd = utcTodayYmd(startNow);
-    const instanceRoot = this.#instanceRoot();
+    const instanceRoot = this.#instanceRoot(lingerHomeDir);
 
     const artifactFilesDir = path.join(
       this.#options.userDataDir,
@@ -911,12 +1168,8 @@ export class StorageManagerBridge {
     const desktopLogsDir = path.join(this.#options.userDataDir, "logs");
     const desktopUpdatesDir = path.join(this.#options.userDataDir, "updates");
     const nativeLogsDir = path.join(instanceRoot, "native", "logs");
-    const downloadsDir = path.join(this.#options.lingerHomeDir, "downloads");
-    const localModelsDir = path.join(
-      this.#options.lingerHomeDir,
-      "runtime",
-      "localmodels",
-    );
+    const downloadsDir = path.join(lingerHomeDir, "downloads");
+    const localModelsDir = path.join(lingerHomeDir, "runtime", "localmodels");
     const libraryArtifactsDir = path.join(instanceRoot, "data", "artifacts");
     const vaultMirrorDir = path.join(instanceRoot, "data", "vault-mirror");
     const localRecoveryDir = path.join(instanceRoot, "data", "local-recovery");
@@ -941,51 +1194,60 @@ export class StorageManagerBridge {
       userWorkspaceScan,
       cleanableDesktopLogs,
       cleanableNativeLogs,
-      cleanableUpdates,
-      cleanableDownloads,
+      staleUpdatesInspection,
     ] = await Promise.all([
-      this.#readDiskSpace(),
+      this.#readDiskSpace(lingerHomeDir),
       this.#fetchDaemonSummary(forceRefresh),
-      scanTreeSafe(artifactFilesDir, deadlineMs, this.#now),
-      scanTreeSafe(artifactFoldersDir, deadlineMs, this.#now),
-      scanTreeSafe(desktopLogsDir, deadlineMs, this.#now),
-      scanTreeSafe(desktopUpdatesDir, deadlineMs, this.#now),
-      scanTreeSafe(nativeLogsDir, deadlineMs, this.#now),
-      scanTreeSafe(downloadsDir, deadlineMs, this.#now),
-      scanTreeSafe(localModelsDir, deadlineMs, this.#now),
-      scanTreeSafe(libraryArtifactsDir, deadlineMs, this.#now),
-      scanTreeSafe(vaultMirrorDir, deadlineMs, this.#now),
-      scanTreeSafe(localRecoveryDir, deadlineMs, this.#now),
-      scanTreeSafe(postgresDataDir, deadlineMs, this.#now),
-      scanTreeSafe(backupsDir, deadlineMs, this.#now),
-      scanTreeSafe(this.#userWorkspaceDir, deadlineMs, this.#now),
+      scanTreeSafe(artifactFilesDir, budget, this.#now),
+      scanTreeSafe(artifactFoldersDir, budget, this.#now),
+      scanTreeSafe(desktopLogsDir, budget, this.#now),
+      scanTreeSafe(desktopUpdatesDir, budget, this.#now),
+      scanTreeSafe(nativeLogsDir, budget, this.#now),
+      scanTreeSafe(downloadsDir, budget, this.#now),
+      scanTreeSafe(localModelsDir, budget, this.#now),
+      scanTreeSafe(libraryArtifactsDir, budget, this.#now),
+      scanTreeSafe(vaultMirrorDir, budget, this.#now),
+      scanTreeSafe(localRecoveryDir, budget, this.#now),
+      scanTreeSafe(postgresDataDir, budget, this.#now),
+      scanTreeSafe(backupsDir, budget, this.#now),
+      scanTreeSafe(this.#userWorkspaceDir, budget, this.#now),
       listCleanableFilesInDir(
         this.#options.userDataDir,
         desktopLogsDir,
         this.#platform,
         (name) => isHistoricalDesktopLog(name, todayYmd),
+        budget,
+        this.#now,
       ),
       listCleanableFilesInDir(
-        this.#options.lingerHomeDir,
+        lingerHomeDir,
         nativeLogsDir,
         this.#platform,
         isHistoricalNativeLog,
+        budget,
+        this.#now,
       ),
-      listCleanableFilesInDir(
-        this.#options.userDataDir,
-        desktopUpdatesDir,
-        this.#platform,
-        isCleanableUpdateArtifact,
-      ),
-      listCleanableFilesInDir(
-        this.#options.lingerHomeDir,
-        downloadsDir,
-        this.#platform,
-        isCleanableUpdateArtifact,
-      ),
+      this.#options.updateDownloads
+        ? this.#options.updateDownloads
+            .inspectStaleDownloads(budget)
+            .catch(() => ({
+              reclaimableBytes: 0,
+              cleanableItems: 0,
+              protectedItems: 0,
+              truncated: false,
+            }))
+        : Promise.resolve<UpdaterStaleDownloadsInspection>({
+            reclaimableBytes: 0,
+            cleanableItems: 0,
+            protectedItems: 0,
+            truncated: false,
+          }),
     ]);
 
-    const previewBytes = artifactFilesScan.bytes + artifactFoldersScan.bytes;
+    // P0-1: artifact-files & artifact-folders hold locally opened/in-place
+    // editable document copies and are NEVER blindly reclaimable.
+    const openedCopiesBytes =
+      artifactFilesScan.bytes + artifactFoldersScan.bytes;
     const logsAndUpdatesBytes =
       desktopLogsScan.bytes +
       desktopUpdatesScan.bytes +
@@ -994,16 +1256,15 @@ export class StorageManagerBridge {
     const logsAndUpdatesReclaimable =
       cleanableDesktopLogs.files.reduce((s, f) => s + f.size, 0) +
       cleanableNativeLogs.files.reduce((s, f) => s + f.size, 0) +
-      cleanableUpdates.files.reduce((s, f) => s + f.size, 0) +
-      cleanableDownloads.files.reduce((s, f) => s + f.size, 0);
+      staleUpdatesInspection.reclaimableBytes;
 
     const desktopEntries: DesktopStorageDirectoryEntry[] = [
       {
         key: "preview_caches",
         bucket: "logs_previews",
         source: "desktop",
-        bytes: previewBytes,
-        reclaimableBytes: previewBytes,
+        bytes: openedCopiesBytes,
+        reclaimableBytes: 0,
         entryCount:
           artifactFilesScan.entryCount + artifactFoldersScan.entryCount,
         activeCount: 0,
@@ -1011,7 +1272,7 @@ export class StorageManagerBridge {
         truncated: artifactFilesScan.truncated || artifactFoldersScan.truncated,
         path: artifactFilesDir,
         openFolderTarget: "previewCaches",
-        cleanupCategory: "preview_caches",
+        protectedReason: "editable_local_copies",
       },
       {
         key: "logs_and_updates",
@@ -1026,7 +1287,8 @@ export class StorageManagerBridge {
           downloadsScan.entryCount,
         activeCount:
           cleanableDesktopLogs.skippedActive +
-          cleanableNativeLogs.skippedActive,
+          cleanableNativeLogs.skippedActive +
+          staleUpdatesInspection.protectedItems,
         exists:
           desktopLogsScan.exists ||
           desktopUpdatesScan.exists ||
@@ -1036,7 +1298,10 @@ export class StorageManagerBridge {
           desktopLogsScan.truncated ||
           desktopUpdatesScan.truncated ||
           nativeLogsScan.truncated ||
-          downloadsScan.truncated,
+          downloadsScan.truncated ||
+          cleanableDesktopLogs.truncated ||
+          cleanableNativeLogs.truncated ||
+          staleUpdatesInspection.truncated,
         path: desktopLogsDir,
         openFolderTarget: "logs",
         cleanupCategory: "old_logs_and_updates",
@@ -1053,6 +1318,7 @@ export class StorageManagerBridge {
         truncated: localModelsScan.truncated,
         path: localModelsDir,
         openFolderTarget: "localModels",
+        protectedReason: "system_protected",
       },
       {
         key: "library_artifacts",
@@ -1065,6 +1331,7 @@ export class StorageManagerBridge {
         exists: libraryArtifactsScan.exists,
         truncated: libraryArtifactsScan.truncated,
         path: libraryArtifactsDir,
+        protectedReason: "system_protected",
       },
       {
         key: "vault_mirror",
@@ -1078,6 +1345,7 @@ export class StorageManagerBridge {
         truncated: vaultMirrorScan.truncated,
         path: vaultMirrorDir,
         openFolderTarget: "vaultMirror",
+        protectedReason: "system_protected",
       },
       {
         key: "local_recovery",
@@ -1090,6 +1358,7 @@ export class StorageManagerBridge {
         exists: localRecoveryScan.exists,
         truncated: localRecoveryScan.truncated,
         path: localRecoveryDir,
+        protectedReason: "system_protected",
       },
       {
         key: "database_data",
@@ -1102,6 +1371,7 @@ export class StorageManagerBridge {
         exists: postgresDataScan.exists,
         truncated: postgresDataScan.truncated,
         path: postgresDataDir,
+        protectedReason: "system_protected",
       },
       {
         key: "backups",
@@ -1115,6 +1385,7 @@ export class StorageManagerBridge {
         truncated: backupsScan.truncated,
         path: backupsDir,
         openFolderTarget: "backups",
+        protectedReason: "system_protected",
       },
       {
         key: "user_workspace",
@@ -1128,6 +1399,7 @@ export class StorageManagerBridge {
         truncated: userWorkspaceScan.truncated,
         path: this.#userWorkspaceDir,
         openFolderTarget: "userWorkspace",
+        protectedReason: "system_protected",
       },
     ];
 
@@ -1139,9 +1411,13 @@ export class StorageManagerBridge {
     let logsPreviewsBytes = 0;
     let userWorkspaceBytes = 0;
     let totalReclaimableBytes = 0;
+    let truncated = budget.truncated || daemon.truncated;
 
     for (const entry of entries) {
       totalReclaimableBytes += entry.reclaimableBytes;
+      if (entry.truncated) {
+        truncated = true;
+      }
       switch (entry.bucket) {
         case "library":
           libraryBytes += entry.bytes;
@@ -1173,7 +1449,10 @@ export class StorageManagerBridge {
 
     return {
       scannedAtMs: this.#now(),
+      instanceId,
+      scanGeneration,
       cached: false,
+      truncated,
       disk,
       totalLingerBytes,
       totalReclaimableBytes,
@@ -1194,93 +1473,52 @@ export class StorageManagerBridge {
     };
   }
 
-  async #cleanupPreviewCaches(): Promise<DesktopStorageCleanupItemReceipt> {
-    const deadlineMs = this.#now() + this.#scanTimeoutMs;
-    const dirs = [
-      path.join(this.#options.userDataDir, "artifact-files"),
-      path.join(this.#options.userDataDir, "artifact-folders"),
-    ];
-
-    let beforeBytes = 0;
-    let afterBytes = 0;
-    let cleanedItems = 0;
-    let skippedItems = 0;
-    const errors: string[] = [];
-
-    for (const dir of dirs) {
-      const before = await scanTreeSafe(dir, deadlineMs, this.#now);
-      beforeBytes += before.bytes;
-      if (!before.exists) continue;
-
-      const verified = await verifyContainedRealDirectory(
-        this.#options.userDataDir,
-        dir,
-        this.#platform,
-      );
-      if (!verified.ok) {
-        if (!verified.missing) {
-          skippedItems += 1;
-          errors.push(
-            `Skipped unsafe preview cache directory: ${path.basename(dir)}`,
-          );
-        }
-        afterBytes += before.bytes;
-        continue;
-      }
-
-      let names: string[];
-      try {
-        names = await fs.readdir(verified.realTarget);
-      } catch (err) {
-        errors.push(err instanceof Error ? err.message : String(err));
-        afterBytes += before.bytes;
-        continue;
-      }
-
-      for (const name of names) {
-        const child = path.join(verified.realTarget, name);
-        let childInfo;
-        try {
-          childInfo = await fs.lstat(child);
-        } catch {
-          continue;
-        }
-        if (childInfo.isSymbolicLink()) {
-          skippedItems += 1;
-          continue;
-        }
-        try {
-          await removeSubtreeNoFollow(child);
-          cleanedItems += 1;
-        } catch (err) {
-          skippedItems += 1;
-          errors.push(err instanceof Error ? err.message : String(err));
-        }
-      }
-
-      const after = await scanTreeSafe(dir, deadlineMs, this.#now);
-      afterBytes += after.bytes;
-    }
-
+  /**
+   * P0-1 protection: `artifact-files/` and `artifact-folders/` may contain
+   * unsynced in-place edits or user-added files created in external apps.
+   * Storage Manager never blindly deletes them.
+   */
+  async #skipProtectedEditableCopies(): Promise<DesktopStorageCleanupItemReceipt> {
+    const budget: ScanBudget = {
+      remainingEntries: this.#maxScanEntries,
+      deadlineMs: this.#now() + this.#scanTimeoutMs,
+      truncated: false,
+    };
+    const [filesScan, foldersScan] = await Promise.all([
+      scanTreeSafe(
+        path.join(this.#options.userDataDir, "artifact-files"),
+        budget,
+        this.#now,
+      ),
+      scanTreeSafe(
+        path.join(this.#options.userDataDir, "artifact-folders"),
+        budget,
+        this.#now,
+      ),
+    ]);
+    const totalBytes = filesScan.bytes + foldersScan.bytes;
+    const totalEntries = filesScan.entryCount + foldersScan.entryCount;
     return {
       category: "preview_caches",
-      beforeBytes,
-      afterBytes,
-      freedBytes: Math.max(0, beforeBytes - afterBytes),
-      cleanedItems,
-      skippedItems,
-      skippedActiveItems: 0,
-      errors,
+      status: "skipped",
+      beforeBytes: totalBytes,
+      afterBytes: totalBytes,
+      freedBytes: 0,
+      cleanedItems: 0,
+      skippedItems: totalEntries,
+      skippedActiveItems: totalEntries,
+      errors: [],
     };
   }
 
-  async #cleanupOldLogsAndUpdates(): Promise<DesktopStorageCleanupItemReceipt> {
+  async #cleanupOldLogsAndUpdates(
+    lingerHomeDir: string,
+  ): Promise<DesktopStorageCleanupItemReceipt> {
     const startNow = this.#now();
-    const deadlineMs = startNow + this.#scanTimeoutMs;
     const todayYmd = utcTodayYmd(startNow);
-    const instanceRoot = this.#instanceRoot();
+    const instanceRoot = this.#instanceRoot(lingerHomeDir);
 
-    const targets: ReadonlyArray<{
+    const logTargets: ReadonlyArray<{
       readonly baseDir: string;
       readonly dir: string;
       readonly matcher: (name: string) => boolean;
@@ -1291,31 +1529,29 @@ export class StorageManagerBridge {
         matcher: (name) => isHistoricalDesktopLog(name, todayYmd),
       },
       {
-        baseDir: this.#options.lingerHomeDir,
+        baseDir: lingerHomeDir,
         dir: path.join(instanceRoot, "native", "logs"),
         matcher: isHistoricalNativeLog,
       },
-      {
-        baseDir: this.#options.userDataDir,
-        dir: path.join(this.#options.userDataDir, "updates"),
-        matcher: isCleanableUpdateArtifact,
-      },
-      {
-        baseDir: this.#options.lingerHomeDir,
-        dir: path.join(this.#options.lingerHomeDir, "downloads"),
-        matcher: isCleanableUpdateArtifact,
-      },
     ];
+
+    const measureBudget = (): ScanBudget => ({
+      remainingEntries: this.#maxScanEntries,
+      deadlineMs: this.#now() + this.#scanTimeoutMs,
+      truncated: false,
+    });
+    const updatesDir = path.join(this.#options.userDataDir, "updates");
 
     let beforeBytes = 0;
     let afterBytes = 0;
+    let confirmedFreedBytes = 0;
     let cleanedItems = 0;
     let skippedItems = 0;
     let skippedActiveItems = 0;
     const errors: string[] = [];
 
-    for (const target of targets) {
-      const before = await scanTreeSafe(target.dir, deadlineMs, this.#now);
+    for (const target of logTargets) {
+      const before = await scanTreeSafe(target.dir, measureBudget(), this.#now);
       beforeBytes += before.bytes;
       if (!before.exists) continue;
 
@@ -1335,8 +1571,10 @@ export class StorageManagerBridge {
             skippedItems += 1;
             continue;
           }
+          const size = info.size;
           await fs.unlink(item.filePath);
           cleanedItems += 1;
+          confirmedFreedBytes += size;
         } catch (err) {
           if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
             skippedItems += 1;
@@ -1345,15 +1583,57 @@ export class StorageManagerBridge {
         }
       }
 
-      const after = await scanTreeSafe(target.dir, deadlineMs, this.#now);
+      const after = await scanTreeSafe(target.dir, measureBudget(), this.#now);
       afterBytes += after.bytes;
     }
 
+    // P1-1: Delegate `<userData>/updates` cleanup strictly to UpdaterModule so
+    // pending Windows setup `.exe`, staged app bundles, and active downloads
+    // remain 100% protected. Never guess-delete `<lingerHome>/downloads`.
+    const updatesBefore = await scanTreeSafe(
+      updatesDir,
+      measureBudget(),
+      this.#now,
+    );
+    beforeBytes += updatesBefore.bytes;
+    if (this.#options.updateDownloads) {
+      try {
+        const pruneRes =
+          await this.#options.updateDownloads.pruneStaleDownloads();
+        confirmedFreedBytes += pruneRes.freedBytes;
+        cleanedItems += pruneRes.cleanedItems;
+        skippedActiveItems += pruneRes.skippedActiveItems;
+        skippedItems += pruneRes.skippedActiveItems;
+        errors.push(...pruneRes.errors);
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : String(err));
+      }
+    } else if (updatesBefore.entryCount > 0) {
+      // Fail-closed when no updater ownership adapter is wired.
+      skippedActiveItems += updatesBefore.entryCount;
+      skippedItems += updatesBefore.entryCount;
+    }
+    const updatesAfter = await scanTreeSafe(
+      updatesDir,
+      measureBudget(),
+      this.#now,
+    );
+    afterBytes += updatesAfter.bytes;
+
+    const status = classifyReceiptStatus({
+      cleanedItems,
+      freedBytes: confirmedFreedBytes,
+      skippedItems,
+      skippedActiveItems,
+      errors,
+    });
+
     return {
       category: "old_logs_and_updates",
+      status,
       beforeBytes,
       afterBytes,
-      freedBytes: Math.max(0, beforeBytes - afterBytes),
+      freedBytes: confirmedFreedBytes,
       cleanedItems,
       skippedItems,
       skippedActiveItems,
@@ -1367,67 +1647,247 @@ export class StorageManagerBridge {
     readonly receipts: readonly DesktopStorageCleanupItemReceipt[];
     readonly errors: readonly string[];
     readonly offlineSkippedCategories: readonly StorageCleanupCategory[];
+    readonly outcomeUnknownCategories: readonly StorageCleanupCategory[];
+    readonly outdatedCategories: readonly StorageCleanupCategory[];
+    readonly incomplete: boolean;
   }> {
     if (!this.#options.requestDaemon) {
+      const reason = "Local Computer Daemon is offline; daemon cleanup skipped";
       return {
-        receipts: [],
-        errors: ["Local Computer Daemon is offline; daemon cleanup skipped"],
+        receipts: categories.map((category) => ({
+          category,
+          status: "skipped" as const,
+          beforeBytes: 0,
+          afterBytes: 0,
+          freedBytes: 0,
+          cleanedItems: 0,
+          skippedItems: 0,
+          skippedActiveItems: 0,
+          errors: [],
+        })),
+        errors: [reason],
         offlineSkippedCategories: categories,
+        outcomeUnknownCategories: [],
+        outdatedCategories: [],
+        incomplete: false,
       };
     }
+
     try {
       const response = await this.#options.requestDaemon(
         "POST",
         "/v1/storage/cleanup",
         { categories },
       );
+
+      if (response.status >= 400 && response.status < 500) {
+        const errInfo = extractDaemonErrorInfo(response.body, response.status);
+        // P0-1: Older Daemons reject `stale_tool_caches_v2` with HTTP 400
+        // `invalid_category`. NEVER fall back to legacy
+        // `stale_worktrees_and_caches`; skip `stale_tool_caches_v2` as outdated
+        // and still execute any other selected categories safely.
+        if (
+          response.status === 400 &&
+          errInfo.code === "invalid_category" &&
+          categories.includes("stale_tool_caches_v2")
+        ) {
+          const outdatedReceipt: DesktopStorageCleanupItemReceipt = {
+            category: "stale_tool_caches_v2",
+            status: "skipped",
+            beforeBytes: 0,
+            afterBytes: 0,
+            freedBytes: 0,
+            cleanedItems: 0,
+            skippedItems: 1,
+            skippedActiveItems: 0,
+            errors: [],
+          };
+          const remaining = categories.filter(
+            (cat) => cat !== "stale_tool_caches_v2",
+          );
+          if (remaining.length === 0) {
+            return {
+              receipts: [outdatedReceipt],
+              errors: [],
+              offlineSkippedCategories: [],
+              outcomeUnknownCategories: [],
+              outdatedCategories: ["stale_tool_caches_v2"],
+              incomplete: false,
+            };
+          }
+          const rest = await this.#cleanupDaemonCategories(remaining);
+          return {
+            receipts: [...rest.receipts, outdatedReceipt],
+            errors: rest.errors,
+            offlineSkippedCategories: rest.offlineSkippedCategories,
+            outcomeUnknownCategories: rest.outcomeUnknownCategories,
+            outdatedCategories: [
+              ...rest.outdatedCategories,
+              "stale_tool_caches_v2",
+            ],
+            incomplete: rest.incomplete,
+          };
+        }
+        return {
+          receipts: categories.map((category) => ({
+            category,
+            status: "failed" as const,
+            beforeBytes: 0,
+            afterBytes: 0,
+            freedBytes: 0,
+            cleanedItems: 0,
+            skippedItems: 0,
+            skippedActiveItems: 0,
+            errors: [errInfo.safeMessage],
+          })),
+          errors: [errInfo.safeMessage],
+          offlineSkippedCategories: [],
+          outcomeUnknownCategories: [],
+          outdatedCategories: [],
+          incomplete: false,
+        };
+      }
+
       if (
         response.status < 200 ||
         response.status >= 300 ||
         !response.body ||
         typeof response.body !== "object"
       ) {
+        // 5xx or malformed response after request submission: side effects on
+        // disk are indeterminate, so report outcome_unknown (never skipped!)
+        // using ONLY safe HTTP status + request_id (P2-2).
+        const errInfo = extractDaemonErrorInfo(response.body, response.status);
         return {
-          receipts: [],
-          errors: [
-            `Local Computer Daemon cleanup failed with HTTP ${response.status}`,
-          ],
-          offlineSkippedCategories: categories,
+          receipts: categories.map((category) => ({
+            category,
+            status: "outcome_unknown" as const,
+            beforeBytes: 0,
+            afterBytes: 0,
+            freedBytes: 0,
+            cleanedItems: 0,
+            skippedItems: 0,
+            skippedActiveItems: 0,
+            errors: [errInfo.safeMessage],
+          })),
+          errors: [errInfo.safeMessage],
+          offlineSkippedCategories: [],
+          outcomeUnknownCategories: categories,
+          outdatedCategories: [],
+          incomplete: false,
         };
       }
+
       const raw = response.body as RawDaemonCleanupResult;
       const receipts: DesktopStorageCleanupItemReceipt[] = [];
+      const returnedCategories = new Set<StorageCleanupCategory>();
       for (const item of Array.isArray(raw.results) ? raw.results : []) {
         const rawCat = asString(item?.category);
         if (!isAllowlistedStorageCleanupCategory(rawCat)) continue;
+        returnedCategories.add(rawCat);
+        const itemErrors = Array.isArray(item.errors)
+          ? item.errors.filter(
+              (e: unknown): e is string => typeof e === "string",
+            )
+          : [];
+        const freedBytes = asNonNegInt(item.freed_bytes);
+        const cleanedItems = asNonNegInt(item.cleaned_items);
+        const skippedItems = asNonNegInt(item.skipped_items);
+        const skippedActiveItems = asNonNegInt(item.skipped_active_items);
         receipts.push({
           category: rawCat,
+          status: parseDaemonReceiptStatus(item.status, {
+            cleanedItems,
+            freedBytes,
+            skippedItems,
+            skippedActiveItems,
+            errors: itemErrors,
+          }),
           beforeBytes: asNonNegInt(item.before_bytes),
           afterBytes: asNonNegInt(item.after_bytes),
-          freedBytes: asNonNegInt(item.freed_bytes),
-          cleanedItems: asNonNegInt(item.cleaned_items),
-          skippedItems: asNonNegInt(item.skipped_items),
-          skippedActiveItems: asNonNegInt(item.skipped_active_items),
-          errors: Array.isArray(item.errors)
-            ? item.errors.filter(
-                (e: unknown): e is string => typeof e === "string",
-              )
-            : [],
+          freedBytes,
+          cleanedItems,
+          skippedItems,
+          skippedActiveItems,
+          errors: itemErrors,
         });
       }
+
+      const outcomeUnknownCategories: StorageCleanupCategory[] = [];
       const errors = Array.isArray(raw.errors)
         ? raw.errors.filter((e: unknown): e is string => typeof e === "string")
         : [];
-      return { receipts, errors, offlineSkippedCategories: [] };
-    } catch (err) {
+      for (const requested of categories) {
+        if (!returnedCategories.has(requested)) {
+          outcomeUnknownCategories.push(requested);
+          const msg = `Daemon response omitted cleanup status for ${requested}`;
+          errors.push(msg);
+          receipts.push({
+            category: requested,
+            status: "outcome_unknown",
+            beforeBytes: 0,
+            afterBytes: 0,
+            freedBytes: 0,
+            cleanedItems: 0,
+            skippedItems: 0,
+            skippedActiveItems: 0,
+            errors: [msg],
+          });
+        }
+      }
+
       return {
-        receipts: [],
-        errors: [
-          err instanceof Error
-            ? err.message
-            : "Local Computer Daemon is unreachable",
-        ],
-        offlineSkippedCategories: categories,
+        receipts,
+        errors,
+        offlineSkippedCategories: [],
+        outcomeUnknownCategories,
+        outdatedCategories: [],
+        incomplete: raw.incomplete === true,
+      };
+    } catch (err) {
+      const kind = classifyDaemonRequestError(err);
+      const message =
+        err instanceof Error
+          ? err.message
+          : "Local Computer Daemon request failed";
+      if (kind === "offline") {
+        return {
+          receipts: categories.map((category) => ({
+            category,
+            status: "skipped" as const,
+            beforeBytes: 0,
+            afterBytes: 0,
+            freedBytes: 0,
+            cleanedItems: 0,
+            skippedItems: 0,
+            skippedActiveItems: 0,
+            errors: [],
+          })),
+          errors: [message],
+          offlineSkippedCategories: categories,
+          outcomeUnknownCategories: [],
+          outdatedCategories: [],
+          incomplete: false,
+        };
+      }
+      // Timeout, abort, reset, or mid-flight drop: cleanup may still have run.
+      return {
+        receipts: categories.map((category) => ({
+          category,
+          status: "outcome_unknown" as const,
+          beforeBytes: 0,
+          afterBytes: 0,
+          freedBytes: 0,
+          cleanedItems: 0,
+          skippedItems: 0,
+          skippedActiveItems: 0,
+          errors: [message],
+        })),
+        errors: [message],
+        offlineSkippedCategories: [],
+        outcomeUnknownCategories: categories,
+        outdatedCategories: [],
+        incomplete: false,
       };
     }
   }
