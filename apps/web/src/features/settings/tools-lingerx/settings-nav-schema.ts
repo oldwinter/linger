@@ -39,6 +39,8 @@ export interface SettingsNavItemSchema {
   readonly keywords?: readonly string[];
   /** When true, marks the item active for nested child paths (e.g. `/settings/tools/*`). */
   readonly matchSubpaths?: boolean;
+  /** When true, only shown in the sidebar inside the LingerX Desktop shell. */
+  readonly desktopOnly?: boolean;
 }
 
 export interface SettingsNavGroupSchema {
@@ -263,6 +265,26 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupSchema[] = [
         label: settingsMessages.shortcuts,
         to: "shortcuts",
         keywords: ["hotkeys", "keyboard", "\u5feb\u6377\u952e", "\u70ed\u952e"],
+      },
+      {
+        icon: SparklesIcon,
+        label: settingsMessages.pointChat,
+        to: "point-chat",
+        desktopOnly: true,
+        keywords: [
+          "point & chat",
+          "point-chat",
+          "point chat",
+          "compact mode",
+          "opacity",
+          "quick actions",
+          "privacy exclusions",
+          "\u6307\u54ea\u95ee\u54ea",
+          "\u7d27\u51d1\u6a21\u5f0f",
+          "\u900f\u660e\u5ea6",
+          "\u5feb\u6377\u52a8\u4f5c",
+          "\u9690\u79c1\u6392\u9664",
+        ],
       },
       {
         icon: Idea01Icon,

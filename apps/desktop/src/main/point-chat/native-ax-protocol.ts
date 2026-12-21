@@ -75,6 +75,19 @@ export interface NativeWindowCaptureInput {
   readonly jpegQuality?: number;
 }
 
+export interface NativeApprovedWindowRef {
+  readonly windowId: number;
+  readonly pid: number;
+}
+
+export interface NativeRegionCaptureInput {
+  readonly approvedWindows: readonly NativeApprovedWindowRef[];
+  readonly cropBounds: NativePointRect;
+  readonly maxEdge?: number;
+  readonly maxPngBytes?: number;
+  readonly jpegQuality?: number;
+}
+
 export interface NativeWindowCaptureResult {
   readonly bytes: Buffer;
   readonly byteLength: number;
@@ -83,6 +96,22 @@ export interface NativeWindowCaptureResult {
   readonly dataUrl: string;
   readonly width: number;
   readonly height: number;
+}
+
+export interface NativeVisibleWindowInfo {
+  readonly windowId?: number;
+  readonly pid?: number;
+  readonly appName: string;
+  readonly bundleId?: string;
+  readonly appPath?: string;
+  readonly windowTitle?: string;
+  readonly bounds: NativePointRect;
+  readonly isSecure: boolean;
+}
+
+export interface NativeVisibleWindowsResult {
+  readonly complete: boolean;
+  readonly windows: readonly NativeVisibleWindowInfo[];
 }
 
 const SECURE_ROLES = new Set([
@@ -320,4 +349,90 @@ export function parseWindowCaptureResult(
     width,
     height,
   };
+}
+
+function parseStrictPositiveRect(
+  raw: unknown,
+  convert?: (rect: NativePointRect) => NativePointRect,
+): NativePointRect | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  const x = readOptionalFiniteNumber(rec.x);
+  const y = readOptionalFiniteNumber(rec.y);
+  const width = readOptionalFiniteNumber(rec.width);
+  const height = readOptionalFiniteNumber(rec.height);
+  if (
+    x === undefined ||
+    y === undefined ||
+    width === undefined ||
+    height === undefined ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return null;
+  }
+  const base: NativePointRect = { x, y, width, height };
+  if (!convert) return base;
+  const mapped = convert(base);
+  if (
+    typeof mapped.x !== "number" ||
+    !Number.isFinite(mapped.x) ||
+    typeof mapped.y !== "number" ||
+    !Number.isFinite(mapped.y) ||
+    typeof mapped.width !== "number" ||
+    !Number.isFinite(mapped.width) ||
+    typeof mapped.height !== "number" ||
+    !Number.isFinite(mapped.height) ||
+    mapped.width <= 0 ||
+    mapped.height <= 0
+  ) {
+    return null;
+  }
+  return mapped;
+}
+
+export function parseVisibleWindowsResult(
+  raw: Record<string, unknown>,
+  physicalToDipRect?: (rect: NativePointRect) => NativePointRect,
+): NativeVisibleWindowsResult {
+  if (raw.complete !== true || !Array.isArray(raw.windows)) {
+    return { complete: false, windows: [] };
+  }
+  let complete = true;
+  const windows: NativeVisibleWindowInfo[] = [];
+  for (const item of raw.windows) {
+    if (!item || typeof item !== "object") {
+      complete = false;
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const bounds = parseStrictPositiveRect(rec.bounds, physicalToDipRect);
+    if (!bounds) {
+      complete = false;
+      continue;
+    }
+    const appName = (readOptionalString(rec.app_name) ?? "").trim();
+    const bundleId = readOptionalNonEmptyString(rec.bundle_id);
+    const appPath = readOptionalNonEmptyString(rec.app_path);
+    const windowTitle = readOptionalNonEmptyString(rec.window_title);
+    if (!appName && !bundleId && !appPath) {
+      complete = false;
+    }
+    const isSecure = isSecureMetadata(rec);
+    windows.push({
+      ...(readOptionalFiniteNumber(rec.window_id) !== undefined
+        ? { windowId: readOptionalFiniteNumber(rec.window_id) }
+        : {}),
+      ...(readOptionalFiniteNumber(rec.pid) !== undefined
+        ? { pid: readOptionalFiniteNumber(rec.pid) }
+        : {}),
+      appName,
+      ...(bundleId ? { bundleId } : {}),
+      ...(appPath ? { appPath } : {}),
+      ...(!isSecure && windowTitle ? { windowTitle } : {}),
+      bounds,
+      isSecure,
+    });
+  }
+  return { complete, windows };
 }

@@ -16,6 +16,7 @@ import {
   useParams,
 } from "react-router";
 
+import { isDesktopShell } from "@/app/desktop-shell";
 import { Icon } from "@/components/ui/icon";
 import { useMobileViewport } from "@/components/ui/navigation-drawer";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -90,6 +91,7 @@ const ROUTES_WITH_OWN_MAIN = new Set([
   "recovery",
   "modules",
   "labs",
+  "point-chat",
   "mcp",
   "tools",
 ]);
@@ -272,6 +274,7 @@ export function SettingsLayout() {
   const modelsStatusDot = getAmbientStatusDotTone(localHealthSummary.data);
   const showEnterpriseNav = canViewEnterpriseConsole(enterpriseStatus.data);
 
+  const desktopShell = isDesktopShell();
   const materializeItem = (schema: SettingsNavItemSchema): SettingsNavItem => ({
     count: schema.to === "phones" ? phoneCount : undefined,
     icon: <Icon icon={schema.icon} size={14} />,
@@ -284,7 +287,9 @@ export function SettingsLayout() {
 
   const resolvedGroups = SETTINGS_NAV_GROUPS.map((group) => ({
     id: group.id,
-    items: group.items.map(materializeItem),
+    items: group.items
+      .filter((schema) => !schema.desktopOnly || desktopShell)
+      .map(materializeItem),
     label: group.label ? t(group.label) : undefined,
   }));
   const enterpriseItems: readonly SettingsNavItem[] = showEnterpriseNav

@@ -22,6 +22,7 @@ export const settingsMessages = defineMessages("settings", {
   myRules: "My Rules",
   skills: "Skills",
   shortcuts: "Shortcuts",
+  pointChat: "Point & Chat",
   recovery: "Local Mirror & Recovery",
   modules: "Core Modules",
   computers: "Computers",

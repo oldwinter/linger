@@ -20,15 +20,26 @@ import type {
 import type { Logger } from "../log.js";
 import {
   createPointNativeBridge as createNativeAxBridge,
+  type NativeApprovedWindowRef,
   type NativeExtractedContext,
   type NativeHoverResult,
   type NativePointRect,
+  type NativeRegionCaptureInput,
+  type NativeVisibleWindowInfo,
+  type NativeVisibleWindowsResult,
   type NativeWindowCaptureInput,
   type NativeWindowCaptureResult,
   type PointNativeBridge as NativeAxBridge,
 } from "./native-ax.js";
 
-export type { NativeWindowCaptureInput, NativeWindowCaptureResult };
+export type {
+  NativeApprovedWindowRef,
+  NativeRegionCaptureInput,
+  NativeVisibleWindowInfo,
+  NativeVisibleWindowsResult,
+  NativeWindowCaptureInput,
+  NativeWindowCaptureResult,
+};
 
 export interface NativePointHit {
   readonly found: boolean;
@@ -109,8 +120,15 @@ export interface PointNativeBridge {
     y: number,
     options?: NativePointHitOptions,
   ): Promise<NativePointHit | null>;
+  listVisibleWindows?(
+    bounds: PointChatBounds,
+    options?: NativePointHitOptions,
+  ): Promise<NativeVisibleWindowsResult | null>;
   captureWindow?(
     input: NativeWindowCaptureInput,
+  ): Promise<NativeWindowCaptureResult | null>;
+  captureApprovedRegion?(
+    input: NativeRegionCaptureInput,
   ): Promise<NativeWindowCaptureResult | null>;
   dispose?(): void | Promise<void>;
 }
@@ -339,16 +357,17 @@ function firstNonEmpty(
 }
 
 function mapHoverToHit(hit: NativeHoverResult): NativePointHit {
-  const label =
-    firstNonEmpty(
-      hit.title,
-      hit.isSecure ? undefined : hit.valuePreview,
-      hit.description,
-      hit.windowTitle,
-      hit.roleDescription,
-      hit.role,
-      hit.appName,
-    ) ?? "Selected item";
+  const label = hit.isSecure
+    ? "Protected field"
+    : (firstNonEmpty(
+        hit.title,
+        hit.valuePreview,
+        hit.description,
+        hit.windowTitle,
+        hit.roleDescription,
+        hit.role,
+        hit.appName,
+      ) ?? "Selected item");
   return {
     found: hit.found,
     mode: hit.kind === "window_fallback" ? "window" : "element",
@@ -361,7 +380,9 @@ function mapHoverToHit(hit: NativeHoverResult): NativePointHit {
     ...(hit.bundleId ? { bundleId: hit.bundleId } : {}),
     ...(hit.appPath ? { appPath: hit.appPath } : {}),
     ...(hit.pid !== undefined ? { pid: hit.pid } : {}),
-    ...(hit.windowTitle ? { windowTitle: hit.windowTitle } : {}),
+    ...(!hit.isSecure && hit.windowTitle
+      ? { windowTitle: hit.windowTitle }
+      : {}),
     ...(hit.role ? { role: hit.role } : {}),
     ...(hit.subrole ? { subrole: hit.subrole } : {}),
     label,
@@ -389,15 +410,16 @@ function mapContextToInspect(
       maxScopeDepth: depthMeta?.maxScopeDepth ?? 0,
     };
   }
-  const label =
-    firstNonEmpty(
-      ctx.title,
-      ctx.description,
-      ctx.windowTitle,
-      ctx.roleDescription,
-      ctx.role,
-      ctx.appName,
-    ) ?? "Selected element";
+  const label = ctx.isSecure
+    ? "Protected field"
+    : (firstNonEmpty(
+        ctx.title,
+        ctx.description,
+        ctx.windowTitle,
+        ctx.roleDescription,
+        ctx.role,
+        ctx.appName,
+      ) ?? "Selected element");
   const text = ctx.isSecure
     ? undefined
     : firstNonEmpty(ctx.value, ctx.title, ctx.description);
@@ -424,8 +446,10 @@ function mapContextToInspect(
     ...(ctx.bundleId ? { bundleId: ctx.bundleId } : {}),
     ...(ctx.appPath ? { appPath: ctx.appPath } : {}),
     ...(ctx.pid !== undefined ? { pid: ctx.pid } : {}),
-    ...(ctx.windowTitle ? { windowTitle: ctx.windowTitle } : {}),
-    ...(ctx.browserUrl ? { browserUrl: ctx.browserUrl } : {}),
+    ...(!ctx.isSecure && ctx.windowTitle
+      ? { windowTitle: ctx.windowTitle }
+      : {}),
+    ...(!ctx.isSecure && ctx.browserUrl ? { browserUrl: ctx.browserUrl } : {}),
     ...(ctx.role ? { role: ctx.role } : {}),
     ...(ctx.subrole ? { subrole: ctx.subrole } : {}),
     label,
@@ -546,9 +570,20 @@ export function adaptNativeAxBridge(
         : await axBridge.hoverAt(req);
       return res ? mapHoverToHit(res) : null;
     },
+    listVisibleWindows: async (bounds, opts) => {
+      if (!axBridge.listVisibleWindows) return null;
+      return axBridge.listVisibleWindows({
+        bounds,
+        excludePids: excludePidsFor(opts),
+      });
+    },
     captureWindow: async (input) => {
       if (!axBridge.captureWindow) return null;
       return axBridge.captureWindow(input);
+    },
+    captureApprovedRegion: async (input) => {
+      if (!axBridge.captureApprovedRegion) return null;
+      return axBridge.captureApprovedRegion(input);
     },
     dispose: () => {
       tokenDepths.clear();
@@ -567,7 +602,9 @@ export function createNoopPointNativeBridge(): PointNativeBridge {
     adjustScope: async () => null,
     inspect: async () => null,
     windowAt: async () => null,
+    listVisibleWindows: async () => null,
     captureWindow: async () => null,
+    captureApprovedRegion: async () => null,
     dispose: () => undefined,
   };
 }
