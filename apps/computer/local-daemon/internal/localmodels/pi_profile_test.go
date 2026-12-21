@@ -1584,7 +1584,7 @@ func TestPiModelsSchemaRepairHealsLegacyZeroMaxTokensAndPreservesCustomFields(t 
         "contextWindow": 65536,
         "maxTokens": 16384,
         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-        "compat": {"supportsDeveloperRole": false}
+        "compat": {"supportsDeveloperRole": false, "supportsUsageInStreaming": true}
       }]
     },
     "magpie": {
