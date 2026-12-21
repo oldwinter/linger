@@ -20,9 +20,11 @@ import type {
 import type { Logger } from "../log.js";
 import {
   createPointNativeBridge as createNativeAxBridge,
+  type NativeApprovedWindowRef,
   type NativeExtractedContext,
   type NativeHoverResult,
   type NativePointRect,
+  type NativeRegionCaptureInput,
   type NativeVisibleWindowInfo,
   type NativeVisibleWindowsResult,
   type NativeWindowCaptureInput,
@@ -31,6 +33,8 @@ import {
 } from "./native-ax.js";
 
 export type {
+  NativeApprovedWindowRef,
+  NativeRegionCaptureInput,
   NativeVisibleWindowInfo,
   NativeVisibleWindowsResult,
   NativeWindowCaptureInput,
@@ -122,6 +126,9 @@ export interface PointNativeBridge {
   ): Promise<NativeVisibleWindowsResult | null>;
   captureWindow?(
     input: NativeWindowCaptureInput,
+  ): Promise<NativeWindowCaptureResult | null>;
+  captureApprovedRegion?(
+    input: NativeRegionCaptureInput,
   ): Promise<NativeWindowCaptureResult | null>;
   dispose?(): void | Promise<void>;
 }
@@ -574,6 +581,10 @@ export function adaptNativeAxBridge(
       if (!axBridge.captureWindow) return null;
       return axBridge.captureWindow(input);
     },
+    captureApprovedRegion: async (input) => {
+      if (!axBridge.captureApprovedRegion) return null;
+      return axBridge.captureApprovedRegion(input);
+    },
     dispose: () => {
       tokenDepths.clear();
       axBridge.dispose();
@@ -593,6 +604,7 @@ export function createNoopPointNativeBridge(): PointNativeBridge {
     windowAt: async () => null,
     listVisibleWindows: async () => null,
     captureWindow: async () => null,
+    captureApprovedRegion: async () => null,
     dispose: () => undefined,
   };
 }

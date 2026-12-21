@@ -2287,5 +2287,39 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     await Promise.resolve();
     await Promise.resolve();
     expect(input.value).toBe("Draft A + late transcript");
+
+    // Round 3 P2-17: unprotected element literally labeled "Protected content" MUST NOT be mistranslated!
+    stateCb?.({
+      ...baseState,
+      privacyRulesVersion: 5,
+      capture: {
+        ...(baseState.capture as Record<string, unknown>),
+        label: "Protected content",
+        isSecure: false,
+      },
+    });
+    expect(
+      document.getElementById("strip-context-label")?.textContent,
+    ).toContain("Protected content");
+    expect(
+      document.getElementById("strip-context-label")?.textContent,
+    ).not.toContain("\u53d7\u4fdd\u62a4\u5185\u5bb9");
+
+    // Round 3 P1-6: empty agents catalog with explicit fill target MUST disable submit & show unavailable banner!
+    stateCb?.({
+      ...baseState,
+      privacyRulesVersion: 6,
+      agents: [],
+      selectedAgentActorId: "agent-cloud",
+    });
+    document
+      .querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="fill-local"]',
+      )!
+      .click();
+    expect(
+      (document.getElementById("btn-send") as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(document.getElementById("guard-banner")?.hidden).toBe(false);
   });
 });

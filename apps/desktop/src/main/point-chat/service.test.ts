@@ -963,4 +963,264 @@ describe("PointChatService", () => {
     ).toBe(false);
     expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
   });
+
+  it("Round 3 P1-4 + P1-6 + P1-7: aborts post-auth upload and pocket-note PUT on rule change, rejects missing non-Air-Gap target, bypasses 15s cache under Air-Gap, and aborts mid-flight Air-Gap toggle", async () => {
+    let airgap = true;
+    let clock = 1_000;
+    let actorAModel = "localmodels-lib-qwen/qwen3-8b";
+    let emptyAgents = false;
+    let anotherMePresent = true;
+    let authDelayGate: (() => void) | undefined;
+    let delayNextCookie = false;
+    const postUrls: string[] = [];
+    const putUrls: string[] = [];
+    let noteAttempts = 0;
+
+    const fetcher = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const method = init?.method ?? "GET";
+        if (method === "POST") postUrls.push(url);
+        if (method === "PUT") putUrls.push(url);
+        if (url.endsWith("/another-me")) {
+          return jsonResponse(
+            anotherMePresent
+              ? { agent_actor_id: "actor_a", room_id: "room_a" }
+              : {},
+          );
+        }
+        if (url.endsWith("/agents")) {
+          if (emptyAgents) return jsonResponse({ items: [] });
+          return jsonResponse({
+            items: [
+              {
+                actor: {
+                  id: "actor_b",
+                  display_name: "Local B",
+                  kind: "agent",
+                },
+                runtime: {
+                  model: "localmodels-lib-qwen/qwen3-8b",
+                  placement: {
+                    type: "local",
+                    computer_id: "comp_1",
+                    runtime_type: "pi",
+                  },
+                },
+              },
+              {
+                actor: {
+                  id: "actor_a",
+                  display_name: "Agent A",
+                  kind: "agent",
+                },
+                runtime: {
+                  model: actorAModel,
+                  placement: {
+                    type: "local",
+                    computer_id: "comp_1",
+                    runtime_type: "pi",
+                  },
+                },
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/local-computers")) {
+          return jsonResponse({
+            items: [
+              {
+                computer_id: "comp_1",
+                status: "online",
+                runtimes: [
+                  {
+                    type: "pi",
+                    models: [
+                      { id: "localmodels-lib-qwen/qwen3-8b", isDefault: true },
+                    ],
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/local-computers/comp_1/local-models")) {
+          return jsonResponse({
+            available: true,
+            models: [
+              {
+                model: { id: "qwen3-8b", name: "Qwen3 8B", vision: true },
+                used_by: [{ agent_id: "actor_a", name: "Agent A" }],
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/direct-rooms")) {
+          return jsonResponse({ id: "room_direct" });
+        }
+        if (url.endsWith("/side-chats")) {
+          return jsonResponse({ id: "sc_live_1" }, 201);
+        }
+        if (url.endsWith("/message-attachment-uploads")) {
+          return jsonResponse({ id: "upl_live_1" }, 201);
+        }
+        if (url.endsWith("/messages")) {
+          return jsonResponse({ id: "msg_live_1" }, 201);
+        }
+        if (url.endsWith("/me/pocket-notes")) {
+          noteAttempts += 1;
+          return jsonResponse({ today: "2026-12-21", items: [] });
+        }
+        if (url.endsWith("/me/pocket-notes/today")) {
+          return jsonResponse(
+            noteAttempts === 1
+              ? { error: "conflict" }
+              : { date: "2026-12-21", updated_at: "t2" },
+            noteAttempts === 1 ? 409 : 200,
+          );
+        }
+        return jsonResponse({}, 404);
+      },
+    ) as unknown as typeof fetch;
+
+    const service = new PointChatService({
+      resolveConfig: () => ({
+        serverUrl: "http://127.0.0.1:4100",
+        tenantId: "t_1",
+      }),
+      sessionCookie: async () => {
+        if (delayNextCookie) {
+          delayNextCookie = false;
+          await new Promise<void>((resolve) => {
+            authDelayGate = resolve;
+          });
+        }
+        return "teamhub_session=tok";
+      },
+      isAirgapEnabled: () => airgap,
+      fetcher,
+      now: () => clock,
+    });
+
+    // 1. P1-7: Prime catalog while actor_a is local; 5s later (inside 15s TTL) actor_a switches to BYOK!
+    await service.resolveAgents();
+    clock += 5_000;
+    actorAModel = "localmodels-byok/gpt-5";
+    const freshBlocked = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "Should bypass 15s cache",
+      envelope: SAMPLE_ENVELOPE,
+    });
+    expect(freshBlocked).toMatchObject({
+      ok: false,
+      code: "AIRGAP_CLOUD_BLOCKED",
+    });
+    expect(postUrls).toEqual([]);
+
+    // 2. P1-7: Follow-up locked to actor_a (now BYOK) when another-me alias is gone and actor_b is local first MUST block!
+    anotherMePresent = false;
+    const followBlocked = await service.sendFollowUpTurn({
+      sideChatId: "sc_old_a",
+      actorId: "actor_a",
+      prompt: "Follow-up to A",
+    });
+    expect(followBlocked).toMatchObject({
+      ok: false,
+      code: "AIRGAP_CLOUD_BLOCKED",
+    });
+    expect(postUrls).toEqual([]);
+
+    // 3. P1-6: Non-Air-Gap with empty catalog or missing explicit target MUST reject AGENT_UNAVAILABLE with 0 POSTs!
+    airgap = false;
+    emptyAgents = true;
+    service.invalidateCache();
+    const missingNonAirgap = await service.startSideChatTurn({
+      actorId: "actor_missing",
+      prompt: "Hello",
+      envelope: SAMPLE_ENVELOPE,
+    });
+    expect(missingNonAirgap).toMatchObject({
+      ok: false,
+      code: "AGENT_UNAVAILABLE",
+    });
+    expect(postUrls).toEqual([]);
+
+    // 4. P1-7: Mid-flight Air-Gap toggle ON after createSideChat MUST abort uploadAttachment and postMessage!
+    emptyAgents = false;
+    actorAModel = "localmodels-byok/gpt-5";
+    service.invalidateCache();
+    const midAirgap = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "Mid flight airgap",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: {
+        bytes: new Uint8Array([1, 2, 3, 4, 5, 6]),
+        filename: "cap.png",
+        mediaType: "image/png",
+      },
+      beforeStep: (step) => {
+        if (step === "upload_attachment") {
+          airgap = true;
+        }
+        return { allow: true };
+      },
+    });
+    expect(midAirgap).toMatchObject({
+      ok: false,
+      code: "AIRGAP_CLOUD_BLOCKED",
+    });
+    expect(
+      postUrls.some((u) => u.endsWith("/message-attachment-uploads")),
+    ).toBe(false);
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+
+    // 5. P1-4: Post-auth upload guard aborts if privacy flips while awaiting sessionCookie inside uploadAttachment!
+    airgap = false;
+    let blockUploadAfterAuth = false;
+    delayNextCookie = true;
+    const uploadPromise = service.uploadAttachment(
+      "sc_live_1",
+      {
+        bytes: new Uint8Array([1, 2, 3, 4, 5, 6]),
+        filename: "cap.png",
+        mediaType: "image/png",
+      },
+      () =>
+        blockUploadAfterAuth
+          ? {
+              allow: false,
+              code: "PRIVACY_EXCLUSION_BLOCKED",
+              error: "Blocked while awaiting auth",
+            }
+          : { allow: true },
+    );
+    await Promise.resolve();
+    blockUploadAfterAuth = true;
+    authDelayGate?.();
+    const uploadRes = await uploadPromise;
+    expect(uploadRes).toMatchObject({
+      ok: false,
+      code: "PRIVACY_EXCLUSION_BLOCKED",
+    });
+    expect(
+      postUrls.some((u) => u.endsWith("/message-attachment-uploads")),
+    ).toBe(false);
+
+    // 6. P1-4: appendPocketNote aborts on 409 retry when privacy rule flips before second PUT!
+    let allowNote = true;
+    let checkCalls = 0;
+    const noteRes = await service.appendPocketNote("Captured line", () => {
+      checkCalls += 1;
+      // Call 1: pre-auth, Call 2: pre-GET #1, Call 3: pre-PUT #1 (gets 409), Call 4: pre-GET #2 -> flip off!
+      if (checkCalls >= 4) allowNote = false;
+      return allowNote ? { allow: true } : { allow: false, error: "Blocked" };
+    });
+    expect(noteRes).toMatchObject({ ok: false, code: "PRIVACY_BLOCKED" });
+    expect(putUrls).toHaveLength(1);
+  });
 });

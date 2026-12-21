@@ -202,9 +202,7 @@ function EnrichedTenantAgentsLoader({
             const runtimeType = item.runtime?.placement?.runtime_type;
             const matchedComputer = computerId
               ? computers.find((c) => c.computer_id === computerId)
-              : computers.length === 1
-                ? computers[0]
-                : undefined;
+              : undefined;
             const matchedRuntime = runtimeType
               ? matchedComputer?.runtimes?.find((r) => r.type === runtimeType)
               : undefined;
@@ -216,20 +214,9 @@ function EnrichedTenantAgentsLoader({
                     modelId,
                   )
                 : undefined;
-            let computerLocalModels: readonly {
-              readonly id: string;
-              readonly name: string;
-              readonly vision: boolean;
-              readonly usedByAgentIds: readonly string[];
-            }[] = [];
-            if (computerId) {
-              computerLocalModels = modelsByComputer.get(computerId) ?? [];
-            } else if (computers.length === 1 && computers[0]?.computer_id) {
-              computerLocalModels =
-                modelsByComputer.get(computers[0].computer_id) ?? [];
-            } else if (computers.length === 0 && modelsByComputer.size === 1) {
-              computerLocalModels = [...modelsByComputer.values()][0] ?? [];
-            }
+            const computerLocalModels = computerId
+              ? (modelsByComputer.get(computerId) ?? [])
+              : [];
             const resolvedLocal = resolveVerifiedLocalModelMatch({
               modelId,
               ...(matchedRuntimeModel?.id

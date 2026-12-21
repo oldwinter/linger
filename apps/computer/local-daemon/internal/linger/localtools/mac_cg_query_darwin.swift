@@ -2385,13 +2385,10 @@ private func pointListVisibleWindows(
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
         return ["id": reqID, "ok": true, "complete": false, "windows": []]
     }
+    var complete = true
     var out: [[String: Any]] = []
     for w in list {
         if (w[kCGWindowIsOnscreen as String] as? Bool) == false {
-            continue
-        }
-        let ownerPID = (w[kCGWindowOwnerPID as String] as? NSNumber)?.intValue ?? 0
-        if ownerPID <= 0 || ownerPID == selfPID || excludeSet.contains(ownerPID) {
             continue
         }
         let alpha = sanitizeFiniteDouble((w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0, fallback: 1.0)
@@ -2402,27 +2399,36 @@ private func pointListVisibleWindows(
         if layer < 0 {
             continue
         }
-        let boundsDict = w[kCGWindowBounds as String] as? [String: Any]
-        let wx = sanitizeFiniteDouble((boundsDict?["X"] as? NSNumber)?.doubleValue ?? 0.0)
-        let wy = sanitizeFiniteDouble((boundsDict?["Y"] as? NSNumber)?.doubleValue ?? 0.0)
-        let ww = sanitizeFiniteDouble((boundsDict?["Width"] as? NSNumber)?.doubleValue ?? 0.0)
-        let wh = sanitizeFiniteDouble((boundsDict?["Height"] as? NSNumber)?.doubleValue ?? 0.0)
-        if ww < 4.0 || wh < 4.0 {
+        guard let boundsDict = w[kCGWindowBounds as String] as? [String: Any],
+              let wx = (boundsDict["X"] as? NSNumber)?.doubleValue,
+              let wy = (boundsDict["Y"] as? NSNumber)?.doubleValue,
+              let ww = (boundsDict["Width"] as? NSNumber)?.doubleValue,
+              let wh = (boundsDict["Height"] as? NSNumber)?.doubleValue,
+              wx.isFinite, wy.isFinite, ww.isFinite, wh.isFinite else {
+            complete = false
+            continue
+        }
+        if ww <= 0.0 || wh <= 0.0 {
             continue
         }
         let rect = CGRect(x: wx, y: wy, width: ww, height: wh)
         if let filterRect = bounds, !rect.intersects(filterRect) {
             continue
         }
-        let ownerName = (w[kCGWindowOwnerName as String] as? String) ?? ""
-        let lowerOwner = ownerName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if pointExcludedWindowOwners.contains(lowerOwner) {
+        let ownerPID = (w[kCGWindowOwnerPID as String] as? NSNumber)?.intValue ?? 0
+        if ownerPID == selfPID || excludeSet.contains(ownerPID) {
             continue
         }
-        let meta = state.appMeta(forPID: ownerPID, fallbackOwnerName: ownerName)
-        let lowerBundle = meta.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if pointIsExcludedBundleID(lowerBundle) {
+        if ownerPID <= 0 {
+            complete = false
             continue
+        }
+        let ownerName = (w[kCGWindowOwnerName as String] as? String) ?? ""
+        let meta = state.appMeta(forPID: ownerPID, fallbackOwnerName: ownerName)
+        if meta.appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            meta.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            meta.appPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            complete = false
         }
         let windowID = (w[kCGWindowNumber as String] as? NSNumber)?.int64Value ?? 0
         let windowTitle = (w[kCGWindowName as String] as? String) ?? ""
@@ -2436,7 +2442,7 @@ private func pointListVisibleWindows(
             "bounds": pointRectDict(rect),
         ])
     }
-    return ["id": reqID, "ok": true, "complete": true, "windows": out]
+    return ["id": reqID, "ok": true, "complete": complete, "windows": out]
 }
 
 private func pointWindowAt(

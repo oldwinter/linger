@@ -971,6 +971,9 @@ export function buildOptimisticTurnMessage(params: {
               ? { surrounding: cap.surrounding }
               : {}),
             ...(cap.isSecure ? { isSecure: true } : {}),
+            ...(cap.privacyExclusionPolicy
+              ? { privacyExclusionPolicy: cap.privacyExclusionPolicy }
+              : {}),
             ...(params.screenshotDataUrl
               ? {
                   screenshotAttached: true,

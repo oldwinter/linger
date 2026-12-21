@@ -507,6 +507,7 @@ export interface PointChatCaptureSummary {
   readonly text?: string;
   readonly surrounding?: string;
   readonly isSecure?: boolean;
+  readonly privacyExclusionPolicy?: PointChatPrivacyExclusionPolicy;
   readonly screenshotAttached?: boolean;
   readonly screenshotDataUrl?: string;
 }

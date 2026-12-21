@@ -1008,4 +1008,69 @@ describe("createPointNativeBridge", () => {
     });
     expect(unidentifiable?.complete).toBe(false);
   });
+
+  it("Round 3 P1-2: marks listVisibleWindows incomplete when bounds miss x/y and routes point_capture_region with approved_windows", async () => {
+    const pngBase64 = Buffer.from([137, 80, 78, 71, 1, 2, 3, 4]).toString(
+      "base64",
+    );
+    const helperPath = writeFakeHelper(`
+      import readline from "node:readline";
+      process.stdout.write(JSON.stringify({ ready: "linger-cg-query-v1" }) + "\\n");
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        const req = JSON.parse(line);
+        if (req.op === "point_list_windows") {
+          process.stdout.write(JSON.stringify({
+            id: req.id,
+            ok: true,
+            complete: true,
+            windows: [
+              { window_id: 7, pid: 70, app_name: "Safari", bounds: { width: 200, height: 150 } },
+            ],
+          }) + "\\n");
+          return;
+        }
+        if (req.op === "point_capture_region") {
+          process.stdout.write(JSON.stringify({
+            id: req.id,
+            ok: true,
+            found: true,
+            media_type: "image/png",
+            image_base64: ${JSON.stringify(pngBase64)},
+            width: 320,
+            height: 180,
+            echo_count: Array.isArray(req.approved_windows) ? req.approved_windows.length : 0,
+          }) + "\\n");
+        }
+      });
+    `);
+
+    const bridge = track(
+      createPointNativeBridge({
+        platform: "darwin",
+        helperBinaryPath: helperPath,
+        log: createSilentLog(),
+      }),
+    );
+
+    const missingXY = await bridge.listVisibleWindows?.({
+      bounds: { x: 0, y: 0, width: 400, height: 300 },
+      excludePids: [],
+    });
+    expect(missingXY?.complete).toBe(false);
+    expect(missingXY?.windows).toHaveLength(0);
+
+    const shot = await bridge.captureApprovedRegion?.({
+      approvedWindows: [
+        { windowId: 11, pid: 101 },
+        { windowId: 12, pid: 102 },
+      ],
+      cropBounds: { x: 20, y: 30, width: 320, height: 180 },
+    });
+    expect(shot).toMatchObject({
+      mediaType: "image/png",
+      width: 320,
+      height: 180,
+    });
+  });
 });

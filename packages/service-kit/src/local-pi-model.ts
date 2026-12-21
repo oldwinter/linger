@@ -131,13 +131,19 @@ export function resolveVerifiedLocalModelMatch<
   );
   const isManagedLocalPi = effectivePiSource === "local";
 
-  const byUsedBy = input.localModels.find((entry) =>
-    entry.usedByAgentIds?.some(
-      (id) =>
-        id === input.actorId ||
-        (Boolean(input.agentManagementId) && id === input.agentManagementId),
-    ),
-  );
+  const rt = input.runtimeType?.trim().toLowerCase() ?? "";
+  const isPiRuntime = rt === "pi";
+
+  const byUsedBy = isPiRuntime
+    ? input.localModels.find((entry) =>
+        entry.usedByAgentIds?.some(
+          (id) =>
+            id === input.actorId ||
+            (Boolean(input.agentManagementId) &&
+              id === input.agentManagementId),
+        ),
+      )
+    : undefined;
 
   // Managed on-device Pi library (`localmodels-lib-*` / `localmodels/localmodels-agent`)
   // always routes through Local Daemon's managed local runtime.
@@ -162,21 +168,18 @@ export function resolveVerifiedLocalModelMatch<
     return { isLocal: true, matchedLocal };
   }
 
-  // For bare or empty model IDs, `used_by` only certifies locality when the
-  // resolved model actually matches that local catalog entry (or when no model
-  // is configured on a Pi/unspecified runtime and no non-local runtime default
-  // overrides it).
-  if (byUsedBy) {
+  // `used_by` strictly certifies Pi runtime agents on the same computer
+  // (per contracts/openapi/components/local-models.yaml). Non-Pi runtimes
+  // (e.g. `antigravity`, `claude`) and agents with unknown runtime NEVER get
+  // classified as local via `used_by`.
+  if (isPiRuntime && byUsedBy) {
     if (normalized) {
       if (matchesVerifiedLocalCatalogEntry(normalized, byUsedBy)) {
         return { isLocal: true, matchedLocal: byUsedBy };
       }
       return { isLocal: false, matchedLocal: undefined };
     }
-    const rt = input.runtimeType?.trim().toLowerCase();
-    if (!rt || rt === "pi") {
-      return { isLocal: true, matchedLocal: byUsedBy };
-    }
+    return { isLocal: true, matchedLocal: byUsedBy };
   }
 
   return { isLocal: false, matchedLocal: undefined };

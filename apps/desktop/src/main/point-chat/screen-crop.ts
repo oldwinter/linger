@@ -215,18 +215,10 @@ export async function captureScreenRegion(
   });
   if (!sources || sources.length === 0) return null;
 
-  const displayIdStr = String(display.id);
-  const allDisplays = deps.getAllDisplays?.() ??
-    screen.getAllDisplays?.() ?? [display];
-  const displayIndex = allDisplays.findIndex(
-    (entry) => String(entry.id) === displayIdStr,
+  const displayIdStr = String(display.id).trim();
+  const matchedSource = sources.find(
+    (source) => String(source.display_id ?? "").trim() === displayIdStr,
   );
-  const matchedSource =
-    sources.find(
-      (source) => String(source.display_id ?? "") === displayIdStr,
-    ) ??
-    (displayIndex >= 0 ? sources[displayIndex] : undefined) ??
-    sources[0];
 
   if (!matchedSource?.thumbnail) return null;
   if (matchedSource.thumbnail.isEmpty?.()) return null;

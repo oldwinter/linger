@@ -59,8 +59,10 @@ import {
   type SanitizedPointChatCaptureFields,
 } from "./context-envelope.js";
 import type {
+  NativeApprovedWindowRef,
   NativePointHit,
   NativePointInspectResult,
+  NativeRegionCaptureInput,
   NativeVisibleWindowsResult,
   NativeWindowCaptureInput,
   NativeWindowCaptureResult,
@@ -69,9 +71,7 @@ import {
   POINT_CHAT_JPEG_QUALITY,
   POINT_CHAT_MAX_PNG_BYTES,
   POINT_CHAT_MAX_SCREENSHOT_EDGE,
-  captureScreenRegionHidingWindows,
   type CroppedScreenshot,
-  type ScreenCropDeps,
 } from "./screen-crop.js";
 import {
   PointChatService,
@@ -133,6 +133,8 @@ export interface LocalCapturePreview {
   readonly prompt: string;
   readonly appIconDataUrl?: string;
   readonly screenshotDataUrl?: string;
+  readonly identities?: readonly HoverIdentityRecord[];
+  readonly identitiesComplete?: boolean;
 }
 
 export function currentThemeKind(): "light" | "dark" {
@@ -718,9 +720,26 @@ function rectContainsPoint(
   );
 }
 
+function rectContainsRect(
+  outer: PointChatBounds,
+  inner: PointChatBounds,
+): boolean {
+  return (
+    inner.x >= outer.x - 1 &&
+    inner.y >= outer.y - 1 &&
+    inner.x + inner.width <= outer.x + outer.width + 1 &&
+    inner.y + inner.height <= outer.y + outer.height + 1
+  );
+}
+
+export interface ApprovedWindowWithBounds extends NativeApprovedWindowRef {
+  readonly bounds: PointChatBounds;
+}
+
 export interface RegionPrivacyProbeResult {
   readonly primaryHit: NativePointHit | null;
   readonly intersectingIdentities: readonly HoverIdentityRecord[];
+  readonly approvedWindows: readonly ApprovedWindowWithBounds[];
   readonly snapshotFingerprint: string | null;
   readonly anySecure: boolean;
   readonly strictestPolicy: PointChatPrivacyExclusionPolicy | null;
@@ -772,6 +791,7 @@ export async function probeRegionWindowPrivacy(params: {
     return {
       primaryHit: null,
       intersectingIdentities: [],
+      approvedWindows: [],
       snapshotFingerprint: null,
       anySecure: false,
       strictestPolicy: "no_screenshot",
@@ -781,7 +801,7 @@ export async function probeRegionWindowPrivacy(params: {
 
   if (!params.listVisibleWindows) {
     // Without complete visible-window enumeration we MUST fail closed on
-    // desktop crops (`unverified: true`), but still probe center via windowAt
+    // region captures (`unverified: true`), but still probe center via windowAt
     // strictly to label/block_all if a restricted window is directly targeted.
     let centerHit: NativePointHit | null = null;
     if (params.windowAt) {
@@ -797,6 +817,7 @@ export async function probeRegionWindowPrivacy(params: {
       return {
         primaryHit: null,
         intersectingIdentities: [],
+        approvedWindows: [],
         snapshotFingerprint: null,
         anySecure: false,
         strictestPolicy: null,
@@ -807,6 +828,7 @@ export async function probeRegionWindowPrivacy(params: {
     return {
       primaryHit: centerHit,
       intersectingIdentities: [id],
+      approvedWindows: [],
       snapshotFingerprint: null,
       anySecure: id.isSecure,
       strictestPolicy: id.exclusionPolicy,
@@ -825,6 +847,7 @@ export async function probeRegionWindowPrivacy(params: {
     return {
       primaryHit: null,
       intersectingIdentities: [],
+      approvedWindows: [],
       snapshotFingerprint: null,
       anySecure: false,
       strictestPolicy: null,
@@ -840,6 +863,7 @@ export async function probeRegionWindowPrivacy(params: {
   let anySecure = false;
   let strictestPolicy: PointChatPrivacyExclusionPolicy | null = null;
   const intersectingIdentities: HoverIdentityRecord[] = [];
+  const approvedWindows: ApprovedWindowWithBounds[] = [];
   const fingerprintParts: string[] = [];
 
   for (const win of listed.windows) {
@@ -881,6 +905,24 @@ export async function probeRegionWindowPrivacy(params: {
       exclusionPolicy: hitPolicy,
     };
     intersectingIdentities.push(identity);
+    if (
+      !hitSecure &&
+      !hitPolicy &&
+      typeof win.windowId === "number" &&
+      Number.isFinite(win.windowId) &&
+      win.windowId > 0 &&
+      typeof win.pid === "number" &&
+      Number.isFinite(win.pid) &&
+      win.pid > 0
+    ) {
+      approvedWindows.push({
+        windowId: Math.trunc(win.windowId),
+        pid: Math.trunc(win.pid),
+        bounds: win.bounds,
+      });
+    } else if (!hitSecure && !hitPolicy) {
+      unverified = true;
+    }
     fingerprintParts.push(
       [
         win.windowId ?? "",
@@ -931,6 +973,8 @@ export async function probeRegionWindowPrivacy(params: {
   return {
     primaryHit,
     intersectingIdentities,
+    approvedWindows:
+      unverified || anySecure || strictestPolicy ? [] : approvedWindows,
     snapshotFingerprint: unverified ? null : fingerprintParts.join("|"),
     anySecure,
     strictestPolicy,
@@ -1093,7 +1137,7 @@ export function resolveSelectedAgentOption(
   actorId: string,
 ): PointChatAgentOption | undefined {
   if (actorId === "another-me") {
-    return agents.find((a) => a.isAnotherMe) ?? agents[0];
+    return agents.find((a) => a.isAnotherMe);
   }
   return agents.find((a) => a.actorId === actorId);
 }
@@ -1103,11 +1147,7 @@ export function resolveCanonicalAgentActorId(
   actorId: string,
 ): string {
   if (actorId === "another-me") {
-    return (
-      agents.find((a) => a.isAnotherMe)?.actorId ??
-      agents[0]?.actorId ??
-      actorId
-    );
+    return agents.find((a) => a.isAnotherMe)?.actorId ?? actorId;
   }
   return actorId;
 }
@@ -1117,6 +1157,8 @@ export function buildLocalCapturePreviewEntry(params: {
   readonly prompt: string;
   readonly screenshotPreviewUrl?: string;
   readonly messageId?: string;
+  readonly identities?: readonly HoverIdentityRecord[];
+  readonly identitiesComplete?: boolean;
 }): LocalCapturePreview {
   return {
     ...(params.messageId ? { messageId: params.messageId } : {}),
@@ -1128,6 +1170,10 @@ export function buildLocalCapturePreviewEntry(params: {
       : {}),
     ...(params.screenshotPreviewUrl
       ? { screenshotDataUrl: params.screenshotPreviewUrl }
+      : {}),
+    ...(params.identities ? { identities: params.identities } : {}),
+    ...(params.identitiesComplete !== undefined
+      ? { identitiesComplete: params.identitiesComplete }
       : {}),
   };
 }
@@ -1286,33 +1332,81 @@ export interface NativeWindowCaptureTarget {
   readonly captureWindow?: (
     input: NativeWindowCaptureInput,
   ) => Promise<NativeWindowCaptureResult | null>;
+  readonly captureApprovedRegion?: (
+    input: NativeRegionCaptureInput,
+  ) => Promise<NativeWindowCaptureResult | null>;
 }
 
-async function tryNativeMacWindowCapture(params: {
-  readonly platform: PointChatPlatform;
-  readonly mode: PointChatCaptureMode;
-  readonly bounds: PointChatBounds;
-  readonly target?: NativeWindowCaptureTarget;
+export type RegionCaptureVerificationResult =
+  | {
+      readonly safe: true;
+      readonly approvedWindows: readonly ApprovedWindowWithBounds[];
+      readonly intersectingIdentities: readonly HoverIdentityRecord[];
+    }
+  | {
+      readonly safe: false;
+      readonly reason: "secure_field" | "privacy_exclusion" | "capture_failed";
+    };
+
+async function tryNativeSingleWindowCapture(params: {
+  readonly windowId?: number;
+  readonly pid?: number;
+  readonly cropBounds?: PointChatBounds;
+  readonly captureWindow?: (
+    input: NativeWindowCaptureInput,
+  ) => Promise<NativeWindowCaptureResult | null>;
 }): Promise<CroppedScreenshot | null> {
-  if (params.platform !== "darwin") return null;
-  if (params.mode !== "window" && params.mode !== "element") return null;
-  const target = params.target;
   if (
-    !target?.captureWindow ||
-    typeof target.windowId !== "number" ||
-    !Number.isFinite(target.windowId) ||
-    target.windowId <= 0 ||
-    typeof target.pid !== "number" ||
-    !Number.isFinite(target.pid) ||
-    target.pid <= 0
+    !params.captureWindow ||
+    typeof params.windowId !== "number" ||
+    !Number.isFinite(params.windowId) ||
+    params.windowId <= 0 ||
+    typeof params.pid !== "number" ||
+    !Number.isFinite(params.pid) ||
+    params.pid <= 0
   ) {
     return null;
   }
   try {
-    return await target.captureWindow({
-      windowId: target.windowId,
-      pid: target.pid,
-      ...(params.mode === "element" ? { cropBounds: params.bounds } : {}),
+    return await params.captureWindow({
+      windowId: Math.trunc(params.windowId),
+      pid: Math.trunc(params.pid),
+      ...(params.cropBounds ? { cropBounds: params.cropBounds } : {}),
+      maxEdge: POINT_CHAT_MAX_SCREENSHOT_EDGE,
+      maxPngBytes: POINT_CHAT_MAX_PNG_BYTES,
+      jpegQuality: POINT_CHAT_JPEG_QUALITY,
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function tryNativeApprovedRegionCapture(params: {
+  readonly approvedWindows: readonly ApprovedWindowWithBounds[];
+  readonly cropBounds: PointChatBounds;
+  readonly target?: NativeWindowCaptureTarget;
+}): Promise<CroppedScreenshot | null> {
+  if (params.approvedWindows.length === 0) return null;
+  if (
+    params.approvedWindows.length === 1 &&
+    rectContainsRect(params.approvedWindows[0]!.bounds, params.cropBounds)
+  ) {
+    const single = await tryNativeSingleWindowCapture({
+      windowId: params.approvedWindows[0]!.windowId,
+      pid: params.approvedWindows[0]!.pid,
+      cropBounds: params.cropBounds,
+      captureWindow: params.target?.captureWindow,
+    });
+    if (single) return single;
+  }
+  if (!params.target?.captureApprovedRegion) return null;
+  try {
+    return await params.target.captureApprovedRegion({
+      approvedWindows: params.approvedWindows.map(({ windowId, pid }) => ({
+        windowId,
+        pid,
+      })),
+      cropBounds: params.cropBounds,
       maxEdge: POINT_CHAT_MAX_SCREENSHOT_EDGE,
       maxPngBytes: POINT_CHAT_MAX_PNG_BYTES,
       jpegQuality: POINT_CHAT_JPEG_QUALITY,
@@ -1334,22 +1428,13 @@ export async function captureCommitScreenshot(params: {
   readonly perms: PermissionSnapshot;
   readonly hideDelayMs: number;
   readonly targetOverlay?: OverlayEntry;
-  readonly deps?: ScreenCropDeps;
   readonly nativeWindowTarget?: NativeWindowCaptureTarget;
-  readonly verifyDesktopFallback?: () => Promise<
-    | { readonly safe: true; readonly fingerprint: string }
-    | {
-        readonly safe: false;
-        readonly reason:
-          | "secure_field"
-          | "privacy_exclusion"
-          | "capture_failed";
-      }
-  >;
+  readonly verifyRegionTargets?: () => Promise<RegionCaptureVerificationResult>;
   readonly isAborted: () => boolean;
 }): Promise<{
   readonly screenshot: CroppedScreenshot | null;
   readonly unavailableReason?: PointChatTargetCapture["screenshotUnavailableReason"];
+  readonly capturedIdentities?: readonly HoverIdentityRecord[];
 }> {
   if (params.isSecure || params.privacyExclusionPolicy === "block_all") {
     return { screenshot: null, unavailableReason: "secure_field" };
@@ -1369,55 +1454,73 @@ export async function captureCommitScreenshot(params: {
   if (params.platform === "darwin" && !params.perms.screenRecordingGranted) {
     return { screenshot: null, unavailableReason: "permission_denied" };
   }
-  const nativeShot = await tryNativeMacWindowCapture({
-    platform: params.platform,
-    mode: params.mode,
-    bounds: params.bounds,
+
+  const hideTargetOverlay = async (): Promise<void> => {
+    const win = params.targetOverlay?.window;
+    if (win && !win.isDestroyed()) {
+      win.setOpacity?.(0);
+      win.hide?.();
+      if (params.hideDelayMs > 0) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, params.hideDelayMs);
+          timer.unref?.();
+        });
+      }
+    }
+  };
+
+  if (params.mode === "window" || params.mode === "element") {
+    await hideTargetOverlay();
+    if (params.isAborted()) {
+      return { screenshot: null, unavailableReason: "capture_failed" };
+    }
+    const nativeShot = await tryNativeSingleWindowCapture({
+      windowId: params.nativeWindowTarget?.windowId,
+      pid: params.nativeWindowTarget?.pid,
+      ...(params.mode === "element" ? { cropBounds: params.bounds } : {}),
+      captureWindow: params.nativeWindowTarget?.captureWindow,
+    });
+    if (params.isAborted()) {
+      return { screenshot: null, unavailableReason: "capture_failed" };
+    }
+    if (nativeShot) {
+      return { screenshot: nativeShot };
+    }
+    // Fail-Closed: never fall back to unisolated composite desktop capture.
+    return { screenshot: null, unavailableReason: "capture_failed" };
+  }
+
+  // Region mode: verify all intersecting windows in a single snapshot and
+  // capture strictly through same-frame window-isolated native filters.
+  if (!params.verifyRegionTargets) {
+    return { screenshot: null, unavailableReason: "capture_failed" };
+  }
+  const verdict = await params.verifyRegionTargets();
+  if (params.isAborted()) {
+    return { screenshot: null, unavailableReason: "capture_failed" };
+  }
+  if (!verdict.safe) {
+    return { screenshot: null, unavailableReason: verdict.reason };
+  }
+  await hideTargetOverlay();
+  if (params.isAborted()) {
+    return { screenshot: null, unavailableReason: "capture_failed" };
+  }
+  const regionShot = await tryNativeApprovedRegionCapture({
+    approvedWindows: verdict.approvedWindows,
+    cropBounds: params.bounds,
     target: params.nativeWindowTarget,
   });
   if (params.isAborted()) {
     return { screenshot: null, unavailableReason: "capture_failed" };
   }
-  if (nativeShot) {
-    return { screenshot: nativeShot };
-  }
-  let preFingerprint: string | undefined;
-  if (params.verifyDesktopFallback) {
-    const verdict = await params.verifyDesktopFallback();
-    if (params.isAborted()) {
-      return { screenshot: null, unavailableReason: "capture_failed" };
-    }
-    if (!verdict.safe) {
-      return { screenshot: null, unavailableReason: verdict.reason };
-    }
-    preFingerprint = verdict.fingerprint;
-  }
-  const screenshot = await captureScreenRegionHidingWindows({
-    bounds: params.bounds,
-    hideDelayMs: params.hideDelayMs,
-    overlays: params.targetOverlay ? [params.targetOverlay.window] : [],
-    deps: params.deps,
-    isAborted: params.isAborted,
-  });
-  if (!screenshot) {
+  if (!regionShot) {
     return { screenshot: null, unavailableReason: "capture_failed" };
   }
-  if (params.verifyDesktopFallback) {
-    const postVerdict = await params.verifyDesktopFallback();
-    if (params.isAborted()) {
-      return { screenshot: null, unavailableReason: "capture_failed" };
-    }
-    if (!postVerdict.safe) {
-      return { screenshot: null, unavailableReason: postVerdict.reason };
-    }
-    if (
-      preFingerprint !== undefined &&
-      postVerdict.fingerprint !== preFingerprint
-    ) {
-      return { screenshot: null, unavailableReason: "capture_failed" };
-    }
-  }
-  return { screenshot };
+  return {
+    screenshot: regionShot,
+    capturedIdentities: verdict.intersectingIdentities,
+  };
 }
 
 export function prepareSubmitPayload(params: {
@@ -1778,20 +1881,22 @@ export function buildNativeWindowCaptureTarget(params: {
   readonly captureWindow?: (
     input: NativeWindowCaptureInput,
   ) => Promise<NativeWindowCaptureResult | null>;
+  readonly captureApprovedRegion?: (
+    input: NativeRegionCaptureInput,
+  ) => Promise<NativeWindowCaptureResult | null>;
   readonly windowId?: number;
   readonly pid?: number;
 }): NativeWindowCaptureTarget | undefined {
-  if (
-    !params.captureWindow ||
-    params.windowId === undefined ||
-    params.pid === undefined
-  ) {
+  if (!params.captureWindow && !params.captureApprovedRegion) {
     return undefined;
   }
   return {
-    windowId: params.windowId,
-    pid: params.pid,
-    captureWindow: params.captureWindow,
+    ...(params.windowId !== undefined ? { windowId: params.windowId } : {}),
+    ...(params.pid !== undefined ? { pid: params.pid } : {}),
+    ...(params.captureWindow ? { captureWindow: params.captureWindow } : {}),
+    ...(params.captureApprovedRegion
+      ? { captureApprovedRegion: params.captureApprovedRegion }
+      : {}),
   };
 }
 
@@ -1862,12 +1967,13 @@ export function reconcileSelectedAgentActorId(
   currentActorId: string,
 ): string {
   if (agents.length === 0) return currentActorId;
-  const anotherMe = agents.find((a) => a.isAnotherMe) ?? agents[0]!;
-  if (
-    currentActorId === "another-me" ||
-    !agents.some((a) => a.actorId === currentActorId)
-  ) {
-    return anotherMe.actorId;
+  if (currentActorId === "another-me") {
+    const anotherMe = agents.find((a) => a.isAnotherMe);
+    return anotherMe ? anotherMe.actorId : currentActorId;
+  }
+  if (!agents.some((a) => a.actorId === currentActorId)) {
+    const anotherMe = agents.find((a) => a.isAnotherMe);
+    return anotherMe ? anotherMe.actorId : currentActorId;
   }
   return currentActorId;
 }
@@ -1933,18 +2039,8 @@ export async function captureScreenshotOnDemandForCard(params: {
   readonly overlays: ReadonlyMap<string, OverlayEntry>;
   readonly cardWindow: BrowserWindow | undefined;
   readonly cardRestoreOpacity?: number;
-  readonly deps?: ScreenCropDeps;
   readonly nativeWindowTarget?: NativeWindowCaptureTarget;
-  readonly verifyDesktopFallback?: () => Promise<
-    | { readonly safe: true; readonly fingerprint: string }
-    | {
-        readonly safe: false;
-        readonly reason:
-          | "secure_field"
-          | "privacy_exclusion"
-          | "capture_failed";
-      }
-  >;
+  readonly verifyRegionTargets?: () => Promise<RegionCaptureVerificationResult>;
   readonly isAborted: () => boolean;
 }): Promise<
   | { readonly kind: "permission_denied" }
@@ -1952,7 +2048,11 @@ export async function captureScreenshotOnDemandForCard(params: {
       readonly kind: "blocked_by_policy";
       readonly reason?: "secure_field" | "privacy_exclusion" | "capture_failed";
     }
-  | { readonly kind: "captured"; readonly shot: CroppedScreenshot | null }
+  | {
+      readonly kind: "captured";
+      readonly shot: CroppedScreenshot | null;
+      readonly capturedIdentities?: readonly HoverIdentityRecord[];
+    }
 > {
   if (
     params.capture.isSecure ||
@@ -1970,55 +2070,78 @@ export async function captureScreenshotOnDemandForCard(params: {
   if (params.platform === "darwin" && !params.screenRecordingGranted) {
     return { kind: "permission_denied" };
   }
-  const nativeShot = await tryNativeMacWindowCapture({
-    platform: params.platform,
-    mode: params.capture.mode,
-    bounds: params.capture.bounds,
-    target: params.nativeWindowTarget,
-  });
-  if (nativeShot) {
-    return { kind: "captured", shot: nativeShot };
-  }
-  let preFingerprint: string | undefined;
-  if (params.verifyDesktopFallback) {
-    const verdict = await params.verifyDesktopFallback();
+
+  const restoreCardIfActive = (): void => {
+    if (params.isAborted()) return;
+    if (params.cardWindow && !params.cardWindow.isDestroyed()) {
+      if (params.cardRestoreOpacity !== undefined) {
+        params.cardWindow.setOpacity?.(
+          clampPointChatOpacity(params.cardRestoreOpacity),
+        );
+      }
+      params.cardWindow.show?.();
+      params.cardWindow.focus?.();
+    }
+  };
+
+  if (params.capture.mode === "window" || params.capture.mode === "element") {
+    if (params.cardWindow && !params.cardWindow.isDestroyed()) {
+      params.cardWindow.hide?.();
+    }
+    let nativeShot: CroppedScreenshot | null;
+    try {
+      nativeShot = await tryNativeSingleWindowCapture({
+        windowId: params.nativeWindowTarget?.windowId,
+        pid: params.nativeWindowTarget?.pid,
+        ...(params.capture.mode === "element"
+          ? { cropBounds: params.capture.bounds }
+          : {}),
+        captureWindow: params.nativeWindowTarget?.captureWindow,
+      });
+    } finally {
+      restoreCardIfActive();
+    }
     if (params.isAborted()) {
       return { kind: "captured", shot: null };
     }
-    if (!verdict.safe) {
-      return { kind: "blocked_by_policy", reason: verdict.reason };
+    if (nativeShot) {
+      return { kind: "captured", shot: nativeShot };
     }
-    preFingerprint = verdict.fingerprint;
+    return { kind: "blocked_by_policy", reason: "capture_failed" };
   }
-  const shot = await captureScreenRegionHidingWindows({
-    bounds: params.capture.bounds,
-    hideDelayMs: params.hideDelayMs,
-    overlays: [...params.overlays.values()].map((e) => e.window),
-    card: params.cardWindow,
-    ...(params.cardRestoreOpacity !== undefined
-      ? { cardRestoreOpacity: params.cardRestoreOpacity }
-      : {}),
-    deps: params.deps,
-    isAborted: params.isAborted,
-    restoreAfter: true,
-  });
-  if (!shot) {
+
+  if (!params.verifyRegionTargets) {
+    return { kind: "blocked_by_policy", reason: "capture_failed" };
+  }
+  const verdict = await params.verifyRegionTargets();
+  if (params.isAborted()) {
     return { kind: "captured", shot: null };
   }
-  if (params.verifyDesktopFallback) {
-    const postVerdict = await params.verifyDesktopFallback();
-    if (params.isAborted()) {
-      return { kind: "captured", shot: null };
-    }
-    if (!postVerdict.safe) {
-      return { kind: "blocked_by_policy", reason: postVerdict.reason };
-    }
-    if (
-      preFingerprint !== undefined &&
-      postVerdict.fingerprint !== preFingerprint
-    ) {
-      return { kind: "blocked_by_policy", reason: "capture_failed" };
-    }
+  if (!verdict.safe) {
+    return { kind: "blocked_by_policy", reason: verdict.reason };
   }
-  return { kind: "captured", shot };
+  if (params.cardWindow && !params.cardWindow.isDestroyed()) {
+    params.cardWindow.hide?.();
+  }
+  let regionShot: CroppedScreenshot | null;
+  try {
+    regionShot = await tryNativeApprovedRegionCapture({
+      approvedWindows: verdict.approvedWindows,
+      cropBounds: params.capture.bounds,
+      target: params.nativeWindowTarget,
+    });
+  } finally {
+    restoreCardIfActive();
+  }
+  if (params.isAborted()) {
+    return { kind: "captured", shot: null };
+  }
+  if (!regionShot) {
+    return { kind: "blocked_by_policy", reason: "capture_failed" };
+  }
+  return {
+    kind: "captured",
+    shot: regionShot,
+    capturedIdentities: verdict.intersectingIdentities,
+  };
 }

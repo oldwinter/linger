@@ -13,7 +13,7 @@ export const pointChatSettingsMessages = defineMessages("pointChatSettings", {
   usageGuideStep1:
     "Press your global shortcut anywhere to open the multi-display element picker. Hover to snap elements, use ↑ / ↓ or scroll to adjust depth, or drag to box-select a region.",
   usageGuideStep2:
-    "Click or release to anchor the floating card right beside your target. Toggle screenshot or surrounding context, or trigger one-click and zero-token local actions.",
+    "Click or release to anchor the floating card right beside your target. Toggle screenshot or surrounding context, or trigger one-click prompts and zero-token actions (copy locally or save to workspace Pocket Notes).",
   usageGuideStep3:
     "Send your question to continue in an in-place multi-turn card. Press Cmd/Ctrl+Shift+P to re-point, or Cmd/Ctrl+O to promote the thread into the main window.",
   usageGuideClose: "Close guide",

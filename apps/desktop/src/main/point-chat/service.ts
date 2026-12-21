@@ -405,28 +405,80 @@ export class PointChatService {
     readonly resolvedActorId: string;
     readonly selectedAgent: PointChatAgentOption | undefined;
   } {
-    if (requestedActorId === "another-me") {
+    const trimmed = requestedActorId.trim();
+    if (!trimmed) {
+      return { resolvedActorId: "", selectedAgent: undefined };
+    }
+    if (trimmed === "another-me") {
       if (context.anotherMeActorId) {
-        const resolvedActorId = context.anotherMeActorId;
         const selectedAgent = context.agents.find(
-          (a) => a.actorId === resolvedActorId,
+          (a) => a.actorId === context.anotherMeActorId,
         );
-        return { resolvedActorId, selectedAgent };
+        return {
+          resolvedActorId: selectedAgent ? context.anotherMeActorId : "",
+          selectedAgent,
+        };
       }
-      const selectedAgent =
-        context.agents.find((a) => a.isAnotherMe) ?? context.agents[0];
+      const selectedAgent = context.agents.find((a) => a.isAnotherMe);
       return {
         resolvedActorId: selectedAgent?.actorId ?? "",
         selectedAgent,
       };
     }
-    const selectedAgent = context.agents.find(
-      (a) => a.actorId === requestedActorId,
-    );
+    const selectedAgent = context.agents.find((a) => a.actorId === trimmed);
     return {
-      resolvedActorId: requestedActorId,
+      resolvedActorId: selectedAgent ? selectedAgent.actorId : "",
       selectedAgent,
     };
+  }
+
+  async #verifyLiveAirgapBeforeWrite(params: {
+    readonly resolvedActorId: string;
+    readonly initialAgent: PointChatAgentOption;
+    readonly initialCheckedUnderAirgap: boolean;
+  }): Promise<
+    | { readonly allow: true; readonly selectedAgent: PointChatAgentOption }
+    | { readonly allow: false; readonly code: string; readonly error: string }
+  > {
+    if (!this.#isAirgapEnabled()) {
+      return { allow: true, selectedAgent: params.initialAgent };
+    }
+    if (
+      params.initialCheckedUnderAirgap &&
+      params.initialAgent.isLocal &&
+      !params.initialAgent.blockedByAirgap
+    ) {
+      // Even when already checked at entry under Air-Gap, re-verify synchronously
+      // against the latest catalog if cache was invalidated or expired mid-flight.
+      if (this.#agentsCache && this.#agentsCache.expiresAt > this.#now()) {
+        return { allow: true, selectedAgent: params.initialAgent };
+      }
+    }
+    const freshContext = await this.resolveAgents({ forceRefresh: true });
+    if (!freshContext.connected || !freshContext.signedIn) {
+      return {
+        allow: false,
+        code: freshContext.error?.code ?? "NOT_SIGNED_IN",
+        error: freshContext.error?.message ?? "Sign in to LingerX first.",
+      };
+    }
+    const freshTarget = this.#resolveExecutionTarget(
+      freshContext,
+      params.resolvedActorId,
+    );
+    if (
+      !freshTarget.selectedAgent ||
+      freshTarget.selectedAgent.blockedByAirgap ||
+      !freshTarget.selectedAgent.isLocal
+    ) {
+      return {
+        allow: false,
+        code: "AIRGAP_CLOUD_BLOCKED",
+        error:
+          "Air-Gapped Mode blocks cloud agents. Choose a local model agent instead.",
+      };
+    }
+    return { allow: true, selectedAgent: freshTarget.selectedAgent };
   }
 
   async resolveParentRoomId(
@@ -509,6 +561,21 @@ export class PointChatService {
   async uploadAttachment(
     sideChatId: string,
     attachment: PointChatAttachmentPayload,
+    beforeUpload?: () =>
+      | Promise<
+          | { readonly allow: true }
+          | {
+              readonly allow: false;
+              readonly code: string;
+              readonly error: string;
+            }
+        >
+      | { readonly allow: true }
+      | {
+          readonly allow: false;
+          readonly code: string;
+          readonly error: string;
+        },
   ): Promise<
     | { readonly ok: true; readonly uploadId: string }
     | { readonly ok: false; readonly code: string; readonly error: string }
@@ -518,6 +585,12 @@ export class PointChatService {
       return { ok: false, code: authResult.code, error: authResult.message };
     }
     const { auth } = authResult;
+    if (beforeUpload) {
+      const verdict = await beforeUpload();
+      if (!verdict.allow) {
+        return { ok: false, code: verdict.code, error: verdict.error };
+      }
+    }
     const formData = new FormData();
     formData.set("filename", attachment.filename);
     formData.set("media_type", attachment.mediaType);
@@ -588,7 +661,10 @@ export class PointChatService {
         error: "Enter a question first.",
       };
     }
-    const agentsContext = await this.resolveAgents();
+    const liveAirgapAtStart = this.#isAirgapEnabled();
+    const agentsContext = await this.resolveAgents({
+      forceRefresh: liveAirgapAtStart,
+    });
     if (!agentsContext.connected || !agentsContext.signedIn) {
       return {
         ok: false,
@@ -600,16 +676,10 @@ export class PointChatService {
       agentsContext,
       input.actorId,
     );
-    if (!resolvedActorId) {
-      return {
-        ok: false,
-        code: "AGENT_UNAVAILABLE",
-        error: "No agent is available for Point & Chat.",
-      };
-    }
     if (
-      agentsContext.airgapEnabled &&
-      (!selectedAgent ||
+      (agentsContext.airgapEnabled || this.#isAirgapEnabled()) &&
+      (!resolvedActorId ||
+        !selectedAgent ||
         selectedAgent.blockedByAirgap ||
         !selectedAgent.isLocal)
     ) {
@@ -618,6 +688,13 @@ export class PointChatService {
         code: "AIRGAP_CLOUD_BLOCKED",
         error:
           "Air-Gapped Mode blocks cloud agents. Choose a local model agent instead.",
+      };
+    }
+    if (!resolvedActorId || !selectedAgent) {
+      return {
+        ok: false,
+        code: "AGENT_UNAVAILABLE",
+        error: "The selected Agent is no longer available.",
       };
     }
 
@@ -635,6 +712,18 @@ export class PointChatService {
     const { auth } = authResult;
 
     try {
+      const airgapBeforeCreate = await this.#verifyLiveAirgapBeforeWrite({
+        resolvedActorId,
+        initialAgent: selectedAgent,
+        initialCheckedUnderAirgap: liveAirgapAtStart,
+      });
+      if (!airgapBeforeCreate.allow) {
+        return {
+          ok: false,
+          code: airgapBeforeCreate.code,
+          error: airgapBeforeCreate.error,
+        };
+      }
       const preCreate = input.beforeStep?.("create_side_chat");
       if (preCreate && !preCreate.allow) {
         return { ok: false, code: preCreate.code, error: preCreate.error };
@@ -687,7 +776,7 @@ export class PointChatService {
 
       const attachmentUploadIds: string[] = [];
       let screenshotAttached = false;
-      if (input.attachment && selectedAgent?.supportsVision !== false) {
+      if (input.attachment && selectedAgent.supportsVision !== false) {
         const preUpload = input.beforeStep?.("upload_attachment");
         if (preUpload && !preUpload.allow) {
           return {
@@ -702,10 +791,34 @@ export class PointChatService {
         const uploaded = await this.uploadAttachment(
           created.id,
           input.attachment,
+          async () => {
+            const airgapBeforeUpload = await this.#verifyLiveAirgapBeforeWrite({
+              resolvedActorId,
+              initialAgent: selectedAgent,
+              initialCheckedUnderAirgap: liveAirgapAtStart,
+            });
+            if (!airgapBeforeUpload.allow) return airgapBeforeUpload;
+            const postAuthGuard = input.beforeStep?.("upload_attachment");
+            if (postAuthGuard && !postAuthGuard.allow) return postAuthGuard;
+            return { allow: true };
+          },
         );
         if (uploaded.ok) {
           attachmentUploadIds.push(uploaded.uploadId);
           screenshotAttached = true;
+        } else if (
+          uploaded.code === "PRIVACY_EXCLUSION_BLOCKED" ||
+          uploaded.code === "AIRGAP_CLOUD_BLOCKED" ||
+          uploaded.code === "SESSION_CANCELLED"
+        ) {
+          return {
+            ok: false,
+            sideChatId: created.id,
+            parentRoomId: parentResult.roomId,
+            resolvedActorId: parentResult.resolvedActorId,
+            code: uploaded.code,
+            error: uploaded.error,
+          };
         } else {
           this.#options.log?.warn("point_chat.attachment_upload_failed", {
             sideChatId: created.id,
@@ -714,6 +827,21 @@ export class PointChatService {
         }
       }
 
+      const airgapBeforePost = await this.#verifyLiveAirgapBeforeWrite({
+        resolvedActorId,
+        initialAgent: selectedAgent,
+        initialCheckedUnderAirgap: liveAirgapAtStart,
+      });
+      if (!airgapBeforePost.allow) {
+        return {
+          ok: false,
+          sideChatId: created.id,
+          parentRoomId: parentResult.roomId,
+          resolvedActorId: parentResult.resolvedActorId,
+          code: airgapBeforePost.code,
+          error: airgapBeforePost.error,
+        };
+      }
       const prePost = input.beforeStep?.("post_message");
       if (prePost && !prePost.allow) {
         return {
@@ -788,7 +916,10 @@ export class PointChatService {
         error: "Enter a message first.",
       };
     }
-    const agentsContext = await this.resolveAgents();
+    const liveAirgapAtStart = this.#isAirgapEnabled();
+    const agentsContext = await this.resolveAgents({
+      forceRefresh: liveAirgapAtStart,
+    });
     if (!agentsContext.connected || !agentsContext.signedIn) {
       return {
         ok: false,
@@ -796,13 +927,14 @@ export class PointChatService {
         error: agentsContext.error?.message ?? "Sign in to LingerX first.",
       };
     }
-    const { selectedAgent } = this.#resolveExecutionTarget(
+    const { resolvedActorId, selectedAgent } = this.#resolveExecutionTarget(
       agentsContext,
       input.actorId,
     );
     if (
-      agentsContext.airgapEnabled &&
-      (!selectedAgent ||
+      (agentsContext.airgapEnabled || this.#isAirgapEnabled()) &&
+      (!resolvedActorId ||
+        !selectedAgent ||
         selectedAgent.blockedByAirgap ||
         !selectedAgent.isLocal)
     ) {
@@ -813,6 +945,13 @@ export class PointChatService {
           "Air-Gapped Mode blocks cloud agents. Choose a local model agent instead.",
       };
     }
+    if (!resolvedActorId || !selectedAgent) {
+      return {
+        ok: false,
+        code: "AGENT_UNAVAILABLE",
+        error: "The selected Agent is no longer available.",
+      };
+    }
     const authResult = await this.#resolveAuth();
     if (!authResult.ok) {
       return { ok: false, code: authResult.code, error: authResult.message };
@@ -821,7 +960,7 @@ export class PointChatService {
     try {
       const attachmentUploadIds: string[] = [];
       let screenshotAttached = false;
-      if (input.attachment && selectedAgent?.supportsVision !== false) {
+      if (input.attachment && selectedAgent.supportsVision !== false) {
         const preUpload = input.beforeStep?.("upload_attachment");
         if (preUpload && !preUpload.allow) {
           return { ok: false, code: preUpload.code, error: preUpload.error };
@@ -829,11 +968,40 @@ export class PointChatService {
         const uploaded = await this.uploadAttachment(
           input.sideChatId,
           input.attachment,
+          async () => {
+            const airgapBeforeUpload = await this.#verifyLiveAirgapBeforeWrite({
+              resolvedActorId,
+              initialAgent: selectedAgent,
+              initialCheckedUnderAirgap: liveAirgapAtStart,
+            });
+            if (!airgapBeforeUpload.allow) return airgapBeforeUpload;
+            const postAuthGuard = input.beforeStep?.("upload_attachment");
+            if (postAuthGuard && !postAuthGuard.allow) return postAuthGuard;
+            return { allow: true };
+          },
         );
         if (uploaded.ok) {
           attachmentUploadIds.push(uploaded.uploadId);
           screenshotAttached = true;
+        } else if (
+          uploaded.code === "PRIVACY_EXCLUSION_BLOCKED" ||
+          uploaded.code === "AIRGAP_CLOUD_BLOCKED" ||
+          uploaded.code === "SESSION_CANCELLED"
+        ) {
+          return { ok: false, code: uploaded.code, error: uploaded.error };
         }
+      }
+      const airgapBeforePost = await this.#verifyLiveAirgapBeforeWrite({
+        resolvedActorId,
+        initialAgent: selectedAgent,
+        initialCheckedUnderAirgap: liveAirgapAtStart,
+      });
+      if (!airgapBeforePost.allow) {
+        return {
+          ok: false,
+          code: airgapBeforePost.code,
+          error: airgapBeforePost.error,
+        };
       }
       const prePost = input.beforeStep?.("post_message");
       if (prePost && !prePost.allow) {
@@ -1323,18 +1491,37 @@ export class PointChatService {
    * optimistic concurrency retries and never fakes success when offline or
    * unauthenticated.
    */
-  async appendPocketNote(rawNote: string): Promise<
+  async appendPocketNote(
+    rawNote: string,
+    beforeWrite?: () =>
+      | { readonly allow: true }
+      | { readonly allow: false; readonly error?: string },
+  ): Promise<
     | {
         readonly ok: true;
         readonly tenantId: string;
         readonly date: string;
         readonly updatedAt?: string;
       }
-    | { readonly ok: false; readonly error: string }
+    | {
+        readonly ok: false;
+        readonly code?: string;
+        readonly error: string;
+      }
   > {
     const note = rawNote.trim();
     if (!note) {
       return { ok: false, error: "Nothing to save." };
+    }
+    const preAuthCheck = beforeWrite?.();
+    if (preAuthCheck && !preAuthCheck.allow) {
+      return {
+        ok: false,
+        code: "PRIVACY_BLOCKED",
+        error:
+          preAuthCheck.error ||
+          "Protected content is blocked by local privacy guardrails.",
+      };
     }
     const authResult = await this.#resolveAuth();
     if (!authResult.ok) {
@@ -1346,6 +1533,16 @@ export class PointChatService {
     const MAX_NOTE_LENGTH = 50_000;
     try {
       for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
+        const preGetCheck = beforeWrite?.();
+        if (preGetCheck && !preGetCheck.allow) {
+          return {
+            ok: false,
+            code: "PRIVACY_BLOCKED",
+            error:
+              preGetCheck.error ||
+              "Protected content is blocked by local privacy guardrails.",
+          };
+        }
         const pageRes = await this.#request(auth, base);
         if (pageRes.status === 401) {
           return {
@@ -1371,6 +1568,16 @@ export class PointChatService {
           return {
             ok: false,
             error: "Today's Pocket Note is too long to append.",
+          };
+        }
+        const prePutCheck = beforeWrite?.();
+        if (prePutCheck && !prePutCheck.allow) {
+          return {
+            ok: false,
+            code: "PRIVACY_BLOCKED",
+            error:
+              prePutCheck.error ||
+              "Protected content is blocked by local privacy guardrails.",
           };
         }
         const updateBody: PocketNoteUpdateRequest = {

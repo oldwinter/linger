@@ -444,10 +444,11 @@ export function computeAnchoredCardBounds(input: {
   const cardHeight = sized.height;
   const workBottom = workArea.y + workArea.height;
   const workRight = workArea.x + workArea.width;
+  const edgeMargin = Math.max(POINT_CHAT_EDGE_MARGIN, inset);
 
   const trySideOrInside = (): AnchoredCardResult => {
     const rightX = Math.round(target.x + target.width + POINT_CHAT_ANCHOR_GAP);
-    if (rightX + cardWidth <= workRight - POINT_CHAT_EDGE_MARGIN) {
+    if (rightX + cardWidth <= workRight - edgeMargin) {
       const visible = clampRectToWorkArea(
         {
           x: rightX,
@@ -456,7 +457,7 @@ export function computeAnchoredCardBounds(input: {
           height: cardHeight,
         },
         workArea,
-        POINT_CHAT_EDGE_MARGIN,
+        edgeMargin,
       );
       return {
         placement: "right",
@@ -465,7 +466,7 @@ export function computeAnchoredCardBounds(input: {
       };
     }
     const leftX = Math.round(target.x - POINT_CHAT_ANCHOR_GAP - cardWidth);
-    if (leftX >= workArea.x + POINT_CHAT_EDGE_MARGIN) {
+    if (leftX >= workArea.x + edgeMargin) {
       const visible = clampRectToWorkArea(
         {
           x: leftX,
@@ -474,7 +475,7 @@ export function computeAnchoredCardBounds(input: {
           height: cardHeight,
         },
         workArea,
-        POINT_CHAT_EDGE_MARGIN,
+        edgeMargin,
       );
       return {
         placement: "left",
@@ -484,13 +485,13 @@ export function computeAnchoredCardBounds(input: {
     }
     const visible = clampRectToWorkArea(
       {
-        x: workRight - cardWidth - POINT_CHAT_EDGE_MARGIN,
-        y: workBottom - cardHeight - POINT_CHAT_EDGE_MARGIN,
+        x: workRight - cardWidth - edgeMargin,
+        y: workBottom - cardHeight - edgeMargin,
         width: cardWidth,
         height: cardHeight,
       },
       workArea,
-      POINT_CHAT_EDGE_MARGIN,
+      edgeMargin,
     );
     return {
       placement: "inside-bottom-right",
@@ -504,7 +505,7 @@ export function computeAnchoredCardBounds(input: {
   }
 
   const belowY = Math.round(target.y + target.height + POINT_CHAT_ANCHOR_GAP);
-  if (belowY + cardHeight <= workBottom - POINT_CHAT_EDGE_MARGIN) {
+  if (belowY + cardHeight <= workBottom - edgeMargin) {
     const visible = clampRectToWorkArea(
       {
         x: centeredX(target, cardWidth, workArea),
@@ -513,7 +514,7 @@ export function computeAnchoredCardBounds(input: {
         height: cardHeight,
       },
       workArea,
-      POINT_CHAT_EDGE_MARGIN,
+      edgeMargin,
     );
     return {
       placement: "below",
@@ -523,7 +524,7 @@ export function computeAnchoredCardBounds(input: {
   }
 
   const aboveY = Math.round(target.y - POINT_CHAT_ANCHOR_GAP - cardHeight);
-  if (aboveY >= workArea.y + POINT_CHAT_EDGE_MARGIN) {
+  if (aboveY >= workArea.y + edgeMargin) {
     const visible = clampRectToWorkArea(
       {
         x: centeredX(target, cardWidth, workArea),
@@ -532,7 +533,7 @@ export function computeAnchoredCardBounds(input: {
         height: cardHeight,
       },
       workArea,
-      POINT_CHAT_EDGE_MARGIN,
+      edgeMargin,
     );
     return {
       placement: "above",

@@ -579,16 +579,31 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
       watchSideChat,
     };
 
+    const mockIsolatedPng = () => {
+      const bytes = makeFakeImage({ width: 240, height: 60 }, 512).toPNG();
+      return {
+        bytes,
+        byteLength: bytes.byteLength,
+        mediaType: "image/png" as const,
+        filename: "point-chat-capture.png",
+        dataUrl: `data:image/png;base64,${bytes.toString("base64")}`,
+        width: 240,
+        height: 60,
+      };
+    };
+
     const nativeBridge = {
       isAvailable: () => true,
       beginSession: vi.fn(async () => undefined),
       endSession: vi.fn(async () => undefined),
-      captureWindow: vi.fn(async () => null),
+      captureWindow: vi.fn(async () => mockIsolatedPng()),
+      captureApprovedRegion: vi.fn(async () => mockIsolatedPng()),
       hitTest: vi.fn(async () => ({
         found: true,
         mode: "element" as const,
         token: "tok_1",
         windowId: 8801,
+        pid: 4242,
         bounds: { x: 300, y: 200, width: 240, height: 60 },
         windowBounds: { x: 200, y: 120, width: 900, height: 600 },
         matchQuality: "exact" as const,
@@ -614,6 +629,8 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
         found: true,
         mode: "element" as const,
         token: "tok_1",
+        windowId: 8801,
+        pid: 4242,
         bounds: { x: 300, y: 200, width: 240, height: 60 },
         appName: "VS Code",
         label: "Error Banner",
@@ -798,17 +815,20 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
       ),
     ).toThrow("Not allowed");
 
-    // Verify target overlay is hidden during desktopCapturer.getSources!
+    // Verify target overlay is hidden during isolated native window capture!
     let overlayVisibleDuringCapture: boolean | undefined;
-    h.getSources.mockImplementationOnce(async () => {
+    h.nativeBridge.captureWindow.mockImplementationOnce(async () => {
       overlayVisibleDuringCapture = overlay1!.visible;
-      return [
-        {
-          id: "screen:1",
-          display_id: "1",
-          thumbnail: makeFakeImage({ width: 1440, height: 900 }, 512),
-        },
-      ];
+      const bytes = makeFakeImage({ width: 240, height: 60 }, 512).toPNG();
+      return {
+        bytes,
+        byteLength: bytes.byteLength,
+        mediaType: "image/png" as const,
+        filename: "point-chat-capture.png",
+        dataUrl: `data:image/png;base64,${bytes.toString("base64")}`,
+        width: 240,
+        height: 60,
+      };
     });
 
     const commitRes = await commitHandler(

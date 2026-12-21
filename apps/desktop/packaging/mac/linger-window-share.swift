@@ -726,11 +726,145 @@ private func captureSingleWindowWithSCK(
     return box.get()
 }
 
+@available(macOS 14.0, *)
+private func captureApprovedRegionWithSCK(
+    approvedWindows: [(windowID: UInt32, pid: Int)],
+    cropBounds: CGRect,
+    maxEdge: Int,
+    maxPngBytes: Int,
+    jpegQuality: Int
+) -> [String: Any]? {
+    guard !approvedWindows.isEmpty, cropBounds.width > 0, cropBounds.height > 0 else {
+        return nil
+    }
+    let approvedSet = Set(approvedWindows.map { "\($0.windowID):\($0.pid)" })
+    let semaphore = DispatchSemaphore(value: 0)
+    let box = WindowCaptureResultBox()
+    Task.detached(priority: .userInitiated) {
+        defer { semaphore.signal() }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false,
+                onScreenWindowsOnly: true
+            )
+            let matchedWindows = content.windows.filter { window in
+                guard let owningApp = window.owningApplication else { return false }
+                return approvedSet.contains("\(window.windowID):\(Int(owningApp.processID))")
+            }
+            guard !matchedWindows.isEmpty else {
+                return
+            }
+            let center = CGPoint(x: cropBounds.midX, y: cropBounds.midY)
+            guard let display = content.displays.first(where: {
+                $0.frame.contains(center) && $0.frame.intersects(cropBounds)
+            }) else {
+                return
+            }
+            let filter = SCContentFilter(display: display, including: matchedWindows)
+            let contentRect = filter.contentRect
+            let pointPixelScale = max(CGFloat(1.0), CGFloat(filter.pointPixelScale))
+            let refWidth = contentRect.width > 0 ? contentRect.width : display.frame.width
+            let refHeight = contentRect.height > 0 ? contentRect.height : display.frame.height
+            guard refWidth > 0, refHeight > 0 else {
+                return
+            }
+            let config = SCStreamConfiguration()
+            config.captureResolution = .best
+            config.showsCursor = false
+            config.width = max(1, Int((refWidth * pointPixelScale).rounded()))
+            config.height = max(1, Int((refHeight * pointPixelScale).rounded()))
+
+            let rawImage = try await SCScreenshotManager.captureImage(
+                contentFilter: filter,
+                configuration: config
+            )
+            let scaleX = CGFloat(rawImage.width) / max(1.0, refWidth)
+            let scaleY = CGFloat(rawImage.height) / max(1.0, refHeight)
+            let relX = cropBounds.origin.x - display.frame.origin.x
+            let relY = cropBounds.origin.y - display.frame.origin.y
+            let left = max(0, min(rawImage.width - 1, Int(floor(relX * scaleX))))
+            let top = max(0, min(rawImage.height - 1, Int(floor(relY * scaleY))))
+            let right = min(rawImage.width, max(left + 1, Int(ceil((relX + cropBounds.width) * scaleX))))
+            let bottom = min(rawImage.height, max(top + 1, Int(ceil((relY + cropBounds.height) * scaleY))))
+            let cropPx = CGRect(
+                x: left,
+                y: top,
+                width: max(1, right - left),
+                height: max(1, bottom - top)
+            )
+            guard let cropped = rawImage.cropping(to: cropPx) else {
+                return
+            }
+            let resized = resizeCGImage(cropped, maxEdge: maxEdge)
+            guard let encoded = encodeCGImage(
+                resized,
+                maxPngBytes: maxPngBytes,
+                jpegQuality: jpegQuality
+            ) else {
+                return
+            }
+            box.set([
+                "found": true,
+                "media_type": encoded.mediaType,
+                "image_base64": encoded.data.base64EncodedString(),
+                "width": resized.width,
+                "height": resized.height,
+            ])
+        } catch {
+            return
+        }
+    }
+    if semaphore.wait(timeout: .now() + .milliseconds(2200)) == .timedOut {
+        return nil
+    }
+    return box.get()
+}
+
 private func handleWindowShareQueryCustomOp(
     op: String,
     reqID: Any,
     object: [String: Any]
 ) -> [String: Any]? {
+    if op == "point_capture_region" {
+        guard #available(macOS 14.0, *) else {
+            return ["id": reqID, "ok": true, "found": false]
+        }
+        guard let rawApproved = object["approved_windows"] as? [[String: Any]], !rawApproved.isEmpty else {
+            return ["id": reqID, "ok": true, "found": false]
+        }
+        var approved: [(windowID: UInt32, pid: Int)] = []
+        for entry in rawApproved {
+            let widRaw = (entry["window_id"] as? NSNumber)?.int64Value ?? 0
+            let pid = (entry["pid"] as? NSNumber)?.intValue ?? 0
+            guard widRaw > 0, widRaw <= Int64(UInt32.max), pid > 0 else {
+                return ["id": reqID, "ok": true, "found": false]
+            }
+            approved.append((windowID: UInt32(widRaw), pid: pid))
+        }
+        guard let cropDict = object["crop_bounds"] as? [String: Any],
+              let cx = (cropDict["x"] as? NSNumber)?.doubleValue,
+              let cy = (cropDict["y"] as? NSNumber)?.doubleValue,
+              let cw = (cropDict["width"] as? NSNumber)?.doubleValue,
+              let ch = (cropDict["height"] as? NSNumber)?.doubleValue,
+              cx.isFinite, cy.isFinite, cw.isFinite, ch.isFinite, cw > 0, ch > 0 else {
+            return ["id": reqID, "ok": true, "found": false]
+        }
+        let maxEdge = max(64, min(4096, (object["max_edge"] as? NSNumber)?.intValue ?? 1440))
+        let maxPngBytes = max(65_536, min(4_194_304, (object["max_png_bytes"] as? NSNumber)?.intValue ?? 1_572_864))
+        let jpegQuality = max(10, min(100, (object["jpeg_quality"] as? NSNumber)?.intValue ?? 88))
+        guard var captured = captureApprovedRegionWithSCK(
+            approvedWindows: approved,
+            cropBounds: CGRect(x: cx, y: cy, width: cw, height: ch),
+            maxEdge: maxEdge,
+            maxPngBytes: maxPngBytes,
+            jpegQuality: jpegQuality
+        ) else {
+            return ["id": reqID, "ok": true, "found": false]
+        }
+        captured["id"] = reqID
+        captured["ok"] = true
+        return captured
+    }
     guard op == "point_capture_window" else {
         return nil
     }
@@ -3148,13 +3282,10 @@ private func pointListVisibleWindows(
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
         return ["id": reqID, "ok": true, "complete": false, "windows": []]
     }
+    var complete = true
     var out: [[String: Any]] = []
     for w in list {
         if (w[kCGWindowIsOnscreen as String] as? Bool) == false {
-            continue
-        }
-        let ownerPID = (w[kCGWindowOwnerPID as String] as? NSNumber)?.intValue ?? 0
-        if ownerPID <= 0 || ownerPID == selfPID || excludeSet.contains(ownerPID) {
             continue
         }
         let alpha = sanitizeFiniteDouble((w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0, fallback: 1.0)
@@ -3165,27 +3296,36 @@ private func pointListVisibleWindows(
         if layer < 0 {
             continue
         }
-        let boundsDict = w[kCGWindowBounds as String] as? [String: Any]
-        let wx = sanitizeFiniteDouble((boundsDict?["X"] as? NSNumber)?.doubleValue ?? 0.0)
-        let wy = sanitizeFiniteDouble((boundsDict?["Y"] as? NSNumber)?.doubleValue ?? 0.0)
-        let ww = sanitizeFiniteDouble((boundsDict?["Width"] as? NSNumber)?.doubleValue ?? 0.0)
-        let wh = sanitizeFiniteDouble((boundsDict?["Height"] as? NSNumber)?.doubleValue ?? 0.0)
-        if ww < 4.0 || wh < 4.0 {
+        guard let boundsDict = w[kCGWindowBounds as String] as? [String: Any],
+              let wx = (boundsDict["X"] as? NSNumber)?.doubleValue,
+              let wy = (boundsDict["Y"] as? NSNumber)?.doubleValue,
+              let ww = (boundsDict["Width"] as? NSNumber)?.doubleValue,
+              let wh = (boundsDict["Height"] as? NSNumber)?.doubleValue,
+              wx.isFinite, wy.isFinite, ww.isFinite, wh.isFinite else {
+            complete = false
+            continue
+        }
+        if ww <= 0.0 || wh <= 0.0 {
             continue
         }
         let rect = CGRect(x: wx, y: wy, width: ww, height: wh)
         if let filterRect = bounds, !rect.intersects(filterRect) {
             continue
         }
-        let ownerName = (w[kCGWindowOwnerName as String] as? String) ?? ""
-        let lowerOwner = ownerName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if pointExcludedWindowOwners.contains(lowerOwner) {
+        let ownerPID = (w[kCGWindowOwnerPID as String] as? NSNumber)?.intValue ?? 0
+        if ownerPID == selfPID || excludeSet.contains(ownerPID) {
             continue
         }
-        let meta = state.appMeta(forPID: ownerPID, fallbackOwnerName: ownerName)
-        let lowerBundle = meta.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if pointIsExcludedBundleID(lowerBundle) {
+        if ownerPID <= 0 {
+            complete = false
             continue
+        }
+        let ownerName = (w[kCGWindowOwnerName as String] as? String) ?? ""
+        let meta = state.appMeta(forPID: ownerPID, fallbackOwnerName: ownerName)
+        if meta.appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            meta.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            meta.appPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            complete = false
         }
         let windowID = (w[kCGWindowNumber as String] as? NSNumber)?.int64Value ?? 0
         let windowTitle = (w[kCGWindowName as String] as? String) ?? ""
@@ -3199,7 +3339,7 @@ private func pointListVisibleWindows(
             "bounds": pointRectDict(rect),
         ])
     }
-    return ["id": reqID, "ok": true, "complete": true, "windows": out]
+    return ["id": reqID, "ok": true, "complete": complete, "windows": out]
 }
 
 private func pointWindowAt(

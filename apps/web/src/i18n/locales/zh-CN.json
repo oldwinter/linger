@@ -12782,7 +12782,7 @@
     "usageGuideButton": "使用指南",
     "usageGuideClose": "收起指南",
     "usageGuideStep1": "在任意应用中按下全局快捷键呼出多屏拾取遮罩。悬停吸附元素，按 ↑ / ↓ 或滚轮调节层级，也可拖拽框选区域。",
-    "usageGuideStep2": "点击或松手后悬浮输入卡会就近锚定。可按需开关截图/上下文，或点击一键提示词与零 tokens 本地动作。",
+    "usageGuideStep2": "点击或松手后悬浮输入卡会就近锚定。可按需开关截图/上下文，或点击一键提示词与零 tokens 动作（本地复制、写入工作区随手记）。",
     "usageGuideStep3": "发送提问后原地展开多轮对话卡。按 ⌘⇧P / Ctrl+Shift+P 可重新指向，按 ⌘O / Ctrl+O 可升级到主窗口继续对话。",
     "usageGuideTitle": "指哪问哪工作流",
     "windowSectionHint": "自定义悬浮卡的展示密度、缩放尺寸、置顶与透明度行为，尽量减少对底层工作区的干扰。",

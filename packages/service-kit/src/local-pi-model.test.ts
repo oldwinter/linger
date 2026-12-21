@@ -180,6 +180,7 @@ describe("resolveVerifiedLocalModelMatch (P1-7 Air-Gap BYOK isolation)", () => {
 
     const bound = resolveVerifiedLocalModelMatch({
       modelId: "qwen3-8b",
+      runtimeType: "pi",
       actorId: "actor-bound-local",
       localModels: localCatalog,
     });
@@ -251,5 +252,45 @@ describe("resolveVerifiedLocalModelMatch (P1-7 Air-Gap BYOK isolation)", () => {
         localModels: localCatalog,
       }),
     ).toEqual({ isLocal: false, matchedLocal: undefined });
+  });
+
+  it("Round 3 P1-7: restricts used_by local certification strictly to Pi runtime", () => {
+    // Non-Pi runtimes (antigravity, claude) or unknown runtime with matching
+    // bare model name + stale used_by MUST NOT be classified as local.
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "qwen3-8b",
+        runtimeType: "antigravity",
+        actorId: "actor-bound-local",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "qwen3-8b",
+        runtimeType: "claude",
+        actorId: "actor-bound-local",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "qwen3-8b",
+        actorId: "actor-bound-local",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+
+    // Same computer + Pi runtime + matching model + used_by -> verified local
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "qwen3-8b",
+        runtimeType: "pi",
+        actorId: "actor-bound-local",
+        localModels: localCatalog,
+      }),
+    ).toMatchObject({ isLocal: true, matchedLocal: { id: "qwen3-8b" } });
   });
 });

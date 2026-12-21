@@ -1279,9 +1279,20 @@ export class QuickNoteModule implements Module {
   /**
    * Appends a sanitized note to today's Pocket Note using the same serialized
    * submit queue and conflict-retry path, without altering Quick Note window
-   * visibility. Used by Point & Chat's local zero-token quick action.
+   * visibility. Used by Point & Chat's zero-token quick action.
+   *
+   * Optional `beforeWrite` is invoked before auth and immediately before every
+   * PUT (including 409 retries) so live privacy rule changes can abort in-flight
+   * saves before any data is written.
    */
-  savePocketNote(text: string): Promise<QuickNoteResult> {
+  savePocketNote(
+    text: string,
+    options?: {
+      readonly beforeWrite?: () =>
+        | { readonly allow: true }
+        | { readonly allow: false; readonly message?: string };
+    },
+  ): Promise<QuickNoteResult> {
     const run = this.#submitQueue.then(async (): Promise<QuickNoteResult> => {
       if (!this.#ctx || this.#stopping) {
         return { ok: false, message: "Pocket Notes are unavailable." };
@@ -1294,8 +1305,17 @@ export class QuickNoteModule implements Module {
       if (!note) {
         return { ok: false, message: this.#t(quickNoteMessages.empty) };
       }
+      const preQueueCheck = options?.beforeWrite?.();
+      if (preQueueCheck && !preQueueCheck.allow) {
+        return {
+          ok: false,
+          message:
+            preQueueCheck.message ||
+            "Protected content is blocked by local privacy guardrails.",
+        };
+      }
       try {
-        return await this.#appendToToday(note);
+        return await this.#appendToToday(note, options?.beforeWrite);
       } catch (error) {
         this.#ctx?.log.warn("quick_note.external_save_failed", {
           error: String(error),
@@ -1328,13 +1348,27 @@ export class QuickNoteModule implements Module {
     return run;
   }
 
-  async #appendToToday(note: string): Promise<QuickNoteResult> {
+  async #appendToToday(
+    note: string,
+    beforeWrite?: () =>
+      | { readonly allow: true }
+      | { readonly allow: false; readonly message?: string },
+  ): Promise<QuickNoteResult> {
     const ctx = this.#ctx!;
     const authResult = await this.#resolveAuth();
     if (!authResult.ok) return { ok: false, message: authResult.message };
     const { auth } = authResult;
     const base = `/v0/tenants/${encodeURIComponent(auth.tenantId)}/me/pocket-notes`;
     for (let attempt = 0; attempt <= MAX_CONFLICT_RETRIES; attempt += 1) {
+      const preGetCheck = beforeWrite?.();
+      if (preGetCheck && !preGetCheck.allow) {
+        return {
+          ok: false,
+          message:
+            preGetCheck.message ||
+            "Protected content is blocked by local privacy guardrails.",
+        };
+      }
       const page = await this.#request(auth, base);
       if (page.status === 401)
         return { ok: false, message: this.#t(quickNoteMessages.sessionEnded) };
@@ -1353,6 +1387,15 @@ export class QuickNoteModule implements Module {
           ok: false,
           message: this.#t(quickNoteMessages.tooLongForToday),
         };
+      const prePutCheck = beforeWrite?.();
+      if (prePutCheck && !prePutCheck.allow) {
+        return {
+          ok: false,
+          message:
+            prePutCheck.message ||
+            "Protected content is blocked by local privacy guardrails.",
+        };
+      }
       const updateBody: PocketNoteUpdateRequest = {
         text,
         ...(expectedUpdatedAt !== undefined

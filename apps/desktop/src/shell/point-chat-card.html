@@ -2086,11 +2086,11 @@
 
       const selectedAgent = () => {
         const list = Array.isArray(cardState.agents) ? cardState.agents : [];
+        if (cardState.selectedAgentActorId === "another-me") {
+          return list.find((a) => a.isAnotherMe) || null;
+        }
         return (
-          list.find((a) => a.actorId === cardState.selectedAgentActorId) ||
-          list.find((a) => a.isAnotherMe) ||
-          list[0] ||
-          null
+          list.find((a) => a.actorId === cardState.selectedAgentActorId) || null
         );
       };
 
@@ -2109,18 +2109,18 @@
           typeof rawOverride === "string" ? rawOverride.trim() : "";
         if (targetId) {
           if (targetId === "another-me") {
-            const found = list.find((a) => a.isAnotherMe) || list[0] || null;
+            const found = list.find((a) => a.isAnotherMe) || null;
             return {
               agent: found,
               actorId: found?.actorId || targetId,
-              missingOverride: list.length > 0 && !found,
+              missingOverride: !found,
             };
           }
           const found = list.find((a) => a.actorId === targetId) || null;
           return {
             agent: found,
             actorId: targetId,
-            missingOverride: list.length > 0 && !found,
+            missingOverride: !found,
           };
         }
         const fallback = selectedAgent();
@@ -2785,17 +2785,13 @@
       };
 
       const localizeProtectedLabel = (rawLabel, capture) => {
-        const label = String(rawLabel || "").trim();
-        if (
-          capture?.privacyExclusionPolicy === "block_all" ||
-          label === "Protected content"
-        ) {
+        if (capture?.privacyExclusionPolicy === "block_all") {
           return t("protectedContentLabel");
         }
-        if (capture?.isSecure && (!label || label === "Protected field")) {
+        if (capture?.isSecure) {
           return t("protectedFieldLabel");
         }
-        return label;
+        return String(rawLabel || "").trim();
       };
 
       // ── Context Inspector & Top Strip ──

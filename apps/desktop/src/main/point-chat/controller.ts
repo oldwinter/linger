@@ -56,6 +56,8 @@ import {
   POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT,
   POINT_CHAT_CARD_COMPACT_WIDTH,
   POINT_CHAT_CARD_EXPANDED_DEFAULT_HEIGHT,
+  POINT_CHAT_CARD_EXPANDED_MIN_HEIGHT,
+  POINT_CHAT_CARD_EXPANDED_MIN_WIDTH,
   POINT_CHAT_CARD_EXPANDED_WIDTH,
   clampResizableChatCardSize,
   computeStage2WindowSizeBounds,
@@ -500,6 +502,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     if (patch.privacyExclusions !== undefined) {
       this.#privacyRulesVersion += 1;
       this.#reevaluateActiveCapturePrivacy();
+      this.#scrubHistoricalPreviewsForCurrentPrivacy();
     }
     if (!next.enabled && this.#stage !== "idle") {
       this.cancelSession();
@@ -762,13 +765,82 @@ export class PointChatController implements Module, PointChatDesktopHost {
     }
   }
 
+  #mergeCaptureIdentities(
+    existing: readonly HoverIdentityRecord[],
+    incoming: readonly HoverIdentityRecord[],
+  ): readonly HoverIdentityRecord[] {
+    if (incoming.length === 0) return existing;
+    const byKey = new Map<string, HoverIdentityRecord>();
+    const add = (id: HoverIdentityRecord): void => {
+      const key = [
+        id.windowId ?? "",
+        id.pid ?? "",
+        id.appName,
+        id.bundleId ?? "",
+        id.appPath ?? "",
+      ].join("|");
+      const prev = byKey.get(key);
+      if (!prev) {
+        byKey.set(key, id);
+        return;
+      }
+      byKey.set(key, {
+        ...prev,
+        ...id,
+        isSecure: prev.isSecure || id.isSecure,
+        exclusionPolicy: strictestPointChatPrivacyPolicy(
+          prev.exclusionPolicy,
+          id.exclusionPolicy,
+        ),
+      });
+    };
+    for (const id of existing) add(id);
+    for (const id of incoming) add(id);
+    return [...byKey.values()];
+  }
+
+  #evaluateIdentitiesPrivacy(
+    identities: readonly HoverIdentityRecord[],
+    identitiesComplete: boolean,
+    mode?: PointChatCaptureMode,
+    basePolicy: PointChatPrivacyExclusionPolicy | null = null,
+    baseSecure = false,
+  ): {
+    readonly effectivePolicy: PointChatPrivacyExclusionPolicy | null;
+    readonly sensitive: boolean;
+  } {
+    const exclusions = this.#readSettings().privacyExclusions;
+    let effectivePolicy: PointChatPrivacyExclusionPolicy | null = basePolicy;
+    let sensitive = baseSecure;
+    for (const identity of identities) {
+      const matched = matchCustomPrivacyExclusion(identity, exclusions);
+      effectivePolicy = strictestPointChatPrivacyPolicy(
+        effectivePolicy,
+        strictestPointChatPrivacyPolicy(matched, identity.exclusionPolicy),
+      );
+      if (
+        effectivePolicy === "block_all" ||
+        identity.isSecure ||
+        isSecureFieldIndicator(identity)
+      ) {
+        sensitive = true;
+      }
+    }
+    if (mode === "region" && !identitiesComplete && exclusions.length > 0) {
+      effectivePolicy = strictestPointChatPrivacyPolicy(
+        effectivePolicy,
+        "no_screenshot",
+      );
+    }
+    return { effectivePolicy, sensitive };
+  }
+
   #evaluateActiveCapturePolicy(): {
     readonly effectivePolicy: PointChatPrivacyExclusionPolicy | null;
     readonly sensitive: boolean;
   } {
     const capture = this.#capture;
     if (!capture) return { effectivePolicy: null, sensitive: false };
-    const exclusions = this.#readSettings().privacyExclusions;
     const identities: readonly HoverIdentityRecord[] =
       this.#captureIdentities.length > 0
         ? this.#captureIdentities
@@ -785,35 +857,26 @@ export class PointChatController implements Module, PointChatDesktopHost {
               exclusionPolicy: capture.privacyExclusionPolicy ?? null,
             },
           ];
+    return this.#evaluateIdentitiesPrivacy(
+      identities,
+      this.#captureIdentitiesComplete,
+      capture.mode,
+      capture.privacyExclusionPolicy ?? null,
+      capture.isSecure,
+    );
+  }
 
-    let effectivePolicy: PointChatPrivacyExclusionPolicy | null =
-      capture.privacyExclusionPolicy ?? null;
-    let sensitive = capture.isSecure;
-    for (const identity of identities) {
-      const matched = matchCustomPrivacyExclusion(identity, exclusions);
-      effectivePolicy = strictestPointChatPrivacyPolicy(
-        effectivePolicy,
-        strictestPointChatPrivacyPolicy(matched, identity.exclusionPolicy),
-      );
-      if (
-        effectivePolicy === "block_all" ||
-        identity.isSecure ||
-        isSecureFieldIndicator(identity)
-      ) {
-        sensitive = true;
-      }
-    }
-    if (
-      capture.mode === "region" &&
-      !this.#captureIdentitiesComplete &&
-      exclusions.length > 0
-    ) {
-      effectivePolicy = strictestPointChatPrivacyPolicy(
-        effectivePolicy,
-        "no_screenshot",
-      );
-    }
-    return { effectivePolicy, sensitive };
+  #findPreviewForMessage(
+    msg: PointChatTurnMessage,
+  ): LocalCapturePreview | undefined {
+    const summary = msg.captureSummary;
+    if (!summary) return undefined;
+    return (
+      this.#localCapturePreviews.find((p) => p.messageId === msg.id) ??
+      this.#localCapturePreviews.find(
+        (p) => p.appName === summary.appName && p.prompt === msg.body.trim(),
+      )
+    );
   }
 
   #sanitizeTurnMessagesForCurrentPrivacy(
@@ -824,7 +887,8 @@ export class PointChatController implements Module, PointChatDesktopHost {
     return messages.map((msg) => {
       if (!msg.captureSummary) return msg;
       const summary = msg.captureSummary;
-      const matchedBySummary = matchCustomPrivacyExclusion(
+      const preview = this.#findPreviewForMessage(msg);
+      const summaryMatched = matchCustomPrivacyExclusion(
         { appName: summary.appName },
         exclusions,
       );
@@ -836,13 +900,46 @@ export class PointChatController implements Module, PointChatDesktopHost {
           ...(summary.windowTitle ? { windowTitle: summary.windowTitle } : {}),
           ...(summary.role ? { role: summary.role } : {}),
         });
-      const strictest = strictestPointChatPrivacyPolicy(
-        matchedBySummary,
-        active.effectivePolicy,
-      );
-      const stripTextMeta =
-        strictest === "block_all" || summarySensitive || active.sensitive;
-      const stripScreenshot = stripTextMeta || strictest === "no_screenshot";
+
+      let strictest: PointChatPrivacyExclusionPolicy | null =
+        strictestPointChatPrivacyPolicy(
+          summary.privacyExclusionPolicy ?? null,
+          summaryMatched,
+        );
+      let sensitive = summarySensitive;
+      let missingProvenanceWithRules = false;
+
+      if (preview?.identities && preview.identities.length > 0) {
+        const evalPreview = this.#evaluateIdentitiesPrivacy(
+          preview.identities,
+          preview.identitiesComplete !== false,
+          summary.mode,
+          strictest,
+          sensitive,
+        );
+        strictest = evalPreview.effectivePolicy;
+        sensitive = evalPreview.sensitive;
+      } else if (
+        this.#capture &&
+        summary.appName === this.#capture.appName &&
+        summary.mode === this.#capture.mode
+      ) {
+        strictest = strictestPointChatPrivacyPolicy(
+          strictest,
+          active.effectivePolicy,
+        );
+        sensitive = sensitive || active.sensitive;
+      } else if (exclusions.length > 0) {
+        // Without full bundleId/appPath provenance for a server-replayed turn
+        // under active exclusions, fail closed on screenshot previews.
+        missingProvenanceWithRules = true;
+      }
+
+      const stripTextMeta = strictest === "block_all" || sensitive;
+      const stripScreenshot =
+        stripTextMeta ||
+        strictest === "no_screenshot" ||
+        missingProvenanceWithRules;
       if (!stripScreenshot && !stripTextMeta) return msg;
       return {
         ...msg,
@@ -861,6 +958,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
                 text: undefined,
                 surrounding: undefined,
                 isSecure: true,
+                ...(strictest ? { privacyExclusionPolicy: strictest } : {}),
               }
             : {}),
         },
@@ -892,7 +990,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
         screenshotByteLength: undefined,
         screenshotUnavailableReason: "secure_field",
       };
-      this.#scrubCachedScreenshots(true);
+      this.#scrubHistoricalPreviewsForCurrentPrivacy();
       return;
     }
 
@@ -920,38 +1018,58 @@ export class PointChatController implements Module, PointChatDesktopHost {
             ? "privacy_exclusion"
             : "secure_field",
       };
-      this.#scrubCachedScreenshots(sensitive);
+      this.#scrubHistoricalPreviewsForCurrentPrivacy();
     }
   }
 
-  #scrubCachedScreenshots(stripTextMeta: boolean): void {
+  #scrubHistoricalPreviewsForCurrentPrivacy(): void {
+    const exclusions = this.#readSettings().privacyExclusions;
     for (let i = 0; i < this.#localCapturePreviews.length; i += 1) {
       const entry = this.#localCapturePreviews[i]!;
-      this.#localCapturePreviews[i] = {
-        ...entry,
-        ...(stripTextMeta ? { label: POINT_CHAT_BLOCKED_LABEL } : {}),
-        screenshotDataUrl: undefined,
-      };
+      const evalEntry =
+        entry.identities && entry.identities.length > 0
+          ? this.#evaluateIdentitiesPrivacy(
+              entry.identities,
+              entry.identitiesComplete !== false,
+            )
+          : {
+              effectivePolicy: matchCustomPrivacyExclusion(
+                { appName: entry.appName },
+                exclusions,
+              ),
+              sensitive: isSecureFieldIndicator({ appName: entry.appName }),
+            };
+      const stripTextMeta =
+        evalEntry.effectivePolicy === "block_all" || evalEntry.sensitive;
+      const stripShot =
+        stripTextMeta ||
+        evalEntry.effectivePolicy === "no_screenshot" ||
+        (!entry.identities && exclusions.length > 0);
+      if (stripShot || stripTextMeta) {
+        this.#localCapturePreviews[i] = {
+          ...entry,
+          ...(stripTextMeta
+            ? {
+                label:
+                  evalEntry.effectivePolicy === "block_all"
+                    ? POINT_CHAT_BLOCKED_LABEL
+                    : POINT_CHAT_SECURE_LABEL,
+              }
+            : {}),
+          screenshotDataUrl: undefined,
+        };
+      }
     }
     this.#messages = this.#sanitizeTurnMessagesForCurrentPrivacy(
       this.#messages,
     );
   }
 
-  async #verifyDesktopCropSafety(params: {
+  async #verifyRegionCaptureSafety(params: {
     readonly bounds: PointChatBounds;
     readonly mode: PointChatCaptureMode;
     readonly rulesVersionAtStart: number;
-  }): Promise<
-    | { readonly safe: true; readonly fingerprint: string }
-    | {
-        readonly safe: false;
-        readonly reason:
-          | "secure_field"
-          | "privacy_exclusion"
-          | "capture_failed";
-      }
-  > {
+  }): Promise<ch.RegionCaptureVerificationResult> {
     const exclusions = this.#readSettings().privacyExclusions;
     const exclusionsCorrupted = Boolean(
       this.#ctx?.config.pointChatPrivacyExclusionsCorrupted?.(),
@@ -981,15 +1099,22 @@ export class PointChatController implements Module, PointChatDesktopHost {
       return { safe: false, reason: "privacy_exclusion" };
     }
     // Fail-Closed unconditionally whenever complete same-frame visible-window
-    // coverage cannot be proven (even when user has zero custom exclusions,
-    // because built-in password managers and private windows are always protected).
-    if (probe.unverified || probe.snapshotFingerprint === null) {
+    // coverage cannot be proven or no approved window targets exist.
+    if (
+      probe.unverified ||
+      probe.snapshotFingerprint === null ||
+      probe.approvedWindows.length === 0
+    ) {
       return {
         safe: false,
         reason: exclusions.length > 0 ? "privacy_exclusion" : "capture_failed",
       };
     }
-    return { safe: true, fingerprint: probe.snapshotFingerprint };
+    return {
+      safe: true,
+      approvedWindows: probe.approvedWindows,
+      intersectingIdentities: probe.intersectingIdentities,
+    };
   }
 
   #readSettings(): PointChatSettings {
@@ -1080,14 +1205,13 @@ export class PointChatController implements Module, PointChatDesktopHost {
       this.#updateHoverAcrossOverlays(null);
       return null;
     }
+    const iconDataUrl = await this.#iconCache.getIconDataUrl(hit.appPath);
+    if (!this.#isPickingGen(gen)) return null;
+    // Read latest privacy exclusions AFTER awaiting the icon so hot-added
+    // block_all rules take effect immediately on the hover payload.
     const exclusions = this.#readSettings().privacyExclusions;
     const identity = ch.buildHoverIdentityRecord(hit, exclusions);
-    const payload = ch.buildHoverPayload(
-      hit,
-      await this.#iconCache.getIconDataUrl(hit.appPath),
-      exclusions,
-    );
-    if (!this.#isPickingGen(gen)) return null;
+    const payload = ch.buildHoverPayload(hit, iconDataUrl, exclusions);
     this.#rememberHover(payload, identity);
     this.#updateHoverAcrossOverlays(payload);
     return payload;
@@ -1106,14 +1230,11 @@ export class PointChatController implements Module, PointChatDesktopHost {
       input.delta,
     );
     if (!this.#isPickingGen(gen) || !hit?.found) return null;
+    const iconDataUrl = await this.#iconCache.getIconDataUrl(hit.appPath);
+    if (!this.#isPickingGen(gen)) return null;
     const exclusions = this.#readSettings().privacyExclusions;
     const identity = ch.buildHoverIdentityRecord(hit, exclusions);
-    const payload = ch.buildHoverPayload(
-      hit,
-      await this.#iconCache.getIconDataUrl(hit.appPath),
-      exclusions,
-    );
-    if (!this.#isPickingGen(gen)) return null;
+    const payload = ch.buildHoverPayload(hit, iconDataUrl, exclusions);
     this.#rememberHover(payload, identity);
     this.#updateHoverAcrossOverlays(payload);
     return payload;
@@ -1168,6 +1289,14 @@ export class PointChatController implements Module, PointChatDesktopHost {
           ok: false,
           error: "Target window moved or closed. Please point again.",
         };
+      }
+
+      const appIconDataUrl =
+        (await this.#iconCache.getIconDataUrl(
+          inspected?.appPath ?? matchedHoverIdentity?.appPath,
+        )) ?? matchedHover?.appIconDataUrl;
+      if (gen !== this.#sessionGen || this.#stopping) {
+        return { ok: false, error: "Session cancelled." };
       }
 
       const exclusions = this.#readSettings().privacyExclusions;
@@ -1229,12 +1358,6 @@ export class PointChatController implements Module, PointChatDesktopHost {
         isSecure: resolved.sanitized.isSecure,
         exclusionPolicy: resolved.sanitized.privacyExclusionPolicy ?? null,
       };
-      const appIconDataUrl =
-        (await this.#iconCache.getIconDataUrl(captureIdentity.appPath)) ??
-        matchedHover?.appIconDataUrl;
-      if (gen !== this.#sessionGen || this.#stopping) {
-        return { ok: false, error: "Session cancelled." };
-      }
 
       return await this.#finalizeCommit({
         gen,
@@ -1278,13 +1401,27 @@ export class PointChatController implements Module, PointChatDesktopHost {
         return { ok: false, error: "Session cancelled." };
       }
       const hint = probe.primaryHit;
+      const appIconDataUrl = await this.#iconCache.getIconDataUrl(
+        hint?.appPath,
+      );
+      if (gen !== this.#sessionGen || this.#stopping) {
+        return { ok: false, error: "Session cancelled." };
+      }
+      const latestExclusions = this.#readSettings().privacyExclusions;
+      const latestEval = this.#evaluateIdentitiesPrivacy(
+        probe.intersectingIdentities,
+        !probe.unverified,
+        "region",
+        probe.strictestPolicy,
+        probe.anySecure,
+      );
       const sanitized = ch.sanitizeRegionCaptureHint(
         hint,
         input.bounds,
-        exclusions,
+        latestExclusions,
         {
-          anySecure: probe.anySecure,
-          strictestPolicy: probe.strictestPolicy,
+          anySecure: latestEval.sensitive,
+          strictestPolicy: latestEval.effectivePolicy,
         },
       );
       const captureIdentities: readonly HoverIdentityRecord[] =
@@ -1306,12 +1443,6 @@ export class PointChatController implements Module, PointChatDesktopHost {
                 exclusionPolicy: sanitized.privacyExclusionPolicy ?? null,
               },
             ];
-      const appIconDataUrl = await this.#iconCache.getIconDataUrl(
-        hint?.appPath,
-      );
-      if (gen !== this.#sessionGen || this.#stopping) {
-        return { ok: false, error: "Session cancelled." };
-      }
 
       let suppressScreenshotReason:
         | PointChatTargetCapture["screenshotUnavailableReason"]
@@ -1328,7 +1459,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
         suppressScreenshotReason = "privacy_exclusion";
       } else if (probe.unverified || probe.snapshotFingerprint === null) {
         suppressScreenshotReason =
-          exclusions.length > 0 ? "privacy_exclusion" : "capture_failed";
+          latestExclusions.length > 0 ? "privacy_exclusion" : "capture_failed";
       }
 
       return await this.#finalizeCommit({
@@ -1379,43 +1510,46 @@ export class PointChatController implements Module, PointChatDesktopHost {
     const perms = this.#probePermissions();
     const rulesDriftedBeforeShot =
       this.#privacyRulesVersion !== rulesVersionAtStart;
-    const { screenshot: rawScreenshot, unavailableReason: rawReason } =
-      rulesDriftedBeforeShot
-        ? {
-            screenshot: null,
-            unavailableReason: "privacy_exclusion" as const,
-          }
-        : await ch.captureCommitScreenshot({
-            platform: this.#platform,
-            bounds: input.bounds,
-            mode: input.mode,
-            isSecure: input.sanitized.isSecure,
-            ...(input.sanitized.privacyExclusionPolicy
-              ? {
-                  privacyExclusionPolicy:
-                    input.sanitized.privacyExclusionPolicy,
-                }
-              : {}),
-            suppressReason: input.suppressScreenshotReason,
-            includeScreenshot: this.#includeScreenshot,
-            isTextOnly: this.#selectedAgent()?.supportsVision === false,
-            perms,
-            hideDelayMs: this.#captureHideDelayMs,
-            targetOverlay,
-            deps: this.#options.screenCropDeps,
-            nativeWindowTarget: ch.buildNativeWindowCaptureTarget({
-              captureWindow: this.#nativeBridge?.captureWindow,
-              windowId: input.windowId,
-              pid: input.pid,
+    const {
+      screenshot: rawScreenshot,
+      unavailableReason: rawReason,
+      capturedIdentities,
+    } = rulesDriftedBeforeShot
+      ? {
+          screenshot: null,
+          unavailableReason: "privacy_exclusion" as const,
+          capturedIdentities: undefined,
+        }
+      : await ch.captureCommitScreenshot({
+          platform: this.#platform,
+          bounds: input.bounds,
+          mode: input.mode,
+          isSecure: input.sanitized.isSecure,
+          ...(input.sanitized.privacyExclusionPolicy
+            ? {
+                privacyExclusionPolicy: input.sanitized.privacyExclusionPolicy,
+              }
+            : {}),
+          suppressReason: input.suppressScreenshotReason,
+          includeScreenshot: this.#includeScreenshot,
+          isTextOnly: this.#selectedAgent()?.supportsVision === false,
+          perms,
+          hideDelayMs: this.#captureHideDelayMs,
+          targetOverlay,
+          nativeWindowTarget: ch.buildNativeWindowCaptureTarget({
+            captureWindow: this.#nativeBridge?.captureWindow,
+            captureApprovedRegion: this.#nativeBridge?.captureApprovedRegion,
+            windowId: input.windowId,
+            pid: input.pid,
+          }),
+          verifyRegionTargets: () =>
+            this.#verifyRegionCaptureSafety({
+              bounds: input.bounds,
+              mode: input.mode,
+              rulesVersionAtStart,
             }),
-            verifyDesktopFallback: () =>
-              this.#verifyDesktopCropSafety({
-                bounds: input.bounds,
-                mode: input.mode,
-                rulesVersionAtStart,
-              }),
-            isAborted: () => this.#stopping || input.gen !== this.#sessionGen,
-          });
+          isAborted: () => this.#stopping || input.gen !== this.#sessionGen,
+        });
 
     if (this.#stopping || input.gen !== this.#sessionGen) {
       return { ok: false, error: "Session cancelled." };
@@ -1435,7 +1569,12 @@ export class PointChatController implements Module, PointChatDesktopHost {
 
     this.#pendingScreenshot = screenshot;
     this.#pendingTurnCapture = true;
-    this.#captureIdentities = input.captureIdentities;
+    this.#captureIdentities = capturedIdentities
+      ? this.#mergeCaptureIdentities(
+          input.captureIdentities,
+          capturedIdentities,
+        )
+      : input.captureIdentities;
     this.#captureIdentitiesComplete = input.captureIdentitiesComplete;
     this.#captureWindowMeta =
       input.windowId !== undefined || input.pid !== undefined
@@ -1602,6 +1741,14 @@ export class PointChatController implements Module, PointChatDesktopHost {
 
   #persistCardSizeNow(clamped: PointChatCardSize): void {
     if (this.#stopping) return;
+    if (
+      clamped.width < POINT_CHAT_CARD_EXPANDED_MIN_WIDTH ||
+      clamped.height < POINT_CHAT_CARD_EXPANDED_MIN_HEIGHT
+    ) {
+      // Never overwrite or wipe a legitimate user cardSize preference when a
+      // tiny workArea temporarily clamps the window below Stage 2 minimums.
+      return;
+    }
     const latest = this.#readSettings();
     if (!latest.rememberWindowSize) return;
     if (
@@ -1896,9 +2043,42 @@ export class PointChatController implements Module, PointChatDesktopHost {
       };
     }
 
+    const rulesVersionAtLocalAction = this.#privacyRulesVersion;
+    const identitiesAtLocalAction = [...this.#captureIdentities];
+    const identitiesCompleteAtLocalAction = this.#captureIdentitiesComplete;
+    const captureModeAtLocalAction = capture.mode;
+    const assertLocalPrivacyStillAllowed = ():
+      | { readonly allow: true }
+      | { readonly allow: false; readonly message: string } => {
+      if (this.#privacyRulesVersion !== rulesVersionAtLocalAction) {
+        this.#reevaluateActiveCapturePrivacy();
+        const latest = this.#evaluateIdentitiesPrivacy(
+          identitiesAtLocalAction,
+          identitiesCompleteAtLocalAction,
+          captureModeAtLocalAction,
+        );
+        if (latest.effectivePolicy === "block_all" || latest.sensitive) {
+          return {
+            allow: false,
+            message:
+              "Protected content is blocked by local privacy guardrails.",
+          };
+        }
+      }
+      return { allow: true };
+    };
+
     if (input.kind === "local_copy") {
       const sanitizedText = (capture.selectedText || capture.text || "").trim();
       if (sanitizedText) {
+        const check = assertLocalPrivacyStillAllowed();
+        if (!check.allow) {
+          return {
+            ok: false,
+            errorCode: "PRIVACY_BLOCKED",
+            error: check.message,
+          };
+        }
         try {
           await this.#writeClipboardText(sanitizedText);
           return { ok: true, copiedKind: "text" };
@@ -1914,6 +2094,23 @@ export class PointChatController implements Module, PointChatDesktopHost {
         this.#pendingScreenshot &&
         capture.privacyExclusionPolicy !== "no_screenshot"
       ) {
+        const latest = this.#evaluateIdentitiesPrivacy(
+          identitiesAtLocalAction,
+          identitiesCompleteAtLocalAction,
+          captureModeAtLocalAction,
+        );
+        if (
+          latest.effectivePolicy === "block_all" ||
+          latest.effectivePolicy === "no_screenshot" ||
+          latest.sensitive
+        ) {
+          this.#reevaluateActiveCapturePrivacy();
+          return {
+            ok: false,
+            errorCode: "PRIVACY_BLOCKED",
+            error: "Protected content is blocked by local privacy guardrails.",
+          };
+        }
         try {
           await this.#writeClipboardImage(
             this.#pendingScreenshot.bytes,
@@ -1937,7 +2134,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
 
     // Zero-token local_note: serialize against double-click and cross-session
     // races with a monotonic request lock token, reuse QuickNoteModule / Pocket
-    // Notes endpoint, and never fake success.
+    // Notes endpoint, and gate every queued GET/PUT/409 retry on live privacy.
     if (this.#localNoteLockToken !== null) {
       return {
         ok: false,
@@ -1956,24 +2153,51 @@ export class PointChatController implements Module, PointChatDesktopHost {
 
     const lockToken = ++this.#localNoteSeq;
     this.#localNoteLockToken = lockToken;
+    let abortedByPrivacy = false;
+    const beforeNoteWrite = ():
+      | { readonly allow: true }
+      | {
+          readonly allow: false;
+          readonly message: string;
+          readonly error: string;
+        } => {
+      const verdict = assertLocalPrivacyStillAllowed();
+      if (!verdict.allow) {
+        abortedByPrivacy = true;
+        return {
+          allow: false,
+          message: verdict.message,
+          error: verdict.message,
+        };
+      }
+      return { allow: true };
+    };
     try {
       try {
         const quickNote = this.#ctx?.get<
           Module & {
             savePocketNote?: (
               text: string,
+              options?: {
+                readonly beforeWrite?: () =>
+                  | { readonly allow: true }
+                  | { readonly allow: false; readonly message?: string };
+              },
             ) => Promise<{ readonly ok: boolean; readonly message?: string }>;
           }
         >("QuickNote");
         if (typeof quickNote?.savePocketNote === "function") {
-          const res = await quickNote.savePocketNote(noteBody);
-          return res.ok
-            ? { ok: true }
-            : {
-                ok: false,
-                errorCode: "NOTE_SAVE_FAILED",
-                error: res.message || "Could not save Pocket Note.",
-              };
+          const res = await quickNote.savePocketNote(noteBody, {
+            beforeWrite: beforeNoteWrite,
+          });
+          if (res.ok) return { ok: true };
+          return {
+            ok: false,
+            errorCode: abortedByPrivacy
+              ? "PRIVACY_BLOCKED"
+              : "NOTE_SAVE_FAILED",
+            error: res.message || "Could not save Pocket Note.",
+          };
         }
       } catch {
         // QuickNote module may be absent in isolated tests; fall through to service.
@@ -1986,11 +2210,17 @@ export class PointChatController implements Module, PointChatDesktopHost {
           error: "Pocket Notes are unavailable.",
         };
       }
-      const saved = await this.#service.appendPocketNote(noteBody);
+      const saved = await this.#service.appendPocketNote(
+        noteBody,
+        beforeNoteWrite,
+      );
       if (!saved.ok) {
         return {
           ok: false,
-          errorCode: "NOTE_SAVE_FAILED",
+          errorCode:
+            abortedByPrivacy || saved.code === "PRIVACY_BLOCKED"
+              ? "PRIVACY_BLOCKED"
+              : "NOTE_SAVE_FAILED",
           error: saved.error,
         };
       }
@@ -2068,6 +2298,8 @@ export class PointChatController implements Module, PointChatDesktopHost {
     prompt: string,
     screenshotPreviewUrl?: string,
     messageId?: string,
+    identities?: readonly HoverIdentityRecord[],
+    identitiesComplete?: boolean,
   ): void {
     if (!capture) return;
     this.#localCapturePreviews.push(
@@ -2076,6 +2308,8 @@ export class PointChatController implements Module, PointChatDesktopHost {
         prompt,
         screenshotPreviewUrl,
         messageId,
+        ...(identities ? { identities } : {}),
+        ...(identitiesComplete !== undefined ? { identitiesComplete } : {}),
       }),
     );
   }
@@ -2152,14 +2386,14 @@ export class PointChatController implements Module, PointChatDesktopHost {
         ...(this.#opacitySupported
           ? { cardRestoreOpacity: restoreOpacity }
           : {}),
-        deps: this.#options.screenCropDeps,
         nativeWindowTarget: ch.buildNativeWindowCaptureTarget({
           captureWindow: this.#nativeBridge?.captureWindow,
+          captureApprovedRegion: this.#nativeBridge?.captureApprovedRegion,
           windowId: this.#captureWindowMeta?.windowId,
           pid: this.#captureWindowMeta?.pid,
         }),
-        verifyDesktopFallback: () =>
-          this.#verifyDesktopCropSafety({
+        verifyRegionTargets: () =>
+          this.#verifyRegionCaptureSafety({
             bounds: capture.bounds,
             mode: capture.mode,
             rulesVersionAtStart,
@@ -2200,6 +2434,21 @@ export class PointChatController implements Module, PointChatDesktopHost {
         screenshotUnavailableReason: "permission_denied",
       };
       return;
+    }
+    if (outcome.capturedIdentities && outcome.capturedIdentities.length > 0) {
+      this.#captureIdentities = this.#mergeCaptureIdentities(
+        this.#captureIdentities,
+        outcome.capturedIdentities,
+      );
+      this.#reevaluateActiveCapturePrivacy();
+      const postPolicy = this.#capture?.privacyExclusionPolicy;
+      if (
+        this.#capture?.isSecure ||
+        postPolicy === "block_all" ||
+        postPolicy === "no_screenshot"
+      ) {
+        return;
+      }
     }
     const shot = outcome.shot;
     this.#pendingScreenshot = shot ?? this.#pendingScreenshot;
@@ -2243,7 +2492,9 @@ export class PointChatController implements Module, PointChatDesktopHost {
       this.#agents,
       effectiveActorId,
     );
-    if (explicitTargetId && this.#agents.length > 0 && !selected) {
+    // Any explicit targetAgentActorId MUST exist in the current Agent catalog
+    // regardless of Air-Gap mode (never pass unknown IDs or fall back).
+    if (explicitTargetId && !selected) {
       const msg =
         "The target Agent configured for this action is no longer available.";
       this.#error = { code: "AGENT_UNAVAILABLE", message: msg };
@@ -2293,6 +2544,20 @@ export class PointChatController implements Module, PointChatDesktopHost {
 
     const gen = this.#sessionGen;
     const submitSeq = ++this.#submitSeq;
+    const prev = {
+      stage: this.#stage,
+      messages: this.#messages,
+      pendingTurnCapture: this.#pendingTurnCapture,
+      pendingRunSinceMs: this.#pendingRunSinceMs,
+      pendingRunMinAgentMsgs: this.#pendingRunMinAgentMsgs,
+      selectedAgentActorId: this.#selectedAgentActorId,
+      includeScreenshot: this.#includeScreenshot,
+      sideChatId: this.#sideChatId,
+      parentRoomId: this.#parentRoomId,
+      sideChatAgentActorId: this.#sideChatAgentActorId,
+      sideChatReasoningEffort: this.#sideChatReasoningEffort,
+      localCapturePreviews: [...this.#localCapturePreviews],
+    };
 
     if (explicitTargetId) {
       this.#selectedAgentActorId = effectiveActorId;
@@ -2308,11 +2573,17 @@ export class PointChatController implements Module, PointChatDesktopHost {
       submitSeq !== this.#submitSeq;
 
     try {
-      if (willSwitchAgent || willSwitchEffort) {
-        this.#unbindActiveSideChat(false);
+      const switchingExistingSideChat =
+        Boolean(prev.sideChatId) && (willSwitchAgent || willSwitchEffort);
+      if (switchingExistingSideChat) {
+        // Pause watching the previous Side Chat during creation, but preserve
+        // prev.sideChatId & prev.messages intact until the new session succeeds.
+        this.#stopWatching();
       }
 
       const captureSnapshot = this.#capture;
+      const captureIdentitiesSnapshot = [...this.#captureIdentities];
+      const captureIdentitiesCompleteSnapshot = this.#captureIdentitiesComplete;
       const { attachment, screenshotPreviewUrl, envelope } =
         ch.prepareSubmitPayload({
           capture: captureSnapshot,
@@ -2322,13 +2593,6 @@ export class PointChatController implements Module, PointChatDesktopHost {
           pendingScreenshot: this.#pendingScreenshot,
         });
 
-      const prev = {
-        stage: this.#stage,
-        messages: this.#messages,
-        pendingTurnCapture: this.#pendingTurnCapture,
-        pendingRunSinceMs: this.#pendingRunSinceMs,
-        pendingRunMinAgentMsgs: this.#pendingRunMinAgentMsgs,
-      };
       const wasComposer = prev.stage === "composer";
       if (wasComposer) {
         this.#stage = "chat";
@@ -2342,6 +2606,15 @@ export class PointChatController implements Module, PointChatDesktopHost {
         if (isStaleSubmit()) {
           return { ok: false, error: "Session cancelled." };
         }
+        this.#selectedAgentActorId = prev.selectedAgentActorId;
+        this.#includeScreenshot = prev.includeScreenshot;
+        this.#sideChatId = prev.sideChatId;
+        this.#parentRoomId = prev.parentRoomId;
+        this.#sideChatAgentActorId = prev.sideChatAgentActorId;
+        this.#sideChatReasoningEffort = prev.sideChatReasoningEffort;
+        this.#localCapturePreviews.length = 0;
+        this.#localCapturePreviews.push(...prev.localCapturePreviews);
+        this.#scrubHistoricalPreviewsForCurrentPrivacy();
         this.#messages = this.#sanitizeTurnMessagesForCurrentPrivacy(
           prev.messages,
         );
@@ -2361,6 +2634,8 @@ export class PointChatController implements Module, PointChatDesktopHost {
               POINT_CHAT_CARD_COMPACT_WIDTH,
             );
           });
+        } else if (switchingExistingSideChat && prev.sideChatId) {
+          this.#startWatching(prev.sideChatId, gen);
         }
         this.#error = { code, message };
         this.#pushCardState();
@@ -2388,8 +2663,14 @@ export class PointChatController implements Module, PointChatDesktopHost {
           return { allow: true };
         }
         this.#reevaluateActiveCapturePrivacy();
-        const latestPolicy = this.#capture?.privacyExclusionPolicy;
-        const latestSecure = this.#capture?.isSecure === true;
+        const latestEval = this.#evaluateIdentitiesPrivacy(
+          captureIdentitiesSnapshot,
+          captureIdentitiesCompleteSnapshot,
+          captureSnapshot?.mode,
+        );
+        const latestPolicy = latestEval.effectivePolicy;
+        const latestSecure =
+          latestEval.sensitive || this.#capture?.isSecure === true;
         if (latestPolicy === "block_all") {
           return {
             allow: false,
@@ -2415,26 +2696,28 @@ export class PointChatController implements Module, PointChatDesktopHost {
 
       this.#error = null;
       this.#pendingRunSinceMs = this.#now();
-      this.#pendingRunMinAgentMsgs = prev.messages.filter(
-        (m) => m.role === "agent",
-      ).length;
+      this.#pendingRunMinAgentMsgs = switchingExistingSideChat
+        ? 0
+        : prev.messages.filter((m) => m.role === "agent").length;
       this.#activeRun = ch.createPendingSubmitRun();
-      this.#messages = this.#sanitizeTurnMessagesForCurrentPrivacy([
-        ...this.#messages,
-        buildOptimisticTurnMessage({
-          id: `local-${this.#uuid()}`,
-          createdAt: new Date(this.#now()).toISOString(),
-          prompt,
-          capture: captureSnapshot,
-          includeCaptureSummary: this.#pendingTurnCapture,
-          ...(screenshotPreviewUrl
-            ? { screenshotDataUrl: screenshotPreviewUrl }
-            : {}),
-        }),
-      ]);
+      const optimisticMsg = buildOptimisticTurnMessage({
+        id: `local-${this.#uuid()}`,
+        createdAt: new Date(this.#now()).toISOString(),
+        prompt,
+        capture: captureSnapshot,
+        includeCaptureSummary: willIncludeCapture,
+        ...(screenshotPreviewUrl
+          ? { screenshotDataUrl: screenshotPreviewUrl }
+          : {}),
+      });
+      this.#messages = this.#sanitizeTurnMessagesForCurrentPrivacy(
+        switchingExistingSideChat
+          ? [optimisticMsg]
+          : [...this.#messages, optimisticMsg],
+      );
       this.#pushCardState();
 
-      if (!this.#sideChatId) {
+      if (willStartNewSideChat) {
         if (!envelope) {
           return rollbackSubmit(
             "NO_CAPTURE",
@@ -2464,30 +2747,36 @@ export class PointChatController implements Module, PointChatDesktopHost {
             res.error ?? "Failed to send message.",
           );
         }
+        if (switchingExistingSideChat) {
+          this.#localCapturePreviews.length = 0;
+        }
         this.#sideChatId = res.sideChatId;
         this.#parentRoomId = res.parentRoomId ?? null;
         this.#sideChatAgentActorId =
           res.resolvedActorId ?? selected?.actorId ?? canonicalSelectedId;
         this.#sideChatReasoningEffort = effectiveReasoningEffort;
         this.#pendingTurnCapture = false;
-        this.#pendingScreenshot = null;
         this.#recordLocalPreview(
           captureSnapshot,
           prompt,
           screenshotPreviewUrl,
           res.messageId,
+          captureIdentitiesSnapshot,
+          captureIdentitiesCompleteSnapshot,
         );
         if (this.#privacyRulesVersion !== rulesVersionAtSubmit) {
           this.#reevaluateActiveCapturePrivacy();
+          this.#scrubHistoricalPreviewsForCurrentPrivacy();
         }
         this.#startWatching(res.sideChatId, gen);
         this.#pushCardState();
         return { ok: true };
       }
 
+      const followUpActorId = this.#sideChatAgentActorId ?? effectiveActorId;
       const followUp = await this.#service.sendFollowUpTurn({
-        sideChatId: this.#sideChatId,
-        actorId: this.#selectedAgentActorId,
+        sideChatId: this.#sideChatId!,
+        actorId: followUpActorId,
         prompt,
         beforeStep: checkPrivacyBeforeStep,
         ...(prev.pendingTurnCapture && envelope ? { envelope } : {}),
@@ -2503,19 +2792,21 @@ export class PointChatController implements Module, PointChatDesktopHost {
         );
       }
       if (prev.pendingTurnCapture) {
-        this.#pendingScreenshot = null;
         this.#recordLocalPreview(
           captureSnapshot,
           prompt,
           screenshotPreviewUrl,
           followUp.messageId,
+          captureIdentitiesSnapshot,
+          captureIdentitiesCompleteSnapshot,
         );
       }
       this.#pendingTurnCapture = false;
       if (this.#privacyRulesVersion !== rulesVersionAtSubmit) {
         this.#reevaluateActiveCapturePrivacy();
+        this.#scrubHistoricalPreviewsForCurrentPrivacy();
       }
-      this.#startWatching(this.#sideChatId, gen);
+      this.#startWatching(this.#sideChatId!, gen);
       this.#pushCardState();
       return { ok: true };
     } finally {

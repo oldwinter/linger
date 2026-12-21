@@ -75,6 +75,19 @@ export interface NativeWindowCaptureInput {
   readonly jpegQuality?: number;
 }
 
+export interface NativeApprovedWindowRef {
+  readonly windowId: number;
+  readonly pid: number;
+}
+
+export interface NativeRegionCaptureInput {
+  readonly approvedWindows: readonly NativeApprovedWindowRef[];
+  readonly cropBounds: NativePointRect;
+  readonly maxEdge?: number;
+  readonly maxPngBytes?: number;
+  readonly jpegQuality?: number;
+}
+
 export interface NativeWindowCaptureResult {
   readonly bytes: Buffer;
   readonly byteLength: number;
@@ -338,6 +351,46 @@ export function parseWindowCaptureResult(
   };
 }
 
+function parseStrictPositiveRect(
+  raw: unknown,
+  convert?: (rect: NativePointRect) => NativePointRect,
+): NativePointRect | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  const x = readOptionalFiniteNumber(rec.x);
+  const y = readOptionalFiniteNumber(rec.y);
+  const width = readOptionalFiniteNumber(rec.width);
+  const height = readOptionalFiniteNumber(rec.height);
+  if (
+    x === undefined ||
+    y === undefined ||
+    width === undefined ||
+    height === undefined ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return null;
+  }
+  const base: NativePointRect = { x, y, width, height };
+  if (!convert) return base;
+  const mapped = convert(base);
+  if (
+    typeof mapped.x !== "number" ||
+    !Number.isFinite(mapped.x) ||
+    typeof mapped.y !== "number" ||
+    !Number.isFinite(mapped.y) ||
+    typeof mapped.width !== "number" ||
+    !Number.isFinite(mapped.width) ||
+    typeof mapped.height !== "number" ||
+    !Number.isFinite(mapped.height) ||
+    mapped.width <= 0 ||
+    mapped.height <= 0
+  ) {
+    return null;
+  }
+  return mapped;
+}
+
 export function parseVisibleWindowsResult(
   raw: Record<string, unknown>,
   physicalToDipRect?: (rect: NativePointRect) => NativePointRect,
@@ -353,8 +406,8 @@ export function parseVisibleWindowsResult(
       continue;
     }
     const rec = item as Record<string, unknown>;
-    const bounds = parseRect(rec.bounds, physicalToDipRect);
-    if (bounds.width <= 0 || bounds.height <= 0) {
+    const bounds = parseStrictPositiveRect(rec.bounds, physicalToDipRect);
+    if (!bounds) {
       complete = false;
       continue;
     }
