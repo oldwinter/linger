@@ -1,0 +1,29 @@
+{
+  "cuaHumanTakeover": {
+    "bannerAriaLabel": "电脑操作自动暂停状态",
+    "bannerCountdownCopy": "你正在操作电脑，助手已暂停 · 停手 {delay} 秒后自动继续（剩余 {remaining}s）",
+    "bannerInputKeyboard": "检测到键盘操作",
+    "bannerInputPointer": "检测到鼠标移动",
+    "bannerInputScroll": "检测到页面滚动",
+    "bannerKeepControlAction": "保持接管",
+    "bannerManualCopy": "你正在操作电脑，助手已暂停 · 准备好后可手动继续",
+    "bannerProgressAria": "自动恢复倒计时",
+    "bannerResumeNowAction": "立即继续",
+    "bannerResumingCopy": "正在重新查看界面并继续…",
+    "bannerStopControlAction": "停止操作",
+    "controlError": "暂时无法切换状态，请稍后重试。",
+    "delay2s": "2 秒",
+    "delay3sDefault": "3 秒（默认）",
+    "delay5s": "5 秒",
+    "delay10s": "10 秒",
+    "delayLabel": "停手后自动恢复",
+    "delayManualOnly": "仅手动恢复",
+    "delayManualHint": "暂停后不会自动继续，需要你点击「立即继续」才交还给助手。",
+    "delayAutoHint": "暂停期间你继续动鼠标或键盘时，倒计时会自动重新计算；恢复前会先重新查看当前界面。",
+    "privacyNote": "仅感知你正在移动鼠标或按键，不记录任何输入内容，全程本机处理。",
+    "saveError": "暂时无法更新设置，请稍后重试。",
+    "sectionTitle": "人类介入与自动暂停",
+    "toggleDescription": "当助手正在操作电脑时，只要你移动鼠标或按下键盘，立即自动暂停，不与你抢光标。",
+    "toggleLabel": "动鼠键自动暂停电脑操作"
+  }
+}

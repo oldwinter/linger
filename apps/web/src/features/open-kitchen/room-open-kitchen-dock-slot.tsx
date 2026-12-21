@@ -1,3 +1,5 @@
+import { lazy, Suspense } from "react";
+
 import { isRunWorking } from "@/features/teamhub/run-status";
 import type { TeamHubRunStatus } from "@/features/teamhub/teamhub-types";
 
@@ -6,6 +8,12 @@ import {
   useOpenKitchenSnapshot,
 } from "./open-kitchen-store";
 import { OpenKitchenInlineViewport } from "./open-kitchen-viewport";
+
+const LazyCuaHumanTakeoverBanner = lazy(async () => ({
+  default: (
+    await import("@/features/rooms/chat/cua-takeover-lingerx/cua-human-takeover-banner")
+  ).CuaHumanTakeoverBanner,
+}));
 
 export interface RoomOpenKitchenDockEntry {
   readonly agent: { readonly display_name?: string; readonly id: string };
@@ -61,8 +69,9 @@ export function RoomOpenKitchenDockSlot({
     roomId,
     runRef: activeRun?.runId,
   });
+  const humanTakeoverPaused = Boolean(snapshot?.humanTakeover?.paused);
 
-  if (!session) return null;
+  if (!session && !humanTakeoverPaused) return null;
 
   const handleEmergencyStop =
     activeRun?.runId && cancelRoomRun
@@ -75,7 +84,7 @@ export function RoomOpenKitchenDockSlot({
       : undefined;
 
   const targetAgentEntry =
-    (session.agentId
+    (session?.agentId
       ? entries.find((entry) => entry.agent.id === session.agentId)
       : undefined) ?? activeRun;
   const targetAgent =
@@ -94,14 +103,21 @@ export function RoomOpenKitchenDockSlot({
       className="@container relative room-readable pb-1"
       data-testid={standalone ? "agent-streaming-status-dock" : undefined}
     >
-      <OpenKitchenInlineViewport
-        agentId={activeRun?.agent.id}
-        onEmergencyStop={handleEmergencyStop}
-        onSendHandoffNote={handleSendHandoffNote}
-        roomId={roomId}
-        runRef={activeRun?.runId}
-        variant="dock"
-      />
+      {humanTakeoverPaused ? (
+        <Suspense fallback={null}>
+          <LazyCuaHumanTakeoverBanner />
+        </Suspense>
+      ) : null}
+      {session ? (
+        <OpenKitchenInlineViewport
+          agentId={activeRun?.agent.id}
+          onEmergencyStop={handleEmergencyStop}
+          onSendHandoffNote={handleSendHandoffNote}
+          roomId={roomId}
+          runRef={activeRun?.runId}
+          variant="dock"
+        />
+      ) : null}
     </div>
   );
 }

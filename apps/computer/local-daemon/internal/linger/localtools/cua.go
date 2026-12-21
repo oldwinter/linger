@@ -96,9 +96,11 @@ type cuaSession struct {
 	// and cancels the Operation immediately if the user clicks "Stop Sharing".
 	// windowShareShared is true when windowShare is the Manager-level singleton
 	// shared across concurrent CUA tasks (released via stopTask instead of close).
-	windowShare       *windowShareWatcher
-	windowShareShared bool
-	lastPauseRev      atomic.Uint64
+	windowShare          *windowShareWatcher
+	windowShareShared    bool
+	lastPauseRev         atomic.Uint64
+	lastHumanTakeoverRev atomic.Uint64
+	registeredSelfPID    int
 	// offscreen tracks window_ids last reported as hidden or minimized on macOS
 	// (excluding live open windows on another Space) so get_window_state can
 	// warn when reading a hidden ghost window.
@@ -341,6 +343,13 @@ func (m *Manager) openCuaWithCatalog(ctx context.Context, op *operation, needCat
 			sharedWatcher = watcher != nil
 		}
 		session = &cuaSession{op: op, client: client, label: "linger-" + rand.Text(), servicePID: servicePID, permitted: permitted, permittedAt: permittedAt, snapshots: newSnapshotRows(&m.cuaInputGeneration), windowShare: watcher, windowShareShared: sharedWatcher}
+		if m.humanTakeover != nil {
+			session.lastHumanTakeoverRev.Store(m.humanTakeover.Revision())
+			if servicePID > 0 {
+				m.humanTakeover.RegisterSelfPID(servicePID)
+				session.registeredSelfPID = servicePID
+			}
+		}
 		client.setObserve(session.snapshots.observe)
 	}
 	if err != nil {
@@ -555,7 +564,11 @@ const macInputResult = " With pid and window_id, the result includes the changed
 
 // cuaQuietEnvironment keeps the pinned driver offline: no telemetry and no
 // update check. Computer upgrades replace it with a reviewed release.
-var cuaQuietEnvironment = []string{"CUA_TELEMETRY_ENABLED=false", "CUA_DRIVER_RS_UPDATE_CHECK=0"}
+var cuaQuietEnvironment = []string{
+	"CUA_TELEMETRY_ENABLED=false",
+	"CUA_DRIVER_RS_UPDATE_CHECK=0",
+	"CUA_DRIVER_EVENT_SOURCE_USER_DATA=" + strconv.FormatInt(uiruntime.SelfInjectMagic, 10),
+}
 
 // cuaServiceEnvironment also stops the macOS service from waiting up to a
 // second after each action for a window to change. As in Codex, the Agent
@@ -638,7 +651,38 @@ func (c *cuaSession) permissions(ctx context.Context) (json.RawMessage, error) {
 	return c.client.request(ctx, "tools/call", map[string]any{"name": checkPermissionsTool, "arguments": arguments})
 }
 
+func (c *cuaSession) humanTakeover() *uiruntime.HumanTakeoverController {
+	if c == nil || c.op == nil || c.op.manager == nil {
+		return nil
+	}
+	return c.op.manager.humanTakeover
+}
+
 func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage) (output json.RawMessage, callErr error) {
+	if ht := c.humanTakeover(); ht != nil {
+		if ctx.Value(cuaInternalInput{}) != nil {
+			if ht.IsPaused() || ht.Revision() != c.lastHumanTakeoverRev.Load() {
+				c.invalidateSnapshotsAfterPause()
+				return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input during batch; observe again: %w", errNotSent)
+			}
+		} else {
+			releaseHT := ht.AcquireOperation()
+			defer releaseHT()
+			resumed, waitErr := ht.WaitIfPaused(ctx)
+			if waitErr != nil {
+				return nil, waitErr
+			}
+			rev := ht.Revision()
+			prevRev := c.lastHumanTakeoverRev.Swap(rev)
+			if resumed || rev != prevRev {
+				c.invalidateSnapshotsAfterPause()
+			}
+		}
+		if inputTools[name] {
+			endSelfInject := ht.BeginSelfInjection(uiruntime.DefaultSelfInjectTail)
+			defer endSelfInject()
+		}
+	}
 	if c.op != nil && c.op.pauseGate != nil {
 		if ctx.Value(cuaInternalInput{}) != nil {
 			// Inside a run_actions batch already holding desktopLane and
@@ -3846,6 +3890,10 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 			return errors.Join(mcpproxy.ErrCleanupUnconfirmed, finErr)
 		}
 		return nil
+	}
+	if ht := c.humanTakeover(); ht != nil && (ht.IsPaused() || ht.Revision() != c.lastHumanTakeoverRev.Load()) {
+		c.invalidateSnapshotsAfterPause()
+		return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input before batch; observe again: %w", errNotSent)
 	}
 	if c.op != nil && c.op.pauseGate != nil && (c.op.pauseGate.IsPaused() || c.op.pauseGate.Revision() != c.lastPauseRev.Load()) {
 		c.invalidateSnapshotsAfterPause()
@@ -7462,6 +7510,10 @@ func (c *cuaSession) close() error {
 	}
 	if c.op != nil && c.op.manager != nil {
 		c.op.manager.clearComputerUseOperation(c.op)
+		if c.registeredSelfPID > 0 && c.op.manager.humanTakeover != nil {
+			c.op.manager.humanTakeover.UnregisterSelfPID(c.registeredSelfPID)
+			c.registeredSelfPID = 0
+		}
 	}
 	c.releaseWindowShare()
 	if c.isPooled() {

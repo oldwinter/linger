@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 )
 
 const (
@@ -109,6 +111,70 @@ func (m *Manager) OpenKitchenHTTPHandler() http.Handler {
 			writeOpenKitchenOK(w, m.ListOpenKitchenProfileSites(r.Context()))
 			return
 
+		case path == "/human-takeover/state":
+			if r.Method != http.MethodGet {
+				writeOpenKitchenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+				return
+			}
+			if m.humanTakeover == nil {
+				writeOpenKitchenError(w, http.StatusServiceUnavailable, "HUMAN_TAKEOVER_UNAVAILABLE", "Human takeover controller is unavailable")
+				return
+			}
+			writeOpenKitchenOK(w, map[string]any{
+				"state": m.humanTakeover.Snapshot(),
+				"prefs": m.humanTakeover.Prefs(),
+			})
+			return
+
+		case path == "/human-takeover/prefs":
+			if r.Method != http.MethodPut && r.Method != http.MethodPost {
+				writeOpenKitchenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+				return
+			}
+			if m.humanTakeover == nil {
+				writeOpenKitchenError(w, http.StatusServiceUnavailable, "HUMAN_TAKEOVER_UNAVAILABLE", "Human takeover controller is unavailable")
+				return
+			}
+			var patch uiruntime.HumanTakeoverPrefsPatch
+			if !decodeOpenKitchenBody(w, r, &patch) {
+				return
+			}
+			if _, err := m.humanTakeover.UpdatePrefs(patch); err != nil {
+				writeOpenKitchenError(w, http.StatusBadRequest, "INVALID_PREFS", err.Error())
+				return
+			}
+			writeOpenKitchenOK(w, m.openKitchen.Snapshot(false, 0))
+			return
+
+		case path == "/human-takeover/control":
+			if r.Method != http.MethodPost {
+				writeOpenKitchenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+				return
+			}
+			if m.humanTakeover == nil {
+				writeOpenKitchenError(w, http.StatusServiceUnavailable, "HUMAN_TAKEOVER_UNAVAILABLE", "Human takeover controller is unavailable")
+				return
+			}
+			var req struct {
+				Action string `json:"action"`
+			}
+			if !decodeOpenKitchenBody(w, r, &req) {
+				return
+			}
+			switch req.Action {
+			case "resume_now":
+				m.humanTakeover.ResumeNow()
+			case "keep_control":
+				m.humanTakeover.KeepControl()
+			case "stop_control":
+				m.humanTakeover.StopControl()
+			default:
+				writeOpenKitchenError(w, http.StatusBadRequest, "INVALID_ACTION", "Unsupported human takeover action")
+				return
+			}
+			writeOpenKitchenOK(w, m.openKitchen.Snapshot(false, 0))
+			return
+
 		case strings.HasPrefix(path, "/sessions/"):
 			m.handleOpenKitchenSessionAction(w, r, strings.TrimPrefix(path, "/sessions/"))
 			return
@@ -134,6 +200,22 @@ func (m *Manager) handleOpenKitchenSessionAction(w http.ResponseWriter, r *http.
 	if !isValidOpenKitchenSessionID(sessionID) {
 		writeOpenKitchenError(w, http.StatusBadRequest, "bad_request", "Invalid session ID")
 		return
+	}
+	if sessionID == "cua:human-takeover" && m.humanTakeover != nil {
+		switch action {
+		case "takeover/resume":
+			m.humanTakeover.ResumeNow()
+			writeOpenKitchenOK(w, m.openKitchen.Snapshot(false, 0))
+			return
+		case "takeover/start":
+			m.humanTakeover.KeepControl()
+			writeOpenKitchenOK(w, m.openKitchen.Snapshot(false, 0))
+			return
+		case "stop":
+			m.humanTakeover.StopControl()
+			writeOpenKitchenOK(w, m.openKitchen.Snapshot(false, 0))
+			return
+		}
 	}
 
 	switch action {

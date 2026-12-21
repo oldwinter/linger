@@ -27,6 +27,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 )
 
 // Options contains locally resolved installation paths. No wire request can
@@ -180,6 +181,10 @@ type Manager struct {
 	// checkpoints, emergency stop, and isolated profile session management.
 	openKitchen        *openKitchenHub
 	openKitchenSitesMu sync.Mutex
+	// humanTakeover coordinates passive physical mouse/keyboard auto-pause and
+	// monotonic countdown auto-resume across desktop CUA and Open Kitchen.
+	humanTakeover      *uiruntime.HumanTakeoverController
+	humanTakeoverUnsub func()
 	// openCuaSession is a test seam; nil means openCua.
 	openCuaSession func(context.Context, *operation) (*cuaSession, []tool, error)
 	// verifyUserChromeFn is a test seam; nil means verifyUserChrome.
@@ -208,6 +213,16 @@ func New(options Options) (*Manager, error) {
 	}
 	m := &Manager{options: options, uiFeatures: features, operations: map[*operation]bool{}, browsers: map[string]*nativeBrowser{}, chromeProfiles: map[string]chan struct{}{}, noEverydayChrome: runtime.GOOS == "linux", credentialVault: options.CredentialVault}
 	m.openKitchen = newOpenKitchenHub(m)
+	prefsStore := uiruntime.NewHumanTakeoverPrefsStore(filepath.Join(options.StateDirectory, "computer-tools", "cua-human-takeover-prefs.json"))
+	m.humanTakeover = uiruntime.NewHumanTakeoverController(uiruntime.HumanTakeoverOptions{
+		Store:         prefsStore,
+		OnStopControl: m.handleHumanTakeoverStop,
+	})
+	m.humanTakeoverUnsub = m.humanTakeover.Subscribe(func(_ uiruntime.HumanTakeoverSnapshot) {
+		if m.openKitchen != nil {
+			m.openKitchen.NotifyHumanTakeoverChanged()
+		}
+	})
 	if options.CredentialVault != nil {
 		options.CredentialVault.SetSecureFormFiller(m.ExecuteSecureFormFill)
 	}
@@ -235,6 +250,26 @@ func New(options Options) (*Manager, error) {
 	}
 	m.takeover = bridge
 	return m, nil
+}
+
+// HumanTakeover returns the local physical-input auto-pause controller.
+func (m *Manager) HumanTakeover() *uiruntime.HumanTakeoverController {
+	if m == nil {
+		return nil
+	}
+	return m.humanTakeover
+}
+
+func (m *Manager) handleHumanTakeoverStop() {
+	if m == nil {
+		return
+	}
+	m.StopAllComputerUse()
+	if m.openKitchen != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		m.openKitchen.StopAllSessions(ctx)
+	}
 }
 
 // pauseGateEnabled reports whether this Manager enables mid-operation PiP pause
@@ -1306,6 +1341,13 @@ func (m *Manager) Close() error {
 		}
 	}
 	m.mu.Unlock()
+	if m.humanTakeoverUnsub != nil {
+		m.humanTakeoverUnsub()
+		m.humanTakeoverUnsub = nil
+	}
+	if m.humanTakeover != nil {
+		m.humanTakeover.Close()
+	}
 	if m.openKitchen != nil {
 		m.openKitchen.Close()
 	}

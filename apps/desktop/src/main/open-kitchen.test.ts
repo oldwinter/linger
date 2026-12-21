@@ -242,7 +242,95 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       handlers.get(IPC.openKitchenClearSiteSession)!("______.com"),
     ).toThrow();
 
+    // Human takeover prefs & control routing through openKitchenSendInput.
+    const prefsRes = (await handlers.get(IPC.openKitchenSendInput)!({
+      sessionId: "cua:human-takeover",
+      input: {
+        type: "human_takeover_prefs",
+        enabled: true,
+        resumeDelaySeconds: 5,
+      },
+    })) as { ok: boolean };
+    expect(prefsRes.ok).toBe(true);
+
+    const ctrlRes = (await handlers.get(IPC.openKitchenSendInput)!({
+      sessionId: "cua:human-takeover",
+      input: {
+        type: "human_takeover_control",
+        action: "keep_control",
+      },
+    })) as { ok: boolean };
+    expect(ctrlRes.ok).toBe(true);
+
+    expect(calls.slice(-2)).toEqual([
+      {
+        method: "PUT",
+        path: "/open-kitchen/human-takeover/prefs",
+        payload: { enabled: true, resume_delay_seconds: 5 },
+      },
+      {
+        method: "POST",
+        path: "/open-kitchen/human-takeover/control",
+        payload: { action: "keep_control" },
+      },
+    ]);
+
+    // Reject unsupported delay presets and unknown control actions.
+    expect(() =>
+      handlers.get(IPC.openKitchenSendInput)!({
+        sessionId: "cua:human-takeover",
+        input: { type: "human_takeover_prefs", resumeDelaySeconds: 7 },
+      }),
+    ).toThrow();
+    expect(() =>
+      handlers.get(IPC.openKitchenSendInput)!({
+        sessionId: "cua:human-takeover",
+        input: { type: "human_takeover_control", action: "unknown" },
+      }),
+    ).toThrow();
+
     cleanup();
+  });
+
+  it("normalizes human_takeover live state and preferences from daemon snapshots", () => {
+    const snapshot = normalizeOpenKitchenSnapshot({
+      available: true,
+      pack_installed: true,
+      airgap_enabled: false,
+      sessions: [],
+      human_takeover: {
+        status: "paused_countdown",
+        paused: true,
+        manual_hold: false,
+        remaining_ms: 2400,
+        resume_delay_ms: 3000,
+        last_input_kind: "pointer",
+        active_operations: 1,
+        paused_at: "2026-12-22T08:00:00Z",
+        updated_at: "2026-12-22T08:00:01Z",
+      },
+      human_takeover_prefs: {
+        enabled: true,
+        resume_delay_seconds: 3,
+      },
+      updated_at: "2026-12-22T08:00:01Z",
+    });
+
+    expect(snapshot.humanTakeover).toEqual({
+      status: "paused_countdown",
+      paused: true,
+      manualHold: false,
+      remainingMs: 2400,
+      resumeDelayMs: 3000,
+      lastInputKind: "pointer",
+      activeOperations: 1,
+      pausedAt: "2026-12-22T08:00:00Z",
+      updatedAt: "2026-12-22T08:00:01Z",
+    });
+    expect(snapshot.humanTakeoverPrefs).toEqual({
+      enabled: true,
+      resumeDelaySeconds: 3,
+    });
   });
 
   it("delivers >1 MiB multi-session SSE snapshots, drops out-of-order enrichment, and resets subscriptions on navigation/destroy (#1526)", async () => {

@@ -26,28 +26,78 @@ const watchSchema = z
   })
   .strict();
 
+const browserTakeoverInputFields = {
+  x: z.number().finite().min(0).max(4096).optional(),
+  y: z.number().finite().min(0).max(4096).optional(),
+  deltaX: z.number().finite().min(-4000).max(4000).optional(),
+  deltaY: z.number().finite().min(-4000).max(4000).optional(),
+  button: z.enum(["left", "right", "middle"]).optional(),
+  text: z.string().min(1).max(512).optional(),
+  key: z.string().trim().min(1).max(32).optional(),
+};
+
+const humanTakeoverDelaySchema = z.union([
+  z.literal(0),
+  z.literal(2),
+  z.literal(3),
+  z.literal(5),
+  z.literal(10),
+]);
+
 const takeoverInputSchema = z
   .object({
     sessionId: sessionIdSchema,
-    input: z
-      .object({
-        type: z.enum([
-          "click",
-          "double_click",
-          "move",
-          "scroll",
-          "type",
-          "key",
-        ]),
-        x: z.number().finite().min(0).max(4096).optional(),
-        y: z.number().finite().min(0).max(4096).optional(),
-        deltaX: z.number().finite().min(-4000).max(4000).optional(),
-        deltaY: z.number().finite().min(-4000).max(4000).optional(),
-        button: z.enum(["left", "right", "middle"]).optional(),
-        text: z.string().min(1).max(512).optional(),
-        key: z.string().trim().min(1).max(32).optional(),
-      })
-      .strict(),
+    input: z.discriminatedUnion("type", [
+      z
+        .object({
+          type: z.literal("click"),
+          ...browserTakeoverInputFields,
+        })
+        .strict(),
+      z
+        .object({
+          type: z.literal("double_click"),
+          ...browserTakeoverInputFields,
+        })
+        .strict(),
+      z
+        .object({
+          type: z.literal("move"),
+          ...browserTakeoverInputFields,
+        })
+        .strict(),
+      z
+        .object({
+          type: z.literal("scroll"),
+          ...browserTakeoverInputFields,
+        })
+        .strict(),
+      z
+        .object({
+          type: z.literal("type"),
+          ...browserTakeoverInputFields,
+        })
+        .strict(),
+      z
+        .object({
+          type: z.literal("key"),
+          ...browserTakeoverInputFields,
+        })
+        .strict(),
+      z
+        .object({
+          type: z.literal("human_takeover_prefs"),
+          enabled: z.boolean().optional(),
+          resumeDelaySeconds: humanTakeoverDelaySchema.optional(),
+        })
+        .strict(),
+      z
+        .object({
+          type: z.literal("human_takeover_control"),
+          action: z.enum(["resume_now", "keep_control", "stop_control"]),
+        })
+        .strict(),
+    ]),
   })
   .strict();
 

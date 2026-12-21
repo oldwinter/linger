@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
@@ -81,12 +82,14 @@ type OpenKitchenSessionView struct {
 // OpenKitchenSnapshot is the wire payload returned by GET /open-kitchen/state
 // and streamed over GET /open-kitchen/events.
 type OpenKitchenSnapshot struct {
-	Available       bool                     `json:"available"`
-	PackInstalled   bool                     `json:"pack_installed"`
-	AirgapEnabled   bool                     `json:"airgap_enabled"`
-	ActiveSessionID string                   `json:"active_session_id,omitempty"`
-	Sessions        []OpenKitchenSessionView `json:"sessions"`
-	UpdatedAt       string                   `json:"updated_at"`
+	Available          bool                             `json:"available"`
+	PackInstalled      bool                             `json:"pack_installed"`
+	AirgapEnabled      bool                             `json:"airgap_enabled"`
+	ActiveSessionID    string                           `json:"active_session_id,omitempty"`
+	Sessions           []OpenKitchenSessionView         `json:"sessions"`
+	HumanTakeover      *uiruntime.HumanTakeoverSnapshot `json:"human_takeover,omitempty"`
+	HumanTakeoverPrefs *uiruntime.HumanTakeoverPrefs    `json:"human_takeover_prefs,omitempty"`
+	UpdatedAt          string                           `json:"updated_at"`
 }
 
 const (
@@ -509,14 +512,41 @@ func (h *openKitchenHub) snapshotLocked(includeFrame bool, minSeq uint64) OpenKi
 	if activeID == "" && len(views) > 0 {
 		activeID = views[0].SessionID
 	}
-	return OpenKitchenSnapshot{
-		Available:       true,
-		PackInstalled:   packInstalled,
-		AirgapEnabled:   airgapOn,
-		ActiveSessionID: activeID,
-		Sessions:        views,
-		UpdatedAt:       h.now().UTC().Format(time.RFC3339),
+	var htSnap *uiruntime.HumanTakeoverSnapshot
+	var htPrefs *uiruntime.HumanTakeoverPrefs
+	if h.manager != nil && h.manager.humanTakeover != nil {
+		s := h.manager.humanTakeover.Snapshot()
+		p := h.manager.humanTakeover.Prefs()
+		htSnap = &s
+		htPrefs = &p
 	}
+	return OpenKitchenSnapshot{
+		Available:          true,
+		PackInstalled:      packInstalled,
+		AirgapEnabled:      airgapOn,
+		ActiveSessionID:    activeID,
+		Sessions:           views,
+		HumanTakeover:      htSnap,
+		HumanTakeoverPrefs: htPrefs,
+		UpdatedAt:          h.now().UTC().Format(time.RFC3339),
+	}
+}
+
+// NotifyHumanTakeoverChanged broadcasts an updated lightweight snapshot (without
+// re-serializing cached frame blobs) to subscribed SSE viewers whenever physical
+// human input pauses, ticks, or resumes local Computer Use.
+func (h *openKitchenHub) NotifyHumanTakeoverChanged() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	if h.closed || len(h.subscribers) == 0 {
+		h.mu.Unlock()
+		return
+	}
+	snap := h.snapshotLocked(false, 0)
+	h.broadcastLocked(snap)
+	h.mu.Unlock()
 }
 
 // Snapshot returns the current Open Kitchen state for GET /open-kitchen/state.
@@ -1235,6 +1265,15 @@ func (h *openKitchenHub) findSessionLocked(sessionID string) *openKitchenSession
 	return nil
 }
 
+func isOpenKitchenMutatingBrowserTool(name string) bool {
+	switch name {
+	case "browser_click", "browser_mouse_click_xy", "browser_type", "browser_fill_form", "browser_drag", "browser_select_option", "browser_press_key":
+		return true
+	default:
+		return false
+	}
+}
+
 func isFlightModeDisallowedBrowserTool(name string) bool {
 	switch name {
 	case "browser_evaluate", "browser_run_code", "browser_navigate_back", "browser_navigate_forward":
@@ -1312,6 +1351,20 @@ func (op *operation) checkBrowserAirgapTarget(targetURL, fallbackTarget string) 
 func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
 	if op.openKitchenStopped.Load() {
 		return nil, ErrOpenKitchenStopped
+	}
+	if op.manager != nil && op.manager.humanTakeover != nil {
+		releaseHT := op.manager.humanTakeover.AcquireOperation()
+		defer releaseHT()
+		resumed, waitErr := op.manager.humanTakeover.WaitIfPaused(ctx)
+		if waitErr != nil {
+			if op.openKitchenStopped.Load() {
+				return nil, ErrOpenKitchenStopped
+			}
+			return nil, waitErr
+		}
+		if resumed && isOpenKitchenMutatingBrowserTool(name) {
+			return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh page snapshot before acting: %w", errNotSent)
+		}
 	}
 	if op.openKitchenGate != nil && op.openKitchenGate.IsPaused() {
 		if _, _, waitErr := op.openKitchenGate.Wait(ctx); waitErr != nil {

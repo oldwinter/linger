@@ -178,6 +178,7 @@ type Options struct {
 	Platform string
 	// Features carries optional rollout flags forwarded into runtime.mjs.
 	Features             map[string]bool
+	HumanTakeover        *HumanTakeoverController
 	ValidateHumanSession func(context.Context, HumanSession) bool
 	Dispatch             func(context.Context, Call) (json.RawMessage, error)
 	Limits               Limits
@@ -203,18 +204,19 @@ type Result struct {
 
 // Runtime serializes executions within one caller-owned lifetime.
 type Runtime struct {
-	life         context.Context
-	cancel       context.CancelFunc
-	opts         Options
-	platform     string
-	slot         chan struct{}
-	mu           sync.Mutex
-	child        *child
-	humanSession *HumanSession
-	generation   uint64
-	execution    uint64
-	closed       bool
-	poisoned     error
+	life                 context.Context
+	cancel               context.CancelFunc
+	opts                 Options
+	platform             string
+	slot                 chan struct{}
+	mu                   sync.Mutex
+	child                *child
+	humanSession         *HumanSession
+	lastHumanTakeoverRev uint64
+	generation           uint64
+	execution            uint64
+	closed               bool
+	poisoned             error
 }
 
 // New validates configuration. The child starts lazily on the first Exec.
@@ -317,6 +319,35 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 	if err = executionCause(hard, schedulingCtx); err != nil {
 		return result, err
 	}
+	waitCtx, cancelWait := context.WithCancel(hard)
+	defer cancelWait()
+	stopSchedWait := context.AfterFunc(schedulingCtx, cancelWait)
+	defer stopSchedWait()
+
+	var execTakeoverRev uint64
+	staleAfterPause := false
+	if ht := r.opts.HumanTakeover; ht != nil {
+		releaseTakeover := ht.AcquireOperation()
+		defer releaseTakeover()
+		resumed, waitErr := ht.WaitIfPaused(waitCtx)
+		if waitErr != nil {
+			if err = executionCause(hard, schedulingCtx); err != nil {
+				return result, err
+			}
+			return result, waitErr
+		}
+		curRev := ht.Revision()
+		r.mu.Lock()
+		prevRev := r.lastHumanTakeoverRev
+		r.mu.Unlock()
+		if resumed || curRev != prevRev || ht.ConsumeFreshObservationRequired() {
+			r.mu.Lock()
+			r.lastHumanTakeoverRev = curRev
+			r.mu.Unlock()
+			invalidateWindows = []string{"*"}
+		}
+		execTakeoverRev = curRev
+	}
 	c, startErr := r.ensureChild(hard, schedulingCtx)
 	if startErr != nil {
 		return result, startErr
@@ -364,12 +395,38 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 		if err = executionCause(hard, schedulingCtx); err != nil {
 			return result, err
 		}
+		var pauseSig <-chan struct{}
+		if r.opts.HumanTakeover != nil {
+			pauseSig = r.opts.HumanTakeover.PauseSignal()
+		}
 		var msg message
 		select {
 		case <-hard.Done():
 			return result, context.Cause(hard)
 		case <-schedulingCtx.Done():
 			return result, context.Cause(schedulingCtx)
+		case <-pauseSig:
+			_ = c.send(hard, map[string]any{"type": "interrupt_sleep", "execution": execution}, r.opts.Limits.MaxProtocolBytes)
+			resumed, waitErr := r.opts.HumanTakeover.WaitIfPaused(waitCtx)
+			if waitErr != nil {
+				if err = executionCause(hard, schedulingCtx); err != nil {
+					return result, err
+				}
+				return result, waitErr
+			}
+			if resumed || r.opts.HumanTakeover.Revision() != execTakeoverRev {
+				rev := r.opts.HumanTakeover.Revision()
+				execTakeoverRev = rev
+				r.mu.Lock()
+				r.lastHumanTakeoverRev = rev
+				r.mu.Unlock()
+				r.opts.HumanTakeover.ConsumeFreshObservationRequired()
+				staleAfterPause = true
+				if err = c.send(hard, map[string]any{"type": "invalidate_windows", "execution": execution, "windows": []string{"*"}}, r.opts.Limits.MaxProtocolBytes); err != nil {
+					return result, err
+				}
+			}
+			continue
 		case msg = <-c.messages:
 		case readErr := <-c.readError:
 			return result, readErr
@@ -405,6 +462,44 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 				return result, errors.New("invalid UI callback request")
 			}
 			lastID = msg.ID
+			if ht := r.opts.HumanTakeover; ht != nil {
+				resumed, waitErr := ht.WaitIfPaused(waitCtx)
+				if waitErr != nil {
+					if err = executionCause(hard, schedulingCtx); err != nil {
+						return result, err
+					}
+					return result, waitErr
+				}
+				curRev := ht.Revision()
+				if resumed || curRev != execTakeoverRev || ht.ConsumeFreshObservationRequired() {
+					execTakeoverRev = curRev
+					r.mu.Lock()
+					r.lastHumanTakeoverRev = curRev
+					r.mu.Unlock()
+					staleAfterPause = true
+					if err = c.send(hard, map[string]any{"type": "invalidate_windows", "execution": execution, "windows": []string{"*"}}, r.opts.Limits.MaxProtocolBytes); err != nil {
+						return result, err
+					}
+				}
+				if staleAfterPause {
+					if isObservationCall(msg.Namespace, msg.Method) {
+						staleAfterPause = false
+					} else {
+						reply := map[string]any{
+							"type":            "reply",
+							"execution":       execution,
+							"id":              msg.ID,
+							"error":           "COMPUTER_STALE_SNAPSHOT: paused for human input; capture a fresh observation before acting",
+							"error_code":      "COMPUTER_STALE_SNAPSHOT",
+							"no_auto_context": true,
+						}
+						if err = c.send(hard, reply, r.opts.Limits.MaxProtocolBytes); err != nil {
+							return result, err
+						}
+						continue
+					}
+				}
+			}
 			value, callErr := r.opts.Dispatch(hard, Call{Generation: result.Generation, ExecutionID: execution, ID: msg.ID, Namespace: msg.Namespace, Method: msg.Method, Arguments: msg.Arguments})
 			if err = executionCause(hard, schedulingCtx); err != nil {
 				return result, err
@@ -481,6 +576,24 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 			return result, errors.New("unexpected UI protocol message")
 		}
 	}
+}
+
+func isObservationCall(namespace, method string) bool {
+	switch namespace {
+	case "help", "visual", "memo", "save_receipt":
+		return true
+	case "computer":
+		switch method {
+		case "list_windows", "get_window_state", "get_desktop_state", "get_screen_size", "get_cursor_position", "check_permissions":
+			return true
+		}
+	case "browser":
+		switch method {
+		case "snapshot", "take_screenshot", "screenshot", "console_messages", "network_requests", "tabs":
+			return true
+		}
+	}
+	return false
 }
 
 const maxExpectationDetailBytes = 4096

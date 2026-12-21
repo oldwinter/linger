@@ -1,6 +1,11 @@
 import http from "node:http";
 
 import type {
+  CuaHumanTakeoverInputKind,
+  CuaHumanTakeoverPreferences,
+  CuaHumanTakeoverResumeDelaySeconds,
+  CuaHumanTakeoverState,
+  CuaHumanTakeoverStatus,
   OpenKitchenActionResult,
   OpenKitchenBlocker,
   OpenKitchenBlockerKind,
@@ -40,6 +45,24 @@ const VALID_BLOCKERS = new Set<OpenKitchenBlockerKind>([
   "two_factor",
   "captcha",
 ]);
+
+const VALID_HUMAN_TAKEOVER_STATUSES = new Set<CuaHumanTakeoverStatus>([
+  "idle",
+  "monitoring",
+  "paused_countdown",
+  "paused_manual",
+  "resuming",
+]);
+
+const VALID_HUMAN_TAKEOVER_INPUT_KINDS = new Set<CuaHumanTakeoverInputKind>([
+  "pointer",
+  "keyboard",
+  "scroll",
+]);
+
+const VALID_HUMAN_TAKEOVER_DELAYS = new Set<CuaHumanTakeoverResumeDelaySeconds>(
+  [0, 2, 3, 5, 10],
+);
 
 const SSE_RECONNECT_BASE_MS = 1_500;
 const SSE_RECONNECT_MAX_MS = 15_000;
@@ -165,6 +188,60 @@ function normalizeSession(raw: unknown): OpenKitchenSessionView | null {
   };
 }
 
+function normalizeHumanTakeoverPrefs(
+  raw: unknown,
+): CuaHumanTakeoverPreferences | undefined {
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
+  const rawDelay = asNumber(obj.resume_delay_seconds);
+  const resumeDelaySeconds: CuaHumanTakeoverResumeDelaySeconds =
+    rawDelay !== undefined &&
+    VALID_HUMAN_TAKEOVER_DELAYS.has(
+      rawDelay as CuaHumanTakeoverResumeDelaySeconds,
+    )
+      ? (rawDelay as CuaHumanTakeoverResumeDelaySeconds)
+      : 3;
+  return {
+    enabled: typeof obj.enabled === "boolean" ? obj.enabled : true,
+    resumeDelaySeconds,
+  };
+}
+
+function normalizeHumanTakeoverState(
+  raw: unknown,
+): CuaHumanTakeoverState | undefined {
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
+  const rawStatus = asString(obj.status) as CuaHumanTakeoverStatus | undefined;
+  const status: CuaHumanTakeoverStatus =
+    rawStatus && VALID_HUMAN_TAKEOVER_STATUSES.has(rawStatus)
+      ? rawStatus
+      : "idle";
+  const rawKind = asString(obj.last_input_kind) as
+    | CuaHumanTakeoverInputKind
+    | undefined;
+  const lastInputKind =
+    rawKind && VALID_HUMAN_TAKEOVER_INPUT_KINDS.has(rawKind)
+      ? rawKind
+      : undefined;
+  const pausedAt = asString(obj.paused_at);
+  return {
+    status,
+    paused: Boolean(obj.paused),
+    manualHold: Boolean(obj.manual_hold),
+    remainingMs: Math.max(0, Math.round(asNumber(obj.remaining_ms) ?? 0)),
+    resumeDelayMs: Math.max(0, Math.round(asNumber(obj.resume_delay_ms) ?? 0)),
+    ...(lastInputKind ? { lastInputKind } : {}),
+    activeOperations: Math.max(
+      0,
+      Math.floor(asNumber(obj.active_operations) ?? 0),
+    ),
+    ...(obj.listener_degraded ? { listenerDegraded: true } : {}),
+    ...(pausedAt ? { pausedAt } : {}),
+    updatedAt: asString(obj.updated_at) ?? new Date().toISOString(),
+  };
+}
+
 export function normalizeOpenKitchenSnapshot(
   raw: unknown,
   enrichment?: {
@@ -187,6 +264,10 @@ export function normalizeOpenKitchenSnapshot(
   const airgapEnabled = Boolean(
     obj?.airgap_enabled || enrichment?.airgapEnabled,
   );
+  const humanTakeover = normalizeHumanTakeoverState(obj?.human_takeover);
+  const humanTakeoverPrefs = normalizeHumanTakeoverPrefs(
+    obj?.human_takeover_prefs,
+  );
 
   return {
     available: obj ? obj.available !== false : false,
@@ -195,6 +276,8 @@ export function normalizeOpenKitchenSnapshot(
     airgapEnabled,
     ...(activeSessionId ? { activeSessionId } : {}),
     sessions,
+    ...(humanTakeover ? { humanTakeover } : {}),
+    ...(humanTakeoverPrefs ? { humanTakeoverPrefs } : {}),
     updatedAt: asString(obj?.updated_at) ?? new Date().toISOString(),
   };
 }
@@ -353,10 +436,53 @@ export class OpenKitchenBridge {
     return this.#postSessionAction(sessionId, "takeover/resume", {});
   }
 
+  async #requestHumanTakeover(
+    method: "PUT" | "POST",
+    subpath: string,
+    payload: Record<string, unknown>,
+  ): Promise<OpenKitchenActionResult> {
+    const enrichment = await this.#enrichment();
+    try {
+      const res = await this.#options.requestDaemon(
+        method,
+        `/open-kitchen/human-takeover/${subpath}`,
+        payload,
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        return {
+          ok: true,
+          snapshot: normalizeOpenKitchenSnapshot(env.data, enrichment),
+        };
+      }
+      const err = extractError(res);
+      return { ok: false, code: err.code, error: err.message };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "DAEMON_UNREACHABLE",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+  }
+
   sendTakeoverInput(
     sessionId: string,
     input: OpenKitchenTakeoverInput,
   ): Promise<OpenKitchenActionResult> {
+    if (input.type === "human_takeover_prefs") {
+      const wire: Record<string, unknown> = {};
+      if (input.enabled !== undefined) wire.enabled = input.enabled;
+      if (input.resumeDelaySeconds !== undefined) {
+        wire.resume_delay_seconds = input.resumeDelaySeconds;
+      }
+      return this.#requestHumanTakeover("PUT", "prefs", wire);
+    }
+    if (input.type === "human_takeover_control") {
+      return this.#requestHumanTakeover("POST", "control", {
+        action: input.action,
+      });
+    }
     const wire: Record<string, unknown> = { type: input.type };
     if (input.x !== undefined) wire.x = input.x;
     if (input.y !== undefined) wire.y = input.y;
