@@ -33,6 +33,69 @@ function sha256(text: string): string {
 }
 
 describe("Nightly Wiki lint TeamHub writeback loop", () => {
+  it("continues after a page 404 only when the same revision is still current", async () => {
+    const memoryRoot = await makeTempDir();
+    const markdown = "---\ntype: Topic\ntitle: Fixture\n---\n\n# Fixture\n";
+    const requests: string[] = [];
+    const access: TeamHubWikiAccess = {
+      baseUrl: "https://teamhub.test",
+      token: "fixture",
+      fetch: async (input, init) => {
+        const url = new URL(new Request(input, init).url);
+        if (url.pathname.endsWith("/document-revision")) {
+          requests.push("manifest");
+          return Response.json({
+            wiki_revision_id: "rev_current",
+            published_at: "2026-12-22T00:00:00Z",
+            wiki_state: "idle",
+            is_current: true,
+            pages: ["first", "second"].map((key) => ({
+              page_key: `topics/${key}.md`,
+              document_id: key,
+              document_version_id: "ver_" + key,
+              media_type: "text/markdown",
+              size_bytes: Buffer.byteLength(markdown),
+              sha256: sha256(markdown),
+            })),
+          });
+        }
+        if (url.pathname.includes("/first/")) {
+          requests.push("first");
+          return new Response(null, { status: 404 });
+        }
+        requests.push("second");
+        return new Response(markdown);
+      },
+    };
+    const call = vi
+      .fn()
+      .mockResolvedValue({ model: "fixture", output: { warnings: [] } });
+    const result = await runNightlyWikiLintForSubject(
+      {
+        memoryRoot,
+        date: "2026-12-21",
+        memorySubjectKey: "agent_fixture",
+        owner: { tenantId: "tenant_fixture", ownerActorId: "owner_fixture" },
+        modelCall: { call } as unknown as NonNullable<
+          Parameters<typeof runNightlyWikiLintForSubject>[0]["modelCall"]
+        >,
+      },
+      { wikiAccess: access },
+    );
+    expect(requests.slice(0, 4)).toEqual([
+      "manifest",
+      "first",
+      "manifest",
+      "second",
+    ]);
+    expect(call).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({
+      scannedPages: 2,
+      failedPages: 1,
+      lintedPages: 1,
+    });
+  });
+
   it("waits for refresh completion, lints canonical page keys, writes back to TeamHub, and syncs the local mirror", async () => {
     const memoryRoot = await makeTempDir();
     const subjectKey = "agent_alice";
@@ -249,20 +312,12 @@ describe("Nightly Wiki lint TeamHub writeback loop", () => {
       },
       {
         wikiAccess: access,
-        waitForIdle: async (wikiAccess, actorId) => {
-          // Verify waitForCurrentPublishedWiki transitions from refreshing -> idle.
-          const { waitForCurrentPublishedWiki } =
-            await import("../../src/memory/teamhub-wiki.js");
-          return waitForCurrentPublishedWiki(wikiAccess, actorId, {
-            until: "idle",
-            pollMs: 1,
-            sleep: async () => {},
-          });
-        },
+        pollMs: 1,
       },
     );
 
-    expect(revisionChecks).toBe(2);
+    // Two publication polls, a freshness check per model and one before POST.
+    expect(revisionChecks).toBe(5);
     expect(call).toHaveBeenCalledTimes(2);
     expect(result).toMatchObject({
       scannedPages: 2,
@@ -341,6 +396,7 @@ describe("Nightly Wiki lint TeamHub writeback loop", () => {
   });
 
   it("passes awaitRefresh=true to nightly wikiLint when wikiSync queues an async refresh", async () => {
+    const memoryRoot = await makeTempDir();
     const wikiLint = vi.fn().mockResolvedValue({
       scannedPages: 0,
       skippedUnchangedPages: 0,
@@ -356,7 +412,7 @@ describe("Nightly Wiki lint TeamHub writeback loop", () => {
       markWikiPending: vi.fn(async () => {}),
     };
     await runMemoryTask(
-      "/data/agents",
+      memoryRoot,
       {
         task: "wiki",
         date: "2026-12-13",
@@ -383,7 +439,7 @@ describe("Nightly Wiki lint TeamHub writeback loop", () => {
     );
 
     expect(wikiLint).toHaveBeenCalledExactlyOnceWith({
-      memoryRoot: "/data/agents",
+      memoryRoot,
       date: "2026-12-13",
       memorySubjectKey: "agent_1",
       awaitRefresh: true,
