@@ -63,6 +63,7 @@ export interface AirgapControllerOptions {
   readonly resolveMobileCompanion?: () => AirgapSuspendableModule | undefined;
   readonly resolveTailscaleMesh?: () => AirgapSuspendableModule | undefined;
   readonly resolveIMessage?: () => AirgapSuspendableModule | undefined;
+  readonly resolveUnifiedGateway?: () => AirgapSuspendableModule | undefined;
   readonly resolveWindow?: () => AirgapWindowTarget | undefined;
 }
 
@@ -310,7 +311,12 @@ export class AirgapController implements Module {
   }
 
   async #reconcileServices(enabled: boolean, source: string): Promise<void> {
-    const enforcement = await this.#fanOutToServices(enabled, source);
+    const [enforcement] = await Promise.all([
+      this.#fanOutToServices(enabled, source),
+      Promise.resolve(
+        this.#resolveUnifiedGateway()?.setAirgapSuspended(enabled),
+      ).catch(() => undefined),
+    ]);
     if (isDesktopAirgapEnabled() !== enabled) return;
     this.#state = {
       ...this.#state,
@@ -327,10 +333,12 @@ export class AirgapController implements Module {
     const mobile = this.#resolveMobileCompanion();
     const mesh = this.#resolveTailscaleMesh();
     const imessage = this.#resolveIMessage();
+    const unifiedGateway = this.#resolveUnifiedGateway();
     await Promise.allSettled([
       mobile?.setAirgapSuspended(enabled),
       mesh?.setAirgapSuspended(enabled),
       imessage?.setAirgapSuspended(enabled),
+      unifiedGateway?.setAirgapSuspended(enabled),
     ]);
   }
 
@@ -560,6 +568,10 @@ export class AirgapController implements Module {
     } catch {
       return undefined;
     }
+  }
+
+  #resolveUnifiedGateway(): AirgapSuspendableModule | undefined {
+    return this.#options.resolveUnifiedGateway?.();
   }
 
   #resolveWindow(): AirgapWindowTarget | undefined {

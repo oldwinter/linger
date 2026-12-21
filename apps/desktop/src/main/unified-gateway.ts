@@ -1,0 +1,514 @@
+import type {
+  DesktopUnifiedGatewayApi,
+  DesktopUnifiedGatewayConfigPatch,
+  DesktopUnifiedGatewayMetrics,
+  DesktopUnifiedGatewayModelEntry,
+  DesktopUnifiedGatewayRequestMetric,
+  DesktopUnifiedGatewayResult,
+  DesktopUnifiedGatewaySecret,
+  DesktopUnifiedGatewayStatus,
+} from "../shared/unified-gateway-api.js";
+import type { DaemonControlRequester } from "./local-vaults.js";
+
+const DEFAULT_PORT = 23333;
+
+interface ControlEnvelope<T = unknown> {
+  readonly ok?: unknown;
+  readonly data?: T;
+  readonly error?: {
+    readonly code?: unknown;
+    readonly message?: unknown;
+  };
+}
+
+interface RawStatus {
+  readonly running?: unknown;
+  readonly enabled?: unknown;
+  readonly port?: unknown;
+  readonly bound_port?: unknown;
+  readonly bind_address?: unknown;
+  readonly base_url?: unknown;
+  readonly endpoints?: {
+    readonly base?: unknown;
+    readonly openai_chat?: unknown;
+    readonly openai_responses?: unknown;
+    readonly anthropic_messages?: unknown;
+    readonly models?: unknown;
+  };
+  readonly lan_enabled?: unknown;
+  readonly lan_effective?: unknown;
+  readonly lan_addresses?: unknown;
+  readonly lan_base_urls?: unknown;
+  readonly airgap_enabled?: unknown;
+  readonly airgap_lan_suspended?: unknown;
+  readonly allow_unauthenticated_localhost?: unknown;
+  readonly auth_required_effective?: unknown;
+  readonly auto_load_idle?: unknown;
+  readonly idle_unload_ttl_sec?: unknown;
+  readonly active_requests?: unknown;
+  readonly has_api_key?: unknown;
+  readonly masked_api_key?: unknown;
+  readonly key_rotated_at?: unknown;
+  readonly model_count?: unknown;
+  readonly exposed_model_count?: unknown;
+  readonly loaded_model_count?: unknown;
+  readonly last_error_code?: unknown;
+  readonly last_error?: unknown;
+  readonly model_exposure?: unknown;
+  readonly updated_at?: unknown;
+}
+
+interface RawModelEntry {
+  readonly id?: unknown;
+  readonly name?: unknown;
+  readonly pi_model?: unknown;
+  readonly state?: unknown;
+  readonly engine?: unknown;
+  readonly context_tokens?: unknown;
+  readonly vision?: unknown;
+  readonly reasoning?: unknown;
+  readonly efforts?: unknown;
+  readonly max_concurrency?: unknown;
+  readonly exposed?: unknown;
+  readonly active_requests?: unknown;
+}
+
+interface RawSecret {
+  readonly api_key?: unknown;
+  readonly masked_key?: unknown;
+  readonly rotated_at?: unknown;
+}
+
+interface RawMetric {
+  readonly at_ms?: unknown;
+  readonly protocol?: unknown;
+  readonly model_id?: unknown;
+  readonly boundary?: unknown;
+  readonly status?: unknown;
+  readonly duration_ms?: unknown;
+  readonly ttft_ms?: unknown;
+  readonly prompt_tokens?: unknown;
+  readonly completion_tokens?: unknown;
+  readonly request_bytes?: unknown;
+  readonly response_bytes?: unknown;
+  readonly state?: unknown;
+}
+
+interface RawMetrics {
+  readonly total_requests?: unknown;
+  readonly active_requests?: unknown;
+  readonly error_requests?: unknown;
+  readonly blocked_requests?: unknown;
+  readonly prompt_tokens?: unknown;
+  readonly completion_tokens?: unknown;
+  readonly recent?: unknown;
+}
+
+function asString(v: unknown, fallback = ""): string {
+  return typeof v === "string" ? v : fallback;
+}
+
+function asBool(v: unknown, fallback = false): boolean {
+  return typeof v === "boolean" ? v : fallback;
+}
+
+function asNumber(v: unknown, fallback = 0): number {
+  return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+}
+
+function asStringArray(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  return v.filter((item): item is string => typeof item === "string");
+}
+
+function asBoolRecord(v: unknown): Record<string, boolean> {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+  const out: Record<string, boolean> = {};
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    if (typeof val === "boolean") out[k] = val;
+  }
+  return out;
+}
+
+function defaultOfflineStatus(): DesktopUnifiedGatewayStatus {
+  const base = `http://127.0.0.1:${DEFAULT_PORT}/v1`;
+  return {
+    daemonReachable: false,
+    running: false,
+    enabled: false,
+    port: DEFAULT_PORT,
+    baseUrl: base,
+    endpoints: {
+      base,
+      openaiChat: `${base}/chat/completions`,
+      openaiResponses: `${base}/responses`,
+      anthropicMessages: `${base}/messages`,
+      models: `${base}/models`,
+    },
+    lanEnabled: false,
+    lanEffective: false,
+    lanAddresses: [],
+    lanBaseUrls: [],
+    airgapEnabled: false,
+    airgapLanSuspended: false,
+    allowUnauthenticatedLocalhost: false,
+    authRequiredEffective: true,
+    autoLoadIdle: true,
+    idleUnloadTtlSec: 0,
+    activeRequests: 0,
+    hasApiKey: false,
+    maskedApiKey: "",
+    modelCount: 0,
+    exposedModelCount: 0,
+    loadedModelCount: 0,
+    modelExposure: {},
+  };
+}
+
+function mapStatus(
+  raw: RawStatus | undefined,
+  daemonReachable = true,
+): DesktopUnifiedGatewayStatus {
+  if (!raw || typeof raw !== "object") {
+    return defaultOfflineStatus();
+  }
+  const port = asNumber(raw.port, DEFAULT_PORT);
+  const boundPort =
+    typeof raw.bound_port === "number" && raw.bound_port > 0
+      ? raw.bound_port
+      : undefined;
+  const fallbackBase = `http://127.0.0.1:${boundPort ?? port}/v1`;
+  const base = asString(
+    raw.endpoints?.base,
+    asString(raw.base_url, fallbackBase),
+  );
+  const bindAddress = asString(raw.bind_address);
+  const keyRotatedAt = asString(raw.key_rotated_at);
+  const lastErrorCode = asString(raw.last_error_code);
+  const lastError = asString(raw.last_error);
+  const updatedAt = asString(raw.updated_at);
+  return {
+    daemonReachable,
+    running: asBool(raw.running),
+    enabled: asBool(raw.enabled),
+    port,
+    ...(boundPort !== undefined ? { boundPort } : {}),
+    ...(bindAddress ? { bindAddress } : {}),
+    baseUrl: asString(raw.base_url, base),
+    endpoints: {
+      base,
+      openaiChat: asString(
+        raw.endpoints?.openai_chat,
+        `${base}/chat/completions`,
+      ),
+      openaiResponses: asString(
+        raw.endpoints?.openai_responses,
+        `${base}/responses`,
+      ),
+      anthropicMessages: asString(
+        raw.endpoints?.anthropic_messages,
+        `${base}/messages`,
+      ),
+      models: asString(raw.endpoints?.models, `${base}/models`),
+    },
+    lanEnabled: asBool(raw.lan_enabled),
+    lanEffective: asBool(raw.lan_effective),
+    lanAddresses: asStringArray(raw.lan_addresses),
+    lanBaseUrls: asStringArray(raw.lan_base_urls),
+    airgapEnabled: asBool(raw.airgap_enabled),
+    airgapLanSuspended: asBool(raw.airgap_lan_suspended),
+    allowUnauthenticatedLocalhost: asBool(raw.allow_unauthenticated_localhost),
+    authRequiredEffective: asBool(raw.auth_required_effective, true),
+    autoLoadIdle: asBool(raw.auto_load_idle, true),
+    idleUnloadTtlSec: asNumber(raw.idle_unload_ttl_sec, 0),
+    activeRequests: asNumber(raw.active_requests, 0),
+    hasApiKey: asBool(raw.has_api_key),
+    maskedApiKey: asString(raw.masked_api_key),
+    ...(keyRotatedAt ? { keyRotatedAt } : {}),
+    modelCount: asNumber(raw.model_count, 0),
+    exposedModelCount: asNumber(raw.exposed_model_count, 0),
+    loadedModelCount: asNumber(raw.loaded_model_count, 0),
+    ...(lastErrorCode ? { lastErrorCode } : {}),
+    ...(lastError ? { lastError } : {}),
+    modelExposure: asBoolRecord(raw.model_exposure),
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
+function mapSecret(raw: RawSecret | undefined): DesktopUnifiedGatewaySecret {
+  const rotatedAt = asString(raw?.rotated_at);
+  return {
+    apiKey: asString(raw?.api_key),
+    maskedKey: asString(raw?.masked_key),
+    ...(rotatedAt ? { rotatedAt } : {}),
+  };
+}
+
+function mapModel(raw: RawModelEntry): DesktopUnifiedGatewayModelEntry {
+  const engine = asString(raw.engine);
+  const contextTokens = asNumber(raw.context_tokens, 0);
+  const efforts = asStringArray(raw.efforts);
+  return {
+    id: asString(raw.id),
+    name: asString(raw.name, asString(raw.id)),
+    piModel: asString(raw.pi_model),
+    state: asString(raw.state, "idle"),
+    ...(engine ? { engine } : {}),
+    ...(contextTokens > 0 ? { contextTokens } : {}),
+    vision: asBool(raw.vision),
+    reasoning: asBool(raw.reasoning),
+    ...(efforts.length > 0 ? { efforts } : {}),
+    maxConcurrency: Math.max(1, asNumber(raw.max_concurrency, 1)),
+    exposed: asBool(raw.exposed, true),
+    activeRequests: asNumber(raw.active_requests, 0),
+  };
+}
+
+function mapMetric(raw: RawMetric): DesktopUnifiedGatewayRequestMetric {
+  return {
+    atMs: asNumber(raw.at_ms, 0),
+    protocol: asString(raw.protocol),
+    modelId: asString(raw.model_id),
+    boundary: asString(raw.boundary, "local"),
+    status: asNumber(raw.status, 0),
+    durationMs: asNumber(raw.duration_ms, 0),
+    ttftMs: asNumber(raw.ttft_ms, 0),
+    promptTokens: asNumber(raw.prompt_tokens, 0),
+    completionTokens: asNumber(raw.completion_tokens, 0),
+    requestBytes: asNumber(raw.request_bytes, 0),
+    responseBytes: asNumber(raw.response_bytes, 0),
+    state: asString(raw.state, "complete"),
+  };
+}
+
+function mapMetrics(raw: RawMetrics | undefined): DesktopUnifiedGatewayMetrics {
+  const recentRaw = Array.isArray(raw?.recent)
+    ? (raw.recent as RawMetric[])
+    : [];
+  return {
+    totalRequests: asNumber(raw?.total_requests, 0),
+    activeRequests: asNumber(raw?.active_requests, 0),
+    errorRequests: asNumber(raw?.error_requests, 0),
+    blockedRequests: asNumber(raw?.blocked_requests, 0),
+    promptTokens: asNumber(raw?.prompt_tokens, 0),
+    completionTokens: asNumber(raw?.completion_tokens, 0),
+    recent: recentRaw.map(mapMetric),
+  };
+}
+
+function extractError(
+  envelope: ControlEnvelope | null,
+  fallbackMessage: string,
+): { readonly code: string; readonly message: string } {
+  const code = asString(envelope?.error?.code, "DAEMON_ERROR");
+  const message = asString(envelope?.error?.message, fallbackMessage);
+  return { code, message };
+}
+
+export interface UnifiedGatewayBridgeOptions {
+  readonly requestDaemon: DaemonControlRequester;
+}
+
+/**
+ * Main-process bridge for the Local Computer Daemon's Unified Gateway control
+ * endpoints (`/v1/unified-gateway/*` on `control.sock`).
+ */
+export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
+  readonly #requestDaemon: DaemonControlRequester;
+
+  constructor(options: UnifiedGatewayBridgeOptions) {
+    this.#requestDaemon = options.requestDaemon;
+  }
+
+  async getStatus(): Promise<DesktopUnifiedGatewayStatus> {
+    try {
+      const res = await this.#requestDaemon(
+        "GET",
+        "/v1/unified-gateway/status",
+      );
+      const env = res.body as ControlEnvelope<RawStatus> | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok === true) {
+        return mapStatus(env.data, true);
+      }
+      return defaultOfflineStatus();
+    } catch {
+      return defaultOfflineStatus();
+    }
+  }
+
+  async getSecret(): Promise<
+    DesktopUnifiedGatewayResult<DesktopUnifiedGatewaySecret>
+  > {
+    try {
+      const res = await this.#requestDaemon(
+        "GET",
+        "/v1/unified-gateway/secret",
+      );
+      const env = res.body as ControlEnvelope<RawSecret> | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok === true) {
+        return { ok: true, data: mapSecret(env.data) };
+      }
+      const err = extractError(env, "Unable to read Unified Gateway API key.");
+      return { ok: false, ...err };
+    } catch (error) {
+      return {
+        ok: false,
+        code: "DAEMON_UNAVAILABLE",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Local Computer Daemon is unavailable.",
+      };
+    }
+  }
+
+  async start(): Promise<
+    DesktopUnifiedGatewayResult<DesktopUnifiedGatewayStatus>
+  > {
+    return this.#runStatusAction("POST", "/v1/unified-gateway/start");
+  }
+
+  async stop(): Promise<
+    DesktopUnifiedGatewayResult<DesktopUnifiedGatewayStatus>
+  > {
+    return this.#runStatusAction("POST", "/v1/unified-gateway/stop");
+  }
+
+  async updateConfig(
+    patch: DesktopUnifiedGatewayConfigPatch,
+  ): Promise<DesktopUnifiedGatewayResult<DesktopUnifiedGatewayStatus>> {
+    const wirePatch: Record<string, unknown> = {};
+    if (patch.port !== undefined) wirePatch.port = patch.port;
+    if (patch.lanEnabled !== undefined)
+      wirePatch.lan_enabled = patch.lanEnabled;
+    if (patch.allowUnauthenticatedLocalhost !== undefined) {
+      wirePatch.allow_unauthenticated_localhost =
+        patch.allowUnauthenticatedLocalhost;
+    }
+    if (patch.autoLoadIdle !== undefined) {
+      wirePatch.auto_load_idle = patch.autoLoadIdle;
+    }
+    if (patch.idleUnloadTtlSec !== undefined) {
+      wirePatch.idle_unload_ttl_sec = patch.idleUnloadTtlSec;
+    }
+    if (patch.modelExposure !== undefined) {
+      wirePatch.model_exposure = patch.modelExposure;
+    }
+    return this.#runStatusAction(
+      "PUT",
+      "/v1/unified-gateway/config",
+      wirePatch,
+    );
+  }
+
+  async rotateKey(): Promise<
+    DesktopUnifiedGatewayResult<DesktopUnifiedGatewaySecret>
+  > {
+    try {
+      const res = await this.#requestDaemon(
+        "POST",
+        "/v1/unified-gateway/rotate-key",
+      );
+      const env = res.body as ControlEnvelope<RawSecret> | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok === true) {
+        return { ok: true, data: mapSecret(env.data) };
+      }
+      const err = extractError(
+        env,
+        "Unable to rotate Unified Gateway API key.",
+      );
+      return { ok: false, ...err };
+    } catch (error) {
+      return {
+        ok: false,
+        code: "DAEMON_UNAVAILABLE",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Local Computer Daemon is unavailable.",
+      };
+    }
+  }
+
+  async listModels(): Promise<readonly DesktopUnifiedGatewayModelEntry[]> {
+    try {
+      const res = await this.#requestDaemon(
+        "GET",
+        "/v1/unified-gateway/models",
+      );
+      const env = res.body as ControlEnvelope<{
+        models?: RawModelEntry[];
+      }> | null;
+      if (
+        res.status >= 200 &&
+        res.status < 300 &&
+        env?.ok === true &&
+        Array.isArray(env.data?.models)
+      ) {
+        return env.data.models.map(mapModel);
+      }
+      return [];
+    } catch {
+      return [];
+    }
+  }
+
+  async getMetrics(): Promise<DesktopUnifiedGatewayMetrics> {
+    try {
+      const res = await this.#requestDaemon(
+        "GET",
+        "/v1/unified-gateway/metrics",
+      );
+      const env = res.body as ControlEnvelope<RawMetrics> | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok === true) {
+        return mapMetrics(env.data);
+      }
+      return mapMetrics(undefined);
+    } catch {
+      return mapMetrics(undefined);
+    }
+  }
+
+  /**
+   * Notifies the daemon's Unified Gateway when Air-Gapped Mode toggles so LAN
+   * sharing suspends cleanly to 127.0.0.1-only without mutating user settings.
+   */
+  async setAirgapSuspended(suspended: boolean): Promise<void> {
+    try {
+      await this.#requestDaemon("POST", "/v1/unified-gateway/airgap-sync", {
+        enabled: suspended,
+      });
+    } catch {
+      // Best-effort: daemon also subscribes to airgap.OnChange in-process.
+    }
+  }
+
+  async #runStatusAction(
+    method: "POST" | "PUT",
+    path: string,
+    payload?: unknown,
+  ): Promise<DesktopUnifiedGatewayResult<DesktopUnifiedGatewayStatus>> {
+    try {
+      const res = await this.#requestDaemon(method, path, payload);
+      const env = res.body as ControlEnvelope<RawStatus> | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok === true) {
+        return { ok: true, data: mapStatus(env.data, true) };
+      }
+      const err = extractError(env, "Unified Gateway request failed.");
+      return {
+        ok: false,
+        ...err,
+        ...(env?.data ? { data: mapStatus(env.data, true) } : {}),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        code: "DAEMON_UNAVAILABLE",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Local Computer Daemon is unavailable.",
+      };
+    }
+  }
+}

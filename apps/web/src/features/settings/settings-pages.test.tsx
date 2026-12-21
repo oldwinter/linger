@@ -86,7 +86,14 @@ function expandGroups(nav: HTMLElement) {
     within(nav)
       .getAllByRole("link")
       .map((item) => item.textContent),
-  ).toEqual(["General", "Models", "System", "Privacy Airlock", "Shortcuts"]);
+  ).toEqual([
+    "General",
+    "Models",
+    "Unified Gateway",
+    "System",
+    "Privacy Airlock",
+    "Shortcuts",
+  ]);
   for (const name of [
     "Account & Workspace",
     "Devices",
@@ -367,6 +374,7 @@ describe("Settings surfaces", () => {
     ).toEqual([
       "/t/tenant-northstar/settings/general",
       "/t/tenant-northstar/settings/models",
+      "/t/tenant-northstar/settings/gateway",
       "/t/tenant-northstar/settings/system",
       "/t/tenant-northstar/settings/privacy-router",
       "/t/tenant-northstar/settings/shortcuts",
@@ -612,6 +620,7 @@ describe("Settings surfaces", () => {
     expect(links.map((link) => link.getAttribute("href"))).toEqual([
       "/t/tenant-northstar/settings/general",
       "/t/tenant-northstar/settings/models",
+      "/t/tenant-northstar/settings/gateway",
       "/t/tenant-northstar/settings/system",
       "/t/tenant-northstar/settings/privacy-router",
       "/t/tenant-northstar/settings/shortcuts",

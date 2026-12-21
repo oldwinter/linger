@@ -1,5 +1,6 @@
 import {
   Activity01Icon,
+  ApiGatewayIcon,
   ArrowRight01Icon,
   AiBrain01Icon,
   AiChipIcon,
@@ -63,6 +64,7 @@ import { isImeComposition } from "@/lib/ime";
 import { desktopMobileCompanion } from "./desktop-mobile-companion";
 import { pairedPhonesQueryOptions } from "./phone-queries";
 import { settingsMessages } from "./settings.messages";
+import { unifiedGatewayMessages } from "@/features/unified-gateway/unified-gateway.messages";
 import { tenantLocalHealthSummaryQueryOptions } from "@/features/local-models/health-checkup/checkup-queries";
 import { getAmbientStatusDotTone } from "@/features/local-models/health-checkup/checkup-rules";
 
@@ -97,6 +99,7 @@ const ROUTES_WITH_OWN_MAIN = new Set([
   "phones",
   "channels",
   "models",
+  "gateway",
   "voice",
   "services",
   "recovery",
@@ -282,6 +285,11 @@ export function SettingsLayout() {
       label: t(settingsMessages.models),
       statusDot: modelsStatusDot,
       to: "models",
+    },
+    {
+      icon: <Icon icon={ApiGatewayIcon} size={14} />,
+      label: t(unifiedGatewayMessages.navLabel),
+      to: "gateway",
     },
     {
       icon: <Icon icon={Activity01Icon} size={14} />,

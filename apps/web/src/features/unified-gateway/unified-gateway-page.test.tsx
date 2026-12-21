@@ -1,0 +1,386 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type {
+  DesktopUnifiedGatewayApi,
+  DesktopUnifiedGatewayMetrics,
+  DesktopUnifiedGatewayModelEntry,
+  DesktopUnifiedGatewayStatus,
+} from "@/app/desktop-shell";
+import { AirgapProvider } from "@/features/airgap/airgap-context";
+
+import { UnifiedGatewayPage } from "./unified-gateway-page";
+
+function sampleStatus(
+  overrides: Partial<DesktopUnifiedGatewayStatus> = {},
+): DesktopUnifiedGatewayStatus {
+  const port = overrides.port ?? 23333;
+  const base = `http://127.0.0.1:${port}/v1`;
+  return {
+    daemonReachable: true,
+    running: false,
+    enabled: false,
+    port,
+    baseUrl: base,
+    endpoints: {
+      base,
+      openaiChat: `${base}/chat/completions`,
+      openaiResponses: `${base}/responses`,
+      anthropicMessages: `${base}/messages`,
+      models: `${base}/models`,
+    },
+    lanEnabled: false,
+    lanEffective: false,
+    lanAddresses: ["192.168.1.42"],
+    lanBaseUrls: [`http://192.168.1.42:${port}/v1`],
+    airgapEnabled: false,
+    airgapLanSuspended: false,
+    allowUnauthenticatedLocalhost: false,
+    authRequiredEffective: true,
+    autoLoadIdle: true,
+    idleUnloadTtlSec: 0,
+    activeRequests: 0,
+    hasApiKey: true,
+    maskedApiKey: "sk-lx-test...9999",
+    modelCount: 2,
+    exposedModelCount: 2,
+    loadedModelCount: 1,
+    modelExposure: { "qwen-2.5-7b": true, "gemma-3-4b": true },
+    ...overrides,
+  };
+}
+
+function sampleModels(): DesktopUnifiedGatewayModelEntry[] {
+  return [
+    {
+      id: "qwen-2.5-7b",
+      name: "Qwen 2.5 7B Instruct",
+      piModel: "qwen-2.5-7b",
+      state: "loaded",
+      engine: "omlx",
+      contextTokens: 32768,
+      vision: false,
+      reasoning: true,
+      efforts: ["low", "medium", "high"],
+      maxConcurrency: 2,
+      exposed: true,
+      activeRequests: 0,
+    },
+    {
+      id: "gemma-3-4b",
+      name: "Gemma 3 4B Vision",
+      piModel: "gemma-3-4b",
+      state: "idle",
+      engine: "llama.cpp",
+      contextTokens: 16384,
+      vision: true,
+      reasoning: false,
+      maxConcurrency: 1,
+      exposed: true,
+      activeRequests: 0,
+    },
+  ];
+}
+
+function sampleMetrics(
+  overrides: Partial<DesktopUnifiedGatewayMetrics> = {},
+): DesktopUnifiedGatewayMetrics {
+  return {
+    totalRequests: 0,
+    activeRequests: 0,
+    errorRequests: 0,
+    blockedRequests: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    recent: [],
+    ...overrides,
+  };
+}
+
+function createMockBridge(options?: {
+  status?: DesktopUnifiedGatewayStatus;
+  models?: DesktopUnifiedGatewayModelEntry[];
+  metrics?: DesktopUnifiedGatewayMetrics;
+}) {
+  let status = options?.status ?? sampleStatus();
+  let models = options?.models ?? sampleModels();
+  const metrics = options?.metrics ?? sampleMetrics();
+
+  const api: DesktopUnifiedGatewayApi = {
+    getStatus: vi.fn(async () => status),
+    getSecret: vi.fn(async () => ({
+      ok: true as const,
+      data: {
+        apiKey: "sk-lx-SyntheticTestKey0123456789abcdef012345678",
+        maskedKey: "sk-lx-Synt...5678",
+      },
+    })),
+    start: vi.fn(async () => {
+      status = {
+        ...status,
+        running: true,
+        enabled: true,
+        boundPort: status.port,
+      };
+      return { ok: true as const, data: status };
+    }),
+    stop: vi.fn(async () => {
+      status = { ...status, running: false, enabled: false };
+      return { ok: true as const, data: status };
+    }),
+    updateConfig: vi.fn(async (patch) => {
+      const nextLan = patch.lanEnabled ?? status.lanEnabled;
+      const nextUnauth = nextLan
+        ? false
+        : (patch.allowUnauthenticatedLocalhost ??
+          status.allowUnauthenticatedLocalhost);
+      const nextPort = patch.port ?? status.port;
+      const nextExposure = patch.modelExposure ?? status.modelExposure;
+      models = models.map((m) => ({
+        ...m,
+        exposed: nextExposure[m.id] ?? m.exposed,
+      }));
+      status = sampleStatus({
+        ...status,
+        port: nextPort,
+        boundPort: status.running ? nextPort : status.boundPort,
+        lanEnabled: nextLan,
+        lanEffective: nextLan && !status.airgapEnabled,
+        airgapLanSuspended: nextLan && status.airgapEnabled,
+        allowUnauthenticatedLocalhost: nextUnauth,
+        authRequiredEffective: nextLan || !nextUnauth,
+        autoLoadIdle: patch.autoLoadIdle ?? status.autoLoadIdle,
+        modelExposure: nextExposure,
+      });
+      return { ok: true as const, data: status };
+    }),
+    rotateKey: vi.fn(async () => {
+      status = { ...status, maskedApiKey: "sk-lx-Rota...7777" };
+      return {
+        ok: true as const,
+        data: {
+          apiKey: "sk-lx-RotatedTestKey0123456789abcdef01234567777",
+          maskedKey: "sk-lx-Rota...7777",
+        },
+      };
+    }),
+    listModels: vi.fn(async () => models),
+    getMetrics: vi.fn(async () => metrics),
+  };
+
+  (window as { lingerDesktop?: unknown }).lingerDesktop = {
+    unifiedGateway: api,
+  };
+  return api;
+}
+
+function renderGatewayPage(options?: { airgapEnabled?: boolean }) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <AirgapProvider
+        initialState={{
+          available: true,
+          enabled: options?.airgapEnabled ?? false,
+        }}
+      >
+        <MemoryRouter initialEntries={["/t/t1/settings/gateway"]}>
+          <Routes>
+            <Route
+              path="/t/:tenantId/settings/gateway"
+              element={<UnifiedGatewayPage />}
+            />
+            <Route
+              path="/t/:tenantId/settings/models"
+              element={<div>Models Page</div>}
+            />
+          </Routes>
+        </MemoryRouter>
+      </AirgapProvider>
+    </QueryClientProvider>,
+  );
+}
+
+let restoreShowModal: (() => void) | undefined;
+let writeTextSpy: ReturnType<typeof vi.fn>;
+
+beforeEach(() => {
+  const originalShowModal = HTMLDialogElement.prototype.showModal;
+  HTMLDialogElement.prototype.showModal = function showModal(
+    this: HTMLDialogElement,
+  ) {
+    this.open = true;
+  };
+  restoreShowModal = () => {
+    HTMLDialogElement.prototype.showModal = originalShowModal;
+  };
+  writeTextSpy = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: writeTextSpy },
+  });
+});
+
+afterEach(() => {
+  restoreShowModal?.();
+  restoreShowModal = undefined;
+  delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+  vi.restoreAllMocks();
+});
+
+describe("UnifiedGatewayPage", () => {
+  it("shows desktop-required state when desktop bridge is absent", () => {
+    renderGatewayPage();
+    expect(
+      screen.getByTestId("unified-gateway-desktop-required"),
+    ).toBeInTheDocument();
+  });
+
+  it("starts and stops the gateway, copies endpoints, and filters models", async () => {
+    const api = createMockBridge();
+    renderGatewayPage();
+
+    const pill = await screen.findByTestId("unified-gateway-status-pill");
+    expect(pill).toHaveAttribute("data-gateway-state", "stopped");
+    expect(screen.getByTestId("gateway-endpoint-base")).toHaveTextContent(
+      "http://127.0.0.1:23333/v1",
+    );
+    expect(screen.getByTestId("gateway-endpoint-anthropic")).toHaveTextContent(
+      "http://127.0.0.1:23333/v1/messages",
+    );
+
+    fireEvent.click(screen.getByTestId("unified-gateway-start-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("unified-gateway-status-pill")).toHaveAttribute(
+        "data-gateway-state",
+        "running",
+      ),
+    );
+    expect(api.start).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId("gateway-copy-endpoint-responses"));
+    await waitFor(() =>
+      expect(writeTextSpy).toHaveBeenCalledWith(
+        "http://127.0.0.1:23333/v1/responses",
+      ),
+    );
+
+    // Search filters models cleanly.
+    expect(screen.getByTestId("unified-gateway-model-count")).toHaveTextContent(
+      "2",
+    );
+    fireEvent.change(screen.getByTestId("unified-gateway-model-search"), {
+      target: { value: "gemma" },
+    });
+    expect(screen.queryByTestId("gateway-model-row-qwen-2.5-7b")).toBeNull();
+    expect(
+      screen.getByTestId("gateway-model-row-gemma-3-4b"),
+    ).toBeInTheDocument();
+
+    // Stop gateway.
+    fireEvent.click(screen.getByTestId("unified-gateway-stop-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("unified-gateway-status-pill")).toHaveAttribute(
+        "data-gateway-state",
+        "stopped",
+      ),
+    );
+  });
+
+  it("shows install guidance when zero local models are installed", async () => {
+    createMockBridge({ models: [], status: sampleStatus({ modelCount: 0 }) });
+    renderGatewayPage();
+
+    expect(
+      await screen.findByTestId("unified-gateway-models-empty"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByTestId("unified-gateway-install-models-link"),
+    ).toHaveAttribute("href", "/t/t1/settings/models");
+  });
+
+  it("locks unauthenticated localhost switch when LAN Sharing is enabled and surfaces Airgap pause", async () => {
+    const api = createMockBridge({
+      status: sampleStatus({
+        lanEnabled: true,
+        airgapEnabled: true,
+        airgapLanSuspended: true,
+        allowUnauthenticatedLocalhost: false,
+        authRequiredEffective: true,
+      }),
+    });
+    renderGatewayPage({ airgapEnabled: true });
+
+    expect(
+      await screen.findByTestId("unified-gateway-lan-airgap-notice"),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("unified-gateway-advanced-toggle"));
+    const unauthToggle = screen.getByTestId(
+      "unified-gateway-allow-unauth-toggle",
+    );
+    expect(unauthToggle).toBeDisabled();
+    expect(unauthToggle).not.toBeChecked();
+    expect(
+      screen.getByTestId("unified-gateway-unauth-locked-badge"),
+    ).toBeInTheDocument();
+
+    // Reveal and reset API key with confirmation dialog.
+    fireEvent.click(screen.getByTestId("unified-gateway-api-key-reveal"));
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("unified-gateway-api-key-value"),
+      ).toHaveTextContent("sk-lx-SyntheticTestKey0123456789abcdef012345678"),
+    );
+
+    fireEvent.click(screen.getByTestId("unified-gateway-api-key-reset"));
+    fireEvent.click(screen.getByRole("button", { name: "Reset key" }));
+    await waitFor(() => expect(api.rotateKey).toHaveBeenCalledTimes(1));
+  });
+
+  it("validates port range, reports GATEWAY_PORT_IN_USE, and renders API Docs presets", async () => {
+    const api = createMockBridge();
+    vi.mocked(api.updateConfig).mockResolvedValueOnce({
+      ok: false,
+      code: "GATEWAY_PORT_IN_USE",
+      message: "Port 24444 is in use",
+    });
+
+    renderGatewayPage();
+    await screen.findByTestId("unified-gateway-page");
+
+    fireEvent.click(screen.getByTestId("unified-gateway-advanced-toggle"));
+    const portInput = screen.getByTestId("unified-gateway-port-input");
+    fireEvent.change(portInput, { target: { value: "80" } });
+    fireEvent.click(screen.getByTestId("unified-gateway-port-save"));
+    expect(
+      screen.getByTestId("unified-gateway-port-error"),
+    ).toBeInTheDocument();
+
+    fireEvent.change(portInput, { target: { value: "24444" } });
+    fireEvent.click(screen.getByTestId("unified-gateway-port-save"));
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("unified-gateway-error-banner"),
+      ).toHaveTextContent("24444"),
+    );
+
+    // Open API Docs drawer and switch tabs.
+    fireEvent.click(screen.getByTestId("unified-gateway-api-docs-btn"));
+    expect(
+      await screen.findByTestId("unified-gateway-docs-dialog"),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("gateway-docs-code")).toHaveTextContent(
+      "ANTHROPIC_BASE_URL",
+    );
+
+    fireEvent.click(screen.getByTestId("gateway-docs-tab-codex-cli"));
+    expect(screen.getByTestId("gateway-docs-code")).toHaveTextContent(
+      'wire_api = "responses"',
+    );
+  });
+});

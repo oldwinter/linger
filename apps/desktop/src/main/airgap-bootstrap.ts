@@ -6,7 +6,10 @@ import type { App, Dialog, Net, Session } from "electron";
 import { serviceCredential } from "@linger/service-kit/node";
 
 import type { Translate } from "../i18n/language.js";
-import { AirgapController } from "./airgap-controller.js";
+import {
+  AirgapController,
+  type AirgapSuspendableModule,
+} from "./airgap-controller.js";
 import {
   attachAirgapSessionGuard,
   checkDesktopSessionUrl,
@@ -182,6 +185,7 @@ export function createDesktopAirgapControllers(options: {
   readonly dialogApi: Pick<Dialog, "showMessageBox">;
   readonly getTranslator: () => Translate;
   readonly onStopHostDriver: () => void;
+  readonly resolveUnifiedGateway?: () => AirgapSuspendableModule | undefined;
 }): {
   readonly airgapController: AirgapController;
   readonly coreModulesController: CoreModulesController;
@@ -192,6 +196,9 @@ export function createDesktopAirgapControllers(options: {
     homeDir: options.homeDir,
     resolveAuthToken,
     resolveSessionCookie: options.resolveSessionCookie,
+    ...(options.resolveUnifiedGateway
+      ? { resolveUnifiedGateway: options.resolveUnifiedGateway }
+      : {}),
     confirmDisable: createAirgapDisableConfirmer(
       options.dialogApi,
       options.getTranslator,
