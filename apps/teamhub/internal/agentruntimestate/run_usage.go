@@ -540,10 +540,10 @@ type runUsageRowLocker interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// lockAgentLocalRunForUsage acquires a row-level FOR UPDATE lock on the Run
-// before reading its existing usage JSON and stamping recorded_at_ms so
-// concurrent operation writes on the same Run receive strictly monotonic
-// timestamps.
+// Serialize usage writers before reading usage and stamping recorded_at_ms.
+// A compaction notice later needs the Room row. Presentation inserts can
+// already hold that Room and need KEY SHARE on this Run for their foreign
+// key. NO KEY UPDATE lets that check finish while excluding other writers.
 func lockAgentLocalRunForUsage(
 	ctx context.Context,
 	db runUsageRowLocker,
@@ -556,7 +556,7 @@ func lockAgentLocalRunForUsage(
 FROM agent_local_runs
 WHERE context_key = $1
   AND run_id = $2
-FOR UPDATE`,
+FOR NO KEY UPDATE`,
 		contextKey,
 		runID,
 	).Scan(&run.Status, &run.Epoch, &run.Usage)
@@ -643,7 +643,7 @@ func (s *Service) RecordRunOperation(ctx context.Context, input RecordRunOperati
 		if len(usages) == 0 {
 			return true, nil
 		}
-		// Sample wall-clock time strictly after acquiring the FOR UPDATE row lock.
+		// Sample wall-clock time strictly after acquiring the Run row lock.
 		usages = stampRunUsageRecordedAtMs(run.Usage, usages, time.Now().UTC().UnixMilli())
 		recorded, err := recordRunUsage(ctx, queries, input.RunID, input.OperationID, usages)
 		if err != nil {
