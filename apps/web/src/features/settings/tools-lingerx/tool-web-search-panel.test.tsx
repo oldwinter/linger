@@ -581,6 +581,79 @@ describe("ToolWebSearchPanel", () => {
     );
   });
 
+  it("refetches an active uncached tenant whose initial GET was cancelled when another tenant's allow_provider_open PUT succeeds (P2-B)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let allowProviderOpen = false;
+    let releasePut!: () => void;
+    let betaGetAttempts = 0;
+
+    runtime.server.on(
+      "GET",
+      "/v0/web-search/backends",
+      ({ query, request }) => {
+        const tid = query.get("tenant_id");
+        if (tid === "tenant-beta") {
+          betaGetAttempts += 1;
+          // First GET on uncached tenant-beta stays pending until aborted by cancelQueries.
+          if (betaGetAttempts === 1) {
+            return new Promise((_resolve, reject) => {
+              request.signal.addEventListener("abort", () => {
+                const err = new Error("Aborted");
+                err.name = "AbortError";
+                reject(err);
+              });
+            });
+          }
+        }
+        return makeBackendPayload({ allowProviderOpen });
+      },
+    );
+    runtime.server.on("PUT", "/v0/web-search/settings", async ({ body }) => {
+      await new Promise<void>((resolve) => {
+        releasePut = resolve;
+      });
+      allowProviderOpen = Boolean(
+        (body as { allow_provider_open?: boolean } | undefined)
+          ?.allow_provider_open,
+      );
+      return { allow_provider_open: allowProviderOpen };
+    });
+
+    const { router } = renderWebSearchTool(
+      runtime,
+      "/t/tenant-alpha/settings/tools/web-search",
+    );
+    const alphaToggle = await screen.findByTestId(
+      "web-search-allow-provider-open-toggle",
+    );
+    await waitFor(() => expect(alphaToggle).toBeEnabled());
+
+    // Trigger PUT on tenant-alpha (stays in flight).
+    fireEvent.click(alphaToggle);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Allow third-party webpage reading fallback?",
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Enable fallback" }),
+    );
+    await waitFor(() => expect(releasePut).toBeDefined());
+
+    // Switch to uncached tenant-beta while tenant-alpha's PUT is still in flight.
+    await router.navigate("/t/tenant-beta/settings/tools/web-search");
+    await waitFor(() => expect(betaGetAttempts).toBe(1));
+    expect(
+      screen.queryByTestId("web-search-allow-provider-open-toggle"),
+    ).toBeNull();
+
+    // Now tenant-alpha's PUT resolves: it cancels tenant-beta's initial GET and MUST
+    // immediately refetch active tenant-beta so it renders the toggle checked (true).
+    releasePut();
+    await waitFor(() => expect(betaGetAttempts).toBeGreaterThanOrEqual(2));
+    expect(
+      await screen.findByTestId("web-search-allow-provider-open-toggle"),
+    ).toBeChecked();
+  });
+
   it("fails closed while permissions are pending or return 503, and disables an open confirm dialog if downgraded to member (P2-2)", async () => {
     const runtime = createTestTeamHubRuntime();
     const settingsPutSpy = vi.fn();

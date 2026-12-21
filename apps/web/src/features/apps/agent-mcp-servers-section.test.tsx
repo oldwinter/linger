@@ -500,13 +500,36 @@ describe("AgentMcpServersSection", () => {
     );
     expect(screen.getByLabelText("Custom header value")).toHaveValue("");
 
+    // Re-enter Bearer + X-Mock for /b/mcp, then append a trailing slash (/b/mcp -> /b/mcp/):
+    // trailing-slash path change must also clear both credentials.
+    fireEvent.change(
+      screen.getByLabelText("Bearer token (optional, write-only)"),
+      { target: { value: "token_before_slash" } },
+    );
+    fireEvent.change(screen.getByLabelText("Custom header name (optional)"), {
+      target: { value: "X-Mock" },
+    });
+    fireEvent.change(screen.getByLabelText("Custom header value"), {
+      target: { value: "header_before_slash" },
+    });
+    fireEvent.change(screen.getByLabelText("HTTPS endpoint URL"), {
+      target: { value: "https://gw.test/b/mcp/" },
+    });
+    expect(
+      screen.getByLabelText("Bearer token (optional, write-only)"),
+    ).toHaveValue("");
+    expect(screen.getByLabelText("Custom header name (optional)")).toHaveValue(
+      "",
+    );
+    expect(screen.getByLabelText("Custom header value")).toHaveValue("");
+
     fireEvent.click(screen.getByRole("button", { name: "Save server" }));
     await waitFor(() => expect(postedBodies).toHaveLength(1));
     expect(postedBodies[0]).toEqual(
       expect.objectContaining({
         name: "server-b",
         transport: "sse",
-        url: "https://gw.test/b/mcp",
+        url: "https://gw.test/b/mcp/",
       }),
     );
     expect(postedBodies[0]?.headers).toBeUndefined();

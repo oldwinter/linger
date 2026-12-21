@@ -684,10 +684,19 @@ describe("SettingsMcpPage", () => {
       target: { value: "https://gw.test/b/mcp" },
     });
     expect(screen.getByLabelText("Bearer token (optional)")).toHaveValue("");
+    // Re-enter a token for /b/mcp, then change only trailing slash (/b/mcp -> /b/mcp/):
+    // trailing slash differences are preserved by servers and must also clear credentials.
+    fireEvent.change(screen.getByLabelText("Bearer token (optional)"), {
+      target: { value: "secret_token_before_slash" },
+    });
+    fireEvent.change(screen.getByLabelText("Server URL"), {
+      target: { value: "https://gw.test/b/mcp/" },
+    });
+    expect(screen.getByLabelText("Bearer token (optional)")).toHaveValue("");
     fireEvent.click(screen.getByTestId("mcp-shared-submit-btn"));
 
     await waitFor(() => expect(posted).toHaveLength(1));
-    expect(posted[0]?.url).toBe("https://gw.test/b/mcp");
+    expect(posted[0]?.url).toBe("https://gw.test/b/mcp/");
     expect(posted[0]?.headers).toBeUndefined();
 
     // 2. Stdio uvx with --api-key arg -> switch command to npx -> args cleared before submit.

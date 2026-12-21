@@ -149,10 +149,11 @@ export function hasSuspiciousSecretArgs(args: readonly string[]): boolean {
 }
 
 /**
- * Extracts a normalized endpoint key (`origin + normalized pathname`, without
- * userinfo, query string, or hash fragment) so editing a URL to a different
- * host OR a different path on the same gateway (e.g. `/a/mcp` -> `/b/mcp`)
- * clears previously entered credentials.
+ * Extracts an exact endpoint key (`origin + pathname`, without userinfo, query
+ * string, or hash fragment) so editing a URL to a different host OR any
+ * different path on the same gateway — including trailing-slash differences
+ * like `/a/mcp` vs `/a/mcp/` preserved by servers and relays — clears
+ * previously entered credentials.
  */
 export function extractNormalizedMcpEndpoint(raw: string): string {
   const trimmed = raw.trim();
@@ -160,11 +161,7 @@ export function extractNormalizedMcpEndpoint(raw: string): string {
   try {
     const parsed = new URL(trimmed);
     if (parsed.origin === "null") return "";
-    const normalizedPath =
-      parsed.pathname.length > 1
-        ? parsed.pathname.replace(/\/+$/u, "")
-        : parsed.pathname || "/";
-    return `${parsed.origin.toLowerCase()}${normalizedPath}`;
+    return `${parsed.origin.toLowerCase()}${parsed.pathname}`;
   } catch {
     return "";
   }

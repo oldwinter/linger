@@ -175,6 +175,14 @@ export function ToolWebSearchPanel() {
   const localSaveInFlightRef = useRef(false);
   const readingSaveInFlightRef = useRef(false);
   const tenantIdRef = useRef(tenantId);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const saveLocalSearch = useMutation({
     mutationFn: ({
@@ -240,12 +248,17 @@ export function ToolWebSearchPanel() {
         { queryKey: webSearchBackendsQueryKeyPrefix },
         (prev) => (prev ? { ...prev, allow_provider_open: nextAllow } : prev),
       );
-      if (variables.targetTenantId === tenantIdRef.current) {
+      const stillOnOriginTenant =
+        mountedRef.current && variables.targetTenantId === tenantIdRef.current;
+      if (stillOnOriginTenant) {
         setPendingConfirmProviderOpen(false);
         setReadingRefreshFailed(false);
         const activeTenantKey = normalizeWebSearchTenantKey(
           variables.targetTenantId,
         );
+        // Mark other cached tenants stale and immediately refetch any other
+        // active tenant query (e.g. an uncached tenant whose initial GET was
+        // cancelled above).
         await queryClient.invalidateQueries({
           queryKey: webSearchBackendsQueryKeyPrefix,
           predicate: (query) => {
@@ -254,11 +267,12 @@ export function ToolWebSearchPanel() {
             );
             return tenantKey !== undefined && tenantKey !== activeTenantKey;
           },
-          refetchType: "none",
+          refetchType: "active",
         });
         const refreshed = await webSearch.refetch();
         if (
           refreshed.isError &&
+          mountedRef.current &&
           variables.targetTenantId === tenantIdRef.current
         ) {
           setReadingRefreshFailed(true);
@@ -266,6 +280,7 @@ export function ToolWebSearchPanel() {
       } else {
         await queryClient.invalidateQueries({
           queryKey: webSearchBackendsQueryKeyPrefix,
+          refetchType: "active",
         });
       }
     },
