@@ -4854,4 +4854,456 @@ describe("registerPowerAwakeIpc", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("R8 P1: shares monotonic #herdrSampleSeq across normal refresh and lock-screen fast sampling so stale normal Herdr responses never clobber lock-screen results", async () => {
+    const emptyHerdr = {
+      available: true,
+      workingCount: 0,
+      blockedCount: 0,
+      terminals: [],
+    };
+    const workingA7 = {
+      available: true,
+      workingCount: 1,
+      blockedCount: 0,
+      terminals: [
+        {
+          address: "A7",
+          label: "Agent A7",
+          status: "working" as const,
+          isRemote: false,
+        },
+      ],
+    };
+
+    const runLockRace = async (
+      scenario:
+        | "empty-then-lock-a7"
+        | "empty-then-lock-a7-paused"
+        | "working-then-lock-empty",
+    ) => {
+      let nowMs = 1_700_000_000_000;
+      let lockListener:
+        | ((event: "lock-screen" | "unlock-screen") => void)
+        | undefined;
+      let herdrCalls = 0;
+      let hangNextHerdr = false;
+      let resolveHangingNormalHerdr!: (
+        summary: typeof emptyHerdr | typeof workingA7,
+      ) => void;
+      const blocker = createFakeBlocker();
+
+      const pocket = new PocketHandoffModule({
+        screenLock: {
+          onLockChange: (fn) => {
+            lockListener = fn;
+            return () => {
+              lockListener = undefined;
+            };
+          },
+        },
+        sessionCookie: async () => "linger_session=test",
+        now: () => nowMs,
+        pollIntervalMs: 0,
+        // Keep inbox fresh so lock-screen enters the fast local Herdr branch!
+        minRefreshGapMs: 60_000,
+        readHerdrActivity: () => {
+          herdrCalls += 1;
+          if (hangNextHerdr) {
+            hangNextHerdr = false;
+            return new Promise((resolve) => {
+              resolveHangingNormalHerdr = resolve;
+            });
+          }
+          if (herdrCalls === 1) {
+            return Promise.resolve(emptyHerdr);
+          }
+          return Promise.resolve(
+            scenario === "working-then-lock-empty" ? emptyHerdr : workingA7,
+          );
+        },
+        fetcher: async () =>
+          new Response(
+            JSON.stringify({
+              decisions: [],
+              running_room_ids: [],
+              running_tasks: [],
+              failed_rooms: [],
+            }),
+            { status: 200 },
+          ),
+      });
+
+      const guard = new PowerAwakeLingerxModule({
+        host: { blocker: blocker.api },
+        releaseDebounceMs: 4_000,
+        reconcileIntervalMs: 0,
+        now: () => nowMs,
+      });
+
+      const host = testHost(
+        [
+          stubModule("Config"),
+          {
+            ...stubModule("ComputerDaemon"),
+            running: () => 0,
+            executingOperations: () => 0,
+            reportsExecutingOperations: () => true,
+            modelInvokes: () => 0,
+            state: () => "ready",
+            connection: () => "connected",
+          } as never,
+          {
+            ...stubModule("Status"),
+            current: () => ({ tone: "online", label: "Online", running: 0 }),
+          } as never,
+          stubModule("Language"),
+          pocket,
+          guard,
+        ],
+        { serverUrl: "http://127.0.0.1:8080", tenantId: "tenant-1" },
+      );
+
+      await host.start();
+      // Finish initial sync so #lastInboxSyncAt is fresh (within 60s minRefreshGapMs).
+      await pocket.refreshNow();
+      expect(guard.snapshot().blocking).toBe(false);
+
+      // 1. Start a normal refresh whose #readHerdrActivity() hangs in-flight.
+      hangNextHerdr = true;
+      const normalRefreshPromise = pocket.refreshNow();
+      await vi.waitFor(() => expect(herdrCalls).toBe(2));
+
+      // 2. While normal refresh is hanging on Herdr, trigger lock-screen fast sampling!
+      lockListener?.("lock-screen");
+      await vi.waitFor(() => expect(herdrCalls).toBe(3));
+
+      if (scenario === "working-then-lock-empty") {
+        await new Promise((r) => setTimeout(r, 20));
+        expect(guard.activeRunIds()).toEqual([]);
+        expect(guard.snapshot().blocking).toBe(false);
+
+        // 3. Stale normal refresh resolves late with working A7 -> MUST NOT lock idle machine!
+        resolveHangingNormalHerdr(workingA7);
+        await normalRefreshPromise;
+        await guard.reconcileNow();
+        expect(pocket.powerAwakeActivity().localTerminalRunIds).toEqual([]);
+        expect(guard.activeRunIds()).toEqual([]);
+        expect(guard.snapshot().blocking).toBe(false);
+        expect(blocker.startedHistory).toHaveLength(0);
+      } else {
+        await vi.waitFor(() => {
+          expect(guard.activeRunIds()).toEqual(["pocket:terminal:A7"]);
+          expect(guard.snapshot().blocking).toBe(true);
+        });
+        expect(blocker.startedHistory).toHaveLength(1);
+
+        if (scenario === "empty-then-lock-a7-paused") {
+          guard.setTemporaryPause(true);
+          expect(guard.snapshot()).toMatchObject({
+            effectiveState: "paused_manual",
+            temporarilyPaused: true,
+            blocking: false,
+          });
+        }
+
+        // 3. Stale normal refresh resolves late with empty herdr -> MUST NOT wipe A7 or paused_manual!
+        resolveHangingNormalHerdr(emptyHerdr);
+        await normalRefreshPromise;
+        expect(pocket.powerAwakeActivity().localTerminalRunIds).toEqual([
+          "pocket:terminal:A7",
+        ]);
+        expect(guard.activeRunIds()).toEqual(["pocket:terminal:A7"]);
+
+        if (scenario === "empty-then-lock-a7-paused") {
+          expect(guard.snapshot()).toMatchObject({
+            effectiveState: "paused_manual",
+            temporarilyPaused: true,
+            blocking: false,
+          });
+          nowMs += 5_000;
+          await pocket.refreshNow();
+          expect(guard.snapshot().effectiveState).toBe("paused_manual");
+          expect(blocker.startedHistory).toHaveLength(1);
+        } else {
+          expect(guard.snapshot().blocking).toBe(true);
+          expect(guard.snapshot().debouncingRelease).toBe(false);
+          expect(blocker.active.size).toBe(1);
+        }
+      }
+
+      await host.stop("quit");
+    };
+
+    await runLockRace("empty-then-lock-a7");
+    await runLockRace("empty-then-lock-a7-paused");
+    await runLockRace("working-then-lock-empty");
+  });
+
+  it("R8 P2-1: shares monotonic #dropTargetsSeq across ensureDropTargets and HUD refreshes (old ensure->new HUD, old HUD->new ensure, and dual ensure)", async () => {
+    const runTargetsRace = async (
+      order: "old-ensure-new-hud" | "old-hud-new-ensure" | "dual-ensure",
+    ) => {
+      let nowMs = 1_700_000_000_000;
+      let roomsFetchCount = 0;
+      let hangNextRooms = false;
+      let hangingRoomsStarted = false;
+      let releaseHangingRooms!: () => void;
+      const hangingRoomsGate = new Promise<void>((resolve) => {
+        releaseHangingRooms = resolve;
+      });
+      let nextRoomId = "rinitial";
+
+      const pocket = new PocketHandoffModule({
+        screenLock: { onLockChange: () => () => {} },
+        sessionCookie: async () => "linger_session=test",
+        now: () => nowMs,
+        pollIntervalMs: 0,
+        minRefreshGapMs: 0,
+        readHerdrActivity: async () => ({
+          available: false,
+          workingCount: 0,
+          blockedCount: 0,
+        }),
+        fetcher: async (input) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          if (url.includes("/another-me")) {
+            return new Response(JSON.stringify({ error: "not_found" }), {
+              status: 404,
+            });
+          }
+          if (url.includes("/rooms")) {
+            roomsFetchCount += 1;
+            const assignedRoom = nextRoomId;
+            if (hangNextRooms) {
+              hangNextRooms = false;
+              hangingRoomsStarted = true;
+              await hangingRoomsGate;
+            }
+            return new Response(
+              JSON.stringify({
+                items: [
+                  { id: assignedRoom, name: assignedRoom, kind: "group" },
+                ],
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              decisions: [],
+              running_room_ids: [],
+              running_tasks: [],
+              failed_rooms: [],
+            }),
+            { status: 200 },
+          );
+        },
+      });
+
+      const host = testHost(
+        [
+          stubModule("Config"),
+          {
+            ...stubModule("ComputerDaemon"),
+            running: () => 0,
+            executingOperations: () => 0,
+            reportsExecutingOperations: () => true,
+            modelInvokes: () => 0,
+            state: () => "ready",
+            connection: () => "connected",
+          } as never,
+          {
+            ...stubModule("Status"),
+            current: () => ({ tone: "online", label: "Online", running: 0 }),
+          } as never,
+          stubModule("Language"),
+          pocket,
+        ],
+        {
+          serverUrl: "http://127.0.0.1:8080",
+          tenantId: "tenant-1",
+          hudIsland: { enabled: true, anchor: "top-center" },
+        },
+      );
+
+      try {
+        await host.start();
+        await pocket.refreshNow();
+        // Expire initial 60s TTL so the next ensure / HUD refresh fetches /rooms.
+        nowMs += 65_000;
+
+        nextRoomId = "rold";
+        hangNextRooms = true;
+        let oldPromise: Promise<unknown>;
+        if (order === "old-hud-new-ensure") {
+          host.ctx.bus.emit("hud-island.changed");
+          oldPromise = Promise.resolve();
+        } else {
+          oldPromise = pocket.ensureDropTargets();
+        }
+        await vi.waitFor(() => expect(hangingRoomsStarted).toBe(true));
+
+        // Start the newer target loader at tNew returning `rnew`.
+        const tNew = nowMs + 1_000;
+        nowMs = tNew;
+        nextRoomId = "rnew";
+        if (order === "old-ensure-new-hud") {
+          host.ctx.bus.emit("hud-island.changed");
+          await vi.waitFor(() => {
+            expect(pocket.snapshot().dropTargets[0]?.roomId).toBe("rnew");
+          });
+        } else {
+          const newer = await pocket.ensureDropTargets();
+          expect(newer[0]?.roomId).toBe("rnew");
+        }
+
+        // Advance 30s and release the older hanging `rold` /rooms fetch!
+        nowMs = tNew + 30_000;
+        releaseHangingRooms();
+        await oldPromise;
+        await new Promise((r) => setTimeout(r, 20));
+
+        // Newer `rnew` MUST NOT regress to `rold`!
+        expect(pocket.snapshot().dropTargets[0]?.roomId).toBe("rnew");
+
+        // Advance to tNew + 60_001: if stale `rold` had reset the 60s TTL at
+        // tNew + 30_000, ensureDropTargets() would NOT re-fetch here!
+        const callsBeforeExpiry = roomsFetchCount;
+        nowMs = tNew + 60_001;
+        nextRoomId = "rfresh";
+        const refreshed = await pocket.ensureDropTargets();
+        expect(roomsFetchCount).toBeGreaterThan(callsBeforeExpiry);
+        expect(refreshed[0]?.roomId).toBe("rfresh");
+      } finally {
+        releaseHangingRooms();
+        await host.stop("quit");
+      }
+    };
+
+    await runTargetsRace("old-ensure-new-hud");
+    await runTargetsRace("old-hud-new-ensure");
+    await runTargetsRace("dual-ensure");
+  });
+
+  it("R8 P2-2: safely validates malformed 200 JSON payloads on /another-me and /rooms without unhandledRejection while preserving valid sibling responses", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    const runMalformedCase = async (options: {
+      readonly anotherMeBody: string;
+      readonly roomsBody: string;
+      readonly expectedRoomIds: readonly string[];
+    }) => {
+      const pocket = new PocketHandoffModule({
+        screenLock: { onLockChange: () => () => {} },
+        sessionCookie: async () => "linger_session=test",
+        pollIntervalMs: 0,
+        minRefreshGapMs: 0,
+        readHerdrActivity: async () => ({
+          available: false,
+          workingCount: 0,
+          blockedCount: 0,
+        }),
+        fetcher: async (input) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          if (url.includes("/another-me")) {
+            return new Response(options.anotherMeBody, {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (url.includes("/rooms")) {
+            return new Response(options.roomsBody, {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              decisions: [],
+              running_room_ids: [],
+              running_tasks: [],
+              failed_rooms: [],
+            }),
+            { status: 200 },
+          );
+        },
+      });
+
+      const host = testHost(
+        [
+          stubModule("Config"),
+          {
+            ...stubModule("ComputerDaemon"),
+            running: () => 0,
+            executingOperations: () => 0,
+            reportsExecutingOperations: () => true,
+            modelInvokes: () => 0,
+            state: () => "ready",
+            connection: () => "connected",
+          } as never,
+          {
+            ...stubModule("Status"),
+            current: () => ({ tone: "online", label: "Online", running: 0 }),
+          } as never,
+          stubModule("Language"),
+          pocket,
+        ],
+        { serverUrl: "http://127.0.0.1:8080", tenantId: "tenant-1" },
+      );
+
+      try {
+        await host.start();
+        await pocket.refreshNow();
+        const targets = await pocket.ensureDropTargets();
+        expect(targets.map((t) => t.roomId)).toEqual(options.expectedRoomIds);
+      } finally {
+        await host.stop("quit");
+      }
+    };
+
+    try {
+      // 1. /another-me returns 200 null -> sibling /rooms target preserved.
+      await runMalformedCase({
+        anotherMeBody: "null",
+        roomsBody: JSON.stringify({
+          items: [{ id: "r-ok", name: "Ops Room", kind: "group" }],
+        }),
+        expectedRoomIds: ["r-ok"],
+      });
+
+      // 2. /rooms returns 200 null -> sibling /another-me target preserved.
+      await runMalformedCase({
+        anotherMeBody: JSON.stringify({ room_id: "am-ok" }),
+        roomsBody: "null",
+        expectedRoomIds: ["am-ok"],
+      });
+
+      // 3. /rooms returns 200 with non-array items -> sibling /another-me target preserved.
+      await runMalformedCase({
+        anotherMeBody: JSON.stringify({ room_id: "am-ok" }),
+        roomsBody: JSON.stringify({ items: { bad: true } }),
+        expectedRoomIds: ["am-ok"],
+      });
+
+      await new Promise((r) => setTimeout(r, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });
