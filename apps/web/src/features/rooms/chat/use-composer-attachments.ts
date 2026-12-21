@@ -225,6 +225,49 @@ export function useComposerAttachments({
     );
   }
 
+  function replaceAttachment(clientId: string, nextFile: File) {
+    if (!canAcceptFiles()) return false;
+    const current = selectedFilesRef.current;
+    const index = current.findIndex(
+      (candidate) => candidate.clientId === clientId,
+    );
+    if (index === -1) return false;
+    const previous = current[index]!;
+    const idempotencyKey =
+      attachmentIntentKeyRef.current ?? createTeamHubIdempotencyKey();
+    attachmentIntentKeyRef.current = idempotencyKey;
+
+    attachmentAbortControllersRef.current.get(previous.clientId)?.abort();
+    attachmentAbortControllersRef.current.delete(previous.clientId);
+    releaseLocalImage(previous.file);
+    if (onCancelAttachment) {
+      void onCancelAttachment({
+        attachmentClientId: previous.clientId,
+        idempotencyKey,
+      }).catch(() => {});
+    }
+
+    const replacement: ComposerAttachment = {
+      clientId: createTeamHubIdempotencyKey(),
+      file: nextFile,
+      progress: onStageAttachment ? 0 : 1,
+      status: onStageAttachment ? "uploading" : "ready",
+    };
+    setAttachmentError(null);
+    updateSelectedFiles((items) =>
+      items.map((candidate) =>
+        candidate.clientId === clientId ? replacement : candidate,
+      ),
+    );
+    if (nextFile.type.startsWith("image/")) {
+      void decodeLocalImage(nextFile);
+    }
+    if (onStageAttachment) {
+      void stageSelectedAttachment(replacement, idempotencyKey);
+    }
+    return true;
+  }
+
   return {
     addFiles,
     attachmentError,
@@ -233,6 +276,7 @@ export function useComposerAttachments({
     fileInputRef,
     handleFiles,
     removeAttachment,
+    replaceAttachment,
     retryAttachment,
     selectedFiles,
     setAttachmentError,
