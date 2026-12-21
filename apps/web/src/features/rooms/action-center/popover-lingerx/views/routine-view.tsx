@@ -11,7 +11,13 @@ import {
   StopIcon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -158,6 +164,10 @@ export function RoutinePopoverView({
   const queryClient = useQueryClient();
   const interfaceMode = useInterfaceMode();
   const isSimpleMode = Boolean(interfaceMode?.simple);
+  const isSimpleModeRef = useRef(isSimpleMode);
+  useLayoutEffect(() => {
+    isSimpleModeRef.current = isSimpleMode;
+  }, [isSimpleMode]);
   const [editOpen, setEditOpen] = useState(false);
   const [cancelingRunId, setCancelingRunId] = useState<string | null>(null);
   const pollCountRef = useRef(0);
@@ -237,7 +247,11 @@ export function RoutinePopoverView({
       ),
     onError: (cause) => {
       showToast({
-        message: formatPopoverError(cause, t(rm.updateFailed), isSimpleMode),
+        message: formatPopoverError(
+          cause,
+          t(rm.updateFailed),
+          isSimpleModeRef.current,
+        ),
         tone: "danger",
       });
     },
@@ -260,7 +274,11 @@ export function RoutinePopoverView({
       ),
     onError: (cause) => {
       showToast({
-        message: formatPopoverError(cause, t(rm.runFailed), isSimpleMode),
+        message: formatPopoverError(
+          cause,
+          t(rm.runFailed),
+          isSimpleModeRef.current,
+        ),
         tone: "danger",
       });
     },
@@ -300,7 +318,7 @@ export function RoutinePopoverView({
         message: formatPopoverError(
           cause,
           t(rrm.cancelRunFailed),
-          isSimpleMode,
+          isSimpleModeRef.current,
         ),
         tone: "danger",
       });
@@ -318,11 +336,18 @@ export function RoutinePopoverView({
       preferredAgent: room?.direct_peer,
       room,
     });
+    const idempotencyKey = payload.resolveIdempotencyKey({
+      attachmentIds: payload.attachments.map((att) => att.clientId),
+      body,
+      kind: "room_message",
+      mentionIds: mentions.map((mention) => mention.id),
+      targetId: routine.room_id,
+    });
     await sendPopoverRoomMessage({
       attachments: payload.attachments,
       body,
       client,
-      idempotencyKey: payload.idempotencyKey,
+      idempotencyKey,
       mentions,
       queryClient,
       roomId: routine.room_id,
@@ -635,6 +660,10 @@ export function SuggestionPopoverView({
   const queryClient = useQueryClient();
   const interfaceMode = useInterfaceMode();
   const isSimpleMode = Boolean(interfaceMode?.simple);
+  const isSimpleModeRef = useRef(isSimpleMode);
+  useLayoutEffect(() => {
+    isSimpleModeRef.current = isSimpleMode;
+  }, [isSimpleMode]);
   const { submitting } = useActivityPopoverDraft(itemKey);
   const [dismissing, setDismissing] = useState(false);
   const [promotedWorkItemId, setPromotedWorkItemId] = useState<string | null>(
@@ -758,8 +787,8 @@ export function SuggestionPopoverView({
     const currentDraft = getActivityPopoverDraft(itemKey);
     const fingerprint = buildActivityPopoverRequestFingerprint({
       body: currentDraft.text,
-      contextFingerprint: suggestion.id,
-      mode: "room",
+      kind: "suggestion_comment",
+      targetId: suggestion.id,
     });
     const stableKey = resolveActivityPopoverIdempotencyKey(
       itemKey,
@@ -777,7 +806,7 @@ export function SuggestionPopoverView({
         message: formatPopoverError(
           cause,
           t(m.upNextActionFailed),
-          isSimpleMode,
+          isSimpleModeRef.current,
         ),
         tone: "danger",
       });
@@ -812,7 +841,7 @@ export function SuggestionPopoverView({
         message: formatPopoverError(
           cause,
           t(m.upNextActionFailed),
-          isSimpleMode,
+          isSimpleModeRef.current,
         ),
         tone: "danger",
       });
@@ -912,10 +941,14 @@ export function SuggestionPopoverView({
           itemKey={itemKey}
           lockDraftTarget={false}
           onSubmit={async (payload) => {
-            await executeStartOrRetryNote(payload.body, payload.idempotencyKey);
+            const commentKey = payload.resolveIdempotencyKey({
+              body: payload.body,
+              kind: "suggestion_comment",
+              targetId: suggestion.id,
+            });
+            await executeStartOrRetryNote(payload.body, commentKey);
           }}
           placeholder={t(pm.composerPlaceholderSuggestion)}
-          requestContextFingerprint={suggestion.id}
           submitLabel={startActionLabel}
         />
       ) : null}

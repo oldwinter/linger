@@ -11,7 +11,10 @@ import { useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { showToast } from "@/components/ui/toast-store";
-import { computeTomorrowMorningIso } from "@/features/action-home/action-home-model";
+import {
+  computeTomorrowMorningIso,
+  normalizeActionHomeFeed,
+} from "@/features/action-home/action-home-model";
 import {
   actionHomeFeedQueryKey,
   actionHomeFeedQueryOptions,
@@ -48,6 +51,12 @@ import {
   type ActivityPopoverComposerSubmitPayload,
 } from "../activity-popover-composer";
 import {
+  advanceTrackingItemRevisionFloor,
+  markTrackingItemConfirmedGone,
+  recordTrackingItemRejectedRevision,
+  useTrackingItemGuardState,
+} from "../activity-popover-drafts";
+import {
   formatPopoverError,
   resolveTrackingRoomTarget,
 } from "../activity-popover-types";
@@ -60,19 +69,32 @@ import {
 } from "../use-popover-room-messages";
 
 const ACTION_HOME_DEFAULT_LIMIT = 20;
+const ACTION_HOME_MAX_LIMIT = 50;
 
 function isActionHomeFeedPossiblyTruncated(
   feed: ActionHomeFeedResponse | undefined,
+  requestedLimit: number,
 ): boolean {
   if (!feed) return true;
   const items = feed.items;
-  if (items.length >= ACTION_HOME_DEFAULT_LIMIT) return true;
+  if (items.length >= requestedLimit) return true;
   if ((feed.counts?.total ?? 0) > items.length) return true;
   const trackingCount = items.filter((entry) =>
     Boolean(entry.tracking_item),
   ).length;
   if ((feed.counts?.due_followup ?? 0) > trackingCount) return true;
   return false;
+}
+
+function readInlineTrackingRevision(
+  item: TeamHubNeedsYouTrackingItem,
+): number | undefined {
+  const maybeRevision = (item as { revision?: unknown }).revision;
+  return typeof maybeRevision === "number" &&
+    Number.isFinite(maybeRevision) &&
+    maybeRevision >= 1
+    ? maybeRevision
+    : undefined;
 }
 
 export interface TrackingPopoverViewProps {
@@ -87,9 +109,9 @@ export interface TrackingPopoverViewProps {
   readonly onUnsnooze?: () => Promise<void>;
   readonly pending?: boolean;
   /**
-   * Authoritative membership from the Needs You inbox when loaded. Prevents
-   * falsely marking snoozed or page-2+ follow-ups as handled solely because
-   * they are absent from the top-20 Action Home slice.
+   * Authoritative membership from the unfiltered Needs You inbox when loaded.
+   * Prevents falsely marking snoozed, filtered-out, or page-2+ follow-ups as
+   * handled solely because they are absent from the top-20 Action Home slice.
    */
   readonly presentInInbox?: boolean;
   readonly roomsById: ReadonlyMap<string, TeamHubRoomListItem>;
@@ -130,12 +152,12 @@ export function TrackingPopoverView({
   const [actionErrorState, setActionErrorState] =
     useState<TrackingErrorState | null>(null);
   const [conflictRevision, setConflictRevision] = useState<number | null>(null);
-  const [staleRejectedRevision, setStaleRejectedRevision] = useState<
-    number | null
-  >(null);
-  const [serverConfirmedGone, setServerConfirmedGone] = useState(false);
   const [feedLatchedGone, setFeedLatchedGone] = useState(false);
   const mountedRef = useRef(true);
+
+  // Module-level cross-mount guards survive switching away and returning:
+  // `confirmedGone` (from 404/complete) and `rejectedRevisionFloor` (from 409).
+  const persistedGuard = useTrackingItemGuardState(tenantId, item.id);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -146,8 +168,6 @@ export function TrackingPopoverView({
 
   useEffect(() => {
     setConflictRevision(null);
-    setStaleRejectedRevision(null);
-    setServerConfirmedGone(false);
     setFeedLatchedGone(false);
     setActionErrorState(null);
   }, [item.id]);
@@ -156,39 +176,97 @@ export function TrackingPopoverView({
     actionHomeFeedQueryOptions(client, tenantId),
   );
   const actionHomeData = actionHomeQuery.data;
-  const matchingActionHomeItem = actionHomeData?.items.find(
+  const matchingDefaultItem = actionHomeData?.items.find(
     (entry) => entry.tracking_item?.tracking_item_id === item.id,
   );
-  const feedRevision = matchingActionHomeItem?.tracking_item?.revision;
-  const feedPossiblyTruncated =
-    isActionHomeFeedPossiblyTruncated(actionHomeData);
+  const defaultFeedTruncated = isActionHomeFeedPossiblyTruncated(
+    actionHomeData,
+    ACTION_HOME_DEFAULT_LIMIT,
+  );
+
+  // Escalate to the maximum 50-item Action Home window when this unsnoozed
+  // follow-up falls outside the default 20-item slice so Mark done / Move to
+  // tomorrow resolve its real revision instead of looping on limit=20.
+  const needsExpandedActionHome = Boolean(
+    !persistedGuard.confirmedGone &&
+    !item.snoozed &&
+    !matchingDefaultItem &&
+    actionHomeQuery.isFetched &&
+    !actionHomeQuery.isError &&
+    defaultFeedTruncated,
+  );
+  const expandedFeedQueryKey = [
+    ...actionHomeFeedQueryKey(tenantId),
+    "limit",
+    ACTION_HOME_MAX_LIMIT,
+  ] as const;
+  const expandedActionHomeQuery = useQuery({
+    enabled: needsExpandedActionHome,
+    queryFn: async () => {
+      const raw = await teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/action-home", {
+          params: {
+            path: { tenantId },
+            query: { limit: ACTION_HOME_MAX_LIMIT },
+          },
+        }),
+      );
+      return normalizeActionHomeFeed(raw);
+    },
+    queryKey: expandedFeedQueryKey,
+    retry: false,
+    staleTime: 10_000,
+  });
+
+  const expandedData = expandedActionHomeQuery.data;
+  const matchingExpandedItem = expandedData?.items.find(
+    (entry) => entry.tracking_item?.tracking_item_id === item.id,
+  );
+  const matchingActionHomeItem = matchingDefaultItem ?? matchingExpandedItem;
+  const inlineRevision = readInlineTrackingRevision(item);
+  const feedRevision =
+    matchingActionHomeItem?.tracking_item?.revision ?? inlineRevision;
+
+  // Determine whether the authoritative Action Home fetch we inspected is
+  // complete (non-truncated).
+  const activeFeed = needsExpandedActionHome ? expandedData : actionHomeData;
+  const activeLimit = needsExpandedActionHome
+    ? ACTION_HOME_MAX_LIMIT
+    : ACTION_HOME_DEFAULT_LIMIT;
+  const activeFeedFetched = needsExpandedActionHome
+    ? expandedActionHomeQuery.isFetched
+    : actionHomeQuery.isFetched;
+  const activeFeedError = needsExpandedActionHome
+    ? expandedActionHomeQuery.isError
+    : actionHomeQuery.isError;
+  const activeFeedTruncated = isActionHomeFeedPossiblyTruncated(
+    activeFeed,
+    activeLimit,
+  );
 
   // Confirm absence ONLY when:
-  // 1) Server confirmed 404 or complete (`serverConfirmedGone`), OR
-  // 2) Authoritative Needs You inbox loaded and no longer contains this item, OR
-  // 3) Standalone view (no inbox info): item is unsnoozed, the Action Home
-  //    feed succeeded without truncation (< 20 items & counts match), and the
-  //    item is absent.
-  // Intentionally do NOT gate on `!actionHomeQuery.isFetching` so background
-  // polling refetches can NEVER flicker-unlock a confirmed-gone item.
+  // 1) Server confirmed 404 or complete (`persistedGuard.confirmedGone`), OR
+  // 2) Unfiltered Needs You inbox loaded cleanly and no longer lists this item, OR
+  // 3) Standalone view (no inbox info): item is unsnoozed, the widest checked
+  //    Action Home feed succeeded without truncation, and the item is absent.
+  // Intentionally never gate on `!isFetching` so background polling refetches
+  // cannot flicker-unlock a confirmed-gone item.
   const confirmedAbsentFromFeed = Boolean(
     !item.snoozed &&
     presentInInbox !== true &&
-    actionHomeQuery.isFetched &&
-    !actionHomeQuery.isError &&
-    Boolean(actionHomeData) &&
-    !feedPossiblyTruncated &&
+    activeFeedFetched &&
+    !activeFeedError &&
+    Boolean(activeFeed) &&
+    !activeFeedTruncated &&
     !matchingActionHomeItem,
   );
 
-  // Latch feed/inbox gone state so transient refetch errors never flicker
-  // unlocked; never allow stale cache to unlatch an explicit server 404/complete.
   useEffect(() => {
     if (confirmedAbsentFromFeed || presentInInbox === false) {
       setFeedLatchedGone(true);
       setConflictRevision(null);
     } else if (
-      !serverConfirmedGone &&
+      !persistedGuard.confirmedGone &&
       (Boolean(matchingActionHomeItem) || presentInInbox === true)
     ) {
       setFeedLatchedGone(false);
@@ -196,30 +274,31 @@ export function TrackingPopoverView({
   }, [
     confirmedAbsentFromFeed,
     matchingActionHomeItem,
+    persistedGuard.confirmedGone,
     presentInInbox,
-    serverConfirmedGone,
   ]);
 
   useEffect(() => {
     if (
-      staleRejectedRevision !== null &&
+      persistedGuard.rejectedRevisionFloor !== null &&
       typeof feedRevision === "number" &&
-      feedRevision > staleRejectedRevision
+      feedRevision > persistedGuard.rejectedRevisionFloor
     ) {
-      setStaleRejectedRevision(null);
+      advanceTrackingItemRevisionFloor(tenantId, item.id, feedRevision);
     }
-  }, [feedRevision, staleRejectedRevision]);
+  }, [feedRevision, item.id, persistedGuard.rejectedRevisionFloor, tenantId]);
 
   const isItemUnavailable =
-    serverConfirmedGone ||
+    persistedGuard.confirmedGone ||
     feedLatchedGone ||
     presentInInbox === false ||
     confirmedAbsentFromFeed;
 
+  const rejectedFloor = persistedGuard.rejectedRevisionFloor;
+
   // Always pick the newest authoritative revision across the live feed and any
   // conflict/mutation receipt, strictly rejecting any revision <= a revision
-  // already rejected with 409 (e.g. if a subsequent refetch failed with 503
-  // and TanStack Query retained stale cached data). Never guess 1.
+  // already rejected with 409 (persisted across unmount/remount). Never guess 1.
   const candidateRevision = isItemUnavailable
     ? undefined
     : feedRevision !== undefined && conflictRevision !== null
@@ -227,14 +306,14 @@ export function TrackingPopoverView({
       : (feedRevision ?? conflictRevision ?? undefined);
   const resolvedRevision =
     candidateRevision !== undefined &&
-    (staleRejectedRevision === null ||
-      candidateRevision > staleRejectedRevision)
+    (rejectedFloor === null || candidateRevision > rejectedFloor)
       ? candidateRevision
       : undefined;
   const revisionLoading =
     resolvedRevision === undefined &&
     !isItemUnavailable &&
-    actionHomeQuery.isPending;
+    (actionHomeQuery.isPending ||
+      (needsExpandedActionHome && expandedActionHomeQuery.isPending));
 
   const actionError =
     actionErrorState === null
@@ -294,6 +373,62 @@ export function TrackingPopoverView({
         ? t(m.trackingKindMeeting)
         : t(m.trackingKindTodo);
 
+  /**
+   * Refetches Action Home to obtain an authoritative revision, escalating from
+   * limit=20 to limit=50 whenever the item is absent from a truncated 20-item
+   * slice. Strictly returns `{ kind: "error" }` on HTTP failure instead of
+   * reading stale cached TanStack Query data.
+   */
+  async function fetchAuthoritativeActionHome(): Promise<
+    | { readonly error: unknown; readonly kind: "error" }
+    | {
+        readonly feed: ActionHomeFeedResponse;
+        readonly kind: "ok";
+        readonly limit: number;
+      }
+  > {
+    const refreshed20 = await actionHomeQuery.refetch();
+    if (refreshed20.isError || !refreshed20.data) {
+      return { error: refreshed20.error, kind: "error" };
+    }
+    const found20 = refreshed20.data.items.find(
+      (entry) => entry.tracking_item?.tracking_item_id === item.id,
+    );
+    if (
+      found20 ||
+      !isActionHomeFeedPossiblyTruncated(
+        refreshed20.data,
+        ACTION_HOME_DEFAULT_LIMIT,
+      )
+    ) {
+      return {
+        feed: refreshed20.data,
+        kind: "ok",
+        limit: ACTION_HOME_DEFAULT_LIMIT,
+      };
+    }
+
+    try {
+      const raw50 = await teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/action-home", {
+          params: {
+            path: { tenantId },
+            query: { limit: ACTION_HOME_MAX_LIMIT },
+          },
+        }),
+      );
+      const normalized50 = normalizeActionHomeFeed(raw50);
+      queryClient.setQueryData(expandedFeedQueryKey, normalized50);
+      return {
+        feed: normalized50,
+        kind: "ok",
+        limit: ACTION_HOME_MAX_LIMIT,
+      };
+    } catch (error) {
+      return { error, kind: "error" };
+    }
+  }
+
   async function runTrackingAction(action: "complete" | "reschedule") {
     if (acting || isItemUnavailable) return;
     setActing(action);
@@ -302,30 +437,28 @@ export function TrackingPopoverView({
     try {
       let revision = resolvedRevision;
       if (revision === undefined) {
-        const refreshed = await actionHomeQuery.refetch();
+        const refreshed = await fetchAuthoritativeActionHome();
         if (!mountedRef.current) return;
-        // Strictly reject failed refetch (e.g. 503): TanStack Query retains
-        // stale `refreshed.data` on error.
-        if (refreshed.isError || !refreshed.data) {
+        if (refreshed.kind === "error") {
           setActionErrorState({
             kind: "message",
             text:
-              staleRejectedRevision !== null
+              rejectedFloor !== null
                 ? t(pm.trackingRefreshFailedHint)
                 : t(pm.trackingRevisionMissingHint),
           });
           return;
         }
-        const freshMatch = refreshed.data.items.find(
+        const freshMatch = refreshed.feed.items.find(
           (entry) => entry.tracking_item?.tracking_item_id === item.id,
         );
         const freshRev = freshMatch?.tracking_item?.revision;
         if (
           typeof freshRev === "number" &&
-          (staleRejectedRevision === null || freshRev > staleRejectedRevision)
+          (rejectedFloor === null || freshRev > rejectedFloor)
         ) {
           revision = freshRev;
-          setStaleRejectedRevision(null);
+          advanceTrackingItemRevisionFloor(tenantId, item.id, freshRev);
         } else if (typeof freshRev === "number") {
           setActionErrorState({
             kind: "message",
@@ -334,7 +467,10 @@ export function TrackingPopoverView({
           return;
         } else {
           if (
-            !isActionHomeFeedPossiblyTruncated(refreshed.data) &&
+            !isActionHomeFeedPossiblyTruncated(
+              refreshed.feed,
+              refreshed.limit,
+            ) &&
             !item.snoozed &&
             presentInInbox !== true
           ) {
@@ -379,14 +515,14 @@ export function TrackingPopoverView({
           },
         ),
       );
-      if (mountedRef.current) {
-        if (typeof updated?.revision === "number") {
+      if (typeof updated?.revision === "number") {
+        advanceTrackingItemRevisionFloor(tenantId, item.id, updated.revision);
+        if (mountedRef.current) {
           setConflictRevision(updated.revision);
         }
-        setStaleRejectedRevision(null);
-        if (action === "complete") {
-          setServerConfirmedGone(true);
-        }
+      }
+      if (action === "complete") {
+        markTrackingItemConfirmedGone(tenantId, item.id);
       }
       await Promise.all([
         queryClient.invalidateQueries({
@@ -407,44 +543,45 @@ export function TrackingPopoverView({
         onClose();
       }
     } catch (error) {
-      if (!mountedRef.current) return;
       if (error instanceof TeamHubError && error.status === 404) {
-        setServerConfirmedGone(true);
-        setConflictRevision(null);
-        setActionErrorState({
-          kind: "message",
-          text: t(pm.trackingItemGoneHint),
-        });
+        markTrackingItemConfirmedGone(tenantId, item.id);
         void queryClient.invalidateQueries({
           queryKey: needsYouInboxQueryKey(tenantId),
         });
+        if (mountedRef.current) {
+          setConflictRevision(null);
+          setActionErrorState({
+            kind: "message",
+            text: t(pm.trackingItemGoneHint),
+          });
+        }
         return;
       }
       if (error instanceof TeamHubError && error.status === 409) {
         const rejectedRev = sentRevision ?? 0;
-        setStaleRejectedRevision(rejectedRev);
-        setConflictRevision(null);
-        const refreshed = await actionHomeQuery.refetch();
-        if (!mountedRef.current) return;
+        recordTrackingItemRejectedRevision(tenantId, item.id, rejectedRev);
+        if (mountedRef.current) {
+          setConflictRevision(null);
+        }
+        const refreshed = await fetchAuthoritativeActionHome();
         void queryClient.invalidateQueries({
           queryKey: needsYouInboxQueryKey(tenantId),
         });
-        // Reject failed refetch (e.g. 503): never read stale cached `data`
-        // or report "refreshed" when the refresh request failed.
-        if (refreshed.isError || !refreshed.data) {
+        if (!mountedRef.current) return;
+        if (refreshed.kind === "error") {
           setActionErrorState({
             kind: "message",
             text: t(pm.trackingRefreshFailedHint),
           });
           return;
         }
-        const freshMatch = refreshed.data.items.find(
+        const freshMatch = refreshed.feed.items.find(
           (entry) => entry.tracking_item?.tracking_item_id === item.id,
         );
         const freshRev = freshMatch?.tracking_item?.revision;
         if (typeof freshRev === "number" && freshRev > rejectedRev) {
+          advanceTrackingItemRevisionFloor(tenantId, item.id, freshRev);
           setConflictRevision(freshRev);
-          setStaleRejectedRevision(null);
           setActionErrorState({
             kind: "message",
             text: t(pm.trackingConflictRefreshedHint),
@@ -455,7 +592,7 @@ export function TrackingPopoverView({
             text: t(pm.trackingRefreshFailedHint),
           });
         } else if (
-          !isActionHomeFeedPossiblyTruncated(refreshed.data) &&
+          !isActionHomeFeedPossiblyTruncated(refreshed.feed, refreshed.limit) &&
           !item.snoozed &&
           presentInInbox !== true
         ) {
@@ -472,6 +609,7 @@ export function TrackingPopoverView({
         }
         return;
       }
+      if (!mountedRef.current) return;
       setActionErrorState({
         error,
         fallback: t(pm.trackingActionFailed),
@@ -490,20 +628,29 @@ export function TrackingPopoverView({
     if (isItemUnavailable || !resolvedRoomTarget?.roomId) return;
     const destinationRoomId = payload.targetRoomId ?? resolvedRoomTarget.roomId;
     if (destinationRoomId !== resolvedRoomTarget.roomId) return;
+    const contextMessageIds = resolvedRoomTarget.messageId
+      ? [resolvedRoomTarget.messageId]
+      : undefined;
     const { body, mentions } = buildPopoverRoomReplyPayload({
       body: payload.body,
-      hasContextMessage: Boolean(resolvedRoomTarget.messageId),
+      hasContextMessage: Boolean(contextMessageIds?.length),
       preferredAgent: targetRoom?.direct_peer,
       room: targetRoom,
+    });
+    const idempotencyKey = payload.resolveIdempotencyKey({
+      attachmentIds: payload.attachments.map((att) => att.clientId),
+      body,
+      contextMessageIds,
+      kind: "room_message",
+      mentionIds: mentions.map((mention) => mention.id),
+      targetId: resolvedRoomTarget.roomId,
     });
     await sendPopoverRoomMessage({
       attachments: payload.attachments,
       body,
       client,
-      contextMessageIds: resolvedRoomTarget.messageId
-        ? [resolvedRoomTarget.messageId]
-        : undefined,
-      idempotencyKey: payload.idempotencyKey,
+      contextMessageIds,
+      idempotencyKey,
       mentions,
       queryClient,
       roomId: resolvedRoomTarget.roomId,
@@ -717,7 +864,6 @@ export function TrackingPopoverView({
               ? t(pm.trackingItemGoneHint)
               : t(pm.composerPlaceholderChat)
           }
-          requestContextFingerprint={resolvedRoomTarget.messageId ?? ""}
           targetRoomId={
             isItemUnavailable ? undefined : resolvedRoomTarget.roomId
           }

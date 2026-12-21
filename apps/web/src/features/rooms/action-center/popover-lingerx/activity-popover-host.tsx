@@ -599,14 +599,23 @@ export function ActivityPopoverHost({
     }
 
     case "tracking": {
-      const liveTrackingItem = [
+      // Check the unfiltered inbox payload for authoritative existence so
+      // searching or filtering Live Center never falsely marks a still-open
+      // follow-up item as gone.
+      const rawInboxItems = Array.isArray(inbox.data.due_tracking_items)
+        ? inbox.data.due_tracking_items
+        : undefined;
+      const rawInboxItem = rawInboxItems?.find(
+        (candidate) => candidate.id === target.trackingItemId,
+      );
+      const filteredItem = [
         ...model.dueTrackingItems,
         ...model.snoozedTrackingItems,
       ].find((candidate) => candidate.id === target.trackingItemId);
-      const item = liveTrackingItem ?? target.item;
+      const item = rawInboxItem ?? filteredItem ?? target.item;
       const presentInInbox =
-        inbox.isAvailable && !inbox.isLoading
-          ? Boolean(liveTrackingItem)
+        inbox.isAvailable && !inbox.isLoading && !inbox.error && rawInboxItems
+          ? Boolean(rawInboxItem)
           : undefined;
       if (item) {
         const roomTarget = resolveTrackingRoomTarget(

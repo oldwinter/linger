@@ -182,11 +182,18 @@ export function AttentionPopoverView({
       preferredAgent: room.direct_peer,
       room,
     });
+    const idempotencyKey = payload.resolveIdempotencyKey({
+      attachmentIds: payload.attachments.map((att) => att.clientId),
+      body,
+      kind: "room_message",
+      mentionIds: replyMentions.map((mention) => mention.id),
+      targetId: room.id,
+    });
     await sendPopoverRoomMessage({
       attachments: payload.attachments,
       body,
       client,
-      idempotencyKey: payload.idempotencyKey,
+      idempotencyKey,
       mentions: replyMentions,
       queryClient,
       roomId: room.id,

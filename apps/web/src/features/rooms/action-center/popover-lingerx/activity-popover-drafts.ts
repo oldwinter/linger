@@ -39,6 +39,11 @@ export interface PendingSuggestionNoteRetry {
   readonly workItemId: string;
 }
 
+export interface TrackingItemGuardState {
+  readonly confirmedGone: boolean;
+  readonly rejectedRevisionFloor: number | null;
+}
+
 const DEFAULT_DRAFT: ActivityPopoverDraft = {
   deliveryMode: "queue",
   idempotencyBinding: undefined,
@@ -47,6 +52,11 @@ const DEFAULT_DRAFT: ActivityPopoverDraft = {
   originLockedRoomId: undefined,
   text: "",
   version: 0,
+};
+
+const DEFAULT_TRACKING_GUARD: TrackingItemGuardState = {
+  confirmedGone: false,
+  rejectedRevisionFloor: null,
 };
 
 const RETIRED_INTENT_SENTINEL = "__retired__";
@@ -61,6 +71,7 @@ const pendingSuggestionNotesByWorkItem = new Map<
   string,
   PendingSuggestionNoteRetry
 >();
+const trackingItemGuards = new Map<string, TrackingItemGuardState>();
 const listeners = new Set<() => void>();
 let snapshotVersion = 0;
 
@@ -102,6 +113,10 @@ function sameIdempotencyBinding(
 
 function rawAttachmentKey(itemKey: string): string {
   return `activity-popover:${itemKey}`;
+}
+
+function trackingGuardKey(tenantId: string, trackingItemId: string): string {
+  return `${tenantId}:${trackingItemId}`;
 }
 
 /**
@@ -146,6 +161,70 @@ function releaseAndClearAttachmentStore(itemKey: string): boolean {
   return hadAttachments;
 }
 
+/**
+ * Reclaims stale attachment-intent bindings and empty draft map entries when
+ * attachments are removed (especially the final attachment), preventing global
+ * store leaks while preserving non-empty text drafts and their room locks.
+ */
+export function pruneActivityPopoverDraftIfEmpty(
+  itemKey: string,
+  retiredIntentKey?: string,
+): void {
+  let changed = false;
+  const store = getInitializedAttachmentStore(itemKey);
+  const remainingAttachments = store?.attachments.current.length ?? 0;
+
+  if (remainingAttachments === 0) {
+    if (
+      retiredIntentKey &&
+      boundAttachmentIntentKeys.delete(retiredIntentKey)
+    ) {
+      changed = true;
+    }
+    if (attachmentRoomsByItem.delete(itemKey)) {
+      changed = true;
+    }
+    const draft = drafts.get(itemKey);
+    if (draft) {
+      if (draft.text.trim().length === 0) {
+        if (
+          draft.noteOnly === DEFAULT_DRAFT.noteOnly &&
+          draft.deliveryMode === DEFAULT_DRAFT.deliveryMode
+        ) {
+          if (drafts.delete(itemKey)) {
+            changed = true;
+          }
+        } else if (
+          draft.lockedTarget !== undefined ||
+          draft.originLockedRoomId !== undefined ||
+          draft.idempotencyBinding !== undefined ||
+          draft.text !== ""
+        ) {
+          drafts.set(itemKey, {
+            ...draft,
+            idempotencyBinding: undefined,
+            lockedTarget: undefined,
+            originLockedRoomId: undefined,
+            text: "",
+            version: draft.version + 1,
+          });
+          changed = true;
+        }
+      } else if (draft.idempotencyBinding !== undefined) {
+        drafts.set(itemKey, {
+          ...draft,
+          idempotencyBinding: undefined,
+        });
+        changed = true;
+      }
+    }
+  }
+
+  if (changed) {
+    emit();
+  }
+}
+
 export function setActivityPopoverAttachmentRoom(
   itemKey: string,
   clientId: string,
@@ -184,34 +263,39 @@ export function deleteActivityPopoverAttachmentRoom(
 }
 
 /**
- * Builds the canonical fingerprint of the normalized final request payload so
- * idempotency keys stay identical across whitespace-only changes or retries of
- * the exact same request, while always rotating whenever the trimmed body,
- * attachment set, target route/room, mode, or context message IDs change.
+ * Builds the canonical fingerprint of the FINAL outgoing normalized request
+ * payload (actual kind, destination ID, final formatted body after any
+ * `[#num]` / `@mention` prefixing, mention IDs, context_message_ids, sorted
+ * attachment clientIds, and deliveryMode).
  */
 export function buildActivityPopoverRequestFingerprint({
   attachmentIds,
   body,
-  contextFingerprint,
+  contextMessageIds,
   deliveryMode,
-  mode,
-  roomId,
+  kind,
+  mentionIds,
+  targetId,
 }: {
   readonly attachmentIds?: readonly string[];
   readonly body: string;
-  readonly contextFingerprint?: string;
+  readonly contextMessageIds?: readonly string[];
   readonly deliveryMode?: TeamHubMessageDeliveryMode;
-  readonly mode: "note" | "room" | "suggestion";
-  readonly roomId?: string;
+  readonly kind: "room_message" | "suggestion_comment" | "work_item_comment";
+  readonly mentionIds?: readonly string[];
+  readonly targetId: string;
 }): string {
   const sortedAttachments = attachmentIds ? [...attachmentIds].sort() : [];
+  const sortedContext = contextMessageIds ? [...contextMessageIds].sort() : [];
+  const sortedMentions = mentionIds ? [...mentionIds].sort() : [];
   return JSON.stringify({
     attachments: sortedAttachments,
     body: body.trim(),
-    context: contextFingerprint ?? "",
+    context: sortedContext,
     deliveryMode: deliveryMode ?? "",
-    mode,
-    roomId: roomId ?? "",
+    kind,
+    mentions: sortedMentions,
+    targetId,
   });
 }
 
@@ -258,6 +342,95 @@ export function resolveActivityPopoverIdempotencyKey(
   });
   emit();
   return nextKey;
+}
+
+export function getTrackingItemGuardState(
+  tenantId: string,
+  trackingItemId: string,
+): TrackingItemGuardState {
+  return (
+    trackingItemGuards.get(trackingGuardKey(tenantId, trackingItemId)) ??
+    DEFAULT_TRACKING_GUARD
+  );
+}
+
+/**
+ * Persists a confirmed-gone lock (404 or completed) across component unmounts
+ * so switching away and returning cannot re-enable actions or attachments even
+ * if the inbox cache fails to refresh.
+ */
+export function markTrackingItemConfirmedGone(
+  tenantId: string,
+  trackingItemId: string,
+): void {
+  const key = trackingGuardKey(tenantId, trackingItemId);
+  const current = trackingItemGuards.get(key) ?? DEFAULT_TRACKING_GUARD;
+  if (current.confirmedGone) return;
+  trackingItemGuards.set(key, {
+    ...current,
+    confirmedGone: true,
+  });
+  emit();
+}
+
+/**
+ * Persists a 409-rejected revision floor across unmounts so switching items
+ * after a 409 + 503 refresh failure can never resend the rejected revision.
+ */
+export function recordTrackingItemRejectedRevision(
+  tenantId: string,
+  trackingItemId: string,
+  rejectedRevision: number,
+): void {
+  const key = trackingGuardKey(tenantId, trackingItemId);
+  const current = trackingItemGuards.get(key) ?? DEFAULT_TRACKING_GUARD;
+  const nextFloor =
+    current.rejectedRevisionFloor === null
+      ? rejectedRevision
+      : Math.max(current.rejectedRevisionFloor, rejectedRevision);
+  if (current.rejectedRevisionFloor === nextFloor) return;
+  trackingItemGuards.set(key, {
+    ...current,
+    rejectedRevisionFloor: nextFloor,
+  });
+  emit();
+}
+
+/**
+ * Clears a rejected-revision floor only once a strictly newer authoritative
+ * revision arrives from the server. Never unlocks `confirmedGone`.
+ */
+export function advanceTrackingItemRevisionFloor(
+  tenantId: string,
+  trackingItemId: string,
+  authoritativeRevision: number,
+): void {
+  const key = trackingGuardKey(tenantId, trackingItemId);
+  const current = trackingItemGuards.get(key);
+  if (
+    !current ||
+    current.rejectedRevisionFloor === null ||
+    authoritativeRevision <= current.rejectedRevisionFloor
+  ) {
+    return;
+  }
+  if (!current.confirmedGone) {
+    trackingItemGuards.delete(key);
+  } else {
+    trackingItemGuards.set(key, {
+      ...current,
+      rejectedRevisionFloor: null,
+    });
+  }
+  emit();
+}
+
+export function useTrackingItemGuardState(
+  tenantId: string,
+  trackingItemId: string,
+): TrackingItemGuardState {
+  useSyncExternalStore(subscribe, getVersion, getVersion);
+  return getTrackingItemGuardState(tenantId, trackingItemId);
 }
 
 export function getPromotedSuggestionWorkItem(
@@ -370,8 +543,8 @@ export function setActivityPopoverDraft(
     : current.originLockedRoomId;
   // Preserve `idempotencyBinding` across edits so whitespace-only changes keep
   // the exact same key; `resolveActivityPopoverIdempotencyKey` compares the
-  // full normalized fingerprint at submit time and rotates automatically when
-  // any meaningful payload field changes.
+  // full normalized final payload fingerprint at submit time and rotates
+  // automatically when any meaningful payload field changes.
   const nextIdempotencyBinding = hasIdempotencyBindingPatch
     ? patch.idempotencyBinding
     : current.idempotencyBinding;
@@ -422,7 +595,15 @@ export function setActivityPopoverDraft(
 }
 
 export function bumpActivityPopoverDraftVersion(itemKey: string): void {
-  const current = drafts.get(itemKey) ?? DEFAULT_DRAFT;
+  const existing = drafts.get(itemKey);
+  const store = getInitializedAttachmentStore(itemKey);
+  const hasAttachments = Boolean(store && store.attachments.current.length > 0);
+  // Never re-allocate an empty zombie draft entry once text and attachments
+  // have both been cleared/pruned.
+  if (!existing && !hasAttachments) {
+    return;
+  }
+  const current = existing ?? DEFAULT_DRAFT;
   drafts.set(itemKey, {
     ...current,
     version: current.version + 1,
@@ -480,6 +661,18 @@ export function hasUnsentActivityPopoverDraft(itemKey: string): boolean {
   return Boolean(store && store.attachments.current.length > 0);
 }
 
+/** Test-only snapshot of global map sizes to assert zero memory leaks. */
+export function getActivityPopoverStoreSizesForTest() {
+  return {
+    attachmentRooms: attachmentRoomsByItem.size,
+    boundAttachmentIntents: boundAttachmentIntentKeys.size,
+    drafts: drafts.size,
+    pendingSuggestionNotes: pendingSuggestionNotesByWorkItem.size,
+    promotedSuggestions: promotedSuggestionWorkItems.size,
+    trackingGuards: trackingItemGuards.size,
+  };
+}
+
 export function useActivityPopoverDraft(itemKey: string) {
   useSyncExternalStore(subscribe, getVersion, getVersion);
   const draft = getActivityPopoverDraft(itemKey);
@@ -511,6 +704,7 @@ export function resetActivityPopoverDraftsForTest(): void {
   boundAttachmentIntentKeys.clear();
   promotedSuggestionWorkItems.clear();
   pendingSuggestionNotesByWorkItem.clear();
+  trackingItemGuards.clear();
   for (const key of initializedAttachmentKeys) {
     const store = composerAttachmentStore(key);
     for (const controller of store.controllers.current.values()) {

@@ -15,7 +15,6 @@ import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { showToast } from "@/components/ui/toast-store";
 import { TaskTerminalButton } from "@/features/herdr-core/task-terminal-button";
-import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -502,9 +501,15 @@ export function WorkItemPopoverView({
     setActionErrorState(null);
 
     if (payload.noteOnly) {
+      const finalBody = payload.body.trim();
+      const idempotencyKey = payload.resolveIdempotencyKey({
+        body: finalBody,
+        kind: "work_item_comment",
+        targetId: item.id,
+      });
       await createComment.mutateAsync({
-        body: payload.body,
-        idempotencyKey: payload.idempotencyKey || createTeamHubIdempotencyKey(),
+        body: finalBody,
+        idempotencyKey,
       });
       await Promise.all([
         timelineQuery.refetch(),
@@ -517,9 +522,15 @@ export function WorkItemPopoverView({
 
     const destinationRoomId = payload.targetRoomId ?? wakeRoomId;
     if (!destinationRoomId) {
+      const finalBody = payload.body.trim();
+      const idempotencyKey = payload.resolveIdempotencyKey({
+        body: finalBody,
+        kind: "work_item_comment",
+        targetId: item.id,
+      });
       await createComment.mutateAsync({
-        body: payload.body,
-        idempotencyKey: payload.idempotencyKey || createTeamHubIdempotencyKey(),
+        body: finalBody,
+        idempotencyKey,
       });
       await Promise.all([
         timelineQuery.refetch(),
@@ -546,12 +557,21 @@ export function WorkItemPopoverView({
       workItemNumber: targetsOriginRoom ? item.number : undefined,
     });
 
+    const idempotencyKey = payload.resolveIdempotencyKey({
+      attachmentIds: payload.attachments.map((att) => att.clientId),
+      body,
+      contextMessageIds,
+      kind: "room_message",
+      mentionIds: mentions.map((mention) => mention.id),
+      targetId: destinationRoomId,
+    });
+
     await sendPopoverRoomMessage({
       attachments: payload.attachments,
       body,
       client,
       contextMessageIds,
-      idempotencyKey: payload.idempotencyKey,
+      idempotencyKey,
       mentions,
       queryClient,
       roomId: destinationRoomId,
@@ -1080,11 +1100,6 @@ export function WorkItemPopoverView({
         onSubmit={handleComposerSubmit}
         placeholder={t(pm.composerPlaceholderChat)}
         placeholderNoteOnly={t(pm.composerPlaceholderNote)}
-        requestContextFingerprint={
-          !isRunningManagedTask && wakeRoomId === item.origin_room_id
-            ? `${item.origin_message_id ?? ""}|${item.number}|${primaryAssignee?.id ?? ""}`
-            : ""
-        }
         showNoteOnlyToggle
         targetRoomId={wakeRoomId}
       />

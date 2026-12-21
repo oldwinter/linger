@@ -149,11 +149,18 @@ export function RunningTaskPopoverView({
       body: payload.body,
       room: roomsById.get(destinationRoomId) ?? targetRoom,
     });
+    const idempotencyKey = payload.resolveIdempotencyKey({
+      attachmentIds: payload.attachments.map((att) => att.clientId),
+      body,
+      kind: "room_message",
+      mentionIds: mentions.map((mention) => mention.id),
+      targetId: destinationRoomId,
+    });
     await sendPopoverRoomMessage({
       attachments: payload.attachments,
       body,
       client,
-      idempotencyKey: payload.idempotencyKey,
+      idempotencyKey,
       mentions,
       queryClient,
       roomId: destinationRoomId,
@@ -341,17 +348,26 @@ export function ActiveRoomPopoverView({
   const duration = isRunning ? workingDuration(sinceMs, now) : null;
 
   async function handleSubmit(payload: ActivityPopoverComposerSubmitPayload) {
+    const deliveryMode = isRunning ? payload.deliveryMode : undefined;
     const { body, mentions } = buildPopoverRoomReplyPayload({
       body: payload.body,
       preferredAgent: room.direct_peer,
       room,
     });
+    const idempotencyKey = payload.resolveIdempotencyKey({
+      attachmentIds: payload.attachments.map((att) => att.clientId),
+      body,
+      deliveryMode,
+      kind: "room_message",
+      mentionIds: mentions.map((mention) => mention.id),
+      targetId: room.id,
+    });
     await sendPopoverRoomMessage({
       attachments: payload.attachments,
       body,
       client,
-      deliveryMode: isRunning ? payload.deliveryMode : undefined,
-      idempotencyKey: payload.idempotencyKey,
+      deliveryMode,
+      idempotencyKey,
       mentions,
       queryClient,
       roomId: room.id,

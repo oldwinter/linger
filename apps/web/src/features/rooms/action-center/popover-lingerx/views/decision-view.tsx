@@ -78,22 +78,31 @@ export function DecisionPopoverView({
   async function handleFollowUpSubmit(
     payload: ActivityPopoverComposerSubmitPayload,
   ) {
+    const contextMessageIds = decision.message_id
+      ? [decision.message_id]
+      : undefined;
     const { body, mentions } = buildPopoverRoomReplyPayload({
       body: payload.body,
-      hasContextMessage: Boolean(decision.message_id),
+      hasContextMessage: Boolean(contextMessageIds?.length),
       preferredAgent: decision.card?.requester
         ? { ...decision.card.requester, tenant_id: tenantId }
         : undefined,
       room,
     });
+    const idempotencyKey = payload.resolveIdempotencyKey({
+      attachmentIds: payload.attachments.map((att) => att.clientId),
+      body,
+      contextMessageIds,
+      kind: "room_message",
+      mentionIds: mentions.map((mention) => mention.id),
+      targetId: decision.room_id,
+    });
     await sendPopoverRoomMessage({
       attachments: payload.attachments,
       body,
       client,
-      contextMessageIds: decision.message_id
-        ? [decision.message_id]
-        : undefined,
-      idempotencyKey: payload.idempotencyKey,
+      contextMessageIds,
+      idempotencyKey,
       mentions,
       queryClient,
       roomId: decision.room_id,
@@ -194,7 +203,6 @@ export function DecisionPopoverView({
         itemKey={itemKey}
         onSubmit={handleFollowUpSubmit}
         placeholder={t(pm.composerPlaceholderDecision)}
-        requestContextFingerprint={decision.message_id ?? ""}
         targetRoomId={decision.room_id}
       />
     </div>
