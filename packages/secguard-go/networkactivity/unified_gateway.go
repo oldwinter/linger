@@ -94,6 +94,10 @@ func sanitizeUnifiedGatewayTarget(raw string) string {
 	if trimmed == "" || len(trimmed) > maxUnifiedGatewayTargetLen {
 		return unifiedGatewayFallbackTarget
 	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "sk-lx-") || strings.HasPrefix(lower, "sk-") || strings.HasPrefix(lower, "bearer") {
+		return unifiedGatewayFallbackTarget
+	}
 	for i := 0; i < len(trimmed); i++ {
 		c := trimmed[i]
 		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')

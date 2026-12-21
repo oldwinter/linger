@@ -14,6 +14,10 @@ import (
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
+type piSpecLookup interface {
+	PiSpecForModel(piModel string) (localmodels.DirectPiModelSpec, bool)
+}
+
 type localModelsCatalogAdapter struct {
 	library *localmodels.Library
 }
@@ -26,21 +30,16 @@ func (a *localModelsCatalogAdapter) ListModels(_ context.Context) []unifiedgatew
 	if snap == nil || !snap.Available {
 		return nil
 	}
-	specs := a.library.Specs()
 	out := make([]unifiedgateway.ModelInfo, 0, len(snap.Models))
 	for _, m := range snap.Models {
-		out = append(out, buildGatewayModelInfo(m, specs))
+		out = append(out, buildGatewayModelInfo(m, a.library))
 	}
 	return out
 }
 
 func (a *localModelsCatalogAdapter) ResolveModel(ctx context.Context, requestedID string) (unifiedgateway.ModelInfo, bool) {
-	for _, m := range a.ListModels(ctx) {
-		if unifiedgateway.MatchModelID(m, requestedID) {
-			return m, true
-		}
-	}
-	return unifiedgateway.ModelInfo{}, false
+	model, found, _ := unifiedgateway.ResolveUniqueModel(a.ListModels(ctx), requestedID)
+	return model, found
 }
 
 func (a *localModelsCatalogAdapter) EnsureLoaded(ctx context.Context, modelID string) error {
@@ -58,7 +57,11 @@ func (a *localModelsCatalogAdapter) AcquireLease(piModel string) (func(), bool) 
 	return release, ok
 }
 
-func buildGatewayModelInfo(m wire.LocalModel, specs []localmodels.DirectPiModelSpec) unifiedgateway.ModelInfo {
+// buildGatewayModelInfo resolves direct serving metadata strictly by exact
+// normalized PiModel via Library.PiSpecForModel — never by BaseURL fallback —
+// so multiple models sharing an oMLX endpoint (e.g. 127.0.0.1:8000) can never
+// cross-route or expose a hidden model under another model's identity.
+func buildGatewayModelInfo(m wire.LocalModel, lookup piSpecLookup) unifiedgateway.ModelInfo {
 	name := strings.TrimSpace(m.DisplayName)
 	if name == "" {
 		name = strings.TrimSpace(m.Name)
@@ -66,11 +69,12 @@ func buildGatewayModelInfo(m wire.LocalModel, specs []localmodels.DirectPiModelS
 	if name == "" {
 		name = m.ID
 	}
+	normalizedPiModel := localmodels.NormalizeLocalPiModel(m.PiModel)
 	installed := m.State == "loaded" || m.State == "idle" || m.State == "loading"
 	info := unifiedgateway.ModelInfo{
 		ID:             m.ID,
 		Name:           name,
-		PiModel:        localmodels.NormalizeLocalPiModel(m.PiModel),
+		PiModel:        normalizedPiModel,
 		State:          m.State,
 		Engine:         m.Engine,
 		ContextTokens:  m.ContextTokens,
@@ -79,17 +83,10 @@ func buildGatewayModelInfo(m wire.LocalModel, specs []localmodels.DirectPiModelS
 		MaxConcurrency: resolveModelConcurrency(m),
 		Installed:      installed,
 	}
-	if m.Endpoint != nil {
-		info.BaseURL = strings.TrimSpace(m.Endpoint.BaseURL)
-	}
-	for _, spec := range specs {
-		if sameSpecForModel(spec, m) {
-			if info.BaseURL == "" {
-				info.BaseURL = strings.TrimSpace(spec.BaseURL)
-			}
-			if info.ServedModel == "" {
-				info.ServedModel = strings.TrimSpace(spec.Model)
-			}
+	if lookup != nil && normalizedPiModel != "" {
+		if spec, ok := lookup.PiSpecForModel(normalizedPiModel); ok {
+			info.BaseURL = strings.TrimSpace(spec.BaseURL)
+			info.ServedModel = strings.TrimSpace(spec.Model)
 			if spec.ContextTokens > 0 && info.ContextTokens == 0 {
 				info.ContextTokens = spec.ContextTokens
 			}
@@ -103,23 +100,9 @@ func buildGatewayModelInfo(m wire.LocalModel, specs []localmodels.DirectPiModelS
 			info.DefaultEffort = spec.DefaultEffort
 			info.ThinkingControl = spec.ThinkingControl
 			info.APIKey = resolveGatewaySpecAPIKey(spec)
-			break
 		}
 	}
-	if info.ServedModel == "" {
-		info.ServedModel = info.ID
-	}
 	return info
-}
-
-func sameSpecForModel(spec localmodels.DirectPiModelSpec, m wire.LocalModel) bool {
-	if m.PiModel != "" && strings.EqualFold(localmodels.NormalizeLocalPiModel(spec.PiModel), localmodels.NormalizeLocalPiModel(m.PiModel)) {
-		return true
-	}
-	if m.Endpoint != nil && m.Endpoint.BaseURL != "" && strings.EqualFold(strings.TrimRight(strings.TrimSpace(spec.BaseURL), "/"), strings.TrimRight(strings.TrimSpace(m.Endpoint.BaseURL), "/")) {
-		return true
-	}
-	return strings.EqualFold(strings.TrimSpace(spec.Model), strings.TrimSpace(m.ID))
 }
 
 func resolveModelConcurrency(m wire.LocalModel) int {

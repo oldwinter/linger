@@ -235,6 +235,34 @@ describe("Unified Gateway IPC validation & diagnostics protection", () => {
         modelExposure: { "bad\nmodel": true },
       }),
     ).toThrow();
+    expect(() =>
+      parseUnifiedGatewayConfigPatch({
+        modelExposure: { ["x".repeat(129)]: true },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseUnifiedGatewayConfigPatch({
+        modelExposure: { ["\u00e9".repeat(65)]: true },
+      }),
+    ).toThrow();
+  });
+
+  it("bounds setAirgapSuspended so a hung daemon socket cannot stall Airgap transitions", async () => {
+    vi.useFakeTimers();
+    try {
+      const bridge = new UnifiedGatewayBridge({
+        requestDaemon: () => new Promise(() => {}),
+      });
+      let settled = false;
+      const pending = bridge.setAirgapSuspended(true).then(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(3_100);
+      await pending;
+      expect(settled).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("registers all unified gateway IPC channels", () => {

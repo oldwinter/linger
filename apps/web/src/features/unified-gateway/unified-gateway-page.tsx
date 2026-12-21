@@ -46,7 +46,9 @@ import {
   SettingsSection,
   SettingsStatusBadge,
 } from "@/features/settings/settings-ui";
+import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
+import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 
 import { ApiDocsDrawer } from "./api-docs-drawer";
@@ -86,7 +88,10 @@ export function UnifiedGatewayPage() {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [docsOpen, setDocsOpen] = useState(false);
   const [resetKeyOpen, setResetKeyOpen] = useState(false);
-  const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
+  const [revealedSecretState, setRevealedSecretState] = useState<{
+    readonly version: string;
+    readonly value: string;
+  } | null>(null);
   const [loadingSecret, setLoadingSecret] = useState(false);
   const [portDraft, setPortDraft] = useState<string | null>(null);
   const [portValidationError, setPortValidationError] = useState<string | null>(
@@ -95,9 +100,14 @@ export function UnifiedGatewayPage() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+  const secretReqSeqRef = useRef(0);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      secretReqSeqRef.current += 1;
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, []);
@@ -115,19 +125,61 @@ export function UnifiedGatewayPage() {
   const models = modelsQuery.data ?? EMPTY_MODELS;
   const metrics = metricsQuery.data;
 
+  const keyVersion = status ? (status.keyRotatedAt ?? status.maskedApiKey) : "";
+  const keyVersionRef = useRef(keyVersion);
+  keyVersionRef.current = keyVersion;
+
+  const revealedSecret =
+    revealedSecretState && revealedSecretState.version === keyVersion
+      ? revealedSecretState.value
+      : null;
+
+  useEffect(() => {
+    setRevealedSecretState((prev) =>
+      prev && prev.version === keyVersion ? prev : null,
+    );
+  }, [keyVersion]);
+
   const effectivePort = status?.boundPort ?? status?.port ?? 23333;
   const displayedPortDraft = portDraft ?? String(status?.port ?? 23333);
+
+  function formatGatewayErrorCode(
+    code: string,
+    attemptedPort?: number,
+    fallback?: Message<string>,
+  ): string {
+    switch (code) {
+      case "GATEWAY_PORT_IN_USE":
+        return t(m.portInUseError, {
+          port: String(attemptedPort ?? status?.port ?? 23333),
+        });
+      case "GATEWAY_INVALID_CONFIG":
+        return t(m.errorInvalidConfig);
+      case "GATEWAY_LAN_AUTH_REQUIRED":
+        return t(m.errorLanAuthRequired);
+      case "GATEWAY_PERSIST_FAILED":
+        return t(m.errorPersistFailed);
+      case "GATEWAY_BIND_FAILED":
+        return t(m.errorBindFailed, {
+          port: String(attemptedPort ?? status?.port ?? 23333),
+        });
+      case "GATEWAY_CLOSED":
+        return t(m.errorGatewayClosed);
+      case "DAEMON_UNAVAILABLE":
+        return t(m.errorDaemonUnavailable);
+      case "rotate_key_failed":
+        return t(m.errorRotateKeyFailed);
+      default:
+        return t(fallback ?? m.errorGeneric);
+    }
+  }
 
   function formatGatewayError(
     result: { readonly code: string; readonly message: string },
     attemptedPort?: number,
+    fallback?: Message<string>,
   ): string {
-    if (result.code === "GATEWAY_PORT_IN_USE") {
-      return t(m.portInUseError, {
-        port: String(attemptedPort ?? status?.port ?? 23333),
-      });
-    }
-    return result.message || t(m.errorGeneric);
+    return formatGatewayErrorCode(result.code, attemptedPort, fallback);
   }
 
   function applyStatusResult(
@@ -197,31 +249,74 @@ export function UnifiedGatewayPage() {
   });
 
   const rotateKeyMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (): Promise<
+      | {
+          readonly ok: true;
+          readonly maskedKey: string;
+          readonly rotatedAt?: string;
+        }
+      | {
+          readonly ok: false;
+          readonly code: string;
+          readonly message: string;
+        }
+    > => {
       if (!bridge) throw new Error("Desktop bridge unavailable");
-      return bridge.rotateKey();
+      const res = await bridge.rotateKey();
+      if (!res.ok) {
+        return { ok: false, code: res.code, message: res.message };
+      }
+      // Keep the raw rotated API key strictly inside ephemeral component state
+      // so plaintext secrets never enter React Query's MutationCache.
+      const nextVersion = res.data.rotatedAt ?? res.data.maskedKey;
+      if (mountedRef.current) {
+        secretReqSeqRef.current += 1;
+        setRevealedSecretState({
+          version: nextVersion,
+          value: res.data.apiKey,
+        });
+      }
+      return {
+        ok: true,
+        maskedKey: res.data.maskedKey,
+        ...(res.data.rotatedAt ? { rotatedAt: res.data.rotatedAt } : {}),
+      };
     },
     onSuccess: (res) => {
       if (res.ok) {
         setResetKeyOpen(false);
         setActionError(null);
-        setRevealedSecret(res.data.apiKey);
+        queryClient.setQueryData<DesktopUnifiedGatewayStatus | undefined>(
+          unifiedGatewayKeys.status(),
+          (prev) =>
+            prev
+              ? {
+                  ...prev,
+                  hasApiKey: true,
+                  maskedApiKey: res.maskedKey,
+                  ...(res.rotatedAt ? { keyRotatedAt: res.rotatedAt } : {}),
+                }
+              : prev,
+        );
         showToast({ message: t(m.apiKeyRotatedToast), tone: "success" });
         void queryClient.invalidateQueries({
           queryKey: unifiedGatewayKeys.status(),
         });
       } else {
-        setActionError(formatGatewayError(res));
+        setActionError(
+          formatGatewayError(res, undefined, m.errorRotateKeyFailed),
+        );
       }
     },
     onError: () => {
-      setActionError(t(m.errorGeneric));
+      setActionError(t(m.errorRotateKeyFailed));
     },
   });
 
   async function copyValue(id: string, value: string, toastMessage?: string) {
     try {
-      await navigator.clipboard.writeText(value);
+      await writeClipboardText(value);
+      if (!mountedRef.current) return;
       setCopiedId(id);
       if (toastMessage) {
         showToast({ message: toastMessage, tone: "success" });
@@ -240,33 +335,58 @@ export function UnifiedGatewayPage() {
     if (res.ok && res.data.apiKey) {
       return res.data.apiKey;
     }
-    setActionError(res.ok ? t(m.errorGeneric) : formatGatewayError(res));
+    if (mountedRef.current) {
+      setActionError(
+        res.ok
+          ? t(m.errorSecretUnavailable)
+          : formatGatewayError(res, undefined, m.errorSecretUnavailable),
+      );
+    }
     return null;
   }
 
   async function handleToggleRevealSecret() {
     if (revealedSecret !== null) {
-      setRevealedSecret(null);
+      secretReqSeqRef.current += 1;
+      setRevealedSecretState(null);
+      setLoadingSecret(false);
       return;
     }
+    const seq = ++secretReqSeqRef.current;
+    const expectedVersion = keyVersionRef.current;
     setLoadingSecret(true);
     try {
       const secret = await fetchRawSecret();
-      if (secret) setRevealedSecret(secret);
+      if (
+        !mountedRef.current ||
+        secretReqSeqRef.current !== seq ||
+        keyVersionRef.current !== expectedVersion
+      ) {
+        return;
+      }
+      if (secret) {
+        setRevealedSecretState({ version: expectedVersion, value: secret });
+      }
     } finally {
-      setLoadingSecret(false);
+      if (mountedRef.current && secretReqSeqRef.current === seq) {
+        setLoadingSecret(false);
+      }
     }
   }
 
   async function handleCopyApiKey() {
+    const seq = ++secretReqSeqRef.current;
     setLoadingSecret(true);
     try {
       const secret = await fetchRawSecret();
+      if (!mountedRef.current || secretReqSeqRef.current !== seq) return;
       if (secret) {
         await copyValue("api-key", secret, t(m.apiKeyCopiedToast));
       }
     } finally {
-      setLoadingSecret(false);
+      if (mountedRef.current && secretReqSeqRef.current === seq) {
+        setLoadingSecret(false);
+      }
     }
   }
 
@@ -290,11 +410,9 @@ export function UnifiedGatewayPage() {
     model: DesktopUnifiedGatewayModelEntry,
     nextExposed: boolean,
   ) {
-    const nextMap: Record<string, boolean> = {
-      ...(status?.modelExposure ?? {}),
-      [model.id]: nextExposed,
-    };
-    configMutation.mutate({ modelExposure: nextMap });
+    // Submit only the single changed model key so concurrent toggles or CLI
+    // updates to other models are never overwritten by a stale full-map write.
+    configMutation.mutate({ modelExposure: { [model.id]: nextExposed } });
   }
 
   const normalizedSearch = searchTerm.trim().toLocaleLowerCase();
@@ -380,9 +498,11 @@ export function UnifiedGatewayPage() {
 
   const inlineError =
     actionError ??
-    (status.lastErrorCode === "GATEWAY_PORT_IN_USE"
-      ? t(m.portInUseError, { port: String(status.port) })
-      : status.lastError || null);
+    (status.lastErrorCode
+      ? formatGatewayErrorCode(status.lastErrorCode, status.port)
+      : status.lastError
+        ? t(m.errorGeneric)
+        : null);
 
   return (
     <SettingsPage data-testid="unified-gateway-page">
@@ -549,7 +669,7 @@ export function UnifiedGatewayPage() {
                 </span>
                 <input
                   aria-label={t(m.modelsSearchAria)}
-                  className="h-8 w-full rounded-lg border border-border bg-background pr-2.5 pl-8 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="h-8 w-full rounded-lg border border-border bg-background pr-2.5 pl-8 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   data-testid="unified-gateway-model-search"
                   onChange={(event) => setSearchTerm(event.target.value)}
                   placeholder={t(m.modelsSearchPlaceholder)}
@@ -868,6 +988,7 @@ export function UnifiedGatewayPage() {
                           revealedSecret ? m.apiKeyHideAria : m.apiKeyShowAria,
                         )}
                         data-testid="unified-gateway-api-key-reveal"
+                        data-voice-close=""
                         disabled={!status.hasApiKey || loadingSecret}
                         onClick={() => void handleToggleRevealSecret()}
                         size="compactIcon"
@@ -900,6 +1021,7 @@ export function UnifiedGatewayPage() {
                       </Button>
                       <Button
                         data-testid="unified-gateway-api-key-reset"
+                        data-voice-risk="confirm"
                         disabled={
                           !status.daemonReachable || rotateKeyMutation.isPending
                         }

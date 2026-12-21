@@ -60,7 +60,7 @@ export const unifiedGatewayMessages = defineMessages("unifiedGateway", {
     "Allow devices on the same private network to call your local models.",
   lanSharingLabel: "LAN Sharing",
   lanSharingDescription:
-    "Listen on private local network interfaces. API key authentication is enforced automatically and only RFC1918, Tailscale, and IPv6 ULA peers are accepted.",
+    "Listen on private IPv4 local network interfaces. API key authentication is enforced automatically and only RFC1918 and Tailscale peers are accepted.",
   lanAirgapBadge: "Paused by Air-Gapped Mode",
   lanAirgapTitle: "Paused by Air-Gapped Mode (localhost only)",
   lanAirgapDescription:
@@ -97,7 +97,7 @@ export const unifiedGatewayMessages = defineMessages("unifiedGateway", {
   apiKeyResetDialogConfirm: "Reset key",
   allowUnauthLabel: "Allow unauthenticated localhost",
   allowUnauthDescription:
-    "Skip API key checks for requests originating from 127.0.0.1 / ::1 on this machine only.",
+    "Skip API key checks for requests originating from 127.0.0.1 on this machine only.",
   allowUnauthLockedBadge: "Locked by LAN Sharing",
   allowUnauthLockedHint:
     "Authentication is mandatory whenever LAN Sharing is enabled and cannot be turned off.",
@@ -131,5 +131,32 @@ export const unifiedGatewayMessages = defineMessages("unifiedGateway", {
   presetOpenAISdk: "OpenAI SDK",
   presetAnthropicSdk: "Anthropic SDK",
   presetCurl: "curl",
+  presetCodexShellComment: "In your shell:",
+  presetCursorHeader: "Cursor Settings -> Models -> OpenAI API Key:",
+  presetCursorBaseUrl: "Override OpenAI Base URL",
+  presetCursorApiKey: "OpenAI API Key",
+  presetCursorModel: "Custom Model Name",
+  presetCherryHeader:
+    "Cherry Studio -> Settings -> Model Providers -> Add OpenAI-Compatible:",
+  presetCherryHost: "API Host",
+  presetCherryKey: "API Key",
+  presetCherryModels: "Models",
+  presetCherryManageHint: "Fetch from {url} or add {model} manually",
+  presetSdkChatComment: "Chat Completions",
+  presetSdkResponsesComment: "Or Responses API",
+  presetCurlListComment: "List exposed models",
+  presetCurlChatComment: "OpenAI Chat Completions",
+  presetCurlResponsesComment: "OpenAI Responses",
+  presetCurlAnthropicComment: "Anthropic Messages",
+  errorInvalidConfig: "Invalid Unified Gateway configuration.",
+  errorLanAuthRequired:
+    "API key authentication is required while LAN Sharing is enabled.",
+  errorPersistFailed: "Could not save Unified Gateway configuration to disk.",
+  errorBindFailed:
+    "Could not bind the Unified Gateway listener on port {port}.",
+  errorGatewayClosed: "Unified Gateway is shutting down.",
+  errorDaemonUnavailable: "Local Computer Daemon is unavailable.",
+  errorSecretUnavailable: "Could not read the Unified Gateway API key.",
+  errorRotateKeyFailed: "Could not reset the Unified Gateway API key.",
   errorGeneric: "Unified Gateway request failed.",
 });

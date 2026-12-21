@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,21 +14,53 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
 const (
-	// maxInferenceBodyBytes caps inbound JSON requests (32 MiB accommodates
-	// multi-turn tool contexts and base64-encoded screenshots).
+	// maxInferenceBodyBytes caps inbound JSON requests and non-stream responses
+	// (32 MiB accommodates multi-turn tool contexts and base64 screenshots).
 	maxInferenceBodyBytes = 32 << 20
+	// maxImageDecodedBytes caps each inline base64 image after decoding.
+	maxImageDecodedBytes = 16 << 20
+	// maxImageBase64Chars caps raw base64 characters before decoding.
+	maxImageBase64Chars = 24 << 20
 	// maxUpstreamErrorBytes caps error payloads read from loopback engines.
 	maxUpstreamErrorBytes = 64 << 10
-	// sseKeepaliveInterval emits SSE keepalive comments during cold-start wakes
-	// so external SDKs do not time out while a local model loads weights.
-	sseKeepaliveInterval = 5 * time.Second
+	// maxSSELineBytes bounds a single SSE line from upstream to prevent OOM.
+	maxSSELineBytes = 4 << 20
+	// maxSSEEventBytes bounds accumulated multi-line SSE event payloads.
+	maxSSEEventBytes = 8 << 20
 )
+
+// sseKeepaliveInterval emits SSE keepalive comments during cold-start wakes
+// so external SDKs do not time out while a local model loads weights.
+// Defined as a package var so tests can shorten the tick deterministically.
+var sseKeepaliveInterval = 5 * time.Second
+
+var (
+	errPayloadTooLarge         = errors.New("request payload exceeds gateway limit")
+	errUpstreamPayloadTooLarge = errors.New("local model response exceeds gateway size limit")
+	errSSEFrameTooLarge        = errors.New("local model SSE frame exceeds size limit")
+	errUpstreamPrematureEOF    = errors.New("local model stream ended prematurely without [DONE]")
+	errUpstreamMalformedJSON   = errors.New("local model stream emitted malformed JSON")
+)
+
+type upstreamStreamError struct {
+	Type    string
+	Code    string
+	Message string
+}
+
+func (e *upstreamStreamError) Error() string {
+	if e != nil && e.Message != "" {
+		return e.Message
+	}
+	return "local model backend reported a stream error"
+}
 
 // newLoopbackHTTPClient builds an HTTP client locked strictly to loopback
 // targets with ambient HTTP(S)_PROXY inheritance disabled so local inference
@@ -87,36 +120,79 @@ func chatCompletionsURL(baseURL string) (string, error) {
 	return clean + "/v1/chat/completions", nil
 }
 
-// validateDataImageURL accepts ONLY inline base64 data:image/* URIs and
-// rejects remote http(s):// or file:// URLs fail-closed to prevent SSRF and
-// Airgap bypasses.
-func validateDataImageURL(raw string) error {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return errors.New("image URL is empty")
+// validateAllowedImageMediaType enforces the strict unified image MIME
+// whitelist across all three protocols (OpenAI Chat, Responses, Anthropic).
+func validateAllowedImageMediaType(mediaType string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(mediaType))
+	switch norm {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		return norm, nil
+	default:
+		return "", fmt.Errorf("unsupported image media type %q; allowed types are image/png, image/jpeg, image/webp, image/gif", mediaType)
 	}
-	lower := strings.ToLower(trimmed)
-	if !strings.HasPrefix(lower, "data:image/") {
-		return errors.New("remote or non-base64 image URLs are rejected by the local gateway; send inline base64 data:image/* URIs only")
-	}
-	header, payload, ok := strings.Cut(trimmed, ",")
-	if !ok || strings.TrimSpace(payload) == "" {
-		return errors.New("malformed base64 image data URI")
-	}
-	if !strings.HasSuffix(strings.ToLower(header), ";base64") {
-		return errors.New("image data URI must be base64-encoded")
-	}
-	return nil
 }
 
-// validateAnthropicImageMediaType permits standard image MIME types for base64 blocks.
-func validateAnthropicImageMediaType(mediaType string) bool {
-	switch strings.ToLower(strings.TrimSpace(mediaType)) {
-	case "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp":
-		return true
-	default:
-		return false
+// validateBase64Image validates MIME type, base64 encoding, and decoded size bounds.
+func validateBase64Image(mediaType, rawBase64 string) (string, string, error) {
+	normType, err := validateAllowedImageMediaType(mediaType)
+	if err != nil {
+		return "", "", err
 	}
+	cleaned := strings.TrimSpace(rawBase64)
+	if cleaned == "" {
+		return "", "", errors.New("base64 image payload is empty")
+	}
+	if len(cleaned) > maxImageBase64Chars {
+		return "", "", errors.New("base64 image payload exceeds gateway size limit")
+	}
+	// Strip standard RFC 4648 line wraps if present, reject arbitrary non-base64 noise.
+	compact := strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, cleaned)
+	if compact == "" {
+		return "", "", errors.New("base64 image payload is empty")
+	}
+	decoded, decErr := base64.StdEncoding.DecodeString(compact)
+	if decErr != nil {
+		decoded, decErr = base64.RawStdEncoding.DecodeString(compact)
+		if decErr != nil {
+			return "", "", errors.New("image data is not valid base64")
+		}
+	}
+	if len(decoded) == 0 || len(decoded) > maxImageDecodedBytes {
+		return "", "", errors.New("decoded image size is out of allowed bounds")
+	}
+	return normType, compact, nil
+}
+
+// validateDataImageURL accepts ONLY inline base64 data:image/{png,jpeg,webp,gif};base64,...
+// URIs and rejects remote http(s)://, file://, SVG, or invalid base64 fail-closed.
+func validateDataImageURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("image URL is empty")
+	}
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "data:") {
+		return "", errors.New("remote or non-base64 image URLs are rejected by the local gateway; send inline base64 data:image/* URIs only")
+	}
+	header, payload, ok := strings.Cut(trimmed, ",")
+	if !ok {
+		return "", errors.New("malformed base64 image data URI")
+	}
+	lowerHeader := strings.ToLower(strings.TrimSpace(header))
+	if !strings.HasSuffix(lowerHeader, ";base64") {
+		return "", errors.New("image data URI must be base64-encoded")
+	}
+	mediaType := strings.TrimSuffix(strings.TrimPrefix(lowerHeader, "data:"), ";base64")
+	normType, compact, err := validateBase64Image(mediaType, payload)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("data:%s;base64,%s", normType, compact), nil
 }
 
 func randomID(prefix string) string {
@@ -160,6 +236,50 @@ func writeProtocolError(w http.ResponseWriter, proto apiProtocol, status int, er
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": errObj})
 }
 
+// writeSSEErrorEvent writes a protocol-appropriate SSE error frame after HTTP
+// 200 SSE headers have already been committed (e.g. after cold-load keepalives).
+func writeSSEErrorEvent(cw *countingResponseWriter, proto apiProtocol, status int, errType, code, msg string) {
+	switch proto {
+	case protoAnthropic:
+		anthType := mapAnthropicErrorType(status, errType)
+		payload, _ := json.Marshal(map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    anthType,
+				"message": msg,
+			},
+		})
+		_, _ = io.WriteString(cw, "event: error\ndata: ")
+		_, _ = cw.Write(payload)
+		_, _ = io.WriteString(cw, "\n\n")
+		cw.Flush()
+	case protoOpenAIResponses:
+		errObj := map[string]any{
+			"type":    "error",
+			"code":    code,
+			"message": msg,
+		}
+		payload, _ := json.Marshal(errObj)
+		_, _ = io.WriteString(cw, "event: error\ndata: ")
+		_, _ = cw.Write(payload)
+		_, _ = io.WriteString(cw, "\n\n")
+		cw.Flush()
+	default:
+		errObj := map[string]any{
+			"message": msg,
+			"type":    errType,
+		}
+		if code != "" {
+			errObj["code"] = code
+		}
+		payload, _ := json.Marshal(map[string]any{"error": errObj})
+		_, _ = io.WriteString(cw, "data: ")
+		_, _ = cw.Write(payload)
+		_, _ = io.WriteString(cw, "\n\n")
+		cw.Flush()
+	}
+}
+
 func mapAnthropicErrorType(status int, fallback string) string {
 	switch status {
 	case http.StatusUnauthorized:
@@ -182,7 +302,7 @@ func mapAnthropicErrorType(status int, fallback string) string {
 	}
 }
 
-func readBoundedJSONBody(r *http.Request, maxBytes int64) ([]byte, error) {
+func readBoundedJSONObjectBody(r *http.Request, maxBytes int64) ([]byte, error) {
 	if r.Body == nil {
 		return nil, errors.New("request body is empty")
 	}
@@ -193,13 +313,85 @@ func readBoundedJSONBody(r *http.Request, maxBytes int64) ([]byte, error) {
 	if int64(len(raw)) > maxBytes {
 		return nil, errPayloadTooLarge
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
 		return nil, errors.New("request body is empty")
+	}
+	if trimmed[0] != '{' {
+		return nil, errors.New("request body must be a JSON object")
+	}
+	return trimmed, nil
+}
+
+func readBoundedUpstreamBody(body io.Reader, maxBytes int64) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, errUpstreamPayloadTooLarge
 	}
 	return raw, nil
 }
 
-var errPayloadTooLarge = errors.New("request payload exceeds gateway limit")
+// idleTimeoutReader enforces a renewable per-read idle timeout on an upstream
+// response body so a wedged local engine cannot hold concurrency slots and
+// model leases forever.
+type idleTimeoutReader struct {
+	r        io.Reader
+	timeout  time.Duration
+	cancel   context.CancelFunc
+	mu       sync.Mutex
+	timer    *time.Timer
+	timedOut bool
+}
+
+func newIdleTimeoutReader(r io.Reader, timeout time.Duration, cancel context.CancelFunc) *idleTimeoutReader {
+	ir := &idleTimeoutReader{
+		r:       r,
+		timeout: timeout,
+		cancel:  cancel,
+	}
+	if timeout > 0 && cancel != nil {
+		ir.timer = time.AfterFunc(timeout, func() {
+			ir.mu.Lock()
+			ir.timedOut = true
+			ir.mu.Unlock()
+			cancel()
+		})
+	}
+	return ir
+}
+
+func (ir *idleTimeoutReader) Read(p []byte) (int, error) {
+	n, err := ir.r.Read(p)
+	if n > 0 {
+		ir.mu.Lock()
+		if ir.timer != nil {
+			ir.timer.Reset(ir.timeout)
+		}
+		ir.mu.Unlock()
+	}
+	if err != nil && ir.TimedOut() {
+		return n, errors.New("upstream model stream timed out waiting for data")
+	}
+	return n, err
+}
+
+func (ir *idleTimeoutReader) TimedOut() bool {
+	ir.mu.Lock()
+	defer ir.mu.Unlock()
+	return ir.timedOut
+}
+
+func (ir *idleTimeoutReader) Stop() {
+	ir.mu.Lock()
+	if ir.timer != nil {
+		ir.timer.Stop()
+		ir.timer = nil
+	}
+	ir.mu.Unlock()
+}
 
 // sseChunk represents one parsed OpenAI Chat Completions SSE data payload.
 type openAIStreamChunk struct {
@@ -207,6 +399,11 @@ type openAIStreamChunk struct {
 	Object  string `json:"object"`
 	Created int64  `json:"created"`
 	Model   string `json:"model"`
+	Error   *struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    any    `json:"code"`
+	} `json:"error,omitempty"`
 	Choices []struct {
 		Index int `json:"index"`
 		Delta struct {
@@ -238,22 +435,94 @@ type openAIUsage struct {
 	} `json:"completion_tokens_details,omitempty"`
 }
 
+func readBoundedLine(reader *bufio.Reader, maxLen int) ([]byte, error) {
+	var buf []byte
+	for {
+		frag, err := reader.ReadSlice('\n')
+		if len(buf)+len(frag) > maxLen {
+			return nil, errSSEFrameTooLarge
+		}
+		buf = append(buf, frag...)
+		if err == nil {
+			return buf, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return buf, err
+	}
+}
+
+func extractUpstreamErrorFromPayload(payload []byte) *upstreamStreamError {
+	var env struct {
+		Error *struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+			Code    any    `json:"code"`
+		} `json:"error"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(payload, &env) == nil && env.Error != nil {
+		msg := strings.TrimSpace(env.Error.Message)
+		if msg == "" {
+			msg = strings.TrimSpace(env.Message)
+		}
+		if msg == "" {
+			msg = "local model backend returned a stream error"
+		}
+		codeStr := ""
+		if env.Error.Code != nil {
+			codeStr = fmt.Sprintf("%v", env.Error.Code)
+		}
+		return &upstreamStreamError{
+			Type:    strings.TrimSpace(env.Error.Type),
+			Code:    codeStr,
+			Message: msg,
+		}
+	}
+	return nil
+}
+
 // readOpenAISSE iterates SSE data frames from an upstream /v1/chat/completions
-// stream until [DONE] or EOF, invoking onData for each raw JSON data payload.
+// stream with strict line/event size bounds, upstream error-event detection,
+// and mandatory [DONE] termination verification so premature EOF or upstream
+// error frames are never misreported as successful completions.
 func readOpenAISSE(ctx context.Context, body io.Reader, onData func(data []byte) error) error {
 	reader := bufio.NewReaderSize(body, 64*1024)
-	var dataLines [][]byte
+	var (
+		eventName   string
+		dataLines   [][]byte
+		bufferedLen int
+		sawDone     bool
+	)
 	flushEvent := func() (done bool, err error) {
+		defer func() {
+			eventName = ""
+			dataLines = dataLines[:0]
+			bufferedLen = 0
+		}()
 		if len(dataLines) == 0 {
+			if strings.EqualFold(eventName, "error") {
+				return false, &upstreamStreamError{Message: "local model backend emitted an error event"}
+			}
 			return false, nil
 		}
 		payload := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
-		dataLines = dataLines[:0]
 		if len(payload) == 0 {
 			return false, nil
 		}
 		if bytes.Equal(payload, []byte("[DONE]")) {
+			sawDone = true
 			return true, nil
+		}
+		if strings.EqualFold(eventName, "error") {
+			if uErr := extractUpstreamErrorFromPayload(payload); uErr != nil {
+				return false, uErr
+			}
+			return false, &upstreamStreamError{Message: "local model backend emitted an error event"}
+		}
+		if uErr := extractUpstreamErrorFromPayload(payload); uErr != nil {
+			return false, uErr
 		}
 		return false, onData(payload)
 	}
@@ -261,7 +530,7 @@ func readOpenAISSE(ctx context.Context, body io.Reader, onData func(data []byte)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		line, err := reader.ReadBytes('\n')
+		line, err := readBoundedLine(reader, maxSSELineBytes)
 		if len(line) > 0 {
 			trimmed := bytes.TrimRight(line, "\r\n")
 			if len(trimmed) == 0 {
@@ -272,10 +541,16 @@ func readOpenAISSE(ctx context.Context, body io.Reader, onData func(data []byte)
 				if done {
 					return nil
 				}
+			} else if bytes.HasPrefix(trimmed, []byte("event:")) {
+				eventName = strings.TrimSpace(string(bytes.TrimPrefix(trimmed, []byte("event:"))))
 			} else if bytes.HasPrefix(trimmed, []byte("data:")) {
 				val := bytes.TrimPrefix(trimmed, []byte("data:"))
 				if len(val) > 0 && val[0] == ' ' {
 					val = val[1:]
+				}
+				bufferedLen += len(val) + 1
+				if bufferedLen > maxSSEEventBytes {
+					return errSSEFrameTooLarge
 				}
 				cp := make([]byte, len(val))
 				copy(cp, val)
@@ -284,8 +559,14 @@ func readOpenAISSE(ctx context.Context, body io.Reader, onData func(data []byte)
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				_, cbErr := flushEvent()
-				return cbErr
+				done, cbErr := flushEvent()
+				if cbErr != nil {
+					return cbErr
+				}
+				if done || sawDone {
+					return nil
+				}
+				return errUpstreamPrematureEOF
 			}
 			return err
 		}
@@ -329,16 +610,26 @@ func applyThinkingCompatibility(payload map[string]any, model ModelInfo, request
 	payload["reasoning_effort"] = effort
 }
 
-// countingWriter wraps an http.ResponseWriter to track written response bytes
-// for metadata-only networkactivity logging while preserving http.Flusher.
+// countingResponseWriter wraps an http.ResponseWriter to track written response
+// bytes and immediately signal upstream cancellation on client write failures.
 type countingResponseWriter struct {
 	http.ResponseWriter
-	written int64
+	written      int64
+	writeErr     error
+	onWriteError func()
 }
 
 func (w *countingResponseWriter) Write(p []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(p)
 	w.written += int64(n)
+	if err != nil {
+		if w.writeErr == nil {
+			w.writeErr = err
+		}
+		if w.onWriteError != nil {
+			w.onWriteError()
+		}
+	}
 	return n, err
 }
 
@@ -346,6 +637,10 @@ func (w *countingResponseWriter) Flush() {
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+func (w *countingResponseWriter) WriteString(s string) (int, error) {
+	return w.Write([]byte(s))
 }
 
 func forwardUpstreamChatRequest(ctx context.Context, client *http.Client, model ModelInfo, bodyBytes []byte) (*http.Response, error) {

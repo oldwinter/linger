@@ -27,8 +27,9 @@ const (
 	// Confirmed conflict-free against all LingerX services and outside the
 	// Windows dynamic ephemeral range (49152-65535).
 	DefaultPort = 23333
-	// MinPort and MaxPort bound configurable non-privileged TCP ports.
+	// MinPort is the lowest configurable non-privileged TCP port.
 	MinPort = 1024
+	// MaxPort is the highest configurable non-privileged TCP port.
 	MaxPort = 65535
 
 	// ConfigFileName stores non-secret gateway settings under the daemon state dir.
@@ -51,9 +52,19 @@ const (
 	ErrCodeInvalidConfig = "GATEWAY_INVALID_CONFIG"
 	// ErrCodeAuthRequiredForLAN is returned when LAN sharing lacks an API key.
 	ErrCodeAuthRequiredForLAN = "GATEWAY_LAN_AUTH_REQUIRED"
+	// ErrCodePersistFailed is returned when atomic state persistence fails.
+	ErrCodePersistFailed = "GATEWAY_PERSIST_FAILED"
 
-	apiKeyRandomBytes = 32
-	maxStateFileBytes = 256 << 10
+	apiKeyRandomBytes    = 32
+	maxStateFileBytes    = 256 << 10
+	maxModelExposureKeys = 512
+	maxModelIDBytes      = 128
+)
+
+var (
+	benchmarkProxyTunPrefix = netip.MustParsePrefix("198.18.0.0/15")
+	tailscaleCGNATPrefix    = netip.MustParsePrefix("100.64.0.0/10")
+	ipv6ULAPrefix           = netip.MustParsePrefix("fc00::/7")
 )
 
 // GatewayError carries a structured error code for control-plane responses.
@@ -153,7 +164,7 @@ func (c Config) EffectiveAuthRequired() bool {
 	return !c.AllowUnauthenticatedLocalhost
 }
 
-// Validate checks port bounds and idle unload constraints.
+// Validate checks port bounds, idle unload constraints, and model exposure map limits.
 func (c Config) Validate() error {
 	if c.Port < MinPort || c.Port > MaxPort {
 		return &GatewayError{
@@ -169,6 +180,30 @@ func (c Config) Validate() error {
 			Status:  400,
 		}
 	}
+	if len(c.ModelExposure) > maxModelExposureKeys {
+		return &GatewayError{
+			Code:    ErrCodeInvalidConfig,
+			Message: fmt.Sprintf("Model exposure map exceeds maximum of %d entries.", maxModelExposureKeys),
+			Status:  400,
+		}
+	}
+	for k := range c.ModelExposure {
+		if err := validateModelExposureKey(k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateModelExposureKey(k string) error {
+	trimmed := strings.TrimSpace(k)
+	if trimmed == "" || len(trimmed) > maxModelIDBytes || strings.ContainsAny(trimmed, "\x00\r\n") {
+		return &GatewayError{
+			Code:    ErrCodeInvalidConfig,
+			Message: "Invalid model ID in model_exposure.",
+			Status:  400,
+		}
+	}
 	return nil
 }
 
@@ -181,7 +216,23 @@ func GenerateAPIKey() (string, error) {
 	return KeyPrefix + base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-// MaskAPIKey returns a safe display preview (e.g. sk-lx-ab12••••••xy89).
+// ValidateAPIKeyFormat enforces that a persisted or rotated key strictly obeys
+// the sk-lx-<32-byte-base64url> format with zero whitespace.
+func ValidateAPIKeyFormat(key string) error {
+	if key == "" || strings.TrimSpace(key) != key {
+		return errors.New("API key must not be empty or contain surrounding whitespace")
+	}
+	if !strings.HasPrefix(key, KeyPrefix) {
+		return errors.New("API key must use the sk-lx- prefix")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(key, KeyPrefix))
+	if err != nil || len(raw) != apiKeyRandomBytes {
+		return errors.New("API key must contain 32 base64url-encoded random bytes")
+	}
+	return nil
+}
+
+// MaskAPIKey returns a safe display preview (e.g. sk-lx-ab12••••••••xy89).
 func MaskAPIKey(key string) string {
 	trimmed := strings.TrimSpace(key)
 	if trimmed == "" {
@@ -206,7 +257,7 @@ func loadConfig(stateDir string) (Config, error) {
 	if strings.TrimSpace(stateDir) == "" {
 		return cfg, nil
 	}
-	raw, err := readOwnerRegularFile(configPath(stateDir), maxStateFileBytes)
+	raw, err := privatefs.ReadFile(configPath(stateDir), maxStateFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return cfg, nil
@@ -234,9 +285,6 @@ func saveConfig(stateDir string, cfg Config) error {
 	if strings.TrimSpace(stateDir) == "" {
 		return nil
 	}
-	if err := privatefs.EnsureDir(stateDir); err != nil {
-		return err
-	}
 	cfg.Schema = ConfigSchema
 	if cfg.ModelExposure == nil {
 		cfg.ModelExposure = map[string]bool{}
@@ -246,20 +294,29 @@ func saveConfig(stateDir string, cfg Config) error {
 		return err
 	}
 	encoded = append(encoded, '\n')
-	return writePrivateAtomic(configPath(stateDir), encoded)
+	return privatefs.WriteFile(configPath(stateDir), encoded, false)
 }
 
+// loadOrCreateSecret loads an existing owner-only (0600) secret file via
+// privatefs and strictly validates its key format. If the file exists with
+// unsafe ownership/permissions, symlink, or corrupt/invalid key format, it
+// fails closed rather than silently regenerating or accepting a weak key.
 func loadOrCreateSecret(stateDir string, now func() time.Time) (Secret, error) {
 	if strings.TrimSpace(stateDir) != "" {
-		raw, err := readOwnerRegularFile(secretPath(stateDir), maxStateFileBytes)
+		raw, err := privatefs.ReadFile(secretPath(stateDir), maxStateFileBytes)
 		if err == nil {
 			var loaded Secret
-			if jsonErr := json.Unmarshal(raw, &loaded); jsonErr == nil && strings.TrimSpace(loaded.APIKey) != "" {
-				loaded.Schema = SecretSchema
-				return loaded, nil
+			if jsonErr := json.Unmarshal(raw, &loaded); jsonErr != nil {
+				return Secret{}, fmt.Errorf("decode %s: %w", SecretFileName, jsonErr)
 			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return Secret{}, err
+			if keyErr := ValidateAPIKeyFormat(loaded.APIKey); keyErr != nil {
+				return Secret{}, fmt.Errorf("invalid %s: %w", SecretFileName, keyErr)
+			}
+			loaded.Schema = SecretSchema
+			return loaded, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return Secret{}, fmt.Errorf("read %s: %w", SecretFileName, err)
 		}
 	}
 	key, err := GenerateAPIKey()
@@ -278,11 +335,11 @@ func loadOrCreateSecret(stateDir string, now func() time.Time) (Secret, error) {
 }
 
 func saveSecret(stateDir string, sec Secret) error {
+	if err := ValidateAPIKeyFormat(sec.APIKey); err != nil {
+		return err
+	}
 	if strings.TrimSpace(stateDir) == "" {
 		return nil
-	}
-	if err := privatefs.EnsureDir(stateDir); err != nil {
-		return err
 	}
 	sec.Schema = SecretSchema
 	encoded, err := json.MarshalIndent(sec, "", "  ")
@@ -290,59 +347,7 @@ func saveSecret(stateDir string, sec Secret) error {
 		return err
 	}
 	encoded = append(encoded, '\n')
-	return writePrivateAtomic(secretPath(stateDir), encoded)
-}
-
-func readOwnerRegularFile(path string, maxBytes int64) ([]byte, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("refusing non-regular file %s", filepath.Base(path))
-	}
-	if info.Size() > maxBytes {
-		return nil, fmt.Errorf("state file %s exceeds size limit", filepath.Base(path))
-	}
-	return os.ReadFile(path)
-}
-
-func writePrivateAtomic(target string, data []byte) error {
-	dir := filepath.Dir(target)
-	if err := privatefs.EnsureDir(dir); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(target)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, target); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return privatefs.WriteFile(secretPath(stateDir), encoded, false)
 }
 
 var virtualInterfacePrefixes = []string{
@@ -364,29 +369,17 @@ func isVirtualOrNonLANInterface(name string) bool {
 // isBenchmarkOrProxyTunIPv4 rejects RFC 2544 198.18.0.0/15 addresses commonly
 // assigned by local proxy TUN adapters (FlClash, Clash/Mihomo, Surge).
 func isBenchmarkOrProxyTunIPv4(addr netip.Addr) bool {
-	if !addr.Is4() {
-		return false
-	}
-	b := addr.As4()
-	return b[0] == 198 && (b[1] == 18 || b[1] == 19)
+	return addr.Is4() && benchmarkProxyTunPrefix.Contains(addr)
 }
 
 // isTailscaleIPv4 matches RFC 6598 CGNAT space (100.64.0.0/10).
 func isTailscaleIPv4(addr netip.Addr) bool {
-	if !addr.Is4() {
-		return false
-	}
-	b := addr.As4()
-	return b[0] == 100 && b[1] >= 64 && b[1] <= 127
+	return addr.Is4() && tailscaleCGNATPrefix.Contains(addr)
 }
 
 // isIPv6ULA matches fc00::/7 Unique Local Addresses.
 func isIPv6ULA(addr netip.Addr) bool {
-	if !addr.Is6() {
-		return false
-	}
-	b := addr.As16()
-	return (b[0] & 0xfe) == 0xfc
+	return addr.Is6() && ipv6ULAPrefix.Contains(addr)
 }
 
 // DiscoverLANAddresses returns clean physical RFC1918 LAN IPv4 addresses (plus

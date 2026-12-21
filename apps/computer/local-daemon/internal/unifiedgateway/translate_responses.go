@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -33,21 +32,21 @@ type responsesRequest struct {
 
 func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, boundary string) {
 	started := s.now()
-	rawBody, err := readBoundedJSONBody(r, maxInferenceBodyBytes)
+	rawBody, err := readBoundedJSONObjectBody(r, maxInferenceBodyBytes)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, errPayloadTooLarge) {
 			status = http.StatusRequestEntityTooLarge
 		}
 		writeProtocolError(w, protoOpenAIResponses, status, "invalid_request_error", "invalid_body", err.Error())
-		s.recordRequestMetric(started, "responses", "", boundary, status, 0, 0, 0, int64(len(rawBody)), 0, "failed")
+		s.recordRequestMetric(started, "responses", "invalid_request", boundary, status, 0, 0, 0, int64(len(rawBody)), 0, "failed")
 		return
 	}
 
 	var req responsesRequest
 	if err := json.Unmarshal(rawBody, &req); err != nil {
 		writeProtocolError(w, protoOpenAIResponses, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body must be a valid JSON object.")
-		s.recordRequestMetric(started, "responses", "", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "failed")
+		s.recordRequestMetric(started, "responses", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "failed")
 		return
 	}
 	if strings.TrimSpace(req.PreviousResponseID) != "" {
@@ -59,21 +58,27 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 			"unsupported_parameter",
 			"Stateful previous_response_id is not supported by the local unified gateway; pass full conversation history in input with store: false.",
 		)
-		s.recordRequestMetric(started, "responses", req.Model, boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "failed")
+		s.recordRequestMetric(started, "responses", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "failed")
 		return
 	}
 
 	messages, hasImages, convErr := convertResponsesInputToMessages(req.Instructions, req.Input)
 	if convErr != nil {
 		writeProtocolError(w, protoOpenAIResponses, http.StatusBadRequest, "invalid_request_error", "invalid_input", convErr.Error())
-		s.recordRequestMetric(started, "responses", req.Model, boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "blocked")
+		s.recordRequestMetric(started, "responses", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "blocked")
 		return
 	}
 
-	cw := &countingResponseWriter{ResponseWriter: w}
+	upCtx, cancelUpstream := context.WithCancel(r.Context())
+	defer cancelUpstream()
+
+	cw := &countingResponseWriter{
+		ResponseWriter: w,
+		onWriteError:   cancelUpstream,
+	}
 	var sseHeadersSent bool
 	sendKeepalive := func() {
-		if !req.Stream {
+		if !req.Stream || cw.writeErr != nil {
 			return
 		}
 		if !sseHeadersSent {
@@ -84,32 +89,31 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 			cw.WriteHeader(http.StatusOK)
 			sseHeadersSent = true
 		}
-		_, _ = io.WriteString(cw, ": keepalive\n\n")
+		_, _ = cw.WriteString(": keepalive\n\n")
 		cw.Flush()
 	}
 
-	prepared, prepErr := s.prepareModel(r.Context(), req.Model, sendKeepalive)
+	prepared, prepErr := s.prepareModel(upCtx, req.Model, sendKeepalive)
 	if prepErr != nil {
-		s.writePrepError(cw, protoOpenAIResponses, sseHeadersSent, prepErr, started, "responses", req.Model, boundary, int64(len(rawBody)))
+		s.writePrepError(cw, protoOpenAIResponses, sseHeadersSent, prepErr, started, "responses", boundary, int64(len(rawBody)))
 		return
 	}
 	defer prepared.Release()
 	model := prepared.Model
 
 	if hasImages && !model.Vision {
+		msg := fmt.Sprintf("Local model %q does not support image inputs.", model.ID)
 		if !sseHeadersSent {
-			writeProtocolError(cw, protoOpenAIResponses, http.StatusBadRequest, "invalid_request_error", "vision_not_supported", fmt.Sprintf("Local model %q does not support image inputs.", model.ID))
+			writeProtocolError(cw, protoOpenAIResponses, http.StatusBadRequest, "invalid_request_error", "vision_not_supported", msg)
+		} else {
+			writeSSEErrorEvent(cw, protoOpenAIResponses, http.StatusBadRequest, "invalid_request_error", "vision_not_supported", msg)
 		}
 		s.recordRequestMetric(started, "responses", model.ID, boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 		return
 	}
 
-	servedModel := model.ServedModel
-	if strings.TrimSpace(servedModel) == "" {
-		servedModel = model.ID
-	}
 	chatPayload := map[string]any{
-		"model":    servedModel,
+		"model":    model.ServedModel,
 		"messages": messages,
 		"stream":   req.Stream,
 	}
@@ -144,23 +148,30 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 
 	encoded, err := json.Marshal(chatPayload)
 	if err != nil {
+		msg := "Failed to encode upstream request."
 		if !sseHeadersSent {
-			writeProtocolError(cw, protoOpenAIResponses, http.StatusInternalServerError, "api_error", "encode_failed", "Failed to encode upstream request.")
+			writeProtocolError(cw, protoOpenAIResponses, http.StatusInternalServerError, "api_error", "encode_failed", msg)
+		} else {
+			writeSSEErrorEvent(cw, protoOpenAIResponses, http.StatusInternalServerError, "api_error", "encode_failed", msg)
 		}
 		s.recordRequestMetric(started, "responses", model.ID, boundary, http.StatusInternalServerError, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 		return
 	}
 
-	resp, err := forwardUpstreamChatRequest(r.Context(), s.httpClient, model, encoded)
+	resp, err := forwardUpstreamChatRequest(upCtx, s.httpClient, model, encoded)
 	if err != nil {
 		state := "failed"
 		status := http.StatusBadGateway
-		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+		if errors.Is(err, context.Canceled) || r.Context().Err() != nil || cw.writeErr != nil {
 			state = "cancelled"
 			status = 499
 		}
-		if !sseHeadersSent && state != "cancelled" {
-			writeProtocolError(cw, protoOpenAIResponses, status, "api_error", "upstream_unavailable", "Local model backend is unreachable.")
+		if state != "cancelled" {
+			if !sseHeadersSent {
+				writeProtocolError(cw, protoOpenAIResponses, status, "api_error", "upstream_unavailable", "Local model backend is unreachable.")
+			} else {
+				writeSSEErrorEvent(cw, protoOpenAIResponses, status, "api_error", "upstream_unavailable", "Local model backend is unreachable.")
+			}
 		}
 		s.recordRequestMetric(started, "responses", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, state)
 		return
@@ -171,15 +182,32 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 		errMsg := readUpstreamErrorMessage(resp)
 		if !sseHeadersSent {
 			writeProtocolError(cw, protoOpenAIResponses, resp.StatusCode, "api_error", "upstream_error", errMsg)
+		} else {
+			writeSSEErrorEvent(cw, protoOpenAIResponses, resp.StatusCode, "api_error", "upstream_error", errMsg)
 		}
 		s.recordRequestMetric(started, "responses", model.ID, boundary, resp.StatusCode, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 		return
 	}
 
+	idleReader := newIdleTimeoutReader(resp.Body, s.upstreamIdleTimeout, cancelUpstream)
+	defer idleReader.Stop()
+
 	if !req.Stream {
-		respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxInferenceBodyBytes))
+		respBytes, readErr := readBoundedUpstreamBody(idleReader, maxInferenceBodyBytes)
 		if readErr != nil {
-			writeProtocolError(cw, protoOpenAIResponses, http.StatusBadGateway, "api_error", "upstream_read_failed", "Failed to read local model response.")
+			status := http.StatusBadGateway
+			code := "upstream_read_failed"
+			msg := "Failed to read local model response."
+			if errors.Is(readErr, errUpstreamPayloadTooLarge) {
+				code = "upstream_response_too_large"
+				msg = readErr.Error()
+			}
+			writeProtocolError(cw, protoOpenAIResponses, status, "api_error", code, msg)
+			s.recordRequestMetric(started, "responses", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
+			return
+		}
+		if uErr := extractUpstreamErrorFromPayload(respBytes); uErr != nil {
+			writeProtocolError(cw, protoOpenAIResponses, http.StatusBadGateway, "api_error", "upstream_error", uErr.Message)
 			s.recordRequestMetric(started, "responses", model.ID, boundary, http.StatusBadGateway, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 			return
 		}
@@ -203,7 +231,7 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 		cw.Header().Set("X-Accel-Buffering", "no")
 		cw.WriteHeader(http.StatusOK)
 	}
-	s.streamResponsesFromChatSSE(r.Context(), cw, resp.Body, model.ID, started, boundary, int64(len(rawBody)))
+	s.streamResponsesFromChatSSE(upCtx, r.Context(), idleReader, cw, model.ID, started, boundary, int64(len(rawBody)))
 }
 
 func convertResponsesInputToMessages(instructions string, rawInput json.RawMessage) ([]map[string]any, bool, error) {
@@ -221,13 +249,11 @@ func convertResponsesInputToMessages(instructions string, rawInput json.RawMessa
 		}
 		return messages, false, nil
 	}
-	// String shorthand input.
 	var textInput string
 	if json.Unmarshal(rawInput, &textInput) == nil {
 		messages = append(messages, map[string]any{"role": "user", "content": textInput})
 		return messages, false, nil
 	}
-	// Array of structured Responses input items.
 	var items []map[string]any
 	if err := json.Unmarshal(rawInput, &items); err != nil {
 		return nil, false, errors.New("field 'input' must be a string or an array of input items")
@@ -237,7 +263,6 @@ func convertResponsesInputToMessages(instructions string, rawInput json.RawMessa
 		itemType, _ := item["type"].(string)
 		switch itemType {
 		case "reasoning":
-			// Prior reasoning summary items are omitted when forwarding to Chat.
 			continue
 		case "function_call":
 			callID, _ := item["call_id"].(string)
@@ -257,7 +282,6 @@ func convertResponsesInputToMessages(instructions string, rawInput json.RawMessa
 					"arguments": args,
 				},
 			}
-			// Coalesce adjacent assistant tool_calls into one assistant message.
 			if n := len(messages); n > 0 && messages[n-1]["role"] == "assistant" {
 				if existing, ok := messages[n-1]["tool_calls"].([]map[string]any); ok {
 					messages[n-1]["tool_calls"] = append(existing, tc)
@@ -271,7 +295,10 @@ func convertResponsesInputToMessages(instructions string, rawInput json.RawMessa
 			})
 		case "function_call_output":
 			callID, _ := item["call_id"].(string)
-			outText := stringifyResponsesOutput(item["output"])
+			outText, outErr := validateResponsesToolOutput(item["output"])
+			if outErr != nil {
+				return nil, hasImages, outErr
+			}
 			messages = append(messages, map[string]any{
 				"role":         "tool",
 				"tool_call_id": callID,
@@ -304,18 +331,37 @@ func convertResponsesInputToMessages(instructions string, rawInput json.RawMessa
 	return messages, hasImages, nil
 }
 
-func stringifyResponsesOutput(v any) string {
+// validateResponsesToolOutput accepts text tool outputs and rejects nested
+// image/file/unknown multimodal items fail-closed rather than stringifying them.
+func validateResponsesToolOutput(v any) (string, error) {
 	switch val := v.(type) {
 	case string:
-		return val
+		return val, nil
 	case nil:
-		return ""
+		return "", nil
+	case []any:
+		parts := make([]string, 0, len(val))
+		for _, item := range val {
+			obj, ok := item.(map[string]any)
+			if !ok {
+				return "", errors.New("function_call_output array entries must be JSON objects")
+			}
+			pt, _ := obj["type"].(string)
+			switch pt {
+			case "input_text", "output_text", "text":
+				text, _ := obj["text"].(string)
+				parts = append(parts, text)
+			default:
+				return "", fmt.Errorf("unsupported function_call_output item type %q; only text tool outputs are supported", pt)
+			}
+		}
+		return strings.Join(parts, "\n"), nil
 	default:
 		b, err := json.Marshal(val)
 		if err != nil {
-			return ""
+			return "", errors.New("invalid function_call_output value")
 		}
-		return string(b)
+		return string(b), nil
 	}
 }
 
@@ -323,13 +369,15 @@ func convertResponsesContent(raw any) (any, bool, error) {
 	switch c := raw.(type) {
 	case string:
 		return c, false, nil
+	case nil:
+		return "", false, nil
 	case []any:
 		parts := make([]map[string]any, 0, len(c))
 		hasImages := false
 		for _, rawPart := range c {
 			part, ok := rawPart.(map[string]any)
 			if !ok {
-				continue
+				return nil, hasImages, errors.New("input content parts must be JSON objects")
 			}
 			pt, _ := part["type"].(string)
 			switch pt {
@@ -344,13 +392,16 @@ func convertResponsesContent(raw any) (any, bool, error) {
 						imgURL, _ = nested["url"].(string)
 					}
 				}
-				if err := validateDataImageURL(imgURL); err != nil {
-					return nil, true, err
+				normalizedURI, valErr := validateDataImageURL(imgURL)
+				if valErr != nil {
+					return nil, true, valErr
 				}
 				parts = append(parts, map[string]any{
 					"type":      "image_url",
-					"image_url": map[string]any{"url": imgURL},
+					"image_url": map[string]any{"url": normalizedURI},
 				})
+			default:
+				return nil, hasImages, fmt.Errorf("unsupported Responses content type %q; local gateway allows text and inline base64 images only", pt)
 			}
 		}
 		if !hasImages && len(parts) == 1 && parts[0]["type"] == "text" {
@@ -358,7 +409,7 @@ func convertResponsesContent(raw any) (any, bool, error) {
 		}
 		return parts, hasImages, nil
 	default:
-		return "", false, nil
+		return nil, false, errors.New("message content must be a string or array of content parts")
 	}
 }
 
@@ -428,6 +479,13 @@ func convertResponsesTextFormat(format map[string]any) map[string]any {
 	}
 }
 
+func responsesTerminalStatus(finishReason string) (status string, incompleteDetails map[string]any) {
+	if strings.EqualFold(strings.TrimSpace(finishReason), "length") {
+		return "incomplete", map[string]any{"reason": "max_output_tokens"}
+	}
+	return "completed", nil
+}
+
 func buildNonStreamResponsesObject(raw []byte, modelID string, createdAt int64) (map[string]any, int, int, error) {
 	var parsed struct {
 		Choices []struct {
@@ -455,6 +513,7 @@ func buildNonStreamResponsesObject(raw []byte, modelID string, createdAt int64) 
 	output := make([]map[string]any, 0, 3)
 	var outputText string
 	var promptTok, compTok, reasonTok int
+	var finishReason string
 	if parsed.Usage != nil {
 		promptTok = parsed.Usage.PromptTokens
 		compTok = parsed.Usage.CompletionTokens
@@ -463,6 +522,11 @@ func buildNonStreamResponsesObject(raw []byte, modelID string, createdAt int64) 
 		}
 	}
 	if len(parsed.Choices) > 0 {
+		finishReason = parsed.Choices[0].FinishReason
+		itemStatus := "completed"
+		if strings.EqualFold(strings.TrimSpace(finishReason), "length") {
+			itemStatus = "incomplete"
+		}
 		msg := parsed.Choices[0].Message
 		reasoning := msg.ReasoningContent
 		if reasoning == "" {
@@ -480,7 +544,7 @@ func buildNonStreamResponsesObject(raw []byte, modelID string, createdAt int64) 
 			output = append(output, map[string]any{
 				"id":      randomID("rs_"),
 				"type":    "reasoning",
-				"status":  "completed",
+				"status":  itemStatus,
 				"summary": []map[string]any{{"type": "summary_text", "text": reasoning}},
 			})
 		}
@@ -489,7 +553,7 @@ func buildNonStreamResponsesObject(raw []byte, modelID string, createdAt int64) 
 			output = append(output, map[string]any{
 				"id":     randomID("msg_"),
 				"type":   "message",
-				"status": "completed",
+				"status": itemStatus,
 				"role":   "assistant",
 				"content": []map[string]any{{
 					"type":        "output_text",
@@ -514,11 +578,12 @@ func buildNonStreamResponsesObject(raw []byte, modelID string, createdAt int64) 
 		}
 	}
 
+	respStatus, incompleteDetails := responsesTerminalStatus(finishReason)
 	respObj := map[string]any{
 		"id":          randomID("resp_"),
 		"object":      "response",
 		"created_at":  createdAt,
-		"status":      "completed",
+		"status":      respStatus,
 		"model":       modelID,
 		"output":      output,
 		"output_text": outputText,
@@ -531,6 +596,9 @@ func buildNonStreamResponsesObject(raw []byte, modelID string, createdAt int64) 
 			},
 		},
 	}
+	if incompleteDetails != nil {
+		respObj["incomplete_details"] = incompleteDetails
+	}
 	return respObj, promptTok, compTok, nil
 }
 
@@ -539,13 +607,21 @@ type streamedToolCall struct {
 	itemID      string
 	callID      string
 	name        string
+	added       bool
+	pendingArgs strings.Builder
 	args        strings.Builder
 }
 
+type orderedOutputItem struct {
+	outputIndex int
+	item        map[string]any
+}
+
 func (s *Service) streamResponsesFromChatSSE(
-	ctx context.Context,
+	upCtx context.Context,
+	clientCtx context.Context,
+	idleReader *idleTimeoutReader,
 	cw *countingResponseWriter,
-	body io.Reader,
 	modelID string,
 	started time.Time,
 	boundary string,
@@ -554,18 +630,31 @@ func (s *Service) streamResponsesFromChatSSE(
 	respID := randomID("resp_")
 	createdAt := s.now().Unix()
 	seq := 0
-	emit := func(eventType string, payload map[string]any) {
+	emit := func(eventType string, payload map[string]any) error {
+		if cw.writeErr != nil {
+			return cw.writeErr
+		}
 		payload["type"] = eventType
 		payload["sequence_number"] = seq
 		seq++
-		encoded, _ := json.Marshal(payload)
-		_, _ = io.WriteString(cw, "event: "+eventType+"\ndata: ")
-		_, _ = cw.Write(encoded)
-		_, _ = io.WriteString(cw, "\n\n")
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		if _, err := cw.WriteString("event: " + eventType + "\ndata: "); err != nil {
+			return err
+		}
+		if _, err := cw.Write(encoded); err != nil {
+			return err
+		}
+		if _, err := cw.WriteString("\n\n"); err != nil {
+			return err
+		}
 		cw.Flush()
+		return nil
 	}
 
-	baseResp := func(status string, output []map[string]any, usage map[string]any) map[string]any {
+	baseResp := func(status string, output []map[string]any, usage map[string]any, incompleteDetails map[string]any) map[string]any {
 		r := map[string]any{
 			"id":         respID,
 			"object":     "response",
@@ -577,14 +666,19 @@ func (s *Service) streamResponsesFromChatSSE(
 		if usage != nil {
 			r["usage"] = usage
 		}
+		if incompleteDetails != nil {
+			r["incomplete_details"] = incompleteDetails
+		}
 		return r
 	}
 
-	emit("response.created", map[string]any{"response": baseResp("in_progress", []map[string]any{}, nil)})
-	emit("response.in_progress", map[string]any{"response": baseResp("in_progress", []map[string]any{}, nil)})
+	_ = emit("response.created", map[string]any{"response": baseResp("in_progress", []map[string]any{}, nil, nil)})
+	_ = emit("response.in_progress", map[string]any{"response": baseResp("in_progress", []map[string]any{}, nil, nil)})
 
 	var (
 		nextOutputIdx   int
+		completedItems  []orderedOutputItem
+		allOutputText   strings.Builder
 		reasoningOpen   bool
 		reasoningItemID string
 		reasoningOutIdx int
@@ -601,17 +695,19 @@ func (s *Service) streamResponsesFromChatSSE(
 		promptTok    int
 		compTok      int
 		reasonTok    int
+		finishReason string
 	)
 
-	openReasoning := func() {
+	openReasoning := func() error {
 		if reasoningOpen {
-			return
+			return nil
 		}
 		reasoningOpen = true
 		reasoningOutIdx = nextOutputIdx
 		nextOutputIdx++
 		reasoningItemID = randomID("rs_")
-		emit("response.output_item.added", map[string]any{
+		reasoningBuf.Reset()
+		if err := emit("response.output_item.added", map[string]any{
 			"output_index": reasoningOutIdx,
 			"item": map[string]any{
 				"id":      reasoningItemID,
@@ -619,52 +715,63 @@ func (s *Service) streamResponsesFromChatSSE(
 				"status":  "in_progress",
 				"summary": []any{},
 			},
-		})
-		emit("response.reasoning_summary_part.added", map[string]any{
+		}); err != nil {
+			return err
+		}
+		return emit("response.reasoning_summary_part.added", map[string]any{
 			"item_id":       reasoningItemID,
 			"output_index":  reasoningOutIdx,
 			"summary_index": 0,
 			"part":          map[string]any{"type": "summary_text", "text": ""},
 		})
 	}
-	closeReasoning := func() {
+	closeReasoning := func() error {
 		if !reasoningOpen {
-			return
+			return nil
 		}
 		reasoningOpen = false
 		text := reasoningBuf.String()
-		emit("response.reasoning_summary_text.done", map[string]any{
+		item := map[string]any{
+			"id":      reasoningItemID,
+			"type":    "reasoning",
+			"status":  "completed",
+			"summary": []map[string]any{{"type": "summary_text", "text": text}},
+		}
+		completedItems = append(completedItems, orderedOutputItem{outputIndex: reasoningOutIdx, item: item})
+		if err := emit("response.reasoning_summary_text.done", map[string]any{
 			"item_id":       reasoningItemID,
 			"output_index":  reasoningOutIdx,
 			"summary_index": 0,
 			"text":          text,
-		})
-		emit("response.reasoning_summary_part.done", map[string]any{
+		}); err != nil {
+			return err
+		}
+		if err := emit("response.reasoning_summary_part.done", map[string]any{
 			"item_id":       reasoningItemID,
 			"output_index":  reasoningOutIdx,
 			"summary_index": 0,
 			"part":          map[string]any{"type": "summary_text", "text": text},
-		})
-		emit("response.output_item.done", map[string]any{
+		}); err != nil {
+			return err
+		}
+		return emit("response.output_item.done", map[string]any{
 			"output_index": reasoningOutIdx,
-			"item": map[string]any{
-				"id":      reasoningItemID,
-				"type":    "reasoning",
-				"status":  "completed",
-				"summary": []map[string]any{{"type": "summary_text", "text": text}},
-			},
+			"item":         item,
 		})
 	}
-	openMessage := func() {
+	openMessage := func() error {
 		if msgOpen {
-			return
+			return nil
 		}
-		closeReasoning()
+		if err := closeReasoning(); err != nil {
+			return err
+		}
 		msgOpen = true
 		msgOutIdx = nextOutputIdx
 		nextOutputIdx++
 		msgItemID = randomID("msg_")
-		emit("response.output_item.added", map[string]any{
+		msgBuf.Reset()
+		if err := emit("response.output_item.added", map[string]any{
 			"output_index": msgOutIdx,
 			"item": map[string]any{
 				"id":      msgItemID,
@@ -673,74 +780,87 @@ func (s *Service) streamResponsesFromChatSSE(
 				"role":    "assistant",
 				"content": []any{},
 			},
-		})
-		emit("response.content_part.added", map[string]any{
+		}); err != nil {
+			return err
+		}
+		return emit("response.content_part.added", map[string]any{
 			"item_id":       msgItemID,
 			"output_index":  msgOutIdx,
 			"content_index": 0,
 			"part":          map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
 		})
 	}
-	closeMessage := func() {
+	closeMessage := func() error {
 		if !msgOpen {
-			return
+			return nil
 		}
 		msgOpen = false
 		text := msgBuf.String()
-		emit("response.output_text.done", map[string]any{
+		allOutputText.WriteString(text)
+		item := map[string]any{
+			"id":     msgItemID,
+			"type":   "message",
+			"status": "completed",
+			"role":   "assistant",
+			"content": []map[string]any{{
+				"type":        "output_text",
+				"text":        text,
+				"annotations": []any{},
+			}},
+		}
+		completedItems = append(completedItems, orderedOutputItem{outputIndex: msgOutIdx, item: item})
+		if err := emit("response.output_text.done", map[string]any{
 			"item_id":       msgItemID,
 			"output_index":  msgOutIdx,
 			"content_index": 0,
 			"text":          text,
-		})
-		emit("response.content_part.done", map[string]any{
+		}); err != nil {
+			return err
+		}
+		if err := emit("response.content_part.done", map[string]any{
 			"item_id":       msgItemID,
 			"output_index":  msgOutIdx,
 			"content_index": 0,
 			"part":          map[string]any{"type": "output_text", "text": text, "annotations": []any{}},
-		})
-		emit("response.output_item.done", map[string]any{
+		}); err != nil {
+			return err
+		}
+		return emit("response.output_item.done", map[string]any{
 			"output_index": msgOutIdx,
-			"item": map[string]any{
-				"id":     msgItemID,
-				"type":   "message",
-				"status": "completed",
-				"role":   "assistant",
-				"content": []map[string]any{{
-					"type":        "output_text",
-					"text":        text,
-					"annotations": []any{},
-				}},
-			},
+			"item":         item,
 		})
 	}
 
-	emitReasoningDelta := func(rText string) {
+	emitReasoningDelta := func(rText string) error {
 		if rText == "" {
-			return
+			return nil
 		}
 		if firstTokenAt.IsZero() {
 			firstTokenAt = s.now()
 		}
-		openReasoning()
+		if err := openReasoning(); err != nil {
+			return err
+		}
 		reasoningBuf.WriteString(rText)
-		emit("response.reasoning_summary_text.delta", map[string]any{
+		return emit("response.reasoning_summary_text.delta", map[string]any{
 			"item_id":       reasoningItemID,
 			"output_index":  reasoningOutIdx,
 			"summary_index": 0,
 			"delta":         rText,
 		})
 	}
-	emitContentDelta := func(cText string) {
+	emitContentDelta := func(cText string) error {
 		if cText == "" {
-			return
+			return nil
 		}
 		if firstTokenAt.IsZero() {
 			firstTokenAt = s.now()
 		}
-		openMessage()
+		if err := openMessage(); err != nil {
+			return err
+		}
 		msgBuf.WriteString(cText)
-		emit("response.output_text.delta", map[string]any{
+		return emit("response.output_text.delta", map[string]any{
 			"item_id":       msgItemID,
 			"output_index":  msgOutIdx,
 			"content_index": 0,
@@ -748,10 +868,43 @@ func (s *Service) streamResponsesFromChatSSE(
 		})
 	}
 
-	streamErr := readOpenAISSE(ctx, body, func(data []byte) error {
+	ensureToolAdded := func(entry *streamedToolCall) error {
+		if entry.added {
+			return nil
+		}
+		entry.added = true
+		if err := emit("response.output_item.added", map[string]any{
+			"output_index": entry.outputIndex,
+			"item": map[string]any{
+				"id":        entry.itemID,
+				"type":      "function_call",
+				"status":    "in_progress",
+				"call_id":   entry.callID,
+				"name":      entry.name,
+				"arguments": "",
+			},
+		}); err != nil {
+			return err
+		}
+		if entry.pendingArgs.Len() > 0 {
+			buffered := entry.pendingArgs.String()
+			entry.pendingArgs.Reset()
+			return emit("response.function_call_arguments.delta", map[string]any{
+				"item_id":      entry.itemID,
+				"output_index": entry.outputIndex,
+				"delta":        buffered,
+			})
+		}
+		return nil
+	}
+
+	streamErr := readOpenAISSE(upCtx, idleReader, func(data []byte) error {
+		if cw.writeErr != nil {
+			return cw.writeErr
+		}
 		var chunk openAIStreamChunk
 		if err := json.Unmarshal(data, &chunk); err != nil {
-			return nil
+			return fmt.Errorf("%w: %w", errUpstreamMalformedJSON, err)
 		}
 		if chunk.Usage != nil {
 			promptTok = chunk.Usage.PromptTokens
@@ -763,29 +916,45 @@ func (s *Service) streamResponsesFromChatSSE(
 		if len(chunk.Choices) == 0 {
 			return nil
 		}
-		d := chunk.Choices[0].Delta
+		ch := chunk.Choices[0]
+		if ch.FinishReason != nil && *ch.FinishReason != "" {
+			finishReason = *ch.FinishReason
+		}
+		d := ch.Delta
 		rField := d.ReasoningContent
 		if rField == "" {
 			rField = d.Reasoning
 		}
 		if rField != "" {
-			emitReasoningDelta(rField)
+			if err := emitReasoningDelta(rField); err != nil {
+				return err
+			}
 		}
 		if d.Content != "" {
 			if rField == "" {
 				rPart, cPart := splitter.Push(d.Content)
-				emitReasoningDelta(rPart)
-				emitContentDelta(cPart)
+				if err := emitReasoningDelta(rPart); err != nil {
+					return err
+				}
+				if err := emitContentDelta(cPart); err != nil {
+					return err
+				}
 			} else {
-				emitContentDelta(d.Content)
+				if err := emitContentDelta(d.Content); err != nil {
+					return err
+				}
 			}
 		}
 		for _, tc := range d.ToolCalls {
 			if firstTokenAt.IsZero() {
 				firstTokenAt = s.now()
 			}
-			closeReasoning()
-			closeMessage()
+			if err := closeReasoning(); err != nil {
+				return err
+			}
+			if err := closeMessage(); err != nil {
+				return err
+			}
 			entry, exists := toolsByIdx[tc.Index]
 			if !exists {
 				callID := tc.ID
@@ -800,17 +969,6 @@ func (s *Service) streamResponsesFromChatSSE(
 				}
 				nextOutputIdx++
 				toolsByIdx[tc.Index] = entry
-				emit("response.output_item.added", map[string]any{
-					"output_index": entry.outputIndex,
-					"item": map[string]any{
-						"id":        entry.itemID,
-						"type":      "function_call",
-						"status":    "in_progress",
-						"call_id":   entry.callID,
-						"name":      entry.name,
-						"arguments": "",
-					},
-				})
 			} else {
 				if tc.ID != "" && entry.callID == "" {
 					entry.callID = tc.ID
@@ -821,83 +979,31 @@ func (s *Service) streamResponsesFromChatSSE(
 			}
 			if tc.Function.Arguments != "" {
 				entry.args.WriteString(tc.Function.Arguments)
-				emit("response.function_call_arguments.delta", map[string]any{
-					"item_id":      entry.itemID,
-					"output_index": entry.outputIndex,
-					"delta":        tc.Function.Arguments,
-				})
+			}
+			if entry.name != "" {
+				if !entry.added {
+					if tc.Function.Arguments != "" {
+						entry.pendingArgs.WriteString(tc.Function.Arguments)
+					}
+					if err := ensureToolAdded(entry); err != nil {
+						return err
+					}
+				} else if tc.Function.Arguments != "" {
+					if err := emit("response.function_call_arguments.delta", map[string]any{
+						"item_id":      entry.itemID,
+						"output_index": entry.outputIndex,
+						"delta":        tc.Function.Arguments,
+					}); err != nil {
+						return err
+					}
+				}
+			} else if tc.Function.Arguments != "" {
+				entry.pendingArgs.WriteString(tc.Function.Arguments)
 			}
 		}
 		return nil
 	})
 
-	rRem, cRem := splitter.Flush()
-	emitReasoningDelta(rRem)
-	emitContentDelta(cRem)
-
-	closeReasoning()
-	closeMessage()
-
-	// Finalize streamed function calls in deterministic index order.
-	toolIndices := make([]int, 0, len(toolsByIdx))
-	for idx := range toolsByIdx {
-		toolIndices = append(toolIndices, idx)
-	}
-	sort.Ints(toolIndices)
-	for _, idx := range toolIndices {
-		entry := toolsByIdx[idx]
-		finalArgs := entry.args.String()
-		emit("response.function_call_arguments.done", map[string]any{
-			"item_id":      entry.itemID,
-			"output_index": entry.outputIndex,
-			"arguments":    finalArgs,
-		})
-		emit("response.output_item.done", map[string]any{
-			"output_index": entry.outputIndex,
-			"item": map[string]any{
-				"id":        entry.itemID,
-				"type":      "function_call",
-				"status":    "completed",
-				"call_id":   entry.callID,
-				"name":      entry.name,
-				"arguments": finalArgs,
-			},
-		})
-	}
-
-	finalOutput := make([]map[string]any, 0, 1+len(toolIndices))
-	if reasoningItemID != "" {
-		finalOutput = append(finalOutput, map[string]any{
-			"id":      reasoningItemID,
-			"type":    "reasoning",
-			"status":  "completed",
-			"summary": []map[string]any{{"type": "summary_text", "text": reasoningBuf.String()}},
-		})
-	}
-	if msgItemID != "" {
-		finalOutput = append(finalOutput, map[string]any{
-			"id":     msgItemID,
-			"type":   "message",
-			"status": "completed",
-			"role":   "assistant",
-			"content": []map[string]any{{
-				"type":        "output_text",
-				"text":        msgBuf.String(),
-				"annotations": []any{},
-			}},
-		})
-	}
-	for _, idx := range toolIndices {
-		entry := toolsByIdx[idx]
-		finalOutput = append(finalOutput, map[string]any{
-			"id":        entry.itemID,
-			"type":      "function_call",
-			"status":    "completed",
-			"call_id":   entry.callID,
-			"name":      entry.name,
-			"arguments": entry.args.String(),
-		})
-	}
 	usageObj := map[string]any{
 		"input_tokens":  promptTok,
 		"output_tokens": compTok,
@@ -907,24 +1013,98 @@ func (s *Service) streamResponsesFromChatSSE(
 		},
 	}
 
-	state := "complete"
-	status := http.StatusOK
+	// Check failure BEFORE finalizing open/partial items so truncated tool calls
+	// or mid-stream upstream errors are NEVER announced as completed!
 	if streamErr != nil {
-		if errors.Is(streamErr, context.Canceled) || ctx.Err() != nil {
+		state := "failed"
+		status := http.StatusBadGateway
+		errMsg := streamErr.Error()
+		if idleReader.TimedOut() {
+			status = http.StatusGatewayTimeout
+			errMsg = "Local model stream timed out waiting for data."
+		} else if errors.Is(streamErr, context.Canceled) || clientCtx.Err() != nil || cw.writeErr != nil {
 			state = "cancelled"
 			status = 499
-		} else {
-			state = "failed"
-			emit("response.failed", map[string]any{"response": baseResp("failed", finalOutput, usageObj)})
 		}
-	} else {
-		completed := baseResp("completed", finalOutput, usageObj)
-		completed["output_text"] = msgBuf.String()
-		emit("response.completed", map[string]any{"response": completed})
+		if state != "cancelled" {
+			sort.Slice(completedItems, func(i, j int) bool {
+				return completedItems[i].outputIndex < completedItems[j].outputIndex
+			})
+			partialOutput := make([]map[string]any, 0, len(completedItems))
+			for _, ci := range completedItems {
+				partialOutput = append(partialOutput, ci.item)
+			}
+			failedResp := baseResp("failed", partialOutput, usageObj, nil)
+			failedResp["error"] = map[string]any{
+				"code":    "upstream_stream_error",
+				"message": errMsg,
+			}
+			_ = emit("response.failed", map[string]any{"response": failedResp})
+		}
+		var ttftMs int64
+		if !firstTokenAt.IsZero() {
+			ttftMs = firstTokenAt.Sub(started).Milliseconds()
+		}
+		s.recordRequestMetric(started, "responses", modelID, boundary, status, ttftMs, promptTok, compTok, reqBytes, cw.written, state)
+		return
 	}
+
+	// Stream ended cleanly with [DONE]: flush remaining <think> buffer & close items.
+	rRem, cRem := splitter.Flush()
+	_ = emitReasoningDelta(rRem)
+	_ = emitContentDelta(cRem)
+	_ = closeReasoning()
+	_ = closeMessage()
+
+	toolIndices := make([]int, 0, len(toolsByIdx))
+	for idx := range toolsByIdx {
+		toolIndices = append(toolIndices, idx)
+	}
+	sort.Ints(toolIndices)
+	for _, idx := range toolIndices {
+		entry := toolsByIdx[idx]
+		_ = ensureToolAdded(entry)
+		finalArgs := entry.args.String()
+		item := map[string]any{
+			"id":        entry.itemID,
+			"type":      "function_call",
+			"status":    "completed",
+			"call_id":   entry.callID,
+			"name":      entry.name,
+			"arguments": finalArgs,
+		}
+		completedItems = append(completedItems, orderedOutputItem{outputIndex: entry.outputIndex, item: item})
+		_ = emit("response.function_call_arguments.done", map[string]any{
+			"item_id":      entry.itemID,
+			"output_index": entry.outputIndex,
+			"arguments":    finalArgs,
+		})
+		_ = emit("response.output_item.done", map[string]any{
+			"output_index": entry.outputIndex,
+			"item":         item,
+		})
+	}
+
+	sort.Slice(completedItems, func(i, j int) bool {
+		return completedItems[i].outputIndex < completedItems[j].outputIndex
+	})
+	finalOutput := make([]map[string]any, 0, len(completedItems))
+	for _, ci := range completedItems {
+		finalOutput = append(finalOutput, ci.item)
+	}
+
+	termStatus, incompleteDetails := responsesTerminalStatus(finishReason)
+	finalResp := baseResp(termStatus, finalOutput, usageObj, incompleteDetails)
+	finalResp["output_text"] = allOutputText.String()
+	if termStatus == "incomplete" {
+		_ = emit("response.incomplete", map[string]any{"response": finalResp})
+	} else {
+		_ = emit("response.completed", map[string]any{"response": finalResp})
+	}
+
 	var ttftMs int64
 	if !firstTokenAt.IsZero() {
 		ttftMs = firstTokenAt.Sub(started).Milliseconds()
 	}
-	s.recordRequestMetric(started, "responses", modelID, boundary, status, ttftMs, promptTok, compTok, reqBytes, cw.written, state)
+	s.recordRequestMetric(started, "responses", modelID, boundary, http.StatusOK, ttftMs, promptTok, compTok, reqBytes, cw.written, "complete")
 }

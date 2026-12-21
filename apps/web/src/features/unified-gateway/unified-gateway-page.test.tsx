@@ -176,33 +176,41 @@ function createMockBridge(options?: {
   return api;
 }
 
-function renderGatewayPage(options?: { airgapEnabled?: boolean }) {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <AirgapProvider
-        initialState={{
-          available: true,
-          enabled: options?.airgapEnabled ?? false,
-        }}
-      >
-        <MemoryRouter initialEntries={["/t/t1/settings/gateway"]}>
-          <Routes>
-            <Route
-              path="/t/:tenantId/settings/gateway"
-              element={<UnifiedGatewayPage />}
-            />
-            <Route
-              path="/t/:tenantId/settings/models"
-              element={<div>Models Page</div>}
-            />
-          </Routes>
-        </MemoryRouter>
-      </AirgapProvider>
-    </QueryClientProvider>,
-  );
+function renderGatewayPage(options?: {
+  airgapEnabled?: boolean;
+  queryClient?: QueryClient;
+}) {
+  const queryClient =
+    options?.queryClient ??
+    new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+  return {
+    queryClient,
+    ...render(
+      <QueryClientProvider client={queryClient}>
+        <AirgapProvider
+          initialState={{
+            available: true,
+            enabled: options?.airgapEnabled ?? false,
+          }}
+        >
+          <MemoryRouter initialEntries={["/t/t1/settings/gateway"]}>
+            <Routes>
+              <Route
+                path="/t/:tenantId/settings/gateway"
+                element={<UnifiedGatewayPage />}
+              />
+              <Route
+                path="/t/:tenantId/settings/models"
+                element={<div>Models Page</div>}
+              />
+            </Routes>
+          </MemoryRouter>
+        </AirgapProvider>
+      </QueryClientProvider>,
+    ),
+  };
 }
 
 let restoreShowModal: (() => void) | undefined;
@@ -210,13 +218,18 @@ let writeTextSpy: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
   const originalShowModal = HTMLDialogElement.prototype.showModal;
+  const originalClose = HTMLDialogElement.prototype.close;
   HTMLDialogElement.prototype.showModal = function showModal(
     this: HTMLDialogElement,
   ) {
     this.open = true;
   };
+  HTMLDialogElement.prototype.close = function close(this: HTMLDialogElement) {
+    this.open = false;
+  };
   restoreShowModal = () => {
     HTMLDialogElement.prototype.showModal = originalShowModal;
+    HTMLDialogElement.prototype.close = originalClose;
   };
   writeTextSpy = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(navigator, "clipboard", {
@@ -382,5 +395,127 @@ describe("UnifiedGatewayPage", () => {
     expect(screen.getByTestId("gateway-docs-code")).toHaveTextContent(
       'wire_api = "responses"',
     );
+  });
+
+  it("sends single-model incremental exposure patches without overwriting sibling models", async () => {
+    const api = createMockBridge();
+    renderGatewayPage();
+
+    const toggle = await screen.findByTestId(
+      "gateway-expose-model-qwen-2.5-7b",
+    );
+    fireEvent.click(toggle);
+
+    await waitFor(() =>
+      expect(api.updateConfig).toHaveBeenCalledWith({
+        modelExposure: { "qwen-2.5-7b": false },
+      }),
+    );
+  });
+
+  it("discards late secret reads after API Docs closes and keeps rotated secrets out of React Query caches", async () => {
+    const api = createMockBridge();
+    let resolveSecret!: (val: {
+      ok: true;
+      data: { apiKey: string; maskedKey: string };
+    }) => void;
+    vi.mocked(api.getSecret).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSecret = resolve;
+        }),
+    );
+
+    const { queryClient } = renderGatewayPage();
+    await screen.findByTestId("unified-gateway-page");
+
+    // 1. Open API Docs, trigger reveal, then close BEFORE secret resolves.
+    fireEvent.click(screen.getByTestId("unified-gateway-api-docs-btn"));
+    await screen.findByTestId("unified-gateway-docs-dialog");
+    fireEvent.click(screen.getByTestId("gateway-docs-toggle-key"));
+
+    // Click the modal's Close button before the secret request settles.
+    const dialogEl = screen
+      .getByTestId("unified-gateway-docs-dialog")
+      .closest("dialog");
+    expect(dialogEl?.open).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(dialogEl?.open).toBe(false));
+    resolveSecret({
+      ok: true,
+      data: {
+        apiKey: "sk-lx-LateResolvedSecret0123456789abcdef0123456",
+        maskedKey: "sk-lx-Late...3456",
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Reopen drawer: must STILL show placeholder key, never late-resolved plaintext!
+    fireEvent.click(screen.getByTestId("unified-gateway-api-docs-btn"));
+    await waitFor(() => expect(dialogEl?.open).toBe(true));
+    expect(screen.getByTestId("gateway-docs-code")).toHaveTextContent(
+      "sk-lx-YOUR_API_KEY",
+    );
+    expect(screen.getByTestId("gateway-docs-code")).not.toHaveTextContent(
+      "sk-lx-LateResolvedSecret",
+    );
+
+    // 2. Rotate key and prove plaintext NEVER enters QueryCache or MutationCache.
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByTestId("unified-gateway-advanced-toggle"));
+    fireEvent.click(screen.getByTestId("unified-gateway-api-key-reset"));
+    fireEvent.click(screen.getByRole("button", { name: "Reset key" }));
+
+    await waitFor(() => expect(api.rotateKey).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("unified-gateway-api-key-value"),
+      ).toHaveTextContent("sk-lx-RotatedTestKey0123456789abcdef01234567777"),
+    );
+
+    const cachedMutationData = JSON.stringify(
+      queryClient
+        .getMutationCache()
+        .getAll()
+        .map((entry) => entry.state.data),
+    );
+    const cachedQueryData = JSON.stringify(
+      queryClient
+        .getQueryCache()
+        .getAll()
+        .map((entry) => entry.state.data),
+    );
+    expect(cachedMutationData).not.toContain("sk-lx-RotatedTestKey");
+    expect(cachedQueryData).not.toContain("sk-lx-RotatedTestKey");
+  });
+
+  it("maps error codes via i18n without leaking raw backend English strings and falls back clipboard copy", async () => {
+    const api = createMockBridge();
+    vi.mocked(api.updateConfig).mockResolvedValueOnce({
+      ok: false,
+      code: "GATEWAY_PERSIST_FAILED",
+      message: "RAW_UNLOCALIZED_BACKEND_STRING_DO_NOT_SHOW",
+    });
+
+    // Simulate non-HTTPS clipboard.writeText rejection and verify execCommand fallback succeeds.
+    writeTextSpy.mockRejectedValueOnce(new Error("NotAllowedError"));
+    const execCmdSpy = vi.fn().mockReturnValue(true);
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      value: execCmdSpy,
+    });
+
+    renderGatewayPage();
+    await screen.findByTestId("unified-gateway-page");
+
+    fireEvent.click(screen.getByTestId("gateway-copy-endpoint-base"));
+    await waitFor(() => expect(execCmdSpy).toHaveBeenCalledWith("copy"));
+
+    fireEvent.click(screen.getByTestId("unified-gateway-lan-toggle"));
+    const banner = await screen.findByTestId("unified-gateway-error-banner");
+    expect(banner).not.toHaveTextContent(
+      "RAW_UNLOCALIZED_BACKEND_STRING_DO_NOT_SHOW",
+    );
+    expect(banner).toHaveTextContent("Could not save Unified Gateway");
   });
 });

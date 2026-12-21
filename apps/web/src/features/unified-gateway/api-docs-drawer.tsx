@@ -12,6 +12,7 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { showToast } from "@/components/ui/toast-store";
 import { useT } from "@/i18n/use-translation";
+import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 
 import {
@@ -39,20 +40,46 @@ export function ApiDocsDrawer({
   const t = useT();
   const [activePreset, setActivePreset] =
     useState<GatewayClientPresetId>("claude-code");
-  const [revealedKey, setRevealedKey] = useState<string | null>(null);
+  const [revealedKeyState, setRevealedKeyState] = useState<{
+    readonly version: string;
+    readonly value: string;
+  } | null>(null);
   const [loadingKey, setLoadingKey] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const openRef = useRef(open);
+  const mountedRef = useRef(true);
+  const secretReqSeqRef = useRef(0);
+  const keyVersion = status.keyRotatedAt ?? status.maskedApiKey;
+  const keyVersionRef = useRef(keyVersion);
+  openRef.current = open;
+  keyVersionRef.current = keyVersion;
+
+  const revealedKey =
+    open && revealedKeyState && revealedKeyState.version === keyVersion
+      ? revealedKeyState.value
+      : null;
 
   useEffect(() => {
     if (!open) {
-      setRevealedKey(null);
+      secretReqSeqRef.current += 1;
+      setRevealedKeyState(null);
+      setLoadingKey(false);
       setCopiedId(null);
     }
   }, [open]);
 
   useEffect(() => {
+    secretReqSeqRef.current += 1;
+    setRevealedKeyState(null);
+    setLoadingKey(false);
+  }, [keyVersion]);
+
+  useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      secretReqSeqRef.current += 1;
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, []);
@@ -64,15 +91,35 @@ export function ApiDocsDrawer({
         port: effectivePort,
         modelId: defaultModelId,
         apiKey: revealedKey ?? PLACEHOLDER_API_KEY,
+        copy: {
+          codexShellComment: t(m.presetCodexShellComment),
+          cursorHeader: t(m.presetCursorHeader),
+          cursorBaseUrl: t(m.presetCursorBaseUrl),
+          cursorApiKey: t(m.presetCursorApiKey),
+          cursorModel: t(m.presetCursorModel),
+          cherryHeader: t(m.presetCherryHeader),
+          cherryHost: t(m.presetCherryHost),
+          cherryKey: t(m.presetCherryKey),
+          cherryModels: t(m.presetCherryModels),
+          cherryManageHint: (url, model) =>
+            t(m.presetCherryManageHint, { url, model }),
+          sdkChatComment: t(m.presetSdkChatComment),
+          sdkResponsesComment: t(m.presetSdkResponsesComment),
+          curlListComment: t(m.presetCurlListComment),
+          curlChatComment: t(m.presetCurlChatComment),
+          curlResponsesComment: t(m.presetCurlResponsesComment),
+          curlAnthropicComment: t(m.presetCurlAnthropicComment),
+        },
       }),
-    [effectivePort, defaultModelId, revealedKey],
+    [effectivePort, defaultModelId, revealedKey, t],
   );
   const selectedPreset =
     presets.find((item) => item.id === activePreset) ?? presets[0]!;
 
   async function copyText(id: string, text: string) {
     try {
-      await navigator.clipboard.writeText(text);
+      await writeClipboardText(text);
+      if (!mountedRef.current) return;
       setCopiedId(id);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopiedId(null), 1800);
@@ -83,17 +130,31 @@ export function ApiDocsDrawer({
 
   async function toggleRevealKey() {
     if (revealedKey !== null) {
-      setRevealedKey(null);
+      secretReqSeqRef.current += 1;
+      setRevealedKeyState(null);
+      setLoadingKey(false);
       return;
     }
+    const seq = ++secretReqSeqRef.current;
+    const expectedVersion = keyVersionRef.current;
     setLoadingKey(true);
     try {
       const secret = await onFetchSecret();
+      if (
+        !mountedRef.current ||
+        !openRef.current ||
+        secretReqSeqRef.current !== seq ||
+        keyVersionRef.current !== expectedVersion
+      ) {
+        return;
+      }
       if (secret) {
-        setRevealedKey(secret);
+        setRevealedKeyState({ version: expectedVersion, value: secret });
       }
     } finally {
-      setLoadingKey(false);
+      if (mountedRef.current && secretReqSeqRef.current === seq) {
+        setLoadingKey(false);
+      }
     }
   }
 

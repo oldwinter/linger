@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -13,21 +12,21 @@ import (
 
 func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, boundary string) {
 	started := s.now()
-	rawBody, err := readBoundedJSONBody(r, maxInferenceBodyBytes)
+	rawBody, err := readBoundedJSONObjectBody(r, maxInferenceBodyBytes)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, errPayloadTooLarge) {
 			status = http.StatusRequestEntityTooLarge
 		}
 		writeProtocolError(w, protoOpenAIChat, status, "invalid_request_error", "invalid_body", err.Error())
-		s.recordRequestMetric(started, "chat", "", boundary, status, 0, 0, 0, int64(len(rawBody)), 0, "failed")
+		s.recordRequestMetric(started, "chat", "invalid_request", boundary, status, 0, 0, 0, int64(len(rawBody)), 0, "failed")
 		return
 	}
 
 	var payload map[string]any
 	if err := json.Unmarshal(rawBody, &payload); err != nil || payload == nil {
 		writeProtocolError(w, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body must be a valid JSON object.")
-		s.recordRequestMetric(started, "chat", "", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "failed")
+		s.recordRequestMetric(started, "chat", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "failed")
 		return
 	}
 
@@ -36,15 +35,21 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 
 	hasImages, imgErr := normalizeChatMessages(payload)
 	if imgErr != nil {
-		writeProtocolError(w, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "invalid_image_url", imgErr.Error())
-		s.recordRequestMetric(started, "chat", requestedModel, boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "blocked")
+		writeProtocolError(w, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "invalid_content", imgErr.Error())
+		s.recordRequestMetric(started, "chat", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "blocked")
 		return
 	}
 
-	cw := &countingResponseWriter{ResponseWriter: w}
+	upCtx, cancelUpstream := context.WithCancel(r.Context())
+	defer cancelUpstream()
+
+	cw := &countingResponseWriter{
+		ResponseWriter: w,
+		onWriteError:   cancelUpstream,
+	}
 	var sseHeadersSent bool
 	sendKeepalive := func() {
-		if !stream {
+		if !stream || cw.writeErr != nil {
 			return
 		}
 		if !sseHeadersSent {
@@ -55,13 +60,13 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 			cw.WriteHeader(http.StatusOK)
 			sseHeadersSent = true
 		}
-		_, _ = io.WriteString(cw, ": keepalive\n\n")
+		_, _ = cw.WriteString(": keepalive\n\n")
 		cw.Flush()
 	}
 
-	prepared, prepErr := s.prepareModel(r.Context(), requestedModel, sendKeepalive)
+	prepared, prepErr := s.prepareModel(upCtx, requestedModel, sendKeepalive)
 	if prepErr != nil {
-		s.writePrepError(cw, protoOpenAIChat, sseHeadersSent, prepErr, started, "chat", requestedModel, boundary, int64(len(rawBody)))
+		s.writePrepError(cw, protoOpenAIChat, sseHeadersSent, prepErr, started, "chat", boundary, int64(len(rawBody)))
 		return
 	}
 	defer prepared.Release()
@@ -71,17 +76,14 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		msg := fmt.Sprintf("Local model %q does not support image inputs.", model.ID)
 		if !sseHeadersSent {
 			writeProtocolError(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "vision_not_supported", msg)
+		} else {
+			writeSSEErrorEvent(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "vision_not_supported", msg)
 		}
 		s.recordRequestMetric(started, "chat", model.ID, boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 		return
 	}
 
-	// Rewrite model selector to upstream served name and apply local-engine compatibility.
-	servedModel := model.ServedModel
-	if strings.TrimSpace(servedModel) == "" {
-		servedModel = model.ID
-	}
-	payload["model"] = servedModel
+	payload["model"] = model.ServedModel
 	if effort, _ := payload["reasoning_effort"].(string); effort != "" {
 		applyThinkingCompatibility(payload, model, effort, nil)
 	}
@@ -93,23 +95,30 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 
 	encoded, err := json.Marshal(payload)
 	if err != nil {
+		msg := "Failed to encode upstream request."
 		if !sseHeadersSent {
-			writeProtocolError(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", "Failed to encode upstream request.")
+			writeProtocolError(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", msg)
+		} else {
+			writeSSEErrorEvent(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", msg)
 		}
 		s.recordRequestMetric(started, "chat", model.ID, boundary, http.StatusInternalServerError, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 		return
 	}
 
-	resp, err := forwardUpstreamChatRequest(r.Context(), s.httpClient, model, encoded)
+	resp, err := forwardUpstreamChatRequest(upCtx, s.httpClient, model, encoded)
 	if err != nil {
 		state := "failed"
 		status := http.StatusBadGateway
-		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+		if errors.Is(err, context.Canceled) || r.Context().Err() != nil || cw.writeErr != nil {
 			state = "cancelled"
 			status = 499
 		}
-		if !sseHeadersSent && state != "cancelled" {
-			writeProtocolError(cw, protoOpenAIChat, status, "api_error", "upstream_unavailable", "Local model backend is unreachable.")
+		if state != "cancelled" {
+			if !sseHeadersSent {
+				writeProtocolError(cw, protoOpenAIChat, status, "api_error", "upstream_unavailable", "Local model backend is unreachable.")
+			} else {
+				writeSSEErrorEvent(cw, protoOpenAIChat, status, "api_error", "upstream_unavailable", "Local model backend is unreachable.")
+			}
 		}
 		s.recordRequestMetric(started, "chat", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, state)
 		return
@@ -120,19 +129,41 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		errMsg := readUpstreamErrorMessage(resp)
 		if !sseHeadersSent {
 			writeProtocolError(cw, protoOpenAIChat, resp.StatusCode, "api_error", "upstream_error", errMsg)
+		} else {
+			writeSSEErrorEvent(cw, protoOpenAIChat, resp.StatusCode, "api_error", "upstream_error", errMsg)
 		}
 		s.recordRequestMetric(started, "chat", model.ID, boundary, resp.StatusCode, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 		return
 	}
 
+	idleReader := newIdleTimeoutReader(resp.Body, s.upstreamIdleTimeout, cancelUpstream)
+	defer idleReader.Stop()
+
 	if !stream {
-		respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxInferenceBodyBytes))
+		respBytes, readErr := readBoundedUpstreamBody(idleReader, maxInferenceBodyBytes)
 		if readErr != nil {
-			writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "upstream_read_failed", "Failed to read local model response.")
+			status := http.StatusBadGateway
+			code := "upstream_read_failed"
+			msg := "Failed to read local model response."
+			if errors.Is(readErr, errUpstreamPayloadTooLarge) {
+				code = "upstream_response_too_large"
+				msg = readErr.Error()
+			}
+			writeProtocolError(cw, protoOpenAIChat, status, "api_error", code, msg)
+			s.recordRequestMetric(started, "chat", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
+			return
+		}
+		if uErr := extractUpstreamErrorFromPayload(respBytes); uErr != nil {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "upstream_error", uErr.Message)
 			s.recordRequestMetric(started, "chat", model.ID, boundary, http.StatusBadGateway, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 			return
 		}
-		outBytes, promptTok, compTok := normalizeNonStreamChatResponse(respBytes, model.ID)
+		outBytes, promptTok, compTok, normErr := normalizeNonStreamChatResponse(respBytes, model.ID)
+		if normErr != nil {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "invalid_upstream_response", normErr.Error())
+			s.recordRequestMetric(started, "chat", model.ID, boundary, http.StatusBadGateway, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
+			return
+		}
 		cw.Header().Set("Content-Type", "application/json")
 		cw.WriteHeader(http.StatusOK)
 		_, _ = cw.Write(outBytes)
@@ -155,16 +186,18 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		promptTok    int
 		compTok      int
 		splitter     thinkSplitter
+		toolCallIDs  = map[int]string{}
 	)
-	streamErr := readOpenAISSE(r.Context(), resp.Body, func(data []byte) error {
+	streamErr := readOpenAISSE(upCtx, idleReader, func(data []byte) error {
+		if cw.writeErr != nil {
+			return cw.writeErr
+		}
 		var chunk map[string]any
-		if jsonErr := json.Unmarshal(data, &chunk); jsonErr != nil {
-			// Forward raw chunk untouched if non-standard JSON.
-			_, _ = io.WriteString(cw, "data: ")
-			_, _ = cw.Write(data)
-			_, _ = io.WriteString(cw, "\n\n")
-			cw.Flush()
-			return nil
+		if jsonErr := json.Unmarshal(data, &chunk); jsonErr != nil || chunk == nil {
+			if jsonErr != nil {
+				return fmt.Errorf("%w: %w", errUpstreamMalformedJSON, jsonErr)
+			}
+			return errUpstreamMalformedJSON
 		}
 		chunk["model"] = model.ID
 		if usageMap, ok := chunk["usage"].(map[string]any); ok {
@@ -191,58 +224,84 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 					if firstTokenAt.IsZero() && (hasNonEmptyString(delta["content"]) || hasNonEmptyString(delta["reasoning_content"]) || delta["tool_calls"] != nil) {
 						firstTokenAt = s.now()
 					}
-					// Ensure tool_calls carry stable IDs.
+					// Ensure tool_calls carry stable per-index IDs across fragments.
 					if tcs, ok := delta["tool_calls"].([]any); ok {
 						for _, rawTC := range tcs {
-							if tc, ok := rawTC.(map[string]any); ok {
-								if fn, ok := tc["function"].(map[string]any); ok && hasNonEmptyString(fn["name"]) && !hasNonEmptyString(tc["id"]) {
-									tc["id"] = randomID("call_")
+							tc, ok := rawTC.(map[string]any)
+							if !ok {
+								continue
+							}
+							tcIdx, _ := jsonNumberInt(tc["index"])
+							if id, ok := tc["id"].(string); ok && id != "" {
+								toolCallIDs[tcIdx] = id
+							} else if existing, ok := toolCallIDs[tcIdx]; ok {
+								if fn, ok := tc["function"].(map[string]any); ok && hasNonEmptyString(fn["name"]) {
+									tc["id"] = existing
 								}
+							} else {
+								synthID := randomID("call_")
+								toolCallIDs[tcIdx] = synthID
+								tc["id"] = synthID
 							}
 						}
 					}
 				}
 			}
 		}
-		reEncoded, _ := json.Marshal(chunk)
-		_, _ = io.WriteString(cw, "data: ")
-		_, _ = cw.Write(reEncoded)
-		_, _ = io.WriteString(cw, "\n\n")
+		reEncoded, err := json.Marshal(chunk)
+		if err != nil {
+			return err
+		}
+		if _, err := cw.WriteString("data: "); err != nil {
+			return err
+		}
+		if _, err := cw.Write(reEncoded); err != nil {
+			return err
+		}
+		if _, err := cw.WriteString("\n\n"); err != nil {
+			return err
+		}
 		cw.Flush()
 		return nil
 	})
-	if rFlush, cFlush := splitter.Flush(); rFlush != "" || cFlush != "" {
-		flushDelta := map[string]any{}
-		if rFlush != "" {
-			flushDelta["reasoning_content"] = rFlush
-		}
-		if cFlush != "" {
-			flushDelta["content"] = cFlush
-		}
-		flushChunk, _ := json.Marshal(map[string]any{
-			"id":      randomID("chatcmpl-"),
-			"object":  "chat.completion.chunk",
-			"created": s.now().Unix(),
-			"model":   model.ID,
-			"choices": []map[string]any{{"index": 0, "delta": flushDelta, "finish_reason": nil}},
-		})
-		_, _ = io.WriteString(cw, "data: ")
-		_, _ = cw.Write(flushChunk)
-		_, _ = io.WriteString(cw, "\n\n")
-		cw.Flush()
-	}
 
 	state := "complete"
 	status := http.StatusOK
 	if streamErr != nil {
-		if errors.Is(streamErr, context.Canceled) || r.Context().Err() != nil {
+		if idleReader.TimedOut() {
+			state = "failed"
+			status = http.StatusGatewayTimeout
+			writeSSEErrorEvent(cw, protoOpenAIChat, status, "api_error", "upstream_timeout", "Local model stream timed out waiting for data.")
+		} else if errors.Is(streamErr, context.Canceled) || r.Context().Err() != nil || cw.writeErr != nil {
 			state = "cancelled"
 			status = 499
 		} else {
 			state = "failed"
+			status = http.StatusBadGateway
+			writeSSEErrorEvent(cw, protoOpenAIChat, status, "api_error", "upstream_stream_error", streamErr.Error())
 		}
 	} else {
-		_, _ = io.WriteString(cw, "data: [DONE]\n\n")
+		if rFlush, cFlush := splitter.Flush(); rFlush != "" || cFlush != "" {
+			flushDelta := map[string]any{}
+			if rFlush != "" {
+				flushDelta["reasoning_content"] = rFlush
+			}
+			if cFlush != "" {
+				flushDelta["content"] = cFlush
+			}
+			flushChunk, _ := json.Marshal(map[string]any{
+				"id":      randomID("chatcmpl-"),
+				"object":  "chat.completion.chunk",
+				"created": s.now().Unix(),
+				"model":   model.ID,
+				"choices": []map[string]any{{"index": 0, "delta": flushDelta, "finish_reason": nil}},
+			})
+			_, _ = cw.WriteString("data: ")
+			_, _ = cw.Write(flushChunk)
+			_, _ = cw.WriteString("\n\n")
+			cw.Flush()
+		}
+		_, _ = cw.WriteString("data: [DONE]\n\n")
 		cw.Flush()
 	}
 	var ttftMs int64
@@ -253,7 +312,8 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 }
 
 // normalizeChatMessages rewrites developer -> system roles (per pi_profile.go)
-// and validates every image_url entry is an inline base64 data URI.
+// and strictly enforces the unified multimodal whitelist (only text and valid
+// inline base64 data:image/{png,jpeg,webp,gif} image_url blocks).
 func normalizeChatMessages(payload map[string]any) (hasImages bool, err error) {
 	rawMsgs, ok := payload["messages"].([]any)
 	if !ok {
@@ -262,10 +322,13 @@ func normalizeChatMessages(payload map[string]any) (hasImages bool, err error) {
 	for _, rawMsg := range rawMsgs {
 		msg, ok := rawMsg.(map[string]any)
 		if !ok {
-			continue
+			return hasImages, errors.New("each item in 'messages' must be a JSON object")
 		}
-		if role, _ := msg["role"].(string); strings.EqualFold(strings.TrimSpace(role), "developer") {
+		role, _ := msg["role"].(string)
+		normRole := strings.ToLower(strings.TrimSpace(role))
+		if normRole == "developer" {
 			msg["role"] = "system"
+			normRole = "system"
 		}
 		parts, ok := msg["content"].([]any)
 		if !ok {
@@ -274,26 +337,41 @@ func normalizeChatMessages(payload map[string]any) (hasImages bool, err error) {
 		for _, rawPart := range parts {
 			part, ok := rawPart.(map[string]any)
 			if !ok {
-				continue
+				return hasImages, errors.New("message content parts must be JSON objects")
 			}
 			partType, _ := part["type"].(string)
-			if partType == "image_url" {
-				hasImages = true
-				imgObj, _ := part["image_url"].(map[string]any)
-				urlStr, _ := imgObj["url"].(string)
-				if err := validateDataImageURL(urlStr); err != nil {
-					return true, err
+			switch partType {
+			case "text":
+				if _, ok := part["text"].(string); !ok {
+					return hasImages, errors.New("text content part must include string field 'text'")
 				}
+			case "image_url":
+				if normRole == "tool" {
+					return true, errors.New("image content blocks inside tool messages are not supported by the local gateway")
+				}
+				hasImages = true
+				imgObj, ok := part["image_url"].(map[string]any)
+				if !ok {
+					return true, errors.New("image_url content part must be an object with a base64 data URI")
+				}
+				urlStr, _ := imgObj["url"].(string)
+				normalizedURI, valErr := validateDataImageURL(urlStr)
+				if valErr != nil {
+					return true, valErr
+				}
+				imgObj["url"] = normalizedURI
+			default:
+				return hasImages, fmt.Errorf("unsupported content block type %q; local gateway allows text and inline base64 images only", partType)
 			}
 		}
 	}
 	return hasImages, nil
 }
 
-func normalizeNonStreamChatResponse(raw []byte, exposedModelID string) ([]byte, int, int) {
+func normalizeNonStreamChatResponse(raw []byte, exposedModelID string) ([]byte, int, int, error) {
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
-		return raw, 0, 0
+		return nil, 0, 0, errors.New("upstream returned invalid JSON")
 	}
 	doc["model"] = exposedModelID
 	var promptTok, compTok int
@@ -334,31 +412,39 @@ func normalizeNonStreamChatResponse(raw []byte, exposedModelID string) ([]byte, 
 	}
 	out, err := json.Marshal(doc)
 	if err != nil {
-		return raw, promptTok, compTok
+		return nil, promptTok, compTok, err
 	}
-	return out, promptTok, compTok
+	return out, promptTok, compTok, nil
 }
 
-func (s *Service) writePrepError(cw *countingResponseWriter, proto apiProtocol, sseHeadersSent bool, err error, started time.Time, kind, modelID, boundary string, reqBytes int64) {
+func (s *Service) writePrepError(cw *countingResponseWriter, proto apiProtocol, sseHeadersSent bool, err error, started time.Time, kind, boundary string, reqBytes int64) {
 	var resErr *resolutionError
 	status := http.StatusInternalServerError
 	errType := "api_error"
 	code := "internal_error"
 	msg := err.Error()
 	state := "failed"
+	metricTarget := "unknown"
 	if errors.As(err, &resErr) {
 		status = resErr.Status
 		errType = resErr.ErrType
 		code = resErr.Code
 		msg = resErr.Message
+		if resErr.MetricTarget != "" {
+			metricTarget = resErr.MetricTarget
+		}
 	} else if errors.Is(err, context.Canceled) {
 		status = 499
 		state = "cancelled"
 	}
-	if !sseHeadersSent && state != "cancelled" {
-		writeProtocolError(cw, proto, status, errType, code, msg)
+	if state != "cancelled" {
+		if !sseHeadersSent {
+			writeProtocolError(cw, proto, status, errType, code, msg)
+		} else {
+			writeSSEErrorEvent(cw, proto, status, errType, code, msg)
+		}
 	}
-	s.recordRequestMetric(started, kind, modelID, boundary, status, 0, 0, 0, reqBytes, cw.written, state)
+	s.recordRequestMetric(started, kind, metricTarget, boundary, status, 0, 0, 0, reqBytes, cw.written, state)
 }
 
 func hasNonEmptyString(v any) bool {

@@ -289,11 +289,12 @@ export class AirgapController implements Module {
       this.#writeStateFile(enabled, cleanSource, now);
     }
 
-    // 3. Suspend or restore LAN companion & mesh listeners without mutating user settings.
-    await this.#applyLocalSuspensions(enabled);
-
-    // 4. Fan out concurrently to Local Daemon and TeamHub (+ Node Services).
-    const enforcement = await this.#fanOutToServices(enabled, cleanSource);
+    // 3. Suspend/restore local listeners and fan out to Daemon & TeamHub
+    // concurrently so a slow listener or socket never blocks other Airgap targets.
+    const [, enforcement] = await Promise.all([
+      this.#applyLocalSuspensions(enabled),
+      this.#fanOutToServices(enabled, cleanSource),
+    ]);
 
     this.#state = {
       enabled,

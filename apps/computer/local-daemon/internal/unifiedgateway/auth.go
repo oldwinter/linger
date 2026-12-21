@@ -10,16 +10,21 @@ import (
 	"strings"
 )
 
-// isOriginAllowed rejects browser cross-origin requests fail-closed so web
-// pages cannot probe or invoke 127.0.0.1:<port> via CSRF.
+// isOriginAllowed rejects browser cross-origin requests fail-closed across ALL
+// Origin header values so web pages cannot probe or invoke 127.0.0.1:<port> via CSRF.
 func isOriginAllowed(r *http.Request) bool {
-	return strings.TrimSpace(r.Header.Get("Origin")) == ""
+	for _, val := range r.Header.Values("Origin") {
+		if strings.TrimSpace(val) != "" {
+			return false
+		}
+	}
+	return true
 }
 
 // isHostAllowed prevents DNS rebinding attacks by allowing only loopback hosts
-// (and, when LAN sharing is effectively active, the host's own LAN/Tailscale IPs
-// or local hostname).
-func isHostAllowed(hostHeader string, listenPort int, lanEffective bool, lanIPs []string) bool {
+// (and, when LAN sharing is effectively active, ONLY this host's actually bound
+// LAN/Tailscale IPs or local OS hostname).
+func isHostAllowed(hostHeader string, listenPort int, lanEffective bool, boundLANIPs []string) bool {
 	trimmed := strings.TrimSpace(hostHeader)
 	if trimmed == "" {
 		return false
@@ -36,7 +41,7 @@ func isHostAllowed(hostHeader string, listenPort int, lanEffective bool, lanIPs 
 		return false
 	}
 	normalized := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
-	if normalized == "127.0.0.1" || normalized == "localhost" || normalized == "::1" {
+	if normalized == "127.0.0.1" || normalized == "localhost" {
 		return true
 	}
 	if !lanEffective {
@@ -47,12 +52,13 @@ func isHostAllowed(hostHeader string, listenPort int, lanEffective bool, lanIPs 
 		if addr.IsLoopback() {
 			return true
 		}
-		for _, ip := range lanIPs {
-			if ip == addr.String() {
+		addrStr := addr.String()
+		for _, ip := range boundLANIPs {
+			if ip == addrStr {
 				return true
 			}
 		}
-		return addr.IsPrivate() || isTailscaleIPv4(addr) || isIPv6ULA(addr)
+		return false
 	}
 	if localHost, err := os.Hostname(); err == nil {
 		lh := strings.TrimRight(strings.ToLower(strings.TrimSpace(localHost)), ".")

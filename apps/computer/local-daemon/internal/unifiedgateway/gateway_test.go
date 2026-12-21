@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -23,6 +24,7 @@ type fakeCatalog struct {
 	mu           sync.Mutex
 	models       []ModelInfo
 	loadDelay    time.Duration
+	loadErr      error
 	loadCalls    atomic.Int32
 	activeLeases atomic.Int32
 	totalLeases  atomic.Int32
@@ -37,12 +39,11 @@ func (c *fakeCatalog) ListModels(_ context.Context) []ModelInfo {
 }
 
 func (c *fakeCatalog) ResolveModel(ctx context.Context, requestedID string) (ModelInfo, bool) {
-	for _, m := range c.ListModels(ctx) {
-		if MatchModelID(m, requestedID) {
-			return m, true
-		}
+	m, ok, amb := ResolveUniqueModel(c.ListModels(ctx), requestedID)
+	if !ok || amb {
+		return ModelInfo{}, false
 	}
-	return ModelInfo{}, false
+	return m, true
 }
 
 func (c *fakeCatalog) EnsureLoaded(ctx context.Context, modelID string) error {
@@ -56,6 +57,9 @@ func (c *fakeCatalog) EnsureLoaded(ctx context.Context, modelID string) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.loadErr != nil {
+		return c.loadErr
+	}
 	for i := range c.models {
 		if c.models[i].ID == modelID {
 			c.models[i].State = "loaded"
@@ -84,6 +88,35 @@ func freeLoopbackPort(t *testing.T) int {
 	port := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
 	return port
+}
+
+// mockLANListen creates a deterministic Options.Listen implementation that
+// binds real tcp4 listeners on 127.0.0.1:0 whenever the service requests to
+// listen on mockLANIP, recording the actual dial address so tests can send
+// genuine HTTP traffic over the isolated LAN listener on any host/CI runner.
+func mockLANListen(mockLANIP string) (listen func(network, addr string) (net.Listener, error), getLANAddr func() string) {
+	var mu sync.Mutex
+	var lastLANAddr string
+	listen = func(network, addr string) (net.Listener, error) {
+		host, _, err := net.SplitHostPort(addr)
+		if err == nil && host == mockLANIP {
+			ln, lErr := net.Listen("tcp4", "127.0.0.1:0")
+			if lErr != nil {
+				return nil, lErr
+			}
+			mu.Lock()
+			lastLANAddr = ln.Addr().String()
+			mu.Unlock()
+			return ln, nil
+		}
+		return net.Listen(network, addr)
+	}
+	getLANAddr = func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return lastLANAddr
+	}
+	return listen, getLANAddr
 }
 
 func TestConfigSecretPermissionsAndRotation(t *testing.T) {
@@ -169,11 +202,13 @@ func TestSecurityAuthOriginHostAndLANFailClosed(t *testing.T) {
 			MaxConcurrency: 2,
 		}},
 	}
+	listenFn, _ := mockLANListen("192.168.1.50")
 	svc, err := NewService(Options{
 		StateDirectory: dir,
 		Catalog:        cat,
 		AirgapEnabled:  func() bool { return false },
 		DiscoverLANIPs: func() []string { return []string{"192.168.1.50"} },
+		Listen:         listenFn,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -280,10 +315,69 @@ func TestAirgapSuspendsLANAndPreservesLoopback(t *testing.T) {
 	port := freeLoopbackPort(t)
 	var airgapOn atomic.Bool
 
+	// Upstream streams SSE chunks on demand so we can prove active loopback SSE
+	// stays 100% uninterrupted while active LAN SSE is canceled immediately on Airgap!
+	loopStreamReady := make(chan struct{}, 1)
+	loopStreamRelease := make(chan struct{})
+	lanStreamStarted := make(chan struct{}, 1)
+	lanStreamCancelled := make(chan struct{}, 1)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		isLANReq := bytes.Contains(raw, []byte("lan-probe"))
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, `data: {"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"chunk-1"}}]}`+"\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		if isLANReq {
+			select {
+			case lanStreamStarted <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			select {
+			case lanStreamCancelled <- struct{}{}:
+			default:
+			}
+			return
+		}
+		select {
+		case loopStreamReady <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-loopStreamRelease:
+		}
+		_, _ = io.WriteString(w, `data: {"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"-chunk-2"},"finish_reason":"stop"}]}`+"\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer upstream.Close()
+
+	listenFn, getLANAddr := mockLANListen("192.168.1.50")
 	svc, err := NewService(Options{
 		StateDirectory: dir,
+		Catalog: &fakeCatalog{
+			models: []ModelInfo{{
+				ID:             "m",
+				Name:           "Model M",
+				PiModel:        "localmodels-lib-m/m",
+				State:          "loaded",
+				BaseURL:        upstream.URL + "/v1",
+				ServedModel:    "m",
+				MaxConcurrency: 4,
+				Installed:      true,
+			}},
+		},
 		AirgapEnabled:  func() bool { return airgapOn.Load() },
 		DiscoverLANIPs: func() []string { return []string{"192.168.1.50"} },
+		Listen:         listenFn,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -298,20 +392,91 @@ func TestAirgapSuspendsLANAndPreservesLoopback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if !snap.LANEffective || snap.AirgapLANSuspended || !strings.HasPrefix(snap.BindAddress, "0.0.0.0:") {
-		t.Fatalf("expected active LAN binding before airgap, got %+v", snap)
+	if !snap.LANEffective || snap.AirgapLANSuspended || !strings.Contains(snap.BindAddress, "192.168.1.50:") {
+		t.Fatalf("expected active dual loopback + LAN bindings before airgap, got %+v", snap)
+	}
+	key, _ := svc.SecretAPIKey()
+	lanDialAddr := getLANAddr()
+	if lanDialAddr == "" {
+		t.Fatalf("expected bound mock LAN listener address")
 	}
 
-	// Enable Airgap: LAN suspended, bound to 127.0.0.1, persisted LANEnabled stays true.
+	// Start an active loopback SSE stream and an active LAN SSE stream concurrently.
+	loopBodyCh := make(chan string, 1)
+	loopErrCh := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions", port), strings.NewReader(`{"model":"m","stream":true,"messages":[{"role":"user","content":"loop-probe"}]}`))
+		req.Header.Set("Authorization", "Bearer "+key)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			loopErrCh <- err
+			return
+		}
+		defer resp.Body.Close()
+		b, rErr := io.ReadAll(resp.Body)
+		if rErr != nil {
+			loopErrCh <- rErr
+			return
+		}
+		loopBodyCh <- string(b)
+	}()
+
+	lanDoneCh := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/v1/chat/completions", lanDialAddr), strings.NewReader(`{"model":"m","stream":true,"messages":[{"role":"user","content":"lan-probe"}]}`))
+		req.Host = fmt.Sprintf("192.168.1.50:%d", port)
+		req.Header.Set("Authorization", "Bearer "+key)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			lanDoneCh <- err
+			return
+		}
+		_, rErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		lanDoneCh <- rErr
+	}()
+
+	select {
+	case <-loopStreamReady:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("loopback stream did not start")
+	}
+	select {
+	case <-lanStreamStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("LAN stream did not start")
+	}
+
+	// Enable Airgap: LAN listener closes and cancels active LAN stream IMMEDIATELY,
+	// while loopback listener + active loopback stream stay 100% untouched!
 	airgapOn.Store(true)
 	svc.SetAirgapEnabled(true)
 	snap = svc.Status(context.Background())
-	if snap.LANEffective || !snap.AirgapLANSuspended || !snap.LANEnabled || !strings.HasPrefix(snap.BindAddress, "127.0.0.1:") {
-		t.Fatalf("expected airgap to suspend LAN while preserving preference, got %+v", snap)
+	if snap.LANEffective || !snap.AirgapLANSuspended || !snap.LANEnabled || strings.Contains(snap.BindAddress, "192.168.1.50:") {
+		t.Fatalf("expected airgap to suspend LAN while preserving loopback and preference, got %+v", snap)
 	}
 
-	// Loopback still responds!
-	key, _ := svc.SecretAPIKey()
+	select {
+	case <-lanStreamCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected active LAN stream context to cancel immediately upon entering Airgap")
+	}
+	<-lanDoneCh
+
+	// Finish the active loopback stream — it must complete intact with BOTH chunks!
+	close(loopStreamRelease)
+	select {
+	case err := <-loopErrCh:
+		t.Fatalf("active loopback stream was disrupted by Airgap LAN suspension: %v", err)
+	case body := <-loopBodyCh:
+		if !strings.Contains(body, "chunk-1") || !strings.Contains(body, "-chunk-2") || !strings.Contains(body, "[DONE]") {
+			t.Fatalf("expected uninterrupted loopback stream with both chunks, got:\n%s", body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("loopback stream did not complete")
+	}
+
+	// New loopback requests still succeed under Airgap.
 	req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/v1/models", port), nil)
 	req.Header.Set("Authorization", "Bearer "+key)
 	resp, err := http.DefaultClient.Do(req)
@@ -327,7 +492,7 @@ func TestAirgapSuspendsLANAndPreservesLoopback(t *testing.T) {
 	airgapOn.Store(false)
 	svc.SetAirgapEnabled(false)
 	snap = svc.Status(context.Background())
-	if !snap.LANEffective || snap.AirgapLANSuspended || !strings.HasPrefix(snap.BindAddress, "0.0.0.0:") {
+	if !snap.LANEffective || snap.AirgapLANSuspended || !strings.Contains(snap.BindAddress, "192.168.1.50:") {
 		t.Fatalf("expected LAN to restore after disabling airgap, got %+v", snap)
 	}
 }
@@ -353,15 +518,14 @@ func TestPortInUseError(t *testing.T) {
 	if startErr == nil {
 		t.Fatalf("expected port-in-use error")
 	}
-	var gErr *GatewayError
 	if !strings.Contains(startErr.Error(), "already in use") || !isGatewayErrCode(startErr, ErrCodePortInUse) {
-		_ = gErr
 		t.Fatalf("expected %s, got %v", ErrCodePortInUse, startErr)
 	}
 }
 
 func isGatewayErrCode(err error, code string) bool {
-	if gErr, ok := err.(*GatewayError); ok {
+	var gErr *GatewayError
+	if errors.As(err, &gErr) {
 		return gErr.Code == code
 	}
 	return false
@@ -727,6 +891,7 @@ func TestColdLoadConcurrencyAndCancelPropagation(t *testing.T) {
 	upstreamStarted := make(chan struct{}, 2)
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
 		upstreamStarted <- struct{}{}
 		select {
 		case <-r.Context().Done():
@@ -828,15 +993,16 @@ func TestColdLoadConcurrencyAndCancelPropagation(t *testing.T) {
 		t.Fatalf("expected 429 when concurrency wait queue full, got %d", resp3.StatusCode)
 	}
 
-	// Cancel client 1 -> must propagate cancellation to upstream AND let request 2 proceed!
-	close(releaseUpstream)
+	// Cancel client 1 BEFORE releasing upstream -> must prove client cancel
+	// propagates immediately to upstream, THEN release upstream for request 2!
 	cancel1()
 	<-done1
 	select {
 	case <-upstreamCancelled:
-	case <-time.After(time.Second):
-		// Upstream may have raced with close(releaseUpstream); either way request 2 must succeed.
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected client cancellation to immediately cancel upstream request")
 	}
+	close(releaseUpstream)
 	if code2 := <-done2; code2 != http.StatusOK {
 		t.Fatalf("expected queued request 2 to succeed after request 1 released slot, got %d", code2)
 	}
@@ -847,8 +1013,11 @@ func TestColdLoadConcurrencyAndCancelPropagation(t *testing.T) {
 
 func TestControlHTTPHandlerLifecycle(t *testing.T) {
 	port := freeLoopbackPort(t)
+	listenFn, _ := mockLANListen("192.168.1.50")
 	svc, err := NewService(Options{
 		StateDirectory: t.TempDir(),
+		DiscoverLANIPs: func() []string { return []string{"192.168.1.50"} },
+		Listen:         listenFn,
 		Catalog: &fakeCatalog{
 			models: []ModelInfo{{
 				ID:             "m1",

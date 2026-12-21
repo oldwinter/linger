@@ -14,12 +14,14 @@ const (
 	defaultQueueWaitTimeout   = 30 * time.Second
 )
 
-// resolutionError maps internal model scheduling failures to HTTP status/codes.
+// resolutionError maps internal model scheduling failures to HTTP status/codes
+// plus a safe static metric category so untrusted input never enters telemetry.
 type resolutionError struct {
-	Status  int
-	ErrType string
-	Code    string
-	Message string
+	Status       int
+	ErrType      string
+	Code         string
+	Message      string
+	MetricTarget string
 }
 
 func (e *resolutionError) Error() string { return e.Message }
@@ -82,10 +84,11 @@ func (m *concurrencyManager) Acquire(ctx context.Context, modelID string, limit 
 	if len(g.waiters) >= m.maxWaiters {
 		m.mu.Unlock()
 		return nil, &resolutionError{
-			Status:  429,
-			ErrType: "rate_limit_error",
-			Code:    "model_concurrency_limit",
-			Message: fmt.Sprintf("Local model %q is at maximum concurrency (%d) with a full wait queue; retry shortly.", modelID, limit),
+			Status:       429,
+			ErrType:      "rate_limit_error",
+			Code:         "model_concurrency_limit",
+			Message:      fmt.Sprintf("Local model %q is at maximum concurrency (%d) with a full wait queue; retry shortly.", modelID, limit),
+			MetricTarget: modelID,
 		}
 	}
 	ch := make(chan struct{})
@@ -108,10 +111,11 @@ func (m *concurrencyManager) Acquire(ctx context.Context, modelID string, limit 
 	case <-timer.C:
 		if m.cancelWaiter(modelID, ch) {
 			return nil, &resolutionError{
-				Status:  503,
-				ErrType: "overloaded_error",
-				Code:    "model_queue_timeout",
-				Message: fmt.Sprintf("Timed out waiting for a serving slot on local model %q.", modelID),
+				Status:       503,
+				ErrType:      "overloaded_error",
+				Code:         "model_queue_timeout",
+				Message:      fmt.Sprintf("Timed out waiting for a serving slot on local model %q.", modelID),
+				MetricTarget: modelID,
 			}
 		}
 		// Handed off right as timer fired; honor the acquired slot.
@@ -168,109 +172,213 @@ type preparedModel struct {
 	Release func()
 }
 
-// prepareModel resolves requestedModelID, enforces exposure rules, acquires a
-// per-model concurrency slot, lazily loads idle models with optional SSE
-// keepalive callbacks, and holds a Library use lease for the request lifetime.
+// prepareModel resolves requestedModelID unambiguously, enforces exposure rules
+// both before and after waiting/loading/leasing, acquires a per-model
+// concurrency slot, lazily loads idle models with optional SSE keepalives, and
+// verifies a fresh loopback endpoint + exact ServedModel identity before use.
 func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onKeepalive func()) (*preparedModel, error) {
 	if s.catalog == nil {
 		return nil, &resolutionError{
-			Status:  503,
-			ErrType: "service_unavailable",
-			Code:    "local_models_unavailable",
-			Message: "Local model library is unavailable on this computer.",
+			Status:       503,
+			ErrType:      "service_unavailable",
+			Code:         "local_models_unavailable",
+			Message:      "Local model library is unavailable on this computer.",
+			MetricTarget: "unknown",
 		}
 	}
 	reqID := strings.TrimSpace(requestedModelID)
 	if reqID == "" {
 		return nil, &resolutionError{
-			Status:  400,
-			ErrType: "invalid_request_error",
-			Code:    "missing_model",
-			Message: "Field 'model' is required.",
+			Status:       400,
+			ErrType:      "invalid_request_error",
+			Code:         "missing_model",
+			Message:      "Field 'model' is required.",
+			MetricTarget: "invalid_request",
 		}
 	}
-	model, found := s.catalog.ResolveModel(ctx, reqID)
-	if !found || !model.Installed {
+	if len(reqID) > maxModelIDBytes {
 		return nil, &resolutionError{
-			Status:  404,
-			ErrType: "invalid_request_error",
-			Code:    "model_not_found",
-			Message: fmt.Sprintf("Local model %q is not installed.", reqID),
-		}
-	}
-	cfg := s.Config()
-	if !cfg.IsModelExposed(model.ID) {
-		return nil, &resolutionError{
-			Status:  404,
-			ErrType: "invalid_request_error",
-			Code:    "model_not_exposed",
-			Message: fmt.Sprintf("Local model %q is not exposed via the Unified Gateway.", model.ID),
+			Status:       400,
+			ErrType:      "invalid_request_error",
+			Code:         "invalid_model",
+			Message:      "Field 'model' exceeds maximum allowed length.",
+			MetricTarget: "invalid_request",
 		}
 	}
 
-	releaseSlot, err := s.limiter.Acquire(ctx, model.ID, model.EffectiveMaxConcurrency())
+	model, found, ambiguous := ResolveUniqueModel(s.listCatalogModels(ctx), reqID)
+	if ambiguous {
+		return nil, &resolutionError{
+			Status:       400,
+			ErrType:      "invalid_request_error",
+			Code:         "ambiguous_model",
+			Message:      "Model identifier matches multiple installed models; specify the canonical model ID.",
+			MetricTarget: "invalid_request",
+		}
+	}
+	if !found || !model.Installed {
+		return nil, &resolutionError{
+			Status:       404,
+			ErrType:      "invalid_request_error",
+			Code:         "model_not_found",
+			Message:      "Requested local model is not installed.",
+			MetricTarget: "unknown",
+		}
+	}
+	canonicalID := model.ID
+	if !s.Config().IsModelExposed(canonicalID) {
+		return nil, &resolutionError{
+			Status:       404,
+			ErrType:      "invalid_request_error",
+			Code:         "model_not_exposed",
+			Message:      fmt.Sprintf("Local model %q is not exposed via the Unified Gateway.", canonicalID),
+			MetricTarget: "unexposed",
+		}
+	}
+
+	releaseSlot, err := s.limiter.Acquire(ctx, canonicalID, model.EffectiveMaxConcurrency())
 	if err != nil {
 		return nil, err
 	}
+
+	// Re-validate exposure and catalog state AFTER waking from the wait queue.
+	cfg := s.Config()
+	if !cfg.IsModelExposed(canonicalID) {
+		releaseSlot()
+		return nil, &resolutionError{
+			Status:       404,
+			ErrType:      "invalid_request_error",
+			Code:         "model_not_exposed",
+			Message:      fmt.Sprintf("Local model %q is no longer exposed via the Unified Gateway.", canonicalID),
+			MetricTarget: "unexposed",
+		}
+	}
+	refreshed, ok, _ := ResolveUniqueModel(s.listCatalogModels(ctx), canonicalID)
+	if !ok || !refreshed.Installed {
+		releaseSlot()
+		return nil, &resolutionError{
+			Status:       404,
+			ErrType:      "invalid_request_error",
+			Code:         "model_not_found",
+			Message:      fmt.Sprintf("Local model %q is no longer installed.", canonicalID),
+			MetricTarget: "unknown",
+		}
+	}
+	model = refreshed
 
 	if model.State != "loaded" {
 		if !cfg.AutoLoadIdle {
 			releaseSlot()
 			return nil, &resolutionError{
-				Status:  503,
-				ErrType: "overloaded_error",
-				Code:    "model_not_loaded",
-				Message: fmt.Sprintf("Local model %q is currently %s and auto-load on demand is disabled.", model.ID, model.State),
+				Status:       503,
+				ErrType:      "overloaded_error",
+				Code:         "model_not_loaded",
+				Message:      fmt.Sprintf("Local model %q is currently %s and auto-load on demand is disabled.", canonicalID, model.State),
+				MetricTarget: canonicalID,
 			}
 		}
-		if err := s.ensureModelLoadedWithKeepalive(ctx, model.ID, onKeepalive); err != nil {
+		if err := s.ensureModelLoadedWithKeepalive(ctx, canonicalID, onKeepalive); err != nil {
 			releaseSlot()
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
 			}
 			return nil, &resolutionError{
-				Status:  503,
-				ErrType: "overloaded_error",
-				Code:    "model_load_failed",
-				Message: fmt.Sprintf("Failed to load local model %q: %v", model.ID, err),
+				Status:       503,
+				ErrType:      "overloaded_error",
+				Code:         "model_load_failed",
+				Message:      fmt.Sprintf("Failed to load local model %q: %v", canonicalID, err),
+				MetricTarget: canonicalID,
 			}
 		}
-		refreshed, ok := s.catalog.ResolveModel(ctx, model.ID)
-		if !ok || refreshed.State != "loaded" {
+		// Re-check exposure and fresh loaded endpoint after cold load completes.
+		if !s.Config().IsModelExposed(canonicalID) {
 			releaseSlot()
 			return nil, &resolutionError{
-				Status:  503,
-				ErrType: "overloaded_error",
-				Code:    "model_load_failed",
-				Message: fmt.Sprintf("Local model %q did not reach loaded state.", model.ID),
+				Status:       404,
+				ErrType:      "invalid_request_error",
+				Code:         "model_not_exposed",
+				Message:      fmt.Sprintf("Local model %q is no longer exposed via the Unified Gateway.", canonicalID),
+				MetricTarget: "unexposed",
 			}
 		}
-		model = refreshed
+		loadedModel, ok, _ := ResolveUniqueModel(s.listCatalogModels(ctx), canonicalID)
+		if !ok || loadedModel.State != "loaded" {
+			releaseSlot()
+			return nil, &resolutionError{
+				Status:       503,
+				ErrType:      "overloaded_error",
+				Code:         "model_load_failed",
+				Message:      fmt.Sprintf("Local model %q did not reach loaded state.", canonicalID),
+				MetricTarget: canonicalID,
+			}
+		}
+		model = loadedModel
 	}
 
 	leaseKey := model.PiModel
 	if strings.TrimSpace(leaseKey) == "" {
-		leaseKey = model.ID
+		leaseKey = canonicalID
 	}
 	releaseLease, leased := s.catalog.AcquireLease(leaseKey)
 	if !leased {
 		releaseSlot()
 		return nil, &resolutionError{
-			Status:  503,
-			ErrType: "overloaded_error",
-			Code:    "model_busy_unloading",
-			Message: fmt.Sprintf("Local model %q is unloading or restarting; retry shortly.", model.ID),
+			Status:       503,
+			ErrType:      "overloaded_error",
+			Code:         "model_busy_unloading",
+			Message:      fmt.Sprintf("Local model %q is unloading or restarting; retry shortly.", canonicalID),
+			MetricTarget: canonicalID,
 		}
 	}
 
+	// Final post-lease verification: refresh model endpoint & verify exposure +
+	// exact served model identity fail-closed so an endpoint rotation or hide
+	// during AcquireLease can never misroute a request.
+	if !s.Config().IsModelExposed(canonicalID) {
+		releaseLease()
+		releaseSlot()
+		return nil, &resolutionError{
+			Status:       404,
+			ErrType:      "invalid_request_error",
+			Code:         "model_not_exposed",
+			Message:      fmt.Sprintf("Local model %q is no longer exposed via the Unified Gateway.", canonicalID),
+			MetricTarget: "unexposed",
+		}
+	}
+	if postLease, ok, _ := ResolveUniqueModel(s.listCatalogModels(ctx), canonicalID); ok && postLease.Installed {
+		model = postLease
+	}
+	if model.State != "loaded" {
+		releaseLease()
+		releaseSlot()
+		return nil, &resolutionError{
+			Status:       503,
+			ErrType:      "overloaded_error",
+			Code:         "model_not_loaded",
+			Message:      fmt.Sprintf("Local model %q is no longer loaded.", canonicalID),
+			MetricTarget: canonicalID,
+		}
+	}
 	if _, urlErr := validateLoopbackBaseURL(model.BaseURL); urlErr != nil {
 		releaseLease()
 		releaseSlot()
 		return nil, &resolutionError{
-			Status:  503,
-			ErrType: "api_error",
-			Code:    "model_endpoint_invalid",
-			Message: fmt.Sprintf("Local model %q does not have a valid loopback endpoint.", model.ID),
+			Status:       503,
+			ErrType:      "api_error",
+			Code:         "model_endpoint_invalid",
+			Message:      fmt.Sprintf("Local model %q does not have a valid loopback endpoint.", canonicalID),
+			MetricTarget: canonicalID,
+		}
+	}
+	if strings.TrimSpace(model.ServedModel) == "" {
+		releaseLease()
+		releaseSlot()
+		return nil, &resolutionError{
+			Status:       503,
+			ErrType:      "api_error",
+			Code:         "model_identity_unresolved",
+			Message:      fmt.Sprintf("Local model %q does not have a verified upstream model identity.", canonicalID),
+			MetricTarget: canonicalID,
 		}
 	}
 

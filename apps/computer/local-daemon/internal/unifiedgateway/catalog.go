@@ -65,3 +65,43 @@ func MatchModelID(model ModelInfo, requestedID string) bool {
 	}
 	return false
 }
+
+// ResolveUniqueModel matches requestedID across installed models with strict
+// precedence (exact ID -> PiModel -> ServedModel) and fails closed (ambiguous=true)
+// if more than one installed model matches at the chosen tier.
+func ResolveUniqueModel(models []ModelInfo, requestedID string) (model ModelInfo, found bool, ambiguous bool) {
+	req := strings.TrimSpace(requestedID)
+	if req == "" || len(req) > maxModelIDBytes {
+		return ModelInfo{}, false, false
+	}
+	pick := func(pred func(ModelInfo) bool) (ModelInfo, int) {
+		var matched ModelInfo
+		count := 0
+		for _, m := range models {
+			if !m.Installed {
+				continue
+			}
+			if pred(m) {
+				matched = m
+				count++
+			}
+		}
+		return matched, count
+	}
+	for _, pred := range []func(ModelInfo) bool{
+		func(m ModelInfo) bool { return strings.EqualFold(strings.TrimSpace(m.ID), req) },
+		func(m ModelInfo) bool { return m.PiModel != "" && strings.EqualFold(strings.TrimSpace(m.PiModel), req) },
+		func(m ModelInfo) bool {
+			return m.ServedModel != "" && strings.EqualFold(strings.TrimSpace(m.ServedModel), req)
+		},
+	} {
+		m, n := pick(pred)
+		if n == 1 {
+			return m, true, false
+		}
+		if n > 1 {
+			return ModelInfo{}, false, true
+		}
+	}
+	return ModelInfo{}, false, false
+}

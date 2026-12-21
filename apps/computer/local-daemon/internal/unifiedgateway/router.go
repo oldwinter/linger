@@ -11,32 +11,41 @@ func (s *Service) buildGatewayHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		proto := protocolForPath(r.URL.Path)
 
-		// Reject cross-origin browser requests fail-closed (CSRF protection).
+		// Reject cross-origin browser requests fail-closed across all Origin headers.
 		if !isOriginAllowed(r) {
 			writeProtocolError(w, proto, http.StatusForbidden, "permission_error", "origin_forbidden", "Cross-origin browser requests are not allowed.")
-			s.recordBlockedMetric("metadata", "origin_forbidden", "blocked")
+			s.recordBlockedMetric("metadata", "origin_forbidden", "blocked", http.StatusForbidden)
 			return
 		}
 
-		lanEffective, port, lanIPs, cfg, expectedKey := s.runtimeSecuritySnapshot()
+		lanEffective, port, boundLANIPs, cfg, expectedKey := s.runtimeSecuritySnapshot()
 
 		// Reject DNS rebinding via unapproved Host headers.
-		if !isHostAllowed(r.Host, port, lanEffective, lanIPs) {
+		if !isHostAllowed(r.Host, port, lanEffective, boundLANIPs) {
 			writeProtocolError(w, proto, http.StatusForbidden, "permission_error", "host_forbidden", "Forbidden Host header.")
-			s.recordBlockedMetric("metadata", "host_forbidden", "blocked")
+			s.recordBlockedMetric("metadata", "host_forbidden", "blocked", http.StatusForbidden)
 			return
 		}
 
-		// Validate peer IP boundary (loopback always allowed; LAN only when effective).
+		// Determine network boundary from peer IP and listener socket boundary.
+		// Requests arriving on a LAN listener NEVER downgrade to "local".
+		listenerBoundary, _ := r.Context().Value(listenerBoundaryKey{}).(string)
 		boundary, peerOK := classifyPeer(r.RemoteAddr, lanEffective)
+		if listenerBoundary == listenerBoundaryLAN {
+			if !lanEffective {
+				peerOK = false
+			} else if peerOK {
+				boundary = listenerBoundaryLAN
+			}
+		}
 		if !peerOK {
 			writeProtocolError(w, proto, http.StatusForbidden, "permission_error", "peer_forbidden", "Client IP is outside the permitted gateway network boundary.")
-			s.recordBlockedMetric("metadata", "peer_forbidden", "blocked")
+			s.recordBlockedMetric("metadata", "peer_forbidden", "blocked", http.StatusForbidden)
 			return
 		}
 
 		// Unauthenticated lightweight liveness probe on loopback only.
-		if r.URL.Path == "/health" && boundary == "local" {
+		if r.URL.Path == "/health" && boundary == listenerBoundaryLocal {
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
 				writeProtocolError(w, proto, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")
 				return
@@ -50,7 +59,7 @@ func (s *Service) buildGatewayHandler() http.Handler {
 		// Constant-time API key authentication.
 		if !authenticate(r, boundary, cfg, expectedKey) {
 			writeProtocolError(w, proto, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Missing or invalid API key.")
-			s.recordBlockedMetric("metadata", "auth_failed", boundary)
+			s.recordBlockedMetric("metadata", "auth_failed", boundary, http.StatusUnauthorized)
 			return
 		}
 
@@ -136,17 +145,34 @@ func (s *Service) handleListModels(w http.ResponseWriter, r *http.Request, bound
 
 func (s *Service) handleGetModel(w http.ResponseWriter, r *http.Request, requestedID, boundary string) {
 	started := s.now()
+	cw := &countingResponseWriter{ResponseWriter: w}
+	if len(strings.TrimSpace(requestedID)) > maxModelIDBytes {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "invalid_model", "Model identifier exceeds maximum length.")
+		s.recordRequestMetric(started, "models", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, 0, cw.written, "failed")
+		return
+	}
 	cfg := s.Config()
 	if s.catalog == nil {
-		writeProtocolError(w, protoOpenAIChat, http.StatusNotFound, "invalid_request_error", "model_not_found", fmt.Sprintf("Model %q not found.", requestedID))
+		writeProtocolError(cw, protoOpenAIChat, http.StatusNotFound, "invalid_request_error", "model_not_found", "Model not found.")
+		s.recordRequestMetric(started, "models", "unknown", boundary, http.StatusNotFound, 0, 0, 0, 0, cw.written, "failed")
 		return
 	}
-	model, ok := s.catalog.ResolveModel(r.Context(), requestedID)
-	if !ok || !model.Installed || !cfg.IsModelExposed(model.ID) {
-		writeProtocolError(w, protoOpenAIChat, http.StatusNotFound, "invalid_request_error", "model_not_found", fmt.Sprintf("Model %q not found.", requestedID))
+	model, ok, ambiguous := ResolveUniqueModel(s.listCatalogModels(r.Context()), requestedID)
+	if ambiguous {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "ambiguous_model", "Model identifier matches multiple installed models; use the canonical model ID.")
+		s.recordRequestMetric(started, "models", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, 0, cw.written, "failed")
 		return
 	}
-	cw := &countingResponseWriter{ResponseWriter: w}
+	if !ok || !model.Installed {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusNotFound, "invalid_request_error", "model_not_found", "Model not found.")
+		s.recordRequestMetric(started, "models", "unknown", boundary, http.StatusNotFound, 0, 0, 0, 0, cw.written, "failed")
+		return
+	}
+	if !cfg.IsModelExposed(model.ID) {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusNotFound, "invalid_request_error", "model_not_found", "Model not found.")
+		s.recordRequestMetric(started, "models", "unexposed", boundary, http.StatusNotFound, 0, 0, 0, 0, cw.written, "failed")
+		return
+	}
 	cw.Header().Set("Content-Type", "application/json")
 	cw.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(cw).Encode(openAIModelObject(model, s.now().Unix()))

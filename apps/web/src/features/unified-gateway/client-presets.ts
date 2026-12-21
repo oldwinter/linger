@@ -18,14 +18,55 @@ export interface GatewayClientPreset {
   readonly code: string;
 }
 
+export interface GatewayPresetCopy {
+  readonly codexShellComment: string;
+  readonly cursorHeader: string;
+  readonly cursorBaseUrl: string;
+  readonly cursorApiKey: string;
+  readonly cursorModel: string;
+  readonly cherryHeader: string;
+  readonly cherryHost: string;
+  readonly cherryKey: string;
+  readonly cherryModels: string;
+  readonly cherryManageHint: (url: string, model: string) => string;
+  readonly sdkChatComment: string;
+  readonly sdkResponsesComment: string;
+  readonly curlListComment: string;
+  readonly curlChatComment: string;
+  readonly curlResponsesComment: string;
+  readonly curlAnthropicComment: string;
+}
+
 export interface GatewayPresetParams {
   readonly port: number;
   readonly modelId: string;
   readonly apiKey: string;
+  readonly copy?: Partial<GatewayPresetCopy>;
 }
 
 const DEFAULT_PLACEHOLDER_MODEL = "your-local-model-id";
 export const PLACEHOLDER_API_KEY = "sk-lx-YOUR_API_KEY";
+
+const DEFAULT_COPY: GatewayPresetCopy = {
+  codexShellComment: "In your shell:",
+  cursorHeader: "Cursor Settings -> Models -> OpenAI API Key:",
+  cursorBaseUrl: "Override OpenAI Base URL",
+  cursorApiKey: "OpenAI API Key",
+  cursorModel: "Custom Model Name",
+  cherryHeader:
+    "Cherry Studio -> Settings -> Model Providers -> Add OpenAI-Compatible:",
+  cherryHost: "API Host",
+  cherryKey: "API Key",
+  cherryModels: "Models",
+  cherryManageHint: (url, model) =>
+    `Fetch from ${url} or add ${model} manually`,
+  sdkChatComment: "Chat Completions",
+  sdkResponsesComment: "Or Responses API",
+  curlListComment: "List exposed models",
+  curlChatComment: "OpenAI Chat Completions",
+  curlResponsesComment: "OpenAI Responses",
+  curlAnthropicComment: "Anthropic Messages",
+};
 
 export function buildGatewayClientPresets(
   params: GatewayPresetParams,
@@ -35,6 +76,7 @@ export function buildGatewayClientPresets(
   const baseV1 = `${baseOrigin}/v1`;
   const model = params.modelId.trim() || DEFAULT_PLACEHOLDER_MODEL;
   const key = params.apiKey.trim() || PLACEHOLDER_API_KEY;
+  const copy: GatewayPresetCopy = { ...DEFAULT_COPY, ...params.copy };
 
   return [
     {
@@ -63,7 +105,7 @@ export function buildGatewayClientPresets(
         `wire_api = "responses"`,
         `env_key = "LINGERX_GATEWAY_API_KEY"`,
         ``,
-        `# In your shell:`,
+        `# ${copy.codexShellComment}`,
         `# export LINGERX_GATEWAY_API_KEY="${key}"`,
       ].join("\n"),
     },
@@ -72,10 +114,10 @@ export function buildGatewayClientPresets(
       label: m.presetCursor,
       language: "text",
       code: [
-        `Cursor Settings -> Models -> OpenAI API Key:`,
-        `  Override OpenAI Base URL : ${baseV1}`,
-        `  OpenAI API Key           : ${key}`,
-        `  Custom Model Name        : ${model}`,
+        copy.cursorHeader,
+        `  ${copy.cursorBaseUrl} : ${baseV1}`,
+        `  ${copy.cursorApiKey} : ${key}`,
+        `  ${copy.cursorModel} : ${model}`,
       ].join("\n"),
     },
     {
@@ -83,11 +125,10 @@ export function buildGatewayClientPresets(
       label: m.presetCherryStudio,
       language: "text",
       code: [
-        `Cherry Studio -> Settings -> Model Providers -> Add OpenAI-Compatible:`,
-        `  API Host : ${baseV1}`,
-        `  API Key  : ${key}`,
-        `  Models   : click "Manage" to fetch from ${baseV1}/models`,
-        `             or add "${model}" manually`,
+        copy.cherryHeader,
+        `  ${copy.cherryHost} : ${baseV1}`,
+        `  ${copy.cherryKey} : ${key}`,
+        `  ${copy.cherryModels} : ${copy.cherryManageHint(`${baseV1}/models`, model)}`,
       ].join("\n"),
     },
     {
@@ -102,14 +143,14 @@ export function buildGatewayClientPresets(
         `    api_key="${key}",`,
         `)`,
         ``,
-        `# Chat Completions`,
+        `# ${copy.sdkChatComment}`,
         `resp = client.chat.completions.create(`,
         `    model="${model}",`,
         `    messages=[{"role": "user", "content": "Hello from LingerX"}],`,
         `)`,
         `print(resp.choices[0].message.content)`,
         ``,
-        `# Or Responses API`,
+        `# ${copy.sdkResponsesComment}`,
         `r = client.responses.create(model="${model}", input="Summarize in one line.")`,
         `print(r.output_text)`,
       ].join("\n"),
@@ -139,23 +180,23 @@ export function buildGatewayClientPresets(
       label: m.presetCurl,
       language: "bash",
       code: [
-        `# List exposed models`,
+        `# ${copy.curlListComment}`,
         `curl -s "${baseV1}/models" \\`,
         `  -H "Authorization: Bearer ${key}"`,
         ``,
-        `# OpenAI Chat Completions`,
+        `# ${copy.curlChatComment}`,
         `curl -s "${baseV1}/chat/completions" \\`,
         `  -H "Authorization: Bearer ${key}" \\`,
         `  -H "Content-Type: application/json" \\`,
         `  -d '{"model":"${model}","messages":[{"role":"user","content":"Hi"}]}'`,
         ``,
-        `# OpenAI Responses`,
+        `# ${copy.curlResponsesComment}`,
         `curl -s "${baseV1}/responses" \\`,
         `  -H "Authorization: Bearer ${key}" \\`,
         `  -H "Content-Type: application/json" \\`,
         `  -d '{"model":"${model}","input":"Hi"}'`,
         ``,
-        `# Anthropic Messages`,
+        `# ${copy.curlAnthropicComment}`,
         `curl -s "${baseV1}/messages" \\`,
         `  -H "x-api-key: ${key}" \\`,
         `  -H "anthropic-version: 2023-06-01" \\`,

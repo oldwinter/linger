@@ -11,6 +11,7 @@ import type {
 import type { DaemonControlRequester } from "./local-vaults.js";
 
 const DEFAULT_PORT = 23333;
+const AIRGAP_SYNC_TIMEOUT_MS = 3_000;
 
 interface ControlEnvelope<T = unknown> {
   readonly ok?: unknown;
@@ -472,14 +473,23 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
   /**
    * Notifies the daemon's Unified Gateway when Air-Gapped Mode toggles so LAN
    * sharing suspends cleanly to 127.0.0.1-only without mutating user settings.
+   * Bounded to 3s so a wedged daemon socket never blocks Airgap transitions.
    */
   async setAirgapSuspended(suspended: boolean): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await this.#requestDaemon("POST", "/v1/unified-gateway/airgap-sync", {
-        enabled: suspended,
-      });
+      await Promise.race([
+        this.#requestDaemon("POST", "/v1/unified-gateway/airgap-sync", {
+          enabled: suspended,
+        }),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, AIRGAP_SYNC_TIMEOUT_MS);
+        }),
+      ]);
     } catch {
       // Best-effort: daemon also subscribes to airgap.OnChange in-process.
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 

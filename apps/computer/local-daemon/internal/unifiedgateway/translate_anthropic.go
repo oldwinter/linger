@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -33,35 +32,41 @@ type anthropicRequest struct {
 
 func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request, boundary string) {
 	started := s.now()
-	rawBody, err := readBoundedJSONBody(r, maxInferenceBodyBytes)
+	rawBody, err := readBoundedJSONObjectBody(r, maxInferenceBodyBytes)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, errPayloadTooLarge) {
 			status = http.StatusRequestEntityTooLarge
 		}
 		writeProtocolError(w, protoAnthropic, status, "invalid_request_error", "invalid_body", err.Error())
-		s.recordRequestMetric(started, "messages", "", boundary, status, 0, 0, 0, int64(len(rawBody)), 0, "failed")
+		s.recordRequestMetric(started, "messages", "invalid_request", boundary, status, 0, 0, 0, int64(len(rawBody)), 0, "failed")
 		return
 	}
 
 	var req anthropicRequest
 	if err := json.Unmarshal(rawBody, &req); err != nil {
 		writeProtocolError(w, protoAnthropic, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body must be a valid JSON object.")
-		s.recordRequestMetric(started, "messages", "", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "failed")
+		s.recordRequestMetric(started, "messages", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "failed")
 		return
 	}
 
 	messages, hasImages, convErr := convertAnthropicMessagesToChat(req.System, req.Messages)
 	if convErr != nil {
 		writeProtocolError(w, protoAnthropic, http.StatusBadRequest, "invalid_request_error", "invalid_messages", convErr.Error())
-		s.recordRequestMetric(started, "messages", req.Model, boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "blocked")
+		s.recordRequestMetric(started, "messages", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "blocked")
 		return
 	}
 
-	cw := &countingResponseWriter{ResponseWriter: w}
+	upCtx, cancelUpstream := context.WithCancel(r.Context())
+	defer cancelUpstream()
+
+	cw := &countingResponseWriter{
+		ResponseWriter: w,
+		onWriteError:   cancelUpstream,
+	}
 	var sseHeadersSent bool
 	sendKeepalive := func() {
-		if !req.Stream {
+		if !req.Stream || cw.writeErr != nil {
 			return
 		}
 		if !sseHeadersSent {
@@ -72,32 +77,31 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			cw.WriteHeader(http.StatusOK)
 			sseHeadersSent = true
 		}
-		_, _ = io.WriteString(cw, "event: ping\ndata: {\"type\":\"ping\"}\n\n")
+		_, _ = cw.WriteString("event: ping\ndata: {\"type\":\"ping\"}\n\n")
 		cw.Flush()
 	}
 
-	prepared, prepErr := s.prepareModel(r.Context(), req.Model, sendKeepalive)
+	prepared, prepErr := s.prepareModel(upCtx, req.Model, sendKeepalive)
 	if prepErr != nil {
-		s.writePrepError(cw, protoAnthropic, sseHeadersSent, prepErr, started, "messages", req.Model, boundary, int64(len(rawBody)))
+		s.writePrepError(cw, protoAnthropic, sseHeadersSent, prepErr, started, "messages", boundary, int64(len(rawBody)))
 		return
 	}
 	defer prepared.Release()
 	model := prepared.Model
 
 	if hasImages && !model.Vision {
+		msg := fmt.Sprintf("Local model %q does not support image inputs.", model.ID)
 		if !sseHeadersSent {
-			writeProtocolError(cw, protoAnthropic, http.StatusBadRequest, "invalid_request_error", "vision_not_supported", fmt.Sprintf("Local model %q does not support image inputs.", model.ID))
+			writeProtocolError(cw, protoAnthropic, http.StatusBadRequest, "invalid_request_error", "vision_not_supported", msg)
+		} else {
+			writeSSEErrorEvent(cw, protoAnthropic, http.StatusBadRequest, "invalid_request_error", "vision_not_supported", msg)
 		}
 		s.recordRequestMetric(started, "messages", model.ID, boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 		return
 	}
 
-	servedModel := model.ServedModel
-	if strings.TrimSpace(servedModel) == "" {
-		servedModel = model.ID
-	}
 	chatPayload := map[string]any{
-		"model":    servedModel,
+		"model":    model.ServedModel,
 		"messages": messages,
 		"stream":   req.Stream,
 	}
@@ -144,23 +148,30 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 
 	encoded, err := json.Marshal(chatPayload)
 	if err != nil {
+		msg := "Failed to encode upstream request."
 		if !sseHeadersSent {
-			writeProtocolError(cw, protoAnthropic, http.StatusInternalServerError, "api_error", "encode_failed", "Failed to encode upstream request.")
+			writeProtocolError(cw, protoAnthropic, http.StatusInternalServerError, "api_error", "encode_failed", msg)
+		} else {
+			writeSSEErrorEvent(cw, protoAnthropic, http.StatusInternalServerError, "api_error", "encode_failed", msg)
 		}
 		s.recordRequestMetric(started, "messages", model.ID, boundary, http.StatusInternalServerError, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 		return
 	}
 
-	resp, err := forwardUpstreamChatRequest(r.Context(), s.httpClient, model, encoded)
+	resp, err := forwardUpstreamChatRequest(upCtx, s.httpClient, model, encoded)
 	if err != nil {
 		state := "failed"
 		status := http.StatusBadGateway
-		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+		if errors.Is(err, context.Canceled) || r.Context().Err() != nil || cw.writeErr != nil {
 			state = "cancelled"
 			status = 499
 		}
-		if !sseHeadersSent && state != "cancelled" {
-			writeProtocolError(cw, protoAnthropic, status, "api_error", "upstream_unavailable", "Local model backend is unreachable.")
+		if state != "cancelled" {
+			if !sseHeadersSent {
+				writeProtocolError(cw, protoAnthropic, status, "api_error", "upstream_unavailable", "Local model backend is unreachable.")
+			} else {
+				writeSSEErrorEvent(cw, protoAnthropic, status, "api_error", "upstream_unavailable", "Local model backend is unreachable.")
+			}
 		}
 		s.recordRequestMetric(started, "messages", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, state)
 		return
@@ -171,15 +182,32 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		errMsg := readUpstreamErrorMessage(resp)
 		if !sseHeadersSent {
 			writeProtocolError(cw, protoAnthropic, resp.StatusCode, "api_error", "upstream_error", errMsg)
+		} else {
+			writeSSEErrorEvent(cw, protoAnthropic, resp.StatusCode, "api_error", "upstream_error", errMsg)
 		}
 		s.recordRequestMetric(started, "messages", model.ID, boundary, resp.StatusCode, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 		return
 	}
 
+	idleReader := newIdleTimeoutReader(resp.Body, s.upstreamIdleTimeout, cancelUpstream)
+	defer idleReader.Stop()
+
 	if !req.Stream {
-		respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxInferenceBodyBytes))
+		respBytes, readErr := readBoundedUpstreamBody(idleReader, maxInferenceBodyBytes)
 		if readErr != nil {
-			writeProtocolError(cw, protoAnthropic, http.StatusBadGateway, "api_error", "upstream_read_failed", "Failed to read local model response.")
+			status := http.StatusBadGateway
+			code := "upstream_read_failed"
+			msg := "Failed to read local model response."
+			if errors.Is(readErr, errUpstreamPayloadTooLarge) {
+				code = "upstream_response_too_large"
+				msg = readErr.Error()
+			}
+			writeProtocolError(cw, protoAnthropic, status, "api_error", code, msg)
+			s.recordRequestMetric(started, "messages", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
+			return
+		}
+		if uErr := extractUpstreamErrorFromPayload(respBytes); uErr != nil {
+			writeProtocolError(cw, protoAnthropic, http.StatusBadGateway, "api_error", "upstream_error", uErr.Message)
 			s.recordRequestMetric(started, "messages", model.ID, boundary, http.StatusBadGateway, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 			return
 		}
@@ -203,44 +231,57 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		cw.Header().Set("X-Accel-Buffering", "no")
 		cw.WriteHeader(http.StatusOK)
 	}
-	s.streamAnthropicFromChatSSE(r.Context(), cw, resp.Body, model.ID, started, boundary, int64(len(rawBody)))
+	s.streamAnthropicFromChatSSE(upCtx, r.Context(), idleReader, cw, model.ID, started, boundary, int64(len(rawBody)))
 }
 
 func (s *Service) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Request, boundary string) {
 	started := s.now()
-	rawBody, err := readBoundedJSONBody(r, maxInferenceBodyBytes)
+	rawBody, err := readBoundedJSONObjectBody(r, maxInferenceBodyBytes)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, errPayloadTooLarge) {
 			status = http.StatusRequestEntityTooLarge
 		}
 		writeProtocolError(w, protoAnthropic, status, "invalid_request_error", "invalid_body", err.Error())
-		s.recordRequestMetric(started, "count_tokens", "", boundary, status, 0, 0, 0, int64(len(rawBody)), 0, "failed")
+		s.recordRequestMetric(started, "count_tokens", "invalid_request", boundary, status, 0, 0, 0, int64(len(rawBody)), 0, "failed")
 		return
 	}
 	var req anthropicRequest
 	if err := json.Unmarshal(rawBody, &req); err != nil {
 		writeProtocolError(w, protoAnthropic, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body must be a valid JSON object.")
-		s.recordRequestMetric(started, "count_tokens", "", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "failed")
+		s.recordRequestMetric(started, "count_tokens", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "failed")
 		return
 	}
-	if strings.TrimSpace(req.Model) == "" {
-		writeProtocolError(w, protoAnthropic, http.StatusBadRequest, "invalid_request_error", "missing_model", "Field 'model' is required.")
-		s.recordRequestMetric(started, "count_tokens", "", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "failed")
+	trimmedModel := strings.TrimSpace(req.Model)
+	if trimmedModel == "" || len(trimmedModel) > maxModelIDBytes {
+		writeProtocolError(w, protoAnthropic, http.StatusBadRequest, "invalid_request_error", "invalid_model", "Field 'model' is required and must be within length limits.")
+		s.recordRequestMetric(started, "count_tokens", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "failed")
 		return
 	}
+	metricTarget := "models"
 	if s.catalog != nil {
-		model, found := s.catalog.ResolveModel(r.Context(), req.Model)
-		if !found || !model.Installed || !s.Config().IsModelExposed(model.ID) {
-			writeProtocolError(w, protoAnthropic, http.StatusNotFound, "not_found_error", "model_not_found", fmt.Sprintf("Local model %q is not exposed.", req.Model))
-			s.recordRequestMetric(started, "count_tokens", req.Model, boundary, http.StatusNotFound, 0, 0, 0, int64(len(rawBody)), 0, "failed")
+		model, found, ambiguous := ResolveUniqueModel(s.listCatalogModels(r.Context()), trimmedModel)
+		if ambiguous {
+			writeProtocolError(w, protoAnthropic, http.StatusBadRequest, "invalid_request_error", "ambiguous_model", "Model identifier matches multiple installed models; use the canonical model ID.")
+			s.recordRequestMetric(started, "count_tokens", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "failed")
 			return
 		}
+		if !found || !model.Installed {
+			writeProtocolError(w, protoAnthropic, http.StatusNotFound, "not_found_error", "model_not_found", "Requested local model is not installed.")
+			s.recordRequestMetric(started, "count_tokens", "unknown", boundary, http.StatusNotFound, 0, 0, 0, int64(len(rawBody)), 0, "failed")
+			return
+		}
+		if !s.Config().IsModelExposed(model.ID) {
+			writeProtocolError(w, protoAnthropic, http.StatusNotFound, "not_found_error", "model_not_found", fmt.Sprintf("Local model %q is not exposed.", model.ID))
+			s.recordRequestMetric(started, "count_tokens", "unexposed", boundary, http.StatusNotFound, 0, 0, 0, int64(len(rawBody)), 0, "failed")
+			return
+		}
+		metricTarget = model.ID
 	}
 	messages, _, convErr := convertAnthropicMessagesToChat(req.System, req.Messages)
 	if convErr != nil {
 		writeProtocolError(w, protoAnthropic, http.StatusBadRequest, "invalid_request_error", "invalid_messages", convErr.Error())
-		s.recordRequestMetric(started, "count_tokens", req.Model, boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "blocked")
+		s.recordRequestMetric(started, "count_tokens", metricTarget, boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "blocked")
 		return
 	}
 	estimated := estimateAnthropicInputTokens(messages, req.Tools)
@@ -248,7 +289,7 @@ func (s *Service) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Requ
 	cw.Header().Set("Content-Type", "application/json")
 	cw.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(cw).Encode(map[string]any{"input_tokens": estimated})
-	s.recordRequestMetric(started, "count_tokens", req.Model, boundary, http.StatusOK, s.now().Sub(started).Milliseconds(), estimated, 0, int64(len(rawBody)), cw.written, "complete")
+	s.recordRequestMetric(started, "count_tokens", metricTarget, boundary, http.StatusOK, s.now().Sub(started).Milliseconds(), 0, 0, int64(len(rawBody)), cw.written, "complete")
 }
 
 func estimateAnthropicInputTokens(messages []map[string]any, tools []map[string]any) int {
@@ -264,7 +305,6 @@ func estimateAnthropicInputTokens(messages []map[string]any, tools []map[string]
 					text.WriteString(t)
 					text.WriteByte(' ')
 				} else if p["type"] == "image_url" {
-					// Approximate visual patch tokens for inline image.
 					text.WriteString(strings.Repeat("x ", 512))
 				}
 			}
@@ -322,13 +362,16 @@ func convertAnthropicMessagesToChat(rawSystem json.RawMessage, rawMessages []map
 			for _, rawBlock := range blocks {
 				block, ok := rawBlock.(map[string]any)
 				if !ok {
-					continue
+					return nil, hasImages, errors.New("user content blocks must be JSON objects")
 				}
 				bt, _ := block["type"].(string)
 				switch bt {
 				case "tool_result":
 					toolUseID, _ := block["tool_use_id"].(string)
-					outContent := flattenAnthropicToolResult(block["content"])
+					outContent, trErr := validateAnthropicToolResult(block["content"])
+					if trErr != nil {
+						return nil, hasImages, trErr
+					}
 					if isErr, _ := block["is_error"].(bool); isErr && outContent != "" {
 						outContent = "[tool_error] " + outContent
 					}
@@ -348,18 +391,18 @@ func convertAnthropicMessagesToChat(rawSystem json.RawMessage, rawMessages []map
 						return nil, true, errors.New("remote image URLs are rejected by the local gateway; send base64 image blocks only")
 					}
 					mediaType, _ := src["media_type"].(string)
-					if !validateAnthropicImageMediaType(mediaType) {
-						return nil, true, fmt.Errorf("unsupported image media_type %q", mediaType)
-					}
 					dataStr, _ := src["data"].(string)
-					if strings.TrimSpace(dataStr) == "" {
-						return nil, true, errors.New("base64 image data is empty")
+					normType, compact, imgErr := validateBase64Image(mediaType, dataStr)
+					if imgErr != nil {
+						return nil, true, imgErr
 					}
-					dataURI := fmt.Sprintf("data:%s;base64,%s", strings.ToLower(strings.TrimSpace(mediaType)), strings.TrimSpace(dataStr))
+					dataURI := fmt.Sprintf("data:%s;base64,%s", normType, compact)
 					userParts = append(userParts, map[string]any{
 						"type":      "image_url",
 						"image_url": map[string]any{"url": dataURI},
 					})
+				default:
+					return nil, hasImages, fmt.Errorf("unsupported Anthropic user content block type %q", bt)
 				}
 			}
 			if len(userParts) > 0 {
@@ -384,7 +427,7 @@ func convertAnthropicMessagesToChat(rawSystem json.RawMessage, rawMessages []map
 			for _, rawBlock := range blocks {
 				block, ok := rawBlock.(map[string]any)
 				if !ok {
-					continue
+					return nil, hasImages, errors.New("assistant content blocks must be JSON objects")
 				}
 				bt, _ := block["type"].(string)
 				switch bt {
@@ -410,8 +453,10 @@ func convertAnthropicMessagesToChat(rawSystem json.RawMessage, rawMessages []map
 							"arguments": string(inputBytes),
 						},
 					})
-				case "thinking":
+				case "thinking", "redacted_thinking":
 					// Historical thinking blocks are excluded when sending back to OpenAI Chat.
+				default:
+					return nil, hasImages, fmt.Errorf("unsupported Anthropic assistant content block type %q", bt)
 				}
 			}
 			outMsg := map[string]any{"role": "assistant"}
@@ -455,28 +500,32 @@ func extractAnthropicSystemText(raw json.RawMessage) string {
 	return ""
 }
 
-func flattenAnthropicToolResult(raw any) string {
+// validateAnthropicToolResult accepts text tool_result payloads and rejects
+// nested image/document/unknown blocks fail-closed instead of dropping them.
+func validateAnthropicToolResult(raw any) (string, error) {
 	switch v := raw.(type) {
 	case string:
-		return v
+		return v, nil
+	case nil:
+		return "", nil
 	case []any:
 		parts := make([]string, 0, len(v))
 		for _, item := range v {
-			if obj, ok := item.(map[string]any); ok {
-				if t, ok := obj["text"].(string); ok {
-					parts = append(parts, t)
-				}
+			obj, ok := item.(map[string]any)
+			if !ok {
+				return "", errors.New("tool_result content entries must be JSON objects")
+			}
+			bt, _ := obj["type"].(string)
+			if bt != "text" {
+				return "", fmt.Errorf("unsupported tool_result content block type %q; only text blocks are supported", bt)
+			}
+			if t, ok := obj["text"].(string); ok {
+				parts = append(parts, t)
 			}
 		}
-		return strings.Join(parts, "\n")
-	case nil:
-		return ""
+		return strings.Join(parts, "\n"), nil
 	default:
-		b, err := json.Marshal(v)
-		if err != nil {
-			return ""
-		}
-		return string(b)
+		return "", errors.New("tool_result content must be a string or array of text blocks")
 	}
 }
 
@@ -639,33 +688,48 @@ func buildNonStreamAnthropicMessage(raw []byte, modelID string) (map[string]any,
 }
 
 type anthropicStreamTool struct {
-	blockIndex int
-	id         string
-	name       string
-	started    bool
-	closed     bool
+	blockIndex  int
+	id          string
+	name        string
+	started     bool
+	closed      bool
+	pendingArgs strings.Builder
 }
 
 func (s *Service) streamAnthropicFromChatSSE(
-	ctx context.Context,
+	upCtx context.Context,
+	clientCtx context.Context,
+	idleReader *idleTimeoutReader,
 	cw *countingResponseWriter,
-	body io.Reader,
 	modelID string,
 	started time.Time,
 	boundary string,
 	reqBytes int64,
 ) {
 	msgID := randomID("msg_")
-	emit := func(eventName string, payload map[string]any) {
+	emit := func(eventName string, payload map[string]any) error {
+		if cw.writeErr != nil {
+			return cw.writeErr
+		}
 		payload["type"] = eventName
-		encoded, _ := json.Marshal(payload)
-		_, _ = io.WriteString(cw, "event: "+eventName+"\ndata: ")
-		_, _ = cw.Write(encoded)
-		_, _ = io.WriteString(cw, "\n\n")
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		if _, err := cw.WriteString("event: " + eventName + "\ndata: "); err != nil {
+			return err
+		}
+		if _, err := cw.Write(encoded); err != nil {
+			return err
+		}
+		if _, err := cw.WriteString("\n\n"); err != nil {
+			return err
+		}
 		cw.Flush()
+		return nil
 	}
 
-	emit("message_start", map[string]any{
+	_ = emit("message_start", map[string]any{
 		"message": map[string]any{
 			"id":            msgID,
 			"type":          "message",
@@ -682,90 +746,164 @@ func (s *Service) streamAnthropicFromChatSSE(
 	})
 
 	var (
-		nextBlockIdx int
-		thinkingOpen bool
-		thinkingIdx  int
-		textOpen     bool
-		textIdx      int
-		toolsByIdx   = map[int]*anthropicStreamTool{}
-		splitter     thinkSplitter
-		firstTokenAt time.Time
-		promptTok    int
-		compTok      int
-		finishReason string
+		nextBlockIdx  int
+		thinkingOpen  bool
+		thinkingIdx   int
+		textOpen      bool
+		textIdx       int
+		activeToolKey = -1
+		toolsByIdx    = map[int]*anthropicStreamTool{}
+		splitter      thinkSplitter
+		firstTokenAt  time.Time
+		promptTok     int
+		compTok       int
+		finishReason  string
 	)
 
-	openThinking := func() {
+	closeActiveTool := func() error {
+		if activeToolKey < 0 {
+			return nil
+		}
+		entry := toolsByIdx[activeToolKey]
+		activeToolKey = -1
+		if entry != nil && entry.started && !entry.closed {
+			entry.closed = true
+			return emit("content_block_stop", map[string]any{"index": entry.blockIndex})
+		}
+		return nil
+	}
+	closeThinking := func() error {
+		if !thinkingOpen {
+			return nil
+		}
+		thinkingOpen = false
+		return emit("content_block_stop", map[string]any{"index": thinkingIdx})
+	}
+	closeText := func() error {
+		if !textOpen {
+			return nil
+		}
+		textOpen = false
+		return emit("content_block_stop", map[string]any{"index": textIdx})
+	}
+
+	openThinking := func() error {
 		if thinkingOpen {
-			return
+			return nil
+		}
+		if err := closeText(); err != nil {
+			return err
+		}
+		if err := closeActiveTool(); err != nil {
+			return err
 		}
 		thinkingOpen = true
 		thinkingIdx = nextBlockIdx
 		nextBlockIdx++
-		emit("content_block_start", map[string]any{
+		return emit("content_block_start", map[string]any{
 			"index":         thinkingIdx,
 			"content_block": map[string]any{"type": "thinking", "thinking": ""},
 		})
 	}
-	closeThinking := func() {
-		if !thinkingOpen {
-			return
-		}
-		thinkingOpen = false
-		emit("content_block_stop", map[string]any{"index": thinkingIdx})
-	}
-	openText := func() {
+	openText := func() error {
 		if textOpen {
-			return
+			return nil
 		}
-		closeThinking()
+		if err := closeThinking(); err != nil {
+			return err
+		}
+		if err := closeActiveTool(); err != nil {
+			return err
+		}
 		textOpen = true
 		textIdx = nextBlockIdx
 		nextBlockIdx++
-		emit("content_block_start", map[string]any{
+		return emit("content_block_start", map[string]any{
 			"index":         textIdx,
 			"content_block": map[string]any{"type": "text", "text": ""},
 		})
 	}
-	closeText := func() {
-		if !textOpen {
-			return
+
+	startToolBlock := func(tcIdx int, entry *anthropicStreamTool) error {
+		if entry.started {
+			return nil
 		}
-		textOpen = false
-		emit("content_block_stop", map[string]any{"index": textIdx})
+		if err := closeThinking(); err != nil {
+			return err
+		}
+		if err := closeText(); err != nil {
+			return err
+		}
+		if err := closeActiveTool(); err != nil {
+			return err
+		}
+		entry.blockIndex = nextBlockIdx
+		nextBlockIdx++
+		entry.started = true
+		activeToolKey = tcIdx
+		if err := emit("content_block_start", map[string]any{
+			"index": entry.blockIndex,
+			"content_block": map[string]any{
+				"type":  "tool_use",
+				"id":    entry.id,
+				"name":  entry.name,
+				"input": map[string]any{},
+			},
+		}); err != nil {
+			return err
+		}
+		if entry.pendingArgs.Len() > 0 {
+			buffered := entry.pendingArgs.String()
+			entry.pendingArgs.Reset()
+			return emit("content_block_delta", map[string]any{
+				"index": entry.blockIndex,
+				"delta": map[string]any{
+					"type":         "input_json_delta",
+					"partial_json": buffered,
+				},
+			})
+		}
+		return nil
 	}
 
-	emitThinking := func(t string) {
+	emitThinking := func(t string) error {
 		if t == "" {
-			return
+			return nil
 		}
 		if firstTokenAt.IsZero() {
 			firstTokenAt = s.now()
 		}
-		openThinking()
-		emit("content_block_delta", map[string]any{
+		if err := openThinking(); err != nil {
+			return err
+		}
+		return emit("content_block_delta", map[string]any{
 			"index": thinkingIdx,
 			"delta": map[string]any{"type": "thinking_delta", "thinking": t},
 		})
 	}
-	emitText := func(t string) {
+	emitText := func(t string) error {
 		if t == "" {
-			return
+			return nil
 		}
 		if firstTokenAt.IsZero() {
 			firstTokenAt = s.now()
 		}
-		openText()
-		emit("content_block_delta", map[string]any{
+		if err := openText(); err != nil {
+			return err
+		}
+		return emit("content_block_delta", map[string]any{
 			"index": textIdx,
 			"delta": map[string]any{"type": "text_delta", "text": t},
 		})
 	}
 
-	streamErr := readOpenAISSE(ctx, body, func(data []byte) error {
+	streamErr := readOpenAISSE(upCtx, idleReader, func(data []byte) error {
+		if cw.writeErr != nil {
+			return cw.writeErr
+		}
 		var chunk openAIStreamChunk
 		if err := json.Unmarshal(data, &chunk); err != nil {
-			return nil
+			return fmt.Errorf("%w: %w", errUpstreamMalformedJSON, err)
 		}
 		if chunk.Usage != nil {
 			promptTok = chunk.Usage.PromptTokens
@@ -784,23 +922,29 @@ func (s *Service) streamAnthropicFromChatSSE(
 			rField = d.Reasoning
 		}
 		if rField != "" {
-			emitThinking(rField)
+			if err := emitThinking(rField); err != nil {
+				return err
+			}
 		}
 		if d.Content != "" {
 			if rField == "" {
 				rPart, cPart := splitter.Push(d.Content)
-				emitThinking(rPart)
-				emitText(cPart)
+				if err := emitThinking(rPart); err != nil {
+					return err
+				}
+				if err := emitText(cPart); err != nil {
+					return err
+				}
 			} else {
-				emitText(d.Content)
+				if err := emitText(d.Content); err != nil {
+					return err
+				}
 			}
 		}
 		for _, tc := range d.ToolCalls {
 			if firstTokenAt.IsZero() {
 				firstTokenAt = s.now()
 			}
-			closeThinking()
-			closeText()
 			entry, exists := toolsByIdx[tc.Index]
 			if !exists {
 				id := tc.ID
@@ -808,42 +952,87 @@ func (s *Service) streamAnthropicFromChatSSE(
 					id = randomID("toolu_")
 				}
 				entry = &anthropicStreamTool{
-					blockIndex: nextBlockIdx,
-					id:         id,
-					name:       tc.Function.Name,
-					started:    true,
+					id:   id,
+					name: tc.Function.Name,
 				}
-				nextBlockIdx++
 				toolsByIdx[tc.Index] = entry
-				emit("content_block_start", map[string]any{
-					"index": entry.blockIndex,
-					"content_block": map[string]any{
-						"type":  "tool_use",
-						"id":    entry.id,
-						"name":  entry.name,
-						"input": map[string]any{},
-					},
-				})
+			} else {
+				if tc.ID != "" && !entry.started {
+					entry.id = tc.ID
+				}
+				if tc.Function.Name != "" && entry.name == "" {
+					entry.name = tc.Function.Name
+				}
 			}
-			if tc.Function.Arguments != "" {
-				emit("content_block_delta", map[string]any{
-					"index": entry.blockIndex,
-					"delta": map[string]any{
-						"type":         "input_json_delta",
-						"partial_json": tc.Function.Arguments,
-					},
-				})
+
+			// Enforce Anthropic's strict single-open-block invariant:
+			// - If no tool is currently open (or this is the active tool) and its
+			//   name is known, stream deltas live.
+			// - If a DIFFERENT tool block is currently open (parallel interleaved
+			//   tool calls), buffer this tool's fragments cleanly and emit it as a
+			//   complete sequential block after the current block stops.
+			if entry.started && activeToolKey == tc.Index {
+				if tc.Function.Arguments != "" {
+					if err := emit("content_block_delta", map[string]any{
+						"index": entry.blockIndex,
+						"delta": map[string]any{
+							"type":         "input_json_delta",
+							"partial_json": tc.Function.Arguments,
+						},
+					}); err != nil {
+						return err
+					}
+				}
+			} else if !entry.started && !entry.closed && activeToolKey < 0 && entry.name != "" {
+				if tc.Function.Arguments != "" {
+					entry.pendingArgs.WriteString(tc.Function.Arguments)
+				}
+				if err := startToolBlock(tc.Index, entry); err != nil {
+					return err
+				}
+			} else if tc.Function.Arguments != "" {
+				entry.pendingArgs.WriteString(tc.Function.Arguments)
 			}
 		}
 		return nil
 	})
 
-	rRem, cRem := splitter.Flush()
-	emitThinking(rRem)
-	emitText(cRem)
+	// Check streamErr BEFORE emitting completion blocks or closing partial tools!
+	if streamErr != nil {
+		state := "failed"
+		status := http.StatusBadGateway
+		errMsg := streamErr.Error()
+		if idleReader.TimedOut() {
+			status = http.StatusGatewayTimeout
+			errMsg = "Local model stream timed out waiting for data."
+		} else if errors.Is(streamErr, context.Canceled) || clientCtx.Err() != nil || cw.writeErr != nil {
+			state = "cancelled"
+			status = 499
+		}
+		if state != "cancelled" {
+			_ = emit("error", map[string]any{
+				"error": map[string]any{
+					"type":    "api_error",
+					"message": errMsg,
+				},
+			})
+		}
+		var ttftMs int64
+		if !firstTokenAt.IsZero() {
+			ttftMs = firstTokenAt.Sub(started).Milliseconds()
+		}
+		s.recordRequestMetric(started, "messages", modelID, boundary, status, ttftMs, promptTok, compTok, reqBytes, cw.written, state)
+		return
+	}
 
-	closeThinking()
-	closeText()
+	// Clean [DONE] completion: flush <think>, close active block, emit any buffered
+	// parallel tool blocks sequentially in index order, then message_delta + message_stop.
+	rRem, cRem := splitter.Flush()
+	_ = emitThinking(rRem)
+	_ = emitText(cRem)
+	_ = closeThinking()
+	_ = closeText()
+	_ = closeActiveTool()
 
 	toolIndices := make([]int, 0, len(toolsByIdx))
 	for idx := range toolsByIdx {
@@ -852,43 +1041,30 @@ func (s *Service) streamAnthropicFromChatSSE(
 	sort.Ints(toolIndices)
 	for _, idx := range toolIndices {
 		entry := toolsByIdx[idx]
-		if entry.started && !entry.closed {
+		if !entry.started {
+			_ = startToolBlock(idx, entry)
+			_ = closeActiveTool()
+		} else if !entry.closed {
 			entry.closed = true
-			emit("content_block_stop", map[string]any{"index": entry.blockIndex})
+			_ = emit("content_block_stop", map[string]any{"index": entry.blockIndex})
 		}
 	}
 
-	state := "complete"
-	status := http.StatusOK
-	if streamErr != nil {
-		if errors.Is(streamErr, context.Canceled) || ctx.Err() != nil {
-			state = "cancelled"
-			status = 499
-		} else {
-			state = "failed"
-			emit("error", map[string]any{
-				"error": map[string]any{
-					"type":    "api_error",
-					"message": "Local model stream interrupted.",
-				},
-			})
-		}
-	} else {
-		emit("message_delta", map[string]any{
-			"delta": map[string]any{
-				"stop_reason":   mapFinishReasonToAnthropic(finishReason, len(toolIndices) > 0),
-				"stop_sequence": nil,
-			},
-			"usage": map[string]any{
-				"input_tokens":  promptTok,
-				"output_tokens": compTok,
-			},
-		})
-		emit("message_stop", map[string]any{})
-	}
+	_ = emit("message_delta", map[string]any{
+		"delta": map[string]any{
+			"stop_reason":   mapFinishReasonToAnthropic(finishReason, len(toolIndices) > 0),
+			"stop_sequence": nil,
+		},
+		"usage": map[string]any{
+			"input_tokens":  promptTok,
+			"output_tokens": compTok,
+		},
+	})
+	_ = emit("message_stop", map[string]any{})
+
 	var ttftMs int64
 	if !firstTokenAt.IsZero() {
 		ttftMs = firstTokenAt.Sub(started).Milliseconds()
 	}
-	s.recordRequestMetric(started, "messages", modelID, boundary, status, ttftMs, promptTok, compTok, reqBytes, cw.written, state)
+	s.recordRequestMetric(started, "messages", modelID, boundary, http.StatusOK, ttftMs, promptTok, compTok, reqBytes, cw.written, "complete")
 }

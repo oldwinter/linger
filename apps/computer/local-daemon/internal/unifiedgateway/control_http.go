@@ -1,6 +1,7 @@
 package unifiedgateway
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,6 +10,30 @@ import (
 )
 
 const maxControlBodyBytes = 64 << 10
+
+func decodeStrictControlJSON(r *http.Request, dst any) error {
+	if r.Body == nil {
+		return errors.New("empty control request body")
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxControlBodyBytes+1))
+	if err != nil || len(raw) == 0 || len(raw) > maxControlBodyBytes {
+		return errors.New("invalid control payload size")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("control payload must be a JSON object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing tokens in JSON payload")
+	}
+	return nil
+}
 
 // ControlHTTPHandler exposes owner-only management endpoints mounted under
 // /v1/unified-gateway/ on the Daemon's local control socket (control.sock /
@@ -65,15 +90,8 @@ func (s *Service) ControlHTTPHandler() http.Handler {
 				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
 				return
 			}
-			raw, err := io.ReadAll(io.LimitReader(r.Body, maxControlBodyBytes+1))
-			if err != nil || len(raw) == 0 || len(raw) > maxControlBodyBytes {
-				writeControlError(w, http.StatusBadRequest, ErrCodeInvalidConfig, "Invalid config payload")
-				return
-			}
 			var patch ConfigPatch
-			dec := json.NewDecoder(strings.NewReader(string(raw)))
-			dec.DisallowUnknownFields()
-			if err := dec.Decode(&patch); err != nil {
+			if err := decodeStrictControlJSON(r, &patch); err != nil {
 				writeControlError(w, http.StatusBadRequest, ErrCodeInvalidConfig, "Invalid config JSON")
 				return
 			}
@@ -121,21 +139,14 @@ func (s *Service) ControlHTTPHandler() http.Handler {
 				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
 				return
 			}
-			raw, err := io.ReadAll(io.LimitReader(r.Body, maxControlBodyBytes+1))
-			if err != nil || len(raw) == 0 || len(raw) > maxControlBodyBytes {
-				writeControlError(w, http.StatusBadRequest, ErrCodeInvalidConfig, "Invalid airgap sync payload")
-				return
-			}
 			var payload struct {
-				Enabled bool `json:"enabled"`
+				Enabled *bool `json:"enabled"`
 			}
-			dec := json.NewDecoder(strings.NewReader(string(raw)))
-			dec.DisallowUnknownFields()
-			if err := dec.Decode(&payload); err != nil {
-				writeControlError(w, http.StatusBadRequest, ErrCodeInvalidConfig, "Invalid airgap sync JSON")
+			if err := decodeStrictControlJSON(r, &payload); err != nil || payload.Enabled == nil {
+				writeControlError(w, http.StatusBadRequest, ErrCodeInvalidConfig, "Field 'enabled' is required")
 				return
 			}
-			s.SetAirgapEnabled(payload.Enabled)
+			s.SetAirgapEnabled(*payload.Enabled)
 			writeControlOK(w, s.Status(r.Context()))
 
 		default:
