@@ -1694,6 +1694,25 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/internal/v1/channels/bindings/{bindingId}/run-command": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        bindingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Inspect or stop active work in the verified owner's isolated Channel Room. */
+    post: operations["executeInternalIMChannelRunCommand"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/internal/v1/channels/bindings/{bindingId}/decisions/{decisionId}": {
     parameters: {
       query?: never;
@@ -5370,6 +5389,33 @@ export interface components {
       room_id?: string;
       message_id?: components["schemas"]["Id"];
     };
+    InternalIMChannelRunCommandRequest: {
+      /** @enum {string} */
+      command: "status" | "stop";
+      sender_external_id: string;
+      expected_room_id?: components["schemas"]["Id"];
+      sent_at?: components["schemas"]["Timestamp"];
+    };
+    InternalIMChannelRunSummary: {
+      agent_name: string;
+      /** @enum {string} */
+      phase: "queued" | "starting" | "running" | "background";
+      created_at: components["schemas"]["Timestamp"];
+      /** Format: int64 */
+      event_ordinal: number;
+      /** Format: int64 */
+      total_tokens?: number;
+      /** @enum {string} */
+      stop_status?:
+        | "cancel_requested"
+        | "canceled"
+        | "already_terminal"
+        | "unavailable"
+        | "unconfirmed";
+    };
+    InternalIMChannelRunCommandResponse: {
+      runs: components["schemas"]["InternalIMChannelRunSummary"][];
+    };
     InternalIMChannelDecisionState: {
       open: boolean;
     };
@@ -8360,6 +8406,37 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["InternalIMChannelInboundResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  executeInternalIMChannelRunCommand: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        bindingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["InternalIMChannelRunCommandRequest"];
+      };
+    };
+    responses: {
+      /** @description Current active Runs or the outcome for the selected Run. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["InternalIMChannelRunCommandResponse"];
         };
       };
       400: components["responses"]["BadRequest"];

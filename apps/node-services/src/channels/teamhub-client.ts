@@ -25,6 +25,12 @@ export type InternalIMChannelInboundRequest =
   components["schemas"]["InternalIMChannelInboundRequest"];
 export type InternalIMChannelInboundResponse =
   components["schemas"]["InternalIMChannelInboundResponse"];
+export type ChannelRunCommand =
+  components["schemas"]["InternalIMChannelRunCommandRequest"];
+export type ChannelRunSummary =
+  components["schemas"]["InternalIMChannelRunSummary"];
+type ChannelRunResponse =
+  components["schemas"]["InternalIMChannelRunCommandResponse"];
 export type InternalIMChannelDecisionRequest =
   components["schemas"]["InternalIMChannelDecisionRequest"];
 export type InternalIMChannelOutboundEvent =
@@ -128,6 +134,11 @@ export interface ChannelsTeamHubClient {
     bindingId: string,
     request: InternalIMChannelInboundRequest,
   ): Promise<ChannelTeamHubCallResult<InternalIMChannelInboundResponse>>;
+  runCommand?(
+    bindingId: string,
+    request: ChannelRunCommand,
+    signal: AbortSignal,
+  ): Promise<ChannelTeamHubCallResult<ChannelRunResponse>>;
   claimPairing?(
     bindingId: string,
     request: InternalIMChannelClaimRequest,
@@ -649,6 +660,34 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
     } catch {
       return { ok: false, status: res.status, retryable: true };
     }
+  }
+
+  async runCommand(
+    bindingId: string,
+    request: ChannelRunCommand,
+    signal: AbortSignal,
+  ): Promise<ChannelTeamHubCallResult<ChannelRunResponse>> {
+    const res = await this.#request(
+      `/internal/v1/channels/bindings/${encodeURIComponent(bindingId)}/run-command`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(request),
+      },
+      REQUEST_TIMEOUT_MS,
+      signal,
+    );
+    if (!res?.ok) {
+      await res?.body?.cancel().catch(() => undefined);
+      const status = res?.status ?? 0;
+      return { ok: false, status, retryable: isRetryableTeamHubStatus(status) };
+    }
+    const value = (await res.json().catch(() => undefined)) as
+      | ChannelRunResponse
+      | undefined;
+    if (!Array.isArray(value?.runs))
+      return { ok: false, status: res.status, retryable: false };
+    return { ok: true, value };
   }
 
   async claimPairing(

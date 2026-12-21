@@ -553,6 +553,100 @@ const setup = (
   };
 };
 
+describe("paired iMessage run commands", () => {
+  const roomId = "isolated-imessage";
+  const run = {
+    agent: { id: AGENT, kind: "agent", display_name: "Helper" },
+    room_id: roomId,
+    run_id: "work",
+    status: "active",
+    replied: false,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    event_ordinal: 7,
+  } as const;
+
+  it("admits only paired one-to-one iMessage rows and controls only the isolated Room", async () => {
+    const f = setup();
+    const roomRuns = vi.fn(async () =>
+      ok({
+        items: [
+          { ...run, room_id: ROOM },
+          { ...run, agent: { ...run.agent, id: "other" } },
+          { ...run, run_id: "waiting", queued: true },
+          run,
+        ],
+      }),
+    );
+    const cancelRun = vi.fn(async () =>
+      ok({
+        run_id: "work",
+        status: "cancel_requested" as const,
+        agent_actor_id: AGENT,
+        message_ids: [],
+      }),
+    );
+    Object.assign(f.teamhub, {
+      openChannelRoom: async () => ok({ roomId }),
+      roomRuns,
+      cancelRun,
+    } satisfies Partial<IMessageTeamHub>);
+    f.services.set(9, "SMS");
+    f.channel.start();
+    try {
+      await f.running();
+      f.inbound(row(1, { text: "/stop", sender: "+14155550999" }));
+      f.inbound(row(2, { text: "/stop", is_group: true }));
+      f.inbound(row(3, { text: "/stop", chat_id: 9 }));
+      f.inbound(row(4, { text: " /STATUS " }));
+      f.inbound(row(5, { text: "/stop" }));
+      f.inbound(row(5, { text: "/stop" }));
+      f.inbound(row(6, { text: "/status help" }));
+      await vi.waitFor(() => expect(f.state().rowid).toBe(6));
+      expect(roomRuns).toHaveBeenCalledTimes(2);
+      expect(roomRuns).toHaveBeenCalledWith(roomId);
+      expect(cancelRun).toHaveBeenCalledOnce();
+      expect(cancelRun).toHaveBeenCalledWith(
+        roomId,
+        "work",
+        expect.any(String),
+      );
+      expect(f.sent).toHaveLength(2);
+      expect(f.sent[0]?.text.split("\n")).toHaveLength(2);
+      expect(f.sent[0]?.text).toContain("event 7");
+      expect(f.sent[1]).toEqual({
+        target: { chatId: 7 },
+        text: expect.stringContaining("Stop requested for Helper"),
+      });
+      expect(f.teamhub.postMessage).toHaveBeenCalledOnce();
+      expect(f.teamhub.postMessage).toHaveBeenCalledWith(
+        roomId,
+        expect.any(String),
+        "/status help",
+      );
+    } finally {
+      await f.channel.stop();
+    }
+  });
+
+  it("does not inspect or cancel primary Chat work on older servers", async () => {
+    const f = setup();
+    const roomRuns = vi.fn();
+    Object.assign(f.teamhub, { roomRuns });
+    f.channel.start();
+    try {
+      await f.running();
+      f.inbound(row(1, { text: "/stop" }));
+      await vi.waitFor(() => expect(f.sent).toHaveLength(1));
+      expect(f.sent[0]?.text).toContain("isolated iMessage Room");
+      expect(roomRuns).not.toHaveBeenCalled();
+      expect(f.teamhub.postMessage).not.toHaveBeenCalled();
+    } finally {
+      await f.channel.stop();
+    }
+  });
+});
+
 describe("IMessageChannel pairing", () => {
   it("reports the handle a pairing code came from, sends the shared paired greeting, and does not post it", async () => {
     const paired = vi.fn();
