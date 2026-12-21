@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"path"
 	"slices"
 	"strings"
 
@@ -247,23 +248,8 @@ func (s *Service) DeleteSkillManifest(
 	if err != nil {
 		return err
 	}
-	if identity.OwnerKind == "platform" || identity.DefaultAgentTypeCount > 0 {
-		return ErrSkillDeleteForbidden
-	}
-	if identity.TenantID != tenantID {
-		return pgx.ErrNoRows
-	}
-	switch identity.AccessScope {
-	case "owner":
-		if identity.OwnerActorID != callerActorID {
-			return pgx.ErrNoRows
-		}
-	case "tenant":
-		if !allowTenantAdmin && identity.CreatedByActorID != "" && identity.CreatedByActorID != callerActorID {
-			return ErrSkillDeleteForbidden
-		}
-	default:
-		return ErrSkillDeleteForbidden
+	if err := authorizeSkillManifestDelete(identity, tenantID, callerActorID, allowTenantAdmin); err != nil {
+		return err
 	}
 	hasActive, err := q.HasNonRevokedSkillManifest(ctx, skillID)
 	if err != nil {
@@ -278,6 +264,23 @@ func (s *Service) DeleteSkillManifest(
 	})
 	if err != nil {
 		return err
+	}
+	if !allowTenantAdmin {
+		for _, agentID := range boundAgents {
+			registration, regErr := q.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{
+				ActorID:  agentID,
+				TenantID: tenantID,
+			})
+			if errors.Is(regErr, pgx.ErrNoRows) {
+				return ErrSkillDeleteForbidden
+			}
+			if regErr != nil {
+				return regErr
+			}
+			if !canUnbindAgentOnSkillDelete(registration.Status, registration.CreatedByActorID, callerActorID, allowTenantAdmin) {
+				return ErrSkillDeleteForbidden
+			}
+		}
 	}
 	for _, agentID := range boundAgents {
 		if err := q.AcquireAdvisoryTransactionLock(ctx, "agent-skill-bindings|"+agentID); err != nil {
@@ -464,14 +467,92 @@ func publishTargetedSkillManifestInTx(
 	return loadPublishedSkillManifestInTx(ctx, q, tenantID, callerActorID, publishID, nextVersion)
 }
 
+const maxShebangInspectBytes = 256
+
+func authorizeSkillManifestDelete(
+	identity store.GetSkillManagementIdentityForUpdateRow,
+	tenantID, callerActorID string,
+	allowTenantAdmin bool,
+) error {
+	if identity.OwnerKind == "platform" || identity.DefaultAgentTypeCount > 0 {
+		return ErrSkillDeleteForbidden
+	}
+	if identity.TenantID != tenantID {
+		return pgx.ErrNoRows
+	}
+	switch identity.AccessScope {
+	case "owner":
+		if callerActorID == "" || identity.OwnerActorID != callerActorID {
+			return pgx.ErrNoRows
+		}
+	case "tenant":
+		if !allowTenantAdmin && (callerActorID == "" || identity.CreatedByActorID == "" || identity.CreatedByActorID != callerActorID) {
+			return ErrSkillDeleteForbidden
+		}
+	default:
+		return ErrSkillDeleteForbidden
+	}
+	return nil
+}
+
+func canUnbindAgentOnSkillDelete(agentStatus, sponsorActorID, callerActorID string, allowTenantAdmin bool) bool {
+	if allowTenantAdmin || agentStatus == "revoked" {
+		return true
+	}
+	return callerActorID != "" && sponsorActorID == callerActorID
+}
+
 func localSkillRequiresScriptConfirmation(pkg skill.Package, riskFlags []string) bool {
 	if slices.Contains(riskFlags, "contains_scripts") || slices.Contains(riskFlags, "contains_executables") {
 		return true
 	}
 	for _, file := range pkg.Files {
-		if strings.HasPrefix(file.Path, "scripts/") {
+		if isScriptDirectoryPath(file.Path) || hasRunnableScriptExtension(file.Path) || hasShebangPrefix(file.Content) {
 			return true
 		}
 	}
 	return false
+}
+
+func isScriptDirectoryPath(relativePath string) bool {
+	normalized := strings.ReplaceAll(relativePath, `\`, "/")
+	cleaned := strings.TrimPrefix(path.Clean(normalized), "/")
+	segments := strings.Split(cleaned, "/")
+	if len(segments) < 2 {
+		return false
+	}
+	for _, segment := range segments[:len(segments)-1] {
+		if strings.EqualFold(segment, "scripts") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasRunnableScriptExtension(filePath string) bool {
+	normalized := strings.ReplaceAll(filePath, `\`, "/")
+	switch strings.ToLower(path.Ext(normalized)) {
+	case ".sh", ".bash", ".zsh", ".ksh", ".csh", ".fish", ".command",
+		".py", ".rb", ".pl", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts",
+		".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".wsf", ".exe", ".com":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasShebangPrefix(content []byte) bool {
+	prefix := content
+	if len(prefix) > maxShebangInspectBytes {
+		prefix = prefix[:maxShebangInspectBytes]
+	}
+	prefix = bytes.TrimPrefix(prefix, []byte{0xef, 0xbb, 0xbf})
+	if !bytes.HasPrefix(prefix, []byte("#!")) {
+		return false
+	}
+	firstLine := prefix
+	if nl := bytes.IndexByte(firstLine, '\n'); nl >= 0 {
+		firstLine = firstLine[:nl]
+	}
+	return bytes.IndexByte(firstLine, 0) < 0
 }
