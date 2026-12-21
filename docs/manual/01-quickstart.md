@@ -34,7 +34,7 @@
 | **Windows (x64)** | `LingerX-<version>-windows-x64-setup.exe` / `LingerX-<version>-windows-x64-portable.zip`  | 个人安装版无需管理员权限；便携版解压即用。关闭主窗口默认退到托盘，彻底退出请右键托盘 **Quit LingerX** |
 | **Linux (x64)**   | `LingerX-<version>-linux-x64.tar.gz`                                                      | 解压即用（需 glibc 2.35+）                                                                            |
 
-- **3+1 统一增量与本地模型双轨热更新（Schema 3）**：桌面端内置自动更新器支持将 `web`、`backend` 与 `localmodels` / `localmodels-python` 引擎包纳入统一签名清单（Schema 3 manifest）增量升级——当版本仅更新本地模型引擎或 Python 运行时时，桌面端会在后台静默完成热切换（零遮罩、零服务重启），并与 Web/Backend 隔离失败域（失败仅写入本地 `localmodels-denylist.json` 回退而不连带回滚主应用）；**Settings › Models** 详情页不再保留独立的本地模型运行时手动更新界面。
+- **3+1 统一增量、断点续传与本地模型双轨热更新（Schema 3）**：桌面端内置自动更新器支持将 `web`、`backend` 与 `localmodels` / `localmodels-python` 引擎包纳入统一签名清单（Schema 3 manifest）增量升级——当版本仅更新本地模型引擎或 Python 运行时时，桌面端会在后台静默完成热切换（零遮罩、零服务重启），并与 Web/Backend 隔离失败域（失败仅写入本地 `localmodels-denylist.json` 回退而不连带回滚主应用）。更新下载现已加固为 `.part` 断点续传与自动重试，网络或代理中断时保留已缓存进度，在 **Settings › About** 或账户菜单点击检查更新也会就地展示检查时间与下载进度（详见 [06 · 更新排障](./06-cli-and-troubleshooting.md#5-更新卡住等待空闲31-热更新或需要回退)）；**Settings › Models** 详情页不再保留独立的本地模型运行时手动更新界面。
 
 ### 方式二：Android 伴侣与端侧离线 App 安装
 
@@ -46,7 +46,7 @@ Android 版 LingerX（应用包名 `dev.oldwinter.lingerx.mobile`）在每个 Re
 
 1. **免连电脑先试手机本机离线对话**：在连接页可直接点击 **先在手机本机离线对话**（或在已配对后的会话列表顶部 / **More › 本机端侧模型** 进入），按需下载 `.litertlm` 端侧模型或导入手机本地 `.litertlm` 文件，断网与电脑休眠时也能纯本地零出网对话，并与已配对电脑完全共存（详见 [05 · Android 原生端侧模型与手机 Pi 助手](./05-terminal-and-power-features.md#android-原生端侧模型与手机-pi-助手)）。
 2. **局域网自动发现与 3 秒破冰提示**：连接页会自动通过 mDNS 发现同局域网内的电脑；若超过 3 秒仍未发现附近电脑，会温和浮现破冰卡片，提示在电脑端按 `⌘K` 搜索「配对手机」或点击菜单栏托盘中的 **Pair Phone…** 出示二维码，同时提供 **手机本机离线对话**、**先体验离线演示** 与调用系统分享面板的 **分享桌面端安装指引**。
-3. **统一单二维码扫码配对**：扫描桌面端出示的单个配对二维码（或输入 6 位 PIN 码 / 粘贴 `lingerx://pair?d=...` 链接），App 会按 **LAN 直连 → Tailscale → 端到端加密 Relay** 顺序自动择优连接，并在顶部实时展示当前路由与延迟角标（详见 [05 · Android 伴侣 App 与配对](./05-terminal-and-power-features.md#android-伴侣-app-与配对)）。
+3. **统一单二维码扫码配对**：扫描桌面端出示的单个配对二维码（或输入 6 位 PIN 码 / 粘贴 `lingerx://pair?d=...` 链接），App 会按 **LAN 直连 → Tailscale → 端到端加密 Relay** 顺序自动择优连接，并在顶部实时展示当前路由与延迟角标（已完成扫码确认码流转加固，避免停留在确认码界面；桌面端 **Settings › Phones** 也会清晰区分中继自动重试与飞行模式暂停状态，详见 [05 · Android 伴侣 App 与配对](./05-terminal-and-power-features.md#android-伴侣-app-与配对)）。
 4. **配对后按需通知授权（Android 13+）**：完成真实主机配对后，系统会弹出轻量卡片询问是否开启通知权限（**开启待办与完成通知**，仅推送审批与任务结果；点击 **稍后** 后可随时在 **More › 设置 › 推送通知** 开启）。
 5. **空房间 3 张移动端首聊起步卡**：首次进入空对话时，直接提供 **语音速记一件事**（复用 QuickTalk 语音速记或预填输入框）、**看看电脑上正在跑什么**（一键查询电脑端运行任务与待办）与 **随便问个问题** 三张一键起步卡；若已连接的电脑尚无可用模型，顶部会给出明确提示引导前往电脑端启用本地模型或已登录工具。
 
@@ -117,7 +117,7 @@ LingerX 与上游 Linger 保持完整的**端侧并存隔离**，两套应用可
 
 ### 3. 等待本地服务初始化
 
-引导按 4 个里程碑依次推进：**Prepare environment → Set up AI & models → Start local workspace → Wake up agents**。若耗时过长，可随时点击 **View logs** 查看日志，或通过 **Report issue** 导出脱敏诊断包。
+引导按 4 个里程碑依次推进：**Prepare environment → Set up AI & models → Start local workspace → Wake up agents**。完成安装、升级或运行时切换后，本机守护进程会自动执行 **5 维运行时健康探针**（模型、通信、执行、文件边界、权限隔离）；若耗时过长或某项探针提示需要关注，可随时点击 **View logs** 查看日志、前往 **Settings › Computers** 按提示修复并点击 **Re-check health**，或通过 **Report issue** 导出脱敏诊断包。
 
 ### 4. 授予系统权限
 
