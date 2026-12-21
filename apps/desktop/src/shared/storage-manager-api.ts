@@ -15,6 +15,18 @@ export const STORAGE_CLEANUP_CATEGORIES = [
 export type StorageCleanupCategory =
   (typeof STORAGE_CLEANUP_CATEGORIES)[number];
 
+export type StorageCleanupItemStatus =
+  | "succeeded"
+  | "partial"
+  | "skipped"
+  | "failed"
+  | "outcome_unknown";
+
+export type StorageProtectedReason =
+  | "editable_local_copies"
+  | "worktrees_excluded"
+  | "system_protected";
+
 export const ALLOWED_STORAGE_FOLDER_TARGETS = [
   "userWorkspace",
   "localModels",
@@ -57,6 +69,7 @@ export interface DesktopStorageDirectoryEntry {
   readonly path: string;
   readonly openFolderTarget?: AllowedStorageFolderTarget;
   readonly cleanupCategory?: StorageCleanupCategory;
+  readonly protectedReason?: StorageProtectedReason;
 }
 
 export interface DesktopStorageContextItem {
@@ -83,6 +96,7 @@ export interface DesktopStorageBuckets {
 export interface DesktopStorageSummary {
   readonly scannedAtMs: number;
   readonly cached: boolean;
+  readonly truncated: boolean;
   readonly disk: DesktopStorageDiskSpace;
   readonly totalLingerBytes: number;
   readonly totalReclaimableBytes: number;
@@ -104,6 +118,7 @@ export interface DesktopStorageCleanupRequest {
 
 export interface DesktopStorageCleanupItemReceipt {
   readonly category: StorageCleanupCategory;
+  readonly status: StorageCleanupItemStatus;
   readonly beforeBytes: number;
   readonly afterBytes: number;
   readonly freedBytes: number;
@@ -117,12 +132,14 @@ export interface DesktopStorageCleanupResult {
   readonly beforeBytes: number;
   readonly afterBytes: number;
   readonly freedBytes: number;
+  readonly incomplete: boolean;
   readonly cleanedItems: number;
   readonly skippedItems: number;
   readonly skippedActiveItems: number;
   readonly errors: readonly string[];
   readonly items: readonly DesktopStorageCleanupItemReceipt[];
   readonly daemonOfflineSkippedCategories: readonly StorageCleanupCategory[];
+  readonly daemonOutcomeUnknownCategories: readonly StorageCleanupCategory[];
   readonly summary: DesktopStorageSummary;
 }
 

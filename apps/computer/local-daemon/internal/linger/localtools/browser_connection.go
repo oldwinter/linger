@@ -427,7 +427,11 @@ func (m *Manager) verifyUserChrome(ctx context.Context, connection *browserConne
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(directory)
+	releaseDir := m.acquireTransientDir(directory)
+	defer func() {
+		_ = os.RemoveAll(directory)
+		releaseDir()
+	}()
 	op := &operation{manager: m, directory: directory, spec: provider.OperationSpec{WorkingDirectory: directory}}
 	defer op.releaseSocketsDir()
 	verifyCtx, cancel := context.WithTimeout(ctx, 45*time.Second)

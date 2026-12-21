@@ -53,7 +53,7 @@ export function LibraryDocumentsHeader({
   return (
     <header className="workspace-files-heading">
       <h1>{t(m.title)}</h1>
-      <div className="ml-auto flex items-center gap-2">
+      <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
         {storageHref ? (
           <Button
             data-testid="library-storage-button"

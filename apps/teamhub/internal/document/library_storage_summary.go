@@ -433,12 +433,29 @@ func (s *Service) GetStorageSummary(ctx context.Context, input StorageSummaryInp
 	summary.TrashLogicalBytes = trashSummary.LogicalBytes
 	summary.TrashSnapshotToken = trashSummary.SnapshotToken
 
+	// 5. Optional managed local PostgreSQL database size: only return whole-DB
+	// size when this local installation database exclusively hosts the caller's
+	// Tenant (never leak or misattribute shared multi-tenant DB size).
+	var exclusiveSingleTenant bool
+	if input.IncludeDatabaseSize {
+		if checkErr := tx.QueryRow(ctx, `
+			SELECT NOT EXISTS (
+				SELECT 1 FROM actors WHERE tenant_id <> $1
+				UNION ALL
+				SELECT 1 FROM documents WHERE tenant_id <> $1
+				UNION ALL
+				SELECT 1 FROM rooms WHERE tenant_id <> $1
+			)
+		`, tenantID).Scan(&exclusiveSingleTenant); checkErr != nil {
+			exclusiveSingleTenant = false
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return StorageSummary{}, err
 	}
 
-	// 5. Optional managed local PostgreSQL database size (best-effort, non-blocking).
-	if input.IncludeDatabaseSize {
+	if input.IncludeDatabaseSize && exclusiveSingleTenant {
 		var dbSize int64
 		if err := s.pool.QueryRow(ctx, `SELECT pg_database_size(current_database())::bigint`).Scan(&dbSize); err == nil && dbSize >= 0 {
 			summary.DatabaseSizeBytes = &dbSize

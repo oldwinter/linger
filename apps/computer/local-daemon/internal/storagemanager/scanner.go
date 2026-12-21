@@ -3,11 +3,13 @@ package storagemanager
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
@@ -15,18 +17,54 @@ import (
 )
 
 const (
-	defaultMaxScanDepth   = 16
-	defaultMaxScanEntries = 200_000
-	maxContextItems       = 50
+	defaultMaxScanDepth         = 16
+	defaultMaxScanEntries       = 200_000
+	defaultTransientGraceWindow = 10 * time.Minute
+	readDirBatchSize            = 256
+	maxContextItems             = 50
 
 	lockFileRuntime  = ".runtime_lock"
 	lockFileResident = ".resident_lock"
 	lockFileEnvRoot  = ".operation_lock"
 )
 
+// scanBudget enforces one shared global entry budget across all directory
+// branches in a single storage scan so nested scans cannot reset limits.
+type scanBudget struct {
+	maxEntries int
+	visited    int
+	truncated  bool
+}
+
+func newScanBudget(maxEntries int) *scanBudget {
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxScanEntries
+	}
+	return &scanBudget{maxEntries: maxEntries}
+}
+
+func (b *scanBudget) consume() bool {
+	if b == nil {
+		return true
+	}
+	if b.visited >= b.maxEntries {
+		b.truncated = true
+		return false
+	}
+	b.visited++
+	return true
+}
+
+func (b *scanBudget) markTruncated() {
+	if b != nil {
+		b.truncated = true
+	}
+}
+
 type treeScanOptions struct {
 	MaxDepth         int
 	MaxEntries       int
+	Budget           *scanBudget
 	SkipDirectSubdir string
 }
 
@@ -39,15 +77,58 @@ type treeScanResult struct {
 	ModTime    time.Time
 }
 
+// readDirBatched iterates entries in dir using bounded ReadDir(N) chunks so
+// very large directories never materialize unbounded slices in memory.
+func readDirBatched(
+	ctx context.Context,
+	dir string,
+	budget *scanBudget,
+	visit func(entry os.DirEntry) bool,
+) (truncated bool, err error) {
+	f, openErr := os.Open(dir)
+	if openErr != nil {
+		return false, openErr
+	}
+	defer func() { _ = f.Close() }()
+
+	for {
+		if ctx.Err() != nil {
+			budget.markTruncated()
+			return true, nil
+		}
+		batch, readErr := f.ReadDir(readDirBatchSize)
+		for _, entry := range batch {
+			if ctx.Err() != nil {
+				budget.markTruncated()
+				return true, nil
+			}
+			if !budget.consume() {
+				return true, nil
+			}
+			if !visit(entry) {
+				return false, nil
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			return false, nil
+		}
+		if readErr != nil {
+			return false, readErr
+		}
+	}
+}
+
 // scanTreeSafe measures regular-file bytes beneath root using Lstat semantics
-// only: symlinks are never followed, depth and entry counts are bounded, and
-// transient permission or not-exist errors are gracefully skipped.
+// only: symlinks are never followed, directories are read in bounded batches,
+// depth and shared entry budgets are enforced, and transient permission or
+// not-exist errors are gracefully skipped.
 func scanTreeSafe(ctx context.Context, root string, opts treeScanOptions) treeScanResult {
 	if opts.MaxDepth <= 0 {
 		opts.MaxDepth = defaultMaxScanDepth
 	}
-	if opts.MaxEntries <= 0 {
-		opts.MaxEntries = defaultMaxScanEntries
+	budget := opts.Budget
+	if budget == nil {
+		budget = newScanBudget(opts.MaxEntries)
 	}
 	info, err := os.Lstat(root)
 	if err != nil {
@@ -70,43 +151,29 @@ func scanTreeSafe(ctx context.Context, root string, opts treeScanOptions) treeSc
 		depth int
 	}
 	stack := []frame{{path: root, depth: 0}}
-	visited := 0
 
 	for len(stack) > 0 {
 		if ctx.Err() != nil {
+			budget.markTruncated()
 			res.Truncated = true
 			return res
 		}
 		top := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 
-		entries, readErr := os.ReadDir(top.path)
-		if readErr != nil {
-			// Gracefully skip unreadable or concurrently removed directories.
-			continue
-		}
-		for _, entry := range entries {
-			if ctx.Err() != nil {
-				res.Truncated = true
-				return res
-			}
-			visited++
-			if visited > opts.MaxEntries {
-				res.Truncated = true
-				return res
-			}
+		batchTruncated, readErr := readDirBatched(ctx, top.path, budget, func(entry os.DirEntry) bool {
 			name := entry.Name()
 			if top.depth == 0 && opts.SkipDirectSubdir != "" && name == opts.SkipDirectSubdir {
-				continue
+				return true
 			}
 			childPath := filepath.Join(top.path, name)
 			childInfo, statErr := os.Lstat(childPath)
 			if statErr != nil {
-				continue
+				return true
 			}
 			if childInfo.Mode()&os.ModeSymlink != 0 {
 				// Never follow symlinks or attribute target size outside state root.
-				continue
+				return true
 			}
 			if childInfo.ModTime().After(res.ModTime) {
 				res.ModTime = childInfo.ModTime()
@@ -115,14 +182,24 @@ func scanTreeSafe(ctx context.Context, root string, opts treeScanOptions) treeSc
 				if top.depth < opts.MaxDepth {
 					stack = append(stack, frame{path: childPath, depth: top.depth + 1})
 				} else {
+					budget.markTruncated()
 					res.Truncated = true
 				}
-				continue
+				return true
 			}
 			if childInfo.Mode().IsRegular() {
 				res.Bytes += childInfo.Size()
 				res.EntryCount++
 			}
+			return true
+		})
+		if batchTruncated {
+			res.Truncated = true
+			return res
+		}
+		if readErr != nil {
+			// Gracefully skip unreadable or concurrently removed directories.
+			continue
 		}
 	}
 	return res
@@ -177,53 +254,106 @@ func isProtectedName(name string) bool {
 	return false
 }
 
-// isStrictlyEmptyTree reports whether dir is a real directory (not a symlink)
-// containing zero regular files, zero symlinks, and zero protected files anywhere
-// inside its bounded subtree. Any uncertainty returns false so user work is
-// never deleted.
-func isStrictlyEmptyTree(dir string, maxDepth int) bool {
-	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+func isDirNotEmptyErr(err error) bool {
+	if err == nil {
 		return false
 	}
-	if isProtectedName(filepath.Base(dir)) {
-		return false
+	return errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST)
+}
+
+// removeEmptyTreeAtomic removes an empty directory tree strictly bottom-up
+// using atomic os.Remove (rmdir) ONLY. It never unlinks regular files or
+// symlinks; if a concurrent writer creates a file inside any directory before
+// rmdir runs, the OS kernel atomically rejects rmdir with ENOTEMPTY and the
+// file survives untouched.
+func removeEmptyTreeAtomic(dir string, maxDepth int) (removed bool, skippedNonEmpty bool, err error) {
+	return removeEmptyTreeAtomicDepth(dir, 0, maxDepth)
+}
+
+func removeEmptyTreeAtomicDepth(dir string, depth, maxDepth int) (removed bool, skippedNonEmpty bool, err error) {
+	info, statErr := os.Lstat(dir)
+	if errors.Is(statErr, fs.ErrNotExist) {
+		return false, false, nil
 	}
-	type frame struct {
-		path  string
-		depth int
+	if statErr != nil {
+		return false, true, statErr
 	}
-	stack := []frame{{path: dir, depth: 0}}
-	for len(stack) > 0 {
-		top := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		entries, readErr := os.ReadDir(top.path)
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || isProtectedName(filepath.Base(dir)) {
+		return false, true, nil
+	}
+	if depth > maxDepth {
+		return false, true, nil
+	}
+
+	f, openErr := os.Open(dir)
+	if errors.Is(openErr, fs.ErrNotExist) {
+		return false, false, nil
+	}
+	if openErr != nil {
+		return false, true, openErr
+	}
+	var childDirs []string
+	hasBlockingEntry := false
+	for {
+		batch, readErr := f.ReadDir(readDirBatchSize)
+		for _, entry := range batch {
+			name := entry.Name()
+			if isProtectedName(name) {
+				hasBlockingEntry = true
+				continue
+			}
+			childPath := filepath.Join(dir, name)
+			childInfo, lErr := os.Lstat(childPath)
+			if errors.Is(lErr, fs.ErrNotExist) {
+				continue
+			}
+			if lErr != nil || childInfo.Mode()&os.ModeSymlink != 0 || !childInfo.IsDir() {
+				// Never unlink regular files, symlinks, or unreadable entries.
+				hasBlockingEntry = true
+				continue
+			}
+			if depth >= maxDepth {
+				hasBlockingEntry = true
+				continue
+			}
+			childDirs = append(childDirs, childPath)
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
 		if readErr != nil {
-			return false
-		}
-		for _, entry := range entries {
-			if isProtectedName(entry.Name()) {
-				return false
-			}
-			childPath := filepath.Join(top.path, entry.Name())
-			childInfo, statErr := os.Lstat(childPath)
-			if statErr != nil || childInfo.Mode()&os.ModeSymlink != 0 {
-				return false
-			}
-			if !childInfo.IsDir() {
-				return false
-			}
-			if top.depth >= maxDepth {
-				return false
-			}
-			stack = append(stack, frame{path: childPath, depth: top.depth + 1})
+			_ = f.Close()
+			return false, true, readErr
 		}
 	}
-	return true
+	_ = f.Close()
+
+	for _, childDir := range childDirs {
+		_, childSkipped, childErr := removeEmptyTreeAtomicDepth(childDir, depth+1, maxDepth)
+		if childSkipped || childErr != nil {
+			hasBlockingEntry = true
+		}
+	}
+	if hasBlockingEntry {
+		return false, true, nil
+	}
+
+	// Atomic OS rmdir: fails with ENOTEMPTY if any file appeared concurrently.
+	if rmErr := os.Remove(dir); rmErr != nil {
+		if errors.Is(rmErr, fs.ErrNotExist) {
+			return false, false, nil
+		}
+		if isDirNotEmptyErr(rmErr) {
+			return false, true, nil
+		}
+		return false, true, rmErr
+	}
+	return true, false, nil
 }
 
 // removeChildrenSafe removes regular files and subdirectories strictly beneath
-// root without following symlinks and without removing root itself.
+// root without following symlinks and without removing root itself, returning
+// exact confirmed freed bytes from succeeded os.Remove calls only.
 func removeChildrenSafe(root string, skipSymlinks bool) (removedItems int, skippedItems int, freedBytes int64, errs []string) {
 	rootInfo, err := os.Lstat(root)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -235,16 +365,33 @@ func removeChildrenSafe(root string, skipSymlinks bool) (removedItems int, skipp
 	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
 		return 0, 1, 0, nil
 	}
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return 0, 0, 0, []string{err.Error()}
+
+	f, openErr := os.Open(root)
+	if openErr != nil {
+		return 0, 0, 0, []string{openErr.Error()}
 	}
-	for _, entry := range entries {
-		if isProtectedName(entry.Name()) {
+	var names []string
+	for {
+		batch, readErr := f.ReadDir(readDirBatchSize)
+		for _, entry := range batch {
+			names = append(names, entry.Name())
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			_ = f.Close()
+			return 0, 0, 0, []string{readErr.Error()}
+		}
+	}
+	_ = f.Close()
+
+	for _, name := range names {
+		if isProtectedName(name) {
 			skippedItems++
 			continue
 		}
-		childPath := filepath.Join(root, entry.Name())
+		childPath := filepath.Join(root, name)
 		childInfo, statErr := os.Lstat(childPath)
 		if statErr != nil {
 			continue
@@ -256,14 +403,13 @@ func removeChildrenSafe(root string, skipSymlinks bool) (removedItems int, skipp
 			}
 		}
 		if childInfo.IsDir() {
-			sub := scanTreeSafe(context.Background(), childPath, treeScanOptions{})
-			if removeErr := removeSubtreeNoFollow(childPath); removeErr != nil {
-				errs = append(errs, removeErr.Error())
-				skippedItems++
-				continue
+			subRemoved, subSkipped, subFreed, subErrs := removeSubtreeNoFollowCounted(childPath)
+			freedBytes += subFreed
+			skippedItems += subSkipped
+			errs = append(errs, subErrs...)
+			if subRemoved > 0 && len(subErrs) == 0 {
+				removedItems++
 			}
-			removedItems++
-			freedBytes += sub.Bytes
 			continue
 		}
 		if childInfo.Mode().IsRegular() {
@@ -282,81 +428,139 @@ func removeChildrenSafe(root string, skipSymlinks bool) (removedItems int, skipp
 	return removedItems, skippedItems, freedBytes, errs
 }
 
-// removeSubtreeNoFollow deletes a real directory subtree bottom-up while
-// refusing to traverse or unlink targets of symlinks.
-func removeSubtreeNoFollow(dir string) error {
+// removeSubtreeNoFollowCounted deletes a real directory subtree bottom-up
+// while refusing to traverse or unlink targets of symlinks or protected files,
+// summing exact freed bytes strictly for regular files confirmed removed by os.Remove.
+func removeSubtreeNoFollowCounted(dir string) (removedItems int, skippedItems int, freedBytes int64, errs []string) {
 	info, err := os.Lstat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return 0, 0, 0, nil
 	}
 	if err != nil {
-		return err
+		return 0, 1, 0, []string{err.Error()}
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("refusing to follow symlink during cleanup")
+		return 0, 1, 0, nil
+	}
+	if isProtectedName(filepath.Base(dir)) {
+		return 0, 1, 0, nil
 	}
 	if !info.IsDir() {
-		return os.Remove(dir)
+		size := int64(0)
+		if info.Mode().IsRegular() {
+			size = info.Size()
+		}
+		if rmErr := os.Remove(dir); rmErr != nil {
+			if errors.Is(rmErr, fs.ErrNotExist) {
+				return 0, 0, 0, nil
+			}
+			return 0, 1, 0, []string{rmErr.Error()}
+		}
+		return 1, 0, size, nil
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return err
+
+	f, openErr := os.Open(dir)
+	if openErr != nil {
+		if errors.Is(openErr, fs.ErrNotExist) {
+			return 0, 0, 0, nil
+		}
+		return 0, 1, 0, []string{openErr.Error()}
 	}
-	for _, entry := range entries {
-		childPath := filepath.Join(dir, entry.Name())
+	var names []string
+	for {
+		batch, readErr := f.ReadDir(readDirBatchSize)
+		for _, entry := range batch {
+			names = append(names, entry.Name())
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			_ = f.Close()
+			return 0, 1, 0, []string{readErr.Error()}
+		}
+	}
+	_ = f.Close()
+
+	preservedChild := false
+	for _, name := range names {
+		if isProtectedName(name) {
+			preservedChild = true
+			skippedItems++
+			continue
+		}
+		childPath := filepath.Join(dir, name)
 		childInfo, statErr := os.Lstat(childPath)
 		if errors.Is(statErr, fs.ErrNotExist) {
 			continue
 		}
 		if statErr != nil {
-			return statErr
+			preservedChild = true
+			skippedItems++
+			errs = append(errs, statErr.Error())
+			continue
 		}
 		if childInfo.Mode()&os.ModeSymlink != 0 {
-			// Skip symlink entry itself and leave external target untouched.
+			// Leave symlink entries and external targets untouched.
+			preservedChild = true
+			skippedItems++
 			continue
 		}
 		if childInfo.IsDir() {
-			if err := removeSubtreeNoFollow(childPath); err != nil {
-				return err
+			subRemoved, subSkipped, subFreed, subErrs := removeSubtreeNoFollowCounted(childPath)
+			removedItems += subRemoved
+			skippedItems += subSkipped
+			freedBytes += subFreed
+			errs = append(errs, subErrs...)
+			if subSkipped > 0 || len(subErrs) > 0 {
+				preservedChild = true
 			}
 			continue
 		}
-		if err := os.Remove(childPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
+		size := int64(0)
+		if childInfo.Mode().IsRegular() {
+			size = childInfo.Size()
 		}
-	}
-	// If any symlink was deliberately skipped inside, os.Remove leaves the dir
-	// intact cleanly instead of deleting symlink targets.
-	if err := os.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		remaining, readErr := os.ReadDir(dir)
-		if readErr == nil && len(remaining) > 0 {
-			allSymlinks := true
-			for _, rem := range remaining {
-				if remInfo, lErr := os.Lstat(filepath.Join(dir, rem.Name())); lErr != nil || remInfo.Mode()&os.ModeSymlink == 0 {
-					allSymlinks = false
-					break
-				}
+		if rmErr := os.Remove(childPath); rmErr != nil {
+			if !errors.Is(rmErr, fs.ErrNotExist) {
+				preservedChild = true
+				skippedItems++
+				errs = append(errs, rmErr.Error())
 			}
-			if allSymlinks {
-				return nil
-			}
+			continue
 		}
-		return err
+		removedItems++
+		freedBytes += size
 	}
-	return nil
+
+	if preservedChild {
+		return removedItems, skippedItems, freedBytes, errs
+	}
+	if rmErr := os.Remove(dir); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+		if !isDirNotEmptyErr(rmErr) {
+			errs = append(errs, rmErr.Error())
+		} else {
+			skippedItems++
+		}
+		return removedItems, skippedItems, freedBytes, errs
+	}
+	removedItems++
+	return removedItems, skippedItems, freedBytes, errs
 }
 
 type activeTracker struct {
 	hasActiveOps bool
 	tokens       map[string]struct{}
 	runtimeHomes map[string]struct{}
+	toolDirs     map[string]struct{}
 }
 
-func buildActiveTracker(ops []ActiveOperation, residents []LiveResident) activeTracker {
+func buildActiveTracker(ops []ActiveOperation, residents []LiveResident, toolDirs []string) activeTracker {
 	tracker := activeTracker{
 		hasActiveOps: len(ops) > 0,
 		tokens:       make(map[string]struct{}, len(ops)*3+len(residents)*2),
 		runtimeHomes: make(map[string]struct{}, len(residents)),
+		toolDirs:     make(map[string]struct{}, len(toolDirs)),
 	}
 	addToken := func(raw string) {
 		trimmed := strings.TrimSpace(raw)
@@ -377,6 +581,11 @@ func buildActiveTracker(ops []ActiveOperation, residents []LiveResident) activeT
 			tracker.runtimeHomes[filepath.Clean(home)] = struct{}{}
 		}
 	}
+	for _, dir := range toolDirs {
+		if cleaned := strings.TrimSpace(dir); cleaned != "" {
+			tracker.toolDirs[filepath.Clean(cleaned)] = struct{}{}
+		}
+	}
 	return tracker
 }
 
@@ -395,7 +604,55 @@ func (a activeTracker) matchesPathOrName(dirPath, name string) bool {
 	return false
 }
 
-func scanOperationTmp(ctx context.Context, root string, active activeTracker) (StorageDirectoryStat, error) {
+func (a activeTracker) isToolDirActive(dirPath string) bool {
+	cleaned := filepath.Clean(dirPath)
+	if _, ok := a.toolDirs[cleaned]; ok {
+		return true
+	}
+	prefix := cleaned + string(filepath.Separator)
+	for activeDir := range a.toolDirs {
+		if strings.HasPrefix(activeDir, prefix) || strings.HasPrefix(cleaned, activeDir+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWithinGraceWindow(now time.Time, modTime time.Time, grace time.Duration) bool {
+	if grace <= 0 || modTime.IsZero() {
+		return false
+	}
+	age := now.Sub(modTime)
+	return age < grace
+}
+
+type contextTopK struct {
+	items []ContextUsageItem
+	limit int
+}
+
+func newContextTopK(limit int) *contextTopK {
+	if limit <= 0 {
+		limit = maxContextItems
+	}
+	return &contextTopK{
+		items: make([]ContextUsageItem, 0, limit),
+		limit: limit,
+	}
+}
+
+func (c *contextTopK) add(item ContextUsageItem) {
+	c.items = append(c.items, item)
+	if len(c.items) >= c.limit*2 {
+		c.items = sortAndCapContextsLimit(c.items, c.limit)
+	}
+}
+
+func (c *contextTopK) finalize() []ContextUsageItem {
+	return sortAndCapContextsLimit(c.items, c.limit)
+}
+
+func scanOperationTmp(ctx context.Context, root string, active activeTracker, budget *scanBudget) (StorageDirectoryStat, error) {
 	stat := StorageDirectoryStat{
 		Key:  "operation_tmp",
 		Path: root,
@@ -409,96 +666,75 @@ func scanOperationTmp(ctx context.Context, root string, active activeTracker) (S
 		return stat, nil
 	}
 	stat.Exists = true
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return stat, nil
-	}
-	for _, entry := range entries {
-		if ctx.Err() != nil {
-			stat.Truncated = true
-			break
-		}
+	truncated, _ := readDirBatched(ctx, root, budget, func(entry os.DirEntry) bool {
 		childPath := filepath.Join(root, entry.Name())
 		childInfo, statErr := os.Lstat(childPath)
 		if statErr != nil || childInfo.Mode()&os.ModeSymlink != 0 {
-			continue
+			return true
 		}
 		if !childInfo.IsDir() {
 			if childInfo.Mode().IsRegular() {
 				stat.Bytes += childInfo.Size()
 				stat.EntryCount++
 			}
-			continue
+			return true
 		}
-		sub := scanTreeSafe(ctx, childPath, treeScanOptions{})
+		sub := scanTreeSafe(ctx, childPath, treeScanOptions{Budget: budget})
 		stat.Bytes += sub.Bytes
 		stat.EntryCount += sub.EntryCount
 		if sub.Truncated {
 			stat.Truncated = true
 		}
 		if !strings.HasPrefix(entry.Name(), workspace.TaskTempDirPrefix) {
-			continue
+			return true
 		}
 		marker := filepath.Join(childPath, lockFileEnvRoot)
 		markerInfo, markerErr := os.Lstat(marker)
 		if markerErr != nil || markerInfo.Mode()&os.ModeSymlink != 0 || !markerInfo.Mode().IsRegular() {
 			// Unpublished/in-progress claim directory is treated as active.
 			stat.ActiveCount++
-			continue
+			return true
 		}
 		if isLockHeld(marker) || active.matchesPathOrName(childPath, entry.Name()) {
 			stat.ActiveCount++
-			continue
+			return true
 		}
 		stat.ReclaimableBytes += sub.Bytes
+		return true
+	})
+	if truncated {
+		stat.Truncated = true
 	}
 	return stat, nil
 }
 
-func scanRuntimeHomes(ctx context.Context, root string, active activeTracker) (StorageDirectoryStat, []ContextUsageItem) {
+func scanRuntimeHomes(ctx context.Context, root string, active activeTracker, budget *scanBudget, topK *contextTopK) StorageDirectoryStat {
 	stat := StorageDirectoryStat{
 		Key:  "runtime_homes",
 		Path: root,
 	}
 	rootInfo, err := os.Lstat(root)
 	if err != nil {
-		return stat, nil
+		return stat
 	}
 	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
 		stat.Exists = true
-		return stat, nil
+		return stat
 	}
 	stat.Exists = true
-	providers, err := os.ReadDir(root)
-	if err != nil {
-		return stat, nil
-	}
-	contexts := make([]ContextUsageItem, 0)
-	for _, providerEntry := range providers {
-		if ctx.Err() != nil {
-			stat.Truncated = true
-			break
-		}
+	truncated, _ := readDirBatched(ctx, root, budget, func(providerEntry os.DirEntry) bool {
 		providerPath := filepath.Join(root, providerEntry.Name())
 		providerInfo, statErr := os.Lstat(providerPath)
 		if statErr != nil || providerInfo.Mode()&os.ModeSymlink != 0 || !providerInfo.IsDir() {
-			continue
+			return true
 		}
-		homes, readErr := os.ReadDir(providerPath)
-		if readErr != nil {
-			continue
-		}
-		for _, homeEntry := range homes {
-			if ctx.Err() != nil {
-				stat.Truncated = true
-				break
-			}
+		provTruncated, _ := readDirBatched(ctx, providerPath, budget, func(homeEntry os.DirEntry) bool {
 			homePath := filepath.Join(providerPath, homeEntry.Name())
 			homeInfo, hErr := os.Lstat(homePath)
 			if hErr != nil || homeInfo.Mode()&os.ModeSymlink != 0 || !homeInfo.IsDir() {
-				continue
+				return true
 			}
-			sub := scanTreeSafe(ctx, homePath, treeScanOptions{})
+			sub := scanTreeSafe(ctx, homePath, treeScanOptions{Budget: budget})
 			stat.Bytes += sub.Bytes
 			stat.EntryCount += sub.EntryCount
 			if sub.Truncated {
@@ -517,7 +753,7 @@ func scanRuntimeHomes(ctx context.Context, root string, active activeTracker) (S
 			if len(homeEntry.Name()) >= 8 {
 				label = providerEntry.Name() + " · " + homeEntry.Name()[:8]
 			}
-			contexts = append(contexts, ContextUsageItem{
+			topK.add(ContextUsageItem{
 				ID:               providerEntry.Name() + "/" + homeEntry.Name(),
 				Category:         "runtime_homes",
 				Label:            label,
@@ -527,48 +763,48 @@ func scanRuntimeHomes(ctx context.Context, root string, active activeTracker) (S
 				Active:           isActive,
 				UpdatedAtMs:      sub.ModTime.UnixMilli(),
 			})
+			return true
+		})
+		if provTruncated {
+			stat.Truncated = true
+			return false
 		}
+		return true
+	})
+	if truncated {
+		stat.Truncated = true
 	}
-	return stat, contexts
+	return stat
 }
 
-func scanNamedContexts(ctx context.Context, key, root string, active activeTracker) (StorageDirectoryStat, []ContextUsageItem) {
+func scanNamedContexts(ctx context.Context, key, root string, active activeTracker, budget *scanBudget, topK *contextTopK) StorageDirectoryStat {
 	stat := StorageDirectoryStat{
 		Key:  key,
 		Path: root,
 	}
 	rootInfo, err := os.Lstat(root)
 	if err != nil {
-		return stat, nil
+		return stat
 	}
 	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
 		stat.Exists = true
-		return stat, nil
+		return stat
 	}
 	stat.Exists = true
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return stat, nil
-	}
-	contexts := make([]ContextUsageItem, 0, len(entries))
-	for _, entry := range entries {
-		if ctx.Err() != nil {
-			stat.Truncated = true
-			break
-		}
+	truncated, _ := readDirBatched(ctx, root, budget, func(entry os.DirEntry) bool {
 		childPath := filepath.Join(root, entry.Name())
 		childInfo, statErr := os.Lstat(childPath)
 		if statErr != nil || childInfo.Mode()&os.ModeSymlink != 0 {
-			continue
+			return true
 		}
 		if !childInfo.IsDir() {
 			if childInfo.Mode().IsRegular() {
 				stat.Bytes += childInfo.Size()
 				stat.EntryCount++
 			}
-			continue
+			return true
 		}
-		sub := scanTreeSafe(ctx, childPath, treeScanOptions{})
+		sub := scanTreeSafe(ctx, childPath, treeScanOptions{Budget: budget})
 		stat.Bytes += sub.Bytes
 		stat.EntryCount += sub.EntryCount
 		if sub.Truncated {
@@ -578,7 +814,7 @@ func scanNamedContexts(ctx context.Context, key, root string, active activeTrack
 		if isActive {
 			stat.ActiveCount++
 		}
-		contexts = append(contexts, ContextUsageItem{
+		topK.add(ContextUsageItem{
 			ID:               entry.Name(),
 			Category:         key,
 			Label:            shortContextLabel(entry.Name()),
@@ -587,40 +823,61 @@ func scanNamedContexts(ctx context.Context, key, root string, active activeTrack
 			Active:           isActive,
 			UpdatedAtMs:      sub.ModTime.UnixMilli(),
 		})
+		return true
+	})
+	if truncated {
+		stat.Truncated = true
 	}
-	return stat, contexts
+	return stat
 }
 
-func scanComputerToolsCachesReclaimable(ctx context.Context, toolsRoot string, active activeTracker) int64 {
-	var total int64
+func scanComputerToolsCachesReclaimable(
+	ctx context.Context,
+	toolsRoot string,
+	active activeTracker,
+	now time.Time,
+	grace time.Duration,
+	budget *scanBudget,
+) (reclaimable int64, activeCount int, truncated bool) {
 	catalogDir := filepath.Join(toolsRoot, "catalog")
 	if info, err := os.Lstat(catalogDir); err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
-		sub := scanTreeSafe(ctx, catalogDir, treeScanOptions{})
-		total += sub.Bytes
+		sub := scanTreeSafe(ctx, catalogDir, treeScanOptions{Budget: budget})
+		if sub.Truncated {
+			truncated = true
+		}
+		if sub.Bytes > 0 {
+			if active.hasActiveOps || active.isToolDirActive(catalogDir) || directoryHasActiveLock(catalogDir) || isWithinGraceWindow(now, sub.ModTime, grace) {
+				activeCount++
+			} else {
+				reclaimable += sub.Bytes
+			}
+		}
 	}
-	if active.hasActiveOps {
-		return total
-	}
-	entries, err := os.ReadDir(toolsRoot)
-	if err != nil {
-		return total
-	}
-	for _, entry := range entries {
+
+	batchTrunc, _ := readDirBatched(ctx, toolsRoot, budget, func(entry os.DirEntry) bool {
 		if !strings.HasPrefix(entry.Name(), "browser-verify-") {
-			continue
+			return true
 		}
 		childPath := filepath.Join(toolsRoot, entry.Name())
 		info, statErr := os.Lstat(childPath)
 		if statErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			continue
+			return true
 		}
-		if directoryHasActiveLock(childPath) {
-			continue
+		sub := scanTreeSafe(ctx, childPath, treeScanOptions{Budget: budget})
+		if sub.Truncated {
+			truncated = true
 		}
-		sub := scanTreeSafe(ctx, childPath, treeScanOptions{})
-		total += sub.Bytes
+		if active.hasActiveOps || active.isToolDirActive(childPath) || directoryHasActiveLock(childPath) || isWithinGraceWindow(now, sub.ModTime, grace) {
+			activeCount++
+			return true
+		}
+		reclaimable += sub.Bytes
+		return true
+	})
+	if batchTrunc {
+		truncated = true
 	}
-	return total
+	return reclaimable, activeCount, truncated
 }
 
 func isHex64(name string) bool {
@@ -644,7 +901,7 @@ func shortContextLabel(name string) string {
 	return trimmed
 }
 
-func sortAndCapContexts(items []ContextUsageItem) []ContextUsageItem {
+func sortAndCapContextsLimit(items []ContextUsageItem, limit int) []ContextUsageItem {
 	slices.SortFunc(items, func(a, b ContextUsageItem) int {
 		if a.Bytes > b.Bytes {
 			return -1
@@ -660,8 +917,8 @@ func sortAndCapContexts(items []ContextUsageItem) []ContextUsageItem {
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
-	if len(items) > maxContextItems {
-		items = items[:maxContextItems]
+	if len(items) > limit {
+		items = items[:limit]
 	}
 	return items
 }

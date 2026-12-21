@@ -1447,6 +1447,40 @@ describe("UpdaterModule with the Windows setup program", () => {
     expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
     expect(prepareUpdate).not.toHaveBeenCalled();
   });
+
+  it("protects a staged Windows setup EXE during pruneStaleUpdateDownloads while pruning expired downloads (P1-1)", async () => {
+    const feed = release("0.17.0", { target: "win32-x64", file: SETUP });
+    const { updater, downloads } = await setup(feed, {
+      platform: "win32",
+      arch: "x64",
+      install: { kind: "windows-setup" },
+      spawn: recorder().spawn,
+    });
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+
+    const stagedExe = path.join(downloads, SETUP);
+    const expiredExe = path.join(
+      downloads,
+      "LingerX-0.14.0-windows-x64-setup.exe",
+    );
+    await fsPromises.writeFile(expiredExe, Buffer.alloc(4_096, 0x42));
+
+    const inspected = await updater.inspectStaleUpdateDownloads();
+    expect(inspected.reclaimableBytes).toBe(4_096);
+    expect(inspected.cleanableItems).toBe(1);
+    expect(inspected.protectedItems).toBeGreaterThanOrEqual(1);
+
+    const pruned = await updater.pruneStaleUpdateDownloads();
+    expect(pruned.freedBytes).toBe(4_096);
+    expect(pruned.cleanedItems).toBe(1);
+    expect(pruned.skippedActiveItems).toBeGreaterThanOrEqual(1);
+    expect(pruned.errors).toEqual([]);
+
+    // Staged Windows setup EXE MUST survive untouched while expired installer is removed.
+    await expect(fsPromises.access(stagedExe)).resolves.toBeUndefined();
+    await expect(fsPromises.access(expiredExe)).rejects.toThrow();
+  });
 });
 
 describe("UpdaterModule with Windows archive self-update", () => {

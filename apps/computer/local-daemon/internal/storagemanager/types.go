@@ -75,10 +75,22 @@ type ContextUsageItem struct {
 	UpdatedAtMs      int64  `json:"updated_at_ms"`
 }
 
+// CleanupCategoryStatus classifies the outcome of one cleanup category.
+type CleanupCategoryStatus string
+
+// Category cleanup outcomes reported by POST /v1/storage/cleanup.
+const (
+	CleanupStatusSucceeded CleanupCategoryStatus = "succeeded"
+	CleanupStatusPartial   CleanupCategoryStatus = "partial"
+	CleanupStatusSkipped   CleanupCategoryStatus = "skipped"
+	CleanupStatusFailed    CleanupCategoryStatus = "failed"
+)
+
 // StorageSummary is returned by GET /v1/storage/summary.
 type StorageSummary struct {
 	ScannedAtMs           int64                  `json:"scanned_at_ms"`
 	Cached                bool                   `json:"cached"`
+	Truncated             bool                   `json:"truncated"`
 	StateDirectory        string                 `json:"state_directory"`
 	TotalBytes            int64                  `json:"total_bytes"`
 	ReclaimableBytes      int64                  `json:"reclaimable_bytes"`
@@ -94,14 +106,15 @@ type CleanupRequest struct {
 
 // CleanupCategoryResult reports the exact outcome for one allowlisted category.
 type CleanupCategoryResult struct {
-	Category           CleanupCategory `json:"category"`
-	BeforeBytes        int64           `json:"before_bytes"`
-	AfterBytes         int64           `json:"after_bytes"`
-	FreedBytes         int64           `json:"freed_bytes"`
-	CleanedItems       int             `json:"cleaned_items"`
-	SkippedItems       int             `json:"skipped_items"`
-	SkippedActiveItems int             `json:"skipped_active_items"`
-	Errors             []string        `json:"errors,omitempty"`
+	Category           CleanupCategory       `json:"category"`
+	Status             CleanupCategoryStatus `json:"status"`
+	BeforeBytes        int64                 `json:"before_bytes"`
+	AfterBytes         int64                 `json:"after_bytes"`
+	FreedBytes         int64                 `json:"freed_bytes"`
+	CleanedItems       int                   `json:"cleaned_items"`
+	SkippedItems       int                   `json:"skipped_items"`
+	SkippedActiveItems int                   `json:"skipped_active_items"`
+	Errors             []string              `json:"errors,omitempty"`
 }
 
 // CleanupResult is returned by POST /v1/storage/cleanup.
@@ -109,6 +122,7 @@ type CleanupResult struct {
 	BeforeBytes        int64                   `json:"before_bytes"`
 	AfterBytes         int64                   `json:"after_bytes"`
 	FreedBytes         int64                   `json:"freed_bytes"`
+	Incomplete         bool                    `json:"incomplete"`
 	CleanedItems       int                     `json:"cleaned_items"`
 	SkippedItems       int                     `json:"skipped_items"`
 	SkippedActiveItems int                     `json:"skipped_active_items"`

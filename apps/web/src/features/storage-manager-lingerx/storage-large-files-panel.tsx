@@ -1,10 +1,16 @@
-import { Delete02Icon, File01Icon } from "@hugeicons/core-free-icons";
+import {
+  Alert02Icon,
+  Delete02Icon,
+  File01Icon,
+  RefreshIcon,
+} from "@hugeicons/core-free-icons";
 import { useMemo, useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { Skeleton } from "@/components/ui/skeleton";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import type {
   TeamHubStorageLargeDocument,
@@ -19,15 +25,21 @@ import { storageManagerMessages as m } from "./storage-manager.messages";
 
 export interface StorageLargeFilesPanelProps {
   readonly busy: boolean;
-  readonly onBatchTrash: (documentIds: readonly string[]) => Promise<void>;
+  readonly onBatchTrash: (documentIds: readonly string[]) => Promise<boolean>;
+  readonly onRetryTenant?: () => void;
+  readonly tenantError?: boolean;
   readonly tenantId: string;
+  readonly tenantLoading?: boolean;
   readonly tenantSummary?: TeamHubTenantStorageSummary;
 }
 
 export function StorageLargeFilesPanel({
   busy,
   onBatchTrash,
+  onRetryTenant,
+  tenantError = false,
   tenantId,
+  tenantLoading = false,
   tenantSummary,
 }: StorageLargeFilesPanelProps) {
   const translation = useTranslation();
@@ -39,6 +51,10 @@ export function StorageLargeFilesPanel({
   const [nonOwnerConfirmDocs, setNonOwnerConfirmDocs] = useState<
     readonly TeamHubStorageLargeDocument[] | null
   >(null);
+  const [trackedTenantId, setTrackedTenantId] = useState(tenantId);
+  const [trackedDocsRef, setTrackedDocsRef] = useState(
+    tenantSummary?.top_large_documents,
+  );
 
   const docs = useMemo(
     () => tenantSummary?.top_large_documents ?? [],
@@ -49,20 +65,55 @@ export function StorageLargeFilesPanel({
     [tenantSummary?.by_owner],
   );
 
-  const selectedDocs = useMemo(() => {
-    const deletableMap = new Map<string, TeamHubStorageLargeDocument>();
-    for (const doc of docs) {
-      if (doc.capabilities.delete) {
-        deletableMap.set(doc.id, doc);
+  // Reset on tenant switch.
+  if (trackedTenantId !== tenantId) {
+    setTrackedTenantId(tenantId);
+    setSelectedDocIds(new Set());
+    setNonOwnerConfirmDocs(null);
+  }
+
+  // P1-6: Prune any selected document ID that dropped out of `top_large_documents`
+  // or lost delete capability so previously checked items NEVER resurrect if they
+  // later re-enter Top 20!
+  if (trackedDocsRef !== tenantSummary?.top_large_documents) {
+    setTrackedDocsRef(tenantSummary?.top_large_documents);
+    if (selectedDocIds.size > 0) {
+      const deletableIds = new Set(
+        docs.filter((doc) => doc.capabilities.delete).map((doc) => doc.id),
+      );
+      let needsPrune = false;
+      for (const id of selectedDocIds) {
+        if (!deletableIds.has(id)) {
+          needsPrune = true;
+          break;
+        }
+      }
+      if (needsPrune) {
+        const pruned = new Set<string>();
+        for (const id of selectedDocIds) {
+          if (deletableIds.has(id)) pruned.add(id);
+        }
+        setSelectedDocIds(pruned);
       }
     }
+  }
+
+  const docsById = useMemo(() => {
+    const map = new Map<string, TeamHubStorageLargeDocument>();
+    for (const doc of docs) {
+      map.set(doc.id, doc);
+    }
+    return map;
+  }, [docs]);
+
+  const selectedDocs = useMemo(() => {
     const list: TeamHubStorageLargeDocument[] = [];
     for (const id of selectedDocIds) {
-      const found = deletableMap.get(id);
-      if (found) list.push(found);
+      const found = docsById.get(id);
+      if (found && found.capabilities.delete) list.push(found);
     }
     return list;
-  }, [docs, selectedDocIds]);
+  }, [docsById, selectedDocIds]);
 
   const selectedBytes = selectedDocs.reduce(
     (sum, doc) => sum + doc.size_bytes,
@@ -72,6 +123,24 @@ export function StorageLargeFilesPanel({
     1,
     ...owners.map((row) => Math.max(row.unique_bytes, row.logical_bytes)),
   );
+
+  // P1-6: Detect metadata/capability drift while confirmation modal is open.
+  const confirmDrifted = useMemo(() => {
+    if (!nonOwnerConfirmDocs) return false;
+    for (const frozen of nonOwnerConfirmDocs) {
+      const live = docsById.get(frozen.id);
+      if (
+        !live ||
+        !live.capabilities.delete ||
+        live.capabilities.can_restore !== frozen.capabilities.can_restore ||
+        live.updated_at !== frozen.updated_at ||
+        live.size_bytes !== frozen.size_bytes
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }, [docsById, nonOwnerConfirmDocs]);
 
   function toggleDoc(id: string) {
     setSelectedDocIds((prev) => {
@@ -90,12 +159,15 @@ export function StorageLargeFilesPanel({
   ) {
     setNonOwnerConfirmDocs(null);
     if (targetDocs.length === 0) return;
-    await onBatchTrash(targetDocs.map((doc) => doc.id));
-    setSelectedDocIds(new Set());
+    const ok = await onBatchTrash(targetDocs.map((doc) => doc.id));
+    if (ok) {
+      setSelectedDocIds(new Set());
+    }
   }
 
   function requestBatchTrash() {
     if (selectedDocs.length === 0) return;
+    // Always evaluate against the latest live `docs` capabilities (P1-6).
     const nonRestorable = selectedDocs.filter(
       (doc) => !doc.capabilities.can_restore,
     );
@@ -104,6 +176,49 @@ export function StorageLargeFilesPanel({
       return;
     }
     void executeBatchTrash(selectedDocs);
+  }
+
+  // P2-3: Independent loading & error states — never pretend empty when TeamHub failed/is loading.
+  if (tenantLoading && !tenantSummary) {
+    return (
+      <div
+        aria-busy="true"
+        className="space-y-2.5 p-4"
+        data-testid="storage-large-files-loading"
+      >
+        <Skeleton className="h-10 w-full rounded-lg" />
+        <Skeleton className="h-10 w-full rounded-lg" />
+        <Skeleton className="h-10 w-full rounded-lg" />
+      </div>
+    );
+  }
+
+  if (tenantError && !tenantSummary) {
+    return (
+      <div
+        className="flex flex-col items-center gap-2.5 px-4 py-8 text-center"
+        data-testid="storage-large-files-error"
+        role="alert"
+      >
+        <Icon
+          className="text-[var(--app-status-warning-text)]"
+          icon={Alert02Icon}
+          size={18}
+        />
+        <p className="text-[13px] font-medium text-foreground">
+          {t(m.largeFilesLoadErrorTitle)}
+        </p>
+        <p className="max-w-sm text-xs text-muted-foreground">
+          {t(m.largeFilesLoadErrorBody)}
+        </p>
+        {onRetryTenant ? (
+          <Button onClick={onRetryTenant} size="compact" tone="secondary">
+            <Icon icon={RefreshIcon} size={13} />
+            {t(m.sourceRetry)}
+          </Button>
+        ) : null}
+      </div>
+    );
   }
 
   return (
@@ -317,7 +432,7 @@ export function StorageLargeFilesPanel({
         )}
       </section>
 
-      {/* Non-owner Trash Confirmation Guardrail (matches Phase 1) */}
+      {/* Non-owner Trash Confirmation Guardrail (matches Phase 1 + P1-6 drift guard) */}
       {nonOwnerConfirmDocs ? (
         <ModalDialog
           description={t(m.largeFilesNonOwnerBody, {
@@ -336,6 +451,7 @@ export function StorageLargeFilesPanel({
               </Button>
               <Button
                 data-testid="storage-non-owner-trash-confirm"
+                disabled={busy || confirmDrifted}
                 onClick={() => void executeBatchTrash(nonOwnerConfirmDocs)}
                 size="compact"
                 tone="danger"
@@ -348,23 +464,34 @@ export function StorageLargeFilesPanel({
           size="sm"
           title={t(m.largeFilesNonOwnerTitle)}
         >
-          <ul className="divide-y divide-border/50 rounded-lg border border-border/70 text-xs">
-            {nonOwnerConfirmDocs
-              .filter((doc) => !doc.capabilities.can_restore)
-              .map((doc) => (
-                <li
-                  className="flex items-center justify-between gap-2 px-3 py-2"
-                  key={doc.id}
-                >
-                  <span className="truncate font-medium text-foreground">
-                    {doc.title}
-                  </span>
-                  <span className="shrink-0 text-muted-foreground">
-                    {doc.owner.display_name}
-                  </span>
-                </li>
-              ))}
-          </ul>
+          <div className="space-y-2.5 text-xs">
+            <ul className="divide-y divide-border/50 rounded-lg border border-border/70">
+              {nonOwnerConfirmDocs
+                .filter((doc) => !doc.capabilities.can_restore)
+                .map((doc) => (
+                  <li
+                    className="flex items-center justify-between gap-2 px-3 py-2"
+                    key={doc.id}
+                  >
+                    <span className="truncate font-medium text-foreground">
+                      {doc.title}
+                    </span>
+                    <span className="shrink-0 text-muted-foreground">
+                      {doc.owner.display_name}
+                    </span>
+                  </li>
+                ))}
+            </ul>
+            {confirmDrifted ? (
+              <p
+                className="rounded-lg border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-3 py-2 font-medium text-[var(--app-status-warning-text)]"
+                data-testid="storage-large-files-confirm-drift"
+                role="alert"
+              >
+                {t(m.largeFilesNonOwnerDriftWarning)}
+              </p>
+            ) : null}
+          </div>
         </ModalDialog>
       ) : null}
     </div>

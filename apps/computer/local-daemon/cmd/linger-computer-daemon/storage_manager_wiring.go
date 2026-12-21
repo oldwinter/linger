@@ -4,6 +4,7 @@ import (
 	"log/slog"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/daemon"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
 	smnative "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/storagemanager"
 )
@@ -11,6 +12,7 @@ import (
 func newDaemonStorageManager(
 	stateDir string,
 	localDaemon *daemon.Daemon,
+	toolManager *localtools.Manager,
 ) *storagemanager.Service {
 	return storagemanager.NewService(storagemanager.Dependencies{
 		StateDirectory: stateDir,
@@ -44,6 +46,12 @@ func newDaemonStorageManager(
 				})
 			}
 			return out
+		},
+		ActiveToolDirs: func() []string {
+			if toolManager == nil {
+				return nil
+			}
+			return toolManager.ActiveTransientDirsSnapshot()
 		},
 	})
 }
