@@ -348,23 +348,25 @@ export function StorageLargeFilesPanel({
           size="sm"
           title={t(m.largeFilesNonOwnerTitle)}
         >
-          <ul className="divide-y divide-border/50 rounded-lg border border-border/70 text-xs">
-            {nonOwnerConfirmDocs
-              .filter((doc) => !doc.capabilities.can_restore)
-              .map((doc) => (
-                <li
-                  className="flex items-center justify-between gap-2 px-3 py-2"
-                  key={doc.id}
-                >
-                  <span className="truncate font-medium text-foreground">
-                    {doc.title}
-                  </span>
-                  <span className="shrink-0 text-muted-foreground">
-                    {doc.owner.display_name}
-                  </span>
-                </li>
-              ))}
-          </ul>
+          <div className="px-5 py-4">
+            <ul className="divide-y divide-border/50 rounded-lg border border-border/70 text-xs">
+              {nonOwnerConfirmDocs
+                .filter((doc) => !doc.capabilities.can_restore)
+                .map((doc) => (
+                  <li
+                    className="flex items-center justify-between gap-2 px-3 py-2"
+                    key={doc.id}
+                  >
+                    <span className="truncate font-medium text-foreground">
+                      {doc.title}
+                    </span>
+                    <span className="shrink-0 text-muted-foreground">
+                      {doc.owner.display_name}
+                    </span>
+                  </li>
+                ))}
+            </ul>
+          </div>
         </ModalDialog>
       ) : null}
     </div>
