@@ -71,8 +71,8 @@ export function buildSpineTicks(
     items.sort((left, right) => compareReleaseLabels(left.label, right.label));
   }
 
-  const startX = 128;
-  const endX = 736;
+  const startX = 122;
+  const endX = 782;
   const step = items.length > 1 ? (endX - startX) / (items.length - 1) : 0;
   return items.map((item, index) => ({
     ...item,
@@ -81,7 +81,7 @@ export function buildSpineTicks(
 }
 
 const UPSTREAM_SYNC_TICK_X = [
-  168, 214, 260, 306, 352, 398, 444, 490, 536, 582, 628, 674, 716,
+  168, 214, 260, 306, 352, 398, 444, 490, 536, 582, 628, 674, 720, 766,
 ];
 
 function handleSvgButtonKeyDown(
@@ -135,7 +135,7 @@ export function EvolutionGenesisStrip({
 }: EvolutionGenesisStripProps) {
   const t = useT();
   const spineTicks = buildSpineTicks(currentVersionTag);
-  const lastSpineX = spineTicks[spineTicks.length - 1]?.x ?? 716;
+  const lastSpineX = spineTicks[spineTicks.length - 1]?.x ?? 782;
   const progressPercent =
     totalLandedCount > 0
       ? Math.round((awakenedCount / totalLandedCount) * 100)
@@ -236,7 +236,7 @@ export function EvolutionGenesisStrip({
               aria-label={t(m.genesisOriginLabel)}
               className="h-[100px] w-full min-w-[780px] select-none"
               preserveAspectRatio="xMidYMid meet"
-              viewBox="0 0 860 100"
+              viewBox="0 0 900 100"
             >
               {/* Upstream baseline reference rail */}
               <line
@@ -244,7 +244,7 @@ export function EvolutionGenesisStrip({
                 strokeDasharray="3 4"
                 strokeWidth="1.25"
                 x1="28"
-                x2="754"
+                x2={lastSpineX + 18}
                 y1="18"
                 y2="18"
               />
@@ -312,7 +312,7 @@ export function EvolutionGenesisStrip({
                     height="48"
                     rx="6"
                     width="56"
-                    x="800"
+                    x="836"
                     y="46"
                   />
                   <line
@@ -321,18 +321,18 @@ export function EvolutionGenesisStrip({
                     strokeOpacity="0.7"
                     strokeWidth="1.5"
                     x1={lastSpineX + 6}
-                    x2="824"
+                    x2="860"
                     y1="64"
                     y2="64"
                   />
                   <circle
                     className="fill-transparent transition-opacity group-hover:fill-(--app-ink)/10 group-focus-visible:fill-(--app-ink)/15"
-                    cx="830"
+                    cx="866"
                     cy="64"
                     r="14"
                   />
                   <circle
-                    cx="830"
+                    cx="866"
                     cy="64"
                     fill="var(--app-surface)"
                     r={activeEpochId === "horizon" ? "5.5" : "4.5"}
@@ -355,7 +355,7 @@ export function EvolutionGenesisStrip({
                     fontSize="10.5"
                     fontWeight={activeEpochId === "horizon" ? "600" : "400"}
                     textAnchor="end"
-                    x="848"
+                    x="888"
                     y="86"
                   >
                     {t(m.genesisHorizonLabel)}
@@ -780,7 +780,7 @@ function SpineVideoPreviewPopover({
     entry.baselineVersion === "edc9f5de"
       ? t(vm.baselineUpstreamFork)
       : entry.baselineVersion;
-  const clampedPercent = Math.min(Math.max((tickX / 860) * 100, 18), 82);
+  const clampedPercent = Math.min(Math.max((tickX / 900) * 100, 18), 82);
   const isReady = entry.status === "ready";
 
   return (
