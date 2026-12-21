@@ -35,7 +35,7 @@ import {
   tenantAgentsQueryKey,
 } from "../../room-queries";
 import { composerUxMessages } from "./composer-ux.messages";
-import "./composer-ux.css";
+import "@/app/room-chat-surface.css";
 import {
   computePopoverCoords,
   formatEffortDescription,

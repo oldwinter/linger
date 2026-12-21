@@ -11,7 +11,7 @@ import {
   type StreamingScrollMode,
   useStreamingScrollMode,
 } from "./composer-ux-preferences";
-import "./composer-ux.css";
+import "@/app/room-chat-surface.css";
 
 const TOOLTIP_WIDTH_PX = 260;
 const VIEWPORT_MARGIN_PX = 12;

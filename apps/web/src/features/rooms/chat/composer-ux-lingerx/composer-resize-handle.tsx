@@ -2,7 +2,7 @@ import { useT } from "@/i18n/use-translation";
 
 import { composerUxMessages } from "./composer-ux.messages";
 import type { ComposerResizeController } from "./use-composer-resize";
-import "./composer-ux.css";
+import "@/app/room-chat-surface.css";
 
 export interface ComposerResizeHandleProps {
   readonly controller: ComposerResizeController;
