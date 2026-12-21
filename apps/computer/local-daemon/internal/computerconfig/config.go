@@ -209,9 +209,13 @@ type encodedGateway struct {
 	TokenEnv  string `json:"token_env,omitempty"`
 }
 
+// MaxConfigBytes is the shared size ceiling for reading and writing the owner
+// Computer config JSON file so no writer can emit a mirror Load cannot read.
+const MaxConfigBytes = 1024 * 1024
+
 // Load reads and validates the owner-only config at path and its credential.
 func Load(path string, environment map[string]string) (Config, error) {
-	encoded, err := readOwnerFile(path, 1024*1024)
+	encoded, err := readOwnerFile(path, MaxConfigBytes)
 	if err != nil {
 		return Config{}, fmt.Errorf("read Computer config: %w", err)
 	}
@@ -401,7 +405,7 @@ const SetupLockName = "setup.lock"
 // MigrateSetupConfig upgrades an existing config while setup owns the lock in
 // lockedStateDirectory. A new installation has no config to migrate.
 func MigrateSetupConfig(path, lockedStateDirectory string) error {
-	encoded, err := readOwnerFile(path, 1024*1024)
+	encoded, err := readOwnerFile(path, MaxConfigBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -422,7 +426,7 @@ func UpdateLocalModelsTool(path, pythonPath, moduleDirectory string) error {
 	if trimmedPath == "" || !filepath.IsAbs(cleanPython) || !filepath.IsAbs(cleanModule) {
 		return errors.New("local_models update requires config path and absolute python/module_directory paths")
 	}
-	initial, err := readOwnerFile(trimmedPath, 1024*1024)
+	initial, err := readOwnerFile(trimmedPath, MaxConfigBytes)
 	if err != nil {
 		return fmt.Errorf("read Computer config: %w", err)
 	}
@@ -454,7 +458,7 @@ func UpdateLocalModelsTool(path, pythonPath, moduleDirectory string) error {
 	}
 	defer privatefs.ReleaseLock(lock)
 
-	current, err := readOwnerFile(trimmedPath, 1024*1024)
+	current, err := readOwnerFile(trimmedPath, MaxConfigBytes)
 	if err != nil {
 		return fmt.Errorf("read Computer config: %w", err)
 	}
@@ -547,7 +551,7 @@ func UpdateAssistantWorkspaces(
 		}
 	}
 
-	initial, err := readOwnerFile(trimmedPath, 1024*1024)
+	initial, err := readOwnerFile(trimmedPath, MaxConfigBytes)
 	if err != nil {
 		return fmt.Errorf("read Computer config: %w", err)
 	}
@@ -579,7 +583,7 @@ func UpdateAssistantWorkspaces(
 	}
 	defer privatefs.ReleaseLock(lock)
 
-	current, err := readOwnerFile(trimmedPath, 1024*1024)
+	current, err := readOwnerFile(trimmedPath, MaxConfigBytes)
 	if err != nil {
 		return fmt.Errorf("read Computer config: %w", err)
 	}
@@ -610,6 +614,9 @@ func UpdateAssistantWorkspaces(
 		return err
 	}
 	encoded = append(encoded, '\n')
+	if len(encoded) > MaxConfigBytes {
+		return fmt.Errorf("updated Computer config exceeds max size (%d > %d bytes)", len(encoded), MaxConfigBytes)
+	}
 	var validated encodedConfig
 	if err := decodeConfig(encoded, &validated); err != nil {
 		return fmt.Errorf("validate updated Computer config: %w", err)

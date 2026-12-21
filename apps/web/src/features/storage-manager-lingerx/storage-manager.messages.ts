@@ -365,6 +365,8 @@ export const storageManagerMessages = defineMessages("storageManager", {
     "Assistant information is out of date. Refresh and try again.",
   assistantErrConfigConflict:
     "Folder settings changed elsewhere. Refresh and try again.",
+  assistantErrPendingQueueFull:
+    "Too many unsynced folder changes are waiting. Reconnect and refresh before making more changes.",
   assistantErrDaemonOffline:
     "The local helper service is offline. Reconnect and try again.",
   assistantErrOutcomeUnknown:

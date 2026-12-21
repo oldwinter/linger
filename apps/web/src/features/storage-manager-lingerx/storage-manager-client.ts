@@ -314,6 +314,8 @@ export function resolveAssistantWorkspaceErrorMessage(
       return t(m.assistantErrInvalidAgent);
     case "CONFIG_CONFLICT":
       return t(m.assistantErrConfigConflict);
+    case "PENDING_QUEUE_FULL":
+      return t(m.assistantErrPendingQueueFull);
     case "DAEMON_OFFLINE":
       return t(m.assistantErrDaemonOffline);
     case "OUTCOME_UNKNOWN":

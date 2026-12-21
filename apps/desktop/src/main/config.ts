@@ -69,8 +69,12 @@ const workspaceGrant = z.object({
   access: z.enum(["read_write", "read_only"]),
   createdAt: z.string(),
   managedBy: z.literal("assistant_workspaces").optional(),
+  userAccess: z.enum(["read_only"]).optional(),
 });
 export type WorkspaceGrant = z.infer<typeof workspaceGrant>;
+
+export const ASSISTANT_WORKSPACES_MAX_PENDING_OPS = 256;
+export const ASSISTANT_WORKSPACES_MAX_RETAINED_GRANTS = 256;
 
 const assistantWorkspaceOverrideConfig = z.object({
   customPath: z.string().min(1).max(4096).optional(),
@@ -92,33 +96,40 @@ const assistantWorkspacePendingOp = z.discriminatedUnion("kind", [
     kind: z.literal("set_custom_path"),
     agentId: z.string().min(1).max(128),
     displayName: z.string().max(160).optional(),
+    allocatedFolderName: z.string().min(1).max(255).optional(),
     path: z.string().min(1).max(4096),
   }),
   z.object({
     kind: z.literal("clear_custom_path"),
     agentId: z.string().min(1).max(128),
+    displayName: z.string().max(160).optional(),
+    allocatedFolderName: z.string().min(1).max(255).optional(),
   }),
   z.object({
     kind: z.literal("ensure_agent"),
     agentId: z.string().min(1).max(128),
     displayName: z.string().max(160).optional(),
+    allocatedFolderName: z.string().min(1).max(255).optional(),
   }),
 ]);
 export type AssistantWorkspacePendingOp = z.infer<
   typeof assistantWorkspacePendingOp
 >;
 
-const assistantWorkspacesScopedEntry = z.object({
+export const assistantWorkspacesScopedEntry = z.object({
   defaultRoot: z.string().min(1).max(4096).optional(),
   overrides: z
     .record(z.string().min(1).max(128), assistantWorkspaceOverrideConfig)
     .optional(),
   baseRevision: z.number().int().min(0).optional(),
   pendingSync: z.boolean().optional(),
-  pendingOps: z.array(assistantWorkspacePendingOp).max(256).optional(),
+  pendingOps: z
+    .array(assistantWorkspacePendingOp)
+    .max(ASSISTANT_WORKSPACES_MAX_PENDING_OPS)
+    .optional(),
   pendingRetainedGrantIds: z
     .array(z.string().min(1).max(128))
-    .max(256)
+    .max(ASSISTANT_WORKSPACES_MAX_RETAINED_GRANTS)
     .optional(),
   autoGrantRefs: z
     .record(z.string().min(1).max(128), z.array(z.string().min(1).max(200)))

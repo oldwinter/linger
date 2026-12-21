@@ -168,6 +168,49 @@ func TestLoadAndUpdateAssistantWorkspacesConfig(t *testing.T) {
 	}
 }
 
+func TestUpdateAssistantWorkspacesRejectsOversizedConfigWithoutCorruptingOriginal(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(root, "token")
+	if err := os.WriteFile(tokenPath, []byte(testToken("computer-big", "tenant-1", "owner-1")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(root, "computer.json")
+	stateDir := filepath.Join(root, "state")
+	origRoot := filepath.Join(root, "OrigRoot")
+	initial := fmt.Sprintf(
+		`{"runner_id":"computer-big","display_name":"Computer","gateway":{"url":"wss://agent.example.test/v1/runner-gateway","token_file":%q},"state_directory":%q,"workspace_grants":[],"default_assistant_workspace_root":%q}`,
+		tokenPath, stateDir, origRoot,
+	)
+	if err := os.WriteFile(configPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build overrides that push the encoded Computer config over MaxConfigBytes (1 MiB).
+	hugeOverrides := make(map[string]AssistantWorkspaceOverride, 7500)
+	for i := 0; i < 7500; i++ {
+		id := fmt.Sprintf("agent-oversize-%06d", i)
+		hugeOverrides[id] = AssistantWorkspaceOverride{
+			FolderName: fmt.Sprintf("Folder_%06d", i),
+			CustomPath: filepath.Join(root, fmt.Sprintf("very-long-assistant-custom-workspace-directory-name-%06d", i)),
+		}
+	}
+	if err := UpdateAssistantWorkspaces(configPath, origRoot, hugeOverrides); err == nil {
+		t.Fatal("expected UpdateAssistantWorkspaces to reject >MaxConfigBytes encoded config")
+	}
+
+	// Original config file must remain intact and cleanly loadable via Load().
+	reloaded, err := Load(configPath, nil)
+	if err != nil {
+		t.Fatalf("Load failed after rejected oversized write: %v", err)
+	}
+	if reloaded.DefaultAssistantWorkspaceRoot != origRoot || len(reloaded.AssistantWorkspaceOverrides) != 0 {
+		t.Fatalf("original config mutated after rejected oversized write: %+v", reloaded)
+	}
+}
+
 func testToken(computerID, tenantID, ownerID string) string {
 	payload := fmt.Sprintf(`{"v":1,"runner_id":%q,"tenant_owners":[{"tenant_id":%q,"owner_actor_id":%q}]}`, computerID, tenantID, ownerID)
 	return "sr1." + base64.RawURLEncoding.EncodeToString([]byte(payload)) + ".signature"

@@ -1949,3 +1949,456 @@ func TestValidateAssistantWorkspacePathAllowsSandboxHomeInVarFoldersAndTmp(t *te
 		}
 	}
 }
+
+func TestValidateAssistantWorkspacePathPosixMatrixMatchesDesktop(t *testing.T) {
+	// Identical POSIX system-root matrix enforced by Desktop workspace-grants.ts (P1-09).
+	posixBlocked := []string{
+		"/var/lib",
+		"/var/lib/docker",
+		"/private/var/lib",
+		"/var/log",
+		"/var/log/system.log",
+		"/private/var/log",
+		"/var/run",
+		"/private/var/run",
+		"/var/db",
+		"/private/var/db",
+		"/var/root",
+		"/private/var/root",
+	}
+	for _, platform := range []string{"darwin", "linux"} {
+		home := "/Users/alice"
+		if platform == "linux" {
+			home = "/home/alice"
+		}
+		opts := WorkspacePathValidationOptions{
+			Platform:             platform,
+			HomeDir:              home,
+			SkipFilesystemChecks: true,
+		}
+		for _, bad := range posixBlocked {
+			if err := ValidateAssistantWorkspacePath(bad, opts); err == nil {
+				t.Fatalf("platform=%s expected %q to be blocked", platform, bad)
+			}
+		}
+		if err := ValidateAssistantWorkspacePath(filepath.Join(home, "LingerX", "Assistants", "Agent1"), opts); err != nil {
+			t.Fatalf("platform=%s expected valid assistant folder to pass: %v", platform, err)
+		}
+	}
+}
+
+func TestAssistantWorkspacesRejectsZeroByteAndNullTransactionStateAndConfigFiles(t *testing.T) {
+	// P1-10: 0-byte or JSON `null` journal, state, or config files MUST fail closed
+	// and preserve disk evidence (never deleted or treated as absent/rev 0).
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "zero_bytes", payload: []byte{}},
+		{name: "whitespace_only", payload: []byte("   \n\t  ")},
+		{name: "json_null", payload: []byte("null")},
+		{name: "json_array", payload: []byte("[]")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			if err := os.Chmod(base, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			homeDir := t.TempDir()
+			stateDir := filepath.Join(base, "state")
+			if err := os.MkdirAll(stateDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			configPath := filepath.Join(base, "config.json")
+			rawCfg := `{"runner_id":"r-corrupt","display_name":"Mac","gateway":{"url":"wss://gw.example/v1","token_env":"TOKEN"},"state_directory":` + mustMarshalJSON(stateDir) + `,"workspace_grants":[]}`
+			if err := os.WriteFile(configPath, []byte(rawCfg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			svc := NewService(Dependencies{
+				StateDirectory: stateDir,
+				ConfigPath:     configPath,
+				HomeDirectory:  homeDir,
+				ProtectedPaths: []string{stateDir, base},
+			})
+
+			// 1. Corrupt commit journal must NOT be removed and must fail load.
+			journalPath := filepath.Join(stateDir, assistantWorkspacesCommitJournalFile)
+			if err := os.WriteFile(journalPath, tc.payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := svc.AssistantWorkspacesSummary(context.Background()); err == nil {
+				t.Fatalf("%s: expected error on corrupt commit journal", tc.name)
+			}
+			if _, statErr := os.Stat(journalPath); statErr != nil {
+				t.Fatalf("%s: corrupt commit journal was deleted instead of preserved: %v", tc.name, statErr)
+			}
+			_ = os.Remove(journalPath)
+
+			// 2. Valid journal + corrupt stateFile must NOT roll back mirror or delete journal!
+			rootNext := filepath.Join(homeDir, "JournalNextRoot")
+			if err := os.MkdirAll(rootNext, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := computerconfig.UpdateAssistantWorkspaces(configPath, rootNext, nil); err != nil {
+				t.Fatal(err)
+			}
+			validJournal := assistantWorkspaceCommitJournal{
+				Version:           1,
+				PrevState:         persistedAssistantWorkspaces{Version: 1, Revision: 1, Assistants: map[string]persistedAssistantEntry{}},
+				NextState:         persistedAssistantWorkspaces{Version: 1, Revision: 2, DefaultRoot: rootNext, Assistants: map[string]persistedAssistantEntry{}},
+				PrevConfigDigest:  hashAssistantConfigTuple("", nil),
+				NextConfigDigest:  hashAssistantConfigTuple(rootNext, nil),
+				PrevMirrorExisted: true,
+				PrevMirrorDigest:  hashAssistantConfigTuple("", nil),
+			}
+			jBytes, _ := json.Marshal(validJournal)
+			if err := os.WriteFile(journalPath, jBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			statePath := filepath.Join(stateDir, assistantWorkspacesStateFile)
+			if err := os.WriteFile(statePath, tc.payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := svc.AssistantWorkspacesSummary(context.Background()); err == nil {
+				t.Fatalf("%s: expected error when state file is corrupt during journal recovery", tc.name)
+			}
+			if _, statErr := os.Stat(journalPath); statErr != nil {
+				t.Fatalf("%s: journal deleted despite corrupt state file: %v", tc.name, statErr)
+			}
+			diskRootNow, _, _, readErr := svc.readAssistantConfigTupleFromDisk(configPath)
+			if readErr != nil || diskRootNow != filepath.Clean(rootNext) {
+				t.Fatalf("%s: mirror was rolled back despite corrupt state file: root=%q err=%v", tc.name, diskRootNow, readErr)
+			}
+			_ = os.Remove(journalPath)
+
+			// 3. Regular load with corrupt state file must fail (never reset to rev 0).
+			if _, err := svc.AssistantWorkspacesSummary(context.Background()); err == nil {
+				t.Fatalf("%s: expected error on regular load with corrupt state file", tc.name)
+			}
+			_ = os.Remove(statePath)
+
+			// 4. Corrupt config mirror must fail (never treated as empty config).
+			if err := os.WriteFile(configPath, tc.payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, _, err := svc.readAssistantConfigTupleFromDisk(configPath); err == nil {
+				t.Fatalf("%s: expected error on corrupt config mirror", tc.name)
+			}
+		})
+	}
+}
+
+func TestCommittedJournalRecoveryDoesNotOverwriteOfflineRevertToPrevState(t *testing.T) {
+	// P2-14: State S -> offline edit M -> commit N (state already at N, journal left on disk)
+	// -> user offline reverts mirror back to S -> recovery sees cfgDigest == S != M (PrevMirrorDigest)
+	// and MUST NOT overwrite S back to N!
+	base := t.TempDir()
+	if err := os.Chmod(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	homeDir := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(base, "config.json")
+	rawCfg := `{"runner_id":"r-p214","display_name":"Mac","gateway":{"url":"wss://gw.example/v1","token_env":"TOKEN"},"state_directory":` + mustMarshalJSON(stateDir) + `,"workspace_grants":[]}`
+	if err := os.WriteFile(configPath, []byte(rawCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rootS := filepath.Join(homeDir, "RootS")
+	rootM := filepath.Join(homeDir, "RootM")
+	rootN := filepath.Join(homeDir, "RootN")
+	for _, d := range []string{rootS, rootM, rootN} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	prevStateS := persistedAssistantWorkspaces{
+		Version:            1,
+		Revision:           2,
+		SyncedConfigDigest: hashAssistantConfigTuple(rootS, nil),
+		DefaultRoot:        rootS,
+		Assistants:         map[string]persistedAssistantEntry{},
+	}
+	nextStateN := persistedAssistantWorkspaces{
+		Version:            1,
+		Revision:           3,
+		SyncedConfigDigest: hashAssistantConfigTuple(rootN, nil),
+		DefaultRoot:        rootN,
+		Assistants:         map[string]persistedAssistantEntry{},
+	}
+	journal := assistantWorkspaceCommitJournal{
+		Version:             1,
+		PrevState:           prevStateS,
+		NextState:           nextStateN,
+		PrevConfigDigest:    hashAssistantConfigTuple(rootS, nil),
+		NextConfigDigest:    hashAssistantConfigTuple(rootN, nil),
+		PrevMirrorExisted:   true,
+		PrevMirrorRoot:      rootM,
+		PrevMirrorOverrides: nil,
+		PrevMirrorDigest:    hashAssistantConfigTuple(rootM, nil),
+	}
+	stateBytes, _ := json.Marshal(nextStateN)
+	journalBytes, _ := json.Marshal(journal)
+	if err := os.WriteFile(filepath.Join(stateDir, assistantWorkspacesStateFile), stateBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, assistantWorkspacesCommitJournalFile), journalBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// User reverted config mirror offline back to rootS!
+	if err := computerconfig.UpdateAssistantWorkspaces(configPath, rootS, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		ConfigPath:     configPath,
+		HomeDirectory:  homeDir,
+		ProtectedPaths: []string{stateDir, base},
+	})
+	sum, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatalf("summary after recovery failed: %v", err)
+	}
+	// Disk mirror must stay rootS (and offline load bumps rev 3 -> 4 adopting user's revert to rootS)!
+	diskRoot, _, _, readErr := svc.readAssistantConfigTupleFromDisk(configPath)
+	if readErr != nil || diskRoot != filepath.Clean(rootS) {
+		t.Fatalf("committed recovery overwrote user offline revert S back to N! diskRoot=%q want=%q err=%v", diskRoot, rootS, readErr)
+	}
+	if sum.EffectiveDefaultRoot != filepath.Clean(rootS) || sum.ConfigRevision != 4 {
+		t.Fatalf("expected user offline revert rootS at rev 4, got root=%q rev=%d", sum.EffectiveDefaultRoot, sum.ConfigRevision)
+	}
+}
+
+func TestAssistantWorkspacesSummaryDistinguishesRegisteredFromPreviewRows(t *testing.T) {
+	// P1-06: Preview-only context rows have Registered=false; persisted entries have Registered=true.
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	ctxPreview := filepath.Join(stateDir, "context-views", "ctx-preview", "workspace")
+	writeBytes(t, filepath.Join(ctxPreview, "playground", "a.txt"), 8)
+
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		HomeDirectory:  homeDir,
+		ProtectedPaths: []string{stateDir},
+		AgentContexts: func(context.Context) ([]AgentContextSnapshot, error) {
+			return []AgentContextSnapshot{{ExecutionContextKey: "k-p", AgentID: "agent-preview-only", WorkspacePath: ctxPreview}}, nil
+		},
+	})
+
+	sumBefore, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sumBefore.Assistants) != 1 || sumBefore.Assistants[0].Registered {
+		t.Fatalf("expected preview-only row to have Registered=false, got %+v", sumBefore.Assistants)
+	}
+
+	sumAfter, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		AgentID:             "agent-preview-only",
+		DisplayName:         "Analyst",
+		PreferredFolderName: "Analyst",
+		EnsureAgent:         true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sumAfter.Assistants) != 1 || !sumAfter.Assistants[0].Registered || sumAfter.Assistants[0].FolderName != "Analyst" {
+		t.Fatalf("expected ensured agent to have Registered=true and FolderName=Analyst, got %+v", sumAfter.Assistants)
+	}
+}
+
+func TestUpdateAssistantWorkspaceConfigHonorsValidatedPreferredFolderName(t *testing.T) {
+	// P1-12: B sends preferred_folder_name="Analyst-b12345" before A registers,
+	// so A keeps unsuffixed "Analyst" and B never steals A's offline folder.
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	customA := filepath.Join(homeDir, "CustomA")
+	if err := os.MkdirAll(customA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		HomeDirectory:  homeDir,
+		ProtectedPaths: []string{stateDir},
+	})
+
+	// 1. B ensures first with its offline-allocated suffixed folder name.
+	sumB, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		AgentID:             "mgmt-b",
+		DisplayName:         "Analyst",
+		PreferredFolderName: "Analyst-b12345",
+		EnsureAgent:         true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sumB.Assistants[0].FolderName != "Analyst-b12345" {
+		t.Fatalf("expected B to keep Analyst-b12345, got %+v", sumB.Assistants)
+	}
+
+	// 2. A sets custom path with preferred_folder_name="Analyst", then clears override.
+	if _, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		AgentID:             "mgmt-a",
+		DisplayName:         "Analyst",
+		PreferredFolderName: "Analyst",
+		SetCustomPath:       &customA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sumCleared, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		AgentID:         "mgmt-a",
+		ClearCustomPath: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var folderA, folderB string
+	for _, it := range sumCleared.Assistants {
+		if it.AgentID == "mgmt-a" {
+			folderA = it.FolderName
+		} else if it.AgentID == "mgmt-b" {
+			folderB = it.FolderName
+		}
+	}
+	if folderA != "Analyst" || folderB != "Analyst-b12345" {
+		t.Fatalf("expected A=Analyst and B=Analyst-b12345, got A=%q B=%q", folderA, folderB)
+	}
+
+	// 3. Unsafe preferred_folder_name ("../evil") is safely ignored (falls back to sanitized displayName).
+	sumUnsafe, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		AgentID:             "mgmt-c",
+		DisplayName:         "SafeBot",
+		PreferredFolderName: "../evil",
+		EnsureAgent:         true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range sumUnsafe.Assistants {
+		if it.AgentID == "mgmt-c" && it.FolderName != "SafeBot" {
+			t.Fatalf("unsafe preferred_folder_name was not ignored: got %q", it.FolderName)
+		}
+	}
+}
+
+func TestMigrationPrescanCumulativeByteLimitAbortsBeforeCreatingDirOrCopying(t *testing.T) {
+	// P2-16: Two 6-byte regular files with MaxMigrationBytes=10 -> pre-scan
+	// exceeds byte limit BEFORE creating Migrated-* or copying ANY file!
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	ctx1 := filepath.Join(stateDir, "context-views", "ctx-byte-1", "workspace")
+	ctx2 := filepath.Join(stateDir, "context-views", "ctx-byte-2", "workspace")
+	writeBytes(t, filepath.Join(ctx1, "playground", "one.txt"), 6)
+	writeBytes(t, filepath.Join(ctx2, "playground", "two.txt"), 6)
+
+	svc := NewService(Dependencies{
+		StateDirectory:    stateDir,
+		HomeDirectory:     homeDir,
+		ProtectedPaths:    []string{stateDir},
+		MaxMigrationBytes: 10,
+		MaxMigrationFiles: 100,
+		AgentContexts: func(context.Context) ([]AgentContextSnapshot, error) {
+			return []AgentContextSnapshot{
+				{ExecutionContextKey: "k-1", AgentID: "agent-bytes", WorkspacePath: ctx1},
+				{ExecutionContextKey: "k-2", AgentID: "agent-bytes", WorkspacePath: ctx2},
+			}, nil
+		},
+	})
+	res, err := svc.MigrateAssistantLegacyOutputs(context.Background(), AssistantWorkspaceMigrateRequest{
+		AgentID: "agent-bytes",
+	})
+	if err != nil {
+		t.Fatalf("unexpected transport error: %v", err)
+	}
+	if res.Status != MigrationStatusFailed || res.CopiedFiles != 0 || res.DestinationPath != "" || !slices.Contains(res.ErrorCodes, MigrationErrLimitExceeded) {
+		t.Fatalf("expected failed + 0 copied + empty DestinationPath + MIGRATION_LIMIT_EXCEEDED, got %+v", res)
+	}
+	destParent := filepath.Join(homeDir, "LingerX", "Assistants", "agent-bytes")
+	if entries, readErr := os.ReadDir(destParent); readErr == nil {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "Migrated-") {
+				t.Fatalf("Migrated-* directory created despite pre-scan byte limit exceed: %s", e.Name())
+			}
+		}
+	}
+}
+
+func TestFirstRegistrationPreservesShared48CharPrefixOrderAcrossSummaryAndEnsure(t *testing.T) {
+	// P2-17: Two unregistered contexts share first 48 chars; registering B first
+	// via ResolveOrCreateAssistantWorkspaceForNewContext OR display-name-less
+	// EnsureAgent MUST preserve the same sorted assignment as Summary (no swap!).
+	for _, mode := range []string{"resolve_new_context", "ensure_agent"} {
+		t.Run(mode, func(t *testing.T) {
+			base := t.TempDir()
+			homeDir := filepath.Join(base, "home")
+			stateDir := filepath.Join(base, "state")
+			prefix := strings.Repeat("p", 48)
+			agentA := prefix + "-alpha"
+			agentB := prefix + "-beta"
+			ctxA := filepath.Join(stateDir, "context-views", "ctx-a", "workspace")
+			ctxB := filepath.Join(stateDir, "context-views", "ctx-b", "workspace")
+			writeBytes(t, filepath.Join(ctxA, "playground", "a.txt"), 8)
+			writeBytes(t, filepath.Join(ctxB, "playground", "b.txt"), 8)
+
+			svc := NewService(Dependencies{
+				StateDirectory: stateDir,
+				HomeDirectory:  homeDir,
+				ProtectedPaths: []string{stateDir},
+				AgentContexts: func(context.Context) ([]AgentContextSnapshot, error) {
+					return []AgentContextSnapshot{
+						{ExecutionContextKey: "k-a", AgentID: agentA, WorkspacePath: ctxA},
+						{ExecutionContextKey: "k-b", AgentID: agentB, WorkspacePath: ctxB},
+					}, nil
+				},
+			})
+
+			sumBefore, err := svc.AssistantWorkspacesSummary(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeByID := map[string]string{}
+			for _, it := range sumBefore.Assistants {
+				beforeByID[it.AgentID] = it.FolderName
+			}
+			if beforeByID[agentA] != prefix || beforeByID[agentB] == prefix {
+				t.Fatalf("unexpected initial preview folders: A=%q B=%q", beforeByID[agentA], beforeByID[agentB])
+			}
+
+			// Officially register B FIRST!
+			if mode == "resolve_new_context" {
+				dirB, err := svc.ResolveOrCreateAssistantWorkspaceForNewContext(agentB)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if filepath.Base(dirB) != beforeByID[agentB] {
+					t.Fatalf("ResolveOrCreate swapped B folder: got %q want %q", filepath.Base(dirB), beforeByID[agentB])
+				}
+			} else {
+				if _, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+					AgentID:     agentB,
+					EnsureAgent: true,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			sumAfter, err := svc.AssistantWorkspacesSummary(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, it := range sumAfter.Assistants {
+				if it.FolderName != beforeByID[it.AgentID] {
+					t.Fatalf("%s swapped folder for %q: before=%q after=%q", mode, it.AgentID, beforeByID[it.AgentID], it.FolderName)
+				}
+			}
+		})
+	}
+}

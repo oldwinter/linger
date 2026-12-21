@@ -33,6 +33,12 @@ const POSIX_BLOCKED_SYSTEM_ROOTS = [
   "/Applications",
   "/var/db",
   "/private/var/db",
+  "/var/lib",
+  "/private/var/lib",
+  "/var/log",
+  "/private/var/log",
+  "/var/run",
+  "/private/var/run",
   "/var/root",
   "/private/var/root",
 ] as const;
@@ -569,6 +575,7 @@ export class WorkspaceGrantsModule implements Module {
       const cfg = ctx.config.get();
       const current = cfg.workspaceGrants;
       const removedIds: string[] = [];
+      const downgradedIds: string[] = [];
       const remaining: WorkspaceGrant[] = [];
       for (const grant of current) {
         if (
@@ -579,20 +586,41 @@ export class WorkspaceGrantsModule implements Module {
             process.platform,
           )
         ) {
+          if (grant.userAccess === "read_only") {
+            // Preserve the user's explicit read-only grant while revoking the
+            // assistant-managed read_write elevation (P1-08).
+            remaining.push({
+              grantId: grant.grantId,
+              path: grant.path,
+              label: grant.label,
+              access: "read_only",
+              createdAt: grant.createdAt,
+            });
+            downgradedIds.push(grant.grantId);
+            continue;
+          }
           removedIds.push(grant.grantId);
           continue;
         }
         remaining.push(grant);
       }
-      if (removedIds.length > 0) {
+      if (removedIds.length > 0 || downgradedIds.length > 0) {
         ctx.config.update({ workspaceGrants: remaining });
         ctx.bus.emit("grants.changed");
-        ctx.log.info("workspace_grant.auto_reconciled_orphans", {
-          count: removedIds.length,
-          grant_ids: removedIds,
-        });
+        if (removedIds.length > 0) {
+          ctx.log.info("workspace_grant.auto_reconciled_orphans", {
+            count: removedIds.length,
+            grant_ids: removedIds,
+          });
+        }
+        if (downgradedIds.length > 0) {
+          ctx.log.info("workspace_grant.downgraded_to_user_read_only", {
+            count: downgradedIds.length,
+            grant_ids: downgradedIds,
+          });
+        }
       }
-      return removedIds;
+      return [...removedIds, ...downgradedIds];
     });
     this.#mutationChain = run.catch(() => undefined);
     return run;
@@ -620,6 +648,25 @@ export class WorkspaceGrantsModule implements Module {
         )
       ) {
         return false;
+      }
+      if (target.userAccess === "read_only") {
+        const updated = current.map((g) =>
+          g.grantId === grantId
+            ? {
+                grantId: g.grantId,
+                path: g.path,
+                label: g.label,
+                access: "read_only" as const,
+                createdAt: g.createdAt,
+              }
+            : g,
+        );
+        ctx.config.update({ workspaceGrants: updated });
+        ctx.bus.emit("grants.changed");
+        ctx.log.info("workspace_grant.downgraded_to_user_read_only", {
+          grant_id: grantId,
+        });
+        return true;
       }
       const remaining = current.filter((g) => g.grantId !== grantId);
       ctx.config.update({ workspaceGrants: remaining });
@@ -699,13 +746,41 @@ export class WorkspaceGrantsModule implements Module {
         throw new WorkspaceGrantReadOnlyConflictError(resolved);
       }
       // When a user manually adds/picks a folder (`managedBy === undefined`)
-      // that currently exists only as an auto-managed assistant grant, promote
-      // it to user-owned so assistant workspace resets or startup
-      // reconciliation can never revoke the user's explicit grant (P1-10).
+      // that currently exists only as an auto-managed assistant grant:
+      // - If the user requests `read_write` (or the existing grant is already
+      //   `read_only`), promote it to user-owned (strip `managedBy`/`userAccess`).
+      // - If the user requests `read_only` on an auto `read_write` grant (e.g.
+      //   onboarding read-only folder selection), record `userAccess: "read_only"`
+      //   without permanently escalating to manual `read_write`; once no assistant
+      //   references it, revocation/reconciliation downgrades it to manual
+      //   `read_only` (P1-08).
       if (
         !options?.managedBy &&
         existing.managedBy === "assistant_workspaces"
       ) {
+        if (
+          requestedAccess === "read_only" &&
+          existing.access === "read_write"
+        ) {
+          if (existing.userAccess === "read_only") {
+            this.#defaultFailure = undefined;
+            return existing;
+          }
+          const withUserIntent: WorkspaceGrant = {
+            ...existing,
+            userAccess: "read_only",
+          };
+          const updated = this.list().map((g) =>
+            g.grantId === existing.grantId ? withUserIntent : g,
+          );
+          ctx.config.update({ workspaceGrants: updated });
+          this.#defaultFailure = undefined;
+          ctx.bus.emit("grants.changed");
+          ctx.log.info("workspace_grant.recorded_user_read_only", {
+            grant_id: existing.grantId,
+          });
+          return withUserIntent;
+        }
         const promoted: WorkspaceGrant = {
           grantId: existing.grantId,
           path: existing.path,

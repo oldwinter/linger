@@ -755,10 +755,18 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 	// If an already-bound visible workspace was externally deleted alongside the
 	// internal workspace, restore and verify it WITHOUT holding s.mu (no lock
 	// re-entry or blocking disk I/O under s.mu) before apply re-acquires s.mu
-	// and creates playground/ and shared task links.
+	// and creates playground/ and shared task links. Likewise, resolve a brand-new
+	// visible workspace outside s.mu so resolvers that inspect AgentContextSnapshots
+	// never deadlock against s.mu.
 	var visibleRestoreErr error
-	if err == nil && retainedVisibleWorkspace != "" {
-		visibleRestoreErr = restoreBoundVisibleDir(retainedVisibleWorkspace, visibleValidator)
+	var resolvedVisible string
+	var visibleResolveErr error
+	if err == nil {
+		if retainedVisibleWorkspace != "" {
+			visibleRestoreErr = restoreBoundVisibleDir(retainedVisibleWorkspace, visibleValidator)
+		} else if needsVisibleBinding {
+			resolvedVisible, visibleResolveErr = visibleResolver(view.AgentID)
+		}
 	}
 	relockStartedAt := time.Now()
 	s.mu.Lock()
@@ -771,6 +779,9 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 	}
 	if visibleRestoreErr != nil {
 		return ViewRecord{}, visibleRestoreErr
+	}
+	if visibleResolveErr != nil {
+		return ViewRecord{}, fmt.Errorf("resolve assistant visible workspace: %w", visibleResolveErr)
 	}
 	admitStartedAt = time.Now()
 	var sharedTasks []string
@@ -816,10 +827,6 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 	}
 	visibleWorkspacePath := retainedVisibleWorkspace
 	if needsVisibleBinding {
-		resolvedVisible, resolveErr := visibleResolver(view.AgentID)
-		if resolveErr != nil {
-			return ViewRecord{}, fmt.Errorf("resolve assistant visible workspace: %w", resolveErr)
-		}
 		visibleWorkspacePath = strings.TrimSpace(resolvedVisible)
 	}
 	effectivePlaygroundRoot := effectiveWorkspacePath(workspacePath, visibleWorkspacePath)

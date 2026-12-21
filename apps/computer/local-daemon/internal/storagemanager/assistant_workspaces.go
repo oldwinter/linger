@@ -3,6 +3,7 @@
 package storagemanager
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -107,6 +108,7 @@ type AssistantWorkspaceItem struct {
 	AgentID          string                       `json:"agent_id"`
 	DisplayName      string                       `json:"display_name,omitempty"`
 	FolderName       string                       `json:"folder_name"`
+	Registered       bool                         `json:"registered"`
 	EffectivePath    string                       `json:"effective_path"`
 	IsCustomOverride bool                         `json:"is_custom_override"`
 	CustomPath       string                       `json:"custom_path,omitempty"`
@@ -134,14 +136,15 @@ type AssistantWorkspacesSummary struct {
 // Resetting to defaults uses explicit boolean flags (reset_default_root /
 // clear_custom_path) rather than ambiguous empty strings.
 type AssistantWorkspaceConfigUpdateRequest struct {
-	ExpectedRevision *int64  `json:"expected_revision,omitempty"`
-	SetDefaultRoot   *string `json:"set_default_root,omitempty"`
-	ResetDefaultRoot bool    `json:"reset_default_root,omitempty"`
-	AgentID          string  `json:"agent_id,omitempty"`
-	DisplayName      string  `json:"display_name,omitempty"`
-	SetCustomPath    *string `json:"set_custom_path,omitempty"`
-	ClearCustomPath  bool    `json:"clear_custom_path,omitempty"`
-	EnsureAgent      bool    `json:"ensure_agent,omitempty"`
+	ExpectedRevision    *int64  `json:"expected_revision,omitempty"`
+	SetDefaultRoot      *string `json:"set_default_root,omitempty"`
+	ResetDefaultRoot    bool    `json:"reset_default_root,omitempty"`
+	AgentID             string  `json:"agent_id,omitempty"`
+	DisplayName         string  `json:"display_name,omitempty"`
+	PreferredFolderName string  `json:"preferred_folder_name,omitempty"`
+	SetCustomPath       *string `json:"set_custom_path,omitempty"`
+	ClearCustomPath     bool    `json:"clear_custom_path,omitempty"`
+	EnsureAgent         bool    `json:"ensure_agent,omitempty"`
 }
 
 // AssistantWorkspaceMigrateRequest is accepted by POST /v1/storage/assistant-workspaces/migrate.
@@ -992,9 +995,32 @@ func (s *Service) withAssistantStateLock(fn func() error) error {
 	return fn()
 }
 
+// decodeStrictJSONObject rejects empty, whitespace-only, JSON null, non-object,
+// and trailing-token payloads so corrupted 0-byte or null transaction/state/
+// config files are never misclassified as absent or empty defaults.
+func decodeStrictJSONObject(raw []byte, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return errors.New("JSON file is empty")
+	}
+	if trimmed[0] != '{' {
+		return errors.New("JSON payload must be an object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return nil
+}
+
 // readAssistantConfigTupleFromDisk strictly distinguishes file absence
-// (exists=false, err=nil) from I/O read errors and JSON decode errors
-// (err!=nil), so recovery NEVER discards a commit journal on a transient error.
+// (exists=false, err=nil) from I/O read errors, empty/null files, and JSON
+// decode errors (err!=nil), so recovery NEVER discards a commit journal on a
+// transient or corruption error.
 func (s *Service) readAssistantConfigTupleFromDisk(configPath string) (defaultRoot string, overrides map[string]computerconfig.AssistantWorkspaceOverride, exists bool, err error) {
 	trimmed := strings.TrimSpace(configPath)
 	if trimmed == "" {
@@ -1005,21 +1031,18 @@ func (s *Service) readAssistantConfigTupleFromDisk(configPath string) (defaultRo
 			return "", nil, false, fmt.Errorf("read assistant workspaces config: %w", hookErr)
 		}
 	}
-	raw, readErr := privatefs.ReadFile(trimmed, maxAssistantStateBytes)
+	raw, readErr := privatefs.ReadFile(trimmed, computerconfig.MaxConfigBytes)
 	if readErr != nil {
 		if errors.Is(readErr, fs.ErrNotExist) {
 			return "", nil, false, nil
 		}
 		return "", nil, false, fmt.Errorf("read assistant workspaces config: %w", readErr)
 	}
-	if strings.TrimSpace(string(raw)) == "" {
-		return "", nil, true, errors.New("assistant workspaces config file is empty")
-	}
 	var decoded struct {
 		DefaultAssistantWorkspaceRoot string                                               `json:"default_assistant_workspace_root"`
 		AssistantWorkspaceOverrides   map[string]computerconfig.AssistantWorkspaceOverride `json:"assistant_workspace_overrides"`
 	}
-	if unmarshalErr := json.Unmarshal(raw, &decoded); unmarshalErr != nil {
+	if unmarshalErr := decodeStrictJSONObject(raw, &decoded); unmarshalErr != nil {
 		return "", nil, true, fmt.Errorf("decode assistant workspaces config: %w", unmarshalErr)
 	}
 	out := make(map[string]computerconfig.AssistantWorkspaceOverride, len(decoded.AssistantWorkspaceOverrides))
@@ -1168,24 +1191,26 @@ func (s *Service) recoverPendingCommitLocked(cleanStateDir string) error {
 		}
 		return fmt.Errorf("read assistant workspaces commit journal: %w", err)
 	}
-	if len(raw) == 0 {
-		_ = os.Remove(journalPath)
-		return nil
-	}
 	var journal assistantWorkspaceCommitJournal
-	if err := json.Unmarshal(raw, &journal); err != nil {
+	if err := decodeStrictJSONObject(raw, &journal); err != nil {
 		return fmt.Errorf("decode assistant workspaces commit journal: %w", err)
+	}
+	if journal.Version != 1 || journal.NextState.Version != 1 || journal.NextState.Revision <= 0 || strings.TrimSpace(journal.NextConfigDigest) == "" {
+		return errors.New("decode assistant workspaces commit journal: missing required transaction fields")
 	}
 
 	stateFile := filepath.Join(cleanStateDir, assistantWorkspacesStateFile)
 	stateExists := false
 	var currentState persistedAssistantWorkspaces
-	if stateRaw, stateErr := privatefs.ReadFile(stateFile, maxAssistantStateBytes); stateErr == nil && len(stateRaw) > 0 {
-		if unmarshalErr := json.Unmarshal(stateRaw, &currentState); unmarshalErr != nil {
+	if stateRaw, stateErr := privatefs.ReadFile(stateFile, maxAssistantStateBytes); stateErr == nil {
+		if unmarshalErr := decodeStrictJSONObject(stateRaw, &currentState); unmarshalErr != nil {
 			return fmt.Errorf("decode assistant workspaces state during recovery: %w", unmarshalErr)
 		}
+		if currentState.Version != 1 || currentState.Revision < 0 {
+			return errors.New("decode assistant workspaces state during recovery: invalid version or revision")
+		}
 		stateExists = true
-	} else if stateErr != nil && !errors.Is(stateErr, fs.ErrNotExist) {
+	} else if !errors.Is(stateErr, fs.ErrNotExist) {
 		return stateErr
 	}
 
@@ -1207,9 +1232,11 @@ func (s *Service) recoverPendingCommitLocked(cleanStateDir string) error {
 	}
 
 	if stateExists && currentState.Revision >= journal.NextState.Revision {
-		// Authoritative stateFile already committed NextState; finish mirror if
-		// it was still at its pre-write digest (leave untouched if user edited offline).
-		if configPath != "" && (!cfgExists || cfgDigest == rollbackDigest || cfgDigest == journal.PrevConfigDigest) && cfgDigest != journal.NextConfigDigest {
+		// Authoritative stateFile already committed NextState; finish mirror
+		// ONLY when disk still matches rollbackDigest (the real pre-write
+		// mirror snapshot when recorded, or PrevConfigDigest for legacy
+		// journals), never overwriting a newer offline user edit/revert.
+		if configPath != "" && (!cfgExists || cfgDigest == rollbackDigest) && cfgDigest != journal.NextConfigDigest {
 			if err := computerconfig.UpdateAssistantWorkspaces(configPath, journal.NextState.DefaultRoot, overridesFromState(journal.NextState)); err != nil {
 				return fmt.Errorf("complete pending assistant workspaces mirror commit: %w", err)
 			}
@@ -1253,10 +1280,13 @@ func (s *Service) loadAssistantStateFromDiskLocked() (persistedAssistantWorkspac
 	stateFile := filepath.Join(cleanStateDir, assistantWorkspacesStateFile)
 	stateFileExists := false
 	raw, readErr := privatefs.ReadFile(stateFile, maxAssistantStateBytes)
-	if readErr == nil && len(raw) > 0 {
+	if readErr == nil {
 		var decoded persistedAssistantWorkspaces
-		if unmarshalErr := json.Unmarshal(raw, &decoded); unmarshalErr != nil {
+		if unmarshalErr := decodeStrictJSONObject(raw, &decoded); unmarshalErr != nil {
 			return state, fmt.Errorf("decode assistant workspaces state: %w", unmarshalErr)
+		}
+		if decoded.Version != 1 || decoded.Revision < 0 {
+			return state, errors.New("decode assistant workspaces state: invalid version or revision")
 		}
 		stateFileExists = true
 		state.Version = 1
@@ -1269,7 +1299,7 @@ func (s *Service) loadAssistantStateFromDiskLocked() (persistedAssistantWorkspac
 			}
 			state.Assistants[agentID] = entry
 		}
-	} else if readErr != nil && !errors.Is(readErr, fs.ErrNotExist) {
+	} else if !errors.Is(readErr, fs.ErrNotExist) {
 		return state, readErr
 	}
 
@@ -1639,6 +1669,14 @@ func allocateFolderNameWithRootLocked(
 	builtInDefaultRoot string,
 	agentID, displayName string,
 ) (folderName string, changed bool) {
+	return allocateFolderNameWithPreferredLocked(state, builtInDefaultRoot, agentID, displayName, "")
+}
+
+func allocateFolderNameWithPreferredLocked(
+	state *persistedAssistantWorkspaces,
+	builtInDefaultRoot string,
+	agentID, displayName, preferredFolderName string,
+) (folderName string, changed bool) {
 	if state.Assistants == nil {
 		state.Assistants = make(map[string]persistedAssistantEntry)
 	}
@@ -1678,6 +1716,14 @@ func allocateFolderNameWithRootLocked(
 			state.Assistants[agentID] = entry
 		}
 		return entry.FolderName, changed
+	}
+	if pref := strings.TrimSpace(preferredFolderName); pref != "" &&
+		isSinglePathSegment(pref) &&
+		SanitizeAssistantFolderName(pref) == pref &&
+		!claimedByOther(pref) {
+		entry.FolderName = pref
+		state.Assistants[agentID] = entry
+		return pref, true
 	}
 	baseSource := displayName
 	if strings.TrimSpace(baseSource) == "" {
@@ -1755,6 +1801,48 @@ func resolveEffectivePathForAssistant(
 	return filepath.Join(effectiveRoot, folderName), false, ""
 }
 
+// knownContextAgentIDs collects valid assistant IDs from context snapshots
+// and active operations OUTSIDE s.withAssistantStateLock to prevent lock
+// re-entry while keeping first-time registration order aligned with
+// AssistantWorkspacesSummary.
+func (s *Service) knownContextAgentIDs(ctx context.Context, extraIDs ...string) []string {
+	idSet := make(map[string]struct{}, len(extraIDs))
+	for _, id := range extraIDs {
+		if computerconfig.IsValidOpaqueAssistantID(id) {
+			idSet[id] = struct{}{}
+		}
+	}
+	if s.deps.AgentContexts != nil {
+		if snaps, err := s.deps.AgentContexts(ctx); err == nil {
+			for _, snap := range snaps {
+				if computerconfig.IsValidOpaqueAssistantID(snap.AgentID) {
+					idSet[snap.AgentID] = struct{}{}
+				}
+			}
+		}
+	}
+	ops, residents, _ := s.activeSnapshot()
+	for _, op := range ops {
+		if id := strings.TrimSpace(op.AgentID); computerconfig.IsValidOpaqueAssistantID(id) {
+			idSet[id] = struct{}{}
+		}
+	}
+	for _, res := range residents {
+		if res.Parked {
+			continue
+		}
+		if id := strings.TrimSpace(res.AgentID); computerconfig.IsValidOpaqueAssistantID(id) {
+			idSet[id] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(idSet))
+	for id := range idSet {
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out
+}
+
 // ResolveOrCreateAssistantWorkspaceForNewContext resolves and safely creates
 // the visible workspace directory for a newly created execution context of
 // agentID. Existing contexts keep their previously bound path and never call
@@ -1763,6 +1851,7 @@ func (s *Service) ResolveOrCreateAssistantWorkspaceForNewContext(agentID string)
 	if !computerconfig.IsValidOpaqueAssistantID(agentID) {
 		return "", fmt.Errorf("%w: %q", ErrInvalidAgentID, agentID)
 	}
+	knownIDs := s.knownContextAgentIDs(context.Background(), agentID)
 	var created string
 	err := s.withAssistantStateLock(func() error {
 		state, loadErr := s.loadAssistantStateFromDiskLocked()
@@ -1771,7 +1860,21 @@ func (s *Service) ResolveOrCreateAssistantWorkspaceForNewContext(agentID string)
 		}
 		prev := clonePersistedAssistantWorkspaces(state)
 		builtIn := s.builtInDefaultAssistantRoot()
-		folderName, changed := allocateFolderNameWithRootLocked(&state, builtIn, agentID, "")
+		var folderName string
+		var changed bool
+		existing := state.Assistants[agentID]
+		if strings.TrimSpace(existing.FolderName) == "" {
+			preview := previewAllAgentFolders(state, builtIn, knownIDs)
+			folderName = preview.Assistants[agentID].FolderName
+			existing.FolderName = folderName
+			if state.Assistants == nil {
+				state.Assistants = make(map[string]persistedAssistantEntry)
+			}
+			state.Assistants[agentID] = existing
+			changed = true
+		} else {
+			folderName, changed = allocateFolderNameWithRootLocked(&state, builtIn, agentID, "")
+		}
 		effectivePath, _, _ := resolveEffectivePathForAssistant(state, builtIn, agentID, folderName)
 		valOpts := s.workspaceValidationOptions()
 		dir, mkErr := ensureRealDirectorySafe(effectivePath, valOpts)
@@ -1947,10 +2050,14 @@ func (s *Service) AssistantWorkspacesSummary(ctx context.Context) (AssistantWork
 			isAgentActive = true
 		}
 
+		persistedEntry, hasPersisted := state.Assistants[agentID]
+		isRegistered := hasPersisted && (strings.TrimSpace(persistedEntry.FolderName) != "" || strings.TrimSpace(persistedEntry.CustomPath) != "")
+
 		items = append(items, AssistantWorkspaceItem{
 			AgentID:          agentID,
 			DisplayName:      entry.DisplayName,
 			FolderName:       folderName,
+			Registered:       isRegistered,
 			EffectivePath:    effectivePath,
 			IsCustomOverride: isCustomOverride,
 			CustomPath:       customPath,
@@ -2014,6 +2121,13 @@ func (s *Service) UpdateAssistantWorkspaceConfig(
 
 	valOpts := s.workspaceValidationOptions()
 	builtInDefault := s.builtInDefaultAssistantRoot()
+	var knownIDs []string
+	if req.AgentID != "" &&
+		(req.SetCustomPath != nil || req.ClearCustomPath || req.EnsureAgent) &&
+		strings.TrimSpace(req.DisplayName) == "" &&
+		strings.TrimSpace(req.PreferredFolderName) == "" {
+		knownIDs = s.knownContextAgentIDs(ctx, req.AgentID)
+	}
 
 	var committedState persistedAssistantWorkspaces
 	err := s.withAssistantStateLock(func() error {
@@ -2046,7 +2160,22 @@ func (s *Service) UpdateAssistantWorkspaceConfig(
 		}
 
 		if req.AgentID != "" && (req.SetCustomPath != nil || req.ClearCustomPath || req.EnsureAgent) {
-			folderName, _ := allocateFolderNameWithRootLocked(&state, builtInDefault, req.AgentID, req.DisplayName)
+			var folderName string
+			existing := state.Assistants[req.AgentID]
+			if strings.TrimSpace(existing.FolderName) == "" &&
+				strings.TrimSpace(req.DisplayName) == "" &&
+				strings.TrimSpace(req.PreferredFolderName) == "" &&
+				len(knownIDs) > 0 {
+				preview := previewAllAgentFolders(state, builtInDefault, knownIDs)
+				folderName = preview.Assistants[req.AgentID].FolderName
+				existing.FolderName = folderName
+				if state.Assistants == nil {
+					state.Assistants = make(map[string]persistedAssistantEntry)
+				}
+				state.Assistants[req.AgentID] = existing
+			} else {
+				folderName, _ = allocateFolderNameWithPreferredLocked(&state, builtInDefault, req.AgentID, req.DisplayName, req.PreferredFolderName)
+			}
 			entry := state.Assistants[req.AgentID]
 			if req.ClearCustomPath {
 				entry.CustomPath = ""
@@ -2118,6 +2247,7 @@ func (s *Service) buildFallbackSummaryFromState(state persistedAssistantWorkspac
 			AgentID:          agentID,
 			DisplayName:      entry.DisplayName,
 			FolderName:       folderName,
+			Registered:       strings.TrimSpace(entry.FolderName) != "" || strings.TrimSpace(entry.CustomPath) != "",
 			EffectivePath:    effectivePath,
 			IsCustomOverride: isCustomOverride,
 			CustomPath:       customPath,
@@ -2411,20 +2541,22 @@ func (s *Service) MigrateAssistantLegacyOutputs(
 	}
 
 	// Pre-scan all legacy playgrounds while surfacing ALL source open/read
-	// errors, cancellations, and scan truncations. Abort BEFORE creating any
-	// Migrated-* directory or copying files on cancellation or limit truncation.
+	// errors, cancellations, file/depth truncations, and cumulative byte
+	// budget overruns. Abort BEFORE creating any Migrated-* directory or
+	// copying files on cancellation or limit truncation.
 	maxFiles := s.deps.MaxMigrationFiles
 	if maxFiles <= 0 {
 		maxFiles = maxMigrationFiles
 	}
 	budget := newScanBudget(maxFiles)
+	preScanByteBudget := &migrationByteBudget{remaining: s.deps.MaxMigrationBytes}
 	hasAnyFile := false
 	for _, ctxDirName := range contextNames {
 		if ctx.Err() != nil {
 			appendMigrationError(&res, MigrationErrCancelled)
 			break
 		}
-		foundFiles, inspectErrCodes := inspectMigratablePlayground(ctx, cvRoot, ctxDirName, budget)
+		foundFiles, inspectErrCodes := inspectMigratablePlayground(ctx, cvRoot, ctxDirName, budget, preScanByteBudget)
 		for _, code := range inspectErrCodes {
 			appendMigrationError(&res, code)
 		}
@@ -2435,7 +2567,7 @@ func (s *Service) MigrateAssistantLegacyOutputs(
 			appendMigrationError(&res, MigrationErrCancelled)
 			break
 		}
-		if budget.truncated {
+		if budget.truncated || preScanByteBudget.exceeded {
 			appendMigrationError(&res, MigrationErrLimitExceeded)
 			break
 		}
@@ -2445,7 +2577,7 @@ func (s *Service) MigrateAssistantLegacyOutputs(
 		res.Status = MigrationStatusFailed
 		return res, nil
 	}
-	if budget.truncated || slices.Contains(res.ErrorCodes, MigrationErrLimitExceeded) {
+	if budget.truncated || preScanByteBudget.exceeded || slices.Contains(res.ErrorCodes, MigrationErrLimitExceeded) {
 		appendMigrationError(&res, MigrationErrLimitExceeded)
 		res.Status = MigrationStatusFailed
 		return res, nil
@@ -2675,7 +2807,7 @@ func scanAgentLegacyPlaygrounds(
 		if !pgExists || pgRoot == nil {
 			continue
 		}
-		sub := scanMigratablePlaygroundTree(ctx, pgRoot, 0, budget)
+		sub := scanMigratablePlaygroundTree(ctx, pgRoot, 0, budget, nil)
 		_ = pgRoot.Close()
 		info.Bytes += sub.Bytes
 		info.FileCount += sub.EntryCount
@@ -2695,13 +2827,17 @@ func scanAgentLegacyPlaygrounds(
 	return info, newestModMs, locked
 }
 
-func scanMigratablePlaygroundTree(ctx context.Context, dirRoot *os.Root, depth int, budget *scanBudget) treeScanResult {
+func scanMigratablePlaygroundTree(ctx context.Context, dirRoot *os.Root, depth int, budget *scanBudget, byteBudget *migrationByteBudget) treeScanResult {
 	var res treeScanResult
 	res.Exists = true
 	if ctx.Err() != nil {
 		budget.markTruncated()
 		res.Truncated = true
 		res.Cancelled = true
+		return res
+	}
+	if byteBudget != nil && byteBudget.exceeded {
+		res.Truncated = true
 		return res
 	}
 	if depth > maxMigrationDepth {
@@ -2712,6 +2848,10 @@ func scanMigratablePlaygroundTree(ctx context.Context, dirRoot *os.Root, depth i
 	trunc, readErr := readRootDirBatched(ctx, dirRoot, budget, func(entry os.DirEntry) bool {
 		if ctx.Err() != nil {
 			res.Cancelled = true
+			res.Truncated = true
+			return false
+		}
+		if byteBudget != nil && byteBudget.exceeded {
 			res.Truncated = true
 			return false
 		}
@@ -2746,7 +2886,7 @@ func scanMigratablePlaygroundTree(ctx context.Context, dirRoot *os.Root, depth i
 				}
 				return true
 			}
-			sub := scanMigratablePlaygroundTree(ctx, subRoot, depth+1, budget)
+			sub := scanMigratablePlaygroundTree(ctx, subRoot, depth+1, budget, byteBudget)
 			_ = subRoot.Close()
 			res.Bytes += sub.Bytes
 			res.EntryCount += sub.EntryCount
@@ -2762,9 +2902,13 @@ func scanMigratablePlaygroundTree(ctx context.Context, dirRoot *os.Root, depth i
 			if sub.ModTime.After(res.ModTime) {
 				res.ModTime = sub.ModTime
 			}
-			return !budget.truncated && ctx.Err() == nil
+			return !budget.truncated && !(byteBudget != nil && byteBudget.exceeded) && ctx.Err() == nil
 		}
 		if childInfo.Mode().IsRegular() {
+			if byteBudget != nil && !byteBudget.consume(childInfo.Size()) {
+				res.Truncated = true
+				return false
+			}
 			res.Bytes += childInfo.Size()
 			res.EntryCount++
 		}
@@ -2782,7 +2926,7 @@ func scanMigratablePlaygroundTree(ctx context.Context, dirRoot *os.Root, depth i
 	return res
 }
 
-func inspectMigratablePlayground(ctx context.Context, cvRoot *os.Root, ctxDirName string, budget *scanBudget) (hasFiles bool, errCodes []string) {
+func inspectMigratablePlayground(ctx context.Context, cvRoot *os.Root, ctxDirName string, budget *scanBudget, byteBudget *migrationByteBudget) (hasFiles bool, errCodes []string) {
 	if ctx.Err() != nil {
 		return false, []string{MigrationErrCancelled}
 	}
@@ -2798,10 +2942,10 @@ func inspectMigratablePlayground(ctx context.Context, cvRoot *os.Root, ctxDirNam
 		return false, nil
 	}
 	defer func() { _ = pgRoot.Close() }()
-	scan := scanMigratablePlaygroundTree(ctx, pgRoot, 0, budget)
+	scan := scanMigratablePlaygroundTree(ctx, pgRoot, 0, budget, byteBudget)
 	if ctx.Err() != nil || scan.Cancelled {
 		errCodes = append(errCodes, MigrationErrCancelled)
-	} else if scan.Truncated || budget.truncated {
+	} else if scan.Truncated || budget.truncated || (byteBudget != nil && byteBudget.exceeded) {
 		errCodes = append(errCodes, MigrationErrLimitExceeded)
 	}
 	if scan.Incomplete {

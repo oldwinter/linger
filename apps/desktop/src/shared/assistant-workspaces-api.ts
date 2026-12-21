@@ -43,6 +43,7 @@ export interface DesktopAssistantWorkspaceItem {
   readonly agentId: string;
   readonly displayName?: string;
   readonly folderName: string;
+  readonly registered?: boolean;
   readonly effectivePath: string;
   readonly isCustomOverride: boolean;
   readonly customPath?: string;
@@ -92,6 +93,7 @@ export interface DesktopAssistantWorkspaceActionResult {
     | "UNSAFE_PATH"
     | "READ_ONLY_GRANT"
     | "CONFIG_CONFLICT"
+    | "PENDING_QUEUE_FULL"
     | "DAEMON_OFFLINE"
     | "OUTCOME_UNKNOWN"
     | "FAILED";
@@ -113,6 +115,7 @@ export interface DesktopAssistantWorkspaceOpenFolderResult {
     | "INVALID_AGENT_ID"
     | "NOT_FOUND"
     | "SYMLINK_BLOCKED"
+    | "PENDING_QUEUE_FULL"
     | "UNSAFE_PATH"
     | "OPEN_FAILED";
   readonly path?: string;

@@ -277,6 +277,7 @@
     "assistantErrSymlinkBlocked": "出于安全保护，不支持选择或打开快捷方式或链接文件夹。",
     "assistantErrInvalidAgent": "助手信息无效或已过期，请刷新后重试。",
     "assistantErrConfigConflict": "文件夹设置刚刚被修改，请刷新后重试。",
+    "assistantErrPendingQueueFull": "待同步的文件夹更改过多，请先恢复连接并刷新后再继续修改。",
     "assistantErrDaemonOffline": "本机助手服务当前未连接，请恢复连接后重试。",
     "assistantErrOutcomeUnknown": "未能确认本次操作结果，请刷新查看最新状态。",
     "assistantErrMigrationLimit": "已达到单次迁移体积上限，剩余文件仍安全保留在旧文件位置中。",

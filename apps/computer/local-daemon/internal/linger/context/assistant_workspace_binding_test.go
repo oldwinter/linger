@@ -660,3 +660,71 @@ func TestAssistantVisibleWorkspaceRebuildsWhenInternalAndVisibleDirsBothDeleted(
 		t.Fatalf("expected alter_ego task link restored after rebuild at %s: %v", ownLink, err)
 	}
 }
+
+func TestViewStoreEnsureVisibleResolverCallsAgentContextSnapshotsWithoutDeadlock(t *testing.T) {
+	root := t.TempDir()
+	store, err := OpenViewStore(filepath.Join(root, "context-views.sqlite"), filepath.Join(root, "context-views"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+
+	visibleDir := filepath.Join(root, "visible", "NoDeadlockAgent")
+	if err := os.MkdirAll(visibleDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	var snapshotCalls int
+	store.SetAssistantWorkspaceResolver(func(agentID string) (string, error) {
+		snaps, snapErr := store.AgentContextSnapshots(context.Background())
+		if snapErr != nil {
+			return "", snapErr
+		}
+		snapshotCalls++
+		_ = snaps
+		return visibleDir, nil
+	})
+
+	keyBytes, _ := json.Marshal([]string{"meta", "agent-nodeadlock", "room", "room-1"})
+	ctxKey := string(keyBytes)
+	manifestDoc := map[string]any{
+		"version":               1,
+		"execution_context_key": ctxKey,
+		"runtime_instance_id":   "inst-1",
+		"mappings": []map[string]any{
+			{"kind": "playground", "target_path": "playground", "access": "read_write", "files": []any{}},
+		},
+		"skills": []any{},
+	}
+	raw, _ := json.Marshal(manifestDoc)
+	sum := sha256.Sum256(raw)
+	digest := hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/views/"+digest {
+			_, _ = w.Write(raw)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	rec, err := store.Ensure(context.Background(), ViewRequest{
+		TenantID:            "ten-1",
+		RunnerID:            "runner-1",
+		AgentID:             "agent-nodeadlock",
+		WorkspaceGrantID:    "grant-1",
+		ExecutionContextKey: ctxKey,
+		RuntimeInstanceID:   "inst-1",
+		ViewDigest:          digest,
+	}, ContentSource{ContentURL: srv.URL})
+	if err != nil {
+		t.Fatalf("Ensure deadlocked or failed when resolver queried AgentContextSnapshots: %v", err)
+	}
+	if rec.VisibleWorkspacePath != visibleDir {
+		t.Fatalf("VisibleWorkspacePath=%q want %q", rec.VisibleWorkspacePath, visibleDir)
+	}
+	if snapshotCalls != 1 {
+		t.Fatalf("expected 1 AgentContextSnapshots call inside resolver, got %d", snapshotCalls)
+	}
+}
