@@ -10,3 +10,7 @@ import (
 func isAddrInUseError(err error) bool {
 	return errors.Is(err, syscall.EADDRINUSE)
 }
+
+func isTransientAddrNotAvailError(err error) bool {
+	return errors.Is(err, syscall.EADDRNOTAVAIL)
+}

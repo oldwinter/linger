@@ -6,6 +6,7 @@ package unifiedgateway
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -54,11 +55,15 @@ const (
 	ErrCodeAuthRequiredForLAN = "GATEWAY_LAN_AUTH_REQUIRED"
 	// ErrCodePersistFailed is returned when atomic state persistence fails.
 	ErrCodePersistFailed = "GATEWAY_PERSIST_FAILED"
+	// ErrCodeTransitionCanceled is returned when a concurrent Stop or Close
+	// preempts an in-progress Start or configuration rebind.
+	ErrCodeTransitionCanceled = "GATEWAY_TRANSITION_CANCELED"
 
 	apiKeyRandomBytes    = 32
+	apiKeyEncodedChars   = 43 // base64.RawURLEncoding.EncodedLen(32)
 	maxStateFileBytes    = 256 << 10
 	maxModelExposureKeys = 512
-	maxModelIDBytes      = 128
+	maxModelIDBytes      = 160
 )
 
 var (
@@ -217,17 +222,29 @@ func GenerateAPIKey() (string, error) {
 }
 
 // ValidateAPIKeyFormat enforces that a persisted or rotated key strictly obeys
-// the sk-lx-<32-byte-base64url> format with zero whitespace.
+// canonical sk-lx-<43-char-raw-base64url> encoding with zero whitespace, line
+// breaks, padding, or non-canonical trailing bits.
 func ValidateAPIKeyFormat(key string) error {
-	if key == "" || strings.TrimSpace(key) != key {
-		return errors.New("API key must not be empty or contain surrounding whitespace")
-	}
 	if !strings.HasPrefix(key, KeyPrefix) {
 		return errors.New("API key must use the sk-lx- prefix")
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(key, KeyPrefix))
+	encoded := strings.TrimPrefix(key, KeyPrefix)
+	if len(encoded) != apiKeyEncodedChars {
+		return errors.New("API key must contain exactly 43 raw base64url characters after sk-lx-")
+	}
+	for i := 0; i < len(encoded); i++ {
+		c := encoded[i]
+		isValid := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+		if !isValid {
+			return errors.New("API key contains invalid characters")
+		}
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
 	if err != nil || len(raw) != apiKeyRandomBytes {
 		return errors.New("API key must contain 32 base64url-encoded random bytes")
+	}
+	if base64.RawURLEncoding.EncodeToString(raw) != encoded {
+		return errors.New("API key is not in canonical raw base64url form")
 	}
 	return nil
 }
@@ -348,6 +365,54 @@ func saveSecret(stateDir string, sec Secret) error {
 	}
 	encoded = append(encoded, '\n')
 	return privatefs.WriteFile(secretPath(stateDir), encoded, false)
+}
+
+// verifyDiskSecretMatches performs a read-only fail-closed check of the
+// persisted secret file via privatefs (verifying 0600 permissions, ownership,
+// non-symlink, canonical key format, and exact equality with expectedKey)
+// before permitting any LAN listener bind, rebind, or Airgap restoration.
+func verifyDiskSecretMatches(stateDir, expectedKey string) error {
+	if err := ValidateAPIKeyFormat(expectedKey); err != nil {
+		return &GatewayError{
+			Code:    ErrCodeAuthRequiredForLAN,
+			Message: "LAN sharing requires a valid API key.",
+			Status:  400,
+		}
+	}
+	if strings.TrimSpace(stateDir) == "" {
+		return nil
+	}
+	raw, err := privatefs.ReadFile(secretPath(stateDir), maxStateFileBytes)
+	if err != nil {
+		return &GatewayError{
+			Code:    ErrCodeAuthRequiredForLAN,
+			Message: fmt.Sprintf("Refusing LAN sharing because secret file failed integrity check: %v", err),
+			Status:  400,
+		}
+	}
+	var loaded Secret
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		return &GatewayError{
+			Code:    ErrCodeAuthRequiredForLAN,
+			Message: "Refusing LAN sharing because secret file is unreadable.",
+			Status:  400,
+		}
+	}
+	if err := ValidateAPIKeyFormat(loaded.APIKey); err != nil {
+		return &GatewayError{
+			Code:    ErrCodeAuthRequiredForLAN,
+			Message: "Refusing LAN sharing because persisted API key format is invalid.",
+			Status:  400,
+		}
+	}
+	if subtle.ConstantTimeCompare([]byte(loaded.APIKey), []byte(expectedKey)) != 1 {
+		return &GatewayError{
+			Code:    ErrCodeAuthRequiredForLAN,
+			Message: "Refusing LAN sharing because persisted API key does not match active gateway key.",
+			Status:  400,
+		}
+	}
+	return nil
 }
 
 var virtualInterfacePrefixes = []string{

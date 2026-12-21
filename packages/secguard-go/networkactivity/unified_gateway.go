@@ -4,7 +4,7 @@ import "strings"
 
 const (
 	unifiedGatewayFallbackTarget = "\u2026"
-	maxUnifiedGatewayTargetLen   = 96
+	maxUnifiedGatewayTargetLen   = 160
 )
 
 // RecordUnifiedGatewayEvent records metadata-only inbound/local API gateway

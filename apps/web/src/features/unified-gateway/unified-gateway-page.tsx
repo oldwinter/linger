@@ -21,7 +21,7 @@ import {
   Wifi01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import {
@@ -127,7 +127,10 @@ export function UnifiedGatewayPage() {
 
   const keyVersion = status ? (status.keyRotatedAt ?? status.maskedApiKey) : "";
   const keyVersionRef = useRef(keyVersion);
-  keyVersionRef.current = keyVersion;
+
+  useLayoutEffect(() => {
+    keyVersionRef.current = keyVersion;
+  }, [keyVersion]);
 
   const revealedSecret =
     revealedSecretState && revealedSecretState.version === keyVersion
@@ -165,6 +168,8 @@ export function UnifiedGatewayPage() {
         });
       case "GATEWAY_CLOSED":
         return t(m.errorGatewayClosed);
+      case "GATEWAY_TRANSITION_CANCELED":
+        return t(m.errorTransitionCanceled);
       case "DAEMON_UNAVAILABLE":
         return t(m.errorDaemonUnavailable);
       case "rotate_key_failed":
@@ -234,7 +239,12 @@ export function UnifiedGatewayPage() {
     },
     onSuccess: (res, patch) => {
       const ok = applyStatusResult(res, patch.port);
-      if (ok && patch.port !== undefined) {
+      if (
+        ok &&
+        patch.port !== undefined &&
+        res.ok &&
+        res.data.port === patch.port
+      ) {
         setPortDraft(null);
         setPortValidationError(null);
         showToast({
@@ -267,10 +277,12 @@ export function UnifiedGatewayPage() {
         return { ok: false, code: res.code, message: res.message };
       }
       // Keep the raw rotated API key strictly inside ephemeral component state
-      // so plaintext secrets never enter React Query's MutationCache.
+      // so plaintext secrets never enter React Query's MutationCache, and
+      // cancel/clear any in-flight getSecret spinner so Hide is never locked.
       const nextVersion = res.data.rotatedAt ?? res.data.maskedKey;
       if (mountedRef.current) {
         secretReqSeqRef.current += 1;
+        setLoadingSecret(false);
         setRevealedSecretState({
           version: nextVersion,
           value: res.data.apiKey,
@@ -388,6 +400,16 @@ export function UnifiedGatewayPage() {
         setLoadingSecret(false);
       }
     }
+  }
+
+  function handleToggleAdvanced() {
+    const nextOpen = !advancedOpen;
+    if (!nextOpen) {
+      secretReqSeqRef.current += 1;
+      setRevealedSecretState(null);
+      setLoadingSecret(false);
+    }
+    setAdvancedOpen(nextOpen);
   }
 
   function handleSavePort() {
@@ -836,7 +858,7 @@ export function UnifiedGatewayPage() {
                   <p className="text-xs font-medium text-muted-foreground">
                     {t(m.lanUrlsLabel)}
                   </p>
-                  {status.lanBaseUrls.length > 0 ? (
+                  {status.lanEffective && status.lanBaseUrls.length > 0 ? (
                     <div className="space-y-1">
                       {status.lanBaseUrls.map((url) => {
                         const isCopied = copiedId === `lan-${url}`;
@@ -870,8 +892,15 @@ export function UnifiedGatewayPage() {
                       })}
                     </div>
                   ) : (
-                    <p className="text-xs text-muted-foreground">
-                      {t(m.lanNoInterfaceFound)}
+                    <p
+                      className="text-xs text-muted-foreground"
+                      data-testid="unified-gateway-lan-unbound-notice"
+                    >
+                      {t(
+                        status.running
+                          ? m.lanNoInterfaceFound
+                          : m.lanWaitingGatewayStart,
+                      )}
                     </p>
                   )}
                 </div>
@@ -895,7 +924,7 @@ export function UnifiedGatewayPage() {
               aria-expanded={advancedOpen}
               className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               data-testid="unified-gateway-advanced-toggle"
-              onClick={() => setAdvancedOpen((prev) => !prev)}
+              onClick={handleToggleAdvanced}
               type="button"
             >
               <div className="min-w-0">
@@ -989,7 +1018,10 @@ export function UnifiedGatewayPage() {
                         )}
                         data-testid="unified-gateway-api-key-reveal"
                         data-voice-close=""
-                        disabled={!status.hasApiKey || loadingSecret}
+                        disabled={
+                          !status.hasApiKey ||
+                          (revealedSecret === null && loadingSecret)
+                        }
                         onClick={() => void handleToggleRevealSecret()}
                         size="compactIcon"
                         tone="secondary"

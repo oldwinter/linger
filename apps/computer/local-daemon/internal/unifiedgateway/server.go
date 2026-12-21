@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +25,9 @@ const (
 	defaultReadHeaderTTL       = 10 * time.Second
 	defaultServerIdleTTL       = 120 * time.Second
 	defaultUpstreamIdleTimeout = 2 * time.Minute
+	defaultClientReadTimeout   = 30 * time.Second
+	defaultClientWriteTimeout  = 30 * time.Second
+	defaultLANRefreshInterval  = 15 * time.Second
 	gracefulStopTimeout        = 5 * time.Second
 )
 
@@ -46,6 +50,9 @@ type Options struct {
 	MaxWaiters          int
 	QueueTimeout        time.Duration
 	UpstreamIdleTimeout time.Duration
+	ClientReadTimeout   time.Duration
+	ClientWriteTimeout  time.Duration
+	LANRefreshInterval  time.Duration
 	Now                 func() time.Time
 }
 
@@ -153,6 +160,8 @@ type Service struct {
 	listen              func(network, addr string) (net.Listener, error)
 	limiter             *concurrencyManager
 	upstreamIdleTimeout time.Duration
+	clientReadTimeout   time.Duration
+	clientWriteTimeout  time.Duration
 	now                 func() time.Time
 	handler             http.Handler
 
@@ -171,15 +180,20 @@ type Service struct {
 	lanEffective       bool
 	lanBoundIPs        []string
 	airgapActive       bool
+	airgapSyncEpoch    string
+	airgapSyncVersion  uint64
 	airgapLANSuspended bool
 	lastErrorCode      string
 	lastError          string
 	loopbackServer     *boundServer
 	lanServers         []*boundServer
+	drainingLANServers []*boundServer
 	activeDrainCancel  context.CancelFunc
+	stopRefreshCh      chan struct{}
 	unsubAirgap        func()
 	closed             bool
 
+	refreshWG      sync.WaitGroup
 	activeRequests atomic.Int64
 
 	metricsMu       sync.Mutex
@@ -222,6 +236,18 @@ func NewService(opts Options) (*Service, error) {
 	if idleTimeout <= 0 {
 		idleTimeout = defaultUpstreamIdleTimeout
 	}
+	readTimeout := opts.ClientReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = defaultClientReadTimeout
+	}
+	writeTimeout := opts.ClientWriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = defaultClientWriteTimeout
+	}
+	lanRefreshInterval := opts.LANRefreshInterval
+	if lanRefreshInterval == 0 {
+		lanRefreshInterval = defaultLANRefreshInterval
+	}
 
 	cfg, err := loadConfig(opts.StateDirectory)
 	if err != nil {
@@ -243,6 +269,8 @@ func NewService(opts Options) (*Service, error) {
 		listen:              listenFn,
 		limiter:             newConcurrencyManager(opts.MaxWaiters, opts.QueueTimeout),
 		upstreamIdleTimeout: idleTimeout,
+		clientReadTimeout:   readTimeout,
+		clientWriteTimeout:  writeTimeout,
 		now:                 nowFn,
 		cfg:                 cfg,
 		secret:              sec,
@@ -253,6 +281,24 @@ func NewService(opts Options) (*Service, error) {
 		s.unsubAirgap = airgap.OnChange(func(enabled bool) {
 			s.SetAirgapEnabled(enabled)
 		})
+	}
+	if lanRefreshInterval > 0 {
+		stopCh := make(chan struct{})
+		s.stopRefreshCh = stopCh
+		s.refreshWG.Add(1)
+		go func() {
+			defer s.refreshWG.Done()
+			ticker := time.NewTicker(lanRefreshInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopCh:
+					return
+				case <-ticker.C:
+					s.reconcileLANListeners(false)
+				}
+			}
+		}()
 	}
 	return s, nil
 }
@@ -288,8 +334,36 @@ func (s *Service) effectiveAirgapLocked() bool {
 	return s.airgapEnabled() || s.airgapActive
 }
 
+func (s *Service) acceptAirgapVersionLocked(epoch string, version uint64) bool {
+	if version == 0 {
+		return true
+	}
+	if epoch != "" && epoch != s.airgapSyncEpoch {
+		s.airgapSyncEpoch = epoch
+		s.airgapSyncVersion = version
+		return true
+	}
+	if version <= s.airgapSyncVersion {
+		return false
+	}
+	s.airgapSyncVersion = version
+	return true
+}
+
+func (s *Service) preemptionErrorLocked() error {
+	if s.closed {
+		return &GatewayError{Code: "GATEWAY_CLOSED", Message: "Unified Gateway is shutting down.", Status: 503}
+	}
+	return &GatewayError{
+		Code:    ErrCodeTransitionCanceled,
+		Message: "Unified Gateway update was canceled by a concurrent stop or shutdown.",
+		Status:  409,
+	}
+}
+
 // Start binds the HTTP listener(s) according to current Config and Airgap state,
-// persisting enabled=true atomically before publishing.
+// persisting enabled=true atomically within the publish lock so a concurrent
+// Close or Stop can never leave disk enabled=true diverged from memory.
 func (s *Service) Start() (StatusSnapshot, error) {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
@@ -311,58 +385,70 @@ func (s *Service) Start() (StatusSnapshot, error) {
 	gen := s.generation
 	s.mu.Unlock()
 
-	if cfgCopy.LANEnabled && ValidateAPIKeyFormat(secretKey) != nil {
-		s.mu.Lock()
-		s.desiredRunning = false
-		s.mu.Unlock()
-		gErr := &GatewayError{
-			Code:    ErrCodeAuthRequiredForLAN,
-			Message: "Cannot start LAN sharing without a valid API key.",
-			Status:  400,
+	wantLAN := cfgCopy.LANEnabled && !airgapOn
+	var lanSecretErr error
+	if wantLAN {
+		if err := verifyDiskSecretMatches(s.stateDir, secretKey); err != nil {
+			// Fail closed on LAN while still allowing loopback service to come up.
+			wantLAN = false
+			lanSecretErr = err
 		}
-		s.setLastError(gErr.Code, gErr.Message)
-		return s.Status(context.Background()), gErr
 	}
 
-	loopback, lanSrvs, actualPort, bindErr := s.bindAllListeners(cfgCopy.Port, cfgCopy.LANEnabled && !airgapOn)
+	loopback, lanSrvs, actualPort, bindErr := s.bindAllListeners(cfgCopy.Port, wantLAN)
 	if bindErr != nil {
 		s.mu.Lock()
-		s.desiredRunning = false
+		if s.generation == gen {
+			s.desiredRunning = false
+		}
 		s.mu.Unlock()
 		return s.Status(context.Background()), bindErr
 	}
 
 	cfgCopy.Enabled = true
 	cfgCopy.UpdatedAt = s.now().UTC().Format(time.RFC3339)
-	if err := saveConfig(s.stateDir, cfgCopy); err != nil {
+
+	// Commit disk persistence + in-memory publication atomically under s.mu so
+	// Close()/Stop() cannot interleave between generation check and disk write.
+	var discardLAN []*boundServer
+	s.mu.Lock()
+	if s.closed || !s.desiredRunning || s.generation != gen {
+		preemptErr := s.preemptionErrorLocked()
+		s.mu.Unlock()
 		closeBoundServersImmediately(append([]*boundServer{loopback}, lanSrvs...))
-		s.mu.Lock()
+		return s.Status(context.Background()), preemptErr
+	}
+	airgapNow := s.effectiveAirgapLocked()
+	if airgapNow && len(lanSrvs) > 0 {
+		discardLAN = lanSrvs
+		lanSrvs = nil
+	}
+	if err := saveConfig(s.stateDir, cfgCopy); err != nil {
 		s.desiredRunning = false
 		s.lastErrorCode = ErrCodePersistFailed
 		s.lastError = "Failed to persist gateway configuration."
 		s.mu.Unlock()
+		closeBoundServersImmediately(append(append([]*boundServer{loopback}, lanSrvs...), discardLAN...))
 		return s.Status(context.Background()), &GatewayError{
 			Code:    ErrCodePersistFailed,
 			Message: fmt.Sprintf("Failed to persist gateway configuration: %v", err),
 			Status:  500,
 		}
 	}
-
-	s.mu.Lock()
-	if s.closed || !s.desiredRunning || s.generation != gen {
-		s.mu.Unlock()
-		closeBoundServersImmediately(append([]*boundServer{loopback}, lanSrvs...))
-		return s.Status(context.Background()), nil
-	}
 	s.cfg = cfgCopy
-	s.publishServersLocked(loopback, lanSrvs, actualPort, cfgCopy.LANEnabled, airgapOn)
+	s.publishServersLocked(loopback, lanSrvs, actualPort, cfgCopy.LANEnabled, airgapNow)
+	if lanSecretErr != nil {
+		s.lastErrorCode = ErrCodeAuthRequiredForLAN
+		s.lastError = lanSecretErr.Error()
+	}
 	s.mu.Unlock()
 
+	closeBoundServersImmediately(discardLAN)
 	serveBoundServer(loopback)
 	for _, ls := range lanSrvs {
 		serveBoundServer(ls)
 	}
-	return s.Status(context.Background()), nil
+	return s.Status(context.Background()), lanSecretErr
 }
 
 // Stop gracefully shuts down all active HTTP listeners and persists enabled=false.
@@ -384,20 +470,31 @@ func (s *Service) Stop(ctx context.Context) (StatusSnapshot, error) {
 
 	s.mu.Lock()
 	s.desiredRunning = false
-	detached := s.detachAllServersLocked()
+	detachedLoop, detachedLAN := s.detachAllServersLocked()
+	if len(detachedLAN) > 0 {
+		s.drainingLANServers = append(s.drainingLANServers, detachedLAN...)
+	}
+	s.mu.Unlock()
+
+	shutdownBoundServers(ctx, append(detachedLoop, detachedLAN...), false)
+
+	s.mu.Lock()
+	s.removeDrainingLANLocked(detachedLAN)
 	cfgCopy := s.cfg.Clone()
 	cfgCopy.Enabled = false
 	cfgCopy.UpdatedAt = s.now().UTC().Format(time.RFC3339)
 	s.cfg = cfgCopy
+	saveErr := saveConfig(s.stateDir, cfgCopy)
+	if saveErr != nil {
+		s.lastErrorCode = ErrCodePersistFailed
+		s.lastError = "Failed to persist stopped state."
+	}
 	s.mu.Unlock()
 
-	shutdownBoundServers(ctx, detached, false)
-
-	if err := saveConfig(s.stateDir, cfgCopy); err != nil {
-		s.setLastError(ErrCodePersistFailed, "Failed to persist stopped state.")
+	if saveErr != nil {
 		return s.Status(context.Background()), &GatewayError{
 			Code:    ErrCodePersistFailed,
-			Message: fmt.Sprintf("Gateway stopped, but failed to persist configuration: %v", err),
+			Message: fmt.Sprintf("Gateway stopped, but failed to persist configuration: %v", saveErr),
 			Status:  500,
 		}
 	}
@@ -416,24 +513,37 @@ func (s *Service) Close(ctx context.Context) {
 	s.desiredRunning = false
 	s.generation++
 	drainCancel := s.activeDrainCancel
+	stopRefresh := s.stopRefreshCh
+	s.stopRefreshCh = nil
 	s.mu.Unlock()
+
+	if stopRefresh != nil {
+		close(stopRefresh)
+	}
 	if drainCancel != nil {
 		drainCancel()
 	}
 
 	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
-
 	s.mu.Lock()
 	unsub := s.unsubAirgap
 	s.unsubAirgap = nil
-	detached := s.detachAllServersLocked()
+	detachedLoop, detachedLAN := s.detachAllServersLocked()
+	draining := s.drainingLANServers
+	s.drainingLANServers = nil
 	s.mu.Unlock()
 
 	if unsub != nil {
 		unsub()
 	}
-	shutdownBoundServers(ctx, detached, true)
+	allDetached := make([]*boundServer, 0, len(detachedLoop)+len(detachedLAN)+len(draining))
+	allDetached = append(allDetached, detachedLoop...)
+	allDetached = append(allDetached, detachedLAN...)
+	allDetached = append(allDetached, draining...)
+	shutdownBoundServers(ctx, allDetached, true)
+	s.lifecycleMu.Unlock()
+
+	s.refreshWG.Wait()
 }
 
 // UpdateConfig validates and applies partial config changes atomically:
@@ -441,7 +551,7 @@ func (s *Service) Close(ctx context.Context) {
 //     and generation validation before rebinding or rolling back.
 //   - LAN sharing toggles while running add/remove ONLY the separate LAN
 //     listeners without interrupting active 127.0.0.1 loopback streams.
-//   - Disk persistence failures abort config publication cleanly.
+//   - Disk persistence & secret integrity checks fail closed cleanly.
 func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (StatusSnapshot, error) {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
@@ -484,14 +594,6 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (StatusSn
 		s.mu.Unlock()
 		return s.Status(ctx), err
 	}
-	if next.LANEnabled && ValidateAPIKeyFormat(s.secret.APIKey) != nil {
-		s.mu.Unlock()
-		return s.Status(ctx), &GatewayError{
-			Code:    ErrCodeAuthRequiredForLAN,
-			Message: "A valid API key is required before enabling LAN sharing.",
-			Status:  400,
-		}
-	}
 	// Fail-closed invariant: enabling LAN sharing cannot allow unauthenticated access.
 	if next.LANEnabled && patch.AllowUnauthenticatedLocalhost != nil && *patch.AllowUnauthenticatedLocalhost {
 		s.mu.Unlock()
@@ -512,110 +614,103 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (StatusSn
 	airgapOn := s.effectiveAirgapLocked()
 	gen := s.generation
 	boundPort := s.boundPort
+	secretKey := s.secret.APIKey
 	s.mu.Unlock()
 
-	// Case 1: Port change while running — must drain and rebind all listeners.
+	// Whenever enabling LAN sharing explicitly, verify on-disk 0600 secret integrity
+	// fail-closed before changing state or touching any listener.
+	if patch.LANEnabled != nil && *patch.LANEnabled {
+		if err := verifyDiskSecretMatches(s.stateDir, secretKey); err != nil {
+			s.setLastError(ErrCodeAuthRequiredForLAN, err.Error())
+			return s.Status(ctx), err
+		}
+	}
+
+	// Case 1: Port change while running — drain and rebind all listeners.
 	if wasRunning && portChanged {
 		drainCtx, drainCancel := context.WithTimeout(context.Background(), gracefulStopTimeout)
 		s.mu.Lock()
 		if s.closed || !s.desiredRunning || s.generation != gen {
+			preemptErr := s.preemptionErrorLocked()
 			s.mu.Unlock()
 			drainCancel()
-			return s.Status(ctx), nil
+			return s.Status(ctx), preemptErr
 		}
-		detached := s.detachAllServersLocked()
+		detachedLoop, detachedLAN := s.detachAllServersLocked()
+		if len(detachedLAN) > 0 {
+			s.drainingLANServers = append(s.drainingLANServers, detachedLAN...)
+		}
 		s.activeDrainCancel = drainCancel
 		s.mu.Unlock()
 
-		shutdownBoundServers(drainCtx, detached, false)
+		shutdownBoundServers(drainCtx, append(detachedLoop, detachedLAN...), false)
 		drainCancel()
 
 		s.mu.Lock()
+		s.removeDrainingLANLocked(detachedLAN)
 		s.activeDrainCancel = nil
 		if s.closed || !s.desiredRunning || s.generation != gen {
-			// Stop or Close preempted this rebind during drain — never resurrect!
+			// Stop or Close preempted this rebind during drain — never resurrect or fake success!
+			preemptErr := s.preemptionErrorLocked()
 			s.mu.Unlock()
-			return s.Status(ctx), nil
+			return s.Status(ctx), preemptErr
 		}
 		airgapNow := s.effectiveAirgapLocked()
+		secretKeyNow := s.secret.APIKey
 		s.mu.Unlock()
 
-		loopback, lanSrvs, actualPort, bindErr := s.bindAllListeners(next.Port, next.LANEnabled && !airgapNow)
-		if bindErr != nil {
-			// Roll back to previous port ONLY if Stop/Close did not preempt us.
-			s.mu.Lock()
-			canRollback := !s.closed && s.desiredRunning && s.generation == gen
-			s.mu.Unlock()
-			if canRollback {
-				if rbLoop, rbLAN, rbPort, rbErr := s.bindAllListeners(prevCfg.Port, prevCfg.LANEnabled && !airgapNow); rbErr == nil {
-					s.mu.Lock()
-					if !s.closed && s.desiredRunning && s.generation == gen {
-						s.publishServersLocked(rbLoop, rbLAN, rbPort, prevCfg.LANEnabled, airgapNow)
-						s.mu.Unlock()
-						serveBoundServer(rbLoop)
-						for _, ls := range rbLAN {
-							serveBoundServer(ls)
-						}
-					} else {
-						s.mu.Unlock()
-						closeBoundServersImmediately(append([]*boundServer{rbLoop}, rbLAN...))
-					}
-				}
+		wantLAN := next.LANEnabled && !airgapNow
+		var lanSecretErr error
+		if wantLAN {
+			if err := verifyDiskSecretMatches(s.stateDir, secretKeyNow); err != nil {
+				wantLAN = false
+				lanSecretErr = err
 			}
+		}
+
+		loopback, lanSrvs, actualPort, bindErr := s.bindAllListeners(next.Port, wantLAN)
+		if bindErr != nil {
+			s.rollbackRebind(prevCfg, gen)
 			return s.Status(ctx), bindErr
 		}
 
+		var discardLAN []*boundServer
 		s.mu.Lock()
 		if s.closed || !s.desiredRunning || s.generation != gen {
+			preemptErr := s.preemptionErrorLocked()
 			s.mu.Unlock()
 			closeBoundServersImmediately(append([]*boundServer{loopback}, lanSrvs...))
-			return s.Status(ctx), nil
+			return s.Status(ctx), preemptErr
 		}
-		s.mu.Unlock()
-
+		airgapCommit := s.effectiveAirgapLocked()
+		if airgapCommit && len(lanSrvs) > 0 {
+			discardLAN = lanSrvs
+			lanSrvs = nil
+		}
 		if err := saveConfig(s.stateDir, next); err != nil {
-			closeBoundServersImmediately(append([]*boundServer{loopback}, lanSrvs...))
-			s.mu.Lock()
-			canRollback := !s.closed && s.desiredRunning && s.generation == gen
 			s.mu.Unlock()
-			if canRollback {
-				if rbLoop, rbLAN, rbPort, rbErr := s.bindAllListeners(prevCfg.Port, prevCfg.LANEnabled && !airgapNow); rbErr == nil {
-					s.mu.Lock()
-					if !s.closed && s.desiredRunning && s.generation == gen {
-						s.publishServersLocked(rbLoop, rbLAN, rbPort, prevCfg.LANEnabled, airgapNow)
-						s.mu.Unlock()
-						serveBoundServer(rbLoop)
-						for _, ls := range rbLAN {
-							serveBoundServer(ls)
-						}
-					} else {
-						s.mu.Unlock()
-						closeBoundServersImmediately(append([]*boundServer{rbLoop}, rbLAN...))
-					}
-				}
-			}
+			closeBoundServersImmediately(append(append([]*boundServer{loopback}, lanSrvs...), discardLAN...))
+			s.rollbackRebind(prevCfg, gen)
 			return s.Status(ctx), &GatewayError{
 				Code:    ErrCodePersistFailed,
 				Message: fmt.Sprintf("Failed to persist gateway configuration: %v", err),
 				Status:  500,
 			}
 		}
-
-		s.mu.Lock()
-		if s.closed || !s.desiredRunning || s.generation != gen {
-			s.mu.Unlock()
-			closeBoundServersImmediately(append([]*boundServer{loopback}, lanSrvs...))
-			return s.Status(ctx), nil
-		}
 		s.cfg = next
-		s.publishServersLocked(loopback, lanSrvs, actualPort, next.LANEnabled, airgapNow)
+		s.publishServersLocked(loopback, lanSrvs, actualPort, next.LANEnabled, airgapCommit)
+		if lanSecretErr != nil {
+			s.lastErrorCode = ErrCodeAuthRequiredForLAN
+			s.lastError = lanSecretErr.Error()
+		}
 		s.mu.Unlock()
 
+		closeBoundServersImmediately(discardLAN)
 		serveBoundServer(loopback)
 		for _, ls := range lanSrvs {
 			serveBoundServer(ls)
 		}
-		return s.Status(ctx), nil
+		return s.Status(ctx), lanSecretErr
 	}
 
 	// Case 2: LAN sharing toggled while running on the same port — loopback
@@ -630,84 +725,122 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (StatusSn
 			if bindErr != nil {
 				return s.Status(ctx), bindErr
 			}
+			var oldLAN []*boundServer
+			var discardLAN []*boundServer
 			s.mu.Lock()
 			if s.closed || !s.desiredRunning || s.generation != gen || !s.running {
+				preemptErr := s.preemptionErrorLocked()
 				s.mu.Unlock()
 				closeBoundServersImmediately(lanSrvs)
-				return s.Status(ctx), nil
+				return s.Status(ctx), preemptErr
 			}
-			s.mu.Unlock()
-
+			airgapCommit := s.effectiveAirgapLocked()
+			if airgapCommit && len(lanSrvs) > 0 {
+				discardLAN = lanSrvs
+				lanSrvs = nil
+			}
 			if err := saveConfig(s.stateDir, next); err != nil {
-				closeBoundServersImmediately(lanSrvs)
+				s.mu.Unlock()
+				closeBoundServersImmediately(append(lanSrvs, discardLAN...))
 				return s.Status(ctx), &GatewayError{
 					Code:    ErrCodePersistFailed,
 					Message: fmt.Sprintf("Failed to persist gateway configuration: %v", err),
 					Status:  500,
 				}
 			}
-			s.mu.Lock()
-			if s.closed || !s.desiredRunning || s.generation != gen || !s.running {
-				s.mu.Unlock()
-				closeBoundServersImmediately(lanSrvs)
-				return s.Status(ctx), nil
-			}
-			oldLAN := s.lanServers
+			oldLAN = s.lanServers
 			s.cfg = next
-			s.setLANServersLocked(lanSrvs, true, s.effectiveAirgapLocked())
+			s.setLANServersLocked(lanSrvs, true, airgapCommit)
 			s.mu.Unlock()
 
-			shutdownBoundServers(ctx, oldLAN, true)
+			closeBoundServersImmediately(append(oldLAN, discardLAN...))
 			for _, ls := range lanSrvs {
 				serveBoundServer(ls)
 			}
 			return s.Status(ctx), nil
 		}
 
-		// Disabling LAN or enabling while Airgap is active: persist first, then close LAN sockets only.
+		// Disabling LAN or enabling while Airgap is active: persist atomically, then close LAN sockets only.
+		var oldLAN []*boundServer
 		s.mu.Lock()
 		if s.closed || s.generation != gen {
+			preemptErr := s.preemptionErrorLocked()
 			s.mu.Unlock()
-			return s.Status(ctx), nil
+			return s.Status(ctx), preemptErr
 		}
-		s.mu.Unlock()
-
 		if err := saveConfig(s.stateDir, next); err != nil {
+			s.mu.Unlock()
 			return s.Status(ctx), &GatewayError{
 				Code:    ErrCodePersistFailed,
 				Message: fmt.Sprintf("Failed to persist gateway configuration: %v", err),
 				Status:  500,
 			}
 		}
-		s.mu.Lock()
-		if s.closed || s.generation != gen {
-			s.mu.Unlock()
-			return s.Status(ctx), nil
-		}
-		oldLAN := s.lanServers
+		oldLAN = s.lanServers
 		s.cfg = next
 		s.setLANServersLocked(nil, next.LANEnabled, s.effectiveAirgapLocked())
 		s.mu.Unlock()
 
-		shutdownBoundServers(ctx, oldLAN, true)
+		closeBoundServersImmediately(oldLAN)
 		return s.Status(ctx), nil
 	}
 
 	// Case 3: Stopped OR non-listener settings changed (exposure, auth, auto-load).
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return s.Status(ctx), &GatewayError{Code: "GATEWAY_CLOSED", Message: "Unified Gateway is shutting down.", Status: 503}
+	}
 	if err := saveConfig(s.stateDir, next); err != nil {
+		s.mu.Unlock()
 		return s.Status(ctx), &GatewayError{
 			Code:    ErrCodePersistFailed,
 			Message: fmt.Sprintf("Failed to persist gateway configuration: %v", err),
 			Status:  500,
 		}
 	}
-	s.mu.Lock()
-	if !s.closed {
-		s.cfg = next
-		s.airgapLANSuspended = s.cfg.LANEnabled && s.effectiveAirgapLocked()
-	}
+	s.cfg = next
+	s.airgapLANSuspended = s.cfg.LANEnabled && s.effectiveAirgapLocked()
 	s.mu.Unlock()
 	return s.Status(ctx), nil
+}
+
+func (s *Service) rollbackRebind(prevCfg Config, gen uint64) {
+	s.mu.Lock()
+	canRollback := !s.closed && s.desiredRunning && s.generation == gen
+	airgapNow := s.effectiveAirgapLocked()
+	secretKey := s.secret.APIKey
+	s.mu.Unlock()
+	if !canRollback {
+		return
+	}
+	wantLAN := prevCfg.LANEnabled && !airgapNow
+	if wantLAN && verifyDiskSecretMatches(s.stateDir, secretKey) != nil {
+		wantLAN = false
+	}
+	rbLoop, rbLAN, rbPort, rbErr := s.bindAllListeners(prevCfg.Port, wantLAN)
+	if rbErr != nil {
+		return
+	}
+	var discardLAN []*boundServer
+	s.mu.Lock()
+	if !s.closed && s.desiredRunning && s.generation == gen {
+		airgapCommit := s.effectiveAirgapLocked()
+		if airgapCommit && len(rbLAN) > 0 {
+			discardLAN = rbLAN
+			rbLAN = nil
+		}
+		s.publishServersLocked(rbLoop, rbLAN, rbPort, prevCfg.LANEnabled, airgapCommit)
+		s.mu.Unlock()
+		closeBoundServersImmediately(discardLAN)
+		serveBoundServer(rbLoop)
+		for _, ls := range rbLAN {
+			serveBoundServer(ls)
+		}
+		return
+	}
+	s.mu.Unlock()
+	closeBoundServersImmediately(append([]*boundServer{rbLoop}, rbLAN...))
 }
 
 // RotateAPIKey generates a fresh CSPRNG key, atomically persists it to 0600
@@ -732,30 +865,66 @@ func (s *Service) RotateAPIKey() (string, string, error) {
 		APIKey:    key,
 		RotatedAt: s.now().UTC().Format(time.RFC3339),
 	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return "", "", &GatewayError{Code: "GATEWAY_CLOSED", Message: "Unified Gateway is shutting down.", Status: 503}
+	}
 	if err := saveSecret(s.stateDir, sec); err != nil {
+		s.mu.Unlock()
 		return "", "", err
 	}
-	s.mu.Lock()
 	s.secret = sec
 	s.mu.Unlock()
 	return sec.APIKey, sec.RotatedAt, nil
 }
 
-// SetAirgapEnabled reacts immediately to Air-Gapped Mode transitions:
-//   - Local 127.0.0.1 listener and all active loopback streams stay 100% untouched.
-//   - Entering Airgap immediately cancels active LAN request contexts and closes
-//     all LAN listeners without mutating persisted lan_enabled.
-//   - Exiting Airgap rebinds only the separate LAN listeners when lan_enabled is true.
+// SetAirgapEnabled reacts immediately to in-process Air-Gapped Mode transitions.
 func (s *Service) SetAirgapEnabled(enabled bool) {
+	s.SetAirgapEnabledVersioned(enabled, "", 0)
+}
+
+// SetAirgapEnabledVersioned reacts to Air-Gapped Mode transitions with optional
+// monotonic (epoch, version) ordering so stale timed-out IPC notifications can
+// never overwrite a newer state.
+//
+// Critical invariant:
+//   - Hardening (enabled=true) NEVER waits on lifecycleMu! Under s.mu it
+//     immediately flips airgapActive, marks LAN suspended, and cancels/closes
+//     EVERY running AND draining LAN server so zero LAN bytes can escape even
+//     during a 5s port-rebind drain, while keeping 127.0.0.1 streams intact.
+//   - Disarming (enabled=false) acquires lifecycleMu, re-verifies on-disk 0600
+//     secret integrity via privatefs, and rebinds LAN listeners if lan_enabled.
+func (s *Service) SetAirgapEnabledVersioned(enabled bool, epoch string, version uint64) {
+	if enabled {
+		s.mu.Lock()
+		if s.closed || !s.acceptAirgapVersionLocked(epoch, version) {
+			s.mu.Unlock()
+			return
+		}
+		s.airgapActive = true
+		toKill := make([]*boundServer, 0, len(s.lanServers)+len(s.drainingLANServers))
+		toKill = append(toKill, s.lanServers...)
+		toKill = append(toKill, s.drainingLANServers...)
+		s.lanServers = nil
+		s.drainingLANServers = nil
+		s.setLANServersLocked(nil, s.cfg.LANEnabled, true)
+		s.mu.Unlock()
+
+		// Immediately cancel BaseContext and close all running + draining LAN sockets.
+		closeBoundServersImmediately(toKill)
+		return
+	}
+
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || !s.acceptAirgapVersionLocked(epoch, version) {
 		s.mu.Unlock()
 		return
 	}
-	s.airgapActive = enabled
+	s.airgapActive = false
 	effective := s.effectiveAirgapLocked()
 	lanWanted := s.cfg.LANEnabled
 	running := s.running
@@ -765,23 +934,19 @@ func (s *Service) SetAirgapEnabled(enabled bool) {
 	}
 	gen := s.generation
 
-	if !running || !lanWanted {
-		s.airgapLANSuspended = lanWanted && effective
+	if effective {
+		// External airgap callback still reports active; stay suspended.
+		s.airgapLANSuspended = lanWanted
 		s.lanEffective = false
 		s.mu.Unlock()
 		return
 	}
-
-	if effective {
-		// Immediately cancel and detach ALL LAN servers while leaving loopbackServer untouched!
-		oldLAN := s.lanServers
-		s.setLANServersLocked(nil, lanWanted, true)
+	if !running || !lanWanted {
+		s.airgapLANSuspended = false
+		s.lanEffective = false
 		s.mu.Unlock()
-		shutdownBoundServers(context.Background(), oldLAN, true)
 		return
 	}
-
-	// Airgap disarmed: restore LAN listeners if not already bound.
 	if len(s.lanServers) > 0 {
 		s.airgapLANSuspended = false
 		s.lanEffective = true
@@ -791,8 +956,9 @@ func (s *Service) SetAirgapEnabled(enabled bool) {
 	secretKey := s.secret.APIKey
 	s.mu.Unlock()
 
-	if ValidateAPIKeyFormat(secretKey) != nil {
-		slog.Warn("unified_gateway.airgap_lan_restore_refused_invalid_key")
+	if err := verifyDiskSecretMatches(s.stateDir, secretKey); err != nil {
+		slog.Warn("unified_gateway.airgap_lan_restore_refused_secret_check", "error", err)
+		s.setLastError(ErrCodeAuthRequiredForLAN, err.Error())
 		return
 	}
 
@@ -808,12 +974,159 @@ func (s *Service) SetAirgapEnabled(enabled bool) {
 		closeBoundServersImmediately(lanSrvs)
 		return
 	}
+	s.lastErrorCode = ""
+	s.lastError = ""
 	s.setLANServersLocked(lanSrvs, true, false)
 	s.mu.Unlock()
 
 	for _, ls := range lanSrvs {
 		serveBoundServer(ls)
 	}
+}
+
+// ReconcileLANListeners synchronously reconciles active LAN listeners against
+// the current physical LAN/Tailscale IP set so NIC IP changes take effect
+// without restarting the gateway or interrupting unchanged listeners.
+func (s *Service) ReconcileLANListeners() {
+	s.reconcileLANListeners(true)
+}
+
+func (s *Service) reconcileLANListeners(blocking bool) {
+	s.mu.RLock()
+	if s.closed || !s.running || !s.cfg.LANEnabled || s.effectiveAirgapLocked() {
+		s.mu.RUnlock()
+		return
+	}
+	currentIPs := slices.Clone(s.lanBoundIPs)
+	s.mu.RUnlock()
+
+	desiredIPs := normalizeLANIPList(s.discoverLANIPs())
+	if sameSortedStrings(currentIPs, desiredIPs) {
+		return
+	}
+
+	if blocking {
+		s.lifecycleMu.Lock()
+	} else if !s.lifecycleMu.TryLock() {
+		return
+	}
+	defer s.lifecycleMu.Unlock()
+
+	s.mu.RLock()
+	if s.closed || !s.running || !s.cfg.LANEnabled || s.effectiveAirgapLocked() {
+		s.mu.RUnlock()
+		return
+	}
+	port := s.boundPort
+	if port == 0 {
+		port = s.cfg.Port
+	}
+	gen := s.generation
+	secretKey := s.secret.APIKey
+	existingByIP := make(map[string]*boundServer, len(s.lanServers))
+	for _, ls := range s.lanServers {
+		if ls != nil && ls.ip != "" {
+			existingByIP[ls.ip] = ls
+		}
+	}
+	s.mu.RUnlock()
+
+	desiredIPs = normalizeLANIPList(s.discoverLANIPs())
+	desiredSet := make(map[string]struct{}, len(desiredIPs))
+	for _, ip := range desiredIPs {
+		desiredSet[ip] = struct{}{}
+	}
+
+	kept := make([]*boundServer, 0, len(desiredIPs))
+	toAdd := make([]string, 0, len(desiredIPs))
+	for _, ip := range desiredIPs {
+		if existing, ok := existingByIP[ip]; ok {
+			kept = append(kept, existing)
+		} else {
+			toAdd = append(toAdd, ip)
+		}
+	}
+	toRemove := make([]*boundServer, 0)
+	for ip, existing := range existingByIP {
+		if _, ok := desiredSet[ip]; !ok {
+			toRemove = append(toRemove, existing)
+		}
+	}
+
+	var added []*boundServer
+	if len(toAdd) > 0 {
+		if err := verifyDiskSecretMatches(s.stateDir, secretKey); err != nil {
+			slog.Warn("unified_gateway.lan_refresh_refused_secret_check", "error", err)
+			s.setLastError(ErrCodeAuthRequiredForLAN, err.Error())
+		} else {
+			var bindErr error
+			added, bindErr = s.bindSpecificLANIPs(port, toAdd)
+			if bindErr != nil {
+				slog.Warn("unified_gateway.lan_refresh_bind_failed", "error", bindErr)
+			}
+		}
+	}
+
+	nextLAN := make([]*boundServer, 0, len(kept)+len(added))
+	nextLAN = append(nextLAN, kept...)
+	nextLAN = append(nextLAN, added...)
+
+	s.mu.Lock()
+	if s.closed || !s.running || s.generation != gen || !s.cfg.LANEnabled || s.effectiveAirgapLocked() {
+		s.mu.Unlock()
+		closeBoundServersImmediately(added)
+		return
+	}
+	s.setLANServersLocked(nextLAN, true, false)
+	s.mu.Unlock()
+
+	closeBoundServersImmediately(toRemove)
+	for _, ls := range added {
+		serveBoundServer(ls)
+	}
+}
+
+func normalizeLANIPList(raw []string) []string {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		ip := strings.TrimSpace(item)
+		if ip == "" {
+			continue
+		}
+		addr, err := netip.ParseAddr(ip)
+		if err != nil {
+			continue
+		}
+		addr = addr.Unmap()
+		if !addr.Is4() || addr.IsLoopback() {
+			continue
+		}
+		canonical := addr.String()
+		if _, dup := seen[canonical]; dup {
+			continue
+		}
+		seen[canonical] = struct{}{}
+		out = append(out, canonical)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sameSortedStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ac := slices.Clone(a)
+	bc := slices.Clone(b)
+	sort.Strings(ac)
+	sort.Strings(bc)
+	for i := range ac {
+		if ac[i] != bc[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Service) setLastError(code, msg string) {
@@ -868,37 +1181,28 @@ func (s *Service) bindAllListeners(port int, wantLAN bool) (*boundServer, []*bou
 }
 
 func (s *Service) bindLANListeners(port int) ([]*boundServer, error) {
-	lanIPs := s.discoverLANIPs()
+	return s.bindSpecificLANIPs(port, normalizeLANIPList(s.discoverLANIPs()))
+}
+
+func (s *Service) bindSpecificLANIPs(port int, lanIPs []string) ([]*boundServer, error) {
 	bound := make([]*boundServer, 0, len(lanIPs))
-	seen := make(map[string]struct{}, len(lanIPs))
-	for _, rawIP := range lanIPs {
-		ip := strings.TrimSpace(rawIP)
-		if ip == "" {
-			continue
-		}
-		if _, dup := seen[ip]; dup {
-			continue
-		}
-		seen[ip] = struct{}{}
-		addr, parseErr := netip.ParseAddr(ip)
-		if parseErr != nil || addr.Unmap().IsLoopback() {
-			continue
-		}
-		bindAddr := fmt.Sprintf("%s:%d", addr.Unmap().String(), port)
+	for _, ip := range lanIPs {
+		bindAddr := fmt.Sprintf("%s:%d", ip, port)
 		ln, err := s.listen("tcp4", bindAddr)
 		if err != nil {
-			if isAddrInUseError(err) {
-				closeBoundServersImmediately(bound)
-				gErr := s.wrapListenError(bindAddr, port, err)
-				s.setLastError(gErr.Code, gErr.Message)
-				return nil, gErr
+			if isTransientAddrNotAvailError(err) {
+				// Transient address disappearance during interface roam: log and skip.
+				slog.Warn("unified_gateway.lan_bind_skipped_transient", "addr", bindAddr, "error", err)
+				continue
 			}
-			// Stale/transient interface address that is not currently assignable:
-			// log and skip rather than breaking loopback service.
-			slog.Warn("unified_gateway.lan_bind_skipped", "addr", bindAddr, "error", err)
-			continue
+			// Non-transient bind error (EADDRINUSE, EACCES, etc.): fail closed and
+			// release every already-bound LAN listener immediately.
+			closeBoundServersImmediately(bound)
+			gErr := s.wrapListenError(bindAddr, port, err)
+			s.setLastError(gErr.Code, gErr.Message)
+			return nil, gErr
 		}
-		bound = append(bound, s.newBoundServer(ln, addr.Unmap().String(), listenerBoundaryLAN))
+		bound = append(bound, s.newBoundServer(ln, ip, listenerBoundaryLAN))
 	}
 	return bound, nil
 }
@@ -935,6 +1239,7 @@ func (s *Service) setLANServersLocked(lanSrvs []*boundServer, lanWanted, airgapO
 			ips = append(ips, ls.ip)
 		}
 	}
+	sort.Strings(ips)
 	s.lanBoundIPs = ips
 	s.lanEffective = s.running && lanWanted && !airgapOn && len(lanSrvs) > 0
 	s.airgapLANSuspended = lanWanted && airgapOn
@@ -958,14 +1263,13 @@ func (s *Service) setLANServersLocked(lanSrvs []*boundServer, lanWanted, airgapO
 	}
 }
 
-func (s *Service) detachAllServersLocked() []*boundServer {
-	out := make([]*boundServer, 0, 1+len(s.lanServers))
+func (s *Service) detachAllServersLocked() (loop []*boundServer, lan []*boundServer) {
 	if s.loopbackServer != nil {
-		out = append(out, s.loopbackServer)
+		loop = []*boundServer{s.loopbackServer}
 		s.loopbackServer = nil
 	}
 	if len(s.lanServers) > 0 {
-		out = append(out, s.lanServers...)
+		lan = s.lanServers
 		s.lanServers = nil
 	}
 	s.running = false
@@ -974,7 +1278,28 @@ func (s *Service) detachAllServersLocked() []*boundServer {
 	s.lanEffective = false
 	s.lanBoundIPs = nil
 	s.airgapLANSuspended = s.cfg.LANEnabled && s.effectiveAirgapLocked()
-	return out
+	return loop, lan
+}
+
+func (s *Service) removeDrainingLANLocked(targets []*boundServer) {
+	if len(targets) == 0 || len(s.drainingLANServers) == 0 {
+		return
+	}
+	targetSet := make(map[*boundServer]struct{}, len(targets))
+	for _, t := range targets {
+		targetSet[t] = struct{}{}
+	}
+	kept := s.drainingLANServers[:0]
+	for _, cur := range s.drainingLANServers {
+		if _, rm := targetSet[cur]; !rm {
+			kept = append(kept, cur)
+		}
+	}
+	if len(kept) == 0 {
+		s.drainingLANServers = nil
+	} else {
+		s.drainingLANServers = kept
+	}
 }
 
 func serveBoundServer(bs *boundServer) {
@@ -982,12 +1307,15 @@ func serveBoundServer(bs *boundServer) {
 		return
 	}
 	go func(server *http.Server, listener net.Listener) {
-		if serveErr := server.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		if serveErr := server.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) && !errors.Is(serveErr, net.ErrClosed) {
 			slog.Warn("unified_gateway.serve_ended", "error", serveErr)
 		}
 	}(bs.srv, bs.ln)
 }
 
+// closeBoundServersImmediately cancels active request contexts AND explicitly
+// closes both http.Server and the underlying net.Listener so un-Serve()d
+// sockets never leak open in the kernel.
 func closeBoundServersImmediately(servers []*boundServer) {
 	for _, bs := range servers {
 		if bs == nil {
@@ -998,7 +1326,8 @@ func closeBoundServersImmediately(servers []*boundServer) {
 		}
 		if bs.srv != nil {
 			_ = bs.srv.Close()
-		} else if bs.ln != nil {
+		}
+		if bs.ln != nil {
 			_ = bs.ln.Close()
 		}
 	}
@@ -1040,9 +1369,7 @@ func shutdownBoundServers(ctx context.Context, servers []*boundServer, cancelImm
 				} else if target.cancel != nil {
 					target.cancel()
 				}
-				return
-			}
-			if target.cancel != nil {
+			} else if target.cancel != nil {
 				target.cancel()
 			}
 			if target.ln != nil {
@@ -1106,6 +1433,9 @@ func (s *Service) Models(ctx context.Context) []ModelEntry {
 
 // Status returns a complete, secret-free status snapshot for UI & CLI consumers.
 func (s *Service) Status(ctx context.Context) StatusSnapshot {
+	// Keep LAN bindings fresh on status polls without blocking active drains.
+	s.reconcileLANListeners(false)
+
 	s.mu.RLock()
 	cfg := s.cfg.Clone()
 	running := s.running
@@ -1129,16 +1459,15 @@ func (s *Service) Status(ctx context.Context) StatusSnapshot {
 	}
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d/v1", displayPort)
 
-	lanIPs := boundLANIPs
-	if len(lanIPs) == 0 {
-		lanIPs = s.discoverLANIPs()
-	}
-	if lanIPs == nil {
-		lanIPs = []string{}
-	}
-	lanURLs := make([]string, 0, len(lanIPs))
-	for _, ip := range lanIPs {
-		lanURLs = append(lanURLs, fmt.Sprintf("http://%s:%d/v1", ip, displayPort))
+	effectiveLAN := running && lanEffective && !airgapOn && len(boundLANIPs) > 0
+	lanIPs := []string{}
+	lanURLs := []string{}
+	if effectiveLAN {
+		lanIPs = boundLANIPs
+		lanURLs = make([]string, 0, len(lanIPs))
+		for _, ip := range lanIPs {
+			lanURLs = append(lanURLs, fmt.Sprintf("http://%s:%d/v1", ip, displayPort))
+		}
 	}
 
 	models := s.listCatalogModels(ctx)
@@ -1178,12 +1507,12 @@ func (s *Service) Status(ctx context.Context) StatusSnapshot {
 			Models:           baseURL + "/models",
 		},
 		LANEnabled:                    cfg.LANEnabled,
-		LANEffective:                  running && lanEffective && !airgapOn,
+		LANEffective:                  effectiveLAN,
 		LANAddresses:                  lanIPs,
 		LANBaseURLs:                   lanURLs,
 		AirgapEnabled:                 airgapOn,
 		AirgapLANSuspended:            airgapSuspended,
-		AllowUnauthenticatedLocalhost: cfg.AllowUnauthenticatedLocalhost && !cfg.LANEnabled,
+		AllowUnauthenticatedLocalhost: cfg.AllowUnauthenticatedLocalhost,
 		AuthRequiredEffective:         cfg.EffectiveAuthRequired(),
 		AutoLoadIdle:                  cfg.AutoLoadIdle,
 		IdleUnloadTTLSec:              cfg.IdleUnloadTTLSec,
@@ -1201,7 +1530,7 @@ func (s *Service) Status(ctx context.Context) StatusSnapshot {
 	}
 }
 
-// Metrics returns bounded recent request telemetry for observability.
+// Metrics returns in-memory counters and recent request summaries.
 func (s *Service) Metrics() MetricsSnapshot {
 	s.metricsMu.Lock()
 	defer s.metricsMu.Unlock()
@@ -1218,13 +1547,13 @@ func (s *Service) Metrics() MetricsSnapshot {
 	}
 }
 
-// recordRequestMetric records telemetry and networkactivity using ONLY trusted
-// canonical model IDs or static safe category labels (never untrusted user input).
-// Device-perspective byte direction: sentBytes = respBytes, receivedBytes = reqBytes.
+// recordRequestMetric records telemetry with device-perspective byte direction
+// (device sent = HTTP response bytes; device received = HTTP request bytes) and
+// guarantees untrusted client strings never enter Recent or networkactivity.
 func (s *Service) recordRequestMetric(
 	started time.Time,
 	protocol string,
-	trustedModelTarget string,
+	safeTarget string,
 	boundary string,
 	status int,
 	ttftMs int64,
@@ -1238,24 +1567,33 @@ func (s *Service) recordRequestMetric(
 	if durMs < 0 {
 		durMs = 0
 	}
-	safeTarget := sanitizeSafeMetricTarget(trustedModelTarget)
-	isCountTokens := protocol == "count_tokens"
+	cleanTarget := sanitizeSafeMetricTarget(safeTarget)
+	isUtility := protocol == "count_tokens"
 
 	s.metricsMu.Lock()
-	if !isCountTokens {
+	if !isUtility {
 		s.totalRequests++
 		if state == "blocked" {
 			s.blockedRequests++
 		} else if status >= 400 || state == "failed" {
 			s.errorRequests++
 		}
-		s.totalPromptTok += int64(promptTok)
-		s.totalCompTok += int64(compTok)
+		if promptTok > 0 {
+			s.totalPromptTok += int64(promptTok)
+		}
+		if compTok > 0 {
+			s.totalCompTok += int64(compTok)
+		}
+	} else if state == "blocked" {
+		s.blockedRequests++
+	} else if status >= 400 || state == "failed" {
+		s.errorRequests++
 	}
+
 	entry := RequestMetric{
 		AtMs:             s.now().UnixMilli(),
 		Protocol:         protocol,
-		ModelID:          safeTarget,
+		ModelID:          cleanTarget,
 		Boundary:         boundary,
 		Status:           status,
 		DurationMs:       durMs,
@@ -1266,11 +1604,6 @@ func (s *Service) recordRequestMetric(
 		ResponseBytes:    respBytes,
 		State:            state,
 	}
-	if isCountTokens {
-		// Keep count_tokens estimates separate from actual inference token totals.
-		entry.PromptTokens = 0
-		entry.CompletionTokens = 0
-	}
 	if len(s.recentMetrics) >= maxMetricsRingSize {
 		copy(s.recentMetrics, s.recentMetrics[1:])
 		s.recentMetrics[len(s.recentMetrics)-1] = entry
@@ -1280,8 +1613,9 @@ func (s *Service) recordRequestMetric(
 	s.metricsMu.Unlock()
 
 	if s.recordActivity != nil {
-		// Device perspective: outbound response bytes are sent; inbound request bytes are received.
-		s.recordActivity(protocol, safeTarget, boundary, state, respBytes, reqBytes)
+		// Device perspective: sentBytes = HTTP response body sent by this host;
+		// receivedBytes = HTTP request body received by this host.
+		s.recordActivity(protocol, cleanTarget, boundary, state, respBytes, reqBytes)
 	}
 }
 

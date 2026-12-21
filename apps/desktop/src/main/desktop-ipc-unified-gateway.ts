@@ -3,7 +3,7 @@ import { z } from "zod";
 import { UNIFIED_GATEWAY_IPC } from "../shared/unified-gateway-api.js";
 import type { UnifiedGatewayBridge } from "./unified-gateway.js";
 
-const MAX_MODEL_ID_BYTES = 128;
+const MAX_MODEL_ID_BYTES = 160;
 
 const safeModelIdSchema = z
   .string()
@@ -11,7 +11,7 @@ const safeModelIdSchema = z
   .min(1)
   .refine(
     (v) => Buffer.byteLength(v, "utf8") <= MAX_MODEL_ID_BYTES,
-    "Model ID exceeds 128 bytes",
+    "Model ID exceeds 160 bytes",
   )
   .refine((v) => !v.includes("\0") && !/[\r\n]/.test(v), "Invalid model ID");
 

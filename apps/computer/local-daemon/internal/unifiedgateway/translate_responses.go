@@ -1,6 +1,7 @@
 package unifiedgateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,7 +33,7 @@ type responsesRequest struct {
 
 func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, boundary string) {
 	started := s.now()
-	rawBody, err := readBoundedJSONObjectBody(r, maxInferenceBodyBytes)
+	rawBody, err := readBoundedJSONObjectBodyWithDeadline(w, r, maxInferenceBodyBytes, s.clientReadTimeout)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, errPayloadTooLarge) {
@@ -72,10 +73,7 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 	upCtx, cancelUpstream := context.WithCancel(r.Context())
 	defer cancelUpstream()
 
-	cw := &countingResponseWriter{
-		ResponseWriter: w,
-		onWriteError:   cancelUpstream,
-	}
+	cw := newCountingResponseWriter(w, s.clientWriteTimeout, cancelUpstream)
 	var sseHeadersSent bool
 	sendKeepalive := func() {
 		if !req.Stream || cw.writeErr != nil {
@@ -90,7 +88,7 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 			sseHeadersSent = true
 		}
 		_, _ = cw.WriteString(": keepalive\n\n")
-		cw.Flush()
+		_ = cw.Flush()
 	}
 
 	prepared, prepErr := s.prepareModel(upCtx, req.Model, sendKeepalive)
@@ -158,19 +156,25 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 		return
 	}
 
-	resp, err := forwardUpstreamChatRequest(upCtx, s.httpClient, model, encoded)
+	resp, headerTimedOut, err := forwardUpstreamChatRequestWithTimeout(upCtx, cancelUpstream, s.httpClient, model, encoded, s.upstreamIdleTimeout)
 	if err != nil {
 		state := "failed"
 		status := http.StatusBadGateway
-		if errors.Is(err, context.Canceled) || r.Context().Err() != nil || cw.writeErr != nil {
+		code := "upstream_unavailable"
+		msg := "Local model backend is unreachable."
+		if headerTimedOut {
+			status = http.StatusGatewayTimeout
+			code = "upstream_timeout"
+			msg = "Local model backend timed out waiting for response headers."
+		} else if errors.Is(err, context.Canceled) || r.Context().Err() != nil || cw.writeErr != nil {
 			state = "cancelled"
 			status = 499
 		}
 		if state != "cancelled" {
 			if !sseHeadersSent {
-				writeProtocolError(cw, protoOpenAIResponses, status, "api_error", "upstream_unavailable", "Local model backend is unreachable.")
+				writeProtocolError(cw, protoOpenAIResponses, status, "api_error", code, msg)
 			} else {
-				writeSSEErrorEvent(cw, protoOpenAIResponses, status, "api_error", "upstream_unavailable", "Local model backend is unreachable.")
+				writeSSEErrorEvent(cw, protoOpenAIResponses, status, "api_error", code, msg)
 			}
 		}
 		s.recordRequestMetric(started, "responses", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, state)
@@ -178,19 +182,26 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errMsg := readUpstreamErrorMessage(resp)
-		if !sseHeadersSent {
-			writeProtocolError(cw, protoOpenAIResponses, resp.StatusCode, "api_error", "upstream_error", errMsg)
-		} else {
-			writeSSEErrorEvent(cw, protoOpenAIResponses, resp.StatusCode, "api_error", "upstream_error", errMsg)
-		}
-		s.recordRequestMetric(started, "responses", model.ID, boundary, resp.StatusCode, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
-		return
-	}
-
 	idleReader := newIdleTimeoutReader(resp.Body, s.upstreamIdleTimeout, cancelUpstream)
 	defer idleReader.Stop()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errMsg, readErr := readUpstreamErrorMessage(resp.StatusCode, idleReader)
+		status := resp.StatusCode
+		code := "upstream_error"
+		if readErr != nil && idleReader.TimedOut() {
+			status = http.StatusGatewayTimeout
+			code = "upstream_timeout"
+			errMsg = "Local model backend timed out while sending error details."
+		}
+		if !sseHeadersSent {
+			writeProtocolError(cw, protoOpenAIResponses, status, "api_error", code, errMsg)
+		} else {
+			writeSSEErrorEvent(cw, protoOpenAIResponses, status, "api_error", code, errMsg)
+		}
+		s.recordRequestMetric(started, "responses", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
+		return
+	}
 
 	if !req.Stream {
 		respBytes, readErr := readBoundedUpstreamBody(idleReader, maxInferenceBodyBytes)
@@ -198,7 +209,11 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 			status := http.StatusBadGateway
 			code := "upstream_read_failed"
 			msg := "Failed to read local model response."
-			if errors.Is(readErr, errUpstreamPayloadTooLarge) {
+			if idleReader.TimedOut() {
+				status = http.StatusGatewayTimeout
+				code = "upstream_timeout"
+				msg = "Local model backend timed out while sending response."
+			} else if errors.Is(readErr, errUpstreamPayloadTooLarge) {
 				code = "upstream_response_too_large"
 				msg = readErr.Error()
 			}
@@ -206,12 +221,18 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 			s.recordRequestMetric(started, "responses", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 			return
 		}
-		if uErr := extractUpstreamErrorFromPayload(respBytes); uErr != nil {
+		trimmedResp := bytes.TrimSpace(respBytes)
+		if len(trimmedResp) == 0 || trimmedResp[0] != '{' {
+			writeProtocolError(cw, protoOpenAIResponses, http.StatusBadGateway, "api_error", "invalid_upstream_response", "Local model backend returned non-object JSON.")
+			s.recordRequestMetric(started, "responses", model.ID, boundary, http.StatusBadGateway, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
+			return
+		}
+		if uErr := extractUpstreamErrorFromPayload(trimmedResp); uErr != nil {
 			writeProtocolError(cw, protoOpenAIResponses, http.StatusBadGateway, "api_error", "upstream_error", uErr.Message)
 			s.recordRequestMetric(started, "responses", model.ID, boundary, http.StatusBadGateway, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 			return
 		}
-		outObj, promptTok, compTok, parseErr := buildNonStreamResponsesObject(respBytes, model.ID, s.now().Unix())
+		outObj, promptTok, compTok, parseErr := buildNonStreamResponsesObject(trimmedResp, model.ID, s.now().Unix())
 		if parseErr != nil {
 			writeProtocolError(cw, protoOpenAIResponses, http.StatusBadGateway, "api_error", "invalid_upstream_response", parseErr.Error())
 			s.recordRequestMetric(started, "responses", model.ID, boundary, http.StatusBadGateway, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
@@ -219,8 +240,19 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 		}
 		cw.Header().Set("Content-Type", "application/json")
 		cw.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(cw).Encode(outObj)
-		s.recordRequestMetric(started, "responses", model.ID, boundary, http.StatusOK, s.now().Sub(started).Milliseconds(), promptTok, compTok, int64(len(rawBody)), cw.written, "complete")
+		encErr := json.NewEncoder(cw).Encode(outObj)
+		status := http.StatusOK
+		state := "complete"
+		if encErr != nil || cw.writeErr != nil {
+			if r.Context().Err() != nil {
+				status = 499
+				state = "cancelled"
+			} else {
+				status = http.StatusInternalServerError
+				state = "failed"
+			}
+		}
+		s.recordRequestMetric(started, "responses", model.ID, boundary, status, s.now().Sub(started).Milliseconds(), promptTok, compTok, int64(len(rawBody)), cw.written, state)
 		return
 	}
 
@@ -304,15 +336,16 @@ func convertResponsesInputToMessages(instructions string, rawInput json.RawMessa
 				"tool_call_id": callID,
 				"content":      outText,
 			})
-		default:
+		case "", "message":
 			role, _ := item["role"].(string)
 			if role == "" {
 				role = "user"
 			}
-			if strings.EqualFold(role, "developer") {
-				role = "system"
+			normRole := strings.ToLower(strings.TrimSpace(role))
+			if normRole == "developer" {
+				normRole = "system"
 			}
-			contentVal, itemImages, err := convertResponsesContent(item["content"])
+			contentVal, itemImages, err := convertResponsesContent(item["content"], normRole == "tool")
 			if err != nil {
 				return nil, itemImages, err
 			}
@@ -320,9 +353,11 @@ func convertResponsesInputToMessages(instructions string, rawInput json.RawMessa
 				hasImages = true
 			}
 			messages = append(messages, map[string]any{
-				"role":    role,
+				"role":    normRole,
 				"content": contentVal,
 			})
+		default:
+			return nil, hasImages, fmt.Errorf("unsupported Responses input item type %q", itemType)
 		}
 	}
 	if len(messages) == 0 {
@@ -331,8 +366,8 @@ func convertResponsesInputToMessages(instructions string, rawInput json.RawMessa
 	return messages, hasImages, nil
 }
 
-// validateResponsesToolOutput accepts text tool outputs and rejects nested
-// image/file/unknown multimodal items fail-closed rather than stringifying them.
+// validateResponsesToolOutput accepts text tool outputs and strictly rejects
+// nested image/file/audio/object multimodal payloads fail-closed (never stringifying them).
 func validateResponsesToolOutput(v any) (string, error) {
 	switch val := v.(type) {
 	case string:
@@ -349,23 +384,34 @@ func validateResponsesToolOutput(v any) (string, error) {
 			pt, _ := obj["type"].(string)
 			switch pt {
 			case "input_text", "output_text", "text":
-				text, _ := obj["text"].(string)
+				text, ok := obj["text"].(string)
+				if !ok {
+					return "", errors.New("function_call_output text item must include string field 'text'")
+				}
 				parts = append(parts, text)
 			default:
 				return "", fmt.Errorf("unsupported function_call_output item type %q; only text tool outputs are supported", pt)
 			}
 		}
 		return strings.Join(parts, "\n"), nil
-	default:
-		b, err := json.Marshal(val)
-		if err != nil {
-			return "", errors.New("invalid function_call_output value")
+	case map[string]any:
+		pt, _ := val["type"].(string)
+		switch pt {
+		case "input_text", "output_text", "text":
+			text, ok := val["text"].(string)
+			if !ok {
+				return "", errors.New("function_call_output text item must include string field 'text'")
+			}
+			return text, nil
+		default:
+			return "", fmt.Errorf("unsupported function_call_output object type %q; only text tool outputs are supported", pt)
 		}
-		return string(b), nil
+	default:
+		return "", errors.New("function_call_output must be a string or array of text items")
 	}
 }
 
-func convertResponsesContent(raw any) (any, bool, error) {
+func convertResponsesContent(raw any, forbidImages bool) (any, bool, error) {
 	switch c := raw.(type) {
 	case string:
 		return c, false, nil
@@ -385,6 +431,9 @@ func convertResponsesContent(raw any) (any, bool, error) {
 				text, _ := part["text"].(string)
 				parts = append(parts, map[string]any{"type": "text", "text": text})
 			case "input_image":
+				if forbidImages {
+					return nil, true, errors.New("image content blocks inside tool messages are not supported by the local gateway")
+				}
 				hasImages = true
 				imgURL, _ := part["image_url"].(string)
 				if imgURL == "" {
@@ -509,11 +558,13 @@ func buildNonStreamResponsesObject(raw []byte, modelID string, createdAt int64) 
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, 0, 0, errors.New("upstream returned invalid JSON")
 	}
+	if len(parsed.Choices) == 0 {
+		return nil, 0, 0, errors.New("upstream returned response with no choices")
+	}
 
 	output := make([]map[string]any, 0, 3)
 	var outputText string
 	var promptTok, compTok, reasonTok int
-	var finishReason string
 	if parsed.Usage != nil {
 		promptTok = parsed.Usage.PromptTokens
 		compTok = parsed.Usage.CompletionTokens
@@ -521,61 +572,69 @@ func buildNonStreamResponsesObject(raw []byte, modelID string, createdAt int64) 
 			reasonTok = parsed.Usage.CompletionDetails.ReasoningTokens
 		}
 	}
-	if len(parsed.Choices) > 0 {
-		finishReason = parsed.Choices[0].FinishReason
-		itemStatus := "completed"
-		if strings.EqualFold(strings.TrimSpace(finishReason), "length") {
-			itemStatus = "incomplete"
+
+	finishReason := parsed.Choices[0].FinishReason
+	isLengthTrunc := strings.EqualFold(strings.TrimSpace(finishReason), "length")
+	itemStatus := "completed"
+	if isLengthTrunc {
+		itemStatus = "incomplete"
+	}
+	msg := parsed.Choices[0].Message
+	reasoning := msg.ReasoningContent
+	if reasoning == "" {
+		reasoning = msg.Reasoning
+	}
+	content := msg.Content
+	if reasoning == "" && content != "" {
+		var sp thinkSplitter
+		r1, c1 := sp.Push(content)
+		r2, c2 := sp.Flush()
+		reasoning = r1 + r2
+		content = c1 + c2
+	}
+	if reasoning != "" {
+		output = append(output, map[string]any{
+			"id":      randomID("rs_"),
+			"type":    "reasoning",
+			"status":  itemStatus,
+			"summary": []map[string]any{{"type": "summary_text", "text": reasoning}},
+		})
+	}
+	if content != "" || len(msg.ToolCalls) == 0 {
+		outputText = content
+		output = append(output, map[string]any{
+			"id":     randomID("msg_"),
+			"type":   "message",
+			"status": itemStatus,
+			"role":   "assistant",
+			"content": []map[string]any{{
+				"type":        "output_text",
+				"text":        content,
+				"annotations": []any{},
+			}},
+		})
+	}
+	for i, tc := range msg.ToolCalls {
+		argsValid := isCompleteToolArgsJSON(tc.Function.Arguments)
+		if !isLengthTrunc && !argsValid {
+			return nil, 0, 0, errUpstreamIncompleteToolArgs
 		}
-		msg := parsed.Choices[0].Message
-		reasoning := msg.ReasoningContent
-		if reasoning == "" {
-			reasoning = msg.Reasoning
+		fcStatus := "completed"
+		if isLengthTrunc && (!argsValid || i == len(msg.ToolCalls)-1) {
+			fcStatus = "incomplete"
 		}
-		content := msg.Content
-		if reasoning == "" && content != "" {
-			var sp thinkSplitter
-			r1, c1 := sp.Push(content)
-			r2, c2 := sp.Flush()
-			reasoning = r1 + r2
-			content = c1 + c2
+		callID := tc.ID
+		if callID == "" {
+			callID = randomID("call_")
 		}
-		if reasoning != "" {
-			output = append(output, map[string]any{
-				"id":      randomID("rs_"),
-				"type":    "reasoning",
-				"status":  itemStatus,
-				"summary": []map[string]any{{"type": "summary_text", "text": reasoning}},
-			})
-		}
-		if content != "" || len(msg.ToolCalls) == 0 {
-			outputText = content
-			output = append(output, map[string]any{
-				"id":     randomID("msg_"),
-				"type":   "message",
-				"status": itemStatus,
-				"role":   "assistant",
-				"content": []map[string]any{{
-					"type":        "output_text",
-					"text":        content,
-					"annotations": []any{},
-				}},
-			})
-		}
-		for _, tc := range msg.ToolCalls {
-			callID := tc.ID
-			if callID == "" {
-				callID = randomID("call_")
-			}
-			output = append(output, map[string]any{
-				"id":        randomID("fc_"),
-				"type":      "function_call",
-				"status":    "completed",
-				"call_id":   callID,
-				"name":      tc.Function.Name,
-				"arguments": tc.Function.Arguments,
-			})
-		}
+		output = append(output, map[string]any{
+			"id":        randomID("fc_"),
+			"type":      "function_call",
+			"status":    fcStatus,
+			"call_id":   callID,
+			"name":      tc.Function.Name,
+			"arguments": tc.Function.Arguments,
+		})
 	}
 
 	respStatus, incompleteDetails := responsesTerminalStatus(finishReason)
@@ -650,8 +709,7 @@ func (s *Service) streamResponsesFromChatSSE(
 		if _, err := cw.WriteString("\n\n"); err != nil {
 			return err
 		}
-		cw.Flush()
-		return nil
+		return cw.Flush()
 	}
 
 	baseResp := func(status string, output []map[string]any, usage map[string]any, incompleteDetails map[string]any) map[string]any {
@@ -695,6 +753,7 @@ func (s *Service) streamResponsesFromChatSSE(
 		promptTok    int
 		compTok      int
 		reasonTok    int
+		sawChoice    bool
 		finishReason string
 	)
 
@@ -725,7 +784,7 @@ func (s *Service) streamResponsesFromChatSSE(
 			"part":          map[string]any{"type": "summary_text", "text": ""},
 		})
 	}
-	closeReasoning := func() error {
+	closeReasoning := func(itemStatus string) error {
 		if !reasoningOpen {
 			return nil
 		}
@@ -734,7 +793,7 @@ func (s *Service) streamResponsesFromChatSSE(
 		item := map[string]any{
 			"id":      reasoningItemID,
 			"type":    "reasoning",
-			"status":  "completed",
+			"status":  itemStatus,
 			"summary": []map[string]any{{"type": "summary_text", "text": text}},
 		}
 		completedItems = append(completedItems, orderedOutputItem{outputIndex: reasoningOutIdx, item: item})
@@ -763,7 +822,7 @@ func (s *Service) streamResponsesFromChatSSE(
 		if msgOpen {
 			return nil
 		}
-		if err := closeReasoning(); err != nil {
+		if err := closeReasoning("completed"); err != nil {
 			return err
 		}
 		msgOpen = true
@@ -790,7 +849,7 @@ func (s *Service) streamResponsesFromChatSSE(
 			"part":          map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
 		})
 	}
-	closeMessage := func() error {
+	closeMessage := func(itemStatus string) error {
 		if !msgOpen {
 			return nil
 		}
@@ -800,7 +859,7 @@ func (s *Service) streamResponsesFromChatSSE(
 		item := map[string]any{
 			"id":     msgItemID,
 			"type":   "message",
-			"status": "completed",
+			"status": itemStatus,
 			"role":   "assistant",
 			"content": []map[string]any{{
 				"type":        "output_text",
@@ -872,6 +931,9 @@ func (s *Service) streamResponsesFromChatSSE(
 		if entry.added {
 			return nil
 		}
+		if entry.callID == "" {
+			entry.callID = randomID("call_")
+		}
 		entry.added = true
 		if err := emit("response.output_item.added", map[string]any{
 			"output_index": entry.outputIndex,
@@ -916,6 +978,7 @@ func (s *Service) streamResponsesFromChatSSE(
 		if len(chunk.Choices) == 0 {
 			return nil
 		}
+		sawChoice = true
 		ch := chunk.Choices[0]
 		if ch.FinishReason != nil && *ch.FinishReason != "" {
 			finishReason = *ch.FinishReason
@@ -949,28 +1012,25 @@ func (s *Service) streamResponsesFromChatSSE(
 			if firstTokenAt.IsZero() {
 				firstTokenAt = s.now()
 			}
-			if err := closeReasoning(); err != nil {
+			if err := closeReasoning("completed"); err != nil {
 				return err
 			}
-			if err := closeMessage(); err != nil {
+			if err := closeMessage("completed"); err != nil {
 				return err
 			}
 			entry, exists := toolsByIdx[tc.Index]
 			if !exists {
-				callID := tc.ID
-				if callID == "" {
-					callID = randomID("call_")
-				}
+				// Defer synthesizing callID until finalization so late real IDs are never lost.
 				entry = &streamedToolCall{
 					outputIndex: nextOutputIdx,
 					itemID:      randomID("fc_"),
-					callID:      callID,
+					callID:      tc.ID,
 					name:        tc.Function.Name,
 				}
 				nextOutputIdx++
 				toolsByIdx[tc.Index] = entry
 			} else {
-				if tc.ID != "" && entry.callID == "" {
+				if tc.ID != "" && !entry.added && entry.callID == "" {
 					entry.callID = tc.ID
 				}
 				if tc.Function.Name != "" && entry.name == "" {
@@ -980,7 +1040,8 @@ func (s *Service) streamResponsesFromChatSSE(
 			if tc.Function.Arguments != "" {
 				entry.args.WriteString(tc.Function.Arguments)
 			}
-			if entry.name != "" {
+			// Stream live once both real callID and name are known; otherwise buffer.
+			if entry.name != "" && entry.callID != "" {
 				if !entry.added {
 					if tc.Function.Arguments != "" {
 						entry.pendingArgs.WriteString(tc.Function.Arguments)
@@ -1011,6 +1072,22 @@ func (s *Service) streamResponsesFromChatSSE(
 		"output_tokens_details": map[string]any{
 			"reasoning_tokens": reasonTok,
 		},
+	}
+
+	termStatus, incompleteDetails := responsesTerminalStatus(finishReason)
+	isLengthTrunc := termStatus == "incomplete"
+
+	if streamErr == nil {
+		if !sawChoice {
+			streamErr = errUpstreamEmptyStream
+		} else if !isLengthTrunc {
+			for _, entry := range toolsByIdx {
+				if !isCompleteToolArgsJSON(entry.args.String()) {
+					streamErr = errUpstreamIncompleteToolArgs
+					break
+				}
+			}
+		}
 	}
 
 	// Check failure BEFORE finalizing open/partial items so truncated tool calls
@@ -1049,36 +1126,48 @@ func (s *Service) streamResponsesFromChatSSE(
 		return
 	}
 
-	// Stream ended cleanly with [DONE]: flush remaining <think> buffer & close items.
+	// Clean [DONE] completion: flush remaining <think> buffer & close open items.
+	finalItemStatus := "completed"
+	if isLengthTrunc {
+		finalItemStatus = "incomplete"
+	}
 	rRem, cRem := splitter.Flush()
 	_ = emitReasoningDelta(rRem)
 	_ = emitContentDelta(cRem)
-	_ = closeReasoning()
-	_ = closeMessage()
+	_ = closeReasoning(finalItemStatus)
+	_ = closeMessage(finalItemStatus)
 
 	toolIndices := make([]int, 0, len(toolsByIdx))
 	for idx := range toolsByIdx {
 		toolIndices = append(toolIndices, idx)
 	}
 	sort.Ints(toolIndices)
-	for _, idx := range toolIndices {
+	for pos, idx := range toolIndices {
 		entry := toolsByIdx[idx]
 		_ = ensureToolAdded(entry)
 		finalArgs := entry.args.String()
+		truncatedTool := isLengthTrunc && (!isCompleteToolArgsJSON(finalArgs) || pos == len(toolIndices)-1)
+		fcStatus := "completed"
+		if truncatedTool {
+			fcStatus = "incomplete"
+		}
 		item := map[string]any{
 			"id":        entry.itemID,
 			"type":      "function_call",
-			"status":    "completed",
+			"status":    fcStatus,
 			"call_id":   entry.callID,
 			"name":      entry.name,
 			"arguments": finalArgs,
 		}
 		completedItems = append(completedItems, orderedOutputItem{outputIndex: entry.outputIndex, item: item})
-		_ = emit("response.function_call_arguments.done", map[string]any{
-			"item_id":      entry.itemID,
-			"output_index": entry.outputIndex,
-			"arguments":    finalArgs,
-		})
+		// NEVER emit function_call_arguments.done on a length-truncated tool call!
+		if !truncatedTool {
+			_ = emit("response.function_call_arguments.done", map[string]any{
+				"item_id":      entry.itemID,
+				"output_index": entry.outputIndex,
+				"arguments":    finalArgs,
+			})
+		}
 		_ = emit("response.output_item.done", map[string]any{
 			"output_index": entry.outputIndex,
 			"item":         item,
@@ -1093,18 +1182,29 @@ func (s *Service) streamResponsesFromChatSSE(
 		finalOutput = append(finalOutput, ci.item)
 	}
 
-	termStatus, incompleteDetails := responsesTerminalStatus(finishReason)
 	finalResp := baseResp(termStatus, finalOutput, usageObj, incompleteDetails)
 	finalResp["output_text"] = allOutputText.String()
-	if termStatus == "incomplete" {
-		_ = emit("response.incomplete", map[string]any{"response": finalResp})
+	var finalEmitErr error
+	if isLengthTrunc {
+		finalEmitErr = emit("response.incomplete", map[string]any{"response": finalResp})
 	} else {
-		_ = emit("response.completed", map[string]any{"response": finalResp})
+		finalEmitErr = emit("response.completed", map[string]any{"response": finalResp})
 	}
 
+	status := http.StatusOK
+	state := "complete"
+	if finalEmitErr != nil || cw.writeErr != nil {
+		if clientCtx.Err() != nil {
+			status = 499
+			state = "cancelled"
+		} else {
+			status = http.StatusInternalServerError
+			state = "failed"
+		}
+	}
 	var ttftMs int64
 	if !firstTokenAt.IsZero() {
 		ttftMs = firstTokenAt.Sub(started).Milliseconds()
 	}
-	s.recordRequestMetric(started, "responses", modelID, boundary, http.StatusOK, ttftMs, promptTok, compTok, reqBytes, cw.written, "complete")
+	s.recordRequestMetric(started, "responses", modelID, boundary, status, ttftMs, promptTok, compTok, reqBytes, cw.written, state)
 }

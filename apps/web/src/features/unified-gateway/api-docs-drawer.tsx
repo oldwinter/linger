@@ -4,7 +4,7 @@ import {
   ViewIcon,
   ViewOffSlashIcon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import type { DesktopUnifiedGatewayStatus } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
@@ -52,8 +52,11 @@ export function ApiDocsDrawer({
   const secretReqSeqRef = useRef(0);
   const keyVersion = status.keyRotatedAt ?? status.maskedApiKey;
   const keyVersionRef = useRef(keyVersion);
-  openRef.current = open;
-  keyVersionRef.current = keyVersion;
+
+  useLayoutEffect(() => {
+    openRef.current = open;
+    keyVersionRef.current = keyVersion;
+  }, [open, keyVersion]);
 
   const revealedKey =
     open && revealedKeyState && revealedKeyState.version === keyVersion

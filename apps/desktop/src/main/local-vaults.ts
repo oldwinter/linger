@@ -41,10 +41,16 @@ export interface DaemonControlHttpResult {
   readonly body: unknown;
 }
 
+export interface DaemonControlRequestOptions {
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
+
 export type DaemonControlRequester = (
   method: "GET" | "POST" | "PUT",
   requestPath: string,
   payload?: unknown,
+  options?: DaemonControlRequestOptions,
 ) => Promise<DaemonControlHttpResult>;
 
 function computeWindowsControlPipePath(
@@ -112,14 +118,40 @@ export function createDaemonControlRequester(
   resolveStateDirectory: () => string,
   platform: NodeJS.Platform = process.platform,
 ): DaemonControlRequester {
-  return async (method, requestPath, payload) => {
+  return async (method, requestPath, payload, options) => {
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      throw new Error("Daemon control request aborted");
+    }
     const stateDir = resolveStateDirectory();
     const socketPath = await resolveDaemonControlSocketPathAsync(
       stateDir,
       platform,
     );
+    if (signal?.aborted) {
+      throw new Error("Daemon control request aborted");
+    }
     const bodyText = payload !== undefined ? JSON.stringify(payload) : "";
+    const timeoutMs = options?.timeoutMs ?? CONTROL_TIMEOUT_MS;
     return await new Promise<DaemonControlHttpResult>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        if (signal) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      };
+      const finishResolve = (res: DaemonControlHttpResult) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      };
+      const finishReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
       const req = http.request(
         {
           socketPath,
@@ -154,14 +186,20 @@ export function createDaemonControlRequester(
                 decoded = { raw };
               }
             }
-            resolve({ status: res.statusCode ?? 500, body: decoded });
+            finishResolve({ status: res.statusCode ?? 500, body: decoded });
           });
         },
       );
-      req.setTimeout(CONTROL_TIMEOUT_MS, () => {
+      const onAbort = () => {
+        req.destroy(new Error("Daemon control request aborted"));
+      };
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      req.setTimeout(timeoutMs, () => {
         req.destroy(new Error("Timed out talking to Local Computer Daemon"));
       });
-      req.on("error", reject);
+      req.on("error", finishReject);
       if (bodyText.length > 0) {
         req.write(bodyText);
       }

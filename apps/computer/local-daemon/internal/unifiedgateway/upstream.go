@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
@@ -42,11 +43,13 @@ const (
 var sseKeepaliveInterval = 5 * time.Second
 
 var (
-	errPayloadTooLarge         = errors.New("request payload exceeds gateway limit")
-	errUpstreamPayloadTooLarge = errors.New("local model response exceeds gateway size limit")
-	errSSEFrameTooLarge        = errors.New("local model SSE frame exceeds size limit")
-	errUpstreamPrematureEOF    = errors.New("local model stream ended prematurely without [DONE]")
-	errUpstreamMalformedJSON   = errors.New("local model stream emitted malformed JSON")
+	errPayloadTooLarge            = errors.New("request payload exceeds gateway limit")
+	errUpstreamPayloadTooLarge    = errors.New("local model response exceeds gateway size limit")
+	errSSEFrameTooLarge           = errors.New("local model SSE frame exceeds size limit")
+	errUpstreamPrematureEOF       = errors.New("local model stream ended prematurely without [DONE]")
+	errUpstreamMalformedJSON      = errors.New("local model stream emitted malformed JSON")
+	errUpstreamEmptyStream        = errors.New("local model stream completed with no choices")
+	errUpstreamIncompleteToolArgs = errors.New("local model stream emitted incomplete tool call arguments")
 )
 
 type upstreamStreamError struct {
@@ -132,7 +135,26 @@ func validateAllowedImageMediaType(mediaType string) (string, error) {
 	}
 }
 
-// validateBase64Image validates MIME type, base64 encoding, and decoded size bounds.
+// detectAllowedImageMIME inspects magic header bytes to verify the decoded
+// binary payload truly matches one of the four permitted raster image formats.
+func detectAllowedImageMIME(data []byte) string {
+	if len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		return "image/png"
+	}
+	if len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff {
+		return "image/jpeg"
+	}
+	if len(data) >= 6 && (bytes.Equal(data[:6], []byte("GIF87a")) || bytes.Equal(data[:6], []byte("GIF89a"))) {
+		return "image/gif"
+	}
+	if len(data) >= 12 && bytes.Equal(data[:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")) {
+		return "image/webp"
+	}
+	return ""
+}
+
+// validateBase64Image validates MIME type, base64 encoding, decoded size bounds,
+// and real image magic bytes matching the declared MIME type.
 func validateBase64Image(mediaType, rawBase64 string) (string, string, error) {
 	normType, err := validateAllowedImageMediaType(mediaType)
 	if err != nil {
@@ -145,7 +167,6 @@ func validateBase64Image(mediaType, rawBase64 string) (string, string, error) {
 	if len(cleaned) > maxImageBase64Chars {
 		return "", "", errors.New("base64 image payload exceeds gateway size limit")
 	}
-	// Strip standard RFC 4648 line wraps if present, reject arbitrary non-base64 noise.
 	compact := strings.Map(func(r rune) rune {
 		if r == '\r' || r == '\n' {
 			return -1
@@ -165,11 +186,14 @@ func validateBase64Image(mediaType, rawBase64 string) (string, string, error) {
 	if len(decoded) == 0 || len(decoded) > maxImageDecodedBytes {
 		return "", "", errors.New("decoded image size is out of allowed bounds")
 	}
+	if actualMIME := detectAllowedImageMIME(decoded); actualMIME != normType {
+		return "", "", fmt.Errorf("decoded image magic bytes do not match declared media type %q", normType)
+	}
 	return normType, compact, nil
 }
 
 // validateDataImageURL accepts ONLY inline base64 data:image/{png,jpeg,webp,gif};base64,...
-// URIs and rejects remote http(s)://, file://, SVG, or invalid base64 fail-closed.
+// URIs and rejects remote http(s)://, file://, SVG, forged MIME, or invalid base64 fail-closed.
 func validateDataImageURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -193,6 +217,14 @@ func validateDataImageURL(raw string) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("data:%s;base64,%s", normType, compact), nil
+}
+
+func isCompleteToolArgsJSON(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return true
+	}
+	return json.Valid([]byte(trimmed))
 }
 
 func randomID(prefix string) string {
@@ -252,7 +284,7 @@ func writeSSEErrorEvent(cw *countingResponseWriter, proto apiProtocol, status in
 		_, _ = io.WriteString(cw, "event: error\ndata: ")
 		_, _ = cw.Write(payload)
 		_, _ = io.WriteString(cw, "\n\n")
-		cw.Flush()
+		_ = cw.Flush()
 	case protoOpenAIResponses:
 		errObj := map[string]any{
 			"type":    "error",
@@ -263,7 +295,7 @@ func writeSSEErrorEvent(cw *countingResponseWriter, proto apiProtocol, status in
 		_, _ = io.WriteString(cw, "event: error\ndata: ")
 		_, _ = cw.Write(payload)
 		_, _ = io.WriteString(cw, "\n\n")
-		cw.Flush()
+		_ = cw.Flush()
 	default:
 		errObj := map[string]any{
 			"message": msg,
@@ -276,7 +308,7 @@ func writeSSEErrorEvent(cw *countingResponseWriter, proto apiProtocol, status in
 		_, _ = io.WriteString(cw, "data: ")
 		_, _ = cw.Write(payload)
 		_, _ = io.WriteString(cw, "\n\n")
-		cw.Flush()
+		_ = cw.Flush()
 	}
 }
 
@@ -302,9 +334,16 @@ func mapAnthropicErrorType(status int, fallback string) string {
 	}
 }
 
-func readBoundedJSONObjectBody(r *http.Request, maxBytes int64) ([]byte, error) {
+func readBoundedJSONObjectBodyWithDeadline(w http.ResponseWriter, r *http.Request, maxBytes int64, timeout time.Duration) ([]byte, error) {
 	if r.Body == nil {
 		return nil, errors.New("request body is empty")
+	}
+	if w != nil && timeout > 0 {
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(timeout))
+		defer func() {
+			_ = rc.SetReadDeadline(time.Time{})
+		}()
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
 	if err != nil {
@@ -393,17 +432,12 @@ func (ir *idleTimeoutReader) Stop() {
 	ir.mu.Unlock()
 }
 
-// sseChunk represents one parsed OpenAI Chat Completions SSE data payload.
+// openAIStreamChunk represents one parsed OpenAI Chat Completions SSE data payload.
 type openAIStreamChunk struct {
 	ID      string `json:"id"`
 	Object  string `json:"object"`
 	Created int64  `json:"created"`
 	Model   string `json:"model"`
-	Error   *struct {
-		Message string `json:"message"`
-		Type    string `json:"type"`
-		Code    any    `json:"code"`
-	} `json:"error,omitempty"`
 	Choices []struct {
 		Index int `json:"index"`
 		Delta struct {
@@ -453,40 +487,73 @@ func readBoundedLine(reader *bufio.Reader, maxLen int) ([]byte, error) {
 	}
 }
 
+// extractUpstreamErrorFromPayload detects structured or string-valued "error"
+// fields as well as {"type":"error", ...} payloads returned by local engines.
 func extractUpstreamErrorFromPayload(payload []byte) *upstreamStreamError {
-	var env struct {
-		Error *struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-			Code    any    `json:"code"`
-		} `json:"error"`
-		Message string `json:"message"`
+	errType, errCode, errMsg, found := parseUpstreamErrorFields(payload)
+	if !found {
+		return nil
 	}
-	if json.Unmarshal(payload, &env) == nil && env.Error != nil {
-		msg := strings.TrimSpace(env.Error.Message)
-		if msg == "" {
-			msg = strings.TrimSpace(env.Message)
+	return &upstreamStreamError{
+		Type:    errType,
+		Code:    errCode,
+		Message: errMsg,
+	}
+}
+
+func parseUpstreamErrorFields(payload []byte) (errType, errCode, errMsg string, found bool) {
+	var raw map[string]any
+	if json.Unmarshal(payload, &raw) == nil && raw != nil {
+		topMsg, _ := raw["message"].(string)
+		topMsg = strings.TrimSpace(topMsg)
+
+		if errVal, exists := raw["error"]; exists && errVal != nil {
+			switch ev := errVal.(type) {
+			case map[string]any:
+				msg, _ := ev["message"].(string)
+				msg = strings.TrimSpace(msg)
+				if msg == "" {
+					msg = topMsg
+				}
+				if msg == "" {
+					msg = "local model backend returned a stream error"
+				}
+				typ, _ := ev["type"].(string)
+				codeStr := ""
+				if ev["code"] != nil {
+					codeStr = fmt.Sprintf("%v", ev["code"])
+				}
+				return strings.TrimSpace(typ), codeStr, msg, true
+			case string:
+				msg := strings.TrimSpace(ev)
+				if msg == "" {
+					msg = topMsg
+				}
+				if msg == "" {
+					msg = "local model backend returned an error"
+				}
+				return "api_error", "", msg, true
+			default:
+				return "api_error", "", fmt.Sprintf("local model backend returned error: %v", ev), true
+			}
 		}
-		if msg == "" {
-			msg = "local model backend returned a stream error"
-		}
-		codeStr := ""
-		if env.Error.Code != nil {
-			codeStr = fmt.Sprintf("%v", env.Error.Code)
-		}
-		return &upstreamStreamError{
-			Type:    strings.TrimSpace(env.Error.Type),
-			Code:    codeStr,
-			Message: msg,
+
+		if typ, _ := raw["type"].(string); strings.EqualFold(strings.TrimSpace(typ), "error") {
+			msg := topMsg
+			if msg == "" {
+				msg = "local model backend returned an error event"
+			}
+			return "error", "", msg, true
 		}
 	}
-	return nil
+	return "", "", "", false
 }
 
 // readOpenAISSE iterates SSE data frames from an upstream /v1/chat/completions
-// stream with strict line/event size bounds, upstream error-event detection,
-// and mandatory [DONE] termination verification so premature EOF or upstream
-// error frames are never misreported as successful completions.
+// stream with strict line/event size bounds, upstream error-event detection
+// (including empty-data `event: error`, `{"type":"error"}`, and string errors),
+// strict JSON-object validation (rejecting `data: null` / primitives / arrays),
+// and mandatory [DONE] termination verification.
 func readOpenAISSE(ctx context.Context, body io.Reader, onData func(data []byte) error) error {
 	reader := bufio.NewReaderSize(body, 64*1024)
 	var (
@@ -501,13 +568,20 @@ func readOpenAISSE(ctx context.Context, body io.Reader, onData func(data []byte)
 			dataLines = dataLines[:0]
 			bufferedLen = 0
 		}()
-		if len(dataLines) == 0 {
-			if strings.EqualFold(eventName, "error") {
-				return false, &upstreamStreamError{Message: "local model backend emitted an error event"}
-			}
-			return false, nil
-		}
 		payload := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
+		if strings.EqualFold(eventName, "error") {
+			if len(payload) > 0 {
+				if uErr := extractUpstreamErrorFromPayload(payload); uErr != nil {
+					return false, uErr
+				}
+				msg := string(payload)
+				if len(msg) > 512 {
+					msg = msg[:512]
+				}
+				return false, &upstreamStreamError{Type: "error", Message: msg}
+			}
+			return false, &upstreamStreamError{Type: "error", Message: "local model backend emitted an error event"}
+		}
 		if len(payload) == 0 {
 			return false, nil
 		}
@@ -515,11 +589,8 @@ func readOpenAISSE(ctx context.Context, body io.Reader, onData func(data []byte)
 			sawDone = true
 			return true, nil
 		}
-		if strings.EqualFold(eventName, "error") {
-			if uErr := extractUpstreamErrorFromPayload(payload); uErr != nil {
-				return false, uErr
-			}
-			return false, &upstreamStreamError{Message: "local model backend emitted an error event"}
+		if payload[0] != '{' {
+			return false, errUpstreamMalformedJSON
 		}
 		if uErr := extractUpstreamErrorFromPayload(payload); uErr != nil {
 			return false, uErr
@@ -610,73 +681,128 @@ func applyThinkingCompatibility(payload map[string]any, model ModelInfo, request
 	payload["reasoning_effort"] = effort
 }
 
-// countingResponseWriter wraps an http.ResponseWriter to track written response
-// bytes and immediately signal upstream cancellation on client write failures.
+// countingResponseWriter wraps an http.ResponseWriter with renewable write
+// deadlines via http.ResponseController, byte counting, Flush error
+// propagation, and immediate upstream cancellation on client write/flush errors.
 type countingResponseWriter struct {
 	http.ResponseWriter
+	rc           *http.ResponseController
+	writeTimeout time.Duration
 	written      int64
 	writeErr     error
 	onWriteError func()
 }
 
+func newCountingResponseWriter(w http.ResponseWriter, writeTimeout time.Duration, onWriteError func()) *countingResponseWriter {
+	return &countingResponseWriter{
+		ResponseWriter: w,
+		rc:             http.NewResponseController(w),
+		writeTimeout:   writeTimeout,
+		onWriteError:   onWriteError,
+	}
+}
+
+func (w *countingResponseWriter) refreshWriteDeadline() {
+	if w.rc != nil && w.writeTimeout > 0 {
+		_ = w.rc.SetWriteDeadline(time.Now().Add(w.writeTimeout))
+	}
+}
+
+func (w *countingResponseWriter) recordError(err error) {
+	if err == nil {
+		return
+	}
+	if w.writeErr == nil {
+		w.writeErr = err
+	}
+	if w.onWriteError != nil {
+		w.onWriteError()
+	}
+}
+
 func (w *countingResponseWriter) Write(p []byte) (int, error) {
+	w.refreshWriteDeadline()
 	n, err := w.ResponseWriter.Write(p)
 	w.written += int64(n)
 	if err != nil {
-		if w.writeErr == nil {
-			w.writeErr = err
-		}
-		if w.onWriteError != nil {
-			w.onWriteError()
-		}
+		w.recordError(err)
 	}
 	return n, err
 }
 
-func (w *countingResponseWriter) Flush() {
+func (w *countingResponseWriter) Flush() error {
+	w.refreshWriteDeadline()
+	if w.rc != nil {
+		err := w.rc.Flush()
+		if err != nil && !errors.Is(err, http.ErrNotSupported) {
+			w.recordError(err)
+			return err
+		}
+		return nil
+	}
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
+	return nil
 }
 
 func (w *countingResponseWriter) WriteString(s string) (int, error) {
 	return w.Write([]byte(s))
 }
 
-func forwardUpstreamChatRequest(ctx context.Context, client *http.Client, model ModelInfo, bodyBytes []byte) (*http.Response, error) {
+func forwardUpstreamChatRequestWithTimeout(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	client *http.Client,
+	model ModelInfo,
+	bodyBytes []byte,
+	headerTimeout time.Duration,
+) (*http.Response, bool, error) {
 	targetURL, err := chatCompletionsURL(model.BaseURL)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if key := strings.TrimSpace(model.APIKey); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	return client.Do(req)
+	var timedOut atomic.Bool
+	var timer *time.Timer
+	if headerTimeout > 0 && cancel != nil {
+		timer = time.AfterFunc(headerTimeout, func() {
+			timedOut.Store(true)
+			cancel()
+		})
+	}
+	resp, doErr := client.Do(req)
+	if timer != nil {
+		timer.Stop()
+	}
+	return resp, timedOut.Load(), doErr
 }
 
-func readUpstreamErrorMessage(resp *http.Response) string {
-	if resp == nil || resp.Body == nil {
-		return "local model backend error"
+func readUpstreamErrorMessage(statusCode int, body io.Reader) (string, error) {
+	if body == nil {
+		return "local model backend error", nil
 	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBytes))
+	raw, err := io.ReadAll(io.LimitReader(body, maxUpstreamErrorBytes))
+	if err != nil {
+		return fmt.Sprintf("local model backend returned HTTP %d", statusCode), err
+	}
+	if _, _, msg, found := parseUpstreamErrorFields(raw); found {
+		return msg, nil
+	}
 	var parsed struct {
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
 		Message string `json:"message"`
 	}
 	if json.Unmarshal(raw, &parsed) == nil {
-		if msg := strings.TrimSpace(parsed.Error.Message); msg != "" {
-			return msg
-		}
 		if msg := strings.TrimSpace(parsed.Message); msg != "" {
-			return msg
+			return msg, nil
 		}
 	}
-	return fmt.Sprintf("local model backend returned HTTP %d", resp.StatusCode)
+	return fmt.Sprintf("local model backend returned HTTP %d", statusCode), nil
 }

@@ -140,13 +140,15 @@ func (s *Service) ControlHTTPHandler() http.Handler {
 				return
 			}
 			var payload struct {
-				Enabled *bool `json:"enabled"`
+				Enabled *bool  `json:"enabled"`
+				Version uint64 `json:"version,omitempty"`
+				Epoch   string `json:"epoch,omitempty"`
 			}
 			if err := decodeStrictControlJSON(r, &payload); err != nil || payload.Enabled == nil {
 				writeControlError(w, http.StatusBadRequest, ErrCodeInvalidConfig, "Field 'enabled' is required")
 				return
 			}
-			s.SetAirgapEnabled(*payload.Enabled)
+			s.SetAirgapEnabledVersioned(*payload.Enabled, strings.TrimSpace(payload.Epoch), payload.Version)
 			writeControlOK(w, s.Status(r.Context()))
 
 		default:

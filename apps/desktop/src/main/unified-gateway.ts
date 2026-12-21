@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import type {
   DesktopUnifiedGatewayApi,
   DesktopUnifiedGatewayConfigPatch,
@@ -12,6 +14,7 @@ import type { DaemonControlRequester } from "./local-vaults.js";
 
 const DEFAULT_PORT = 23333;
 const AIRGAP_SYNC_TIMEOUT_MS = 3_000;
+const AIRGAP_RECONCILE_RETRY_MS = 1_000;
 
 interface ControlEnvelope<T = unknown> {
   readonly ok?: unknown;
@@ -316,9 +319,23 @@ export interface UnifiedGatewayBridgeOptions {
  */
 export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
   readonly #requestDaemon: DaemonControlRequester;
+  readonly #airgapEpoch = randomUUID();
+  #airgapSeq = 0;
+  #lastDesiredAirgap: boolean | undefined;
+  #pendingAirgapAbort: AbortController | null = null;
+  #reconcileTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: UnifiedGatewayBridgeOptions) {
     this.#requestDaemon = options.requestDaemon;
+  }
+
+  dispose(): void {
+    if (this.#reconcileTimer) {
+      clearTimeout(this.#reconcileTimer);
+      this.#reconcileTimer = null;
+    }
+    this.#pendingAirgapAbort?.abort();
+    this.#pendingAirgapAbort = null;
   }
 
   async getStatus(): Promise<DesktopUnifiedGatewayStatus> {
@@ -473,23 +490,72 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
   /**
    * Notifies the daemon's Unified Gateway when Air-Gapped Mode toggles so LAN
    * sharing suspends cleanly to 127.0.0.1-only without mutating user settings.
-   * Bounded to 3s so a wedged daemon socket never blocks Airgap transitions.
+   *
+   * Uses a monotonic (epoch, version) sequence and real AbortController
+   * cancellation so timed-out or superseded requests are actively destroyed on
+   * the socket and can never overwrite a newer Airgap state out of order.
    */
-  async setAirgapSuspended(suspended: boolean): Promise<void> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
+  async setAirgapSuspended(
+    suspended: boolean,
+    options?: { readonly timeoutMs?: number; readonly allowRetry?: boolean },
+  ): Promise<void> {
+    const version = ++this.#airgapSeq;
+    this.#lastDesiredAirgap = suspended;
+    if (this.#reconcileTimer) {
+      clearTimeout(this.#reconcileTimer);
+      this.#reconcileTimer = null;
+    }
+    this.#pendingAirgapAbort?.abort();
+    const controller = new AbortController();
+    this.#pendingAirgapAbort = controller;
+
+    const timeoutMs = options?.timeoutMs ?? AIRGAP_SYNC_TIMEOUT_MS;
+    const allowRetry = options?.allowRetry ?? true;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
     try {
-      await Promise.race([
-        this.#requestDaemon("POST", "/v1/unified-gateway/airgap-sync", {
+      const res = await this.#requestDaemon(
+        "POST",
+        "/v1/unified-gateway/airgap-sync",
+        {
           enabled: suspended,
-        }),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, AIRGAP_SYNC_TIMEOUT_MS);
-        }),
-      ]);
+          version,
+          epoch: this.#airgapEpoch,
+        },
+        { signal: controller.signal, timeoutMs },
+      );
+      if (res.status >= 200 && res.status < 300) {
+        return;
+      }
+      throw new Error(`airgap-sync returned HTTP ${String(res.status)}`);
     } catch {
-      // Best-effort: daemon also subscribes to airgap.OnChange in-process.
+      // Schedule a single bounded follow-up reconcile with a fresh version if
+      // this transition timed out and was not superseded by a newer toggle.
+      if (
+        allowRetry &&
+        timedOut &&
+        this.#airgapSeq === version &&
+        this.#lastDesiredAirgap === suspended
+      ) {
+        this.#reconcileTimer = setTimeout(() => {
+          this.#reconcileTimer = null;
+          if (this.#lastDesiredAirgap === suspended) {
+            void this.setAirgapSuspended(suspended, {
+              timeoutMs,
+              allowRetry: false,
+            });
+          }
+        }, AIRGAP_RECONCILE_RETRY_MS);
+      }
     } finally {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
+      if (this.#pendingAirgapAbort === controller) {
+        this.#pendingAirgapAbort = null;
+      }
     }
   }
 

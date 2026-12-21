@@ -68,6 +68,8 @@ export const unifiedGatewayMessages = defineMessages("unifiedGateway", {
   lanUrlsLabel: "LAN Base URLs",
   lanNoInterfaceFound:
     "No active private physical LAN interface was detected. Connect to a local Wi-Fi or Ethernet network to share.",
+  lanWaitingGatewayStart:
+    "Start the Unified Gateway to bind private LAN addresses and accept LAN requests.",
   lanPlaintextWarning:
     "LAN traffic uses unencrypted HTTP inside your private network. Keep your API key secret and enable LAN Sharing only on networks you trust.",
   sectionAdvanced: "Advanced Settings",
@@ -155,6 +157,8 @@ export const unifiedGatewayMessages = defineMessages("unifiedGateway", {
   errorBindFailed:
     "Could not bind the Unified Gateway listener on port {port}.",
   errorGatewayClosed: "Unified Gateway is shutting down.",
+  errorTransitionCanceled:
+    "Unified Gateway update was canceled because the gateway stopped.",
   errorDaemonUnavailable: "Local Computer Daemon is unavailable.",
   errorSecretUnavailable: "Could not read the Unified Gateway API key.",
   errorRotateKeyFailed: "Could not reset the Unified Gateway API key.",

@@ -66,42 +66,67 @@ func MatchModelID(model ModelInfo, requestedID string) bool {
 	return false
 }
 
+// FindCanonicalModel looks up an installed model strictly by its canonical ID
+// with NO alias fallback (PiModel/ServedModel are never consulted), failing
+// closed with ambiguous=true if more than one installed catalog row shares
+// that canonical ID.
+func FindCanonicalModel(models []ModelInfo, canonicalID string) (model ModelInfo, found bool, ambiguous bool) {
+	req := strings.TrimSpace(canonicalID)
+	if req == "" || len(req) > maxModelIDBytes {
+		return ModelInfo{}, false, false
+	}
+	var matched ModelInfo
+	count := 0
+	for _, m := range models {
+		if !m.Installed {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(m.ID), req) {
+			matched = m
+			count++
+		}
+	}
+	if count == 1 {
+		return matched, true, false
+	}
+	if count > 1 {
+		return ModelInfo{}, false, true
+	}
+	return ModelInfo{}, false, false
+}
+
 // ResolveUniqueModel matches requestedID across installed models with strict
-// precedence (exact ID -> PiModel -> ServedModel) and fails closed (ambiguous=true)
-// if more than one installed model matches at the chosen tier.
+// two-tier precedence:
+//  1. Canonical ID match (exact, unique).
+//  2. Combined deduplicated alias match across PiModel and ServedModel, failing
+//     closed (ambiguous=true) whenever more than one installed row matches
+//     either alias field so cross-tier alias collisions never misroute.
 func ResolveUniqueModel(models []ModelInfo, requestedID string) (model ModelInfo, found bool, ambiguous bool) {
 	req := strings.TrimSpace(requestedID)
 	if req == "" || len(req) > maxModelIDBytes {
 		return ModelInfo{}, false, false
 	}
-	pick := func(pred func(ModelInfo) bool) (ModelInfo, int) {
-		var matched ModelInfo
-		count := 0
-		for _, m := range models {
-			if !m.Installed {
-				continue
-			}
-			if pred(m) {
-				matched = m
-				count++
-			}
-		}
-		return matched, count
+	if m, ok, amb := FindCanonicalModel(models, req); ok || amb {
+		return m, ok, amb
 	}
-	for _, pred := range []func(ModelInfo) bool{
-		func(m ModelInfo) bool { return strings.EqualFold(strings.TrimSpace(m.ID), req) },
-		func(m ModelInfo) bool { return m.PiModel != "" && strings.EqualFold(strings.TrimSpace(m.PiModel), req) },
-		func(m ModelInfo) bool {
-			return m.ServedModel != "" && strings.EqualFold(strings.TrimSpace(m.ServedModel), req)
-		},
-	} {
-		m, n := pick(pred)
-		if n == 1 {
-			return m, true, false
+	var matched ModelInfo
+	count := 0
+	for _, m := range models {
+		if !m.Installed {
+			continue
 		}
-		if n > 1 {
-			return ModelInfo{}, false, true
+		piMatch := m.PiModel != "" && strings.EqualFold(strings.TrimSpace(m.PiModel), req)
+		servedMatch := m.ServedModel != "" && strings.EqualFold(strings.TrimSpace(m.ServedModel), req)
+		if piMatch || servedMatch {
+			matched = m
+			count++
 		}
+	}
+	if count == 1 {
+		return matched, true, false
+	}
+	if count > 1 {
+		return ModelInfo{}, false, true
 	}
 	return ModelInfo{}, false, false
 }

@@ -518,4 +518,94 @@ describe("UnifiedGatewayPage", () => {
     );
     expect(banner).toHaveTextContent("Could not save Unified Gateway");
   });
+
+  it("keeps Hide API key clickable after rotation during a slow getSecret, clears secret on Advanced collapse, and hides unbound LAN URLs", async () => {
+    const api = createMockBridge({
+      status: sampleStatus({
+        running: false,
+        lanEnabled: true,
+        lanEffective: false,
+        lanAddresses: [],
+        lanBaseUrls: [],
+      }),
+    });
+    let resolvePendingGetSecret!: (val: {
+      ok: true;
+      data: { apiKey: string; maskedKey: string };
+    }) => void;
+    vi.mocked(api.getSecret).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePendingGetSecret = resolve;
+        }),
+    );
+
+    renderGatewayPage();
+    await screen.findByTestId("unified-gateway-page");
+
+    // Unbound LAN must NOT render fake copyable URLs.
+    expect(
+      screen.getByTestId("unified-gateway-lan-unbound-notice"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("http://192.168.1.42:23333/v1")).toBeNull();
+
+    // Expand Advanced Settings and start a slow getSecret().
+    fireEvent.click(screen.getByTestId("unified-gateway-advanced-toggle"));
+    fireEvent.click(screen.getByTestId("unified-gateway-api-key-reveal"));
+
+    // Rotate key BEFORE the slow getSecret() resolves.
+    fireEvent.click(screen.getByTestId("unified-gateway-api-key-reset"));
+    fireEvent.click(screen.getByRole("button", { name: "Reset key" }));
+
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("unified-gateway-api-key-value"),
+      ).toHaveTextContent("sk-lx-RotatedTestKey0123456789abcdef01234567777"),
+    );
+
+    // Hide button MUST be immediately clickable (not disabled by stale loadingSecret!).
+    const revealHideBtn = screen.getByTestId("unified-gateway-api-key-reveal");
+    expect(revealHideBtn).not.toBeDisabled();
+
+    // Late getSecret() resolves now: must be discarded and must not overwrite rotated key.
+    resolvePendingGetSecret({
+      ok: true,
+      data: {
+        apiKey: "sk-lx-StaleOldSecret0123456789abcdef01234567890",
+        maskedKey: "sk-lx-Stal...7890",
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(
+      screen.getByTestId("unified-gateway-api-key-value"),
+    ).toHaveTextContent("sk-lx-RotatedTestKey0123456789abcdef01234567777");
+
+    // Collapsing Advanced Settings clears revealed plaintext secret!
+    fireEvent.click(screen.getByTestId("unified-gateway-advanced-toggle"));
+    fireEvent.click(screen.getByTestId("unified-gateway-advanced-toggle"));
+    expect(
+      screen.getByTestId("unified-gateway-api-key-value"),
+    ).not.toHaveTextContent("sk-lx-RotatedTestKey");
+  });
+
+  it("reports GATEWAY_TRANSITION_CANCELED cleanly without faking port-saved success", async () => {
+    const api = createMockBridge({ status: sampleStatus({ port: 23333 }) });
+    vi.mocked(api.updateConfig).mockResolvedValueOnce({
+      ok: false,
+      code: "GATEWAY_TRANSITION_CANCELED",
+      message: "canceled",
+    });
+
+    renderGatewayPage();
+    await screen.findByTestId("unified-gateway-page");
+
+    fireEvent.click(screen.getByTestId("unified-gateway-advanced-toggle"));
+    fireEvent.change(screen.getByTestId("unified-gateway-port-input"), {
+      target: { value: "24555" },
+    });
+    fireEvent.click(screen.getByTestId("unified-gateway-port-save"));
+
+    const banner = await screen.findByTestId("unified-gateway-error-banner");
+    expect(banner).toHaveTextContent("canceled because the gateway stopped");
+  });
 });

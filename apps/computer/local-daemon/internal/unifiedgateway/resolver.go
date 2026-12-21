@@ -225,7 +225,8 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 			MetricTarget: "unknown",
 		}
 	}
-	canonicalID := model.ID
+	canonicalID := strings.TrimSpace(model.ID)
+	expectedPiModel := strings.TrimSpace(model.PiModel)
 	if !s.Config().IsModelExposed(canonicalID) {
 		return nil, &resolutionError{
 			Status:       404,
@@ -241,28 +242,55 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 		return nil, err
 	}
 
+	// lookupCanonical re-fetches ONLY by locked canonicalID (zero alias fallback)
+	// and enforces exposure on the actual matched catalog row + PiModel stability.
+	lookupCanonical := func(cfg Config) (ModelInfo, *resolutionError) {
+		refreshed, ok, amb := FindCanonicalModel(s.listCatalogModels(ctx), canonicalID)
+		if amb {
+			return ModelInfo{}, &resolutionError{
+				Status:       400,
+				ErrType:      "invalid_request_error",
+				Code:         "ambiguous_model",
+				Message:      "Canonical model identifier is ambiguous across installed models.",
+				MetricTarget: "invalid_request",
+			}
+		}
+		if !ok || !refreshed.Installed {
+			return ModelInfo{}, &resolutionError{
+				Status:       404,
+				ErrType:      "invalid_request_error",
+				Code:         "model_not_found",
+				Message:      fmt.Sprintf("Local model %q is no longer installed.", canonicalID),
+				MetricTarget: "unknown",
+			}
+		}
+		if !cfg.IsModelExposed(canonicalID) || !cfg.IsModelExposed(refreshed.ID) {
+			return ModelInfo{}, &resolutionError{
+				Status:       404,
+				ErrType:      "invalid_request_error",
+				Code:         "model_not_exposed",
+				Message:      fmt.Sprintf("Local model %q is no longer exposed via the Unified Gateway.", refreshed.ID),
+				MetricTarget: "unexposed",
+			}
+		}
+		if expectedPiModel != "" && strings.TrimSpace(refreshed.PiModel) != expectedPiModel {
+			return ModelInfo{}, &resolutionError{
+				Status:       404,
+				ErrType:      "invalid_request_error",
+				Code:         "model_identity_changed",
+				Message:      fmt.Sprintf("Local model %q identity changed while waiting; retry request.", canonicalID),
+				MetricTarget: "unknown",
+			}
+		}
+		return refreshed, nil
+	}
+
 	// Re-validate exposure and catalog state AFTER waking from the wait queue.
 	cfg := s.Config()
-	if !cfg.IsModelExposed(canonicalID) {
+	refreshed, lookupErr := lookupCanonical(cfg)
+	if lookupErr != nil {
 		releaseSlot()
-		return nil, &resolutionError{
-			Status:       404,
-			ErrType:      "invalid_request_error",
-			Code:         "model_not_exposed",
-			Message:      fmt.Sprintf("Local model %q is no longer exposed via the Unified Gateway.", canonicalID),
-			MetricTarget: "unexposed",
-		}
-	}
-	refreshed, ok, _ := ResolveUniqueModel(s.listCatalogModels(ctx), canonicalID)
-	if !ok || !refreshed.Installed {
-		releaseSlot()
-		return nil, &resolutionError{
-			Status:       404,
-			ErrType:      "invalid_request_error",
-			Code:         "model_not_found",
-			Message:      fmt.Sprintf("Local model %q is no longer installed.", canonicalID),
-			MetricTarget: "unknown",
-		}
+		return nil, lookupErr
 	}
 	model = refreshed
 
@@ -290,19 +318,13 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 				MetricTarget: canonicalID,
 			}
 		}
-		// Re-check exposure and fresh loaded endpoint after cold load completes.
-		if !s.Config().IsModelExposed(canonicalID) {
+		// Re-check exposure and fresh loaded endpoint strictly by canonicalID.
+		loadedModel, loadLookupErr := lookupCanonical(s.Config())
+		if loadLookupErr != nil {
 			releaseSlot()
-			return nil, &resolutionError{
-				Status:       404,
-				ErrType:      "invalid_request_error",
-				Code:         "model_not_exposed",
-				Message:      fmt.Sprintf("Local model %q is no longer exposed via the Unified Gateway.", canonicalID),
-				MetricTarget: "unexposed",
-			}
+			return nil, loadLookupErr
 		}
-		loadedModel, ok, _ := ResolveUniqueModel(s.listCatalogModels(ctx), canonicalID)
-		if !ok || loadedModel.State != "loaded" {
+		if loadedModel.State != "loaded" {
 			releaseSlot()
 			return nil, &resolutionError{
 				Status:       503,
@@ -315,8 +337,8 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 		model = loadedModel
 	}
 
-	leaseKey := model.PiModel
-	if strings.TrimSpace(leaseKey) == "" {
+	leaseKey := strings.TrimSpace(model.PiModel)
+	if leaseKey == "" {
 		leaseKey = canonicalID
 	}
 	releaseLease, leased := s.catalog.AcquireLease(leaseKey)
@@ -331,23 +353,31 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 		}
 	}
 
-	// Final post-lease verification: refresh model endpoint & verify exposure +
-	// exact served model identity fail-closed so an endpoint rotation or hide
-	// during AcquireLease can never misroute a request.
-	if !s.Config().IsModelExposed(canonicalID) {
+	// Final post-lease verification strictly by canonicalID: if the model was
+	// removed, became ambiguous, was hidden, or its PiModel/leaseKey drifted
+	// during AcquireLease, release the lease immediately and fail closed.
+	postLease, postErr := lookupCanonical(s.Config())
+	if postErr != nil {
+		releaseLease()
+		releaseSlot()
+		return nil, postErr
+	}
+	postLeaseKey := strings.TrimSpace(postLease.PiModel)
+	if postLeaseKey == "" {
+		postLeaseKey = strings.TrimSpace(postLease.ID)
+	}
+	if postLeaseKey != leaseKey {
 		releaseLease()
 		releaseSlot()
 		return nil, &resolutionError{
-			Status:       404,
-			ErrType:      "invalid_request_error",
-			Code:         "model_not_exposed",
-			Message:      fmt.Sprintf("Local model %q is no longer exposed via the Unified Gateway.", canonicalID),
-			MetricTarget: "unexposed",
+			Status:       503,
+			ErrType:      "api_error",
+			Code:         "model_identity_changed",
+			Message:      fmt.Sprintf("Local model %q identity changed during lease acquisition; retry request.", canonicalID),
+			MetricTarget: "unknown",
 		}
 	}
-	if postLease, ok, _ := ResolveUniqueModel(s.listCatalogModels(ctx), canonicalID); ok && postLease.Installed {
-		model = postLease
-	}
+	model = postLease
 	if model.State != "loaded" {
 		releaseLease()
 		releaseSlot()

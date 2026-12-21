@@ -133,19 +133,30 @@ func (s *Service) handleListModels(w http.ResponseWriter, r *http.Request, bound
 		}
 		data = append(data, openAIModelObject(m, created))
 	}
-	cw := &countingResponseWriter{ResponseWriter: w}
+	cw := newCountingResponseWriter(w, s.clientWriteTimeout, nil)
 	cw.Header().Set("Content-Type", "application/json")
 	cw.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(cw).Encode(map[string]any{
+	encErr := json.NewEncoder(cw).Encode(map[string]any{
 		"object": "list",
 		"data":   data,
 	})
-	s.recordRequestMetric(started, "models", "models", boundary, http.StatusOK, s.now().Sub(started).Milliseconds(), 0, 0, 0, cw.written, "complete")
+	status := http.StatusOK
+	state := "complete"
+	if encErr != nil || cw.writeErr != nil {
+		if r.Context().Err() != nil {
+			status = 499
+			state = "cancelled"
+		} else {
+			status = http.StatusInternalServerError
+			state = "failed"
+		}
+	}
+	s.recordRequestMetric(started, "models", "models", boundary, status, s.now().Sub(started).Milliseconds(), 0, 0, 0, cw.written, state)
 }
 
 func (s *Service) handleGetModel(w http.ResponseWriter, r *http.Request, requestedID, boundary string) {
 	started := s.now()
-	cw := &countingResponseWriter{ResponseWriter: w}
+	cw := newCountingResponseWriter(w, s.clientWriteTimeout, nil)
 	if len(strings.TrimSpace(requestedID)) > maxModelIDBytes {
 		writeProtocolError(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "invalid_model", "Model identifier exceeds maximum length.")
 		s.recordRequestMetric(started, "models", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, 0, cw.written, "failed")
@@ -175,8 +186,19 @@ func (s *Service) handleGetModel(w http.ResponseWriter, r *http.Request, request
 	}
 	cw.Header().Set("Content-Type", "application/json")
 	cw.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(cw).Encode(openAIModelObject(model, s.now().Unix()))
-	s.recordRequestMetric(started, "models", model.ID, boundary, http.StatusOK, s.now().Sub(started).Milliseconds(), 0, 0, 0, cw.written, "complete")
+	encErr := json.NewEncoder(cw).Encode(openAIModelObject(model, s.now().Unix()))
+	status := http.StatusOK
+	state := "complete"
+	if encErr != nil || cw.writeErr != nil {
+		if r.Context().Err() != nil {
+			status = 499
+			state = "cancelled"
+		} else {
+			status = http.StatusInternalServerError
+			state = "failed"
+		}
+	}
+	s.recordRequestMetric(started, "models", model.ID, boundary, status, s.now().Sub(started).Milliseconds(), 0, 0, 0, cw.written, state)
 }
 
 func openAIModelObject(m ModelInfo, created int64) map[string]any {

@@ -191,8 +191,13 @@ describe("UnifiedGatewayBridge", () => {
     expect(calls.at(-1)).toEqual({
       method: "POST",
       path: "/v1/unified-gateway/airgap-sync",
-      body: { enabled: true },
+      body: {
+        enabled: true,
+        version: 1,
+        epoch: expect.any(String),
+      },
     });
+    bridge.dispose();
   });
 
   it("returns daemonReachable=false fallback when daemon socket fails", async () => {
@@ -237,29 +242,77 @@ describe("Unified Gateway IPC validation & diagnostics protection", () => {
     ).toThrow();
     expect(() =>
       parseUnifiedGatewayConfigPatch({
-        modelExposure: { ["x".repeat(129)]: true },
+        modelExposure: { ["x".repeat(160)]: true },
+      }),
+    ).not.toThrow();
+    expect(() =>
+      parseUnifiedGatewayConfigPatch({
+        modelExposure: { ["x".repeat(161)]: true },
       }),
     ).toThrow();
     expect(() =>
       parseUnifiedGatewayConfigPatch({
-        modelExposure: { ["\u00e9".repeat(65)]: true },
+        modelExposure: { ["\u00e9".repeat(81)]: true },
       }),
     ).toThrow();
   });
 
-  it("bounds setAirgapSuspended so a hung daemon socket cannot stall Airgap transitions", async () => {
+  it("aborts timed-out setAirgapSuspended via AbortSignal, reconciles once, and versions transitions monotonically", async () => {
     vi.useFakeTimers();
     try {
+      const seenSignals: AbortSignal[] = [];
+      const seenBodies: Array<{
+        enabled: boolean;
+        version: number;
+        epoch: string;
+      }> = [];
+      let callCount = 0;
+
       const bridge = new UnifiedGatewayBridge({
-        requestDaemon: () => new Promise(() => {}),
+        requestDaemon: (_method, _path, body, options) => {
+          callCount += 1;
+          seenBodies.push(
+            body as { enabled: boolean; version: number; epoch: string },
+          );
+          if (options?.signal) {
+            seenSignals.push(options.signal);
+          }
+          // First call hangs until aborted; follow-up calls succeed immediately.
+          if (callCount === 1) {
+            return new Promise((_resolve, reject) => {
+              options?.signal?.addEventListener(
+                "abort",
+                () => reject(new Error("aborted")),
+                { once: true },
+              );
+            });
+          }
+          return Promise.resolve({ status: 200, body: { ok: true, data: {} } });
+        },
       });
-      let settled = false;
-      const pending = bridge.setAirgapSuspended(true).then(() => {
-        settled = true;
-      });
-      await vi.advanceTimersByTimeAsync(3_100);
+
+      const pending = bridge.setAirgapSuspended(true, { timeoutMs: 3_000 });
+      await vi.advanceTimersByTimeAsync(3_050);
       await pending;
-      expect(settled).toBe(true);
+
+      // The first hung socket request was ACTUALLY aborted via AbortSignal.
+      expect(seenSignals[0]?.aborted).toBe(true);
+      expect(seenBodies[0]?.enabled).toBe(true);
+      expect(seenBodies[0]?.version).toBe(1);
+
+      // Bounded follow-up reconcile fires with version 2 when no newer toggle arrived.
+      await vi.advanceTimersByTimeAsync(1_050);
+      expect(seenBodies[1]?.enabled).toBe(true);
+      expect(seenBodies[1]?.version).toBe(2);
+      expect(seenBodies[1]?.epoch).toBe(seenBodies[0]?.epoch);
+
+      // Next toggle advances to version 3 with same epoch.
+      await bridge.setAirgapSuspended(false);
+      expect(seenBodies[2]?.enabled).toBe(false);
+      expect(seenBodies[2]?.version).toBe(3);
+      expect(seenBodies[2]?.epoch).toBe(seenBodies[0]?.epoch);
+
+      bridge.dispose();
     } finally {
       vi.useRealTimers();
     }

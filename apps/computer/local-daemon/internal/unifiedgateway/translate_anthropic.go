@@ -1,6 +1,7 @@
 package unifiedgateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,7 +33,7 @@ type anthropicRequest struct {
 
 func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request, boundary string) {
 	started := s.now()
-	rawBody, err := readBoundedJSONObjectBody(r, maxInferenceBodyBytes)
+	rawBody, err := readBoundedJSONObjectBodyWithDeadline(w, r, maxInferenceBodyBytes, s.clientReadTimeout)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, errPayloadTooLarge) {
@@ -60,10 +61,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	upCtx, cancelUpstream := context.WithCancel(r.Context())
 	defer cancelUpstream()
 
-	cw := &countingResponseWriter{
-		ResponseWriter: w,
-		onWriteError:   cancelUpstream,
-	}
+	cw := newCountingResponseWriter(w, s.clientWriteTimeout, cancelUpstream)
 	var sseHeadersSent bool
 	sendKeepalive := func() {
 		if !req.Stream || cw.writeErr != nil {
@@ -78,7 +76,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			sseHeadersSent = true
 		}
 		_, _ = cw.WriteString("event: ping\ndata: {\"type\":\"ping\"}\n\n")
-		cw.Flush()
+		_ = cw.Flush()
 	}
 
 	prepared, prepErr := s.prepareModel(upCtx, req.Model, sendKeepalive)
@@ -158,19 +156,25 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	resp, err := forwardUpstreamChatRequest(upCtx, s.httpClient, model, encoded)
+	resp, headerTimedOut, err := forwardUpstreamChatRequestWithTimeout(upCtx, cancelUpstream, s.httpClient, model, encoded, s.upstreamIdleTimeout)
 	if err != nil {
 		state := "failed"
 		status := http.StatusBadGateway
-		if errors.Is(err, context.Canceled) || r.Context().Err() != nil || cw.writeErr != nil {
+		code := "upstream_unavailable"
+		msg := "Local model backend is unreachable."
+		if headerTimedOut {
+			status = http.StatusGatewayTimeout
+			code = "upstream_timeout"
+			msg = "Local model backend timed out waiting for response headers."
+		} else if errors.Is(err, context.Canceled) || r.Context().Err() != nil || cw.writeErr != nil {
 			state = "cancelled"
 			status = 499
 		}
 		if state != "cancelled" {
 			if !sseHeadersSent {
-				writeProtocolError(cw, protoAnthropic, status, "api_error", "upstream_unavailable", "Local model backend is unreachable.")
+				writeProtocolError(cw, protoAnthropic, status, "api_error", code, msg)
 			} else {
-				writeSSEErrorEvent(cw, protoAnthropic, status, "api_error", "upstream_unavailable", "Local model backend is unreachable.")
+				writeSSEErrorEvent(cw, protoAnthropic, status, "api_error", code, msg)
 			}
 		}
 		s.recordRequestMetric(started, "messages", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, state)
@@ -178,19 +182,26 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errMsg := readUpstreamErrorMessage(resp)
-		if !sseHeadersSent {
-			writeProtocolError(cw, protoAnthropic, resp.StatusCode, "api_error", "upstream_error", errMsg)
-		} else {
-			writeSSEErrorEvent(cw, protoAnthropic, resp.StatusCode, "api_error", "upstream_error", errMsg)
-		}
-		s.recordRequestMetric(started, "messages", model.ID, boundary, resp.StatusCode, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
-		return
-	}
-
 	idleReader := newIdleTimeoutReader(resp.Body, s.upstreamIdleTimeout, cancelUpstream)
 	defer idleReader.Stop()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errMsg, readErr := readUpstreamErrorMessage(resp.StatusCode, idleReader)
+		status := resp.StatusCode
+		code := "upstream_error"
+		if readErr != nil && idleReader.TimedOut() {
+			status = http.StatusGatewayTimeout
+			code = "upstream_timeout"
+			errMsg = "Local model backend timed out while sending error details."
+		}
+		if !sseHeadersSent {
+			writeProtocolError(cw, protoAnthropic, status, "api_error", code, errMsg)
+		} else {
+			writeSSEErrorEvent(cw, protoAnthropic, status, "api_error", code, errMsg)
+		}
+		s.recordRequestMetric(started, "messages", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
+		return
+	}
 
 	if !req.Stream {
 		respBytes, readErr := readBoundedUpstreamBody(idleReader, maxInferenceBodyBytes)
@@ -198,7 +209,11 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			status := http.StatusBadGateway
 			code := "upstream_read_failed"
 			msg := "Failed to read local model response."
-			if errors.Is(readErr, errUpstreamPayloadTooLarge) {
+			if idleReader.TimedOut() {
+				status = http.StatusGatewayTimeout
+				code = "upstream_timeout"
+				msg = "Local model backend timed out while sending response."
+			} else if errors.Is(readErr, errUpstreamPayloadTooLarge) {
 				code = "upstream_response_too_large"
 				msg = readErr.Error()
 			}
@@ -206,12 +221,18 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			s.recordRequestMetric(started, "messages", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 			return
 		}
-		if uErr := extractUpstreamErrorFromPayload(respBytes); uErr != nil {
+		trimmedResp := bytes.TrimSpace(respBytes)
+		if len(trimmedResp) == 0 || trimmedResp[0] != '{' {
+			writeProtocolError(cw, protoAnthropic, http.StatusBadGateway, "api_error", "invalid_upstream_response", "Local model backend returned non-object JSON.")
+			s.recordRequestMetric(started, "messages", model.ID, boundary, http.StatusBadGateway, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
+			return
+		}
+		if uErr := extractUpstreamErrorFromPayload(trimmedResp); uErr != nil {
 			writeProtocolError(cw, protoAnthropic, http.StatusBadGateway, "api_error", "upstream_error", uErr.Message)
 			s.recordRequestMetric(started, "messages", model.ID, boundary, http.StatusBadGateway, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 			return
 		}
-		outObj, promptTok, compTok, parseErr := buildNonStreamAnthropicMessage(respBytes, model.ID)
+		outObj, promptTok, compTok, parseErr := buildNonStreamAnthropicMessage(trimmedResp, model.ID)
 		if parseErr != nil {
 			writeProtocolError(cw, protoAnthropic, http.StatusBadGateway, "api_error", "invalid_upstream_response", parseErr.Error())
 			s.recordRequestMetric(started, "messages", model.ID, boundary, http.StatusBadGateway, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
@@ -219,8 +240,19 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		}
 		cw.Header().Set("Content-Type", "application/json")
 		cw.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(cw).Encode(outObj)
-		s.recordRequestMetric(started, "messages", model.ID, boundary, http.StatusOK, s.now().Sub(started).Milliseconds(), promptTok, compTok, int64(len(rawBody)), cw.written, "complete")
+		encErr := json.NewEncoder(cw).Encode(outObj)
+		status := http.StatusOK
+		state := "complete"
+		if encErr != nil || cw.writeErr != nil {
+			if r.Context().Err() != nil {
+				status = 499
+				state = "cancelled"
+			} else {
+				status = http.StatusInternalServerError
+				state = "failed"
+			}
+		}
+		s.recordRequestMetric(started, "messages", model.ID, boundary, status, s.now().Sub(started).Milliseconds(), promptTok, compTok, int64(len(rawBody)), cw.written, state)
 		return
 	}
 
@@ -236,7 +268,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 
 func (s *Service) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Request, boundary string) {
 	started := s.now()
-	rawBody, err := readBoundedJSONObjectBody(r, maxInferenceBodyBytes)
+	rawBody, err := readBoundedJSONObjectBodyWithDeadline(w, r, maxInferenceBodyBytes, s.clientReadTimeout)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, errPayloadTooLarge) {
@@ -285,11 +317,22 @@ func (s *Service) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	estimated := estimateAnthropicInputTokens(messages, req.Tools)
-	cw := &countingResponseWriter{ResponseWriter: w}
+	cw := newCountingResponseWriter(w, s.clientWriteTimeout, nil)
 	cw.Header().Set("Content-Type", "application/json")
 	cw.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(cw).Encode(map[string]any{"input_tokens": estimated})
-	s.recordRequestMetric(started, "count_tokens", metricTarget, boundary, http.StatusOK, s.now().Sub(started).Milliseconds(), 0, 0, int64(len(rawBody)), cw.written, "complete")
+	encErr := json.NewEncoder(cw).Encode(map[string]any{"input_tokens": estimated})
+	status := http.StatusOK
+	state := "complete"
+	if encErr != nil || cw.writeErr != nil {
+		if r.Context().Err() != nil {
+			status = 499
+			state = "cancelled"
+		} else {
+			status = http.StatusInternalServerError
+			state = "failed"
+		}
+	}
+	s.recordRequestMetric(started, "count_tokens", metricTarget, boundary, status, s.now().Sub(started).Milliseconds(), 0, 0, int64(len(rawBody)), cw.written, state)
 }
 
 func estimateAnthropicInputTokens(messages []map[string]any, tools []map[string]any) int {
@@ -336,7 +379,11 @@ func estimateAnthropicInputTokens(messages []map[string]any, tools []map[string]
 
 func convertAnthropicMessagesToChat(rawSystem json.RawMessage, rawMessages []map[string]any) ([]map[string]any, bool, error) {
 	messages := make([]map[string]any, 0, len(rawMessages)+2)
-	if sysText := extractAnthropicSystemText(rawSystem); sysText != "" {
+	sysText, sysErr := extractAnthropicSystemText(rawSystem)
+	if sysErr != nil {
+		return nil, false, sysErr
+	}
+	if sysText != "" {
 		messages = append(messages, map[string]any{
 			"role":    "system",
 			"content": sysText,
@@ -478,26 +525,40 @@ func convertAnthropicMessagesToChat(rawSystem json.RawMessage, rawMessages []map
 	return messages, hasImages, nil
 }
 
-func extractAnthropicSystemText(raw json.RawMessage) string {
+// extractAnthropicSystemText strictly allows only a string or an array of
+// text-only system blocks, rejecting document/image/unknown blocks fail-closed.
+func extractAnthropicSystemText(raw json.RawMessage) (string, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
-		return ""
+		return "", nil
 	}
 	var str string
 	if json.Unmarshal(raw, &str) == nil {
-		return str
+		return str, nil
 	}
-	var blocks []map[string]any
-	if json.Unmarshal(raw, &blocks) == nil {
-		parts := make([]string, 0, len(blocks))
-		for _, b := range blocks {
-			if t, ok := b["text"].(string); ok && t != "" {
-				parts = append(parts, t)
-			}
+	var blocks []any
+	if err := json.Unmarshal(raw, &blocks); err != nil {
+		return "", errors.New("field 'system' must be a string or array of text blocks")
+	}
+	parts := make([]string, 0, len(blocks))
+	for _, rawBlock := range blocks {
+		b, ok := rawBlock.(map[string]any)
+		if !ok {
+			return "", errors.New("system content blocks must be JSON objects")
 		}
-		return strings.Join(parts, "\n\n")
+		bt, _ := b["type"].(string)
+		if bt != "text" {
+			return "", fmt.Errorf("unsupported Anthropic system block type %q; only text blocks are supported", bt)
+		}
+		text, ok := b["text"].(string)
+		if !ok {
+			return "", errors.New("system text block must include string field 'text'")
+		}
+		if text != "" {
+			parts = append(parts, text)
+		}
 	}
-	return ""
+	return strings.Join(parts, "\n\n"), nil
 }
 
 // validateAnthropicToolResult accepts text tool_result payloads and rejects
@@ -623,49 +684,54 @@ func buildNonStreamAnthropicMessage(raw []byte, modelID string) (map[string]any,
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, 0, 0, errors.New("upstream returned invalid JSON")
 	}
+	if len(parsed.Choices) == 0 {
+		return nil, 0, 0, errors.New("upstream returned response with no choices")
+	}
 
 	contentBlocks := make([]map[string]any, 0, 3)
-	stopReason := "end_turn"
-	if len(parsed.Choices) > 0 {
-		msg := parsed.Choices[0].Message
-		reasoning := msg.ReasoningContent
-		if reasoning == "" {
-			reasoning = msg.Reasoning
-		}
-		text := msg.Content
-		if reasoning == "" && text != "" {
-			var sp thinkSplitter
-			r1, c1 := sp.Push(text)
-			r2, c2 := sp.Flush()
-			reasoning = r1 + r2
-			text = c1 + c2
-		}
-		if reasoning != "" {
-			contentBlocks = append(contentBlocks, map[string]any{
-				"type":     "thinking",
-				"thinking": reasoning,
-			})
-		}
-		if text != "" || len(msg.ToolCalls) == 0 {
-			contentBlocks = append(contentBlocks, map[string]any{
-				"type": "text",
-				"text": text,
-			})
-		}
-		for _, tc := range msg.ToolCalls {
-			id := tc.ID
-			if id == "" {
-				id = randomID("toolu_")
-			}
-			contentBlocks = append(contentBlocks, map[string]any{
-				"type":  "tool_use",
-				"id":    id,
-				"name":  tc.Function.Name,
-				"input": parseToolArgumentsObject(tc.Function.Arguments),
-			})
-		}
-		stopReason = mapFinishReasonToAnthropic(parsed.Choices[0].FinishReason, len(msg.ToolCalls) > 0)
+	msg := parsed.Choices[0].Message
+	finishReason := parsed.Choices[0].FinishReason
+	isLengthTrunc := strings.EqualFold(strings.TrimSpace(finishReason), "length")
+	reasoning := msg.ReasoningContent
+	if reasoning == "" {
+		reasoning = msg.Reasoning
 	}
+	text := msg.Content
+	if reasoning == "" && text != "" {
+		var sp thinkSplitter
+		r1, c1 := sp.Push(text)
+		r2, c2 := sp.Flush()
+		reasoning = r1 + r2
+		text = c1 + c2
+	}
+	if reasoning != "" {
+		contentBlocks = append(contentBlocks, map[string]any{
+			"type":     "thinking",
+			"thinking": reasoning,
+		})
+	}
+	if text != "" || len(msg.ToolCalls) == 0 {
+		contentBlocks = append(contentBlocks, map[string]any{
+			"type": "text",
+			"text": text,
+		})
+	}
+	for _, tc := range msg.ToolCalls {
+		if !isLengthTrunc && !isCompleteToolArgsJSON(tc.Function.Arguments) {
+			return nil, 0, 0, errUpstreamIncompleteToolArgs
+		}
+		id := tc.ID
+		if id == "" {
+			id = randomID("toolu_")
+		}
+		contentBlocks = append(contentBlocks, map[string]any{
+			"type":  "tool_use",
+			"id":    id,
+			"name":  tc.Function.Name,
+			"input": parseToolArgumentsObject(tc.Function.Arguments),
+		})
+	}
+	stopReason := mapFinishReasonToAnthropic(finishReason, len(msg.ToolCalls) > 0)
 
 	var promptTok, compTok int
 	if parsed.Usage != nil {
@@ -694,6 +760,7 @@ type anthropicStreamTool struct {
 	started     bool
 	closed      bool
 	pendingArgs strings.Builder
+	allArgs     strings.Builder
 }
 
 func (s *Service) streamAnthropicFromChatSSE(
@@ -725,8 +792,7 @@ func (s *Service) streamAnthropicFromChatSSE(
 		if _, err := cw.WriteString("\n\n"); err != nil {
 			return err
 		}
-		cw.Flush()
-		return nil
+		return cw.Flush()
 	}
 
 	_ = emit("message_start", map[string]any{
@@ -757,6 +823,7 @@ func (s *Service) streamAnthropicFromChatSSE(
 		firstTokenAt  time.Time
 		promptTok     int
 		compTok       int
+		sawChoice     bool
 		finishReason  string
 	)
 
@@ -827,6 +894,9 @@ func (s *Service) streamAnthropicFromChatSSE(
 	startToolBlock := func(tcIdx int, entry *anthropicStreamTool) error {
 		if entry.started {
 			return nil
+		}
+		if entry.id == "" {
+			entry.id = randomID("toolu_")
 		}
 		if err := closeThinking(); err != nil {
 			return err
@@ -912,6 +982,7 @@ func (s *Service) streamAnthropicFromChatSSE(
 		if len(chunk.Choices) == 0 {
 			return nil
 		}
+		sawChoice = true
 		ch := chunk.Choices[0]
 		if ch.FinishReason != nil && *ch.FinishReason != "" {
 			finishReason = *ch.FinishReason
@@ -947,30 +1018,32 @@ func (s *Service) streamAnthropicFromChatSSE(
 			}
 			entry, exists := toolsByIdx[tc.Index]
 			if !exists {
-				id := tc.ID
-				if id == "" {
-					id = randomID("toolu_")
-				}
+				// Leave ID empty until real ID arrives (or final flush synthesizes once).
 				entry = &anthropicStreamTool{
-					id:   id,
+					id:   tc.ID,
 					name: tc.Function.Name,
 				}
 				toolsByIdx[tc.Index] = entry
 			} else {
-				if tc.ID != "" && !entry.started {
+				if entry.closed && (tc.Function.Arguments != "" || tc.Function.Name != "" || tc.ID != "") {
+					// Anthropic SSE cannot legally reopen a stopped content block; fail
+					// explicitly instead of dropping late tool arguments and reporting success.
+					return errors.New("upstream emitted tool call fragments for an already closed tool block")
+				}
+				if tc.ID != "" && !entry.started && entry.id == "" {
 					entry.id = tc.ID
 				}
 				if tc.Function.Name != "" && entry.name == "" {
 					entry.name = tc.Function.Name
 				}
 			}
+			if tc.Function.Arguments != "" {
+				entry.allArgs.WriteString(tc.Function.Arguments)
+			}
 
 			// Enforce Anthropic's strict single-open-block invariant:
-			// - If no tool is currently open (or this is the active tool) and its
-			//   name is known, stream deltas live.
-			// - If a DIFFERENT tool block is currently open (parallel interleaved
-			//   tool calls), buffer this tool's fragments cleanly and emit it as a
-			//   complete sequential block after the current block stops.
+			// - Live-stream once BOTH real id and name are known and no other tool block is active.
+			// - Buffer parallel interleaved tools or tools still awaiting real id/name.
 			if entry.started && activeToolKey == tc.Index {
 				if tc.Function.Arguments != "" {
 					if err := emit("content_block_delta", map[string]any{
@@ -983,7 +1056,7 @@ func (s *Service) streamAnthropicFromChatSSE(
 						return err
 					}
 				}
-			} else if !entry.started && !entry.closed && activeToolKey < 0 && entry.name != "" {
+			} else if !entry.started && !entry.closed && activeToolKey < 0 && entry.id != "" && entry.name != "" {
 				if tc.Function.Arguments != "" {
 					entry.pendingArgs.WriteString(tc.Function.Arguments)
 				}
@@ -996,6 +1069,19 @@ func (s *Service) streamAnthropicFromChatSSE(
 		}
 		return nil
 	})
+
+	if streamErr == nil {
+		if !sawChoice {
+			streamErr = errUpstreamEmptyStream
+		} else if !strings.EqualFold(strings.TrimSpace(finishReason), "length") {
+			for _, entry := range toolsByIdx {
+				if !isCompleteToolArgsJSON(entry.allArgs.String()) {
+					streamErr = errUpstreamIncompleteToolArgs
+					break
+				}
+			}
+		}
+	}
 
 	// Check streamErr BEFORE emitting completion blocks or closing partial tools!
 	if streamErr != nil {
@@ -1060,11 +1146,22 @@ func (s *Service) streamAnthropicFromChatSSE(
 			"output_tokens": compTok,
 		},
 	})
-	_ = emit("message_stop", map[string]any{})
+	finalEmitErr := emit("message_stop", map[string]any{})
 
+	status := http.StatusOK
+	state := "complete"
+	if finalEmitErr != nil || cw.writeErr != nil {
+		if clientCtx.Err() != nil {
+			status = 499
+			state = "cancelled"
+		} else {
+			status = http.StatusInternalServerError
+			state = "failed"
+		}
+	}
 	var ttftMs int64
 	if !firstTokenAt.IsZero() {
 		ttftMs = firstTokenAt.Sub(started).Milliseconds()
 	}
-	s.recordRequestMetric(started, "messages", modelID, boundary, http.StatusOK, ttftMs, promptTok, compTok, reqBytes, cw.written, "complete")
+	s.recordRequestMetric(started, "messages", modelID, boundary, status, ttftMs, promptTok, compTok, reqBytes, cw.written, state)
 }
