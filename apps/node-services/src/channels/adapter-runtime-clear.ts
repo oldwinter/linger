@@ -34,7 +34,8 @@ function isAdapterPreflightBlockingRuntimeUpdate(
   }
   if (
     preflight.errorCode === "DISCORD_NOT_PAIRED" ||
-    preflight.errorCode === "TELEGRAM_NOT_PAIRED"
+    preflight.errorCode === "TELEGRAM_NOT_PAIRED" ||
+    preflight.errorCode === "SLACK_NOT_PAIRED"
   ) {
     return false;
   }
@@ -68,7 +69,9 @@ function adoptAuthoritativeFutureCooldown(
       ? "DISCORD_RATE_LIMITED"
       : runner.adapter.provider === "telegram"
         ? "TELEGRAM_RATE_LIMITED"
-        : "WECHAT_SESSION_COOLDOWN";
+        : runner.adapter.provider === "slack"
+          ? "SLACK_RATE_LIMITED"
+          : "WECHAT_SESSION_COOLDOWN";
   recordRunnerSendFailureRateLimitState(
     runner,
     {

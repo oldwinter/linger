@@ -54,6 +54,8 @@ export interface SlackRequestOptions {
   readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
   readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
   readonly nonIdempotent?: boolean;
+  readonly ambiguousOnRateLimit?: boolean;
+  readonly onRateLimit?: (retryAfterSec: number) => void;
   readonly beforeAttempt?: OutboundBeforeAttemptCheck;
 }
 
@@ -100,6 +102,14 @@ export function resolveSlackRateLimitCooldownSec(
   );
 }
 
+function cancelResponseBodyBestEffort(response: Response): void {
+  try {
+    void response.body?.cancel().catch(() => undefined);
+  } catch {
+    /* ignore best-effort body cancel errors */
+  }
+}
+
 async function disarmPhysicalSendOnRateLimit(
   disarmPhysicalSend: OutboundDisarmPhysicalSendHook | undefined,
   endpoint: string,
@@ -107,7 +117,7 @@ async function disarmPhysicalSendOnRateLimit(
   signal?: AbortSignal,
 ): Promise<void> {
   if (!disarmPhysicalSend) return;
-  let disarmResult: Awaited<ReturnType<OutboundDisarmPhysicalSendHook>>;
+  let disarmResult: unknown;
   try {
     disarmResult = signal
       ? await disarmPhysicalSend(signal)
@@ -122,11 +132,7 @@ async function disarmPhysicalSendOnRateLimit(
       intentCasConflict: true,
     });
   }
-  if (
-    disarmResult === "conflict" ||
-    disarmResult === "transient_failed" ||
-    disarmResult === false
-  ) {
+  if (disarmResult !== true && disarmResult !== "disarmed") {
     throw new SlackApiError({
       endpoint,
       httpStatus: 409,
@@ -282,31 +288,70 @@ export async function slackApiRequest<T = Record<string, unknown>>(
     });
     physicalFetchStarted = true;
     const response = await fetchResult;
+    if (response.status === 429) {
+      const retryAfterSec = resolveSlackRateLimitCooldownSec(
+        retryAfterSeconds(response),
+      );
+      options.onRateLimit?.(retryAfterSec);
+      cancelResponseBodyBestEffort(response);
+      if (options.ambiguousOnRateLimit) {
+        throw new SlackApiError({
+          endpoint: options.path,
+          httpStatus: 429,
+          retryAfterSec,
+          message: "Slack rate limited the request.",
+          ambiguousDelivery: true,
+          confirmedNotSent: false,
+        });
+      }
+      await disarmPhysicalSendOnRateLimit(
+        options.disarmPhysicalSend,
+        options.path,
+        retryAfterSec,
+        options.signal,
+      );
+      throw new SlackApiError({
+        endpoint: options.path,
+        httpStatus: 429,
+        retryAfterSec,
+        message: "Slack rate limited the request.",
+        ambiguousDelivery: false,
+        confirmedNotSent: true,
+      });
+    }
+    if (
+      options.nonIdempotent &&
+      physicalFetchStarted &&
+      (response.status >= 500 || response.status === 408)
+    ) {
+      const parsedRetryAfter = retryAfterSeconds(response);
+      if (parsedRetryAfter !== undefined) {
+        options.onRateLimit?.(
+          resolveSlackRateLimitCooldownSec(parsedRetryAfter),
+        );
+      }
+      cancelResponseBodyBestEffort(response);
+      throw new SlackApiError({
+        endpoint: options.path,
+        httpStatus: response.status,
+        retryAfterSec: parsedRetryAfter,
+        message: "Slack POST delivery status is ambiguous.",
+        ambiguousDelivery: true,
+        confirmedNotSent: false,
+      });
+    }
     const parsed = await readJson<T & SlackApiEnvelope>(response);
     receivedBytes = parsed.received;
     const envelope = parsed.value;
     if (!response.ok || !slackResponseOk(envelope)) {
       const code = slackResponseError(envelope);
-      const parsedRetryAfter = retryAfterSeconds(response);
-      const retryAfterSec =
-        response.status === 429
-          ? resolveSlackRateLimitCooldownSec(parsedRetryAfter)
-          : parsedRetryAfter;
-      if (response.status === 429) {
-        await disarmPhysicalSendOnRateLimit(
-          options.disarmPhysicalSend,
-          options.path,
-          retryAfterSec,
-          options.signal,
-        );
+      const retryAfterSec = retryAfterSeconds(response);
+      if (retryAfterSec !== undefined) {
+        options.onRateLimit?.(resolveSlackRateLimitCooldownSec(retryAfterSec));
       }
       const slackRejected = slackResponseRejected(envelope);
       const ambiguous = Boolean(
-        !slackRejected &&
-        ((options.nonIdempotent &&
-          physicalFetchStarted &&
-          (response.status >= 500 || response.status === 408)) ||
-          (!slackResponseOk(envelope) && response.status < 400)),
+        !slackRejected && !slackResponseOk(envelope) && response.status < 400,
       );
       throw new SlackApiError({
         endpoint: options.path,
@@ -590,6 +635,7 @@ export async function openSlackDm(options: {
   readonly signal?: AbortSignal;
   readonly baseOriginOverride?: string;
   readonly beforeAttempt?: OutboundBeforeAttemptCheck;
+  readonly onRateLimit?: (retryAfterSec: number) => void;
 }): Promise<string> {
   const response = await slackApiRequest<Record<string, unknown>>({
     path: "/api/conversations.open",
@@ -600,6 +646,7 @@ export async function openSlackDm(options: {
     baseOriginOverride: options.baseOriginOverride,
     activityKind: "conversations_open",
     beforeAttempt: options.beforeAttempt,
+    onRateLimit: options.onRateLimit,
   });
   const channel = response.channel;
   const id =
@@ -628,6 +675,7 @@ export async function postSlackMessage(options: {
   readonly beforeAttempt?: OutboundBeforeAttemptCheck;
   readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
   readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
+  readonly onRateLimit?: (retryAfterSec: number) => void;
 }): Promise<{ readonly ts?: string }> {
   const response = await slackApiRequest<Record<string, unknown>>({
     path: "/api/chat.postMessage",
@@ -644,6 +692,7 @@ export async function postSlackMessage(options: {
     activityKind: "chat_post_message",
     beforePhysicalSend: options.beforePhysicalSend,
     disarmPhysicalSend: options.disarmPhysicalSend,
+    onRateLimit: options.onRateLimit,
     nonIdempotent: true,
     beforeAttempt: options.beforeAttempt,
   });
@@ -801,6 +850,12 @@ export async function sendSlackOutboundMedia(options: {
     };
   let physical = false;
   let uploadSucceeded = false;
+  let rateLimitNotified = false;
+  const notifyRateLimit = (retryAfterSec: number): void => {
+    if (rateLimitNotified) return;
+    rateLimitNotified = true;
+    options.onRateLimit?.(resolveSlackRateLimitCooldownSec(retryAfterSec));
+  };
   try {
     const upload = await slackApiRequest<Record<string, unknown>>({
       path: "/api/files.getUploadURLExternal",
@@ -811,6 +866,7 @@ export async function sendSlackOutboundMedia(options: {
       baseOriginOverride: options.baseOriginOverride,
       activityKind: "media_upload_url",
       beforeAttempt: options.beforeAttempt,
+      onRateLimit: notifyRateLimit,
     });
     const uploadUrl =
       typeof upload.upload_url === "string" ? upload.upload_url : "";
@@ -896,12 +952,15 @@ export async function sendSlackOutboundMedia(options: {
         signal,
       });
       if (!uploadResponse.ok) {
-        await uploadResponse.body?.cancel().catch(() => undefined);
         const parsedRetryAfter = retryAfterSeconds(uploadResponse);
         const retryAfterSec =
           uploadResponse.status === 429
             ? resolveSlackRateLimitCooldownSec(parsedRetryAfter)
             : parsedRetryAfter;
+        if (retryAfterSec !== undefined) {
+          notifyRateLimit(retryAfterSec);
+        }
+        cancelResponseBodyBestEffort(uploadResponse);
         if (uploadResponse.status === 429) {
           await disarmPhysicalSendOnRateLimit(
             options.disarmPhysicalSend,
@@ -953,7 +1012,8 @@ export async function sendSlackOutboundMedia(options: {
       activityKind: "media_complete",
       beforePhysicalSend: options.beforePhysicalSend,
       beforeAttempt: options.beforeAttempt,
-      disarmPhysicalSend: options.disarmPhysicalSend,
+      onRateLimit: notifyRateLimit,
+      ambiguousOnRateLimit: true,
       nonIdempotent: true,
     });
     const ts = typeof completed.ts === "string" ? completed.ts : undefined;
@@ -974,7 +1034,8 @@ export async function sendSlackOutboundMedia(options: {
         slackError?.ambiguousDelivery || uploadAmbiguous,
       );
       const intentCasConflict = Boolean(slackError?.intentCasConflict);
-      const rateLimited = !intentCasConflict && slackError?.httpStatus === 429;
+      const rateLimited =
+        !intentCasConflict && !ambiguous && slackError?.httpStatus === 429;
       const cooldownSec =
         rateLimited || slackError?.retryAfterSec !== undefined
           ? resolveSlackRateLimitCooldownSec(slackError?.retryAfterSec)
@@ -984,7 +1045,7 @@ export async function sendSlackOutboundMedia(options: {
           ? new Date(Date.now() + cooldownSec * 1000).toISOString()
           : undefined;
       if (cooldownSec !== undefined) {
-        options.onRateLimit?.(cooldownSec);
+        notifyRateLimit(cooldownSec);
       }
       return {
         ok: false,

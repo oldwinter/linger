@@ -303,10 +303,20 @@ export class SlackAdapter implements ChannelAdapter {
     const now = Date.now();
     const requestedSec = resolveSlackRateLimitCooldownSec(retryAfterSec);
     this.syncRateLimitUntil(now + requestedSec * 1000);
-    const remainingMs = Math.max(this.#cooldownUntilMs - now, 1);
+    return this.#currentCooldownSnapshot(now, requestedSec);
+  }
+  #currentCooldownSnapshot(
+    now = Date.now(),
+    fallbackSec = 1,
+  ): {
+    readonly cooldownSec: number;
+    readonly cooldownUntil: string;
+  } {
+    const untilMs = Math.max(this.#cooldownUntilMs, now + fallbackSec * 1000);
+    const remainingMs = Math.max(untilMs - now, 1);
     return {
       cooldownSec: Math.max(1, Math.ceil(remainingMs / 1000)),
-      cooldownUntil: new Date(this.#cooldownUntilMs).toISOString(),
+      cooldownUntil: new Date(untilMs).toISOString(),
     };
   }
   syncAdapterCardState(state: Record<string, unknown> | undefined): void {
@@ -487,10 +497,16 @@ export class SlackAdapter implements ChannelAdapter {
         retryable: false,
         confirmedNotSent: true,
       };
+    let rateLimitRecorded = false;
+    const onRateLimit = (retryAfterSec: number): void => {
+      rateLimitRecorded = true;
+      this.#recordRateLimitCooldown(retryAfterSec);
+    };
     try {
       const dm = await this.#getDmChannel(
         message.signal,
         message.beforeAttempt,
+        onRateLimit,
       );
       let lastTs: string | undefined;
       let adapterStatePatch: Record<string, unknown> | undefined;
@@ -505,6 +521,7 @@ export class SlackAdapter implements ChannelAdapter {
           signal: message.signal,
           baseOriginOverride: this.#baseOriginOverride,
           beforeAttempt: message.beforeAttempt,
+          onRateLimit,
           ...(message.beforePhysicalSend
             ? { beforePhysicalSend: message.beforePhysicalSend }
             : {}),
@@ -520,7 +537,7 @@ export class SlackAdapter implements ChannelAdapter {
         ...(adapterStatePatch ? { adapterStatePatch } : {}),
       };
     } catch (error) {
-      return this.#mapSendError(error);
+      return this.#mapSendError(error, rateLimitRecorded);
     }
   }
   async sendCard(card: OutboundChannelCard): Promise<SendOutcome> {
@@ -531,8 +548,17 @@ export class SlackAdapter implements ChannelAdapter {
         retryable: false,
         confirmedNotSent: true,
       };
+    let rateLimitRecorded = false;
+    const onRateLimit = (retryAfterSec: number): void => {
+      rateLimitRecorded = true;
+      this.#recordRateLimitCooldown(retryAfterSec);
+    };
     try {
-      const dm = await this.#getDmChannel(card.signal, card.beforeAttempt);
+      const dm = await this.#getDmChannel(
+        card.signal,
+        card.beforeAttempt,
+        onRateLimit,
+      );
       const result = await postSlackMessage({
         botToken: this.#botToken,
         channel: dm.channelId,
@@ -548,6 +574,7 @@ export class SlackAdapter implements ChannelAdapter {
         beforePhysicalSend: card.beforePhysicalSend,
         disarmPhysicalSend: card.disarmPhysicalSend,
         beforeAttempt: card.beforeAttempt,
+        onRateLimit,
       });
       if (result.ts) {
         const sentRef = {
@@ -594,7 +621,7 @@ export class SlackAdapter implements ChannelAdapter {
       }
       return { ok: true };
     } catch (error) {
-      return this.#mapSendError(error);
+      return this.#mapSendError(error, rateLimitRecorded);
     }
   }
   async sendMedia(media: OutboundChannelMedia): Promise<SendOutcome> {
@@ -605,11 +632,17 @@ export class SlackAdapter implements ChannelAdapter {
         retryable: false,
         confirmedNotSent: true,
       };
+    let rateLimitRecorded = false;
+    const onRateLimit = (retryAfterSec: number): void => {
+      rateLimitRecorded = true;
+      this.#recordRateLimitCooldown(retryAfterSec);
+    };
     try {
-      const dm = await this.#getDmChannel(media.signal, media.beforeAttempt);
-      let rateLimitCooldown:
-        | { readonly cooldownSec: number; readonly cooldownUntil: string }
-        | undefined;
+      const dm = await this.#getDmChannel(
+        media.signal,
+        media.beforeAttempt,
+        onRateLimit,
+      );
       const result = await sendSlackOutboundMedia({
         botToken: this.#botToken,
         channel: dm.channelId,
@@ -622,17 +655,20 @@ export class SlackAdapter implements ChannelAdapter {
         beforePhysicalSend: media.beforePhysicalSend,
         disarmPhysicalSend: media.disarmPhysicalSend,
         beforeAttempt: media.beforeAttempt,
-        onRateLimit: (retryAfterSec) => {
-          rateLimitCooldown = this.#recordRateLimitCooldown(retryAfterSec);
-        },
+        onRateLimit,
       });
       if (!result.ok) {
-        if (rateLimitCooldown)
+        if (rateLimitRecorded) {
+          const snapshot = this.#currentCooldownSnapshot(
+            Date.now(),
+            result.cooldownSec ?? 1,
+          );
           return {
             ...result,
-            cooldownSec: rateLimitCooldown.cooldownSec,
-            cooldownUntil: rateLimitCooldown.cooldownUntil,
+            cooldownSec: snapshot.cooldownSec,
+            cooldownUntil: snapshot.cooldownUntil,
           };
+        }
         return result;
       }
       if (!dm.changed) return result;
@@ -641,13 +677,14 @@ export class SlackAdapter implements ChannelAdapter {
         adapterStatePatch: { dm_channel_id: dm.channelId },
       };
     } catch (error) {
-      return this.#mapSendError(error);
+      return this.#mapSendError(error, rateLimitRecorded);
     }
   }
 
   async #getDmChannel(
     signal?: AbortSignal,
     beforeAttempt?: Parameters<typeof openSlackDm>[0]["beforeAttempt"],
+    onRateLimit?: (retryAfterSec: number) => void,
   ): Promise<{ readonly channelId: string; readonly changed: boolean }> {
     if (!this.#remoteUserId)
       throw new SlackPermanentError(
@@ -663,16 +700,26 @@ export class SlackAdapter implements ChannelAdapter {
       signal,
       baseOriginOverride: this.#baseOriginOverride,
       beforeAttempt,
+      onRateLimit,
     });
     this.#dmChannels.set(this.#remoteUserId, channel);
     return { channelId: channel, changed: true };
   }
-  #mapSendError(error: unknown): SendOutcome {
+  #mapSendError(error: unknown, rateLimitRecorded = false): SendOutcome {
     if (error instanceof SlackApiError) {
       const intentCasConflict = error.intentCasConflict;
-      const rateLimited = !intentCasConflict && error.httpStatus === 429;
-      const cooldown =
-        rateLimited || error.retryAfterSec !== undefined
+      const rateLimited =
+        !intentCasConflict &&
+        !error.ambiguousDelivery &&
+        error.httpStatus === 429;
+      const cooldown = rateLimitRecorded
+        ? this.#currentCooldownSnapshot(
+            Date.now(),
+            error.retryAfterSec !== undefined
+              ? resolveSlackRateLimitCooldownSec(error.retryAfterSec)
+              : 1,
+          )
+        : rateLimited || error.retryAfterSec !== undefined
           ? this.#recordRateLimitCooldown(
               resolveSlackRateLimitCooldownSec(error.retryAfterSec),
             )
