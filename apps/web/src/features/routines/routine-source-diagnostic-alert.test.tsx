@@ -1,0 +1,404 @@
+// @vitest-environment jsdom
+
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { clearToasts } from "@/components/ui/toast-store";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubRoomListItem,
+  TeamHubRoutine,
+  TeamHubRoutineRun,
+} from "@/features/teamhub/teamhub-types";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhDiagnosticShard from "@/i18n/locales/lingerx/automation-source-diagnostics.zh-CN.json";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
+import { RoutinesPage } from "./routines-page";
+
+const zhDiag = zhDiagnosticShard.automationSourceDiagnostics;
+
+const TENANT_ID = "tenant-diag";
+const ROOM_ID = "room-ops";
+
+function sampleRooms(): TeamHubRoomListItem[] {
+  return [
+    {
+      id: ROOM_ID,
+      tenant_id: TENANT_ID,
+      name: "Release Ops",
+      description: "Release coordination",
+      kind: "room",
+      created_by: {
+        id: "actor-human",
+        tenant_id: TENANT_ID,
+        kind: "human",
+        display_name: "Alex",
+      },
+      latest_room_seq: 1,
+      read_through_room_seq: 1,
+      unread_mention_count: 0,
+      unread_message_count: 0,
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z",
+    },
+  ];
+}
+
+function sampleRoutines(): TeamHubRoutine[] {
+  return [
+    {
+      id: "rt-healthy",
+      room_id: ROOM_ID,
+      created_by_actor_id: "actor-human",
+      name: "Healthy Release Digest",
+      instruction: "Summarize shipped PRs",
+      cadence: { kind: "daily", timezone: "UTC", hour: 9, minute: 0 },
+      last_fire_status: "fired",
+      last_fire_at: "2026-12-22T01:00:00Z",
+      enabled: true,
+      revision: 1,
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-22T01:00:00Z",
+    },
+    {
+      id: "rt-auth-401",
+      room_id: ROOM_ID,
+      created_by_actor_id: "actor-human",
+      name: "GitHub PR Watch",
+      instruction: "Check open pull requests",
+      cadence: {
+        kind: "every_n_minutes",
+        interval_minutes: 30,
+        timezone: "UTC",
+      },
+      last_fire_status: "failed_missing_source",
+      last_fire_at: "2026-12-22T01:10:00Z",
+      last_fire_detail:
+        'source "GitHub" failed: HTTP 401 Unauthorized: Bad credentials (Authorization: Bearer ghp_secretExampleToken123456)',
+      enabled: true,
+      revision: 2,
+      created_at: "2026-12-02T00:00:00Z",
+      updated_at: "2026-12-22T01:10:00Z",
+    },
+    {
+      id: "rt-transient-500",
+      room_id: ROOM_ID,
+      created_by_actor_id: "actor-human",
+      name: "GitHub CI Status Sync",
+      instruction: "Check nightly CI checks",
+      cadence: {
+        kind: "every_n_minutes",
+        interval_minutes: 20,
+        timezone: "UTC",
+      },
+      last_fire_status: "failed_missing_source",
+      last_fire_at: "2026-12-22T01:20:00Z",
+      last_fire_detail:
+        'source "GitHub" failed: HTTP 500 Internal Server Error (outbound_circuit_open)',
+      enabled: true,
+      revision: 3,
+      created_at: "2026-12-03T00:00:00Z",
+      updated_at: "2026-12-22T01:20:00Z",
+    },
+    {
+      id: "rt-unknown",
+      room_id: ROOM_ID,
+      created_by_actor_id: "actor-human",
+      name: "Linear Triage Sync",
+      instruction: "Check escalated issues",
+      cadence: { kind: "daily", timezone: "UTC", hour: 10, minute: 0 },
+      last_fire_status: "failed_missing_source",
+      last_fire_at: "2026-12-22T01:30:00Z",
+      last_fire_detail:
+        'source "Linear" failed: unexpected response schema on page 3',
+      enabled: true,
+      revision: 4,
+      created_at: "2026-12-04T00:00:00Z",
+      updated_at: "2026-12-22T01:30:00Z",
+    },
+  ];
+}
+
+function renderGlobalAutomationsPage(
+  routines: TeamHubRoutine[] = sampleRoutines(),
+) {
+  const runtime = createTestTeamHubRuntime();
+  const sampleRuns: TeamHubRoutineRun[] = [
+    {
+      id: "run-original-401",
+      tenant_id: TENANT_ID,
+      room_id: ROOM_ID,
+      routine_id: "rt-auth-401",
+      trigger_kind: "scheduled",
+      status: "failed_missing_source",
+      started_at: "2026-12-22T01:10:00Z",
+      finished_at: "2026-12-22T01:10:02Z",
+      error_message: 'source "GitHub" failed: HTTP 401 Unauthorized',
+      created_at: "2026-12-22T01:10:00Z",
+      updated_at: "2026-12-22T01:10:02Z",
+    },
+  ];
+
+  runtime.server
+    .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+      items: routines,
+      page: { has_more: false },
+    }))
+    .on("GET", "/v0/tenants/{tenantId}/rooms", () => ({
+      items: sampleRooms(),
+      page: { has_more: false },
+    }))
+    .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      items: [],
+      page: { has_more: false },
+    }))
+    .on("GET", "/v0/routines/{routineId}/runs", () => ({
+      items: sampleRuns,
+      page: { has_more: false },
+    }));
+
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <MemoryRouter initialEntries={[`/t/${TENANT_ID}/automations`]}>
+          <Routes>
+            <Route element={<RoutinesPage />} path="/t/:tenantId/automations" />
+          </Routes>
+        </MemoryRouter>
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+}
+
+describe("Global Automations source disconnect diagnostics (#1986)", () => {
+  afterEach(() => {
+    cleanup();
+    clearToasts();
+    resetLanguageForTest();
+  });
+
+  it("renders localized zh-CN triage guidance for 401 auth, 500 outbound_circuit_open, unknown errors, and leaves healthy rows alert-free", async () => {
+    await setLanguage("zh-CN");
+    renderGlobalAutomationsPage();
+
+    // Healthy routine renders without any missing-source alert.
+    await screen.findByTestId("global-routine-row-rt-healthy");
+    expect(
+      screen.queryByTestId("global-routine-missing-source-rt-healthy"),
+    ).toBeNull();
+
+    // 1. HTTP 401 auth failure -> localized auth guidance, no raw English leaked before expand.
+    const authAlert = screen.getByTestId(
+      "global-routine-missing-source-rt-auth-401",
+    );
+    expect(authAlert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "auth_credential",
+    );
+    expect(authAlert.textContent).toContain(zhDiag.categoryAuth);
+    expect(authAlert.textContent).toContain(
+      zhDiag.sourceBadge.replace("{source}", "GitHub"),
+    );
+    expect(authAlert.textContent).toContain(
+      zhDiag.summaryAuthWithSource.replace("{source}", "GitHub"),
+    );
+    expect(authAlert.textContent).not.toContain('source "GitHub" failed');
+    expect(authAlert.textContent).not.toContain("ghp_secretExampleToken123456");
+    expect(
+      authAlert.querySelector(`a[href="/t/${TENANT_ID}/settings/apps"]`),
+    ).not.toBeNull();
+
+    // 2. HTTP 500 + outbound_circuit_open -> transient guidance advising retry later, not reauth.
+    const transientAlert = screen.getByTestId(
+      "global-routine-missing-source-rt-transient-500",
+    );
+    expect(transientAlert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "transient_service",
+    );
+    expect(transientAlert.textContent).toContain(zhDiag.categoryTransient);
+    expect(transientAlert.textContent).toContain(
+      zhDiag.sourceBadge.replace("{source}", "GitHub"),
+    );
+    expect(transientAlert.textContent).toContain(
+      zhDiag.summaryTransientWithSource.replace("{source}", "GitHub"),
+    );
+    expect(transientAlert.textContent).not.toContain("outbound_circuit_open");
+    expect(
+      transientAlert.querySelector(`a[href="/t/${TENANT_ID}/settings/apps"]`),
+    ).not.toBeNull();
+
+    // 3. Unknown free-text failure -> honest neutral copy without guessing root cause.
+    const unknownAlert = screen.getByTestId(
+      "global-routine-missing-source-rt-unknown",
+    );
+    expect(unknownAlert).toHaveAttribute("data-diagnostic-kind", "unknown");
+    expect(unknownAlert.textContent).toContain(zhDiag.categoryUnknown);
+    expect(unknownAlert.textContent).toContain(
+      zhDiag.sourceBadge.replace("{source}", "Linear"),
+    );
+    expect(unknownAlert.textContent).toContain(
+      zhDiag.summaryUnknownWithSource.replace("{source}", "Linear"),
+    );
+    expect(unknownAlert.textContent).not.toContain(
+      "unexpected response schema",
+    );
+
+    // 4. Expand & collapse technical details verifies redacted diagnostic text.
+    const authToggle = screen.getByTestId(
+      "global-routine-missing-source-toggle-rt-auth-401",
+    );
+    expect(authToggle).toHaveAttribute("aria-expanded", "false");
+    expect(authToggle.textContent).toContain(zhDiag.showDetails);
+
+    fireEvent.click(authToggle);
+    expect(authToggle).toHaveAttribute("aria-expanded", "true");
+    expect(authToggle.textContent).toContain(zhDiag.hideDetails);
+
+    const authDetail = screen.getByTestId(
+      "global-routine-missing-source-detail-rt-auth-401",
+    );
+    expect(authDetail.textContent).toContain("HTTP 401 Unauthorized");
+    expect(authDetail.textContent).toContain(
+      "Authorization: Bearer [REDACTED]",
+    );
+    expect(authDetail.textContent).not.toContain(
+      "ghp_secretExampleToken123456",
+    );
+
+    fireEvent.click(authToggle);
+    expect(authToggle).toHaveAttribute("aria-expanded", "false");
+    expect(
+      screen.queryByTestId("global-routine-missing-source-detail-rt-auth-401"),
+    ).toBeNull();
+
+    // 5. Row technical inspector also redacts raw secrets in detailLastRun.
+    fireEvent.click(screen.getByRole("button", { name: "GitHub PR Watch" }));
+    const row = screen.getByTestId("global-routine-row-rt-auth-401");
+    expect(row.textContent).toContain("Authorization: Bearer [REDACTED]");
+    expect(row.textContent).not.toContain("ghp_secretExampleToken123456");
+  });
+
+  it("renders English triage guidance, supports search filtering, keeps consistency after Webhooks tab round-trip, and preserves run history", async () => {
+    await setLanguage("en");
+    renderGlobalAutomationsPage();
+
+    const authAlert = await screen.findByTestId(
+      "global-routine-missing-source-rt-auth-401",
+    );
+    expect(authAlert.textContent).toContain("Authorization failed");
+    expect(authAlert.textContent).toContain("Source: GitHub");
+    expect(authAlert.textContent).toContain(
+      "Last run could not authorize GitHub. Check the connection or reconnect it.",
+    );
+
+    const transientAlert = screen.getByTestId(
+      "global-routine-missing-source-rt-transient-500",
+    );
+    expect(transientAlert.textContent).toContain(
+      "Service temporarily unavailable",
+    );
+    expect(transientAlert.textContent).toContain(
+      "Last run found GitHub temporarily unavailable. Try again later—no need to reconnect yet.",
+    );
+
+    const unknownAlert = screen.getByTestId(
+      "global-routine-missing-source-rt-unknown",
+    );
+    expect(unknownAlert.textContent).toContain("Source read failed");
+    expect(unknownAlert.textContent).toContain(
+      "Last run could not read Linear. Expand technical details or try again later.",
+    );
+
+    // Search filtering preserves localized triage without exposing raw English prefix.
+    const searchInput = screen.getByTestId("routines-search-input");
+    fireEvent.change(searchInput, { target: { value: "CI Status" } });
+    expect(screen.queryByTestId("global-routine-row-rt-auth-401")).toBeNull();
+    expect(
+      screen.getByTestId("global-routine-missing-source-rt-transient-500")
+        .textContent,
+    ).toContain("Service temporarily unavailable");
+
+    // Clear search, switch to Inbound Webhooks tab, then switch back to Automations.
+    fireEvent.change(searchInput, { target: { value: "" } });
+    const tabsContainer = screen.getByTestId("automations-section-tabs");
+    fireEvent.click(
+      within(tabsContainer).getByRole("tab", { name: "Inbound Webhooks" }),
+    );
+    expect(
+      screen.queryByTestId("global-routine-missing-source-rt-auth-401"),
+    ).toBeNull();
+
+    fireEvent.click(
+      within(tabsContainer).getByRole("tab", { name: "Automations" }),
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("global-routine-missing-source-rt-auth-401"),
+      ).toBeVisible(),
+    );
+    expect(
+      screen.getByTestId("global-routine-missing-source-rt-auth-401")
+        .textContent,
+    ).toContain("Last run could not authorize GitHub.");
+    expect(
+      screen.getByTestId("global-routine-missing-source-rt-transient-500")
+        .textContent,
+    ).toContain("Last run found GitHub temporarily unavailable.");
+
+    // Original run history drawer remains accessible and intact.
+    fireEvent.click(screen.getByTestId("global-routine-history-rt-auth-401"));
+    await waitFor(() =>
+      expect(screen.getByTestId("routine-runs-list")).toBeVisible(),
+    );
+    expect(screen.getByTestId("routine-runs-list").textContent).toContain(
+      'source "GitHub" failed: HTTP 401 Unauthorized',
+    );
+  });
+
+  it("handles missing or empty last_fire_detail cleanly without showing a broken details toggle", async () => {
+    await setLanguage("zh-CN");
+    renderGlobalAutomationsPage([
+      {
+        id: "rt-empty-detail",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Silent Source Check",
+        instruction: "Poll external feed",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T01:40:00Z",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T01:40:00Z",
+      },
+    ]);
+
+    const alert = await screen.findByTestId(
+      "global-routine-missing-source-rt-empty-detail",
+    );
+    expect(alert).toHaveAttribute("data-diagnostic-kind", "unknown");
+    expect(alert.textContent).toContain(zhDiag.summaryUnknownGeneric);
+    expect(
+      screen.queryByTestId(
+        "global-routine-missing-source-toggle-rt-empty-detail",
+      ),
+    ).toBeNull();
+  });
+});

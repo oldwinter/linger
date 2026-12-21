@@ -1,5 +1,4 @@
 import {
-  Alert02Icon,
   ArrowDown01Icon,
   ArrowRight01Icon,
   ArrowUpRight01Icon,
@@ -67,11 +66,13 @@ import {
   type RoutineRoomContext,
 } from "./routines-model";
 import { routinesHubMessages as m } from "./routines-page.messages";
+import { RoutineSourceDiagnosticAlert } from "./routine-source-diagnostic-alert";
 import {
   RoutineMonoChip,
   RoutineSwitchTrack,
   routinesMessages as rm,
 } from "./routines-shared";
+import { sanitizeSourceDiagnosticDetail } from "./source-diagnostic-model";
 
 function fireStatusTone(
   status: NonNullable<TeamHubRoutine["last_fire_status"]>,
@@ -388,6 +389,9 @@ export function RoutineListRow({
     ? formatQuietCheckTime(routine.last_quiet_run_at, locale, nowMs)
     : "";
   const isMissingSource = routine.last_fire_status === "failed_missing_source";
+  const sanitizedLastFireDetail = sanitizeSourceDiagnosticDetail(
+    routine.last_fire_detail,
+  );
   const appsSettingsHref = `/t/${encodeURIComponent(tenantId)}/settings/apps`;
   const lastFireLabel =
     typeof routine.last_fire_status === "string" && routine.last_fire_status
@@ -871,25 +875,10 @@ export function RoutineListRow({
       </div>
 
       {isMissingSource ? (
-        <div
-          className="mx-4 mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-(--app-status-danger-surface) px-3 py-2 text-xs text-destructive"
-          data-testid={`global-routine-missing-source-${routine.id}`}
-          role="alert"
-        >
-          <div className="flex min-w-0 flex-1 items-start gap-2">
-            <Icon className="mt-0.5 shrink-0" icon={Alert02Icon} size={14} />
-            <span className="min-w-0 [overflow-wrap:anywhere]">
-              {routine.last_fire_detail || t(rm.missingSourceAlertSummary)}
-            </span>
-          </div>
-          <Link
-            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-destructive/30 bg-card px-2 py-1 text-[11px] font-medium text-destructive transition-colors hover:bg-destructive/10"
-            to={appsSettingsHref}
-          >
-            <span>{t(rm.sourceReconnectAction)}</span>
-            <Icon icon={ArrowUpRight01Icon} size={11} />
-          </Link>
-        </div>
+        <RoutineSourceDiagnosticAlert
+          appsSettingsHref={appsSettingsHref}
+          routine={routine}
+        />
       ) : null}
 
       {client &&
@@ -1208,8 +1197,8 @@ export function RoutineListRow({
                   {lastFireAtFormatted
                     ? `${lastFireLabel ? " · " : ""}${lastFireAtFormatted}`
                     : null}
-                  {routine.last_fire_detail
-                    ? ` — ${routine.last_fire_detail}`
+                  {sanitizedLastFireDetail
+                    ? ` — ${sanitizedLastFireDetail}`
                     : null}
                 </dd>
               </>
