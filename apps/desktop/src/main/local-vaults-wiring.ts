@@ -39,6 +39,7 @@ import {
 } from "./resource-manager.js";
 import { StorageManagerBridge } from "./storage-manager.js";
 import type {
+  UpdaterScanBudget,
   UpdaterStaleDownloadsInspection,
   UpdaterStaleDownloadsPruneResult,
 } from "./updater.js";
@@ -188,7 +189,9 @@ export interface DesktopLocalVaultsDeps {
     };
   };
   readonly updater?: {
-    inspectStaleUpdateDownloads(): Promise<UpdaterStaleDownloadsInspection>;
+    inspectStaleUpdateDownloads(
+      budget?: UpdaterScanBudget,
+    ): Promise<UpdaterStaleDownloadsInspection>;
     pruneStaleUpdateDownloads(): Promise<UpdaterStaleDownloadsPruneResult>;
   };
 }
@@ -396,8 +399,8 @@ export function createDesktopLocalVaultsHost(options: {
     ...(resourceDeps.updater
       ? {
           updateDownloads: {
-            inspectStaleDownloads: () =>
-              resourceDeps.updater!.inspectStaleUpdateDownloads(),
+            inspectStaleDownloads: (budget) =>
+              resourceDeps.updater!.inspectStaleUpdateDownloads(budget),
             pruneStaleDownloads: () =>
               resourceDeps.updater!.pruneStaleUpdateDownloads(),
           },

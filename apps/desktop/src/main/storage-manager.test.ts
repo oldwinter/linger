@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { IPC } from "../shared/api.js";
 import { registerStorageManagerIpcHandlers } from "./desktop-ipc-storage-manager.js";
+import { DaemonControlRequestError } from "./local-vaults.js";
 import {
   isHistoricalNativeLog,
   StorageManagerBridge,
@@ -199,6 +200,7 @@ describe("StorageManagerBridge", () => {
         reclaimableBytes: 7_000,
         cleanableItems: 1,
         protectedItems: 1,
+        truncated: false,
       })),
       pruneStaleDownloads: vi.fn(async () => {
         await fs.unlink(expiredInstaller);
@@ -328,11 +330,16 @@ describe("StorageManagerBridge", () => {
 
     const first = await bridge.getSummary();
     expect(first.buckets.libraryBytes).toBe(1_111);
+    expect(first.instanceId).toMatch(/^[a-f0-9]{12}$/);
+    expect(first.scanGeneration).toBe(1);
 
-    // Switch activeHome to custom installation directory -> cache must invalidate automatically!
+    // Switch activeHome to custom installation directory -> cache must invalidate automatically
+    // and instanceId + scanGeneration must reflect the new instance!
     activeHome = customHome;
     const second = await bridge.getSummary();
     expect(second.cached).toBe(false);
+    expect(second.instanceId).not.toBe(first.instanceId);
+    expect(second.scanGeneration).toBeGreaterThan(first.scanGeneration);
     expect(second.buckets.libraryBytes).toBe(7_777);
     expect(second.entries.find((e) => e.key === "vault_mirror")?.path).toBe(
       customMirrorDir,
@@ -389,19 +396,20 @@ describe("StorageManagerBridge", () => {
     expect(res.freedBytes).toBe(1_200);
   });
 
-  it("distinguishes Daemon offline (skipped) from Daemon timeout/reset (outcome_unknown) (P1-4)", async () => {
+  it("distinguishes structured Daemon offline (skipped) from timeout/reset/unclassified (outcome_unknown) without prose matching (P1-4)", async () => {
     const root = await makeTempDir("linger-sm-daemon-err-");
     const userDataDir = path.join(root, "userData");
     const homeDir = path.join(root, "home");
     const lingerHomeDir = path.join(homeDir, ".lingerx");
 
-    // Case 1: ENOENT -> Daemon offline (cleanly skipped).
-    const offlineErr = Object.assign(new Error("connect ENOENT daemon.sock"), {
-      code: "ENOENT",
-    });
+    // Case 1: Structured DaemonControlRequestError("daemon_offline") -> skipped.
     const offlineBridge = new StorageManagerBridge({
       requestDaemon: vi.fn(async () => {
-        throw offlineErr;
+        throw new DaemonControlRequestError(
+          "daemon_offline",
+          "connect ENOENT daemon.sock",
+          { errnoCode: "ENOENT" },
+        );
       }),
       userDataDir,
       homeDir,
@@ -417,10 +425,10 @@ describe("StorageManagerBridge", () => {
     expect(offlineCleanup.daemonOutcomeUnknownCategories).toEqual([]);
     expect(offlineCleanup.items[0]?.status).toBe("skipped");
 
-    // Case 2: Timeout -> outcome_unknown (NEVER disguised as offline skipped!).
+    // Case 2: Structured DaemonControlRequestError("timeout") -> outcome_unknown.
     const timeoutBridge = new StorageManagerBridge({
       requestDaemon: vi.fn(async () => {
-        throw new Error("Timed out talking to Local Computer Daemon");
+        throw new DaemonControlRequestError("timeout", "Request deadline");
       }),
       userDataDir,
       homeDir,
@@ -437,27 +445,170 @@ describe("StorageManagerBridge", () => {
     expect(timeoutCleanup.items[0]?.status).toBe("outcome_unknown");
     expect(timeoutCleanup.freedBytes).toBe(0);
 
-    // Case 3: ECONNRESET mid-flight -> outcome_unknown.
-    const resetErr = Object.assign(new Error("socket hang up"), {
-      code: "ECONNRESET",
-    });
-    const resetBridge = new StorageManagerBridge({
+    // Case 3: Unstructured prose Error("socket not found") without code/class -> fails safe to outcome_unknown!
+    const proseOnlyBridge = new StorageManagerBridge({
       requestDaemon: vi.fn(async () => {
-        throw resetErr;
+        throw new Error("socket not found");
       }),
       userDataDir,
       homeDir,
       lingerHomeDir,
       openPath: vi.fn(async () => ""),
     });
-    const resetCleanup = await resetBridge.cleanup({
+    const proseCleanup = await proseOnlyBridge.cleanup({
       categories: ["operation_tmp_stale"],
     });
-    expect(resetCleanup.daemonOfflineSkippedCategories).toEqual([]);
-    expect(resetCleanup.daemonOutcomeUnknownCategories).toEqual([
+    expect(proseCleanup.daemonOfflineSkippedCategories).toEqual([]);
+    expect(proseCleanup.daemonOutcomeUnknownCategories).toEqual([
       "operation_tmp_stale",
     ]);
-    expect(resetCleanup.items[0]?.status).toBe("outcome_unknown");
+    expect(proseCleanup.items[0]?.status).toBe("outcome_unknown");
+  });
+
+  it("rejects legacy stale_worktrees_and_caches and gracefully skips outdated Daemon 400 on stale_tool_caches_v2 without fallback (P0-1)", async () => {
+    const root = await makeTempDir("linger-sm-p01-v2-");
+    const userDataDir = path.join(root, "userData");
+    const homeDir = path.join(root, "home");
+    const lingerHomeDir = path.join(homeDir, ".lingerx");
+    const calls: Array<{ method: string; path: string; payload?: unknown }> =
+      [];
+
+    const requestDaemon = vi.fn(
+      async (method: string, reqPath: string, payload?: unknown) => {
+        calls.push({ method, path: reqPath, payload });
+        if (method === "GET") {
+          return {
+            status: 200,
+            body: {
+              scanned_at_ms: Date.now(),
+              cached: false,
+              truncated: false,
+              state_directory: root,
+              total_bytes: 0,
+              reclaimable_bytes: 0,
+              active_operations_count: 0,
+              categories: [],
+              contexts: [],
+            },
+          };
+        }
+        const cats =
+          (payload as { categories?: string[] } | undefined)?.categories ?? [];
+        if (cats.includes("stale_tool_caches_v2")) {
+          // Simulate older 3412482b2 Daemon rejecting the v2 enum with 400 invalid_category.
+          return {
+            status: 400,
+            body: {
+              ok: false,
+              error: {
+                code: "invalid_category",
+                message:
+                  'invalid storage cleanup category: "stale_tool_caches_v2"',
+              },
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            before_bytes: 5_000,
+            after_bytes: 0,
+            freed_bytes: 5_000,
+            incomplete: true,
+            cleaned_items: 1,
+            skipped_items: 0,
+            skipped_active_items: 0,
+            errors: [],
+            results: [
+              {
+                category: "runtime_homes_idle",
+                status: "succeeded",
+                before_bytes: 5_000,
+                after_bytes: 0,
+                freed_bytes: 5_000,
+                cleaned_items: 1,
+                skipped_items: 0,
+                skipped_active_items: 0,
+              },
+            ],
+          },
+        };
+      },
+    );
+
+    const bridge = new StorageManagerBridge({
+      requestDaemon,
+      userDataDir,
+      homeDir,
+      lingerHomeDir,
+      openPath: vi.fn(async () => ""),
+    });
+
+    // Legacy category MUST be rejected locally and never sent over the wire.
+    await expect(
+      bridge.cleanup({
+        categories: ["stale_worktrees_and_caches" as never],
+      }),
+    ).rejects.toThrow(/Unsupported storage cleanup category/);
+    expect(calls).toHaveLength(0);
+
+    // Mixed batch against outdated daemon: skips stale_tool_caches_v2 cleanly,
+    // NEVER falls back to stale_worktrees_and_caches, executes runtime_homes_idle,
+    // and propagates Daemon `incomplete: true` (P2-1).
+    const res = await bridge.cleanup({
+      categories: ["runtime_homes_idle", "stale_tool_caches_v2"],
+    });
+    expect(res.daemonOutdatedCategories).toEqual(["stale_tool_caches_v2"]);
+    expect(res.freedBytes).toBe(5_000);
+    expect(res.incomplete).toBe(true);
+    const postBodies = calls
+      .filter((c) => c.method === "POST")
+      .map((c) => JSON.stringify(c.payload));
+    expect(postBodies.join("\n")).not.toContain("stale_worktrees_and_caches");
+  });
+
+  it("shares global scan budget with updateDownloads inspection and propagates truncation (P2-1)", async () => {
+    const root = await makeTempDir("linger-sm-shared-budget-");
+    const userDataDir = path.join(root, "userData");
+    const homeDir = path.join(root, "home");
+    const lingerHomeDir = path.join(homeDir, ".lingerx");
+
+    const inspectStaleDownloads = vi.fn(
+      async (budget?: { truncated: boolean }) => {
+        if (budget) {
+          budget.truncated = true;
+        }
+        return {
+          reclaimableBytes: 0,
+          cleanableItems: 0,
+          protectedItems: 0,
+          truncated: true,
+        };
+      },
+    );
+
+    const bridge = new StorageManagerBridge({
+      userDataDir,
+      homeDir,
+      lingerHomeDir,
+      updateDownloads: {
+        inspectStaleDownloads,
+        pruneStaleDownloads: vi.fn(async () => ({
+          freedBytes: 0,
+          cleanedItems: 0,
+          skippedActiveItems: 0,
+          errors: [],
+        })),
+      },
+      openPath: vi.fn(async () => ""),
+    });
+
+    const summary = await bridge.getSummary();
+    expect(inspectStaleDownloads).toHaveBeenCalledTimes(1);
+    expect(summary.truncated).toBe(true);
+    expect(
+      summary.entries.find((e) => e.key === "logs_and_updates")?.truncated,
+    ).toBe(true);
   });
 
   it("enforces shared global entry budget across branches and never caches truncated scans (P2-2)", async () => {

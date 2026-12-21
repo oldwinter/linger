@@ -25,8 +25,13 @@
     "partialScanNotice": "部分目录已达扫描上限，当前统计可能略有偏低。",
 
     "tenantSourceErrorTitle": "无法加载资料库存储统计",
+    "tenantRefreshErrorTitle": "无法刷新资料库统计，当前显示上次已加载数据",
     "desktopSourceErrorTitle": "无法扫描本机文件夹占用",
+    "desktopRefreshErrorTitle": "无法刷新本机文件夹扫描，当前显示上次扫描数据",
     "sourceRetry": "重试",
+
+    "standaloneDatabaseSimple": "应用数据存储总计：{size}（已包含上方活跃文档，仅供参考，不重复计入）",
+    "standaloneDatabaseExpert": "数据库总大小：{size}（已包含上方活跃文档，不重复叠加）",
 
     "logicalStripTitle": "资料库与回收站（逻辑统计）",
     "logicalActiveSummary": "活跃文档 {count} 份 · 去重 {size}",
@@ -54,6 +59,7 @@
 
     "cleanupTitle": "一键安全清理",
     "cleanupSubtitle": "勾选可安全释放的缓存或回收站。运行中的助手任务、本地打开的编辑副本及你的文档绝不会被误删。",
+    "cleanupLoadingSubtitle": "正在扫描临时缓存与资料库回收站…",
     "cleanupNothingReclaimable": "当前空间很整洁，暂无可清理的临时缓存或回收站内容。",
     "cleanupSelectedSummary": "已选预计释放：约 {size}",
     "cleanupSelectedCount": "已选 {count} 项",
@@ -98,7 +104,10 @@
     "receiptSkippedActive": "已安全跳过 {count} 个活跃或受保护条目。",
     "receiptSkippedOrdinary": "另有 {count} 个条目已跳过。",
     "receiptDaemonOfflineSkipped": "因本机助手服务未连接，已跳过助手运行缓存清理。",
+    "receiptDaemonOutdated": "过期内置工具缓存清理已跳过：本机后台服务需重启以完成更新。",
     "receiptDaemonUnknown": "本机助手服务在清理途中超时或断开，结果未知，请点击刷新核实最新空间。",
+    "receiptLocalUnknown": "清理请求已提交，但本机连接在返回结果前超时或中断，结果未知，请点击刷新核实最新空间。",
+    "receiptTrashUnknown": "清空回收站请求已提交，但网络连接在返回结果前超时或中断，结果未知，请点击刷新核实回收站状态。",
     "receiptTrashConflict": "回收站内容刚刚发生变化，已自动刷新最新数据，请确认后再次执行清空。",
     "receiptRefreshFailed": "清理已执行，但刷新最新存储统计失败，请手动点击刷新核实当前占用。",
     "receiptStatusSucceeded": "已清理",

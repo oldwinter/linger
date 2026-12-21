@@ -48,9 +48,14 @@ export function StorageLargeFilesPanel({
   const [selectedDocIds, setSelectedDocIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
-  const [nonOwnerConfirmDocs, setNonOwnerConfirmDocs] = useState<
-    readonly TeamHubStorageLargeDocument[] | null
-  >(null);
+  // P1-7: Sticky confirmation snapshot — once any locked item disappears,
+  // loses capabilities, changes metadata, or diverges from current selection,
+  // `invalidated` latches permanently to true so a doc re-entering Top 20 can
+  // NEVER revive a stale modal.
+  const [nonOwnerConfirm, setNonOwnerConfirm] = useState<{
+    readonly docs: readonly TeamHubStorageLargeDocument[];
+    readonly invalidated: boolean;
+  } | null>(null);
   const [trackedTenantId, setTrackedTenantId] = useState(tenantId);
   const [trackedDocsRef, setTrackedDocsRef] = useState(
     tenantSummary?.top_large_documents,
@@ -69,21 +74,26 @@ export function StorageLargeFilesPanel({
   if (trackedTenantId !== tenantId) {
     setTrackedTenantId(tenantId);
     setSelectedDocIds(new Set());
-    setNonOwnerConfirmDocs(null);
+    setNonOwnerConfirm(null);
   }
 
-  // P1-6: Prune any selected document ID that dropped out of `top_large_documents`
-  // or lost delete capability so previously checked items NEVER resurrect if they
-  // later re-enter Top 20!
+  // P1-6 & P1-7: Prune any selected document ID that dropped out of
+  // `top_large_documents` or lost delete capability so previously checked items
+  // NEVER resurrect if they later re-enter Top 20, and permanently invalidate
+  // any open confirmation modal on first drift.
   if (trackedDocsRef !== tenantSummary?.top_large_documents) {
     setTrackedDocsRef(tenantSummary?.top_large_documents);
+    const liveMap = new Map<string, TeamHubStorageLargeDocument>();
+    for (const doc of docs) {
+      liveMap.set(doc.id, doc);
+    }
+
+    let nextSelectedIds = selectedDocIds;
     if (selectedDocIds.size > 0) {
-      const deletableIds = new Set(
-        docs.filter((doc) => doc.capabilities.delete).map((doc) => doc.id),
-      );
       let needsPrune = false;
       for (const id of selectedDocIds) {
-        if (!deletableIds.has(id)) {
+        const live = liveMap.get(id);
+        if (!live || !live.capabilities.delete) {
           needsPrune = true;
           break;
         }
@@ -91,9 +101,28 @@ export function StorageLargeFilesPanel({
       if (needsPrune) {
         const pruned = new Set<string>();
         for (const id of selectedDocIds) {
-          if (deletableIds.has(id)) pruned.add(id);
+          const live = liveMap.get(id);
+          if (live && live.capabilities.delete) pruned.add(id);
         }
+        nextSelectedIds = pruned;
         setSelectedDocIds(pruned);
+      }
+    }
+
+    if (nonOwnerConfirm && !nonOwnerConfirm.invalidated) {
+      const drifted = nonOwnerConfirm.docs.some((frozen) => {
+        if (!nextSelectedIds.has(frozen.id)) return true;
+        const live = liveMap.get(frozen.id);
+        return (
+          !live ||
+          !live.capabilities.delete ||
+          live.capabilities.can_restore !== frozen.capabilities.can_restore ||
+          live.updated_at !== frozen.updated_at ||
+          live.size_bytes !== frozen.size_bytes
+        );
+      });
+      if (drifted) {
+        setNonOwnerConfirm({ ...nonOwnerConfirm, invalidated: true });
       }
     }
   }
@@ -124,23 +153,23 @@ export function StorageLargeFilesPanel({
     ...owners.map((row) => Math.max(row.unique_bytes, row.logical_bytes)),
   );
 
-  // P1-6: Detect metadata/capability drift while confirmation modal is open.
-  const confirmDrifted = useMemo(() => {
-    if (!nonOwnerConfirmDocs) return false;
-    for (const frozen of nonOwnerConfirmDocs) {
-      const live = docsById.get(frozen.id);
-      if (
-        !live ||
-        !live.capabilities.delete ||
-        live.capabilities.can_restore !== frozen.capabilities.can_restore ||
-        live.updated_at !== frozen.updated_at ||
-        live.size_bytes !== frozen.size_bytes
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }, [docsById, nonOwnerConfirmDocs]);
+  // Also detect live selection divergence immediately if a user toggles a row
+  // while the modal is open, latching `invalidated` permanently.
+  const confirmDrifted = Boolean(
+    nonOwnerConfirm &&
+    (nonOwnerConfirm.invalidated ||
+      nonOwnerConfirm.docs.some((frozen) => {
+        if (!selectedDocIds.has(frozen.id)) return true;
+        const live = docsById.get(frozen.id);
+        return (
+          !live ||
+          !live.capabilities.delete ||
+          live.capabilities.can_restore !== frozen.capabilities.can_restore ||
+          live.updated_at !== frozen.updated_at ||
+          live.size_bytes !== frozen.size_bytes
+        );
+      })),
+  );
 
   function toggleDoc(id: string) {
     setSelectedDocIds((prev) => {
@@ -157,9 +186,18 @@ export function StorageLargeFilesPanel({
   async function executeBatchTrash(
     targetDocs: readonly TeamHubStorageLargeDocument[],
   ) {
-    setNonOwnerConfirmDocs(null);
-    if (targetDocs.length === 0) return;
-    const ok = await onBatchTrash(targetDocs.map((doc) => doc.id));
+    setNonOwnerConfirm(null);
+    // Final live-selection check right before submitting (P1-7).
+    const verifiedIds = targetDocs
+      .filter((doc) => {
+        const live = docsById.get(doc.id);
+        return Boolean(
+          selectedDocIds.has(doc.id) && live && live.capabilities.delete,
+        );
+      })
+      .map((doc) => doc.id);
+    if (verifiedIds.length === 0) return;
+    const ok = await onBatchTrash(verifiedIds);
     if (ok) {
       setSelectedDocIds(new Set());
     }
@@ -172,7 +210,7 @@ export function StorageLargeFilesPanel({
       (doc) => !doc.capabilities.can_restore,
     );
     if (nonRestorable.length > 0) {
-      setNonOwnerConfirmDocs(selectedDocs);
+      setNonOwnerConfirm({ docs: selectedDocs, invalidated: false });
       return;
     }
     void executeBatchTrash(selectedDocs);
@@ -432,18 +470,18 @@ export function StorageLargeFilesPanel({
         )}
       </section>
 
-      {/* Non-owner Trash Confirmation Guardrail (matches Phase 1 + P1-6 drift guard) */}
-      {nonOwnerConfirmDocs ? (
+      {/* Non-owner Trash Confirmation Guardrail (matches Phase 1 + P1-7 sticky drift guard) */}
+      {nonOwnerConfirm ? (
         <ModalDialog
           description={t(m.largeFilesNonOwnerBody, {
-            count: nonOwnerConfirmDocs.filter(
+            count: nonOwnerConfirm.docs.filter(
               (doc) => !doc.capabilities.can_restore,
             ).length,
           })}
           footer={
             <div className="flex items-center justify-end gap-2">
               <Button
-                onClick={() => setNonOwnerConfirmDocs(null)}
+                onClick={() => setNonOwnerConfirm(null)}
                 size="compact"
                 tone="secondary"
               >
@@ -452,7 +490,10 @@ export function StorageLargeFilesPanel({
               <Button
                 data-testid="storage-non-owner-trash-confirm"
                 disabled={busy || confirmDrifted}
-                onClick={() => void executeBatchTrash(nonOwnerConfirmDocs)}
+                onClick={() => {
+                  if (confirmDrifted) return;
+                  void executeBatchTrash(nonOwnerConfirm.docs);
+                }}
                 size="compact"
                 tone="danger"
               >
@@ -460,13 +501,13 @@ export function StorageLargeFilesPanel({
               </Button>
             </div>
           }
-          onClose={() => setNonOwnerConfirmDocs(null)}
+          onClose={() => setNonOwnerConfirm(null)}
           size="sm"
           title={t(m.largeFilesNonOwnerTitle)}
         >
           <div className="space-y-2.5 px-5 py-4 text-xs">
             <ul className="divide-y divide-border/50 rounded-lg border border-border/70">
-              {nonOwnerConfirmDocs
+              {nonOwnerConfirm.docs
                 .filter((doc) => !doc.capabilities.can_restore)
                 .map((doc) => (
                   <li

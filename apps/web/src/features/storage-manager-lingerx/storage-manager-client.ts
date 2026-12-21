@@ -1,3 +1,7 @@
+import {
+  TeamHubError,
+  TeamHubTransportError,
+} from "@/features/teamhub/teamhub-error";
 import type { TeamHubTenantStorageSummary } from "@/features/teamhub/teamhub-types";
 
 export type StorageCleanupCategory =
@@ -5,7 +9,7 @@ export type StorageCleanupCategory =
   | "old_logs_and_updates"
   | "runtime_homes_idle"
   | "operation_tmp_stale"
-  | "stale_worktrees_and_caches";
+  | "stale_tool_caches_v2";
 
 export type StorageCleanupItemStatus =
   | "succeeded"
@@ -83,6 +87,8 @@ export interface DesktopStorageBuckets {
 
 export interface DesktopStorageSummary {
   readonly scannedAtMs: number;
+  readonly instanceId?: string;
+  readonly scanGeneration?: number;
   readonly cached: boolean;
   readonly truncated?: boolean;
   readonly disk: DesktopStorageDiskSpace;
@@ -120,6 +126,7 @@ export interface DesktopStorageCleanupResult {
   readonly items: readonly DesktopStorageCleanupItemReceipt[];
   readonly daemonOfflineSkippedCategories: readonly StorageCleanupCategory[];
   readonly daemonOutcomeUnknownCategories?: readonly StorageCleanupCategory[];
+  readonly daemonOutdatedCategories?: readonly StorageCleanupCategory[];
   readonly summary: DesktopStorageSummary;
 }
 
@@ -220,14 +227,48 @@ export function isTrashSnapshotConflict(cause: unknown): boolean {
 }
 
 /**
- * Computes storage overview metrics with ZERO double counting (P1-5):
+ * Reports whether a Trash purge failure happened after request submission
+ * without a definitive server verdict (network drop, abort, or gateway timeout).
+ */
+export function isIndeterminatePurgeError(cause: unknown): boolean {
+  if (cause instanceof TeamHubTransportError) return true;
+  if (cause instanceof TeamHubError) {
+    return cause.status === 408 || cause.status === 502 || cause.status === 504;
+  }
+  if (cause instanceof Error && cause.name === "AbortError") {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Formats an error for storage receipts with safe HTTP status and request ID
+ * (never exposing stack traces or dropping server error context).
+ */
+export function formatSafeStorageError(cause: unknown): string {
+  if (cause instanceof TeamHubError) {
+    const ref = cause.requestId
+      ? `HTTP ${cause.status} · ${cause.requestId}`
+      : `HTTP ${cause.status}`;
+    return `${cause.message} (${ref})`;
+  }
+  if (cause instanceof Error) {
+    const firstLine = cause.message.split("\n")[0]?.trim();
+    return firstLine || cause.name;
+  }
+  return "Request failed";
+}
+
+/**
+ * Computes storage overview metrics with ZERO double counting (P1-5 & P1-6):
  * - In Desktop mode, `totalFootprintBytes` and the top segmented bar represent
  *   strictly mutually exclusive on-disk physical directory buckets. Logical
  *   Library Trash bytes are NEVER added on top of `data/artifacts`, and
  *   "Safe to free" is rendered as a non-additive callout ("Caches above + Trash").
- * - In pure Web mode (no physical disk buckets), the bar shows mutually
- *   exclusive logical buckets: Active Library, exclusive single-tenant DB (if
- *   provided), and Library Trash reclaimable.
+ * - In pure Web mode (no physical disk buckets), `active_unique_bytes` already
+ *   includes database-stored document bodies, so `database_size_bytes` is NEVER
+ *   added to `totalFootprintBytes` or `barSegments`; it is returned separately
+ *   as `standaloneDatabaseBytes` for read-only display.
  */
 export function computeStorageOverviewMetrics(
   desktop: DesktopStorageSummary | undefined,
@@ -236,6 +277,7 @@ export function computeStorageOverviewMetrics(
   readonly isPhysical: boolean;
   readonly totalFootprintBytes: number;
   readonly reclaimableBytes: number;
+  readonly standaloneDatabaseBytes: number | null;
   readonly barSegments: readonly StorageSegmentDescriptor[];
   readonly legendItems: readonly StorageSegmentDescriptor[];
 } {
@@ -306,15 +348,39 @@ export function computeStorageOverviewMetrics(
       isPhysical: true,
       totalFootprintBytes: totalPhysical,
       reclaimableBytes: totalReclaimable,
+      standaloneDatabaseBytes: null,
       barSegments: physicalSegments,
       legendItems: [...physicalSegments, reclaimableCallout],
     };
   }
 
-  // Pure Web fallback: Active Library, optional exclusive single-tenant DB, and Trash are disjoint logical sets.
+  // P1-6 Pure Web fallback: NEVER add `database_size_bytes` on top of
+  // `active_unique_bytes` (active documents already include DB-stored bodies).
   const libraryBytes = tenant?.active_unique_bytes ?? 0;
-  const databaseBytes = tenant?.database_size_bytes ?? 0;
-  const segments: readonly StorageSegmentDescriptor[] = [
+  const standaloneDatabaseBytes =
+    typeof tenant?.database_size_bytes === "number" &&
+    tenant.database_size_bytes > 0
+      ? tenant.database_size_bytes
+      : null;
+
+  const barSegments: readonly StorageSegmentDescriptor[] = [
+    {
+      id: "library",
+      bytes: libraryBytes,
+      colorClass: STORAGE_SEGMENT_CLASSES.library,
+      targetSection: "large-files",
+      inBar: true,
+    },
+    {
+      id: "reclaimable",
+      bytes: trashReclaimable,
+      colorClass: STORAGE_SEGMENT_CLASSES.reclaimable,
+      targetSection: "overview",
+      inBar: true,
+    },
+  ];
+
+  const legendItems: readonly StorageSegmentDescriptor[] = [
     {
       id: "library",
       bytes: libraryBytes,
@@ -327,28 +393,28 @@ export function computeStorageOverviewMetrics(
       bytes: 0,
       colorClass: STORAGE_SEGMENT_CLASSES.assistants,
       targetSection: "local",
-      inBar: true,
+      inBar: false,
     },
     {
       id: "models",
       bytes: 0,
       colorClass: STORAGE_SEGMENT_CLASSES.models,
       targetSection: "local",
-      inBar: true,
+      inBar: false,
     },
     {
       id: "database",
-      bytes: databaseBytes,
+      bytes: 0,
       colorClass: STORAGE_SEGMENT_CLASSES.database,
       targetSection: "local",
-      inBar: true,
+      inBar: false,
     },
     {
       id: "logs_previews",
       bytes: 0,
       colorClass: STORAGE_SEGMENT_CLASSES.logs_previews,
       targetSection: "overview",
-      inBar: true,
+      inBar: false,
     },
     {
       id: "reclaimable",
@@ -361,9 +427,10 @@ export function computeStorageOverviewMetrics(
 
   return {
     isPhysical: false,
-    totalFootprintBytes: libraryBytes + databaseBytes + trashReclaimable,
+    totalFootprintBytes: libraryBytes + trashReclaimable,
     reclaimableBytes: trashReclaimable,
-    barSegments: segments,
-    legendItems: segments,
+    standaloneDatabaseBytes,
+    barSegments,
+    legendItems,
   };
 }

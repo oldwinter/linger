@@ -1481,6 +1481,73 @@ describe("UpdaterModule with the Windows setup program", () => {
     await expect(fsPromises.access(stagedExe)).resolves.toBeUndefined();
     await expect(fsPromises.access(expiredExe)).rejects.toThrow();
   });
+
+  it("keeps staged Windows setup EXE protected after install() spawns proxy and clears #staged, re-checks canCleanupReplacedBundles, and honors shared scan budget (P1-2, P2-1)", async () => {
+    const feed = release("0.17.0", { target: "win32-x64", file: SETUP });
+    let allowReplaced = true;
+    let canCleanupCalls = 0;
+    const rec = recorder();
+    const { updater, downloads } = await setup(feed, {
+      platform: "win32",
+      arch: "x64",
+      install: { kind: "windows-setup" },
+      daemonExecutable:
+        "C:\\Program Files\\LingerX\\linger-computer-daemon.exe",
+      daemonExists: () => true,
+      spawn: rec.spawn,
+      quit: async () => {},
+      canCleanupReplacedBundles: () => {
+        canCleanupCalls += 1;
+        return allowReplaced;
+      },
+    });
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+
+    const stagedExe = path.join(downloads, SETUP);
+    const oldBundle = path.join(downloads, ".LingerX-old-0.16.0");
+    await fsPromises.mkdir(oldBundle, { recursive: true });
+    await fsPromises.writeFile(
+      path.join(oldBundle, "marker.bin"),
+      Buffer.alloc(1_024, 0x55),
+    );
+    const staleA = path.join(downloads, "stale-a.bin");
+    const staleB = path.join(downloads, "stale-b.bin");
+    await fsPromises.writeFile(staleA, Buffer.alloc(512, 0x31));
+    await fsPromises.writeFile(staleB, Buffer.alloc(512, 0x32));
+
+    // 1. Shared budget truncation (P2-1): budget of 1 entry must stop early and report truncated=true.
+    const tightBudget = {
+      remainingEntries: 1,
+      deadlineMs: Date.now() + 10_000,
+      truncated: false,
+    };
+    const truncatedInspect =
+      await updater.inspectStaleUpdateDownloads(tightBudget);
+    expect(truncatedInspect.truncated).toBe(true);
+    expect(tightBudget.truncated).toBe(true);
+
+    // 2. install() spawns the isolated daemon proxy and clears this.#staged,
+    //    but stagedExe MUST remain pinned in #activePaths so prune cannot delete it!
+    await updater.install();
+    expect(rec.calls).toHaveLength(1);
+
+    // Flip canCleanupReplacedBundles to false BEFORE pruning -> .LingerX-old-* must be preserved!
+    allowReplaced = false;
+    const callsBeforePrune = canCleanupCalls;
+    const pruned = await updater.pruneStaleUpdateDownloads();
+    expect(canCleanupCalls).toBeGreaterThan(callsBeforePrune);
+    expect(pruned.freedBytes).toBe(1_024); // only staleA + staleB
+    expect(pruned.cleanedItems).toBe(2);
+
+    // Both the launched staged Windows setup EXE AND deferred .LingerX-old-* MUST survive!
+    await expect(fsPromises.access(stagedExe)).resolves.toBeUndefined();
+    await expect(
+      fsPromises.access(path.join(oldBundle, "marker.bin")),
+    ).resolves.toBeUndefined();
+    await expect(fsPromises.access(staleA)).rejects.toThrow();
+    await expect(fsPromises.access(staleB)).rejects.toThrow();
+  });
 });
 
 describe("UpdaterModule with Windows archive self-update", () => {

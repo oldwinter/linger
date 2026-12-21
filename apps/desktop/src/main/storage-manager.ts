@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 
@@ -20,9 +21,13 @@ import {
   type StorageCleanupItemStatus,
   type StorageProtectedReason,
 } from "../shared/storage-manager-api.js";
-import type { DaemonControlRequester } from "./local-vaults.js";
+import {
+  DaemonControlRequestError,
+  type DaemonControlRequester,
+} from "./local-vaults.js";
 import { LOCAL_INSTANCE } from "./modules.js";
 import type {
+  UpdaterScanBudget,
   UpdaterStaleDownloadsInspection,
   UpdaterStaleDownloadsPruneResult,
 } from "./updater.js";
@@ -40,7 +45,7 @@ const DESKTOP_CATEGORIES = new Set<StorageCleanupCategory>([
 const DAEMON_CATEGORIES = new Set<StorageCleanupCategory>([
   "runtime_homes_idle",
   "operation_tmp_stale",
-  "stale_worktrees_and_caches",
+  "stale_tool_caches_v2",
 ]);
 
 const DESKTOP_LOG_RE = /^desktop-(\d{8})(?:\.([1-9]\d*))?\.log$/;
@@ -132,7 +137,9 @@ interface TreeScanResult {
 }
 
 export interface StorageManagerUpdateDownloadsAdapter {
-  inspectStaleDownloads(): Promise<UpdaterStaleDownloadsInspection>;
+  inspectStaleDownloads(
+    budget?: UpdaterScanBudget,
+  ): Promise<UpdaterStaleDownloadsInspection>;
   pruneStaleDownloads(): Promise<UpdaterStaleDownloadsPruneResult>;
 }
 
@@ -393,9 +400,12 @@ async function listCleanableFilesInDir(
   targetDir: string,
   platform: NodeJS.Platform,
   matcher: (name: string) => boolean,
+  budget?: ScanBudget,
+  now: () => number = Date.now,
 ): Promise<{
   readonly files: Array<{ readonly filePath: string; readonly size: number }>;
   readonly skippedActive: number;
+  readonly truncated: boolean;
 }> {
   const verified = await verifyContainedRealDirectory(
     baseDir,
@@ -403,7 +413,7 @@ async function listCleanableFilesInDir(
     platform,
   );
   if (!verified.ok) {
-    return { files: [], skippedActive: 0 };
+    return { files: [], skippedActive: 0, truncated: false };
   }
   let dirHandle;
   try {
@@ -411,12 +421,21 @@ async function listCleanableFilesInDir(
       bufferSize: OPENDIR_BUFFER_SIZE,
     });
   } catch {
-    return { files: [], skippedActive: 0 };
+    return { files: [], skippedActive: 0, truncated: false };
   }
   const files: Array<{ readonly filePath: string; readonly size: number }> = [];
   let skippedActive = 0;
+  let truncated = false;
   try {
     for await (const dirent of dirHandle) {
+      if (budget) {
+        if (now() > budget.deadlineMs || budget.remainingEntries <= 0) {
+          budget.truncated = true;
+          truncated = true;
+          break;
+        }
+        budget.remainingEntries -= 1;
+      }
       const childPath = path.join(verified.realTarget, dirent.name);
       let info;
       try {
@@ -434,11 +453,11 @@ async function listCleanableFilesInDir(
       }
     }
   } catch {
-    return { files, skippedActive };
+    return { files, skippedActive, truncated };
   } finally {
     await dirHandle.close().catch(() => {});
   }
-  return { files, skippedActive };
+  return { files, skippedActive, truncated };
 }
 
 function daemonCategoryBucket(key: string): DesktopStorageBucketId {
@@ -468,7 +487,7 @@ function daemonCategoryCleanup(
     case "operation_tmp":
       return "operation_tmp_stale";
     case "computer_tools":
-      return "stale_worktrees_and_caches";
+      return "stale_tool_caches_v2";
     // Worktrees are strictly read-only / excluded from generic cleanup (P0-3).
     case "worktrees":
     default:
@@ -535,20 +554,24 @@ function parseDaemonReceiptStatus(
 }
 
 /**
- * Distinguishes Daemon being offline (connection never established: ENOENT,
- * ECONNREFUSED, ENOTSOCK) from indeterminate mid-flight failures (timeout,
- * abort, ECONNRESET, premature close) where cleanup may still have mutated disk.
+ * Structurally distinguishes Daemon being offline before request submission
+ * (`DaemonControlRequestError.kind === "daemon_offline"` or pre-connect OS
+ * errno codes `ENOENT`/`ECONNREFUSED`/`ENOTSOCK`/`EACCES`) from indeterminate
+ * mid-flight failures (timeout, abort, ECONNRESET, premature close) without
+ * matching prose error strings.
  */
 function classifyDaemonRequestError(err: unknown): "offline" | "unknown" {
   const visited = new Set<unknown>();
   let current: unknown = err;
   for (let depth = 0; depth < 5 && current && !visited.has(current); depth++) {
     visited.add(current);
+    if (current instanceof DaemonControlRequestError) {
+      return current.kind === "daemon_offline" ? "offline" : "unknown";
+    }
     if (typeof current === "object") {
       const rec = current as {
         readonly code?: unknown;
         readonly name?: unknown;
-        readonly message?: unknown;
         readonly cause?: unknown;
       };
       const code = typeof rec.code === "string" ? rec.code : "";
@@ -570,21 +593,6 @@ function classifyDaemonRequestError(err: unknown): "offline" | "unknown" {
       ) {
         return "offline";
       }
-      const message = typeof rec.message === "string" ? rec.message : "";
-      if (
-        /timed?\s*out|abort|hang\s*up|closed prematurely|econnreset|epipe/i.test(
-          message,
-        )
-      ) {
-        return "unknown";
-      }
-      if (
-        /ENOENT|ECONNREFUSED|ENOTSOCK|socket.*(missing|not found|unavailable)|named pipe.*not found/i.test(
-          message,
-        )
-      ) {
-        return "offline";
-      }
       current = rec.cause;
       continue;
     }
@@ -593,17 +601,33 @@ function classifyDaemonRequestError(err: unknown): "offline" | "unknown" {
   return "unknown";
 }
 
-function extractDaemonErrorMessage(body: unknown, status: number): string {
+function extractDaemonErrorInfo(
+  body: unknown,
+  status: number,
+): { readonly code: string; readonly message: string } {
   if (body && typeof body === "object") {
-    const record = body as { readonly error?: { readonly message?: unknown } };
-    if (
-      typeof record.error?.message === "string" &&
-      record.error.message.trim()
-    ) {
-      return record.error.message.trim();
-    }
+    const record = body as {
+      readonly error?: { readonly code?: unknown; readonly message?: unknown };
+    };
+    const code =
+      typeof record.error?.code === "string" ? record.error.code.trim() : "";
+    const message =
+      typeof record.error?.message === "string" && record.error.message.trim()
+        ? record.error.message.trim()
+        : `Local Computer Daemon cleanup failed with HTTP ${status}`;
+    return { code, message };
   }
-  return `Local Computer Daemon cleanup failed with HTTP ${status}`;
+  return {
+    code: "",
+    message: `Local Computer Daemon cleanup failed with HTTP ${status}`,
+  };
+}
+
+function hashLingerInstanceId(lingerHomeDir: string): string {
+  return createHash("sha256")
+    .update(path.resolve(lingerHomeDir))
+    .digest("hex")
+    .slice(0, 12);
 }
 
 export function isAllowlistedStorageCleanupCategory(
@@ -638,6 +662,7 @@ export class StorageManagerBridge {
   #cachedLingerHomeDir: string | undefined;
   #cachedAtMs = 0;
   #generation = 0;
+  #scanSequence = 0;
   #inFlight: Promise<DesktopStorageSummary> | undefined;
   #inFlightHomeDir: string | undefined;
   #cleanupChain: Promise<void> = Promise.resolve();
@@ -760,6 +785,8 @@ export class StorageManagerBridge {
       const errors: string[] = [];
       const daemonOfflineSkippedCategories: StorageCleanupCategory[] = [];
       const daemonOutcomeUnknownCategories: StorageCleanupCategory[] = [];
+      const daemonOutdatedCategories: StorageCleanupCategory[] = [];
+      let daemonIncomplete = false;
 
       for (const category of desktopCategories) {
         const receipt =
@@ -781,6 +808,8 @@ export class StorageManagerBridge {
         daemonOutcomeUnknownCategories.push(
           ...daemonOutcome.outcomeUnknownCategories,
         );
+        daemonOutdatedCategories.push(...daemonOutcome.outdatedCategories);
+        daemonIncomplete = daemonOutcome.incomplete;
       }
 
       this.#generation += 1;
@@ -818,7 +847,8 @@ export class StorageManagerBridge {
         beforeBytes: beforeSummary.totalLingerBytes,
         afterBytes: afterSummary.totalLingerBytes,
         freedBytes,
-        incomplete: beforeSummary.truncated || afterSummary.truncated,
+        incomplete:
+          beforeSummary.truncated || afterSummary.truncated || daemonIncomplete,
         cleanedItems,
         skippedItems,
         skippedActiveItems,
@@ -826,6 +856,7 @@ export class StorageManagerBridge {
         items: receipts,
         daemonOfflineSkippedCategories,
         daemonOutcomeUnknownCategories,
+        daemonOutdatedCategories,
         summary: afterSummary,
       };
     } finally {
@@ -1083,6 +1114,8 @@ export class StorageManagerBridge {
     lingerHomeDir: string,
   ): Promise<DesktopStorageSummary> {
     this.#options.onScanExecuted?.();
+    const scanGeneration = ++this.#scanSequence;
+    const instanceId = hashLingerInstanceId(lingerHomeDir);
     const startNow = this.#now();
     const budget: ScanBudget = {
       remainingEntries: this.#maxScanEntries,
@@ -1151,23 +1184,31 @@ export class StorageManagerBridge {
         desktopLogsDir,
         this.#platform,
         (name) => isHistoricalDesktopLog(name, todayYmd),
+        budget,
+        this.#now,
       ),
       listCleanableFilesInDir(
         lingerHomeDir,
         nativeLogsDir,
         this.#platform,
         isHistoricalNativeLog,
+        budget,
+        this.#now,
       ),
       this.#options.updateDownloads
-        ? this.#options.updateDownloads.inspectStaleDownloads().catch(() => ({
-            reclaimableBytes: 0,
-            cleanableItems: 0,
-            protectedItems: 0,
-          }))
+        ? this.#options.updateDownloads
+            .inspectStaleDownloads(budget)
+            .catch(() => ({
+              reclaimableBytes: 0,
+              cleanableItems: 0,
+              protectedItems: 0,
+              truncated: false,
+            }))
         : Promise.resolve<UpdaterStaleDownloadsInspection>({
             reclaimableBytes: 0,
             cleanableItems: 0,
             protectedItems: 0,
+            truncated: false,
           }),
     ]);
 
@@ -1225,7 +1266,10 @@ export class StorageManagerBridge {
           desktopLogsScan.truncated ||
           desktopUpdatesScan.truncated ||
           nativeLogsScan.truncated ||
-          downloadsScan.truncated,
+          downloadsScan.truncated ||
+          cleanableDesktopLogs.truncated ||
+          cleanableNativeLogs.truncated ||
+          staleUpdatesInspection.truncated,
         path: desktopLogsDir,
         openFolderTarget: "logs",
         cleanupCategory: "old_logs_and_updates",
@@ -1373,6 +1417,8 @@ export class StorageManagerBridge {
 
     return {
       scannedAtMs: this.#now(),
+      instanceId,
+      scanGeneration,
       cached: false,
       truncated,
       disk,
@@ -1570,6 +1616,8 @@ export class StorageManagerBridge {
     readonly errors: readonly string[];
     readonly offlineSkippedCategories: readonly StorageCleanupCategory[];
     readonly outcomeUnknownCategories: readonly StorageCleanupCategory[];
+    readonly outdatedCategories: readonly StorageCleanupCategory[];
+    readonly incomplete: boolean;
   }> {
     if (!this.#options.requestDaemon) {
       const reason = "Local Computer Daemon is offline; daemon cleanup skipped";
@@ -1588,6 +1636,8 @@ export class StorageManagerBridge {
         errors: [reason],
         offlineSkippedCategories: categories,
         outcomeUnknownCategories: [],
+        outdatedCategories: [],
+        incomplete: false,
       };
     }
 
@@ -1599,10 +1649,53 @@ export class StorageManagerBridge {
       );
 
       if (response.status >= 400 && response.status < 500) {
-        const message = extractDaemonErrorMessage(
-          response.body,
-          response.status,
-        );
+        const errInfo = extractDaemonErrorInfo(response.body, response.status);
+        // P0-1: Older Daemons reject `stale_tool_caches_v2` with HTTP 400
+        // `invalid_category`. NEVER fall back to legacy
+        // `stale_worktrees_and_caches`; skip `stale_tool_caches_v2` as outdated
+        // and still execute any other selected categories safely.
+        if (
+          response.status === 400 &&
+          errInfo.code === "invalid_category" &&
+          categories.includes("stale_tool_caches_v2")
+        ) {
+          const outdatedReceipt: DesktopStorageCleanupItemReceipt = {
+            category: "stale_tool_caches_v2",
+            status: "skipped",
+            beforeBytes: 0,
+            afterBytes: 0,
+            freedBytes: 0,
+            cleanedItems: 0,
+            skippedItems: 1,
+            skippedActiveItems: 0,
+            errors: [],
+          };
+          const remaining = categories.filter(
+            (cat) => cat !== "stale_tool_caches_v2",
+          );
+          if (remaining.length === 0) {
+            return {
+              receipts: [outdatedReceipt],
+              errors: [],
+              offlineSkippedCategories: [],
+              outcomeUnknownCategories: [],
+              outdatedCategories: ["stale_tool_caches_v2"],
+              incomplete: false,
+            };
+          }
+          const rest = await this.#cleanupDaemonCategories(remaining);
+          return {
+            receipts: [...rest.receipts, outdatedReceipt],
+            errors: rest.errors,
+            offlineSkippedCategories: rest.offlineSkippedCategories,
+            outcomeUnknownCategories: rest.outcomeUnknownCategories,
+            outdatedCategories: [
+              ...rest.outdatedCategories,
+              "stale_tool_caches_v2",
+            ],
+            incomplete: rest.incomplete,
+          };
+        }
         return {
           receipts: categories.map((category) => ({
             category,
@@ -1613,11 +1706,13 @@ export class StorageManagerBridge {
             cleanedItems: 0,
             skippedItems: 0,
             skippedActiveItems: 0,
-            errors: [message],
+            errors: [errInfo.message],
           })),
-          errors: [message],
+          errors: [errInfo.message],
           offlineSkippedCategories: [],
           outcomeUnknownCategories: [],
+          outdatedCategories: [],
+          incomplete: false,
         };
       }
 
@@ -1629,10 +1724,7 @@ export class StorageManagerBridge {
       ) {
         // 5xx or malformed response after request submission: side effects on
         // disk are indeterminate, so report outcome_unknown (never skipped!).
-        const message = extractDaemonErrorMessage(
-          response.body,
-          response.status,
-        );
+        const errInfo = extractDaemonErrorInfo(response.body, response.status);
         return {
           receipts: categories.map((category) => ({
             category,
@@ -1643,11 +1735,13 @@ export class StorageManagerBridge {
             cleanedItems: 0,
             skippedItems: 0,
             skippedActiveItems: 0,
-            errors: [message],
+            errors: [errInfo.message],
           })),
-          errors: [message],
+          errors: [errInfo.message],
           offlineSkippedCategories: [],
           outcomeUnknownCategories: categories,
+          outdatedCategories: [],
+          incomplete: false,
         };
       }
 
@@ -1714,6 +1808,8 @@ export class StorageManagerBridge {
         errors,
         offlineSkippedCategories: [],
         outcomeUnknownCategories,
+        outdatedCategories: [],
+        incomplete: raw.incomplete === true,
       };
     } catch (err) {
       const kind = classifyDaemonRequestError(err);
@@ -1737,6 +1833,8 @@ export class StorageManagerBridge {
           errors: [message],
           offlineSkippedCategories: categories,
           outcomeUnknownCategories: [],
+          outdatedCategories: [],
+          incomplete: false,
         };
       }
       // Timeout, abort, reset, or mid-flight drop: cleanup may still have run.
@@ -1755,6 +1853,8 @@ export class StorageManagerBridge {
         errors: [message],
         offlineSkippedCategories: [],
         outcomeUnknownCategories: categories,
+        outdatedCategories: [],
+        incomplete: false,
       };
     }
   }

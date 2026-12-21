@@ -114,6 +114,90 @@ export async function resolveDaemonControlSocketPathAsync(
   return computeUnixControlSocketPath(absolute);
 }
 
+export type DaemonControlErrorKind =
+  | "daemon_offline"
+  | "timeout"
+  | "aborted"
+  | "connection_reset"
+  | "response_truncated"
+  | "transport_error";
+
+/**
+ * Structured error thrown by `createDaemonControlRequester` so callers can
+ * reliably distinguish "daemon offline before request submission" from
+ * indeterminate mid-flight failures (timeout, abort, connection reset) without
+ * matching prose error strings.
+ */
+export class DaemonControlRequestError extends Error {
+  readonly kind: DaemonControlErrorKind;
+  readonly errnoCode?: string;
+
+  constructor(
+    kind: DaemonControlErrorKind,
+    message: string,
+    options?: { readonly errnoCode?: string; readonly cause?: unknown },
+  ) {
+    super(
+      message,
+      options?.cause !== undefined ? { cause: options.cause } : undefined,
+    );
+    this.name = "DaemonControlRequestError";
+    this.kind = kind;
+    this.errnoCode = options?.errnoCode;
+  }
+}
+
+function toDaemonControlRequestError(err: unknown): DaemonControlRequestError {
+  if (err instanceof DaemonControlRequestError) {
+    return err;
+  }
+  const errno =
+    err && typeof err === "object"
+      ? (err as { readonly code?: unknown; readonly name?: unknown })
+      : undefined;
+  const code = typeof errno?.code === "string" ? errno.code : undefined;
+  const message =
+    err instanceof Error ? err.message : "Local Computer Daemon request failed";
+  if (
+    code === "ENOENT" ||
+    code === "ECONNREFUSED" ||
+    code === "ENOTSOCK" ||
+    code === "EACCES"
+  ) {
+    return new DaemonControlRequestError("daemon_offline", message, {
+      errnoCode: code,
+      cause: err,
+    });
+  }
+  if (code === "ETIMEDOUT") {
+    return new DaemonControlRequestError("timeout", message, {
+      errnoCode: code,
+      cause: err,
+    });
+  }
+  if (errno?.name === "AbortError") {
+    return new DaemonControlRequestError("aborted", message, {
+      ...(code ? { errnoCode: code } : {}),
+      cause: err,
+    });
+  }
+  if (
+    code === "ECONNRESET" ||
+    code === "EPIPE" ||
+    code === "ECONNABORTED" ||
+    code === "ERR_STREAM_PREMATURE_CLOSE"
+  ) {
+    return new DaemonControlRequestError("connection_reset", message, {
+      errnoCode: code,
+      cause: err,
+    });
+  }
+  return new DaemonControlRequestError("transport_error", message, {
+    ...(code ? { errnoCode: code } : {}),
+    cause: err,
+  });
+}
+
 export function createDaemonControlRequester(
   resolveStateDirectory: () => string,
   platform: NodeJS.Platform = process.platform,
@@ -121,7 +205,10 @@ export function createDaemonControlRequester(
   return async (method, requestPath, payload, options) => {
     const signal = options?.signal;
     if (signal?.aborted) {
-      throw new Error("Daemon control request aborted");
+      throw new DaemonControlRequestError(
+        "aborted",
+        "Daemon control request aborted",
+      );
     }
     const bodyText = payload !== undefined ? JSON.stringify(payload) : "";
     const timeoutMs = options?.timeoutMs ?? CONTROL_TIMEOUT_MS;
@@ -161,16 +248,21 @@ export function createDaemonControlRequester(
         if (settled) return;
         settled = true;
         cleanup();
-        reject(err);
+        reject(toDaemonControlRequestError(err));
       };
 
-      const abortNow = (err: Error) => {
+      const abortNow = (err: DaemonControlRequestError) => {
         finishReject(err);
         destroyActive(err);
       };
 
       const onAbort = () => {
-        abortNow(new Error("Daemon control request aborted"));
+        abortNow(
+          new DaemonControlRequestError(
+            "aborted",
+            "Daemon control request aborted",
+          ),
+        );
       };
 
       if (signal) {
@@ -178,7 +270,12 @@ export function createDaemonControlRequester(
       }
       if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
         overallTimer = setTimeout(() => {
-          abortNow(new Error("Timed out talking to Local Computer Daemon"));
+          abortNow(
+            new DaemonControlRequestError(
+              "timeout",
+              "Timed out talking to Local Computer Daemon",
+            ),
+          );
         }, timeoutMs);
         overallTimer.unref?.();
       }
@@ -192,11 +289,31 @@ export function createDaemonControlRequester(
             platform,
           );
         } catch (err) {
-          finishReject(err);
+          const code =
+            err && typeof err === "object"
+              ? (err as { readonly code?: unknown }).code
+              : undefined;
+          finishReject(
+            new DaemonControlRequestError(
+              "daemon_offline",
+              err instanceof Error
+                ? err.message
+                : "Local Computer Daemon control socket is unavailable",
+              {
+                ...(typeof code === "string" ? { errnoCode: code } : {}),
+                cause: err,
+              },
+            ),
+          );
           return;
         }
         if (settled || signal?.aborted) {
-          finishReject(new Error("Daemon control request aborted"));
+          finishReject(
+            new DaemonControlRequestError(
+              "aborted",
+              "Daemon control request aborted",
+            ),
+          );
           return;
         }
 
@@ -226,7 +343,12 @@ export function createDaemonControlRequester(
               if (settled) return;
               total += chunk.length;
               if (total > MAX_RESPONSE_BYTES) {
-                abortNow(new Error("Daemon control response exceeded limit"));
+                abortNow(
+                  new DaemonControlRequestError(
+                    "response_truncated",
+                    "Daemon control response exceeded limit",
+                  ),
+                );
                 return;
               }
               chunks.push(chunk);
@@ -235,19 +357,30 @@ export function createDaemonControlRequester(
               finishReject(err);
             });
             res.on("aborted", () => {
-              finishReject(new Error("Daemon control response aborted"));
+              finishReject(
+                new DaemonControlRequestError(
+                  "aborted",
+                  "Daemon control response aborted",
+                ),
+              );
             });
             res.on("close", () => {
               if (!settled && !res.complete) {
                 finishReject(
-                  new Error("Daemon control response closed prematurely"),
+                  new DaemonControlRequestError(
+                    "connection_reset",
+                    "Daemon control response closed prematurely",
+                  ),
                 );
               }
             });
             res.on("end", () => {
               if (!res.complete) {
                 finishReject(
-                  new Error("Daemon control response ended prematurely"),
+                  new DaemonControlRequestError(
+                    "connection_reset",
+                    "Daemon control response ended prematurely",
+                  ),
                 );
                 return;
               }
@@ -271,12 +404,20 @@ export function createDaemonControlRequester(
         req.on("close", () => {
           if (!settled && !activeRes) {
             finishReject(
-              new Error("Daemon control connection closed before response"),
+              new DaemonControlRequestError(
+                "connection_reset",
+                "Daemon control connection closed before response",
+              ),
             );
           }
         });
         req.setTimeout(timeoutMs, () => {
-          abortNow(new Error("Timed out talking to Local Computer Daemon"));
+          abortNow(
+            new DaemonControlRequestError(
+              "timeout",
+              "Timed out talking to Local Computer Daemon",
+            ),
+          );
         });
         if (bodyText.length > 0) {
           req.write(bodyText);

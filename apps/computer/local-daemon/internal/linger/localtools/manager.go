@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -137,10 +138,13 @@ type Manager struct {
 	cachedKey catalogKey
 	cached    *toolCatalog
 	// activeStorageDirsMu tracks transient computer-tools directories currently
-	// used outside an Operation (Prewarm catalog and browser-verify-* probes) so
-	// Storage Manager cleanup never deletes an active probe or prewarm pass.
-	activeStorageDirsMu sync.Mutex
-	activeStorageDirs   map[string]int
+	// used outside an Operation (Prewarm catalog and browser-verify-* probes)
+	// and serializes cleanup claims against concurrent Prewarm/probe starts so
+	// Storage Manager never deletes an active probe or prewarm pass.
+	activeStorageDirsMu   sync.Mutex
+	activeStorageDirsCond *sync.Cond
+	activeStorageDirs     map[string]int
+	cleaningStorageDirs   map[string]bool
 	// browserToolsSkippedOnce ensures missing optional browser tools are logged
 	// once per daemon lifetime rather than on every Operation.
 	browserToolsSkippedOnce sync.Once
@@ -257,6 +261,7 @@ type operation struct {
 	spec                 provider.OperationSpec
 	identity             mcpproxy.OperationIdentity
 	directory            string
+	releaseTransientDir  func()
 	playwrightSocketsDir string
 	ctx                  context.Context
 	cancel               context.CancelFunc
@@ -507,22 +512,57 @@ func (op *operation) invalidateCuaSnapshotsAfterPause() {
 }
 
 // ActiveTransientDirsSnapshot returns the cleaned paths of transient
-// computer-tools directories currently in use by Prewarm or browser connection
-// verification outside an Operation.
+// computer-tools directories currently in use by Prewarm, browser connection
+// verification, or retained Operations whose transport cleanup is unconfirmed.
 func (m *Manager) ActiveTransientDirsSnapshot() []string {
 	if m == nil {
 		return nil
 	}
+	seen := make(map[string]struct{})
+	// Lock order: m.mu -> m.activeStorageDirsMu (never reversed).
+	m.mu.Lock()
+	for op := range m.operations {
+		if op != nil && op.directory != "" {
+			seen[filepath.Clean(op.directory)] = struct{}{}
+		}
+	}
+	m.mu.Unlock()
+
 	m.activeStorageDirsMu.Lock()
-	defer m.activeStorageDirsMu.Unlock()
-	if len(m.activeStorageDirs) == 0 {
+	for dir, count := range m.activeStorageDirs {
+		if count > 0 {
+			seen[dir] = struct{}{}
+		}
+	}
+	m.activeStorageDirsMu.Unlock()
+
+	if len(seen) == 0 {
 		return nil
 	}
-	out := make([]string, 0, len(m.activeStorageDirs))
-	for dir := range m.activeStorageDirs {
+	out := make([]string, 0, len(seen))
+	for dir := range seen {
 		out = append(out, dir)
 	}
 	return out
+}
+
+func transientDirOverlaps(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	cleanA := filepath.Clean(a)
+	cleanB := filepath.Clean(b)
+	if cleanA == cleanB {
+		return true
+	}
+	sep := string(filepath.Separator)
+	return strings.HasPrefix(cleanA, cleanB+sep) || strings.HasPrefix(cleanB, cleanA+sep)
+}
+
+func (m *Manager) ensureActiveStorageDirsCondLocked() {
+	if m.activeStorageDirsCond == nil {
+		m.activeStorageDirsCond = sync.NewCond(&m.activeStorageDirsMu)
+	}
 }
 
 func (m *Manager) acquireTransientDir(dir string) func() {
@@ -531,6 +571,20 @@ func (m *Manager) acquireTransientDir(dir string) func() {
 	}
 	cleaned := filepath.Clean(dir)
 	m.activeStorageDirsMu.Lock()
+	m.ensureActiveStorageDirsCondLocked()
+	for {
+		blocked := false
+		for cleaningDir := range m.cleaningStorageDirs {
+			if transientDirOverlaps(cleaningDir, cleaned) {
+				blocked = true
+				break
+			}
+		}
+		if !blocked {
+			break
+		}
+		m.activeStorageDirsCond.Wait()
+	}
 	if m.activeStorageDirs == nil {
 		m.activeStorageDirs = make(map[string]int)
 	}
@@ -550,6 +604,53 @@ func (m *Manager) acquireTransientDir(dir string) func() {
 	}
 }
 
+// TryClaimTransientDirForCleanup atomically claims dir for Storage Manager
+// cleanup only when no Prewarm, browser-verify probe, or retained Operation
+// owns it. While claimed, concurrent acquireTransientDir callers block until
+// the returned release callback runs, closing the snapshot-to-delete TOCTOU
+// window.
+func (m *Manager) TryClaimTransientDirForCleanup(dir string) (func(), bool) {
+	if m == nil || dir == "" {
+		return func() {}, true
+	}
+	cleaned := filepath.Clean(dir)
+	// Lock order: m.mu -> m.activeStorageDirsMu (matches ActiveTransientDirsSnapshot).
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for op := range m.operations {
+		if op != nil && transientDirOverlaps(op.directory, cleaned) {
+			return nil, false
+		}
+	}
+	m.activeStorageDirsMu.Lock()
+	defer m.activeStorageDirsMu.Unlock()
+	for cleaningDir := range m.cleaningStorageDirs {
+		if transientDirOverlaps(cleaningDir, cleaned) {
+			return nil, false
+		}
+	}
+	for activeDir, count := range m.activeStorageDirs {
+		if count > 0 && transientDirOverlaps(activeDir, cleaned) {
+			return nil, false
+		}
+	}
+	if m.cleaningStorageDirs == nil {
+		m.cleaningStorageDirs = make(map[string]bool)
+	}
+	m.cleaningStorageDirs[cleaned] = true
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.activeStorageDirsMu.Lock()
+			delete(m.cleaningStorageDirs, cleaned)
+			if m.activeStorageDirsCond != nil {
+				m.activeStorageDirsCond.Broadcast()
+			}
+			m.activeStorageDirsMu.Unlock()
+		})
+	}, true
+}
+
 // Prewarm discovers the tool catalog outside any Operation, so the first Bind
 // finds it cached. On macOS this starts the shared Cua service in the
 // background (open -g, --no-permissions-gate); it was verified to show no
@@ -565,15 +666,27 @@ func (m *Manager) Prewarm(ctx context.Context) {
 	}
 	directory := filepath.Join(m.options.StateDirectory, "computer-tools", "catalog")
 	releaseDir := m.acquireTransientDir(directory)
-	defer releaseDir()
 	if err := privatefs.EnsureDir(directory); err != nil {
+		releaseDir()
 		return
 	}
 	opCtx, cancel := context.WithCancel(ctx)
 	spec := provider.OperationSpec{WorkingDirectory: directory}
-	op := &operation{manager: m, spec: spec, directory: directory, ctx: opCtx, cancel: cancel, label: "linger-" + rand.Text()}
+	op := &operation{
+		manager:             m,
+		spec:                spec,
+		directory:           directory,
+		ctx:                 opCtx,
+		cancel:              cancel,
+		label:               "linger-" + rand.Text(),
+		releaseTransientDir: releaseDir,
+	}
 	_, _ = m.toolCatalog(ctx, op)
-	_ = op.close()
+	// Keep releaseDir held if transport cleanup is unconfirmed so op remains
+	// protected in m.operations until releaseDirectories() succeeds.
+	if err := op.close(); err == nil {
+		releaseDir()
+	}
 }
 
 // toolCatalog is the final per-server tool list. toolServer only reads it, so
@@ -1130,6 +1243,9 @@ func (op *operation) releaseDirectories() {
 	_ = os.RemoveAll(op.directory)
 	op.releaseSocketsDir()
 	op.releaseChromeProfile()
+	if op.releaseTransientDir != nil {
+		op.releaseTransientDir()
+	}
 	op.manager.mu.Lock()
 	delete(op.manager.operations, op)
 	op.manager.mu.Unlock()

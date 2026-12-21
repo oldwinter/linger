@@ -58,8 +58,13 @@ export function StorageOverviewHeader({
   const translation = useTranslation();
   const { t } = translation;
 
-  const { isPhysical, totalFootprintBytes, barSegments, legendItems } =
-    computeStorageOverviewMetrics(desktopSummary, tenantSummary);
+  const {
+    isPhysical,
+    totalFootprintBytes,
+    standaloneDatabaseBytes,
+    barSegments,
+    legendItems,
+  } = computeStorageOverviewMetrics(desktopSummary, tenantSummary);
   const nonZeroBarSegments = barSegments.filter((seg) => seg.bytes > 0);
   const barDenominator = Math.max(
     nonZeroBarSegments.reduce((acc, seg) => acc + seg.bytes, 0),
@@ -100,7 +105,7 @@ export function StorageOverviewHeader({
   const desktopStatusState: "scanning" | "error" | "offline" | "online" =
     desktopLoading && !desktopSummary
       ? "scanning"
-      : desktopError && !desktopSummary
+      : desktopError
         ? "error"
         : desktopSummary?.daemonStatus === "offline"
           ? "offline"
@@ -212,8 +217,8 @@ export function StorageOverviewHeader({
         </div>
       </div>
 
-      {/* Independent single-source error notices (P2-3: never mask partial failure) */}
-      {isDesktopAvailable && desktopError && !desktopSummary ? (
+      {/* Independent single-source error notices (P2-2 & P2-3: shown even when stale cache exists) */}
+      {isDesktopAvailable && desktopError ? (
         <div
           className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-3 py-2 text-xs text-[var(--app-status-warning-text)]"
           data-testid="storage-desktop-error-banner"
@@ -221,7 +226,9 @@ export function StorageOverviewHeader({
         >
           <span className="inline-flex items-center gap-1.5">
             <Icon className="shrink-0" icon={Alert02Icon} size={14} />
-            {t(m.desktopSourceErrorTitle)}
+            {desktopSummary
+              ? t(m.desktopRefreshErrorTitle)
+              : t(m.desktopSourceErrorTitle)}
           </span>
           {onRetryDesktop ? (
             <Button onClick={onRetryDesktop} size="compact" tone="secondary">
@@ -231,7 +238,7 @@ export function StorageOverviewHeader({
         </div>
       ) : null}
 
-      {tenantError && !tenantSummary ? (
+      {tenantError ? (
         <div
           className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-3 py-2 text-xs text-[var(--app-status-warning-text)]"
           data-testid="storage-tenant-error-banner"
@@ -239,7 +246,9 @@ export function StorageOverviewHeader({
         >
           <span className="inline-flex items-center gap-1.5">
             <Icon className="shrink-0" icon={Alert02Icon} size={14} />
-            {t(m.tenantSourceErrorTitle)}
+            {tenantSummary
+              ? t(m.tenantRefreshErrorTitle)
+              : t(m.tenantSourceErrorTitle)}
           </span>
           {onRetryTenant ? (
             <Button onClick={onRetryTenant} size="compact" tone="secondary">
@@ -421,6 +430,22 @@ export function StorageOverviewHeader({
           <span className="text-[11px] text-muted-foreground/85">
             {t(m.logicalPhysicalNote)}
           </span>
+        </div>
+      ) : null}
+
+      {/* P1-6: Pure Web standalone database reference note (never added to logical total/bar) */}
+      {!isPhysical && standaloneDatabaseBytes !== null ? (
+        <div
+          className="mt-3 border-t border-border/50 pt-2 text-xs text-muted-foreground tabular-nums"
+          data-testid="storage-web-standalone-database"
+        >
+          {mode === "simple"
+            ? t(m.standaloneDatabaseSimple, {
+                size: formatStorageBytes(standaloneDatabaseBytes),
+              })
+            : t(m.standaloneDatabaseExpert, {
+                size: formatStorageBytes(standaloneDatabaseBytes),
+              })}
         </div>
       ) : null}
     </section>

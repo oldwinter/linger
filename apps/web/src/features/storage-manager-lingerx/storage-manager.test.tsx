@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
 import { LibraryDocumentsHeader } from "@/features/library/library-documents-header";
 import { SystemMonitorPage } from "@/features/system-monitor/system-monitor-page";
+import { TeamHubTransportError } from "@/features/teamhub/teamhub-error";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubTenantStorageSummary } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
@@ -161,6 +162,8 @@ function makeDesktopSummary(
 ): DesktopStorageSummary {
   return {
     scannedAtMs: Date.UTC(2026, 11, 21, 14, 0, 0),
+    instanceId: "inst-default1",
+    scanGeneration: 1,
     cached: false,
     truncated: false,
     disk: {
@@ -289,7 +292,7 @@ function makeDesktopSummary(
         exists: true,
         truncated: false,
         path: "/Users/alice/.lingerx/computer/state/computer-tools",
-        cleanupCategory: "stale_worktrees_and_caches",
+        cleanupCategory: "stale_tool_caches_v2",
       },
     ],
     daemonContexts: [
@@ -376,6 +379,26 @@ describe("StorageManagerTab", () => {
     );
     // Reclaimable callout combines local reclaimable + Trash separately.
     expect(metrics.reclaimableBytes).toBe(140 * MB + 30 * MB);
+    expect(metrics.standaloneDatabaseBytes).toBeNull();
+  });
+
+  it("does NOT add database_size_bytes into Pure Web logical total or bar (P1-6)", () => {
+    const tenant = makeTenantSummary({
+      active_unique_bytes: 85 * MB,
+      trash_reclaimable_bytes: 30 * MB,
+      database_size_bytes: 120 * MB,
+    });
+    const metrics = computeStorageOverviewMetrics(undefined, tenant);
+    expect(metrics.isPhysical).toBe(false);
+    // Strictly 85 MB + 30 MB = 115 MB, NEVER + 120 MB database_size_bytes!
+    expect(metrics.totalFootprintBytes).toBe(115 * MB);
+    expect(metrics.barSegments.reduce((sum, seg) => sum + seg.bytes, 0)).toBe(
+      115 * MB,
+    );
+    expect(metrics.barSegments.some((seg) => seg.id === "database")).toBe(
+      false,
+    );
+    expect(metrics.standaloneDatabaseBytes).toBe(120 * MB);
   });
 
   it("excludes editable artifact-files/folders from cleanup (P0-1), executes safe cleanup with itemized receipt, and refreshes Desktop after Trash purge", async () => {
@@ -710,10 +733,361 @@ describe("StorageManagerTab", () => {
     expect(
       screen.getByTestId("storage-cleanup-receipt-error-empty_library_trash")
         .textContent,
-    ).toContain("Something went wrong on the server");
+    ).toContain("HTTP 500");
+    expect(
+      screen.getByTestId("storage-cleanup-receipt-error-empty_library_trash")
+        .textContent,
+    ).toContain("test-internal_error");
     expect(
       screen.getByTestId("storage-cleanup-receipt-refresh-failed"),
     ).toBeTruthy();
+  });
+
+  it("sends stale_tool_caches_v2 (never stale_worktrees_and_caches) and surfaces outdated Daemon notice (P0-1)", async () => {
+    const cleanupSpy = vi.fn(
+      async (): Promise<DesktopStorageCleanupResult> => ({
+        beforeBytes: 4 * GB + 500 * MB,
+        afterBytes: 4 * GB + 500 * MB,
+        freedBytes: 0,
+        incomplete: false,
+        cleanedItems: 0,
+        skippedItems: 1,
+        skippedActiveItems: 0,
+        errors: [],
+        items: [
+          {
+            category: "stale_tool_caches_v2",
+            status: "skipped",
+            beforeBytes: 0,
+            afterBytes: 0,
+            freedBytes: 0,
+            cleanedItems: 0,
+            skippedItems: 1,
+            skippedActiveItems: 0,
+            errors: [],
+          },
+        ],
+        daemonOfflineSkippedCategories: [],
+        daemonOutcomeUnknownCategories: [],
+        daemonOutdatedCategories: ["stale_tool_caches_v2"],
+        summary: makeDesktopSummary(),
+      }),
+    );
+
+    renderStorageTab({
+      desktopClient: {
+        getSummary: vi.fn(async () => makeDesktopSummary()),
+        cleanup: cleanupSpy,
+        openFolder: vi.fn(async () => ({ ok: true })),
+      },
+      configureServer: (server) => {
+        server.on("GET", "/v0/tenants/{tenantId}/storage/summary", () =>
+          makeTenantSummary(),
+        );
+      },
+    });
+
+    await screen.findByTestId("storage-cleanup-panel");
+    fireEvent.click(
+      screen.getByTestId("storage-cleanup-checkbox-stale_tool_caches_v2"),
+    );
+    fireEvent.click(screen.getByTestId("storage-run-cleanup-button"));
+    fireEvent.click(
+      await screen.findByTestId("storage-confirm-cleanup-proceed"),
+    );
+
+    await waitFor(() => {
+      expect(cleanupSpy).toHaveBeenCalledWith({
+        categories: ["stale_tool_caches_v2"],
+      });
+    });
+    expect(
+      await screen.findByTestId("storage-cleanup-receipt-daemon-outdated"),
+    ).toBeTruthy();
+  });
+
+  it("classifies IPC disconnect and Trash network drop as outcome_unknown (P1-4)", async () => {
+    const desktopApi: WebDesktopStorageManagerApi = {
+      getSummary: vi.fn(async () => makeDesktopSummary()),
+      cleanup: vi.fn(async () => {
+        throw new Error("IPC channel disconnected");
+      }),
+      openFolder: vi.fn(async () => ({ ok: true })),
+    };
+
+    renderStorageTab({
+      desktopClient: desktopApi,
+      configureServer: (server) => {
+        server.on("GET", "/v0/tenants/{tenantId}/storage/summary", () =>
+          makeTenantSummary(),
+        );
+        server.on("POST", "/v0/tenants/{tenantId}/library/trash/purge", () => {
+          throw new TeamHubTransportError("Connection dropped mid-purge");
+        });
+      },
+    });
+
+    await screen.findByTestId("storage-cleanup-panel");
+    fireEvent.click(
+      screen.getByTestId("storage-cleanup-checkbox-old_logs_and_updates"),
+    );
+    fireEvent.click(
+      screen.getByTestId("storage-cleanup-checkbox-empty_library_trash"),
+    );
+    fireEvent.click(screen.getByTestId("storage-run-cleanup-button"));
+    fireEvent.click(
+      await screen.findByTestId("storage-confirm-cleanup-proceed"),
+    );
+
+    expect(
+      await screen.findByTestId("storage-cleanup-receipt-local-unknown"),
+    ).toBeTruthy();
+    expect(
+      screen.getByTestId("storage-cleanup-receipt-trash-unknown"),
+    ).toBeTruthy();
+    expect(
+      screen
+        .getByTestId("storage-cleanup-receipt-item-old_logs_and_updates")
+        .getAttribute("data-status"),
+    ).toBe("outcome_unknown");
+    expect(
+      screen
+        .getByTestId("storage-cleanup-receipt-item-empty_library_trash")
+        .getAttribute("data-status"),
+    ).toBe("outcome_unknown");
+  });
+
+  it("permanently invalidates non-owner large-file confirm modal on first drift even if dropped doc re-enters Top 20 (P1-7)", async () => {
+    let phase = 1;
+    const batchTrashSpy = vi.fn();
+    const fullSummary = makeTenantSummary();
+    const droppedSummary = makeTenantSummary({
+      top_large_documents: fullSummary.top_large_documents.filter(
+        (doc) => doc.id !== "doc-helper-report",
+      ),
+    });
+
+    const { queryClient } = renderStorageTab({
+      desktopClient: null,
+      configureServer: (server) => {
+        server.on("GET", "/v0/tenants/{tenantId}/storage/summary", () =>
+          phase === 2 ? droppedSummary : fullSummary,
+        );
+        server.on("POST", "/v0/documents/batch-trash", batchTrashSpy);
+      },
+    });
+
+    await screen.findByTestId("storage-overview-header");
+    fireEvent.click(screen.getByTestId("storage-subtab-large-files"));
+    await screen.findByTestId("storage-large-files-panel");
+
+    // Mix-select doc-helper-report + non-owner doc-bob-shared, then open confirmation modal.
+    fireEvent.click(
+      screen.getByTestId("storage-large-file-checkbox-doc-helper-report"),
+    );
+    fireEvent.click(
+      screen.getByTestId("storage-large-file-checkbox-doc-bob-shared"),
+    );
+    fireEvent.click(screen.getByTestId("storage-batch-trash-button"));
+
+    const confirmBtn = await screen.findByTestId(
+      "storage-non-owner-trash-confirm",
+    );
+    expect(confirmBtn).not.toBeDisabled();
+
+    // Refresh #1: doc-helper-report drops out of Top 20 -> modal latches invalidated!
+    phase = 2;
+    await queryClient.invalidateQueries({
+      queryKey: tenantStorageSummaryQueryKey(TENANT_ID),
+    });
+    expect(
+      await screen.findByTestId("storage-large-files-confirm-drift"),
+    ).toBeTruthy();
+    expect(
+      screen.getByTestId("storage-non-owner-trash-confirm"),
+    ).toBeDisabled();
+
+    // Refresh #2: doc-helper-report returns to Top 20 -> modal MUST STAY permanently invalidated!
+    phase = 3;
+    await queryClient.invalidateQueries({
+      queryKey: tenantStorageSummaryQueryKey(TENANT_ID),
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("storage-large-file-checkbox-doc-helper-report"),
+      ).not.toBeChecked();
+    });
+    expect(
+      screen.getByTestId("storage-large-files-confirm-drift"),
+    ).toBeTruthy();
+    expect(
+      screen.getByTestId("storage-non-owner-trash-confirm"),
+    ).toBeDisabled();
+    expect(batchTrashSpy).not.toHaveBeenCalled();
+  });
+
+  it("shows stale refresh error banner when cached summary exists and shows loading subtitle while Desktop summary is pending (P2-2)", async () => {
+    let failRefresh = false;
+    let resolvePendingDesktop!: (val: DesktopStorageSummary) => void;
+    const pendingDesktopPromise = new Promise<DesktopStorageSummary>(
+      (resolve) => {
+        resolvePendingDesktop = resolve;
+      },
+    );
+
+    const { queryClient } = renderStorageTab({
+      desktopClient: {
+        getSummary: vi.fn(() => pendingDesktopPromise),
+        cleanup: vi.fn(),
+        openFolder: vi.fn(async () => ({ ok: true })),
+      },
+      configureServer: (server) => {
+        server.on("GET", "/v0/tenants/{tenantId}/storage/summary", () => {
+          if (failRefresh) {
+            return teamHubErrorResponse(503, "UNAVAILABLE", "Refresh failed");
+          }
+          return makeTenantSummary({
+            trash_documents_count: 0,
+            trash_reclaimable_bytes: 0,
+          });
+        });
+      },
+    });
+
+    // Tenant loaded (0 trash) while Desktop scan is still pending -> MUST show loading subtitle, NOT "Everything looks tidy"!
+    expect(
+      await screen.findByTestId("storage-cleanup-loading-subtitle"),
+    ).toBeTruthy();
+
+    resolvePendingDesktop(makeDesktopSummary());
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("storage-cleanup-loading-subtitle"),
+      ).toBeNull();
+    });
+
+    // Now fail a subsequent tenant refresh while cached tenantSummary exists -> error banner MUST appear!
+    failRefresh = true;
+    await queryClient.refetchQueries({
+      queryKey: tenantStorageSummaryQueryKey(TENANT_ID),
+    });
+    expect(
+      await screen.findByTestId("storage-tenant-error-banner"),
+    ).toBeTruthy();
+  });
+
+  it("ignores late pre-cleanup getSummary responses and does not cache truncated scans for 30s (P2-1, P2-3)", async () => {
+    let releaseLateRefresh!: (val: DesktopStorageSummary) => void;
+    let summaryCall = 0;
+    const preCleanupSummary = makeDesktopSummary({
+      scanGeneration: 1,
+      totalLingerBytes: 4 * GB + 500 * MB,
+      truncated: true,
+    });
+    const postCleanupSummary = makeDesktopSummary({
+      scanGeneration: 2,
+      totalLingerBytes: 3 * GB,
+      truncated: false,
+      buckets: {
+        libraryBytes: 512 * MB,
+        assistantsBytes: 512 * MB,
+        modelsBytes: 1 * GB + 512 * MB,
+        databaseBackupsBytes: 256 * MB,
+        logsPreviewsBytes: 256 * MB,
+        reclaimableBytes: 0,
+        userWorkspaceBytes: 150 * MB,
+      },
+    });
+
+    const getSummarySpy = vi.fn(async () => {
+      summaryCall += 1;
+      if (summaryCall === 1) {
+        return preCleanupSummary;
+      }
+      return await new Promise<DesktopStorageSummary>((resolve) => {
+        releaseLateRefresh = resolve;
+      });
+    });
+
+    const cleanupSpy = vi.fn(
+      async (): Promise<DesktopStorageCleanupResult> => ({
+        beforeBytes: 4 * GB + 500 * MB,
+        afterBytes: 3 * GB,
+        freedBytes: 80 * MB,
+        incomplete: false,
+        cleanedItems: 1,
+        skippedItems: 0,
+        skippedActiveItems: 0,
+        errors: [],
+        items: [
+          {
+            category: "old_logs_and_updates",
+            status: "succeeded",
+            beforeBytes: 80 * MB,
+            afterBytes: 0,
+            freedBytes: 80 * MB,
+            cleanedItems: 1,
+            skippedItems: 0,
+            skippedActiveItems: 0,
+            errors: [],
+          },
+        ],
+        daemonOfflineSkippedCategories: [],
+        daemonOutcomeUnknownCategories: [],
+        daemonOutdatedCategories: [],
+        summary: postCleanupSummary,
+      }),
+    );
+
+    const { queryClient } = renderStorageTab({
+      desktopClient: {
+        getSummary: getSummarySpy,
+        cleanup: cleanupSpy,
+        openFolder: vi.fn(async () => ({ ok: true })),
+      },
+      configureServer: (server) => {
+        server.on("GET", "/v0/tenants/{tenantId}/storage/summary", () =>
+          makeTenantSummary(),
+        );
+      },
+    });
+
+    // Initial scan is truncated -> partial scan notice shown AND query is immediately stale (staleTime: 0, NOT cached 30s!).
+    expect(
+      await screen.findByTestId("storage-partial-scan-notice"),
+    ).toBeTruthy();
+    await waitFor(() => {
+      const desktopQueryEntry = queryClient
+        .getQueryCache()
+        .find({ queryKey: desktopStorageSummaryQueryKey(TENANT_ID) });
+      expect(desktopQueryEntry?.isStale()).toBe(true);
+    });
+
+    // Start a manual refresh that hangs in flight (epoch 1)...
+    fireEvent.click(screen.getByTestId("storage-refresh-button"));
+    await waitFor(() => {
+      expect(getSummarySpy).toHaveBeenCalledTimes(2);
+    });
+
+    // While that refresh is still in flight, run cleanup (epoch 2 -> sets postCleanupSummary = 3.00 GB).
+    fireEvent.click(
+      screen.getByTestId("storage-cleanup-checkbox-old_logs_and_updates"),
+    );
+    fireEvent.click(screen.getByTestId("storage-run-cleanup-button"));
+    fireEvent.click(
+      await screen.findByTestId("storage-confirm-cleanup-proceed"),
+    );
+    await screen.findByTestId("storage-cleanup-receipt");
+    expect(screen.getByTestId("storage-total-footprint").textContent).toBe(
+      "3.00 GB",
+    );
+
+    // Now the late pre-cleanup response resolves with stale 4.5 GB -> MUST NOT overwrite 3.00 GB!
+    releaseLateRefresh(preCleanupSummary);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(screen.getByTestId("storage-total-footprint").textContent).toBe(
+      "3.00 GB",
+    );
   });
 
   it("prunes stale large-file selections so re-appearing docs do not resurrect, and shows toast on batch-trash HTTP 500 (P1-6)", async () => {
@@ -893,6 +1267,13 @@ describe("StorageManagerTab", () => {
 
     await screen.findByTestId("storage-web-mode-badge");
     expect(screen.getByTestId("storage-web-mode-notice")).toBeTruthy();
+    // P1-6: Pure Web shows standalone database reference note without adding 120 MB to 115 MB total!
+    expect(screen.getByTestId("storage-total-footprint").textContent).toBe(
+      "115 MB",
+    );
+    expect(
+      screen.getByTestId("storage-web-standalone-database").textContent,
+    ).toContain("120 MB");
     expect(
       screen.getByTestId("storage-cleanup-checkbox-old_logs_and_updates"),
     ).toBeDisabled();

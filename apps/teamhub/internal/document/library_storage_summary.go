@@ -433,33 +433,56 @@ func (s *Service) GetStorageSummary(ctx context.Context, input StorageSummaryInp
 	summary.TrashLogicalBytes = trashSummary.LogicalBytes
 	summary.TrashSnapshotToken = trashSummary.SnapshotToken
 
-	// 5. Optional managed local PostgreSQL database size: only return whole-DB
-	// size when this local installation database exclusively hosts the caller's
-	// Tenant (never leak or misattribute shared multi-tenant DB size).
-	var exclusiveSingleTenant bool
+	// 5. Optional managed local PostgreSQL database size: strictly verify inside
+	// the SAME repeatable-read snapshot transaction across all authoritative
+	// tenant and organization tables (including suspended or empty enterprise
+	// organizations) that this local database exclusively hosts the caller's
+	// Tenant. Any presence of another Tenant/Org or any query error fails closed
+	// with database_size_bytes = nil so whole-DB size is never misattributed or
+	// leaked across Tenants.
 	if input.IncludeDatabaseSize {
-		if checkErr := tx.QueryRow(ctx, `
-			SELECT NOT EXISTS (
-				SELECT 1 FROM actors WHERE tenant_id <> $1
-				UNION ALL
-				SELECT 1 FROM documents WHERE tenant_id <> $1
-				UNION ALL
-				SELECT 1 FROM rooms WHERE tenant_id <> $1
+		if sp, spErr := tx.Begin(ctx); spErr == nil {
+			var (
+				exclusiveSingleTenant bool
+				dbSize                int64
 			)
-		`, tenantID).Scan(&exclusiveSingleTenant); checkErr != nil {
-			exclusiveSingleTenant = false
+			checkErr := sp.QueryRow(ctx, `
+				SELECT NOT EXISTS (
+					SELECT 1 FROM actors WHERE tenant_id <> $1
+					UNION ALL
+					SELECT 1 FROM documents WHERE tenant_id <> $1
+					UNION ALL
+					SELECT 1 FROM rooms WHERE tenant_id <> $1
+					UNION ALL
+					SELECT 1 FROM enterprise_organizations WHERE tenant_id <> $1
+					UNION ALL
+					SELECT 1 FROM enterprise_sso_providers WHERE tenant_id <> $1
+					UNION ALL
+					SELECT 1 FROM enterprise_memberships WHERE tenant_id <> $1
+					UNION ALL
+					SELECT 1 FROM enterprise_member_invitations WHERE tenant_id <> $1
+					UNION ALL
+					SELECT 1 FROM enterprise_security_policies WHERE tenant_id <> $1
+					UNION ALL
+					SELECT 1 FROM enterprise_audit_events WHERE tenant_id <> $1
+				),
+				pg_database_size(current_database())::bigint
+			`, tenantID).Scan(&exclusiveSingleTenant, &dbSize)
+			if checkErr == nil {
+				_ = sp.Commit(ctx)
+				if exclusiveSingleTenant && dbSize >= 0 {
+					summary.DatabaseSizeBytes = &dbSize
+				}
+			} else {
+				// Roll back only the savepoint so any permission/schema error fails
+				// closed with database_size_bytes = nil without aborting the outer tx.
+				_ = sp.Rollback(ctx)
+			}
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return StorageSummary{}, err
-	}
-
-	if input.IncludeDatabaseSize && exclusiveSingleTenant {
-		var dbSize int64
-		if err := s.pool.QueryRow(ctx, `SELECT pg_database_size(current_database())::bigint`).Scan(&dbSize); err == nil && dbSize >= 0 {
-			summary.DatabaseSizeBytes = &dbSize
-		}
 	}
 
 	return summary, nil

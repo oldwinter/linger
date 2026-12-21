@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
@@ -27,6 +26,89 @@ const (
 	lockFileResident = ".resident_lock"
 	lockFileEnvRoot  = ".operation_lock"
 )
+
+var errUnsafeSymlink = errors.New("path component is a symlink or reparse point")
+
+// isSymlinkOrReparse reports whether info represents a symbolic link or a
+// non-regular reparse/junction/special filesystem entry that must never be
+// traversed. Checking ModeIrregular alongside ModeSymlink also catches
+// Windows directory junctions and mount points.
+func isSymlinkOrReparse(info fs.FileInfo) bool {
+	if info == nil {
+		return true
+	}
+	mode := info.Mode()
+	return mode&os.ModeSymlink != 0 || mode&os.ModeIrregular != 0
+}
+
+func isSinglePathSegment(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\")
+}
+
+// openStateRoot validates stateDir with Lstat (refusing symlink/reparse roots)
+// and pins it with os.OpenRoot so all downstream scans and cleanups stay
+// strictly confined within the real StateDirectory handle.
+func openStateRoot(stateDir string) (*os.Root, error) {
+	clean := filepath.Clean(stateDir)
+	info, err := os.Lstat(clean)
+	if err != nil {
+		return nil, err
+	}
+	if isSymlinkOrReparse(info) || !info.IsDir() {
+		return nil, errUnsafeSymlink
+	}
+	root, err := os.OpenRoot(clean)
+	if err != nil {
+		return nil, err
+	}
+	rootInfo, statErr := root.Stat(".")
+	if statErr != nil || !os.SameFile(info, rootInfo) {
+		_ = root.Close()
+		if statErr != nil {
+			return nil, statErr
+		}
+		return nil, errUnsafeSymlink
+	}
+	return root, nil
+}
+
+// openRealSubroot opens one direct child directory segment of parent as a
+// pinned *os.Root after verifying via Lstat + SameFile that the segment is a
+// real directory and NOT a symlink, Windows junction, or reparse point.
+func openRealSubroot(parent *os.Root, name string) (sub *os.Root, exists bool, unsafeLink bool, err error) {
+	if parent == nil || !isSinglePathSegment(name) {
+		return nil, false, false, fs.ErrInvalid
+	}
+	info, lErr := parent.Lstat(name)
+	if errors.Is(lErr, fs.ErrNotExist) {
+		return nil, false, false, nil
+	}
+	if lErr != nil {
+		return nil, false, false, lErr
+	}
+	if isSymlinkOrReparse(info) {
+		return nil, true, true, errUnsafeSymlink
+	}
+	if !info.IsDir() {
+		return nil, true, false, nil
+	}
+	sub, openErr := parent.OpenRoot(name)
+	if errors.Is(openErr, fs.ErrNotExist) {
+		return nil, false, false, nil
+	}
+	if openErr != nil {
+		return nil, true, false, openErr
+	}
+	subInfo, sErr := sub.Stat(".")
+	if sErr != nil || !os.SameFile(info, subInfo) {
+		_ = sub.Close()
+		if sErr != nil {
+			return nil, true, true, sErr
+		}
+		return nil, true, true, errUnsafeSymlink
+	}
+	return sub, true, false, nil
+}
 
 // scanBudget enforces one shared global entry budget across all directory
 // branches in a single storage scan so nested scans cannot reset limits.
@@ -77,15 +159,15 @@ type treeScanResult struct {
 	ModTime    time.Time
 }
 
-// readDirBatched iterates entries in dir using bounded ReadDir(N) chunks so
-// very large directories never materialize unbounded slices in memory.
-func readDirBatched(
+// readRootDirBatched iterates entries in a pinned *os.Root using bounded
+// ReadDir(N) chunks so huge directories never materialize unbounded slices.
+func readRootDirBatched(
 	ctx context.Context,
-	dir string,
+	dirRoot *os.Root,
 	budget *scanBudget,
 	visit func(entry os.DirEntry) bool,
 ) (truncated bool, err error) {
-	f, openErr := os.Open(dir)
+	f, openErr := dirRoot.Open(".")
 	if openErr != nil {
 		return false, openErr
 	}
@@ -118,11 +200,15 @@ func readDirBatched(
 	}
 }
 
-// scanTreeSafe measures regular-file bytes beneath root using Lstat semantics
-// only: symlinks are never followed, directories are read in bounded batches,
-// depth and shared entry budgets are enforced, and transient permission or
-// not-exist errors are gracefully skipped.
-func scanTreeSafe(ctx context.Context, root string, opts treeScanOptions) treeScanResult {
+// scanRootTreeSafe measures regular-file bytes strictly inside dirRoot using
+// pinned *os.Root handles and Lstat + SameFile checks at every segment:
+// symlinks and Windows junctions are never followed, directories are read in
+// bounded batches, depth and shared entry budgets are enforced, and max open
+// directory handles stay bounded by O(MaxDepth).
+func scanRootTreeSafe(ctx context.Context, dirRoot *os.Root, opts treeScanOptions) treeScanResult {
+	if dirRoot == nil {
+		return treeScanResult{}
+	}
 	if opts.MaxDepth <= 0 {
 		opts.MaxDepth = defaultMaxScanDepth
 	}
@@ -130,99 +216,129 @@ func scanTreeSafe(ctx context.Context, root string, opts treeScanOptions) treeSc
 	if budget == nil {
 		budget = newScanBudget(opts.MaxEntries)
 	}
-	info, err := os.Lstat(root)
+	rootInfo, err := dirRoot.Stat(".")
 	if err != nil {
 		return treeScanResult{}
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
+	res := treeScanResult{Exists: true, ModTime: rootInfo.ModTime()}
+	scanRootTreeDepth(ctx, dirRoot, 0, opts, budget, &res)
+	return res
+}
+
+func scanRootTreeDepth(
+	ctx context.Context,
+	dirRoot *os.Root,
+	depth int,
+	opts treeScanOptions,
+	budget *scanBudget,
+	res *treeScanResult,
+) {
+	if ctx.Err() != nil {
+		budget.markTruncated()
+		res.Truncated = true
+		return
+	}
+	batchTruncated, readErr := readRootDirBatched(ctx, dirRoot, budget, func(entry os.DirEntry) bool {
+		name := entry.Name()
+		if !isSinglePathSegment(name) {
+			return true
+		}
+		if depth == 0 && opts.SkipDirectSubdir != "" && name == opts.SkipDirectSubdir {
+			return true
+		}
+		childInfo, statErr := dirRoot.Lstat(name)
+		if statErr != nil {
+			return true
+		}
+		if isSymlinkOrReparse(childInfo) {
+			// Never follow symlinks or Windows junctions/reparse points.
+			return true
+		}
+		if childInfo.ModTime().After(res.ModTime) {
+			res.ModTime = childInfo.ModTime()
+		}
+		if childInfo.IsDir() {
+			if depth < opts.MaxDepth {
+				childRoot, exists, unsafeLink, openErr := openRealSubroot(dirRoot, name)
+				if openErr != nil || unsafeLink || !exists || childRoot == nil {
+					return true
+				}
+				scanRootTreeDepth(ctx, childRoot, depth+1, opts, budget, res)
+				_ = childRoot.Close()
+				if res.Truncated && (ctx.Err() != nil || budget.truncated) {
+					return false
+				}
+			} else {
+				budget.markTruncated()
+				res.Truncated = true
+			}
+			return true
+		}
+		if childInfo.Mode().IsRegular() {
+			res.Bytes += childInfo.Size()
+			res.EntryCount++
+		}
+		return true
+	})
+	if batchTruncated {
+		res.Truncated = true
+	}
+	_ = readErr
+}
+
+func scanChildTreeSafe(ctx context.Context, parentRoot *os.Root, name string, opts treeScanOptions) treeScanResult {
+	if parentRoot == nil || !isSinglePathSegment(name) {
+		return treeScanResult{}
+	}
+	info, err := parentRoot.Lstat(name)
+	if err != nil {
+		return treeScanResult{}
+	}
+	if isSymlinkOrReparse(info) {
 		return treeScanResult{Exists: true, IsSymlink: true, ModTime: info.ModTime()}
 	}
-	res := treeScanResult{Exists: true, ModTime: info.ModTime()}
 	if !info.IsDir() {
+		res := treeScanResult{Exists: true, ModTime: info.ModTime()}
 		if info.Mode().IsRegular() {
 			res.Bytes = info.Size()
 			res.EntryCount = 1
 		}
 		return res
 	}
-
-	type frame struct {
-		path  string
-		depth int
+	childRoot, exists, unsafeLink, openErr := openRealSubroot(parentRoot, name)
+	if unsafeLink {
+		return treeScanResult{Exists: true, IsSymlink: true, ModTime: info.ModTime()}
 	}
-	stack := []frame{{path: root, depth: 0}}
-
-	for len(stack) > 0 {
-		if ctx.Err() != nil {
-			budget.markTruncated()
-			res.Truncated = true
-			return res
-		}
-		top := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-
-		batchTruncated, readErr := readDirBatched(ctx, top.path, budget, func(entry os.DirEntry) bool {
-			name := entry.Name()
-			if top.depth == 0 && opts.SkipDirectSubdir != "" && name == opts.SkipDirectSubdir {
-				return true
-			}
-			childPath := filepath.Join(top.path, name)
-			childInfo, statErr := os.Lstat(childPath)
-			if statErr != nil {
-				return true
-			}
-			if childInfo.Mode()&os.ModeSymlink != 0 {
-				// Never follow symlinks or attribute target size outside state root.
-				return true
-			}
-			if childInfo.ModTime().After(res.ModTime) {
-				res.ModTime = childInfo.ModTime()
-			}
-			if childInfo.IsDir() {
-				if top.depth < opts.MaxDepth {
-					stack = append(stack, frame{path: childPath, depth: top.depth + 1})
-				} else {
-					budget.markTruncated()
-					res.Truncated = true
-				}
-				return true
-			}
-			if childInfo.Mode().IsRegular() {
-				res.Bytes += childInfo.Size()
-				res.EntryCount++
-			}
-			return true
-		})
-		if batchTruncated {
-			res.Truncated = true
-			return res
-		}
-		if readErr != nil {
-			// Gracefully skip unreadable or concurrently removed directories.
-			continue
-		}
+	if openErr != nil || !exists || childRoot == nil {
+		return treeScanResult{Exists: exists, ModTime: info.ModTime()}
 	}
-	return res
+	defer func() { _ = childRoot.Close() }()
+	return scanRootTreeSafe(ctx, childRoot, opts)
 }
 
 // isLockHeld probes whether lockPath exists and is currently held by another
-// process or open file descriptor. Missing lock files return false.
+// process or open file descriptor. Opens WITHOUT O_CREAT so probing never
+// creates or resurrects a lock file during concurrent directory removal.
 func isLockHeld(lockPath string) bool {
 	info, err := os.Lstat(lockPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false
 	}
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+	if err != nil || isSymlinkOrReparse(info) || !info.Mode().IsRegular() {
 		return true
 	}
-	file, acquired, err := privatefs.AcquireLock(lockPath)
+	file, err := os.OpenFile(lockPath, os.O_RDWR, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false
 	}
-	if err != nil || !acquired {
+	if err != nil {
 		return true
 	}
+	acquired, lockErr := privatefs.TryLock(file)
 	privatefs.ReleaseLock(file)
+	if lockErr != nil || !acquired {
+		return true
+	}
 	return false
 }
 
@@ -254,60 +370,57 @@ func isProtectedName(name string) bool {
 	return false
 }
 
-func isDirNotEmptyErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	return errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST)
-}
-
 // removeEmptyTreeAtomic removes an empty directory tree strictly bottom-up
-// using atomic os.Remove (rmdir) ONLY. It never unlinks regular files or
-// symlinks; if a concurrent writer creates a file inside any directory before
-// rmdir runs, the OS kernel atomically rejects rmdir with ENOTEMPTY and the
-// file survives untouched.
-func removeEmptyTreeAtomic(dir string, maxDepth int) (removed bool, skippedNonEmpty bool, err error) {
-	return removeEmptyTreeAtomicDepth(dir, 0, maxDepth)
+// within parentRoot using OS-level directory-only rmdir (rmdirInRoot) ONLY.
+// It never unlinks regular files or symlinks; if a concurrent writer creates
+// a file or swaps a regular file in place before rmdir runs, the OS kernel
+// atomically rejects the syscall (ENOTEMPTY / ENOTDIR) and preserves the file.
+func removeEmptyTreeAtomic(parentRoot *os.Root, name string, maxDepth int) (removed bool, skippedNonEmpty bool, err error) {
+	return removeEmptyTreeAtomicDepth(parentRoot, name, 0, maxDepth)
 }
 
-func removeEmptyTreeAtomicDepth(dir string, depth, maxDepth int) (removed bool, skippedNonEmpty bool, err error) {
-	info, statErr := os.Lstat(dir)
-	if errors.Is(statErr, fs.ErrNotExist) {
-		return false, false, nil
-	}
-	if statErr != nil {
-		return false, true, statErr
-	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || isProtectedName(filepath.Base(dir)) {
+func removeEmptyTreeAtomicDepth(parentRoot *os.Root, name string, depth, maxDepth int) (removed bool, skippedNonEmpty bool, err error) {
+	if parentRoot == nil || !isSinglePathSegment(name) || isProtectedName(name) {
 		return false, true, nil
 	}
 	if depth > maxDepth {
 		return false, true, nil
 	}
-
-	f, openErr := os.Open(dir)
-	if errors.Is(openErr, fs.ErrNotExist) {
+	dirRoot, exists, unsafeLink, openErr := openRealSubroot(parentRoot, name)
+	if !exists {
 		return false, false, nil
 	}
+	if unsafeLink || dirRoot == nil {
+		return false, true, nil
+	}
 	if openErr != nil {
+		_ = dirRoot.Close()
 		return false, true, openErr
 	}
+
 	var childDirs []string
 	hasBlockingEntry := false
+	f, openDirErr := dirRoot.Open(".")
+	if openDirErr != nil {
+		_ = dirRoot.Close()
+		if errors.Is(openDirErr, fs.ErrNotExist) {
+			return false, false, nil
+		}
+		return false, true, openDirErr
+	}
 	for {
 		batch, readErr := f.ReadDir(readDirBatchSize)
 		for _, entry := range batch {
-			name := entry.Name()
-			if isProtectedName(name) {
+			childName := entry.Name()
+			if !isSinglePathSegment(childName) || isProtectedName(childName) {
 				hasBlockingEntry = true
 				continue
 			}
-			childPath := filepath.Join(dir, name)
-			childInfo, lErr := os.Lstat(childPath)
+			childInfo, lErr := dirRoot.Lstat(childName)
 			if errors.Is(lErr, fs.ErrNotExist) {
 				continue
 			}
-			if lErr != nil || childInfo.Mode()&os.ModeSymlink != 0 || !childInfo.IsDir() {
+			if lErr != nil || isSymlinkOrReparse(childInfo) || !childInfo.IsDir() {
 				// Never unlink regular files, symlinks, or unreadable entries.
 				hasBlockingEntry = true
 				continue
@@ -316,34 +429,37 @@ func removeEmptyTreeAtomicDepth(dir string, depth, maxDepth int) (removed bool, 
 				hasBlockingEntry = true
 				continue
 			}
-			childDirs = append(childDirs, childPath)
+			childDirs = append(childDirs, childName)
 		}
 		if errors.Is(readErr, io.EOF) {
 			break
 		}
 		if readErr != nil {
 			_ = f.Close()
+			_ = dirRoot.Close()
 			return false, true, readErr
 		}
 	}
 	_ = f.Close()
 
-	for _, childDir := range childDirs {
-		_, childSkipped, childErr := removeEmptyTreeAtomicDepth(childDir, depth+1, maxDepth)
+	for _, childName := range childDirs {
+		_, childSkipped, childErr := removeEmptyTreeAtomicDepth(dirRoot, childName, depth+1, maxDepth)
 		if childSkipped || childErr != nil {
 			hasBlockingEntry = true
 		}
 	}
+	// Close dirRoot BEFORE rmdir so Windows never blocks RemoveDirectoryW on an open handle.
+	_ = dirRoot.Close()
+
 	if hasBlockingEntry {
 		return false, true, nil
 	}
 
-	// Atomic OS rmdir: fails with ENOTEMPTY if any file appeared concurrently.
-	if rmErr := os.Remove(dir); rmErr != nil {
+	if rmErr := rmdirInRoot(parentRoot, name); rmErr != nil {
 		if errors.Is(rmErr, fs.ErrNotExist) {
 			return false, false, nil
 		}
-		if isDirNotEmptyErr(rmErr) {
+		if isDirNotEmptyErr(rmErr) || isNotDirErr(rmErr) {
 			return false, true, nil
 		}
 		return false, true, rmErr
@@ -351,23 +467,19 @@ func removeEmptyTreeAtomicDepth(dir string, depth, maxDepth int) (removed bool, 
 	return true, false, nil
 }
 
-// removeChildrenSafe removes regular files and subdirectories strictly beneath
-// root without following symlinks and without removing root itself, returning
-// exact confirmed freed bytes from succeeded os.Remove calls only.
-func removeChildrenSafe(root string, skipSymlinks bool) (removedItems int, skippedItems int, freedBytes int64, errs []string) {
-	rootInfo, err := os.Lstat(root)
-	if errors.Is(err, fs.ErrNotExist) {
+// removeChildrenRootSafe removes regular files and subdirectories strictly
+// beneath the pinned dirRoot without following symlinks/junctions and without
+// removing dirRoot itself, summing exact freed bytes from confirmed removals
+// and using OS-level rmdirInRoot for emptied directories.
+func removeChildrenRootSafe(dirRoot *os.Root) (removedItems int, skippedItems int, freedBytes int64, errs []string) {
+	if dirRoot == nil {
 		return 0, 0, 0, nil
 	}
-	if err != nil {
-		return 0, 0, 0, []string{err.Error()}
-	}
-	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
-		return 0, 1, 0, nil
-	}
-
-	f, openErr := os.Open(root)
+	f, openErr := dirRoot.Open(".")
 	if openErr != nil {
+		if errors.Is(openErr, fs.ErrNotExist) {
+			return 0, 0, 0, nil
+		}
 		return 0, 0, 0, []string{openErr.Error()}
 	}
 	var names []string
@@ -387,23 +499,20 @@ func removeChildrenSafe(root string, skipSymlinks bool) (removedItems int, skipp
 	_ = f.Close()
 
 	for _, name := range names {
-		if isProtectedName(name) {
+		if !isSinglePathSegment(name) || isProtectedName(name) {
 			skippedItems++
 			continue
 		}
-		childPath := filepath.Join(root, name)
-		childInfo, statErr := os.Lstat(childPath)
+		childInfo, statErr := dirRoot.Lstat(name)
 		if statErr != nil {
 			continue
 		}
-		if childInfo.Mode()&os.ModeSymlink != 0 {
-			if skipSymlinks {
-				skippedItems++
-				continue
-			}
+		if isSymlinkOrReparse(childInfo) {
+			skippedItems++
+			continue
 		}
 		if childInfo.IsDir() {
-			subRemoved, subSkipped, subFreed, subErrs := removeSubtreeNoFollowCounted(childPath)
+			subRemoved, subSkipped, subFreed, subErrs := removeSubtreeRootCounted(dirRoot, name)
 			freedBytes += subFreed
 			skippedItems += subSkipped
 			errs = append(errs, subErrs...)
@@ -414,7 +523,7 @@ func removeChildrenSafe(root string, skipSymlinks bool) (removedItems int, skipp
 		}
 		if childInfo.Mode().IsRegular() {
 			size := childInfo.Size()
-			if removeErr := os.Remove(childPath); removeErr != nil {
+			if removeErr := dirRoot.Remove(name); removeErr != nil {
 				if !errors.Is(removeErr, fs.ErrNotExist) {
 					errs = append(errs, removeErr.Error())
 					skippedItems++
@@ -428,43 +537,36 @@ func removeChildrenSafe(root string, skipSymlinks bool) (removedItems int, skipp
 	return removedItems, skippedItems, freedBytes, errs
 }
 
-// removeSubtreeNoFollowCounted deletes a real directory subtree bottom-up
-// while refusing to traverse or unlink targets of symlinks or protected files,
-// summing exact freed bytes strictly for regular files confirmed removed by os.Remove.
-func removeSubtreeNoFollowCounted(dir string) (removedItems int, skippedItems int, freedBytes int64, errs []string) {
-	info, err := os.Lstat(dir)
-	if errors.Is(err, fs.ErrNotExist) {
+// removeSubtreeRootCounted deletes one real child directory subtree within
+// parentRoot bottom-up while refusing symlinks/junctions and protected entries,
+// summing exact confirmed regular-file removals and deleting emptied
+// directories strictly with OS-level rmdirInRoot.
+func removeSubtreeRootCounted(parentRoot *os.Root, name string) (removedItems int, skippedItems int, freedBytes int64, errs []string) {
+	if parentRoot == nil || !isSinglePathSegment(name) || isProtectedName(name) {
+		return 0, 1, 0, nil
+	}
+	childRoot, exists, unsafeLink, openErr := openRealSubroot(parentRoot, name)
+	if !exists {
 		return 0, 0, 0, nil
 	}
-	if err != nil {
-		return 0, 1, 0, []string{err.Error()}
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
+	if unsafeLink {
 		return 0, 1, 0, nil
 	}
-	if isProtectedName(filepath.Base(dir)) {
-		return 0, 1, 0, nil
+	if openErr != nil {
+		return 0, 1, 0, []string{openErr.Error()}
 	}
-	if !info.IsDir() {
-		size := int64(0)
-		if info.Mode().IsRegular() {
-			size = info.Size()
-		}
-		if rmErr := os.Remove(dir); rmErr != nil {
-			if errors.Is(rmErr, fs.ErrNotExist) {
-				return 0, 0, 0, nil
-			}
-			return 0, 1, 0, []string{rmErr.Error()}
-		}
-		return 1, 0, size, nil
+	if childRoot == nil {
+		// Non-directory entry encountered where directory was expected; never unlink blindly.
+		return 0, 1, 0, nil
 	}
 
-	f, openErr := os.Open(dir)
-	if openErr != nil {
-		if errors.Is(openErr, fs.ErrNotExist) {
+	f, openDirErr := childRoot.Open(".")
+	if openDirErr != nil {
+		_ = childRoot.Close()
+		if errors.Is(openDirErr, fs.ErrNotExist) {
 			return 0, 0, 0, nil
 		}
-		return 0, 1, 0, []string{openErr.Error()}
+		return 0, 1, 0, []string{openDirErr.Error()}
 	}
 	var names []string
 	for {
@@ -477,20 +579,20 @@ func removeSubtreeNoFollowCounted(dir string) (removedItems int, skippedItems in
 		}
 		if readErr != nil {
 			_ = f.Close()
+			_ = childRoot.Close()
 			return 0, 1, 0, []string{readErr.Error()}
 		}
 	}
 	_ = f.Close()
 
 	preservedChild := false
-	for _, name := range names {
-		if isProtectedName(name) {
+	for _, childName := range names {
+		if !isSinglePathSegment(childName) || isProtectedName(childName) {
 			preservedChild = true
 			skippedItems++
 			continue
 		}
-		childPath := filepath.Join(dir, name)
-		childInfo, statErr := os.Lstat(childPath)
+		childInfo, statErr := childRoot.Lstat(childName)
 		if errors.Is(statErr, fs.ErrNotExist) {
 			continue
 		}
@@ -500,14 +602,14 @@ func removeSubtreeNoFollowCounted(dir string) (removedItems int, skippedItems in
 			errs = append(errs, statErr.Error())
 			continue
 		}
-		if childInfo.Mode()&os.ModeSymlink != 0 {
-			// Leave symlink entries and external targets untouched.
+		if isSymlinkOrReparse(childInfo) {
+			// Leave symlink/junction entries and external targets untouched.
 			preservedChild = true
 			skippedItems++
 			continue
 		}
 		if childInfo.IsDir() {
-			subRemoved, subSkipped, subFreed, subErrs := removeSubtreeNoFollowCounted(childPath)
+			subRemoved, subSkipped, subFreed, subErrs := removeSubtreeRootCounted(childRoot, childName)
 			removedItems += subRemoved
 			skippedItems += subSkipped
 			freedBytes += subFreed
@@ -517,11 +619,13 @@ func removeSubtreeNoFollowCounted(dir string) (removedItems int, skippedItems in
 			}
 			continue
 		}
-		size := int64(0)
-		if childInfo.Mode().IsRegular() {
-			size = childInfo.Size()
+		if !childInfo.Mode().IsRegular() {
+			preservedChild = true
+			skippedItems++
+			continue
 		}
-		if rmErr := os.Remove(childPath); rmErr != nil {
+		size := childInfo.Size()
+		if rmErr := childRoot.Remove(childName); rmErr != nil {
 			if !errors.Is(rmErr, fs.ErrNotExist) {
 				preservedChild = true
 				skippedItems++
@@ -533,14 +637,17 @@ func removeSubtreeNoFollowCounted(dir string) (removedItems int, skippedItems in
 		freedBytes += size
 	}
 
+	// Close childRoot handle before rmdir so Windows RemoveDirectoryW succeeds.
+	_ = childRoot.Close()
+
 	if preservedChild {
 		return removedItems, skippedItems, freedBytes, errs
 	}
-	if rmErr := os.Remove(dir); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
-		if !isDirNotEmptyErr(rmErr) {
-			errs = append(errs, rmErr.Error())
-		} else {
+	if rmErr := rmdirInRoot(parentRoot, name); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+		if isDirNotEmptyErr(rmErr) || isNotDirErr(rmErr) {
 			skippedItems++
+		} else {
+			errs = append(errs, rmErr.Error())
 		}
 		return removedItems, skippedItems, freedBytes, errs
 	}
@@ -652,24 +759,32 @@ func (c *contextTopK) finalize() []ContextUsageItem {
 	return sortAndCapContextsLimit(c.items, c.limit)
 }
 
-func scanOperationTmp(ctx context.Context, root string, active activeTracker, budget *scanBudget) StorageDirectoryStat {
+func scanOperationTmpRoot(
+	ctx context.Context,
+	stateRoot *os.Root,
+	dirName string,
+	displayPath string,
+	active activeTracker,
+	budget *scanBudget,
+) StorageDirectoryStat {
 	stat := StorageDirectoryStat{
 		Key:  "operation_tmp",
-		Path: root,
+		Path: displayPath,
 	}
-	rootInfo, err := os.Lstat(root)
-	if err != nil {
+	dirRoot, exists, unsafeLink, openErr := openRealSubroot(stateRoot, dirName)
+	stat.Exists = exists
+	if unsafeLink || openErr != nil || dirRoot == nil {
 		return stat
 	}
-	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
-		stat.Exists = true
-		return stat
-	}
-	stat.Exists = true
-	truncated, _ := readDirBatched(ctx, root, budget, func(entry os.DirEntry) bool {
-		childPath := filepath.Join(root, entry.Name())
-		childInfo, statErr := os.Lstat(childPath)
-		if statErr != nil || childInfo.Mode()&os.ModeSymlink != 0 {
+	defer func() { _ = dirRoot.Close() }()
+
+	truncated, _ := readRootDirBatched(ctx, dirRoot, budget, func(entry os.DirEntry) bool {
+		name := entry.Name()
+		if !isSinglePathSegment(name) {
+			return true
+		}
+		childInfo, statErr := dirRoot.Lstat(name)
+		if statErr != nil || isSymlinkOrReparse(childInfo) {
 			return true
 		}
 		if !childInfo.IsDir() {
@@ -679,23 +794,24 @@ func scanOperationTmp(ctx context.Context, root string, active activeTracker, bu
 			}
 			return true
 		}
-		sub := scanTreeSafe(ctx, childPath, treeScanOptions{Budget: budget})
+		sub := scanChildTreeSafe(ctx, dirRoot, name, treeScanOptions{Budget: budget})
 		stat.Bytes += sub.Bytes
 		stat.EntryCount += sub.EntryCount
 		if sub.Truncated {
 			stat.Truncated = true
 		}
-		if !strings.HasPrefix(entry.Name(), workspace.TaskTempDirPrefix) {
+		if !strings.HasPrefix(name, workspace.TaskTempDirPrefix) {
 			return true
 		}
+		childPath := filepath.Join(displayPath, name)
 		marker := filepath.Join(childPath, lockFileEnvRoot)
 		markerInfo, markerErr := os.Lstat(marker)
-		if markerErr != nil || markerInfo.Mode()&os.ModeSymlink != 0 || !markerInfo.Mode().IsRegular() {
+		if markerErr != nil || isSymlinkOrReparse(markerInfo) || !markerInfo.Mode().IsRegular() {
 			// Unpublished/in-progress claim directory is treated as active.
 			stat.ActiveCount++
 			return true
 		}
-		if isLockHeld(marker) || active.matchesPathOrName(childPath, entry.Name()) {
+		if isLockHeld(marker) || active.matchesPathOrName(childPath, name) {
 			stat.ActiveCount++
 			return true
 		}
@@ -708,40 +824,51 @@ func scanOperationTmp(ctx context.Context, root string, active activeTracker, bu
 	return stat
 }
 
-func scanRuntimeHomes(ctx context.Context, root string, active activeTracker, budget *scanBudget, topK *contextTopK) StorageDirectoryStat {
+func scanRuntimeHomesRoot(
+	ctx context.Context,
+	stateRoot *os.Root,
+	dirName string,
+	displayPath string,
+	active activeTracker,
+	budget *scanBudget,
+	topK *contextTopK,
+) StorageDirectoryStat {
 	stat := StorageDirectoryStat{
 		Key:  "runtime_homes",
-		Path: root,
+		Path: displayPath,
 	}
-	rootInfo, err := os.Lstat(root)
-	if err != nil {
+	dirRoot, exists, unsafeLink, openErr := openRealSubroot(stateRoot, dirName)
+	stat.Exists = exists
+	if unsafeLink || openErr != nil || dirRoot == nil {
 		return stat
 	}
-	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
-		stat.Exists = true
-		return stat
-	}
-	stat.Exists = true
-	truncated, _ := readDirBatched(ctx, root, budget, func(providerEntry os.DirEntry) bool {
-		providerPath := filepath.Join(root, providerEntry.Name())
-		providerInfo, statErr := os.Lstat(providerPath)
-		if statErr != nil || providerInfo.Mode()&os.ModeSymlink != 0 || !providerInfo.IsDir() {
+	defer func() { _ = dirRoot.Close() }()
+
+	truncated, _ := readRootDirBatched(ctx, dirRoot, budget, func(providerEntry os.DirEntry) bool {
+		providerName := providerEntry.Name()
+		providerRoot, provExists, provUnsafe, provErr := openRealSubroot(dirRoot, providerName)
+		if provUnsafe || provErr != nil || !provExists || providerRoot == nil {
 			return true
 		}
-		provTruncated, _ := readDirBatched(ctx, providerPath, budget, func(homeEntry os.DirEntry) bool {
-			homePath := filepath.Join(providerPath, homeEntry.Name())
-			homeInfo, hErr := os.Lstat(homePath)
-			if hErr != nil || homeInfo.Mode()&os.ModeSymlink != 0 || !homeInfo.IsDir() {
+		defer func() { _ = providerRoot.Close() }()
+
+		provTruncated, _ := readRootDirBatched(ctx, providerRoot, budget, func(homeEntry os.DirEntry) bool {
+			homeName := homeEntry.Name()
+			homeRoot, homeExists, homeUnsafe, homeErr := openRealSubroot(providerRoot, homeName)
+			if homeUnsafe || homeErr != nil || !homeExists || homeRoot == nil {
 				return true
 			}
-			sub := scanTreeSafe(ctx, homePath, treeScanOptions{Budget: budget})
+			sub := scanRootTreeSafe(ctx, homeRoot, treeScanOptions{Budget: budget})
+			_ = homeRoot.Close()
+
 			stat.Bytes += sub.Bytes
 			stat.EntryCount += sub.EntryCount
 			if sub.Truncated {
 				stat.Truncated = true
 			}
-			isActive := directoryHasActiveLock(homePath) || active.matchesPathOrName(homePath, homeEntry.Name())
-			isManagedDigest := isHex64(homeEntry.Name())
+			homePath := filepath.Join(displayPath, providerName, homeName)
+			isActive := directoryHasActiveLock(homePath) || active.matchesPathOrName(homePath, homeName)
+			isManagedDigest := isHex64(homeName)
 			var reclaimable int64
 			if isActive {
 				stat.ActiveCount++
@@ -749,15 +876,15 @@ func scanRuntimeHomes(ctx context.Context, root string, active activeTracker, bu
 				reclaimable = sub.Bytes
 				stat.ReclaimableBytes += reclaimable
 			}
-			label := providerEntry.Name()
-			if len(homeEntry.Name()) >= 8 {
-				label = providerEntry.Name() + " · " + homeEntry.Name()[:8]
+			label := providerName
+			if len(homeName) >= 8 {
+				label = providerName + " · " + homeName[:8]
 			}
 			topK.add(ContextUsageItem{
-				ID:               providerEntry.Name() + "/" + homeEntry.Name(),
+				ID:               providerName + "/" + homeName,
 				Category:         "runtime_homes",
 				Label:            label,
-				Provider:         providerEntry.Name(),
+				Provider:         providerName,
 				Bytes:            sub.Bytes,
 				ReclaimableBytes: reclaimable,
 				Active:           isActive,
@@ -777,24 +904,34 @@ func scanRuntimeHomes(ctx context.Context, root string, active activeTracker, bu
 	return stat
 }
 
-func scanNamedContexts(ctx context.Context, key, root string, active activeTracker, budget *scanBudget, topK *contextTopK) StorageDirectoryStat {
+func scanNamedContextsRoot(
+	ctx context.Context,
+	stateRoot *os.Root,
+	key string,
+	dirName string,
+	displayPath string,
+	active activeTracker,
+	budget *scanBudget,
+	topK *contextTopK,
+) StorageDirectoryStat {
 	stat := StorageDirectoryStat{
 		Key:  key,
-		Path: root,
+		Path: displayPath,
 	}
-	rootInfo, err := os.Lstat(root)
-	if err != nil {
+	dirRoot, exists, unsafeLink, openErr := openRealSubroot(stateRoot, dirName)
+	stat.Exists = exists
+	if unsafeLink || openErr != nil || dirRoot == nil {
 		return stat
 	}
-	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
-		stat.Exists = true
-		return stat
-	}
-	stat.Exists = true
-	truncated, _ := readDirBatched(ctx, root, budget, func(entry os.DirEntry) bool {
-		childPath := filepath.Join(root, entry.Name())
-		childInfo, statErr := os.Lstat(childPath)
-		if statErr != nil || childInfo.Mode()&os.ModeSymlink != 0 {
+	defer func() { _ = dirRoot.Close() }()
+
+	truncated, _ := readRootDirBatched(ctx, dirRoot, budget, func(entry os.DirEntry) bool {
+		name := entry.Name()
+		if !isSinglePathSegment(name) {
+			return true
+		}
+		childInfo, statErr := dirRoot.Lstat(name)
+		if statErr != nil || isSymlinkOrReparse(childInfo) {
 			return true
 		}
 		if !childInfo.IsDir() {
@@ -804,20 +941,21 @@ func scanNamedContexts(ctx context.Context, key, root string, active activeTrack
 			}
 			return true
 		}
-		sub := scanTreeSafe(ctx, childPath, treeScanOptions{Budget: budget})
+		sub := scanChildTreeSafe(ctx, dirRoot, name, treeScanOptions{Budget: budget})
 		stat.Bytes += sub.Bytes
 		stat.EntryCount += sub.EntryCount
 		if sub.Truncated {
 			stat.Truncated = true
 		}
-		isActive := directoryHasActiveLock(childPath) || active.matchesPathOrName(childPath, entry.Name())
+		childPath := filepath.Join(displayPath, name)
+		isActive := directoryHasActiveLock(childPath) || active.matchesPathOrName(childPath, name)
 		if isActive {
 			stat.ActiveCount++
 		}
 		topK.add(ContextUsageItem{
-			ID:               entry.Name(),
+			ID:               name,
 			Category:         key,
-			Label:            shortContextLabel(entry.Name()),
+			Label:            shortContextLabel(name),
 			Bytes:            sub.Bytes,
 			ReclaimableBytes: 0,
 			Active:           isActive,
@@ -831,22 +969,27 @@ func scanNamedContexts(ctx context.Context, key, root string, active activeTrack
 	return stat
 }
 
-func scanComputerToolsCachesReclaimable(
+func scanComputerToolsCachesReclaimableRoot(
 	ctx context.Context,
-	toolsRoot string,
+	toolsRoot *os.Root,
+	toolsDisplayPath string,
 	active activeTracker,
 	now time.Time,
 	grace time.Duration,
 	budget *scanBudget,
 ) (reclaimable int64, activeCount int, truncated bool) {
-	catalogDir := filepath.Join(toolsRoot, "catalog")
-	if info, err := os.Lstat(catalogDir); err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
-		sub := scanTreeSafe(ctx, catalogDir, treeScanOptions{Budget: budget})
+	if toolsRoot == nil {
+		return 0, 0, false
+	}
+	catalogPath := filepath.Join(toolsDisplayPath, "catalog")
+	if catalogRoot, exists, unsafeLink, err := openRealSubroot(toolsRoot, "catalog"); err == nil && exists && !unsafeLink && catalogRoot != nil {
+		sub := scanRootTreeSafe(ctx, catalogRoot, treeScanOptions{Budget: budget})
+		_ = catalogRoot.Close()
 		if sub.Truncated {
 			truncated = true
 		}
 		if sub.Bytes > 0 {
-			if active.hasActiveOps || active.isToolDirActive(catalogDir) || directoryHasActiveLock(catalogDir) || isWithinGraceWindow(now, sub.ModTime, grace) {
+			if active.hasActiveOps || active.isToolDirActive(catalogPath) || directoryHasActiveLock(catalogPath) || isWithinGraceWindow(now, sub.ModTime, grace) {
 				activeCount++
 			} else {
 				reclaimable += sub.Bytes
@@ -854,19 +997,21 @@ func scanComputerToolsCachesReclaimable(
 		}
 	}
 
-	batchTrunc, _ := readDirBatched(ctx, toolsRoot, budget, func(entry os.DirEntry) bool {
-		if !strings.HasPrefix(entry.Name(), "browser-verify-") {
+	batchTrunc, _ := readRootDirBatched(ctx, toolsRoot, budget, func(entry os.DirEntry) bool {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "browser-verify-") || !isSinglePathSegment(name) {
 			return true
 		}
-		childPath := filepath.Join(toolsRoot, entry.Name())
-		info, statErr := os.Lstat(childPath)
-		if statErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		childRoot, exists, unsafeLink, err := openRealSubroot(toolsRoot, name)
+		if err != nil || !exists || unsafeLink || childRoot == nil {
 			return true
 		}
-		sub := scanTreeSafe(ctx, childPath, treeScanOptions{Budget: budget})
+		sub := scanRootTreeSafe(ctx, childRoot, treeScanOptions{Budget: budget})
+		_ = childRoot.Close()
 		if sub.Truncated {
 			truncated = true
 		}
+		childPath := filepath.Join(toolsDisplayPath, name)
 		if active.hasActiveOps || active.isToolDirActive(childPath) || directoryHasActiveLock(childPath) || isWithinGraceWindow(now, sub.ModTime, grace) {
 			activeCount++
 			return true

@@ -57,7 +57,10 @@ export interface CleanupExecutionReceipt {
   readonly skippedItems: number;
   readonly skippedActiveItems: number;
   readonly daemonOfflineSkipped: boolean;
+  readonly daemonOutdated: boolean;
   readonly daemonOutcomeUnknown: boolean;
+  readonly localOutcomeUnknown: boolean;
+  readonly trashOutcomeUnknown: boolean;
   readonly trashConflict: boolean;
   readonly refreshFailed: boolean;
   readonly items: readonly CleanupReceiptCategoryItem[];
@@ -66,12 +69,14 @@ export interface CleanupExecutionReceipt {
 
 export interface StorageCleanupPanelProps {
   readonly busy: boolean;
+  readonly desktopLoading?: boolean;
   readonly desktopSummary?: DesktopStorageSummary;
   readonly isDesktopAvailable: boolean;
   readonly onDismissReceipt: () => void;
   readonly onRunCleanup: (snapshot: FrozenCleanupConfirmation) => Promise<void>;
   readonly receipt: CleanupExecutionReceipt | null;
   readonly tenantId: string;
+  readonly tenantLoading?: boolean;
   readonly tenantSummary?: TeamHubTenantStorageSummary;
 }
 
@@ -113,12 +118,14 @@ function reclaimableForEntryKeys(
 
 export function StorageCleanupPanel({
   busy,
+  desktopLoading = false,
   desktopSummary,
   isDesktopAvailable,
   onDismissReceipt,
   onRunCleanup,
   receipt,
   tenantId,
+  tenantLoading = false,
   tenantSummary,
 }: StorageCleanupPanelProps) {
   const t = useT();
@@ -151,7 +158,7 @@ export function StorageCleanupPanel({
         return t(m.catRuntimeHomesTitle);
       case "operation_tmp_stale":
         return t(m.catOperationTmpTitle);
-      case "stale_worktrees_and_caches":
+      case "stale_tool_caches_v2":
         return t(m.catStaleCachesTitle);
       case "empty_library_trash":
         return t(m.catLibraryTrashTitle);
@@ -229,7 +236,7 @@ export function StorageCleanupPanel({
         activeCount: opTmpStats.activeCount,
       },
       {
-        id: "stale_worktrees_and_caches",
+        id: "stale_tool_caches_v2",
         title: t(m.catStaleCachesTitle),
         description: t(m.catStaleCachesDesc),
         bytes: staleCacheStats.bytes,
@@ -361,12 +368,19 @@ export function StorageCleanupPanel({
     (receipt.skippedItems > 0 ||
       receipt.skippedActiveItems > 0 ||
       receipt.daemonOfflineSkipped ||
+      receipt.daemonOutdated ||
       receipt.daemonOutcomeUnknown ||
+      receipt.localOutcomeUnknown ||
+      receipt.trashOutcomeUnknown ||
       receipt.trashConflict ||
       receipt.refreshFailed ||
       receipt.incomplete ||
       receipt.errors.length > 0),
   );
+
+  const sourcesStillLoading =
+    (isDesktopAvailable && desktopLoading && !desktopSummary) ||
+    (tenantLoading && !tenantSummary);
 
   return (
     <div
@@ -400,7 +414,10 @@ export function StorageCleanupPanel({
             allItemsFailed
               ? "bg-[var(--app-status-danger-surface)] text-[var(--app-status-danger-text)]"
               : receipt.trashConflict ||
+                  receipt.daemonOutdated ||
                   receipt.daemonOutcomeUnknown ||
+                  receipt.localOutcomeUnknown ||
+                  receipt.trashOutcomeUnknown ||
                   receipt.refreshFailed ||
                   receipt.errors.length > 0
                 ? "bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]"
@@ -467,12 +484,36 @@ export function StorageCleanupPanel({
                 {receipt.daemonOfflineSkipped ? (
                   <p className="text-xs">{t(m.receiptDaemonOfflineSkipped)}</p>
                 ) : null}
+                {receipt.daemonOutdated ? (
+                  <p
+                    className="text-xs font-medium"
+                    data-testid="storage-cleanup-receipt-daemon-outdated"
+                  >
+                    {t(m.receiptDaemonOutdated)}
+                  </p>
+                ) : null}
                 {receipt.daemonOutcomeUnknown ? (
                   <p
                     className="text-xs font-medium"
                     data-testid="storage-cleanup-receipt-unknown"
                   >
                     {t(m.receiptDaemonUnknown)}
+                  </p>
+                ) : null}
+                {receipt.localOutcomeUnknown ? (
+                  <p
+                    className="text-xs font-medium"
+                    data-testid="storage-cleanup-receipt-local-unknown"
+                  >
+                    {t(m.receiptLocalUnknown)}
+                  </p>
+                ) : null}
+                {receipt.trashOutcomeUnknown ? (
+                  <p
+                    className="text-xs font-medium"
+                    data-testid="storage-cleanup-receipt-trash-unknown"
+                  >
+                    {t(m.receiptTrashUnknown)}
                   </p>
                 ) : null}
                 {receipt.trashConflict ? (
@@ -550,10 +591,19 @@ export function StorageCleanupPanel({
           <h3 className="text-[14px] font-semibold text-foreground">
             {t(m.cleanupTitle)}
           </h3>
-          <p className="mt-0.5 text-xs text-muted-foreground">
+          <p
+            className="mt-0.5 text-xs text-muted-foreground"
+            data-testid={
+              selectableOptions.length === 0 && sourcesStillLoading
+                ? "storage-cleanup-loading-subtitle"
+                : undefined
+            }
+          >
             {selectableOptions.length > 0
               ? t(m.cleanupSubtitle)
-              : t(m.cleanupNothingReclaimable)}
+              : sourcesStillLoading
+                ? t(m.cleanupLoadingSubtitle)
+                : t(m.cleanupNothingReclaimable)}
           </p>
         </div>
 

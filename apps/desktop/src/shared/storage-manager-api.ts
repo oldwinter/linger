@@ -9,7 +9,7 @@ export const STORAGE_CLEANUP_CATEGORIES = [
   "old_logs_and_updates",
   "runtime_homes_idle",
   "operation_tmp_stale",
-  "stale_worktrees_and_caches",
+  "stale_tool_caches_v2",
 ] as const;
 
 export type StorageCleanupCategory =
@@ -95,6 +95,8 @@ export interface DesktopStorageBuckets {
 
 export interface DesktopStorageSummary {
   readonly scannedAtMs: number;
+  readonly instanceId: string;
+  readonly scanGeneration: number;
   readonly cached: boolean;
   readonly truncated: boolean;
   readonly disk: DesktopStorageDiskSpace;
@@ -140,6 +142,7 @@ export interface DesktopStorageCleanupResult {
   readonly items: readonly DesktopStorageCleanupItemReceipt[];
   readonly daemonOfflineSkippedCategories: readonly StorageCleanupCategory[];
   readonly daemonOutcomeUnknownCategories: readonly StorageCleanupCategory[];
+  readonly daemonOutdatedCategories: readonly StorageCleanupCategory[];
   readonly summary: DesktopStorageSummary;
 }
 

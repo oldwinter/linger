@@ -7,16 +7,18 @@ import "errors"
 type CleanupCategory string
 
 // Allowlisted Local Daemon storage cleanup categories.
+// Note: legacy "stale_worktrees_and_caches" is intentionally retired and
+// rejected so older daemons can never be invoked on the legacy worktrees path.
 const (
-	CategoryRuntimeHomesIdle        CleanupCategory = "runtime_homes_idle"
-	CategoryOperationTmpStale       CleanupCategory = "operation_tmp_stale"
-	CategoryStaleWorktreesAndCaches CleanupCategory = "stale_worktrees_and_caches"
+	CategoryRuntimeHomesIdle  CleanupCategory = "runtime_homes_idle"
+	CategoryOperationTmpStale CleanupCategory = "operation_tmp_stale"
+	CategoryStaleToolCachesV2 CleanupCategory = "stale_tool_caches_v2"
 )
 
 // IsValidCleanupCategory reports whether value is an allowlisted cleanup category.
 func IsValidCleanupCategory(value CleanupCategory) bool {
 	switch value {
-	case CategoryRuntimeHomesIdle, CategoryOperationTmpStale, CategoryStaleWorktreesAndCaches:
+	case CategoryRuntimeHomesIdle, CategoryOperationTmpStale, CategoryStaleToolCachesV2:
 		return true
 	default:
 		return false

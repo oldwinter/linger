@@ -53,5 +53,11 @@ func newDaemonStorageManager(
 			}
 			return toolManager.ActiveTransientDirsSnapshot()
 		},
+		ClaimToolDirForCleanup: func(dir string) (func(), bool) {
+			if toolManager == nil {
+				return func() {}, true
+			}
+			return toolManager.TryClaimTransientDirForCleanup(dir)
+		},
 	})
 }

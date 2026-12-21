@@ -2,6 +2,7 @@ package localtools
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -423,17 +424,31 @@ func (m *Manager) verifyUserChrome(ctx context.Context, connection *browserConne
 			Retryable: false,
 		}
 	}
-	directory, err := os.MkdirTemp(filepath.Join(m.options.StateDirectory, "computer-tools"), "browser-verify-")
-	if err != nil {
+	toolsDir := filepath.Join(m.options.StateDirectory, "computer-tools")
+	if err := privatefs.EnsureDir(toolsDir); err != nil {
 		return err
 	}
+	directory := filepath.Join(toolsDir, "browser-verify-"+rand.Text())
 	releaseDir := m.acquireTransientDir(directory)
-	defer func() {
-		_ = os.RemoveAll(directory)
+	if err := privatefs.EnsureDir(directory); err != nil {
 		releaseDir()
+		return err
+	}
+	var closeErr error
+	defer func() {
+		// Retain the directory lease if child transport close failed so Storage
+		// Manager never deletes a directory with an unconfirmed child process.
+		if closeErr == nil {
+			_ = os.RemoveAll(directory)
+			releaseDir()
+		}
 	}()
 	op := &operation{manager: m, directory: directory, spec: provider.OperationSpec{WorkingDirectory: directory}}
-	defer op.releaseSocketsDir()
+	defer func() {
+		if closeErr == nil {
+			op.releaseSocketsDir()
+		}
+	}()
 	verifyCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	client, err := op.startUserChromeBrowser(verifyCtx, connection)
@@ -450,7 +465,8 @@ func (m *Manager) verifyUserChrome(ctx context.Context, connection *browserConne
 				err = &BrowserCommandError{"BROWSER_TOKEN_REJECTED", "the Linger Chrome extension rejected the connection; reconnect Chrome and try again", false}
 			}
 		}
-		err = errors.Join(err, client.close())
+		closeErr = client.close()
+		err = errors.Join(err, closeErr)
 	}
 	if err != nil {
 		return classifyUserChromeError(err, connection.effectiveExtensionKind())

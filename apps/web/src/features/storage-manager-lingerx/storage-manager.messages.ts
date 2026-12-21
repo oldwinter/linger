@@ -28,10 +28,20 @@ export const storageManagerMessages = defineMessages("storageManager", {
   partialScanNotice:
     "Some folders reached the scan limit, so totals may be slightly undercounted.",
 
-  // Per-source error banners (P2-3)
+  // Per-source error banners (P2-2 & P2-3: shown even when stale cache exists)
   tenantSourceErrorTitle: "Could not load Library storage totals",
+  tenantRefreshErrorTitle:
+    "Could not refresh Library totals — showing last loaded data",
   desktopSourceErrorTitle: "Could not scan local folders on this computer",
+  desktopRefreshErrorTitle:
+    "Could not refresh local folder scan — showing last scanned data",
   sourceRetry: "Retry",
+
+  // Pure Web standalone database reference note (P1-6: never added to logical total)
+  standaloneDatabaseSimple:
+    "Total app data store: {size} (already includes active files above; shown for reference)",
+  standaloneDatabaseExpert:
+    "Total database size: {size} (already includes active files above; not added twice)",
 
   // Logical Library & Trash summary strip (P1-5: separated cleanly from physical disk total)
   logicalStripTitle: "Library & Trash (Logical)",
@@ -65,6 +75,7 @@ export const storageManagerMessages = defineMessages("storageManager", {
   cleanupTitle: "One-click safe cleanup",
   cleanupSubtitle:
     "Select temporary caches or Library Trash to free space safely. Active helper runs, locally opened editable copies, and your documents are never removed.",
+  cleanupLoadingSubtitle: "Scanning temporary caches and Library Trash…",
   cleanupNothingReclaimable:
     "Everything looks tidy — no temporary caches or trashed files need cleaning right now.",
   cleanupSelectedSummary: "Selected: ~{size}",
@@ -126,8 +137,14 @@ export const storageManagerMessages = defineMessages("storageManager", {
   receiptSkippedOrdinary: "{count} additional items were skipped.",
   receiptDaemonOfflineSkipped:
     "Helper cache cleanup was skipped because the local helper service is offline.",
+  receiptDaemonOutdated:
+    "Temporary tool cache cleanup was skipped because the background service needs a restart to finish updating.",
   receiptDaemonUnknown:
     "The local helper service timed out or disconnected mid-cleanup. Refresh to verify actual freed space.",
+  receiptLocalUnknown:
+    "Cleanup was submitted, but the local app connection timed out or dropped before returning a result. Click Refresh to verify actual freed space.",
+  receiptTrashUnknown:
+    "Empty Library Trash was submitted, but the connection timed out or dropped before a reply arrived. Click Refresh to verify whether Trash was cleared.",
   receiptTrashConflict:
     "Library Trash changed just before cleanup. Latest totals have been refreshed — review and confirm again if you still want to empty Trash.",
   receiptRefreshFailed:

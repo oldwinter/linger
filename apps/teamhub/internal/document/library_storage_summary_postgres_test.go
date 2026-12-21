@@ -303,7 +303,32 @@ func TestGetStorageSummarySingleTenantLocalDatabaseSizePostgres(t *testing.T) {
 		t.Fatalf("expected positive DatabaseSizeBytes for exclusive single-tenant local DB, got %v", singleSummary.DatabaseSizeBytes)
 	}
 
-	// Adding a second Tenant immediately suppresses whole-DB size reporting.
+	// P1-5: Adding a suspended, completely empty second enterprise organization
+	// (zero actors, zero documents, zero rooms) MUST suppress whole-DB size.
+	orgSuspendedID := "org_susp_" + suffix
+	tenantSuspended := "ten_susp_" + suffix
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO enterprise_organizations(id,tenant_id,slug,display_name,status)
+		VALUES ($1,$2,$3,'Suspended Org','suspended')
+	`, orgSuspendedID, tenantSuspended, "susp-"+suffix); err != nil {
+		t.Fatalf("insert suspended enterprise_organization: %v", err)
+	}
+	withSuspendedOrgSummary, err := svc.GetStorageSummary(ctx, StorageSummaryInput{
+		AccountID:           accA,
+		TenantID:            tenantA,
+		IncludeDatabaseSize: true,
+	})
+	if err != nil {
+		t.Fatalf("GetStorageSummary(with suspended second org): %v", err)
+	}
+	if withSuspendedOrgSummary.DatabaseSizeBytes != nil {
+		t.Fatalf("expected nil DatabaseSizeBytes when suspended empty second org exists, got %d", *withSuspendedOrgSummary.DatabaseSizeBytes)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM enterprise_organizations WHERE id=$1`, orgSuspendedID); err != nil {
+		t.Fatalf("delete suspended enterprise_organization: %v", err)
+	}
+
+	// Adding a second Tenant actor also suppresses whole-DB size reporting.
 	if _, err := pool.Exec(ctx, `INSERT INTO actors(id,tenant_id,kind,display_name,account_id,handle) VALUES ($1,$2,'human','Second',$3,NULL)`, actorB, tenantB, accB); err != nil {
 		t.Fatalf("insert actorB: %v", err)
 	}

@@ -82,7 +82,7 @@ func TestSummarySymlinkSafeAndDoesNotEscapeRoot(t *testing.T) {
 
 	// Running cleanup must remove real cache file and leave outside target completely untouched.
 	res, err := svc.Cleanup(context.Background(), CleanupRequest{
-		Categories: []CleanupCategory{CategoryStaleWorktreesAndCaches},
+		Categories: []CleanupCategory{CategoryStaleToolCachesV2},
 	})
 	if err != nil {
 		t.Fatalf("Cleanup: %v", err)
@@ -92,6 +92,82 @@ func TestSummarySymlinkSafeAndDoesNotEscapeRoot(t *testing.T) {
 	}
 	if _, err := os.Stat(outsideSecret); err != nil {
 		t.Fatalf("outside symlink target was harmed: %v", err)
+	}
+}
+
+// TestAncestorComputerToolsSymlinkRefusedForScanAndCleanup proves P0-2:
+// when <StateDirectory>/computer-tools itself is a symlink to an external
+// directory (or an internal relative symlink to another managed dir), both
+// Summary and Cleanup refuse traversal via os.Root and leave all targets intact.
+func TestAncestorComputerToolsSymlinkRefusedForScanAndCleanup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privilege on Windows")
+	}
+	stateDir := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideCatalogSecret := filepath.Join(outsideDir, "catalog", "secret.bin")
+	outsideVerifySecret := filepath.Join(outsideDir, "browser-verify-old", "probe.bin")
+	outsideProfileSecret := filepath.Join(outsideDir, "browser-profiles", "profile.dat")
+	writeStaleBytes(t, outsideCatalogSecret, 8_000, 30*time.Minute)
+	writeStaleBytes(t, outsideVerifySecret, 4_000, 30*time.Minute)
+	writeStaleBytes(t, outsideProfileSecret, 2_000, 30*time.Minute)
+	old := time.Now().Add(-30 * time.Minute)
+	_ = os.Chtimes(filepath.Join(outsideDir, "catalog"), old, old)
+	_ = os.Chtimes(filepath.Join(outsideDir, "browser-verify-old"), old, old)
+
+	if err := os.Symlink(outsideDir, filepath.Join(stateDir, "computer-tools")); err != nil {
+		t.Fatalf("symlink computer-tools: %v", err)
+	}
+
+	svc := NewService(Dependencies{StateDirectory: stateDir})
+	summary, err := svc.Summary(context.Background(), true)
+	if err != nil {
+		t.Fatalf("Summary: %v", err)
+	}
+	if summary.TotalBytes != 0 || summary.ReclaimableBytes != 0 {
+		t.Fatalf("symlinked computer-tools leaked bytes: total=%d reclaimable=%d", summary.TotalBytes, summary.ReclaimableBytes)
+	}
+
+	res, err := svc.Cleanup(context.Background(), CleanupRequest{
+		Categories: []CleanupCategory{CategoryStaleToolCachesV2},
+	})
+	if err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	if res.FreedBytes != 0 || res.CleanedItems != 0 {
+		t.Fatalf("expected 0 freed/cleaned on symlinked computer-tools, got %+v", res)
+	}
+	if len(res.Results) != 1 || res.Results[0].Status != CleanupStatusFailed {
+		t.Fatalf("expected failed refusal status on symlinked computer-tools, got %+v", res.Results)
+	}
+	for _, secret := range []string{outsideCatalogSecret, outsideVerifySecret, outsideProfileSecret} {
+		if _, statErr := os.Stat(secret); statErr != nil {
+			t.Fatalf("external target %s was harmed: %v", secret, statErr)
+		}
+	}
+
+	// Also verify an internal relative symlink (computer-tools/catalog -> ../worktrees) is refused.
+	stateDir2 := t.TempDir()
+	worktreeFile := filepath.Join(stateDir2, "worktrees", "wt1", "user-code.go")
+	writeStaleBytes(t, worktreeFile, 3_000, 30*time.Minute)
+	if err := os.MkdirAll(filepath.Join(stateDir2, "computer-tools"), 0o700); err != nil {
+		t.Fatalf("mkdir computer-tools: %v", err)
+	}
+	if err := os.Symlink(filepath.Join("..", "worktrees"), filepath.Join(stateDir2, "computer-tools", "catalog")); err != nil {
+		t.Fatalf("symlink relative catalog: %v", err)
+	}
+	svc2 := NewService(Dependencies{StateDirectory: stateDir2})
+	res2, err := svc2.Cleanup(context.Background(), CleanupRequest{
+		Categories: []CleanupCategory{CategoryStaleToolCachesV2},
+	})
+	if err != nil {
+		t.Fatalf("Cleanup internal symlink: %v", err)
+	}
+	if res2.FreedBytes != 0 || len(res2.Results) != 1 || res2.Results[0].Status != CleanupStatusFailed {
+		t.Fatalf("expected refused cleanup on relative internal symlink, got %+v", res2)
+	}
+	if _, statErr := os.Stat(worktreeFile); statErr != nil {
+		t.Fatalf("internal symlink target worktree file was harmed: %v", statErr)
 	}
 }
 
@@ -161,7 +237,7 @@ func TestCleanupProtectsActiveRuntimeLockAndExcludesWorktrees(t *testing.T) {
 		Categories: []CleanupCategory{
 			CategoryRuntimeHomesIdle,
 			CategoryOperationTmpStale,
-			CategoryStaleWorktreesAndCaches,
+			CategoryStaleToolCachesV2,
 		},
 	})
 	if err != nil {
@@ -198,14 +274,32 @@ func TestCleanupProtectsActiveRuntimeLockAndExcludesWorktrees(t *testing.T) {
 	}
 }
 
-// TestRemoveEmptyTreeAtomicNeverDeletesConcurrentFile proves P0-3:
-// atomic rmdir-only removal never deletes a regular file created concurrently
-// inside a directory that was empty moments before.
+// TestRemoveEmptyTreeAtomicNeverDeletesConcurrentFile proves P0-3 & P1-1:
+// OS-level rmdir-only removal confined to *os.Root never deletes a regular
+// file created concurrently inside a directory OR a regular file swapped into
+// place of the target directory.
 func TestRemoveEmptyTreeAtomicNeverDeletesConcurrentFile(t *testing.T) {
 	base := t.TempDir()
+	baseRoot, err := os.OpenRoot(base)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer func() { _ = baseRoot.Close() }()
+
+	// Direct rmdirInRoot against a regular file must fail with ENOTDIR and keep the file intact.
+	regularName := "not-a-dir.txt"
+	writeBytes(t, filepath.Join(base, regularName), 128)
+	if rmErr := rmdirInRoot(baseRoot, regularName); rmErr == nil {
+		t.Fatalf("rmdirInRoot succeeded on regular file; must refuse with ENOTDIR")
+	}
+	if _, statErr := os.Stat(filepath.Join(base, regularName)); statErr != nil {
+		t.Fatalf("regular file was deleted by rmdirInRoot: %v", statErr)
+	}
+
 	const iterations = 40
 	for i := range iterations {
-		dir := filepath.Join(base, fmt.Sprintf("cand_%02d", i))
+		dirName := fmt.Sprintf("cand_%02d", i)
+		dir := filepath.Join(base, dirName)
 		nested := filepath.Join(dir, "sub")
 		if err := os.MkdirAll(nested, 0o700); err != nil {
 			t.Fatalf("mkdir: %v", err)
@@ -224,7 +318,7 @@ func TestRemoveEmptyTreeAtomicNeverDeletesConcurrentFile(t *testing.T) {
 		var skippedNonEmpty bool
 		go func() {
 			defer wg.Done()
-			removed, skippedNonEmpty, _ = removeEmptyTreeAtomic(dir, defaultMaxScanDepth)
+			removed, skippedNonEmpty, _ = removeEmptyTreeAtomic(baseRoot, dirName, defaultMaxScanDepth)
 		}()
 		wg.Wait()
 
@@ -244,11 +338,12 @@ func TestRemoveEmptyTreeAtomicNeverDeletesConcurrentFile(t *testing.T) {
 	}
 
 	// Verify a genuinely empty tree IS cleanly removed.
-	emptyDir := filepath.Join(base, "genuinely-empty")
+	emptyName := "genuinely-empty"
+	emptyDir := filepath.Join(base, emptyName)
 	if err := os.MkdirAll(filepath.Join(emptyDir, "a", "b"), 0o700); err != nil {
 		t.Fatalf("mkdir emptyDir: %v", err)
 	}
-	removed, skipped, err := removeEmptyTreeAtomic(emptyDir, defaultMaxScanDepth)
+	removed, skipped, err := removeEmptyTreeAtomic(baseRoot, emptyName, defaultMaxScanDepth)
 	if err != nil || !removed || skipped {
 		t.Fatalf("genuinely empty tree removed=%v skipped=%v err=%v want true, false, nil", removed, skipped, err)
 	}
@@ -294,7 +389,7 @@ func TestCleanupProtectsActivePrewarmAndBrowserVerifyDirs(t *testing.T) {
 	}
 
 	res, err := svc.Cleanup(context.Background(), CleanupRequest{
-		Categories: []CleanupCategory{CategoryStaleWorktreesAndCaches},
+		Categories: []CleanupCategory{CategoryStaleToolCachesV2},
 	})
 	if err != nil {
 		t.Fatalf("Cleanup: %v", err)
@@ -320,6 +415,70 @@ func TestCleanupProtectsActivePrewarmAndBrowserVerifyDirs(t *testing.T) {
 	}
 	if _, err := os.Stat(staleVerifyDir); !os.IsNotExist(err) {
 		t.Fatalf("expected staleVerifyDir removed, stat err=%v", err)
+	}
+}
+
+// TestCleanupRefusesStaleToolCachesWhenScanTruncatedOrClaimDenied proves P1-1:
+// truncated scans never proceed to delete tool cache directories, and denied
+// mutual-exclusion claims protect active dirs from cleanup.
+func TestCleanupRefusesStaleToolCachesWhenScanTruncatedOrClaimDenied(t *testing.T) {
+	stateDir := t.TempDir()
+	catalogDir := filepath.Join(stateDir, "computer-tools", "catalog")
+	for i := range 6 {
+		writeStaleBytes(t, filepath.Join(catalogDir, fmt.Sprintf("f%d.bin", i)), 1_000, 30*time.Minute)
+	}
+	old := time.Now().Add(-30 * time.Minute)
+	_ = os.Chtimes(catalogDir, old, old)
+
+	// 1. Truncated scan (budget smaller than 6 files) MUST refuse cleanup.
+	svcTrunc := NewService(Dependencies{
+		StateDirectory:       stateDir,
+		MaxScanEntries:       3,
+		TransientGraceWindow: 10 * time.Minute,
+	})
+	resTrunc, err := svcTrunc.Cleanup(context.Background(), CleanupRequest{
+		Categories: []CleanupCategory{CategoryStaleToolCachesV2},
+	})
+	if err != nil {
+		t.Fatalf("Cleanup truncated: %v", err)
+	}
+	if resTrunc.FreedBytes != 0 || resTrunc.CleanedItems != 0 {
+		t.Fatalf("truncated scan must not delete files: %+v", resTrunc)
+	}
+	if !resTrunc.Incomplete {
+		t.Fatalf("expected Incomplete=true on truncated scan cleanup")
+	}
+	if len(resTrunc.Results) != 1 || resTrunc.Results[0].Status != CleanupStatusFailed {
+		t.Fatalf("expected failed status when scan truncated, got %+v", resTrunc.Results)
+	}
+	if _, statErr := os.Stat(filepath.Join(catalogDir, "f0.bin")); statErr != nil {
+		t.Fatalf("catalog file was deleted despite truncated scan: %v", statErr)
+	}
+
+	// 2. Denied ClaimToolDirForCleanup MUST skip as active and leave files intact.
+	var claimCalls atomic.Int32
+	svcClaim := NewService(Dependencies{
+		StateDirectory:       stateDir,
+		TransientGraceWindow: 10 * time.Minute,
+		ClaimToolDirForCleanup: func(dir string) (func(), bool) {
+			claimCalls.Add(1)
+			return nil, false
+		},
+	})
+	resClaim, err := svcClaim.Cleanup(context.Background(), CleanupRequest{
+		Categories: []CleanupCategory{CategoryStaleToolCachesV2},
+	})
+	if err != nil {
+		t.Fatalf("Cleanup claim denied: %v", err)
+	}
+	if claimCalls.Load() == 0 {
+		t.Fatalf("expected ClaimToolDirForCleanup to be invoked")
+	}
+	if resClaim.FreedBytes != 0 || resClaim.SkippedActiveItems != 1 {
+		t.Fatalf("expected claim-denied skip, got %+v", resClaim)
+	}
+	if _, statErr := os.Stat(filepath.Join(catalogDir, "f0.bin")); statErr != nil {
+		t.Fatalf("catalog file was deleted despite denied claim: %v", statErr)
 	}
 }
 
@@ -532,6 +691,7 @@ func TestHTTPHandlerValidationAndRoutes(t *testing.T) {
 		{name: "summary wrong method", method: http.MethodPost, path: "/v1/storage/summary", body: "", status: http.StatusMethodNotAllowed},
 		{name: "cleanup wrong method", method: http.MethodGet, path: "/v1/storage/cleanup", body: "", status: http.StatusMethodNotAllowed},
 		{name: "cleanup invalid category", method: http.MethodPost, path: "/v1/storage/cleanup", body: `{"categories":["../etc/passwd"]}`, status: http.StatusBadRequest},
+		{name: "cleanup retired legacy category rejected", method: http.MethodPost, path: "/v1/storage/cleanup", body: `{"categories":["stale_worktrees_and_caches"]}`, status: http.StatusBadRequest},
 		{name: "cleanup arbitrary path field", method: http.MethodPost, path: "/v1/storage/cleanup", body: `{"categories":["operation_tmp_stale"],"path":"/tmp"}`, status: http.StatusBadRequest},
 		{name: "cleanup empty categories", method: http.MethodPost, path: "/v1/storage/cleanup", body: `{"categories":[]}`, status: http.StatusBadRequest},
 		{name: "cleanup null categories", method: http.MethodPost, path: "/v1/storage/cleanup", body: `{"categories":null}`, status: http.StatusBadRequest},
@@ -546,9 +706,9 @@ func TestHTTPHandlerValidationAndRoutes(t *testing.T) {
 		})
 	}
 
-	// Valid POST /v1/storage/cleanup
+	// Valid POST /v1/storage/cleanup using v2 category enum.
 	cleanRec := httptest.NewRecorder()
-	handler.ServeHTTP(cleanRec, httptest.NewRequest(http.MethodPost, "/v1/storage/cleanup", strings.NewReader(`{"categories":["stale_worktrees_and_caches"]}`)))
+	handler.ServeHTTP(cleanRec, httptest.NewRequest(http.MethodPost, "/v1/storage/cleanup", strings.NewReader(`{"categories":["stale_tool_caches_v2"]}`)))
 	if cleanRec.Code != http.StatusOK {
 		t.Fatalf("POST /v1/storage/cleanup status=%d body=%s", cleanRec.Code, cleanRec.Body.String())
 	}
@@ -558,5 +718,45 @@ func TestHTTPHandlerValidationAndRoutes(t *testing.T) {
 	}
 	if cleanRes.BeforeBytes != 4_096 || cleanRes.AfterBytes != 0 || cleanRes.FreedBytes != 4_096 {
 		t.Fatalf("unexpected cleanup result: %+v", cleanRes)
+	}
+}
+
+// TestCleanupOperationTmpFailureReportedAsFailed proves P1-3:
+// when operation-tmp removal fails (e.g. non-writable parent), Service.Cleanup
+// reports CleanupStatusFailed and surfaces the error instead of marking skipped.
+func TestCleanupOperationTmpFailureReportedAsFailed(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX non-root directory permission enforcement required")
+	}
+	stateDir := t.TempDir()
+	opTmpRoot := filepath.Join(stateDir, "operation-tmp")
+	staleDir := filepath.Join(opTmpRoot, workspace.TaskTempDirPrefix+"stuck")
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := workspace.LockTaskTempDir(staleDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace.ReleaseTaskTempLock(lock)
+	writeBytes(t, filepath.Join(staleDir, "payload.bin"), 4_096)
+
+	if err := os.Chmod(opTmpRoot, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(opTmpRoot, 0o700) })
+
+	svc := NewService(Dependencies{StateDirectory: stateDir})
+	res, err := svc.Cleanup(context.Background(), CleanupRequest{
+		Categories: []CleanupCategory{CategoryOperationTmpStale},
+	})
+	if err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	if res.FreedBytes != 0 || res.CleanedItems != 0 {
+		t.Fatalf("expected 0 freed/cleaned on failure, got %+v", res)
+	}
+	if len(res.Results) != 1 || res.Results[0].Status != CleanupStatusFailed || len(res.Results[0].Errors) == 0 {
+		t.Fatalf("expected CleanupStatusFailed with error details, got %+v", res.Results)
 	}
 }
