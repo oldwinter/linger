@@ -16,31 +16,67 @@ import {
   formatStorageBytes,
   type DesktopStorageSummary,
   type StorageCleanupCategory,
+  type StorageCleanupItemStatus,
 } from "./storage-manager-client";
 import { storageManagerMessages as m } from "./storage-manager.messages";
 
-export type CleanupOptionId = StorageCleanupCategory | "empty_library_trash";
+export type CleanupOptionId =
+  | Exclude<StorageCleanupCategory, "preview_caches">
+  | "empty_library_trash";
+
+export interface FrozenCleanupConfirmation {
+  readonly tenantId: string;
+  readonly items: readonly {
+    readonly id: CleanupOptionId;
+    readonly title: string;
+    readonly bytes: number;
+  }[];
+  readonly estimatedBytes: number;
+  readonly includesTrash: boolean;
+  readonly trashSnapshotToken?: string;
+  readonly trashCount: number;
+  readonly trashReclaimableBytes: number;
+}
+
+export interface CleanupReceiptCategoryItem {
+  readonly id: CleanupOptionId | StorageCleanupCategory;
+  readonly status: StorageCleanupItemStatus;
+  readonly freedBytes: number;
+  readonly cleanedItems: number;
+  readonly skippedItems: number;
+  readonly skippedActiveItems: number;
+  readonly error?: string;
+}
 
 export interface CleanupExecutionReceipt {
   readonly beforeBytes: number;
   readonly afterBytes: number;
   readonly freedBytes: number;
+  readonly incomplete: boolean;
   readonly cleanedItems: number;
+  readonly skippedItems: number;
   readonly skippedActiveItems: number;
   readonly daemonOfflineSkipped: boolean;
+  readonly daemonOutdated: boolean;
+  readonly daemonOutcomeUnknown: boolean;
+  readonly localOutcomeUnknown: boolean;
+  readonly trashOutcomeUnknown: boolean;
   readonly trashConflict: boolean;
+  readonly refreshFailed: boolean;
+  readonly items: readonly CleanupReceiptCategoryItem[];
   readonly errors: readonly string[];
 }
 
 export interface StorageCleanupPanelProps {
   readonly busy: boolean;
+  readonly desktopLoading?: boolean;
   readonly desktopSummary?: DesktopStorageSummary;
   readonly isDesktopAvailable: boolean;
   readonly onDismissReceipt: () => void;
-  readonly onRunCleanup: (
-    selected: readonly CleanupOptionId[],
-  ) => Promise<void>;
+  readonly onRunCleanup: (snapshot: FrozenCleanupConfirmation) => Promise<void>;
   readonly receipt: CleanupExecutionReceipt | null;
+  readonly tenantId: string;
+  readonly tenantLoading?: boolean;
   readonly tenantSummary?: TeamHubTenantStorageSummary;
 }
 
@@ -82,26 +118,71 @@ function reclaimableForEntryKeys(
 
 export function StorageCleanupPanel({
   busy,
+  desktopLoading = false,
   desktopSummary,
   isDesktopAvailable,
   onDismissReceipt,
   onRunCleanup,
   receipt,
+  tenantId,
+  tenantLoading = false,
   tenantSummary,
 }: StorageCleanupPanelProps) {
   const t = useT();
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<CleanupOptionId>>(
     () => new Set<CleanupOptionId>(),
   );
-  const [confirmOpen, setConfirmOpen] = useState(false);
+  // P0-2: Freeze full confirmation snapshot at dialog open time (including
+  // tenantId & trashSnapshotToken) so background refreshes cannot silently
+  // swap what gets purged.
+  const [confirmSnapshot, setConfirmSnapshot] =
+    useState<FrozenCleanupConfirmation | null>(null);
+  const [trackedTenantId, setTrackedTenantId] = useState(tenantId);
+
+  if (trackedTenantId !== tenantId) {
+    setTrackedTenantId(tenantId);
+    setSelectedIds(new Set());
+    setConfirmSnapshot(null);
+  }
 
   const daemonOnline =
     isDesktopAvailable && desktopSummary?.daemonStatus === "online";
 
+  function categoryTitle(id: CleanupOptionId | StorageCleanupCategory): string {
+    switch (id) {
+      case "preview_caches":
+        return t(m.catPreviewCachesTitle);
+      case "old_logs_and_updates":
+        return t(m.catLogsUpdatesTitle);
+      case "runtime_homes_idle":
+        return t(m.catRuntimeHomesTitle);
+      case "operation_tmp_stale":
+        return t(m.catOperationTmpTitle);
+      case "stale_tool_caches_v2":
+        return t(m.catStaleCachesTitle);
+      case "empty_library_trash":
+        return t(m.catLibraryTrashTitle);
+    }
+  }
+
+  function statusLabel(status: StorageCleanupItemStatus): string {
+    switch (status) {
+      case "succeeded":
+        return t(m.receiptStatusSucceeded);
+      case "partial":
+        return t(m.receiptStatusPartial);
+      case "skipped":
+        return t(m.receiptStatusSkipped);
+      case "failed":
+        return t(m.receiptStatusFailed);
+      case "outcome_unknown":
+        return t(m.receiptStatusUnknown);
+    }
+  }
+
+  // P0-1: artifact-files/ and artifact-folders/ (preview_caches) are strictly
+  // excluded from One-Click Safe Cleanup so locally edited copies are never lost.
   const options: readonly CleanupOptionRow[] = useMemo(() => {
-    const previewStats = reclaimableForEntryKeys(desktopSummary, [
-      "preview_caches",
-    ]);
     const logsStats = reclaimableForEntryKeys(desktopSummary, [
       "logs_and_updates",
     ]);
@@ -112,7 +193,6 @@ export function StorageCleanupPanel({
       "operation_tmp",
     ]);
     const staleCacheStats = reclaimableForEntryKeys(desktopSummary, [
-      "worktrees",
       "computer_tools",
     ]);
 
@@ -120,19 +200,6 @@ export function StorageCleanupPanel({
     const trashBytes = tenantSummary?.trash_reclaimable_bytes ?? 0;
 
     return [
-      {
-        id: "preview_caches",
-        title: t(m.catPreviewCachesTitle),
-        description: t(m.catPreviewCachesDesc),
-        bytes: previewStats.bytes,
-        available: isDesktopAvailable,
-        unavailableReason: isDesktopAvailable ? undefined : "web",
-        activeCount: previewStats.activeCount,
-        metaText:
-          previewStats.entryCount > 0
-            ? t(m.cleanupItemCount, { count: previewStats.entryCount })
-            : undefined,
-      },
       {
         id: "old_logs_and_updates",
         title: t(m.catLogsUpdatesTitle),
@@ -169,7 +236,7 @@ export function StorageCleanupPanel({
         activeCount: opTmpStats.activeCount,
       },
       {
-        id: "stale_worktrees_and_caches",
+        id: "stale_tool_caches_v2",
         title: t(m.catStaleCachesTitle),
         description: t(m.catStaleCachesDesc),
         bytes: staleCacheStats.bytes,
@@ -186,7 +253,10 @@ export function StorageCleanupPanel({
         title: t(m.catLibraryTrashTitle),
         description: t(m.catLibraryTrashDesc),
         bytes: trashBytes,
-        available: Boolean(tenantSummary) && trashCount > 0,
+        available:
+          Boolean(tenantSummary) &&
+          trashCount > 0 &&
+          Boolean(tenantSummary?.trash_snapshot_token),
         activeCount: 0,
         metaText:
           trashCount > 0
@@ -209,7 +279,6 @@ export function StorageCleanupPanel({
     [options, tenantSummary?.trash_documents_count],
   );
 
-  // Keep only currently selectable items checked.
   const activeSelected = useMemo(() => {
     const allowed = new Set(selectableOptions.map((o) => o.id));
     const next: CleanupOptionRow[] = [];
@@ -224,9 +293,6 @@ export function StorageCleanupPanel({
   const estimatedSelectedBytes = activeSelected.reduce(
     (sum, item) => sum + item.bytes,
     0,
-  );
-  const includesTrash = activeSelected.some(
-    (item) => item.id === "empty_library_trash",
   );
 
   function toggleItem(id: CleanupOptionId) {
@@ -249,21 +315,72 @@ export function StorageCleanupPanel({
     setSelectedIds(new Set());
   }
 
+  function openConfirmDialog() {
+    if (activeSelected.length === 0) return;
+    const includesTrash = activeSelected.some(
+      (item) => item.id === "empty_library_trash",
+    );
+    setConfirmSnapshot({
+      tenantId,
+      items: activeSelected.map((item) => ({
+        id: item.id,
+        title: item.title,
+        bytes: item.bytes,
+      })),
+      estimatedBytes: estimatedSelectedBytes,
+      includesTrash,
+      trashSnapshotToken: includesTrash
+        ? tenantSummary?.trash_snapshot_token
+        : undefined,
+      trashCount: tenantSummary?.trash_documents_count ?? 0,
+      trashReclaimableBytes: tenantSummary?.trash_reclaimable_bytes ?? 0,
+    });
+  }
+
+  // Detect live drift while the confirmation dialog is open (P0-2).
+  const confirmDrifted = Boolean(
+    confirmSnapshot &&
+    (confirmSnapshot.tenantId !== tenantId ||
+      (confirmSnapshot.includesTrash &&
+        Boolean(confirmSnapshot.trashSnapshotToken) &&
+        tenantSummary?.trash_snapshot_token !==
+          confirmSnapshot.trashSnapshotToken)),
+  );
+
   async function handleConfirmRun() {
-    setConfirmOpen(false);
-    const chosen = activeSelected.map((item) => item.id);
-    if (chosen.length === 0) return;
-    await onRunCleanup(chosen);
+    const frozen = confirmSnapshot;
+    if (!frozen || frozen.items.length === 0) return;
+    setConfirmSnapshot(null);
+    await onRunCleanup(frozen);
     setSelectedIds(new Set());
   }
 
+  const ordinarySkippedCount = receipt
+    ? Math.max(0, receipt.skippedItems - receipt.skippedActiveItems)
+    : 0;
+  const allItemsFailed = Boolean(
+    receipt &&
+    receipt.items.length > 0 &&
+    receipt.items.every((item) => item.status === "failed"),
+  );
   const hasReceiptNotes = Boolean(
     receipt &&
-    (receipt.skippedActiveItems > 0 ||
+    (receipt.skippedItems > 0 ||
+      receipt.skippedActiveItems > 0 ||
       receipt.daemonOfflineSkipped ||
+      receipt.daemonOutdated ||
+      receipt.daemonOutcomeUnknown ||
+      receipt.localOutcomeUnknown ||
+      receipt.trashOutcomeUnknown ||
       receipt.trashConflict ||
+      receipt.refreshFailed ||
+      receipt.incomplete ||
       receipt.errors.length > 0),
   );
+
+  const sourcesStillLoading =
+    (isDesktopAvailable && desktopLoading && !desktopSummary) ||
+    (tenantLoading && !tenantSummary);
 
   return (
     <div
@@ -289,30 +406,40 @@ export function StorageCleanupPanel({
         </div>
       ) : null}
 
-      {/* Before / After Cleanup Receipt */}
+      {/* Before / After Cleanup Receipt (P1-3 confirmed freed bytes + P1-4 per-category breakdown) */}
       {receipt ? (
         <div
           className={cn(
             "px-4 py-3",
-            receipt.trashConflict || receipt.errors.length > 0
-              ? "bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]"
-              : "bg-[var(--app-status-success-surface,hsl(var(--town-success)/0.1))] text-foreground",
+            allItemsFailed
+              ? "bg-[var(--app-status-danger-surface)] text-[var(--app-status-danger-text)]"
+              : receipt.trashConflict ||
+                  receipt.daemonOutdated ||
+                  receipt.daemonOutcomeUnknown ||
+                  receipt.localOutcomeUnknown ||
+                  receipt.trashOutcomeUnknown ||
+                  receipt.refreshFailed ||
+                  receipt.errors.length > 0
+                ? "bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]"
+                : "bg-[var(--app-status-success-surface,hsl(var(--town-success)/0.1))] text-foreground",
           )}
           data-testid="storage-cleanup-receipt"
           role="status"
         >
           <div className="flex flex-wrap items-start justify-between gap-2">
-            <div className="flex min-w-0 items-start gap-2">
+            <div className="flex min-w-0 flex-1 items-start gap-2">
               <Icon
                 className="mt-0.5 shrink-0"
                 icon={hasReceiptNotes ? Alert02Icon : CheckmarkCircle02Icon}
                 size={15}
               />
-              <div className="min-w-0 space-y-1">
+              <div className="min-w-0 flex-1 space-y-1.5">
                 <div className="text-[13px] font-semibold">
-                  {hasReceiptNotes
-                    ? t(m.receiptTitlePartial)
-                    : t(m.receiptTitle)}
+                  {allItemsFailed
+                    ? t(m.receiptTitleFailed)
+                    : hasReceiptNotes
+                      ? t(m.receiptTitlePartial)
+                      : t(m.receiptTitle)}
                 </div>
                 <div
                   className="text-xs font-medium tabular-nums"
@@ -324,6 +451,11 @@ export function StorageCleanupPanel({
                     freed: formatStorageBytes(receipt.freedBytes),
                   })}
                 </div>
+                {receipt.incomplete ? (
+                  <p className="text-xs opacity-90">
+                    {t(m.receiptIncompleteNote)}
+                  </p>
+                ) : null}
                 {receipt.cleanedItems > 0 ? (
                   <p className="text-xs opacity-85">
                     {t(m.receiptCleanedCount, { count: receipt.cleanedItems })}
@@ -339,8 +471,50 @@ export function StorageCleanupPanel({
                     })}
                   </p>
                 ) : null}
+                {ordinarySkippedCount > 0 ? (
+                  <p
+                    className="text-xs"
+                    data-testid="storage-cleanup-receipt-skipped-ordinary"
+                  >
+                    {t(m.receiptSkippedOrdinary, {
+                      count: ordinarySkippedCount,
+                    })}
+                  </p>
+                ) : null}
                 {receipt.daemonOfflineSkipped ? (
                   <p className="text-xs">{t(m.receiptDaemonOfflineSkipped)}</p>
+                ) : null}
+                {receipt.daemonOutdated ? (
+                  <p
+                    className="text-xs font-medium"
+                    data-testid="storage-cleanup-receipt-daemon-outdated"
+                  >
+                    {t(m.receiptDaemonOutdated)}
+                  </p>
+                ) : null}
+                {receipt.daemonOutcomeUnknown ? (
+                  <p
+                    className="text-xs font-medium"
+                    data-testid="storage-cleanup-receipt-unknown"
+                  >
+                    {t(m.receiptDaemonUnknown)}
+                  </p>
+                ) : null}
+                {receipt.localOutcomeUnknown ? (
+                  <p
+                    className="text-xs font-medium"
+                    data-testid="storage-cleanup-receipt-local-unknown"
+                  >
+                    {t(m.receiptLocalUnknown)}
+                  </p>
+                ) : null}
+                {receipt.trashOutcomeUnknown ? (
+                  <p
+                    className="text-xs font-medium"
+                    data-testid="storage-cleanup-receipt-trash-unknown"
+                  >
+                    {t(m.receiptTrashUnknown)}
+                  </p>
                 ) : null}
                 {receipt.trashConflict ? (
                   <p
@@ -349,6 +523,53 @@ export function StorageCleanupPanel({
                   >
                     {t(m.receiptTrashConflict)}
                   </p>
+                ) : null}
+                {receipt.refreshFailed ? (
+                  <p
+                    className="text-xs font-medium"
+                    data-testid="storage-cleanup-receipt-refresh-failed"
+                  >
+                    {t(m.receiptRefreshFailed)}
+                  </p>
+                ) : null}
+
+                {/* Per-category itemized breakdown (P1-4) */}
+                {receipt.items.length > 0 ? (
+                  <ul
+                    className="mt-1 divide-y divide-current/15 rounded-md border border-current/20 bg-background/45 text-xs text-foreground"
+                    data-testid="storage-cleanup-receipt-items"
+                  >
+                    {receipt.items.map((item) => (
+                      <li
+                        className="flex flex-wrap items-start justify-between gap-2 px-2.5 py-1.5"
+                        data-status={item.status}
+                        data-testid={`storage-cleanup-receipt-item-${item.id}`}
+                        key={item.id}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-medium">
+                              {categoryTitle(item.id)}
+                            </span>
+                            <span className="rounded-full border border-border/80 bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                              {statusLabel(item.status)}
+                            </span>
+                          </div>
+                          {item.error ? (
+                            <p
+                              className="mt-0.5 text-[11px] text-[var(--app-status-danger-text)]"
+                              data-testid={`storage-cleanup-receipt-error-${item.id}`}
+                            >
+                              {item.error}
+                            </p>
+                          ) : null}
+                        </div>
+                        <span className="shrink-0 font-medium tabular-nums">
+                          {formatStorageBytes(item.freedBytes)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
                 ) : null}
               </div>
             </div>
@@ -370,10 +591,19 @@ export function StorageCleanupPanel({
           <h3 className="text-[14px] font-semibold text-foreground">
             {t(m.cleanupTitle)}
           </h3>
-          <p className="mt-0.5 text-xs text-muted-foreground">
+          <p
+            className="mt-0.5 text-xs text-muted-foreground"
+            data-testid={
+              selectableOptions.length === 0 && sourcesStillLoading
+                ? "storage-cleanup-loading-subtitle"
+                : undefined
+            }
+          >
             {selectableOptions.length > 0
               ? t(m.cleanupSubtitle)
-              : t(m.cleanupNothingReclaimable)}
+              : sourcesStillLoading
+                ? t(m.cleanupLoadingSubtitle)
+                : t(m.cleanupNothingReclaimable)}
           </p>
         </div>
 
@@ -488,7 +718,7 @@ export function StorageCleanupPanel({
           data-voice-risk="never"
           disabled={busy || activeSelected.length === 0}
           loading={busy}
-          onClick={() => setConfirmOpen(true)}
+          onClick={openConfirmDialog}
           size="compact"
           tone="primary"
         >
@@ -503,17 +733,17 @@ export function StorageCleanupPanel({
         </Button>
       </div>
 
-      {/* Explicit Confirmation Modal */}
-      {confirmOpen ? (
+      {/* Explicit Confirmation Modal backed by frozen snapshot (P0-2) */}
+      {confirmSnapshot ? (
         <ModalDialog
           description={t(m.confirmCleanupBody, {
-            count: activeSelected.length,
-            size: formatStorageBytes(estimatedSelectedBytes),
+            count: confirmSnapshot.items.length,
+            size: formatStorageBytes(confirmSnapshot.estimatedBytes),
           })}
           footer={
             <div className="flex items-center justify-end gap-2">
               <Button
-                onClick={() => setConfirmOpen(false)}
+                onClick={() => setConfirmSnapshot(null)}
                 size="compact"
                 tone="secondary"
               >
@@ -521,21 +751,22 @@ export function StorageCleanupPanel({
               </Button>
               <Button
                 data-testid="storage-confirm-cleanup-proceed"
+                disabled={busy || confirmDrifted}
                 onClick={() => void handleConfirmRun()}
                 size="compact"
-                tone={includesTrash ? "danger" : "primary"}
+                tone={confirmSnapshot.includesTrash ? "danger" : "primary"}
               >
                 {t(m.confirmCleanupProceed)}
               </Button>
             </div>
           }
-          onClose={() => setConfirmOpen(false)}
+          onClose={() => setConfirmSnapshot(null)}
           size="sm"
           title={t(m.confirmCleanupTitle)}
         >
           <div className="space-y-2.5 px-5 py-4 text-xs">
             <ul className="divide-y divide-border/50 rounded-lg border border-border/70">
-              {activeSelected.map((item) => (
+              {confirmSnapshot.items.map((item) => (
                 <li
                   className="flex items-center justify-between gap-2 px-3 py-2"
                   key={item.id}
@@ -549,11 +780,20 @@ export function StorageCleanupPanel({
                 </li>
               ))}
             </ul>
-            {includesTrash ? (
+            {confirmSnapshot.includesTrash ? (
               <p className="rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-2 text-[var(--app-status-danger-text)]">
                 {t(m.confirmCleanupTrashWarning, {
-                  count: tenantSummary?.trash_documents_count ?? 0,
+                  count: confirmSnapshot.trashCount,
                 })}
+              </p>
+            ) : null}
+            {confirmDrifted ? (
+              <p
+                className="rounded-lg border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-3 py-2 font-medium text-[var(--app-status-warning-text)]"
+                data-testid="storage-confirm-drift-warning"
+                role="alert"
+              >
+                {t(m.confirmCleanupDriftWarning)}
               </p>
             ) : null}
           </div>

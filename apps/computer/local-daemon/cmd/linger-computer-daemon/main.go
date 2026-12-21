@@ -1144,7 +1144,7 @@ func run(args []string) (resultErr error) {
 			unifiedGateway.Close(closeCtx)
 		}()
 	}
-	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), newDaemonStorageManager(computer.StateDirectory, localDaemon).HTTPHandler(), unifiedGatewayHandler)
+	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), newDaemonStorageManager(computer.StateDirectory, localDaemon, toolManager).HTTPHandler(), unifiedGatewayHandler)
 	if err != nil {
 		return err
 	}

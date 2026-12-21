@@ -1447,6 +1447,247 @@ describe("UpdaterModule with the Windows setup program", () => {
     expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
     expect(prepareUpdate).not.toHaveBeenCalled();
   });
+
+  it("protects a staged Windows setup EXE during pruneStaleUpdateDownloads while pruning expired downloads (P1-1)", async () => {
+    const feed = release("0.17.0", { target: "win32-x64", file: SETUP });
+    const { updater, downloads } = await setup(feed, {
+      platform: "win32",
+      arch: "x64",
+      install: { kind: "windows-setup" },
+      spawn: recorder().spawn,
+    });
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+
+    const stagedExe = path.join(downloads, SETUP);
+    const expiredExe = path.join(
+      downloads,
+      "LingerX-0.14.0-windows-x64-setup.exe",
+    );
+    await fsPromises.writeFile(expiredExe, Buffer.alloc(4_096, 0x42));
+
+    const inspected = await updater.inspectStaleUpdateDownloads();
+    expect(inspected.reclaimableBytes).toBe(4_096);
+    expect(inspected.cleanableItems).toBe(1);
+    expect(inspected.protectedItems).toBeGreaterThanOrEqual(1);
+
+    const pruned = await updater.pruneStaleUpdateDownloads();
+    expect(pruned.freedBytes).toBe(4_096);
+    expect(pruned.cleanedItems).toBe(1);
+    expect(pruned.skippedActiveItems).toBeGreaterThanOrEqual(1);
+    expect(pruned.errors).toEqual([]);
+
+    // Staged Windows setup EXE MUST survive untouched while expired installer is removed.
+    await expect(fsPromises.access(stagedExe)).resolves.toBeUndefined();
+    await expect(fsPromises.access(expiredExe)).rejects.toThrow();
+  });
+
+  it("keeps staged Windows setup EXE protected after install() spawns proxy and clears #staged, re-checks canCleanupReplacedBundles, and honors shared scan budget (P1-2, P2-1)", async () => {
+    const feed = release("0.17.0", { target: "win32-x64", file: SETUP });
+    let allowReplaced = true;
+    let canCleanupCalls = 0;
+    const rec = recorder();
+    const { updater, downloads } = await setup(feed, {
+      platform: "win32",
+      arch: "x64",
+      install: { kind: "windows-setup" },
+      daemonExecutable:
+        "C:\\Program Files\\LingerX\\linger-computer-daemon.exe",
+      daemonExists: () => true,
+      spawn: rec.spawn,
+      quit: async () => {},
+      canCleanupReplacedBundles: () => {
+        canCleanupCalls += 1;
+        return allowReplaced;
+      },
+    });
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+
+    const stagedExe = path.join(downloads, SETUP);
+    const oldBundle = path.join(downloads, ".LingerX-old-0.16.0");
+    await fsPromises.mkdir(oldBundle, { recursive: true });
+    await fsPromises.writeFile(
+      path.join(oldBundle, "marker.bin"),
+      Buffer.alloc(1_024, 0x55),
+    );
+    const staleA = path.join(downloads, "stale-a.bin");
+    const staleB = path.join(downloads, "stale-b.bin");
+    await fsPromises.writeFile(staleA, Buffer.alloc(512, 0x31));
+    await fsPromises.writeFile(staleB, Buffer.alloc(512, 0x32));
+
+    // 1. Shared budget truncation (P2-1): budget of 1 entry must stop early and report truncated=true.
+    const tightBudget = {
+      remainingEntries: 1,
+      deadlineMs: Date.now() + 10_000,
+      truncated: false,
+    };
+    const truncatedInspect =
+      await updater.inspectStaleUpdateDownloads(tightBudget);
+    expect(truncatedInspect.truncated).toBe(true);
+    expect(tightBudget.truncated).toBe(true);
+
+    // 2. install() spawns the isolated daemon proxy and clears this.#staged,
+    //    but stagedExe MUST remain pinned in #activePaths so prune cannot delete it!
+    await updater.install();
+    expect(rec.calls).toHaveLength(1);
+
+    // Flip canCleanupReplacedBundles to false BEFORE pruning -> .LingerX-old-* must be preserved!
+    allowReplaced = false;
+    const callsBeforePrune = canCleanupCalls;
+    const pruned = await updater.pruneStaleUpdateDownloads();
+    expect(canCleanupCalls).toBeGreaterThan(callsBeforePrune);
+    expect(pruned.freedBytes).toBe(1_024); // only staleA + staleB
+    expect(pruned.cleanedItems).toBe(2);
+
+    // Both the launched staged Windows setup EXE AND deferred .LingerX-old-* MUST survive!
+    await expect(fsPromises.access(stagedExe)).resolves.toBeUndefined();
+    await expect(
+      fsPromises.access(path.join(oldBundle, "marker.bin")),
+    ).resolves.toBeUndefined();
+    await expect(fsPromises.access(staleA)).rejects.toThrow();
+    await expect(fsPromises.access(staleB)).rejects.toThrow();
+  });
+
+  it("re-verifies canCleanupReplacedBundles mid-tree and before onCleanupReplacedBundlesAllowed, enforces deadline in per-item loop, and never counts ENOENT as removed (P1-3, P2-1, P2-3)", async () => {
+    const feed = release("0.17.0", { target: "win32-x64", file: SETUP });
+    let allowCalls = 0;
+    let flipAfterN = 2;
+    const onAllowed = vi.fn();
+    const nowMs = 1_000;
+    const { updater, downloads } = await setup(feed, {
+      platform: "win32",
+      arch: "x64",
+      install: { kind: "windows-setup" },
+      spawn: recorder().spawn,
+      now: () => nowMs,
+      canCleanupReplacedBundles: () => {
+        allowCalls += 1;
+        return allowCalls <= flipAfterN;
+      },
+      onCleanupReplacedBundlesAllowed: onAllowed,
+    });
+
+    // 1. P1-3: Replaced bundle with multiple files; permission flips false mid-delete!
+    const oldBundle = path.join(downloads, ".LingerX-old-0.15.0");
+    await fsPromises.mkdir(oldBundle, { recursive: true });
+    await fsPromises.writeFile(
+      path.join(oldBundle, "a.bin"),
+      Buffer.alloc(256, 0x61),
+    );
+    await fsPromises.writeFile(
+      path.join(oldBundle, "b.bin"),
+      Buffer.alloc(256, 0x62),
+    );
+    await fsPromises.writeFile(
+      path.join(oldBundle, "c.bin"),
+      Buffer.alloc(256, 0x63),
+    );
+
+    // During pruneStaleUpdateDownloads: allowCalls=1 (collect plan -> true),
+    // allowCalls=2 (pre-delete check -> true), allowCalls=3 (mid-tree shouldContinue -> false -> abort!).
+    flipAfterN = 2;
+    const pruneRes = await updater.pruneStaleUpdateDownloads();
+    expect(pruneRes.cleanedItems).toBe(0);
+    expect(pruneRes.skippedActiveItems).toBeGreaterThanOrEqual(1);
+    // Bundle directory and at least one file MUST still exist because mid-tree guard aborted!
+    const remaining = await fsPromises.readdir(oldBundle);
+    expect(remaining.length).toBeGreaterThanOrEqual(2);
+
+    // 2. P1-3: Automatic cleanup (via requestDeferredCleanup) MUST re-check
+    //    canCleanupReplacedBundles before deleting and before invoking onCleanupReplacedBundlesAllowed!
+    allowCalls = 0;
+    // Allow initial requestDeferredCleanup() entry guard + directory enumeration check,
+    // then flip false right before deleting leftover and before onAllowed callback!
+    flipAfterN = 2;
+    updater.requestDeferredCleanup();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(onAllowed).not.toHaveBeenCalled();
+    await expect(fsPromises.access(oldBundle)).resolves.toBeUndefined();
+
+    // 3. P2-3: Per-item inspection loop MUST honor budget.deadlineMs after directory enumeration.
+    await fsPromises.writeFile(
+      path.join(downloads, "expired-1.bin"),
+      Buffer.alloc(128, 0x70),
+    );
+    await fsPromises.writeFile(
+      path.join(downloads, "expired-2.bin"),
+      Buffer.alloc(128, 0x71),
+    );
+    const expiredDeadlineBudget = {
+      remainingEntries: 100,
+      deadlineMs: nowMs - 1, // already past deadline!
+      truncated: false,
+    };
+    const deadlineInspect = await updater.inspectStaleUpdateDownloads(
+      expiredDeadlineBudget,
+    );
+    expect(deadlineInspect.truncated).toBe(true);
+    expect(expiredDeadlineBudget.truncated).toBe(true);
+
+    // 4. P2-1: Concurrent ENOENT during pruneStaleUpdateDownloads never counts as removed.
+    const racingFile = path.join(downloads, "vanish-race.bin");
+    await fsPromises.writeFile(racingFile, Buffer.alloc(512, 0x72));
+    await fsPromises.rm(oldBundle, { recursive: true, force: true });
+    await fsPromises.rm(path.join(downloads, "expired-1.bin"), { force: true });
+    await fsPromises.rm(path.join(downloads, "expired-2.bin"), { force: true });
+    await fsPromises.unlink(racingFile);
+    const emptyPrune = await updater.pruneStaleUpdateDownloads();
+    expect(emptyPrune.cleanedItems).toBe(0);
+    expect(emptyPrune.freedBytes).toBe(0);
+  });
+
+  it("removes replaced macOS app bundles containing internal framework symlinks without following targets (P2-3)", async () => {
+    if (process.platform === "win32") return;
+    const feed = release("0.17.0");
+    const { updater, downloads } = await setup(feed, {
+      platform: "darwin",
+      arch: "arm64",
+      canCleanupReplacedBundles: () => true,
+    });
+
+    const outsideDir = tempDirectory();
+    const outsideSecret = path.join(outsideDir, "precious.txt");
+    await fsPromises.writeFile(outsideSecret, "do-not-touch");
+
+    const oldMacBundle = path.join(
+      downloads,
+      ".LingerX-old-0.15.0",
+      "LingerX.app",
+      "Contents",
+      "Frameworks",
+      "Electron Framework.framework",
+    );
+    await fsPromises.mkdir(path.join(oldMacBundle, "Versions", "A"), {
+      recursive: true,
+    });
+    await fsPromises.writeFile(
+      path.join(oldMacBundle, "Versions", "A", "Electron"),
+      Buffer.alloc(1_024, 0x45),
+    );
+    // Legitimate macOS framework internal symlink + external symlink (must unlink link only, NEVER follow!).
+    await fsPromises.symlink(
+      "A",
+      path.join(oldMacBundle, "Versions", "Current"),
+    );
+    await fsPromises.symlink(
+      outsideDir,
+      path.join(oldMacBundle, "ExternalTargetLink"),
+    );
+
+    const pruned = await updater.pruneStaleUpdateDownloads();
+    expect(pruned.cleanedItems).toBe(1);
+    expect(pruned.freedBytes).toBe(1_024);
+    expect(pruned.errors).toEqual([]);
+
+    // Entire .LingerX-old-0.15.0 bundle is gone while outsideSecret is 100% untouched!
+    await expect(
+      fsPromises.access(path.join(downloads, ".LingerX-old-0.15.0")),
+    ).rejects.toThrow();
+    await expect(fsPromises.readFile(outsideSecret, "utf8")).resolves.toBe(
+      "do-not-touch",
+    );
+  });
 });
 
 describe("UpdaterModule with Windows archive self-update", () => {

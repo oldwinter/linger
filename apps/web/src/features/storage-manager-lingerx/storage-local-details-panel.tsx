@@ -1,8 +1,14 @@
-import { Folder01Icon, FolderOpenIcon } from "@hugeicons/core-free-icons";
+import {
+  Alert02Icon,
+  Folder01Icon,
+  FolderOpenIcon,
+  RefreshIcon,
+} from "@hugeicons/core-free-icons";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Skeleton } from "@/components/ui/skeleton";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -15,19 +21,25 @@ import {
 import { storageManagerMessages as m } from "./storage-manager.messages";
 
 export interface StorageLocalDetailsPanelProps {
+  readonly desktopError?: boolean;
+  readonly desktopLoading?: boolean;
   readonly desktopSummary?: DesktopStorageSummary;
   readonly isDesktopAvailable: boolean;
   readonly mode: "simple" | "expert";
   readonly onOpenFolder: (target: AllowedStorageFolderTarget) => Promise<void>;
+  readonly onRetryDesktop?: () => void;
   readonly openingTarget: AllowedStorageFolderTarget | null;
   readonly tenantId: string;
 }
 
 export function StorageLocalDetailsPanel({
+  desktopError = false,
+  desktopLoading = false,
   desktopSummary,
   isDesktopAvailable,
   mode,
   onOpenFolder,
+  onRetryDesktop,
   openingTarget,
   tenantId,
 }: StorageLocalDetailsPanelProps) {
@@ -92,7 +104,57 @@ export function StorageLocalDetailsPanel({
     }
   }
 
-  if (!isDesktopAvailable || !desktopSummary) {
+  if (!isDesktopAvailable) {
+    return (
+      <div
+        className="px-4 py-8 text-center text-xs text-muted-foreground"
+        data-testid="storage-local-details-web-empty"
+      >
+        {t(m.localDetailsEmpty)}
+      </div>
+    );
+  }
+
+  if (desktopLoading && !desktopSummary) {
+    return (
+      <div
+        aria-busy="true"
+        className="space-y-2.5 p-4"
+        data-testid="storage-local-details-loading"
+      >
+        <Skeleton className="h-10 w-full rounded-lg" />
+        <Skeleton className="h-10 w-full rounded-lg" />
+        <Skeleton className="h-10 w-full rounded-lg" />
+      </div>
+    );
+  }
+
+  if (desktopError && !desktopSummary) {
+    return (
+      <div
+        className="flex flex-col items-center gap-2.5 px-4 py-8 text-center"
+        data-testid="storage-local-details-error"
+        role="alert"
+      >
+        <Icon
+          className="text-[var(--app-status-warning-text)]"
+          icon={Alert02Icon}
+          size={18}
+        />
+        <p className="text-xs text-muted-foreground">
+          {t(m.localDetailsLoadError)}
+        </p>
+        {onRetryDesktop ? (
+          <Button onClick={onRetryDesktop} size="compact" tone="secondary">
+            <Icon icon={RefreshIcon} size={13} />
+            {t(m.sourceRetry)}
+          </Button>
+        ) : null}
+      </div>
+    );
+  }
+
+  if (!desktopSummary) {
     return (
       <div
         className="px-4 py-8 text-center text-xs text-muted-foreground"
@@ -138,6 +200,14 @@ export function StorageLocalDetailsPanel({
               entry.key === "daemon_local_models" ||
               entry.key === "local_speech" ||
               entry.key === "local_tts";
+            const protectedNote =
+              entry.protectedReason === "editable_local_copies" ||
+              entry.key === "preview_caches"
+                ? t(m.localEntryEditableProtectedNote)
+                : entry.protectedReason === "worktrees_excluded" ||
+                    entry.key === "worktrees"
+                  ? t(m.localEntryWorktreesProtectedNote)
+                  : null;
             return (
               <div
                 className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 transition-colors hover:bg-muted/25"
@@ -175,6 +245,12 @@ export function StorageLocalDetailsPanel({
                         </span>
                       ) : null}
                     </div>
+
+                    {protectedNote ? (
+                      <p className="mt-0.5 text-[11px] text-muted-foreground">
+                        {protectedNote}
+                      </p>
+                    ) : null}
 
                     {mode === "expert" && entry.path ? (
                       <div
