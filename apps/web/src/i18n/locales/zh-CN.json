@@ -8359,7 +8359,15 @@
     "trashPurgedNoneSkippedToast": {
       "other": "{count} 个文件因仍在使用或受保护，暂时无法彻底清理。"
     },
+    "trashPurgePartialFailure": {
+      "other": "已确认彻底清理 {count} 个文件（释放 {size}），但后续批次失败（{reason}），列表已刷新。"
+    },
+    "trashPurgePartialSnapshotConflict": {
+      "other": "已确认彻底清理 {count} 个文件（释放 {size}），但剩余批次执行前回收站内容已变化，已刷新列表，请核对后重新确认。"
+    },
     "deleteFolderLoadingSummary": "正在统计文件夹内容…",
+    "deleteFolderSummaryFailed": "无法获取文件夹内容统计，请重试。",
+    "deleteFolderNotEmptyChanged": "该文件夹已不再为空，已刷新最新内容，请核对后重新确认。",
     "deleteFolderContains": "内含 {details}（共 {size}）",
     "deleteFolderOwnedRecursiveNote": "文件夹结构本身会永久移除；文件夹内的全部文件将移入回收站，随时可以恢复。",
     "deleteSharedFolderOptionInclude": "删除文件夹并同时删除其中我可删除的文件",
@@ -8380,6 +8388,12 @@
     "bulkDeleteMixedTitle": "删除已选项目？",
     "bulkDeleteMixedBody": "所选文件夹结构会永久移除（{items}）；其中的可删文件与已选文件将被删除（属于你或你助手的文件会移入回收站，可随时恢复）。",
     "bulkDeleteMixedSharedNote": "所选文件夹结构会永久移除（{items}）。请选择如何处理这些文件夹内的文件：",
+    "bulkDeleteStandaloneNote": {
+      "other": "另有 {count} 个在所选文件夹之外单独勾选的文件也会被删除。"
+    },
+    "bulkDeleteNonRestorableNote": {
+      "other": "其中 {count} 个文件属于他人，删除后无法从你的回收站恢复。"
+    },
     "bulkDeleteMixedReceipt": "已删除 {folders}，并删除了 {trashed}。",
     "bulkDeleteMixedReceiptPartial": "已删除 {folders}，已删除 {trashed}，另有 {kept} 个文件保留在根目录。",
     "bulkDeletedWithFolders": "已删除 {items}。"

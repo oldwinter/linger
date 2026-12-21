@@ -568,18 +568,29 @@ func resolveContexts(ctx context.Context, queries *store.Queries, roomID string,
 }
 
 // storedAttachment is one element of messages.attachments; the array order is
-// the attachment order.
+// the attachment order. Persisting version display metadata allows historical
+// messages to stay rendered as unavailable cards after the Document is purged.
 type storedAttachment struct {
 	ID                string `json:"id"`
 	DocumentID        string `json:"document_id"`
 	DocumentVersionID string `json:"document_version_id"`
+	Filename          string `json:"filename,omitempty"`
+	MediaType         string `json:"media_type,omitempty"`
+	SizeBytes         int64  `json:"size_bytes,omitempty"`
+	SHA256            string `json:"sha256,omitempty"`
 }
 
 func encodeAttachments(attachments []Attachment) ([]byte, error) {
 	stored := make([]storedAttachment, 0, len(attachments))
 	for _, attachment := range attachments {
 		stored = append(stored, storedAttachment{
-			ID: attachment.ID, DocumentID: attachment.DocumentID, DocumentVersionID: attachment.DocumentVersionID,
+			ID:                attachment.ID,
+			DocumentID:        attachment.DocumentID,
+			DocumentVersionID: attachment.DocumentVersionID,
+			Filename:          attachment.Filename,
+			MediaType:         attachment.MediaType,
+			SizeBytes:         attachment.SizeBytes,
+			SHA256:            attachment.SHA256,
 		})
 	}
 	return json.Marshal(stored)

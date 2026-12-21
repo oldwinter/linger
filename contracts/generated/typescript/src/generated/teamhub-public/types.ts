@@ -21137,6 +21137,13 @@ export interface components {
       snapshot_token: string;
       page: components["schemas"]["PageMeta"];
     };
+    LibraryTrashPurgeTarget: {
+      document_id: components["schemas"]["Id"];
+      expected_trashed_at: components["schemas"]["Timestamp"];
+    };
+    LibraryTrashPurgeTargetsRequest: {
+      targets: components["schemas"]["LibraryTrashPurgeTarget"][];
+    };
     LibraryTrashPurgeSelectedRequest: {
       document_ids: components["schemas"]["Id"][];
     };
@@ -21145,8 +21152,9 @@ export interface components {
       purge_all: true;
       expected_snapshot_token: string;
     };
-    /** @description Purge either a specific list of trashed Documents (`document_ids`) or all confirmed trashed Documents matching `expected_snapshot_token` (`purge_all: true`). The two modes are mutually exclusive. */
+    /** @description Purge either generation-checked trashed Documents (`targets`), a list of trashed Document IDs (`document_ids`), or all confirmed trashed Documents matching `expected_snapshot_token` (`purge_all: true`). The three modes are mutually exclusive. */
     LibraryTrashPurgeRequest:
+      | components["schemas"]["LibraryTrashPurgeTargetsRequest"]
       | components["schemas"]["LibraryTrashPurgeSelectedRequest"]
       | components["schemas"]["LibraryTrashPurgeAllRequest"];
     LibraryTrashPurgeResult: {

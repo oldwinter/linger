@@ -59,7 +59,13 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { formatDateTime, formatUpdatedAt } from "@/lib/date-format";
 import { translate } from "@/i18n/language";
 
-import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
+import {
+  clearToasts,
+  dismissToast,
+  getToastsSnapshot,
+  pauseToastTimer,
+  resumeToastTimer,
+} from "@/components/ui/toast-store";
 import { libraryMessages } from "./library.messages";
 
 const selectFile = (fileName: string) =>
@@ -1547,9 +1553,11 @@ describe("Library Documents", () => {
 
     await chooseNodeAction("Scratch", "Delete");
     const confirmDialog = screen.getByRole("dialog", { name: "Delete folder" });
-    fireEvent.click(
-      within(confirmDialog).getByRole("button", { name: "Delete folder" }),
-    );
+    const confirmButton = within(confirmDialog).getByRole("button", {
+      name: "Delete folder",
+    });
+    await waitFor(() => expect(confirmButton).not.toBeDisabled());
+    fireEvent.click(confirmButton);
 
     await waitFor(() => {
       expect(
@@ -1580,9 +1588,11 @@ describe("Library Documents", () => {
 
     await chooseNodeAction("Scratch", "Delete");
     const confirmDialog = screen.getByRole("dialog", { name: "Delete folder" });
-    fireEvent.click(
-      within(confirmDialog).getByRole("button", { name: "Delete folder" }),
-    );
+    const confirmButton = within(confirmDialog).getByRole("button", {
+      name: "Delete folder",
+    });
+    await waitFor(() => expect(confirmButton).not.toBeDisabled());
+    fireEvent.click(confirmButton);
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Folder deletion is unavailable.",
@@ -3264,18 +3274,30 @@ describe("Library Documents", () => {
         total_size_bytes: 150_000,
       };
     });
-    const purgeSlices: string[][] = [];
+    const purgeSlices: {
+      document_id: string;
+      expected_trashed_at: string;
+    }[][] = [];
     runtime.server.on("GET", "/v0/tenants/{tenantId}/library/trash", listSpy);
     runtime.server.on(
       "POST",
       "/v0/tenants/{tenantId}/library/trash/purge",
       ({ body }: { body: unknown }) => {
-        const ids =
-          (body as { document_ids?: string[] } | undefined)?.document_ids ?? [];
-        purgeSlices.push(ids);
+        const targets =
+          (
+            body as
+              | {
+                  targets?: {
+                    document_id: string;
+                    expected_trashed_at: string;
+                  }[];
+                }
+              | undefined
+          )?.targets ?? [];
+        purgeSlices.push(targets);
         // Second slice skips 2 in-use files to verify partial receipt feedback.
         const skipped = purgeSlices.length === 2 ? 2 : 0;
-        const purged = ids.length - skipped;
+        const purged = targets.length - skipped;
         return {
           freed_bytes: purged * 1_000,
           purged_documents: purged,
@@ -3332,7 +3354,12 @@ describe("Library Documents", () => {
 
     await waitFor(() => expect(purgeSlices.length).toBe(2));
     expect(purgeSlices[0]?.length).toBe(200);
+    expect(purgeSlices[0]?.[0]).toEqual({
+      document_id: "trash-doc-1",
+      expected_trashed_at: "2026-10-01T10:00:00.000Z",
+    });
     expect(purgeSlices[1]?.length).toBe(5);
+    expect(purgeSlices[1]?.[4]?.document_id).toBe("trash-doc-205");
     await waitFor(() =>
       expect(
         getToastsSnapshot().some((toast) =>
@@ -3340,6 +3367,117 @@ describe("Library Documents", () => {
         ),
       ).toBe(true),
     );
+    clearToasts();
+  });
+
+  it("refreshes Trash, clears selection, and reports confirmed progress when a later purge chunk fails", async () => {
+    clearToasts();
+    const runtime = await signedInRuntime();
+    let remainingItems = Array.from({ length: 205 }, (_, idx) => ({
+      format: "plain_text" as const,
+      id: `chunk-err-doc-${idx + 1}`,
+      owner: {
+        display_name: "Jenny",
+        id: "actor-jenny",
+        kind: "human" as const,
+        tenant_id: "tenant-northstar",
+      },
+      representation_format: "markdown",
+      size_bytes: 1_000,
+      title: `Chunk File ${idx + 1}`,
+      trashed_at: `2026-10-01T10:00:${String(idx % 60).padStart(2, "0")}.000Z`,
+    }));
+    const listSpy = vi.fn(({ query }: { query: URLSearchParams }) => {
+      const limit = Number(query.get("limit") ?? "50");
+      const offset = Number(query.get("cursor") ?? "0");
+      const slice = remainingItems.slice(offset, offset + limit);
+      const nextOffset = offset + slice.length;
+      const hasMore = nextOffset < remainingItems.length;
+      return {
+        items: slice,
+        logical_size_bytes: remainingItems.length * 1_000,
+        page: {
+          has_more: hasMore,
+          next_cursor: hasMore ? String(nextOffset) : undefined,
+        },
+        snapshot_token: `snap_${remainingItems.length}`,
+        total_count: remainingItems.length,
+        total_size_bytes: remainingItems.length * 1_000,
+      };
+    });
+    let chunkCalls = 0;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/library/trash", listSpy);
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/library/trash/purge",
+      ({ body }: { body: unknown }) => {
+        chunkCalls += 1;
+        const targets =
+          (body as { targets?: { document_id: string }[] } | undefined)
+            ?.targets ?? [];
+        if (chunkCalls === 1) {
+          const cleared = new Set(targets.map((t) => t.document_id));
+          remainingItems = remainingItems.filter(
+            (item) => !cleared.has(item.id),
+          );
+          return {
+            freed_bytes: targets.length * 1_000,
+            purged_documents: targets.length,
+            skipped_documents: 0,
+          };
+        }
+        return teamHubErrorResponse(
+          500,
+          "INTERNAL_ERROR",
+          "Disk I/O temporarily unavailable",
+        );
+      },
+    );
+    renderPage(runtime);
+
+    fireEvent.click(await screen.findByTestId("library-trash-button"));
+    const drawer = await screen.findByRole("dialog", { name: "Trash" });
+    expect(await within(drawer).findByText("Showing 50 of 205")).toBeVisible();
+    for (let i = 0; i < 4; i += 1) {
+      fireEvent.click(
+        within(drawer).getByRole("button", { name: "Load more" }),
+      );
+      await waitFor(() =>
+        expect(listSpy.mock.calls.length).toBeGreaterThanOrEqual(i + 2),
+      );
+    }
+    await waitFor(() =>
+      expect(
+        within(drawer).queryByRole("button", { name: "Load more" }),
+      ).toBeNull(),
+    );
+
+    fireEvent.click(
+      within(drawer).getByRole("checkbox", { name: "Select all" }),
+    );
+    fireEvent.click(
+      within(drawer).getByRole("button", {
+        name: "Delete permanently (205)",
+      }),
+    );
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Delete selected files permanently?",
+    });
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", {
+        name: "Delete permanently",
+      }),
+    );
+
+    // Must report confirmed 200 cleared + later batch failure, refresh remaining 5 items, and clear stale selection.
+    expect(await within(drawer).findByRole("alert")).toHaveTextContent(
+      /Permanently cleared 200 files.*later batch failed.*list has been refreshed/i,
+    );
+    expect(await within(drawer).findByText("Chunk File 201")).toBeVisible();
+    expect(within(drawer).queryByText("Chunk File 1")).toBeNull();
+    expect(
+      within(drawer).queryByRole("button", { name: /Delete permanently \(/i }),
+    ).toBeNull();
     clearToasts();
   });
 
@@ -3661,13 +3799,421 @@ describe("Library Documents", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
 
     // Only parentFolder should be deleted (childFolder is folded under parentFolder),
-    // and mode must be folder_only.
+    // mode must be folder_only, and batch-trash MUST NOT be called for files covered by selected folders!
     await waitFor(() => expect(deleteSharedFolderSpy).toHaveBeenCalledTimes(1));
     expect(deleteSharedFolderSpy.mock.calls[0]?.[0].params.folderId).toBe(
       "sh-folder-parent",
     );
     expect(deleteSharedFolderSpy.mock.calls[0]?.[0].query.get("mode")).toBe(
       "folder_only",
+    );
+    expect(batchTrashSpy).not.toHaveBeenCalled();
+    clearToasts();
+  });
+
+  it("disables folder delete submit on summary failure, sends non-recursive DELETE for empty folders, and refreshes on 409", async () => {
+    clearToasts();
+    const runtime = await signedInRuntime();
+    const folder = seedFolder(runtime, "folder-empty-race", {
+      name: "Inbox Folder",
+    });
+    let summaryPhase = 0;
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/document-folders/{placementId}/summary",
+      () => {
+        summaryPhase += 1;
+        if (summaryPhase === 1) {
+          return teamHubErrorResponse(500, "INTERNAL_ERROR", "Summary timeout");
+        }
+        if (summaryPhase === 2) {
+          return {
+            deletable_document_count: 0,
+            document_count: 0,
+            folder_count: 0,
+            total_size_bytes: 0,
+          };
+        }
+        return {
+          deletable_document_count: 1,
+          document_count: 1,
+          folder_count: 0,
+          total_size_bytes: 4_096,
+        };
+      },
+    );
+    const deleteCalls: { recursive: string | null }[] = [];
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/me/document-folders/{placementId}",
+      ({ query }: { query: URLSearchParams }) => {
+        deleteCalls.push({ recursive: query.get("recursive") });
+        if (deleteCalls.length === 1) {
+          return teamHubErrorResponse(
+            409,
+            "DOCUMENT_FOLDER_NOT_EMPTY",
+            "Folder is no longer empty",
+          );
+        }
+        documentSeeds(runtime).tree.items = documentSeeds(
+          runtime,
+        ).tree.items.filter((item) => item.id !== folder.id);
+        return {
+          deleted_folders: 1,
+          kept_documents: 0,
+          trashed_document_ids: ["doc-new-race"],
+          trashed_documents: 1,
+        };
+      },
+    );
+    renderPage(runtime);
+
+    const files = await screen.findByLabelText("My pages documents");
+    fireEvent.click(
+      within(files).getByRole("button", { name: "Actions for Inbox Folder" }),
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Delete folder" });
+    // Phase 1: Summary error disables submit and offers Retry.
+    expect(
+      await within(dialog).findByText(/Could not check folder contents/i),
+    ).toBeVisible();
+    expect(
+      within(dialog).getByRole("button", { name: "Delete folder" }),
+    ).toBeDisabled();
+
+    // Phase 2: Retry resolves empty summary -> Delete sends NON-recursive DELETE.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect(
+        within(dialog).getByRole("button", { name: "Delete folder" }),
+      ).not.toBeDisabled(),
+    );
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Delete folder" }),
+    );
+
+    // Phase 3: Server returns 409 because another client added a file -> dialog stays open & refreshes summary!
+    await waitFor(() => expect(deleteCalls.length).toBe(1));
+    expect(deleteCalls[0]?.recursive).toBeNull();
+    expect(
+      await within(dialog).findByText(/This folder is no longer empty/i),
+    ).toBeVisible();
+    expect(await within(dialog).findByText(/1 file/i)).toBeVisible();
+
+    // Re-confirming now sends recursive=true and succeeds.
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Delete folder" }),
+    );
+    await waitFor(() => expect(deleteCalls.length).toBe(2));
+    expect(deleteCalls[1]?.recursive).toBe("true");
+    clearToasts();
+  });
+
+  it("does not resurrect prior selection when toggling quick filter A -> B -> A", async () => {
+    clearToasts();
+    const runtime = await signedInRuntime();
+    const largeDoc = seedNativeDocument(runtime, "filter-toggle-large");
+    largeDoc.title = "Heavy Spec";
+    largeDoc.size_bytes = 8 * 1024 * 1024;
+    showDocument(runtime, largeDoc);
+    renderPage(runtime);
+
+    const files = await screen.findByLabelText("My pages documents");
+    // Filter A: Large files (>5 MB)
+    fireEvent.click(
+      screen.getByRole("button", { name: "Large files (>5 MB)" }),
+    );
+    const checkbox = await within(files).findByRole("checkbox", {
+      name: selectFile("Heavy Spec.md"),
+    });
+    fireEvent.click(checkbox);
+    expect(checkbox).toBeChecked();
+    expect(screen.getByTestId("library-floating-bulk-bar")).toBeVisible();
+
+    // Switch to Filter B: Unlinked (clears selection state, not just hides it)
+    fireEvent.click(screen.getByRole("button", { name: "Unlinked" }));
+    expect(screen.queryByTestId("library-floating-bulk-bar")).toBeNull();
+
+    // Switch back to Filter A: selection MUST remain empty (never resurrected)
+    fireEvent.click(screen.getByRole("button", { name: "Unlinked" }));
+    const checkboxAfter = await within(files).findByRole("checkbox", {
+      name: selectFile("Heavy Spec.md"),
+    });
+    expect(checkboxAfter).not.toBeChecked();
+    expect(screen.queryByTestId("library-floating-bulk-bar")).toBeNull();
+    clearToasts();
+  });
+
+  it("allows bulk-moving nested search results back to root when viewing root folder", async () => {
+    clearToasts();
+    const runtime = await signedInRuntime();
+    const folder = seedFolder(runtime, "folder-move-to-root", {
+      name: "Deep Archive",
+    });
+    const nestedDoc = seedNativeDocument(runtime, "nested-move-root-doc", {
+      parent_id: folder.id,
+    });
+    nestedDoc.title = "Buried Report";
+    showDocument(runtime, nestedDoc);
+    const patchSpy = vi.fn(({ body }: { body: unknown }) => ({
+      created_at: nestedDoc.created_at,
+      document_id: nestedDoc.id,
+      id: "pl-nested-moved",
+      node_kind: "document",
+      parent_id: (body as { parent_id?: string | null })?.parent_id ?? null,
+      sort_key: "a",
+      updated_at: nestedDoc.updated_at,
+    }));
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/me/document-placements/{placementId}",
+      patchSpy,
+    );
+    renderPage(runtime);
+
+    // At root level, search for the nested file inside Deep Archive.
+    fireEvent.change(
+      await screen.findByRole("searchbox", {
+        name: "Search documents and folders",
+      }),
+      { target: { value: "Buried" } },
+    );
+    const files = await screen.findByLabelText("My pages documents");
+    fireEvent.click(
+      await within(files).findByRole("checkbox", {
+        name: selectFile("Buried Report.md"),
+      }),
+    );
+    fireEvent.click(
+      within(screen.getByTestId("library-floating-bulk-bar")).getByRole(
+        "button",
+        { name: "Move to folder" },
+      ),
+    );
+    const picker = await screen.findByRole("dialog", {
+      name: "Move 1 document to…",
+    });
+    // Root option ("Owned by Me") MUST be selectable because the selected doc's actual parent is Deep Archive!
+    const rootOption = within(picker).getByRole("button", {
+      name: "Select Owned by Me",
+    });
+    expect(rootOption).not.toBeDisabled();
+    fireEvent.click(rootOption);
+    fireEvent.click(within(picker).getByRole("button", { name: "Move here" }));
+
+    await waitFor(() => expect(patchSpy).toHaveBeenCalledTimes(1));
+    expect(patchSpy.mock.calls[0]?.[0].body).toEqual({ move_to_root: true });
+    clearToasts();
+  });
+
+  it("isolates paused Undo toast snapshots and reports partial restore failures cleanly", async () => {
+    clearToasts();
+    const runtime = await signedInRuntime();
+    const docA = seedNativeDocument(runtime, "undo-pause-a");
+    docA.title = "Paused Alpha";
+    const docB = seedNativeDocument(runtime, "undo-pause-b");
+    docB.title = "Paused Beta";
+    showDocument(runtime, docA);
+    showDocument(runtime, docB);
+    runtime.server.on(
+      "DELETE",
+      "/v0/documents/{documentId}",
+      ({ params }: { params: Record<string, string> }) => {
+        const existing = documentSeeds(runtime).documents.get(
+          params.documentId!,
+        );
+        if (existing) showDocument(runtime, { ...existing, status: "trashed" });
+      },
+    );
+    const restoredIds: string[] = [];
+    runtime.server.on(
+      "POST",
+      "/v0/documents/{documentId}/restore",
+      ({ params }: { params: Record<string, string> }) => {
+        if (params.documentId === docB.id) {
+          return teamHubErrorResponse(
+            404,
+            "DOCUMENT_NOT_FOUND",
+            "Already purged",
+          );
+        }
+        restoredIds.push(params.documentId!);
+        const existing = documentSeeds(runtime).documents.get(
+          params.documentId!,
+        );
+        if (existing) showDocument(runtime, { ...existing, status: "active" });
+      },
+    );
+    renderPage(runtime);
+
+    // Delete A, pause Toast A's timer (simulating hover past 8s), verify snapshot stays alive.
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Move Paused Alpha.md to Trash",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        getToastsSnapshot().some(
+          (t) => t.message === "Moved Paused Alpha.md to Trash",
+        ),
+      ).toBe(true),
+    );
+    const toastA = getToastsSnapshot().find(
+      (t) => t.message === "Moved Paused Alpha.md to Trash",
+    )!;
+    act(() => {
+      pauseToastTimer(toastA.id);
+    });
+    // Even if Toast A is explicitly dismissed later, deleting B starts a fresh snapshot [B] (never leaking A).
+    act(() => {
+      resumeToastTimer(toastA.id);
+      dismissToast(toastA.id);
+    });
+    // Now delete B, verify Undo restores ONLY B, and if A+B are deleted while active, partial restore reports 1 of 2.
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Move Paused Beta.md to Trash",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        getToastsSnapshot().some(
+          (t) => t.message === "Moved Paused Beta.md to Trash",
+        ),
+      ).toBe(true),
+    );
+    // Toast A's own captured callback still only restores A (never B)!
+    act(() => {
+      toastA.action!.onClick();
+    });
+    await waitFor(() => expect(restoredIds).toEqual([docA.id]));
+
+    // Triggering Toast B's Undo when B fails reports restoreFailed without throwing.
+    const toastB = getToastsSnapshot().find(
+      (t) => t.message === "Moved Paused Beta.md to Trash",
+    )!;
+    act(() => {
+      toastB.action!.onClick();
+    });
+    await waitFor(() =>
+      expect(
+        getToastsSnapshot().some(
+          (t) =>
+            t.tone === "danger" &&
+            t.message === "Could not restore Paused Beta.md.",
+        ),
+      ).toBe(true),
+    );
+    clearToasts();
+  });
+
+  it("prunes Recently opened and invalidates Trash when deleting a single document from Shared with me sidebar tree", async () => {
+    clearToasts();
+    localStorage.clear();
+    const runtime = await signedInRuntime();
+    const sharedDoc = seedNativeDocument(runtime, "sh-single-sidebar-del");
+    sharedDoc.title = "Agent Scratchpad";
+    sharedDoc.owner = {
+      display_name: "Helper Agent",
+      id: "actor-agent-side-single",
+      kind: "agent",
+      tenant_id: "tenant-northstar",
+    };
+    showDocument(runtime, sharedDoc);
+    localStorage.setItem(
+      "library-recent-documents.v1:account-jenny.tenant-northstar",
+      JSON.stringify([
+        {
+          formatLabel: "md",
+          id: sharedDoc.id,
+          name: sharedDoc.title,
+          openedAt: "2026-10-01T10:00:00Z",
+        },
+      ]),
+    );
+    let sharedItems: TeamHubDocumentPlacementNode[] = [
+      {
+        created_at: sharedDoc.created_at,
+        document: {
+          can_edit_native_content: false,
+          capabilities: sharedDoc.capabilities,
+          format: sharedDoc.format,
+          id: sharedDoc.id,
+          owner: sharedDoc.owner,
+          representation_format: sharedDoc.representation_format,
+          size_bytes: 1_024,
+          status: "active",
+          title: sharedDoc.title,
+          updated_at: sharedDoc.updated_at,
+        },
+        document_id: sharedDoc.id,
+        id: "sh-single-sidebar-pl",
+        node_kind: "document",
+        sort_key: "a",
+        updated_at: sharedDoc.updated_at,
+      },
+    ];
+    let trashCount = 0;
+    const trashListSpy = vi.fn(() => ({
+      items: [],
+      logical_size_bytes: 0,
+      page: { has_more: false },
+      snapshot_token: `snap_${trashCount}`,
+      total_count: trashCount,
+      total_size_bytes: 0,
+    }));
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-tree",
+      () => ({ items: sharedItems }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/library/trash",
+      trashListSpy,
+    );
+    runtime.server.on("DELETE", "/v0/documents/{documentId}", () => {
+      sharedItems = [];
+      trashCount = 1;
+      showDocument(runtime, { ...sharedDoc, status: "trashed" });
+    });
+    renderPage(runtime);
+
+    const strip = screen.getByRole("region", { name: "Recently opened" });
+    expect(within(strip).getByText("Agent Scratchpad")).toBeVisible();
+    const initialTrashFetches = trashListSpy.mock.calls.length;
+
+    const sidebar = await screen.findByRole("complementary", {
+      name: "Library sidebar",
+    });
+    const expandShared = within(sidebar).queryByRole("button", {
+      name: "Expand Shared with me",
+    });
+    if (expandShared) fireEvent.click(expandShared);
+    const docMenuBtn = await within(sidebar).findByRole("button", {
+      name: "Actions for shared document Agent Scratchpad.md",
+    });
+    fireEvent.click(docMenuBtn);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Delete Document?",
+    });
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Delete" }),
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("region", { name: "Recently opened" }),
+      ).toBeNull(),
+    );
+    await waitFor(() =>
+      expect(trashListSpy.mock.calls.length).toBeGreaterThan(
+        initialTrashFetches,
+      ),
     );
     clearToasts();
   });

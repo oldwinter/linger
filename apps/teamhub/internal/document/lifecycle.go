@@ -115,6 +115,12 @@ func (s *Service) Restore(ctx context.Context, input RestoreDocumentInput) error
 	if input.AccountID == "" || input.DocumentID == "" || invalidDocumentText(input.AccountID) || invalidDocumentText(input.DocumentID) {
 		return ErrInvalidInput
 	}
+	return retryDocumentTransaction(ctx, documentTransactionAttempts, func() error {
+		return s.restoreOnce(ctx, input)
+	})
+}
+
+func (s *Service) restoreOnce(ctx context.Context, input RestoreDocumentInput) error {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		return err

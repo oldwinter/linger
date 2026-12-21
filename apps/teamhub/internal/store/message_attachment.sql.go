@@ -147,15 +147,34 @@ SELECT (item.value->>'id')::text AS id,message.id AS message_id,message.tenant_i
        (item.value->>'document_id')::text AS document_id,
        (item.value->>'document_version_id')::text AS document_version_id,
        source.room_id AS source_room_id,
-       COALESCE(version.filename, NULLIF(item.value->>'filename',''), document.title)::text AS filename,
-       COALESCE(version.media_type, NULLIF(item.value->>'media_type',''), 'application/octet-stream')::text AS media_type,
+       COALESCE(
+           version.filename,
+           CASE WHEN jsonb_typeof(item.value->'filename') = 'string' THEN NULLIF(item.value->>'filename','') END,
+           document.title
+       )::text AS filename,
+       COALESCE(
+           version.media_type,
+           CASE WHEN jsonb_typeof(item.value->'media_type') = 'string' THEN NULLIF(item.value->>'media_type','') END,
+           'application/octet-stream'
+       )::text AS media_type,
        COALESCE(
            version.size_bytes,
-           CASE WHEN (item.value->>'size_bytes') ~ '^[0-9]+$' THEN (item.value->>'size_bytes')::bigint ELSE 0::bigint END
+           CASE
+               WHEN jsonb_typeof(item.value->'size_bytes') = 'number'
+                AND (item.value->>'size_bytes') ~ '^[0-9]+$'
+                AND (item.value->>'size_bytes')::numeric <= 9223372036854775807
+               THEN (item.value->>'size_bytes')::bigint
+               ELSE 0::bigint
+           END
        )::bigint AS size_bytes,
        COALESCE(
            version.sha256,
-           CASE WHEN (item.value->>'sha256') ~ '^[a-f0-9]{64}$' THEN (item.value->>'sha256')::text ELSE repeat('0', 64) END
+           CASE
+               WHEN jsonb_typeof(item.value->'sha256') = 'string'
+                AND (item.value->>'sha256') ~ '^[a-f0-9]{64}$'
+               THEN (item.value->>'sha256')::text
+               ELSE repeat('0', 64)
+           END
        )::text AS sha256,
        (document.status='active' AND document.purged_at IS NULL AND version.id IS NOT NULL)::boolean AS available
 FROM messages message

@@ -70,7 +70,7 @@ interface EmptyTrashConfirmState {
 
 interface SelectedPurgeConfirmState {
   kind: "selected";
-  documentIds: readonly string[];
+  targets: readonly { documentId: string; trashedAt: string }[];
 }
 
 type PurgeConfirmState =
@@ -272,11 +272,12 @@ export function LibraryTrashDrawer({
     if (bulkBusy) return;
     setBulkBusy(true);
     setError(null);
+    let purgedTotal = 0;
+    let freedTotal = 0;
+    let skippedTotal = 0;
+    const processedIds = new Set<string>();
+    let failureCause: unknown = null;
     try {
-      let purgedTotal = 0;
-      let freedTotal = 0;
-      let skippedTotal = 0;
-
       if (state.kind === "all") {
         const result = await teamHubData(
           client.api.POST("/v0/tenants/{tenantId}/library/trash/purge", {
@@ -293,67 +294,99 @@ export function LibraryTrashDrawer({
       } else {
         for (
           let offset = 0;
-          offset < state.documentIds.length;
+          offset < state.targets.length;
           offset += MAX_PURGE_CHUNK_SIZE
         ) {
-          const chunk = state.documentIds.slice(
+          const chunk = state.targets.slice(
             offset,
             offset + MAX_PURGE_CHUNK_SIZE,
           );
           const result = await teamHubData(
             client.api.POST("/v0/tenants/{tenantId}/library/trash/purge", {
               params: { path: { tenantId } },
-              body: { document_ids: chunk },
+              body: {
+                targets: chunk.map((item) => ({
+                  document_id: item.documentId,
+                  expected_trashed_at: item.trashedAt,
+                })),
+              },
             }),
           );
           purgedTotal += result.purged_documents;
           freedTotal += result.freed_bytes;
           skippedTotal += result.skipped_documents;
+          for (const item of chunk) processedIds.add(item.documentId);
+          setSelectedIds((prev) => {
+            const next = new Set(prev);
+            for (const item of chunk) next.delete(item.documentId);
+            return next;
+          });
         }
       }
-
+    } catch (cause) {
+      failureCause = cause;
+    } finally {
       setConfirmState(null);
       setSelectedIds(new Set());
-      await invalidateAll();
-
-      if (purgedTotal === 0 && skippedTotal > 0) {
-        showToast({
-          message: t(m.trashPurgedNoneSkippedToast, { count: skippedTotal }),
-          tone: "neutral",
-        });
-      } else if (skippedTotal > 0) {
-        showToast({
-          message: t(m.trashPurgedPartialToast, {
-            count: purgedTotal,
-            size: formatBytes(freedTotal),
-            skipped: skippedTotal,
-          }),
-          tone: "neutral",
-        });
-      } else {
-        showToast({
-          message: t(m.trashPurgedToast, {
-            count: purgedTotal,
-            size: formatBytes(freedTotal),
-          }),
-          tone: "success",
-        });
-      }
-    } catch (cause) {
-      setConfirmState(null);
-      if (state.kind === "all" && isTrashSnapshotConflict(cause)) {
-        await queryClient.invalidateQueries({
-          queryKey: libraryTrashQueryKey(tenantId),
-        });
+      try {
+        await invalidateAll();
         await trash.refetch();
-        setError(t(m.trashSnapshotChanged));
-      } else {
+      } catch {
+        // Best-effort refresh even if network is degraded.
+      }
+      setBulkBusy(false);
+    }
+
+    if (failureCause !== null) {
+      if (isTrashSnapshotConflict(failureCause)) {
         setError(
-          cause instanceof Error ? cause.message : t(m.trashPurgeFailed),
+          purgedTotal > 0
+            ? t(m.trashPurgePartialSnapshotConflict, {
+                count: purgedTotal,
+                size: formatBytes(freedTotal),
+              })
+            : t(m.trashSnapshotChanged),
+        );
+      } else {
+        const reason =
+          failureCause instanceof Error
+            ? failureCause.message
+            : t(m.trashPurgeFailed);
+        setError(
+          purgedTotal > 0 || processedIds.size > 0
+            ? t(m.trashPurgePartialFailure, {
+                count: purgedTotal,
+                reason,
+                size: formatBytes(freedTotal),
+              })
+            : reason,
         );
       }
-    } finally {
-      setBulkBusy(false);
+      return;
+    }
+
+    if (purgedTotal === 0 && skippedTotal > 0) {
+      showToast({
+        message: t(m.trashPurgedNoneSkippedToast, { count: skippedTotal }),
+        tone: "neutral",
+      });
+    } else if (skippedTotal > 0) {
+      showToast({
+        message: t(m.trashPurgedPartialToast, {
+          count: purgedTotal,
+          size: formatBytes(freedTotal),
+          skipped: skippedTotal,
+        }),
+        tone: "neutral",
+      });
+    } else {
+      showToast({
+        message: t(m.trashPurgedToast, {
+          count: purgedTotal,
+          size: formatBytes(freedTotal),
+        }),
+        tone: "success",
+      });
     }
   }
 
@@ -396,8 +429,11 @@ export function LibraryTrashDrawer({
                     disabled={busy}
                     onClick={() =>
                       setConfirmState({
-                        documentIds: selectedItems.map((item) => item.id),
                         kind: "selected",
+                        targets: selectedItems.map((item) => ({
+                          documentId: item.id,
+                          trashedAt: item.trashed_at,
+                        })),
                       })
                     }
                     size="compact"
@@ -625,7 +661,7 @@ export function LibraryTrashDrawer({
                   size: formatBytes(confirmState.totalSizeBytes),
                 })
               : t(m.trashPurgeSelectedConfirmBody, {
-                  count: confirmState.documentIds.length,
+                  count: confirmState.targets.length,
                 })
           }
           footer={

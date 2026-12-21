@@ -5,11 +5,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -17,8 +17,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -36,6 +40,55 @@ func (f *failingDeleteObjectStore) Delete(ctx context.Context, key string) error
 		return errors.New("injected disk delete failure")
 	}
 	return f.ObjectStore.Delete(ctx, key)
+}
+
+// waitForAdvisoryLockWaiter polls pg_locks until another PostgreSQL backend is
+// actively blocked (NOT granted) waiting for pg_advisory_xact_lock(hashtextextended(lockKey, 0)).
+func waitForAdvisoryLockWaiter(ctx context.Context, pool *pgxpool.Pool, lockKey string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		var waiting bool
+		err := pool.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1
+				FROM pg_locks l
+				WHERE l.locktype = 'advisory'
+				  AND l.objsubid = 1
+				  AND NOT l.granted
+				  AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+				  AND ((l.classid::bigint << 32) | l.objid::bigint) = hashtextextended($1, 0)
+			)
+		`, lockKey).Scan(&waiting)
+		if err != nil {
+			return err
+		}
+		if waiting {
+			return nil
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return fmt.Errorf("timed out waiting for pg_locks waiter on advisory key %q", lockKey)
+}
+
+func splitGooseMigration(raw string) (upSQL, downSQL string) {
+	upIdx := strings.Index(raw, "-- +goose Up")
+	downIdx := strings.Index(raw, "-- +goose Down")
+	if upIdx < 0 || downIdx < 0 || downIdx <= upIdx {
+		return "", ""
+	}
+	stripDirectives := func(section string) string {
+		lines := strings.Split(section, "\n")
+		out := make([]string, 0, len(lines))
+		for _, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "-- +goose") {
+				continue
+			}
+			out = append(out, line)
+		}
+		return strings.Join(out, "\n")
+	}
+	return stripDirectives(raw[upIdx:downIdx]), stripDirectives(raw[downIdx:])
 }
 
 func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
@@ -96,7 +149,6 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 		computer_id,local_runtime_type,workspace_grant_id
 	) VALUES($1,$2,$3,'active','test','test-model',$4,'comp_1','codex','grant_1')`,
 		actorAgent, tenantID, agentMgmt, actorAlice)
-	// Admin Alice provisions Bob's AnotherMe (created_by=Alice, represented_human=Bob, user_artifact_owner=Bob).
 	mustExec(`INSERT INTO agent_registrations(
 		actor_id,tenant_id,agent_management_id,status,instructions,runtime_model,
 		created_by_actor_id,agent_type,represented_human_actor_id,user_artifact_owner_actor_id,
@@ -456,8 +508,7 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 		}
 	})
 
-	// 6. [P0-1] Dual-connection barrier: key K re-publication vs PurgeTrash GC (both interleavings)
-	// + suspended wiki_page binding duplicate ban.
+	// 6. [P0-1] Dual-connection barrier using pg_locks verification + suspended wiki duplicate ban.
 	t.Run("P0-1 object key republication vs purge GC barrier and suspended wiki duplicate ban", func(t *testing.T) {
 		putDeterministicWikiObj := func(markdown []byte) artifactstore.Object {
 			t.Helper()
@@ -484,8 +535,7 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 			return data
 		}
 
-		// Interleaving A: Purge GC pauses BEFORE locking key K; Companion publishes K and commits;
-		// GC resumes, acquires lock, sees new DB reference, and preserves K on disk.
+		// Interleaving A: Purge GC pauses BEFORE locking key K; Companion publishes K and commits.
 		contentA := []byte("# Race Interleaving A " + suffix + "\n")
 		objA := putDeterministicWikiObj(contentA)
 		docRaceA := "doc_race_a_" + suffix
@@ -538,8 +588,7 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 		}
 
 		// Interleaving B: Purge GC acquires artifact-object|K2 and pauses right before disk delete;
-		// Companion concurrently starts publishing K2 and blocks on artifact-object|K2;
-		// GC deletes K2 and commits; Companion acquires lock, re-writes K2 via PutIfAbsent, and commits.
+		// verify via pg_locks that Companion is genuinely blocked on the advisory lock before releasing GC.
 		contentB := []byte("# Race Interleaving B " + suffix + "\n")
 		objB := putDeterministicWikiObj(contentB)
 		docRaceB := "doc_race_b_" + suffix
@@ -579,8 +628,11 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 				{PageKey: "notes/race-b.md", Markdown: contentB},
 			})
 		}()
-		// Give Companion goroutine time to reach the advisory lock wait before releasing GC.
-		time.Sleep(100 * time.Millisecond)
+		// Deterministic pg_locks barrier: wait until Companion's backend is actively NOT granted on artifact-object|K2.
+		if waitErr := waitForAdvisoryLockWaiter(ctx, pool, "artifact-object|"+objB.Key, 5*time.Second); waitErr != nil {
+			close(releaseBeforeDelete)
+			t.Fatalf("pg_locks barrier failed: %v", waitErr)
+		}
 		select {
 		case err := <-wikiDoneB:
 			close(releaseBeforeDelete)
@@ -600,7 +652,6 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 			t.Fatalf("interleaving B object missing after concurrent GC+republish: got=%q want=%q", got, contentB)
 		}
 
-		// Suspended wiki_page binding MUST still forbid Duplicate (and Delete/CanRestore).
 		var wikiDocID string
 		if err := pool.QueryRow(ctx, `
 			SELECT document_id FROM document_wiki_pages
@@ -663,7 +714,6 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 			t.Fatalf("dual purged object still exists: err=%v", headErr)
 		}
 
-		// Concurrent Restore vs PurgeTrash on the same trashed document.
 		objRace := putObject(strings.Repeat("E", 900))
 		docRace := "doc_rest_purge_" + suffix
 		insertFileDoc(docRace, "restore-vs-purge.pdf", actorAlice, "human", objRace, nil)
@@ -698,7 +748,6 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 			t.Fatalf("query final state: %v", err)
 		}
 		if restoreErr == nil {
-			// Restore won: doc must be active, unpurged, and object intact.
 			if finalStatus != "active" || finalPurgedAt != nil || purgeRes.PurgedDocuments != 0 {
 				t.Fatalf("restore won but state inconsistent: status=%s purgedAt=%v purgeRes=%+v", finalStatus, finalPurgedAt, purgeRes)
 			}
@@ -706,7 +755,6 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 				t.Fatalf("restore won but object missing: %v", headErr)
 			}
 		} else {
-			// Purge won: Restore must have returned ErrNotFound, doc is purged, object removed.
 			if !errors.Is(restoreErr, ErrNotFound) || finalStatus != "trashed" || finalPurgedAt == nil || purgeRes.PurgedDocuments != 1 {
 				t.Fatalf("purge won but state inconsistent: restoreErr=%v status=%s purgedAt=%v purgeRes=%+v", restoreErr, finalStatus, finalPurgedAt, purgeRes)
 			}
@@ -744,7 +792,6 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 			t.Fatalf("active lease object should still exist: %v", headErr)
 		}
 
-		// Expire the upload lease; now PurgeTrash must reclaim cleanly.
 		mustExec(`UPDATE document_assets SET upload_lease_expires_at = clock_timestamp() - interval '1 minute' WHERE id=$1`, "ast_lease_"+suffix)
 		res2, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: accAlice, TenantID: tenantID, DocumentIDs: []string{docLease}})
 		if err != nil {
@@ -758,8 +805,8 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 		}
 	})
 
-	// 9. [P1-1] Persistent GC queue retries after delete failure and only counts physically deleted bytes.
-	t.Run("P1-1 persistent GC queue failure retry and accurate freed bytes", func(t *testing.T) {
+	// 9. [P1-1 & P1-4] Persistent GC queue retry, next_attempt_at scheduling, and periodic sweep takeover.
+	t.Run("P1-1 and P1-4 persistent GC queue retry, next_attempt_at guard, and periodic sweep", func(t *testing.T) {
 		flaky := &failingDeleteObjectStore{ObjectStore: objStore}
 		flaky.failDelete.Store(true)
 		flakySvc := NewWithObjectStore(pool, flaky)
@@ -785,30 +832,43 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 		if attempts < 1 || !strings.Contains(lastErr, "injected disk delete failure") {
 			t.Fatalf("GC row attempts=%d lastErr=%q want >=1 and injected error", attempts, lastErr)
 		}
+
+		// Simulate River job discarded/absent while next_attempt_at is still in the future.
+		mustExec(`DELETE FROM river_job WHERE kind=$1 AND args->>'object_key'=$2`, documentPurgeObjectGCKind, objFlaky.Key)
+		flaky.failDelete.Store(false)
+
+		// Worker must honor next_attempt_at and snooze rather than running early.
+		worker := &documentPurgeObjectGCWorker{service: flakySvc}
+		workErr := worker.Work(ctx, &river.Job[DocumentPurgeObjectGCArgs]{Args: DocumentPurgeObjectGCArgs{ObjectKey: objFlaky.Key}})
+		if workErr == nil || !strings.Contains(workErr.Error(), "JobSnooze") {
+			t.Fatalf("worker before next_attempt_at err=%v want JobSnooze", workErr)
+		}
+		// Periodic sweep also respects next_attempt_at and does not reclaim premature rows.
+		if _, err := flakySvc.RunPurgedObjectGCSweepOnce(ctx); err != nil {
+			t.Fatalf("RunPurgedObjectGCSweepOnce premature: %v", err)
+		}
 		if _, headErr := objStore.Head(ctx, objFlaky.Key); headErr != nil {
-			t.Fatalf("failed delete object should still be on disk: %v", headErr)
+			t.Fatalf("premature sweep deleted object before next_attempt_at: %v", headErr)
 		}
 
-		// Disk recovers; make queue entry due and drain.
-		flaky.failDelete.Store(false)
+		// Once next_attempt_at becomes due, periodic sweep reclaims even with zero River jobs left.
 		mustExec(`UPDATE document_purge_object_gc SET next_attempt_at = clock_timestamp() - interval '1 second' WHERE object_key=$1`, objFlaky.Key)
-		freed, failedCount, err := flakySvc.DrainDuePurgedObjects(ctx, 50)
-		if err != nil || failedCount != 0 || freed != objFlaky.Size {
-			t.Fatalf("DrainDuePurgedObjects=(freed=%d, failed=%d, err=%v) want (%d, 0, nil)", freed, failedCount, err, objFlaky.Size)
+		if _, err := flakySvc.RunPurgedObjectGCSweepOnce(ctx); err != nil {
+			t.Fatalf("RunPurgedObjectGCSweepOnce due: %v", err)
 		}
 		var remaining int
 		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM document_purge_object_gc WHERE object_key=$1`, objFlaky.Key).Scan(&remaining); err != nil {
 			t.Fatalf("count remaining GC row: %v", err)
 		}
 		if remaining != 0 {
-			t.Fatalf("GC row still present after successful retry: %d", remaining)
+			t.Fatalf("GC row still present after periodic sweep: %d", remaining)
 		}
 		if _, headErr := objStore.Head(ctx, objFlaky.Key); !errors.Is(headErr, os.ErrNotExist) {
-			t.Fatalf("retried object still on disk: %v", headErr)
+			t.Fatalf("object still on disk after periodic sweep: %v", headErr)
 		}
 	})
 
-	// 10. [P1-3] Purge succeeds for trashed document with document_version-anchored comment threads, replies, and reactions.
+	// 10. [P1-3] Purge cleans document_version-anchored comment threads without constraint violation.
 	t.Run("P1-3 purge cleans document_version anchored comment threads without constraint violation", func(t *testing.T) {
 		objCmt := putObject(strings.Repeat("C", 640))
 		docCmt := "doc_cmt_" + suffix
@@ -894,7 +954,6 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 			t.Fatalf("rootX should remain active: count=%d err=%v", rootXActive, err)
 		}
 
-		// Shared scope same-name collision: root /SharedX and /SharedA/SharedX.
 		sRootX, err := svc.CreateSharedFolder(ctx, SharedFolderInput{AccountID: accAlice, TenantID: tenantID, Name: "SharedColX"})
 		if err != nil {
 			t.Fatalf("CreateSharedFolder sRootX: %v", err)
@@ -937,24 +996,39 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 		}
 	})
 
-	// 12. [P1-5] & [P2-3] Snapshot conflict (ErrTrashSnapshotChanged) + deduplicated reclaimable vs logical size.
-	t.Run("P1-5 and P2-3 snapshot guard and deduplicated reclaimable size", func(t *testing.T) {
-		// Use Bob so his Trash starts completely empty and deterministic.
+	// 12. [P1-3, P1-5, P2-3, P2-4] Target generation guard, snapshot conflict, and reclaimable accuracy.
+	t.Run("P1-3 P1-5 P2-3 P2-4 target generation guard snapshot guard and reclaimable accuracy", func(t *testing.T) {
 		objDup := putObject(strings.Repeat("Q", 1000))
 		objSharedActive := putObject(strings.Repeat("W", 2000))
+		objProtected := putObject(strings.Repeat("P", 3000))
 		docT1 := "doc_bob_t1_" + suffix
 		docT2 := "doc_bob_t2_" + suffix
 		docT3 := "doc_bob_t3_" + suffix
 		docActive := "doc_bob_act_" + suffix
+		docProtected := "doc_bob_prot_" + suffix
+		docPlannedAsset := "doc_bob_plan_" + suffix
 		docLate := "doc_bob_late_" + suffix
 
 		insertFileDoc(docT1, "t1.pdf", actorBob, "human", objDup, nil)
 		insertFileDoc(docT2, "t2.pdf", actorBob, "human", objDup, nil)
 		insertFileDoc(docT3, "t3.pdf", actorBob, "human", objSharedActive, nil)
 		insertFileDoc(docActive, "act.pdf", actorBob, "human", objSharedActive, nil)
+		insertFileDoc(docProtected, "prot.pdf", actorBob, "human", objProtected, nil)
 		insertFileDoc(docLate, "late.pdf", actorBob, "human", putObject(strings.Repeat("Z", 500)), nil)
 
-		for _, id := range []string{docT1, docT2, docT3} {
+		// docProtected is tied to an active execution context -> excluded from reclaimable TotalSizeBytes.
+		mustExec(`INSERT INTO agent_execution_contexts(context_key,tenant_id,agent_actor_id,agent_management_id,context_kind,target_residency,document_id)
+			VALUES($1,$2,$3,$4,'document','active',$5)`, "ctx_bob_prot_"+suffix, tenantID, actorBobAgent, bobAgentMgmt, docProtected)
+
+		// docPlannedAsset has an un-uploaded 'planned' asset (5000 bytes never written to disk) -> excluded from both sizes.
+		plannedSHA := hex.EncodeToString(sha256.New().Sum(nil))
+		mustExec(`INSERT INTO documents(id,tenant_id,title,format,owner_actor_id,owner_actor_kind,creator_actor_id,creator_actor_kind,status)
+			VALUES($1,$2,'planned-only','blocknote',$3,'human',$3,'human','active')`, docPlannedAsset, tenantID, actorBob)
+		mustExec(`INSERT INTO document_assets(id,tenant_id,document_id,created_by_actor_id,filename,media_type,sha256,size_bytes,content_object_id,status)
+			VALUES($1,$2,$3,$4,'unloaded.png','image/png',$5,5000,'object_00000000000000000000000000000001','planned')`,
+			"ast_plan_"+suffix, tenantID, docPlannedAsset, actorBob, plannedSHA)
+
+		for _, id := range []string{docT1, docT2, docT3, docProtected, docPlannedAsset} {
 			if err := svc.Trash(ctx, TrashDocumentInput{AccountID: accBob, DocumentID: id}); err != nil {
 				t.Fatalf("Bob Trash %s: %v", id, err)
 			}
@@ -964,13 +1038,47 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Bob ListTrash: %v", err)
 		}
-		if page1.TotalCount != 3 || page1.TotalSizeBytes != 1000 || page1.LogicalSizeBytes != 4000 {
-			t.Fatalf("Bob ListTrash sizes=(count=%d reclaimable=%d logical=%d) want (3, 1000, 4000)",
+		// Reclaimable: only objDup counted once (1000); objSharedActive excluded (active doc),
+		// objProtected excluded (active context), planned asset excluded (not stored/available).
+		// Logical: 1000 + 1000 + 2000 + 3000 + 0 = 7000.
+		if page1.TotalCount != 5 || page1.TotalSizeBytes != 1000 || page1.LogicalSizeBytes != 7000 {
+			t.Fatalf("Bob ListTrash sizes=(count=%d reclaimable=%d logical=%d) want (5, 1000, 7000)",
 				page1.TotalCount, page1.TotalSizeBytes, page1.LogicalSizeBytes)
 		}
-		staleToken := page1.SnapshotToken
 
-		// Concurrently another file enters Bob's Trash.
+		// [P1-3] Generation check on selective purge: capture docT1's first trashed_at,
+		// then restore and re-trash docT1 so its trashed_at advances.
+		var docT1FirstTrashedAt time.Time
+		for _, item := range page1.Items {
+			if item.ID == docT1 {
+				docT1FirstTrashedAt = item.TrashedAt
+			}
+		}
+		if docT1FirstTrashedAt.IsZero() {
+			t.Fatalf("docT1 missing from page1")
+		}
+		if err := svc.Restore(ctx, RestoreDocumentInput{AccountID: accBob, DocumentID: docT1}); err != nil {
+			t.Fatalf("Restore docT1: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+		if err := svc.Trash(ctx, TrashDocumentInput{AccountID: accBob, DocumentID: docT1}); err != nil {
+			t.Fatalf("Re-Trash docT1: %v", err)
+		}
+		if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{
+			AccountID:      accBob,
+			TenantID:       tenantID,
+			TargetsPresent: true,
+			Targets:        []PurgeTrashTarget{{DocumentID: docT1, ExpectedTrashedAt: docT1FirstTrashedAt}},
+		}); !errors.Is(err, ErrTrashSnapshotChanged) {
+			t.Fatalf("selective PurgeTrash with stale trashed_at err=%v want ErrTrashSnapshotChanged", err)
+		}
+
+		// Refresh list and verify fresh target succeeds, and stale snapshot_token still blocks purge_all.
+		pageMid, err := svc.ListTrash(ctx, ListTrashInput{AccountID: accBob, TenantID: tenantID, Limit: 20})
+		if err != nil {
+			t.Fatalf("Bob ListTrash mid: %v", err)
+		}
+		staleToken := pageMid.SnapshotToken
 		if err := svc.Trash(ctx, TrashDocumentInput{AccountID: accBob, DocumentID: docLate}); err != nil {
 			t.Fatalf("Bob Trash docLate: %v", err)
 		}
@@ -979,22 +1087,40 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 		}); !errors.Is(err, ErrTrashSnapshotChanged) {
 			t.Fatalf("PurgeTrash with stale snapshot err=%v want ErrTrashSnapshotChanged", err)
 		}
-		// Refresh snapshot and empty Trash cleanly.
+
 		page2, err := svc.ListTrash(ctx, ListTrashInput{AccountID: accBob, TenantID: tenantID, Limit: 20})
 		if err != nil {
 			t.Fatalf("Bob ListTrash refreshed: %v", err)
 		}
-		if page2.SnapshotToken == staleToken || page2.TotalCount != 4 || page2.TotalSizeBytes != 1500 {
-			t.Fatalf("refreshed page=%+v want count=4 reclaimable=1500 new token", page2)
+		var docT1FreshAt time.Time
+		for _, item := range page2.Items {
+			if item.ID == docT1 {
+				docT1FreshAt = item.TrashedAt
+			}
+		}
+		selRes, err := svc.PurgeTrash(ctx, PurgeTrashInput{
+			AccountID:      accBob,
+			TenantID:       tenantID,
+			TargetsPresent: true,
+			Targets:        []PurgeTrashTarget{{DocumentID: docT1, ExpectedTrashedAt: docT1FreshAt}},
+		})
+		if err != nil || selRes.PurgedDocuments != 1 {
+			t.Fatalf("selective PurgeTrash fresh target=(%+v, %v) want purged=1", selRes, err)
+		}
+
+		page3, err := svc.ListTrash(ctx, ListTrashInput{AccountID: accBob, TenantID: tenantID, Limit: 20})
+		if err != nil {
+			t.Fatalf("Bob ListTrash page3: %v", err)
 		}
 		emptyRes, err := svc.PurgeTrash(ctx, PurgeTrashInput{
-			AccountID: accBob, TenantID: tenantID, PurgeAll: true, ExpectedSnapshotToken: page2.SnapshotToken,
+			AccountID: accBob, TenantID: tenantID, PurgeAll: true, ExpectedSnapshotToken: page3.SnapshotToken,
 		})
 		if err != nil {
 			t.Fatalf("PurgeTrash with fresh snapshot: %v", err)
 		}
-		if emptyRes.PurgedDocuments != 4 || emptyRes.FreedBytes != 1500 {
-			t.Fatalf("emptyRes=%+v want purged=4 freed=1500", emptyRes)
+		// Remaining 5 docs: docT2, docT3, docPlannedAsset, docLate purged (4), docProtected skipped (1).
+		if emptyRes.PurgedDocuments != 4 || emptyRes.SkippedDocuments != 1 || emptyRes.FreedBytes != 1500 {
+			t.Fatalf("emptyRes=%+v want purged=4 skipped=1 freed=1500", emptyRes)
 		}
 		if _, headErr := objStore.Head(ctx, objSharedActive.Key); headErr != nil {
 			t.Fatalf("active-referenced object should still exist: %v", headErr)
@@ -1003,7 +1129,6 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 
 	// 13. [P1-6] Deactivated enterprise member, proxy-provisioned Agent owner isolation, non-owner manager can_restore=false.
 	t.Run("P1-6 deactivated member proxy agent isolation and manager can_restore=false", func(t *testing.T) {
-		// 13a. Deactivated enterprise member (Charlie offboarded).
 		orgID := "org_" + suffix
 		mustExec(`INSERT INTO enterprise_organizations(id,tenant_id,slug,display_name,status)
 			VALUES($1,$2,$3,'Test Org','active')`, orgID, tenantID, "org-"+strings.ReplaceAll(suffix, "_", "-"))
@@ -1026,14 +1151,11 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 			t.Fatalf("offboarded member Restore err=%v want ErrNotFound", err)
 		}
 
-		// 13b. Proxy-provisioned Agent ownership isolation: Admin Alice provisioned Bob's AnotherMe.
 		docBobAnotherMe := "doc_bob_am_" + suffix
 		insertFileDoc(docBobAnotherMe, "bob-anotherme.pdf", actorBobAgent, "agent", putObject("anotherme"), nil)
-		// Alice (provisioning admin) MUST NOT be able to trash Bob's AnotherMe doc.
 		if err := svc.Trash(ctx, TrashDocumentInput{AccountID: accAlice, DocumentID: docBobAnotherMe}); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("provisioning admin Alice Trash(bobAnotherMe) err=%v want ErrNotFound", err)
 		}
-		// Bob (effective owner) CAN trash, list in Trash, and restore it; Alice still cannot see/restore/purge it.
 		if err := svc.Trash(ctx, TrashDocumentInput{AccountID: accBob, DocumentID: docBobAnotherMe}); err != nil {
 			t.Fatalf("Bob Trash(bobAnotherMe): %v", err)
 		}
@@ -1053,7 +1175,6 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 			t.Fatalf("Bob Restore(bobAnotherMe): %v", err)
 		}
 
-		// 13c. Non-owner manager: Capabilities.Delete=true, Capabilities.CanRestore=false.
 		docManaged := "doc_mgr_" + suffix
 		insertFileDoc(docManaged, "managed-spec.pdf", actorAlice, "human", putObject("managed"), nil)
 		mustExec(`INSERT INTO document_direct_collaborators(id,tenant_id,document_id,target_actor_id,role,status,grantor_actor_id,version)
@@ -1095,14 +1216,14 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 		if bobPurgeRes.PurgedDocuments != 0 {
 			t.Fatalf("non-owner manager should not purge owner's trashed doc: %+v", bobPurgeRes)
 		}
-		// Owner Alice can still restore it.
 		if err := svc.Restore(ctx, RestoreDocumentInput{AccountID: accAlice, DocumentID: docManaged}); err != nil {
 			t.Fatalf("owner Alice Restore(docManaged): %v", err)
 		}
 	})
 
-	// 14. [P2-7] Historical message attachment stays available=false with preserved metadata after Purge.
-	t.Run("P2-7 historical message attachment stays available=false after purge", func(t *testing.T) {
+	// 14. [P2-7] Real messagecreation.Persist write path keeps historical message attachment available=false after Purge,
+	// and legacy malformed/overflow JSONB degrades safely.
+	t.Run("P2-7 real messagecreation write path preserves attachment metadata as available=false after purge", func(t *testing.T) {
 		objMsg := putObject(strings.Repeat("M", 321))
 		shaHex := hex.EncodeToString(objMsg.SHA256[:])
 		docMsg := "doc_msg_" + suffix
@@ -1110,29 +1231,37 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 		roomID := "room_msg_" + suffix
 		msgID := "msg_" + suffix
 		mustExec(`INSERT INTO rooms(id,tenant_id,name,created_by_actor_id) VALUES($1,$2,'MsgRoom',$3)`, roomID, tenantID, actorAlice)
-		attachmentsJSON, err := json.Marshal([]map[string]any{{
-			"id":                  "att_1",
-			"document_id":         docMsg,
-			"document_version_id": verID,
-			"filename":            "report.pdf",
-			"media_type":          "application/pdf",
-			"size_bytes":          objMsg.Size,
-			"sha256":              shaHex,
-		}})
+		mustExec(`INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id) VALUES($1,$2,$3,'owner',$3)`, roomID, tenantID, actorAlice)
+		mustExec(`INSERT INTO document_context_bindings(id,tenant_id,document_id,binding_kind,room_id,role,status)
+			VALUES($1,$2,$3,'room',$4,'editor','active')`, "bind_msg_"+suffix, tenantID, docMsg, roomID)
+
+		content, err := messagecreation.Normalize([]messagecreation.Segment{
+			{Type: "text", Content: "See attached report"},
+			{Type: "file", Content: "report.pdf", DocumentID: docMsg, DocumentVersionID: verID},
+		})
 		if err != nil {
-			t.Fatalf("marshal attachments: %v", err)
+			t.Fatalf("messagecreation.Normalize: %v", err)
 		}
-		segmentsJSON, err := json.Marshal([]map[string]any{{
-			"type":                "file",
-			"document_id":         docMsg,
-			"document_version_id": verID,
-		}})
+		tx, err := pool.Begin(ctx)
 		if err != nil {
-			t.Fatalf("marshal segments: %v", err)
+			t.Fatalf("begin messagecreation tx: %v", err)
 		}
-		mustExec(`INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments,attachments)
-			VALUES($1,$2,$3,$4,'attached',$5::jsonb,$6::jsonb)`,
-			msgID, tenantID, roomID, actorAlice, string(segmentsJSON), string(attachmentsJSON))
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := messagecreation.Persist(ctx, store.New(tx), messagecreation.Draft{
+			ID:                   msgID,
+			TenantID:             tenantID,
+			RoomID:               roomID,
+			Author:               store.Actor{ID: actorAlice, TenantID: tenantID, Kind: "human", DisplayName: "Alice", AccountID: pgtype.Text{String: accAlice, Valid: true}},
+			Content:              content,
+			AttachmentVersionIDs: []string{verID},
+			AttachmentRule:       messagecreation.FileAttachments,
+			Validated:            true,
+		}); err != nil {
+			t.Fatalf("messagecreation.Persist: %v", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit messagecreation tx: %v", err)
+		}
 
 		queries := store.New(pool)
 		rowsActive, err := queries.ListMessageAttachments(ctx, []string{msgID})
@@ -1156,30 +1285,244 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 		if rowsPurged[0].Available || rowsPurged[0].Filename != "report.pdf" || rowsPurged[0].MediaType != "application/pdf" || rowsPurged[0].SizeBytes != objMsg.Size || rowsPurged[0].Sha256 != shaHex {
 			t.Fatalf("purged attachment metadata mismatch: %+v", rowsPurged[0])
 		}
+
+		// Legacy malformed/overflow JSONB size_bytes and non-string metadata must not fail SQL cast.
+		legacyMsgID := "msg_legacy_" + suffix
+		mustExec(`INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments,attachments)
+			VALUES($1,$2,$3,$4,'legacy',$5::jsonb,$6::jsonb)`,
+			legacyMsgID, tenantID, roomID, actorAlice,
+			fmt.Sprintf(`[{"type":"file","document_id":%q,"document_version_id":%q}]`, docMsg, verID),
+			fmt.Sprintf(`[{"id":"att_leg","document_id":%q,"document_version_id":%q,"filename":123,"media_type":true,"size_bytes":99999999999999999999999,"sha256":"bad"}]`, docMsg, verID))
+		rowsLegacy, err := queries.ListMessageAttachments(ctx, []string{legacyMsgID})
+		if err != nil || len(rowsLegacy) != 1 || rowsLegacy[0].Available || rowsLegacy[0].SizeBytes != 0 || rowsLegacy[0].Filename != "report.pdf" || rowsLegacy[0].MediaType != "application/octet-stream" {
+			t.Fatalf("legacy malformed attachment rows=%+v err=%v want safe fallback", rowsLegacy, err)
+		}
 	})
 
-	// 15. [P2-1] Migration 01033 Down safety guard blocks downgrade when purged tombstones exist,
-	// and migration 00855 protect_document_version retention hook remains intact.
-	t.Run("P2-1 migration 01033 down guard and 00855 retention trigger intact", func(t *testing.T) {
+	// 15. [P1-5] Late asset upload (>5m expired lease after Purge) and agent_create concurrent replay after Purge leave zero orphans.
+	t.Run("P1-5 late asset upload after purge and agent_create replay after purge leave zero orphans", func(t *testing.T) {
+		// 15a. Late asset upload: lease expires, doc is trashed & purged, then slow upload completes PutIfAbsent + finalize + cleanup.
+		docLateAsset := "doc_late_ast_" + suffix
+		assetPayload := []byte("late-upload-payload-" + suffix)
+		assetDigest := sha256.Sum256(assetPayload)
+		assetSHAHex := hex.EncodeToString(assetDigest[:])
+		assetID := "ast_late_" + suffix
+		objectKey := assetObjectID(assetID)
+		tokenHash := sha256.Sum256([]byte("late-token-" + suffix))
+
+		mustExec(`INSERT INTO documents(id,tenant_id,title,format,owner_actor_id,owner_actor_kind,creator_actor_id,creator_actor_kind,status)
+			VALUES($1,$2,'late-asset-doc','blocknote',$3,'human',$3,'human','active')`, docLateAsset, tenantID, actorAlice)
+		mustExec(`INSERT INTO document_assets(
+			id,tenant_id,document_id,created_by_actor_id,filename,media_type,sha256,size_bytes,content_object_id,status,
+			upload_attempt_count,upload_attempt_id,upload_lease_token_hash,upload_lease_expires_at,upload_started_at
+		) VALUES($1,$2,$3,$4,'late.bin','application/octet-stream',$5,$6,$7,'planned',1,'att_late',$8,clock_timestamp()-interval '1 minute',clock_timestamp()-interval '6 minutes')`,
+			assetID, tenantID, docLateAsset, actorAlice, assetSHAHex, int64(len(assetPayload)), objectKey, tokenHash[:])
+
+		// Purge runs while upload is still streaming (disk has no file yet, asset row deleted).
+		if err := svc.Trash(ctx, TrashDocumentInput{AccountID: accAlice, DocumentID: docLateAsset}); err != nil {
+			t.Fatalf("Trash docLateAsset: %v", err)
+		}
+		purgeRes, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: accAlice, TenantID: tenantID, DocumentIDs: []string{docLateAsset}})
+		if err != nil || purgeRes.PurgedDocuments != 1 {
+			t.Fatalf("PurgeTrash docLateAsset=(%+v, %v)", purgeRes, err)
+		}
+
+		// Now the slow upload finishes writing to disk and runs storeAssetUpload's finalize + cleanup path.
+		rec := assetRecord{
+			Asset:    Asset{ID: assetID, DocumentID: docLateAsset, Filename: "late.bin", MediaType: "application/octet-stream", SHA256: assetSHAHex, SizeBytes: int64(len(assetPayload)), Status: "planned"},
+			TenantID: tenantID,
+			ObjectID: objectKey,
+		}
+		if _, err := svc.storeAssetUpload(ctx, bytes.NewReader(assetPayload), rec, "att_late", tokenHash[:], false); !errors.Is(err, ErrAssetUnavailable) {
+			t.Fatalf("late storeAssetUpload err=%v want ErrAssetUnavailable", err)
+		}
+		// Critical: the late-written object MUST have been reclaimed (zero orphan on disk).
+		if _, headErr := objStore.Head(ctx, objectKey); !errors.Is(headErr, os.ErrNotExist) {
+			t.Fatalf("late upload left orphan object on disk: err=%v", headErr)
+		}
+
+		// 15b. agent_create concurrent replay after Purge must hit idempotency replay before PutIfAbsent, leaving zero orphan.
+		roomAgent := "room_agcreate_" + suffix
+		mustExec(`INSERT INTO rooms(id,tenant_id,name,created_by_actor_id) VALUES($1,$2,'AgCreateRoom',$3)`, roomAgent, tenantID, actorAlice)
+		mustExec(`INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id) VALUES
+			($1,$2,$3,'owner',$3),($1,$2,$4,'member',$3)`, roomAgent, tenantID, actorAlice, actorAgent)
+		invID := "inv_replay_" + suffix
+		pngBytes := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82")
+		md := fmt.Sprintf("![pic](data:image/png;base64,%s)\n", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4DwAAAQEBAQUY2E4AAAAASUVORK5CYII=")
+		_ = pngBytes
+		cmdID := stableCreateID("document_agent_creation_", actorAgent, invID)
+		docAgentID := stableCreateID("document_", actorAgent, invID)
+		prepared, err := PrepareImport([]byte(md))
+		if err != nil {
+			t.Fatalf("PrepareImport: %v", err)
+		}
+		_, plannedAssets, err := svc.planAgentDocumentAssets(cmdID, docAgentID, md, prepared)
+		if err != nil || len(plannedAssets) != 1 {
+			t.Fatalf("planAgentDocumentAssets=(%d, %v)", len(plannedAssets), err)
+		}
+		expectedAssetKey := assetObjectID(plannedAssets[0].Plan.IdempotencyKey)
+
+		svcAg := NewWithRuntime(pool, stubAgentImportRuntime{assetID: plannedAssets[0].Plan.IdempotencyKey}, objStore)
+		credID := "cred_ag_" + suffix
+		credHash := sha256.Sum256([]byte("cred-secret-" + suffix))
+		if _, err := pool.Exec(ctx, `INSERT INTO agent_access_credentials(id,token_hash,tenant_id,agent_actor_id,agent_management_id,label,expires_at)
+			VALUES($1,$2,$3,$4,$5,'replay-test',clock_timestamp()+interval '1 hour')`,
+			credID, credHash[:], tenantID, actorAgent, agentMgmt); err != nil {
+			t.Fatalf("insert agent_access_credentials: %v", err)
+		}
+		principal := &agentcredential.Principal{
+			TenantID:     tenantID,
+			AgentActorID: actorAgent,
+			AgentID:      agentMgmt,
+			CredentialID: credID,
+		}
+		createInput := CreateAgentDocumentInput{
+			Principal:          principal,
+			SourceInvocationID: invID,
+			TargetKind:         "room",
+			TargetID:           roomAgent,
+			Title:              "Agent Replay Doc",
+			Markdown:           md,
+		}
+		// First creation succeeds and writes expectedAssetKey.
+		created, err := svcAg.CreateAgentDocument(ctx, createInput)
+		if err != nil || created.Replayed || created.DocumentID != docAgentID {
+			t.Fatalf("first CreateAgentDocument=(%+v, %v)", created, err)
+		}
+		if _, headErr := objStore.Head(ctx, expectedAssetKey); headErr != nil {
+			t.Fatalf("expected agent asset on disk after create: %v", headErr)
+		}
+		// User trashes and permanently purges the agent document -> expectedAssetKey removed.
+		if err := svcAg.Trash(ctx, TrashDocumentInput{AccountID: accAlice, DocumentID: docAgentID}); err != nil {
+			t.Fatalf("Trash docAgentID: %v", err)
+		}
+		if _, err := svcAg.PurgeTrash(ctx, PurgeTrashInput{AccountID: accAlice, TenantID: tenantID, DocumentIDs: []string{docAgentID}}); err != nil {
+			t.Fatalf("PurgeTrash docAgentID: %v", err)
+		}
+		if _, headErr := objStore.Head(ctx, expectedAssetKey); !errors.Is(headErr, os.ErrNotExist) {
+			t.Fatalf("expected agent asset removed after purge: %v", headErr)
+		}
+		// Now simulate a concurrent/late replay of CreateAgentDocument (bypassing preflight replay by running commitAgentDocumentCreation directly!).
+		reqHash, err := validateAgentDocumentCreateInput(createInput)
+		if err != nil {
+			t.Fatalf("validateAgentDocumentCreateInput: %v", err)
+		}
+		replayRes, err := svcAg.commitAgentDocumentCreation(ctx, createInput, reqHash, agentDocumentCreationAuthority{
+			TenantID: tenantID, AgentActorID: actorAgent, ContextKind: "room", ContextID: roomAgent,
+		}, cmdID, docAgentID, plannedAssets, ImportedState{
+			StateBytes: []byte{1, 2, 3}, StateVector: []byte{1}, FullStateFingerprint: strings.Repeat("a", 64),
+			StateBytesSHA256: strings.Repeat("b", 64), CompleteAssetIDs: []string{plannedAssets[0].Plan.IdempotencyKey},
+		})
+		if err != nil || !replayRes.Replayed {
+			t.Fatalf("concurrent commitAgentDocumentCreation replay=(%+v, %v) want Replayed=true", replayRes, err)
+		}
+		// Critical: expectedAssetKey must STILL NOT exist on disk!
+		if _, headErr := objStore.Head(ctx, expectedAssetKey); !errors.Is(headErr, os.ErrNotExist) {
+			t.Fatalf("agent_create replay after purge orphaned object on disk: err=%v", headErr)
+		}
+	})
+
+	// 16. [P1-6] Concurrent sibling folder deletes under Serializable retry cleanly without premature ErrConflict.
+	t.Run("P1-6 concurrent sibling personal folder deletes retry serializable conflicts cleanly", func(t *testing.T) {
+		sibA, err := svc.CreateFolder(ctx, CreateFolderInput{AccountID: accAlice, TenantID: tenantID, Name: "ConcSibA"})
+		if err != nil {
+			t.Fatalf("CreateFolder sibA: %v", err)
+		}
+		sibB, err := svc.CreateFolder(ctx, CreateFolderInput{AccountID: accAlice, TenantID: tenantID, Name: "ConcSibB"})
+		if err != nil {
+			t.Fatalf("CreateFolder sibB: %v", err)
+		}
+		insertFileDoc("doc_sib_a_"+suffix, "siba.pdf", actorAlice, "human", putObject("siba"), &sibA.ID)
+		insertFileDoc("doc_sib_b_"+suffix, "sibb.pdf", actorAlice, "human", putObject("sibb"), &sibB.ID)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var errA, errB error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errA = svc.DeleteFolderWithResult(ctx, DeleteFolderInput{AccountID: accAlice, TenantID: tenantID, PlacementID: sibA.ID, Recursive: true})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errB = svc.DeleteFolderWithResult(ctx, DeleteFolderInput{AccountID: accAlice, TenantID: tenantID, PlacementID: sibB.ID, Recursive: true})
+		}()
+		close(start)
+		wg.Wait()
+		if errA != nil || errB != nil {
+			t.Fatalf("concurrent sibling folder deletes failed: errA=%v errB=%v", errA, errB)
+		}
+	})
+
+	// 17. [P2-1] AssetCollector deleting-state coordination with PurgeTrash.
+	t.Run("P2-1 AssetCollector deleting claim skips PurgeTrash and completes under canonical lock", func(t *testing.T) {
+		docAC := "doc_ac_" + suffix
+		acObj := putObject(strings.Repeat("K", 888))
+		acSHA := hex.EncodeToString(acObj.SHA256[:])
+		assetID := "ast_ac_" + suffix
+		mustExec(`INSERT INTO documents(id,tenant_id,title,format,owner_actor_id,owner_actor_kind,creator_actor_id,creator_actor_kind,status)
+			VALUES($1,$2,'ac-doc','blocknote',$3,'human',$3,'human','active')`, docAC, tenantID, actorAlice)
+		mustExec(`INSERT INTO document_assets(
+			id,tenant_id,document_id,created_by_actor_id,filename,media_type,sha256,size_bytes,content_object_id,status,
+			deleting_at,deletion_identity,deletion_result,updated_at
+		) VALUES($1,$2,$3,$4,'ac.bin','application/octet-stream',$5,$6,$7,'deleting',clock_timestamp(),'del_ac','pending',clock_timestamp())`,
+			assetID, tenantID, docAC, actorAlice, acSHA, acObj.Size, acObj.Key)
+
+		if err := svc.Trash(ctx, TrashDocumentInput{AccountID: accAlice, DocumentID: docAC}); err != nil {
+			t.Fatalf("Trash docAC: %v", err)
+		}
+		// While AssetCollector actively holds a fresh 'deleting' claim, PurgeTrash must skip docAC.
+		resSkip, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: accAlice, TenantID: tenantID, DocumentIDs: []string{docAC}})
+		if err != nil {
+			t.Fatalf("PurgeTrash while deleting: %v", err)
+		}
+		if resSkip.PurgedDocuments != 0 || resSkip.SkippedDocuments != 1 || resSkip.FreedBytes != 0 {
+			t.Fatalf("PurgeTrash during AssetCollector claim=%+v want purged=0 skipped=1 freed=0", resSkip)
+		}
+		// Age the deleting claim past recovery grace and let AssetCollector finish under artifact-object|<key>.
+		mustExec(`UPDATE document_assets SET updated_at = clock_timestamp() - interval '10 minutes' WHERE id=$1`, assetID)
+		collector := NewAssetCollector(svc, AssetCollectorOptions{})
+		worked, err := collector.RunOne(ctx)
+		if err != nil || !worked {
+			t.Fatalf("AssetCollector.RunOne=(%v, %v) want (true, nil)", worked, err)
+		}
+		if _, headErr := objStore.Head(ctx, acObj.Key); !errors.Is(headErr, os.ErrNotExist) {
+			t.Fatalf("AssetCollector did not delete object: %v", headErr)
+		}
+		// Now docAC purges cleanly with FreedBytes=0 (no double-counting!).
+		resAfter, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: accAlice, TenantID: tenantID, DocumentIDs: []string{docAC}})
+		if err != nil || resAfter.PurgedDocuments != 1 || resAfter.FreedBytes != 0 {
+			t.Fatalf("PurgeTrash after AssetCollector=(%+v, %v) want purged=1 freed=0", resAfter, err)
+		}
+	})
+
+	// 18. [P2-2] Execute real 01033_library_trash_purge.sql Down migration:
+	// blocks when tombstones exist, and cleanly downgrades + re-upgrades on a clean DB.
+	t.Run("P2-2 real migration 01033 down blocks on tombstones and succeeds on clean db", func(t *testing.T) {
+		migPath := filepath.Join("..", "..", "migrations", "01033_library_trash_purge.sql")
+		rawBytes, err := os.ReadFile(migPath)
+		if err != nil {
+			t.Fatalf("read migration 01033: %v", err)
+		}
+		upSQL, downSQL := splitGooseMigration(string(rawBytes))
+		if upSQL == "" || downSQL == "" {
+			t.Fatalf("failed to parse Up/Down sections from %s", migPath)
+		}
+
+		// 18a. Execute actual Down SQL inside a rolled-back tx on current DB (which has purged tombstones).
 		tx, err := pool.Begin(ctx)
 		if err != nil {
 			t.Fatalf("begin tx: %v", err)
 		}
-		defer func() { _ = tx.Rollback(ctx) }()
-
-		_, downErr := tx.Exec(ctx, `
-			DO $$
-			BEGIN
-				IF EXISTS (SELECT 1 FROM public.documents WHERE purged_at IS NOT NULL) THEN
-					RAISE EXCEPTION 'Cannot downgrade migration 01033 while purged Document tombstones exist';
-				END IF;
-			END $$;
-		`)
+		_, downErr := tx.Exec(ctx, downSQL)
+		_ = tx.Rollback(ctx)
 		if downErr == nil || !strings.Contains(downErr.Error(), "Cannot downgrade migration 01033") {
-			t.Fatalf("expected migration 01033 Down guard error, got: %v", downErr)
+			t.Fatalf("expected real 01033 Down guard error, got: %v", downErr)
 		}
 
-		// Verify 00855 protect_document_version allows retention DELETE with teamhub.document_retention='on'.
+		// 18b. Verify protect_document_version still retains 00855 retention guard.
 		var fnSrc string
 		if err := pool.QueryRow(ctx, `SELECT prosrc FROM pg_proc WHERE proname='protect_document_version'`).Scan(&fnSrc); err != nil {
 			t.Fatalf("inspect protect_document_version: %v", err)
@@ -1187,5 +1530,66 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 		if !strings.Contains(fnSrc, "teamhub.document_retention") {
 			t.Fatalf("protect_document_version lost 00855 retention guard: %s", fnSrc)
 		}
+
+		// 18c. Execute real Down + Up inside a rolled-back transaction after clearing tombstones/GC rows in that tx.
+		tx2, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin tx2: %v", err)
+		}
+		defer func() { _ = tx2.Rollback(ctx) }()
+		// Temporarily disable trigger only inside this rolled-back test tx to simulate a pre-purge clean DB.
+		if _, err := tx2.Exec(ctx, `ALTER TABLE public.documents DISABLE TRIGGER USER`); err != nil {
+			t.Fatalf("disable triggers in tx2: %v", err)
+		}
+		if _, err := tx2.Exec(ctx, `UPDATE public.documents SET purged_at=NULL WHERE purged_at IS NOT NULL`); err != nil {
+			t.Fatalf("clear purged_at in tx2: %v", err)
+		}
+		if _, err := tx2.Exec(ctx, `ALTER TABLE public.documents ENABLE TRIGGER USER`); err != nil {
+			t.Fatalf("re-enable triggers in tx2: %v", err)
+		}
+		if _, err := tx2.Exec(ctx, `DELETE FROM public.document_purge_object_gc`); err != nil {
+			t.Fatalf("clear gc queue in tx2: %v", err)
+		}
+		if _, err := tx2.Exec(ctx, downSQL); err != nil {
+			t.Fatalf("real 01033 Down SQL failed on clean DB: %v", err)
+		}
+		var colExists, tblExists bool
+		if err := tx2.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='documents' AND column_name='purged_at')`).Scan(&colExists); err != nil || colExists {
+			t.Fatalf("purged_at column should be dropped after Down: exists=%v err=%v", colExists, err)
+		}
+		if err := tx2.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='document_purge_object_gc')`).Scan(&tblExists); err != nil || tblExists {
+			t.Fatalf("document_purge_object_gc should be dropped after Down: exists=%v err=%v", tblExists, err)
+		}
+		// Re-run real Up SQL cleanly.
+		if _, err := tx2.Exec(ctx, upSQL); err != nil {
+			t.Fatalf("real 01033 Up SQL failed after Down: %v", err)
+		}
 	})
+}
+
+type stubAgentImportRuntime struct {
+	assetID string
+}
+
+func (r stubAgentImportRuntime) Import(_ context.Context, req ImportRequest) (ImportedState, error) {
+	stateBytes := []byte{1, 2, 3, 4}
+	sum := sha256.Sum256(stateBytes)
+	fp := sha256.Sum256([]byte("fp"))
+	return ImportedState{
+		StateBytes:           stateBytes,
+		StateVector:          []byte{1},
+		StateHashVersion:     1,
+		FullStateFingerprint: hex.EncodeToString(fp[:]),
+		StateBytesSHA256:     hex.EncodeToString(sum[:]),
+		CompleteAssetIDs:     append([]string(nil), req.AllowedAssetIDs...),
+		CompleteThreadIDs:    []string{},
+	}, nil
+}
+
+func (stubAgentImportRuntime) Apply(context.Context, ApplyRequest) (ApplyResult, error) {
+	return ApplyResult{}, errors.New("not implemented")
+}
+
+func (stubAgentImportRuntime) Export(context.Context, ExportRuntimeRequest) (ExportRuntimeResult, error) {
+	return ExportRuntimeResult{}, errors.New("not implemented")
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLibraryBatchTrashAndFolderInputValidation(t *testing.T) {
@@ -47,7 +48,7 @@ func TestLibraryBatchTrashAndFolderInputValidation(t *testing.T) {
 		"_leading_underscore",
 		"doc/slash",
 		"doc\x00evil",
-		"d" + strings.Repeat("a", 64), // 65 bytes > 64 max
+		"d" + strings.Repeat("a", 64),
 	} {
 		if _, err := svc.BatchTrash(ctx, BatchTrashInput{AccountID: "a1", DocumentIDs: []string{badID}}); !errors.Is(err, ErrInvalidInput) {
 			t.Fatalf("BatchTrash bad id %q err=%v want ErrInvalidInput", badID, err)
@@ -82,5 +83,44 @@ func TestLibraryBatchTrashAndFolderInputValidation(t *testing.T) {
 	}
 	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: "a1", TenantID: "t1", DocumentIDs: tooMany}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("PurgeTrash >200 ids err=%v want ErrInvalidInput", err)
+	}
+	now := time.Now().UTC()
+	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{
+		AccountID: "a1", TenantID: "t1", TargetsPresent: true,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("PurgeTrash empty targets err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{
+		AccountID: "a1", TenantID: "t1", Targets: []PurgeTrashTarget{{DocumentID: "doc_1"}}, TargetsPresent: true,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("PurgeTrash target missing trashed_at err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{
+		AccountID: "a1", TenantID: "t1",
+		Targets: []PurgeTrashTarget{
+			{DocumentID: "doc_1", ExpectedTrashedAt: now},
+			{DocumentID: "doc_1", ExpectedTrashedAt: now.Add(time.Second)},
+		},
+		TargetsPresent: true,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("PurgeTrash conflicting duplicate target timestamps err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{
+		AccountID: "a1", TenantID: "t1",
+		Targets:            []PurgeTrashTarget{{DocumentID: "doc_1", ExpectedTrashedAt: now}},
+		TargetsPresent:     true,
+		DocumentIDs:        []string{"doc_1"},
+		DocumentIDsPresent: true,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("PurgeTrash targets combined with document_ids err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{
+		AccountID: "a1", TenantID: "t1",
+		Targets:               []PurgeTrashTarget{{DocumentID: "doc_1", ExpectedTrashedAt: now}},
+		TargetsPresent:        true,
+		PurgeAll:              true,
+		ExpectedSnapshotToken: "trash_abc",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("PurgeTrash targets combined with purge_all err=%v want ErrInvalidInput", err)
 	}
 }

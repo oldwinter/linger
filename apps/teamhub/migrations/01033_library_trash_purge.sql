@@ -78,6 +78,7 @@ END $$;
 -- +goose StatementBegin
 DO $$
 BEGIN
+    LOCK TABLE public.documents, public.document_purge_object_gc IN ACCESS EXCLUSIVE MODE;
     IF EXISTS (SELECT 1 FROM public.documents WHERE purged_at IS NOT NULL) THEN
         RAISE EXCEPTION 'Cannot downgrade migration 01033 while purged Document tombstones exist';
     END IF;

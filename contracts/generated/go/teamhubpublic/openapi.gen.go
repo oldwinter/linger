@@ -24701,7 +24701,7 @@ type LibraryTrashPurgeAllRequest struct {
 	PurgeAll              bool   `json:"purge_all"`
 }
 
-// LibraryTrashPurgeRequest Purge either a specific list of trashed Documents (`document_ids`) or all confirmed trashed Documents matching `expected_snapshot_token` (`purge_all: true`). The two modes are mutually exclusive.
+// LibraryTrashPurgeRequest Purge either generation-checked trashed Documents (`targets`), a list of trashed Document IDs (`document_ids`), or all confirmed trashed Documents matching `expected_snapshot_token` (`purge_all: true`). The three modes are mutually exclusive.
 type LibraryTrashPurgeRequest struct {
 	union json.RawMessage
 }
@@ -24716,6 +24716,20 @@ type LibraryTrashPurgeResult struct {
 // LibraryTrashPurgeSelectedRequest defines model for LibraryTrashPurgeSelectedRequest.
 type LibraryTrashPurgeSelectedRequest struct {
 	DocumentIds []Id `json:"document_ids"`
+}
+
+// LibraryTrashPurgeTarget defines model for LibraryTrashPurgeTarget.
+type LibraryTrashPurgeTarget struct {
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId Id `json:"document_id"`
+
+	// ExpectedTrashedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpectedTrashedAt Timestamp `json:"expected_trashed_at"`
+}
+
+// LibraryTrashPurgeTargetsRequest defines model for LibraryTrashPurgeTargetsRequest.
+type LibraryTrashPurgeTargetsRequest struct {
+	Targets []LibraryTrashPurgeTarget `json:"targets"`
 }
 
 // LifeAlchemyOverviewResponse defines model for LifeAlchemyOverviewResponse.
@@ -41966,6 +41980,32 @@ func (t DocumentPlacementNode) MarshalJSON() ([]byte, error) {
 
 func (t *DocumentPlacementNode) UnmarshalJSON(b []byte) error {
 	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsLibraryTrashPurgeTargetsRequest returns the union data inside the LibraryTrashPurgeRequest as a LibraryTrashPurgeTargetsRequest
+func (t LibraryTrashPurgeRequest) AsLibraryTrashPurgeTargetsRequest() (LibraryTrashPurgeTargetsRequest, error) {
+	var body LibraryTrashPurgeTargetsRequest
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromLibraryTrashPurgeTargetsRequest overwrites any union data inside the LibraryTrashPurgeRequest as the provided LibraryTrashPurgeTargetsRequest
+func (t *LibraryTrashPurgeRequest) FromLibraryTrashPurgeTargetsRequest(v LibraryTrashPurgeTargetsRequest) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeLibraryTrashPurgeTargetsRequest performs a merge with any union data inside the LibraryTrashPurgeRequest, using the provided LibraryTrashPurgeTargetsRequest
+func (t *LibraryTrashPurgeRequest) MergeLibraryTrashPurgeTargetsRequest(v LibraryTrashPurgeTargetsRequest) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
 	return err
 }
 

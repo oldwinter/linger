@@ -148,11 +148,6 @@ export function useMyDocumentsFolderEdits({
     deletingFolderRef.current = true;
     setDeletingFolderId(folderId);
     setError(null);
-    const rollback = updateMyDocumentTreeCache(
-      queryClient,
-      treeQueryKey,
-      (current) => current.filter((item) => item.id !== folderId),
-    );
     try {
       if (options?.recursive) {
         const result = await teamHubData(
@@ -165,6 +160,9 @@ export function useMyDocumentsFolderEdits({
               },
             },
           ),
+        );
+        updateMyDocumentTreeCache(queryClient, treeQueryKey, (current) =>
+          current.filter((item) => item.id !== folderId),
         );
         const accountId = queryClient.getQueryData<TeamHubCurrentIdentity>(
           teamHubIdentityQueryKey,
@@ -204,6 +202,9 @@ export function useMyDocumentsFolderEdits({
             { params: { path: { tenantId, placementId: folderId } } },
           ),
         );
+        updateMyDocumentTreeCache(queryClient, treeQueryKey, (current) =>
+          current.filter((item) => item.id !== folderId),
+        );
         await Promise.all([
           onChanged(),
           queryClient.invalidateQueries({
@@ -211,17 +212,45 @@ export function useMyDocumentsFolderEdits({
           }),
         ]);
       }
+      setConfirmingDeleteFolderId(null);
     } catch (deleteError) {
-      rollback();
-      setError(
-        deleteError instanceof Error
-          ? deleteError.message
-          : t(m.folderNotDeleted),
-      );
+      const code =
+        typeof deleteError === "object" &&
+        deleteError !== null &&
+        "code" in deleteError
+          ? (deleteError as { code?: unknown }).code
+          : undefined;
+      const status =
+        typeof deleteError === "object" &&
+        deleteError !== null &&
+        "status" in deleteError
+          ? (deleteError as { status?: unknown }).status
+          : undefined;
+      if (status === 409 || code === "DOCUMENT_FOLDER_NOT_EMPTY") {
+        await Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: [
+              "teamhub",
+              tenantId,
+              "folder-summary",
+              "owned",
+              folderId,
+            ],
+          }),
+          onChanged(),
+        ]);
+        setError(t(m.deleteFolderNotEmptyChanged));
+      } else {
+        setConfirmingDeleteFolderId(null);
+        setError(
+          deleteError instanceof Error
+            ? deleteError.message
+            : t(m.folderNotDeleted),
+        );
+      }
     } finally {
       deletingFolderRef.current = false;
       setDeletingFolderId(null);
-      setConfirmingDeleteFolderId(null);
     }
   }
 

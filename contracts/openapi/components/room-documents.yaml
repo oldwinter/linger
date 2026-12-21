@@ -981,6 +981,26 @@ components:
           pattern: "^[A-Za-z0-9][A-Za-z0-9:_-]*$"
         page:
           $ref: "./common.yaml#/components/schemas/PageMeta"
+    LibraryTrashPurgeTarget:
+      type: object
+      additionalProperties: false
+      required: [document_id, expected_trashed_at]
+      properties:
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        expected_trashed_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    LibraryTrashPurgeTargetsRequest:
+      type: object
+      additionalProperties: false
+      required: [targets]
+      properties:
+        targets:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/LibraryTrashPurgeTarget"
     LibraryTrashPurgeSelectedRequest:
       type: object
       additionalProperties: false
@@ -1007,10 +1027,12 @@ components:
           pattern: "^[A-Za-z0-9][A-Za-z0-9:_-]*$"
     LibraryTrashPurgeRequest:
       description: >-
-        Purge either a specific list of trashed Documents (`document_ids`) or all
-        confirmed trashed Documents matching `expected_snapshot_token`
-        (`purge_all: true`). The two modes are mutually exclusive.
+        Purge either generation-checked trashed Documents (`targets`), a list of
+        trashed Document IDs (`document_ids`), or all confirmed trashed Documents
+        matching `expected_snapshot_token` (`purge_all: true`). The three modes
+        are mutually exclusive.
       oneOf:
+        - $ref: "#/components/schemas/LibraryTrashPurgeTargetsRequest"
         - $ref: "#/components/schemas/LibraryTrashPurgeSelectedRequest"
         - $ref: "#/components/schemas/LibraryTrashPurgeAllRequest"
     LibraryTrashPurgeResult:

@@ -184,7 +184,33 @@ export function useSharedFolderEdits({
         });
       }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : t(m.folderNotDeleted));
+      const code =
+        typeof cause === "object" && cause !== null && "code" in cause
+          ? (cause as { code?: unknown }).code
+          : undefined;
+      const status =
+        typeof cause === "object" && cause !== null && "status" in cause
+          ? (cause as { status?: unknown }).status
+          : undefined;
+      if (status === 409 || code === "DOCUMENT_FOLDER_NOT_EMPTY") {
+        await Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: [
+              "teamhub",
+              tenantId,
+              "folder-summary",
+              "shared",
+              target.id,
+            ],
+          }),
+          refresh(),
+        ]);
+        setError(t(m.deleteFolderNotEmptyChanged));
+      } else {
+        setError(
+          cause instanceof Error ? cause.message : t(m.folderNotDeleted),
+        );
+      }
     } finally {
       runningRef.current = false;
       setPending(false);

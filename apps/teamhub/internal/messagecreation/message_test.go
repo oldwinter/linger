@@ -238,11 +238,11 @@ func TestEncodeAttachmentsKeepsOrderAndNeverEncodesNull(t *testing.T) {
 		t.Fatalf("no attachments=%s %v", encoded, err)
 	}
 	encoded, err = encodeAttachments([]Attachment{
-		{ID: "message_attachment_b", DocumentID: "document_b", DocumentVersionID: "version_b", Filename: "b.txt"},
+		{ID: "message_attachment_b", DocumentID: "document_b", DocumentVersionID: "version_b", Filename: "b.txt", MediaType: "text/plain", SizeBytes: 42, SHA256: "abc"},
 		{ID: "message_attachment_a", DocumentID: "document_a", DocumentVersionID: "version_a", Filename: "a.html"},
 	})
-	want := `[{"id":"message_attachment_b","document_id":"document_b","document_version_id":"version_b"},` +
-		`{"id":"message_attachment_a","document_id":"document_a","document_version_id":"version_a"}]`
+	want := `[{"id":"message_attachment_b","document_id":"document_b","document_version_id":"version_b","filename":"b.txt","media_type":"text/plain","size_bytes":42,"sha256":"abc"},` +
+		`{"id":"message_attachment_a","document_id":"document_a","document_version_id":"version_a","filename":"a.html"}]`
 	if err != nil || string(encoded) != want {
 		t.Fatalf("attachments=%s %v", encoded, err)
 	}

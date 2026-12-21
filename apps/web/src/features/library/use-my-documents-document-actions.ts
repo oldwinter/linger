@@ -2,7 +2,11 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
-import { dismissToast, showToast } from "@/components/ui/toast-store";
+import {
+  dismissToast,
+  getToastsSnapshot,
+  showToast,
+} from "@/components/ui/toast-store";
 import { teamHubIdentityQueryKey } from "@/features/rooms/room-queries";
 import { writeDocumentLinkClipboard } from "@/features/rooms/files/document-clipboard-link";
 import { triggerArtifactDownload } from "@/features/rooms/files/artifact-preview-loader";
@@ -35,13 +39,6 @@ const UNDO_TOAST_WINDOW_MS = 8_000;
 interface UndoQueueEntry {
   id: string;
   title: string;
-}
-
-interface UndoBatchState {
-  expiresAt: number;
-  items: UndoQueueEntry[];
-  timer: ReturnType<typeof setTimeout> | null;
-  toastId: string | null;
 }
 
 interface MyDocumentsDocumentActionsInput {
@@ -78,21 +75,17 @@ export function useMyDocumentsDocumentActions({
     useState<TeamHubDocumentTreeSummary | null>(null);
   const [trashPending, setTrashPending] = useState(false);
   const deletingIdsRef = useRef<Set<string>>(new Set());
-  const undoBatchRef = useRef<UndoBatchState>({
-    expiresAt: 0,
-    items: [],
-    timer: null,
-    toastId: null,
-  });
+  const activeUndoToastIdRef = useRef<string | null>(null);
+  const undoSnapshotsRef = useRef<Map<string, readonly UndoQueueEntry[]>>(
+    new Map(),
+  );
   const treeQueryKey = myDocumentTreeQueryKey(tenantId);
 
   useEffect(() => {
-    const batch = undoBatchRef.current;
+    const snapshots = undoSnapshotsRef.current;
     return () => {
-      if (batch.timer !== null) {
-        clearTimeout(batch.timer);
-        batch.timer = null;
-      }
+      activeUndoToastIdRef.current = null;
+      snapshots.clear();
     };
   }, []);
 
@@ -217,58 +210,50 @@ export function useMyDocumentsDocumentActions({
   }
 
   function enqueueUndoToast(entry: UndoQueueEntry) {
-    const now = Date.now();
-    const batch = undoBatchRef.current;
-    if (batch.timer !== null) {
-      clearTimeout(batch.timer);
-      batch.timer = null;
+    const prevToastId = activeUndoToastIdRef.current;
+    let carried: readonly UndoQueueEntry[] = [];
+    if (
+      prevToastId !== null &&
+      getToastsSnapshot().some((toast) => toast.id === prevToastId)
+    ) {
+      carried = undoSnapshotsRef.current.get(prevToastId) ?? [];
+      undoSnapshotsRef.current.delete(prevToastId);
+      activeUndoToastIdRef.current = null;
+      dismissToast(prevToastId);
     }
-    if (batch.toastId !== null && batch.expiresAt > now) {
-      dismissToast(batch.toastId);
-    } else {
-      batch.items = [];
-    }
-    if (!batch.items.some((existing) => existing.id === entry.id)) {
-      batch.items = [...batch.items, entry];
-    }
-    const snapshot = [...batch.items];
+    const snapshot: readonly UndoQueueEntry[] = carried.some(
+      (existing) => existing.id === entry.id,
+    )
+      ? carried
+      : [...carried, entry];
     const isBatch = snapshot.length > 1;
-    const toastId = showToast({
+    let createdId = "";
+    createdId = showToast({
       action: {
         label: isBatch ? t(m.undoAll) : t(m.undo),
         onClick: () => {
-          const current = undoBatchRef.current;
-          if (current.timer !== null) {
-            clearTimeout(current.timer);
-            current.timer = null;
+          const bound = undoSnapshotsRef.current.get(createdId) ?? snapshot;
+          undoSnapshotsRef.current.delete(createdId);
+          if (activeUndoToastIdRef.current === createdId) {
+            activeUndoToastIdRef.current = null;
           }
-          const toRestore =
-            current.items.length > 0 ? [...current.items] : snapshot;
-          current.items = [];
-          current.expiresAt = 0;
-          if (current.toastId !== null) {
-            dismissToast(current.toastId);
-            current.toastId = null;
-          }
-          void restoreTrashedBatch(toRestore);
+          void restoreTrashedBatch(bound);
         },
       },
       durationMs: UNDO_TOAST_WINDOW_MS,
       message: isBatch
         ? t(m.movedManyToTrashToast, { count: snapshot.length })
         : t(m.movedToTrashToast, { title: snapshot[0]!.title }),
+      onDismiss: () => {
+        undoSnapshotsRef.current.delete(createdId);
+        if (activeUndoToastIdRef.current === createdId) {
+          activeUndoToastIdRef.current = null;
+        }
+      },
       tone: "neutral",
     });
-    batch.toastId = toastId;
-    batch.expiresAt = now + UNDO_TOAST_WINDOW_MS;
-    batch.timer = setTimeout(() => {
-      if (undoBatchRef.current.toastId === toastId) {
-        undoBatchRef.current.items = [];
-        undoBatchRef.current.toastId = null;
-        undoBatchRef.current.expiresAt = 0;
-        undoBatchRef.current.timer = null;
-      }
-    }, UNDO_TOAST_WINDOW_MS);
+    undoSnapshotsRef.current.set(createdId, snapshot);
+    activeUndoToastIdRef.current = createdId;
   }
 
   async function trashDocument(

@@ -153,7 +153,6 @@ export function RecursiveDeleteFolderDialog({
   client,
   error,
   folderId,
-  initialSummary,
   name,
   onCancel,
   onConfirm,
@@ -180,7 +179,6 @@ export function RecursiveDeleteFolderDialog({
     "include_deletable_documents",
   );
   const summaryQuery = useQuery<TeamHubDocumentFolderSummary>({
-    ...(initialSummary ? { placeholderData: initialSummary } : {}),
     queryFn: () =>
       scope === "owned"
         ? teamHubData(
@@ -196,10 +194,13 @@ export function RecursiveDeleteFolderDialog({
             ),
           ),
     queryKey: ["teamhub", tenantId, "folder-summary", scope, folderId],
+    refetchOnMount: "always",
     staleTime: 0,
   });
 
-  const summary = summaryQuery.data ?? initialSummary;
+  const summary = summaryQuery.data;
+  const summaryReady =
+    Boolean(summary) && !summaryQuery.isFetching && !summaryQuery.isError;
   const nonEmpty =
     Boolean(summary) &&
     ((summary?.folder_count ?? 0) > 0 || (summary?.document_count ?? 0) > 0);
@@ -239,7 +240,7 @@ export function RecursiveDeleteFolderDialog({
           </Button>
           <Button
             data-voice-risk="never"
-            disabled={!summary && summaryQuery.isPending}
+            disabled={!summaryReady || pending}
             loading={pending}
             onClick={() =>
               onConfirm({
@@ -260,13 +261,27 @@ export function RecursiveDeleteFolderDialog({
       title={t(m.deleteFolderTitle)}
     >
       <div className="space-y-3 px-5 py-4">
-        {!summary && summaryQuery.isPending ? (
+        {summaryQuery.isFetching ? (
           <div
             className="flex items-center gap-2 text-xs text-app-muted"
             role="status"
           >
             <Spinner size={14} />
             {t(m.deleteFolderLoadingSummary)}
+          </div>
+        ) : summaryQuery.isError ? (
+          <div
+            className="flex items-center justify-between gap-3 rounded-lg border border-[var(--app-danger-border)] bg-[var(--app-danger-hover)] px-3 py-2 text-xs text-app-danger"
+            role="alert"
+          >
+            <span>{t(m.deleteFolderSummaryFailed)}</span>
+            <Button
+              onClick={() => void summaryQuery.refetch()}
+              size="compact"
+              tone="secondary"
+            >
+              {t(m.retryUpload)}
+            </Button>
           </div>
         ) : nonEmpty && summary ? (
           <>
@@ -321,7 +336,10 @@ export function BulkRecursiveDeleteDialog({
   folders: readonly LibraryFolder[];
   items: readonly TeamHubDocumentPlacementNode[];
   onCancel: () => void;
-  onConfirm: (options: { sharedFolderMode?: SharedFolderDeleteMode }) => void;
+  onConfirm: (options: {
+    emptyFolderIds: ReadonlySet<string>;
+    sharedFolderMode?: SharedFolderDeleteMode;
+  }) => void;
   pending: boolean;
   scope: "owned" | "shared";
   tenantId: string;
@@ -334,51 +352,80 @@ export function BulkRecursiveDeleteDialog({
     () => collapseOverlappingFolders(items, folders),
     [folders, items],
   );
+  const standaloneDocs = useMemo(() => {
+    const covered = new Set<string>();
+    for (const folder of foldedFolders) {
+      for (const descendant of folderDescendantDocuments(items, folder.id)) {
+        covered.add(descendant.id);
+      }
+    }
+    return documents.filter((doc) => !covered.has(doc.id));
+  }, [documents, foldedFolders, items]);
+  const nonRestorableStandaloneCount = useMemo(
+    () =>
+      standaloneDocs.filter(
+        (doc) => !(doc.capabilities?.can_restore ?? scope === "owned"),
+      ).length,
+    [scope, standaloneDocs],
+  );
+
   const summaryQueries = useQueries({
-    queries: foldedFolders.map((folder) => {
-      const fallback = localFolderSummary(items, folder.id);
-      return {
-        placeholderData: fallback,
-        queryFn: () =>
-          scope === "owned"
-            ? teamHubData(
-                client.api.GET(
-                  "/v0/tenants/{tenantId}/me/document-folders/{placementId}/summary",
-                  { params: { path: { placementId: folder.id, tenantId } } },
-                ),
-              )
-            : teamHubData(
-                client.api.GET(
-                  "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}/summary",
-                  { params: { path: { folderId: folder.id, tenantId } } },
-                ),
+    queries: foldedFolders.map((folder) => ({
+      queryFn: () =>
+        scope === "owned"
+          ? teamHubData(
+              client.api.GET(
+                "/v0/tenants/{tenantId}/me/document-folders/{placementId}/summary",
+                { params: { path: { placementId: folder.id, tenantId } } },
               ),
-        queryKey: ["teamhub", tenantId, "folder-summary", scope, folder.id],
-        staleTime: 0,
-      };
-    }),
+            )
+          : teamHubData(
+              client.api.GET(
+                "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}/summary",
+                { params: { path: { folderId: folder.id, tenantId } } },
+              ),
+            ),
+      queryKey: ["teamhub", tenantId, "folder-summary", scope, folder.id],
+      refetchOnMount: "always" as const,
+      staleTime: 0,
+    })),
   });
 
-  const combinedSummary = useMemo<TeamHubDocumentFolderSummary>(() => {
+  const summariesLoading = summaryQueries.some((q) => q.isFetching);
+  const summariesError = summaryQueries.some((q) => q.isError);
+  const allSummariesReady =
+    !summariesLoading &&
+    !summariesError &&
+    summaryQueries.every((q) => Boolean(q.data));
+
+  const { combinedSummary, emptyFolderIds } = useMemo(() => {
     let folderCount = 0;
     let documentCount = 0;
     let deletableDocumentCount = 0;
     let totalSizeBytes = 0;
+    const emptyIds = new Set<string>();
     for (let i = 0; i < foldedFolders.length; i += 1) {
       const folder = foldedFolders[i]!;
-      const s = summaryQueries[i]?.data ?? localFolderSummary(items, folder.id);
+      const s = summaryQueries[i]?.data;
+      if (!s) continue;
       folderCount += s.folder_count;
       documentCount += s.document_count;
       deletableDocumentCount += s.deletable_document_count;
       totalSizeBytes += s.total_size_bytes;
+      if (s.folder_count === 0 && s.document_count === 0) {
+        emptyIds.add(folder.id);
+      }
     }
     return {
-      deletable_document_count: deletableDocumentCount,
-      document_count: documentCount,
-      folder_count: folderCount,
-      total_size_bytes: totalSizeBytes,
+      combinedSummary: {
+        deletable_document_count: deletableDocumentCount,
+        document_count: documentCount,
+        folder_count: folderCount,
+        total_size_bytes: totalSizeBytes,
+      } satisfies TeamHubDocumentFolderSummary,
+      emptyFolderIds: emptyIds,
     };
-  }, [foldedFolders, items, summaryQueries]);
+  }, [foldedFolders, summaryQueries]);
 
   const itemSummaryParts: string[] = [];
   if (foldedFolders.length > 0) {
@@ -386,8 +433,10 @@ export function BulkRecursiveDeleteDialog({
       t(m.selectedFolderCount, { count: foldedFolders.length }),
     );
   }
-  if (documents.length > 0) {
-    itemSummaryParts.push(t(m.selectedFileCount, { count: documents.length }));
+  if (standaloneDocs.length > 0) {
+    itemSummaryParts.push(
+      t(m.selectedFileCount, { count: standaloneDocs.length }),
+    );
   }
   const insideParts: string[] = [];
   if (combinedSummary.folder_count > 0) {
@@ -401,9 +450,12 @@ export function BulkRecursiveDeleteDialog({
     );
   }
   const hasFolderContents =
-    combinedSummary.folder_count > 0 || combinedSummary.document_count > 0;
+    allSummariesReady &&
+    (combinedSummary.folder_count > 0 || combinedSummary.document_count > 0);
   const showSharedOptions =
-    scope === "shared" && combinedSummary.document_count > 0;
+    allSummariesReady &&
+    scope === "shared" &&
+    combinedSummary.document_count > 0;
   const keptCount = Math.max(
     0,
     combinedSummary.document_count - combinedSummary.deletable_document_count,
@@ -423,11 +475,13 @@ export function BulkRecursiveDeleteDialog({
           </Button>
           <Button
             data-voice-risk="never"
+            disabled={!allSummariesReady || pending}
             loading={pending}
             onClick={() =>
-              onConfirm(
-                scope === "shared" ? { sharedFolderMode: sharedMode } : {},
-              )
+              onConfirm({
+                emptyFolderIds,
+                ...(scope === "shared" ? { sharedFolderMode: sharedMode } : {}),
+              })
             }
             tone="danger"
           >
@@ -441,33 +495,75 @@ export function BulkRecursiveDeleteDialog({
       size={showSharedOptions ? "md" : "sm"}
       title={t(m.bulkDeleteMixedTitle)}
     >
-      {hasFolderContents ? (
-        <div className="space-y-3 px-5 py-4">
-          <div className="rounded-lg border border-border bg-muted/40 px-3.5 py-2.5 text-xs text-app-body">
-            <p className="font-medium text-app-ink">
-              {t(m.deleteFolderContains, {
-                details: insideParts.join(", "),
-                size: formatBytes(combinedSummary.total_size_bytes),
-              })}
+      <div className="space-y-3 px-5 py-4">
+        {summariesLoading ? (
+          <div
+            className="flex items-center gap-2 text-xs text-app-muted"
+            role="status"
+          >
+            <Spinner size={14} />
+            {t(m.deleteFolderLoadingSummary)}
+          </div>
+        ) : summariesError ? (
+          <div
+            className="flex items-center justify-between gap-3 rounded-lg border border-[var(--app-danger-border)] bg-[var(--app-danger-hover)] px-3 py-2 text-xs text-app-danger"
+            role="alert"
+          >
+            <span>{t(m.deleteFolderSummaryFailed)}</span>
+            <Button
+              onClick={() => {
+                for (const q of summaryQueries) {
+                  if (q.isError) void q.refetch();
+                }
+              }}
+              size="compact"
+              tone="secondary"
+            >
+              {t(m.retryUpload)}
+            </Button>
+          </div>
+        ) : hasFolderContents ? (
+          <>
+            <div className="rounded-lg border border-border bg-muted/40 px-3.5 py-2.5 text-xs text-app-body">
+              <p className="font-medium text-app-ink">
+                {t(m.deleteFolderContains, {
+                  details: insideParts.join(", "),
+                  size: formatBytes(combinedSummary.total_size_bytes),
+                })}
+              </p>
+              {scope === "owned" ? (
+                <p className="mt-1 text-app-muted">
+                  {t(m.deleteFolderOwnedRecursiveNote)}
+                </p>
+              ) : null}
+            </div>
+            {showSharedOptions ? (
+              <SharedFolderModeOptions
+                idPrefix="bulk-shared-folder-delete"
+                keptCount={keptCount}
+                onChangeMode={setSharedMode}
+                pending={pending}
+                sharedMode={sharedMode}
+                summary={combinedSummary}
+              />
+            ) : null}
+          </>
+        ) : null}
+        {standaloneDocs.length > 0 ? (
+          <div className="rounded-lg border border-border bg-muted/30 px-3.5 py-2.5 text-xs text-app-body">
+            <p>
+              {t(m.bulkDeleteStandaloneNote, { count: standaloneDocs.length })}
             </p>
-            {scope === "owned" ? (
-              <p className="mt-1 text-app-muted">
-                {t(m.deleteFolderOwnedRecursiveNote)}
+            {nonRestorableStandaloneCount > 0 ? (
+              <p className="mt-1 font-medium text-app-danger">
+                {t(m.bulkDeleteNonRestorableNote, {
+                  count: nonRestorableStandaloneCount,
+                })}
               </p>
             ) : null}
           </div>
-          {showSharedOptions ? (
-            <SharedFolderModeOptions
-              idPrefix="bulk-shared-folder-delete"
-              keptCount={keptCount}
-              onChangeMode={setSharedMode}
-              pending={pending}
-              sharedMode={sharedMode}
-              summary={combinedSummary}
-            />
-          ) : null}
-        </div>
-      ) : null}
+        ) : null}
+      </div>
     </ModalDialog>
   );
 }

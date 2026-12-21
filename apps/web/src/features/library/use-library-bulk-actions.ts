@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -71,6 +71,7 @@ export function useLibraryBulkActions({
   useBatchTrash = false,
 }: LibraryBulkActionsInput) {
   const accountId = useRecentDocumentsAccountId();
+  const [prevResetKey, setPrevResetKey] = useState(resetKey);
   const [selection, setSelection] = useState<{
     documentIds: ReadonlySet<string>;
     folderIds: ReadonlySet<string>;
@@ -80,6 +81,16 @@ export function useLibraryBulkActions({
     folderIds: EMPTY_SELECTION,
     key: resetKey,
   });
+  const [targets, setTargets] = useState<BulkTarget | null>(null);
+  if (prevResetKey !== resetKey) {
+    setPrevResetKey(resetKey);
+    setSelection({
+      documentIds: EMPTY_SELECTION,
+      folderIds: EMPTY_SELECTION,
+      key: resetKey,
+    });
+    setTargets(null);
+  }
   const selectedIds =
     selection.key === resetKey ? selection.documentIds : EMPTY_SELECTION;
   const selectedFolderIds =
@@ -87,7 +98,9 @@ export function useLibraryBulkActions({
   const anchorRef = useRef<{ key: string; target: LibrarySelectionKey } | null>(
     null,
   );
-  const [targets, setTargets] = useState<BulkTarget | null>(null);
+  useEffect(() => {
+    anchorRef.current = null;
+  }, [resetKey]);
   const [pending, setPending] = useState(false);
   const runningRef = useRef(false);
   const [outcome, setOutcome] = useState<LibraryBulkOutcome | null>(null);
@@ -403,6 +416,7 @@ export function useLibraryBulkActions({
   }
 
   async function trash(options?: {
+    emptyFolderIds?: ReadonlySet<string>;
     sharedFolderMode?: SharedFolderDeleteMode;
   }) {
     const active = targets;
@@ -425,24 +439,20 @@ export function useLibraryBulkActions({
     setPending(true);
     try {
       // Collapse overlapping ancestor/descendant folders so flat-search bulk
-      // deletes never issue redundant concurrent deletes on nested subtrees.
+      // deletes never issue redundant deletes on nested subtrees.
       const foldedFolders = collapseOverlappingFolders(items, visibleFolders);
       const effectiveSharedMode: SharedFolderDeleteMode =
         scope === "shared"
           ? (options?.sharedFolderMode ?? "include_deletable_documents")
           : "include_deletable_documents";
 
-      // When deleting folders along with their contents, drop selected docs
-      // already inside a folded folder so they are trashed once by the folder.
+      // ALWAYS exclude selected documents located inside a folded folder in
+      // BOTH include_deletable_documents and folder_only modes so folder_only
+      // never trashes files inside selected folders via batch-trash.
       const coveredDocIds = new Set<string>();
-      if (effectiveSharedMode !== "folder_only") {
-        for (const folder of foldedFolders) {
-          for (const descendant of folderDescendantDocuments(
-            items,
-            folder.id,
-          )) {
-            coveredDocIds.add(descendant.id);
-          }
+      for (const folder of foldedFolders) {
+        for (const descendant of folderDescendantDocuments(items, folder.id)) {
+          coveredDocIds.add(descendant.id);
         }
       }
       const standaloneDocs = visibleDocs.filter(
@@ -459,60 +469,79 @@ export function useLibraryBulkActions({
               succeeded: new Set<string>(),
             };
 
-      const folderResults = await Promise.allSettled(
-        foldedFolders.map(async (folder) => {
-          const result =
-            scope === "shared"
-              ? await teamHubData(
-                  client.api.DELETE(
-                    "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}",
-                    {
-                      params: {
-                        path: { folderId: folder.id, tenantId },
-                        query: {
-                          mode: effectiveSharedMode,
-                          recursive: true,
-                        },
-                      },
-                    },
-                  ),
-                )
-              : await teamHubData(
-                  client.api.DELETE(
-                    "/v0/tenants/{tenantId}/me/document-folders/{placementId}",
-                    {
-                      params: {
-                        path: { placementId: folder.id, tenantId },
-                        query: { recursive: true },
-                      },
-                    },
-                  ),
-                );
-          for (const trashedId of result?.trashed_document_ids ?? []) {
-            removeRecentDocument(accountId, tenantId, trashedId);
-          }
-          return { folder, result };
-        }),
-      );
-
       const succeededFolderIds = new Set<string>();
       const failedFolders: LibraryFolder[] = [];
       let totalDeletedFolders = 0;
       let totalFolderTrashedDocs = 0;
       let totalFolderKeptDocs = 0;
 
-      foldedFolders.forEach((folder, index) => {
-        const settled = folderResults[index];
-        if (settled?.status === "fulfilled") {
-          succeededFolderIds.add(folder.id);
-          totalDeletedFolders += settled.value.result?.deleted_folders ?? 1;
-          totalFolderTrashedDocs +=
-            settled.value.result?.trashed_documents ?? 0;
-          totalFolderKeptDocs += settled.value.result?.kept_documents ?? 0;
-        } else {
+      // Serialize folder deletes within one tree to avoid PostgreSQL
+      // Serializable (40001) conflicts between concurrent sibling deletes.
+      for (const folder of foldedFolders) {
+        const isEmpty = Boolean(options?.emptyFolderIds?.has(folder.id));
+        try {
+          if (isEmpty) {
+            if (scope === "shared") {
+              await teamHubDone(
+                client.api.DELETE(
+                  "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}",
+                  {
+                    params: { path: { folderId: folder.id, tenantId } },
+                  },
+                ),
+              );
+            } else {
+              await teamHubDone(
+                client.api.DELETE(
+                  "/v0/tenants/{tenantId}/me/document-folders/{placementId}",
+                  {
+                    params: { path: { placementId: folder.id, tenantId } },
+                  },
+                ),
+              );
+            }
+            succeededFolderIds.add(folder.id);
+            totalDeletedFolders += 1;
+          } else {
+            const result =
+              scope === "shared"
+                ? await teamHubData(
+                    client.api.DELETE(
+                      "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}",
+                      {
+                        params: {
+                          path: { folderId: folder.id, tenantId },
+                          query: {
+                            mode: effectiveSharedMode,
+                            recursive: true,
+                          },
+                        },
+                      },
+                    ),
+                  )
+                : await teamHubData(
+                    client.api.DELETE(
+                      "/v0/tenants/{tenantId}/me/document-folders/{placementId}",
+                      {
+                        params: {
+                          path: { placementId: folder.id, tenantId },
+                          query: { recursive: true },
+                        },
+                      },
+                    ),
+                  );
+            for (const trashedId of result?.trashed_document_ids ?? []) {
+              removeRecentDocument(accountId, tenantId, trashedId);
+            }
+            succeededFolderIds.add(folder.id);
+            totalDeletedFolders += result?.deleted_folders ?? 1;
+            totalFolderTrashedDocs += result?.trashed_documents ?? 0;
+            totalFolderKeptDocs += result?.kept_documents ?? 0;
+          }
+        } catch {
           failedFolders.push(folder);
         }
-      });
+      }
 
       // Clear succeeded folders, any collapsed descendants of succeeded folders,
       // and succeeded or folder-covered documents from selection.

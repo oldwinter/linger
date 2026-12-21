@@ -18,10 +18,13 @@ import (
 )
 
 const (
-	documentPurgeObjectGCKind       = "document.purge_object_gc"
-	documentPurgeObjectGCBusyDelay  = 5 * time.Second
-	documentPurgeObjectGCMaxBackoff = 30 * time.Minute
-	documentPurgeObjectGCMaxTries   = 25
+	documentPurgeObjectGCKind            = "document.purge_object_gc"
+	documentPurgeObjectGCBusyDelay       = 5 * time.Second
+	documentPurgeObjectGCMaxBackoff      = 30 * time.Minute
+	documentPurgeObjectGCMaxTries        = 25
+	documentPurgeObjectGCAlertAttempts   = 10
+	documentPurgeObjectGCSweepBatchLimit = 100
+	documentPurgeOrphanCompensateTimeout = 30 * time.Second
 )
 
 // DocumentPurgeObjectGCArgs asks River to reclaim one detached artifact object
@@ -49,9 +52,12 @@ type documentPurgeObjectGCWorker struct {
 }
 
 func (w *documentPurgeObjectGCWorker) Work(ctx context.Context, job *river.Job[DocumentPurgeObjectGCArgs]) error {
-	_, busy, err := w.service.reclaimOnePurgedObject(ctx, job.Args.ObjectKey, true)
+	_, busy, requeueAfter, err := w.service.reclaimOnePurgedObject(ctx, job.Args.ObjectKey, true, true)
 	if busy {
 		return river.JobSnooze(documentPurgeObjectGCBusyDelay)
+	}
+	if requeueAfter > 0 {
+		return river.JobSnooze(requeueAfter)
 	}
 	return err
 }
@@ -168,10 +174,42 @@ func (s *Service) enqueuePurgedObjectsTx(ctx context.Context, tx pgx.Tx, candida
 	return keys, nil
 }
 
+// enqueueAndDrainOrphanObjects durably records potentially orphaned objects
+// written before a rolled-back or invalidated transaction and immediately runs
+// a best-effort lock-coordinated reclamation pass. Uses WithoutCancel so a
+// client disconnect never strands an unreferenced object on disk.
+func (s *Service) enqueueAndDrainOrphanObjects(parent context.Context, candidates []purgeObjectCandidate) error {
+	if s == nil || s.pool == nil || len(candidates) == 0 {
+		return nil
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), documentPurgeOrphanCompensateTimeout)
+	defer cancel()
+
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	keys, err := s.enqueuePurgedObjectsTx(ctx, tx, candidates)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if len(keys) > 0 && s.objects != nil {
+		_ = s.DrainPurgedObjectGC(ctx, keys)
+	}
+	return nil
+}
+
 // DrainPurgedObjectGC performs a best-effort synchronous reclamation pass for
 // the given persisted GC object keys, returning the exact sum of bytes
 // physically deleted from artifact storage. Any key that fails deletion remains
-// durably queued in document_purge_object_gc (and River) for background retry.
+// durably queued in document_purge_object_gc (and River + periodic sweep) for retry.
 func (s *Service) DrainPurgedObjectGC(ctx context.Context, objectKeys []string) int64 {
 	if s == nil || s.pool == nil || s.objects == nil || len(objectKeys) == 0 {
 		return 0
@@ -184,7 +222,7 @@ func (s *Service) DrainPurgedObjectGC(ctx context.Context, objectKeys []string) 
 		if ctx.Err() != nil {
 			break
 		}
-		freed, _, err := s.reclaimOnePurgedObject(ctx, key, false)
+		freed, _, _, err := s.reclaimOnePurgedObject(ctx, key, false, false)
 		if err != nil {
 			slog.Warn("library trash purge object GC deferred for retry", "object_key", key, "error", err)
 			continue
@@ -195,14 +233,14 @@ func (s *Service) DrainPurgedObjectGC(ctx context.Context, objectKeys []string) 
 }
 
 // DrainDuePurgedObjects claims and processes up to limit due entries from
-// document_purge_object_gc. Returns reclaimed bytes, remaining failed count,
-// and the first query error if the queue could not be read.
+// document_purge_object_gc whose next_attempt_at <= clock_timestamp(). Returns
+// reclaimed bytes, remaining failed/busy count, and any query error.
 func (s *Service) DrainDuePurgedObjects(ctx context.Context, limit int) (int64, int, error) {
 	if s == nil || s.pool == nil || s.objects == nil {
 		return 0, 0, nil
 	}
 	if limit <= 0 {
-		limit = 100
+		limit = documentPurgeObjectGCSweepBatchLimit
 	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT object_key
@@ -230,14 +268,61 @@ func (s *Service) DrainDuePurgedObjects(ctx context.Context, limit int) (int64, 
 	var freedTotal int64
 	var failed int
 	for _, key := range keys {
-		freed, busy, reclaimErr := s.reclaimOnePurgedObject(ctx, key, false)
-		if busy || reclaimErr != nil {
+		freed, busy, requeueAfter, reclaimErr := s.reclaimOnePurgedObject(ctx, key, true, true)
+		if busy || requeueAfter > 0 || reclaimErr != nil {
 			failed++
 			continue
 		}
 		freedTotal += freed
 	}
 	return freedTotal, failed, nil
+}
+
+// RunPurgedObjectGCSweepOnce runs one safety-net batch of due entries from
+// document_purge_object_gc for TeamHub's periodic maintenance sweep, recovering
+// keys after River retries exhaust or an insert wake was lost. Returns
+// worked=true when a full batch made progress so drainSweep continues draining.
+func (s *Service) RunPurgedObjectGCSweepOnce(ctx context.Context) (bool, error) {
+	if s == nil || s.pool == nil || s.objects == nil {
+		return false, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT object_key
+		FROM document_purge_object_gc
+		WHERE next_attempt_at <= clock_timestamp()
+		ORDER BY next_attempt_at ASC, object_key ASC
+		LIMIT $1
+	`, documentPurgeObjectGCSweepBatchLimit)
+	if err != nil {
+		return false, err
+	}
+	keys := make([]string, 0, documentPurgeObjectGCSweepBatchLimit)
+	for rows.Next() {
+		var key string
+		if scanErr := rows.Scan(&key); scanErr != nil {
+			rows.Close()
+			return false, scanErr
+		}
+		keys = append(keys, key)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if len(keys) == 0 {
+		return false, nil
+	}
+	progressed := 0
+	for _, key := range keys {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		_, busy, requeueAfter, reclaimErr := s.reclaimOnePurgedObject(ctx, key, true, true)
+		if !busy && requeueAfter == 0 && reclaimErr == nil {
+			progressed++
+		}
+	}
+	return progressed > 0 && len(keys) == documentPurgeObjectGCSweepBatchLimit, nil
 }
 
 func purgeGCBackoff(attempts int) time.Duration {
@@ -258,73 +343,94 @@ func purgeGCBackoff(attempts int) time.Duration {
 // reclaimOnePurgedObject acquires the object-key advisory lock, verifies zero
 // DB references across every artifact table, physically deletes the object
 // while still holding the lock, and removes the GC queue row before commit.
-// When tryLock is true (background worker), lock contention returns busy=true
-// so River snoozes without blocking worker slots.
-func (s *Service) reclaimOnePurgedObject(ctx context.Context, objectKey string, tryLock bool) (int64, bool, error) {
+// When tryLock is true (background worker/sweep), lock contention returns busy=true
+// so River snoozes without blocking worker slots. When respectSchedule is true,
+// rows whose next_attempt_at is still in the future return requeueAfter > 0.
+func (s *Service) reclaimOnePurgedObject(
+	ctx context.Context,
+	objectKey string,
+	tryLock bool,
+	respectSchedule bool,
+) (int64, bool, time.Duration, error) {
 	if s == nil || s.pool == nil || s.objects == nil || objectKey == "" {
-		return 0, false, nil
+		return 0, false, 0, nil
 	}
 	if s.testHooks.beforePurgeGCLock != nil {
 		s.testHooks.beforePurgeGCLock(objectKey)
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
-		return 0, false, err
+		return 0, false, 0, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	if tryLock {
 		locked, lockErr := tryLockArtifactObjectTx(ctx, tx, objectKey)
 		if lockErr != nil {
-			return 0, false, lockErr
+			return 0, false, 0, lockErr
 		}
 		if !locked {
-			return 0, true, nil
+			return 0, true, 0, nil
 		}
 	} else {
 		if err := lockArtifactObjectTx(ctx, tx, objectKey); err != nil {
-			return 0, false, err
+			return 0, false, 0, err
 		}
 	}
 
 	// Also avoid colliding with an active latest-projection writer on the same key.
 	var latestLocked bool
 	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended('document-latest-object:' || $1, 0))`, objectKey).Scan(&latestLocked); err != nil {
-		return 0, false, err
+		return 0, false, 0, err
 	}
 	if !latestLocked {
-		return 0, true, nil
+		return 0, true, 0, nil
 	}
 
-	var attempts int
+	var (
+		attempts      int
+		nextAttemptAt time.Time
+		dbNow         time.Time
+	)
 	err = tx.QueryRow(ctx, `
-		SELECT attempts
+		SELECT attempts, next_attempt_at, clock_timestamp()
 		FROM document_purge_object_gc
 		WHERE object_key=$1
 		FOR UPDATE
-	`, objectKey).Scan(&attempts)
+	`, objectKey).Scan(&attempts, &nextAttemptAt, &dbNow)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if commitErr := tx.Commit(ctx); commitErr != nil {
-			return 0, false, commitErr
+			return 0, false, 0, commitErr
 		}
-		return 0, false, nil
+		return 0, false, 0, nil
 	}
 	if err != nil {
-		return 0, false, err
+		return 0, false, 0, err
+	}
+
+	if respectSchedule && nextAttemptAt.After(dbNow) {
+		delay := nextAttemptAt.Sub(dbNow)
+		if delay < time.Second {
+			delay = time.Second
+		}
+		if commitErr := tx.Commit(ctx); commitErr != nil {
+			return 0, false, 0, commitErr
+		}
+		return 0, false, delay, nil
 	}
 
 	referenced, err := objectStillReferencedInTx(ctx, tx, objectKey)
 	if err != nil {
-		return 0, false, err
+		return 0, false, 0, err
 	}
 	if referenced {
 		if _, err := tx.Exec(ctx, `DELETE FROM document_purge_object_gc WHERE object_key=$1`, objectKey); err != nil {
-			return 0, false, err
+			return 0, false, 0, err
 		}
 		if err := tx.Commit(ctx); err != nil {
-			return 0, false, err
+			return 0, false, 0, err
 		}
-		return 0, false, nil
+		return 0, false, 0, nil
 	}
 
 	if s.testHooks.beforePurgeGCDelete != nil {
@@ -339,37 +445,38 @@ func (s *Service) reclaimOnePurgedObject(ctx context.Context, objectKey string, 
 			freedBytes = head.Size
 		}
 		if delErr := artifactstore.DeleteDetached(ctx, s.objects, objectKey); delErr != nil {
-			nextAttempts := attempts + 1
-			_, _ = tx.Exec(ctx, `
-				UPDATE document_purge_object_gc
-				SET attempts=$2,
-				    last_error=$3,
-				    next_attempt_at=clock_timestamp() + ($4::bigint * interval '1 microsecond')
-				WHERE object_key=$1
-			`, objectKey, nextAttempts, delErr.Error(), purgeGCBackoff(nextAttempts).Microseconds())
+			s.recordPurgeGCAttemptFailureTx(ctx, tx, objectKey, attempts+1, delErr)
 			_ = tx.Commit(ctx)
-			return 0, false, delErr
+			return 0, false, 0, delErr
 		}
 	case errors.Is(headErr, os.ErrNotExist):
 		freedBytes = 0
 	default:
-		nextAttempts := attempts + 1
-		_, _ = tx.Exec(ctx, `
-			UPDATE document_purge_object_gc
-			SET attempts=$2,
-			    last_error=$3,
-			    next_attempt_at=clock_timestamp() + ($4::bigint * interval '1 microsecond')
-			WHERE object_key=$1
-		`, objectKey, nextAttempts, headErr.Error(), purgeGCBackoff(nextAttempts).Microseconds())
+		s.recordPurgeGCAttemptFailureTx(ctx, tx, objectKey, attempts+1, headErr)
 		_ = tx.Commit(ctx)
-		return 0, false, headErr
+		return 0, false, 0, headErr
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM document_purge_object_gc WHERE object_key=$1`, objectKey); err != nil {
-		return 0, false, err
+		return 0, false, 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return 0, false, err
+		return 0, false, 0, err
 	}
-	return freedBytes, false, nil
+	return freedBytes, false, 0, nil
+}
+
+func (s *Service) recordPurgeGCAttemptFailureTx(ctx context.Context, tx pgx.Tx, objectKey string, nextAttempts int, cause error) {
+	backoff := purgeGCBackoff(nextAttempts)
+	_, _ = tx.Exec(ctx, `
+		UPDATE document_purge_object_gc
+		SET attempts=$2,
+		    last_error=$3,
+		    next_attempt_at=clock_timestamp() + ($4::bigint * interval '1 microsecond')
+		WHERE object_key=$1
+	`, objectKey, nextAttempts, cause.Error(), backoff.Microseconds())
+	if nextAttempts >= documentPurgeObjectGCAlertAttempts {
+		slog.Error("library trash purge object GC repeatedly failing",
+			"object_key", objectKey, "attempts", nextAttempts, "next_backoff", backoff.String(), "error", cause)
+	}
 }

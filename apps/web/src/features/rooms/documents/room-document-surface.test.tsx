@@ -2188,6 +2188,51 @@ describe("Unified Document page", () => {
     expect(router.state.location.pathname).not.toContain(document.id);
   });
 
+  it("warns non-owner manager on document detail page that deletion cannot be restored", async () => {
+    const runtime = createDocumentTestRuntime();
+
+    const document = seedNativeDocument(runtime, "manager-trash-detail");
+    const managedDoc = {
+      ...document,
+      capabilities: {
+        ...document.capabilities,
+        can_restore: false,
+        delete: true,
+      },
+      owner: {
+        display_name: "Bob",
+        id: "actor-bob",
+        kind: "human" as const,
+        tenant_id: "tenant-northstar",
+      },
+    };
+    showDocument(runtime, managedDoc);
+    const trash = vi.fn((_request: { params: Record<string, string> }) => {
+      showDocument(runtime, { ...managedDoc, status: "trashed" });
+    });
+    runtime.server.on("DELETE", "/v0/documents/{documentId}", trash);
+    renderUnifiedDocumentPage(
+      runtime,
+      `/t/tenant-northstar/documents/${managedDoc.id}`,
+    );
+
+    expect(await screen.findByText("Room BlockNote editor")).toBeVisible();
+    await chooseDocumentAction("Delete");
+    const dialog = screen.getByRole("dialog", { name: "Delete Document?" });
+    expect(dialog).toBeVisible();
+    expect(dialog).toHaveTextContent(
+      /cannot undo this action or restore it from your Trash/i,
+    );
+    expect(dialog).not.toHaveTextContent(/restore it from Trash/i);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+
+    await waitFor(() =>
+      expect(trash).toHaveBeenCalledWith(
+        expect.objectContaining({ params: { documentId: managedDoc.id } }),
+      ),
+    );
+  });
+
   it("keeps the personal tree collapsed until opened and reveals ancestors on a stable Document deep link", async () => {
     const runtime = createDocumentTestRuntime();
 

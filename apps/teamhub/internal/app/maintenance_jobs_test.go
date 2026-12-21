@@ -148,3 +148,23 @@ func TestLookAroundJobsRegisterDedicatedQueueWorkerAndStartupResume(t *testing.T
 		t.Fatalf("lookaround startup resume hooks = %d, want 1", len(features.resume))
 	}
 }
+
+func TestRoomDocumentSweepJobsSchedulesPurgeObjectGCSweep(t *testing.T) {
+	a := &App{cfg: config.Default()}
+	workers := river.NewWorkers()
+	periodic := a.roomDocumentSweepJobs(workers, document.NewRetentionCollector(nil), false, false)
+	kinds := registeredKinds(workers)
+	if !slices.Contains(kinds, "maintenance.document_purge_object_gc_sweep") {
+		t.Fatalf("registered room document sweep kinds = %v, missing maintenance.document_purge_object_gc_sweep", kinds)
+	}
+	foundInterval := false
+	for _, job := range periodic {
+		if periodicIntervalOf(t, job) == documentPurgeObjectGCSweepInterval {
+			foundInterval = true
+			break
+		}
+	}
+	if !foundInterval {
+		t.Fatalf("expected periodic job with interval %s", documentPurgeObjectGCSweepInterval)
+	}
+}

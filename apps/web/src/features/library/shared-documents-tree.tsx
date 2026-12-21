@@ -225,6 +225,10 @@ function useSharedDocumentsTreeModel({
           params: { path: { documentId: trashingDocument.id } },
         }),
       );
+      const accountId = queryClient.getQueryData<TeamHubCurrentIdentity>(
+        teamHubIdentityQueryKey,
+      )?.account.id;
+      removeRecentDocument(accountId, tenantId, trashingDocument.id);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey }),
         queryClient.invalidateQueries({
@@ -232,6 +236,9 @@ function useSharedDocumentsTreeModel({
         }),
         queryClient.invalidateQueries({
           queryKey: libraryDocumentsTenantQueryKey(tenantId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: libraryTrashQueryKey(tenantId),
         }),
         queryClient.invalidateQueries({
           queryKey: documentQueryKey(tenantId, trashingDocument.id),
@@ -492,7 +499,31 @@ function useSharedDocumentsTreeModel({
         }
       }
     } catch (cause) {
-      setError(sharedTreeError(cause, t(m.folderNotDeleted)));
+      const code =
+        typeof cause === "object" && cause !== null && "code" in cause
+          ? (cause as { code?: unknown }).code
+          : undefined;
+      const status =
+        typeof cause === "object" && cause !== null && "status" in cause
+          ? (cause as { status?: unknown }).status
+          : undefined;
+      if (status === 409 || code === "DOCUMENT_FOLDER_NOT_EMPTY") {
+        await Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: [
+              "teamhub",
+              tenantId,
+              "folder-summary",
+              "shared",
+              folderId,
+            ],
+          }),
+          refresh(),
+        ]);
+        setError(t(m.deleteFolderNotEmptyChanged));
+      } else {
+        setError(sharedTreeError(cause, t(m.folderNotDeleted)));
+      }
     } finally {
       setDeletingFolderId(null);
     }

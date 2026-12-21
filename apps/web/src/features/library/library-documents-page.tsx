@@ -577,16 +577,37 @@ export function LibraryDocumentsPage() {
           title={treeModel.trashingDocument.title}
         />
       ) : null}
-      {bulk.moving ? (
-        <MoveFolderPickerDialog
-          currentParentId={folderId}
-          folders={tab === "shared" ? sharedFolders : treeFolders}
-          label={t(m.bulkDocumentCount, { count: bulk.moving.length })}
-          onCancel={bulk.cancel}
-          onMove={(parentId) => void bulk.moveTo(parentId)}
-          rootLabel={tab === "shared" ? t(m.sharedWithMe) : t(m.ownedByMe)}
-        />
-      ) : null}
+      {bulk.moving
+        ? (() => {
+            const moveItems = tab === "shared" ? browsedItems : treeItems;
+            const parentByDocId = new Map<string, string | undefined>();
+            for (const item of moveItems) {
+              if (item.node_kind === "document") {
+                parentByDocId.set(item.document_id, item.parent_id);
+              }
+            }
+            const distinctParents = new Set<string | undefined>(
+              bulk.moving.map((doc) => parentByDocId.get(doc.id)),
+            );
+            const hasMixedParents = distinctParents.size > 1;
+            const commonParentId = hasMixedParents
+              ? undefined
+              : distinctParents.values().next().value;
+            return (
+              <MoveFolderPickerDialog
+                currentParentId={commonParentId}
+                folders={tab === "shared" ? sharedFolders : treeFolders}
+                hasMixedParents={hasMixedParents}
+                label={t(m.bulkDocumentCount, { count: bulk.moving.length })}
+                onCancel={bulk.cancel}
+                onMove={(parentId) => void bulk.moveTo(parentId)}
+                rootLabel={
+                  tab === "shared" ? t(m.sharedWithMe) : t(m.ownedByMe)
+                }
+              />
+            );
+          })()
+        : null}
       {bulk.trashing || bulk.trashingFolders ? (
         (bulk.trashingFolders?.length ?? 0) > 0 ? (
           <BulkRecursiveDeleteDialog

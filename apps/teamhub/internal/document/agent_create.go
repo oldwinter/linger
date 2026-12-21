@@ -82,9 +82,6 @@ func (s *Service) CreateAgentDocument(
 	); err != nil {
 		return CreateAgentDocumentResult{}, err
 	}
-	if err := s.storeAgentDocumentAssets(ctx, assets); err != nil {
-		return CreateAgentDocumentResult{}, err
-	}
 	for attempt := 0; attempt < 3; attempt++ {
 		result, err := s.commitAgentDocumentCreation(ctx, input, requestHash, authority,
 			commandID, documentID, assets, computed)
@@ -154,6 +151,13 @@ func (s *Service) commitAgentDocumentCreation(
 	assets []agentDocumentAsset,
 	computed ImportedState,
 ) (CreateAgentDocumentResult, error) {
+	var writtenAssetObjects []purgeObjectCandidate
+	committed := false
+	defer func() {
+		if !committed && len(writtenAssetObjects) > 0 {
+			_ = s.enqueueAndDrainOrphanObjects(ctx, writtenAssetObjects)
+		}
+	}()
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		return CreateAgentDocumentResult{}, err
@@ -187,6 +191,10 @@ func (s *Service) commitAgentDocumentCreation(
 	}
 	if current != preflight {
 		return CreateAgentDocumentResult{}, ErrNotFound
+	}
+	writtenAssetObjects, err = s.storeAgentDocumentAssetsTx(ctx, tx, assets)
+	if err != nil {
+		return CreateAgentDocumentResult{}, err
 	}
 	tenantID, agentActorID := current.TenantID, current.AgentActorID
 	revisionID := stableCreateID("document_revision_", documentID, commandID)
@@ -233,6 +241,7 @@ func (s *Service) commitAgentDocumentCreation(
 	if err := tx.Commit(ctx); err != nil {
 		return CreateAgentDocumentResult{}, err
 	}
+	committed = true
 	return CreateAgentDocumentResult{DocumentID: documentID, RevisionID: revisionID}, nil
 }
 

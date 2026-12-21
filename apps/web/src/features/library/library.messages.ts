@@ -117,8 +117,21 @@ export const libraryMessages = defineMessages("library", {
       "{count} files could not be permanently deleted because they are still in use or protected.",
   },
   trashPurgeFailed: "Could not clear Trash.",
+  trashPurgePartialFailure: {
+    one: "Permanently cleared {count} file ({size}), then a later batch failed ({reason}). The list has been refreshed.",
+    other:
+      "Permanently cleared {count} files ({size}), then a later batch failed ({reason}). The list has been refreshed.",
+  },
+  trashPurgePartialSnapshotConflict: {
+    one: "Permanently cleared {count} file ({size}), then Trash changed before the remaining batch completed. Review the refreshed list and confirm again.",
+    other:
+      "Permanently cleared {count} files ({size}), then Trash changed before the remaining batch completed. Review the refreshed list and confirm again.",
+  },
   trashDeletedAt: "Deleted {time}",
   deleteFolderLoadingSummary: "Checking folder contents…",
+  deleteFolderSummaryFailed: "Could not check folder contents. Try again.",
+  deleteFolderNotEmptyChanged:
+    "This folder is no longer empty. Review the updated contents and confirm again.",
   deleteFolderContains: "Contains {details} ({size})",
   deleteFolderOwnedRecursiveNote:
     "The folder structure will be removed permanently. All files inside will move to Trash and can be restored later.",
@@ -150,6 +163,16 @@ export const libraryMessages = defineMessages("library", {
     "Selected folders will be removed permanently ({items}). Removable files inside them and selected files will be deleted; files you or your assistants own move to Trash and can be restored.",
   bulkDeleteMixedSharedNote:
     "Selected folders will be removed permanently ({items}). Choose how to handle files inside those folders:",
+  bulkDeleteStandaloneNote: {
+    one: "{count} additional file outside the selected folders will also be deleted.",
+    other:
+      "{count} additional files outside the selected folders will also be deleted.",
+  },
+  bulkDeleteNonRestorableNote: {
+    one: "{count} selected file belongs to someone else and cannot be restored from your Trash.",
+    other:
+      "{count} selected files belong to someone else and cannot be restored from your Trash.",
+  },
   bulkDeleteMixedReceipt: "Deleted {folders} and {trashed}.",
   bulkDeleteMixedReceiptPartial:
     "Deleted {folders}, deleted {trashed}, and kept {kept} at the top level.",
