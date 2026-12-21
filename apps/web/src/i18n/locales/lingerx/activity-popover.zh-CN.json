@@ -90,6 +90,7 @@
     "trackingDueAt": "截止于 {time}",
     "trackingHeading": "到期跟进",
     "trackingItemGoneHint": "该跟进事项已处理或已不存在。",
+    "trackingOutsideWindowHint": "当前待跟进事项较多，暂无法在此浮层直接改状态，请点击「在对话中打开」或先暂缓处理。",
     "trackingRefreshFailedHint": "暂时无法刷新该跟进的最新状态，请稍后再试。",
     "trackingRevisionMissingHint": "暂无法获取该跟进事项的最新版本，请稍后刷新或先暂缓提醒。",
     "trackingSourceInvalidHint": "该跟进的来源对话链接无效或不属于当前工作区，无法在此直接回复。",

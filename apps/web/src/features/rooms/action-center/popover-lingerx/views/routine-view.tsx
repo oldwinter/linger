@@ -165,9 +165,16 @@ export function RoutinePopoverView({
   const interfaceMode = useInterfaceMode();
   const isSimpleMode = Boolean(interfaceMode?.simple);
   const isSimpleModeRef = useRef(isSimpleMode);
+  const mountedRef = useRef(true);
   useLayoutEffect(() => {
     isSimpleModeRef.current = isSimpleMode;
   }, [isSimpleMode]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [editOpen, setEditOpen] = useState(false);
   const [cancelingRunId, setCancelingRunId] = useState<string | null>(null);
   const pollCountRef = useRef(0);
@@ -250,7 +257,7 @@ export function RoutinePopoverView({
         message: formatPopoverError(
           cause,
           t(rm.updateFailed),
-          isSimpleModeRef.current,
+          !mountedRef.current || isSimpleModeRef.current,
         ),
         tone: "danger",
       });
@@ -277,7 +284,7 @@ export function RoutinePopoverView({
         message: formatPopoverError(
           cause,
           t(rm.runFailed),
-          isSimpleModeRef.current,
+          !mountedRef.current || isSimpleModeRef.current,
         ),
         tone: "danger",
       });
@@ -318,12 +325,14 @@ export function RoutinePopoverView({
         message: formatPopoverError(
           cause,
           t(rrm.cancelRunFailed),
-          isSimpleModeRef.current,
+          !mountedRef.current || isSimpleModeRef.current,
         ),
         tone: "danger",
       });
     } finally {
-      setCancelingRunId(null);
+      if (mountedRef.current) {
+        setCancelingRunId(null);
+      }
     }
   }
 
@@ -806,7 +815,7 @@ export function SuggestionPopoverView({
         message: formatPopoverError(
           cause,
           t(m.upNextActionFailed),
-          isSimpleModeRef.current,
+          !mountedRef.current || isSimpleModeRef.current,
         ),
         tone: "danger",
       });
@@ -841,7 +850,7 @@ export function SuggestionPopoverView({
         message: formatPopoverError(
           cause,
           t(m.upNextActionFailed),
-          isSimpleModeRef.current,
+          !mountedRef.current || isSimpleModeRef.current,
         ),
         tone: "danger",
       });

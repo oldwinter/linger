@@ -108,6 +108,8 @@ export const activityPopoverMessages = defineMessages("activityPopover", {
   trackingHeading: "Follow-up",
   trackingItemGoneHint:
     "This follow-up is no longer open or has already been handled.",
+  trackingOutsideWindowHint:
+    "This follow-up is outside the current quick-action window. Open in chat or snooze it here instead.",
   trackingRefreshFailedHint:
     "Could not refresh the latest follow-up status. Try again in a moment.",
   trackingRevisionMissingHint:

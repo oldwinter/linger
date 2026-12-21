@@ -97,6 +97,18 @@ function readInlineTrackingRevision(
     : undefined;
 }
 
+function maxDefinedNumber(
+  ...values: ReadonlyArray<number | undefined>
+): number | undefined {
+  let best: number | undefined;
+  for (const value of values) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      best = best === undefined ? value : Math.max(best, value);
+    }
+  }
+  return best;
+}
+
 export interface TrackingPopoverViewProps {
   readonly activeRoomId?: string;
   readonly currentActorId?: string;
@@ -153,6 +165,7 @@ export function TrackingPopoverView({
     useState<TrackingErrorState | null>(null);
   const [conflictRevision, setConflictRevision] = useState<number | null>(null);
   const [feedLatchedGone, setFeedLatchedGone] = useState(false);
+  const [windowLookupExhausted, setWindowLookupExhausted] = useState(false);
   const mountedRef = useRef(true);
 
   // Module-level cross-mount guards survive switching away and returning:
@@ -169,6 +182,7 @@ export function TrackingPopoverView({
   useEffect(() => {
     setConflictRevision(null);
     setFeedLatchedGone(false);
+    setWindowLookupExhausted(false);
     setActionErrorState(null);
   }, [item.id]);
 
@@ -224,8 +238,11 @@ export function TrackingPopoverView({
   );
   const matchingActionHomeItem = matchingDefaultItem ?? matchingExpandedItem;
   const inlineRevision = readInlineTrackingRevision(item);
-  const feedRevision =
-    matchingActionHomeItem?.tracking_item?.revision ?? inlineRevision;
+  const feedRevision = maxDefinedNumber(
+    matchingDefaultItem?.tracking_item?.revision,
+    matchingExpandedItem?.tracking_item?.revision,
+    inlineRevision,
+  );
 
   // Determine whether the authoritative Action Home fetch we inspected is
   // complete (non-truncated).
@@ -279,14 +296,16 @@ export function TrackingPopoverView({
   ]);
 
   useEffect(() => {
-    if (
-      persistedGuard.rejectedRevisionFloor !== null &&
-      typeof feedRevision === "number" &&
-      feedRevision > persistedGuard.rejectedRevisionFloor
-    ) {
+    if (matchingActionHomeItem || inlineRevision !== undefined) {
+      setWindowLookupExhausted(false);
+    }
+  }, [inlineRevision, matchingActionHomeItem]);
+
+  useEffect(() => {
+    if (typeof feedRevision === "number" && feedRevision > 1) {
       advanceTrackingItemRevisionFloor(tenantId, item.id, feedRevision);
     }
-  }, [feedRevision, item.id, persistedGuard.rejectedRevisionFloor, tenantId]);
+  }, [feedRevision, item.id, tenantId]);
 
   const isItemUnavailable =
     persistedGuard.confirmedGone ||
@@ -298,7 +317,8 @@ export function TrackingPopoverView({
 
   // Always pick the newest authoritative revision across the live feed and any
   // conflict/mutation receipt, strictly rejecting any revision <= a revision
-  // already rejected with 409 (persisted across unmount/remount). Never guess 1.
+  // already rejected with 409 (persisted monotonically across unmount/remount).
+  // Never guess 1.
   const candidateRevision = isItemUnavailable
     ? undefined
     : feedRevision !== undefined && conflictRevision !== null
@@ -314,6 +334,29 @@ export function TrackingPopoverView({
     !isItemUnavailable &&
     (actionHomeQuery.isPending ||
       (needsExpandedActionHome && expandedActionHomeQuery.isPending));
+
+  // TeamHub's public Action Home endpoint caps `limit` at 50 while the Needs
+  // You inbox lists up to 100 due follow-ups without inline `revision`. Once
+  // the 50-item window has been checked cleanly and this unsnoozed item still
+  // lacks a revision, stop re-fetching [20, 50] and degrade Mark done / Move
+  // to tomorrow gracefully with an Open in chat / Snooze hint.
+  const outsideActionHomeWindow = Boolean(
+    !isItemUnavailable &&
+    !item.snoozed &&
+    resolvedRevision === undefined &&
+    !matchingActionHomeItem &&
+    inlineRevision === undefined &&
+    (windowLookupExhausted ||
+      (needsExpandedActionHome &&
+        expandedActionHomeQuery.isFetched &&
+        !expandedActionHomeQuery.isError &&
+        Boolean(expandedData)) ||
+      (!defaultFeedTruncated &&
+        actionHomeQuery.isFetched &&
+        !actionHomeQuery.isError &&
+        Boolean(actionHomeData) &&
+        presentInInbox === true)),
+  );
 
   const actionError =
     actionErrorState === null
@@ -430,7 +473,7 @@ export function TrackingPopoverView({
   }
 
   async function runTrackingAction(action: "complete" | "reschedule") {
-    if (acting || isItemUnavailable) return;
+    if (acting || isItemUnavailable || outsideActionHomeWindow) return;
     setActing(action);
     setActionErrorState(null);
     let sentRevision: number | undefined = resolvedRevision;
@@ -479,6 +522,16 @@ export function TrackingPopoverView({
             setActionErrorState({
               kind: "message",
               text: t(pm.trackingItemGoneHint),
+            });
+          } else if (
+            !item.snoozed &&
+            (refreshed.limit >= ACTION_HOME_MAX_LIMIT ||
+              presentInInbox === true)
+          ) {
+            setWindowLookupExhausted(true);
+            setActionErrorState({
+              kind: "message",
+              text: t(pm.trackingOutsideWindowHint),
             });
           } else {
             setActionErrorState({
@@ -601,6 +654,15 @@ export function TrackingPopoverView({
             kind: "message",
             text: t(pm.trackingItemGoneHint),
           });
+        } else if (
+          !item.snoozed &&
+          (refreshed.limit >= ACTION_HOME_MAX_LIMIT || presentInInbox === true)
+        ) {
+          setWindowLookupExhausted(true);
+          setActionErrorState({
+            kind: "message",
+            text: t(pm.trackingOutsideWindowHint),
+          });
         } else {
           setActionErrorState({
             kind: "message",
@@ -704,7 +766,12 @@ export function TrackingPopoverView({
             <button
               className="inline-flex h-7.5 items-center gap-1.5 rounded-lg bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
               data-testid="activity-popover-tracking-complete"
-              disabled={acting !== null || revisionLoading || isItemUnavailable}
+              disabled={
+                acting !== null ||
+                revisionLoading ||
+                isItemUnavailable ||
+                outsideActionHomeWindow
+              }
               onClick={() => void runTrackingAction("complete")}
               type="button"
             >
@@ -715,7 +782,12 @@ export function TrackingPopoverView({
             <button
               className="inline-flex h-7.5 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
               data-testid="activity-popover-tracking-reschedule"
-              disabled={acting !== null || revisionLoading || isItemUnavailable}
+              disabled={
+                acting !== null ||
+                revisionLoading ||
+                isItemUnavailable ||
+                outsideActionHomeWindow
+              }
               onClick={() => void runTrackingAction("reschedule")}
               type="button"
             >
@@ -780,6 +852,14 @@ export function TrackingPopoverView({
               role="status"
             >
               {t(pm.trackingItemGoneHint)}
+            </p>
+          ) : outsideActionHomeWindow ? (
+            <p
+              className="rounded-lg border border-border bg-app-surface-soft px-3 py-2 text-xs text-muted-foreground"
+              data-testid="activity-popover-tracking-window-limit"
+              role="status"
+            >
+              {t(pm.trackingOutsideWindowHint)}
             </p>
           ) : null}
         </div>

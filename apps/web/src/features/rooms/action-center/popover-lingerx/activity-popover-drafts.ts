@@ -210,12 +210,6 @@ export function pruneActivityPopoverDraftIfEmpty(
           });
           changed = true;
         }
-      } else if (draft.idempotencyBinding !== undefined) {
-        drafts.set(itemKey, {
-          ...draft,
-          idempotencyBinding: undefined,
-        });
-        changed = true;
       }
     }
   }
@@ -397,31 +391,33 @@ export function recordTrackingItemRejectedRevision(
 }
 
 /**
- * Clears a rejected-revision floor only once a strictly newer authoritative
- * revision arrives from the server. Never unlocks `confirmedGone`.
+ * Monotonically raises the stale-revision floor (`authoritativeRevision - 1`)
+ * whenever a strictly newer authoritative revision is observed, NEVER deleting
+ * or lowering `rejectedRevisionFloor` and NEVER unlocking `confirmedGone`.
+ * Falling back to a stale cached page (e.g. an older limit=50 slice still
+ * holding revision 5 after top-20 briefly showed revision 6) therefore can
+ * never resend a previously rejected revision.
  */
 export function advanceTrackingItemRevisionFloor(
   tenantId: string,
   trackingItemId: string,
   authoritativeRevision: number,
 ): void {
-  const key = trackingGuardKey(tenantId, trackingItemId);
-  const current = trackingItemGuards.get(key);
-  if (
-    !current ||
-    current.rejectedRevisionFloor === null ||
-    authoritativeRevision <= current.rejectedRevisionFloor
-  ) {
+  if (!Number.isFinite(authoritativeRevision) || authoritativeRevision <= 1) {
     return;
   }
-  if (!current.confirmedGone) {
-    trackingItemGuards.delete(key);
-  } else {
-    trackingItemGuards.set(key, {
-      ...current,
-      rejectedRevisionFloor: null,
-    });
-  }
+  const key = trackingGuardKey(tenantId, trackingItemId);
+  const current = trackingItemGuards.get(key) ?? DEFAULT_TRACKING_GUARD;
+  const impliedStaleFloor = authoritativeRevision - 1;
+  const nextFloor =
+    current.rejectedRevisionFloor === null
+      ? impliedStaleFloor
+      : Math.max(current.rejectedRevisionFloor, impliedStaleFloor);
+  if (current.rejectedRevisionFloor === nextFloor) return;
+  trackingItemGuards.set(key, {
+    ...current,
+    rejectedRevisionFloor: nextFloor,
+  });
   emit();
 }
 
