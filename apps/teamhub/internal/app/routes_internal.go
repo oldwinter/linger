@@ -20,6 +20,7 @@ func (a *App) agentServiceRoutes() []contractRoute {
 		route(http.MethodPost, "/internal/v1/channels/bindings/:bindingId/decisions/:decisionId", nil, agentService, a.decideInternalIMChannelDecision),
 		route(http.MethodGet, "/internal/v1/channels/bindings/:bindingId/documents/:documentId", nil, agentService, a.downloadInternalIMChannelDocument),
 		route(http.MethodPost, "/internal/v1/channels/bindings/:bindingId/inbound", nil, agentService, a.ingestInternalIMChannelInbound),
+		route(http.MethodPost, "/internal/v1/channels/bindings/:bindingId/run-command", nil, agentService, a.executeInternalIMChannelRunCommand),
 		route(http.MethodGet, "/internal/v1/channels/bindings/:bindingId/messages", teamhubinternal.ListInternalIMChannelMessagesParams{}, agentService, a.listInternalIMChannelMessages),
 		route(http.MethodGet, "/internal/v1/channels/bindings/:bindingId/outbound", teamhubinternal.ListInternalIMChannelOutboundParams{}, agentService, a.listInternalIMChannelOutbound),
 		route(http.MethodPut, "/internal/v1/channels/bindings/:bindingId/status", nil, agentService, a.reportInternalIMChannelStatus),

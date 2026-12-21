@@ -1392,6 +1392,41 @@ paths:
           $ref: "../components/common.yaml#/components/responses/Conflict"
       security:
         - agentServiceToTeamHubBearer: []
+  /internal/v1/channels/bindings/{bindingId}/run-command:
+    parameters:
+      - name: bindingId
+        in: path
+        required: true
+        schema:
+          $ref: ../components/common.yaml#/components/schemas/Id
+    post:
+      operationId: executeInternalIMChannelRunCommand
+      summary: Inspect or stop active work in the verified owner's isolated Channel Room.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: ../components/im-channels.yaml#/components/schemas/InternalIMChannelRunCommandRequest
+      responses:
+        "200":
+          description: Current active Runs or the outcome for the selected Run.
+          content:
+            application/json:
+              schema:
+                $ref: ../components/im-channels.yaml#/components/schemas/InternalIMChannelRunCommandResponse
+        "400":
+          $ref: "../components/common.yaml#/components/responses/BadRequest"
+        "401":
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+        "403":
+          $ref: "../components/common.yaml#/components/responses/Forbidden"
+        "404":
+          $ref: "../components/common.yaml#/components/responses/NotFound"
+        "409":
+          $ref: "../components/common.yaml#/components/responses/Conflict"
+      security:
+        - agentServiceToTeamHubBearer: []
   /internal/v1/channels/bindings/{bindingId}/decisions/{decisionId}:
     parameters:
       - name: bindingId

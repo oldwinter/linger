@@ -1,0 +1,7 @@
+{
+  "codeDownloadLingerx": {
+    "download": "下载 {filename}",
+    "downloaded": "已下载 {filename}",
+    "failed": "无法下载 {filename}"
+  }
+}

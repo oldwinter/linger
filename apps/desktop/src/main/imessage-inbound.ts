@@ -2,6 +2,7 @@ import {
   advancePendingCard,
   channelChunks,
   isReachableExternalUrl,
+  parseChannelRunCommand,
 } from "@linger/service-kit/channel-bridge";
 
 import type { Translate } from "../i18n/language.js";
@@ -12,6 +13,7 @@ import {
   MAX_INBOUND_ATTACHMENT_BYTES,
   type InboundAttachment,
 } from "./imessage-attachments.js";
+import { handleIMessageRunCommand } from "./imessage-commands-lingerx.js";
 import {
   IMESSAGE_CHUNK_MAX,
   sendIMessageOne,
@@ -59,6 +61,7 @@ export interface IMessageInboundContext {
   ) => Promise<Uint8Array | undefined>;
   readonly getRoomId: () => string | undefined;
   readonly roomId?: string;
+  readonly commandAgentId?: string;
   readonly isAccountCurrent?: () => boolean;
   readonly isRoomCurrent?: () => boolean;
   readonly recordSelfHandle: (raw: string | undefined) => void;
@@ -428,6 +431,22 @@ export async function processIMessageInbound(
     });
     return "done";
   };
+
+  const command =
+    !message.attachments?.length &&
+    !admission.replyToGuid &&
+    !message.reply_to_text
+      ? parseChannelRunCommand(admission.text)
+      : undefined;
+  if (command) {
+    // Persist the row before dispatch so a lost response cannot replay a
+    // cancellation against the next Run. Do not change the ordinary reply target.
+    done(false);
+    if (admission.chatId !== undefined && (!chatPeer || chatPeer === sender)) {
+      await handleIMessageRunCommand(ctx, command, admission.chatId);
+    }
+    return "done";
+  }
 
   const pending = ctx.store.get().pendingCard;
   if (pending) {

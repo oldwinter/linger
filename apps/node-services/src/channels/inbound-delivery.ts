@@ -7,6 +7,10 @@ import {
 import type { JsonLogger } from "@linger/service-kit/node";
 
 import type { InboundChannelMessage } from "./adapter.js";
+import {
+  handleRunCommand,
+  parseRunCommand,
+} from "./inbound-commands-lingerx.js";
 import type { OutboundRunnerState } from "./outbound-delivery.js";
 import {
   matchesPendingCardTarget,
@@ -43,6 +47,8 @@ export interface InboundDeliveryRunner extends OutboundRunnerState {
   readonly inboundIntents: Map<string, BoundInboundIntent>;
   readonly persistedInboundIntentIds: Set<string>;
   ownerExternalId?: string | undefined;
+  readonly botUsername?: string;
+  readonly botId?: string;
   initialOutboundSynced: boolean;
 }
 
@@ -278,6 +284,17 @@ export async function handleInboundChannelMessage(
 ): Promise<boolean> {
   if (runner.handledCardExternalIds.has(msg.externalId)) {
     return false;
+  }
+  const bound = runner.inboundIntents.get(msg.externalId);
+  if (bound?.kind === "command") return false;
+  if (!bound) {
+    const command = parseRunCommand(msg, runner);
+    if (command) {
+      return handleRunCommand(runner, msg, ctx, command, () => {
+        rememberInboundIntent(runner, msg.externalId, { kind: "command" });
+        return serializeInboundIntents(runner.inboundIntents);
+      });
+    }
   }
   // P1-1: Commit any already-sent next question step from WAL BEFORE evaluating
   // new plain-text input so a failed final write on Q1 -> Q2 can never mis-bind
