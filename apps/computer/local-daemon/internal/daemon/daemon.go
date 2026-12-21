@@ -1189,31 +1189,16 @@ func (d *Daemon) ActiveExecutingOperationCount() int {
 			executing++
 			continue
 		}
+		// Classify each active operation strictly by its own human-wait state
+		// (deduplicating interaction-bridge waits and Privacy Airlock waiters
+		// on the same operation so one operation can never deduct another).
 		waiting := (op.execution != nil && op.execution.WaitingForHuman()) ||
 			(op.mcpProxies != nil && op.mcpProxies.WaitingForHuman()) ||
-			(op.waitingForHuman != nil && op.waitingForHuman())
-		if !waiting && op.airlockSessionID != "" && airlockWaiters[op.airlockSessionID] > 0 {
-			waiting = true
-			airlockWaiters[op.airlockSessionID]--
-		}
+			(op.waitingForHuman != nil && op.waitingForHuman()) ||
+			(op.airlockSessionID != "" && airlockWaiters[op.airlockSessionID] > 0)
 		if !waiting {
 			executing++
 		}
-	}
-
-	// Account for synchronous Privacy Airlock approval waiters arriving through
-	// direct/shared Airlock proxy sessions not bound to a per-operation lease.
-	unmatchedWaiters := 0
-	for _, count := range airlockWaiters {
-		if count > 0 {
-			unmatchedWaiters += count
-		}
-	}
-	if unmatchedWaiters > 0 {
-		if unmatchedWaiters >= executing {
-			return 0
-		}
-		executing -= unmatchedWaiters
 	}
 	return executing
 }

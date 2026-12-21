@@ -696,6 +696,16 @@ export class PowerAwakeLingerxModule implements Module {
       );
     }
 
+    const handoff = this.#optional<PocketHandoffModule>("PocketHandoff");
+    if (handoff?.onPowerAwakeActivityUpdated) {
+      this.#unsubscribe.push(
+        handoff.onPowerAwakeActivityUpdated(() => {
+          this.#syncPocketHandoffSources();
+          this.#evaluate();
+        }),
+      );
+    }
+
     if (this.#host.battery?.onBatterySourceChange) {
       const offBattery = this.#host.battery.onBatterySourceChange(
         (onBattery) => {
@@ -868,11 +878,17 @@ export class PowerAwakeLingerxModule implements Module {
     });
     if (nextMode === "off") {
       this.#probeEpoch += 1;
+      this.#optional<PocketHandoffModule>(
+        "PocketHandoff",
+      )?.clearPowerAwakeVerifiedTasks?.();
     }
     // Mode change to "off" or enabling low-battery protection takes effect immediately.
     this.#evaluate({ immediateRelease: nextMode === "off" });
     if (currentMode === "off" && nextMode !== "off") {
       void this.#runExternalProbe();
+      void this.#optional<PocketHandoffModule>(
+        "PocketHandoff",
+      )?.refreshPowerAwakeIfLocal?.();
     }
     if (nextPause && !currentPause) {
       void this.refreshBatteryStatus(true);
@@ -1157,6 +1173,49 @@ export class PowerAwakeLingerxModule implements Module {
     }
   }
 
+  #setSourceEntries(
+    source: string,
+    entries: Iterable<{
+      readonly id: string;
+      readonly expiresAtMs: number | null;
+    }>,
+  ): void {
+    const nowMs = this.#now();
+    const nextMap = new Map<string, ActiveRunEntry>();
+    for (const item of entries) {
+      const id = typeof item.id === "string" ? item.id.trim() : "";
+      if (!id) continue;
+      if (item.expiresAtMs !== null && item.expiresAtMs <= nowMs) continue;
+      const existing = nextMap.get(id);
+      if (existing) {
+        if (
+          existing.expiresAtMs !== null &&
+          (item.expiresAtMs === null || item.expiresAtMs > existing.expiresAtMs)
+        ) {
+          nextMap.set(id, {
+            id,
+            source,
+            updatedAtMs: nowMs,
+            expiresAtMs: item.expiresAtMs,
+          });
+        }
+        continue;
+      }
+      if (nextMap.size >= MAX_ACTIVE_IDS_PER_SOURCE) break;
+      nextMap.set(id, {
+        id,
+        source,
+        updatedAtMs: nowMs,
+        expiresAtMs: item.expiresAtMs,
+      });
+    }
+    if (nextMap.size === 0) {
+      this.#runsBySource.delete(source);
+    } else {
+      this.#runsBySource.set(source, nextMap);
+    }
+  }
+
   #optional<T extends Module>(name: string): T | undefined {
     try {
       return this.#ctx?.get<T>(name);
@@ -1295,19 +1354,33 @@ export class PowerAwakeLingerxModule implements Module {
 
     if (typeof handoff.powerAwakeActivity === "function") {
       const activity: PocketPowerAwakeSnapshot = handoff.powerAwakeActivity();
-      const remoteExpiresAt =
-        activity.remoteObservedAtMs !== undefined
-          ? activity.remoteObservedAtMs + this.#pocketActivityMaxAgeMs
-          : null;
-      this.#setSourceRuns(
-        "pocket:remote",
-        activity.authenticated &&
-          activity.online &&
+      if (Array.isArray(activity.remoteActiveEntries)) {
+        const entries =
+          activity.authenticated && activity.online
+            ? activity.remoteActiveEntries.map((entry) => ({
+                id: entry.id,
+                expiresAtMs: Math.min(
+                  entry.expiresAtMs,
+                  entry.observedAtMs + this.#pocketActivityMaxAgeMs,
+                ),
+              }))
+            : [];
+        this.#setSourceEntries("pocket:remote", entries);
+      } else {
+        const remoteExpiresAt =
           activity.remoteObservedAtMs !== undefined
-          ? activity.remoteActiveRunIds
-          : [],
-        { expiresAtMs: remoteExpiresAt },
-      );
+            ? activity.remoteObservedAtMs + this.#pocketActivityMaxAgeMs
+            : null;
+        this.#setSourceRuns(
+          "pocket:remote",
+          activity.authenticated &&
+            activity.online &&
+            activity.remoteObservedAtMs !== undefined
+            ? activity.remoteActiveRunIds
+            : [],
+          { expiresAtMs: remoteExpiresAt },
+        );
+      }
       const localExpiresAt =
         activity.localObservedAtMs !== undefined
           ? activity.localObservedAtMs + this.#pocketActivityMaxAgeMs

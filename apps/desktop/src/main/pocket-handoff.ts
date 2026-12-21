@@ -7,6 +7,7 @@ import type {
   HudNeedsYouItem,
   HudRiskTier,
 } from "../shared/hud-island.js";
+import { DEFAULT_POWER_AWAKE_MODE } from "../shared/power-awake-api.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
 import type { HerdrCoreBridgeModule } from "./herdr-core/module.js";
 import type {
@@ -130,6 +131,7 @@ export interface PocketHandoffOptions {
   readonly minRefreshGapMs?: number;
   readonly lockRefreshTimeoutMs?: number;
   readonly handoffTimeoutMs?: number;
+  readonly powerAwakeTaskTtlMs?: number;
   readonly now?: () => number;
 }
 
@@ -138,8 +140,14 @@ const DEFAULT_MIN_REFRESH_GAP_MS = 2_500;
 const DEFAULT_LOCK_REFRESH_TIMEOUT_MS = 1_200;
 const DEFAULT_HANDOFF_TIMEOUT_MS = 1_800;
 const DEFAULT_INBOX_TIMEOUT_MS = 8_000;
+const DEFAULT_POWER_AWAKE_TASK_TTL_MS = 120_000;
+const BACKGROUND_TASK_VERIFY_CONCURRENCY = 4;
 const DROP_TARGETS_TTL_MS = 60_000;
 const MAX_SUMMARY_LINE_LENGTH = 140;
+const ACTIVE_BACKGROUND_TASK_LIVE_STATUSES: ReadonlySet<string> = new Set([
+  "running",
+  "loading_local_model",
+]);
 
 const RISK_ORDER: Readonly<Record<HudRiskTier, number>> = {
   none: 0,
@@ -475,13 +483,26 @@ function higherRiskTier(a: HudRiskTier, b: HudRiskTier): HudRiskTier {
  * herdr-core terminal, and TeamHub Needs You state, and dispatches content-free
  * Pocket Handoff transitions to `POST /v0/me/desktop/handoff-state`.
  */
+export interface PocketPowerAwakeRemoteEntry {
+  readonly id: string;
+  readonly observedAtMs: number;
+  readonly expiresAtMs: number;
+}
+
 export interface PocketPowerAwakeSnapshot {
   readonly remoteActiveRunIds: readonly string[];
+  readonly remoteActiveEntries?: readonly PocketPowerAwakeRemoteEntry[];
   readonly remoteObservedAtMs: number | undefined;
   readonly localTerminalRunIds: readonly string[];
   readonly localObservedAtMs: number | undefined;
   readonly authenticated: boolean;
   readonly online: boolean;
+}
+
+interface VerifiedRoomTasksEntry {
+  readonly taskIds: readonly string[];
+  readonly observedAtMs: number;
+  readonly expiresAtMs: number;
 }
 
 export class PocketHandoffModule implements Module {
@@ -496,6 +517,7 @@ export class PocketHandoffModule implements Module {
   readonly #minRefreshGapMs: number;
   readonly #lockRefreshTimeoutMs: number;
   readonly #handoffTimeoutMs: number;
+  readonly #powerAwakeTaskTtlMs: number;
 
   #ctx: ModuleContext | undefined;
   #stopped = false;
@@ -525,7 +547,7 @@ export class PocketHandoffModule implements Module {
   #waitingWorkItemsCount = 0;
   #inboxBlockedTerminalsCount = 0;
   #runningTasks: readonly LiveRunningTaskPreview[] = [];
-  #verifiedExecutingTaskIds: ReadonlySet<string> = new Set<string>();
+  #verifiedTasksByRoom = new Map<string, VerifiedRoomTasksEntry>();
   #runningTaskRoomCoverage: ReadonlySet<string> = new Set<string>();
   #runningRoomIds: readonly string[] = [];
   #failedRooms: readonly LiveNeedsYouFailedRoomPreview[] = [];
@@ -542,6 +564,7 @@ export class PocketHandoffModule implements Module {
   #previousActiveCount = 0;
 
   readonly #unsubscribe: (() => void)[] = [];
+  readonly #powerAwakeListeners = new Set<() => void>();
 
   constructor(options: PocketHandoffOptions) {
     this.#options = options;
@@ -554,6 +577,8 @@ export class PocketHandoffModule implements Module {
       options.lockRefreshTimeoutMs ?? DEFAULT_LOCK_REFRESH_TIMEOUT_MS;
     this.#handoffTimeoutMs =
       options.handoffTimeoutMs ?? DEFAULT_HANDOFF_TIMEOUT_MS;
+    this.#powerAwakeTaskTtlMs =
+      options.powerAwakeTaskTtlMs ?? DEFAULT_POWER_AWAKE_TASK_TTL_MS;
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -646,6 +671,7 @@ export class PocketHandoffModule implements Module {
     this.#lastEmittedSignature = undefined;
     this.#clearPollTimer();
     for (const off of this.#unsubscribe.splice(0)) off();
+    this.#powerAwakeListeners.clear();
     await this.#handoffQueue.catch(() => undefined);
     this.#ctx = undefined;
   }
@@ -785,34 +811,88 @@ export class PocketHandoffModule implements Module {
     return merged.slice(0, 6);
   }
 
+  onPowerAwakeActivityUpdated(listener: () => void): () => void {
+    this.#powerAwakeListeners.add(listener);
+    return () => {
+      this.#powerAwakeListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Clears cached verified tasks when Power Awake Guard switches to "off".
+   * Issues zero network requests.
+   */
+  clearPowerAwakeVerifiedTasks(): void {
+    if (this.#verifiedTasksByRoom.size === 0) return;
+    this.#verifiedTasksByRoom.clear();
+    this.#emitPowerAwakeUpdated();
+    this.#emitUpdated();
+  }
+
+  /**
+   * Triggers a local refresh when Power Awake Guard transitions from "off"
+   * to an active mode while connected to a local loopback TeamHub server.
+   * Strictly a no-op for remote servers, offline state, or when mode is "off".
+   */
+  async refreshPowerAwakeIfLocal(): Promise<void> {
+    if (!this.#canQueryServer()) return;
+    const serverUrl = this.#ctx?.config.get().serverUrl;
+    if (!serverUrl || !isLoopbackServerUrl(serverUrl)) return;
+    if (!this.#isPowerAwakeVerificationEnabled(true)) return;
+    if (this.#refreshInFlight) {
+      await this.#refreshInFlight.catch(() => undefined);
+      if (
+        !this.#canQueryServer() ||
+        !this.#isPowerAwakeVerificationEnabled(true)
+      ) {
+        return;
+      }
+    }
+    await this.#refreshIfNeeded(true, { skipTargets: true });
+  }
+
   /**
    * Untruncated snapshot of actively executing runs for PowerAwakeGuard.
    * Includes only tasks with explicit `rawStatus === "running"` whose live
-   * execution stage was verified via `/v0/rooms/{roomId}/background-tasks`
-   * (`running` or `loading_local_model`, excluding `pending`, `queued`,
-   * `yielded`, `waiting_background`, `waiting_for_approval`, and malformed
-   * statusless payloads), never infers execution from coarse `running_room_ids`,
-   * avoids the Top-8 tray preview cap, reports the exact timestamp of the last
-   * successful poll, and returns empty remote runs whenever authentication is
-   * lost or the server is offline.
+   * execution stage was verified against a local loopback TeamHub via
+   * `/v0/rooms/{roomId}/background-tasks` (`running` or `loading_local_model`,
+   * excluding `pending`, `queued`, `yielded`, `waiting_background`,
+   * `waiting_for_approval`, 404/501 responses, and malformed statusless
+   * payloads), never infers execution from coarse `running_room_ids`, avoids
+   * the Top-8 tray preview cap, preserves per-room `expiresAtMs` without
+   * renewing on transient 5xx/network errors, and returns empty remote runs
+   * whenever authentication is lost or the server is offline.
    */
   powerAwakeActivity(): PocketPowerAwakeSnapshot {
     const online = this.#isOnline();
     const authenticated = this.#authenticated && !this.#authBackoff;
+    const nowMs = this.#now();
     const remoteActiveRunIds: string[] = [];
+    const remoteActiveEntries: PocketPowerAwakeRemoteEntry[] = [];
+    let latestObservedAtMs: number | undefined;
     if (online && authenticated) {
       const seen = new Set<string>();
-      for (const task of this.#runningTasks) {
-        if (task.rawStatus !== "running") {
+      for (const [roomId, entry] of this.#verifiedTasksByRoom) {
+        if (entry.expiresAtMs <= nowMs) {
+          this.#verifiedTasksByRoom.delete(roomId);
           continue;
         }
-        if (!this.#verifiedExecutingTaskIds.has(task.id)) {
-          continue;
+        if (
+          latestObservedAtMs === undefined ||
+          entry.observedAtMs > latestObservedAtMs
+        ) {
+          latestObservedAtMs = entry.observedAtMs;
         }
-        const id = task.id;
-        if (!seen.has(id)) {
-          seen.add(id);
-          remoteActiveRunIds.push(id);
+        for (const id of entry.taskIds) {
+          if (!seen.has(id)) {
+            seen.add(id);
+            remoteActiveRunIds.push(id);
+            remoteActiveEntries.push({
+              id,
+              observedAtMs: entry.observedAtMs,
+              expiresAtMs: entry.expiresAtMs,
+            });
+          }
         }
       }
     }
@@ -828,8 +908,11 @@ export class PocketHandoffModule implements Module {
     }
     return {
       remoteActiveRunIds,
+      remoteActiveEntries,
       remoteObservedAtMs:
-        online && authenticated ? this.#lastRoomActivitySyncAt : undefined,
+        online && authenticated
+          ? (latestObservedAtMs ?? this.#lastRoomActivitySyncAt)
+          : undefined,
       localTerminalRunIds,
       localObservedAtMs: this.#herdrAvailable
         ? this.#lastHerdrSyncAt
@@ -846,12 +929,63 @@ export class PocketHandoffModule implements Module {
   }
 
   #clearRemoteActivityCache(): void {
+    const hadVerified = this.#verifiedTasksByRoom.size > 0;
     this.#runningRoomIds = [];
     this.#runningTasks = [];
-    this.#verifiedExecutingTaskIds = new Set<string>();
+    this.#verifiedTasksByRoom.clear();
     this.#runningTaskRoomCoverage = new Set<string>();
     this.#failedRooms = [];
     this.#lastRoomActivitySyncAt = undefined;
+    if (hadVerified) {
+      this.#emitPowerAwakeUpdated();
+    }
+  }
+
+  #isPowerAwakeVerificationEnabled(isLocalServer: boolean): boolean {
+    if (!isLocalServer) return false;
+    const mode =
+      this.#ctx?.config.get().powerAwake?.mode ?? DEFAULT_POWER_AWAKE_MODE;
+    return mode !== "off";
+  }
+
+  #pruneExpiredVerifiedTasks(nowMs: number): void {
+    for (const [roomId, entry] of this.#verifiedTasksByRoom) {
+      if (entry.expiresAtMs <= nowMs) {
+        this.#verifiedTasksByRoom.delete(roomId);
+      }
+    }
+  }
+
+  #verifiedTasksSignature(): string {
+    if (this.#verifiedTasksByRoom.size === 0) return "";
+    const parts: string[] = [];
+    for (const [roomId, entry] of [...this.#verifiedTasksByRoom.entries()].sort(
+      ([a], [b]) => a.localeCompare(b),
+    )) {
+      parts.push(
+        `${roomId}:${String(entry.observedAtMs)}:${String(entry.expiresAtMs)}:${entry.taskIds.join(",")}`,
+      );
+    }
+    return parts.join("|");
+  }
+
+  #verifiedTaskIdsSorted(): readonly string[] {
+    if (this.#verifiedTasksByRoom.size === 0) return [];
+    const ids = new Set<string>();
+    for (const entry of this.#verifiedTasksByRoom.values()) {
+      for (const id of entry.taskIds) ids.add(id);
+    }
+    return [...ids].sort();
+  }
+
+  #emitPowerAwakeUpdated(): void {
+    for (const listener of [...this.#powerAwakeListeners]) {
+      try {
+        listener();
+      } catch {
+        // Isolate listener failures from pocket sync loop.
+      }
+    }
   }
 
   buildSummary(): LiveActivitySummary {
@@ -1254,6 +1388,7 @@ export class PocketHandoffModule implements Module {
       });
     }
 
+    const prevVerifiedSig = this.#verifiedTasksSignature();
     if (activitySettled.ok && activitySettled.res.ok) {
       try {
         const body =
@@ -1266,39 +1401,65 @@ export class PocketHandoffModule implements Module {
           return;
         }
         const parsed = parseRoomActivitySnapshot(body, this.#roomDisplayNames);
-        const verified = await this.#verifyExecutingBackgroundTasks(
-          parsed.runningTasks,
-          fetchJson,
-          syncEpoch,
-        );
-        if (
-          this.#stopped ||
-          syncEpoch !== this.#remoteSyncEpoch ||
-          !this.#isOnline()
-        ) {
-          return;
-        }
-        if (verified === "unauthenticated") {
-          this.#authenticated = false;
-          this.#authBackoff = true;
-          this.#invalidateRemoteCache();
-          this.#clearPollTimer();
-          this.#emitUpdated();
-          return;
+        let nextVerified: Map<string, VerifiedRoomTasksEntry>;
+        if (this.#isPowerAwakeVerificationEnabled(isLocalServer)) {
+          const verified = await this.#verifyExecutingBackgroundTasks(
+            parsed.runningTasks,
+            fetchJson,
+            syncEpoch,
+          );
+          if (
+            this.#stopped ||
+            syncEpoch !== this.#remoteSyncEpoch ||
+            !this.#isOnline()
+          ) {
+            return;
+          }
+          if (verified === "unauthenticated") {
+            this.#authenticated = false;
+            this.#authBackoff = true;
+            this.#invalidateRemoteCache();
+            this.#clearPollTimer();
+            this.#emitUpdated();
+            return;
+          }
+          nextVerified = verified;
+        } else {
+          // Remote TeamHub or Power Awake mode === "off": issue zero
+          // /background-tasks GETs and hold no verified remote entries.
+          nextVerified = new Map<string, VerifiedRoomTasksEntry>();
         }
         syncedAny = true;
         this.#authenticated = true;
         this.#runningRoomIds = parsed.runningRoomIds;
         this.#runningTasks = parsed.runningTasks;
-        this.#verifiedExecutingTaskIds = verified;
+        this.#verifiedTasksByRoom = nextVerified;
         this.#runningTaskRoomCoverage = parsed.runningTaskRoomCoverage;
         this.#failedRooms = parsed.failedRooms;
         this.#lastRoomActivitySyncAt = this.#now();
       } catch (error) {
+        // Truncated/transport parse failure on /room-activity: retain any
+        // unexpired verified entries at their original expiresAtMs (no renewal).
+        this.#pruneExpiredVerifiedTasks(this.#now());
         ctx.log.warn("pocket_handoff.room_activity_refresh_failed", {
           error: String(error),
         });
       }
+    } else if (
+      activitySettled.ok &&
+      activitySettled.res.status >= 400 &&
+      activitySettled.res.status < 500 &&
+      activitySettled.res.status !== 429
+    ) {
+      // Confirmed non-transient client/resource rejection (404/410/etc.).
+      this.#verifiedTasksByRoom.clear();
+    } else {
+      // Transient /room-activity failure (5xx, 429, or transport error):
+      // prune expired entries without extending original expiresAtMs.
+      this.#pruneExpiredVerifiedTasks(this.#now());
+    }
+    if (this.#verifiedTasksSignature() !== prevVerifiedSig) {
+      this.#emitPowerAwakeUpdated();
     }
 
     if (isLocalServer) {
@@ -1333,9 +1494,7 @@ export class PocketHandoffModule implements Module {
     runningTasks: readonly LiveRunningTaskPreview[],
     fetchJson: (pathname: string) => Promise<Response>,
     syncEpoch: number,
-  ): Promise<ReadonlySet<string> | "unauthenticated"> {
-    const MAX_VERIFY_ROOMS = 8;
-    const ACTIVE_LIVE_STATUSES = new Set(["running", "loading_local_model"]);
+  ): Promise<Map<string, VerifiedRoomTasksEntry> | "unauthenticated"> {
     const candidatesByRoom = new Map<string, LiveRunningTaskPreview[]>();
     for (const task of runningTasks) {
       if (task.rawStatus !== "running") continue;
@@ -1343,57 +1502,110 @@ export class PocketHandoffModule implements Module {
       if (!roomId) continue;
       let list = candidatesByRoom.get(roomId);
       if (!list) {
-        if (candidatesByRoom.size >= MAX_VERIFY_ROOMS) continue;
         list = [];
         candidatesByRoom.set(roomId, list);
       }
       list.push(task);
     }
     if (candidatesByRoom.size === 0) {
-      return new Set<string>();
+      return new Map<string, VerifiedRoomTasksEntry>();
     }
 
+    type RoomFetchResult =
+      | { readonly ok: true; readonly res: Response }
+      | { readonly ok: false; readonly error: unknown };
+
     const entries = [...candidatesByRoom.entries()];
-    const settled = await Promise.all(
-      entries.map(([roomId]) =>
-        fetchJson(`/v0/rooms/${encodeURIComponent(roomId)}/background-tasks`)
-          .then((res) => ({ ok: true as const, res }))
-          .catch((error: unknown) => ({ ok: false as const, error })),
-      ),
+    const settled = new Array<RoomFetchResult | undefined>(entries.length);
+    let nextIndex = 0;
+    let sawAuthLoss = false;
+    const workerCount = Math.min(
+      BACKGROUND_TASK_VERIFY_CONCURRENCY,
+      entries.length,
     );
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (true) {
+        if (
+          sawAuthLoss ||
+          this.#stopped ||
+          syncEpoch !== this.#remoteSyncEpoch ||
+          !this.#isOnline() ||
+          !this.#isPowerAwakeVerificationEnabled(true)
+        ) {
+          return;
+        }
+        const idx = nextIndex;
+        nextIndex += 1;
+        if (idx >= entries.length) return;
+        const [roomId] = entries[idx]!;
+        const result: RoomFetchResult = await fetchJson(
+          `/v0/rooms/${encodeURIComponent(roomId)}/background-tasks`,
+        ).then(
+          (res) => ({ ok: true as const, res }),
+          (error: unknown) => ({ ok: false as const, error }),
+        );
+        settled[idx] = result;
+        if (
+          result.ok &&
+          (result.res.status === 401 || result.res.status === 403)
+        ) {
+          sawAuthLoss = true;
+          return;
+        }
+      }
+    });
+    await Promise.all(workers);
+
     if (
       this.#stopped ||
       syncEpoch !== this.#remoteSyncEpoch ||
-      !this.#isOnline()
+      !this.#isOnline() ||
+      !this.#isPowerAwakeVerificationEnabled(true)
     ) {
-      return new Set<string>();
+      return new Map<string, VerifiedRoomTasksEntry>();
+    }
+    if (sawAuthLoss) {
+      return "unauthenticated";
     }
 
-    for (const result of settled) {
-      if (
-        result.ok &&
-        (result.res.status === 401 || result.res.status === 403)
-      ) {
-        return "unauthenticated";
-      }
-    }
+    const retainUnexpired = (
+      roomId: string,
+      candidates: readonly LiveRunningTaskPreview[],
+      nowMs: number,
+    ): VerifiedRoomTasksEntry | undefined => {
+      const prev = this.#verifiedTasksByRoom.get(roomId);
+      if (!prev || prev.expiresAtMs <= nowMs) return undefined;
+      const candidateIds = new Set(candidates.map((t) => t.id));
+      const retainedIds = prev.taskIds.filter((id) => candidateIds.has(id));
+      if (retainedIds.length === 0) return undefined;
+      // Preserve exact original observedAtMs and expiresAtMs (never renew!).
+      return {
+        taskIds: retainedIds,
+        observedAtMs: prev.observedAtMs,
+        expiresAtMs: prev.expiresAtMs,
+      };
+    };
 
-    const verified = new Set<string>();
+    const nextVerified = new Map<string, VerifiedRoomTasksEntry>();
     for (let i = 0; i < entries.length; i += 1) {
-      const candidates = entries[i]![1];
-      const result = settled[i]!;
-      if (!result.ok) {
+      const [roomId, candidates] = entries[i]!;
+      const result = settled[i];
+      const nowMs = this.#now();
+      if (!result) {
         continue;
       }
-      if (result.res.status === 404 || result.res.status === 501) {
-        // Legacy TeamHub server lacking /background-tasks: honor candidates
-        // that already carried an explicit rawStatus === "running".
-        for (const task of candidates) {
-          verified.add(task.id);
+      if (!result.ok || result.res.status === 429 || result.res.status >= 500) {
+        // Transient network / 5xx / 429 failure: preserve previously verified
+        // unexpired entries without extending expiresAtMs or adding new ones.
+        const retained = retainUnexpired(roomId, candidates, nowMs);
+        if (retained) {
+          nextVerified.set(roomId, retained);
         }
         continue;
       }
       if (!result.res.ok) {
+        // Confirmed non-transient rejection (404/501/400/etc.): fail closed
+        // and clear this room — never fall back to coarse running status.
         continue;
       }
       try {
@@ -1406,11 +1618,13 @@ export class PocketHandoffModule implements Module {
         if (
           this.#stopped ||
           syncEpoch !== this.#remoteSyncEpoch ||
-          !this.#isOnline()
+          !this.#isOnline() ||
+          !this.#isPowerAwakeVerificationEnabled(true)
         ) {
-          return new Set<string>();
+          return new Map<string, VerifiedRoomTasksEntry>();
         }
         if (!Array.isArray(body?.items)) {
+          // Malformed payload: fail closed for this room.
           continue;
         }
         const liveStatusByTaskId = new Map<string, string>();
@@ -1425,6 +1639,8 @@ export class PocketHandoffModule implements Module {
             liveStatusByTaskId.set(item.id.trim(), item.status);
           }
         }
+        const confirmedIds: string[] = [];
+        const seen = new Set<string>();
         for (const task of candidates) {
           const rawTaskId = task.id.startsWith("task:")
             ? task.id.slice("task:".length)
@@ -1432,16 +1648,30 @@ export class PocketHandoffModule implements Module {
           const liveStatus = liveStatusByTaskId.get(rawTaskId);
           if (
             liveStatus !== undefined &&
-            ACTIVE_LIVE_STATUSES.has(liveStatus)
+            ACTIVE_BACKGROUND_TASK_LIVE_STATUSES.has(liveStatus) &&
+            !seen.has(task.id)
           ) {
-            verified.add(task.id);
+            seen.add(task.id);
+            confirmedIds.push(task.id);
           }
         }
+        if (confirmedIds.length > 0) {
+          const observedAtMs = this.#now();
+          nextVerified.set(roomId, {
+            taskIds: confirmedIds,
+            observedAtMs,
+            expiresAtMs: observedAtMs + this.#powerAwakeTaskTtlMs,
+          });
+        }
       } catch {
-        // Malformed background-tasks JSON fails closed for this room.
+        // Truncated/aborted JSON stream: treat as transient without renewing.
+        const retained = retainUnexpired(roomId, candidates, this.#now());
+        if (retained) {
+          nextVerified.set(roomId, retained);
+        }
       }
     }
-    return verified;
+    return nextVerified;
   }
 
   async #readDaemonNetworkSnapshot(): Promise<unknown[] | null> {
@@ -1735,6 +1965,7 @@ export class PocketHandoffModule implements Module {
       herdrBlockedCount: this.#herdrBlockedCount,
       inboxBlockedTerminalsCount: this.#inboxBlockedTerminalsCount,
       trayActivity: this.#buildTrayActivity(),
+      verifiedTaskIds: this.#verifiedTaskIdsSorted(),
     });
   }
 

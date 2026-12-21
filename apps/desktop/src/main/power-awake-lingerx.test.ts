@@ -2071,7 +2071,7 @@ describe("registerPowerAwakeIpc", () => {
     expect(guard.snapshot().blocking).toBe(true);
 
     // 3. R3 P2-3: Malformed payloads missing status or with non-string status MUST NOT lock
-    // even when /background-tasks returns 404 (legacy server fallback).
+    // even when /background-tasks returns 200 running for those task IDs.
     nowMs += 5_000;
     roomActivityPayload = {
       running_room_ids: ["room-malformed"],
@@ -2088,13 +2088,722 @@ describe("registerPowerAwakeIpc", () => {
       ],
       failed_rooms: [],
     };
-    backgroundTasksByRoom = {};
+    backgroundTasksByRoom = {
+      "room-malformed": {
+        status: 200,
+        body: {
+          items: [
+            { id: "malformed-missing-status", status: "running" },
+            { id: "malformed-number-status", status: "running" },
+          ],
+        },
+      },
+    };
     await pocket.refreshNow();
     await guard.reconcileNow();
     expect(pocket.powerAwakeActivity().remoteActiveRunIds).toEqual([]);
     expect(guard.activeRunIds()).toEqual([]);
     expect(guard.snapshot().blocking).toBe(false);
     expect(blocker.active.size).toBe(0);
+
+    await host.stop("quit");
+  });
+
+  it("R4 P1-2: refuses 404 and 501 /background-tasks fallback for queued candidates and clears previously verified rooms on 404", async () => {
+    const blocker = createFakeBlocker();
+    let nowMs = 1_700_000_000_000;
+    const roomActivityPayload: Record<string, unknown> = {
+      running_room_ids: ["room-404", "room-501"],
+      running_tasks: [
+        {
+          task_id: "queued-404",
+          title: "Queued 404",
+          status: "running",
+          origin_room_id: "room-404",
+        },
+        {
+          task_id: "queued-501",
+          title: "Queued 501",
+          status: "running",
+          origin_room_id: "room-501",
+        },
+      ],
+      failed_rooms: [],
+    };
+    let statusByRoom: Record<string, { status: number; body?: unknown }> = {
+      "room-404": { status: 404, body: { error: "not_found" } },
+      "room-501": { status: 501, body: { error: "not_implemented" } },
+    };
+
+    const pocket = new PocketHandoffModule({
+      screenLock: { onLockChange: () => () => {} },
+      sessionCookie: async () => "linger_session=test",
+      now: () => nowMs,
+      pollIntervalMs: 0,
+      minRefreshGapMs: 0,
+      readHerdrActivity: async () => ({
+        available: false,
+        workingCount: 0,
+        blockedCount: 0,
+      }),
+      fetcher: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes("/room-activity")) {
+          return new Response(JSON.stringify(roomActivityPayload), {
+            status: 200,
+          });
+        }
+        const match = /\/v0\/rooms\/([^/]+)\/background-tasks/.exec(url);
+        if (match) {
+          const roomId = decodeURIComponent(match[1]!);
+          const resp = statusByRoom[roomId] ?? { status: 404 };
+          return new Response(JSON.stringify(resp.body ?? {}), {
+            status: resp.status,
+          });
+        }
+        return new Response(JSON.stringify({ decisions: [] }), { status: 200 });
+      },
+    });
+
+    const guard = new PowerAwakeLingerxModule({
+      host: { blocker: blocker.api },
+      releaseDebounceMs: 0,
+      reconcileIntervalMs: 0,
+      now: () => nowMs,
+    });
+
+    const host = testHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("ComputerDaemon"),
+          running: () => 0,
+          executingOperations: () => 0,
+          reportsExecutingOperations: () => true,
+          modelInvokes: () => 0,
+          state: () => "ready",
+          connection: () => "connected",
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({ tone: "online", label: "Online", running: 0 }),
+        } as never,
+        stubModule("Language"),
+        pocket,
+        guard,
+      ],
+      { serverUrl: "http://127.0.0.1:8080", tenantId: "tenant-1" },
+    );
+
+    await host.start();
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+
+    // 1. Both 404 and 501 MUST NOT lock on coarse running status!
+    expect(pocket.powerAwakeActivity().remoteActiveRunIds).toEqual([]);
+    expect(guard.activeRunIds()).toEqual([]);
+    expect(guard.snapshot().blocking).toBe(false);
+    expect(blocker.active.size).toBe(0);
+
+    // 2. Previously verified running task whose room later returns 404 (access revoked) clears immediately!
+    nowMs += 5_000;
+    statusByRoom = {
+      "room-404": {
+        status: 200,
+        body: { items: [{ id: "queued-404", status: "running" }] },
+      },
+      "room-501": { status: 501 },
+    };
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+    expect(guard.activeRunIds()).toEqual(["task:queued-404"]);
+    expect(guard.snapshot().blocking).toBe(true);
+
+    nowMs += 5_000;
+    statusByRoom = {
+      "room-404": { status: 404 },
+      "room-501": { status: 501 },
+    };
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+    expect(pocket.powerAwakeActivity().remoteActiveRunIds).toEqual([]);
+    expect(guard.activeRunIds()).toEqual([]);
+    expect(guard.snapshot().blocking).toBe(false);
+    expect(blocker.active.size).toBe(0);
+
+    await host.stop("quit");
+  });
+
+  it("R4 P1-3: verifies all 9 candidate rooms with bounded concurrency instead of truncating at 8", async () => {
+    const blocker = createFakeBlocker();
+    const nowMs = 1_700_000_000_000;
+    const requestedRooms = new Set<string>();
+    let inFlight = 0;
+    let maxConcurrent = 0;
+
+    const runningTasks = Array.from({ length: 9 }, (_, idx) => ({
+      task_id: `t-${String(idx + 1)}`,
+      title: `Task ${String(idx + 1)}`,
+      status: "running",
+      origin_room_id: `room-${String(idx + 1)}`,
+    }));
+
+    const pocket = new PocketHandoffModule({
+      screenLock: { onLockChange: () => () => {} },
+      sessionCookie: async () => "linger_session=test",
+      now: () => nowMs,
+      pollIntervalMs: 0,
+      minRefreshGapMs: 0,
+      readHerdrActivity: async () => ({
+        available: false,
+        workingCount: 0,
+        blockedCount: 0,
+      }),
+      fetcher: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes("/room-activity")) {
+          return new Response(
+            JSON.stringify({
+              running_room_ids: runningTasks.map((t) => t.origin_room_id),
+              running_tasks: runningTasks,
+              failed_rooms: [],
+            }),
+            { status: 200 },
+          );
+        }
+        const match = /\/v0\/rooms\/([^/]+)\/background-tasks/.exec(url);
+        if (match) {
+          const roomId = decodeURIComponent(match[1]!);
+          requestedRooms.add(roomId);
+          inFlight += 1;
+          maxConcurrent = Math.max(maxConcurrent, inFlight);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          inFlight -= 1;
+          const idx = Number(roomId.replace("room-", ""));
+          return new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: `t-${String(idx)}`,
+                  status: idx === 9 ? "running" : "queued",
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ decisions: [] }), { status: 200 });
+      },
+    });
+
+    const guard = new PowerAwakeLingerxModule({
+      host: { blocker: blocker.api },
+      releaseDebounceMs: 0,
+      reconcileIntervalMs: 0,
+      now: () => nowMs,
+    });
+
+    const host = testHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("ComputerDaemon"),
+          running: () => 0,
+          executingOperations: () => 0,
+          reportsExecutingOperations: () => true,
+          modelInvokes: () => 0,
+          state: () => "ready",
+          connection: () => "connected",
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({ tone: "online", label: "Online", running: 0 }),
+        } as never,
+        stubModule("Language"),
+        pocket,
+        guard,
+      ],
+      { serverUrl: "http://127.0.0.1:8080", tenantId: "tenant-1" },
+    );
+
+    await host.start();
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+
+    // All 9 rooms must be verified with bounded concurrency (<= 4), finding room-9's sole running task!
+    expect(requestedRooms.size).toBe(9);
+    expect(requestedRooms.has("room-9")).toBe(true);
+    expect(maxConcurrent).toBeLessThanOrEqual(4);
+    expect(guard.activeRunIds()).toEqual(["task:t-9"]);
+    expect(guard.snapshot().blocking).toBe(true);
+    expect(blocker.active.size).toBe(1);
+
+    await host.stop("quit");
+  });
+
+  it("R4 P1-4: sends zero /background-tasks GETs on remote servers or when Power Awake mode is off, and refreshes locally on off -> on", async () => {
+    const runScenario = async (options: {
+      readonly serverUrl: string;
+      readonly initialMode: "off" | "prevent-app-suspension";
+    }) => {
+      const blocker = createFakeBlocker();
+      let nowMs = 1_700_000_000_000;
+      const bgTaskRequests: string[] = [];
+      const runningTasks = Array.from({ length: 9 }, (_, idx) => ({
+        task_id: `t-${String(idx + 1)}`,
+        title: `Task ${String(idx + 1)}`,
+        status: "running",
+        origin_room_id: `room-${String(idx + 1)}`,
+      }));
+
+      const pocket = new PocketHandoffModule({
+        screenLock: { onLockChange: () => () => {} },
+        sessionCookie: async () => "linger_session=test",
+        now: () => nowMs,
+        pollIntervalMs: 0,
+        minRefreshGapMs: 0,
+        readHerdrActivity: async () => ({
+          available: false,
+          workingCount: 0,
+          blockedCount: 0,
+        }),
+        fetcher: async (input) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          if (url.includes("/room-activity")) {
+            return new Response(
+              JSON.stringify({
+                running_room_ids: runningTasks.map((t) => t.origin_room_id),
+                running_tasks: runningTasks,
+                failed_rooms: [],
+              }),
+              { status: 200 },
+            );
+          }
+          if (url.includes("/background-tasks")) {
+            bgTaskRequests.push(url);
+            const match = /\/v0\/rooms\/([^/]+)\/background-tasks/.exec(url);
+            const roomId = match ? decodeURIComponent(match[1]!) : "";
+            const idx = Number(roomId.replace("room-", ""));
+            return new Response(
+              JSON.stringify({
+                items: [
+                  {
+                    id: `t-${String(idx)}`,
+                    status: idx === 1 ? "running" : "queued",
+                  },
+                ],
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ decisions: [] }), {
+            status: 200,
+          });
+        },
+      });
+
+      const guard = new PowerAwakeLingerxModule({
+        host: { blocker: blocker.api },
+        releaseDebounceMs: 0,
+        reconcileIntervalMs: 0,
+        now: () => nowMs,
+      });
+
+      const host = testHost(
+        [
+          stubModule("Config"),
+          {
+            ...stubModule("ComputerDaemon"),
+            running: () => 0,
+            executingOperations: () => 0,
+            reportsExecutingOperations: () => true,
+            modelInvokes: () => 0,
+            state: () => "ready",
+            connection: () => "connected",
+          } as never,
+          {
+            ...stubModule("Status"),
+            current: () => ({ tone: "online", label: "Online", running: 0 }),
+          } as never,
+          stubModule("Language"),
+          pocket,
+          guard,
+        ],
+        {
+          serverUrl: options.serverUrl,
+          tenantId: "tenant-1",
+          powerAwake: {
+            mode: options.initialMode,
+            pauseOnLowBattery: true,
+          },
+        },
+      );
+
+      await host.start();
+      await pocket.refreshNow();
+      await guard.reconcileNow();
+      return {
+        host,
+        pocket,
+        guard,
+        blocker,
+        bgTaskRequests,
+        advance: (ms: number) => {
+          nowMs += ms;
+        },
+      };
+    };
+
+    // 1. Remote non-loopback server + 9 candidate rooms -> ZERO /background-tasks GETs!
+    const remote = await runScenario({
+      serverUrl: "https://teamhub.example.com",
+      initialMode: "prevent-app-suspension",
+    });
+    expect(remote.bgTaskRequests).toEqual([]);
+    expect(remote.guard.activeRunIds()).toEqual([]);
+    expect(remote.guard.snapshot().blocking).toBe(false);
+    // Even toggling off -> on on a remote server MUST issue zero /background-tasks GETs!
+    remote.guard.updatePreferences({ mode: "off" });
+    remote.guard.updatePreferences({ mode: "prevent-app-suspension" });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(remote.bgTaskRequests).toEqual([]);
+    await remote.host.stop("quit");
+
+    // 2. Local loopback server + Power Awake mode === "off" -> ZERO /background-tasks GETs!
+    const localOff = await runScenario({
+      serverUrl: "http://127.0.0.1:8080",
+      initialMode: "off",
+    });
+    expect(localOff.bgTaskRequests).toEqual([]);
+    expect(localOff.guard.activeRunIds()).toEqual([]);
+    expect(localOff.guard.snapshot().blocking).toBe(false);
+
+    // Switching off -> prevent-app-suspension on local loopback triggers local verification & locks!
+    localOff.advance(5_000);
+    localOff.guard.updatePreferences({ mode: "prevent-app-suspension" });
+    await vi.waitFor(() => {
+      expect(localOff.bgTaskRequests.length).toBe(9);
+      expect(localOff.guard.activeRunIds()).toEqual(["task:t-1"]);
+      expect(localOff.guard.snapshot().blocking).toBe(true);
+    });
+
+    await localOff.host.stop("quit");
+  });
+
+  it("R4 P1-5: preserves paused_manual across transient 503/network errors without renewing expiresAtMs, expires past original TTL, and never locks on initial 503", async () => {
+    const blocker = createFakeBlocker();
+    let nowMs = 1_700_000_000_000;
+    const TTL_MS = 120_000;
+
+    type FetchOutcome =
+      | {
+          readonly kind: "response";
+          readonly status: number;
+          readonly body?: unknown;
+        }
+      | { readonly kind: "throw" };
+
+    let roomActivityOutcome: FetchOutcome = {
+      kind: "response",
+      status: 200,
+      body: {
+        running_room_ids: ["room-1"],
+        running_tasks: [
+          {
+            task_id: "sole-task",
+            title: "Sole task",
+            status: "running",
+            origin_room_id: "room-1",
+          },
+        ],
+        failed_rooms: [],
+      },
+    };
+    let bgOutcomeByRoom: Record<string, FetchOutcome> = {
+      "room-1": {
+        kind: "response",
+        status: 503,
+        body: { error: "unavailable" },
+      },
+    };
+
+    const pocket = new PocketHandoffModule({
+      screenLock: { onLockChange: () => () => {} },
+      sessionCookie: async () => "linger_session=test",
+      now: () => nowMs,
+      pollIntervalMs: 0,
+      minRefreshGapMs: 0,
+      powerAwakeTaskTtlMs: TTL_MS,
+      readHerdrActivity: async () => ({
+        available: false,
+        workingCount: 0,
+        blockedCount: 0,
+      }),
+      fetcher: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes("/room-activity")) {
+          if (roomActivityOutcome.kind === "throw") {
+            throw new TypeError("network failure");
+          }
+          return new Response(JSON.stringify(roomActivityOutcome.body ?? {}), {
+            status: roomActivityOutcome.status,
+          });
+        }
+        const match = /\/v0\/rooms\/([^/]+)\/background-tasks/.exec(url);
+        if (match) {
+          const roomId = decodeURIComponent(match[1]!);
+          const outcome = bgOutcomeByRoom[roomId] ?? {
+            kind: "response" as const,
+            status: 404,
+          };
+          if (outcome.kind === "throw") {
+            throw new TypeError("transient transport error");
+          }
+          return new Response(JSON.stringify(outcome.body ?? {}), {
+            status: outcome.status,
+          });
+        }
+        return new Response(JSON.stringify({ decisions: [] }), { status: 200 });
+      },
+    });
+
+    const guard = new PowerAwakeLingerxModule({
+      host: { blocker: blocker.api },
+      releaseDebounceMs: 0,
+      reconcileIntervalMs: 0,
+      pocketActivityMaxAgeMs: TTL_MS,
+      now: () => nowMs,
+    });
+
+    const host = testHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("ComputerDaemon"),
+          running: () => 0,
+          executingOperations: () => 0,
+          reportsExecutingOperations: () => true,
+          modelInvokes: () => 0,
+          state: () => "ready",
+          connection: () => "connected",
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({ tone: "online", label: "Online", running: 0 }),
+        } as never,
+        stubModule("Language"),
+        pocket,
+        guard,
+      ],
+      { serverUrl: "http://127.0.0.1:8080", tenantId: "tenant-1" },
+    );
+
+    await host.start();
+
+    // 1. Initial poll hits 503 -> MUST NOT acquire a lock!
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+    expect(pocket.powerAwakeActivity().remoteActiveRunIds).toEqual([]);
+    expect(guard.activeRunIds()).toEqual([]);
+    expect(guard.snapshot().blocking).toBe(false);
+    expect(blocker.startedHistory).toHaveLength(0);
+
+    // 2. Task verified running at t0 -> acquires lock once (start count = 1).
+    const t0 = nowMs;
+    bgOutcomeByRoom = {
+      "room-1": {
+        kind: "response",
+        status: 200,
+        body: { items: [{ id: "sole-task", status: "running" }] },
+      },
+    };
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+    expect(guard.activeRunIds()).toEqual(["task:sole-task"]);
+    expect(guard.snapshot().effectiveState).toBe("blocking");
+    expect(blocker.startedHistory).toHaveLength(1);
+    expect(pocket.powerAwakeActivity().remoteActiveEntries).toEqual([
+      { id: "task:sole-task", observedAtMs: t0, expiresAtMs: t0 + TTL_MS },
+    ]);
+
+    // 3. User manually pauses -> paused_manual.
+    guard.setTemporaryPause(true);
+    expect(guard.snapshot()).toMatchObject({
+      effectiveState: "paused_manual",
+      temporarilyPaused: true,
+      blocking: false,
+    });
+
+    // 4. Transient 503 on /background-tasks -> preserves paused_manual & NEVER renews expiresAtMs!
+    nowMs = t0 + 10_000;
+    bgOutcomeByRoom = {
+      "room-1": { kind: "response", status: 503 },
+    };
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+    expect(guard.snapshot()).toMatchObject({
+      effectiveState: "paused_manual",
+      temporarilyPaused: true,
+      blocking: false,
+    });
+    expect(pocket.powerAwakeActivity().remoteActiveEntries).toEqual([
+      { id: "task:sole-task", observedAtMs: t0, expiresAtMs: t0 + TTL_MS },
+    ]);
+
+    // 5. Transient network throw on /background-tasks -> still paused_manual & original expiresAtMs.
+    nowMs = t0 + 15_000;
+    bgOutcomeByRoom = {
+      "room-1": { kind: "throw" },
+    };
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+    expect(guard.snapshot().effectiveState).toBe("paused_manual");
+    expect(pocket.powerAwakeActivity().remoteActiveEntries).toEqual([
+      { id: "task:sole-task", observedAtMs: t0, expiresAtMs: t0 + TTL_MS },
+    ]);
+
+    // 6. Transient 503 on /room-activity itself -> still paused_manual & original expiresAtMs.
+    nowMs = t0 + 20_000;
+    const savedRoomActivity = roomActivityOutcome;
+    roomActivityOutcome = { kind: "response", status: 503 };
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+    expect(guard.snapshot().effectiveState).toBe("paused_manual");
+    expect(pocket.powerAwakeActivity().remoteActiveEntries).toEqual([
+      { id: "task:sole-task", observedAtMs: t0, expiresAtMs: t0 + TTL_MS },
+    ]);
+
+    // 7. Recovery to 200 OK with same task running -> stays paused_manual & start count stays 1!
+    nowMs = t0 + 25_000;
+    const tRecover = nowMs;
+    roomActivityOutcome = savedRoomActivity;
+    bgOutcomeByRoom = {
+      "room-1": {
+        kind: "response",
+        status: 200,
+        body: { items: [{ id: "sole-task", status: "running" }] },
+      },
+    };
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+    expect(guard.snapshot()).toMatchObject({
+      effectiveState: "paused_manual",
+      temporarilyPaused: true,
+      blocking: false,
+    });
+    expect(blocker.active.size).toBe(0);
+    expect(blocker.startedHistory).toHaveLength(1);
+
+    // 8. Resume lock -> blocking; sustained 503 past original expiresAtMs releases lock naturally without renewal!
+    guard.setTemporaryPause(false);
+    expect(guard.snapshot().blocking).toBe(true);
+    expect(blocker.startedHistory).toHaveLength(2);
+
+    bgOutcomeByRoom = {
+      "room-1": { kind: "response", status: 503 },
+    };
+    nowMs = tRecover + 60_000;
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+    expect(guard.snapshot().blocking).toBe(true);
+    expect(pocket.powerAwakeActivity().remoteActiveEntries).toEqual([
+      {
+        id: "task:sole-task",
+        observedAtMs: tRecover,
+        expiresAtMs: tRecover + TTL_MS,
+      },
+    ]);
+
+    // Past original expiresAtMs under sustained 503 -> expires cleanly!
+    nowMs = tRecover + TTL_MS + 1;
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+    expect(pocket.powerAwakeActivity().remoteActiveRunIds).toEqual([]);
+    expect(guard.activeRunIds()).toEqual([]);
+    expect(guard.snapshot().blocking).toBe(false);
+    expect(blocker.active.size).toBe(0);
+
+    // 9. Per-room lease isolation: Room A 200 OK at t+60s MUST NOT renew Room B's 503 lease from t0!
+    const tMulti = nowMs + 10_000;
+    nowMs = tMulti;
+    roomActivityOutcome = {
+      kind: "response",
+      status: 200,
+      body: {
+        running_room_ids: ["room-a", "room-b"],
+        running_tasks: [
+          {
+            task_id: "ta",
+            title: "Task A",
+            status: "running",
+            origin_room_id: "room-a",
+          },
+          {
+            task_id: "tb",
+            title: "Task B",
+            status: "running",
+            origin_room_id: "room-b",
+          },
+        ],
+        failed_rooms: [],
+      },
+    };
+    bgOutcomeByRoom = {
+      "room-a": {
+        kind: "response",
+        status: 200,
+        body: { items: [{ id: "ta", status: "running" }] },
+      },
+      "room-b": {
+        kind: "response",
+        status: 200,
+        body: { items: [{ id: "tb", status: "running" }] },
+      },
+    };
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+    expect([...guard.activeRunIds()].sort()).toEqual(["task:ta", "task:tb"]);
+
+    // At tMulti + 60s: Room A returns 200 OK (renewed to tMulti+180s), Room B returns 503 (stays at tMulti+120s).
+    nowMs = tMulti + 60_000;
+    bgOutcomeByRoom = {
+      "room-a": {
+        kind: "response",
+        status: 200,
+        body: { items: [{ id: "ta", status: "running" }] },
+      },
+      "room-b": { kind: "response", status: 503 },
+    };
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+    expect([...guard.activeRunIds()].sort()).toEqual(["task:ta", "task:tb"]);
+
+    // At tMulti + 120_001: Room B expires even while Room A remains active!
+    nowMs = tMulti + TTL_MS + 1;
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+    expect(guard.activeRunIds()).toEqual(["task:ta"]);
+    expect(guard.snapshot().blocking).toBe(true);
 
     await host.stop("quit");
   });
