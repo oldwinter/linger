@@ -48,24 +48,35 @@ func (d *Daemon) AtlasVideos() *av.Gateway {
 	if d == nil {
 		return nil
 	}
-	return d.atlasVideos
+	d.modeMu.Lock()
+	gw := d.atlasVideos
+	d.modeMu.Unlock()
+	return gw
 }
 
 // AtlasVideosGatewayURL returns the active loopback base URL of the Atlas
 // Videos gateway, or empty if not started.
 func (d *Daemon) AtlasVideosGatewayURL() string {
-	if d == nil || d.atlasVideos == nil {
+	gw := d.AtlasVideos()
+	if gw == nil {
 		return ""
 	}
-	return d.atlasVideos.BaseURL()
+	return gw.BaseURL()
 }
 
 // SetAtlasVideosAirGapped toggles runtime Air-Gapped enforcement on the Atlas
 // Videos gateway. Uncached downloads are refused with zero egress while
 // already-cached videos remain playable offline.
 func (d *Daemon) SetAtlasVideosAirGapped(enabled bool) {
-	if d == nil || d.atlasVideos == nil {
+	if d == nil {
 		return
 	}
-	d.atlasVideos.SetAirGapped(enabled)
+	d.modeMu.Lock()
+	d.atlasVideosAirGapped = enabled
+	gw := d.atlasVideos
+	d.modeMu.Unlock()
+	if gw == nil {
+		return
+	}
+	gw.SetAirGapped(enabled)
 }

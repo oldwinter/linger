@@ -192,9 +192,11 @@ export class MobileCompanionModule implements Module {
     this.#ctx = ctx;
     this.#stopping = false;
     this.#airgapSuspended = isDesktopAirgapEnabled();
-    this.#moduleSuspended = Boolean(
-      ctx.config.get().coreModules?.disabledIds?.includes("companion-mesh"),
-    );
+    this.#moduleSuspended =
+      ctx.config.get().appMode === "gateway" ||
+      Boolean(
+        ctx.config.get().coreModules?.disabledIds?.includes("companion-mesh"),
+      );
     this.#stopAbort = new AbortController();
     this.#hostId = ensureHostId(this.#companionDir);
 
@@ -296,7 +298,8 @@ export class MobileCompanionModule implements Module {
     // Move local-instance discovery, TLS setup, TCP gateway binding, and UDP
     // mDNS startup off the synchronous `start()` critical path so DesktopIpc,
     // Tray, and WindowManager start immediately without waiting on LAN I/O.
-    if (!this.#stopping) {
+    // Skip entirely while suspended (e.g. cold boot in Gateway Mode).
+    if (!this.#stopping && !this.#moduleSuspended) {
       void this.#enqueueReconcile(async () => {
         await this.#bootstrapInBackground();
       });
@@ -711,6 +714,13 @@ export class MobileCompanionModule implements Module {
   setModuleSuspended(suspended: boolean): Promise<void> {
     if (this.#moduleSuspended === suspended) return Promise.resolve();
     this.#moduleSuspended = suspended;
+    if (!suspended) {
+      return this.#enqueueReconcile(async () => {
+        await this.#bootstrapInBackground();
+      }).finally(() => {
+        this.#pushState();
+      });
+    }
     return this.#reconcileGateway().finally(() => {
       this.#pushState();
     });

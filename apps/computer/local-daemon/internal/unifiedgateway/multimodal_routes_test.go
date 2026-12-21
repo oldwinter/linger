@@ -3,15 +3,19 @@ package unifiedgateway
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -672,5 +676,379 @@ func TestAudioSpeechStreamErrorBeforeAndAfterHeader(t *testing.T) {
 	_ = res2.Body.Close()
 	if res2.StatusCode != http.StatusOK || string(raw2) != "partial" {
 		t.Fatalf("mid-stream status=%d body=%q", res2.StatusCode, raw2)
+	}
+}
+
+func encodeFloat32Base64(vals ...float32) string {
+	buf := make([]byte, 4*len(vals))
+	for i, v := range vals {
+		binary.LittleEndian.PutUint32(buf[i*4:(i+1)*4], math.Float32bits(v))
+	}
+	return base64.StdEncoding.EncodeToString(buf)
+}
+
+func TestEmbeddingsUpstreamErrorBodyIdleTimeoutReleasesSlotAndLease(t *testing.T) {
+	var stallFirst atomic.Bool
+	stallFirst.Store(true)
+	upstreamCanceled := make(chan struct{}, 1)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if stallFirst.Swap(false) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			// Stall error body indefinitely until canceled by idleTimeoutReader.
+			<-r.Context().Done()
+			select {
+			case upstreamCanceled <- struct{}{}:
+			default:
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.5,0.5]}],"usage":{"prompt_tokens":2,"total_tokens":2}}`))
+	}))
+	defer upstream.Close()
+
+	cat := &fakeCatalog{
+		models: []ModelInfo{{
+			ID: "emb-timeout", Name: "Emb Timeout", Kind: ModelKindEmbedding,
+			Capabilities: []string{CapabilityEmbedding}, PiModel: "omlx-embed:emb-timeout",
+			State: "loaded", Engine: "omlx", BaseURL: upstream.URL + "/v1",
+			ServedModel: "emb-timeout", MaxConcurrency: 1, Installed: true,
+		}},
+	}
+
+	svc, err := NewService(Options{
+		StateDirectory:      t.TempDir(),
+		Catalog:             cat,
+		UpstreamIdleTimeout: 120 * time.Millisecond,
+		AirgapEnabled:       func() bool { return false },
+		DiscoverLANIPs:      func() []string { return nil },
+		LANRefreshInterval:  -1,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close(context.Background())
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen free port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Port: &port}); err != nil {
+		t.Fatalf("UpdateConfig port: %v", err)
+	}
+	st, err := svc.Start()
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	apiKey, _ := svc.SecretAPIKey()
+
+	req1, _ := http.NewRequest(http.MethodPost, st.BaseURL+"/embeddings", strings.NewReader(`{"model":"emb-timeout","input":"first"}`))
+	req1.Header.Set("Authorization", "Bearer "+apiKey)
+	res1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatalf("first POST /embeddings: %v", err)
+	}
+	_, _ = io.ReadAll(res1.Body)
+	_ = res1.Body.Close()
+	if res1.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504 on stalled upstream 503 body, got %d", res1.StatusCode)
+	}
+	select {
+	case <-upstreamCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("expected upstream error response context to be canceled after idle timeout")
+	}
+	if held := cat.activeLeases.Load(); held != 0 {
+		t.Fatalf("expected lease released immediately after 504, still held=%d", held)
+	}
+
+	// MaxConcurrency is 1: an immediate follow-up must acquire slot & succeed.
+	req2, _ := http.NewRequest(http.MethodPost, st.BaseURL+"/embeddings", strings.NewReader(`{"model":"emb-timeout","input":"second"}`))
+	req2.Header.Set("Authorization", "Bearer "+apiKey)
+	res2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("second POST /embeddings: %v", err)
+	}
+	_, _ = io.ReadAll(res2.Body)
+	_ = res2.Body.Close()
+	if res2.StatusCode != http.StatusOK {
+		t.Fatalf("expected immediate follow-up to succeed with 200, got %d", res2.StatusCode)
+	}
+}
+
+func TestEmbeddingsResponseValidationIndicesDimensionsAndBase64(t *testing.T) {
+	validB64A := encodeFloat32Base64(0.1, 0.2)
+	validB64B := encodeFloat32Base64(0.3, 0.4)
+	shortB64 := encodeFloat32Base64(0.5)
+	nanB64 := encodeFloat32Base64(float32(math.NaN()), 0.2)
+	nonMultipleB64 := base64.StdEncoding.EncodeToString([]byte{1, 2, 3})
+
+	// Valid base64 batch passes
+	if _, _, err := validateAndNormalizeEmbeddingsResponse(
+		[]byte(`{"object":"list","data":[{"index":1,"embedding":"`+validB64B+`"},{"index":0,"embedding":"`+validB64A+`"}],"usage":{"prompt_tokens":3,"total_tokens":3}}`),
+		"emb-model", 2, "base64",
+	); err != nil {
+		t.Fatalf("valid base64 embeddings unexpectedly failed: %v", err)
+	}
+
+	badCases := []struct {
+		name   string
+		format string
+		count  int
+		raw    string
+	}{
+		{
+			name: "duplicate_indices", format: "float", count: 2,
+			raw: `{"data":[{"index":0,"embedding":[0.1,0.2]},{"index":0,"embedding":[0.3,0.4]}]}`,
+		},
+		{
+			name: "out_of_range_index", format: "float", count: 2,
+			raw: `{"data":[{"index":0,"embedding":[0.1,0.2]},{"index":5,"embedding":[0.3,0.4]}]}`,
+		},
+		{
+			name: "mismatched_float_dimensions", format: "float", count: 2,
+			raw: `{"data":[{"index":0,"embedding":[0.1,0.2]},{"index":1,"embedding":[0.3]}]}`,
+		},
+		{
+			name: "invalid_base64", format: "base64", count: 1,
+			raw: `{"data":[{"index":0,"embedding":"not!valid!base64"}]}`,
+		},
+		{
+			name: "non_multiple_of_4_base64", format: "base64", count: 1,
+			raw: `{"data":[{"index":0,"embedding":"` + nonMultipleB64 + `"}]}`,
+		},
+		{
+			name: "nan_float32_base64", format: "base64", count: 1,
+			raw: `{"data":[{"index":0,"embedding":"` + nanB64 + `"}]}`,
+		},
+		{
+			name: "mismatched_base64_dimensions", format: "base64", count: 2,
+			raw: `{"data":[{"index":0,"embedding":"` + validB64A + `"},{"index":1,"embedding":"` + shortB64 + `"}]}`,
+		},
+	}
+	for _, tc := range badCases {
+		if _, _, err := validateAndNormalizeEmbeddingsResponse([]byte(tc.raw), "emb-model", tc.count, tc.format); err == nil {
+			t.Fatalf("case %s: expected validation error, got nil", tc.name)
+		}
+	}
+}
+
+func TestAudioTranscriptionsTimeoutAccountingAndUnsupportedPrompt(t *testing.T) {
+	speech := &fakeSpeechProvider{
+		models: []ModelInfo{{
+			ID: "sensevoice-small", Name: "SenseVoice Small", Kind: ModelKindAudioTranscription,
+			Capabilities: []string{CapabilityAudioTranscription}, State: "loaded", Engine: "sherpa-onnx", Installed: true,
+		}},
+	}
+	var actMu sync.Mutex
+	var activities []recordedActivity
+	svc, err := NewService(Options{
+		StateDirectory:     t.TempDir(),
+		Catalog:            &fakeCatalog{},
+		Speech:             speech,
+		ClientReadTimeout:  120 * time.Millisecond,
+		AirgapEnabled:      func() bool { return false },
+		DiscoverLANIPs:     func() []string { return nil },
+		LANRefreshInterval: -1,
+		RecordActivity: func(kind, modelTarget, boundary, state string, sentBytes, receivedBytes int64) {
+			actMu.Lock()
+			activities = append(activities, recordedActivity{
+				kind: kind, modelTarget: modelTarget, boundary: boundary,
+				state: state, sentBytes: sentBytes, receivedBytes: receivedBytes,
+			})
+			actMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close(context.Background())
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen free port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Port: &port}); err != nil {
+		t.Fatalf("UpdateConfig port: %v", err)
+	}
+	st, err := svc.Start()
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	apiKey, _ := svc.SecretAPIKey()
+
+	// 1. Non-empty prompt MUST be rejected with 400 (never silently dropped)
+	//    AND still record actual received multipart bytes in networkactivity.
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("model", "sensevoice-small")
+	_ = mw.WriteField("prompt", "technical jargon hint")
+	fw, _ := mw.CreateFormFile("file", "clip.wav")
+	_, _ = fw.Write([]byte("RIFFfakewavpayload"))
+	_ = mw.Close()
+	sentLen := int64(body.Len())
+
+	req, _ := http.NewRequest(http.MethodPost, st.BaseURL+"/audio/transcriptions", &body)
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /audio/transcriptions with prompt: %v", err)
+	}
+	_, _ = io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsupported prompt, got %d", res.StatusCode)
+	}
+	actMu.Lock()
+	if len(activities) == 0 || activities[len(activities)-1].receivedBytes < sentLen {
+		t.Fatalf("expected accurate receivedBytes >= %d on failed upload, got %+v", sentLen, activities)
+	}
+	actMu.Unlock()
+
+	// 2. Stalled multipart upload hits renewable read timeout (408 Request Timeout).
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = pw.Write([]byte("--slowboundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\npartial"))
+		// Keep pipe open without closing to trigger server read deadline.
+		time.Sleep(500 * time.Millisecond)
+		_ = pw.Close()
+	}()
+	slowReq, _ := http.NewRequest(http.MethodPost, st.BaseURL+"/audio/transcriptions", pr)
+	slowReq.Header.Set("Authorization", "Bearer "+apiKey)
+	slowReq.Header.Set("Content-Type", "multipart/form-data; boundary=slowboundary")
+	slowRes, err := http.DefaultClient.Do(slowReq)
+	if err != nil {
+		t.Fatalf("stalled multipart request: %v", err)
+	}
+	_, _ = io.ReadAll(slowRes.Body)
+	_ = slowRes.Body.Close()
+	if slowRes.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("expected 408 on stalled multipart upload, got %d", slowRes.StatusCode)
+	}
+}
+
+func TestAudioSpeechBufferedPCMMapsGatewayErrorConsistently(t *testing.T) {
+	var returnErr error
+	tts := &fakeTTSProvider{
+		models: []ModelInfo{{
+			ID: "kokoro-v1.0-int8", Name: "Kokoro v1.0", Kind: ModelKindAudioSpeech,
+			Capabilities: []string{CapabilityAudioSpeech}, State: "loaded", Engine: "kokoro-onnx", Installed: true,
+		}},
+		streamFn: func(context.Context, TTSSynthesizeInput, func(TTSStreamChunkMeta, []byte) error) (uint64, error) {
+			return 0, returnErr
+		},
+	}
+	_, baseURL, apiKey, _, _ := newMultimodalTestService(t, &fakeCatalog{}, nil, tts)
+
+	for _, tc := range []struct {
+		name     string
+		err      *GatewayError
+		wantCode int
+		wantType string
+	}{
+		{
+			name:     "400_voice_unknown",
+			err:      &GatewayError{Code: "voice_unknown", Message: "unknown voice", Status: http.StatusBadRequest},
+			wantCode: http.StatusBadRequest, wantType: "invalid_request_error",
+		},
+		{
+			name:     "503_tts_unavailable",
+			err:      &GatewayError{Code: "tool_not_installed", Message: "missing runtime", Status: http.StatusServiceUnavailable},
+			wantCode: http.StatusServiceUnavailable, wantType: "service_unavailable",
+		},
+	} {
+		returnErr = tc.err
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/audio/speech", strings.NewReader(`{"model":"kokoro-v1.0-int8","input":"hi","response_format":"pcm","stream":false}`))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		raw, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		var parsed struct {
+			Error struct {
+				Type string `json:"type"`
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal(raw, &parsed)
+		if res.StatusCode != tc.wantCode || parsed.Error.Type != tc.wantType || parsed.Error.Code != tc.err.Code {
+			t.Fatalf("%s: status=%d body=%s, want status=%d type=%s code=%s", tc.name, res.StatusCode, raw, tc.wantCode, tc.wantType, tc.err.Code)
+		}
+	}
+}
+
+func TestGracefulCloseDrainsActiveLoopbackRequest(t *testing.T) {
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	speech := &fakeSpeechProvider{
+		models: []ModelInfo{{
+			ID: "sensevoice-small", Name: "SenseVoice Small", Kind: ModelKindAudioTranscription,
+			Capabilities: []string{CapabilityAudioTranscription}, State: "loaded", Engine: "sherpa-onnx", Installed: true,
+		}},
+		transcribeFn: func(ctx context.Context, req SpeechTranscribeInput) (SpeechTranscribeOutput, error) {
+			close(inFlight)
+			select {
+			case <-release:
+				return SpeechTranscribeOutput{Text: "drained cleanly", Model: req.ModelID}, nil
+			case <-ctx.Done():
+				return SpeechTranscribeOutput{}, ctx.Err()
+			}
+		},
+	}
+	svc, baseURL, apiKey, _, _ := newMultimodalTestService(t, &fakeCatalog{}, speech, nil)
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("model", "sensevoice-small")
+	fw, _ := mw.CreateFormFile("file", "clip.wav")
+	_, _ = fw.Write([]byte("RIFFfake"))
+	_ = mw.Close()
+
+	respCh := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/audio/transcriptions", &body)
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			respCh <- 0
+			return
+		}
+		_, _ = io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		respCh <- res.StatusCode
+	}()
+
+	<-inFlight
+	closeDone := make(chan struct{})
+	go func() {
+		drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		svc.GracefulClose(drainCtx)
+		close(closeDone)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+
+	if code := <-respCh; code != http.StatusOK {
+		t.Fatalf("expected in-flight loopback request to drain with HTTP 200, got %d", code)
+	}
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("GracefulClose did not return after in-flight request finished")
 	}
 }

@@ -525,6 +525,9 @@ export class WindowManagerModule implements Module {
         }
       }),
     );
+    if (this.#options.initialGatewayMode?.()) {
+      this.#gatewayModeActive = true;
+    }
     const shouldShow =
       !this.#options.background || this.#pendingShowBeforeStart;
     this.#pendingShowBeforeStart = false;
@@ -585,11 +588,21 @@ export class WindowManagerModule implements Module {
     return this.#gatewayModeActive;
   }
 
-  showGatewayConsole(): void {
+  showGatewayConsole(options?: { readonly respectBackground?: boolean }): void {
     if (this.#quitting) return;
     this.#gatewayModeActive = true;
     if (!this.#ctx) {
-      this.#pendingShowBeforeStart = true;
+      if (!options?.respectBackground || !this.#options.background) {
+        this.#pendingShowBeforeStart = true;
+      }
+      return;
+    }
+    if (
+      options?.respectBackground &&
+      this.#options.background &&
+      !this.#window &&
+      !this.#pendingShowBeforeStart
+    ) {
       return;
     }
     const createdNow = !this.#window;
@@ -751,15 +764,16 @@ export class WindowManagerModule implements Module {
     return Boolean(serverUrl && sameOrigin(currentUrl, serverUrl));
   }
 
+  consumePendingPreferredInterfaceMode(): DesktopInterfaceMode | null {
+    const mode = this.#pendingPreferredInterfaceMode;
+    this.#pendingPreferredInterfaceMode = undefined;
+    return mode ?? null;
+  }
+
   #flushPendingNavigation(contents: WebContents, loadedUrl: string): void {
     if (contents.isDestroyed()) return;
     const serverUrl = this.#serverUrl();
     if (!serverUrl || !sameOrigin(loadedUrl, serverUrl)) return;
-    if (this.#pendingPreferredInterfaceMode) {
-      const mode = this.#pendingPreferredInterfaceMode;
-      this.#pendingPreferredInterfaceMode = undefined;
-      contents.send(IPC.interfaceModeSetEvent, mode);
-    }
     if (!this.#pendingNavigatePath) return;
     const targetPath = this.#pendingNavigatePath;
     this.#pendingNavigatePath = undefined;

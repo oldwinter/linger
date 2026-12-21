@@ -570,45 +570,72 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
     );
   }
 
-  async getNetworkActivity(): Promise<readonly GatewayConsoleNetworkEvent[]> {
+  async getDaemonMode(): Promise<"full" | "gateway_only" | undefined> {
     try {
       const res = await this.#requestDaemon(
         "GET",
-        "/v1/unified-gateway/network-activity",
+        "/v1/daemon-mode",
+        undefined,
+        {
+          timeoutMs: 3_000,
+        },
       );
       const env = res.body as ControlEnvelope<{
-        readonly events?: unknown;
+        readonly mode?: unknown;
       }> | null;
-      if (
-        res.status >= 200 &&
-        res.status < 300 &&
-        env?.ok === true &&
-        Array.isArray(env.data?.events)
-      ) {
-        return env.data.events
-          .filter((item): item is Record<string, unknown> =>
-            Boolean(item && typeof item === "object"),
-          )
-          .map((item) => {
-            const reason = asString(item.reason);
-            return {
-              id: asString(item.id),
-              at: asNumber(item.at, 0),
-              source: asString(item.source),
-              kind: asString(item.kind),
-              target: asString(item.target),
-              boundary: asString(item.boundary, "local"),
-              sent: asNumber(item.sent, 0),
-              received: asNumber(item.received, 0),
-              state: asString(item.state, "complete"),
-              ...(reason ? { reason } : {}),
-            };
-          });
+      if (res.status >= 200 && res.status < 300 && env?.ok === true) {
+        const mode = asString(env.data?.mode);
+        if (mode === "full" || mode === "gateway_only") {
+          return mode;
+        }
       }
-      return [];
+      return undefined;
     } catch {
-      return [];
+      return undefined;
     }
+  }
+
+  async getNetworkActivity(): Promise<readonly GatewayConsoleNetworkEvent[]> {
+    const res = await this.#requestDaemon(
+      "GET",
+      "/v1/unified-gateway/network-activity",
+      undefined,
+      { timeoutMs: 5_000 },
+    );
+    const env = res.body as ControlEnvelope<{
+      readonly events?: unknown;
+    }> | null;
+    if (
+      res.status >= 200 &&
+      res.status < 300 &&
+      env?.ok === true &&
+      Array.isArray(env.data?.events)
+    ) {
+      return env.data.events
+        .filter((item): item is Record<string, unknown> =>
+          Boolean(item && typeof item === "object"),
+        )
+        .map((item) => {
+          const reason = asString(item.reason);
+          return {
+            id: asString(item.id),
+            at: asNumber(item.at, 0),
+            source: asString(item.source),
+            kind: asString(item.kind),
+            target: asString(item.target),
+            boundary: asString(item.boundary, "unknown"),
+            sent: asNumber(item.sent, 0),
+            received: asNumber(item.received, 0),
+            state: asString(item.state, "complete"),
+            ...(reason ? { reason } : {}),
+          };
+        });
+    }
+    const { message } = extractError(
+      env,
+      `Failed to load network activity (HTTP ${res.status}).`,
+    );
+    throw new Error(message);
   }
 
   async clearNetworkActivity(): Promise<void> {

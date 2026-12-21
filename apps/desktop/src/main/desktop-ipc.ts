@@ -871,6 +871,9 @@ export class DesktopIpcModule implements Module {
     handle(IPC.interfaceModeReport, (mode) => {
       this.#tray?.setInterfaceMode?.(interfaceModeInput.parse(mode));
     });
+    handle(IPC.interfaceModeConsumePending, () => {
+      return windows.consumePendingPreferredInterfaceMode?.() ?? null;
+    });
     handle(IPC.voiceWindowSetBounds, (frameName, bounds) =>
       windows.setVoiceWindowBounds(
         voiceWindowFrameNameInput.parse(frameName),

@@ -202,9 +202,11 @@ export class TailscaleMeshModule implements Module {
     this.#ctx = ctx;
     this.#stopping = false;
     this.#airgapSuspended = isDesktopAirgapEnabled();
-    this.#moduleSuspended = Boolean(
-      ctx.config.get().coreModules?.disabledIds?.includes("companion-mesh"),
-    );
+    this.#moduleSuspended =
+      ctx.config.get().appMode === "gateway" ||
+      Boolean(
+        ctx.config.get().coreModules?.disabledIds?.includes("companion-mesh"),
+      );
 
     const onServerChange = (): void => {
       void this.#enqueueReconcile(async () => {

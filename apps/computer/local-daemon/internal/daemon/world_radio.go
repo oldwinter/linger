@@ -373,24 +373,35 @@ func (d *Daemon) WorldRadio() *wr.Gateway {
 	if d == nil {
 		return nil
 	}
-	return d.worldRadio
+	d.modeMu.Lock()
+	gw := d.worldRadio
+	d.modeMu.Unlock()
+	return gw
 }
 
 // WorldRadioGatewayURL returns the active loopback base URL of the World Radio
 // gateway, or empty if not started.
 func (d *Daemon) WorldRadioGatewayURL() string {
-	if d == nil || d.worldRadio == nil {
+	gw := d.WorldRadio()
+	if gw == nil {
 		return ""
 	}
-	return d.worldRadio.BaseURL()
+	return gw.BaseURL()
 }
 
 // SetWorldRadioAirGapped toggles runtime Air-Gapped enforcement on the World
 // Radio gateway. Enabling it immediately terminates any active upstream radio
 // stream and zeroes its volatile RAM audio ring buffer.
 func (d *Daemon) SetWorldRadioAirGapped(enabled bool) {
-	if d == nil || d.worldRadio == nil {
+	if d == nil {
 		return
 	}
-	d.worldRadio.SetAirGapped(enabled)
+	d.modeMu.Lock()
+	d.worldRadioAirGapped = enabled
+	gw := d.worldRadio
+	d.modeMu.Unlock()
+	if gw == nil {
+		return
+	}
+	gw.SetAirGapped(enabled)
 }

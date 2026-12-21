@@ -874,12 +874,38 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		}
 	}
 	if statusCode == http.StatusAccepted {
-		return b.waitModelLoadedState(ctx, served, true, defaultOMLXLoadPollInterval, defaultOMLXLoadTimeout, true)
+		if err := b.waitModelLoadedState(ctx, served, true, defaultOMLXLoadPollInterval, defaultOMLXLoadTimeout, true); err != nil {
+			return err
+		}
+		b.setCachedEmbeddingState(served, "loaded")
+		return nil
 	}
 	if statusCode < 200 || statusCode >= 300 {
 		return &omlxHTTPStatusError{op: "load", statusCode: statusCode}
 	}
+	b.setCachedEmbeddingState(served, "loaded")
 	return nil
+}
+
+func (b *OMLXBackend) setCachedEmbeddingState(served, state string) {
+	if b == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(served)
+	wireID := normalizeOMLXWireModelID(trimmed)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i := range b.embeddingModels {
+		em := &b.embeddingModels[i]
+		if em.ServedModel == trimmed || em.ID == trimmed || (wireID != "" && em.ID == wireID) {
+			em.State = state
+			if state == "idle" {
+				em.VRAMBytes = 0
+			} else if state == "loaded" && em.VRAMBytes == 0 && em.SizeBytes > 0 {
+				em.VRAMBytes = em.SizeBytes
+			}
+		}
+	}
 }
 
 func (b *OMLXBackend) postModelLifecycle(ctx context.Context, client *http.Client, endpoint string) (int, error) {
@@ -936,17 +962,24 @@ func (b *OMLXBackend) UnloadModel(ctx context.Context, modelID string) error {
 	_ = resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
+		b.setCachedEmbeddingState(served, "idle")
 		return nil
 	}
 	if resp.StatusCode == http.StatusBadRequest && isOMLXAlreadyUnloadedBody(body) {
+		b.setCachedEmbeddingState(served, "idle")
 		return nil
 	}
 	if resp.StatusCode == http.StatusAccepted {
-		return b.waitModelLoadedState(ctx, served, false, b.unloadPollInterval(), b.unloadDrainTimeout(), false)
+		if err := b.waitModelLoadedState(ctx, served, false, b.unloadPollInterval(), b.unloadDrainTimeout(), false); err != nil {
+			return err
+		}
+		b.setCachedEmbeddingState(served, "idle")
+		return nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &omlxHTTPStatusError{op: "unload", statusCode: resp.StatusCode}
 	}
+	b.setCachedEmbeddingState(served, "idle")
 	return nil
 }
 
@@ -2139,6 +2172,13 @@ func (b *OMLXBackend) listLegacyModels(ctx context.Context) ([]omlxCatalogEntry,
 		return nil, errors.New("decode omlx models response")
 	}
 	return entries, nil
+}
+
+// NormalizeOMLXModelID converts a raw served oMLX model name (e.g.
+// "team/sample-embedding") into its canonical wire/catalog ID
+// ("team--sample-embedding").
+func NormalizeOMLXModelID(servedID string) string {
+	return normalizeOMLXWireModelID(servedID)
 }
 
 func normalizeOMLXWireModelID(servedID string) string {

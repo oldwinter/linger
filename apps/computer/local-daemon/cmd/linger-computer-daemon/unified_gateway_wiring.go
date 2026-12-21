@@ -34,21 +34,31 @@ func (a *localModelsCatalogAdapter) ListModels(_ context.Context) []unifiedgatew
 		return nil
 	}
 	var out []unifiedgateway.ModelInfo
-	seen := make(map[string]struct{})
+	seenIDs := make(map[string]struct{})
+	seenServed := make(map[string]struct{})
 	if a.library != nil {
 		if snap := a.library.Snapshot(); snap != nil && snap.Available {
 			for _, m := range snap.Models {
 				info := buildGatewayModelInfo(m, a.library)
 				out = append(out, info)
-				seen[info.ID] = struct{}{}
+				seenIDs[info.ID] = struct{}{}
+				if served := strings.TrimSpace(info.ServedModel); served != "" {
+					seenServed[served] = struct{}{}
+				}
 			}
 		}
 	}
 	for _, emb := range a.embeddingModels() {
-		if _, exists := seen[emb.ID]; exists {
+		if _, exists := seenIDs[emb.ID]; exists {
 			continue
 		}
-		seen[emb.ID] = struct{}{}
+		if served := strings.TrimSpace(emb.ServedModel); served != "" {
+			if _, exists := seenServed[served]; exists {
+				continue
+			}
+			seenServed[served] = struct{}{}
+		}
+		seenIDs[emb.ID] = struct{}{}
 		out = append(out, emb)
 	}
 	return out
@@ -56,32 +66,46 @@ func (a *localModelsCatalogAdapter) ListModels(_ context.Context) []unifiedgatew
 
 func (a *localModelsCatalogAdapter) embeddingModels() []unifiedgateway.ModelInfo {
 	var out []unifiedgateway.ModelInfo
-	seen := make(map[string]struct{})
+	seenIDs := make(map[string]struct{})
+	seenServed := make(map[string]struct{})
 	if a.omlxBackend != nil {
 		if b := a.omlxBackend(); b != nil {
 			for _, em := range b.EmbeddingModels() {
+				served := strings.TrimSpace(em.ServedModel)
 				id := strings.TrimSpace(em.ID)
+				if id == "" {
+					id = localmodels.NormalizeOMLXModelID(served)
+				}
+				if id == "" {
+					id = served
+				}
 				if id == "" {
 					continue
 				}
-				if _, dup := seen[id]; dup {
+				if _, dup := seenIDs[id]; dup {
 					continue
 				}
-				seen[id] = struct{}{}
+				if served != "" {
+					if _, dup := seenServed[served]; dup {
+						continue
+					}
+					seenServed[served] = struct{}{}
+				}
+				seenIDs[id] = struct{}{}
 				state := strings.TrimSpace(em.State)
 				if state == "" {
 					state = "loaded"
 				}
 				out = append(out, unifiedgateway.ModelInfo{
 					ID:             id,
-					Name:           em.ServedModel,
+					Name:           served,
 					Kind:           unifiedgateway.ModelKindEmbedding,
 					Capabilities:   []string{unifiedgateway.CapabilityEmbedding},
 					PiModel:        "omlx-embed:" + id,
 					State:          state,
 					Engine:         "omlx",
 					BaseURL:        strings.TrimSpace(em.BaseURL),
-					ServedModel:    strings.TrimSpace(em.ServedModel),
+					ServedModel:    served,
 					APIKey:         strings.TrimSpace(em.APIKey),
 					SizeBytes:      em.SizeBytes,
 					VRAMBytes:      em.VRAMBytes,
@@ -89,39 +113,57 @@ func (a *localModelsCatalogAdapter) embeddingModels() []unifiedgateway.ModelInfo
 					Installed:      state == "loaded" || state == "idle" || state == "loading",
 				})
 			}
-			if desc, ok := b.RuntimeDescriptor(); ok && strings.TrimSpace(desc.EmbeddingModel) != "" {
-				a.appendDescriptorEmbedding(&out, seen, desc)
+			// Only fall back to the runtime descriptor when the live embedding
+			// catalog returned no entries, preventing canonical vs raw-name
+			// duplicates.
+			if len(out) == 0 {
+				if desc, ok := b.RuntimeDescriptor(); ok && strings.TrimSpace(desc.EmbeddingModel) != "" {
+					a.appendDescriptorEmbedding(&out, seenIDs, seenServed, desc)
+				}
 			}
 		}
 	}
 	if len(out) == 0 && strings.TrimSpace(a.localModelsDir) != "" {
 		if desc, ok := readOMLXRuntimeDescriptorFile(filepath.Join(a.localModelsDir, "omlx-runtime.json")); ok {
-			a.appendDescriptorEmbedding(&out, seen, desc)
+			a.appendDescriptorEmbedding(&out, seenIDs, seenServed, desc)
 		}
 	}
 	return out
 }
 
-func (a *localModelsCatalogAdapter) appendDescriptorEmbedding(out *[]unifiedgateway.ModelInfo, seen map[string]struct{}, desc localmodels.OMLXRuntimeDescriptor) {
+func (a *localModelsCatalogAdapter) appendDescriptorEmbedding(
+	out *[]unifiedgateway.ModelInfo,
+	seenIDs map[string]struct{},
+	seenServed map[string]struct{},
+	desc localmodels.OMLXRuntimeDescriptor,
+) {
 	served := strings.TrimSpace(desc.EmbeddingModel)
 	baseURL := strings.TrimSpace(desc.BaseURL)
 	if served == "" || baseURL == "" {
 		return
 	}
-	if _, dup := seen[served]; dup {
+	id := localmodels.NormalizeOMLXModelID(served)
+	if id == "" {
+		id = served
+	}
+	if _, dup := seenIDs[id]; dup {
 		return
 	}
-	seen[served] = struct{}{}
+	if _, dup := seenServed[served]; dup {
+		return
+	}
+	seenIDs[id] = struct{}{}
+	seenServed[served] = struct{}{}
 	apiKey := strings.TrimSpace(desc.APIKey)
 	if apiKey == "" && strings.TrimSpace(desc.APIKeyFile) != "" {
 		apiKey = readRegularSecretFile(desc.APIKeyFile)
 	}
 	*out = append(*out, unifiedgateway.ModelInfo{
-		ID:             served,
+		ID:             id,
 		Name:           served,
 		Kind:           unifiedgateway.ModelKindEmbedding,
 		Capabilities:   []string{unifiedgateway.CapabilityEmbedding},
-		PiModel:        "omlx-embed:" + served,
+		PiModel:        "omlx-embed:" + id,
 		State:          "loaded",
 		Engine:         "omlx",
 		BaseURL:        baseURL,
@@ -153,16 +195,49 @@ func (a *localModelsCatalogAdapter) ResolveModel(ctx context.Context, requestedI
 	return model, found
 }
 
+func (a *localModelsCatalogAdapter) resolveOMLXEmbeddingServed(b *localmodels.OMLXBackend, modelID string) (string, bool) {
+	if b == nil {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return "", false
+	}
+	for _, em := range b.EmbeddingModels() {
+		if em.ID == trimmed || em.ServedModel == trimmed || localmodels.NormalizeOMLXModelID(em.ServedModel) == trimmed {
+			return strings.TrimSpace(em.ServedModel), true
+		}
+	}
+	if desc, ok := b.RuntimeDescriptor(); ok {
+		served := strings.TrimSpace(desc.EmbeddingModel)
+		if served != "" && (served == trimmed || localmodels.NormalizeOMLXModelID(served) == trimmed) {
+			return served, true
+		}
+	}
+	return "", false
+}
+
+func refreshOMLXCatalogSnapshot(ctx context.Context, b *localmodels.OMLXBackend) {
+	if b == nil {
+		return
+	}
+	refreshCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_, _, _ = b.Snapshot(refreshCtx, time.Now())
+}
+
 func (a *localModelsCatalogAdapter) EnsureLoaded(ctx context.Context, modelID string) error {
 	if a == nil {
 		return nil
 	}
 	if a.omlxBackend != nil {
 		if b := a.omlxBackend(); b != nil {
-			for _, em := range b.EmbeddingModels() {
-				if em.ID == modelID || em.ServedModel == modelID {
-					return b.LoadModel(ctx, em.ServedModel)
+			if served, ok := a.resolveOMLXEmbeddingServed(b, modelID); ok {
+				if err := b.LoadModel(ctx, served); err != nil {
+					return err
 				}
+				refreshOMLXCatalogSnapshot(ctx, b)
+				return nil
 			}
 		}
 	}
@@ -199,10 +274,12 @@ func (a *localModelsCatalogAdapter) UnloadModel(ctx context.Context, modelID str
 	}
 	if a.omlxBackend != nil {
 		if b := a.omlxBackend(); b != nil {
-			for _, em := range b.EmbeddingModels() {
-				if em.ID == modelID || em.ServedModel == modelID {
-					return b.UnloadModel(ctx, em.ServedModel)
+			if served, ok := a.resolveOMLXEmbeddingServed(b, modelID); ok {
+				if err := b.UnloadModel(ctx, served); err != nil {
+					return err
 				}
+				refreshOMLXCatalogSnapshot(ctx, b)
+				return nil
 			}
 		}
 	}
@@ -283,6 +360,13 @@ func (a *speechGatewayAdapter) Transcribe(ctx context.Context, req unifiedgatewa
 			Code:    "speech_unavailable",
 			Message: "Local speech engine is unavailable.",
 			Status:  http.StatusServiceUnavailable,
+		}
+	}
+	if strings.TrimSpace(req.Prompt) != "" {
+		return unifiedgateway.SpeechTranscribeOutput{}, &unifiedgateway.GatewayError{
+			Code:    "unsupported_parameter",
+			Message: "Field 'prompt' is not supported by the local speech transcription engine.",
+			Status:  http.StatusBadRequest,
 		}
 	}
 	res, err := a.speech.Transcribe(ctx, localmodels.SpeechTranscribeRequest{

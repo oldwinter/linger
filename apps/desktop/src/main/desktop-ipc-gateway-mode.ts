@@ -149,9 +149,12 @@ export function registerGatewayModeIpcHandlers(
     );
     return options.updateConsoleSettings(parsed);
   });
-  handleGatewayOnly(GATEWAY_MODE_IPC.consoleNetworkActivity, () =>
-    unifiedGateway ? unifiedGateway.getNetworkActivity() : [],
-  );
+  handleGatewayOnly(GATEWAY_MODE_IPC.consoleNetworkActivity, () => {
+    if (!unifiedGateway) {
+      throw new Error("Local Computer Daemon network activity is unavailable.");
+    }
+    return unifiedGateway.getNetworkActivity();
+  });
   handleGatewayOnly(GATEWAY_MODE_IPC.consoleClearNetworkActivity, () =>
     unifiedGateway ? unifiedGateway.clearNetworkActivity() : undefined,
   );

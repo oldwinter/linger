@@ -265,6 +265,7 @@ const api: LingerDesktopApi = {
   },
   interfaceMode: {
     report: (mode) => ipcRenderer.invoke(IPC.interfaceModeReport, mode),
+    consumePending: () => ipcRenderer.invoke(IPC.interfaceModeConsumePending),
     onSet: (callback) => {
       const listener = (_event: unknown, mode: DesktopInterfaceMode): void =>
         callback(mode);

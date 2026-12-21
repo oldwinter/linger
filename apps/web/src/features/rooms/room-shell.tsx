@@ -608,10 +608,21 @@ function RoomShellContent({
   useEffect(() => {
     const api = desktopInterfaceMode();
     if (!api) return;
+    let cancelled = false;
     const unsubscribe = api.onSet((mode) => {
       chooseInterfaceMode(mode);
     });
+    if (typeof api.consumePending === "function") {
+      void Promise.resolve(api.consumePending())
+        .then((pending) => {
+          if (!cancelled && (pending === "simple" || pending === "expert")) {
+            chooseInterfaceMode(pending);
+          }
+        })
+        .catch(() => undefined);
+    }
     return () => {
+      cancelled = true;
       unsubscribe();
       void Promise.resolve(api.report(null)).catch(() => undefined);
     };

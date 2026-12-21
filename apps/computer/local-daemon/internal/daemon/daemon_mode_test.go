@@ -236,3 +236,123 @@ func TestDaemonHotSwitchFullGatewayOnlyRoundTripIdempotent(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestDaemonModeConcurrentWorldRadioAtlasVideosAndAirgapRace(t *testing.T) {
+	cp := newCountingControlPlane()
+	d, err := New(Options{
+		ControlPlane:      cp,
+		IdentityStore:     transport.IdentityFileStore{Path: filepath.Join(t.TempDir(), "daemon-identity.json")},
+		ComputerID:        "cmp-gw-race",
+		OperationResolver: noopOperationResolver{},
+		Ledger:            NewMemoryLedger(),
+		Registrations:     registration.NewMemoryStore(),
+		Assignments:       assignment.NewMemoryStore(),
+		StateDirectory:    t.TempDir(),
+		RetryDelay:        func(int) time.Duration { return 10 * time.Millisecond },
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+
+	select {
+	case <-cp.connectedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial WS connect")
+	}
+
+	var stopReaders atomic.Bool
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stopReaders.Load() {
+				_ = d.WorldRadioGatewayURL()
+				_ = d.AtlasVideosGatewayURL()
+				_ = d.WorldRadio()
+				_ = d.AtlasVideos()
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		toggle := true
+		for !stopReaders.Load() {
+			d.SetWorldRadioAirGapped(toggle)
+			d.SetAtlasVideosAirGapped(toggle)
+			toggle = !toggle
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	for range 6 {
+		if _, err := d.SetMode(ctx, DaemonModeGatewayOnly); err != nil {
+			t.Fatalf("SetMode(gateway_only): %v", err)
+		}
+		if _, err := d.SetMode(ctx, DaemonModeFull); err != nil {
+			t.Fatalf("SetMode(full): %v", err)
+		}
+	}
+
+	stopReaders.Store(true)
+	wg.Wait()
+
+	// Verify airgap state persists across gateway_only -> full recreation.
+	if _, err := d.SetMode(ctx, DaemonModeGatewayOnly); err != nil {
+		t.Fatalf("SetMode(gateway_only): %v", err)
+	}
+	d.SetWorldRadioAirGapped(true)
+	d.SetAtlasVideosAirGapped(true)
+	if _, err := d.SetMode(ctx, DaemonModeFull); err != nil {
+		t.Fatalf("SetMode(full): %v", err)
+	}
+	if av := d.AtlasVideos(); av == nil || !av.IsAirGapped() {
+		t.Fatalf("expected recreated AtlasVideos gateway to inherit airgap=true")
+	}
+
+	cancel()
+	<-done
+}
+
+func TestDaemonEarlySetModeBeforeRunDoesNotStartFullSubsystems(t *testing.T) {
+	cp := newCountingControlPlane()
+	d, err := New(Options{
+		ControlPlane:      cp,
+		IdentityStore:     transport.IdentityFileStore{Path: filepath.Join(t.TempDir(), "daemon-identity.json")},
+		ComputerID:        "cmp-gw-early",
+		OperationResolver: noopOperationResolver{},
+		Ledger:            NewMemoryLedger(),
+		Registrations:     registration.NewMemoryStore(),
+		Assignments:       assignment.NewMemoryStore(),
+		StateDirectory:    t.TempDir(),
+		RetryDelay:        func(int) time.Duration { return 10 * time.Millisecond },
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+
+	// Simulate an early control.sock / desktopBridge SetMode arriving before Run() starts.
+	if st, err := d.SetMode(context.Background(), DaemonModeGatewayOnly); err != nil || st.Mode != DaemonModeGatewayOnly {
+		t.Fatalf("early SetMode(gateway_only) = (%+v, %v)", st, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+
+	time.Sleep(120 * time.Millisecond)
+	if got := cp.connects.Load(); got != 0 {
+		t.Fatalf("expected 0 WS connects after early gateway_only switch, got %d", got)
+	}
+	if d.WorldRadioGatewayURL() != "" || d.AtlasVideosGatewayURL() != "" {
+		t.Fatalf("expected WorldRadio/AtlasVideos stopped when early switch occurred before Run")
+	}
+
+	cancel()
+	<-done
+}

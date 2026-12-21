@@ -788,6 +788,74 @@ func (s *Service) Close(ctx context.Context) {
 	s.refreshWG.Wait()
 }
 
+// GracefulClose drains in-flight local inference requests up to ctx's deadline
+// (bounded by gracefulStopTimeout) before tearing down listeners, while still
+// immediately severing LAN sockets whenever Air-Gapped mode is active.
+func (s *Service) GracefulClose(ctx context.Context) {
+	s.airgapMu.Lock()
+	airgapActive := s.effectiveAirgapUnderAirgapLock()
+	var immediateLAN []*boundServer
+	if airgapActive {
+		immediateLAN = make([]*boundServer, 0, len(s.lanServers)+len(s.drainingLANServers))
+		immediateLAN = append(immediateLAN, s.lanServers...)
+		immediateLAN = append(immediateLAN, s.drainingLANServers...)
+		s.lanServers = nil
+		s.drainingLANServers = nil
+		s.lanBoundIPs = nil
+		s.lanEffective = false
+	}
+	s.airgapMu.Unlock()
+	closeBoundServersImmediately(immediateLAN)
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	s.desiredRunning = false
+	s.generation++
+	stopRefresh := s.stopRefreshCh
+	s.stopRefreshCh = nil
+	s.mu.Unlock()
+
+	if stopRefresh != nil {
+		close(stopRefresh)
+	}
+
+	s.lifecycleMu.Lock()
+	s.mu.Lock()
+	unsub := s.unsubAirgap
+	s.unsubAirgap = nil
+	detachedLoop, detachedLAN := s.detachAllServersLocked(false)
+	s.mu.Unlock()
+
+	s.airgapMu.Lock()
+	airgapActive = s.effectiveAirgapUnderAirgapLock()
+	remainingDraining := s.drainingLANServers
+	s.drainingLANServers = nil
+	s.airgapMu.Unlock()
+
+	if unsub != nil {
+		unsub()
+	}
+	lanAll := make([]*boundServer, 0, len(detachedLAN)+len(remainingDraining))
+	lanAll = append(lanAll, detachedLAN...)
+	lanAll = append(lanAll, remainingDraining...)
+	if airgapActive {
+		closeBoundServersImmediately(lanAll)
+		shutdownBoundServers(ctx, detachedLoop, false)
+	} else {
+		allDetached := make([]*boundServer, 0, len(detachedLoop)+len(lanAll))
+		allDetached = append(allDetached, detachedLoop...)
+		allDetached = append(allDetached, lanAll...)
+		shutdownBoundServers(ctx, allDetached, false)
+	}
+	s.lifecycleMu.Unlock()
+
+	s.refreshWG.Wait()
+}
+
 // UpdateConfig validates and applies partial config changes atomically:
 //   - Port changes while running drain old servers with Stop/Close preemption
 //     and generation validation before rebinding or rolling back.

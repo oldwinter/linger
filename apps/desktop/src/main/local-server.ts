@@ -67,6 +67,8 @@ import {
 import {
   foldersInUse,
   inspectNativeProcess,
+  inspectNativeProcesses,
+  type NativeService,
 } from "@linger/local-installation/native-process";
 import {
   ENV_LOCALMODELS_UPDATE_CHANNEL,
@@ -1357,7 +1359,10 @@ export class LocalServerModule implements Module {
   // Stops local backend services (`web`, `node-services`, `teamhub`, `livekit`,
   // `rustxng`, `postgres`) via the verified `--stop --skip-localmodels` path
   // when entering Gateway Mode while preserving loaded local model engines and
-  // persisted installation records.
+  // persisted installation records. Fail-closed: missing installer, spawn
+  // failure, non-zero exit, or timeout kills the helper tree and throws so
+  // GatewayModeController can cleanly roll back without racing a lingering
+  // stop child.
   async stopLocalServicesForGatewayMode(options?: {
     readonly timeoutMs?: number;
   }): Promise<void> {
@@ -1378,18 +1383,105 @@ export class LocalServerModule implements Module {
       1_000,
       totalWaitMs - (Date.now() - startedAt),
     );
-    await this.#stopLocalServices(undefined, serviceWaitMs);
+    await this.#stopLocalServices(undefined, serviceWaitMs, {
+      strict: true,
+      forceSkipLocalModels: true,
+    });
     this.#origin = undefined;
     this.#set("idle", "");
+  }
+
+  // Lightweight cold-boot reconciliation when LingerX starts directly in
+  // Gateway Mode: if any stray full-mode native process is still alive from an
+  // unclean shutdown, stops it via `--stop --skip-localmodels` without
+  // touching loaded local model engines.
+  async reconcileGatewayModeStrayServices(options?: {
+    readonly timeoutMs?: number;
+  }): Promise<void> {
+    const config = this.#ctx?.config.get();
+    if (config && !isManagedLocalServerConfig(config)) return;
+    const record = await this.#readRecord();
+    if (!record) return;
+    const instance = await loadInstance({
+      name: LOCAL_INSTANCE,
+      home: record.home,
+    }).catch(() => undefined);
+    if (!instance?.root) return;
+    const services: readonly NativeService[] = [
+      "postgres",
+      "teamhub",
+      "node-services",
+      "web",
+      "livekit",
+      "rustxng",
+    ];
+    const states = await inspectNativeProcesses(instance.root, services).catch(
+      () => [],
+    );
+    if (!states.some((s) => s.running)) return;
+    this.#ctx?.log.info("local_server.gateway_mode_reconciling_stray", {
+      home: record.home,
+      running_count: states.filter((s) => s.running).length,
+    });
+    await this.stopLocalServicesForGatewayMode({
+      timeoutMs: options?.timeoutMs ?? 15_000,
+    });
   }
 
   // Resumes the persisted local backend stack (`postgres` -> `teamhub` ->
   // `node-services` -> `web`) when exiting Gateway Mode back to Full Mode
   // without interrupting Unified Gateway or loaded local model engines.
+  // Distinguishes remote servers from locally managed installations, enforces
+  // `beforeResume` and manual-recovery blocks, and fails closed on startup
+  // errors so GatewayModeController never falsely transitions to Full Mode.
   async resumeLocalServicesFromGatewayMode(): Promise<boolean> {
+    const config = this.#ctx?.config.get();
+    const managedLocal = config ? isManagedLocalServerConfig(config) : true;
     const record = await this.#readRecord();
-    if (!record) return false;
-    await this.#resume(record, this.#abort.signal);
+    if (!managedLocal) {
+      // Remote team server or external developer server: nothing local to start.
+      return true;
+    }
+    if (!record) {
+      throw new Error(
+        "Managed local server installation record is missing; cannot resume local services.",
+      );
+    }
+    if (
+      config?.serverUrl &&
+      !sameOrigin(config.serverUrl, record.origin) &&
+      !config.localServer
+    ) {
+      return true;
+    }
+    if (this.#options.beforeResume) {
+      try {
+        await this.#options.beforeResume();
+        this.#beforeResumeBlocked = false;
+      } catch (error) {
+        const failure = error instanceof Error ? error.message : String(error);
+        this.#beforeResumeBlocked = true;
+        this.#ctx?.log.error("local_server.before_resume_failed", {
+          error: failure,
+        });
+        this.#set("failed", failure);
+        throw error instanceof Error ? error : new Error(failure);
+      }
+    } else if (this.#beforeResumeBlocked) {
+      throw new Error(
+        this.#message ||
+          "Local server startup is blocked pending manual database recovery.",
+      );
+    }
+    await this.#resume(record, this.#abort.signal, { rethrowOnError: true });
+    if (this.#abort.signal.aborted) {
+      throw new Error("Local server resume was aborted.");
+    }
+    if (this.#phase !== "ready") {
+      throw new Error(
+        this.#message || "Local backend services did not reach ready state.",
+      );
+    }
     return true;
   }
 
@@ -1503,15 +1595,28 @@ export class LocalServerModule implements Module {
   async #stopLocalServices(
     requestedAt?: number,
     waitMsOverride?: number,
+    mode?: {
+      readonly strict?: boolean;
+      readonly forceSkipLocalModels?: boolean;
+    },
   ): Promise<void> {
+    const strict = mode?.strict === true;
     const { hasLocalState, extraHomes, allHomes, logHome } =
       await this.#collectQuitHomes();
-    const skipLocalModels = !allHomes.some((home) =>
-      this.#failedQuitLocalModelsHomes.has(home),
-    );
+    const skipLocalModels =
+      mode?.forceSkipLocalModels === true ||
+      !allHomes.some((home) => this.#failedQuitLocalModelsHomes.has(home));
     this.#hadRunningInstallAtStop = false;
     this.#failedQuitLocalModelsHomes.clear();
-    if (!hasLocalState || !existsSync(this.#installerScript())) return;
+    if (!hasLocalState) return;
+    if (!existsSync(this.#installerScript())) {
+      if (strict) {
+        throw new Error(
+          `Bundled installer script is missing (${this.#installerScript()}); cannot stop local backend services.`,
+        );
+      }
+      return;
+    }
     const directory = path.join(logHome, "installer");
     const validRequestedAt = normalizeRequestedAt(requestedAt);
     // Skip spawning a second `--stop` helper when another stop (for example a
@@ -1567,6 +1672,9 @@ export class LocalServerModule implements Module {
       this.#ctx?.log.warn("local_server.quit_stop_failed", {
         error: String(error),
       });
+      if (strict) {
+        throw error instanceof Error ? error : new Error(String(error));
+      }
       return;
     }
     const waitMs =
@@ -1608,6 +1716,9 @@ export class LocalServerModule implements Module {
       this.#ctx?.log.warn("local_server.quit_stop_failed", {
         error: String(error),
       });
+      if (strict) {
+        throw error instanceof Error ? error : new Error(String(error));
+      }
       return;
     } finally {
       closeSync(output);
@@ -1616,16 +1727,70 @@ export class LocalServerModule implements Module {
       home: this.#options.home,
       instance: LOCAL_INSTANCE,
       skip_localmodels: skipLocalModels,
+      strict,
     });
-    await new Promise<void>((resolve) => {
+    const terminateTimedOutChild = async (): Promise<void> => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      const exited = new Promise<void>((resolve) => {
+        const killTimer = setTimeout(resolve, 2_000);
+        killTimer.unref?.();
+        const done = (): void => {
+          clearTimeout(killTimer);
+          child.off("exit", done);
+          child.off("close", done);
+          resolve();
+        };
+        child.once("exit", done);
+        child.once("close", done);
+      });
+      if (process.platform === "win32") {
+        const invocation = windowsTreeTermination(child);
+        if (invocation) {
+          spawn(invocation.command, invocation.args, {
+            shell: false,
+            windowsHide: true,
+            stdio: "ignore",
+          }).once("error", () => {
+            try {
+              child.kill();
+            } catch {
+              // Already exited.
+            }
+          });
+        } else {
+          try {
+            child.kill();
+          } catch {
+            // Already exited.
+          }
+        }
+      } else {
+        try {
+          if (child.pid && child.pid > 0) {
+            process.kill(-child.pid, "SIGKILL");
+          } else {
+            child.kill("SIGKILL");
+          }
+        } catch {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Already exited.
+          }
+        }
+      }
+      await exited;
+    };
+    await new Promise<void>((resolve, reject) => {
       let settled = false;
-      const finish = (): void => {
+      const finish = (err?: Error): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         child.off("exit", onExit);
         child.off("error", onError);
-        resolve();
+        if (err) reject(err);
+        else resolve();
       };
       const onExit = (
         code: number | null,
@@ -1637,19 +1802,44 @@ export class LocalServerModule implements Module {
           ...(signal ? { signal } : {}),
           duration_ms: Date.now() - startedAt,
         });
+        if (strict && (code !== 0 || signal !== null)) {
+          finish(
+            new Error(
+              `Local backend service shutdown failed (exit code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`,
+            ),
+          );
+          return;
+        }
         finish();
       };
       const onError = (error: Error): void => {
         this.#ctx?.log.warn("local_server.quit_stop_failed", {
           error: String(error),
         });
+        if (strict) {
+          finish(error);
+          return;
+        }
         finish();
       };
       const timer = setTimeout(() => {
         this.#ctx?.log.warn("local_server.quit_stop_timed_out", {
           home: this.#options.home,
           wait_ms: waitMs,
+          strict,
         });
+        if (strict) {
+          child.off("exit", onExit);
+          child.off("error", onError);
+          void terminateTimedOutChild().finally(() => {
+            finish(
+              new Error(
+                `Timed out after ${waitMs}ms waiting for local backend services to stop.`,
+              ),
+            );
+          });
+          return;
+        }
         child.unref();
         finish();
       }, waitMs);

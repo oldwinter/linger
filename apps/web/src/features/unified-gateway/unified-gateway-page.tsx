@@ -25,13 +25,13 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import {
+  countGatewayModeBusyItems,
   desktopGatewayMode,
   desktopUnifiedGateway,
   type DesktopUnifiedGatewayConfigPatch,
   type DesktopUnifiedGatewayModelEntry,
   type DesktopUnifiedGatewayResult,
   type DesktopUnifiedGatewayStatus,
-  type GatewayModeBusyDetails,
 } from "@/app/desktop-shell";
 import { Button, buttonClassName } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -442,17 +442,6 @@ export function UnifiedGatewayPage() {
     configMutation.mutate({ port: parsed });
   }
 
-  function countBusyItems(details?: GatewayModeBusyDetails): number {
-    if (!details) return 1;
-    return Math.max(
-      1,
-      details.activeOperations +
-        details.activeModelInvokes +
-        (details.voiceActive ? 1 : 0) +
-        (details.updateTransitioning ? 1 : 0),
-    );
-  }
-
   async function handleEnterGatewayMode(force = false) {
     if (!gatewayModeBridge || enteringGatewayMode) return;
     setEnteringGatewayMode(true);
@@ -461,7 +450,7 @@ export function UnifiedGatewayPage() {
         const busy = await gatewayModeBridge.checkBusy();
         if (!mountedRef.current) return;
         if (busy.busy) {
-          setBusyConfirmCount(countBusyItems(busy));
+          setBusyConfirmCount(countGatewayModeBusyItems(busy));
           return;
         }
       }
@@ -471,7 +460,7 @@ export function UnifiedGatewayPage() {
       if (!mountedRef.current) return;
       if (!res.ok) {
         if (res.code === "BUSY_TASKS") {
-          setBusyConfirmCount(countBusyItems(res.busyDetails));
+          setBusyConfirmCount(countGatewayModeBusyItems(res.busyDetails));
           return;
         }
         setActionError(res.message || t(m.gatewayModeEnterError));

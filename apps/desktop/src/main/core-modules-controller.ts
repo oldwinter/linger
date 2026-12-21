@@ -157,11 +157,15 @@ export class CoreModulesController implements Module {
         ctx.bus.emit("core-modules.changed");
       } else {
         ctx.bus.emit("core-modules.changed");
-        void this.refreshExternalConnectorsStatus();
+        if (!this.#gatewayModeSuspended) {
+          void this.refreshExternalConnectorsStatus();
+        }
       }
     });
 
-    void this.refreshExternalConnectorsStatus();
+    if (!this.#gatewayModeSuspended) {
+      void this.refreshExternalConnectorsStatus();
+    }
   }
 
   async stop(): Promise<void> {

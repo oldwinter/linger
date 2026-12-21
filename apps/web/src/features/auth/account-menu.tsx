@@ -19,11 +19,11 @@ import {
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import {
+  countGatewayModeBusyItems,
   desktopDiagnostics,
   desktopGatewayMode,
   desktopPlatform,
   useDesktopLocalWorkspaceState,
-  type GatewayModeBusyDetails,
 } from "@/app/desktop-shell";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { showToast } from "@/components/ui/toast-store";
@@ -285,17 +285,6 @@ export function AccountMenu({
     },
   ];
 
-  const countBusy = (details?: GatewayModeBusyDetails): number => {
-    if (!details) return 1;
-    return Math.max(
-      1,
-      details.activeOperations +
-        details.activeModelInvokes +
-        (details.voiceActive ? 1 : 0) +
-        (details.updateTransitioning ? 1 : 0),
-    );
-  };
-
   const enterGatewayMode = async (force = false): Promise<void> => {
     if (!gatewayMode || enteringGatewayMode) return;
     setEnteringGatewayMode(true);
@@ -303,14 +292,14 @@ export function AccountMenu({
       if (!force) {
         const busy = await gatewayMode.checkBusy();
         if (busy.busy) {
-          setGatewayBusyCount(countBusy(busy));
+          setGatewayBusyCount(countGatewayModeBusyItems(busy));
           return;
         }
       }
       const res = await gatewayMode.enter(force ? { force: true } : undefined);
       if (!res.ok) {
         if (res.code === "BUSY_TASKS") {
-          setGatewayBusyCount(countBusy(res.busyDetails));
+          setGatewayBusyCount(countGatewayModeBusyItems(res.busyDetails));
           return;
         }
         showToast({

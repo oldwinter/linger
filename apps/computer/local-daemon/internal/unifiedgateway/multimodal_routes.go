@@ -3,15 +3,21 @@ package unifiedgateway
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"mime"
+	"net"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
+	"sync/atomic"
+	"time"
 	"unicode/utf8"
 )
 
@@ -169,8 +175,20 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 	defer resp.Body.Close()
 
 	ttftMs := s.now().Sub(started).Milliseconds()
+	idleReader := newIdleTimeoutReader(resp.Body, s.upstreamIdleTimeout, upCancel)
+	defer idleReader.Stop()
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg, _ := readUpstreamErrorMessage(resp.StatusCode, resp.Body)
+		msg, readErr := readUpstreamErrorMessage(resp.StatusCode, idleReader)
+		if readErr != nil && idleReader.TimedOut() {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusGatewayTimeout, "timeout_error", "upstream_timeout", "Local embedding model timed out while reading error response.")
+			s.recordRequestMetric(started, "embeddings", model.ID, boundary, http.StatusGatewayTimeout, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
+		if r.Context().Err() != nil {
+			s.recordRequestMetric(started, "embeddings", model.ID, boundary, 499, ttftMs, 0, 0, reqBytes, cw.written, "cancelled")
+			return
+		}
 		status := resp.StatusCode
 		if status < 400 || status > 599 {
 			status = http.StatusBadGateway
@@ -180,7 +198,6 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 		return
 	}
 
-	idleReader := newIdleTimeoutReader(resp.Body, s.upstreamIdleTimeout, upCancel)
 	rawResp, readErr := readBoundedUpstreamBody(idleReader, maxEmbeddingsResponseBytes)
 	idleReader.Stop()
 	if readErr != nil {
@@ -302,6 +319,8 @@ func validateAndNormalizeEmbeddingsResponse(raw []byte, canonicalModelID string,
 		return nil, 0, errUpstreamMalformedJSON
 	}
 	normalizedItems := make([]map[string]any, len(rawItems))
+	seenIndices := make([]bool, expectedCount)
+	expectedDim := 0
 	for i, elem := range rawItems {
 		itemMap, ok := elem.(map[string]any)
 		if !ok || itemMap == nil {
@@ -314,11 +333,23 @@ func validateAndNormalizeEmbeddingsResponse(raw []byte, canonicalModelID string,
 		if !hasEmb || embVal == nil {
 			return nil, 0, errUpstreamMalformedJSON
 		}
+		var itemDim int
 		if encodingFormat == "base64" {
 			strVal, isStr := embVal.(string)
-			if !isStr || strings.TrimSpace(strVal) == "" {
+			if !isStr || strVal == "" || strings.TrimSpace(strVal) != strVal {
 				return nil, 0, errUpstreamMalformedJSON
 			}
+			decoded, decErr := base64.StdEncoding.DecodeString(strVal)
+			if decErr != nil || len(decoded) == 0 || len(decoded)%4 != 0 {
+				return nil, 0, errUpstreamMalformedJSON
+			}
+			for off := 0; off < len(decoded); off += 4 {
+				f := math.Float32frombits(binary.LittleEndian.Uint32(decoded[off : off+4]))
+				if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+					return nil, 0, errUpstreamMalformedJSON
+				}
+			}
+			itemDim = len(decoded) / 4
 		} else {
 			vec, isVec := embVal.([]any)
 			if !isVec || len(vec) == 0 {
@@ -330,15 +361,25 @@ func validateAndNormalizeEmbeddingsResponse(raw []byte, canonicalModelID string,
 					return nil, 0, errUpstreamMalformedJSON
 				}
 			}
+			itemDim = len(vec)
+		}
+		if expectedDim == 0 {
+			expectedDim = itemDim
+		} else if itemDim != expectedDim {
+			return nil, 0, errUpstreamMalformedJSON
 		}
 		idx := i
 		if rawIdx, hasIdx := itemMap["index"]; hasIdx {
 			fIdx, isNum := rawIdx.(float64)
-			if !isNum || fIdx < 0 || math.Trunc(fIdx) != fIdx {
+			if !isNum || math.IsNaN(fIdx) || math.IsInf(fIdx, 0) || fIdx < 0 || math.Trunc(fIdx) != fIdx || fIdx >= float64(expectedCount) {
 				return nil, 0, errUpstreamMalformedJSON
 			}
 			idx = int(fIdx)
 		}
+		if idx < 0 || idx >= expectedCount || seenIndices[idx] {
+			return nil, 0, errUpstreamMalformedJSON
+		}
+		seenIndices[idx] = true
 		normalizedItems[i] = map[string]any{
 			"object":    "embedding",
 			"index":     idx,
@@ -381,6 +422,116 @@ func validateAndNormalizeEmbeddingsResponse(raw []byte, canonicalModelID string,
 	return outBytes, promptTokens, nil
 }
 
+type speechPromptSupporter interface {
+	SupportsPrompt() bool
+}
+
+// countingDeadlineReader counts exact HTTP request bytes read while renewing
+// the connection's read deadline on every Read so active multipart uploads
+// finish smoothly while stalled uploads time out deterministically.
+type countingDeadlineReader struct {
+	rc       io.ReadCloser
+	respCtl  *http.ResponseController
+	timeout  time.Duration
+	read     atomic.Int64
+	timedOut atomic.Bool
+}
+
+func newCountingDeadlineReader(w http.ResponseWriter, body io.ReadCloser, timeout time.Duration) *countingDeadlineReader {
+	var rc *http.ResponseController
+	if w != nil && timeout > 0 {
+		rc = http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(timeout))
+	}
+	return &countingDeadlineReader{
+		rc:      body,
+		respCtl: rc,
+		timeout: timeout,
+	}
+}
+
+func (c *countingDeadlineReader) Read(p []byte) (int, error) {
+	if c.respCtl != nil && c.timeout > 0 {
+		_ = c.respCtl.SetReadDeadline(time.Now().Add(c.timeout))
+	}
+	n, err := c.rc.Read(p)
+	if n > 0 {
+		c.read.Add(int64(n))
+	}
+	if isReadTimeoutError(err) {
+		c.timedOut.Store(true)
+	}
+	return n, err
+}
+
+func (c *countingDeadlineReader) TimedOut() bool {
+	return c.timedOut.Load()
+}
+
+func (c *countingDeadlineReader) Close() error {
+	return c.rc.Close()
+}
+
+func (c *countingDeadlineReader) ClearDeadline() {
+	if c.respCtl != nil {
+		_ = c.respCtl.SetReadDeadline(time.Time{})
+	}
+}
+
+func (c *countingDeadlineReader) BytesRead() int64 {
+	return c.read.Load()
+}
+
+func isReadTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func gatewayErrorType(status int) string {
+	switch status {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
+		return "invalid_request_error"
+	case http.StatusTooManyRequests:
+		return "rate_limit_error"
+	case http.StatusServiceUnavailable:
+		return "service_unavailable"
+	case http.StatusGatewayTimeout, http.StatusRequestTimeout:
+		return "timeout_error"
+	default:
+		return "api_error"
+	}
+}
+
+func (s *Service) writeTTSError(
+	cw *countingResponseWriter,
+	r *http.Request,
+	started time.Time,
+	modelID string,
+	boundary string,
+	ttftMs int64,
+	reqBytes int64,
+	err error,
+) {
+	if r.Context().Err() != nil {
+		s.recordRequestMetric(started, "audio_speech", modelID, boundary, 499, ttftMs, 0, 0, reqBytes, cw.written, "cancelled")
+		return
+	}
+	var gErr *GatewayError
+	if errors.As(err, &gErr) && gErr.Status >= 400 && gErr.Status < 600 {
+		writeProtocolError(cw, protoOpenAIChat, gErr.Status, gatewayErrorType(gErr.Status), gErr.Code, gErr.Message)
+		s.recordRequestMetric(started, "audio_speech", modelID, boundary, gErr.Status, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+		return
+	}
+	writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "tts_failed", err.Error())
+	s.recordRequestMetric(started, "audio_speech", modelID, boundary, http.StatusBadGateway, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+}
+
 // handleAudioTranscriptions implements POST /v1/audio/transcriptions by
 // bridging multipart audio uploads to the Daemon's local SpeechLibrary with
 // strict 25 MiB bounds and guaranteed temporary file cleanup.
@@ -395,18 +546,32 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	r.Body = http.MaxBytesReader(cw, r.Body, maxAudioTranscriptionBodyBytes)
+	countedBody := newCountingDeadlineReader(cw, r.Body, s.clientReadTimeout)
+	defer countedBody.ClearDeadline()
+	r.Body = http.MaxBytesReader(cw, countedBody, maxAudioTranscriptionBodyBytes)
 	if err := r.ParseMultipartForm(maxAudioTranscriptionMemoryBytes); err != nil {
+		reqBytes := countedBody.BytesRead()
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			writeProtocolError(cw, protoOpenAIChat, http.StatusRequestEntityTooLarge, "invalid_request_error", "payload_too_large", "Audio upload exceeds the 25 MiB gateway limit.")
-			s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusRequestEntityTooLarge, 0, 0, 0, 0, cw.written, "failed")
+			s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusRequestEntityTooLarge, 0, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
+		if countedBody.TimedOut() || isReadTimeoutError(err) {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusRequestTimeout, "timeout_error", "request_timeout", "Timed out reading audio upload.")
+			s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusRequestTimeout, 0, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
+		if r.Context().Err() != nil {
+			s.recordRequestMetric(started, "audio_transcription", "cancelled", boundary, 499, 0, 0, 0, reqBytes, cw.written, "cancelled")
 			return
 		}
 		writeProtocolError(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "invalid_multipart", "Invalid multipart/form-data request.")
-		s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, 0, cw.written, "failed")
+		s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
+	countedBody.ClearDeadline()
+	reqBytes := countedBody.BytesRead()
 	defer func() {
 		if r.MultipartForm != nil {
 			_ = r.MultipartForm.RemoveAll()
@@ -422,44 +587,51 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 	}
 	if responseFormat != "json" && responseFormat != "text" {
 		writeProtocolError(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "invalid_response_format", "Field 'response_format' must be 'json' or 'text'.")
-		s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, 0, cw.written, "failed")
+		s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
 	if language != "" && (len(language) > 32 || !gatewaySpeechLanguageRe.MatchString(language)) {
 		writeProtocolError(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "invalid_language", "Field 'language' must be a valid BCP-47 language tag or 'auto'.")
-		s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, 0, cw.written, "failed")
+		s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
 	if len(prompt) > maxAudioTranscriptionPromptBytes {
 		writeProtocolError(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "invalid_prompt", "Field 'prompt' exceeds maximum allowed length.")
-		s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, 0, cw.written, "failed")
+		s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, reqBytes, cw.written, "failed")
 		return
+	}
+	if strings.TrimSpace(prompt) != "" {
+		supporter, ok := s.speech.(speechPromptSupporter)
+		if !ok || !supporter.SupportsPrompt() {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "unsupported_parameter", "Field 'prompt' is not supported by the local speech transcription engine.")
+			s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
 	}
 
 	file, header, fileErr := r.FormFile("file")
 	if fileErr != nil {
 		writeProtocolError(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "missing_file", "Multipart field 'file' is required.")
-		s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, 0, cw.written, "failed")
+		s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
 	audioBytes, readErr := io.ReadAll(io.LimitReader(file, maxAudioTranscriptionFileBytes+1))
 	_ = file.Close()
 	if readErr != nil {
 		writeProtocolError(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "invalid_audio", "Unable to read uploaded audio file.")
-		s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, 0, cw.written, "failed")
+		s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
 	if len(audioBytes) == 0 {
 		writeProtocolError(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "empty_audio", "Uploaded audio file must not be empty.")
-		s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, 0, cw.written, "failed")
+		s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
 	if len(audioBytes) > maxAudioTranscriptionFileBytes {
 		writeProtocolError(cw, protoOpenAIChat, http.StatusRequestEntityTooLarge, "invalid_request_error", "payload_too_large", "Uploaded audio file exceeds the 25 MiB gateway limit.")
-		s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusRequestEntityTooLarge, 0, 0, 0, int64(len(audioBytes)), cw.written, "failed")
+		s.recordRequestMetric(started, "audio_transcription", "invalid_request", boundary, http.StatusRequestEntityTooLarge, 0, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
-	reqBytes := int64(len(audioBytes))
 
 	if s.speech == nil {
 		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "service_unavailable", "speech_unavailable", "Local speech transcription engine is unavailable on this computer.")
@@ -505,7 +677,7 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		}
 		var gErr *GatewayError
 		if errors.As(transErr, &gErr) && gErr.Status >= 400 && gErr.Status < 600 {
-			writeProtocolError(cw, protoOpenAIChat, gErr.Status, "api_error", gErr.Code, gErr.Message)
+			writeProtocolError(cw, protoOpenAIChat, gErr.Status, gatewayErrorType(gErr.Status), gErr.Code, gErr.Message)
 			s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, gErr.Status, ttftMs, 0, 0, reqBytes, cw.written, "failed")
 			return
 		}
@@ -674,18 +846,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boun
 		})
 		if streamErr != nil {
 			if !headersSent {
-				if r.Context().Err() != nil {
-					s.recordRequestMetric(started, "audio_speech", model.ID, boundary, 499, 0, 0, 0, reqBytes, cw.written, "cancelled")
-					return
-				}
-				var gErr *GatewayError
-				if errors.As(streamErr, &gErr) && gErr.Status >= 400 && gErr.Status < 600 {
-					writeProtocolError(cw, protoOpenAIChat, gErr.Status, "api_error", gErr.Code, gErr.Message)
-					s.recordRequestMetric(started, "audio_speech", model.ID, boundary, gErr.Status, 0, 0, 0, reqBytes, cw.written, "failed")
-					return
-				}
-				writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "tts_failed", streamErr.Error())
-				s.recordRequestMetric(started, "audio_speech", model.ID, boundary, http.StatusBadGateway, 0, 0, 0, reqBytes, cw.written, "failed")
+				s.writeTTSError(cw, r, started, model.ID, boundary, 0, reqBytes, streamErr)
 				return
 			}
 			status := http.StatusBadGateway
@@ -722,12 +883,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boun
 		})
 		ttftMs := s.now().Sub(started).Milliseconds()
 		if streamErr != nil {
-			if r.Context().Err() != nil {
-				s.recordRequestMetric(started, "audio_speech", model.ID, boundary, 499, ttftMs, 0, 0, reqBytes, cw.written, "cancelled")
-				return
-			}
-			writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "tts_failed", streamErr.Error())
-			s.recordRequestMetric(started, "audio_speech", model.ID, boundary, http.StatusBadGateway, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+			s.writeTTSError(cw, r, started, model.ID, boundary, ttftMs, reqBytes, streamErr)
 			return
 		}
 		if buf.Len() == 0 {
@@ -761,18 +917,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boun
 	out, synthErr := s.tts.Synthesize(r.Context(), synthInput)
 	ttftMs := s.now().Sub(started).Milliseconds()
 	if synthErr != nil {
-		if r.Context().Err() != nil {
-			s.recordRequestMetric(started, "audio_speech", model.ID, boundary, 499, ttftMs, 0, 0, reqBytes, cw.written, "cancelled")
-			return
-		}
-		var gErr *GatewayError
-		if errors.As(synthErr, &gErr) && gErr.Status >= 400 && gErr.Status < 600 {
-			writeProtocolError(cw, protoOpenAIChat, gErr.Status, "api_error", gErr.Code, gErr.Message)
-			s.recordRequestMetric(started, "audio_speech", model.ID, boundary, gErr.Status, ttftMs, 0, 0, reqBytes, cw.written, "failed")
-			return
-		}
-		writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "tts_failed", synthErr.Error())
-		s.recordRequestMetric(started, "audio_speech", model.ID, boundary, http.StatusBadGateway, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+		s.writeTTSError(cw, r, started, model.ID, boundary, ttftMs, reqBytes, synthErr)
 		return
 	}
 	if len(out.Audio) == 0 {

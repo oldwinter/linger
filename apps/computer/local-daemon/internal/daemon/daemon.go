@@ -634,6 +634,8 @@ type Daemon struct {
 	meshCancel            context.CancelFunc
 	meshDone              chan struct{}
 	automationPrefEnabled bool
+	worldRadioAirGapped   bool
+	atlasVideosAirGapped  bool
 	onModeChange          func(mode string)
 }
 
@@ -956,16 +958,16 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if base := d.operationTempBase(); base != "" {
 		native.ConfigureAntigravityHookTempBase(base)
 	}
-	d.modeMu.Lock()
-	d.runCtx = ctx
-	initialMode := d.mode
-	d.modeMu.Unlock()
-
 	if d.localMedia != nil && d.stateDirectory != "" {
 		if mediaErr := d.localMedia.Start(); mediaErr != nil {
 			slog.Warn("local_media.gateway_start_failed", "error", mediaErr)
 		}
 	}
+	d.modeTransitionMu.Lock()
+	d.modeMu.Lock()
+	d.runCtx = ctx
+	initialMode := d.mode
+	d.modeMu.Unlock()
 	if initialMode != DaemonModeGatewayOnly {
 		d.startFullModeSubsystems(ctx)
 	} else {
@@ -974,16 +976,19 @@ func (d *Daemon) Run(ctx context.Context) error {
 			controller.SetComputerAutomationEnabled(false)
 		}
 	}
+	d.modeTransitionMu.Unlock()
 	if d.localAiControl != nil && d.localAiControl.AirlockActive() {
 		if _, ok := d.modelSource.(airlockAwareModelSource); ok {
 			d.reconcileAirlockGateway()
 		}
 	}
 	defer func() {
+		d.modeTransitionMu.Lock()
 		d.modeMu.Lock()
 		d.runCtx = nil
 		d.modeMu.Unlock()
 		d.stopFullModeSubsystems(context.Background())
+		d.modeTransitionMu.Unlock()
 		if d.externalGateway != nil {
 			d.externalGateway.Close()
 		}

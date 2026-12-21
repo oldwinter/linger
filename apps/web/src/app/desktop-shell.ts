@@ -713,6 +713,7 @@ export type DesktopInterfaceMode = "simple" | "expert";
 export interface DesktopInterfaceModeApi {
   report(mode: DesktopInterfaceMode | null): Promise<void>;
   onSet(callback: (mode: DesktopInterfaceMode) => void): () => void;
+  consumePending?(): Promise<DesktopInterfaceMode | null>;
 }
 
 export type DesktopOnboardingLxMilestoneId =
@@ -1207,6 +1208,23 @@ export interface GatewayModeBusyDetails {
   readonly activeModelInvokes: number;
   readonly voiceActive: boolean;
   readonly updateTransitioning: boolean;
+}
+
+/**
+ * Counts active blocking items (tasks, model invokes, voice window, update)
+ * shown in the Gateway Mode confirmation prompt. Always returns at least 1.
+ */
+export function countGatewayModeBusyItems(
+  details?: GatewayModeBusyDetails,
+): number {
+  if (!details) return 1;
+  return Math.max(
+    1,
+    details.activeOperations +
+      details.activeModelInvokes +
+      (details.voiceActive ? 1 : 0) +
+      (details.updateTransitioning ? 1 : 0),
+  );
 }
 
 export interface DesktopGatewayModeState {

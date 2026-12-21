@@ -1197,43 +1197,11 @@ func run(args []string) (resultErr error) {
 	)
 	if unifiedGateway != nil {
 		defer func() {
-			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer closeCancel()
-			unifiedGateway.Close(closeCtx)
+			unifiedGateway.GracefulClose(closeCtx)
 		}()
 	}
-	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), unifiedGatewayHandler)
-	if err != nil {
-		return err
-	}
-	defer closeControlServer()
-	if toolManager != nil {
-		unregisterNativeHost, regErr := toolManager.RegisterBrowserNativeHost()
-		if regErr != nil {
-			slog.Warn("browser.native_host_register_failed", "error", regErr)
-		} else {
-			defer unregisterNativeHost()
-		}
-	}
-	wireDesktopBridgeHandlers(desktopBridgeServer, desktop, localDaemon, func(reason string) (bool, int, int) {
-		snap := localDaemon.BeginUpdateDrainWithSnapshot(reason)
-		return snap.Draining, snap.ActiveOperations, snap.ActiveModelInvokes
-	}, controller.InterruptForUpdate)
-	wireDesktopAirgapHandlers(desktopBridgeServer, desktop, controller)
-	if desktopBridgeServer != nil {
-		if err := desktopBridgeServer.Start(ctx, localDaemon, controller.ShutdownWithReason); err != nil {
-			return err
-		}
-		defer func() { resultErr = errors.Join(resultErr, desktopBridgeServer.Close()) }()
-	} else if desktop != nil {
-		go desktop.readWithShutdown(os.Stdin, controller.ShutdownWithReason)
-		go reportDesktopStatus(ctx, desktop.encode, localDaemon, desktopStatusInterval)
-	}
-	inventory.start(ctx, localDaemon)
-	localModels.StartStartupRestore(ctx, localmodels.RestoreOptions{ModelSource: modelSource})
-	modelSource.StartStartupByokMetadataRefresh(ctx, requestRuntimeRefresh)
-	kitUpdater.Start(ctx)
-	startPeriodicRuntimeHomePrune(ctx, runtimeHomeRoot, defaultRuntimeHomePruneInterval, slog.Default())
 
 	var (
 		fullSubsystemsMu     sync.Mutex
@@ -1242,9 +1210,7 @@ func run(args []string) (resultErr error) {
 		monitorErrMu         sync.Mutex
 		lastMonitorErr       error
 	)
-	startFullSubsystems := func() {
-		fullSubsystemsMu.Lock()
-		defer fullSubsystemsMu.Unlock()
+	startFullSubsystemsLocked := func() {
 		if fullSubsystemsCancel != nil || ctx.Err() != nil {
 			return
 		}
@@ -1321,11 +1287,9 @@ func run(args []string) (resultErr error) {
 			}
 		}()
 	}
-	stopFullSubsystems := func() {
-		fullSubsystemsMu.Lock()
+	stopFullSubsystemsLocked := func() {
 		subCancel := fullSubsystemsCancel
 		fullSubsystemsCancel = nil
-		fullSubsystemsMu.Unlock()
 		if subCancel != nil {
 			subCancel()
 		}
@@ -1334,17 +1298,62 @@ func run(args []string) (resultErr error) {
 			slog.Warn("web_access.suspend_failed", "error", err)
 		}
 	}
-	onModeChange := func(mode string) {
-		if mode == daemon.DaemonModeGatewayOnly {
-			stopFullSubsystems()
+	stopFullSubsystems := func() {
+		fullSubsystemsMu.Lock()
+		defer fullSubsystemsMu.Unlock()
+		stopFullSubsystemsLocked()
+	}
+	reconcileFullSubsystems := func() {
+		fullSubsystemsMu.Lock()
+		defer fullSubsystemsMu.Unlock()
+		if ctx.Err() != nil || localDaemon.DaemonMode() == daemon.DaemonModeGatewayOnly {
+			stopFullSubsystemsLocked()
 			return
 		}
-		startFullSubsystems()
+		startFullSubsystemsLocked()
 	}
+	onModeChange := func(_ string) {
+		reconcileFullSubsystems()
+	}
+	// Install mode-change callback BEFORE exposing control.sock and
+	// desktopBridge so an early SetMode transition can never be dropped or
+	// overwritten by startup subsystem reconciliation.
 	modeChangeHook.Store(&onModeChange)
-	if !parsed.gatewayOnly {
-		startFullSubsystems()
+	defer stopFullSubsystems()
+
+	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), unifiedGatewayHandler)
+	if err != nil {
+		return err
 	}
+	defer closeControlServer()
+	if toolManager != nil {
+		unregisterNativeHost, regErr := toolManager.RegisterBrowserNativeHost()
+		if regErr != nil {
+			slog.Warn("browser.native_host_register_failed", "error", regErr)
+		} else {
+			defer unregisterNativeHost()
+		}
+	}
+	wireDesktopBridgeHandlers(desktopBridgeServer, desktop, localDaemon, func(reason string) (bool, int, int) {
+		snap := localDaemon.BeginUpdateDrainWithSnapshot(reason)
+		return snap.Draining, snap.ActiveOperations, snap.ActiveModelInvokes
+	}, controller.InterruptForUpdate)
+	wireDesktopAirgapHandlers(desktopBridgeServer, desktop, controller)
+	if desktopBridgeServer != nil {
+		if err := desktopBridgeServer.Start(ctx, localDaemon, controller.ShutdownWithReason); err != nil {
+			return err
+		}
+		defer func() { resultErr = errors.Join(resultErr, desktopBridgeServer.Close()) }()
+	} else if desktop != nil {
+		go desktop.readWithShutdown(os.Stdin, controller.ShutdownWithReason)
+		go reportDesktopStatus(ctx, desktop.encode, localDaemon, desktopStatusInterval)
+	}
+	inventory.start(ctx, localDaemon)
+	localModels.StartStartupRestore(ctx, localmodels.RestoreOptions{ModelSource: modelSource})
+	modelSource.StartStartupByokMetadataRefresh(ctx, requestRuntimeRefresh)
+	kitUpdater.Start(ctx)
+	startPeriodicRuntimeHomePrune(ctx, runtimeHomeRoot, defaultRuntimeHomePruneInterval, slog.Default())
+	reconcileFullSubsystems()
 	daemonErr := localDaemon.Run(ctx)
 	localDaemon.Drain()
 	localDaemon.WaitForOperations()

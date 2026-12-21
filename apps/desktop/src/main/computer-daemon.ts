@@ -253,6 +253,10 @@ export interface ComputerDaemonOptions {
     ctx: ModuleContext,
     env: Readonly<Record<string, string>>,
   ) => Promise<void>;
+  // Optional bounded drain hook called before restarting a running Daemon (for
+  // example when node-services changes port on return from Gateway Mode) so
+  // in-flight Unified Gateway local inference streams finish cleanly.
+  readonly waitForGatewayDrain?: (timeoutMs: number) => Promise<void>;
 }
 
 function parseComputerUseApps(raw: unknown): ComputerUseApp[] {
@@ -1492,6 +1496,13 @@ export class ComputerDaemonModule implements Module {
         : this.#pendingReloadShutdownReason;
       this.#pendingBinaryRotation = false;
       this.#pendingReloadShutdownReason = undefined;
+      if (
+        !this.#stopping &&
+        shutdownReason !== DAEMON_STOP_TASKS_SHUTDOWN_REASON &&
+        this.#options.waitForGatewayDrain
+      ) {
+        await this.#options.waitForGatewayDrain(10_000).catch(() => undefined);
+      }
       await this.#terminate(shutdownReason);
       launchedPid = await this.#launch({
         allowAttach: false,

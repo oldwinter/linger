@@ -50,8 +50,10 @@ function createFakeTargets() {
   let voiceActive = false;
   let updateTransitioning = false;
   let daemonModeResult: { ok: boolean; error?: string } = { ok: true };
+  let actualDaemonMode: "full" | "gateway_only" | undefined = "full";
   let stopServicesErr: Error | null = null;
   let resumeServicesErr: Error | null = null;
+  let resumeServicesReturn = true;
   let recoveryHeld = 0;
 
   const targets: GatewayModeTargets = {
@@ -60,7 +62,12 @@ function createFakeTargets() {
       modelInvokes: () => modelInvokes,
       setDaemonMode: vi.fn(async (mode) => {
         events.push(`daemon:${mode}`);
+        if (daemonModeResult.ok) actualDaemonMode = mode;
         return daemonModeResult;
+      }),
+      getDaemonMode: vi.fn(async () => {
+        events.push("daemon:readback");
+        return actualDaemonMode;
       }),
     },
     localServer: {
@@ -76,10 +83,13 @@ function createFakeTargets() {
         events.push("stop-services");
         if (stopServicesErr) throw stopServicesErr;
       }),
+      reconcileGatewayModeStrayServices: vi.fn(async () => {
+        events.push("reconcile-stray");
+      }),
       resumeLocalServicesFromGatewayMode: vi.fn(async () => {
         events.push("resume-services");
         if (resumeServicesErr) throw resumeServicesErr;
-        return true;
+        return resumeServicesReturn;
       }),
     },
     coreModules: {
@@ -129,11 +139,17 @@ function createFakeTargets() {
     setDaemonModeResult: (res: { ok: boolean; error?: string }) => {
       daemonModeResult = res;
     },
+    setActualDaemonMode: (mode: "full" | "gateway_only" | undefined) => {
+      actualDaemonMode = mode;
+    },
     setStopServicesErr: (err: Error | null) => {
       stopServicesErr = err;
     },
     setResumeServicesErr: (err: Error | null) => {
       resumeServicesErr = err;
+    },
+    setResumeServicesReturn: (value: boolean) => {
+      resumeServicesReturn = value;
     },
   };
 }
@@ -306,8 +322,12 @@ describe("GatewayModeController", () => {
       "suspend:gateway_mode",
       "win:gateway",
       "modules:suspend",
+      "reconcile-stray",
       "daemon:gateway_only",
     ]);
+    expect(fake.targets.windows?.showGatewayConsole).toHaveBeenCalledWith({
+      respectBackground: true,
+    });
   });
 
   it("serializes concurrent enter and exit calls without racing", async () => {
@@ -323,5 +343,144 @@ describe("GatewayModeController", () => {
     expect(r1.ok).toBe(true);
     expect(r2.ok).toBe(true);
     expect(ctrl.getState().phase).toBe("full");
+  });
+
+  it("re-checks busy guard AFTER baseline sampling and aborts before any destructive action", async () => {
+    const { ctx, config } = createTestContext("full");
+    const fake = createFakeTargets();
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => fake.targets,
+      resourceManager: {
+        getSnapshot: vi.fn(async () => {
+          // Simulate a new Agent task starting while baseline RSS is sampled.
+          fake.setBusy({ runningOps: 1 });
+          return {
+            summary: { totalLingerXMemoryBytes: 1_500_000_000 },
+            coreServices: [],
+          };
+        }),
+      },
+    });
+    await ctrl.start(ctx);
+
+    const res = await ctrl.enter();
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("BUSY_TASKS");
+      expect(res.busyDetails?.activeOperations).toBe(1);
+    }
+    expect(config.get().appMode).toBe("full");
+    expect(fake.events).toEqual([]);
+  });
+
+  it("fails closed on exit when resumeLocalServicesFromGatewayMode returns false", async () => {
+    const { ctx, config } = createTestContext("gateway");
+    const fake = createFakeTargets();
+    fake.setResumeServicesReturn(false);
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => fake.targets,
+    });
+    await ctrl.start(ctx);
+    fake.events.length = 0;
+
+    const res = await ctrl.exit();
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("TRANSITION_FAILED");
+    }
+    expect(config.get().appMode).toBe("gateway");
+    expect(ctrl.getState().phase).toBe("gateway");
+    expect(fake.getRecoveryHeld()).toBe(1);
+    expect(fake.events).not.toContain("daemon:full");
+    expect(fake.events).not.toContain("win:full:keep");
+  });
+
+  it("reconciles lost daemon ACK via readback on enter and exit, and reverse-compensates on true failure", async () => {
+    const { ctx, config } = createTestContext("full");
+    const fake = createFakeTargets();
+    // Simulate ACK lost on enter, but daemon actually switched to gateway_only.
+    fake.setDaemonModeResult({ ok: false, error: "ACK timeout" });
+    fake.setActualDaemonMode("gateway_only");
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => fake.targets,
+    });
+    await ctrl.start(ctx);
+
+    const enterRecovered = await ctrl.enter();
+    expect(enterRecovered.ok).toBe(true);
+    expect(config.get().appMode).toBe("gateway");
+    expect(fake.events).toContain("daemon:readback");
+
+    // Simulate ACK lost on exit AND daemon stayed in gateway_only -> must reverse-compensate services!
+    fake.events.length = 0;
+    fake.setDaemonModeResult({ ok: false, error: "ACK timeout" });
+    fake.setActualDaemonMode("gateway_only");
+    const exitFailed = await ctrl.exit();
+    expect(exitFailed.ok).toBe(false);
+    expect(config.get().appMode).toBe("gateway");
+    expect(ctrl.getState().phase).toBe("gateway");
+    expect(fake.getRecoveryHeld()).toBe(1);
+    expect(fake.events).toEqual([
+      "release-recovery",
+      "resume-services",
+      "daemon:full",
+      "daemon:readback",
+      "suspend:gateway_mode",
+      "stop-services",
+    ]);
+
+    // Simulate ACK lost on exit where daemon actually DID switch to full -> recovers cleanly!
+    fake.events.length = 0;
+    fake.setActualDaemonMode("full");
+    const exitRecovered = await ctrl.exit();
+    expect(exitRecovered.ok).toBe(true);
+    expect(config.get().appMode).toBe("full");
+    expect(ctrl.getState().phase).toBe("full");
+    expect(fake.events).toContain("daemon:readback");
+  });
+
+  it("serializes stop() behind in-flight enter() without throwing on cleared ctx and rejects new transitions", async () => {
+    const { ctx } = createTestContext("full");
+    const fake = createFakeTargets();
+    let releaseStopServices!: () => void;
+    const stopGate = new Promise<void>((resolve) => {
+      releaseStopServices = resolve;
+    });
+    let markInStopServices!: () => void;
+    const inStopServices = new Promise<void>((resolve) => {
+      markInStopServices = resolve;
+    });
+    vi.mocked(
+      fake.targets.localServer!.stopLocalServicesForGatewayMode,
+    ).mockImplementation(async () => {
+      fake.events.push("stop-services");
+      markInStopServices();
+      await stopGate;
+    });
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => fake.targets,
+    });
+    await ctrl.start(ctx);
+
+    const enterPromise = ctrl.enter();
+    await inStopServices;
+
+    // stop() arrives mid-enter: must wait for enter() to finish before clearing ctx.
+    const stopPromise = ctrl.stop();
+    const rejectedAfterStop = await ctrl.exit();
+    expect(rejectedAfterStop.ok).toBe(false);
+    if (!rejectedAfterStop.ok) {
+      expect(rejectedAfterStop.code).toBe("UNAVAILABLE");
+    }
+
+    releaseStopServices();
+    const enterRes = await enterPromise;
+    await stopPromise;
+    expect(enterRes.ok).toBe(true);
+    expect(fake.getRecoveryHeld()).toBe(0);
   });
 });

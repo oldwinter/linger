@@ -1857,6 +1857,8 @@
           models: [],
           metrics: null,
           networkEvents: [],
+          networkLoaded: false,
+          networkError: null,
           resources: null,
           settings: null,
           airgap: { enabled: false, blockedCount: 0 },
@@ -1966,18 +1968,71 @@
           if (nextTab === "models") void refreshGatewayData();
         }
 
+        function computeServiceStopStatus(snap) {
+          if (!snap || !Array.isArray(snap.coreServices)) {
+            return {
+              known: false,
+              stoppedCount: 0,
+              runningCount: 0,
+              total: FULL_MODE_SERVICES.length,
+              coreMap: new Map(),
+            };
+          }
+          const coreMap = new Map();
+          for (const svc of snap.coreServices) {
+            coreMap.set(svc.id, svc);
+          }
+          let runningCount = 0;
+          let knownEntries = 0;
+          for (const svc of FULL_MODE_SERVICES) {
+            const live = coreMap.get(svc.id);
+            if (live) {
+              knownEntries += 1;
+              if (live.running) runningCount += 1;
+            }
+          }
+          if (knownEntries === 0 && snap.coreServices.length === 0) {
+            return {
+              known: false,
+              stoppedCount: 0,
+              runningCount: 0,
+              total: FULL_MODE_SERVICES.length,
+              coreMap,
+            };
+          }
+          return {
+            known: true,
+            stoppedCount: FULL_MODE_SERVICES.length - runningCount,
+            runningCount,
+            total: FULL_MODE_SERVICES.length,
+            coreMap,
+          };
+        }
+
         function renderTopBar() {
           const gm = state.gatewayMode;
           const res = state.resources;
           const appRss = res?.summary?.totalLingerXMemoryBytes ?? 0;
           const saved = gm?.estimatedSavedBytes ?? 720 * 1024 * 1024;
-          const stoppedCount = gm?.stoppedServicesCount ?? 6;
+          const svcStatus = computeServiceStopStatus(res);
           if (appRss > 0) {
-            $("memory-capsule-text").textContent = t("memoryCapsule", {
-              used: formatBytes(appRss),
-              saved: formatBytes(saved),
-              count: stoppedCount,
-            });
+            if (!svcStatus.known) {
+              $("memory-capsule-text").textContent = t("memoryCapsuleUnknown", {
+                used: formatBytes(appRss),
+              });
+            } else if (svcStatus.runningCount > 0) {
+              $("memory-capsule-text").textContent = t("memoryCapsulePartial", {
+                used: formatBytes(appRss),
+                stopped: svcStatus.stoppedCount,
+                total: svcStatus.total,
+              });
+            } else {
+              $("memory-capsule-text").textContent = t("memoryCapsule", {
+                used: formatBytes(appRss),
+                saved: formatBytes(saved),
+                count: svcStatus.stoppedCount,
+              });
+            }
           }
           const airgapBtn = $("btn-airgap-top");
           airgapBtn.classList.toggle(
@@ -2431,27 +2486,82 @@
           }
         }
 
-        function renderNetworkSection() {
-          const events = state.networkEvents;
-          let cloudBytes = 0;
+        function summarizeNetworkActivity(events) {
+          let internetSentBytes = 0;
+          let proxyCount = 0;
+          let unknownCount = 0;
           for (const ev of events) {
-            if (ev.boundary === "cloud" || ev.boundary === "external") {
-              cloudBytes += (ev.sent || 0) + (ev.received || 0);
+            const b = typeof ev.boundary === "string" ? ev.boundary : "unknown";
+            const sent =
+              typeof ev.sent === "number" &&
+              Number.isFinite(ev.sent) &&
+              ev.sent > 0
+                ? ev.sent
+                : 0;
+            if (b === "internet") {
+              internetSentBytes += sent;
+            } else if (b === "proxy") {
+              proxyCount += 1;
+            } else if (b !== "local" && b !== "lan") {
+              unknownCount += 1;
             }
           }
-          const cloudBadge = $("network-cloud-badge");
-          if (cloudBytes === 0) {
-            cloudBadge.className = "chip ok";
-            cloudBadge.textContent = t("networkZeroCloudBadge");
-          } else {
-            cloudBadge.className = "chip warn";
-            cloudBadge.textContent = t("networkCloudWarning", {
-              bytes: formatBytes(cloudBytes),
-            });
-          }
+          return { internetSentBytes, proxyCount, unknownCount };
+        }
 
+        function renderNetworkSection() {
+          const cloudBadge = $("network-cloud-badge");
           const tbody = $("network-tbody");
           tbody.replaceChildren();
+
+          if (!state.networkLoaded || state.networkError) {
+            cloudBadge.className = "chip danger";
+            cloudBadge.textContent = t("networkUnavailableBadge");
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 7;
+            td.className = "empty-state";
+            td.textContent = state.networkError
+              ? t("networkLoadFailed", { error: state.networkError })
+              : t("networkUnavailableBadge");
+            tr.appendChild(td);
+            tbody.appendChild(tr);
+            return;
+          }
+
+          const events = state.networkEvents;
+          const summary = summarizeNetworkActivity(events);
+          const extraFlags = [];
+          if (summary.proxyCount > 0) {
+            extraFlags.push(
+              t("networkProxyBadge", { count: summary.proxyCount }),
+            );
+          }
+          if (summary.unknownCount > 0) {
+            extraFlags.push(
+              t("networkUnknownBadge", { count: summary.unknownCount }),
+            );
+          }
+
+          if (summary.internetSentBytes > 0) {
+            cloudBadge.className = "chip danger";
+            const baseText = t("networkCloudWarning", {
+              bytes: formatBytes(summary.internetSentBytes),
+            });
+            cloudBadge.textContent =
+              extraFlags.length > 0
+                ? `${baseText} · ${extraFlags.join(" · ")}`
+                : baseText;
+          } else if (extraFlags.length > 0) {
+            cloudBadge.className = "chip warn";
+            cloudBadge.textContent = t("networkProxyUnknownWarning", {
+              details: extraFlags.join(" · "),
+            });
+          } else {
+            cloudBadge.className = "chip ok";
+            cloudBadge.textContent = t("networkZeroCloudBadge");
+          }
+
           if (events.length === 0) {
             const tr = document.createElement("tr");
             const td = document.createElement("td");
@@ -2464,20 +2574,37 @@
           }
           for (const ev of [...events].reverse().slice(0, 100)) {
             const tr = document.createElement("tr");
+            const boundary =
+              typeof ev.boundary === "string" && ev.boundary
+                ? ev.boundary
+                : "unknown";
             const cells = [
               formatTime(ev.at),
               ev.source,
               ev.kind,
               ev.target,
-              ev.boundary,
+              boundary,
               `${formatBytes(ev.received)} / ${formatBytes(ev.sent)}`,
               ev.state,
             ];
-            for (const val of cells) {
+            cells.forEach((val, idx) => {
               const td = document.createElement("td");
-              td.textContent = String(val || "—");
+              if (idx === 4) {
+                const chip = document.createElement("span");
+                chip.className =
+                  boundary === "internet"
+                    ? "chip danger"
+                    : boundary === "proxy" ||
+                        (boundary !== "local" && boundary !== "lan")
+                      ? "chip warn"
+                      : "chip";
+                chip.textContent = boundary;
+                td.appendChild(chip);
+              } else {
+                td.textContent = String(val || "—");
+              }
               tr.appendChild(td);
-            }
+            });
             tbody.appendChild(tr);
           }
         }
@@ -2485,6 +2612,7 @@
         function renderResourcesSection() {
           const snap = state.resources;
           const gm = state.gatewayMode;
+          const svcStatus = computeServiceStopStatus(snap);
           if (snap) {
             $("res-host-ram").textContent = `${formatBytes(
               snap.host.ramUsedBytes,
@@ -2492,41 +2620,55 @@
             const load1m = Array.isArray(snap.host.loadAvg)
               ? Number(snap.host.loadAvg[0] || 0).toFixed(2)
               : "0.00";
-            $("res-host-cpu").textContent = `Load ${load1m} · ${
-              snap.host.cpuCores || 0
-            } cores · ${snap.host.memoryPressure}`;
+            $("res-host-cpu").textContent = t("resourcesHostCpu", {
+              load: load1m,
+              cores: snap.host.cpuCores || 0,
+              pressure: snap.host.memoryPressure,
+            });
             $("res-app-rss").textContent = formatBytes(
               snap.summary.totalLingerXMemoryBytes,
             );
-            $("res-proc-count").textContent =
-              `${snap.summary.totalProcessCount} processes`;
+            $("res-proc-count").textContent = t("resourcesProcessCount", {
+              count: snap.summary.totalProcessCount,
+            });
           }
           $("res-saved-mem").textContent = formatBytes(
             gm?.estimatedSavedBytes ?? 720 * 1024 * 1024,
           );
-          $("res-stopped-sub").textContent = `${
-            gm?.stoppedServicesCount ?? 6
-          } services stopped`;
-
-          const coreMap = new Map();
-          for (const svc of snap?.coreServices ?? []) {
-            coreMap.set(svc.id, svc);
+          if (!svcStatus.known) {
+            $("res-stopped-sub").textContent = t("resourcesStoppedUnknown");
+          } else if (svcStatus.runningCount > 0) {
+            $("res-stopped-sub").textContent = t("resourcesStoppedPartial", {
+              stopped: svcStatus.stoppedCount,
+              total: svcStatus.total,
+              running: svcStatus.runningCount,
+            });
+          } else {
+            $("res-stopped-sub").textContent = t("resourcesStoppedSummary", {
+              count: svcStatus.stoppedCount,
+            });
           }
+
           const grid = $("stopped-services-grid");
           grid.replaceChildren();
           for (const svc of FULL_MODE_SERVICES) {
-            const live = coreMap.get(svc.id);
-            const running = Boolean(live?.running);
+            const live = svcStatus.coreMap.get(svc.id);
             const tile = document.createElement("div");
             tile.className = "service-tile";
             const nameEl = document.createElement("span");
             nameEl.className = "service-name";
             nameEl.textContent = svc.label;
             const chip = document.createElement("span");
-            chip.className = running ? "chip warn" : "chip ok";
-            chip.textContent = running
-              ? `${t("resourcesRunningBadge")} · ${formatBytes(live?.memoryBytes ?? 0)}`
-              : t("resourcesStoppedBadge");
+            if (!svcStatus.known) {
+              chip.className = "chip";
+              chip.textContent = t("resourcesUnknownBadge");
+            } else if (live?.running) {
+              chip.className = "chip warn";
+              chip.textContent = `${t("resourcesRunningBadge")} · ${formatBytes(live?.memoryBytes ?? 0)}`;
+            } else {
+              chip.className = "chip ok";
+              chip.textContent = t("resourcesStoppedBadge");
+            }
             tile.append(nameEl, chip);
             grid.appendChild(tile);
           }
@@ -2579,8 +2721,9 @@
             String(cfg.autoStartGateway !== false),
           );
           $("select-idle-ttl").value = String(cfg.idleUnloadTtlSec ?? 0);
-          $("sidebar-version").textContent =
-            `LingerX v${cfg.appVersion || "0.0.0"} · Gateway Mode`;
+          $("sidebar-version").textContent = t("sidebarVersion", {
+            version: cfg.appVersion || "0.0.0",
+          });
           if (cfg.platform && cfg.platform !== "darwin") {
             $("app-shell").classList.add("platform-non-mac");
           }
@@ -2668,7 +2811,17 @@
         }
 
         async function refreshNetwork() {
-          state.networkEvents = [...(await api.networkActivity.getSnapshot())];
+          try {
+            const events = await api.networkActivity.getSnapshot();
+            state.networkEvents = Array.isArray(events) ? [...events] : [];
+            state.networkError = null;
+            state.networkLoaded = true;
+          } catch (err) {
+            state.networkEvents = [];
+            state.networkError =
+              err instanceof Error ? err.message : String(err);
+            state.networkLoaded = true;
+          }
           renderNetworkSection();
         }
 
@@ -2895,14 +3048,27 @@
 
         // Return to Full LingerX
         $("btn-return-full").addEventListener("click", async () => {
+          if (state.exiting) return;
           state.exiting = true;
           renderTopBar();
-          const res = await api.gatewayMode.exit();
-          if (!res.ok) {
-            state.exiting = false;
-            state.gatewayMode = res.state;
-            renderTopBar();
-            showToast(res.message, true);
+          let exitedOk = false;
+          try {
+            const res = await api.gatewayMode.exit();
+            if (res && res.ok) {
+              exitedOk = true;
+              state.gatewayMode = res.state;
+            } else {
+              if (res && res.state) state.gatewayMode = res.state;
+              showToast(res?.message || t("exitFailedFallback"), true);
+            }
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            showToast(message || t("exitFailedFallback"), true);
+          } finally {
+            if (!exitedOk) {
+              state.exiting = false;
+              renderTopBar();
+            }
           }
         });
 
@@ -2927,7 +3093,7 @@
           const res = await api.resources.exportDiagnostics();
           if (res.ok) showToast(t("settingsDiagnosticsSaved"));
           else if (res.code !== "CANCELLED")
-            showToast(res.message || "Export failed", true);
+            showToast(res.message || t("resourcesExportFailed"), true);
         });
 
         // Quick Settings handlers

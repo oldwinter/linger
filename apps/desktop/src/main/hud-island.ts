@@ -246,9 +246,11 @@ export class HudIslandModule implements Module {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#stopping = false;
-    this.#moduleSuspended = Boolean(
-      ctx.config.get().coreModules?.disabledIds?.includes("hud-island"),
-    );
+    this.#moduleSuspended =
+      ctx.config.get().appMode === "gateway" ||
+      Boolean(
+        ctx.config.get().coreModules?.disabledIds?.includes("hud-island"),
+      );
 
     const pages = this.#session();
     pages.protocol.handle("app", (request) => this.#serve(request));

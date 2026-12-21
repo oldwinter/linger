@@ -3473,4 +3473,34 @@ describe("WindowManagerModule macOS microphone permissions", () => {
 
     await host.stop("quit");
   });
+
+  it("honors background launch in Gateway Mode and retains preferredInterfaceMode until renderer consumes it", async () => {
+    const { manager, host } = setup(
+      { serverUrl: "http://127.0.0.1:3000", appMode: "gateway" },
+      { background: true },
+    );
+    await host.start();
+    try {
+      // Cold boot with --background must NOT pop open a visible window.
+      manager.showGatewayConsole({ respectBackground: true });
+      expect(manager.isGatewayConsoleActive()).toBe(true);
+      expect(manager.window()).toBeUndefined();
+
+      // Explicit exitGatewayConsole queues preferredInterfaceMode and opens main window.
+      manager.exitGatewayConsole({ preferredInterfaceMode: "simple" });
+      expect(manager.isGatewayConsoleActive()).toBe(false);
+      expect(manager.window()).toBeDefined();
+
+      // did-finish-load fires before React mounts: pending mode MUST NOT be dropped.
+      const content = manager.webContents() as unknown as {
+        emit: (event: string) => void;
+        getURL: () => string;
+      };
+      content.emit("did-finish-load");
+      expect(manager.consumePendingPreferredInterfaceMode()).toBe("simple");
+      expect(manager.consumePendingPreferredInterfaceMode()).toBeNull();
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

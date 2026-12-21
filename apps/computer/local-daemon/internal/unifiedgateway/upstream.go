@@ -1204,6 +1204,10 @@ func newCountingResponseWriter(w http.ResponseWriter, writeTimeout time.Duration
 	}
 }
 
+func (w *countingResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (w *countingResponseWriter) refreshWriteDeadline() {
 	if w.rc != nil && w.writeTimeout > 0 {
 		_ = w.rc.SetWriteDeadline(time.Now().Add(w.writeTimeout))

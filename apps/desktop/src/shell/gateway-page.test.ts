@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import vm from "node:vm";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 import { localizePage } from "../i18n/page.js";
@@ -10,6 +11,334 @@ import { gatewayMessages } from "./gateway.messages.js";
 const shellDir = import.meta.dirname;
 const gatewayHtml = readFileSync(path.join(shellDir, "gateway.html"), "utf8");
 const messagesHtml = readFileSync(path.join(shellDir, "messages.html"), "utf8");
+
+interface FakeElement {
+  id: string;
+  tagName: string;
+  className: string;
+  textContent: string;
+  value: string;
+  disabled: boolean;
+  role: string;
+  dataset: Record<string, string>;
+  style: Record<string, string>;
+  children: FakeElement[];
+  attrs: Map<string, string>;
+  listeners: Map<string, Array<(e?: unknown) => unknown>>;
+  classList: {
+    add: (...names: string[]) => void;
+    remove: (...names: string[]) => void;
+    toggle: (name: string, force?: boolean) => boolean;
+    contains: (name: string) => boolean;
+  };
+  setAttribute: (name: string, value: string) => void;
+  getAttribute: (name: string) => string | null;
+  appendChild: (child: FakeElement) => FakeElement;
+  append: (...nodes: Array<FakeElement | string>) => void;
+  replaceChildren: (...nodes: FakeElement[]) => void;
+  addEventListener: (event: string, fn: (e?: unknown) => unknown) => void;
+  dispatch: (event: string, payload?: unknown) => Promise<void>;
+}
+
+function createFakeElement(tagName: string, id = ""): FakeElement {
+  const classes = new Set<string>();
+  const attrs = new Map<string, string>();
+  const listeners = new Map<string, Array<(e?: unknown) => unknown>>();
+  const el: FakeElement = {
+    id,
+    tagName: tagName.toUpperCase(),
+    get className() {
+      return [...classes].join(" ");
+    },
+    set className(val: string) {
+      classes.clear();
+      for (const part of String(val).split(/\s+/).filter(Boolean)) {
+        classes.add(part);
+      }
+    },
+    textContent: "",
+    value: "",
+    disabled: false,
+    role: "",
+    dataset: {},
+    style: {},
+    children: [],
+    attrs,
+    listeners,
+    classList: {
+      add: (...names) => {
+        for (const n of names) classes.add(n);
+      },
+      remove: (...names) => {
+        for (const n of names) classes.delete(n);
+      },
+      toggle: (name, force) => {
+        const next = force !== undefined ? force : !classes.has(name);
+        if (next) classes.add(name);
+        else classes.delete(name);
+        return next;
+      },
+      contains: (name) => classes.has(name),
+    },
+    setAttribute(name, value) {
+      attrs.set(name, String(value));
+    },
+    getAttribute(name) {
+      return attrs.get(name) ?? null;
+    },
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    },
+    append(...nodes) {
+      for (const n of nodes) {
+        if (typeof n === "string") {
+          this.textContent += n;
+        } else {
+          this.children.push(n);
+        }
+      }
+    },
+    replaceChildren(...nodes) {
+      this.children.length = 0;
+      for (const n of nodes) this.children.push(n);
+    },
+    addEventListener(event, fn) {
+      const list = listeners.get(event) ?? [];
+      list.push(fn);
+      listeners.set(event, list);
+    },
+    async dispatch(event, payload) {
+      for (const fn of listeners.get(event) ?? []) {
+        await fn(payload);
+      }
+    },
+  };
+  return el;
+}
+
+function collectText(el: FakeElement): string {
+  return [el.textContent, ...el.children.map(collectText)]
+    .filter(Boolean)
+    .join(" ");
+}
+
+async function mountGatewayConsoleScript(options: {
+  language?: "en" | "zh-CN";
+  networkSnapshot?: () => Promise<unknown[]>;
+  resourcesSnapshot?: () => Promise<unknown>;
+  exitGateway?: () => Promise<unknown>;
+}) {
+  const lang = options.language ?? "en";
+  const localizedHtml = localizePage(
+    gatewayHtml,
+    messagesHtml,
+    gatewayMessages,
+    lang,
+  );
+  const scriptMatches = [
+    ...localizedHtml.matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/g),
+  ];
+  const byId = new Map<string, FakeElement>();
+  const getOrCreate = (id: string): FakeElement => {
+    let el = byId.get(id);
+    if (!el) {
+      el = createFakeElement("div", id);
+      byId.set(id, el);
+    }
+    return el;
+  };
+  for (const m of localizedHtml.matchAll(/\bid="([^"]+)"/g)) {
+    if (m[1]) getOrCreate(m[1]);
+  }
+  const executableScripts: string[] = [];
+  for (const match of scriptMatches) {
+    const attrs = match[1] ?? "";
+    const body = match[2] ?? "";
+    if (/type\s*=\s*["']application\/json["']/i.test(attrs)) {
+      const idMatch = attrs.match(/\bid\s*=\s*["']([^"']+)["']/i);
+      if (idMatch?.[1]) {
+        getOrCreate(idMatch[1]).textContent = body;
+      }
+      continue;
+    }
+    if (body.trim()) executableScripts.push(body);
+  }
+  const documentElement = createFakeElement("html");
+  const document = {
+    documentElement,
+    getElementById: (id: string) => getOrCreate(id),
+    querySelectorAll: () => [],
+    createElement: (tag: string) => createFakeElement(tag),
+  };
+
+  const api = {
+    gatewayMode: {
+      getState: vi.fn(async () => ({
+        appMode: "gateway",
+        phase: "gateway",
+        stoppedServicesCount: 6,
+        stoppedServices: [
+          "postgres",
+          "teamhub",
+          "node-services",
+          "web",
+          "livekit",
+          "rustxng",
+        ],
+        estimatedSavedBytes: 720 * 1024 * 1024,
+        updatedAt: "2026-12-21T00:00:00Z",
+      })),
+      exit: vi.fn(
+        options.exitGateway ??
+          (async () => ({
+            ok: true,
+            state: { appMode: "full", phase: "full" },
+          })),
+      ),
+      onState: vi.fn(() => () => {}),
+    },
+    unifiedGateway: {
+      getStatus: vi.fn(async () => ({
+        daemonReachable: true,
+        running: true,
+        enabled: true,
+        port: 23333,
+        boundPort: 23333,
+        baseUrl: "http://127.0.0.1:23333/v1",
+        endpoints: {
+          base: "http://127.0.0.1:23333/v1",
+          openaiChat: "http://127.0.0.1:23333/v1/chat/completions",
+          openaiResponses: "http://127.0.0.1:23333/v1/responses",
+          anthropicMessages: "http://127.0.0.1:23333/v1/messages",
+          openaiEmbeddings: "http://127.0.0.1:23333/v1/embeddings",
+          audioTranscriptions: "http://127.0.0.1:23333/v1/audio/transcriptions",
+          audioSpeech: "http://127.0.0.1:23333/v1/audio/speech",
+          models: "http://127.0.0.1:23333/v1/models",
+        },
+        lanEnabled: false,
+        lanEffective: false,
+        lanAddresses: [],
+        lanBaseUrls: [],
+        airgapEnabled: false,
+        airgapLanSuspended: false,
+        allowUnauthenticatedLocalhost: false,
+        authRequiredEffective: true,
+        autoLoadIdle: true,
+        idleUnloadTtlSec: 0,
+        activeRequests: 0,
+        hasApiKey: true,
+        maskedApiKey: "sk-lx-****1234",
+        modelCount: 0,
+        exposedModelCount: 0,
+        loadedModelCount: 0,
+        modelExposure: {},
+      })),
+      listModels: vi.fn(async () => []),
+      getMetrics: vi.fn(async () => ({
+        totalRequests: 0,
+        errorRequests: 0,
+        blockedRequests: 0,
+        activeRequests: 0,
+        totalPromptTokens: 0,
+        totalCompletionTokens: 0,
+        recent: [],
+      })),
+      start: vi.fn(),
+      stop: vi.fn(),
+      updateConfig: vi.fn(),
+      getSecret: vi.fn(),
+      rotateKey: vi.fn(),
+      loadModel: vi.fn(),
+      unloadModel: vi.fn(),
+    },
+    networkActivity: {
+      getSnapshot: vi.fn(options.networkSnapshot ?? (async () => [])),
+      clear: vi.fn(async () => undefined),
+    },
+    resources: {
+      getSnapshot: vi.fn(
+        options.resourcesSnapshot ??
+          (async () => ({
+            host: {
+              ramUsedBytes: 8 * 1024 ** 3,
+              ramTotalBytes: 32 * 1024 ** 3,
+              loadAvg: [1.25],
+              cpuCores: 10,
+              memoryPressure: "normal",
+            },
+            summary: {
+              totalLingerXMemoryBytes: 350 * 1024 ** 2,
+              totalProcessCount: 5,
+            },
+            coreServices: [
+              { id: "postgres", running: false, memoryBytes: 0 },
+              { id: "teamhub", running: false, memoryBytes: 0 },
+              { id: "node-services", running: false, memoryBytes: 0 },
+              { id: "web", running: false, memoryBytes: 0 },
+              { id: "livekit", running: false, memoryBytes: 0 },
+              { id: "rustxng", running: false, memoryBytes: 0 },
+            ],
+            processes: [],
+          })),
+      ),
+      exportDiagnostics: vi.fn(async () => ({ ok: true })),
+    },
+    airgap: {
+      getState: vi.fn(async () => ({ enabled: false, blockedCount: 0 })),
+      setEnabled: vi.fn(async (enabled: boolean) => ({
+        enabled,
+        blockedCount: 0,
+      })),
+      onState: vi.fn(() => () => {}),
+    },
+    settings: {
+      get: vi.fn(async () => ({
+        theme: "system",
+        language: lang,
+        autoStartGateway: true,
+        idleUnloadTtlSec: 0,
+        airgapEnabled: false,
+        airgapBlockedCount: 0,
+        appVersion: "1.0.0",
+        platform: "darwin",
+      })),
+      update: vi.fn(),
+      saveDiagnostics: vi.fn(),
+    },
+    clipboard: {
+      writeText: vi.fn(async () => true),
+    },
+  };
+
+  const sandboxWindow: Record<string, unknown> = {
+    lingerGatewayConsole: api,
+  };
+  const context = vm.createContext({
+    window: sandboxWindow,
+    document,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => undefined,
+    Map,
+    Set,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Promise,
+    Date,
+    Error,
+  });
+  for (const script of executableScripts) {
+    vm.runInContext(script, context);
+  }
+  // Allow async bootstrap() promises to settle.
+  await new Promise((r) => setTimeout(r, 20));
+  return { byId, api };
+}
 
 describe("Gateway Console shell page (app://shell/gateway.html)", () => {
   it("localizes cleanly in English and zh-CN without leaving unresolved data-t keys", () => {
@@ -80,5 +409,143 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     for (const preset of ["claude-code", "codex", "cursor", "sdk", "curl"]) {
       expect(gatewayHtml).toContain(`data-preset="${preset}"`);
     }
+  });
+
+  it("accurately classifies internet (sent only), proxy, unknown, and fetch-failure network activity states", async () => {
+    // 1. Real internet egress: sent=4096, received=1024 -> MUST show 4.0 KB (sent only), NEVER green 0 B or 5.0 KB.
+    const internetCase = await mountGatewayConsoleScript({
+      networkSnapshot: async () => [
+        {
+          id: "ev-1",
+          at: 1700000000000,
+          source: "daemon",
+          kind: "http",
+          target: "api.example.com",
+          boundary: "internet",
+          sent: 4096,
+          received: 1024,
+          state: "complete",
+        },
+      ],
+    });
+    const internetBadge = internetCase.byId.get("network-cloud-badge")!;
+    expect(internetBadge.className).toBe("chip danger");
+    expect(internetBadge.textContent).toBe("4.0 KB internet egress");
+
+    // 2. Proxy traffic -> MUST warn and flag proxy, NEVER green 0 B.
+    const proxyCase = await mountGatewayConsoleScript({
+      networkSnapshot: async () => [
+        {
+          id: "ev-2",
+          at: 1700000000000,
+          source: "daemon",
+          kind: "http",
+          target: "127.0.0.1:7890",
+          boundary: "proxy",
+          sent: 512,
+          received: 256,
+          state: "complete",
+        },
+      ],
+    });
+    const proxyBadge = proxyCase.byId.get("network-cloud-badge")!;
+    expect(proxyBadge.className).toBe("chip warn");
+    expect(proxyBadge.textContent).toContain("1 proxy");
+
+    // 3. Fetch failure -> MUST show unavailable danger badge & error row, NEVER green 0 B!
+    const failedCase = await mountGatewayConsoleScript({
+      networkSnapshot: async () => {
+        throw new Error("daemon socket offline");
+      },
+    });
+    const failedBadge = failedCase.byId.get("network-cloud-badge")!;
+    expect(failedBadge.className).toBe("chip danger");
+    expect(failedBadge.textContent).toBe("Traffic unavailable");
+    expect(collectText(failedCase.byId.get("network-tbody")!)).toContain(
+      "daemon socket offline",
+    );
+  });
+
+  it("never hardcodes 6 stopped services when resources snapshot is unavailable or services are still running", async () => {
+    // 1. Unavailable resource snapshot
+    const unavailable = await mountGatewayConsoleScript({
+      resourcesSnapshot: async () => {
+        throw new Error("snapshot unavailable");
+      },
+    });
+    expect(unavailable.byId.get("res-stopped-sub")!.textContent).toBe(
+      "Service status unavailable",
+    );
+    expect(
+      collectText(unavailable.byId.get("stopped-services-grid")!),
+    ).toContain("Status unknown");
+    expect(
+      collectText(unavailable.byId.get("stopped-services-grid")!),
+    ).not.toContain("Stopped · 0 MB");
+
+    // 2. Partial running (2 still running, 4 stopped)
+    const partial = await mountGatewayConsoleScript({
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 8 * 1024 ** 3,
+          ramTotalBytes: 32 * 1024 ** 3,
+          loadAvg: [1.0],
+          cpuCores: 8,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 500 * 1024 ** 2,
+          totalProcessCount: 7,
+        },
+        coreServices: [
+          { id: "postgres", running: true, memoryBytes: 80 * 1024 ** 2 },
+          { id: "teamhub", running: true, memoryBytes: 90 * 1024 ** 2 },
+          { id: "node-services", running: false, memoryBytes: 0 },
+          { id: "web", running: false, memoryBytes: 0 },
+          { id: "livekit", running: false, memoryBytes: 0 },
+          { id: "rustxng", running: false, memoryBytes: 0 },
+        ],
+        processes: [],
+      }),
+    });
+    expect(partial.byId.get("res-stopped-sub")!.textContent).toBe(
+      "4 / 6 services stopped (2 running)",
+    );
+  });
+
+  it("re-enables the Return to Full LingerX button and shows a danger toast when exit() throws", async () => {
+    const mounted = await mountGatewayConsoleScript({
+      exitGateway: async () => {
+        throw new Error("IPC bridge disconnected");
+      },
+    });
+    const exitBtn = mounted.byId.get("btn-return-full")!;
+    const exitLabel = mounted.byId.get("btn-return-full-label")!;
+    const toast = mounted.byId.get("toast")!;
+
+    await exitBtn.dispatch("click");
+    expect(exitBtn.disabled).toBe(false);
+    expect(exitLabel.textContent).toBe("Return to Full LingerX");
+    expect(toast.textContent).toContain("IPC bridge disconnected");
+    expect(toast.classList.contains("danger")).toBe(true);
+  });
+
+  it("renders zh-CN dynamic resource and sidebar strings with zero hardcoded English fragments", async () => {
+    const zhMounted = await mountGatewayConsoleScript({ language: "zh-CN" });
+    expect(zhMounted.byId.get("res-stopped-sub")!.textContent).toBe(
+      zhCN.gatewayConsole.resourcesStoppedSummary.replace("{count}", "6"),
+    );
+    expect(zhMounted.byId.get("res-proc-count")!.textContent).toBe(
+      zhCN.gatewayConsole.resourcesProcessCount.replace("{count}", "5"),
+    );
+    expect(zhMounted.byId.get("sidebar-version")!.textContent).toBe(
+      zhCN.gatewayConsole.sidebarVersion.replace("{version}", "1.0.0"),
+    );
+    expect(zhMounted.byId.get("res-host-cpu")!.textContent).toBe(
+      zhCN.gatewayConsole.resourcesHostCpu
+        .replace("{load}", "1.25")
+        .replace("{cores}", "10")
+        .replace("{pressure}", "normal"),
+    );
   });
 });

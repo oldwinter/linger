@@ -29,8 +29,14 @@ const { stubModule, testHost } = await import("./test-support.js");
 const SERVER = "http://localhost:3000";
 
 describe("DesktopIpcModule interface mode", () => {
-  it("forwards valid interface mode reports to the tray, rejects invalid inputs and foreign origins, and resets on stop", async () => {
+  it("forwards valid interface mode reports to the tray, consumes pending preferred mode reliably, rejects invalid inputs and foreign origins, and resets on stop", async () => {
     const setInterfaceMode = vi.fn();
+    let pendingMode: "simple" | "expert" | null = "simple";
+    const consumePendingPreferredInterfaceMode = vi.fn(() => {
+      const value = pendingMode;
+      pendingMode = null;
+      return value;
+    });
     const mainFrame = { origin: SERVER };
     const webContents = { send: vi.fn(), mainFrame };
     const host = testHost(
@@ -53,6 +59,7 @@ describe("DesktopIpcModule interface mode", () => {
         {
           ...stubModule("WindowManager"),
           webContents: () => webContents,
+          consumePendingPreferredInterfaceMode,
           show: vi.fn(),
         } as never,
         stubModule("WorkspaceGrants"),
@@ -97,6 +104,15 @@ describe("DesktopIpcModule interface mode", () => {
     expect(() => invoke("https://evil.example.com", "simple")).toThrow(
       "Not allowed",
     );
+
+    const consume = (origin: string) =>
+      handlers.get(IPC.interfaceModeConsumePending)!({
+        sender: webContents,
+        senderFrame: origin === SERVER ? mainFrame : { origin },
+      });
+    expect(consume(SERVER)).toBe("simple");
+    expect(consume(SERVER)).toBeNull();
+    expect(() => consume("https://evil.example.com")).toThrow("Not allowed");
 
     setInterfaceMode.mockClear();
     await host.stop("quit");

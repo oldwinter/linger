@@ -150,14 +150,20 @@ func (d *Daemon) startFullModeSubsystems(runCtx context.Context) {
 		return
 	}
 	d.modeMu.Lock()
+	if d.mode == DaemonModeGatewayOnly {
+		d.modeMu.Unlock()
+		return
+	}
 	if d.worldRadio == nil && d.explicitWorldRadio == nil && d.stateDirectory != "" {
 		d.worldRadio = resolveDefaultWorldRadio(d, nil, d.worldRadioAllowedOrigins)
 	}
 	wr := d.worldRadio
+	wrAirGapped := d.worldRadioAirGapped
 	if d.atlasVideos == nil && d.explicitAtlasVideos == nil && d.stateDirectory != "" {
 		d.atlasVideos = resolveDefaultAtlasVideos(d, nil, d.worldRadioAllowedOrigins)
 	}
 	av := d.atlasVideos
+	avAirGapped := d.atlasVideosAirGapped
 	needMesh := d.localAiControl != nil && d.meshDone == nil
 	var meshCtx context.Context
 	var meshDone chan struct{}
@@ -171,14 +177,24 @@ func (d *Daemon) startFullModeSubsystems(runCtx context.Context) {
 	restoreAutomation := d.automationPrefEnabled
 	d.modeMu.Unlock()
 
-	if wr != nil && d.stateDirectory != "" {
-		if err := wr.Start(); err != nil {
-			slog.Warn("world_radio.gateway_start_failed", "error", err)
+	if wr != nil {
+		if wrAirGapped {
+			wr.SetAirGapped(true)
+		}
+		if d.stateDirectory != "" {
+			if err := wr.Start(); err != nil {
+				slog.Warn("world_radio.gateway_start_failed", "error", err)
+			}
 		}
 	}
-	if av != nil && d.stateDirectory != "" {
-		if err := av.Start(); err != nil {
-			slog.Warn("atlas_videos.gateway_start_failed", "error", err)
+	if av != nil {
+		if avAirGapped {
+			av.SetAirGapped(true)
+		}
+		if d.stateDirectory != "" {
+			if err := av.Start(); err != nil {
+				slog.Warn("atlas_videos.gateway_start_failed", "error", err)
+			}
 		}
 	}
 	if needMesh {

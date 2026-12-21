@@ -40,10 +40,14 @@ export interface GatewayModeTargets {
       readonly modelInvokes?: number;
       readonly error?: string;
     }>;
+    getDaemonMode?(): Promise<"full" | "gateway_only" | undefined>;
   };
   readonly localServer?: {
     suspendRecovery(reason?: string): Promise<() => void>;
     stopLocalServicesForGatewayMode(options?: {
+      readonly timeoutMs?: number;
+    }): Promise<void>;
+    reconcileGatewayModeStrayServices?(options?: {
       readonly timeoutMs?: number;
     }): Promise<void>;
     resumeLocalServicesFromGatewayMode(): Promise<boolean>;
@@ -53,7 +57,9 @@ export interface GatewayModeTargets {
   };
   readonly windows?: {
     hasVoiceWindow(): boolean;
-    showGatewayConsole(): void;
+    showGatewayConsole(options?: {
+      readonly respectBackground?: boolean;
+    }): void;
     exitGatewayConsole(options?: {
       readonly preferredInterfaceMode?: "simple" | "expert";
     }): void;
@@ -74,6 +80,7 @@ export interface GatewayModeControllerOptions {
   readonly unifiedGateway?: {
     getStatus(): Promise<DesktopUnifiedGatewayStatus>;
     start(): Promise<DesktopUnifiedGatewayResult<DesktopUnifiedGatewayStatus>>;
+    getDaemonMode?(): Promise<"full" | "gateway_only" | undefined>;
   };
   readonly resourceManager?: {
     getSnapshot(): Promise<{
@@ -89,6 +96,7 @@ export interface GatewayModeControllerOptions {
     }>;
   };
   readonly isUpdaterBusy?: () => boolean;
+  readonly getDaemonMode?: () => Promise<"full" | "gateway_only" | undefined>;
   readonly resolveTargets?: () => GatewayModeTargets;
   readonly now?: () => string;
 }
@@ -106,6 +114,7 @@ export class GatewayModeController implements Module {
   readonly #options: GatewayModeControllerOptions;
   readonly #now: () => string;
   #ctx: ModuleContext | undefined;
+  #stopping = false;
   #transitionChain: Promise<unknown> = Promise.resolve();
   #releaseRecoveryHold: (() => void) | undefined;
   #state: DesktopGatewayModeState;
@@ -123,18 +132,33 @@ export class GatewayModeController implements Module {
     };
   }
 
-  async start(ctx: ModuleContext): Promise<void> {
+  start(ctx: ModuleContext): Promise<void> {
+    this.#stopping = false;
+    const run = this.#transitionChain.then(() => this.#startSerialized(ctx));
+    this.#transitionChain = run.catch(() => undefined);
+    return run;
+  }
+
+  async #startSerialized(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
+    if (this.#stopping) return;
     const savedAppMode = ctx.config.get().appMode ?? "full";
     if (savedAppMode === "gateway") {
       const targets = this.#resolveTargets();
       this.#releaseRecoveryHold =
         await targets.localServer?.suspendRecovery("gateway_mode");
-      targets.windows?.showGatewayConsole();
+      targets.windows?.showGatewayConsole({ respectBackground: true });
       await targets.coreModules?.setGatewayModeSuspended(true);
-      await targets.daemon
-        ?.setDaemonMode("gateway_only")
-        .catch(() => undefined);
+      await targets.localServer
+        ?.reconcileGatewayModeStrayServices?.()
+        .catch((error) => {
+          ctx.log.warn("gateway_mode.cold_boot_reconcile_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      await this.#setDaemonModeWithReadback(targets, "gateway_only").catch(
+        () => undefined,
+      );
 
       let gatewayAutoStartError: string | undefined;
       if (ctx.config.get().gatewayConsole?.autoStartGateway !== false) {
@@ -162,10 +186,15 @@ export class GatewayModeController implements Module {
     });
   }
 
-  async stop(): Promise<void> {
-    this.#releaseRecoveryHold?.();
-    this.#releaseRecoveryHold = undefined;
-    this.#ctx = undefined;
+  stop(): Promise<void> {
+    this.#stopping = true;
+    const run = this.#transitionChain.then(() => {
+      this.#releaseRecoveryHold?.();
+      this.#releaseRecoveryHold = undefined;
+      this.#ctx = undefined;
+    });
+    this.#transitionChain = run.catch(() => undefined);
+    return run;
   }
 
   getState(): DesktopGatewayModeState {
@@ -205,6 +234,14 @@ export class GatewayModeController implements Module {
   enter(
     options?: DesktopGatewayModeEnterOptions,
   ): Promise<DesktopGatewayModeResult> {
+    if (this.#stopping) {
+      return Promise.resolve({
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "Gateway Mode controller is stopping.",
+        state: this.#state,
+      });
+    }
     const run = this.#transitionChain.then(() =>
       this.#enterSerialized(options),
     );
@@ -215,15 +252,71 @@ export class GatewayModeController implements Module {
   exit(
     options?: DesktopGatewayModeExitOptions,
   ): Promise<DesktopGatewayModeResult> {
+    if (this.#stopping) {
+      return Promise.resolve({
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "Gateway Mode controller is stopping.",
+        state: this.#state,
+      });
+    }
     const run = this.#transitionChain.then(() => this.#exitSerialized(options));
     this.#transitionChain = run.catch(() => undefined);
     return run;
   }
 
+  async #readActualDaemonMode(
+    targets: GatewayModeTargets,
+  ): Promise<"full" | "gateway_only" | undefined> {
+    const reader =
+      targets.daemon?.getDaemonMode ??
+      this.#options.getDaemonMode ??
+      this.#options.unifiedGateway?.getDaemonMode;
+    if (!reader) return undefined;
+    try {
+      const mode = await reader();
+      return mode === "full" || mode === "gateway_only" ? mode : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async #setDaemonModeWithReadback(
+    targets: GatewayModeTargets,
+    desired: "full" | "gateway_only",
+  ): Promise<{
+    readonly ok: boolean;
+    readonly actualMode?: "full" | "gateway_only";
+    readonly error?: string;
+  }> {
+    if (!targets.daemon) return { ok: true, actualMode: desired };
+    const res = await targets.daemon.setDaemonMode(desired);
+    if (res.ok) return { ok: true, actualMode: desired };
+    // ACK may have been lost over the bridge even though the daemon applied the
+    // transition; read back the authoritative daemon mode before deciding
+    // whether to proceed or compensate.
+    const actualMode = await this.#readActualDaemonMode(targets);
+    if (actualMode === desired) {
+      this.#ctx?.log.warn("gateway_mode.daemon_mode_ack_recovered", {
+        desired,
+        error: res.error,
+      });
+      return { ok: true, actualMode };
+    }
+    return {
+      ok: false,
+      ...(actualMode ? { actualMode } : {}),
+      error:
+        res.error ??
+        `Failed to switch Local Computer Daemon to ${desired} mode.`,
+    };
+  }
+
   async #enterSerialized(
     options?: DesktopGatewayModeEnterOptions,
   ): Promise<DesktopGatewayModeResult> {
-    if (!this.#ctx) {
+    const ctx = this.#ctx;
+    if (!ctx || this.#stopping) {
       return {
         ok: false,
         code: "UNAVAILABLE",
@@ -250,16 +343,38 @@ export class GatewayModeController implements Module {
 
     const targets = this.#resolveTargets();
     const baseline = await this.#sampleMemoryBaseline();
-    let configCommitted = false;
+    if (this.#stopping || !this.#ctx) {
+      return {
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "Gateway Mode controller is stopping.",
+        state: this.#state,
+      };
+    }
+    // Re-check busy guard AFTER the async baseline probe window (up to 1.5s)
+    // and BEFORE any destructive window swap, module suspension, or stop call.
+    const postSampleBusy = this.checkBusy();
+    if (postSampleBusy.busy && !options?.force) {
+      return {
+        ok: false,
+        code: "BUSY_TASKS",
+        message:
+          "Active tasks, voice sessions, or updates started while preparing Gateway Mode. Confirm before switching.",
+        state: this.#state,
+        busyDetails: postSampleBusy,
+      };
+    }
+
     let windowSwitched = false;
     let modulesSuspended = false;
     let daemonSlimmed = false;
+    let daemonRollbackCheckNeeded = false;
+    let recoveryHeld = false;
+    let servicesStopped = false;
+    let configCommitted = false;
 
     try {
       this.#updateTransition("entering_gateway", "checking", baseline);
-
-      this.#ctx.config.update({ appMode: "gateway" });
-      configCommitted = true;
 
       this.#updateTransition("entering_gateway", "switching_console", baseline);
       targets.windows?.showGatewayConsole();
@@ -277,10 +392,14 @@ export class GatewayModeController implements Module {
 
       this.#updateTransition("entering_gateway", "slimming_daemon", baseline);
       if (targets.daemon) {
-        const res = await targets.daemon.setDaemonMode("gateway_only");
-        if (!res.ok) {
+        const modeRes = await this.#setDaemonModeWithReadback(
+          targets,
+          "gateway_only",
+        );
+        if (!modeRes.ok) {
+          daemonRollbackCheckNeeded = modeRes.actualMode !== "full";
           throw new Error(
-            res.error ??
+            modeRes.error ??
               "Failed to switch Local Computer Daemon to gateway_only mode.",
           );
         }
@@ -289,7 +408,7 @@ export class GatewayModeController implements Module {
 
       this.#updateTransition("entering_gateway", "starting_gateway", baseline);
       let gatewayAutoStartError: string | undefined;
-      if (this.#ctx.config.get().gatewayConsole?.autoStartGateway !== false) {
+      if (ctx.config.get().gatewayConsole?.autoStartGateway !== false) {
         gatewayAutoStartError = await this.#ensureGatewayRunning();
       }
 
@@ -298,8 +417,15 @@ export class GatewayModeController implements Module {
         this.#releaseRecoveryHold?.();
         this.#releaseRecoveryHold =
           await targets.localServer.suspendRecovery("gateway_mode");
+        recoveryHeld = true;
         await targets.localServer.stopLocalServicesForGatewayMode();
+        servicesStopped = true;
       }
+
+      // Persist appMode = "gateway" ONLY after stop-services & daemon slim-mode
+      // have both converged cleanly.
+      ctx.config.update({ appMode: "gateway" });
+      configCommitted = true;
 
       this.#setState({
         appMode: "gateway",
@@ -313,7 +439,7 @@ export class GatewayModeController implements Module {
         ...(gatewayAutoStartError ? { gatewayAutoStartError } : {}),
         updatedAt: this.#now(),
       });
-      this.#ctx.log.info("gateway_mode.entered", {
+      ctx.log.info("gateway_mode.entered", {
         stopped_services: GATEWAY_STOPPED_SERVICES.length,
         estimated_saved_bytes: baseline.savedBytes,
         ...(gatewayAutoStartError
@@ -323,20 +449,35 @@ export class GatewayModeController implements Module {
       return { ok: true, state: this.#state };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.#ctx.log.error("gateway_mode.enter_failed", { error: message });
+      ctx.log.error("gateway_mode.enter_failed", { error: message });
 
-      // Roll back safely so LingerX never strands the user in a half-stopped state.
-      this.#releaseRecoveryHold?.();
-      this.#releaseRecoveryHold = undefined;
+      // Strict reverse-order compensation for every completed step so LingerX
+      // never strands the user or diverges config.json from live runtime state.
       if (configCommitted) {
         try {
-          this.#ctx.config.update({ appMode: "full" });
+          ctx.config.update({ appMode: "full" });
         } catch {
           // Best-effort rollback.
         }
       }
-      if (daemonSlimmed) {
-        await targets.daemon?.setDaemonMode("full").catch(() => undefined);
+      if (recoveryHeld) {
+        this.#releaseRecoveryHold?.();
+        this.#releaseRecoveryHold = undefined;
+      }
+      if (servicesStopped) {
+        await targets.localServer
+          ?.resumeLocalServicesFromGatewayMode()
+          .catch(() => undefined);
+      }
+      if (daemonSlimmed || daemonRollbackCheckNeeded) {
+        const actual = daemonSlimmed
+          ? "gateway_only"
+          : await this.#readActualDaemonMode(targets);
+        if (actual !== "full") {
+          await this.#setDaemonModeWithReadback(targets, "full").catch(
+            () => undefined,
+          );
+        }
       }
       if (modulesSuspended) {
         await targets.coreModules
@@ -367,7 +508,8 @@ export class GatewayModeController implements Module {
   async #exitSerialized(
     options?: DesktopGatewayModeExitOptions,
   ): Promise<DesktopGatewayModeResult> {
-    if (!this.#ctx) {
+    const ctx = this.#ctx;
+    if (!ctx || this.#stopping) {
       return {
         ok: false,
         code: "UNAVAILABLE",
@@ -386,6 +528,12 @@ export class GatewayModeController implements Module {
     }
 
     const previousState = this.#state;
+    let recoveryReleased = false;
+    let servicesResumed = false;
+    let daemonResumed = false;
+    let daemonRollbackCheckNeeded = false;
+    let modulesRestored = false;
+    let windowRestored = false;
     let configCommitted = false;
 
     try {
@@ -397,13 +545,20 @@ export class GatewayModeController implements Module {
         updatedAt: this.#now(),
       });
 
-      this.#ctx.config.update({ appMode: "full" });
-      configCommitted = true;
-
-      this.#releaseRecoveryHold?.();
-      this.#releaseRecoveryHold = undefined;
+      if (this.#releaseRecoveryHold) {
+        this.#releaseRecoveryHold();
+        this.#releaseRecoveryHold = undefined;
+        recoveryReleased = true;
+      }
       if (targets.localServer) {
-        await targets.localServer.resumeLocalServicesFromGatewayMode();
+        const resumed =
+          await targets.localServer.resumeLocalServicesFromGatewayMode();
+        if (!resumed) {
+          throw new Error(
+            "Local backend services could not be resumed from Gateway Mode.",
+          );
+        }
+        servicesResumed = true;
       }
 
       this.#setState({
@@ -413,13 +568,15 @@ export class GatewayModeController implements Module {
         updatedAt: this.#now(),
       });
       if (targets.daemon) {
-        const res = await targets.daemon.setDaemonMode("full");
-        if (!res.ok) {
+        const modeRes = await this.#setDaemonModeWithReadback(targets, "full");
+        if (!modeRes.ok) {
+          daemonRollbackCheckNeeded = modeRes.actualMode !== "gateway_only";
           throw new Error(
-            res.error ??
+            modeRes.error ??
               "Failed to resume Local Computer Daemon into full mode.",
           );
         }
+        daemonResumed = true;
       }
 
       this.#setState({
@@ -429,6 +586,7 @@ export class GatewayModeController implements Module {
         updatedAt: this.#now(),
       });
       await targets.coreModules?.setGatewayModeSuspended(false);
+      modulesRestored = true;
 
       this.#setState({
         ...this.#state,
@@ -441,6 +599,12 @@ export class GatewayModeController implements Module {
           ? { preferredInterfaceMode: options.preferredInterfaceMode }
           : undefined,
       );
+      windowRestored = true;
+
+      // Persist appMode = "full" ONLY after services, daemon, modules, and
+      // window restoration have all succeeded.
+      ctx.config.update({ appMode: "full" });
+      configCommitted = true;
 
       this.#setState({
         appMode: "full",
@@ -450,7 +614,7 @@ export class GatewayModeController implements Module {
         estimatedSavedBytes: 0,
         updatedAt: this.#now(),
       });
-      this.#ctx.log.info("gateway_mode.exited", {
+      ctx.log.info("gateway_mode.exited", {
         ...(options?.preferredInterfaceMode
           ? { preferred_interface_mode: options.preferredInterfaceMode }
           : {}),
@@ -458,19 +622,47 @@ export class GatewayModeController implements Module {
       return { ok: true, state: this.#state };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.#ctx.log.error("gateway_mode.exit_failed", { error: message });
+      ctx.log.error("gateway_mode.exit_failed", { error: message });
+
+      // Strict reverse-order compensation back to Gateway Mode.
       if (configCommitted) {
         try {
-          this.#ctx.config.update({ appMode: "gateway" });
+          ctx.config.update({ appMode: "gateway" });
         } catch {
-          // Best-effort rollback to gateway mode.
+          // Best-effort rollback.
+        }
+      }
+      if (windowRestored) {
+        targets.windows?.showGatewayConsole();
+      }
+      if (modulesRestored) {
+        await targets.coreModules
+          ?.setGatewayModeSuspended(true)
+          .catch(() => undefined);
+      }
+      if (daemonResumed || daemonRollbackCheckNeeded) {
+        const actual = daemonResumed
+          ? "full"
+          : await this.#readActualDaemonMode(targets);
+        if (actual !== "gateway_only") {
+          await this.#setDaemonModeWithReadback(targets, "gateway_only").catch(
+            () => undefined,
+          );
         }
       }
       if (targets.localServer && !this.#releaseRecoveryHold) {
-        this.#releaseRecoveryHold = await targets.localServer
-          .suspendRecovery("gateway_mode")
+        if (servicesResumed || recoveryReleased) {
+          this.#releaseRecoveryHold = await targets.localServer
+            .suspendRecovery("gateway_mode")
+            .catch(() => undefined);
+        }
+      }
+      if (servicesResumed) {
+        await targets.localServer
+          ?.stopLocalServicesForGatewayMode()
           .catch(() => undefined);
       }
+
       this.#setState({
         ...previousState,
         appMode: "gateway",
