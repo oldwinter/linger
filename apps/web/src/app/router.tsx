@@ -1090,6 +1090,32 @@ function createSettingsRoute(): RouteObject {
     throw redirect(`/t/${tenantId}/apps`);
   }
 
+  function openDefaultTool({
+    params,
+    request,
+  }: {
+    params: { tenantId?: string };
+    request: Request;
+  }): never {
+    const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
+    throw redirect(
+      `/t/${tenantId}/settings/tools/computer-use${new URL(request.url).search}`,
+    );
+  }
+
+  function openKnowledgeVaultsTool({
+    params,
+    request,
+  }: {
+    params: { tenantId?: string };
+    request: Request;
+  }): never {
+    const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
+    throw redirect(
+      `/t/${tenantId}/settings/tools/knowledge-vaults${new URL(request.url).search}`,
+    );
+  }
+
   return {
     children: [
       { index: true, loader: openGeneral },
@@ -1132,10 +1158,17 @@ function createSettingsRoute(): RouteObject {
       { lazy: lazySettingsRoute("resources"), path: "resources" },
       { lazy: lazySettingsRoute("privacy-router"), path: "privacy-router" },
       { lazy: lazySettingsRoute("enterprise"), path: "enterprise" },
+      { lazy: lazySettingsRoute("mcp"), path: "mcp" },
       {
-        lazy: lazySettingsRoute("knowledge-vaults"),
-        path: "knowledge-vaults",
+        children: [
+          { index: true, loader: openDefaultTool },
+          { lazy: lazySettingsRoute("tools-detail"), path: ":toolId" },
+        ],
+        lazy: lazySettingsRoute("tools-layout"),
+        path: "tools",
       },
+      // Knowledge Vaults moved under Extensions -> Tools; preserve old bookmarks and vault deep links.
+      { loader: openKnowledgeVaultsTool, path: "knowledge-vaults" },
       // Retired Local AI Lab routes redirect to active Settings destinations.
       { loader: openModels, path: "local-arena" },
       { loader: openModels, path: "model-arena" },

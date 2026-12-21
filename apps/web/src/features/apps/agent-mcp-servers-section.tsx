@@ -6,6 +6,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useId, useRef, useState, type FormEvent } from "react";
+import { Link } from "react-router";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import { Button } from "@/components/ui/button";
@@ -25,6 +26,7 @@ import {
 } from "@/features/rooms/task-sidebar/right-sidebar-layout";
 
 import { agentMcpServerMessages as m } from "./agent-mcp-servers.messages";
+import { settingsToolsMessages } from "@/features/settings/tools-lingerx/settings-tools.messages";
 
 type AgentMcpServer = components["schemas"]["AgentMcpServer"];
 type AgentMcpTransport = components["schemas"]["AgentMcpTransport"];
@@ -48,9 +50,11 @@ export function agentMcpServersQueryKey(tenantId: string, agentId: string) {
 export function AgentMcpServersSection({
   tenantId,
   agentId,
+  manageAllHref,
 }: {
   tenantId: string;
   agentId: string;
+  manageAllHref?: string;
 }) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
@@ -306,23 +310,34 @@ export function AgentMcpServersSection({
     >
       <div className="flex items-center justify-between gap-2 px-3">
         <h3 className="text-xs font-medium text-app-muted">{sectionTitle}</h3>
-        <Button
-          size="compact"
-          tone={showAdd ? "ghost" : "secondary"}
-          onClick={() => {
-            setValidationError(null);
-            setShowAdd((open) => !open);
-          }}
-        >
-          {showAdd ? (
-            t(m.cancelAdd)
-          ) : (
-            <>
-              <Icon icon={PlusSignIcon} size={13} />
-              {t(m.addServer)}
-            </>
-          )}
-        </Button>
+        <div className="flex items-center gap-1.5">
+          {manageAllHref ? (
+            <Link
+              className="inline-flex h-7 items-center rounded-md px-2 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-testid="agent-mcp-manage-all-link"
+              to={manageAllHref}
+            >
+              {t(settingsToolsMessages.mcpManageAllLink)}
+            </Link>
+          ) : null}
+          <Button
+            size="compact"
+            tone={showAdd ? "ghost" : "secondary"}
+            onClick={() => {
+              setValidationError(null);
+              setShowAdd((open) => !open);
+            }}
+          >
+            {showAdd ? (
+              t(m.cancelAdd)
+            ) : (
+              <>
+                <Icon icon={PlusSignIcon} size={13} />
+                {t(m.addServer)}
+              </>
+            )}
+          </Button>
+        </div>
       </div>
 
       {mutationError ? (

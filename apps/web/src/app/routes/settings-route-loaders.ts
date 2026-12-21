@@ -26,6 +26,9 @@ export type SettingsRouteKey =
   | "enterprise"
   | "modules"
   | "knowledge-vaults"
+  | "mcp"
+  | "tools-layout"
+  | "tools-detail"
   | "labs"
   | "about";
 
@@ -168,6 +171,24 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/local-vaults/local-vaults-settings-page")
         ).LocalVaultsSettingsPage,
+      };
+    case "mcp":
+      return {
+        Component: (
+          await import("@/features/settings/tools-lingerx/settings-mcp-page")
+        ).SettingsMcpPage,
+      };
+    case "tools-layout":
+      return {
+        Component: (
+          await import("@/features/settings/tools-lingerx/settings-tools-layout")
+        ).SettingsToolsLayout,
+      };
+    case "tools-detail":
+      return {
+        Component: (
+          await import("@/features/settings/tools-lingerx/settings-tool-detail-page")
+        ).SettingsToolDetailPage,
       };
     case "labs":
       return {

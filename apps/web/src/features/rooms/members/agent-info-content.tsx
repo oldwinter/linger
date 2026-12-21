@@ -504,7 +504,11 @@ export function AgentInfoContent({
         >
           <div className={AGENT_INFO_TAB_STACK_CLASS}>
             <AgentConnectors agentActorId={actor.id} tenantId={tenantId} />
-            <AgentMcpServersSection agentId={actor.id} tenantId={tenantId} />
+            <AgentMcpServersSection
+              agentId={actor.id}
+              manageAllHref={`/t/${encodeURIComponent(tenantId)}/settings/mcp?tab=agents&agent=${encodeURIComponent(actor.id)}`}
+              tenantId={tenantId}
+            />
             <AgentExternalChannelsSection
               agentId={actor.id}
               tenantId={tenantId}

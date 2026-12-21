@@ -27,6 +27,8 @@ import { roomChatPath } from "@/features/rooms/room-routes";
 import { spokenRoomFace } from "@/features/rooms/members/room-spoken-face";
 import { airgapCapsuleMessages } from "@/features/airgap/airgap-capsule.messages";
 import { settingsMessages } from "@/features/settings/settings.messages";
+import { settingsToolsMessages } from "@/features/settings/tools-lingerx/settings-tools.messages";
+import { SETTINGS_TOOLS_REGISTRY } from "@/features/settings/tools-lingerx/tools-registry";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import type {
   TeamHubDocument,
@@ -217,6 +219,43 @@ export function buildSearchPlaces(
     },
   ];
   const extendedSettingsSections: JumpPlace[] = [
+    {
+      detail: t(jumpMessages.placeSettingsTitle),
+      id: "mcp",
+      keywords: [
+        "mcp",
+        "model context protocol",
+        "stdio",
+        "sse",
+        "shared mcp",
+        "settings \u203a mcp",
+        "\u6269\u5c55",
+        "\u8bbe\u7f6e",
+      ],
+      path: `/t/${encodedTenant}/settings/mcp`,
+      title: t(settingsToolsMessages.navMcp),
+    },
+    {
+      detail: t(jumpMessages.placeSettingsTitle),
+      id: "tools",
+      keywords: [
+        "tools",
+        "extensions",
+        "settings \u203a tools",
+        "\u5de5\u5177",
+        "\u6269\u5c55",
+        "\u8bbe\u7f6e",
+      ],
+      path: `/t/${encodedTenant}/settings/tools/computer-use`,
+      title: t(settingsToolsMessages.navTools),
+    },
+    ...SETTINGS_TOOLS_REGISTRY.map((tool) => ({
+      detail: t(jumpMessages.placeSettingsTitle),
+      id: `tools-${tool.id}`,
+      keywords: [...tool.keywords, "tools", "\u5de5\u5177", "\u8bbe\u7f6e"],
+      path: `/t/${encodedTenant}/settings/tools/${tool.id}`,
+      title: `${t(settingsToolsMessages.navTools)} \u203a ${t(tool.label)}`,
+    })),
     {
       detail: t(jumpMessages.placeSettingsTitle),
       id: "phones",

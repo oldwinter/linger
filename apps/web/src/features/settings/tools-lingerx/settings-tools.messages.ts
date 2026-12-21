@@ -1,0 +1,221 @@
+import { defineMessages } from "@/i18n/messages";
+
+export const settingsToolsMessages = defineMessages("settingsToolsMenu", {
+  // Primary sidebar flat group headers & new extension items
+  groupExtensions: "Extensions",
+  groupDevicesAndChannels: "Devices & Channels",
+  groupPreferencesAndPrivacy: "Preferences & Privacy",
+  groupSystemAndData: "System & Data",
+  navMcp: "MCP",
+  navTools: "Tools",
+
+  // Tools secondary navigation chrome
+  toolsSubnavLabel: "Tool categories",
+  toolsSubnavHeading: "Tools",
+  toolsSearchBreadcrumb: "Tools \u203a {tool}",
+  loadingToolPanel: "Loading tool settings",
+  openFullPage: "Open full page",
+  selectComputerHint:
+    "Choose a Local Computer to inspect or adjust its tool configuration.",
+  noComputersConnected:
+    "No Local Computers connected yet. Connect a computer to manage local tool capabilities.",
+  goToComputers: "Manage Computers",
+
+  // 7 real Tool categories
+  toolComputerUse: "Computer use",
+  toolComputerUseDescription:
+    "Manage macOS permissions, allowed desktop apps, Point & Chat, and live session takeover.",
+  toolBrowser: "Browser",
+  toolBrowserDescription:
+    "Connect Chrome via the LingerX extension, use isolated browsing, and manage signed-in site authorizations.",
+  toolWebSearch: "Web search",
+  toolWebSearchDescription:
+    "Configure search provider API keys, default search backend, local free fallback engines, and webpage reading.",
+  toolKnowledgeVaults: "Knowledge Vaults",
+  toolKnowledgeVaultsDescription:
+    "Mount local folders or Obsidian vaults, monitor index health, and review built-in document extraction.",
+  toolUiWidgets: "Interface widgets",
+  toolUiWidgetsDescription:
+    "Manage Live Panels, pinned cards, HUD Island, and preview interface widget capabilities.",
+  toolConnectors: "Connectors & Webhooks",
+  toolConnectorsDescription:
+    "Manage third-party OAuth integrations, Direct Google OAuth, provider keys, and inbound webhooks.",
+  toolCredentialVault: "Credential Vault",
+  toolCredentialVaultDescription:
+    "Store encrypted login credentials in your local keychain for safe tool sign-ins.",
+
+  // Extensions -> MCP page
+  mcpPageTitle: "MCP",
+  mcpPageDescription:
+    "Manage Model Context Protocol servers shared across your workspace or attached to individual Agents.",
+  mcpTabsLabel: "MCP management views",
+  mcpTabShared: "Workspace shared",
+  mcpTabByAgent: "By Agent",
+  mcpSharedSectionTitle: "Shared MCP servers",
+  mcpSharedSectionDescription:
+    "Agents with shared MCP inheritance enabled automatically receive these servers.",
+  mcpSharedEmpty: "No workspace-shared MCP servers configured yet.",
+  mcpSharedEmptyHint:
+    "Add an HTTP, SSE, or controlled Stdio MCP server here so multiple Agents can reuse it.",
+  mcpAddServer: "Add server",
+  mcpCancelAdd: "Cancel",
+  mcpCreateServer: "Add MCP server",
+  mcpCreatingServer: "Adding\u2026",
+  mcpDeleteAction: "Delete server",
+  mcpDeletingAction: "Deleting\u2026",
+  mcpDeleteConfirmTitle: "Delete shared MCP server?",
+  mcpDeleteConfirmDescription:
+    "Deleting {name} immediately revokes active proxy routes for every Agent inheriting it.",
+  mcpEnterpriseDisabledBanner:
+    "Your organization security policy currently disables external MCP servers. Contact an organization administrator to change this setting.",
+  mcpEnterpriseAllowlistBanner:
+    "Your organization restricts external MCP servers to: {patterns}",
+  mcpAgentSelectorLabel: "Select Agent",
+  mcpAgentSectionDescription:
+    "Configure per-Agent MCP servers and choose whether this Agent inherits workspace-shared servers.",
+  mcpNoAgents: "No active Agents available in this workspace.",
+  mcpManageAllLink: "All MCP",
+  mcpHeaderAuthConfigured: "Auth configured",
+  mcpLoading: "Loading MCP servers\u2026",
+  mcpLoadFailed: "Could not load shared MCP servers.",
+  mcpNameLabel: "Server name",
+  mcpNamePlaceholder: "e.g. GitHub MCP",
+  mcpNameRequired: "Enter a server name.",
+  mcpTransportLabel: "Transport",
+  mcpTransportStreamableHttp: "Streamable HTTP",
+  mcpTransportSse: "SSE",
+  mcpTransportStdio: "Stdio (local)",
+  mcpUrlLabel: "Server URL",
+  mcpUrlPlaceholder: "https://mcp.example.com/mcp",
+  mcpUrlRequired: "Enter a valid server URL.",
+  mcpBearerTokenLabel: "Bearer token (optional)",
+  mcpBearerTokenPlaceholder: "Paste token if the server requires Bearer auth",
+  mcpCommandLabel: "Executable command",
+  mcpCommandRequired: "Choose a command.",
+  mcpArgsLabel: "Arguments (optional)",
+  mcpArgsPlaceholder: "e.g. mcp-server-fetch --port 8080",
+  mcpServerCount: "{count} shared",
+
+  // Tool -> Computer Use
+  computerUseModuleTitle: "Computer automation module",
+  computerUseModuleDescription:
+    "Enable or suspend local desktop control capabilities across this workspace.",
+  computerUsePermissionsTitle: "System permissions",
+  computerUsePermissionsDescription:
+    "Screen Recording, Accessibility, and Computer Use driver permissions for this computer.",
+  computerUsePermissionsManage: "Manage macOS permissions",
+  computerUsePermissionsNonMac:
+    "macOS system permission checks apply only to Mac computers. Windows and Linux manage desktop permissions directly in the OS.",
+  computerUsePermissionsOffline:
+    "This computer is offline. Bring it online to inspect or grant system permissions.",
+  computerUsePermissionsAllSet: "All permissions granted",
+  computerUsePermissionsAttention: "{count} permissions need attention",
+  computerUsePermissionsRelaunch: "Relaunch required",
+  computerUseAppGrantsTitle: "Allowed desktop apps",
+  computerUseAppGrantsDescription:
+    "Desktop applications that Agents are persistently allowed to control on this computer.",
+  computerUseAppGrantsEmpty:
+    "No desktop apps have persistent grants on this computer yet.",
+  computerUseSessionsTitle: "Live sessions & takeover",
+  computerUsePointChatTitle: "Point & Chat",
+  computerUsePointChatWebNote:
+    "Point & Chat global screen selection is available in the LingerX Desktop app.",
+
+  // Tool -> Browser
+  browserConnectionSectionTitle: "Chrome & isolated browser",
+  browserConnectionSectionDescription:
+    "Connect your Chrome profile via the LingerX extension or browse inside an isolated profile.",
+  browserSiteAuthSectionTitle: "Signed-in website authorizations",
+  browserSiteAuthSectionDescription:
+    "Websites where Agents are allowed to read pages using your signed-in local browser.",
+  browserSiteAuthLoading: "Loading website authorizations\u2026",
+  browserSiteAuthLoadFailed: "Could not load website authorizations.",
+  browserSiteAuthEmpty: "No active website authorizations.",
+  browserSiteAuthEmptyHint:
+    "When you approve an Agent to read a signed-in page, the authorization appears here so you can inspect or revoke it anytime.",
+  browserSiteAuthScopeAlways: "Persistent",
+  browserSiteAuthScopeOnce: "Temporary (1h)",
+  browserSiteAuthForAgent: "Authorized for {agent}",
+  browserSiteAuthRevoke: "Revoke",
+  browserSiteAuthRevoking: "Revoking\u2026",
+  browserSiteAuthRevokeTitle: "Revoke access to {domain}?",
+  browserSiteAuthRevokeDescription:
+    "{agent} will no longer be able to read signed-in pages on {domain} without asking again.",
+  browserSiteAuthRevokeFailed:
+    "Could not revoke website authorization. Try again.",
+
+  // Tool -> Web Search
+  webSearchProvidersTitle: "Search provider API keys",
+  webSearchProvidersDescription:
+    "Configure keyed search providers, inspect live quota, and choose your default search engine.",
+  webSearchLocalTitle: "Local & free fallback search",
+  webSearchLocalDescription:
+    "Run local anonymous searches across selected engines when no keyed provider is available.",
+  webSearchLocalEnableLabel: "Enable local fallback search",
+  webSearchLocalEnableDescription:
+    "Search anonymously from your local computer without requiring paid API keys.",
+  webSearchLocalEnginesLabel: "Local browser engines",
+  webSearchLocalEnginesHint: "Select at least one engine (up to {max}).",
+  webSearchLocalFreeSourcesLabel: "Built-in keyless parallel sources",
+  webSearchLocalFreeSourcesHint:
+    "Optional keyless sources queried alongside local browser engines.",
+  webSearchLocalLimitLabel: "Merged result limit",
+  webSearchLocalLimitDescription:
+    "Default merged results returned per search (1 to 20).",
+  webSearchLocalSave: "Save preferences",
+  webSearchLocalSaving: "Saving\u2026",
+  webSearchLocalSaved: "Local search preferences saved.",
+  webSearchLocalSaveFailed: "Could not save local search preferences.",
+  webSearchReadingTitle: "Public webpage reading",
+  webSearchReadingDescription:
+    "Control how Agents read public webpages that cannot be fetched directly from your computer.",
+  webSearchAllowProviderOpenLabel: "Allow connected provider fallback",
+  webSearchAllowProviderOpenDescription:
+    "Applies only to public URLs that fail local direct fetch (Firecrawl, Tavily, or Exa). Private and intranet addresses are never sent.",
+  webSearchReadingSaveFailed: "Could not update webpage reading setting.",
+  webSearchEngineGoogle: "Google",
+  webSearchEngineBing: "Bing",
+  webSearchEngineBaidu: "Baidu",
+  webSearchEngineBraveWeb: "Brave Web",
+  webSearchEngineSogou: "Sogou",
+  webSearchEngineYahoo: "Yahoo",
+  webSearchEngineYandex: "Yandex",
+  webSearchFreeDuckDuckGo: "DuckDuckGo",
+  webSearchFreeYou: "You.com",
+
+  // Tool -> Knowledge Vaults
+  knowledgeDocFormatsTitle: "Built-in automatic document extraction",
+  knowledgeDocFormatsDescription:
+    "LingerX automatically extracts text from PDF text layers, Office files (.docx, .xlsx, .pptx), Markdown, HTML, email, SVG, and archive packages with no external parser keys required. Image-only scanned PDFs do not use OCR.",
+
+  // Tool -> Interface Widgets
+  uiWidgetsSummaryTitle: "Live Panels & Pinned Cards",
+  uiWidgetsSummaryDescription:
+    "Create persistent interactive widgets, pin HTML cards from chat, or tear them off into floating desktop windows.",
+  uiWidgetsCountSummary: "{count} pinned cards & live panels",
+  uiWidgetsOpenWall: "Open Live Panels",
+  uiWidgetsSwitchesTitle: "Interface widget capabilities",
+  uiWidgetsSwitchesDescription:
+    "Synchronized in real time with Core Modules and Experimental features.",
+  uiWidgetsSimpleModePreviewHint:
+    "Preview features stay off while in Simple Mode. Switch to Expert Mode to activate them.",
+  uiWidgetsBadgePreview: "Preview",
+  uiWidgetsBadgeCore: "Core module",
+
+  // Tool -> Connectors & Webhooks
+  connectorsSummaryTitle: "Connected third-party apps",
+  connectorsSummaryDescription:
+    "Manage OAuth integrations across Gmail, Calendar, GitHub, Linear, Slack, Notion, and more.",
+  connectorsConnectedCount: "{count} connected",
+  connectorsOpenCatalog: "Open Connectors catalog",
+  connectorsProviderKeyTitle: "Connector provider API key",
+  connectorsDirectGoogleTitle: "Direct Google OAuth",
+  connectorsWebhooksTitle: "Inbound Webhooks",
+  connectorsWebhooksDescription:
+    "Receive signed external webhook events and route them directly into Rooms or Agents.",
+
+  // Tool -> Credential Vault
+  credentialVaultWebNoteTitle: "Desktop-only local keychain",
+  credentialVaultWebNoteDescription:
+    "Local Credential Vault stores encrypted secrets in your OS keychain via the LingerX Desktop app. Open LingerX Desktop to add or manage vault entries.",
+});
