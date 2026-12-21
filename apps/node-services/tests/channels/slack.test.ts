@@ -10,7 +10,10 @@ import {
   isValidSlackBotToken,
   redactSlackToken,
 } from "../../src/channels/providers/slack/protocol.js";
-import type { AdapterRunContext } from "../../src/channels/adapter.js";
+import type {
+  AdapterRunContext,
+  AdapterStatusUpdate,
+} from "../../src/channels/adapter.js";
 import {
   deliverChannelEvent,
   parseOutboundEventProgress,
@@ -25,6 +28,8 @@ import {
   reconcilePendingQuestionDeliveryCommit,
   type PendingCardReplyRunner,
 } from "../../src/channels/pending-question-wal.js";
+import { handleRunnerAdapterStatus } from "../../src/channels/supervisor-drain.js";
+import { hydrateInitialRunnerStartupState } from "../../src/channels/supervisor-room-state.js";
 import type {
   ChannelsTeamHubClient,
   InternalIMChannelBinding,
@@ -2619,5 +2624,598 @@ describe("Slack outbound media Round 1 adversarial WAL and cooldown closure (PR 
         runtimeStatus: "cooldown",
       });
     }
+  });
+});
+
+describe("Slack outbound media Round 2 reconnect cooldown and deadline anchoring (PR #1968)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function requestUrl(input: RequestInfo | URL): string {
+    return typeof input === "string"
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url;
+  }
+
+  function makeDocumentEvent(
+    roomSeq = 1,
+    documentId = "doc_r2",
+  ): InternalIMChannelOutboundEvent {
+    return {
+      room_seq: roomSeq,
+      event_type: "message_created",
+      message_id: `msg_${String(roomSeq)}`,
+      author_actor_id: "another_me_1",
+      author_kind: "agent",
+      message_kind: "conversation",
+      raw_message: "",
+      documents: [
+        {
+          document_id: documentId,
+          filename: `${documentId}.pdf`,
+          media_type: "application/pdf",
+        },
+      ],
+    };
+  }
+
+  function createReconnectHarness(options: {
+    readonly fetchImpl: typeof fetch;
+    readonly onReportStatus?: (
+      report: InternalIMChannelStatusReport,
+      db: {
+        adapterState: Record<string, unknown>;
+        roomId: string;
+        roomSeq: number;
+        roomEpoch: number;
+        runtimeStatus: InternalIMChannelBinding["runtime_status"];
+        runtimeErrorCode: string | undefined;
+        cooldownUntil: string | undefined;
+      },
+    ) => StatusReportOutcome | undefined;
+  }) {
+    const db = {
+      adapterState: { dm_channel_id: "DOWNER" } as Record<string, unknown>,
+      roomId: "room_slack",
+      roomSeq: 0,
+      roomEpoch: 1,
+      runtimeStatus: "starting" as InternalIMChannelBinding["runtime_status"],
+      runtimeErrorCode: undefined as string | undefined,
+      cooldownUntil: undefined as string | undefined,
+    };
+    const reports: InternalIMChannelStatusReport[] = [];
+    const statusUpdates: AdapterStatusUpdate[] = [];
+    const sockets: SlackTestSocket[] = [];
+
+    const makeBinding = (): InternalIMChannelBinding => ({
+      id: "binding_slack",
+      tenant_id: "ten_1",
+      account_id: "acc_1",
+      human_actor_id: "human_1",
+      provider: "slack",
+      enabled: true,
+      credentials: { app_token: APP_TOKEN, bot_token: BOT_TOKEN },
+      config: { remote_user_id: "UOWNER" },
+      adapter_state: structuredClone(db.adapterState),
+      another_me_actor_id: "another_me_1",
+      another_me_room_id: db.roomId,
+      outbound_room_id: db.roomId,
+      outbound_room_seq: db.roomSeq,
+      outbound_room_epoch: db.roomEpoch,
+      runtime_status: db.runtimeStatus,
+      ...(db.runtimeErrorCode
+        ? { runtime_error_code: db.runtimeErrorCode }
+        : {}),
+      ...(db.cooldownUntil ? { cooldown_until: db.cooldownUntil } : {}),
+    });
+
+    const applyReport = (
+      report: InternalIMChannelStatusReport,
+    ): StatusReportOutcome => {
+      reports.push(structuredClone(report));
+      const override = options.onReportStatus?.(report, db);
+      if (override) return override;
+      const existingProgress = parseOutboundEventProgress(
+        db.adapterState.outbound_progress,
+      );
+      if (
+        report.expected_outbound_intent_id !== undefined &&
+        existingProgress?.inFlightIntent?.intentId !==
+          report.expected_outbound_intent_id
+      ) {
+        return { ok: false, reason: "conflict", status: 409 };
+      }
+      if (report.adapter_state_patch) {
+        for (const [k, v] of Object.entries(report.adapter_state_patch)) {
+          if (v === null) delete db.adapterState[k];
+          else db.adapterState[k] = structuredClone(v);
+        }
+      }
+      if (report.outbound_room_seq !== undefined) {
+        db.roomSeq = Math.max(db.roomSeq, report.outbound_room_seq);
+      }
+      let runtimeCleared: boolean | undefined;
+      if (report.conditional_runtime_clear) {
+        const matches =
+          db.runtimeStatus === report.expected_runtime_status &&
+          (db.runtimeErrorCode ?? "") ===
+            (report.expected_runtime_error_code ?? "") &&
+          (report.expected_cooldown_absent
+            ? db.cooldownUntil === undefined
+            : db.cooldownUntil === report.expected_cooldown_until);
+        runtimeCleared = matches;
+        if (matches) {
+          db.runtimeStatus = report.runtime_status ?? "connected";
+          if (report.clear_error_code) db.runtimeErrorCode = undefined;
+          if (report.clear_cooldown) db.cooldownUntil = undefined;
+        }
+      } else {
+        if (report.runtime_status) db.runtimeStatus = report.runtime_status;
+        if (report.clear_error_code) db.runtimeErrorCode = undefined;
+        else if (report.runtime_error_code !== undefined)
+          db.runtimeErrorCode = report.runtime_error_code;
+        if (report.clear_cooldown) db.cooldownUntil = undefined;
+        else if (report.cooldown_until !== undefined)
+          db.cooldownUntil = report.cooldown_until;
+      }
+      return {
+        ok: true,
+        ...(runtimeCleared !== undefined ? { runtimeCleared } : {}),
+        runtimeState: {
+          runtimeStatus: db.runtimeStatus,
+          ...(db.runtimeErrorCode ? { errorCode: db.runtimeErrorCode } : {}),
+          ...(db.cooldownUntil ? { cooldownUntil: db.cooldownUntil } : {}),
+        },
+      };
+    };
+
+    const teamHub: ChannelsTeamHubClient = {
+      async listEnabledBindings() {
+        return [makeBinding()];
+      },
+      async listEnabledBindingsSnapshot() {
+        return { bindings: [makeBinding()], epoch: 1 };
+      },
+      async verifyBindingActive() {
+        return "active";
+      },
+      async reportStatus(_bindingId, report) {
+        return applyReport(report).ok;
+      },
+      async reportStatusDetailed(_bindingId, report) {
+        return applyReport(report);
+      },
+      async ingestInbound() {
+        return { ok: false, status: 500, retryable: false };
+      },
+      async listOutbound() {
+        return {
+          room_id: db.roomId,
+          another_me_actor_id: "another_me_1",
+          human_actor_id: "human_1",
+          latest_room_seq: db.roomSeq,
+          has_more: false,
+          items: [],
+        };
+      },
+      async downloadDocument(_bindingId, documentId) {
+        return {
+          bytes: new Uint8Array([1, 2, 3, 4]),
+          filename: `${documentId}.pdf`,
+          mediaType: "application/pdf",
+        };
+      },
+    };
+
+    const controller = new AbortController();
+    const adapter = new SlackAdapter({
+      bindingId: "binding_slack",
+      appToken: APP_TOKEN,
+      botToken: BOT_TOKEN,
+      remoteUserId: "UOWNER",
+      initialState: { dm_channel_id: "DOWNER" },
+      logger: createJsonLogger({ service: "slack-test", write: () => {} }),
+      fetchImpl: options.fetchImpl,
+      webSocketFactory: () => {
+        const socket = new SlackTestSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      sleepImpl: async () => undefined,
+    });
+
+    const runner: OutboundRunnerState & {
+      readonly controller: AbortController;
+    } = {
+      bindingId: "binding_slack",
+      adapter,
+      controller,
+      signal: controller.signal,
+      roomId: db.roomId,
+      persistedOutboundRoomId: db.roomId,
+      outboundRoomEpoch: db.roomEpoch,
+      outboundRoomEpochConfirmed: true,
+      anotherMeActorId: "another_me_1",
+      humanActorId: "human_1",
+      outboundSeq: 0,
+      pendingCard: undefined,
+    };
+
+    const deliveryCtx: OutboundDeliveryContext = {
+      teamHub,
+      logger: createJsonLogger({ service: "slack-test", write: () => {} }),
+      setTypingBestEffort: () => undefined,
+    };
+
+    const adapterCtx: AdapterRunContext = {
+      signal: controller.signal,
+      onInbound: async () => true,
+      onStatus: async (update) => {
+        statusUpdates.push(structuredClone(update));
+        const res = await handleRunnerAdapterStatus(runner, update, {
+          teamHub,
+          isLive: (sig) => !controller.signal.aborted && !sig?.aborted,
+        });
+        return res.ok;
+      },
+    };
+
+    return {
+      adapter,
+      runner,
+      deliveryCtx,
+      adapterCtx,
+      controller,
+      teamHub,
+      db,
+      reports,
+      statusUpdates,
+      sockets,
+      makeBinding,
+    };
+  }
+
+  it("P1: Socket Mode onConnected uses conditionalRuntimeClear and preserves persisted 50s cooldown across reconnect and restart (normal and 409 readback)", async () => {
+    for (const mode of ["normal_50s", "conflict_readback_50s"] as const) {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const t0 = new Date("2026-12-22T03:00:00.000Z").getTime();
+      vi.setSystemTime(t0);
+      const expectedUntil = new Date(t0 + 50_000).toISOString();
+
+      let uploadCalls = 0;
+      let simulatedConflict = false;
+      const fetchImpl: typeof fetch = async (input) => {
+        const url = requestUrl(input);
+        if (url.endsWith("apps.connections.open")) {
+          return jsonResponse({
+            ok: true,
+            url: "wss://wss-primary.slack.com/socket",
+          });
+        }
+        if (url.endsWith("files.getUploadURLExternal")) {
+          return jsonResponse({
+            ok: true,
+            upload_url: "https://files.slack.com/upload/mock",
+            file_id: "F123",
+          });
+        }
+        if (url.includes("files.slack.com/upload")) {
+          uploadCalls += 1;
+          return new Response("rate limited", {
+            status: 429,
+            headers: {
+              "retry-after": mode === "normal_50s" ? "50" : "5",
+            },
+          });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      };
+
+      const harness = createReconnectHarness({
+        fetchImpl,
+        onReportStatus:
+          mode === "conflict_readback_50s"
+            ? (report, db) => {
+                if (!simulatedConflict && report.expected_outbound_intent_id) {
+                  simulatedConflict = true;
+                  delete db.adapterState.outbound_progress;
+                  db.runtimeStatus = "cooldown";
+                  db.runtimeErrorCode = "SLACK_RATE_LIMITED";
+                  db.cooldownUntil = expectedUntil;
+                  return { ok: false, reason: "conflict", status: 409 };
+                }
+                return undefined;
+              }
+            : undefined,
+      });
+
+      const running = harness.adapter.start(harness.adapterCtx);
+      await waitForCondition(() => harness.sockets.length === 1);
+      harness.sockets[0]!.open();
+      await waitForCondition(() => harness.statusUpdates.length >= 1);
+      expect(harness.statusUpdates[0], mode).toMatchObject({
+        runtimeStatus: "connected",
+        conditionalRuntimeClear: true,
+      });
+
+      // t0: files.upload hits 429 (50s directly, or 5s + 409 readback of 50s).
+      const event = makeDocumentEvent(1, mode);
+      expect(
+        await deliverChannelEvent(
+          harness.runner,
+          event,
+          harness.deliveryCtx,
+          "room_slack",
+        ),
+        mode,
+      ).toBe(false);
+      expect(uploadCalls, mode).toBe(1);
+      expect(harness.db.runtimeStatus, mode).toBe("cooldown");
+      expect(harness.db.runtimeErrorCode, mode).toBe("SLACK_RATE_LIMITED");
+      expect(harness.db.cooldownUntil, mode).toBe(expectedUntil);
+
+      // t0 + 1s: Socket Mode reconnect triggers onConnected; persisted cooldown must stay intact.
+      vi.setSystemTime(t0 + 1_000);
+      harness.sockets[0]!.close(1006, "network drop");
+      await waitForCondition(() => harness.sockets.length === 2);
+      harness.sockets[1]!.open();
+      await waitForCondition(() => harness.statusUpdates.length >= 2);
+      expect(harness.statusUpdates[1], mode).toMatchObject({
+        runtimeStatus: "connected",
+        errorCode: null,
+        cooldownUntil: null,
+        conditionalRuntimeClear: true,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(harness.db.runtimeStatus, mode).toBe("cooldown");
+      expect(harness.db.runtimeErrorCode, mode).toBe("SLACK_RATE_LIMITED");
+      expect(harness.db.cooldownUntil, mode).toBe(expectedUntil);
+
+      harness.controller.abort();
+      await running;
+
+      // t0 + 6s: Rebuild and hydrate a fresh SlackAdapter + runner from TeamHub state.
+      vi.setSystemTime(t0 + 6_000);
+      const rebuiltAdapter = new SlackAdapter({
+        bindingId: "binding_slack",
+        appToken: APP_TOKEN,
+        botToken: BOT_TOKEN,
+        remoteUserId: "UOWNER",
+        initialState: structuredClone(harness.db.adapterState),
+        logger: createJsonLogger({ service: "slack-test", write: () => {} }),
+        fetchImpl,
+        sleepImpl: async () => undefined,
+      });
+      const bindingSnapshot = harness.makeBinding();
+      const hydrated = hydrateInitialRunnerStartupState(
+        bindingSnapshot,
+        rebuiltAdapter,
+      );
+      const rebuiltRunner: OutboundRunnerState = {
+        bindingId: "binding_slack",
+        adapter: rebuiltAdapter,
+        roomId: hydrated.roomId ?? "room_slack",
+        persistedOutboundRoomId: bindingSnapshot.outbound_room_id,
+        outboundRoomEpoch: hydrated.initialRoomEpoch,
+        outboundRoomEpochConfirmed: hydrated.initialRoomEpoch !== undefined,
+        anotherMeActorId: "another_me_1",
+        humanActorId: "human_1",
+        outboundSeq: hydrated.outboundSeq,
+        pendingCard: hydrated.pendingCard,
+        outboundProgress: hydrated.outboundProgress,
+        activeOutboundRateLimitErrorCode:
+          hydrated.activeOutboundRateLimitErrorCode,
+        activeOutboundRateLimitCooldownUntil:
+          hydrated.activeOutboundRateLimitCooldownUntil,
+      };
+
+      expect(rebuiltAdapter.canSend(), mode).toMatchObject({
+        ok: false,
+        errorCode: "SLACK_RATE_LIMITED",
+        runtimeStatus: "cooldown",
+        cooldownSec: 44,
+        cooldownUntil: expectedUntil,
+      });
+      expect(
+        await deliverChannelEvent(
+          rebuiltRunner,
+          event,
+          harness.deliveryCtx,
+          "room_slack",
+        ),
+        mode,
+      ).toBe(false);
+      expect(uploadCalls, mode).toBe(1);
+      expect(harness.db.roomSeq, mode).toBe(0);
+    }
+  });
+
+  it("P2: anchors absolute cooldown deadline at 429 receipt without drifting across a 3.5s disarm CAS", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = new Date("2026-12-22T03:10:00.000Z").getTime();
+    const expectedUntil = new Date(t0 + 20_000).toISOString();
+
+    const makeAdapter = (fetchImpl: typeof fetch): SlackAdapter =>
+      new SlackAdapter({
+        bindingId: "binding_slack",
+        appToken: APP_TOKEN,
+        botToken: BOT_TOKEN,
+        remoteUserId: "UOWNER",
+        initialState: { dm_channel_id: "DOWNER" },
+        logger: createJsonLogger({ service: "slack-test", write: () => {} }),
+        fetchImpl,
+        sleepImpl: async () => undefined,
+      });
+
+    // Subcase A: sendMedia with Retry-After: 20 and 3.5s disarm CAS.
+    vi.setSystemTime(t0);
+    const mediaAdapter = makeAdapter(async (input) => {
+      const url = requestUrl(input);
+      if (url.endsWith("files.getUploadURLExternal")) {
+        return jsonResponse({
+          ok: true,
+          upload_url: "https://files.slack.com/upload/mock",
+          file_id: "F123",
+        });
+      }
+      return new Response("rate limited", {
+        status: 429,
+        headers: { "retry-after": "20" },
+      });
+    });
+    const mediaOutcome = await mediaAdapter.sendMedia({
+      filename: "drift.pdf",
+      bytes: new Uint8Array([1, 2]),
+      roomSeq: 1,
+      beforePhysicalSend: async () => true,
+      disarmPhysicalSend: async () => {
+        vi.setSystemTime(t0 + 3_500);
+        return "disarmed";
+      },
+    });
+    expect(mediaOutcome).toMatchObject({
+      ok: false,
+      errorCode: "SLACK_RATE_LIMITED",
+      runtimeStatus: "cooldown",
+      cooldownSec: 17,
+      cooldownUntil: expectedUntil,
+    });
+    expect(mediaAdapter.canSend()).toMatchObject({
+      ok: false,
+      errorCode: "SLACK_RATE_LIMITED",
+      runtimeStatus: "cooldown",
+      cooldownSec: 17,
+      cooldownUntil: expectedUntil,
+    });
+
+    // Subcase B: sendText with Retry-After: 20 and 3.5s disarm CAS.
+    vi.setSystemTime(t0);
+    const textAdapter = makeAdapter(async () =>
+      jsonResponse({ ok: false, error: "ratelimited" }, 429, {
+        "retry-after": "20",
+      }),
+    );
+    const textOutcome = await textAdapter.sendText({
+      text: "hello",
+      roomSeq: 1,
+      beforePhysicalSend: async () => true,
+      disarmPhysicalSend: async () => {
+        vi.setSystemTime(t0 + 3_500);
+        return "disarmed";
+      },
+    });
+    expect(textOutcome).toMatchObject({
+      ok: false,
+      errorCode: "SLACK_RATE_LIMITED",
+      runtimeStatus: "cooldown",
+      cooldownSec: 17,
+      cooldownUntil: expectedUntil,
+    });
+    expect(textAdapter.canSend()).toMatchObject({
+      ok: false,
+      errorCode: "SLACK_RATE_LIMITED",
+      runtimeStatus: "cooldown",
+      cooldownSec: 17,
+      cooldownUntil: expectedUntil,
+    });
+
+    // Subcase C: sendMediaWithRetry on CAS conflict after 3.5s disarm CAS.
+    vi.setSystemTime(t0);
+    const conflictAdapter = makeAdapter(async (input) => {
+      const url = requestUrl(input);
+      if (url.endsWith("files.getUploadURLExternal")) {
+        return jsonResponse({
+          ok: true,
+          upload_url: "https://files.slack.com/upload/mock",
+          file_id: "F123",
+        });
+      }
+      return new Response("rate limited", {
+        status: 429,
+        headers: { "retry-after": "20" },
+      });
+    });
+    const conflictRunner: OutboundRunnerState = {
+      bindingId: "binding_slack",
+      adapter: conflictAdapter,
+      roomId: "room_slack",
+      anotherMeActorId: "another_me_1",
+      humanActorId: "human_1",
+      outboundSeq: 0,
+      pendingCard: undefined,
+    };
+    const conflictOutcome = await sendMediaWithRetry(
+      conflictRunner,
+      {
+        filename: "drift-conflict.pdf",
+        bytes: new Uint8Array([1, 2]),
+        roomSeq: 1,
+      },
+      undefined,
+      async () => true,
+      async () => {
+        vi.setSystemTime(t0 + 3_500);
+        return "conflict";
+      },
+    );
+    expect(conflictOutcome).toMatchObject({
+      ok: false,
+      intentCasConflict: true,
+      retryable: false,
+      confirmedNotSent: false,
+      cooldownSec: 17,
+      cooldownUntil: expectedUntil,
+    });
+    expect(conflictAdapter.canSend()).toMatchObject({
+      ok: false,
+      errorCode: "SLACK_RATE_LIMITED",
+      runtimeStatus: "cooldown",
+      cooldownSec: 17,
+      cooldownUntil: expectedUntil,
+    });
+
+    // Subcase D: full deliverChannelEvent persists exact anchored deadline t0 + 20s after 3.5s disarm CAS.
+    vi.setSystemTime(t0);
+    const deliveryHarness = createReconnectHarness({
+      fetchImpl: async (input) => {
+        const url = requestUrl(input);
+        if (url.endsWith("files.getUploadURLExternal")) {
+          return jsonResponse({
+            ok: true,
+            upload_url: "https://files.slack.com/upload/mock",
+            file_id: "F123",
+          });
+        }
+        return new Response("rate limited", {
+          status: 429,
+          headers: { "retry-after": "20" },
+        });
+      },
+      onReportStatus: (report) => {
+        if (report.expected_outbound_intent_id) {
+          vi.setSystemTime(t0 + 3_500);
+        }
+        return undefined;
+      },
+    });
+    expect(
+      await deliverChannelEvent(
+        deliveryHarness.runner,
+        makeDocumentEvent(1, "drift_delivery"),
+        deliveryHarness.deliveryCtx,
+        "room_slack",
+      ),
+    ).toBe(false);
+    expect(deliveryHarness.db.cooldownUntil).toBe(expectedUntil);
+    expect(deliveryHarness.adapter.canSend()).toMatchObject({
+      ok: false,
+      errorCode: "SLACK_RATE_LIMITED",
+      runtimeStatus: "cooldown",
+      cooldownSec: 17,
+      cooldownUntil: expectedUntil,
+    });
   });
 });
