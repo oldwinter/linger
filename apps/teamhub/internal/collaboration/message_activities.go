@@ -1504,10 +1504,10 @@ func messageActivityInstructionsModel(
 	return out
 }
 
-// sanitizeRedactedFieldPath scrubs incoming JSON Pointer paths segment by
-// segment so mixed-version legacy Daemons cannot leak dynamic secret keys
 var dynamicSecretSegmentPattern = regexp.MustCompile(`(?i)(?:th_(?:svc|agent|run|sess|usr|api|pat)|thk|lng|lmc|mcp_ctx|cli_ctx)_[A-Za-z0-9_-]{1,}|(?:sk-[A-Za-z0-9_-]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|AIza[0-9A-Za-z_-]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16})|\beyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\b|\b(?:Bearer|Basic)\s+\S+|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
 
+// sanitizeRedactedFieldPath scrubs incoming JSON Pointer paths segment by
+// segment so mixed-version legacy Daemons cannot leak dynamic secret keys
 // through redacted_fields[].path (P0-1).
 func sanitizeRedactedFieldPath(rawPath string) string {
 	if rawPath == "" {
@@ -1526,14 +1526,10 @@ func sanitizeRedactedFieldPath(rawPath string) string {
 	var out strings.Builder
 	for _, seg := range segments {
 		unescaped := strings.ReplaceAll(strings.ReplaceAll(seg, "~1", "/"), "~0", "~")
-		sanitized := unescaped
-		if dynamicSecretSegmentPattern.MatchString(unescaped) {
-			sanitized = "[REDACTED]"
-		} else {
+		sanitized := "[REDACTED]"
+		if !dynamicSecretSegmentPattern.MatchString(unescaped) {
 			redacted := redactPlainInstructionText(unescaped)
-			if redacted != unescaped && (strings.Contains(redacted, "[REDACTED]") || strings.Contains(redacted, "[REDACTED_PRIVATE_KEY]")) {
-				sanitized = "[REDACTED]"
-			} else {
+			if redacted == unescaped || (!strings.Contains(redacted, "[REDACTED]") && !strings.Contains(redacted, "[REDACTED_PRIVATE_KEY]")) {
 				sanitized = redacted
 			}
 		}

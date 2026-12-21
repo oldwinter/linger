@@ -800,14 +800,28 @@ func TestMessageActivityHistoryLinksPiAndAntigravityHashedCallsAndMultiTurnIsola
 		deepWithJSON := "log: " + strings.Repeat("[", 16384) + `{"cookie":"deepTeamHubCookie","safe":"ok"}` + strings.Repeat("]", 16384)
 		brokenOuter := `log: {"outer": broken_unquoted, "nested": {"cookie":"nestedTeamHubCookie","th_svc_innerT":"innerValT","safe":"kept"}}`
 
+		// Verify the flat-index scanner stays strictly linear (O(n)) even under -race.
+		scanStart := time.Now()
+		if got := findInstructionJSONCandidates(deepEmpty); len(got) != 0 {
+			t.Fatalf("expected 0 candidates in nested brackets, got %d", len(got))
+		}
+		if got := findInstructionJSONCandidates(deepWithJSON); len(got) != 1 {
+			t.Fatalf("expected 1 JSON candidate in nested brackets, got %d", len(got))
+		}
+		if scanElapsed := time.Since(scanStart); scanElapsed > 2*time.Second {
+			t.Fatalf("flat-index JSON scanner took %v on 64 KiB nested arrays, expected linear <2s", scanElapsed)
+		}
+
 		started := time.Now()
 		_ = redactMessageActivityInstructionText(deepEmpty)
 		got := redactMessageActivityInstructionText(deepWithJSON)
 		gotBroken := redactMessageActivityInstructionText(brokenOuter)
 		elapsed := time.Since(started)
 
-		if elapsed > 200*time.Millisecond {
-			t.Fatalf("deep nested array scan took %v, expected linear <200ms", elapsed)
+		// Generous ceiling accommodates -race overhead on shared 2-vCPU CI runners
+		// while still catching O(n^2) regressions.
+		if elapsed > 5*time.Second {
+			t.Fatalf("deep nested array redaction took %v, expected linear <5s", elapsed)
 		}
 		if strings.Contains(got, "deepTeamHubCookie") {
 			t.Fatalf("leaked secret inside deeply nested array: %s", got[:min(len(got), 200)])

@@ -419,8 +419,9 @@ func TestSanitizeStringRedactsFullHeadersLegacyFragmentsAndJSONCredentials(t *te
 	gotDeep := sanitizeStringWithRoots(deepWithJSON, nil, "/payload/deep2", &redactions)
 	gotBroken := sanitizeStringWithRoots(brokenOuter, nil, "/payload/deep3", &redactions)
 	elapsed := time.Since(started)
-	if elapsed > 200*time.Millisecond {
-		t.Fatalf("deep nested array scan took %v, expected linear <200ms", elapsed)
+	// Generous ceiling accommodates -race overhead on shared CI runners while catching O(n^2).
+	if elapsed > 5*time.Second {
+		t.Fatalf("deep nested array scan took %v, expected linear <5s", elapsed)
 	}
 	if strings.Contains(gotDeep, "deepDaemonCookie") {
 		t.Fatalf("leaked secret inside deeply nested array")

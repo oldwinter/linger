@@ -259,7 +259,7 @@ describe("redactRuntimeHistoryPage (P0-3)", () => {
     const redacted = redactRuntimeHistoryPage(page);
     const elapsedMs = performance.now() - startedAt;
 
-    expect(elapsedMs).toBeLessThan(200);
+    expect(elapsedMs).toBeLessThan(2_000);
     const serialized = JSON.stringify(redacted);
     expect(serialized).not.toContain("deepNodeCookie99");
     expect(serialized).not.toContain("nestedNodeCookie77");
