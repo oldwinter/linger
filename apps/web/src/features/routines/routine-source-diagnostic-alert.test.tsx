@@ -263,10 +263,12 @@ describe("Global Automations source disconnect diagnostics (#1986)", () => {
       "global-routine-missing-source-toggle-rt-auth-401",
     );
     expect(authToggle).toHaveAttribute("aria-expanded", "false");
+    expect(authToggle).not.toHaveAttribute("data-voice-close");
     expect(authToggle.textContent).toContain(zhDiag.showDetails);
 
     fireEvent.click(authToggle);
     expect(authToggle).toHaveAttribute("aria-expanded", "true");
+    expect(authToggle).toHaveAttribute("data-voice-close", "true");
     expect(authToggle.textContent).toContain(zhDiag.hideDetails);
 
     const authDetail = screen.getByTestId(

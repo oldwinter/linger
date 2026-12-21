@@ -147,6 +147,7 @@ export function RoutineSourceDiagnosticAlert({
                   aria-expanded={detailsOpen}
                   className="inline-flex items-center gap-1 rounded px-1 py-0.5 -ml-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
                   data-testid={`global-routine-missing-source-toggle-${routine.id}`}
+                  data-voice-close={detailsOpen || undefined}
                   onClick={() => setDetailsOpen((current) => !current)}
                   type="button"
                 >
