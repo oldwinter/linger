@@ -2357,6 +2357,73 @@ func TestLocalComputerHardwareAccelReconciliationAndNoFake200(t *testing.T) {
 	if driftView.VoiceUseGpuSynced == nil || *driftView.VoiceUseGpuSynced || driftView.SyncState == nil || *driftView.SyncState != httpapi.LocalHardwareAccelSyncPartial {
 		t.Fatalf("expected GET to report drift as partial sync, got %+v", driftView)
 	}
+
+	// 6. Voice read+write double failure must NEVER be whitewashed to synced on subsequent GET.
+	readHardwareAccelVoiceUseGPU = func(_ context.Context, _ *App, _, _ string) (bool, bool) {
+		return true, false
+	}
+	cVoiceReadFail, recVoiceReadFail := localAiTestContext(http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_on/local-models/hardware-accel", nil, onParams)
+	application.getLocalComputerHardwareAccel(cVoiceReadFail)
+	if recVoiceReadFail.Code != http.StatusOK {
+		t.Fatalf("voice read fail GET status=%d want 200 body=%s", recVoiceReadFail.Code, recVoiceReadFail.Body.String())
+	}
+	var readFailView httpapi.LocalHardwareAccelView
+	if err := json.Unmarshal(recVoiceReadFail.Body.Bytes(), &readFailView); err != nil {
+		t.Fatalf("decode readFailView: %v", err)
+	}
+	if readFailView.VoiceUseGpuSynced == nil || *readFailView.VoiceUseGpuSynced || readFailView.SyncState == nil || *readFailView.SyncState != httpapi.LocalHardwareAccelSyncPartial {
+		t.Fatalf("expected GET with unreadable VoiceSettings to stay partial (never synced), got %+v", readFailView)
+	}
+
+	// 7. Reconnect auto-reconciliation: offline PUT queues pending_reconnect -> computer comes online -> GET auto-applies hardware_accel_set to daemon and transitions to synced.
+	mu.Lock()
+	daemonEnabled = true
+	voiceEnabled = true
+	voiceWriteOK = true
+	daemonStatus = http.StatusOK
+	mu.Unlock()
+	readHardwareAccelVoiceUseGPU = func(_ context.Context, _ *App, _, _ string) (bool, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return voiceEnabled, true
+	}
+
+	// Step 7a: comp_off is offline; PUT enabled=false persists voice and records pending sync.
+	cQueue, recQueue := localAiTestContext(http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_off/local-models/hardware-accel", map[string]any{"enabled": false}, offParams)
+	application.setLocalComputerHardwareAccel(cQueue)
+	if recQueue.Code != http.StatusOK {
+		t.Fatalf("offline queue PUT status=%d body=%s", recQueue.Code, recQueue.Body.String())
+	}
+
+	// Step 7b: comp_off comes back online; GET automatically reconciles hardware_accel_set(false) on daemon.
+	reconnectedAt := time.Now().UTC()
+	stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+		"comp_off": {
+			ComputerID: "comp_off",
+			Status:     "online",
+			LastSeenAt: &reconnectedAt,
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+	}, "account_alice")
+
+	cReconcile, recReconcile := localAiTestContext(http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_off/local-models/hardware-accel", nil, offParams)
+	application.getLocalComputerHardwareAccel(cReconcile)
+	if recReconcile.Code != http.StatusOK {
+		t.Fatalf("reconnect GET status=%d body=%s", recReconcile.Code, recReconcile.Body.String())
+	}
+	var reconciledView httpapi.LocalHardwareAccelView
+	if err := json.Unmarshal(recReconcile.Body.Bytes(), &reconciledView); err != nil {
+		t.Fatalf("decode reconciledView: %v", err)
+	}
+	if reconciledView.Enabled || reconciledView.DaemonSynced == nil || !*reconciledView.DaemonSynced || reconciledView.VoiceUseGpuSynced == nil || !*reconciledView.VoiceUseGpuSynced || reconciledView.SyncState == nil || *reconciledView.SyncState != httpapi.LocalHardwareAccelSyncSynced {
+		t.Fatalf("expected reconnect GET to auto-reconcile enabled=false & synced, got %+v", reconciledView)
+	}
+	mu.Lock()
+	reconciledDaemon := daemonEnabled
+	mu.Unlock()
+	if reconciledDaemon {
+		t.Fatal("expected daemon hardware_accel_set(false) to be invoked automatically on reconnect")
+	}
 }
 
 func TestProjectLocalMultimodalProjectsPlatformAndArtifactMetadata(t *testing.T) {

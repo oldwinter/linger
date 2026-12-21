@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -36,12 +37,17 @@ def _emit_json(payload: Dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+def _lexical_abs_path(raw: str) -> Path:
+    """Expand ~ and normalize . / .. lexically without dereferencing symlinks."""
+    return Path(os.path.abspath(os.path.expanduser(raw)))
+
+
 def _build_paths(args: argparse.Namespace) -> RuntimePaths:
-    base_dir = Path(args.base_dir).expanduser().resolve()
-    state_dir = Path(args.state_dir).expanduser().resolve() if args.state_dir else (base_dir / "state")
-    tools_dir = Path(args.tools_dir).expanduser().resolve() if args.tools_dir else (state_dir.parent / "tools")
-    omlx_model_dir = Path(args.omlx_model_dir).expanduser().resolve() if args.omlx_model_dir else None
-    home_dir = Path(args.home_dir).expanduser().resolve() if args.home_dir else None
+    base_dir = _lexical_abs_path(args.base_dir)
+    state_dir = _lexical_abs_path(args.state_dir) if args.state_dir else (base_dir / "state")
+    tools_dir = _lexical_abs_path(args.tools_dir) if args.tools_dir else (state_dir.parent / "tools")
+    omlx_model_dir = _lexical_abs_path(args.omlx_model_dir) if args.omlx_model_dir else None
+    home_dir = _lexical_abs_path(args.home_dir) if args.home_dir else None
     return RuntimePaths(
         base_dir=base_dir,
         state_dir=state_dir,

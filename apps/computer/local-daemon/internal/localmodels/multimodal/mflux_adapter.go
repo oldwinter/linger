@@ -874,17 +874,10 @@ func (a *MFluxAdapter) resolveLocalModelPath(preset ImagePreset) string {
 		return ""
 	}
 	candidate := filepath.Join(filepath.Clean(baseDir), "multimodal", "mflux", preset.ID)
-	if err := ensureNoSymlinkPath(baseDir, candidate); err != nil {
+	if !verifyLocalModelWeightsDir(baseDir, candidate) {
 		return ""
 	}
-	info, err := os.Lstat(candidate)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return ""
-	}
-	if _, err := os.Stat(filepath.Join(candidate, ".complete.json")); err == nil {
-		return candidate
-	}
-	return ""
+	return candidate
 }
 
 func buildMFluxCLIArgs(

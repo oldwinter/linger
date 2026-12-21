@@ -11,6 +11,7 @@ import signal
 import stat
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -91,6 +92,32 @@ class RuntimePaths:
 
     def lock_file(self, target_type: str, target_id: str) -> Path:
         return self.locks_dir / f"{target_type}-{target_id}.lock"
+
+    def trusted_root_for(self, target: Path, fallback_root: Path) -> Path:
+        """Return a lexical trusted root enclosing fallback_root and target,
+        catching parent symlinks between shared workspace roots while avoiding
+        OS-level system symlinks such as /var -> /private/var on macOS."""
+        roots = [
+            os.path.abspath(str(p))
+            for p in (self.base_dir, self.state_dir, self.tools_dir, self.omlx_model_dir)
+            if p is not None
+        ]
+        target_abs = os.path.abspath(str(target))
+        fallback_abs = os.path.abspath(str(fallback_root))
+        try:
+            common = os.path.commonpath(roots + [target_abs])
+        except ValueError:
+            return Path(fallback_abs)
+        os_roots = {"/", "/tmp", "/var", "/private", "/private/tmp", "/private/var", "/Users", "/home"}
+        if common and common not in os_roots and len(Path(common).parts) >= 2:
+            # Ensure target is lexically under common and common is at or above fallback_root.
+            try:
+                Path(target_abs).relative_to(Path(common))
+                Path(fallback_abs).relative_to(Path(common))
+                return Path(common)
+            except ValueError:
+                pass
+        return Path(fallback_abs)
 
 
 def utc_now_iso() -> str:
@@ -176,13 +203,47 @@ def safe_rmtree(target: Path, allowed_root: Path) -> None:
     shutil.rmtree(target)
 
 
+def recover_interrupted_swap(
+    final_dir: Path,
+    trusted_root: Path,
+    dir_name: str,
+) -> bool:
+    """Restore a transactional .<dir_name>.bak-* backup if final_dir is missing
+    after an abrupt process kill between the two rename steps."""
+    try:
+        assert_no_symlink_in_tree(final_dir, trusted_root)
+    except ValueError:
+        return False
+    if final_dir.exists() or final_dir.is_symlink() or not final_dir.parent.is_dir():
+        return False
+    prefix = f".{dir_name}.bak-"
+    backups: List[Path] = []
+    try:
+        for entry in final_dir.parent.iterdir():
+            if entry.name.startswith(prefix) and not entry.is_symlink() and entry.is_dir():
+                backups.append(entry)
+    except OSError:
+        return False
+    if not backups:
+        return False
+    backups.sort(key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    candidate = backups[0]
+    try:
+        assert_no_symlink_in_tree(candidate, trusted_root)
+        os.replace(candidate, final_dir)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def atomic_swap_directory(
     staging_dir: Path,
     final_dir: Path,
     trusted_root: Path,
     backup_name: str,
 ) -> None:
-    """Two-phase transactional directory swap that preserves final_dir if activation fails."""
+    """Signal-safe two-phase transactional directory swap that preserves final_dir
+    if activation fails or is interrupted by KeyboardInterrupt / SIGTERM."""
     assert_no_symlink_in_tree(staging_dir, trusted_root)
     assert_no_symlink_in_tree(final_dir, trusted_root)
     backup_dir = final_dir.parent / backup_name
@@ -192,21 +253,58 @@ def atomic_swap_directory(
     if had_existing:
         if backup_dir.exists() or backup_dir.is_symlink():
             safe_rmtree(backup_dir, trusted_root)
-        os.replace(final_dir, backup_dir)
+
+    on_main_thread = threading.current_thread() is threading.main_thread()
+    pending_signals: List[int] = []
+    prev_handlers: Dict[int, Any] = {}
+
+    def _defer_signal(signum: int, _frame: Any) -> None:
+        if signum not in pending_signals:
+            pending_signals.append(signum)
+
+    if on_main_thread:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                prev_handlers[sig] = signal.signal(sig, _defer_signal)
+            except (OSError, ValueError):
+                pass
+
+    moved_to_backup = False
+    activated = False
+    propagating = False
     try:
+        if had_existing:
+            os.replace(final_dir, backup_dir)
+            moved_to_backup = True
         os.replace(staging_dir, final_dir)
-    except Exception:
-        if had_existing and backup_dir.exists() and not final_dir.exists():
+        activated = True
+    except BaseException:
+        propagating = True
+        if moved_to_backup and backup_dir.exists() and not final_dir.exists():
             try:
                 os.replace(backup_dir, final_dir)
             except OSError:
                 pass
         raise
-    if had_existing and backup_dir.exists():
-        try:
-            safe_rmtree(backup_dir, trusted_root)
-        except (OSError, ValueError):
-            pass
+    finally:
+        if activated and moved_to_backup and backup_dir.exists():
+            try:
+                safe_rmtree(backup_dir, trusted_root)
+            except (OSError, ValueError):
+                pass
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass
+        if pending_signals and not propagating:
+            # Re-deliver the first deferred termination signal now that final_dir
+            # is safely in a consistent state.
+            sig_to_raise = pending_signals[0]
+            if hasattr(signal, "raise_signal"):
+                signal.raise_signal(sig_to_raise)
+            else:
+                os.kill(os.getpid(), sig_to_raise)
 
 
 def atomic_write_json(path: Path, payload: Dict[str, Any], trusted_root: Optional[Path] = None) -> None:
@@ -601,6 +699,10 @@ def sanitized_subprocess_env(extra_bin_dirs: Optional[List[Path]] = None) -> Dic
         "PIP_INDEX_URL",
         "PIP_EXTRA_INDEX_URL",
         "HF_ENDPOINT",
+        "LINGERX_MANAGED",
+        "LINGERX_DAEMON_INSTANCE",
+        "LINGERX_DAEMON_PID",
+        "LINGERX_OP_ID",
     }
     env = {k: v for k, v in os.environ.items() if k in allowed and v}
     env["PYTHONUTF8"] = "1"

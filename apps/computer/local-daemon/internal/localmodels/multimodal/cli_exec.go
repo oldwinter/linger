@@ -2,9 +2,11 @@ package multimodal
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -183,6 +185,157 @@ func appendOfflineInferenceEnv(env []string) []string {
 		out = append(out, key+"="+forced[key])
 	}
 	return out
+}
+
+var localWeightExtensions = []string{
+	".safetensors",
+	".onnx",
+	".ort",
+	".gguf",
+	".bin",
+	".pth",
+	".npz",
+	".mlx",
+}
+
+func hasLocalWeightExtension(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, ext := range localWeightExtensions {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSafeRelModelPath(rel string) bool {
+	cleaned := strings.TrimSpace(rel)
+	if cleaned == "" || strings.HasPrefix(cleaned, "/") || strings.Contains(cleaned, `\`) || strings.ContainsRune(cleaned, 0) {
+		return false
+	}
+	for _, part := range strings.Split(cleaned, "/") {
+		if part == "" || part == "." || part == ".." || strings.ContainsRune(part, ':') {
+			return false
+		}
+	}
+	return true
+}
+
+// verifyLocalModelWeightsDir verifies that candidateDir is a real non-symlink
+// directory (contained within trustedRoot when non-empty), contains no
+// leftover .part files, has a valid manifest when .complete.json is present
+// (with every declared file present and non-empty), and contains at least one
+// non-empty local weight file.
+func verifyLocalModelWeightsDir(trustedRoot, candidateDir string) bool {
+	cleanCandidate := filepath.Clean(strings.TrimSpace(candidateDir))
+	if cleanCandidate == "" || cleanCandidate == "." {
+		return false
+	}
+	if strings.TrimSpace(trustedRoot) != "" {
+		if err := ensureNoSymlinkPath(trustedRoot, cleanCandidate); err != nil {
+			return false
+		}
+	}
+	info, err := os.Lstat(cleanCandidate)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+
+	manifestPath := filepath.Join(cleanCandidate, ".complete.json")
+	if mInfo, mErr := os.Lstat(manifestPath); mErr == nil {
+		if mInfo.Mode()&os.ModeSymlink != 0 || !mInfo.Mode().IsRegular() || mInfo.Size() <= 0 || mInfo.Size() > 256<<10 {
+			return false
+		}
+		raw, readErr := os.ReadFile(manifestPath)
+		if readErr != nil || len(raw) == 0 || len(raw) > 256<<10 {
+			return false
+		}
+		var manifest struct {
+			Artifacts []struct {
+				Subdir string `json:"subdir"`
+				Files  []struct {
+					Path string `json:"path"`
+					Size int64  `json:"size"`
+				} `json:"files"`
+			} `json:"artifacts"`
+			Files []struct {
+				Path string `json:"path"`
+				Size int64  `json:"size"`
+			} `json:"files"`
+		}
+		if json.Unmarshal(raw, &manifest) != nil {
+			return false
+		}
+		checkListedFile := func(subdir, rel string, declaredSize int64) bool {
+			if !isSafeRelModelPath(rel) {
+				return false
+			}
+			fullPath := filepath.Join(cleanCandidate, filepath.FromSlash(rel))
+			if strings.TrimSpace(subdir) != "" {
+				if !isSafeRelModelPath(subdir) {
+					return false
+				}
+				fullPath = filepath.Join(cleanCandidate, filepath.FromSlash(subdir), filepath.FromSlash(rel))
+			}
+			if ensureNoSymlinkPath(cleanCandidate, fullPath) != nil {
+				return false
+			}
+			fInfo, fErr := os.Lstat(fullPath)
+			if fErr != nil || fInfo.Mode()&os.ModeSymlink != 0 || !fInfo.Mode().IsRegular() || fInfo.Size() <= 0 {
+				return false
+			}
+			if declaredSize > 0 && fInfo.Size() != declaredSize {
+				return false
+			}
+			return true
+		}
+		for _, art := range manifest.Artifacts {
+			if len(art.Files) == 0 {
+				return false
+			}
+			for _, f := range art.Files {
+				if !checkListedFile(art.Subdir, f.Path, f.Size) {
+					return false
+				}
+			}
+		}
+		for _, f := range manifest.Files {
+			if !checkListedFile("", f.Path, f.Size) {
+				return false
+			}
+		}
+	}
+
+	foundWeight := false
+	hasPartOrSymlink := false
+	walkErr := filepath.WalkDir(cleanCandidate, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			hasPartOrSymlink = true
+			return fs.SkipAll
+		}
+		if d.IsDir() {
+			return nil
+		}
+		nameLower := strings.ToLower(d.Name())
+		if strings.HasSuffix(nameLower, ".part") || strings.HasSuffix(nameLower, ".part.meta.json") {
+			hasPartOrSymlink = true
+			return fs.SkipAll
+		}
+		if hasLocalWeightExtension(nameLower) {
+			fInfo, statErr := d.Info()
+			if statErr == nil && fInfo.Mode().IsRegular() && fInfo.Size() > 0 {
+				foundWeight = true
+			}
+		}
+		return nil
+	})
+	if walkErr != nil || hasPartOrSymlink {
+		return false
+	}
+	return foundWeight
 }
 
 func createSecureTempDir(prefix string) (string, error) {

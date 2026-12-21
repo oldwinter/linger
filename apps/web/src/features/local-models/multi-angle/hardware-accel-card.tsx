@@ -170,8 +170,16 @@ export function HardwareAccelCard({
         }),
       ]);
     },
-    onMutate: () => {
+    onMutate: async () => {
       setFeedback(null);
+      await Promise.all([
+        queryClient.cancelQueries({
+          queryKey: localHardwareAccelQueryKey(tenantId, computerId),
+        }),
+        queryClient.cancelQueries({
+          queryKey: voiceSettingsQueryKey(tenantId),
+        }),
+      ]);
     },
     onSuccess: (updated) => {
       queryClient.setQueryData(

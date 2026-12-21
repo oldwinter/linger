@@ -222,6 +222,97 @@ describe("Local Models Multi-Angle Hub", () => {
     );
   });
 
+  it("cancels in-flight GET queries before PUT settles so stale GET cannot overwrite newer toggle state", async () => {
+    const queryClient = createQueryClient();
+    const cancelSpy = vi.spyOn(queryClient, "cancelQueries");
+    let releaseStaleGet: (() => void) | null = null;
+    let getCount = 0;
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", localHardwareAccelPath, async () => {
+        getCount += 1;
+        if (getCount === 1) {
+          await new Promise<void>((resolve) => {
+            releaseStaleGet = resolve;
+          });
+        }
+        return {
+          applies_to: ["voice_asr", "voice_tts", "onnx_extensions"],
+          available_providers: ["metal", "coreml", "cpu"],
+          computer_id: computerId,
+          daemon_synced: true,
+          detected_backend: "metal" as const,
+          device_label: "Apple Silicon · Metal / CoreML",
+          effective_backend: "metal" as const,
+          enabled: true,
+          excluded_engines: ["mflux", "mlx-video"],
+          online: true,
+          sync_state: "synced" as const,
+          voice_use_gpu_synced: true,
+        };
+      })
+      .on("PUT", localHardwareAccelPath, () => ({
+        applies_to: ["voice_asr", "voice_tts", "onnx_extensions"],
+        available_providers: ["metal", "coreml", "cpu"],
+        computer_id: computerId,
+        daemon_synced: true,
+        detected_backend: "metal" as const,
+        device_label: "Apple Silicon · Metal / CoreML",
+        effective_backend: "cpu" as const,
+        enabled: false,
+        excluded_engines: ["mflux", "mlx-video"],
+        online: true,
+        sync_state: "synced" as const,
+        voice_use_gpu_synced: true,
+      }));
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <HardwareAccelCard
+              computerId={computerId}
+              offline={false}
+              readOnly={false}
+              tenantId={tenantId}
+              view={labView()}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const toggle = await screen.findByRole("switch", {
+      name: "Toggle hardware acceleration for local models",
+    });
+    expect(toggle).toBeChecked();
+
+    // Trigger PUT while initial GET is still in flight.
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(screen.getByText("CPU mode")).toBeVisible();
+    });
+    expect(toggle).not.toBeChecked();
+
+    // Verify cancelQueries was called for both hardware-accel and voice-settings.
+    const cancelledKeys = cancelSpy.mock.calls.map((call) =>
+      JSON.stringify(call[0]?.queryKey),
+    );
+    expect(cancelledKeys).toContain(
+      JSON.stringify(localHardwareAccelQueryKey(tenantId, computerId)),
+    );
+    expect(cancelledKeys).toContain(
+      JSON.stringify(voiceSettingsQueryKey(tenantId)),
+    );
+
+    // Even when the stale GET resolves later, newer PUT state (CPU mode / unchecked) must remain intact.
+    const release = releaseStaleGet as (() => void) | null;
+    if (release) release();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(toggle).not.toBeChecked();
+    expect(screen.getByText("CPU mode")).toBeVisible();
+  });
+
   it("renders zh-CN translations cleanly for HardwareAccelCard and ModelAngleTabs", async () => {
     await setLanguage("zh-CN");
     const runtime = createTestTeamHubRuntime();

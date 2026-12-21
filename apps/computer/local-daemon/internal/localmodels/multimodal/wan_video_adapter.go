@@ -576,10 +576,8 @@ func (a *WanVideoAdapter) resolveModelDir(preset VideoPreset) string {
 	}
 	if baseDir := strings.TrimSpace(a.cfg.ModelBaseDir); baseDir != "" {
 		managed := filepath.Join(filepath.Clean(baseDir), "multimodal", "mlx-video", "Wan2.1-T2V-1.3B")
-		if err := ensureNoSymlinkPath(baseDir, managed); err == nil {
-			if info, statErr := os.Lstat(managed); statErr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
-				return managed
-			}
+		if verifyLocalModelWeightsDir(baseDir, managed) {
+			return managed
 		}
 	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
@@ -587,7 +585,7 @@ func (a *WanVideoAdapter) resolveModelDir(preset VideoPreset) string {
 			filepath.Join(home, ".cache", "linger", "models", "Wan2.1-T2V-1.3B-MLX"),
 			filepath.Join(home, ".omlx", "models", "Wan2.1-T2V-1.3B-MLX"),
 		} {
-			if info, statErr := os.Stat(candidate); statErr == nil && info.IsDir() {
+			if verifyLocalModelWeightsDir("", candidate) {
 				return candidate
 			}
 		}
@@ -639,7 +637,7 @@ func (a *WanVideoAdapter) runOneShotWorker(
 
 	outputPath := filepath.Join(tmpDir, "output.mp4")
 	modelDir := a.resolveModelDir(preset)
-	if airgap.Enabled() && modelDir == preset.UpstreamModel {
+	if airgap.Enabled() && (modelDir == preset.UpstreamModel || !verifyLocalModelWeightsDir("", modelDir)) {
 		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "video_inference_weight_fetch", "huggingface.co")
 		return nil, "", fmt.Errorf("%w: %s: local weights for %s are not installed locally", ErrWanWorkerFailed, airgap.ErrorCodeBlocked, preset.ID)
 	}

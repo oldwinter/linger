@@ -7,12 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -447,7 +450,7 @@ func TestManagerMidFlightAirgapCancelsDownloadAndStopsWeightFetch(t *testing.T) 
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		mgr.mu.Lock()
-		active := len(mgr.activeChildren)
+		active := len(mgr.activeJobs)
 		mgr.mu.Unlock()
 		if active == 0 {
 			break
@@ -455,7 +458,7 @@ func TestManagerMidFlightAirgapCancelsDownloadAndStopsWeightFetch(t *testing.T) 
 		time.Sleep(50 * time.Millisecond)
 	}
 	mgr.mu.Lock()
-	remaining := len(mgr.activeChildren)
+	remaining := len(mgr.activeJobs)
 	mgr.mu.Unlock()
 	if remaining != 0 {
 		t.Fatalf("expected active child process group to terminate on airgap enable, remaining=%d", remaining)
@@ -609,5 +612,321 @@ func TestOfflineInferenceEnvAndAirgapRefusalOnAdapters(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatal("wan binary must not spawn when airgap blocks missing local weights")
+	}
+}
+
+func TestManagerAirgapDuringPythonResolverBlocksWithoutSpawning(t *testing.T) {
+	// Not parallel because airgap state is process-wide.
+	prevAirgap := airgap.Enabled()
+	if _, err := airgap.SetEnabled(false, "resolver-race-init", false); err != nil {
+		t.Fatalf("disable airgap: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = airgap.SetEnabled(prevAirgap, "resolver-race-restore", false)
+	})
+
+	var httpHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	resolverEntered := make(chan struct{})
+	releaseResolver := make(chan struct{})
+	var enteredOnce sync.Once
+
+	ledger := &networkactivity.Ledger{}
+	mgr, err := NewManager(ManagerConfig{
+		StateDirectory:           t.TempDir(),
+		HomeDirectory:            t.TempDir(),
+		HFEndpoint:               srv.URL,
+		AllowUnsupportedPlatform: true,
+		ActivityLedger:           ledger,
+		PythonResolver: func() string {
+			enteredOnce.Do(func() { close(resolverEntered) })
+			<-releaseResolver
+			return ""
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, actErr := mgr.Act(context.Background(), ManagerActionRequest{
+			TargetType: "model",
+			TargetID:   "qwen3-embedding-0.6b",
+			Action:     "download",
+		})
+		errCh <- actErr
+	}()
+
+	select {
+	case <-resolverEntered:
+	case <-time.After(5 * time.Second):
+		close(releaseResolver)
+		t.Fatal("timed out waiting for PythonResolver entry")
+	}
+
+	// Flip Air-Gapped Mode ON while PythonResolver is still blocked, then release.
+	if _, err := airgap.SetEnabled(true, "resolver-race-enable", false); err != nil {
+		close(releaseResolver)
+		t.Fatalf("enable airgap: %v", err)
+	}
+	close(releaseResolver)
+
+	actErr := <-errCh
+	var mmErr *ManagerActionError
+	if !errors.As(actErr, &mmErr) || mmErr.Code != airgap.ErrorCodeBlocked {
+		t.Fatalf("expected AIRGAP_BLOCKED when airgap toggles during PythonResolver, got %v", actErr)
+	}
+	if hits := httpHits.Load(); hits != 0 {
+		t.Fatalf("expected 0 HTTP requests after airgap toggle during PythonResolver, got %d", hits)
+	}
+	if blocked := ledger.BlockedCount("", networkactivity.ReasonBlockedByAirgap); blocked < 1 {
+		t.Fatalf("expected airgap blocked count >= 1, got %d", blocked)
+	}
+}
+
+func TestManagerMidFlightAirgapRecordsReceivedBytesAndCleansPartFiles(t *testing.T) {
+	// Not parallel because airgap state is process-wide.
+	prevAirgap := airgap.Enabled()
+	if _, err := airgap.SetEnabled(false, "part-cleanup-init", false); err != nil {
+		t.Fatalf("disable airgap: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = airgap.SetEnabled(prevAirgap, "part-cleanup-restore", false)
+	})
+
+	const chunkBytes = 256 * 1024
+	const totalBytes = 512 * 1024
+	firstHalf := []byte(strings.Repeat("A", chunkBytes))
+	secondHalf := []byte(strings.Repeat("B", chunkBytes))
+	full := append(append([]byte(nil), firstHalf...), secondHalf...)
+	digest := sha256.Sum256(full)
+	digestHex := hex.EncodeToString(digest[:])
+	repoID := "mlx-community/Qwen3-Embedding-0.6B-8bit"
+
+	firstChunkSent := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	var sentOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/models/"+repoID+"/tree/main"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"type": "file",
+					"path": "model.safetensors",
+					"size": totalBytes,
+					"lfs": map[string]any{
+						"oid":  digestHex,
+						"size": totalBytes,
+					},
+				},
+			})
+		case strings.HasPrefix(r.URL.Path, "/"+repoID+"/resolve/main/model.safetensors"):
+			w.Header().Set("Content-Length", strconv.Itoa(totalBytes))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(firstHalf)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			sentOnce.Do(func() { close(firstChunkSent) })
+			select {
+			case <-releaseSecond:
+				_, _ = w.Write(secondHalf)
+			case <-r.Context().Done():
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer func() {
+		select {
+		case <-releaseSecond:
+		default:
+			close(releaseSecond)
+		}
+		srv.Close()
+	}()
+
+	stateDir := t.TempDir()
+	ledger := &networkactivity.Ledger{}
+	mgr, err := NewManager(ManagerConfig{
+		StateDirectory:           stateDir,
+		HomeDirectory:            t.TempDir(),
+		HFEndpoint:               srv.URL,
+		AllowUnsupportedPlatform: true,
+		ActivityLedger:           ledger,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+
+	if _, err := mgr.Act(context.Background(), ManagerActionRequest{
+		TargetType: "model",
+		TargetID:   "qwen3-embedding-0.6b",
+		Action:     "download",
+	}); err != nil {
+		t.Fatalf("start download: %v", err)
+	}
+
+	select {
+	case <-firstChunkSent:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for first 256KiB chunk")
+	}
+	// Allow Python reader loop to consume the flushed 256KiB chunk and write to .part.
+	time.Sleep(150 * time.Millisecond)
+
+	if _, err := airgap.SetEnabled(true, "part-cleanup-trigger", false); err != nil {
+		t.Fatalf("enable airgap: %v", err)
+	}
+
+	drainDeadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(drainDeadline) {
+		mgr.mu.Lock()
+		active := len(mgr.activeJobs)
+		mgr.mu.Unlock()
+		if active == 0 {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+
+	events := ledger.Snapshot("")
+	var sawBlocked, sawCancelledBytes bool
+	for _, ev := range events {
+		if ev.State == "blocked" && ev.Reason == networkactivity.ReasonBlockedByAirgap {
+			sawBlocked = true
+		}
+		if ev.Source == networkactivity.SourceModel && ev.State == "cancelled" && ev.Received >= chunkBytes {
+			sawCancelledBytes = true
+		}
+	}
+	if !sawBlocked {
+		t.Fatalf("expected airgap blocked event, got %+v", events)
+	}
+	if !sawCancelledBytes {
+		t.Fatalf("expected cancelled transfer event with Received >= %d bytes, got %+v", chunkBytes, events)
+	}
+
+	var leftoverParts []string
+	if walkErr := filepath.WalkDir(stateDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		lower := strings.ToLower(d.Name())
+		if strings.HasSuffix(lower, ".part") || strings.HasSuffix(lower, ".part.meta.json") {
+			leftoverParts = append(leftoverParts, path)
+		}
+		return nil
+	}); walkErr != nil {
+		t.Fatalf("walk stateDir: %v", walkErr)
+	}
+	if len(leftoverParts) > 0 {
+		t.Fatalf("expected 0 leftover .part files after airgap cancel, found %v", leftoverParts)
+	}
+}
+
+func TestAdaptersRejectEmptyOrCompleteJsonOnlyDirsUnderAirgap(t *testing.T) {
+	// Not parallel because airgap state is process-wide.
+	prevAirgap := airgap.Enabled()
+	if _, err := airgap.SetEnabled(true, "empty-dir-airgap-test", false); err != nil {
+		t.Fatalf("enable airgap: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = airgap.SetEnabled(prevAirgap, "empty-dir-airgap-restore", false)
+	})
+
+	marker := filepath.Join(t.TempDir(), "should-not-spawn")
+	fakeBin := filepath.Join(t.TempDir(), "fake-cli")
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\ntouch "+marker+"\nexit 0\n"), 0o700); err != nil {
+		t.Fatalf("write fake bin: %v", err)
+	}
+
+	modelBase := t.TempDir()
+	// Seed fake dirs containing ONLY .complete.json and zero weight files.
+	mfluxFakeDir := filepath.Join(modelBase, "multimodal", "mflux", PresetFlux2Klein4BID)
+	if err := os.MkdirAll(mfluxFakeDir, 0o700); err != nil {
+		t.Fatalf("mkdir mfluxFakeDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(mfluxFakeDir, ".complete.json"), []byte(`{"model_id":"flux2-klein-4b"}`), 0o600); err != nil {
+		t.Fatalf("write fake mflux .complete.json: %v", err)
+	}
+
+	wanFakeDir := filepath.Join(modelBase, "multimodal", "mlx-video", "Wan2.1-T2V-1.3B")
+	if err := os.MkdirAll(wanFakeDir, 0o700); err != nil {
+		t.Fatalf("mkdir wanFakeDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wanFakeDir, ".complete.json"), []byte(`{"model_id":"wan2.1-t2v-1.3b"}`), 0o600); err != nil {
+		t.Fatalf("write fake wan .complete.json: %v", err)
+	}
+
+	mfluxAdapter, err := NewMFluxAdapter(MFluxConfig{BinaryPath: fakeBin, ModelBaseDir: modelBase})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter: %v", err)
+	}
+	defer func() { _ = mfluxAdapter.Close(context.Background()) }()
+	preset, _ := LookupImagePreset(PresetFlux2Klein4BID)
+	if _, _, genErr := mfluxAdapter.runOneShotCLI(context.Background(), fakeBin, preset, ImageGenerateRequest{Prompt: "cat", Width: 512, Height: 512, Steps: 4}); genErr == nil || !strings.Contains(genErr.Error(), airgap.ErrorCodeBlocked) {
+		t.Fatalf("expected AIRGAP_BLOCKED for mflux dir without weight files, got %v", genErr)
+	}
+
+	wanAdapter, err := NewWanVideoAdapter(WanVideoConfig{BinaryPath: fakeBin, ModelBaseDir: modelBase})
+	if err != nil {
+		t.Fatalf("NewWanVideoAdapter: %v", err)
+	}
+	defer func() { _ = wanAdapter.Close(context.Background()) }()
+	vPreset, _ := LookupVideoPreset(PresetWan21T2V13BID)
+	if _, _, genErr := wanAdapter.runOneShotWorker(context.Background(), vPreset, VideoGenerateRequest{Prompt: "waves", Width: 832, Height: 480, NumFrames: 17, FPS: 16}); genErr == nil || !strings.Contains(genErr.Error(), airgap.ErrorCodeBlocked) {
+		t.Fatalf("expected AIRGAP_BLOCKED for wan dir without weight files, got %v", genErr)
+	}
+
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("sidecar binary must not spawn when weight directory contains only .complete.json")
+	}
+}
+
+func TestManagerConcurrentResolveModuleDirRaceFree(t *testing.T) {
+	t.Parallel()
+
+	mgr, err := NewManager(ManagerConfig{
+		StateDirectory: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+
+	const workers = 16
+	results := make([]string, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := range workers {
+		go func(idx int) {
+			defer wg.Done()
+			results[idx], errs[idx] = mgr.resolveModuleDir()
+		}(i)
+	}
+	wg.Wait()
+
+	for i := range workers {
+		if errs[i] != nil {
+			t.Fatalf("worker %d resolveModuleDir error: %v", i, errs[i])
+		}
+		if results[i] == "" || results[i] != results[0] {
+			t.Fatalf("worker %d moduleDir = %q, want %q", i, results[i], results[0])
+		}
 	}
 }

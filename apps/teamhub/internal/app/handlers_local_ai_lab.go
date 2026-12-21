@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -300,9 +301,53 @@ func (a *App) actOnLocalComputerMultimodal(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
+type hardwareAccelPendingStore struct {
+	mu      sync.Mutex
+	pending map[string]bool
+}
+
+func hardwareAccelPendingKey(tenantID, computerID string) string {
+	return strings.TrimSpace(tenantID) + "\x00" + strings.TrimSpace(computerID)
+}
+
+func (s *hardwareAccelPendingStore) Set(tenantID, computerID string, enabled bool) {
+	if s == nil {
+		return
+	}
+	key := hardwareAccelPendingKey(tenantID, computerID)
+	s.mu.Lock()
+	if s.pending == nil {
+		s.pending = make(map[string]bool)
+	}
+	s.pending[key] = enabled
+	s.mu.Unlock()
+}
+
+func (s *hardwareAccelPendingStore) Get(tenantID, computerID string) (bool, bool) {
+	if s == nil {
+		return false, false
+	}
+	key := hardwareAccelPendingKey(tenantID, computerID)
+	s.mu.Lock()
+	val, ok := s.pending[key]
+	s.mu.Unlock()
+	return val, ok
+}
+
+func (s *hardwareAccelPendingStore) Clear(tenantID, computerID string) {
+	if s == nil {
+		return
+	}
+	key := hardwareAccelPendingKey(tenantID, computerID)
+	s.mu.Lock()
+	delete(s.pending, key)
+	s.mu.Unlock()
+}
+
 func (a *App) getLocalComputerHardwareAccel(c *gin.Context) {
 	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
-	if _, ok := a.spaceHuman(c, tenantID); !ok {
+	viewerID, ok := a.spaceHuman(c, tenantID)
+	if !ok {
 		return
 	}
 	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
@@ -311,23 +356,54 @@ func (a *App) getLocalComputerHardwareAccel(c *gin.Context) {
 	}
 
 	accountID := currentPrincipal(c).Session.AccountID
-	fallbackEnabled, hasVoice := readHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID)
-	view := defaultLocalHardwareAccelView(computer.ComputerID, online, fallbackEnabled)
+	voiceEnabled, hasVoice := readHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID)
+	pendingEnabled, hasPending := a.hardwareAccelPendingSync.Get(tenantID, computer.ComputerID)
+
+	effectiveFallback := voiceEnabled
+	if hasPending {
+		effectiveFallback = pendingEnabled
+	}
+	view := defaultLocalHardwareAccelView(computer.ComputerID, online, effectiveFallback)
 	daemonSynced := false
 	voiceSynced := hasVoice
 	syncState := httpapi.LocalHardwareAccelSyncPendingReconnect
 
 	if online {
-		if raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "hardware_accel_get", nil); err == nil {
-			view = projectLocalHardwareAccelView(computer.ComputerID, true, raw, fallbackEnabled)
+		if hasPending {
+			// Automatically reconcile any pending offline preference once the
+			// Local Computer reconnects.
+			if raw, err := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "hardware_accel_set", map[string]any{
+				"enabled": pendingEnabled,
+			}); err == nil {
+				a.hardwareAccelPendingSync.Clear(tenantID, computer.ComputerID)
+				view = projectLocalHardwareAccelView(computer.ComputerID, true, raw, pendingEnabled)
+				daemonSynced = true
+				a.pushLocalSpeechHardwareAccelBestEffort(c.Request.Context(), tenantID, viewerID, computer.ComputerID, pendingEnabled)
+				if !hasVoice || voiceEnabled != view.Enabled {
+					voiceSynced = false
+					syncState = httpapi.LocalHardwareAccelSyncPartial
+				} else {
+					voiceSynced = true
+					syncState = httpapi.LocalHardwareAccelSyncSynced
+				}
+			} else {
+				// Still unable to reconcile with daemon; preserve pending state.
+				daemonSynced = false
+				voiceSynced = hasVoice
+				syncState = httpapi.LocalHardwareAccelSyncPendingReconnect
+			}
+		} else if raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "hardware_accel_get", nil); err == nil {
+			view = projectLocalHardwareAccelView(computer.ComputerID, true, raw, effectiveFallback)
 			daemonSynced = true
-			if hasVoice && fallbackEnabled != view.Enabled {
+			if !hasVoice || voiceEnabled != view.Enabled {
 				voiceSynced = false
 				syncState = httpapi.LocalHardwareAccelSyncPartial
 			} else {
 				voiceSynced = true
 				syncState = httpapi.LocalHardwareAccelSyncSynced
 			}
+		} else if !hasVoice {
+			syncState = httpapi.LocalHardwareAccelSyncPartial
 		}
 	}
 	view.DaemonSynced = &daemonSynced
@@ -336,6 +412,27 @@ func (a *App) getLocalComputerHardwareAccel(c *gin.Context) {
 
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, view)
+}
+
+func (a *App) pushLocalSpeechHardwareAccelBestEffort(ctx context.Context, tenantID, viewerID, computerID string, enabled bool) {
+	if !a.voiceLocalSpeech {
+		return
+	}
+	speechGateway, hasGateway := a.localComputers.(roomagent.LocalSpeechManagement)
+	if !hasGateway {
+		return
+	}
+	pushCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_, _ = speechGateway.ActOnLocalSpeech(pushCtx, roomagent.LocalSpeechActionCommand{
+		TenantID:     tenantID,
+		OwnerActorID: viewerID,
+		ComputerID:   computerID,
+		RequestID:    ids.New("local_speech_action"),
+		ExpiresAt:    time.Now().UTC().Add(localSpeechActionLifetime),
+		Action:       "configure",
+		UseGPU:       &enabled,
+	})
 }
 
 func (a *App) setLocalComputerHardwareAccel(c *gin.Context) {
@@ -374,6 +471,7 @@ func (a *App) setLocalComputerHardwareAccel(c *gin.Context) {
 					a.writeError(c, http.StatusServiceUnavailable, "HARDWARE_ACCEL_SAVE_FAILED", "Could not persist hardware acceleration preference to the computer or voice settings.")
 					return
 				}
+				a.hardwareAccelPendingSync.Set(tenantID, computer.ComputerID, enabled)
 				daemonSynced := false
 				syncState := httpapi.LocalHardwareAccelSyncPartial
 				view := defaultLocalHardwareAccelView(computer.ComputerID, true, enabled)
@@ -389,25 +487,10 @@ func (a *App) setLocalComputerHardwareAccel(c *gin.Context) {
 			return
 		}
 
+		a.hardwareAccelPendingSync.Clear(tenantID, computer.ComputerID)
 		view := projectLocalHardwareAccelView(computer.ComputerID, true, raw, enabled)
 		voiceSynced := syncHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID, enabled)
-
-		// Best-effort sync to live local speech worker when online and enabled.
-		if a.voiceLocalSpeech {
-			if speechGateway, hasGateway := a.localComputers.(roomagent.LocalSpeechManagement); hasGateway {
-				pushCtx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
-				_, _ = speechGateway.ActOnLocalSpeech(pushCtx, roomagent.LocalSpeechActionCommand{
-					TenantID:     tenantID,
-					OwnerActorID: viewerID,
-					ComputerID:   computer.ComputerID,
-					RequestID:    ids.New("local_speech_action"),
-					ExpiresAt:    time.Now().UTC().Add(localSpeechActionLifetime),
-					Action:       "configure",
-					UseGPU:       &enabled,
-				})
-				cancel()
-			}
-		}
+		a.pushLocalSpeechHardwareAccelBestEffort(c.Request.Context(), tenantID, viewerID, computer.ComputerID, enabled)
 
 		daemonSynced := true
 		syncState := httpapi.LocalHardwareAccelSyncSynced
@@ -428,6 +511,7 @@ func (a *App) setLocalComputerHardwareAccel(c *gin.Context) {
 		a.writeError(c, http.StatusServiceUnavailable, "HARDWARE_ACCEL_SAVE_FAILED", "Computer is offline and voice settings could not be persisted.")
 		return
 	}
+	a.hardwareAccelPendingSync.Set(tenantID, computer.ComputerID, enabled)
 	daemonSynced := false
 	syncState := httpapi.LocalHardwareAccelSyncPendingReconnect
 	view := defaultLocalHardwareAccelView(computer.ComputerID, false, enabled)

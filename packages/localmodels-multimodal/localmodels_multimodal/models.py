@@ -11,6 +11,7 @@ import re
 import shutil
 import signal
 import socket
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -34,6 +35,7 @@ from .state import (
     is_platform_supported,
     read_active_job,
     read_json_bounded,
+    recover_interrupted_swap,
     safe_rmtree,
     terminate_process_group,
     utc_now_iso,
@@ -167,14 +169,17 @@ def _is_allowed_download_host(host: str, *, is_redirect: bool) -> bool:
     return False
 
 
-def _validate_request_url(
+def _resolve_and_validate_request_url(
     raw_url: str,
     *,
     allow_loopback: bool = False,
     pinned_loopback_origin: Optional[Tuple[str, str, int]] = None,
     is_redirect: bool = False,
     prev_scheme: Optional[str] = None,
-) -> Tuple[str, str]:
+) -> Tuple[str, str, str]:
+    """Validate URL scheme/host/credentials and perform a single DNS lookup,
+    returning (validated_url, host, pinned_ip) so connection establishment never
+    performs a second DNS resolution (eliminating DNS rebinding TOCTOU)."""
     err_code = "REDIRECT_BLOCKED" if is_redirect else "INVALID_ENDPOINT"
     cleaned = raw_url.strip()
     if not cleaned or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
@@ -197,7 +202,8 @@ def _validate_request_url(
         and _is_loopback_host(host)
         and (scheme, host, port) == pinned_loopback_origin
     ):
-        return cleaned, host
+        pinned = "127.0.0.1" if host == "localhost" else host
+        return cleaned, host, pinned
 
     if scheme != "https":
         raise MultimodalError(err_code, f"Download URL must use HTTPS (got {scheme or 'empty'}).")
@@ -216,18 +222,136 @@ def _validate_request_url(
                 err_code,
                 f"Download host {host} resolved to a disallowed private or loopback IP address.",
             )
+    return cleaned, host, ips[0].strip().strip("[]")
+
+
+def _validate_request_url(
+    raw_url: str,
+    *,
+    allow_loopback: bool = False,
+    pinned_loopback_origin: Optional[Tuple[str, str, int]] = None,
+    is_redirect: bool = False,
+    prev_scheme: Optional[str] = None,
+) -> Tuple[str, str]:
+    cleaned, host, _ = _resolve_and_validate_request_url(
+        raw_url,
+        allow_loopback=allow_loopback,
+        pinned_loopback_origin=pinned_loopback_origin,
+        is_redirect=is_redirect,
+        prev_scheme=prev_scheme,
+    )
     return cleaned, host
 
 
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that connects directly to a pre-validated IP address
+    while keeping the original allowlisted hostname for TLS SNI and cert checks."""
+
+    def __init__(self, host: str, port: Optional[int] = None, *, pinned_ip: str, **kwargs: Any) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        if not self._pinned_ip or _is_blocked_ip(self._pinned_ip):
+            raise MultimodalError(
+                "REDIRECT_BLOCKED",
+                f"Refusing connection to disallowed IP: {self._pinned_ip or 'empty'}",
+            )
+        sock = socket.create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        if self._tunnel_host:
+            self.sock = sock
+            self._tunnel()
+        server_hostname = self._tunnel_host if self._tunnel_host else self.host
+        self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection restricted to an explicitly pinned loopback test origin."""
+
+    def __init__(self, host: str, port: Optional[int] = None, *, pinned_ip: str, **kwargs: Any) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        if not _is_loopback_host(self._pinned_ip):
+            raise MultimodalError("INVALID_ENDPOINT", f"HTTP is only permitted on pinned loopback hosts: {self._pinned_ip}")
+        self.sock = socket.create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            self.source_address,
+        )
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> Any:
+        pinned_ip = getattr(req, "_linger_pinned_ip", "")
+        if not getattr(req, "_linger_validated", False) or not pinned_ip:
+            _, _, pinned_ip = _resolve_and_validate_request_url(
+                req.full_url,
+                allow_loopback=False,
+                pinned_loopback_origin=None,
+                is_redirect=bool(getattr(req, "_linger_is_redirect", False)),
+            )
+        ctx = ssl.create_default_context()
+
+        def _make_conn(host: str, **kwargs: Any) -> _PinnedHTTPSConnection:
+            kwargs.pop("context", None)
+            kwargs.pop("check_hostname", None)
+            return _PinnedHTTPSConnection(host, pinned_ip=pinned_ip, context=ctx, **kwargs)
+
+        return self.do_open(_make_conn, req)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(
+        self,
+        *,
+        allow_loopback: bool = False,
+        pinned_loopback_origin: Optional[Tuple[str, str, int]] = None,
+    ) -> None:
+        super().__init__()
+        self._allow_loopback = allow_loopback
+        self._pinned_loopback_origin = pinned_loopback_origin
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        is_redirect = bool(getattr(req, "_linger_is_redirect", False))
+        parsed = urllib.parse.urlparse(req.full_url)
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower().strip("[]")
+        port = parsed.port or 80
+        if (
+            is_redirect
+            or not self._allow_loopback
+            or self._pinned_loopback_origin is None
+            or not _is_loopback_host(host)
+            or (scheme, host, port) != self._pinned_loopback_origin
+        ):
+            raise MultimodalError(
+                "REDIRECT_BLOCKED" if is_redirect else "INVALID_ENDPOINT",
+                f"Plain HTTP download request refused for {host or 'empty'}.",
+            )
+        pinned_ip = getattr(req, "_linger_pinned_ip", "") or ("127.0.0.1" if host == "localhost" else host)
+
+        def _make_conn(h: str, **kwargs: Any) -> _PinnedHTTPConnection:
+            return _PinnedHTTPConnection(h, pinned_ip=pinned_ip, **kwargs)
+
+        return self.do_open(_make_conn, req)
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Per-hop redirect validator enforcing HTTPS-only, allowlisted CDN hosts, and public IPs."""
+    """Per-hop redirect validator enforcing HTTPS-only, allowlisted CDN hosts,
+    and single-resolution IP pinning."""
 
     def __init__(self, max_redirects: int = MAX_REDIRECTS) -> None:
         super().__init__()
         self._max_redirects = max_redirects
         self._redirects_seen = 0
 
-    def _check_hop(self, req: urllib.request.Request, newurl: str) -> str:
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: Any, headers: Any, newurl: str) -> Any:
         self._redirects_seen += 1
         if self._redirects_seen > self._max_redirects:
             raise MultimodalError(
@@ -236,14 +360,20 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             )
         target_url = urllib.parse.urljoin(req.full_url, newurl)
         prev_scheme = (urllib.parse.urlparse(req.full_url).scheme or "").lower()
-        _validate_request_url(
+        validated_url, _, pinned_ip = _resolve_and_validate_request_url(
             target_url,
             allow_loopback=False,
             pinned_loopback_origin=None,
             is_redirect=True,
             prev_scheme=prev_scheme,
         )
-        return target_url
+        next_req = super().redirect_request(req, fp, code, msg, headers, validated_url)
+        if next_req is None:
+            raise MultimodalError("REDIRECT_BLOCKED", f"HTTP redirect ({code}) rejected.")
+        next_req._linger_pinned_ip = pinned_ip  # type: ignore[attr-defined]
+        next_req._linger_validated = True  # type: ignore[attr-defined]
+        next_req._linger_is_redirect = True  # type: ignore[attr-defined]
+        return next_req
 
     def http_error_302(self, req: Any, fp: Any, code: int, msg: Any, headers: Any) -> Any:
         location = headers.get("location") or headers.get("uri")
@@ -254,15 +384,6 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
                 except OSError:
                     pass
             raise MultimodalError("REDIRECT_BLOCKED", "HTTP redirect response missing Location header.")
-        try:
-            self._check_hop(req, location)
-        except Exception:
-            if fp is not None:
-                try:
-                    fp.close()
-                except OSError:
-                    pass
-            raise
         return super().http_error_302(req, fp, code, msg, headers)
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
@@ -286,14 +407,24 @@ def _safe_urlopen(
     pinned_loopback_origin: Optional[Tuple[str, str, int]] = None,
     timeout: int = HTTP_TIMEOUT_SECONDS,
 ) -> Any:
-    validated_url, _ = _validate_request_url(
+    validated_url, _, pinned_ip = _resolve_and_validate_request_url(
         url,
         allow_loopback=allow_loopback,
         pinned_loopback_origin=pinned_loopback_origin,
         is_redirect=False,
     )
     req = urllib.request.Request(validated_url, headers=headers)
-    opener = urllib.request.build_opener(_SafeRedirectHandler(max_redirects=MAX_REDIRECTS))
+    req._linger_pinned_ip = pinned_ip  # type: ignore[attr-defined]
+    req._linger_validated = True  # type: ignore[attr-defined]
+    req._linger_is_redirect = False  # type: ignore[attr-defined]
+    opener = urllib.request.build_opener(
+        _PinnedHTTPHandler(
+            allow_loopback=allow_loopback,
+            pinned_loopback_origin=pinned_loopback_origin,
+        ),
+        _PinnedHTTPSHandler(),
+        _SafeRedirectHandler(max_redirects=MAX_REDIRECTS),
+    )
     return opener.open(req, timeout=timeout)
 
 
@@ -468,10 +599,30 @@ def _probe_external_model(spec: ModelSpec, home: Path) -> Optional[Path]:
     return None
 
 
+PROBE_INLINE_SHA256_MAX_BYTES = 64 * 1024 * 1024
+
+
 def _trusted_model_root(spec: ModelSpec, paths: RuntimePaths) -> Path:
-    if spec.engine == "omlx" and paths.omlx_model_dir is not None:
-        return paths.omlx_model_dir
-    return paths.base_dir
+    target = paths.model_dir(spec.engine, spec.dir_name)
+    fallback = paths.omlx_model_dir if (spec.engine == "omlx" and paths.omlx_model_dir is not None) else paths.base_dir
+    return paths.trusted_root_for(target, fallback)
+
+
+def _dir_has_part_or_symlink(directory: Path) -> bool:
+    if not directory.is_dir() or directory.is_symlink():
+        return True
+    for root, dirs, files in os.walk(directory, followlinks=False):
+        for dname in dirs:
+            if (Path(root) / dname).is_symlink():
+                return True
+        for name in files:
+            entry = Path(root) / name
+            if entry.is_symlink():
+                return True
+            lower = name.lower()
+            if lower.endswith(".part") or lower.endswith(".part.meta.json"):
+                return True
+    return False
 
 
 def _manifest_covers_artifacts(
@@ -479,6 +630,8 @@ def _manifest_covers_artifacts(
     spec: ModelSpec,
     manifest: Optional[Dict[str, Any]],
     trusted_root: Path,
+    *,
+    verify_hashes: bool = False,
 ) -> bool:
     if not isinstance(manifest, dict):
         return False
@@ -501,6 +654,10 @@ def _manifest_covers_artifacts(
         entry = by_key.get(key)
         if entry is None:
             return False
+        expected_rev = (expected.revision or "main").strip()
+        entry_rev = str(entry.get("revision") or "main").strip()
+        if entry_rev != expected_rev:
+            return False
         files = entry.get("files")
         if not isinstance(files, list) or not files:
             return False
@@ -516,6 +673,9 @@ def _manifest_covers_artifacts(
             rel_obj = _safe_rel_path(rel)
             if rel_obj is None:
                 return False
+            lower_rel = rel.lower()
+            if lower_rel.endswith(".part") or lower_rel.endswith(".part.meta.json"):
+                return False
             listed_paths.add(rel)
             file_path = artifact_root / rel_obj
             try:
@@ -528,33 +688,53 @@ def _manifest_covers_artifacts(
             declared_size = fitem.get("size")
             if isinstance(declared_size, int) and declared_size > 0 and st.st_size != declared_size:
                 return False
+            declared_sha = str(fitem.get("sha256") or "").strip().lower()
+            if declared_sha:
+                recorded_mtime = fitem.get("mtime_ns")
+                must_hash = (
+                    verify_hashes
+                    or st.st_size <= PROBE_INLINE_SHA256_MAX_BYTES
+                    or not isinstance(recorded_mtime, int)
+                    or recorded_mtime != st.st_mtime_ns
+                )
+                if must_hash and _file_sha256(file_path) != declared_sha:
+                    return False
         for req_file in expected.files:
             if req_file.strip() and req_file.strip() not in listed_paths:
                 return False
     return True
 
 
-def _probe_managed_model(spec: ModelSpec, paths: RuntimePaths) -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
+def _probe_managed_model(
+    spec: ModelSpec,
+    paths: RuntimePaths,
+    *,
+    verify_hashes: bool = False,
+) -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
     target = paths.model_dir(spec.engine, spec.dir_name)
     trusted_root = _trusted_model_root(spec, paths)
+    recover_interrupted_swap(target, trusted_root, spec.dir_name)
     try:
         assert_no_symlink_in_tree(target, trusted_root)
     except ValueError:
         return None, None
     if not target.is_dir() or target.is_symlink():
         return None, None
-    manifest = read_json_bounded(paths.model_manifest(target), trusted_root=trusted_root)
+    if _dir_has_part_or_symlink(target):
+        return None, None
+
+    manifest_path = paths.model_manifest(target)
+    if os.path.lexists(str(manifest_path)):
+        manifest = read_json_bounded(manifest_path, trusted_root=trusted_root)
+        if manifest is None:
+            return None, None
+        if _manifest_covers_artifacts(target, spec, manifest, trusted_root, verify_hashes=verify_hashes):
+            return target, manifest
+        return None, None
+
     expected_artifacts = spec.effective_artifacts()
     if len(expected_artifacts) > 1:
-        if _manifest_covers_artifacts(target, spec, manifest, trusted_root):
-            return target, manifest
         return None, None
-    if isinstance(manifest, dict) and isinstance(manifest.get("artifacts"), list):
-        if _manifest_covers_artifacts(target, spec, manifest, trusted_root):
-            return target, manifest
-        return None, None
-    if manifest is not None:
-        return target, manifest
     if _dir_has_weights(target):
         return target, None
     return None, None
@@ -758,6 +938,21 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest().lower()
 
 
+def _part_meta_path(dest: Path) -> Path:
+    return dest.with_name(dest.name + ".part.meta.json")
+
+
+def _cleanup_part_files(part_path: Path, part_meta_path: Path) -> None:
+    try:
+        part_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        part_meta_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _download_file_with_metadata(
     endpoint: str,
     repo_id: str,
@@ -769,6 +964,7 @@ def _download_file_with_metadata(
     *,
     source: str = "huggingface",
     revision: str = "main",
+    prior_revision: Optional[str] = None,
     trusted_root: Optional[Path] = None,
     tracker: Optional[_TransferTracker] = None,
 ) -> Tuple[int, str]:
@@ -788,110 +984,159 @@ def _download_file_with_metadata(
     else:
         dest.parent.mkdir(parents=True, exist_ok=True)
     part_path = dest.with_name(dest.name + ".part")
+    part_meta_path = _part_meta_path(dest)
     if trusted_root is not None:
         try:
             assert_no_symlink_in_tree(part_path, trusted_root)
+            assert_no_symlink_in_tree(part_meta_path, trusted_root)
         except ValueError as exc:
             raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
 
-    # Never skip solely on file size equality; require verified SHA-256 match.
-    if dest.is_file() and not dest.is_symlink() and expected_sha256:
+    norm_rev = (revision or "main").strip()
+    norm_sha = expected_sha256.strip().lower()
+
+    # Never skip solely on file size equality; require matching revision AND
+    # verified SHA-256 against the remote expected checksum.
+    revision_matches = prior_revision is None or prior_revision.strip() == norm_rev
+    if revision_matches and dest.is_file() and not dest.is_symlink() and norm_sha:
         dest_size = dest.stat().st_size
-        if (expected_size <= 0 or dest_size == expected_size) and _file_sha256(dest) == expected_sha256.lower():
+        if (expected_size <= 0 or dest_size == expected_size) and _file_sha256(dest) == norm_sha:
             on_bytes(dest_size)
-            return dest_size, expected_sha256.lower()
+            return dest_size, norm_sha
+
+    expected_meta = {
+        "repo_id": repo_id,
+        "revision": norm_rev,
+        "path": rel_path,
+        "url": url,
+        "expected_size": int(expected_size),
+        "expected_sha256": norm_sha,
+    }
 
     existing = 0
     if part_path.is_file() and not part_path.is_symlink():
-        existing = part_path.stat().st_size
-        if expected_size > 0 and existing > expected_size:
-            part_path.unlink(missing_ok=True)
+        part_size = part_path.stat().st_size
+        meta_exists = os.path.lexists(str(part_meta_path))
+        can_resume = False
+        if meta_exists:
+            saved_meta = read_json_bounded(part_meta_path, trusted_root=trusted_root)
+            can_resume = (
+                isinstance(saved_meta, dict)
+                and saved_meta.get("repo_id") == expected_meta["repo_id"]
+                and saved_meta.get("revision") == expected_meta["revision"]
+                and saved_meta.get("path") == expected_meta["path"]
+                and saved_meta.get("url") == expected_meta["url"]
+                and saved_meta.get("expected_size") == expected_meta["expected_size"]
+                and saved_meta.get("expected_sha256") == expected_meta["expected_sha256"]
+            )
+        elif norm_sha:
+            # Direct callers with an explicit expected SHA-256 may resume a .part
+            # prefix safely because the final hash check validates all bytes.
+            can_resume = True
+
+        if can_resume and part_size > 0 and (expected_size <= 0 or part_size < expected_size):
+            existing = part_size
+        else:
+            _cleanup_part_files(part_path, part_meta_path)
             existing = 0
+    elif os.path.lexists(str(part_meta_path)):
+        _cleanup_part_files(part_path, part_meta_path)
+
+    atomic_write_json(part_meta_path, expected_meta, trusted_root=trusted_root)
 
     headers = {"User-Agent": "linger-localmodels-multimodal/0.1"}
     if existing > 0:
         headers["Range"] = f"bytes={existing}-"
 
     allow_loopback, pinned_origin = _pinned_origin_for_endpoint(endpoint)
-    with _safe_urlopen(
-        url,
-        headers,
-        allow_loopback=allow_loopback,
-        pinned_loopback_origin=pinned_origin,
-        timeout=HTTP_TIMEOUT_SECONDS,
-    ) as resp:
-        actual_host = (urllib.parse.urlparse(resp.geturl()).hostname or "").lower()
-        if tracker is not None:
-            tracker.record(actual_host, 0)
-        status = getattr(resp, "status", 200)
-        if existing > 0 and status == 206:
-            mode = "ab"
-            written = existing
-            on_bytes(existing)
-        else:
-            mode = "wb"
-            written = 0
-            existing = 0
+    try:
+        with _safe_urlopen(
+            url,
+            headers,
+            allow_loopback=allow_loopback,
+            pinned_loopback_origin=pinned_origin,
+            timeout=HTTP_TIMEOUT_SECONDS,
+        ) as resp:
+            actual_host = (urllib.parse.urlparse(resp.geturl()).hostname or "").lower()
+            if tracker is not None:
+                tracker.record(actual_host, 0)
+            status = getattr(resp, "status", 200)
+            if existing > 0 and status == 206:
+                mode = "ab"
+                written = existing
+                on_bytes(existing)
+            else:
+                mode = "wb"
+                written = 0
+                existing = 0
 
-        digest = hashlib.sha256()
-        hashed_in_flight = False
-        if mode == "wb":
-            hashed_in_flight = True
-        elif mode == "ab":
-            prefix_bytes = 0
-            with open(part_path, "rb") as existing_handle:
+            digest = hashlib.sha256()
+            hashed_in_flight = False
+            if mode == "wb":
+                hashed_in_flight = True
+            elif mode == "ab":
+                prefix_bytes = 0
+                with open(part_path, "rb") as existing_handle:
+                    while True:
+                        buf = existing_handle.read(CHUNK_SIZE_BYTES)
+                        if not buf:
+                            break
+                        digest.update(buf)
+                        prefix_bytes += len(buf)
+                hashed_in_flight = prefix_bytes == existing
+
+            with open(part_path, mode) as out:
                 while True:
-                    buf = existing_handle.read(CHUNK_SIZE_BYTES)
-                    if not buf:
+                    try:
+                        chunk = resp.read(CHUNK_SIZE_BYTES)
+                    except http.client.IncompleteRead as inc_exc:
+                        if inc_exc.partial:
+                            out.write(inc_exc.partial)
+                            if hashed_in_flight:
+                                digest.update(inc_exc.partial)
+                            written += len(inc_exc.partial)
+                            on_bytes(len(inc_exc.partial))
+                            if tracker is not None:
+                                tracker.record(actual_host, len(inc_exc.partial))
+                        raise MultimodalError(
+                            "DOWNLOAD_FAILED",
+                            f"Interrupted stream for {rel_path}: received {written} bytes before disconnect.",
+                        ) from inc_exc
+                    if not chunk:
                         break
-                    digest.update(buf)
-                    prefix_bytes += len(buf)
-            hashed_in_flight = prefix_bytes == existing
-
-        with open(part_path, mode) as out:
-            while True:
-                try:
-                    chunk = resp.read(CHUNK_SIZE_BYTES)
-                except http.client.IncompleteRead as inc_exc:
-                    if inc_exc.partial:
-                        out.write(inc_exc.partial)
-                        if hashed_in_flight:
-                            digest.update(inc_exc.partial)
-                        written += len(inc_exc.partial)
-                        on_bytes(len(inc_exc.partial))
-                        if tracker is not None:
-                            tracker.record(actual_host, len(inc_exc.partial))
-                    raise MultimodalError(
-                        "DOWNLOAD_FAILED",
-                        f"Interrupted stream for {rel_path}: received {written} bytes before disconnect.",
-                    ) from inc_exc
-                if not chunk:
-                    break
-                out.write(chunk)
-                if hashed_in_flight:
-                    digest.update(chunk)
-                written += len(chunk)
-                on_bytes(len(chunk))
-                if tracker is not None:
-                    tracker.record(actual_host, len(chunk))
+                    out.write(chunk)
+                    if hashed_in_flight:
+                        digest.update(chunk)
+                    written += len(chunk)
+                    on_bytes(len(chunk))
+                    if tracker is not None:
+                        tracker.record(actual_host, len(chunk))
+    except KeyboardInterrupt:
+        _cleanup_part_files(part_path, part_meta_path)
+        raise
 
     if expected_size > 0 and written != expected_size:
+        _cleanup_part_files(part_path, part_meta_path)
         raise MultimodalError(
             "DOWNLOAD_FAILED",
             f"Size mismatch for {rel_path}: got {written} bytes, expected {expected_size}.",
         )
     actual_sha256 = digest.hexdigest().lower() if hashed_in_flight else _file_sha256(part_path)
-    if expected_sha256 and actual_sha256 != expected_sha256.lower():
-        part_path.unlink(missing_ok=True)
+    if norm_sha and actual_sha256 != norm_sha:
+        _cleanup_part_files(part_path, part_meta_path)
         raise MultimodalError("CHECKSUM_MISMATCH", f"SHA-256 mismatch for {rel_path}.")
 
     if trusted_root is not None:
         try:
             assert_no_symlink_in_tree(dest, trusted_root)
         except ValueError as exc:
-            part_path.unlink(missing_ok=True)
+            _cleanup_part_files(part_path, part_meta_path)
             raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
     os.replace(part_path, dest)
+    try:
+        part_meta_path.unlink(missing_ok=True)
+    except OSError:
+        pass
     return written, actual_sha256
 
 
@@ -967,7 +1212,7 @@ def download_model(
             f"Model {spec.name} is not supported on this computer: {unsupported_reason}",
         )
 
-    existing_managed, _ = _probe_managed_model(spec, paths)
+    existing_managed, _ = _probe_managed_model(spec, paths, verify_hashes=True)
     if existing_managed is not None:
         status = probe_model(spec, paths, platform_info)
         emit(
@@ -1158,6 +1403,7 @@ def download_model(
 
         ensure_private_dir(staging_dir, trusted_root=trusted_root)
         done_bytes = 0
+        emitted_first_chunk = False
         record_progress("download", 0, total_bytes, primary_source, force=True)
 
         manifest_artifacts: List[Dict[str, Any]] = []
@@ -1166,20 +1412,24 @@ def download_model(
             artifact_root = (staging_dir / subdir_path) if subdir_path is not None else staging_dir
             artifact_files_manifest: List[Dict[str, Any]] = []
             for file_entry in files:
-                rel_obj = _safe_rel_path(str(file_entry["path"]))
-                if rel_obj is None:
-                    raise MultimodalError("DOWNLOAD_FAILED", f"Unsafe path in repo: {file_entry['path']}")
+                rel_str = str(file_entry["path"])
+                rel_obj = _safe_rel_path(rel_str)
+                if rel_obj is None or rel_str.lower().endswith((".part", ".part.meta.json")):
+                    raise MultimodalError("DOWNLOAD_FAILED", f"Unsafe path in repo: {rel_str}")
                 dest = artifact_root / rel_obj
 
                 def on_chunk(delta: int, src: str = chosen_source) -> None:
-                    nonlocal done_bytes
+                    nonlocal done_bytes, emitted_first_chunk
                     done_bytes += delta
-                    record_progress("download", min(done_bytes, total_bytes), total_bytes, src)
+                    force_emit = not emitted_first_chunk and delta > 0
+                    if force_emit:
+                        emitted_first_chunk = True
+                    record_progress("download", min(done_bytes, total_bytes), total_bytes, src, force=force_emit)
 
                 written, actual_sha256 = _download_file_with_metadata(
                     chosen_endpoint,
                     chosen_repo_id,
-                    str(file_entry["path"]),
+                    rel_str,
                     dest,
                     int(file_entry["size"]),
                     str(file_entry["sha256"]),
@@ -1189,11 +1439,13 @@ def download_model(
                     trusted_root=trusted_root,
                     tracker=tracker,
                 )
+                dest_stat = dest.lstat()
                 artifact_files_manifest.append(
                     {
-                        "path": str(file_entry["path"]),
+                        "path": rel_str,
                         "size": written,
                         "sha256": actual_sha256,
+                        "mtime_ns": dest_stat.st_mtime_ns,
                     }
                 )
             manifest_artifacts.append(
@@ -1201,34 +1453,42 @@ def download_model(
                     "repo_id": artifact.repo_id,
                     "resolved_repo_id": chosen_repo_id,
                     "subdir": artifact.subdir,
-                    "revision": artifact.revision,
+                    "revision": (artifact.revision or "main").strip(),
                     "files": artifact_files_manifest,
                 }
             )
 
         record_progress("verify", total_bytes, total_bytes, primary_source, force=True)
+        if _dir_has_part_or_symlink(staging_dir):
+            raise MultimodalError(
+                "DOWNLOAD_FAILED",
+                "Refusing to activate staging directory with leftover .part files or symlinks.",
+            )
         actual_bytes = directory_size_bytes(staging_dir)
         real_hosts = tracker.hosts() or source_hosts
         primary_host = real_hosts[0] if real_hosts else ""
+        manifest_payload = {
+            "model_id": spec.id,
+            "repo_id": spec.repo_id,
+            "upstream_repo_id": spec.effective_upstream_repo_id(),
+            "artifact_repo_id": spec.effective_artifact_repo_id(),
+            "artifacts_count": len(artifacts),
+            "artifacts": manifest_artifacts,
+            "engine": spec.engine,
+            "source": primary_source,
+            "source_host": primary_host,
+            "source_hosts": real_hosts,
+            "file_count": total_files,
+            "total_bytes": actual_bytes,
+            "downloaded_at": utc_now_iso(),
+        }
         atomic_write_json(
             paths.model_manifest(staging_dir),
-            {
-                "model_id": spec.id,
-                "repo_id": spec.repo_id,
-                "upstream_repo_id": spec.effective_upstream_repo_id(),
-                "artifact_repo_id": spec.effective_artifact_repo_id(),
-                "artifacts_count": len(artifacts),
-                "artifacts": manifest_artifacts,
-                "engine": spec.engine,
-                "source": primary_source,
-                "source_host": primary_host,
-                "source_hosts": real_hosts,
-                "file_count": total_files,
-                "total_bytes": actual_bytes,
-                "downloaded_at": utc_now_iso(),
-            },
+            manifest_payload,
             trusted_root=trusted_root,
         )
+        if not _manifest_covers_artifacts(staging_dir, spec, manifest_payload, trusted_root, verify_hashes=True):
+            raise MultimodalError("DOWNLOAD_FAILED", "Staged model manifest failed completeness verification.")
 
         atomic_swap_directory(staging_dir, final_dir, trusted_root, f".{spec.dir_name}.bak-{job_id}")
         clear_job_record(paths, "model", spec.id)

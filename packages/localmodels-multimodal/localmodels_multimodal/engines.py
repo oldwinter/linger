@@ -218,15 +218,27 @@ def _find_uv(home: Path) -> Optional[str]:
 
 
 def _run_checked(argv: List[str], env: Dict[str, str]) -> str:
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         argv,
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-        check=False,
     )
-    output = (proc.stdout or "").strip()
+    try:
+        stdout_text, _ = proc.communicate()
+    except BaseException:
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=0.15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+        except OSError:
+            pass
+        raise
+    output = (stdout_text or "").strip()
     if proc.returncode != 0:
         tail = output[-600:] if len(output) > 600 else output
         raise MultimodalError(
@@ -314,10 +326,11 @@ def install_engine(
     started_at = utc_now_iso()
     final_root = paths.engine_root(spec.id)
     staging_root = paths.multimodal_tools_root / f".{spec.id}.tmp-{job_id}"
+    trusted_tools_root = paths.trusted_root_for(final_root, paths.tools_dir)
     try:
-        ensure_private_dir(paths.multimodal_tools_root, trusted_root=paths.tools_dir)
-        assert_no_symlink_in_tree(final_root, paths.tools_dir)
-        assert_no_symlink_in_tree(staging_root, paths.tools_dir)
+        ensure_private_dir(paths.multimodal_tools_root, trusted_root=trusted_tools_root)
+        assert_no_symlink_in_tree(final_root, trusted_tools_root)
+        assert_no_symlink_in_tree(staging_root, trusted_tools_root)
     except ValueError as exc:
         lock.release()
         raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
@@ -428,7 +441,7 @@ def install_engine(
             trusted_root=paths.tools_dir,
         )
 
-        atomic_swap_directory(staging_root, final_root, paths.tools_dir, f".{spec.id}.bak-{job_id}")
+        atomic_swap_directory(staging_root, final_root, trusted_tools_root, f".{spec.id}.bak-{job_id}")
         clear_job_record(paths, "engine", spec.id)
 
         installed_bytes = directory_size_bytes(final_root)
@@ -458,17 +471,23 @@ def install_engine(
         return status
     except KeyboardInterrupt:
         partial_bytes = directory_size_bytes(staging_root) if staging_root.exists() else 0
-        transfers = _emit_engine_transfer("cancelled", partial_bytes) if (install_attempted or partial_bytes > 0) else []
-        safe_rmtree(staging_root, paths.tools_dir)
+        transfers = _emit_engine_transfer("cancelled", partial_bytes) if install_attempted else []
+        try:
+            safe_rmtree(staging_root, trusted_tools_root)
+        except (OSError, ValueError):
+            pass
         clear_job_record(paths, "engine", spec.id)
         code = "CANCELLED" if cancelled else "INTERRUPTED"
         raise MultimodalError(code, f"Engine {spec.name} installation cancelled.", transfers=transfers)
     except MultimodalError as exc:
         partial_bytes = directory_size_bytes(staging_root) if staging_root.exists() else 0
         transfers = exc.transfers or (
-            _emit_engine_transfer("failed", partial_bytes) if (install_attempted or partial_bytes > 0) else []
+            _emit_engine_transfer("failed", partial_bytes) if install_attempted else []
         )
-        safe_rmtree(staging_root, paths.tools_dir)
+        try:
+            safe_rmtree(staging_root, trusted_tools_root)
+        except (OSError, ValueError):
+            pass
         write_job_record(
             paths,
             "engine",
@@ -489,8 +508,11 @@ def install_engine(
         raise
     except Exception as exc:
         partial_bytes = directory_size_bytes(staging_root) if staging_root.exists() else 0
-        transfers = _emit_engine_transfer("failed", partial_bytes) if (install_attempted or partial_bytes > 0) else []
-        safe_rmtree(staging_root, paths.tools_dir)
+        transfers = _emit_engine_transfer("failed", partial_bytes) if install_attempted else []
+        try:
+            safe_rmtree(staging_root, trusted_tools_root)
+        except (OSError, ValueError):
+            pass
         write_job_record(
             paths,
             "engine",

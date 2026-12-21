@@ -31,11 +31,18 @@ from localmodels_multimodal.catalog import (  # noqa: E402
     EngineSpec,
     ModelSpec,
 )
-from localmodels_multimodal.engines import MultimodalError, probe_engine, uninstall_engine  # noqa: E402
+from localmodels_multimodal.engines import (  # noqa: E402
+    MultimodalError,
+    install_engine,
+    probe_engine,
+    uninstall_engine,
+)
 from localmodels_multimodal.models import (  # noqa: E402
     ALLOWED_HF_HOSTS,
     _dir_has_weights,
     _download_file,
+    _download_file_with_metadata,
+    _safe_urlopen,
     _validate_hf_endpoint,
     _validate_request_url,
     download_model,
@@ -45,10 +52,12 @@ from localmodels_multimodal.models import (  # noqa: E402
 )
 from localmodels_multimodal.state import (  # noqa: E402
     RuntimePaths,
+    atomic_swap_directory,
     atomic_write_json,
     detect_hardware_accel,
     detect_platform,
     is_platform_supported,
+    recover_interrupted_swap,
     write_hardware_accel_pref,
 )
 
@@ -1121,6 +1130,269 @@ class MultimodalManagerTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_single_dns_resolution_prevents_rebinding_to_disallowed_ip(self) -> None:
+        # Simulate DNS rebinding: first resolution returns public IP, second would return loopback.
+        dns_calls: List[Tuple[str, int]] = []
+        answers = [["93.184.216.34"], ["127.0.0.1"]]
+
+        def fake_dns(host: str, port: int) -> List[str]:
+            idx = min(len(dns_calls), len(answers) - 1)
+            dns_calls.append((host, port))
+            return answers[idx]
+
+        connected_addrs: List[Tuple[str, int]] = []
+
+        class _StopAfterConnect(RuntimeError):
+            pass
+
+        def spy_create_connection(addr: Tuple[str, int], *_args: Any, **_kwargs: Any) -> Any:
+            connected_addrs.append(addr)
+            raise _StopAfterConnect("intercepted before real network dial")
+
+        with mock.patch.object(mm_models, "_DNS_RESOLVER", side_effect=fake_dns):
+            with mock.patch("socket.create_connection", side_effect=spy_create_connection):
+                with self.assertRaises(_StopAfterConnect):
+                    _safe_urlopen("https://huggingface.co/api/models/org/repo/tree/main", {})
+
+        self.assertEqual(len(dns_calls), 1, "DNS must be resolved exactly once per request")
+        self.assertEqual(connected_addrs, [("93.184.216.34", 443)], "TCP connect must dial the pinned validated IP")
+
+        # When DNS resolves to a disallowed IP, socket.create_connection must never be called.
+        connected_addrs.clear()
+        with mock.patch.object(mm_models, "_DNS_RESOLVER", return_value=["169.254.169.254"]):
+            with mock.patch("socket.create_connection", side_effect=spy_create_connection):
+                with self.assertRaises(MultimodalError) as err:
+                    _safe_urlopen("https://huggingface.co/api/models/org/repo/tree/main", {})
+        self.assertEqual(err.exception.code, "INVALID_ENDPOINT")
+        self.assertEqual(connected_addrs, [])
+
+    def test_cli_does_not_resolve_symlinked_omlx_model_dir_and_blocks_escape(self) -> None:
+        outside_dir = Path(self._tmp.name) / "outside-omlx"
+        outside_dir.mkdir(parents=True, exist_ok=True)
+        symlink_omlx = Path(self._tmp.name) / "state" / "omlx-link"
+        symlink_omlx.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(outside_dir, symlink_omlx)
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-P",
+                "-s",
+                "-m",
+                "localmodels_multimodal",
+                "model",
+                "download",
+                "qwen3-embedding-0.6b",
+                "--base-dir",
+                str(self.paths.base_dir),
+                "--state-dir",
+                str(self.paths.state_dir),
+                "--tools-dir",
+                str(self.paths.tools_dir),
+                "--omlx-model-dir",
+                str(symlink_omlx),
+                "--home-dir",
+                str(self.paths.home_dir),
+                "--allow-unsupported-platform",
+                "--jsonl",
+            ],
+            env={"PYTHONPATH": str(PACKAGE_ROOT)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+        lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
+        self.assertTrue(lines)
+        self.assertEqual(lines[-1]["code"], "SYMLINK_FORBIDDEN")
+        self.assertEqual(list(outside_dir.iterdir()), [])
+
+        # Parent symlink under workspace root leading to --omlx-model-dir must also be refused.
+        parent_link = Path(self._tmp.name) / "omlx-parent-link"
+        os.symlink(outside_dir, parent_link)
+        proc2 = subprocess.run(
+            [
+                sys.executable,
+                "-P",
+                "-s",
+                "-m",
+                "localmodels_multimodal",
+                "model",
+                "download",
+                "qwen3-embedding-0.6b",
+                "--base-dir",
+                str(self.paths.base_dir),
+                "--state-dir",
+                str(self.paths.state_dir),
+                "--tools-dir",
+                str(self.paths.tools_dir),
+                "--omlx-model-dir",
+                str(parent_link / "models"),
+                "--home-dir",
+                str(self.paths.home_dir),
+                "--allow-unsupported-platform",
+                "--jsonl",
+            ],
+            env={"PYTHONPATH": str(PACKAGE_ROOT)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc2.returncode, 1)
+        lines2 = [json.loads(line) for line in proc2.stdout.strip().splitlines() if line.strip()]
+        self.assertEqual(lines2[-1]["code"], "SYMLINK_FORBIDDEN")
+        self.assertEqual(list(outside_dir.iterdir()), [])
+
+    def test_atomic_swap_rolls_back_on_keyboard_interrupt_and_recovers_backup(self) -> None:
+        root = Path(self._tmp.name) / "swap-root"
+        final_dir = root / "model-a"
+        staging_dir = root / ".model-a.tmp-1"
+        final_dir.mkdir(parents=True, exist_ok=True)
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        (final_dir / "keep.txt").write_text("active-v1", encoding="utf-8")
+        (staging_dir / "new.txt").write_text("staged-v2", encoding="utf-8")
+
+        real_replace = os.replace
+
+        def interrupt_on_activate(src: Any, dst: Any) -> None:
+            if Path(src) == staging_dir and Path(dst) == final_dir:
+                raise KeyboardInterrupt("simulated SIGTERM/SIGINT during activation")
+            real_replace(src, dst)
+
+        with mock.patch("os.replace", side_effect=interrupt_on_activate):
+            with self.assertRaises(KeyboardInterrupt):
+                atomic_swap_directory(staging_dir, final_dir, root, ".model-a.bak-1")
+
+        self.assertTrue((final_dir / "keep.txt").is_file())
+        self.assertEqual((final_dir / "keep.txt").read_text(encoding="utf-8"), "active-v1")
+
+        # Simulated abrupt crash leaving only .bak directory recovers cleanly.
+        bak_dir = root / ".model-a.bak-crash"
+        os.replace(final_dir, bak_dir)
+        self.assertFalse(final_dir.exists())
+        self.assertTrue(recover_interrupted_swap(final_dir, root, "model-a"))
+        self.assertEqual((final_dir / "keep.txt").read_text(encoding="utf-8"), "active-v1")
+
+    def test_tampered_same_length_revision_change_truncated_manifest_and_part_conflict(self) -> None:
+        spec = [m for m in MODELS if m.id == "qwen3-embedding-0.6b"][0]
+        good_bytes = b"GOOD_WEIGHTS_123" * 32
+        tampered_bytes = b"EVIL_WEIGHTS_999" * 32
+        self.assertEqual(len(good_bytes), len(tampered_bytes))
+
+        srv = MockHFServer({"model.safetensors": good_bytes}, spec.repo_id)
+        try:
+            res = download_model(spec.id, self.paths, self.platform_supported, lambda _e: None, hf_endpoint=srv.url)
+            self.assertEqual(res["state"], "installed")
+            model_dir = Path(res["local_path"])
+
+            # 1. Same-length tampering must be detected by probe_model and healed on re-download.
+            (model_dir / "model.safetensors").write_bytes(tampered_bytes)
+            tampered_probe = probe_model(spec, self.paths, self.platform_supported)
+            self.assertFalse(tampered_probe["installed"])
+            self.assertEqual(tampered_probe["state"], "absent")
+
+            healed = download_model(spec.id, self.paths, self.platform_supported, lambda _e: None, hf_endpoint=srv.url)
+            self.assertEqual(healed["state"], "installed")
+            self.assertEqual((model_dir / "model.safetensors").read_bytes(), good_bytes)
+
+            # 2. Revision mismatch must not probe as installed.
+            rev2_spec = ModelSpec(
+                id=spec.id,
+                name=spec.name,
+                engine=spec.engine,
+                modality=spec.modality,
+                role=spec.role,
+                license=spec.license,
+                quantization=spec.quantization,
+                repo_id=spec.repo_id,
+                dir_name=spec.dir_name,
+                estimated_disk_bytes=spec.estimated_disk_bytes,
+                estimated_peak_bytes=spec.estimated_peak_bytes,
+                artifacts=(ArtifactSpec(repo_id=spec.repo_id, revision="rev-v2"),),
+            )
+            rev_probe = probe_model(rev2_spec, self.paths, self.platform_supported)
+            self.assertFalse(rev_probe["installed"])
+
+            # 3. Leftover .part file inside managed model dir invalidates probe.
+            part_conflict = model_dir / "model.safetensors.part"
+            part_conflict.write_bytes(b"stale")
+            self.assertFalse(probe_model(spec, self.paths, self.platform_supported)["installed"])
+            part_conflict.unlink()
+            self.assertTrue(probe_model(spec, self.paths, self.platform_supported)["installed"])
+
+            # 4. Truncated/incomplete manifest must NOT pass probe (even with weight files on disk).
+            manifest_path = self.paths.model_manifest(model_dir)
+            manifest_path.write_text('{"model_id": "truncated', encoding="utf-8")
+            self.assertFalse(probe_model(spec, self.paths, self.platform_supported)["installed"])
+            manifest_path.write_text('{"model_id": "no-artifacts"}', encoding="utf-8")
+            self.assertFalse(probe_model(spec, self.paths, self.platform_supported)["installed"])
+
+            # 5. Stale .part with mismatched .part.meta.json revision discards .part instead of resuming.
+            dest = Path(self._tmp.name) / "part-meta-mismatch" / "model.safetensors"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            part = dest.with_name(dest.name + ".part")
+            part_meta = dest.with_name(dest.name + ".part.meta.json")
+            part.write_bytes(tampered_bytes[:64])
+            atomic_write_json(
+                part_meta,
+                {
+                    "repo_id": spec.repo_id,
+                    "revision": "old-rev",
+                    "path": "model.safetensors",
+                    "url": f"{srv.url}/{spec.repo_id}/resolve/old-rev/model.safetensors?download=true",
+                    "expected_size": len(good_bytes),
+                    "expected_sha256": hashlib.sha256(good_bytes).hexdigest(),
+                },
+            )
+            prev_ranges = srv.range_requests
+            written, sha = _download_file_with_metadata(
+                srv.url,
+                spec.repo_id,
+                "model.safetensors",
+                dest,
+                len(good_bytes),
+                hashlib.sha256(good_bytes).hexdigest(),
+                lambda _n: None,
+                revision="main",
+            )
+            self.assertEqual(srv.range_requests, prev_ranges, "mismatched .part.meta.json must restart from byte 0")
+            self.assertEqual(written, len(good_bytes))
+            self.assertEqual(sha, hashlib.sha256(good_bytes).hexdigest())
+            self.assertFalse(part.exists())
+            self.assertFalse(part_meta.exists())
+        finally:
+            srv.close()
+
+    def test_local_venv_creation_failure_does_not_emit_pypi_transfer(self) -> None:
+        fake_bin = self.paths.resolved_home() / ".local" / "bin"
+        fake_uv = fake_bin / "uv"
+        _make_executable(
+            fake_uv,
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"venv\" ]; then\n"
+            "  shift\n"
+            "  while [ \"$#\" -gt 1 ]; do shift; done\n"
+            "  mkdir -p \"$1\"\n"
+            "  printf 'partial-local-venv' > \"$1/marker\"\n"
+            "  exit 1\n"
+            "fi\n"
+            "exit 1\n",
+        )
+        events: List[Dict[str, Any]] = []
+        with mock.patch.dict(os.environ, {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}):
+            with self.assertRaises(MultimodalError) as ctx:
+                install_engine(
+                    "mflux",
+                    self.paths,
+                    self.platform_supported,
+                    events.append,
+                )
+        self.assertEqual(ctx.exception.code, "INSTALL_FAILED")
+        self.assertEqual(ctx.exception.transfers, [], "local venv failure must not report pypi.org transfer")
+        self.assertEqual([ev for ev in events if ev.get("event") == "transfer_summary"], [])
 
 
 if __name__ == "__main__":
