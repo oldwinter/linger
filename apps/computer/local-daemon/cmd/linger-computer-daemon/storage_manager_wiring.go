@@ -40,6 +40,7 @@ func newDaemonStorageManager(
 		ProtectedPaths:                       protected,
 		InitialDefaultAssistantWorkspaceRoot: computer.DefaultAssistantWorkspaceRoot,
 		InitialAssistantWorkspaceOverrides:   computer.AssistantWorkspaceOverrides,
+		AssistantWorkspacesInstanceID:        computer.AssistantWorkspacesInstanceID,
 		Logger:                               slog.Default(),
 		AgentContexts: func(ctx context.Context) ([]storagemanager.AgentContextSnapshot, error) {
 			if views == nil {

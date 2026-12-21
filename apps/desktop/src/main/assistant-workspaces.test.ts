@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -699,26 +700,44 @@ describe("AssistantWorkspacesBridge", () => {
       let picked: string | undefined;
       let failDaemon = false;
       let rev = 0;
+      const liveCustomPaths = new Map<string, string>();
+      const buildSummaryBody = () => {
+        const defaultRoot = path.join(env.homeDir, "LingerX", "Assistants");
+        return {
+          scanned_at_ms: 1700000000000 + rev,
+          config_revision: rev,
+          default_root: defaultRoot,
+          effective_default_root: defaultRoot,
+          is_custom_default_root: false,
+          incomplete: false,
+          assistants: Array.from(liveCustomPaths.entries()).map(
+            ([aid, custom]) => ({
+              agent_id: aid,
+              folder_name: aid,
+              effective_path: custom,
+              is_custom_override: true,
+              custom_path: custom,
+              registered: true,
+              exists: true,
+              bytes: 0,
+              entry_count: 0,
+              incomplete: false,
+              active_task: false,
+              legacy: {
+                has_legacy_outputs: false,
+                bytes: 0,
+                file_count: 0,
+                incomplete: false,
+              },
+            }),
+          ),
+        };
+      };
 
       const requestDaemon = vi.fn<DaemonControlRequester>(
         async (method, _reqPath, payload) => {
           if (method === "GET") {
-            return {
-              status: 200,
-              body: {
-                scanned_at_ms: 1700000000000 + rev,
-                config_revision: rev,
-                default_root: path.join(env.homeDir, "LingerX", "Assistants"),
-                effective_default_root: path.join(
-                  env.homeDir,
-                  "LingerX",
-                  "Assistants",
-                ),
-                is_custom_default_root: false,
-                incomplete: false,
-                assistants: [],
-              },
-            };
+            return { status: 200, body: buildSummaryBody() };
           }
           if (failDaemon) {
             return {
@@ -735,53 +754,14 @@ describe("AssistantWorkspacesBridge", () => {
             set_custom_path?: string;
             clear_custom_path?: boolean;
           };
-          return {
-            status: 200,
-            body: {
-              scanned_at_ms: 1700000000000 + rev,
-              config_revision: rev,
-              default_root: path.join(env.homeDir, "LingerX", "Assistants"),
-              effective_default_root: path.join(
-                env.homeDir,
-                "LingerX",
-                "Assistants",
-              ),
-              is_custom_default_root: false,
-              incomplete: false,
-              assistants: body.agent_id
-                ? [
-                    {
-                      agent_id: body.agent_id,
-                      folder_name: body.agent_id,
-                      effective_path: body.clear_custom_path
-                        ? path.join(
-                            env.homeDir,
-                            "LingerX",
-                            "Assistants",
-                            body.agent_id,
-                          )
-                        : (body.set_custom_path ?? ""),
-                      is_custom_override: !body.clear_custom_path,
-                      ...(body.clear_custom_path
-                        ? {}
-                        : { custom_path: body.set_custom_path }),
-                      registered: true,
-                      exists: true,
-                      bytes: 0,
-                      entry_count: 0,
-                      incomplete: false,
-                      active_task: false,
-                      legacy: {
-                        has_legacy_outputs: false,
-                        bytes: 0,
-                        file_count: 0,
-                        incomplete: false,
-                      },
-                    },
-                  ]
-                : [],
-            },
-          };
+          if (body.agent_id) {
+            if (body.clear_custom_path) {
+              liveCustomPaths.delete(body.agent_id);
+            } else if (body.set_custom_path) {
+              liveCustomPaths.set(body.agent_id, body.set_custom_path);
+            }
+          }
+          return { status: 200, body: buildSummaryBody() };
         },
       );
 
@@ -4265,6 +4245,1226 @@ describe("AssistantWorkspacesBridge", () => {
       expect(aPutPayloads.some((p) => p.reset_default_root === true)).toBe(
         true,
       );
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it("does not overwrite concurrent tail field edit R when 409 head matches existing root X at rev r+1 (Round 5 F1)", async () => {
+    const env = await makeTempEnv();
+    try {
+      const rootX = path.join(env.homeDir, "F1RootX");
+      const customL = path.join(env.homeDir, "F1CustomL");
+      const customR = path.join(env.homeDir, "F1CustomR");
+      await fs.mkdir(rootX, { recursive: true });
+      await fs.mkdir(customL, { recursive: true });
+      await fs.mkdir(customR, { recursive: true });
+      const builtIn = path.join(env.homeDir, "LingerX", "Assistants");
+
+      let daemonRev = 3;
+      let daemonRoot = rootX;
+      let daemonYCustom: string | undefined;
+      let online = true;
+      let putCountAfterConflict = 0;
+
+      const buildSummary = () => ({
+        scanned_at_ms: 1700000000000 + daemonRev,
+        config_revision: daemonRev,
+        default_root: builtIn,
+        effective_default_root: daemonRoot,
+        is_custom_default_root: true,
+        incomplete: false,
+        assistants: daemonYCustom
+          ? [
+              {
+                agent_id: "mgmt-y",
+                folder_name: "AgentY",
+                registered: true,
+                effective_path: daemonYCustom,
+                is_custom_override: true,
+                custom_path: daemonYCustom,
+                exists: true,
+                bytes: 0,
+                entry_count: 0,
+                incomplete: false,
+                active_task: false,
+                legacy: {
+                  has_legacy_outputs: false,
+                  bytes: 0,
+                  file_count: 0,
+                  incomplete: false,
+                },
+              },
+            ]
+          : [],
+      });
+
+      let pickedPath = rootX;
+      const requestDaemon = vi.fn<DaemonControlRequester>(
+        async (method, _url, body) => {
+          if (!online) {
+            throw new DaemonControlRequestError("daemon_offline", "offline");
+          }
+          if (method === "GET") {
+            return { status: 200, body: buildSummary() };
+          }
+          const payload = (body ?? {}) as {
+            expected_revision?: number;
+            set_default_root?: string;
+            agent_id?: string;
+            set_custom_path?: string;
+          };
+          if (payload.expected_revision !== daemonRev) {
+            return {
+              status: 409,
+              body: {
+                ok: false,
+                error: { code: "CONFIG_CONFLICT", message: "stale revision" },
+              },
+            };
+          }
+          putCountAfterConflict += 1;
+          if (payload.set_default_root) daemonRoot = payload.set_default_root;
+          if (payload.agent_id === "mgmt-y" && payload.set_custom_path) {
+            daemonYCustom = payload.set_custom_path;
+          }
+          daemonRev += 1;
+          return { status: 200, body: buildSummary() };
+        },
+      );
+
+      const bridge = new AssistantWorkspacesBridge({
+        requestDaemon,
+        config: env.config,
+        pickDirectory: async () => pickedPath,
+        openPath: async () => "",
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+
+      // 1. Sync initial baseline at rev 3 (root is already X, Y has no override).
+      const init = await bridge.getSummary();
+      expect(init.configRevision).toBe(3);
+
+      // 2. Go offline: re-select root X, then set Y = L -> queue [set_root(X), set_custom(Y, L)].
+      online = false;
+      pickedPath = rootX;
+      expect((await bridge.pickAndSetDefaultRoot()).syncState).toBe(
+        "pending_sync",
+      );
+      pickedPath = customL;
+      expect(
+        (
+          await bridge.pickAndSetAssistantOverride({
+            agentId: "mgmt-y",
+            displayName: "AgentY",
+          })
+        ).syncState,
+      ).toBe("pending_sync");
+
+      // 3. Another writer sets Y = R on Daemon -> rev bumps 3 -> 4!
+      daemonYCustom = customR;
+      daemonRev = 4;
+      online = true;
+      putCountAfterConflict = 0;
+
+      // 4. Refresh replays [set_root(X), set_custom(Y, L)] with expected_revision=3.
+      // 409 read-back sees root==X (delta 1), MUST detect Y drifted from baseline -> R
+      // and MUST NOT advance revision or overwrite R with L!
+      const after = await bridge.getSummary();
+      expect(after.hasPendingSync).toBe(true);
+      expect(daemonYCustom).toBe(customR);
+      expect(daemonRev).toBe(4);
+      expect(putCountAfterConflict).toBe(0);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it("preserves concurrent R and clears pendingSync cleanly when 409 rollback confirms prefix X and leaves no prior ops (Round 5 F2)", async () => {
+    const env = await makeTempEnv();
+    try {
+      const rootX = path.join(env.homeDir, "F2RootX");
+      const customL = path.join(env.homeDir, "F2CustomL");
+      const customR = path.join(env.homeDir, "F2CustomR");
+      await fs.mkdir(rootX, { recursive: true });
+      await fs.mkdir(customL, { recursive: true });
+      await fs.mkdir(customR, { recursive: true });
+      const builtIn = path.join(env.homeDir, "LingerX", "Assistants");
+
+      const instId = computeAssistantWorkspacesInstanceId({
+        activeHome: env.lingerHomeDir,
+        daemonStateDir: env.daemonStateDir,
+      });
+
+      let daemonRev = 0;
+      let daemonRoot = builtIn;
+      let daemonYCustom: string | undefined;
+      let dropNextPut = false;
+      const putPayloads: Record<string, unknown>[] = [];
+
+      const buildSummary = () => ({
+        scanned_at_ms: 1700000000000 + daemonRev,
+        instance_id: instId,
+        config_revision: daemonRev,
+        default_root: builtIn,
+        effective_default_root: daemonRoot,
+        is_custom_default_root: daemonRoot !== builtIn,
+        incomplete: false,
+        assistants: daemonYCustom
+          ? [
+              {
+                agent_id: "mgmt-y",
+                folder_name: "AgentY",
+                registered: true,
+                effective_path: daemonYCustom,
+                is_custom_override: true,
+                custom_path: daemonYCustom,
+                exists: true,
+                bytes: 0,
+                entry_count: 0,
+                incomplete: false,
+                active_task: false,
+                legacy: {
+                  has_legacy_outputs: false,
+                  bytes: 0,
+                  file_count: 0,
+                  incomplete: false,
+                },
+              },
+            ]
+          : [],
+      });
+
+      let pickedPath = rootX;
+      const requestDaemon = vi.fn<DaemonControlRequester>(
+        async (method, _url, body) => {
+          if (method === "GET") {
+            if (dropNextPut) {
+              throw new DaemonControlRequestError("timeout", "readback lost");
+            }
+            return { status: 200, body: buildSummary() };
+          }
+          const payload = (body ?? {}) as Record<string, unknown>;
+          putPayloads.push(payload);
+          if (payload.expected_revision !== daemonRev) {
+            return {
+              status: 409,
+              body: {
+                ok: false,
+                error: { code: "CONFIG_CONFLICT", message: "stale revision" },
+              },
+            };
+          }
+          if (typeof payload.set_default_root === "string") {
+            daemonRoot = payload.set_default_root;
+          }
+          if (payload.clear_custom_path && payload.agent_id === "mgmt-y") {
+            daemonYCustom = undefined;
+          } else if (
+            typeof payload.set_custom_path === "string" &&
+            payload.agent_id === "mgmt-y"
+          ) {
+            daemonYCustom = payload.set_custom_path;
+          }
+          daemonRev += 1;
+          if (dropNextPut) {
+            throw new DaemonControlRequestError("timeout", "put response lost");
+          }
+          return { status: 200, body: buildSummary() };
+        },
+      );
+
+      const bridge = new AssistantWorkspacesBridge({
+        requestDaemon,
+        config: env.config,
+        pickDirectory: async () => pickedPath,
+        openPath: async () => "",
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+
+      // 1. Sync baseline rev 0.
+      await bridge.getSummary();
+
+      // 2. Set root X -> commits on Daemon (rev 1), but response + readback time out.
+      dropNextPut = true;
+      pickedPath = rootX;
+      const resX = await bridge.pickAndSetDefaultRoot();
+      expect(resX.code).toBe("OUTCOME_UNKNOWN");
+      dropNextPut = false;
+
+      // 3. Another writer sets Y = R on Daemon -> rev 2.
+      daemonYCustom = customR;
+      daemonRev = 2;
+
+      // 4. Before refreshing, user appends Y = L -> sends [X, Y=L] with rev 0.
+      // 409 read-back confirms X, halts on conflict for Y=L; rollback has 0 remaining
+      // prior ops and MUST finish cleanly as pendingSync: false with Y=R (NEVER
+      // writing legacy `pendingSync: true` with empty pendingOps)!
+      pickedPath = customL;
+      const resY = await bridge.pickAndSetAssistantOverride({
+        agentId: "mgmt-y",
+        displayName: "AgentY",
+      });
+      expect(resY.ok).toBe(false);
+      expect(resY.code).toBe("CONFIG_CONFLICT");
+
+      const persisted = resolveScopedAssistantWorkspacesConfig(
+        env.config.get().assistantWorkspaces,
+        instId,
+      );
+      expect(persisted.pendingSync).toBeFalsy();
+      expect(persisted.pendingOps).toBeUndefined();
+      expect(persisted.overrides?.["mgmt-y"]?.customPath).toBe(customR);
+
+      // 5. Subsequent refresh MUST NOT emit clear_custom_path(mgmt-y); R stays intact!
+      const putsBeforeRefresh = putPayloads.length;
+      const refreshed = await bridge.getSummary();
+      expect(refreshed.hasPendingSync).toBe(false);
+      expect(daemonYCustom).toBe(customR);
+      expect(
+        putPayloads
+          .slice(putsBeforeRefresh)
+          .some((p) => p.clear_custom_path === true),
+      ).toBe(false);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it("does not leak unconfirmed pending conflict target L into daemonConfig cold-start mirror on restart (Round 5 F3)", async () => {
+    const env = await makeTempEnv();
+    try {
+      const rootX0 = path.join(env.homeDir, "F3RootX0");
+      const rootL = path.join(env.homeDir, "F3RootL");
+      const rootR = path.join(env.homeDir, "F3RootR");
+      await fs.mkdir(rootX0, { recursive: true });
+      await fs.mkdir(rootL, { recursive: true });
+      await fs.mkdir(rootR, { recursive: true });
+      const builtIn = path.join(env.homeDir, "LingerX", "Assistants");
+      const daemonDir = path.join(env.userDataDir, "computer");
+      const instId = computeAssistantWorkspacesInstanceId({
+        activeHome: env.lingerHomeDir,
+        daemonStateDir: path.join(daemonDir, "state"),
+      });
+
+      let daemonRev = 1;
+      let daemonRoot = rootX0;
+      let online = true;
+      const bridge = new AssistantWorkspacesBridge({
+        requestDaemon: async (method, _url, body) => {
+          if (!online) {
+            throw new DaemonControlRequestError("daemon_offline", "offline");
+          }
+          if (method === "GET") {
+            return {
+              status: 200,
+              body: {
+                scanned_at_ms: 1700000000000 + daemonRev,
+                instance_id: instId,
+                config_revision: daemonRev,
+                default_root: builtIn,
+                effective_default_root: daemonRoot,
+                is_custom_default_root: true,
+                incomplete: false,
+                assistants: [],
+              },
+            };
+          }
+          const payload = (body ?? {}) as { expected_revision?: number };
+          if (payload.expected_revision !== daemonRev) {
+            return {
+              status: 409,
+              body: {
+                ok: false,
+                error: { code: "CONFIG_CONFLICT", message: "conflict" },
+              },
+            };
+          }
+          return { status: 500, body: {} };
+        },
+        config: env.config,
+        pickDirectory: async () => rootL,
+        openPath: async () => "",
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => path.join(daemonDir, "state"),
+      });
+
+      // 1. Confirm baseline rootX0 at rev 1.
+      await bridge.getSummary();
+
+      // 2. Offline edit to rootL; meanwhile Daemon advances to rootR at rev 2.
+      online = false;
+      expect((await bridge.pickAndSetDefaultRoot()).syncState).toBe(
+        "pending_sync",
+      );
+      daemonRoot = rootR;
+      daemonRev = 2;
+      online = true;
+
+      // 3. Refresh hits genuine 409 conflict and preserves pending rootL + baseline rootX0 (rev 1).
+      const conflicted = await bridge.getSummary();
+      expect(conflicted.hasPendingSync).toBe(true);
+
+      // 4a. Cold-start daemonConfig WITH existing same-instance mirror (rootR) preserves rootR!
+      const cfgWithExisting = daemonConfig(
+        { ...env.config.get(), tenantId: "ten-1" },
+        { computerId: "c1", gatewayUrl: "wss://gw/v1", token: "tok" },
+        {
+          directory: daemonDir,
+          activeLingerHome: env.lingerHomeDir,
+          existingAssistantWorkspacesMirror: {
+            instanceId: instId,
+            defaultRoot: rootR,
+          },
+        },
+      );
+      expect(cfgWithExisting.default_assistant_workspace_root).toBe(rootR);
+      expect(cfgWithExisting.assistant_workspaces_instance_id).toBe(instId);
+      expect(
+        cfgWithExisting.assistant_workspaces_config_revision,
+      ).toBeUndefined();
+
+      // 4b. Cold-start daemonConfig WITHOUT existing mirror emits ONLY confirmed baseline
+      // rootX0 tagged with baseRevision=1 (NEVER unconfirmed pending rootL!).
+      const cfgNoExisting = daemonConfig(
+        { ...env.config.get(), tenantId: "ten-1" },
+        { computerId: "c1", gatewayUrl: "wss://gw/v1", token: "tok" },
+        {
+          directory: daemonDir,
+          activeLingerHome: env.lingerHomeDir,
+        },
+      );
+      expect(cfgNoExisting.default_assistant_workspace_root).toBe(rootX0);
+      expect(cfgNoExisting.assistant_workspaces_config_revision).toBe(1);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it("validates and persists legacy pendingSync synthesized queue before PUT and rejects 257 ops with PENDING_QUEUE_FULL (Round 5 F4)", async () => {
+    const env = await makeTempEnv();
+    try {
+      const builtIn = path.join(env.homeDir, "LingerX", "Assistants");
+      const newRoot = path.join(env.homeDir, "F4NewRoot");
+      await fs.mkdir(newRoot, { recursive: true });
+      const instId = computeAssistantWorkspacesInstanceId({
+        activeHome: env.lingerHomeDir,
+        daemonStateDir: env.daemonStateDir,
+      });
+
+      const bus = new EventBus();
+      const grants = new WorkspaceGrantsModule({
+        pickDirectory: async () => undefined,
+        homeDir: env.homeDir,
+        protectedPaths: [env.userDataDir, env.daemonStateDir],
+      });
+      await grants.start({
+        bus,
+        config: env.config,
+        get: () => {
+          throw new Error("unused");
+        },
+        log: {
+          info: vi.fn(),
+          warn: vi.fn(),
+          error: vi.fn(),
+          debug: vi.fn(),
+        } as never,
+      });
+
+      // Legacy pendingSync: true (no pendingOps) with 256 unregistered folder overrides.
+      const legacyOverrides: Record<string, { readonly folderName: string }> =
+        {};
+      for (let i = 0; i < 256; i += 1) {
+        legacyOverrides[`mgmt-leg-${String(i).padStart(3, "0")}`] = {
+          folderName: `LegacyFolder${i}`,
+        };
+      }
+      env.config.update({
+        assistantWorkspaces: {
+          scoped: {
+            [instId]: {
+              overrides: legacyOverrides,
+              pendingSync: true,
+            },
+          },
+        },
+      });
+
+      let putCalls = 0;
+      const bridge = new AssistantWorkspacesBridge({
+        requestDaemon: async (method) => {
+          if (method === "PUT") {
+            putCalls += 1;
+          }
+          return {
+            status: 200,
+            body: {
+              scanned_at_ms: 1700000000000,
+              instance_id: instId,
+              config_revision: 5,
+              default_root: builtIn,
+              effective_default_root: builtIn,
+              is_custom_default_root: false,
+              incomplete: false,
+              assistants: [],
+            },
+          };
+        },
+        config: env.config,
+        workspaceGrants: grants,
+        pickDirectory: async () => newRoot,
+        openPath: async () => "",
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+
+      // 1. User appends set_default_root -> synthesized 256 + 1 = 257 ops!
+      // MUST fail with PENDING_QUEUE_FULL, send 0 PUTs, preserve legacy config,
+      // and revoke newly auto-created grant for newRoot!
+      const appendRes = await bridge.pickAndSetDefaultRoot();
+      expect(appendRes.ok).toBe(false);
+      expect(appendRes.code).toBe("PENDING_QUEUE_FULL");
+      expect(putCalls).toBe(0);
+      expect(grants.list().some((g) => g.path.includes("F4NewRoot"))).toBe(
+        false,
+      );
+      expect(
+        Object.keys(
+          resolveScopedAssistantWorkspacesConfig(
+            env.config.get().assistantWorkspaces,
+            instId,
+          ).overrides ?? {},
+        ),
+      ).toHaveLength(256);
+
+      // 2. Pure refresh path with 257 synthesized ops (256 overrides + custom defaultRoot):
+      // MUST NOT swallow #tryWriteScopedConfig failure or send ANY PUT!
+      env.config.update({
+        assistantWorkspaces: {
+          scoped: {
+            [instId]: {
+              defaultRoot: newRoot,
+              overrides: legacyOverrides,
+              pendingSync: true,
+            },
+          },
+        },
+      });
+      const refreshSum = await bridge.getSummary();
+      expect(refreshSum.hasPendingSync).toBe(true);
+      expect(putCalls).toBe(0);
+
+      // 3. Smaller legacy entry (2 ops): MUST persist synthesized pendingOps + baseRevision
+      // BEFORE the very first PUT leaves the process!
+      env.config.update({
+        assistantWorkspaces: {
+          scoped: {
+            [instId]: {
+              defaultRoot: newRoot,
+              overrides: { "mgmt-small": { folderName: "SmallBot" } },
+              pendingSync: true,
+            },
+          },
+        },
+      });
+      let persistedOpsBeforeFirstPut: number | undefined;
+      let persistedBaseRevBeforeFirstPut: number | undefined;
+      let smallRoot = builtIn;
+      let smallRev = 5;
+      const bridgeSmall = new AssistantWorkspacesBridge({
+        requestDaemon: async (method, _url, body) => {
+          if (method === "PUT") {
+            if (persistedOpsBeforeFirstPut === undefined) {
+              const snap = resolveScopedAssistantWorkspacesConfig(
+                env.config.get().assistantWorkspaces,
+                instId,
+              );
+              persistedOpsBeforeFirstPut = snap.pendingOps?.length;
+              persistedBaseRevBeforeFirstPut = snap.baseRevision;
+            }
+            const p = (body ?? {}) as { set_default_root?: string };
+            if (p.set_default_root) smallRoot = p.set_default_root;
+            smallRev += 1;
+          }
+          return {
+            status: 200,
+            body: {
+              scanned_at_ms: 1700000000001 + smallRev,
+              instance_id: instId,
+              config_revision: smallRev,
+              default_root: builtIn,
+              effective_default_root: smallRoot,
+              is_custom_default_root: smallRoot !== builtIn,
+              incomplete: false,
+              assistants: [],
+            },
+          };
+        },
+        config: env.config,
+        pickDirectory: async () => newRoot,
+        openPath: async () => "",
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+      await bridgeSmall.getSummary();
+      expect(persistedOpsBeforeFirstPut).toBe(2);
+      expect(persistedBaseRevBeforeFirstPut).toBe(5);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it("rejects mismatched Daemon instance_id responses and headers across shared-state activeHome switches (Round 5 F5)", async () => {
+    const env = await makeTempEnv();
+    try {
+      const homeA = path.join(env.root, "f5-home-a");
+      const homeB = path.join(env.root, "f5-home-b");
+      await fs.mkdir(homeA, { recursive: true });
+      await fs.mkdir(homeB, { recursive: true });
+      const builtIn = path.join(env.homeDir, "LingerX", "Assistants");
+      const instA = computeAssistantWorkspacesInstanceId({
+        activeHome: homeA,
+        daemonStateDir: env.daemonStateDir,
+      });
+      const instB = computeAssistantWorkspacesInstanceId({
+        activeHome: homeB,
+        daemonStateDir: env.daemonStateDir,
+      });
+
+      let activeHome = homeA;
+      let daemonServingInst = instA;
+      const seenHeaders: string[] = [];
+
+      const bridge = new AssistantWorkspacesBridge({
+        requestDaemon: async (_method, _url, _body, opts) => {
+          const hdr = opts?.headers?.["X-Linger-Assistant-Instance-ID"];
+          if (hdr) seenHeaders.push(hdr);
+          // Even if Daemon returns 200 with instA's payload while Desktop switched to instB,
+          // Desktop MUST reject the foreign instance payload and keep B clean!
+          return {
+            status: 200,
+            body: {
+              scanned_at_ms: 1700000000000,
+              instance_id: daemonServingInst,
+              config_revision: 1,
+              default_root: builtIn,
+              effective_default_root: builtIn,
+              is_custom_default_root: false,
+              incomplete: false,
+              assistants:
+                daemonServingInst === instA
+                  ? [
+                      {
+                        agent_id: "mgmt-a-only",
+                        folder_name: "AlphaOnly",
+                        registered: true,
+                        effective_path: path.join(builtIn, "AlphaOnly"),
+                        is_custom_override: false,
+                        exists: true,
+                        bytes: 0,
+                        entry_count: 0,
+                        incomplete: false,
+                        active_task: false,
+                        legacy: {
+                          has_legacy_outputs: false,
+                          bytes: 0,
+                          file_count: 0,
+                          incomplete: false,
+                          last_migrated_to: path.join(
+                            builtIn,
+                            "AlphaOnly",
+                            "Migrated-20261222-000000",
+                          ),
+                        },
+                      },
+                    ]
+                  : [],
+            },
+          };
+        },
+        config: env.config,
+        pickDirectory: async () => undefined,
+        openPath: async () => "",
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: homeA,
+        resolveLingerHome: () => activeHome,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+
+      // 1. Instance A syncs its assistant.
+      const sumA = await bridge.getSummary();
+      expect(sumA.assistants).toHaveLength(1);
+      expect(seenHeaders.at(-1)).toBe(instA);
+
+      // 2. Switch to B while Daemon is still serving instA -> MUST NOT leak A's assistant into B!
+      activeHome = homeB;
+      const sumBStaleDaemon = await bridge.getSummary();
+      expect(seenHeaders.at(-1)).toBe(instB);
+      expect(sumBStaleDaemon.assistants).toHaveLength(0);
+      expect(
+        resolveScopedAssistantWorkspacesConfig(
+          env.config.get().assistantWorkspaces,
+          instB,
+        ).overrides,
+      ).toBeUndefined();
+
+      // 3. Daemon restarts for instB -> clean empty B; switching back to A restores A!
+      daemonServingInst = instB;
+      const sumB = await bridge.getSummary();
+      expect(sumB.daemonStatus).toBe("online");
+      expect(sumB.assistants).toHaveLength(0);
+
+      activeHome = homeA;
+      daemonServingInst = instA;
+      const sumA2 = await bridge.getSummary();
+      expect(sumA2.assistants[0]?.folderName).toBe("AlphaOnly");
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it("updates queued ensure_agent allocatedFolderName when offline root change triggers collision reconciliation (Round 5 F6)", async () => {
+    const env = await makeTempEnv();
+    try {
+      const rootR1 = path.join(env.homeDir, "F6RootR1");
+      const rootR2 = path.join(env.homeDir, "F6RootR2");
+      const customAUnderR2 = path.join(rootR2, "Analyst");
+      await fs.mkdir(rootR1, { recursive: true });
+      await fs.mkdir(customAUnderR2, { recursive: true });
+      const builtIn = path.join(env.homeDir, "LingerX", "Assistants");
+      const instId = computeAssistantWorkspacesInstanceId({
+        activeHome: env.lingerHomeDir,
+        daemonStateDir: env.daemonStateDir,
+      });
+
+      let daemonRev = 1;
+      let daemonRoot = rootR1;
+      let online = true;
+      const daemonAgents = new Map<
+        string,
+        { folderName: string; customPath?: string }
+      >([["mgmt-a", { folderName: "Alice", customPath: customAUnderR2 }]]);
+      const sentPayloads: Record<string, unknown>[] = [];
+
+      const buildSummary = () => ({
+        scanned_at_ms: 1700000000000 + daemonRev,
+        instance_id: instId,
+        config_revision: daemonRev,
+        default_root: builtIn,
+        effective_default_root: daemonRoot,
+        is_custom_default_root: true,
+        incomplete: false,
+        assistants: Array.from(daemonAgents.entries()).map(([aid, st]) => ({
+          agent_id: aid,
+          folder_name: st.folderName,
+          registered: true,
+          effective_path: st.customPath ?? path.join(daemonRoot, st.folderName),
+          is_custom_override: Boolean(st.customPath),
+          ...(st.customPath ? { custom_path: st.customPath } : {}),
+          exists: true,
+          bytes: 0,
+          entry_count: 0,
+          incomplete: false,
+          active_task: false,
+          legacy: {
+            has_legacy_outputs: false,
+            bytes: 0,
+            file_count: 0,
+            incomplete: false,
+          },
+        })),
+      });
+
+      const bridge = new AssistantWorkspacesBridge({
+        requestDaemon: async (method, _url, body) => {
+          if (!online) {
+            throw new DaemonControlRequestError("daemon_offline", "offline");
+          }
+          if (method === "GET") {
+            return { status: 200, body: buildSummary() };
+          }
+          const payload = (body ?? {}) as Record<string, unknown>;
+          sentPayloads.push(payload);
+          if (payload.expected_revision !== daemonRev) {
+            return {
+              status: 409,
+              body: {
+                ok: false,
+                error: { code: "CONFIG_CONFLICT", message: "conflict" },
+              },
+            };
+          }
+          if (typeof payload.set_default_root === "string") {
+            daemonRoot = payload.set_default_root;
+          }
+          if (typeof payload.agent_id === "string" && payload.ensure_agent) {
+            daemonAgents.set(payload.agent_id, {
+              folderName:
+                (payload.preferred_folder_name as string | undefined) ??
+                "Analyst",
+            });
+          }
+          daemonRev += 1;
+          return { status: 200, body: buildSummary() };
+        },
+        config: env.config,
+        pickDirectory: async () => rootR2,
+        openPath: async () => "",
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+
+      // 1. Sync initial state (root R1, A custom path = R2/Analyst, folderName = Alice).
+      await bridge.getSummary();
+
+      // 2. Offline: open B ("Analyst") -> gets R1/Analyst, queues ensure_agent(B, "Analyst").
+      online = false;
+      const openB = await bridge.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-b",
+        displayName: "Analyst",
+      });
+      expect(path.basename(openB.path!)).toBe("Analyst");
+
+      // 3. Offline: switch default root to R2 -> collision reconciliation MUST rename
+      // B AND update the queued ensure_agent(B)'s allocatedFolderName!
+      const setR2 = await bridge.pickAndSetDefaultRoot();
+      expect(setR2.syncState).toBe("pending_sync");
+      const persisted = resolveScopedAssistantWorkspacesConfig(
+        env.config.get().assistantWorkspaces,
+        instId,
+      );
+      const reconciledFolderB = persisted.overrides?.["mgmt-b"]?.folderName;
+      expect(reconciledFolderB).toMatch(/^Analyst-[0-9a-f]{6}$/);
+      const queuedEnsureB = persisted.pendingOps?.find(
+        (op) => op.kind === "ensure_agent" && op.agentId === "mgmt-b",
+      );
+      expect(
+        queuedEnsureB?.kind === "ensure_agent"
+          ? queuedEnsureB.allocatedFolderName
+          : undefined,
+      ).toBe(reconciledFolderB);
+
+      // 4. Reconnect -> replays with updated preferred_folder_name and syncs cleanly!
+      online = true;
+      const synced = await bridge.getSummary();
+      expect(synced.hasPendingSync).toBe(false);
+      expect(daemonAgents.get("mgmt-b")?.folderName).toBe(reconciledFolderB);
+      expect(
+        sentPayloads.some(
+          (p) =>
+            p.agent_id === "mgmt-b" &&
+            p.preferred_folder_name === reconciledFolderB,
+        ),
+      ).toBe(true);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it("enforces allocatedFolderName check on registered custom overrides and case-sensitive matching on linux (Round 5 F7)", async () => {
+    const env = await makeTempEnv();
+    try {
+      const customPath = "/home/tester/CustomOverrideA";
+      const builtIn = "/home/tester/LingerX/Assistants";
+      const instId = computeAssistantWorkspacesInstanceId({
+        activeHome: env.lingerHomeDir,
+        daemonStateDir: env.daemonStateDir,
+      });
+
+      // Case A: Offline queued ensure_agent(A, "Analyst") at rev 0; Daemon already
+      // registered A with folderName "Other" AND custom override at rev 1 -> 409
+      // read-back MUST NOT skip folderName verification or pop ensure_agent!
+      env.config.update({
+        assistantWorkspaces: {
+          scoped: {
+            [instId]: {
+              overrides: { "mgmt-a": { folderName: "Analyst" } },
+              baseRevision: 0,
+              hasConfirmedBaseline: true,
+              pendingSync: true,
+              pendingOps: [
+                {
+                  kind: "ensure_agent",
+                  agentId: "mgmt-a",
+                  displayName: "Analyst",
+                  allocatedFolderName: "Analyst",
+                },
+              ],
+            },
+          },
+        },
+      });
+
+      const bridgeCustomConflict = new AssistantWorkspacesBridge({
+        requestDaemon: async (method) => {
+          if (method === "PUT") {
+            return {
+              status: 409,
+              body: {
+                ok: false,
+                error: { code: "CONFIG_CONFLICT", message: "conflict" },
+              },
+            };
+          }
+          return {
+            status: 200,
+            body: {
+              scanned_at_ms: 1700000000001,
+              instance_id: instId,
+              config_revision: 1,
+              default_root: builtIn,
+              effective_default_root: builtIn,
+              is_custom_default_root: false,
+              incomplete: false,
+              assistants: [
+                {
+                  agent_id: "mgmt-a",
+                  folder_name: "Other",
+                  registered: true,
+                  effective_path: customPath,
+                  is_custom_override: true,
+                  custom_path: customPath,
+                  exists: true,
+                  bytes: 0,
+                  entry_count: 0,
+                  incomplete: false,
+                  active_task: false,
+                  legacy: {
+                    has_legacy_outputs: false,
+                    bytes: 0,
+                    file_count: 0,
+                    incomplete: false,
+                  },
+                },
+              ],
+            },
+          };
+        },
+        config: env.config,
+        pickDirectory: async () => undefined,
+        openPath: async () => "",
+        userDataDir: "/home/tester/.config/lingerx",
+        homeDir: "/home/tester",
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+        platform: "linux",
+      });
+
+      const sumA = await bridgeCustomConflict.getSummary();
+      expect(sumA.hasPendingSync).toBe(true);
+      const savedA = resolveScopedAssistantWorkspacesConfig(
+        env.config.get().assistantWorkspaces,
+        instId,
+      );
+      expect(savedA.pendingOps).toHaveLength(1);
+      expect(savedA.overrides?.["mgmt-a"]?.folderName).toBe("Analyst");
+
+      // Case B: Linux case sensitivity — Daemon has lowercase "analyst" while
+      // queued ensure_agent expects "Analyst" -> MUST NOT match or pop queue!
+      const bridgeLinuxCase = new AssistantWorkspacesBridge({
+        requestDaemon: async (method) => {
+          if (method === "PUT") {
+            return {
+              status: 409,
+              body: {
+                ok: false,
+                error: { code: "CONFIG_CONFLICT", message: "conflict" },
+              },
+            };
+          }
+          return {
+            status: 200,
+            body: {
+              scanned_at_ms: 1700000000002,
+              instance_id: instId,
+              config_revision: 1,
+              default_root: builtIn,
+              effective_default_root: builtIn,
+              is_custom_default_root: false,
+              incomplete: false,
+              assistants: [
+                {
+                  agent_id: "mgmt-a",
+                  folder_name: "analyst",
+                  registered: true,
+                  effective_path: `${builtIn}/analyst`,
+                  is_custom_override: false,
+                  exists: true,
+                  bytes: 0,
+                  entry_count: 0,
+                  incomplete: false,
+                  active_task: false,
+                  legacy: {
+                    has_legacy_outputs: false,
+                    bytes: 0,
+                    file_count: 0,
+                    incomplete: false,
+                  },
+                },
+              ],
+            },
+          };
+        },
+        config: env.config,
+        pickDirectory: async () => undefined,
+        openPath: async () => "",
+        userDataDir: "/home/tester/.config/lingerx",
+        homeDir: "/home/tester",
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+        platform: "linux",
+      });
+
+      const sumLinux = await bridgeLinuxCase.getSummary();
+      expect(sumLinux.hasPendingSync).toBe(true);
+      expect(
+        resolveScopedAssistantWorkspacesConfig(
+          env.config.get().assistantWorkspaces,
+          instId,
+        ).pendingOps,
+      ).toHaveLength(1);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it("rebuilds autoGrantRefs on normal GET sync and downgrades userAccess read_only grant when another writer clears last assistant (Round 5 F8)", async () => {
+    const env = await makeTempEnv();
+    try {
+      const sharedDir = path.join(env.homeDir, "F8ExternalClearDir");
+      await fs.mkdir(sharedDir, { recursive: true });
+      const builtIn = path.join(env.homeDir, "LingerX", "Assistants");
+      const instId = computeAssistantWorkspacesInstanceId({
+        activeHome: env.lingerHomeDir,
+        daemonStateDir: env.daemonStateDir,
+      });
+
+      const bus = new EventBus();
+      const grants = new WorkspaceGrantsModule({
+        pickDirectory: async () => undefined,
+        homeDir: env.homeDir,
+        protectedPaths: [env.userDataDir, env.daemonStateDir],
+      });
+      await grants.start({
+        bus,
+        config: env.config,
+        get: () => {
+          throw new Error("unused");
+        },
+        log: {
+          info: vi.fn(),
+          warn: vi.fn(),
+          error: vi.fn(),
+          debug: vi.fn(),
+        } as never,
+      });
+
+      let daemonRev = 0;
+      let agentACustom: string | undefined;
+      const buildSummary = () => ({
+        scanned_at_ms: 1700000000000 + daemonRev,
+        instance_id: instId,
+        config_revision: daemonRev,
+        default_root: builtIn,
+        effective_default_root: builtIn,
+        is_custom_default_root: false,
+        incomplete: false,
+        assistants: agentACustom
+          ? [
+              {
+                agent_id: "mgmt-f8-a",
+                folder_name: "AgentF8",
+                registered: true,
+                effective_path: agentACustom,
+                is_custom_override: true,
+                custom_path: agentACustom,
+                exists: true,
+                bytes: 0,
+                entry_count: 0,
+                incomplete: false,
+                active_task: false,
+                legacy: {
+                  has_legacy_outputs: false,
+                  bytes: 0,
+                  file_count: 0,
+                  incomplete: false,
+                },
+              },
+            ]
+          : [],
+      });
+
+      const bridge = new AssistantWorkspacesBridge({
+        requestDaemon: async (method, _url, body) => {
+          if (method === "PUT") {
+            const p = (body ?? {}) as { set_custom_path?: string };
+            agentACustom = p.set_custom_path;
+            daemonRev += 1;
+          }
+          return { status: 200, body: buildSummary() };
+        },
+        config: env.config,
+        workspaceGrants: grants,
+        pickDirectory: async () => sharedDir,
+        openPath: async () => "",
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+
+      // 1. Assistant A auto-creates read_write grant on sharedDir.
+      const setRes = await bridge.pickAndSetAssistantOverride({
+        agentId: "mgmt-f8-a",
+        displayName: "AgentF8",
+      });
+      expect(setRes.ok).toBe(true);
+      const grantBefore = grants
+        .list()
+        .find((g) => g.path.includes("F8ExternalClearDir"));
+      expect(grantBefore?.managedBy).toBe("assistant_workspaces");
+
+      // 2. User manually adds sharedDir as read_only (onboarding) -> userAccess: "read_only".
+      await grants.add(sharedDir, { access: "read_only" });
+      expect(
+        grants.list().find((g) => g.grantId === grantBefore?.grantId)
+          ?.userAccess,
+      ).toBe("read_only");
+
+      // 3. Another writer clears assistant A's custom path on Daemon (rev bumps).
+      agentACustom = undefined;
+      daemonRev += 1;
+
+      // 4. Normal GET refresh MUST rebuild autoGrantRefs (removing stale ref) AND
+      // downgrade the grant back to user-owned read_only!
+      const synced = await bridge.getSummary();
+      expect(synced.assistants).toHaveLength(0);
+      const savedAfter = resolveScopedAssistantWorkspacesConfig(
+        env.config.get().assistantWorkspaces,
+        instId,
+      );
+      expect(savedAfter.autoGrantRefs?.[grantBefore!.grantId]).toBeUndefined();
+      const downgraded = grants
+        .list()
+        .find((g) => g.grantId === grantBefore?.grantId);
+      expect(downgraded?.access).toBe("read_only");
+      expect(downgraded?.managedBy).toBeUndefined();
+      expect(downgraded?.userAccess).toBeUndefined();
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it("falls back to unclaimed sequential suffix when all 7 offline candidates collide and rejects cleanly when exhausted (Round 5 F12)", async () => {
+    const env = await makeTempEnv();
+    try {
+      const builtIn = path.join(env.homeDir, "LingerX", "Assistants");
+      const instId = computeAssistantWorkspacesInstanceId({
+        activeHome: env.lingerHomeDir,
+        daemonStateDir: env.daemonStateDir,
+      });
+      const targetId = "mgmt-f12-target";
+      const hashFor = (id: string, len: number) =>
+        createHash("sha256").update(id).digest("hex").slice(0, len);
+      const blockedNames = [
+        "Assistant",
+        ...[6, 8, 10, 12, 14, 16].map(
+          (n) => `Assistant-${hashFor(targetId, n)}`,
+        ),
+      ];
+      const overrides: Record<
+        string,
+        { readonly folderName: string; readonly customPath: string }
+      > = {};
+      for (let i = 0; i < blockedNames.length; i += 1) {
+        overrides[`mgmt-block-${i}`] = {
+          folderName: `Blocker${i}`,
+          customPath: path.join(builtIn, blockedNames[i]!),
+        };
+      }
+      env.config.update({
+        assistantWorkspaces: {
+          scoped: {
+            [instId]: { overrides },
+          },
+        },
+      });
+
+      const bridge = new AssistantWorkspacesBridge({
+        config: env.config,
+        pickDirectory: async () => undefined,
+        openPath: async () => "",
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+
+      const opened = await bridge.openFolder({
+        target: "assistant_current",
+        agentId: targetId,
+        displayName: "Assistant",
+      });
+      expect(opened.ok).toBe(true);
+      const chosenName = path.basename(opened.path!);
+      expect(chosenName).toBe("Assistant-2");
+      expect(blockedNames).not.toContain(chosenName);
+
+      // Now exhaust bounded probes (`maxFolderCollisionProbes: 2`, with Assistant-2 claimed):
+      const targetId2 = "mgmt-f12-exhausted";
+      const overrides2 = {
+        ...resolveScopedAssistantWorkspacesConfig(
+          env.config.get().assistantWorkspaces,
+          instId,
+        ).overrides,
+      };
+      for (const n of [6, 8, 10, 12, 14, 16]) {
+        overrides2[`mgmt-block2-${n}`] = {
+          folderName: `Blocker2_${n}`,
+          customPath: path.join(builtIn, `Assistant-${hashFor(targetId2, n)}`),
+        };
+      }
+      env.config.update({
+        assistantWorkspaces: {
+          scoped: {
+            [instId]: { overrides: overrides2 },
+          },
+        },
+      });
+      const exhaustedBridge = new AssistantWorkspacesBridge({
+        config: env.config,
+        pickDirectory: async () => undefined,
+        openPath: async () => "",
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+        maxFolderCollisionProbes: 2,
+      });
+      const failedOpen = await exhaustedBridge.openFolder({
+        target: "assistant_current",
+        agentId: targetId2,
+        displayName: "Assistant",
+      });
+      expect(failedOpen.ok).toBe(false);
+      expect(failedOpen.code).toBe("OPEN_FAILED");
     } finally {
       await env.cleanup();
     }

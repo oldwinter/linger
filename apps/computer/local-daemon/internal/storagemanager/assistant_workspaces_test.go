@@ -916,7 +916,9 @@ func TestMigrationRespectsContextCancelAndByteBudget(t *testing.T) {
 		t.Fatalf("expected failed MIGRATION_LIMIT_EXCEEDED, got %+v", limitRes)
 	}
 	visibleDir := filepath.Join(homeDir, "LingerX", "Assistants", "agent-big")
-	assertNoTempMigrationFiles(t, visibleDir)
+	if _, statErr := os.Stat(visibleDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected target parent dir NOT to be created when pre-scan exceeds byte limit, statErr=%v", statErr)
+	}
 
 	// 2. Context cancellation mid-chunk -> aborts immediately and cleans temp file.
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2312,6 +2314,10 @@ func TestMigrationPrescanCumulativeByteLimitAbortsBeforeCreatingDirOrCopying(t *
 			}, nil
 		},
 	})
+	sumBefore, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatalf("summary before: %v", err)
+	}
 	res, err := svc.MigrateAssistantLegacyOutputs(context.Background(), AssistantWorkspaceMigrateRequest{
 		AgentID: "agent-bytes",
 	})
@@ -2321,12 +2327,22 @@ func TestMigrationPrescanCumulativeByteLimitAbortsBeforeCreatingDirOrCopying(t *
 	if res.Status != MigrationStatusFailed || res.CopiedFiles != 0 || res.DestinationPath != "" || !slices.Contains(res.ErrorCodes, MigrationErrLimitExceeded) {
 		t.Fatalf("expected failed + 0 copied + empty DestinationPath + MIGRATION_LIMIT_EXCEEDED, got %+v", res)
 	}
+	// F10: Parent dir MUST NOT be created, assistant MUST remain unregistered,
+	// and config revision MUST NOT increment when pre-scan exceeds budget!
 	destParent := filepath.Join(homeDir, "LingerX", "Assistants", "agent-bytes")
-	if entries, readErr := os.ReadDir(destParent); readErr == nil {
-		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), "Migrated-") {
-				t.Fatalf("Migrated-* directory created despite pre-scan byte limit exceed: %s", e.Name())
-			}
+	if _, statErr := os.Stat(destParent); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected destination parent dir %s not to exist after pre-scan byte overrun, got statErr=%v", destParent, statErr)
+	}
+	sumAfter, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatalf("summary after: %v", err)
+	}
+	if sumAfter.ConfigRevision != sumBefore.ConfigRevision {
+		t.Fatalf("expected ConfigRevision unchanged (%d), got %d", sumBefore.ConfigRevision, sumAfter.ConfigRevision)
+	}
+	for _, item := range sumAfter.Assistants {
+		if item.AgentID == "agent-bytes" && item.Registered {
+			t.Fatalf("expected agent-bytes to remain unregistered after pre-scan byte overrun, got %+v", item)
 		}
 	}
 }
@@ -2400,5 +2416,344 @@ func TestFirstRegistrationPreservesShared48CharPrefixOrderAcrossSummaryAndEnsure
 				}
 			}
 		})
+	}
+}
+
+func writeTestComputerConfig(t *testing.T, baseDir, stateDir string) string {
+	t.Helper()
+	if err := os.Chmod(baseDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(baseDir, "config.json")
+	raw := `{"runner_id":"comp-1","display_name":"Mac","gateway":{"url":"wss://gw.example/v1","token_env":"TOKEN"},"state_directory":` + mustMarshalJSON(stateDir) + `,"workspace_grants":[]}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return cfgPath
+}
+
+func TestAssistantWorkspacesStaleDesktopMirrorRevisionDoesNotOverwriteNewerDaemonState(t *testing.T) {
+	// F3: Daemon commits root R at revision 1; a Desktop cold-start writes an
+	// older confirmed mirror X0 tagged with assistant_workspaces_config_revision=0.
+	// Reloading MUST ignore the stale mirror so R at revision 1 stays intact!
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	cfgPath := writeTestComputerConfig(t, base, stateDir)
+	rootR := filepath.Join(homeDir, "RootR")
+	rootX0 := filepath.Join(homeDir, "RootX0")
+	if err := os.MkdirAll(rootR, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rootX0, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(Dependencies{
+		StateDirectory:                stateDir,
+		ConfigPath:                    cfgPath,
+		HomeDirectory:                 homeDir,
+		ProtectedPaths:                []string{stateDir},
+		AssistantWorkspacesInstanceID: "inst-f3",
+	})
+	if _, err := svc.AssistantWorkspacesSummary(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rev0 := int64(0)
+	updated, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		ExpectedRevision: &rev0,
+		SetDefaultRoot:   &rootR,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.ConfigRevision != 1 || updated.EffectiveDefaultRoot != rootR {
+		t.Fatalf("expected rev=1 rootR, got %+v", updated)
+	}
+
+	// Simulate Desktop cold start writing stale mirror (X0, revision 0) into config.json.
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	fields["assistant_workspaces_instance_id"] = "inst-f3"
+	fields["assistant_workspaces_config_revision"] = 0
+	fields["default_assistant_workspace_root"] = rootX0
+	encoded, _ := json.MarshalIndent(fields, "", "  ")
+	if err := os.WriteFile(cfgPath, append(encoded, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := NewService(Dependencies{
+		StateDirectory:                stateDir,
+		ConfigPath:                    cfgPath,
+		HomeDirectory:                 homeDir,
+		ProtectedPaths:                []string{stateDir},
+		AssistantWorkspacesInstanceID: "inst-f3",
+	})
+	after, err := restarted.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.ConfigRevision != 1 || after.EffectiveDefaultRoot != rootR {
+		t.Fatalf("stale Desktop mirror overwrote newer Daemon state! got rev=%d root=%q want rev=1 root=%q", after.ConfigRevision, after.EffectiveDefaultRoot, rootR)
+	}
+}
+
+func TestAssistantWorkspacesInstanceIsolationAcrossSharedStateDirectory(t *testing.T) {
+	// F5: Instances A and B share the exact same StateDirectory. Registering an
+	// assistant and migrating legacy outputs on A MUST NOT leak into empty B,
+	// HTTP calls with mismatched instance_id MUST return 409 INSTANCE_MISMATCH,
+	// and switching back to A MUST preserve A's folder name and LastMigratedTo!
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	cfgPath := writeTestComputerConfig(t, base, stateDir)
+	ctxA := filepath.Join(stateDir, "context-views", "ctx-inst-a", "workspace")
+	writeBytes(t, filepath.Join(ctxA, "playground", "report.txt"), 12)
+
+	writeMirrorInstance := func(instID string) {
+		raw, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		fields["assistant_workspaces_instance_id"] = instID
+		delete(fields, "default_assistant_workspace_root")
+		delete(fields, "assistant_workspace_overrides")
+		delete(fields, "assistant_workspaces_config_revision")
+		encoded, _ := json.MarshalIndent(fields, "", "  ")
+		if err := os.WriteFile(cfgPath, append(encoded, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Instance A registers agent-a ("Alpha") and migrates legacy file.
+	writeMirrorInstance("inst-a")
+	svcA := NewService(Dependencies{
+		StateDirectory:                stateDir,
+		ConfigPath:                    cfgPath,
+		HomeDirectory:                 homeDir,
+		ProtectedPaths:                []string{stateDir},
+		AssistantWorkspacesInstanceID: "inst-a",
+		AgentContexts: func(context.Context) ([]AgentContextSnapshot, error) {
+			return []AgentContextSnapshot{{ExecutionContextKey: "k-a", AgentID: "agent-a", WorkspacePath: ctxA}}, nil
+		},
+	})
+	if _, err := svcA.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		AgentID:     "agent-a",
+		DisplayName: "Alpha",
+		EnsureAgent: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	migA, err := svcA.MigrateAssistantLegacyOutputs(context.Background(), AssistantWorkspaceMigrateRequest{
+		AgentID: "agent-a",
+	})
+	if err != nil || migA.Status != MigrationStatusCompleted || migA.DestinationPath == "" {
+		t.Fatalf("expected migration completed on A, got res=%+v err=%v", migA, err)
+	}
+
+	// 2. Switch active home to empty Instance B on the SAME StateDirectory!
+	writeMirrorInstance("inst-b")
+	svcB := NewService(Dependencies{
+		StateDirectory:                stateDir,
+		ConfigPath:                    cfgPath,
+		HomeDirectory:                 homeDir,
+		ProtectedPaths:                []string{stateDir},
+		AssistantWorkspacesInstanceID: "inst-b",
+	})
+	sumB, err := svcB.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sumB.InstanceID != "inst-b" {
+		t.Fatalf("expected InstanceID=inst-b, got %q", sumB.InstanceID)
+	}
+	if len(sumB.Assistants) != 0 {
+		t.Fatalf("Instance A assistants leaked into empty Instance B: %+v", sumB.Assistants)
+	}
+
+	// HTTP endpoint rejects requests carrying a different instance_id!
+	req := httptest.NewRequest(http.MethodGet, "/v1/storage/assistant-workspaces?instance_id=inst-a", nil)
+	rec := httptest.NewRecorder()
+	svcB.HTTPHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "INSTANCE_MISMATCH") {
+		t.Fatalf("expected 409 INSTANCE_MISMATCH for mismatched instance_id, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Switch back to Instance A -> Alpha registration and LastMigratedTo are 100% preserved!
+	writeMirrorInstance("inst-a")
+	svcA2 := NewService(Dependencies{
+		StateDirectory:                stateDir,
+		ConfigPath:                    cfgPath,
+		HomeDirectory:                 homeDir,
+		ProtectedPaths:                []string{stateDir},
+		AssistantWorkspacesInstanceID: "inst-a",
+	})
+	sumA2, err := svcA2.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sumA2.InstanceID != "inst-a" || len(sumA2.Assistants) != 1 {
+		t.Fatalf("expected preserved Instance A assistant, got %+v", sumA2)
+	}
+	gotA := sumA2.Assistants[0]
+	if !gotA.Registered || gotA.FolderName != "Alpha" || gotA.Legacy.LastMigratedTo != migA.DestinationPath {
+		t.Fatalf("Instance A state corrupted after A->B->A switch: %+v", gotA)
+	}
+}
+
+func TestEnsureAgentWithNonEmptyCollidingDisplayNamePreservesPreviewOrder(t *testing.T) {
+	// F11: Two unregistered contexts share 48-char prefix P (A < B). Calling
+	// EnsureAgent on B first with non-empty DisplayName == P MUST still respect
+	// A's sorted preview reservation P (no swap!), while explicit offline
+	// PreferredFolderName still takes precedence when unclaimed in persisted state.
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	prefix := strings.Repeat("p", 48)
+	agentA := prefix + "-alpha"
+	agentB := prefix + "-beta"
+	ctxA := filepath.Join(stateDir, "context-views", "ctx-f11-a", "workspace")
+	ctxB := filepath.Join(stateDir, "context-views", "ctx-f11-b", "workspace")
+	writeBytes(t, filepath.Join(ctxA, "playground", "a.txt"), 4)
+	writeBytes(t, filepath.Join(ctxB, "playground", "b.txt"), 4)
+
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		HomeDirectory:  homeDir,
+		ProtectedPaths: []string{stateDir},
+		AgentContexts: func(context.Context) ([]AgentContextSnapshot, error) {
+			return []AgentContextSnapshot{
+				{ExecutionContextKey: "k-a", AgentID: agentA, WorkspacePath: ctxA},
+				{ExecutionContextKey: "k-b", AgentID: agentB, WorkspacePath: ctxB},
+			}, nil
+		},
+	})
+	sumBefore, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeByID := map[string]string{}
+	for _, it := range sumBefore.Assistants {
+		beforeByID[it.AgentID] = it.FolderName
+	}
+	if beforeByID[agentA] != prefix || beforeByID[agentB] == prefix {
+		t.Fatalf("unexpected preview folders: A=%q B=%q", beforeByID[agentA], beforeByID[agentB])
+	}
+
+	// User clicks Open Folder on B first; UI sends non-empty DisplayName == prefix!
+	if _, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		AgentID:     agentB,
+		DisplayName: prefix,
+		EnsureAgent: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sumAfter, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range sumAfter.Assistants {
+		if it.FolderName != beforeByID[it.AgentID] {
+			t.Fatalf("F11 folder swap for %q: before=%q after=%q", it.AgentID, beforeByID[it.AgentID], it.FolderName)
+		}
+	}
+}
+
+func TestFolderAllocationAvoidsAllSevenCollidingCustomPathsAndErrorsWhenExhausted(t *testing.T) {
+	// F12: 7 other assistants claim custom paths occupying "Assistant" AND all
+	// 6 hash candidates (6, 8, 10, 12, 14, 16 hex chars) for agent-target under
+	// the default root -> MUST pick an unclaimed sequential fallback ("Assistant-2")
+	// and MUST return ErrFolderAllocationExhausted if bounded probes are exhausted!
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	defaultRoot := DefaultAssistantWorkspacesRoot(homeDir)
+
+	targetID := "agent-f12-target"
+	blockedFolders := []string{"Assistant"}
+	for hashLen := 6; hashLen <= 16; hashLen += 2 {
+		blockedFolders = append(blockedFolders, "Assistant-"+stableShortAgentHash(targetID, hashLen))
+	}
+
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		HomeDirectory:  homeDir,
+		ProtectedPaths: []string{stateDir},
+	})
+	for i, folder := range blockedFolders {
+		blockerPath := filepath.Join(defaultRoot, folder)
+		if err := os.MkdirAll(blockerPath, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+			AgentID:       fmt.Sprintf("agent-blocker-%d", i),
+			DisplayName:   fmt.Sprintf("Blocker%d", i),
+			SetCustomPath: &blockerPath,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Register target with DisplayName="Assistant": all 7 candidates are claimed!
+	res, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		AgentID:     targetID,
+		DisplayName: "Assistant",
+		EnsureAgent: true,
+	})
+	if err != nil {
+		t.Fatalf("expected sequential fallback instead of error, got: %v", err)
+	}
+	var targetFolder string
+	for _, it := range res.Assistants {
+		if it.AgentID == targetID {
+			targetFolder = it.FolderName
+		}
+	}
+	if targetFolder != "Assistant-2" {
+		t.Fatalf("expected unclaimed sequential fallback Assistant-2, got %q", targetFolder)
+	}
+	for _, blocked := range blockedFolders {
+		if strings.EqualFold(targetFolder, blocked) {
+			t.Fatalf("returned claimed folder name %q!", targetFolder)
+		}
+	}
+
+	// Exhaust bounded probes (maxFolderCollisionProbes = 2, and Assistant-2 is now claimed):
+	// registering a second agent with all 7+1 candidates blocked MUST return ErrFolderAllocationExhausted!
+	targetID2 := "agent-f12-exhausted"
+	svc.maxFolderCollisionProbes = 2
+	for hashLen := 6; hashLen <= 16; hashLen += 2 {
+		blockerPath := filepath.Join(defaultRoot, "Assistant-"+stableShortAgentHash(targetID2, hashLen))
+		if err := os.MkdirAll(blockerPath, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+			AgentID:       fmt.Sprintf("agent-blocker2-%d", hashLen),
+			DisplayName:   fmt.Sprintf("Blocker2_%d", hashLen),
+			SetCustomPath: &blockerPath,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, exhaustErr := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		AgentID:     targetID2,
+		DisplayName: "Assistant",
+		EnsureAgent: true,
+	})
+	if !errors.Is(exhaustErr, ErrFolderAllocationExhausted) {
+		t.Fatalf("expected ErrFolderAllocationExhausted when all bounded candidates claimed, got %v", exhaustErr)
 	}
 }

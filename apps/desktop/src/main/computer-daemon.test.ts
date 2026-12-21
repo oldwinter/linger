@@ -10,6 +10,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -39,6 +40,7 @@ import {
 import { localmodelsToolEnvironment } from "@linger/local-installation/localmodels-computer";
 import * as localmodelsTool from "@linger/local-installation/localmodels-tool";
 
+import { computeAssistantWorkspacesInstanceId } from "./assistant-workspaces.js";
 import { CredentialStore } from "./computer-credential.js";
 import {
   ComputerDaemonModule,
@@ -153,6 +155,7 @@ const setup = (
     devLocalmodels?: ComputerDaemonOptions["devLocalmodels"];
     resolveProxy?: ComputerDaemonOptions["resolveProxy"];
     reconcileLocalmodelsRuntime?: ComputerDaemonOptions["reconcileLocalmodelsRuntime"];
+    resolveLingerHome?: ComputerDaemonOptions["resolveLingerHome"];
   } = {},
 ) => {
   const directory = mkdtempSync(path.join(os.tmpdir(), "computer-daemon-"));
@@ -212,6 +215,9 @@ const setup = (
     ...(options.resolveProxy ? { resolveProxy: options.resolveProxy } : {}),
     ...(options.reconcileLocalmodelsRuntime
       ? { reconcileLocalmodelsRuntime: options.reconcileLocalmodelsRuntime }
+      : {}),
+    ...(options.resolveLingerHome
+      ? { resolveLingerHome: options.resolveLingerHome }
       : {}),
   });
   return { daemon, ctx, bus, config, children, credentials, directory, spawn };
@@ -4114,5 +4120,136 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  it("refuses to overwrite existing config.json when serialized computer config exceeds 1 MiB and preserves pending on-disk mirror (Round 5 F9 + F3)", async () => {
+    const homeF9 = path.join(os.tmpdir(), "home-f9");
+    const {
+      daemon,
+      ctx,
+      directory,
+      config: configStore,
+      children,
+    } = setup({
+      resolveLingerHome: () => homeF9,
+    });
+    const computerDir = path.join(directory, "computer");
+    const configFile = path.join(computerDir, "config.json");
+    const stateDir = path.join(computerDir, "state");
+    mkdirSync(stateDir, { recursive: true });
+    const preservedOnDisk = JSON.stringify(
+      {
+        runner_id: "comp-1",
+        display_name: "Original",
+        gateway: { url: "wss://gw.example/v1", token_env: TOKEN_ENV },
+        state_directory: stateDir,
+        workspace_grants: [],
+        default_assistant_workspace_root: "/Users/me/PreservedR",
+      },
+      null,
+      2,
+    );
+    writeFileSync(configFile, preservedOnDisk, "utf8");
+
+    // 1. Oversized config (> 1 MiB) via 256 long workspace grants + 256 matching
+    // assistant workspace overrides -> MUST NOT replace readable config.json!
+    const seg = "a".repeat(120);
+    const longPrefix = `/${Array.from({ length: 17 }, () => seg).join("/")}`;
+    const hugeGrants = Array.from({ length: 256 }, (_, idx) => ({
+      grantId: `grant-${idx}`,
+      label: `Grant ${idx}`,
+      path: `${longPrefix}/dir-${String(idx).padStart(4, "0")}`,
+      access: "read_write" as const,
+      createdAt: "2026-12-22T00:00:00.000Z",
+    }));
+    const hugeOverrides: Record<
+      string,
+      { readonly customPath: string; readonly folderName: string }
+    > = {};
+    for (let idx = 0; idx < 256; idx += 1) {
+      hugeOverrides[`mgmt-huge-${String(idx).padStart(4, "0")}`] = {
+        customPath: `${longPrefix}/dir-${String(idx).padStart(4, "0")}`,
+        folderName: `HugeFolder${idx}`,
+      };
+    }
+    const instHuge = computeAssistantWorkspacesInstanceId({
+      activeHome: homeF9,
+      daemonStateDir: stateDir,
+    });
+    configStore.update({
+      workspaceGrants: hugeGrants,
+      assistantWorkspaces: {
+        scoped: {
+          [instHuge]: { overrides: hugeOverrides },
+        },
+      },
+    });
+
+    await daemon.start(ctx);
+    await vi.waitFor(() => expect(ctx.log.warn).toHaveBeenCalled());
+    expect(children).toHaveLength(0);
+    expect(readFileSync(configFile, "utf8")).toBe(preservedOnDisk);
+    expect(
+      readdirSync(computerDir).filter((name) => name.endsWith(".tmp")),
+    ).toHaveLength(0);
+    await daemon.stop("quit");
+
+    // 2. Normal-sized launch with pendingSync=true conflict target L: production
+    // #writeConfig MUST preserve on-disk PreservedR instead of overwriting with L (F3)!
+    const daemon2 = setup({
+      resolveLingerHome: () => homeF9,
+    });
+    const computerDir2 = path.join(daemon2.directory, "computer");
+    const stateDir2 = path.join(computerDir2, "state");
+    mkdirSync(stateDir2, { recursive: true });
+    const inst2 = computeAssistantWorkspacesInstanceId({
+      activeHome: homeF9,
+      daemonStateDir: stateDir2,
+    });
+    daemon2.config.update({
+      assistantWorkspaces: {
+        scoped: {
+          [inst2]: {
+            defaultRoot: "/Users/me/ConflictingPendingL",
+            hasConfirmedBaseline: true,
+            confirmedDefaultRoot: "/Users/me/OldBaselineX0",
+            baseRevision: 1,
+            pendingSync: true,
+            pendingOps: [
+              {
+                kind: "set_default_root",
+                path: "/Users/me/ConflictingPendingL",
+              },
+            ],
+          },
+        },
+      },
+    });
+    writeFileSync(
+      path.join(computerDir2, "config.json"),
+      JSON.stringify({
+        runner_id: "comp-1",
+        display_name: "Original",
+        gateway: { url: "wss://gw.example/v1", token_env: TOKEN_ENV },
+        state_directory: stateDir2,
+        workspace_grants: [],
+        assistant_workspaces_instance_id: inst2,
+        default_assistant_workspace_root: "/Users/me/PreservedR",
+      }),
+      "utf8",
+    );
+    await daemon2.daemon.start(daemon2.ctx);
+    await vi.waitFor(() => expect(daemon2.children).toHaveLength(1));
+    const writtenAfterLaunch = JSON.parse(
+      readFileSync(path.join(computerDir2, "config.json"), "utf8"),
+    ) as {
+      default_assistant_workspace_root?: string;
+      assistant_workspaces_instance_id?: string;
+    };
+    expect(writtenAfterLaunch.assistant_workspaces_instance_id).toBe(inst2);
+    expect(writtenAfterLaunch.default_assistant_workspace_root).toBe(
+      "/Users/me/PreservedR",
+    );
+    await daemon2.daemon.stop("quit");
   });
 });

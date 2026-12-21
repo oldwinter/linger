@@ -45,6 +45,13 @@ type Config struct {
 	// AssistantWorkspaceOverrides maps opaque assistant IDs to per-assistant
 	// visible folder overrides and/or stable folder names.
 	AssistantWorkspaceOverrides map[string]AssistantWorkspaceOverride
+	// AssistantWorkspacesInstanceID scopes assistant workspace state, journal,
+	// and summary isolation when multiple active homes share one StateDirectory.
+	AssistantWorkspacesInstanceID string
+	// AssistantWorkspacesConfigRevision optionally records the confirmed
+	// revision of the Desktop mirror so a stale Desktop cold-start mirror never
+	// overwrites newer Daemon state as an offline edit.
+	AssistantWorkspacesConfigRevision *int64
 	// Desktop is set when the Linger Desktop app runs this Daemon as its child.
 	Desktop *Desktop
 	// LocalModels locates the localmodels tool the installer prepared; nil
@@ -178,6 +185,8 @@ type encodedConfig struct {
 	WorkspaceGrants                     []WorkspaceGrant                      `json:"workspace_grants"`
 	DefaultAssistantWorkspaceRoot       string                                `json:"default_assistant_workspace_root,omitempty"`
 	AssistantWorkspaceOverrides         map[string]AssistantWorkspaceOverride `json:"assistant_workspace_overrides,omitempty"`
+	AssistantWorkspacesInstanceID       string                                `json:"assistant_workspaces_instance_id,omitempty"`
+	AssistantWorkspacesConfigRevision   *int64                                `json:"assistant_workspaces_config_revision,omitempty"`
 	CredentialExpiresAt                 string                                `json:"credential_expires_at,omitempty"`
 	Codex                               *encodedCodex                         `json:"codex,omitempty"`
 	Desktop                             *encodedDesktop                       `json:"desktop,omitempty"`
@@ -377,16 +386,30 @@ func Load(path string, environment map[string]string) (Config, error) {
 			}
 		}
 	}
+	assistantWorkspacesInstanceID := strings.TrimSpace(value.AssistantWorkspacesInstanceID)
+	if assistantWorkspacesInstanceID != "" && !IsValidOpaqueAssistantID(assistantWorkspacesInstanceID) {
+		return Config{}, errors.New("assistant_workspaces_instance_id is invalid")
+	}
+	var assistantWorkspacesConfigRevision *int64
+	if value.AssistantWorkspacesConfigRevision != nil {
+		if *value.AssistantWorkspacesConfigRevision < 0 {
+			return Config{}, errors.New("assistant_workspaces_config_revision must be non-negative")
+		}
+		rev := *value.AssistantWorkspacesConfigRevision
+		assistantWorkspacesConfigRevision = &rev
+	}
 	return Config{
 		ComputerID: value.RunnerID, DisplayName: value.DisplayName,
 		GatewayURL: value.Gateway.URL, GatewayToken: token, CodexAuthFile: codexAuthFile(value.Codex), StateDirectory: value.StateDirectory,
 		RuntimePaths:    value.RuntimePaths,
 		EnabledRuntimes: enabledRuntimes, PreferredRuntime: value.PreferredRuntime,
-		EnvPassthrough:                slices.Clone(value.EnvPassthrough),
-		WorkspaceGrants:               value.WorkspaceGrants,
-		DefaultAssistantWorkspaceRoot: defaultAssistantRoot,
-		AssistantWorkspaceOverrides:   assistantOverrides,
-		Owners:                        owners, Desktop: desktop, LocalModels: localModels,
+		EnvPassthrough:                    slices.Clone(value.EnvPassthrough),
+		WorkspaceGrants:                   value.WorkspaceGrants,
+		DefaultAssistantWorkspaceRoot:     defaultAssistantRoot,
+		AssistantWorkspaceOverrides:       assistantOverrides,
+		AssistantWorkspacesInstanceID:     assistantWorkspacesInstanceID,
+		AssistantWorkspacesConfigRevision: assistantWorkspacesConfigRevision,
+		Owners:                            owners, Desktop: desktop, LocalModels: localModels,
 		AllowHeadlessVaultPrivateFSFallback: desktop == nil && value.AllowHeadlessVaultPrivateFSFallback,
 		LocalModelsUpdateChannel:            localModelsUpdateChannel,
 		UIFeatures:                          UIFeaturesFromEnv(environment),
@@ -609,6 +632,9 @@ func UpdateAssistantWorkspaces(
 		}
 		fields["assistant_workspace_overrides"] = encodedOverrides
 	}
+	// Clear any older Desktop mirror baseline tag whenever the Daemon itself
+	// updates config.json so subsequent manual offline edits are still imported.
+	delete(fields, "assistant_workspaces_config_revision")
 	encoded, err := json.MarshalIndent(fields, "", "  ")
 	if err != nil {
 		return err

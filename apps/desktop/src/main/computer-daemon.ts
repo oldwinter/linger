@@ -8,7 +8,9 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readFileSync,
   renameSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createConnection, type Socket } from "node:net";
@@ -241,7 +243,10 @@ export interface ComputerDaemonOptions {
   readonly attachStatusTimeoutMs?: number;
   // Resolves the currently active Linger home directory so daemonConfig reads
   // assistant workspaces strictly from `scoped[instanceId]` for the active home.
-  readonly resolveLingerHome?: () => string | undefined;
+  readonly resolveLingerHome?: () =>
+    | string
+    | undefined
+    | Promise<string | undefined>;
   // Minimum acceptable desktop-bridge protocol version when attaching to a
   // surviving detached Daemon (defaults to 0 so pre-protocol-versioned Daemons
   // remain attachable across a first upgrade hop; negative values are rejected).
@@ -406,6 +411,87 @@ export const daemonEnvironment = (
   };
 };
 
+// Shared maximum UTF-8 byte ceiling for computer config JSON (matches Go
+// computerconfig.MaxConfigBytes) so Desktop never writes a mirror Load rejects (F9).
+export const MAX_COMPUTER_CONFIG_BYTES = 1024 * 1024;
+
+export interface ExistingAssistantWorkspacesMirror {
+  readonly instanceId?: string;
+  readonly defaultRoot?: string;
+  readonly overrides?: Readonly<
+    Record<
+      string,
+      { readonly custom_path?: string; readonly folder_name?: string }
+    >
+  >;
+}
+
+function readExistingAssistantWorkspacesMirror(
+  configFile: string,
+): ExistingAssistantWorkspacesMirror | undefined {
+  try {
+    const raw = readFileSync(configFile, "utf8");
+    const parsed = JSON.parse(raw) as {
+      readonly assistant_workspaces_instance_id?: unknown;
+      readonly default_assistant_workspace_root?: unknown;
+      readonly assistant_workspace_overrides?: unknown;
+    };
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return undefined;
+    }
+    const instanceId =
+      typeof parsed.assistant_workspaces_instance_id === "string"
+        ? parsed.assistant_workspaces_instance_id.trim() || undefined
+        : undefined;
+    const defaultRoot =
+      typeof parsed.default_assistant_workspace_root === "string"
+        ? parsed.default_assistant_workspace_root.trim() || undefined
+        : undefined;
+    let overrides:
+      | Record<
+          string,
+          { readonly custom_path?: string; readonly folder_name?: string }
+        >
+      | undefined;
+    if (
+      parsed.assistant_workspace_overrides &&
+      typeof parsed.assistant_workspace_overrides === "object" &&
+      !Array.isArray(parsed.assistant_workspace_overrides)
+    ) {
+      overrides = {};
+      for (const [k, v] of Object.entries(
+        parsed.assistant_workspace_overrides as Record<string, unknown>,
+      )) {
+        if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+        const rec = v as {
+          readonly custom_path?: unknown;
+          readonly folder_name?: unknown;
+        };
+        const mapped: { custom_path?: string; folder_name?: string } = {};
+        if (typeof rec.custom_path === "string" && rec.custom_path.trim()) {
+          mapped.custom_path = rec.custom_path.trim();
+        }
+        if (typeof rec.folder_name === "string" && rec.folder_name.trim()) {
+          mapped.folder_name = rec.folder_name.trim();
+        }
+        if (mapped.custom_path || mapped.folder_name) {
+          overrides[k] = mapped;
+        }
+      }
+      if (Object.keys(overrides).length === 0) {
+        overrides = undefined;
+      }
+    }
+    return {
+      ...(instanceId ? { instanceId } : {}),
+      ...(defaultRoot ? { defaultRoot } : {}),
+      ...(overrides ? { overrides } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 // The Go daemon config (computerconfig.Load). Owners come from the
 // credential's claims.
 export const daemonConfig = (
@@ -421,6 +507,7 @@ export const daemonConfig = (
     readonly cuaDaemonHosted?: boolean;
     readonly activeLingerHome?: string;
     readonly assistantWorkspacesInstanceId?: string;
+    readonly existingAssistantWorkspacesMirror?: ExistingAssistantWorkspacesMirror;
   },
 ) => {
   const platformPath = options.platformPath ?? path;
@@ -442,14 +529,76 @@ export const daemonConfig = (
     config.assistantWorkspaces,
     resolvedInstanceId,
   );
+  const hasPendingChanges = Boolean(
+    scopedAssistantWorkspaces.pendingSync ||
+    (scopedAssistantWorkspaces.pendingOps?.length ?? 0) > 0,
+  );
+  // Cold-start mirror protection (F3): NEVER write unconfirmed pending targets
+  // into config.json (which would bypass expected_revision conflict detection on
+  // Daemon startup). When pending changes exist, preserve the existing same-
+  // instance on-disk mirror verbatim if present, otherwise emit ONLY the last
+  // confirmed baseline tagged with its confirmed baseRevision.
+  const existingMirrorMatchesInstance = Boolean(
+    options.existingAssistantWorkspacesMirror &&
+    (!resolvedInstanceId ||
+      !options.existingAssistantWorkspacesMirror.instanceId ||
+      options.existingAssistantWorkspacesMirror.instanceId ===
+        resolvedInstanceId),
+  );
+  let sourceDefaultRoot: string | undefined;
+  let sourceOverrides:
+    | Readonly<
+        Record<
+          string,
+          { readonly customPath?: string; readonly folderName?: string }
+        >
+      >
+    | undefined;
+  let mirrorConfigRevision: number | undefined;
+  if (hasPendingChanges) {
+    if (existingMirrorMatchesInstance) {
+      sourceDefaultRoot =
+        options.existingAssistantWorkspacesMirror?.defaultRoot;
+      if (options.existingAssistantWorkspacesMirror?.overrides) {
+        const mapped: Record<
+          string,
+          { readonly customPath?: string; readonly folderName?: string }
+        > = {};
+        for (const [aid, ov] of Object.entries(
+          options.existingAssistantWorkspacesMirror.overrides,
+        )) {
+          mapped[aid] = {
+            ...(ov.custom_path ? { customPath: ov.custom_path } : {}),
+            ...(ov.folder_name ? { folderName: ov.folder_name } : {}),
+          };
+        }
+        sourceOverrides = mapped;
+      }
+      // Existing mirror on disk is Daemon-owned; do not tag a stale revision.
+      mirrorConfigRevision = undefined;
+    } else if (scopedAssistantWorkspaces.hasConfirmedBaseline) {
+      sourceDefaultRoot = scopedAssistantWorkspaces.confirmedDefaultRoot;
+      sourceOverrides = scopedAssistantWorkspaces.confirmedOverrides;
+      mirrorConfigRevision = scopedAssistantWorkspaces.baseRevision;
+    } else {
+      // Never confirmed & no same-instance mirror on disk: omit unconfirmed
+      // pending values so they replay via controlled PUT with conflict checks.
+      sourceDefaultRoot = undefined;
+      sourceOverrides = undefined;
+      mirrorConfigRevision = undefined;
+    }
+  } else {
+    sourceDefaultRoot = scopedAssistantWorkspaces.defaultRoot;
+    sourceOverrides = scopedAssistantWorkspaces.overrides;
+    mirrorConfigRevision = scopedAssistantWorkspaces.baseRevision;
+  }
+
   const assistantOverrides: Record<
     string,
     { readonly custom_path?: string; readonly folder_name?: string }
   > = {};
-  if (scopedAssistantWorkspaces.overrides) {
-    for (const [agentId, entry] of Object.entries(
-      scopedAssistantWorkspaces.overrides,
-    )) {
+  if (sourceOverrides) {
+    for (const [agentId, entry] of Object.entries(sourceOverrides)) {
       if (
         !agentId ||
         agentId.length > 128 ||
@@ -479,9 +628,8 @@ export const daemonConfig = (
     }
   }
   const defaultAssistantRoot =
-    scopedAssistantWorkspaces.defaultRoot &&
-    platformPath.isAbsolute(scopedAssistantWorkspaces.defaultRoot)
-      ? scopedAssistantWorkspaces.defaultRoot
+    sourceDefaultRoot && platformPath.isAbsolute(sourceDefaultRoot)
+      ? sourceDefaultRoot
       : undefined;
   return {
     runner_id: credential.computerId,
@@ -508,6 +656,12 @@ export const daemonConfig = (
       : {}),
     ...(Object.keys(assistantOverrides).length > 0
       ? { assistant_workspace_overrides: assistantOverrides }
+      : {}),
+    ...(resolvedInstanceId
+      ? { assistant_workspaces_instance_id: resolvedInstanceId }
+      : {}),
+    ...(typeof mirrorConfigRevision === "number"
+      ? { assistant_workspaces_config_revision: mirrorConfigRevision }
       : {}),
     desktop: {
       ...(options.teamhubCliDirectory
@@ -2048,7 +2202,17 @@ export class ComputerDaemonModule implements Module {
           return;
         }
       }
-      const configFile = this.#writeConfig(config, credential, env);
+      const maybeActiveHome = this.#options.resolveLingerHome?.();
+      const activeLingerHome =
+        typeof maybeActiveHome === "string" || maybeActiveHome === undefined
+          ? maybeActiveHome
+          : await maybeActiveHome;
+      const configFile = this.#writeConfig(
+        config,
+        credential,
+        env,
+        activeLingerHome,
+      );
       this.#setState("starting");
       this.#setConnection("connecting");
       this.#startedAt = Date.now();
@@ -2483,40 +2647,54 @@ export class ComputerDaemonModule implements Module {
     config: DesktopConfig,
     credential: ComputerCredential,
     env: Readonly<Record<string, string>>,
+    activeLingerHome?: string,
   ): string {
     const directory = this.#options.directory;
     mkdirSync(path.join(directory, "state"), { recursive: true, mode: 0o700 });
     const file = path.join(directory, "config.json");
+    const existingMirror = readExistingAssistantWorkspacesMirror(file);
+    const payload = daemonConfig(config, credential, {
+      directory,
+      cuaSocket: this.#driver?.socket,
+      ...(!this.#driver?.socket && this.#options.cuaDaemonHosted
+        ? { cuaDaemonHosted: true }
+        : {}),
+      ...((this.#teamhubCliOverride ?? this.#options.teamhubCliDirectory)
+        ? {
+            teamhubCliDirectory:
+              this.#teamhubCliOverride ?? this.#options.teamhubCliDirectory,
+          }
+        : {}),
+      ...(this.#options.defaultDisplayName
+        ? { defaultDisplayName: this.#options.defaultDisplayName }
+        : {}),
+      ...(activeLingerHome ? { activeLingerHome } : {}),
+      ...(existingMirror
+        ? { existingAssistantWorkspacesMirror: existingMirror }
+        : {}),
+      env,
+    });
+    const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+    const byteLength = Buffer.byteLength(serialized, "utf8");
+    if (byteLength > MAX_COMPUTER_CONFIG_BYTES) {
+      // Preserve the existing readable config.json on disk when serialized
+      // size would exceed Go computerconfig.MaxConfigBytes (F9).
+      throw new Error(
+        `Computer config exceeds maximum size (${byteLength} > ${MAX_COMPUTER_CONFIG_BYTES} bytes)`,
+      );
+    }
     const staged = `${file}.${randomBytes(4).toString("hex")}.tmp`;
-    writeFileSync(
-      staged,
-      JSON.stringify(
-        daemonConfig(config, credential, {
-          directory,
-          cuaSocket: this.#driver?.socket,
-          ...(!this.#driver?.socket && this.#options.cuaDaemonHosted
-            ? { cuaDaemonHosted: true }
-            : {}),
-          ...((this.#teamhubCliOverride ?? this.#options.teamhubCliDirectory)
-            ? {
-                teamhubCliDirectory:
-                  this.#teamhubCliOverride ?? this.#options.teamhubCliDirectory,
-              }
-            : {}),
-          ...(this.#options.defaultDisplayName
-            ? { defaultDisplayName: this.#options.defaultDisplayName }
-            : {}),
-          ...(this.#options.resolveLingerHome?.()
-            ? { activeLingerHome: this.#options.resolveLingerHome()! }
-            : {}),
-          env,
-        }),
-        null,
-        2,
-      ),
-      { mode: 0o600 },
-    );
-    renameSync(staged, file);
+    try {
+      writeFileSync(staged, serialized, { mode: 0o600 });
+      renameSync(staged, file);
+    } catch (err) {
+      try {
+        unlinkSync(staged);
+      } catch {
+        // Ignore cleanup errors for uncreated or already-moved staged file.
+      }
+      throw err;
+    }
     return file;
   }
 

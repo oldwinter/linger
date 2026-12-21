@@ -62,6 +62,9 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
 			return
 		}
+		if !s.verifyRequestInstanceID(w, r) {
+			return
+		}
 		summary, err := s.AssistantWorkspacesSummary(r.Context())
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "assistant_workspaces_summary_failed", "Failed to collect assistant workspaces summary")
@@ -71,6 +74,9 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/v1/storage/assistant-workspaces/config":
 		if r.Method != http.MethodPut {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+			return
+		}
+		if !s.verifyRequestInstanceID(w, r) {
 			return
 		}
 		var req AssistantWorkspaceConfigUpdateRequest
@@ -86,6 +92,8 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				writeJSONError(w, http.StatusBadRequest, "unsafe_workspace_path", err.Error())
 			case errors.Is(err, ErrConfigConflict):
 				writeJSONError(w, http.StatusConflict, "CONFIG_CONFLICT", "Assistant workspace configuration changed concurrently; refresh and retry")
+			case errors.Is(err, ErrFolderAllocationExhausted):
+				writeJSONError(w, http.StatusConflict, "folder_allocation_exhausted", err.Error())
 			case errors.Is(err, ErrInvalidRequest):
 				writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
 			default:
@@ -97,6 +105,9 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/v1/storage/assistant-workspaces/migrate":
 		if r.Method != http.MethodPost {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+			return
+		}
+		if !s.verifyRequestInstanceID(w, r) {
 			return
 		}
 		var req AssistantWorkspaceMigrateRequest
@@ -114,6 +125,8 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				writeJSONError(w, http.StatusConflict, "ASSISTANT_ACTIVE", "Assistant currently has an active task; wait until idle before migrating files")
 			case errors.Is(err, ErrConfigConflict):
 				writeJSONError(w, http.StatusConflict, "CONFIG_CONFLICT", "Assistant folder target changed while confirming migration; refresh and retry")
+			case errors.Is(err, ErrFolderAllocationExhausted):
+				writeJSONError(w, http.StatusConflict, "folder_allocation_exhausted", err.Error())
 			default:
 				writeJSONError(w, http.StatusInternalServerError, "assistant_workspaces_migrate_failed", err.Error())
 			}
@@ -157,6 +170,19 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func (s *Service) verifyRequestInstanceID(w http.ResponseWriter, r *http.Request) bool {
+	reqInst := strings.TrimSpace(r.Header.Get("X-Linger-Assistant-Instance-ID"))
+	if reqInst == "" {
+		reqInst = strings.TrimSpace(r.URL.Query().Get("instance_id"))
+	}
+	svcInst := strings.TrimSpace(s.deps.AssistantWorkspacesInstanceID)
+	if reqInst != "" && svcInst != "" && reqInst != svcInst {
+		writeJSONError(w, http.StatusConflict, "INSTANCE_MISMATCH", "Assistant workspace service is running for a different active home instance")
+		return false
+	}
+	return true
 }
 
 func writeJSONError(w http.ResponseWriter, status int, code, message string) {

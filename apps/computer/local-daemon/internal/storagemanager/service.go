@@ -30,6 +30,7 @@ type Dependencies struct {
 	ProtectedPaths                       []string
 	InitialDefaultAssistantWorkspaceRoot string
 	InitialAssistantWorkspaceOverrides   map[string]computerconfig.AssistantWorkspaceOverride
+	AssistantWorkspacesInstanceID        string
 	AgentContexts                        func(context.Context) ([]AgentContextSnapshot, error)
 	ActiveOperations                     func() []ActiveOperation
 	LiveResidents                        func() []LiveResident
@@ -83,6 +84,7 @@ type Service struct {
 	injectCrashAfterConfigMirror bool
 	injectPostCommitSummaryError func() error
 	injectMigrationMetaSaveError func() error
+	maxFolderCollisionProbes     int
 }
 
 // NewService creates a Local Daemon Storage Manager service.
