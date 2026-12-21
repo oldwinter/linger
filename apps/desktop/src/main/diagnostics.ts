@@ -65,6 +65,7 @@ export const EXCLUDED_NAMES: ReadonlySet<string> = new Set([
   "api-key",
   "byok.json",
   "gateway.json",
+  "unified-gateway-secret.json",
   "daemon-identity.json",
   "caller.key",
   "control.key",

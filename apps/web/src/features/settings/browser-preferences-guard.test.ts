@@ -29,6 +29,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Account-scoped built-in Core Modules switches (`linger.core-modules.v1:*`), owned by Settings -> Core Modules; clearing browser caches must not re-enable explicitly turned-off modules.",
   "features/desktop-update/release-unbox-model.ts":
     "Coarse local module visit counters (`linger.desktopUpdate.recentActivity.v1`) used strictly to rank What's New highlights locally; not a user preference.",
+  "features/developer-mode/developer-mode-store.ts":
+    "Local Developer Mode toggle (`linger.developerMode.v1`) and local instance Client ID (`linger.clientId.v1`) used for pure-Web trace and diagnostics correlation; never uploaded by default and clearing browser caches must not reset active debug toggles or rotate Client ID.",
   "features/evolution-atlas/evolution-atlas-storage.ts":
     "Evolution Atlas seen-edition watermark and explored-milestone markers (`lingerx.evolutionAtlas.*`), managed inline inside the Evolution Atlas; clearing browser caches must not reset explored progress.",
   "features/helpers/citations-lingerx/citation-favicon-preference.ts":

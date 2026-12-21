@@ -165,6 +165,28 @@ func (g *HTTPGateway) ReadRuntimeHistory(ctx context.Context, target RuntimeCont
 		Status: string(upstream.Status), ProviderKind: upstream.ProviderKind,
 		Records: make([]RuntimeHistoryRecord, 0, len(upstream.Records)),
 	}
+	if upstream.Instructions.Status != "" {
+		instructions := &RuntimeHistoryInstructions{
+			Status: string(upstream.Instructions.Status),
+			Source: string(upstream.Instructions.Source),
+			Blocks: make([]RuntimeHistoryInstructionBlock, 0, len(upstream.Instructions.Blocks)),
+		}
+		if upstream.Instructions.Reason != nil {
+			instructions.Reason = *upstream.Instructions.Reason
+		}
+		for _, block := range upstream.Instructions.Blocks {
+			item := RuntimeHistoryInstructionBlock{
+				RecordOrdinal:  block.RecordOrdinal,
+				RecordType:     block.RecordType,
+				Field:          block.Field,
+				ContentOrdinal: block.ContentOrdinal,
+				Timestamp:      block.Timestamp,
+				Text:           block.Text,
+			}
+			instructions.Blocks = append(instructions.Blocks, item)
+		}
+		result.Instructions = instructions
+	}
 	if upstream.Reason != nil {
 		result.Reason = *upstream.Reason
 	}

@@ -25,6 +25,7 @@ import { roomSurfaceMessages } from "./room-surface.messages";
 export function RoomHeaderMenu({
   conversationActions = [],
   directAgentActorId,
+  isChannelRoom = false,
   lifecycleActions = [],
   name,
   notificationAndViewActions = [],
@@ -33,6 +34,7 @@ export function RoomHeaderMenu({
 }: {
   conversationActions?: ActionMenuItem[];
   directAgentActorId?: string;
+  isChannelRoom?: boolean;
   lifecycleActions?: ActionMenuItem[];
   name: string;
   notificationAndViewActions?: ActionMenuItem[];
@@ -45,7 +47,7 @@ export function RoomHeaderMenu({
 
   const conversationItems: ActionMenuItem[] = [
     ...conversationActions,
-    ...(mode.groupTeachAction ? [mode.groupTeachAction] : []),
+    ...(!isChannelRoom && mode.groupTeachAction ? [mode.groupTeachAction] : []),
     {
       icon: <Icon icon={Link01Icon} size={14} />,
       id: "room-copy-link",
@@ -53,6 +55,8 @@ export function RoomHeaderMenu({
       onSelect: link.copy,
     },
   ];
+
+  const effectiveLifecycleActions = isChannelRoom ? [] : lifecycleActions;
 
   const sections: MenuSection[] = [
     {
@@ -76,11 +80,11 @@ export function RoomHeaderMenu({
             },
           ]
         : []),
-    ...(lifecycleActions.length > 0
+    ...(effectiveLifecycleActions.length > 0
       ? [
           {
             danger: true,
-            items: lifecycleActions,
+            items: effectiveLifecycleActions,
             label: t(roomSurfaceMessages.lifecycleSection),
           },
         ]

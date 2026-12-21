@@ -39,6 +39,11 @@ import {
   registerAirgapAndCoreModulesIpc,
   subscribeOptionalBusEvents,
 } from "./desktop-ipc-airgap.js";
+import {
+  registerDeveloperModeIpc,
+  type DesktopDeveloperModeHost,
+} from "./desktop-ipc-developer-mode.js";
+import { DEVELOPER_CDP_HOST } from "../shared/developer-mode-api.js";
 import { registerWrappedIpc } from "./desktop-ipc-wrapped.js";
 import { registerPointChatDesktopIpc } from "./point-chat/ipc.js";
 import { registerTeachTaskIpc } from "./teach-task/ipc.js";
@@ -517,6 +522,7 @@ export class DesktopIpcModule implements Module {
   readonly #companionVaultKeys: CompanionVaultKeysHost | undefined;
   readonly #companionAirGap: CompanionAirGapAdapter | undefined;
   readonly #localVaultsHost: DesktopLocalVaultsIpcHost | undefined;
+  readonly #developerModeHost: DesktopDeveloperModeHost | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: {
@@ -542,6 +548,7 @@ export class DesktopIpcModule implements Module {
     companionVaultKeys?: CompanionVaultKeysHost;
     companionAirGap?: CompanionAirGapAdapter;
     localVaultsHost?: DesktopLocalVaultsIpcHost;
+    developerModeHost?: DesktopDeveloperModeHost;
     imessage?: boolean;
   }) {
     this.#badge = options.badge;
@@ -577,6 +584,7 @@ export class DesktopIpcModule implements Module {
     this.#companionVaultKeys = options.companionVaultKeys;
     this.#companionAirGap = options.companionAirGap;
     this.#localVaultsHost = options.localVaultsHost;
+    this.#developerModeHost = options.developerModeHost;
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -1622,8 +1630,12 @@ export class DesktopIpcModule implements Module {
     );
     // LingerX onboarding-lx
     registerOnboardingLxDesktopIpc(handle, ctx);
-    registerPointChatDesktopIpc({ handle: handleMainFrame, ctx });
     this.#unsubscribe.push(
+      registerPointChatDesktopIpc({
+        handle: handleMainFrame,
+        sendToWindow,
+        ctx,
+      }),
       registerLocalVaultsIpcHandlers(
         handleMainFrame,
         sendToWindow,
@@ -1635,6 +1647,20 @@ export class DesktopIpcModule implements Module {
       registerTeachTaskIpc(handleMainFrame, sendToWindow, ctx),
       registerWorldRadioIpc({ handle: handleMainFrame, sendToWindow, ctx }),
       registerAtlasVideosIpc({ handle: handleMainFrame, ctx }),
+      registerDeveloperModeIpc(
+        ctx,
+        handleMainFrame,
+        sendToWindow,
+        this.#developerModeHost ?? {
+          initialCdpRuntime: {
+            active: false,
+            host: DEVELOPER_CDP_HOST,
+            source: "disabled",
+            bindState: "inactive",
+          },
+          openDevTools: () => windows.openDevTools(),
+        },
+      ),
     );
   }
 

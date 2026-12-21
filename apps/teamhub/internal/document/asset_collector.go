@@ -44,28 +44,46 @@ func NewAssetCollector(documents *Service, options AssetCollectorOptions) *Asset
 	return &AssetCollector{documents: documents, options: options}
 }
 
-// RunOne claims one collectible asset and deletes its object. It reports false
-// when no asset is collectible. On error the claim is reverted, so the next
-// sweep retries it.
+// RunOne claims one collectible asset and deletes its object under the
+// canonical object-key advisory lock so PurgeTrash GC never races between Head
+// and Delete. It reports false when no asset is collectible. On error the claim
+// is reverted, so the next sweep retries it.
 func (worker *AssetCollector) RunOne(ctx context.Context) (bool, error) {
 	claim, found, err := worker.claim(ctx)
 	if err != nil || !found {
 		return found, err
 	}
-	head, err := worker.documents.objects.Head(ctx, claim.ObjectID)
-	if errors.Is(err, os.ErrNotExist) {
-		return true, worker.finish(ctx, claim)
-	}
+	tx, err := worker.documents.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return true, worker.release(ctx, claim, err)
 	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockArtifactObjectTx(ctx, tx, claim.ObjectID); err != nil {
+		return true, worker.release(ctx, claim, err)
+	}
+	head, err := worker.documents.objects.Head(ctx, claim.ObjectID)
+	if errors.Is(err, os.ErrNotExist) {
+		if finishErr := worker.finishTx(ctx, tx, claim); finishErr != nil {
+			return true, finishErr
+		}
+		return true, tx.Commit(ctx)
+	}
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		return true, worker.release(ctx, claim, err)
+	}
 	if hex.EncodeToString(head.SHA256[:]) != claim.SHA256 {
+		_ = tx.Rollback(ctx)
 		return true, worker.quarantine(ctx, claim, head.Size, hex.EncodeToString(head.SHA256[:]))
 	}
 	if err = worker.documents.objects.Delete(ctx, claim.ObjectID); err != nil {
+		_ = tx.Rollback(ctx)
 		return true, worker.release(ctx, claim, err)
 	}
-	return true, worker.finish(ctx, claim)
+	if finishErr := worker.finishTx(ctx, tx, claim); finishErr != nil {
+		return true, finishErr
+	}
+	return true, tx.Commit(ctx)
 }
 
 func (worker *AssetCollector) claim(ctx context.Context) (claimedAssetDeletion, bool, error) {
@@ -120,8 +138,8 @@ func (worker *AssetCollector) release(ctx context.Context, claim claimedAssetDel
 	return errors.Join(cause, err)
 }
 
-func (worker *AssetCollector) finish(ctx context.Context, claim claimedAssetDeletion) error {
-	result, err := worker.documents.pool.Exec(ctx, `UPDATE document_assets SET status='deleted',
+func (worker *AssetCollector) finishTx(ctx context.Context, tx pgx.Tx, claim claimedAssetDeletion) error {
+	result, err := tx.Exec(ctx, `UPDATE document_assets SET status='deleted',
 		deleted_at=clock_timestamp(),deletion_result='confirmed_absent',
 		failure_code=NULL,failure_evidence_hash=NULL,updated_at=clock_timestamp()
 	WHERE id=$1 AND status='deleting'`, claim.ID)

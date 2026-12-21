@@ -116,6 +116,14 @@ export function useMyDocumentsTreeModel({
         void folderEdits.deleteFolder(folderEdits.confirmingDeleteFolderId);
       }
     },
+    onConfirmDeleteFolderWithOptions: (options?: { recursive?: boolean }) => {
+      if (folderEdits.confirmingDeleteFolderId) {
+        void folderEdits.deleteFolder(
+          folderEdits.confirmingDeleteFolderId,
+          options,
+        );
+      }
+    },
     onCreateNamedFolder: create.createNamedFolder,
     onDeleteFolder: (folderId: string) =>
       folderEdits.requestDeleteFolder(folderId),
@@ -176,6 +184,8 @@ export function useMyDocumentsTreeModel({
       ),
     onRenameSubmit: () => void folderEdits.renameFolder(),
     onToggle: treeState.toggle,
+    onQuickTrashDocument: (document: TeamHubDocumentTreeSummary) =>
+      void documentActions.quickTrashDocument(document),
     onTrashDocument: documentActions.setTrashingDocument,
     onTreeKeyDown: treeState.handleTreeKeyDown,
     pending,

@@ -47,39 +47,48 @@ func (s *Service) trashOnce(ctx context.Context, input TrashDocumentInput) error
 		return err
 	}
 	if documentStatus == "active" {
-		commandID := idgen.New("document_lifecycle")
-		updated, err := tx.Exec(ctx, `UPDATE documents SET status='trashed',
-			trashed_at=GREATEST(updated_at,clock_timestamp()),updated_at=GREATEST(updated_at,clock_timestamp())
-			WHERE id=$1 AND status='active'`, input.DocumentID)
-		if err != nil {
-			return err
-		}
-		if updated.RowsAffected() != 1 {
-			return ErrConflict
-		}
-		if err := appendLifecycleEvent(ctx, tx, tenantID, input.DocumentID, actorID,
-			commandID, "lifecycle_operation", "document.access_invalidated"); err != nil {
-			return err
-		}
-		// Every token signed before the trash is stale, so a restore reopens
-		// connections only under the access that is current then.
-		if err := incrementPermissionCount(ctx, tx, input.DocumentID); err != nil {
-			return err
-		}
-		if err := suspendDocumentBindingsForTrash(
-			ctx, tx, tenantID, input.DocumentID, actorID, commandID,
-		); err != nil {
-			return err
-		}
-		if err := appendLifecycleEvent(ctx, tx, tenantID, input.DocumentID, actorID,
-			commandID, "lifecycle_operation", "document.trashed"); err != nil {
-			return err
-		}
-		if err := insertRuntimeDisconnect(ctx, tx, input.DocumentID, ""); err != nil {
+		if err := trashDocumentInTx(ctx, tx, tenantID, input.DocumentID, actorID); err != nil {
 			return err
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+func trashDocumentInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, documentID, actorID string,
+) error {
+	commandID := idgen.New("document_lifecycle")
+	updated, err := tx.Exec(ctx, `UPDATE documents SET status='trashed',
+		trashed_at=GREATEST(clock_timestamp(),updated_at,COALESCE(trashed_at+interval '1 microsecond','-infinity'::timestamptz)),
+		updated_at=GREATEST(clock_timestamp(),updated_at,COALESCE(trashed_at+interval '1 microsecond','-infinity'::timestamptz))
+		WHERE id=$1 AND status='active'`, documentID)
+	if err != nil {
+		return err
+	}
+	if updated.RowsAffected() != 1 {
+		return ErrConflict
+	}
+	if err := appendLifecycleEvent(ctx, tx, tenantID, documentID, actorID,
+		commandID, "lifecycle_operation", "document.access_invalidated"); err != nil {
+		return err
+	}
+	// Every token signed before the trash is stale, so a restore reopens
+	// connections only under the access that is current then.
+	if err := incrementPermissionCount(ctx, tx, documentID); err != nil {
+		return err
+	}
+	if err := suspendDocumentBindingsForTrash(
+		ctx, tx, tenantID, documentID, actorID, commandID,
+	); err != nil {
+		return err
+	}
+	if err := appendLifecycleEvent(ctx, tx, tenantID, documentID, actorID,
+		commandID, "lifecycle_operation", "document.trashed"); err != nil {
+		return err
+	}
+	return insertRuntimeDisconnect(ctx, tx, documentID, "")
 }
 
 func suspendDocumentBindingsForTrash(
@@ -107,23 +116,64 @@ func (s *Service) Restore(ctx context.Context, input RestoreDocumentInput) error
 	if input.AccountID == "" || input.DocumentID == "" || invalidDocumentText(input.AccountID) || invalidDocumentText(input.DocumentID) {
 		return ErrInvalidInput
 	}
+	return normalizeDocumentTransactionError(retryDocumentTransaction(ctx, documentTransactionAttempts, func() error {
+		return s.restoreOnce(ctx, input)
+	}))
+}
+
+func normalizeDocumentTransactionError(err error) error {
+	if isRetryableDocumentTransactionError(err) {
+		return ErrConflict
+	}
+	return err
+}
+
+func (s *Service) restoreOnce(ctx context.Context, input RestoreDocumentInput) error {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	tenantID, actorID, documentStatus, err := lockLifecycleOwner(ctx, tx, input.AccountID, input.DocumentID)
+	tenantID, actorID, ownerActorID, documentStatus, err := lockLifecycleOwner(ctx, tx, input.AccountID, input.DocumentID)
 	if err != nil {
 		return err
 	}
 	if documentStatus == "trashed" {
 		updated, err := tx.Exec(ctx, `UPDATE documents SET status='active',restored_at=GREATEST(updated_at,clock_timestamp()),
-			updated_at=GREATEST(updated_at,clock_timestamp()) WHERE id=$1 AND status='trashed'`, input.DocumentID)
+			updated_at=GREATEST(updated_at,clock_timestamp()) WHERE id=$1 AND status='trashed' AND purged_at IS NULL`, input.DocumentID)
 		if err != nil {
 			return err
 		}
 		if updated.RowsAffected() != 1 {
 			return ErrConflict
+		}
+		// Reparent any placement pointing to a deleted folder back to root so
+		// restored Documents never become orphaned or fail tree checks.
+		if _, err := tx.Exec(ctx, `UPDATE document_placements p
+			SET parent_id=NULL, updated_at=clock_timestamp()
+			WHERE p.document_id=$1 AND p.tenant_id=$2 AND p.deleted_at IS NULL
+			  AND p.parent_id IS NOT NULL
+			  AND NOT EXISTS (
+			      SELECT 1 FROM document_placements parent
+			      WHERE parent.id=p.parent_id AND parent.tenant_id=p.tenant_id
+			        AND parent.deleted_at IS NULL AND parent.node_kind='folder'
+			  )`, input.DocumentID, tenantID); err != nil {
+			return err
+		}
+		if ownerActorID == actorID {
+			var hasPersonalPlacement bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(
+				SELECT 1 FROM document_placements
+				WHERE tenant_id=$1 AND scope_kind='personal' AND owner_human_actor_id=$2
+				  AND node_kind='document' AND document_id=$3 AND deleted_at IS NULL
+			)`, tenantID, actorID, input.DocumentID).Scan(&hasPersonalPlacement); err != nil {
+				return err
+			}
+			if !hasPersonalPlacement {
+				if err := insertPersonalDocumentPlacement(ctx, tx, tenantID, actorID, input.DocumentID, nil); err != nil {
+					return err
+				}
+			}
 		}
 		commandID := idgen.New("document_lifecycle")
 		if err := appendLifecycleEvent(ctx, tx, tenantID, input.DocumentID, actorID,
@@ -139,7 +189,14 @@ func lockTrashRequester(ctx context.Context, tx pgx.Tx, accountID, documentID st
         FROM documents document
         JOIN actors actor ON actor.tenant_id=document.tenant_id AND actor.account_id=$2 AND actor.kind='human'
         LEFT JOIN LATERAL resolve_human_document_access_v2($2,document.id) access ON true
-        WHERE document.id=$1 AND (document.owner_actor_id=actor.id OR access.content_role IN ('owner','manager'))
+        WHERE document.id=$1 AND document.purged_at IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM enterprise_memberships em
+              WHERE em.tenant_id=actor.tenant_id
+                AND em.account_id=actor.account_id
+                AND em.status IN ('suspended', 'offboarded')
+          )
+          AND (document.owner_actor_id=actor.id OR access.content_role IN ('owner','manager'))
           AND NOT EXISTS (SELECT 1 FROM document_context_bindings page
             WHERE page.document_id=document.id AND page.tenant_id=document.tenant_id
               AND page.binding_kind='wiki_page')
@@ -154,12 +211,19 @@ func lockLifecycleOwner(
 	ctx context.Context,
 	tx pgx.Tx,
 	accountID, documentID string,
-) (tenantID, actorID, status string, err error) {
-	err = tx.QueryRow(ctx, `SELECT document.tenant_id,owner.id,document.status
+) (tenantID, actorID, ownerActorID, status string, err error) {
+	err = tx.QueryRow(ctx, `SELECT document.tenant_id,principal.id,document.owner_actor_id,document.status
 		FROM documents document
-		JOIN actors owner ON owner.id=document.owner_actor_id AND owner.tenant_id=document.tenant_id
-		WHERE document.id=$1 AND owner.account_id=$2 AND owner.kind='human'
-		FOR UPDATE OF document`, documentID, accountID).Scan(&tenantID, &actorID, &status)
+		JOIN actors principal ON principal.tenant_id=document.tenant_id AND principal.account_id=$2 AND principal.kind='human'
+		WHERE document.id=$1 AND document.purged_at IS NULL
+		  AND NOT EXISTS (
+		      SELECT 1 FROM enterprise_memberships em
+		      WHERE em.tenant_id=principal.tenant_id
+		        AND em.account_id=principal.account_id
+		        AND em.status IN ('suspended', 'offboarded')
+		  )
+		  AND `+effectiveDocumentOwnerSQL+`
+		FOR UPDATE OF document`, documentID, accountID).Scan(&tenantID, &actorID, &ownerActorID, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrNotFound
 	}

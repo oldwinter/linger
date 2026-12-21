@@ -30,6 +30,7 @@ const (
 	SourceRelay           = "relay"
 	SourceGarden          = "garden"
 	SourceGateway         = "gateway"
+	SourceUnifiedGateway  = "unified_gateway"
 	SourceWorldRadio      = "world_radio"
 	SourceAtlasVideo      = "atlas_video"
 	SourceCitationFavicon = "citation_favicon"

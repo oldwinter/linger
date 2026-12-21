@@ -18,6 +18,10 @@ import {
   tenantAgentsQueryOptions,
   tenantRoomsQueryOptions,
 } from "@/features/rooms/room-queries";
+import {
+  channelDisplayName,
+  channelSearchAliases,
+} from "@/features/rooms/side-chat/another-me-channels-lingerx/channel-registry";
 import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
@@ -42,6 +46,7 @@ import {
   BACKEND_PAGE_LIMIT,
   buildSearchCommands,
   buildSearchPlaces,
+  isSearchPlaceVisibleInSimpleMode,
   buildStartViewQuickCommands,
   byName,
   GROUP_ORDER,
@@ -297,7 +302,9 @@ export function useSearchGroups({
                   ? room.direct_peer
                     ? actorDisplayName(room.direct_peer, t)
                     : agentDisplayName(room.name ?? "", t)
-                  : (room.name ?? ""),
+                  : room.channel
+                    ? channelDisplayName(room.channel, t, room.name)
+                    : (room.name ?? ""),
               ] as const,
           ),
       ),
@@ -409,7 +416,11 @@ export function useSearchGroups({
           (room.kind !== "thread" ||
             (room.parent_room_id !== undefined &&
               room.root_message_id !== undefined)) &&
-          matches([room.name, room.description]),
+          matches([
+            room.name,
+            room.description,
+            ...(room.channel ? channelSearchAliases(room.channel, t) : []),
+          ]),
       )
       .sort(byName((room) => room.name ?? ""))
       .map((room): SearchResult => ({ id: room.id, kind: "room", room }));
@@ -436,6 +447,7 @@ export function useSearchGroups({
     const placeEntries = buildSearchPlaces(tenantId, cachedMeetings, t)
       .filter(
         (place) =>
+          (!mode?.simple || isSearchPlaceVisibleInSimpleMode(place.id)) &&
           labs.isJumpPlaceVisible(place.id) &&
           coreModules.isJumpPlaceVisible(place.id) &&
           matches([place.title, place.detail, ...(place.keywords ?? [])]),
@@ -503,6 +515,7 @@ export function useSearchGroups({
     interfaceModeContext,
     labs,
     messageSearch.data,
+    mode?.simple,
     roomItems,
     t,
     tenantId,

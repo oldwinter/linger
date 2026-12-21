@@ -1,5 +1,5 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import { useT } from "@/i18n/use-translation";
 import { Select, SelectItem } from "@/components/ui/select";
@@ -34,11 +34,13 @@ export function FeishuChannelCard({
   available,
   binding,
   defaultOpen = false,
+  headerAction,
   loading,
 }: {
   readonly available: boolean;
   readonly binding: IMChannelBinding | undefined;
   readonly defaultOpen?: boolean;
+  readonly headerAction?: ReactNode;
   readonly loading: boolean;
 }) {
   const t = useT();
@@ -166,6 +168,7 @@ export function FeishuChannelCard({
       credentialKey="app_secret"
       copy={copy}
       defaultOpen={defaultOpen}
+      headerAction={headerAction}
       externalBotLink={{ href: portal, label: t(fm.openPortalLink) }}
       loading={loading}
       mapErrorCode={(code) => feishuErrorMessage(code, t)}

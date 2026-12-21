@@ -1,0 +1,227 @@
+package unifiedgateway
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+)
+
+func (s *Service) buildGatewayHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proto := protocolForPath(r.URL.Path)
+
+		// Reject cross-origin browser requests fail-closed across all Origin headers.
+		if !isOriginAllowed(r) {
+			writeProtocolError(w, proto, http.StatusForbidden, "permission_error", "origin_forbidden", "Cross-origin browser requests are not allowed.")
+			s.recordBlockedMetric("metadata", "origin_forbidden", "blocked", http.StatusForbidden)
+			return
+		}
+
+		lanEffective, port, boundLANIPs, cfg, expectedKey := s.runtimeSecuritySnapshot()
+
+		// Reject DNS rebinding via unapproved Host headers.
+		if !isHostAllowed(r.Host, port, lanEffective, boundLANIPs) {
+			writeProtocolError(w, proto, http.StatusForbidden, "permission_error", "host_forbidden", "Forbidden Host header.")
+			s.recordBlockedMetric("metadata", "host_forbidden", "blocked", http.StatusForbidden)
+			return
+		}
+
+		// Determine network boundary from peer IP and listener socket boundary.
+		// Requests arriving on a LAN listener NEVER downgrade to "local".
+		listenerBoundary, _ := r.Context().Value(listenerBoundaryKey{}).(string)
+		boundary, peerOK := classifyPeer(r.RemoteAddr, lanEffective)
+		if listenerBoundary == listenerBoundaryLAN {
+			if !lanEffective {
+				peerOK = false
+			} else if peerOK {
+				boundary = listenerBoundaryLAN
+			}
+		}
+		if !peerOK {
+			writeProtocolError(w, proto, http.StatusForbidden, "permission_error", "peer_forbidden", "Client IP is outside the permitted gateway network boundary.")
+			s.recordBlockedMetric("metadata", "peer_forbidden", "blocked", http.StatusForbidden)
+			return
+		}
+
+		// Unauthenticated lightweight liveness probe on loopback only.
+		if r.URL.Path == "/health" && boundary == listenerBoundaryLocal {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				writeProtocolError(w, proto, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+
+		// Constant-time API key authentication.
+		if !authenticate(r, boundary, cfg, expectedKey) {
+			writeProtocolError(w, proto, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Missing or invalid API key.")
+			s.recordBlockedMetric("metadata", "auth_failed", boundary, http.StatusUnauthorized)
+			return
+		}
+
+		s.activeRequests.Add(1)
+		defer s.activeRequests.Add(-1)
+
+		switch {
+		case r.URL.Path == "/v1/models":
+			if r.Method != http.MethodGet {
+				writeProtocolError(w, protoOpenAIChat, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")
+				return
+			}
+			s.handleListModels(w, r, boundary)
+		case strings.HasPrefix(r.URL.Path, "/v1/models/"):
+			if r.Method != http.MethodGet {
+				writeProtocolError(w, protoOpenAIChat, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")
+				return
+			}
+			modelID := strings.TrimPrefix(r.URL.Path, "/v1/models/")
+			s.handleGetModel(w, r, modelID, boundary)
+		case r.URL.Path == "/v1/chat/completions":
+			if r.Method != http.MethodPost {
+				writeProtocolError(w, protoOpenAIChat, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")
+				return
+			}
+			s.handleChatCompletions(w, r, boundary)
+		case r.URL.Path == "/v1/responses":
+			if r.Method != http.MethodPost {
+				writeProtocolError(w, protoOpenAIResponses, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")
+				return
+			}
+			s.handleResponses(w, r, boundary)
+		case r.URL.Path == "/v1/messages":
+			if r.Method != http.MethodPost {
+				writeProtocolError(w, protoAnthropic, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")
+				return
+			}
+			s.handleAnthropicMessages(w, r, boundary)
+		case r.URL.Path == "/v1/messages/count_tokens":
+			if r.Method != http.MethodPost {
+				writeProtocolError(w, protoAnthropic, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")
+				return
+			}
+			s.handleAnthropicCountTokens(w, r, boundary)
+		default:
+			writeProtocolError(w, proto, http.StatusNotFound, "invalid_request_error", "not_found", fmt.Sprintf("Unknown gateway endpoint %q.", r.URL.Path))
+		}
+	})
+}
+
+func protocolForPath(path string) apiProtocol {
+	switch {
+	case strings.HasPrefix(path, "/v1/messages"):
+		return protoAnthropic
+	case path == "/v1/responses":
+		return protoOpenAIResponses
+	default:
+		return protoOpenAIChat
+	}
+}
+
+func (s *Service) handleListModels(w http.ResponseWriter, r *http.Request, boundary string) {
+	started := s.now()
+	cfg := s.Config()
+	all := s.listCatalogModels(r.Context())
+	created := s.now().Unix()
+	data := make([]map[string]any, 0, len(all))
+	for _, m := range all {
+		if !isValidCatalogModel(m) || !cfg.IsModelExposed(m.ID) {
+			continue
+		}
+		data = append(data, openAIModelObject(m, created))
+	}
+	cw := newCountingResponseWriter(w, s.clientWriteTimeout, nil)
+	cw.Header().Set("Content-Type", "application/json")
+	cw.WriteHeader(http.StatusOK)
+	encErr := json.NewEncoder(cw).Encode(map[string]any{
+		"object": "list",
+		"data":   data,
+	})
+	status := http.StatusOK
+	state := "complete"
+	if encErr != nil || cw.writeErr != nil {
+		if r.Context().Err() != nil {
+			status = 499
+			state = "cancelled"
+		} else {
+			status = http.StatusInternalServerError
+			state = "failed"
+		}
+	}
+	s.recordRequestMetric(started, "models", "models", boundary, status, s.now().Sub(started).Milliseconds(), 0, 0, 0, cw.written, state)
+}
+
+func (s *Service) handleGetModel(w http.ResponseWriter, r *http.Request, requestedID, boundary string) {
+	started := s.now()
+	cw := newCountingResponseWriter(w, s.clientWriteTimeout, nil)
+	if len(strings.TrimSpace(requestedID)) > maxModelIDBytes {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "invalid_model", "Model identifier exceeds maximum length.")
+		s.recordRequestMetric(started, "models", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, 0, cw.written, "failed")
+		return
+	}
+	cfg := s.Config()
+	if s.catalog == nil {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusNotFound, "invalid_request_error", "model_not_found", "Model not found.")
+		s.recordRequestMetric(started, "models", "unknown", boundary, http.StatusNotFound, 0, 0, 0, 0, cw.written, "failed")
+		return
+	}
+	model, ok, ambiguous := ResolveUniqueModel(s.listCatalogModels(r.Context()), requestedID)
+	if ambiguous {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "ambiguous_model", "Model identifier matches multiple installed models; use the canonical model ID.")
+		s.recordRequestMetric(started, "models", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, 0, cw.written, "failed")
+		return
+	}
+	if !ok || !model.Installed {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusNotFound, "invalid_request_error", "model_not_found", "Model not found.")
+		s.recordRequestMetric(started, "models", "unknown", boundary, http.StatusNotFound, 0, 0, 0, 0, cw.written, "failed")
+		return
+	}
+	if !cfg.IsModelExposed(model.ID) {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusNotFound, "invalid_request_error", "model_not_found", "Model not found.")
+		s.recordRequestMetric(started, "models", "unexposed", boundary, http.StatusNotFound, 0, 0, 0, 0, cw.written, "failed")
+		return
+	}
+	cw.Header().Set("Content-Type", "application/json")
+	cw.WriteHeader(http.StatusOK)
+	encErr := json.NewEncoder(cw).Encode(openAIModelObject(model, s.now().Unix()))
+	status := http.StatusOK
+	state := "complete"
+	if encErr != nil || cw.writeErr != nil {
+		if r.Context().Err() != nil {
+			status = 499
+			state = "cancelled"
+		} else {
+			status = http.StatusInternalServerError
+			state = "failed"
+		}
+	}
+	s.recordRequestMetric(started, "models", model.ID, boundary, status, s.now().Sub(started).Milliseconds(), 0, 0, 0, cw.written, state)
+}
+
+func openAIModelObject(m ModelInfo, created int64) map[string]any {
+	obj := map[string]any{
+		"id":       m.ID,
+		"object":   "model",
+		"created":  created,
+		"owned_by": "linger-local",
+	}
+	caps := map[string]any{
+		"chat":      true,
+		"vision":    m.Vision,
+		"reasoning": m.Reasoning,
+	}
+	if m.ContextTokens > 0 {
+		caps["context_tokens"] = m.ContextTokens
+	}
+	obj["linger"] = map[string]any{
+		"name":            m.Name,
+		"state":           m.State,
+		"engine":          m.Engine,
+		"max_concurrency": m.EffectiveMaxConcurrency(),
+		"capabilities":    caps,
+	}
+	return obj
+}

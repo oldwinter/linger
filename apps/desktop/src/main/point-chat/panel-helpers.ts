@@ -20,21 +20,40 @@ export function hardenPointChatWebContents(win: BrowserWindow): void {
   contents.on("will-attach-webview", (event) => event.preventDefault());
 }
 
+export function applyPointChatAlwaysOnTop(
+  win: BrowserWindow,
+  platform: PointChatPlatform,
+  alwaysOnTop: boolean,
+  macLevel: "floating" | "screen-saver" = "floating",
+): void {
+  if (platform === "darwin") {
+    if (alwaysOnTop) {
+      win.setVisibleOnAllWorkspaces?.(true, {
+        visibleOnFullScreen: true,
+        skipTransformProcessType: true,
+      });
+      win.setAlwaysOnTop?.(true, macLevel);
+    } else {
+      win.setAlwaysOnTop?.(false);
+      win.setVisibleOnAllWorkspaces?.(false);
+    }
+  } else {
+    win.setMenuBarVisibility?.(false);
+    if (alwaysOnTop) {
+      win.setAlwaysOnTop?.(true, "pop-up-menu");
+    } else {
+      win.setAlwaysOnTop?.(false);
+    }
+  }
+}
+
 export function configurePointChatPanelLayer(
   win: BrowserWindow,
   platform: PointChatPlatform,
   macLevel: "floating" | "screen-saver",
+  alwaysOnTop = true,
 ): void {
-  if (platform === "darwin") {
-    win.setVisibleOnAllWorkspaces?.(true, {
-      visibleOnFullScreen: true,
-      skipTransformProcessType: true,
-    });
-    win.setAlwaysOnTop?.(true, macLevel);
-  } else {
-    win.setMenuBarVisibility?.(false);
-    win.setAlwaysOnTop?.(true, "pop-up-menu");
-  }
+  applyPointChatAlwaysOnTop(win, platform, alwaysOnTop, macLevel);
 }
 
 function isExactPointChatCardUrl(rawUrl: string): boolean {

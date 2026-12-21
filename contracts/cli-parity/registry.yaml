@@ -466,6 +466,13 @@ operations:
     status: exempt
     exemption_reason: binary_or_media_transport
     notes: Binary document/asset transfer, preview session, or Yjs collaboration credential.
+  - method: POST
+    path: /v0/documents/batch-trash
+    operation_id: batchTrashDocuments
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
   - method: DELETE
     path: /v0/documents/{documentId}
     operation_id: trashDocument
@@ -3061,6 +3068,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/tenants/{tenantId}/me/document-folders/{placementId}/summary
+    operation_id: getTenantMyDocumentFolderSummary
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
   - method: PATCH
     path: /v0/tenants/{tenantId}/me/document-placements/{placementId}
     operation_id: updateTenantMyDocumentPlacement
@@ -3177,6 +3191,27 @@ operations:
   - method: PATCH
     path: /v0/tenants/{tenantId}/me/shared-document-folders/{folderId}
     operation_id: updateMySharedDocumentFolder
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/tenants/{tenantId}/me/shared-document-folders/{folderId}/summary
+    operation_id: getMySharedDocumentFolderSummary
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/tenants/{tenantId}/library/trash
+    operation_id: listLibraryTrashDocuments
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/tenants/{tenantId}/library/trash/purge
+    operation_id: purgeLibraryTrashDocuments
     domain: docs
     status: exempt
     exemption_reason: ui_workflow_only

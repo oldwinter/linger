@@ -37,6 +37,7 @@ export interface AirgapDaemonTarget {
 
 export interface AirgapSuspendableModule {
   setAirgapSuspended(suspended: boolean): Promise<void> | void;
+  dispose?(): void;
 }
 
 export interface AirgapWindowTarget {
@@ -63,6 +64,7 @@ export interface AirgapControllerOptions {
   readonly resolveMobileCompanion?: () => AirgapSuspendableModule | undefined;
   readonly resolveTailscaleMesh?: () => AirgapSuspendableModule | undefined;
   readonly resolveIMessage?: () => AirgapSuspendableModule | undefined;
+  readonly resolveUnifiedGateway?: () => AirgapSuspendableModule | undefined;
   readonly resolveWindow?: () => AirgapWindowTarget | undefined;
 }
 
@@ -205,6 +207,7 @@ export class AirgapController implements Module {
       this.#watcher.close();
       this.#watcher = undefined;
     }
+    this.#resolveUnifiedGateway()?.dispose?.();
     this.#ctx = undefined;
   }
 
@@ -288,11 +291,12 @@ export class AirgapController implements Module {
       this.#writeStateFile(enabled, cleanSource, now);
     }
 
-    // 3. Suspend or restore LAN companion & mesh listeners without mutating user settings.
-    await this.#applyLocalSuspensions(enabled);
-
-    // 4. Fan out concurrently to Local Daemon and TeamHub (+ Node Services).
-    const enforcement = await this.#fanOutToServices(enabled, cleanSource);
+    // 3. Suspend/restore local listeners and fan out to Daemon & TeamHub
+    // concurrently so a slow listener or socket never blocks other Airgap targets.
+    const [, enforcement] = await Promise.all([
+      this.#applyLocalSuspensions(enabled),
+      this.#fanOutToServices(enabled, cleanSource),
+    ]);
 
     this.#state = {
       enabled,
@@ -310,7 +314,12 @@ export class AirgapController implements Module {
   }
 
   async #reconcileServices(enabled: boolean, source: string): Promise<void> {
-    const enforcement = await this.#fanOutToServices(enabled, source);
+    const [enforcement] = await Promise.all([
+      this.#fanOutToServices(enabled, source),
+      Promise.resolve(
+        this.#resolveUnifiedGateway()?.setAirgapSuspended(enabled),
+      ).catch(() => undefined),
+    ]);
     if (isDesktopAirgapEnabled() !== enabled) return;
     this.#state = {
       ...this.#state,
@@ -327,10 +336,12 @@ export class AirgapController implements Module {
     const mobile = this.#resolveMobileCompanion();
     const mesh = this.#resolveTailscaleMesh();
     const imessage = this.#resolveIMessage();
+    const unifiedGateway = this.#resolveUnifiedGateway();
     await Promise.allSettled([
       mobile?.setAirgapSuspended(enabled),
       mesh?.setAirgapSuspended(enabled),
       imessage?.setAirgapSuspended(enabled),
+      unifiedGateway?.setAirgapSuspended(enabled),
     ]);
   }
 
@@ -560,6 +571,10 @@ export class AirgapController implements Module {
     } catch {
       return undefined;
     }
+  }
+
+  #resolveUnifiedGateway(): AirgapSuspendableModule | undefined {
+    return this.#options.resolveUnifiedGateway?.();
   }
 
   #resolveWindow(): AirgapWindowTarget | undefined {

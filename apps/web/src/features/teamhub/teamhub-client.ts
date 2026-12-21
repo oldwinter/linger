@@ -100,13 +100,23 @@ export function createHttpTeamHubClient(
         throw error;
       }));
   const runStatuses: TeamHubRunStatusClient = {
-    listRoomRunStatuses: (roomId) =>
+    listRoomRunStatuses: (roomId, requestOptions) =>
       loadRunStatusClient().then((resolved) =>
-        resolved.listRoomRunStatuses(roomId),
+        resolved.listRoomRunStatuses(roomId, requestOptions),
       ),
-    listRoomRuntimePresentationRuns: (roomId, messageIds, runId) =>
+    listRoomRuntimePresentationRuns: (
+      roomId,
+      messageIds,
+      runId,
+      requestOptions,
+    ) =>
       loadRunStatusClient().then((resolved) =>
-        resolved.listRoomRuntimePresentationRuns(roomId, messageIds, runId),
+        resolved.listRoomRuntimePresentationRuns(
+          roomId,
+          messageIds,
+          runId,
+          requestOptions,
+        ),
       ),
     workItems: {
       listActivities: (taskId, page, requestOptions) =>

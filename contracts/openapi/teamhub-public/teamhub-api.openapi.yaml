@@ -3514,6 +3514,15 @@ paths:
       description: >-
         Authorizes the committed Message through ordinary Room membership, resolves its source
         Runtime run, and returns only records linked to that run by Activity identity.
+      parameters:
+        - name: include_instructions
+          in: query
+          required: false
+          description: >-
+            When true, include sanitized system and developer instruction blocks extracted from
+            the Runtime session for Developer Mode trace inspection.
+          schema:
+            type: boolean
       responses:
         '200':
           description: Exact Message activity log or an explicit unavailable state.
@@ -3917,6 +3926,15 @@ paths:
         Requires ordinary Room membership. Resolves native turns only through trusted
         invocation identities in persisted Runtime events. History may be unavailable
         until the Run has recorded such an identity. A Task Run reads its AlterEgo's history.
+      parameters:
+        - name: include_instructions
+          in: query
+          required: false
+          description: >-
+            When true, include sanitized system and developer instruction blocks extracted from
+            the Runtime session for Developer Mode trace inspection.
+          schema:
+            type: boolean
       responses:
         '200':
           description: Native execution records with explicit availability and truncation.
@@ -5326,14 +5344,52 @@ paths:
     delete:
       tags: [Documents]
       operationId: deleteTenantMyDocumentFolder
-      summary: Delete an empty Folder from the Tenant-scoped personal tree.
-      description: A repeated submission finds no Folder and gets 404.
+      summary: Delete an empty Folder, or recursively delete a Folder and move its active Documents to trash.
+      description: >-
+        When recursive is omitted or false, deletes an empty Folder (ignoring trashed ghost children)
+        and returns 204. When recursive=true, removes descendant folders and trashes active deletable
+        Documents in the subtree, returning 200 with counts.
+      parameters:
+        - name: recursive
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
       responses:
+        '200':
+          description: Subtree deleted recursively with counts.
+          content:
+            application/json:
+              schema: { $ref: '../components/room-documents.yaml#/components/schemas/DocumentFolderDeleteResult' }
         '204': { description: Empty Folder deleted or exact command replayed. }
         '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
         '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
         '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
+  /v0/tenants/{tenantId}/me/document-folders/{placementId}/summary:
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+      - name: placementId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    get:
+      tags: [Documents]
+      operationId: getTenantMyDocumentFolderSummary
+      summary: Summarize active descendant folders, Documents, and total size under a personal Folder.
+      responses:
+        '200':
+          description: Active subtree summary counts and size.
+          content:
+            application/json:
+              schema: { $ref: '../components/room-documents.yaml#/components/schemas/DocumentFolderSummary' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
   /v0/tenants/{tenantId}/me/document-placements/{placementId}:
     parameters:
       - name: tenantId
@@ -5444,14 +5500,107 @@ paths:
     delete:
       tags: [Documents]
       operationId: deleteMySharedDocumentFolder
-      summary: Delete an empty Actor-private shared-view Folder.
-      description: A repeated submission finds no Folder and gets 404.
+      summary: Delete an empty or non-empty Actor-private shared-view Folder.
+      description: >-
+        When recursive is omitted or false, deletes an empty shared-view Folder and returns 204.
+        When recursive=true, removes descendant folders and either trashes deletable Documents
+        (mode=include_deletable_documents) or moves all Documents to root (mode=folder_only).
+      parameters:
+        - name: recursive
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+        - name: mode
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [include_deletable_documents, folder_only]
+            default: include_deletable_documents
       responses:
+        '200':
+          description: Shared folder subtree deleted recursively with counts.
+          content:
+            application/json:
+              schema: { $ref: '../components/room-documents.yaml#/components/schemas/DocumentFolderDeleteResult' }
         '204': { description: Empty Folder deleted or exact command replayed. }
         '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
         '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
         '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
+  /v0/tenants/{tenantId}/me/shared-document-folders/{folderId}/summary:
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+      - name: folderId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    get:
+      tags: [Documents]
+      operationId: getMySharedDocumentFolderSummary
+      summary: Summarize active descendant folders, Documents, deletable count, and total size under a shared-view Folder.
+      responses:
+        '200':
+          description: Active subtree summary counts and size.
+          content:
+            application/json:
+              schema: { $ref: '../components/room-documents.yaml#/components/schemas/DocumentFolderSummary' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+  /v0/tenants/{tenantId}/library/trash:
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    get:
+      tags: [Documents]
+      operationId: listLibraryTrashDocuments
+      summary: List trashed Documents that the current Human can restore or purge in one Tenant.
+      parameters:
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        '200':
+          description: Paginated trashed Documents with total trash count and reclaimable size.
+          content:
+            application/json:
+              schema: { $ref: '../components/room-documents.yaml#/components/schemas/LibraryTrashPage' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+  /v0/tenants/{tenantId}/library/trash/purge:
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    post:
+      tags: [Documents]
+      operationId: purgeLibraryTrashDocuments
+      summary: Permanently clear payloads and reclaim unreferenced artifact objects for trashed Documents while retaining root tombstones.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '../components/room-documents.yaml#/components/schemas/LibraryTrashPurgeRequest' }
+      responses:
+        '200':
+          description: Purge summary including physically freed artifact bytes.
+          content:
+            application/json:
+              schema: { $ref: '../components/room-documents.yaml#/components/schemas/LibraryTrashPurgeResult' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+        '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
+        '503': { $ref: '../components/common.yaml#/components/responses/ServiceUnavailable' }
   /v0/tenants/{tenantId}/me/shared-documents/{documentId}:
     parameters:
       - name: tenantId
@@ -5798,6 +5947,24 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Conflict'
         '503':
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/documents/batch-trash:
+    post:
+      tags: [Documents]
+      operationId: batchTrashDocuments
+      summary: Move up to 200 Documents to trash in one request with per-Document outcomes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '../components/room-documents.yaml#/components/schemas/DocumentBatchTrashRequest' }
+      responses:
+        '200':
+          description: Per-Document batch trash results.
+          content:
+            application/json:
+              schema: { $ref: '../components/room-documents.yaml#/components/schemas/DocumentBatchTrashResult' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
   /v0/documents/{documentId}:
     parameters:
       - $ref: '#/components/parameters/DocumentId'

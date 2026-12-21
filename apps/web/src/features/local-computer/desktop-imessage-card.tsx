@@ -17,6 +17,7 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { ChannelBrandIcon } from "@/features/rooms/channel-icon";
+import { anotherMeChannelsMessages } from "@/features/rooms/side-chat/another-me-channels-lingerx/another-me-channels.messages";
 import {
   ChannelCard,
   type ChannelStatusTone,
@@ -458,23 +459,36 @@ function IMessageIntroDialog({
 export function DesktopIMessageDetail({
   defaultAdding = false,
   defaultOpen = false,
+  headerAction,
   imessage,
   status,
+  suppressAutoPairing = false,
 }: {
   /** Show the QR for one more sender right away, as the sidebar's plus asks. */
   defaultAdding?: boolean;
   defaultOpen?: boolean;
+  headerAction?: ReactNode;
   imessage: DesktopIMessage;
   status: DesktopIMessageStatus;
+  /**
+   * When opened purely to inspect or manage iMessage settings (`?open=imessage`),
+   * require an explicit user click before calling `start_pairing` even if zero
+   * senders are paired yet.
+   */
+  suppressAutoPairing?: boolean;
 }) {
   const t = useT();
   const [addOpen, setAddOpen] = useState(false);
   const [sendersAddOpen, setSendersAddOpen] = useState(false);
+  const [pairingRequested, setPairingRequested] = useState(false);
   if (addOpen && !status.enabled) {
     setAddOpen(false);
   }
   if (sendersAddOpen && !status.enabled) {
     setSendersAddOpen(false);
+  }
+  if (pairingRequested && !status.enabled) {
+    setPairingRequested(false);
   }
   // Unfinished setup or pairing starts open, so the next step is in view.
   // Adding another sender applies only to someone who already has one; a
@@ -541,8 +555,10 @@ export function DesktopIMessageDetail({
   return (
     <>
       <ChannelCard
+        dataProvider="imessage"
         enabled={status.enabled}
         expanded={open}
+        headerAction={headerAction}
         icon={<ChannelBrandIcon channel="imessage" size={32} />}
         notice={notice}
         onToggle={toggle}
@@ -559,12 +575,38 @@ export function DesktopIMessageDetail({
 
         {status.enabled && setUp && status.handles.length === 0 ? (
           account ? (
-            <PairingPanel
-              account={account}
-              imessage={imessage}
-              onAddManually={() => setAddOpen(true)}
-              pairing={status.pairing}
-            />
+            suppressAutoPairing && !pairingRequested ? (
+              <div
+                className="flex flex-wrap items-center gap-2"
+                data-testid="imessage-deferred-pairing-prompt"
+              >
+                <p className="w-full text-xs text-muted-foreground">
+                  {t(anotherMeChannelsMessages.imessageDeferredPairingHint)}
+                </p>
+                <Button
+                  data-testid="imessage-start-pairing-button"
+                  onClick={() => setPairingRequested(true)}
+                  size="compact"
+                  tone="primary"
+                >
+                  {t(anotherMeChannelsMessages.imessageStartPairing)}
+                </Button>
+                <Button
+                  onClick={() => setAddOpen(true)}
+                  size="compact"
+                  tone="subtle"
+                >
+                  {t(m.addManually)}
+                </Button>
+              </div>
+            ) : (
+              <PairingPanel
+                account={account}
+                imessage={imessage}
+                onAddManually={() => setAddOpen(true)}
+                pairing={status.pairing}
+              />
+            )
           ) : (
             <Button
               className="self-start"
@@ -595,6 +637,7 @@ export function DesktopIMessageDetail({
           onContinue={() => {
             setIntroOpen(false);
             setOpen(true);
+            setPairingRequested(true);
             void imessage.set({ enabled: true });
           }}
         />

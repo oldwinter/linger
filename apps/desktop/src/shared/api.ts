@@ -32,9 +32,14 @@ import {
   RESOURCE_MANAGER_IPC,
   type DesktopResourcesApi,
 } from "./resource-manager-api.js";
+import {
+  UNIFIED_GATEWAY_IPC,
+  type DesktopUnifiedGatewayApi,
+} from "./unified-gateway-api.js";
 export type * from "./local-vaults-api.js";
 export type * from "./open-kitchen-api.js";
 export type * from "./resource-manager-api.js";
+export type * from "./unified-gateway-api.js";
 export { ALLOWED_RESTART_CORE_SERVICES } from "./resource-manager-api.js";
 export type * from "./update-state-types.js";
 import type {
@@ -103,6 +108,11 @@ import {
   type DesktopAtlasVideosApi,
 } from "./atlas-videos.js";
 export type * from "./atlas-videos.js";
+import {
+  DEVELOPER_MODE_IPC,
+  type DesktopDeveloperModeApi,
+} from "./developer-mode-api.js";
+export * from "./developer-mode-api.js";
 import { WORLD_RADIO_IPC, type WorldRadioDesktopApi } from "./world-radio.js";
 export type * from "./world-radio.js";
 
@@ -1061,8 +1071,10 @@ export interface LingerDesktopApi {
   readonly pointChat?: import("./point-chat.js").DesktopPointChatApi;
   readonly openKitchen?: DesktopOpenKitchenApi;
   readonly resources?: DesktopResourcesApi;
+  readonly unifiedGateway?: DesktopUnifiedGatewayApi;
   readonly teachTask?: import("./teach-task.js").DesktopTeachTaskApi;
   readonly wrapped?: import("./wrapped.js").DesktopWrappedApi;
+  readonly developerMode?: DesktopDeveloperModeApi;
 }
 
 export interface DesktopLocalGatewayDisclosure {
@@ -1499,4 +1511,6 @@ export const IPC = {
   credentialVaultClearAll: "credential-vault.clear-all",
   credentialVaultSubmitSecureForm: "credential-vault.submit-secure-form",
   ...RESOURCE_MANAGER_IPC,
+  ...UNIFIED_GATEWAY_IPC,
+  ...DEVELOPER_MODE_IPC,
 } as const;

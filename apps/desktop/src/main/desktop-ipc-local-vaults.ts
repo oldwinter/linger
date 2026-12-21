@@ -10,10 +10,12 @@ import {
 } from "./desktop-ipc-credential-vault.js";
 import { registerOpenKitchenIpcHandlers } from "./desktop-ipc-open-kitchen.js";
 import { registerResourceManagerIpcHandlers } from "./desktop-ipc-resource-manager.js";
+import { registerUnifiedGatewayIpcHandlers } from "./desktop-ipc-unified-gateway.js";
 import type { FileOrganizerBridge } from "./file-organizer.js";
 import type { LocalVaultsBridge } from "./local-vaults.js";
 import type { OpenKitchenBridge } from "./open-kitchen.js";
 import type { ResourceManagerBridge } from "./resource-manager.js";
+import type { UnifiedGatewayBridge } from "./unified-gateway.js";
 
 export interface DesktopLocalVaultsIpcHost {
   readonly fileOrganizer?: FileOrganizerBridge;
@@ -21,6 +23,7 @@ export interface DesktopLocalVaultsIpcHost {
   readonly deepLinkRouter: DeepLinkRouter;
   readonly openKitchen?: OpenKitchenBridge;
   readonly resourceManager?: ResourceManagerBridge;
+  readonly unifiedGateway?: UnifiedGatewayBridge;
   readonly setDeepLinkDeliverer: (deliver: (event: unknown) => boolean) => void;
   readonly markDaemonReady?: () => void;
   readonly recheckRuntimeHealth?: () => Promise<DesktopRuntimeHealthRecheckResult>;
@@ -218,10 +221,16 @@ export function registerLocalVaultsIpcHandlers(
     rejectForbiddenKeys,
     host.resourceManager,
   );
+  const disposeUnifiedGateway = registerUnifiedGatewayIpcHandlers(
+    handleMainFrame,
+    rejectForbiddenKeys,
+    host.unifiedGateway,
+  );
   return () => {
     host.fileOrganizer?.close();
     disposeOpenKitchen();
     disposeResources();
+    disposeUnifiedGateway();
   };
 }
 

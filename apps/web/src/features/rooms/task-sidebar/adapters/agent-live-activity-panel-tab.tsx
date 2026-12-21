@@ -1,9 +1,11 @@
-import { ArrowLeft01Icon } from "@hugeicons/core-free-icons";
+import { ArrowLeft01Icon, Bug01Icon } from "@hugeicons/core-free-icons";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 
 import { ActorAvatar } from "../../members/actor-avatar";
 import { Icon } from "@/components/ui/icon";
+import { useOptionalDeveloperMode } from "@/features/developer-mode/developer-mode-context";
+import { developerModeMessages } from "@/features/developer-mode/developer-mode.messages";
 import { useT } from "@/i18n/use-translation";
 import { OpenKitchenInlineViewport } from "@/features/open-kitchen";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -75,6 +77,7 @@ export function AgentLiveActivityPanelTab({
   tenantId: string;
 }) {
   const t = useT();
+  const devMode = useOptionalDeveloperMode();
   const back = backLabel ?? t(m.backToAgentInfo);
   const { client } = useTeamHubRuntime();
   // The sidebar supplies its parent Room's messages. A Thread Activity shares
@@ -218,6 +221,28 @@ export function AgentLiveActivityPanelTab({
               )}
             </p>
           </div>
+          {devMode?.state.enabled && (runStatus?.run_id || runId) ? (
+            <button
+              aria-label={t(developerModeMessages.inspectTrace)}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+              onClick={() => {
+                const resolvedRunId = runStatus?.run_id ?? runId!;
+                devMode.openTraceTarget({
+                  id: resolvedRunId,
+                  roomId: runStatus?.room_id ?? roomId,
+                  runId: resolvedRunId,
+                  agentName: runStatus?.agent.display_name || actorName,
+                  title: runStatus?.visibility_title,
+                  createdAt: runStatus?.created_at,
+                });
+              }}
+              title={t(developerModeMessages.inspectTrace)}
+              type="button"
+            >
+              <Icon icon={Bug01Icon} size={13} />
+              <span>{t(developerModeMessages.viewTraceButton)}</span>
+            </button>
+          ) : null}
           {runStatus?.status === "aborted" &&
           (Boolean(runStatus.failure) ||
             runStatus.stop_reason !== "task_terminal") ? (

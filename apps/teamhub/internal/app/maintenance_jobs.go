@@ -23,6 +23,10 @@ const (
 	// documentAssetCollectInterval bounds how long an unreferenced Document
 	// asset object outlives its grace period.
 	documentAssetCollectInterval = time.Minute
+	// documentPurgeObjectGCSweepInterval is the safety-net sweep that reclaims
+	// due entries in document_purge_object_gc after River retries exhaust or a
+	// wake notification is lost.
+	documentPurgeObjectGCSweepInterval = 5 * time.Minute
 	// connectionReconcileSweepInterval enqueues External Connection status checks that are due.
 	connectionReconcileSweepInterval = time.Minute
 	// connectionAuthReconcileInterval is the safety net for Connection
@@ -92,6 +96,7 @@ type (
 	agentCredentialGCArgs            struct{}
 	documentCommentInputArgs         struct{}
 	documentAssetCollectArgs         struct{}
+	documentPurgeObjectGCSweepArgs   struct{}
 	documentRetentionArgs            struct{}
 	scheduleRepairArgs               struct{}
 	connectionAuthReconcileArgs      struct{}
@@ -121,10 +126,14 @@ func (documentCommentInputArgs) InsertOpts() river.InsertOpts {
 
 func (documentAssetCollectArgs) Kind() string                 { return "maintenance.document_asset_collect" }
 func (documentAssetCollectArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
-func (documentRetentionArgs) Kind() string                    { return "maintenance.document_retention" }
-func (documentRetentionArgs) InsertOpts() river.InsertOpts    { return maintenanceInsertOpts }
-func (scheduleRepairArgs) Kind() string                       { return "maintenance.schedule_repair" }
-func (scheduleRepairArgs) InsertOpts() river.InsertOpts       { return maintenanceInsertOpts }
+func (documentPurgeObjectGCSweepArgs) Kind() string {
+	return "maintenance.document_purge_object_gc_sweep"
+}
+func (documentPurgeObjectGCSweepArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
+func (documentRetentionArgs) Kind() string                          { return "maintenance.document_retention" }
+func (documentRetentionArgs) InsertOpts() river.InsertOpts          { return maintenanceInsertOpts }
+func (scheduleRepairArgs) Kind() string                             { return "maintenance.schedule_repair" }
+func (scheduleRepairArgs) InsertOpts() river.InsertOpts             { return maintenanceInsertOpts }
 
 func (connectionReconcileSweepArgs) Kind() string {
 	return "external.connection_reconcile_sweep"
@@ -213,6 +222,9 @@ func (a *App) roomDocumentSweepJobs(workers *river.Workers, retention *document.
 	addSweepWorker[documentAssetCollectArgs](workers, func(ctx context.Context) error {
 		return drainSweep(ctx, assets.RunOne)
 	})
+	addSweepWorker[documentPurgeObjectGCSweepArgs](workers, func(ctx context.Context) error {
+		return drainSweep(ctx, a.documents.RunPurgedObjectGCSweepOnce)
+	})
 	wikiVersions := document.NewWikiVersionPruner(a.documents)
 	addSweepWorker[documentRetentionArgs](workers, func(ctx context.Context) error {
 		if err := drainSweep(ctx, retention.RunOnce); err != nil {
@@ -222,6 +234,7 @@ func (a *App) roomDocumentSweepJobs(workers *river.Workers, retention *document.
 	})
 	periodic := []*river.PeriodicJob{
 		sweepSchedule[documentAssetCollectArgs](documentAssetCollectInterval),
+		sweepSchedule[documentPurgeObjectGCSweepArgs](documentPurgeObjectGCSweepInterval),
 		sweepSchedule[documentRetentionArgs](documentRetentionInterval),
 	}
 	if runtimeConfigured {

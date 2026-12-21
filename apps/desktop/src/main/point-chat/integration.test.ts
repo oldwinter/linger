@@ -512,6 +512,7 @@ describe("Point & Chat full wired integration round-trip", () => {
       return {
         found: true,
         kind: "ax_element" as const,
+        windowId: 4242,
         pid: 4242,
         appName: "VS Code",
         bundleId: "com.microsoft.VSCode",
@@ -536,6 +537,31 @@ describe("Point & Chat full wired integration round-trip", () => {
         truncated: false,
       };
     });
+    const listVisibleWindows = vi.fn(async () => ({
+      complete: true,
+      windows: [
+        {
+          windowId: 4242,
+          pid: 4242,
+          appName: "VS Code",
+          bundleId: "com.microsoft.VSCode",
+          bounds: { x: 0, y: 0, width: 1440, height: 900 },
+          isSecure: false,
+        },
+      ],
+    }));
+    const captureWindow = vi.fn(async () => {
+      const bytes = fakeImage().toPNG();
+      return {
+        bytes,
+        byteLength: bytes.byteLength,
+        mediaType: "image/png" as const,
+        filename: "point-chat-capture.png",
+        dataUrl: `data:image/png;base64,${bytes.toString("base64")}`,
+        width: 640,
+        height: 360,
+      };
+    });
     const dispose = vi.fn();
 
     const nativeBridge = adaptNativeAxBridge({
@@ -543,6 +569,8 @@ describe("Point & Chat full wired integration round-trip", () => {
       hoverAt,
       adjustDepth,
       extractContext,
+      listVisibleWindows,
+      captureWindow,
       dispose,
     });
 

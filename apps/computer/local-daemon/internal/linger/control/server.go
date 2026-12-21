@@ -132,6 +132,7 @@ type Server struct {
 	openKitchenHandler     http.Handler
 	credentialVaultHandler http.Handler
 	resourceManagerHandler http.Handler
+	unifiedGatewayHandler  http.Handler
 	server                 *http.Server
 	listener               net.Listener
 }
@@ -167,6 +168,12 @@ func (s *Server) SetResourceManagerHandler(handler http.Handler) {
 	s.resourceManagerHandler = handler
 }
 
+// SetUnifiedGatewayHandler mounts the owner-only Unified Gateway management
+// handler under /v1/unified-gateway on the control server.
+func (s *Server) SetUnifiedGatewayHandler(handler http.Handler) {
+	s.unifiedGatewayHandler = handler
+}
+
 func New(stateDirectory string, controller Controller) (*Server, error) {
 	if controller == nil {
 		return nil, errors.New("control server requires a controller")
@@ -197,6 +204,10 @@ func (s *Server) handle(writer http.ResponseWriter, request *http.Request) {
 	}
 	if s.resourceManagerHandler != nil && (request.URL.Path == "/v1/resources" || strings.HasPrefix(request.URL.Path, "/v1/resources/")) {
 		s.resourceManagerHandler.ServeHTTP(writer, request)
+		return
+	}
+	if s.unifiedGatewayHandler != nil && (request.URL.Path == "/v1/unified-gateway" || strings.HasPrefix(request.URL.Path, "/v1/unified-gateway/")) {
+		s.unifiedGatewayHandler.ServeHTTP(writer, request)
 		return
 	}
 	if request.ContentLength > 8192 {

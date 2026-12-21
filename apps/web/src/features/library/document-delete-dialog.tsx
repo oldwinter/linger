@@ -6,12 +6,14 @@ import { useT } from "@/i18n/use-translation";
 import { libraryMessages as m } from "./library.messages";
 
 export function DocumentDeleteDialog({
+  canRestore = true,
   error,
   onCancel,
   onConfirm,
   pending,
   title,
 }: {
+  canRestore?: boolean;
   error?: string | null;
   onCancel: () => void;
   onConfirm: () => void;
@@ -22,7 +24,10 @@ export function DocumentDeleteDialog({
   return (
     <ModalDialog
       closeOnBackdrop={!pending}
-      description={t(m.deleteDocumentBody, { title })}
+      description={t(
+        canRestore ? m.deleteDocumentBody : m.deleteDocumentBodyNonRestorable,
+        { title },
+      )}
       onClose={() => {
         if (!pending) onCancel();
       }}

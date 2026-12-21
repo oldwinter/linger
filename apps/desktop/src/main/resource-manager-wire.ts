@@ -71,6 +71,7 @@ export interface RawDaemonProcessNode {
   pgid?: number;
   start_time_ns?: unknown;
   name?: string;
+  binary_name?: string;
   role?: string;
   category?: string;
   attribution_tier?: number;
@@ -311,6 +312,9 @@ export function mapProcessNode(
     pgid: Math.max(0, Math.round(raw.pgid ?? 0)),
     startTimeNs: asStartTimeNsString(raw.start_time_ns),
     name: typeof raw.name === "string" ? raw.name : "process",
+    ...(typeof raw.binary_name === "string" && raw.binary_name.trim()
+      ? { binaryName: raw.binary_name.trim() }
+      : {}),
     role,
     roleKey: `process_role.${role}`,
     category,

@@ -35,6 +35,8 @@ import { useT } from "@/i18n/use-translation";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { helperUiMsg } from "@/features/helpers/ui.messages";
+import { ChannelBrandIcon } from "../channel-icon";
+import { channelDisplayName } from "../side-chat/another-me-channels-lingerx/channel-registry";
 import { activityTimestamp } from "../sidebar-organization/sidebar-organization";
 import type { useRoomActivity } from "../use-room-activity";
 import { roomListMessages } from "../room-list.messages";
@@ -76,9 +78,19 @@ export function RecentChats({
       .filter((room) => !room.archived_at && !room.direct_peer_archived)
       .sort((a, b) => activityTimestamp(b) - activityTimestamp(a))
       .map((room) => ({
-        icon: <Icon icon={Message01Icon} size={14} />,
+        icon: room.channel ? (
+          <ChannelBrandIcon
+            channel={room.channel}
+            className="rounded-[3px]"
+            size={14}
+          />
+        ) : (
+          <Icon icon={Message01Icon} size={14} />
+        ),
         id: `recent-room:${room.id}`,
-        label: room.direct_peer?.display_name || room.name,
+        label: room.channel
+          ? channelDisplayName(room.channel, t, room.name)
+          : room.direct_peer?.display_name || room.name,
         trailing:
           running.has(room.id) || runningTasksByRoom.has(room.id)
             ? t(roomListMessages.workingNow)

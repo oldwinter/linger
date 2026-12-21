@@ -108,9 +108,9 @@
   background: hsl(var(--town-accent) / 0.5);
 }
 
-/* Workspace rows download from their actions menu, so they end in one action. */
+/* Workspace rows show optional hover quick-delete beside their actions menu. */
 .workspace-file-list .workspace-file-row {
-  grid-template-columns: minmax(0, 1fr) auto 28px;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   min-height: 56px;
   padding: 8px 12px;
   transition: background-color 0.15s cubic-bezier(0.4, 0, 0.2, 1);
@@ -120,10 +120,28 @@
    workspace lists: a larger outlined icon tile, wider gaps, and a 12px hover
    bleed so the icon still lines up with the tabs above. */
 .library-my-pages .workspace-file-list .workspace-file-row {
-  grid-template-columns: minmax(0, 1fr) 28px;
+  grid-template-columns: minmax(0, 1fr) auto;
   min-height: 72px;
   margin-inline: -12px;
   padding: 12px;
+}
+
+.library-my-pages .library-select-all-bar {
+  margin-inline: -12px;
+}
+
+.workspace-file-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+}
+
+.workspace-file-size {
+  color: hsl(var(--town-muted-foreground));
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .library-my-pages .workspace-file-name {
@@ -268,12 +286,36 @@
   box-shadow: 0 0 0 2px var(--app-ring);
 }
 
-/* Fixed owner and date columns keep every row aligned, like the Town Library. */
-@container (min-width: 621px) {
+.workspace-file-action.workspace-file-quick-delete {
+  transition:
+    opacity 0.14s ease,
+    background-color 0.14s ease,
+    color 0.14s ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .workspace-file-action.workspace-file-quick-delete {
+    opacity: 0;
+  }
+  .workspace-file-row:hover .workspace-file-action.workspace-file-quick-delete,
+  .workspace-file-row:focus-within
+    .workspace-file-action.workspace-file-quick-delete {
+    opacity: 1;
+  }
+}
+
+.workspace-file-action.workspace-file-quick-delete:hover {
+  background: var(--app-danger-hover);
+  color: var(--app-danger);
+}
+
+/* Fixed owner, size, and date columns keep every row aligned, like the Town Library. */
+@container (min-width: 660px) {
   .workspace-file-list .workspace-file-metadata {
     display: grid;
-    grid-template-columns: 180px 96px;
+    grid-template-columns: 168px 68px 92px;
     justify-items: start;
+    align-items: center;
   }
 }
 

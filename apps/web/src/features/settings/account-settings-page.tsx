@@ -92,6 +92,12 @@ const PersonalStyleProfileCard = lazy(() =>
   ),
 );
 
+const LazyDeveloperModeSettingsSection = lazy(() =>
+  import("@/features/developer-mode/developer-mode-settings-section").then(
+    (module) => ({ default: module.DeveloperModeSettingsSection }),
+  ),
+);
+
 const THEME_OPTIONS = [
   { value: "system", label: themeMessages.system, icon: ComputerIcon },
   { value: "light", label: themeMessages.light, icon: Sun02Icon },
@@ -318,6 +324,10 @@ export function AccountSettingsPage() {
       </Suspense>
 
       <RestartRecoverySettings tenantId={tenantId} />
+
+      <Suspense fallback={null}>
+        <LazyDeveloperModeSettingsSection />
+      </Suspense>
 
       <BrowserPreferencesSettings actors={identity?.actors} />
       {!hideCredentials && changeAccountOpen && accountQuery.data ? (

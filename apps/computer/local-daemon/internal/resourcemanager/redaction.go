@@ -780,6 +780,35 @@ func (s *Service) redactTokenText(token string) string {
 	return strings.Join(strings.Fields(cleaned), " ")
 }
 
+// sanitizeBinaryName derives a safe, path-free executable basename for UI icon
+// and runtime attribution even when OS P_comm truncates Name to 15-16 chars.
+func (s *Service) sanitizeBinaryName(p rawOSProcess) string {
+	var candidate string
+	switch {
+	case strings.TrimSpace(p.ExecPath) != "":
+		candidate = strings.TrimSpace(p.ExecPath)
+	case len(p.Args) > 0 && strings.TrimSpace(p.Args[0]) != "":
+		candidate = strings.TrimSpace(p.Args[0])
+	default:
+		candidate = strings.TrimSpace(p.Name)
+	}
+	if candidate == "" {
+		return ""
+	}
+	if idx := strings.LastIndexAny(candidate, "/\\"); idx >= 0 {
+		candidate = candidate[idx+1:]
+	}
+	cleaned := s.redactTokenText(candidate)
+	if idx := strings.LastIndexAny(cleaned, "/\\"); idx >= 0 {
+		cleaned = cleaned[idx+1:]
+	}
+	cleaned = strings.TrimSpace(cleaned)
+	if len(cleaned) > 64 {
+		return cleaned[:64]
+	}
+	return cleaned
+}
+
 func clipSummary(s string) string {
 	cleaned := strings.Join(strings.Fields(s), " ")
 	if len(cleaned) > maxCommandSummaryLen {

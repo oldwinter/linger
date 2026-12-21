@@ -2,6 +2,7 @@
 import "@/app/room-chat-surface.css";
 import {
   AlarmClockIcon,
+  Bug01Icon,
   Cancel01Icon,
   CheckListIcon,
   Copy01Icon,
@@ -36,6 +37,8 @@ import { MessageActionButton, TearOffHandle } from "./message-action-button";
 
 import { openTearOff } from "@/features/pinned-widgets/tear-off";
 import { tearOffMessages } from "@/features/pinned-widgets/tear-off-entry.messages";
+import { useOptionalDeveloperMode } from "@/features/developer-mode/developer-mode-context";
+import { developerModeMessages } from "@/features/developer-mode/developer-mode.messages";
 import {
   MessageReferenceCitationsSlot,
   saveToHelperMenuItem,
@@ -1313,6 +1316,7 @@ function ConversationMessageActions({
 
   const rawMessage =
     typeof message.raw_message === "string" ? message.raw_message : "";
+  const devMode = useOptionalDeveloperMode();
   const canFork = !hasCardPayload && message.message_kind === "conversation";
   const tearOffEnabled = useCanTearOffMessage(tenantId, message.room_id);
   const tearOff = () =>
@@ -1398,6 +1402,22 @@ function ConversationMessageActions({
       id: "msg-toggle-pin",
       label: t(isPinned ? chatMessages.unpinMessage : chatMessages.pinMessage),
       onSelect: onTogglePin,
+    });
+  }
+  if (devMode?.state.enabled && message.author.kind === "agent") {
+    continueItems.push({
+      icon: <Icon icon={Bug01Icon} size={14} />,
+      id: "msg-inspect-trace",
+      label: t(developerModeMessages.inspectTrace),
+      onSelect: () =>
+        devMode.openTraceTarget({
+          id: message.id,
+          roomId: message.room_id,
+          messageId: message.id,
+          agentName: authorName,
+          title: rawMessage.slice(0, 72) || authorName,
+          createdAt: message.created_at,
+        }),
     });
   }
 

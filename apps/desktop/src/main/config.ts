@@ -4,6 +4,7 @@ import {
   readFileSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
@@ -12,7 +13,29 @@ import { z } from "zod";
 
 import { LANGUAGES } from "../i18n/language.js";
 import { CORE_MODULE_IDS } from "../shared/airgap-core-modules.js";
-import { DEFAULT_POINT_CHAT_ACCELERATOR } from "../shared/point-chat.js";
+import {
+  DEFAULT_DEVELOPER_CDP_PORT,
+  MAX_DEVELOPER_CDP_PORT,
+  MIN_DEVELOPER_CDP_PORT,
+} from "../shared/developer-mode-api.js";
+import {
+  DEFAULT_POINT_CHAT_ACCELERATOR,
+  DEFAULT_POINT_CHAT_QUICK_ACTIONS,
+  POINT_CHAT_AUTO_CLOSE_MODES,
+  POINT_CHAT_MAX_ACTION_LABEL_CHARS,
+  POINT_CHAT_MAX_ACTION_PROMPT_CHARS,
+  POINT_CHAT_MAX_EXCLUSION_PATTERN_CHARS,
+  POINT_CHAT_MAX_OPACITY,
+  POINT_CHAT_MAX_PRIVACY_EXCLUSIONS,
+  POINT_CHAT_MAX_QUICK_ACTIONS,
+  POINT_CHAT_MIN_OPACITY,
+  POINT_CHAT_PRIVACY_EXCLUSION_POLICIES,
+  POINT_CHAT_QUICK_ACTION_ICONS,
+  POINT_CHAT_QUICK_ACTION_KINDS,
+  POINT_CHAT_QUICK_ACTION_SUBMIT_MODES,
+  POINT_CHAT_REASONING_EFFORTS,
+  normalizeAndValidatePointChatExclusionPattern,
+} from "../shared/point-chat.js";
 import { isUploadUrl } from "./diagnostics-upload.js";
 import type { Logger } from "./log.js";
 import {
@@ -75,7 +98,130 @@ const hudIslandConfig = z.object({
 });
 export type HudIslandConfig = z.infer<typeof hudIslandConfig>;
 
-const pointChatConfig = z.object({
+const pointChatCardSizeConfig = z.object({
+  width: z.number().int().min(320).max(1600),
+  height: z.number().int().min(200).max(1600),
+});
+
+const pointChatQuickActionConfig = z.object({
+  id: z.string().trim().min(1).max(64),
+  kind: z.enum(POINT_CHAT_QUICK_ACTION_KINDS),
+  label: z.string().trim().max(POINT_CHAT_MAX_ACTION_LABEL_CHARS),
+  icon: z.enum(POINT_CHAT_QUICK_ACTION_ICONS).default("sparkles"),
+  enabled: z.boolean().default(true),
+  builtIn: z.boolean().optional(),
+  prompt: z.string().trim().max(POINT_CHAT_MAX_ACTION_PROMPT_CHARS).optional(),
+  submitMode: z.enum(POINT_CHAT_QUICK_ACTION_SUBMIT_MODES).optional(),
+  targetAgentActorId: z.string().trim().min(1).max(128).optional(),
+  reasoningEffort: z.enum(POINT_CHAT_REASONING_EFFORTS).optional(),
+});
+
+const pointChatPrivacyExclusionConfig = z
+  .object({
+    id: z.string().trim().min(1).max(64),
+    pattern: z
+      .string()
+      .trim()
+      .min(1)
+      .max(POINT_CHAT_MAX_EXCLUSION_PATTERN_CHARS),
+    policy: z.enum(POINT_CHAT_PRIVACY_EXCLUSION_POLICIES),
+  })
+  .superRefine((item, ctx) => {
+    const validated = normalizeAndValidatePointChatExclusionPattern(
+      item.pattern,
+    );
+    if (!validated.ok) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["pattern"],
+        message: "Invalid privacy exclusion pattern",
+      });
+    }
+  });
+
+type ParsedQuickAction = z.infer<typeof pointChatQuickActionConfig>;
+type ParsedPrivacyExclusion = z.infer<typeof pointChatPrivacyExclusionConfig>;
+
+function defaultPointChatQuickActionsCopy(): ParsedQuickAction[] {
+  return DEFAULT_POINT_CHAT_QUICK_ACTIONS.map((item) => ({ ...item }));
+}
+
+function parseResilientQuickActions(raw: unknown): {
+  readonly items: ParsedQuickAction[];
+  readonly corrupted: boolean;
+} {
+  if (raw === undefined) {
+    return { items: defaultPointChatQuickActionsCopy(), corrupted: false };
+  }
+  if (!Array.isArray(raw)) {
+    return { items: defaultPointChatQuickActionsCopy(), corrupted: true };
+  }
+  const items: ParsedQuickAction[] = [];
+  const seen = new Set<string>();
+  let corrupted = raw.length > POINT_CHAT_MAX_QUICK_ACTIONS;
+  for (const entry of raw) {
+    if (items.length >= POINT_CHAT_MAX_QUICK_ACTIONS) break;
+    const parsed = pointChatQuickActionConfig.safeParse(entry);
+    if (!parsed.success || seen.has(parsed.data.id)) {
+      corrupted = true;
+      continue;
+    }
+    seen.add(parsed.data.id);
+    items.push(parsed.data);
+  }
+  if (items.length === 0 && raw.length > 0) {
+    return { items: defaultPointChatQuickActionsCopy(), corrupted: true };
+  }
+  return { items, corrupted };
+}
+
+function parseResilientPrivacyExclusions(raw: unknown): {
+  readonly items: ParsedPrivacyExclusion[];
+  readonly corrupted: boolean;
+} {
+  if (raw === undefined) {
+    return { items: [], corrupted: false };
+  }
+  if (!Array.isArray(raw)) {
+    return { items: [], corrupted: true };
+  }
+  const items: ParsedPrivacyExclusion[] = [];
+  const seen = new Set<string>();
+  let corrupted = raw.length > POINT_CHAT_MAX_PRIVACY_EXCLUSIONS;
+  for (const entry of raw) {
+    if (items.length >= POINT_CHAT_MAX_PRIVACY_EXCLUSIONS) break;
+    const parsed = pointChatPrivacyExclusionConfig.safeParse(entry);
+    if (!parsed.success || seen.has(parsed.data.id)) {
+      corrupted = true;
+      continue;
+    }
+    seen.add(parsed.data.id);
+    items.push(parsed.data);
+  }
+  return { items, corrupted };
+}
+
+// Strict Point & Chat schema without `.catch` or resilient array swallowing
+// for pre-ready fail-closed validation in `strictDesktopConfig`.
+function rejectDuplicateIds(
+  items: readonly { readonly id: string }[],
+  ctx: z.RefinementCtx,
+): void {
+  const seen = new Set<string>();
+  for (let i = 0; i < items.length; i += 1) {
+    const id = items[i]!.id;
+    if (seen.has(id)) {
+      ctx.addIssue({
+        code: "custom",
+        path: [i, "id"],
+        message: "Duplicate id",
+      });
+    }
+    seen.add(id);
+  }
+}
+
+const pointChatConfigStrict = z.object({
   enabled: z.boolean().default(true),
   shortcut: z
     .string()
@@ -86,6 +232,81 @@ const pointChatConfig = z.object({
   includeScreenshot: z.boolean().default(true),
   includeSurroundingContext: z.boolean().default(true),
   defaultAgentActorId: z.string().trim().min(1).max(128).default("another-me"),
+  compactMode: z.boolean().default(false),
+  rememberWindowSize: z.boolean().default(true),
+  cardSize: pointChatCardSizeConfig.optional(),
+  autoPin: z.boolean().default(true),
+  autoCloseOnBlur: z.enum(POINT_CHAT_AUTO_CLOSE_MODES).default("off"),
+  opacity: z
+    .number()
+    .finite()
+    .min(POINT_CHAT_MIN_OPACITY)
+    .max(POINT_CHAT_MAX_OPACITY)
+    .default(POINT_CHAT_MAX_OPACITY),
+  opaqueOnHover: z.boolean().default(true),
+  reasoningEffort: z.enum(POINT_CHAT_REASONING_EFFORTS).default("low"),
+  quickActions: z
+    .array(pointChatQuickActionConfig)
+    .max(POINT_CHAT_MAX_QUICK_ACTIONS)
+    .superRefine(rejectDuplicateIds)
+    .optional(),
+  smartActionOrdering: z.boolean().default(true),
+  privacyExclusions: z
+    .array(pointChatPrivacyExclusionConfig)
+    .max(POINT_CHAT_MAX_PRIVACY_EXCLUSIONS)
+    .superRefine(rejectDuplicateIds)
+    .optional(),
+});
+
+const pointChatConfig = z.object({
+  enabled: z.boolean().default(true).catch(true),
+  shortcut: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .default(DEFAULT_POINT_CHAT_ACCELERATOR)
+    .catch(DEFAULT_POINT_CHAT_ACCELERATOR),
+  includeScreenshot: z.boolean().default(true).catch(true),
+  includeSurroundingContext: z.boolean().default(true).catch(true),
+  defaultAgentActorId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .default("another-me")
+    .catch("another-me"),
+  compactMode: z.boolean().default(false).catch(false),
+  rememberWindowSize: z.boolean().default(true).catch(true),
+  cardSize: pointChatCardSizeConfig.optional().catch(undefined),
+  autoPin: z.boolean().default(true).catch(true),
+  autoCloseOnBlur: z
+    .enum(POINT_CHAT_AUTO_CLOSE_MODES)
+    .default("off")
+    .catch("off"),
+  opacity: z
+    .number()
+    .finite()
+    .min(POINT_CHAT_MIN_OPACITY)
+    .max(POINT_CHAT_MAX_OPACITY)
+    .default(POINT_CHAT_MAX_OPACITY)
+    .catch(POINT_CHAT_MAX_OPACITY),
+  opaqueOnHover: z.boolean().default(true).catch(true),
+  reasoningEffort: z
+    .enum(POINT_CHAT_REASONING_EFFORTS)
+    .default("low")
+    .catch("low"),
+  quickActions: z.preprocess(
+    (raw) => parseResilientQuickActions(raw).items,
+    z.array(pointChatQuickActionConfig).max(POINT_CHAT_MAX_QUICK_ACTIONS),
+  ),
+  smartActionOrdering: z.boolean().default(true).catch(true),
+  privacyExclusions: z.preprocess(
+    (raw) => parseResilientPrivacyExclusions(raw).items,
+    z
+      .array(pointChatPrivacyExclusionConfig)
+      .max(POINT_CHAT_MAX_PRIVACY_EXCLUSIONS),
+  ),
 });
 export type PointChatConfig = z.infer<typeof pointChatConfig>;
 
@@ -136,17 +357,21 @@ export function normalizeIMessageHandles(values: readonly string[]): string[] {
   return handles;
 }
 
-// A damaged iMessage block resets only itself: a failure anywhere else in
-// the config falls back to every default, which would drop the enrollment.
-const imessageSettings = z
-  .object({
-    enabled: z.boolean().default(false),
-    // The person's own phone numbers and Apple ID emails, normalized.
-    handles: z.array(z.string()).max(IMESSAGE_HANDLES_MAX).default([]),
-    // Whether the person pressed Allow once, so checking Messages may prompt.
-    automationAsked: z.boolean().default(false),
-  })
-  .catch({ enabled: false, handles: [], automationAsked: false });
+// A damaged iMessage block resets only itself in normal desktopConfig reads;
+// strictDesktopConfig uses imessageSettingsStrict directly without `.catch`.
+const imessageSettingsStrict = z.object({
+  enabled: z.boolean().default(false),
+  // The person's own phone numbers and Apple ID emails, normalized.
+  handles: z.array(z.string()).max(IMESSAGE_HANDLES_MAX).default([]),
+  // Whether the person pressed Allow once, so checking Messages may prompt.
+  automationAsked: z.boolean().default(false),
+});
+
+const imessageSettings = imessageSettingsStrict.catch({
+  enabled: false,
+  handles: [],
+  automationAsked: false,
+});
 
 export function isValidCompanionEndpointUrl(raw: string): boolean {
   const trimmed = raw.trim();
@@ -174,10 +399,135 @@ export function isValidCompanionEndpointUrl(raw: string): boolean {
   }
 }
 
-// Non-secret desktop settings. The Gateway credential is kept apart
-// (computer-credential.ts). Keys of older versions, such as sandboxMode,
-// are dropped on read.
-const desktopConfig = z.object({
+export const developerModeConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    cdpEnabled: z.boolean().default(false),
+    cdpPort: z
+      .number()
+      .int()
+      .min(MIN_DEVELOPER_CDP_PORT)
+      .max(MAX_DEVELOPER_CDP_PORT)
+      .default(DEFAULT_DEVELOPER_CDP_PORT),
+  })
+  .strict();
+
+const desktopLanguageField = z.enum(LANGUAGES).optional();
+const desktopThemeField = z.enum(THEME_PREFERENCES).optional();
+const desktopPreferredRuntimeField = z
+  .enum(["codex", "claude", "pi", "antigravity"])
+  .optional();
+const desktopUpdateFeedUrlField = z.string().url().optional();
+const desktopUpdateMirrorUrlField = z
+  .string()
+  .url()
+  .refine(isValidUpdateMirrorUrl)
+  .optional();
+const desktopUpdateChannelField = z
+  .enum(CONFIGURED_UPDATE_CHANNELS)
+  .default("stable");
+const desktopAutoCheckUpdatesField = z.boolean().default(true);
+const desktopUpdateCheckIntervalMinutesField = z
+  .union([z.literal(60), z.literal(360), z.literal(720), z.literal(1440)])
+  .default(60);
+const desktopAutoDownloadUpdatesField = z.boolean().default(true);
+const desktopAutoInstallUpdatesWhenIdleField = z.boolean().default(true);
+const desktopInstallIdField = z.string().min(1).max(128).optional();
+const desktopLastSeenChangelogVersionField = z
+  .string()
+  .min(1)
+  .max(64)
+  .optional();
+const desktopLastUpdateInstallField = z
+  .object({
+    version: z.string().min(1).max(64),
+    previousVersion: z.string().min(1).max(64).optional(),
+    installedAt: z.string().min(1),
+    forced: z.boolean().optional(),
+    interruptedRuns: z.number().int().nonnegative().optional(),
+    recoveredAt: z.string().min(1).optional(),
+    mode: z.enum(["shell", "backend", "web"]).optional(),
+  })
+  .optional();
+const desktopDiagnosticsUploadUrlField = z
+  .string()
+  .refine(isUploadUrl)
+  .optional();
+const desktopPendingDriverUpdateField = z
+  .object({
+    targetVersion: z.string().min(1),
+    resumeModelId: z.string().optional(),
+    updatedAt: z.string().min(1),
+  })
+  .optional();
+const desktopAirgapField = z
+  .object({
+    enabled: z.boolean().default(false),
+    updatedAt: z.string().optional(),
+    source: z.string().optional(),
+  })
+  .default({ enabled: false });
+const desktopCoreModulesField = z
+  .object({
+    disabledIds: z.array(z.enum(CORE_MODULE_IDS)).default([]),
+    updatedAt: z.string().optional(),
+  })
+  .default({ disabledIds: [] });
+const desktopWindowField = z
+  .object({
+    x: z.number().int(),
+    y: z.number().int(),
+    width: z.number().int().positive(),
+    height: z.number().int().positive(),
+  })
+  .optional();
+const desktopShortcutsStrictBase = {
+  quickNoteEnabled: z.boolean().default(true),
+  quickNoteAccelerator: z.string().trim().min(1).max(64).optional(),
+  quickPanelEnabled: z.boolean().default(true),
+  quickPanelAccelerator: z.string().trim().min(1).max(64).optional(),
+  quickAskReasoningEffort: z.string().trim().min(1).max(20).optional(),
+};
+const desktopShortcutsStrictField = z
+  .object({
+    ...desktopShortcutsStrictBase,
+    worldRadioNextEnabled: z.boolean().optional(),
+    worldRadioNextAccelerator: z.string().trim().min(1).max(64).optional(),
+    worldRadioToggleEnabled: z.boolean().optional(),
+    worldRadioToggleAccelerator: z.string().trim().min(1).max(64).optional(),
+  })
+  .optional();
+const desktopShortcutsTolerantField = z
+  .object({
+    ...desktopShortcutsStrictBase,
+    worldRadioNextEnabled: z.boolean().optional().catch(undefined),
+    worldRadioNextAccelerator: z
+      .string()
+      .trim()
+      .min(1)
+      .max(64)
+      .optional()
+      .catch(undefined),
+    worldRadioToggleEnabled: z.boolean().optional().catch(undefined),
+    worldRadioToggleAccelerator: z
+      .string()
+      .trim()
+      .min(1)
+      .max(64)
+      .optional()
+      .catch(undefined),
+  })
+  .optional()
+  .catch(undefined);
+const desktopCompanionEndpointField = z
+  .string()
+  .trim()
+  .url()
+  .refine(isValidCompanionEndpointUrl)
+  .optional();
+const desktopCompanionAutoSyncField = z.boolean().optional();
+
+const desktopConfigSharedStrictFields = {
   serverUrl: z.string().url().optional(),
   // Whether serverUrl points to a local server installed by this app, used to
   // detect an orphaned local config when the installation home is missing.
@@ -193,178 +543,136 @@ const desktopConfig = z.object({
   // or server switch renews the same Computer ID for the same account.
   savedEnrollments: z.record(z.string(), savedEnrollment).optional(),
   workspaceGrants: z.array(workspaceGrant).default([]),
-  // The language the Web client last chose, which the shell's own text
-  // follows; unset until the person chooses one (language.ts). A value
-  // this version does not offer is dropped, not the whole file.
-  language: z.enum(LANGUAGES).optional().catch(undefined),
-  // The appearance preference synced from the Web client, driving Electron's
-  // nativeTheme.themeSource across titlebars and auxiliary shell windows.
-  theme: z.enum(THEME_PREFERENCES).optional().catch(undefined),
   // Always-on mode: keep the system awake even when idle.
   preventSleep: z.boolean().default(false),
   // macOS permissions whose system prompt was shown once.
   permissionsAsked: z.array(z.enum(["folders", "automation"])).default([]),
+  // The AI runtime the local server's installer set up: its executables
+  // (LINGER_<RUNTIME>_PATH) and profiles (CODEX_HOME, CLAUDE_CONFIG_DIR,
+  // PI_CODING_AGENT_DIR). The Computer daemon runs with them.
+  runtimeEnvironment: z.record(z.string(), z.string()).optional(),
+  // The backup of the earlier Simplex app's data that the local server
+  // already told about and enrolled this computer again for.
+  legacyBackup: z.string().optional(),
+  window: desktopWindowField,
+};
+
+/**
+ * Strict pre-ready Desktop config schema sharing every field definition with
+ * `desktopConfig` WITHOUT any `.catch(...)` fallbacks. Used before `app.whenReady()`
+ * so any corrupt or wrong-typed known field fails closed instead of activating CDP.
+ */
+export const strictDesktopConfig = z.object({
+  ...desktopConfigSharedStrictFields,
+  language: desktopLanguageField,
+  theme: desktopThemeField,
+  imessage: imessageSettingsStrict.default({
+    enabled: false,
+    handles: [],
+    automationAsked: false,
+  }),
+  preferredRuntime: desktopPreferredRuntimeField,
+  updateFeedUrl: desktopUpdateFeedUrlField,
+  updateMirrorUrl: desktopUpdateMirrorUrlField,
+  updateChannel: desktopUpdateChannelField,
+  autoCheckUpdates: desktopAutoCheckUpdatesField,
+  updateCheckIntervalMinutes: desktopUpdateCheckIntervalMinutesField,
+  autoDownloadUpdates: desktopAutoDownloadUpdatesField,
+  autoInstallUpdatesWhenIdle: desktopAutoInstallUpdatesWhenIdleField,
+  installId: desktopInstallIdField,
+  lastSeenChangelogVersion: desktopLastSeenChangelogVersionField,
+  lastUpdateInstall: desktopLastUpdateInstallField,
+  diagnosticsUploadUrl: desktopDiagnosticsUploadUrlField,
+  pendingDriverUpdate: desktopPendingDriverUpdateField,
+  airgap: desktopAirgapField,
+  coreModules: desktopCoreModulesField,
+  mobileCompanion: mobileCompanionConfig.optional(),
+  tailscaleMesh: tailscaleMeshConfig.optional(),
+  hudIsland: hudIslandConfig.optional(),
+  pointChat: pointChatConfigStrict.optional(),
+  shortcuts: desktopShortcutsStrictField,
+  companionEndpoint: desktopCompanionEndpointField,
+  companionAutoSync: desktopCompanionAutoSyncField,
+  developerMode: developerModeConfigSchema.optional(),
+});
+
+// Non-secret desktop settings. The Gateway credential is kept apart
+// (computer-credential.ts). Keys of older versions, such as sandboxMode,
+// are dropped on read.
+export const desktopConfig = z.object({
+  ...desktopConfigSharedStrictFields,
+  // The language the Web client last chose, which the shell's own text
+  // follows; unset until the person chooses one (language.ts). A value
+  // this version does not offer is dropped, not the whole file.
+  language: desktopLanguageField.catch(undefined),
+  // The appearance preference synced from the Web client, driving Electron's
+  // nativeTheme.themeSource across titlebars and auxiliary shell windows.
+  theme: desktopThemeField.catch(undefined),
   imessage: imessageSettings.default({
     enabled: false,
     handles: [],
     automationAsked: false,
   }),
-  // The AI runtime the local server's installer set up: its executables
-  // (LINGER_<RUNTIME>_PATH) and profiles (CODEX_HOME, CLAUDE_CONFIG_DIR,
-  // PI_CODING_AGENT_DIR). The Computer daemon runs with them.
-  runtimeEnvironment: z.record(z.string(), z.string()).optional(),
   // The runtime the person chose in that installation; the daemon marks it
   // so TeamHub places Another Me on it. A value this version does not offer
   // is dropped, not the whole file.
-  preferredRuntime: z
-    .enum(["codex", "claude", "pi", "antigravity"])
-    .optional()
-    .catch(undefined),
-  // The backup of the earlier Simplex app's data that the local server
-  // already told about and enrolled this computer again for.
-  legacyBackup: z.string().optional(),
+  preferredRuntime: desktopPreferredRuntimeField.catch(undefined),
   // Releases URL of the update feed, for a deployment that publishes its own
   // releases (update-manifest.ts); GitHub's oldwinter/linger when unset.
   // A value that is not a URL is dropped rather than resetting the file.
-  updateFeedUrl: z.string().url().optional().catch(undefined),
+  updateFeedUrl: desktopUpdateFeedUrlField.catch(undefined),
   // Optional HTTPS mirror prefix for GitHub release downloads (signature and
   // SHA-256 verification remain mandatory).
-  updateMirrorUrl: z
-    .string()
-    .url()
-    .refine(isValidUpdateMirrorUrl)
-    .optional()
-    .catch(undefined),
+  updateMirrorUrl: desktopUpdateMirrorUrlField.catch(undefined),
   // Release channel: Desktop shell (`stable` / `daily` / `latest`) plus legacy
   // V2 bundle channel names (`beta` / `canary`) for backward compatibility.
-  updateChannel: z
-    .enum(CONFIGURED_UPDATE_CHANNELS)
-    .default("stable")
-    .catch("stable"),
+  updateChannel: desktopUpdateChannelField.catch("stable"),
   // Periodically check for updates in the background. When false, only manual
   // "Check for Updates" triggers network checks.
-  autoCheckUpdates: z.boolean().default(true).catch(true),
+  autoCheckUpdates: desktopAutoCheckUpdatesField.catch(true),
   // Periodic background update check interval in minutes (1h / 6h / 12h / 24h).
-  updateCheckIntervalMinutes: z
-    .union([z.literal(60), z.literal(360), z.literal(720), z.literal(1440)])
-    .default(60)
-    .catch(60),
+  updateCheckIntervalMinutes: desktopUpdateCheckIntervalMinutesField.catch(60),
   // Automatically download newer verified packages in the background. When
   // false, newer versions appear as available with their size until downloaded
   // explicitly (useful on metered networks or traffic-billed proxies).
-  autoDownloadUpdates: z.boolean().default(true).catch(true),
+  autoDownloadUpdates: desktopAutoDownloadUpdatesField.catch(true),
   // Automatically apply verified updates once running tasks and voice sessions
   // stay idle past the quiet debounce window.
-  autoInstallUpdatesWhenIdle: z.boolean().default(true).catch(true),
+  autoInstallUpdatesWhenIdle:
+    desktopAutoInstallUpdatesWhenIdleField.catch(true),
   // Stable anonymous identifier used for deterministic rollout bucketing (0..99).
-  installId: z.string().min(1).max(128).optional().catch(undefined),
+  installId: desktopInstallIdField.catch(undefined),
   // Last app version whose What's New release notes were acknowledged by the user.
-  lastSeenChangelogVersion: z
-    .string()
-    .min(1)
-    .max(64)
-    .optional()
-    .catch(undefined),
+  lastSeenChangelogVersion:
+    desktopLastSeenChangelogVersionField.catch(undefined),
   // Last completed desktop or V2 backend update install, used to enforce a
   // post-install cooldown/coalescing window and log post-restart recovery.
-  lastUpdateInstall: z
-    .object({
-      version: z.string().min(1).max(64),
-      previousVersion: z.string().min(1).max(64).optional(),
-      installedAt: z.string().min(1),
-      forced: z.boolean().optional(),
-      interruptedRuns: z.number().int().nonnegative().optional(),
-      recoveredAt: z.string().min(1).optional(),
-      mode: z.enum(["shell", "backend", "web"]).optional(),
-    })
-    .optional()
-    .catch(undefined),
+  lastUpdateInstall: desktopLastUpdateInstallField.catch(undefined),
   // Where Send Diagnostics uploads to (docs/diagnostics-upload.md); set by
   // hand for a self-hosted receiver. An invalid value is dropped, not the
   // whole file.
-  diagnosticsUploadUrl: z
-    .string()
-    .refine(isUploadUrl)
-    .optional()
-    .catch(undefined),
+  diagnosticsUploadUrl: desktopDiagnosticsUploadUrlField.catch(undefined),
   // Persisted when a Windows NVIDIA driver update requires a reboot, so the
   // next launch after reboot can auto-recheck local models and surface a ready
   // notice for the model the person tried to unlock.
-  pendingDriverUpdate: z
-    .object({
-      targetVersion: z.string().min(1),
-      resumeModelId: z.string().optional(),
-      updatedAt: z.string().min(1),
-    })
-    .optional()
-    .catch(undefined),
+  pendingDriverUpdate: desktopPendingDriverUpdateField.catch(undefined),
   // Pure Local Air-Gapped Mode state mirrored alongside <LINGER_HOME>/airgap-state.json.
-  airgap: z
-    .object({
-      enabled: z.boolean().default(false),
-      updatedAt: z.string().optional(),
-      source: z.string().optional(),
-    })
-    .default({ enabled: false })
-    .catch({ enabled: false }),
+  airgap: desktopAirgapField.catch({ enabled: false }),
   // Disabled built-in Core Modules (all enabled by default; disabling never deletes data).
-  coreModules: z
-    .object({
-      disabledIds: z.array(z.enum(CORE_MODULE_IDS)).default([]),
-      updatedAt: z.string().optional(),
-    })
-    .default({ disabledIds: [] })
-    .catch({ disabledIds: [] }),
-  window: z
-    .object({
-      x: z.number().int(),
-      y: z.number().int(),
-      width: z.number().int().positive(),
-      height: z.number().int().positive(),
-    })
-    .optional(),
+  coreModules: desktopCoreModulesField.catch({ disabledIds: [] }),
   mobileCompanion: mobileCompanionConfig.optional().catch(undefined),
   tailscaleMesh: tailscaleMeshConfig.optional().catch(undefined),
   hudIsland: hudIslandConfig.optional().catch(undefined),
   pointChat: pointChatConfig.optional().catch(undefined),
   // Global keyboard shortcut preferences; omitted on older configs so the
   // non-conflicting default applies cleanly.
-  shortcuts: z
-    .object({
-      quickNoteEnabled: z.boolean().default(true),
-      quickNoteAccelerator: z.string().trim().min(1).max(64).optional(),
-      quickPanelEnabled: z.boolean().default(true),
-      quickPanelAccelerator: z.string().trim().min(1).max(64).optional(),
-      quickAskReasoningEffort: z.string().trim().min(1).max(20).optional(),
-      worldRadioNextEnabled: z.boolean().optional().catch(undefined),
-      worldRadioNextAccelerator: z
-        .string()
-        .trim()
-        .min(1)
-        .max(64)
-        .optional()
-        .catch(undefined),
-      worldRadioToggleEnabled: z.boolean().optional().catch(undefined),
-      worldRadioToggleAccelerator: z
-        .string()
-        .trim()
-        .min(1)
-        .max(64)
-        .optional()
-        .catch(undefined),
-    })
-    .optional()
-    .catch(undefined),
+  shortcuts: desktopShortcutsTolerantField,
   // LingerX Companion endpoint and local sync preference. Air-gapped mode
   // itself is owned separately so Companion stays conflict-free.
-  companionEndpoint: z
-    .string()
-    .trim()
-    .url()
-    .refine(isValidCompanionEndpointUrl)
-    .optional()
-    .catch(undefined),
-  companionAutoSync: z.boolean().optional().catch(undefined),
+  companionEndpoint: desktopCompanionEndpointField.catch(undefined),
+  companionAutoSync: desktopCompanionAutoSyncField.catch(undefined),
+  // LingerX Developer Mode preferences and opt-in loopback CDP port.
+  developerMode: developerModeConfigSchema.optional().catch(undefined),
 });
 export type DesktopConfig = z.infer<typeof desktopConfig>;
 
@@ -493,6 +801,10 @@ export interface UnreadableConfig {
 export class ConfigStore {
   readonly #file: string;
   readonly #unreadable: UnreadableConfig | undefined;
+  #pointChatPrivacyExclusionsCorrupted = false;
+  #pointChatQuickActionsCorrupted = false;
+  #rawCorruptedPrivacyExclusions: unknown = undefined;
+  #rawCorruptedQuickActions: unknown = undefined;
   #value: DesktopConfig;
 
   constructor(file: string, defaults: Partial<DesktopConfig> = {}) {
@@ -506,6 +818,26 @@ export class ConfigStore {
       stored = readJson(file);
     } catch (error) {
       reason = error instanceof Error ? error.message : String(error);
+    }
+    const rawPointChat =
+      stored.pointChat &&
+      typeof stored.pointChat === "object" &&
+      !Array.isArray(stored.pointChat)
+        ? (stored.pointChat as Record<string, unknown>)
+        : undefined;
+    if (rawPointChat) {
+      const exclRes = parseResilientPrivacyExclusions(
+        rawPointChat.privacyExclusions,
+      );
+      this.#pointChatPrivacyExclusionsCorrupted = exclRes.corrupted;
+      if (exclRes.corrupted) {
+        this.#rawCorruptedPrivacyExclusions = rawPointChat.privacyExclusions;
+      }
+      const actionsRes = parseResilientQuickActions(rawPointChat.quickActions);
+      this.#pointChatQuickActionsCorrupted = actionsRes.corrupted;
+      if (actionsRes.corrupted) {
+        this.#rawCorruptedQuickActions = rawPointChat.quickActions;
+      }
     }
     const parsed = desktopConfig.safeParse({ ...defaults, ...stored });
     if (!reason && !parsed.success)
@@ -524,6 +856,19 @@ export class ConfigStore {
     return this.#unreadable;
   }
 
+  /**
+   * True when `pointChat.privacyExclusions` in config.json contained damaged
+   * or non-array entries on load so Point & Chat can log and fail closed on
+   * unverified screenshots until the user saves a clean exclusion list.
+   */
+  pointChatPrivacyExclusionsCorrupted(): boolean {
+    return this.#pointChatPrivacyExclusionsCorrupted;
+  }
+
+  pointChatQuickActionsCorrupted(): boolean {
+    return this.#pointChatQuickActionsCorrupted;
+  }
+
   get(): DesktopConfig {
     return this.#value;
   }
@@ -535,16 +880,77 @@ export class ConfigStore {
     return installId;
   }
 
-  update(patch: Partial<DesktopConfig>): DesktopConfig {
-    this.#value = desktopConfig.parse({ ...this.#value, ...patch });
+  update(
+    patch: Partial<DesktopConfig>,
+    options?: {
+      readonly clearPointChatPrivacyExclusionsCorrupted?: boolean;
+      readonly clearPointChatQuickActionsCorrupted?: boolean;
+    },
+  ): DesktopConfig {
+    const next = desktopConfig.parse({ ...this.#value, ...patch });
+    const nextPrivacyCorrupted =
+      options?.clearPointChatPrivacyExclusionsCorrupted
+        ? false
+        : this.#pointChatPrivacyExclusionsCorrupted;
+    const nextQuickActionsCorrupted =
+      options?.clearPointChatQuickActionsCorrupted
+        ? false
+        : this.#pointChatQuickActionsCorrupted;
     // Defaults must never replace settings that could not be read.
-    if (this.#unreadable) return this.#value;
+    if (this.#unreadable) {
+      this.#value = next;
+      if (options?.clearPointChatPrivacyExclusionsCorrupted) {
+        this.#pointChatPrivacyExclusionsCorrupted = false;
+        this.#rawCorruptedPrivacyExclusions = undefined;
+      }
+      if (options?.clearPointChatQuickActionsCorrupted) {
+        this.#pointChatQuickActionsCorrupted = false;
+        this.#rawCorruptedQuickActions = undefined;
+      }
+      return this.#value;
+    }
+    // Preserve damaged raw exclusion/action arrays on disk across unrelated
+    // writes (e.g. opacity or cardSize) so fail-closed protection survives
+    // restarts until the user explicitly saves a clean list.
+    let toPersist: Record<string, unknown> = next;
+    if ((nextPrivacyCorrupted || nextQuickActionsCorrupted) && next.pointChat) {
+      toPersist = {
+        ...next,
+        pointChat: {
+          ...next.pointChat,
+          ...(nextPrivacyCorrupted
+            ? { privacyExclusions: this.#rawCorruptedPrivacyExclusions }
+            : {}),
+          ...(nextQuickActionsCorrupted
+            ? { quickActions: this.#rawCorruptedQuickActions }
+            : {}),
+        },
+      };
+    }
     mkdirSync(path.dirname(this.#file), { recursive: true, mode: 0o700 });
     const staged = `${this.#file}.${randomBytes(4).toString("hex")}.tmp`;
-    writeFileSync(staged, `${JSON.stringify(this.#value, null, 2)}\n`, {
-      mode: 0o600,
-    });
-    renameSync(staged, this.#file);
+    try {
+      writeFileSync(staged, `${JSON.stringify(toPersist, null, 2)}\n`, {
+        mode: 0o600,
+      });
+      renameSync(staged, this.#file);
+    } catch (error) {
+      try {
+        unlinkSync(staged);
+      } catch {
+        // Best-effort cleanup of temp file on failed atomic write.
+      }
+      throw error;
+    }
+    this.#value = next;
+    if (options?.clearPointChatPrivacyExclusionsCorrupted) {
+      this.#pointChatPrivacyExclusionsCorrupted = false;
+      this.#rawCorruptedPrivacyExclusions = undefined;
+    }
+    if (options?.clearPointChatQuickActionsCorrupted) {
+      this.#pointChatQuickActionsCorrupted = false;
+      this.#rawCorruptedQuickActions = undefined;
+    }
     return this.#value;
   }
 }
