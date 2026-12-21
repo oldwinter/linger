@@ -30,6 +30,8 @@ import { FeishuChannelCard } from "./channels/providers/feishu-channel-card";
 import { TelegramChannelCard } from "./channels/providers/telegram-channel-card";
 import { SlackChannelCard } from "./channels/providers/slack-channel-card";
 import { DingTalkChannelCard } from "./channels/providers/dingtalk-channel-card";
+import { MatrixChannelCard } from "./channels/providers/matrix-channel-card";
+import { MattermostChannelCard } from "./channels/providers/mattermost-channel-card";
 import { channelsMessages } from "./channels.messages";
 import { QrCodeGraphic } from "./qr-code-graphic";
 import { SettingsPageHeading } from "./settings-page-heading";
@@ -762,6 +764,12 @@ export function ChannelsSettingsPage() {
   const dingtalkBinding = bindings.find(
     (binding) => binding?.provider === "dingtalk",
   );
+  const matrixBinding = bindings.find(
+    (binding) => binding?.provider === "matrix",
+  );
+  const mattermostBinding = bindings.find(
+    (binding) => binding?.provider === "mattermost",
+  );
   const showWeChat = supportedProviders
     ? supportedProviders.has("wechat")
     : channelsQuery.isPending;
@@ -770,6 +778,8 @@ export function ChannelsSettingsPage() {
   const showFeishu = Boolean(supportedProviders?.has("feishu"));
   const showSlack = Boolean(supportedProviders?.has("slack"));
   const showDingTalk = Boolean(supportedProviders?.has("dingtalk"));
+  const showMatrix = Boolean(supportedProviders?.has("matrix"));
+  const showMattermost = Boolean(supportedProviders?.has("mattermost"));
   const hasVisibleChannelCard =
     Boolean(imessage && imessageStatus) ||
     showWeChat ||
@@ -777,7 +787,9 @@ export function ChannelsSettingsPage() {
     showDiscord ||
     showFeishu ||
     showSlack ||
-    showDingTalk;
+    showDingTalk ||
+    showMatrix ||
+    showMattermost;
   const wechatStatus = weChatStatusMeta(wechatBinding, t);
   const wechatError = bindingErrorHint(wechatBinding, t);
   const busy = toggleMutation.isPending || disconnectMutation.isPending;
@@ -878,6 +890,22 @@ export function ChannelsSettingsPage() {
                 available={Boolean(data?.available)}
                 binding={dingtalkBinding}
                 defaultOpen={!dingtalkBinding}
+                loading={channelsQuery.isPending}
+              />
+            ) : null}
+            {showMatrix ? (
+              <MatrixChannelCard
+                available={Boolean(data?.available)}
+                binding={matrixBinding}
+                defaultOpen={!matrixBinding}
+                loading={channelsQuery.isPending}
+              />
+            ) : null}
+            {showMattermost ? (
+              <MattermostChannelCard
+                available={Boolean(data?.available)}
+                binding={mattermostBinding}
+                defaultOpen={!mattermostBinding}
                 loading={channelsQuery.isPending}
               />
             ) : null}

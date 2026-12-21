@@ -2508,7 +2508,9 @@ export interface components {
       | "telegram"
       | "discord"
       | "slack"
-      | "dingtalk";
+      | "dingtalk"
+      | "matrix"
+      | "mattermost";
     /** @enum {string} */
     TaskSkillThinkingEffort:
       | "none"
@@ -5220,7 +5222,9 @@ export interface components {
       | "discord"
       | "feishu"
       | "slack"
-      | "dingtalk";
+      | "dingtalk"
+      | "matrix"
+      | "mattermost";
     /**
      * @description Live operational state of one IM channel binding.
      * @enum {string}

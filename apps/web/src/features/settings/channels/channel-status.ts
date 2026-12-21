@@ -9,6 +9,8 @@ import { telegramChannelMessages as tm } from "./providers/telegram.messages";
 import { feishuChannelMessages as fm } from "./providers/feishu.messages";
 import { slackChannelMessages as sm } from "./providers/slack.messages";
 import { dingtalkChannelMessages as dtm } from "./providers/dingtalk.messages";
+import { matrixChannelMessages as mm } from "./providers/matrix.messages";
+import { mattermostChannelMessages as mtm } from "./providers/mattermost.messages";
 
 type IMChannelBinding = components["schemas"]["IMChannelBinding"];
 
@@ -29,18 +31,19 @@ export function channelBindingStatusMeta(
     return { label: t(channelsMessages.statusDisconnected), tone: "neutral" };
   }
   if (airgapEnabled || binding.runtime_error_code === "AIRGAP_BLOCKED") {
-    return {
-      label: t(
-        binding.provider === "feishu"
-          ? fm.statusAirgapPaused
-          : binding.provider === "slack"
-            ? sm.statusAirgapPaused
-            : binding.provider === "dingtalk"
-              ? dtm.statusAirgapPaused
-              : dm.statusAirgapPaused,
-      ),
-      tone: "warning",
-    };
+    const label =
+      binding.provider === "feishu"
+        ? fm.statusAirgapPaused
+        : binding.provider === "slack"
+          ? sm.statusAirgapPaused
+          : binding.provider === "dingtalk"
+            ? dtm.statusAirgapPaused
+            : binding.provider === "matrix"
+              ? mm.statusAirgapPaused
+              : binding.provider === "mattermost"
+                ? mtm.statusAirgapPaused
+                : dm.statusAirgapPaused;
+    return { label: t(label), tone: "warning" };
   }
   if (binding.provider !== "wechat" && !binding.remote_user_id) {
     if (binding.runtime_status === "auth_expired") {
@@ -50,60 +53,63 @@ export function channelBindingStatusMeta(
       return { label: t(channelsMessages.statusError), tone: "danger" };
     }
     if (binding.pairing_locked) {
-      return {
-        label: t(
-          binding.provider === "feishu"
-            ? fm.statusPairingLocked
-            : binding.provider === "slack"
-              ? sm.codeLocked
-              : binding.provider === "dingtalk"
-                ? dtm.codeLocked
-                : tm.statusPairingLocked,
-        ),
-        tone: "danger",
-      };
+      const label =
+        binding.provider === "feishu"
+          ? fm.statusPairingLocked
+          : binding.provider === "slack" || binding.provider === "dingtalk"
+            ? binding.provider === "dingtalk"
+              ? dtm.codeLocked
+              : sm.codeLocked
+            : binding.provider === "matrix"
+              ? mm.statusPairingLocked
+              : binding.provider === "mattermost"
+                ? mtm.statusPairingLocked
+                : tm.statusPairingLocked;
+      return { label: t(label), tone: "danger" };
     }
     if (binding.pairing_active) {
-      return {
-        label: t(
-          binding.provider === "feishu"
-            ? fm.statusWaitingPair
-            : binding.provider === "slack"
-              ? sm.codeNeeded
-              : binding.provider === "dingtalk"
-                ? dtm.codeNeeded
-                : tm.statusWaitingPair,
-        ),
-        pending: true,
-        tone: "warning",
-      };
+      const label =
+        binding.provider === "feishu"
+          ? fm.statusWaitingPair
+          : binding.provider === "slack" || binding.provider === "dingtalk"
+            ? binding.provider === "dingtalk"
+              ? dtm.codeNeeded
+              : sm.codeNeeded
+            : binding.provider === "matrix"
+              ? mm.statusWaitingPair
+              : binding.provider === "mattermost"
+                ? mtm.statusWaitingPair
+                : tm.statusWaitingPair;
+      return { label: t(label), pending: true, tone: "warning" };
     }
     if (binding.pairing_expires_at) {
-      return {
-        label: t(
-          binding.provider === "feishu"
-            ? fm.statusCodeExpired
-            : binding.provider === "slack"
-              ? sm.codeExpired
-              : binding.provider === "dingtalk"
-                ? dtm.codeExpired
-                : tm.statusCodeExpired,
-        ),
-        tone: "warning",
-      };
-    }
-    return {
-      label: t(
+      const label =
         binding.provider === "feishu"
-          ? fm.statusPairingRequired
-          : binding.provider === "slack"
-            ? sm.codeNeeded
-            : binding.provider === "dingtalk"
-              ? dtm.codeNeeded
-              : tm.statusPairingRequired,
-      ),
-      tone: "warning",
-    };
+          ? fm.statusCodeExpired
+          : binding.provider === "slack" || binding.provider === "dingtalk"
+            ? binding.provider === "dingtalk"
+              ? dtm.codeExpired
+              : sm.codeExpired
+            : binding.provider === "matrix"
+              ? mm.statusCodeExpired
+              : binding.provider === "mattermost"
+                ? mtm.statusCodeExpired
+                : tm.statusCodeExpired;
+      return { label: t(label), tone: "warning" };
+    }
+    const label =
+      binding.provider === "feishu"
+        ? fm.statusPairingRequired
+        : binding.provider === "slack" || binding.provider === "dingtalk"
+          ? binding.provider === "dingtalk"
+            ? dtm.codeNeeded
+            : sm.codeNeeded
+          : binding.provider === "matrix"
+            ? mm.statusPairingRequired
+            : binding.provider === "mattermost"
+              ? mtm.statusPairingRequired
+              : tm.statusPairingRequired;
+    return { label: t(label), tone: "warning" };
   }
   switch (binding.runtime_status) {
     case "connected":
@@ -369,5 +375,79 @@ export function dingtalkBindingErrorHint(
     binding.runtime_status === "conflict"
   )
     return t(dtm.errorGeneric);
+  return undefined;
+}
+
+export function matrixErrorMessage(
+  errorCode: string | undefined,
+  t: ReturnType<typeof useT>,
+): string {
+  switch (errorCode) {
+    case "AIRGAP_BLOCKED":
+      return t(mm.errorAirgapBlocked);
+    case "MATRIX_AUTH_EXPIRED":
+      return t(mm.errorAuthExpired);
+    case "INVALID_MATRIX_CREDENTIALS":
+      return t(mm.errorInvalidCredentials);
+    case "MATRIX_NETWORK_ERROR":
+      return t(mm.errorNetwork);
+    case "SELF_HOSTED_PRIVATE_NETWORK_BLOCKED":
+      return t(mm.errorPrivateNetwork);
+    default:
+      return t(mm.errorGeneric);
+  }
+}
+
+export function matrixBindingErrorHint(
+  binding: IMChannelBinding | undefined,
+  t: ReturnType<typeof useT>,
+  airgapEnabled = false,
+): string | undefined {
+  if (!binding || !binding.enabled) return undefined;
+  if (airgapEnabled) return t(mm.errorAirgapBlocked);
+  if (binding.runtime_error_code)
+    return matrixErrorMessage(binding.runtime_error_code, t);
+  if (
+    binding.runtime_status === "error" ||
+    binding.runtime_status === "auth_expired"
+  )
+    return t(mm.errorGeneric);
+  return undefined;
+}
+
+export function mattermostErrorMessage(
+  errorCode: string | undefined,
+  t: ReturnType<typeof useT>,
+): string {
+  switch (errorCode) {
+    case "AIRGAP_BLOCKED":
+      return t(mtm.errorAirgapBlocked);
+    case "MATTERMOST_AUTH_EXPIRED":
+      return t(mtm.errorAuthExpired);
+    case "INVALID_MATTERMOST_CREDENTIALS":
+      return t(mtm.errorInvalidCredentials);
+    case "MATTERMOST_NETWORK_ERROR":
+      return t(mtm.errorNetwork);
+    case "SELF_HOSTED_PRIVATE_NETWORK_BLOCKED":
+      return t(mtm.errorPrivateNetwork);
+    default:
+      return t(mtm.errorGeneric);
+  }
+}
+
+export function mattermostBindingErrorHint(
+  binding: IMChannelBinding | undefined,
+  t: ReturnType<typeof useT>,
+  airgapEnabled = false,
+): string | undefined {
+  if (!binding || !binding.enabled) return undefined;
+  if (airgapEnabled) return t(mtm.errorAirgapBlocked);
+  if (binding.runtime_error_code)
+    return mattermostErrorMessage(binding.runtime_error_code, t);
+  if (
+    binding.runtime_status === "error" ||
+    binding.runtime_status === "auth_expired"
+  )
+    return t(mtm.errorGeneric);
   return undefined;
 }

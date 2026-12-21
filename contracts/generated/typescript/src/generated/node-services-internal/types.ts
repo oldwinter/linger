@@ -4093,7 +4093,9 @@ export interface components {
       | "discord"
       | "feishu"
       | "slack"
-      | "dingtalk";
+      | "dingtalk"
+      | "matrix"
+      | "mattermost";
     InternalIMChannelPairingStartRequest: {
       provider: components["schemas"]["IMChannelProvider"];
     };

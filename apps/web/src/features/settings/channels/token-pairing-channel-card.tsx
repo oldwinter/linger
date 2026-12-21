@@ -119,6 +119,7 @@ export interface TokenPairingChannelCardProps {
   readonly credentials?: Record<string, unknown>;
   /** Allows a configured provider to submit an empty secret, preserving it server-side. */
   readonly allowEmptyCredentialOnEdit?: boolean;
+  readonly allowEmptyConfiguredToken?: boolean;
 }
 
 function formatCountdown(remainingMs: number): {
@@ -163,6 +164,7 @@ export function TokenPairingChannelCard({
   credentialKey = "bot_token",
   credentials,
   allowEmptyCredentialOnEdit = false,
+  allowEmptyConfiguredToken = false,
 }: TokenPairingChannelCardProps) {
   const t = useT();
   const { client } = useTeamHubRuntime();
@@ -425,7 +427,9 @@ export function TokenPairingChannelCard({
 
   const trimmedToken = botToken.trim();
   const canSubmitCredentials = Boolean(
-    trimmedToken || (allowEmptyCredentialOnEdit && Boolean(binding)),
+    trimmedToken ||
+    ((allowEmptyCredentialOnEdit || allowEmptyConfiguredToken) &&
+      Boolean(binding)),
   );
   const visibleActiveCode =
     !isPaired && activeCode && binding && activeCode.bindingId === binding.id
