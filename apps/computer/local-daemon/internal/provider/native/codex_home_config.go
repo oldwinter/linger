@@ -281,6 +281,11 @@ func codexBindingFingerprint(home, configDigest, modelProvider string, launchCon
 	stopHook := spec.CodexPermissionHook != nil && spec.CodexPermissionHook.StopHook
 	readOnlySweep := spec.CodexPermissionHook != nil && spec.CodexPermissionHook.ReadOnlySweep
 	field(fmt.Sprintf("%t:%t:%t", reviewHook, stopHook, readOnlySweep))
+	// Dynamic tools are registered only at thread/start. A prepared thread
+	// without them cannot serve the first negotiated Run. Never key on tokens.
+	if codexRunToolsEnabled(spec) {
+		field("teamhub-run-communication-v1")
+	}
 	field(spec.ShellTextHook)
 	field(configDigest)
 	field(codexNormalizeModelProvider(modelProvider))

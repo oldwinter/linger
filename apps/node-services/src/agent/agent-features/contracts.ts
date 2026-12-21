@@ -225,6 +225,7 @@ export interface RunStopHookInput {
   readonly stopHookActive: boolean;
   readonly canDraftRoomReply?: true;
   readonly messageWriteDeclined?: true;
+  readonly requiresReplyConfirmation?: true;
   /** Original inputs this Run took up so far (initial messages and applied steers). */
   readonly inputs: readonly Message[];
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/riverqueue/river"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
@@ -77,6 +78,7 @@ func decisionRuns(kind string) bool {
 
 // DecisionCommand opens a decision card for one Human in a Room.
 type DecisionCommand struct {
+	RunInbox       *agentauth.RunInbox
 	Principal      *agentcredential.Principal
 	DeciderActorID string
 	// RunID is the Local Run that asked, recorded on the card Message so the
@@ -294,6 +296,9 @@ func (s *Service) CreateDecision(
 		return CreateResult{}, err
 	}
 	defer tx.Rollback(ctx)
+	if err := command.lockRunInbox(ctx, tx, roomID, idempotencyKey); err != nil {
+		return CreateResult{}, err
+	}
 	if command.ConnectorWrite != nil {
 		checkRunID := strings.TrimSpace(command.RunID)
 		if checkRunID == "" {
@@ -331,19 +336,8 @@ func (s *Service) CreateDecision(
 	if err != nil {
 		return CreateResult{}, err
 	}
-	if p := command.Principal; p != nil {
-		if p.AgentID != agentManagementID ||
-			(!found && (p.AgentActorID != authority.AgentID || p.TenantID != authority.TenantID)) {
-			return CreateResult{}, ErrForbidden
-		}
-		// Admission committed before this transaction. Recheck after the Room
-		// and operation locks, then hold credential validity through the write.
-		if err := agentcredential.RevalidateInTx(ctx, tx, *p); err != nil {
-			if errors.Is(err, agentcredential.ErrInvalid) {
-				return CreateResult{}, ErrForbidden
-			}
-			return CreateResult{}, err
-		}
+	if err := command.revalidatePrincipal(ctx, tx, authority, agentManagementID, found); err != nil {
+		return CreateResult{}, err
 	}
 	if found {
 		if replay.DecisionID, replay.ExpiresAt, err = decisionMetaOfMessage(ctx, tx, replay.MessageID); err != nil {
@@ -352,6 +346,11 @@ func (s *Service) CreateDecision(
 		return replay, tx.Commit(ctx)
 	}
 	queries := store.New(tx)
+	if bound := command.RunInbox; bound != nil {
+		if err := bound.RequireUnanswered(ctx, queries); err != nil {
+			return CreateResult{}, err
+		}
+	}
 	author := actorFromRoomAgent(authority)
 	decider, err := queries.GetHumanRoomMemberActor(ctx, store.GetHumanRoomMemberActorParams{
 		RoomID: authority.RoomID, ActorID: command.DeciderActorID, TenantID: authority.TenantID, Kind: "human",
@@ -425,6 +424,8 @@ func (s *Service) CreateDecision(
 			DecisionOwnerActorID: decider.ID, CardType: "personal_notice", Intent: "decision_requested",
 		},
 		TrustedRunID: command.RunID,
+		// Native Run decisions request input without delivering the final reply.
+		Continues: command.RunInbox != nil,
 	})
 	if err != nil {
 		return CreateResult{}, err

@@ -1,0 +1,24 @@
+schemas:
+  AgentRunCommunicationRequest:
+    type: object
+    additionalProperties: false
+    required: [action]
+    properties:
+      action: { type: string, enum: [reply, progress, decision, status] }
+      receipt: { type: string, enum: [reply, progress, decision] }
+      digest:
+        type: string
+        pattern: "^[a-f0-9]{64}$"
+        description: SHA-256 of the canonical JSON request, for receipt confirmation only.
+      text: { type: string, minLength: 1, maxLength: 16384 }
+      options:
+        type: array
+        minItems: 2
+        maxItems: 6
+        items: { type: string, minLength: 1, maxLength: 200 }
+  AgentRunCommunicationResponse:
+    type: object
+    additionalProperties: false
+    required: [state]
+    properties:
+      state: { type: string, enum: [confirmed, unknown] }

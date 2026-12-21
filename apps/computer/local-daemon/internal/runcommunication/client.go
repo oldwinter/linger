@@ -1,0 +1,144 @@
+// Package runcommunication exposes only the four fixed actions of a signed
+// TeamHub Run. It never accepts a URL, command, authority or target from a tool.
+package runcommunication
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
+)
+
+type Request struct {
+	Action  string   `json:"action"`
+	Receipt string   `json:"receipt,omitempty"`
+	Digest  string   `json:"digest,omitempty"`
+	Text    string   `json:"text,omitempty"`
+	Options []string `json:"options,omitempty"`
+}
+
+type State string
+
+const (
+	Denied    State = "denied"
+	Unknown   State = "unknown"
+	Confirmed State = "confirmed"
+	Conflict  State = "conflict"
+)
+
+type Client struct {
+	mu            sync.Mutex
+	standard      bool
+	profile       clicredential.Profile
+	run, room     string
+	bearer, grant string
+	expires       time.Time
+	http          *http.Client
+}
+
+// New uses only the Daemon's authenticated exchange with its pinned TeamHub.
+// A missing capability on an older TeamHub leaves the tool surface absent.
+func New(req clicredential.RunTokenRequest, issued clicredential.IssuedRunToken) *Client {
+	if req.ContextKind != "room" || req.ContextID == "" || req.RunID == "" || req.PolicyMode != "default" ||
+		req.TenantID == "" || req.AgentID == "" || issued.Profile.TenantID != req.TenantID || issued.Profile.AgentID != req.AgentID {
+		return nil
+	}
+	c := &Client{standard: issued.CommunicationStandard, profile: issued.Profile, run: req.RunID, room: req.ContextID,
+		http: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	if !c.Renew(issued) {
+		return nil
+	}
+	return c
+}
+
+// Standard is explicit consent from the pinned TeamHub to use the ordinary
+// Room authorization path. It never substitutes for a configured reviewer.
+func (c *Client) Standard() bool { return c.standard }
+
+func (c *Client) Renew(issued clicredential.IssuedRunToken) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.bearer, c.grant = "", ""
+	if issued.CommunicationStandard != c.standard || issued.CommunicationGrant == "" || issued.ExternalNonOwner || issued.ContextKind != "room" || issued.ContextID != c.room ||
+		issued.RunID != c.run || issued.PolicyMode != "default" || issued.Profile != c.profile || c.profile.URL == "" ||
+		!issued.ExpiresAt.After(time.Now()) || !clicredential.ValidRunToken(issued.AccessToken) {
+		return false
+	}
+	c.bearer, c.grant, c.expires = issued.AccessToken, issued.CommunicationGrant, issued.ExpiresAt
+	return true
+}
+
+// An uncertain write is followed by at most one receipt query. Never replay
+// its body, including on redirects, timeout, truncated JSON or server errors.
+func (c *Client) Execute(ctx context.Context, r Request) State {
+	switch r.Action {
+	case "reply", "progress", "decision":
+		if state := c.once(ctx, r); state != Unknown {
+			return state
+		}
+		// A simultaneous, differently worded call may have won the same slot.
+		// Only a matching request digest confirms this particular write.
+		raw, err := json.Marshal(r)
+		digest := sha256.Sum256(raw)
+		if err == nil && ctx.Err() == nil && c.once(ctx, Request{Action: "status", Receipt: r.Action, Digest: hex.EncodeToString(digest[:])}) == Confirmed {
+			return Confirmed
+		}
+		return Unknown
+	case "status":
+		if r.Text == "" && r.Options == nil {
+			return c.once(ctx, r)
+		}
+	}
+	return Denied
+}
+
+func (c *Client) once(ctx context.Context, r Request) State {
+	c.mu.Lock()
+	token, grant, expires := c.bearer, c.grant, c.expires
+	c.mu.Unlock()
+	if ctx.Err() != nil || token == "" || grant == "" || !time.Now().Before(expires) {
+		return Denied
+	}
+	body, err := json.Marshal(r)
+	if err != nil {
+		return Denied
+	}
+	url := strings.TrimRight(c.profile.URL, "/") + "/api/agent/v1/run-communication"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return Denied
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-TeamHub-Run-Grant", grant)
+	req.Header.Set("X-TeamHub-Expected-Tenant-Id", c.profile.TenantID)
+	req.Header.Set("X-TeamHub-Expected-Agent-Id", c.profile.AgentID)
+	res, err := c.http.Do(req)
+	if err != nil {
+		return Unknown
+	}
+	defer res.Body.Close()
+	switch res.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed:
+		return Denied
+	case http.StatusConflict:
+		return Conflict
+	case http.StatusOK:
+		raw, err := io.ReadAll(io.LimitReader(res.Body, 257))
+		var response struct {
+			State State `json:"state"`
+		}
+		if err == nil && len(raw) <= 256 && json.Unmarshal(raw, &response) == nil && response.State == Confirmed {
+			return Confirmed
+		}
+	}
+	return Unknown
+}

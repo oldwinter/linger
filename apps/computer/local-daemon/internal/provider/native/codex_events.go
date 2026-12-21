@@ -373,6 +373,13 @@ func (op *codexOperation) errorNotification(n *codexNotification) {
 
 func (op *codexOperation) item(method string, item *codexItem) {
 	started := method == "item/started"
+	if item.Type == "dynamicToolCall" && runAction(item.Tool) != "" {
+		// The request handler emits the redacted, verified outcome.
+		return
+	}
+	if !started && item.Type == "commandExecution" && codexStatus(item.Status) == "declined" {
+		op.runToolDenied.Store(true)
+	}
 	if !started {
 		op.mu.Lock()
 		if item.ID != "" && op.itemsDone[item.ID] {
@@ -673,6 +680,9 @@ func (p *codexProcess) answerServerCall(id json.RawMessage, method string, param
 			action = "decline"
 		}
 		p.transport.reply(id, map[string]any{"action": action, "content": nil, "_meta": nil}, nil)
+		return
+	case "item/tool/call":
+		go p.answerRunCall(op, id, params)
 		return
 	case "item/tool/requestUserInput":
 		if op != nil && op.bridge != nil {

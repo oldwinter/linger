@@ -38,6 +38,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/run-communication": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Publish one explicit foreground Run action or read its receipt.
+     * @description Requires a signed Run token, its Daemon-only grant and an initial Room or Thread input. TeamHub derives the destination. Each Run can publish one progress update, one decision request and one final answer. Only the final answer marks a reply as delivered. A status query names the action and may require its exact request digest. No query sends content.
+     */
+    post: operations["communicateAgentRun"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/messages/commit": {
     parameters: {
       query?: never;
@@ -4176,6 +4196,20 @@ export interface components {
        * @description Present exactly when published is true.
        */
       updated_at?: string;
+    };
+    AgentRunCommunicationRequest: {
+      /** @enum {string} */
+      action: "reply" | "progress" | "decision" | "status";
+      /** @enum {string} */
+      receipt?: "reply" | "progress" | "decision";
+      /** @description SHA-256 of the canonical JSON request, for receipt confirmation only. */
+      digest?: string;
+      text?: string;
+      options?: string[];
+    };
+    AgentRunCommunicationResponse: {
+      /** @enum {string} */
+      state: "confirmed" | "unknown";
     };
     AgentMessageCommitMultipart: {
       /** @description Strict AgentMessageCommitMetadata JSON, at most 5 MiB, sent before file parts. Uploads identify immutable file parts by upload_id; file part filename is that ID. Local filesystem paths and binary/base64 data do not belong in metadata. Like every Agent command, it carries no execution fields: the CLI names its Local Run in the X-TeamHub-Run-Id header, which TeamHub records on the Message only for a running Run of the same Tenant and Agent whose status shows in the target's collaboration Room. */
@@ -10711,6 +10745,68 @@ export interface operations {
       };
       /** @description Resource is unavailable */
       404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+    };
+  };
+  communicateAgentRun: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Private capability obtained during the authenticated Daemon token exchange. */
+        "X-TeamHub-Run-Grant": string;
+      };
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentRunCommunicationRequest"];
+      };
+    };
+    responses: {
+      /** @description Outcome of the requested action. Unknown never authorizes resending. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentRunCommunicationResponse"];
+        };
+      };
+      /** @description Invalid Run action */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing or expired credential */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Action or Run scope is forbidden */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description A different action occupied this slot */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Outcome unavailable */
+      503: {
         headers: {
           [name: string]: unknown;
         };

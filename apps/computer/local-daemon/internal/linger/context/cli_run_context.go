@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/runcommunication"
 )
 
 const maxCLIRunContextBytes = 16 * 1024
@@ -46,9 +47,10 @@ type CLIRunTokenExchanger interface {
 // PreparedRunCLI describes the isolated Run Token materialization prepared for
 // an active Run so the Daemon can silently renew it while the Run stays active.
 type PreparedRunCLI struct {
-	Workspace string
-	Request   clicredential.RunTokenRequest
-	ExpiresAt time.Time
+	Communication *runcommunication.Client `json:"-"`
+	Workspace     string
+	Request       clicredential.RunTokenRequest
+	ExpiresAt     time.Time
 }
 
 // CanRenew reports whether PreparedRunCLI represents an active Run Token that
@@ -230,9 +232,10 @@ func PrepareRunCLIWithContext(
 		return PreparedRunCLI{}, fmt.Errorf("write TeamHub CLI run context: %w", err)
 	}
 	return PreparedRunCLI{
-		Workspace: workspace,
-		Request:   tokenReq,
-		ExpiresAt: issued.ExpiresAt,
+		Communication: runcommunication.New(tokenReq, issued),
+		Workspace:     workspace,
+		Request:       tokenReq,
+		ExpiresAt:     issued.ExpiresAt,
 	}, nil
 }
 
@@ -256,6 +259,9 @@ func RenewRunCLIToken(ctx context.Context, prepared PreparedRunCLI, exchanger CL
 	defer root.Close()
 	if err := writeCLIFile(ctx, root, cliTokenFile, []byte(issued.AccessToken+"\n")); err != nil {
 		return time.Time{}, err
+	}
+	if prepared.Communication != nil {
+		prepared.Communication.Renew(issued)
 	}
 	return issued.ExpiresAt, nil
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/runcommunication"
 )
 
 // ErrSessionNotFound reports that a retained native session cannot be resumed
@@ -126,7 +127,9 @@ type Profile struct {
 }
 
 type RunSpec struct {
-	Dir string
+	CodexVersion  string
+	Communication *runcommunication.Client `json:"-"`
+	Dir           string
 	// SkillsDir optionally overrides where `.agents/skills` lives when Dir is
 	// an isolated Git worktree distinct from the Context View workspace.
 	SkillsDir    string

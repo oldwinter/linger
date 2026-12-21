@@ -68,10 +68,11 @@ export function createRoomReplyGuardFeature(
         const blockedRuns = new Set<string>();
         return {
           async onRunBeforeStop(context, input, signal) {
-            // Leave confirmation to the terminal check. Never request another
-            // send after the Runtime explicitly refused a message write.
+            // Leave refused and native writes to the terminal check. A reminder
+            // could resend a write whose receipt is still pending.
             if (
               input.messageWriteDeclined ||
+              input.requiresReplyConfirmation ||
               input.stopHookActive ||
               blockedRuns.has(input.runId)
             ) {

@@ -20,6 +20,8 @@ paths:
     $ref: "../paths/agent-context-reads.yaml#/roomMembers"
   /api/agent/v1/team-md/query:
     $ref: "../paths/agent-context-reads.yaml#/teamMd"
+  /api/agent/v1/run-communication:
+    $ref: "../paths/agent-run-communication.yaml#/runCommunication"
   /api/agent/v1/messages/commit:
     post:
       operationId: commitAgentMessage

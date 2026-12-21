@@ -1,0 +1,35 @@
+runCommunication:
+  post:
+    operationId: communicateAgentRun
+    security: [{ agentBearer: [] }]
+    summary: Publish one explicit foreground Run action or read its receipt.
+    description: >-
+      Requires a signed Run token, its Daemon-only grant and an initial Room or Thread
+      input. TeamHub derives the destination. Each Run can publish one progress
+      update, one decision request and one final answer. Only the final answer
+      marks a reply as delivered. A status query names the
+      action and may require its exact request digest. No query sends content.
+    parameters:
+      - in: header
+        name: X-TeamHub-Run-Grant
+        required: true
+        description: Private capability obtained during the authenticated Daemon token exchange.
+        schema: { type: string, minLength: 1, maxLength: 2048 }
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-run-communication.yaml#/schemas/AgentRunCommunicationRequest"
+    responses:
+      "200":
+        description: Outcome of the requested action. Unknown never authorizes resending.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-run-communication.yaml#/schemas/AgentRunCommunicationResponse"
+      "400": { description: Invalid Run action }
+      "401": { description: Missing or expired credential }
+      "403": { description: Action or Run scope is forbidden }
+      "409": { description: A different action occupied this slot }
+      "503": { description: Outcome unavailable }
