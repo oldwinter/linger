@@ -42,10 +42,10 @@ func IsTeamHubMessageWriteCommand(command string) bool {
 			}
 			words := make([]string, 0, len(call.Args))
 			for _, arg := range call.Args {
-				word, _ := literalBashWord(arg)
+				word, _ := messageLiteralBashWord(arg)
 				words = append(words, word)
 			}
-			if len(words) > 1 && strings.HasPrefix(strings.TrimSpace(words[0]), "$") && strings.TrimSpace(words[1]) == "=" {
+			if isPowerShellAssignmentCall(call) {
 				powerShellWrapper = true
 			}
 			index := firstShellCommandWord(words)
@@ -88,7 +88,56 @@ func hasPowerShellAssignmentPrefix(command string) bool {
 		return false
 	}
 	eq := strings.IndexByte(trimmed, '=')
-	return eq > 1 && strings.TrimSpace(trimmed[1:eq]) != "" && strings.TrimSpace(trimmed[eq+1:]) != ""
+	if eq <= 1 || !psVarNamePattern.MatchString(strings.TrimSpace(trimmed[:eq])) {
+		return false
+	}
+	return strings.TrimSpace(trimmed[eq+1:]) != ""
+}
+
+func isPowerShellAssignmentCall(call *syntax.CallExpr) bool {
+	if call == nil || len(call.Args) < 3 || len(call.Args[0].Parts) != 1 {
+		return false
+	}
+	param, ok := call.Args[0].Parts[0].(*syntax.ParamExp)
+	if !ok || param.Param == nil || !psVarNamePattern.MatchString("$"+param.Param.Value) {
+		return false
+	}
+	eq, ok := literalBashWord(call.Args[1])
+	return ok && strings.TrimSpace(eq) == "="
+}
+
+func messageLiteralBashWord(word *syntax.Word) (string, bool) {
+	if word == nil {
+		return "", false
+	}
+	var b strings.Builder
+	for _, part := range word.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			writeUnescapedBashLit(&b, p.Value, false)
+		case *syntax.ParamExp, *syntax.CmdSubst, *syntax.ArithmExp:
+			b.WriteString("_linger_dynamic_")
+		case *syntax.SglQuoted:
+			if p.Dollar {
+				return b.String(), false
+			}
+			b.WriteString(p.Value)
+		case *syntax.DblQuoted:
+			for _, inner := range p.Parts {
+				switch q := inner.(type) {
+				case *syntax.Lit:
+					writeUnescapedBashLit(&b, q.Value, true)
+				case *syntax.ParamExp, *syntax.CmdSubst, *syntax.ArithmExp:
+					b.WriteString("_linger_dynamic_")
+				default:
+					return b.String(), false
+				}
+			}
+		default:
+			return b.String(), false
+		}
+	}
+	return b.String(), true
 }
 
 // IsTeamHubMessageWriteArgv reports whether argv directly invokes a native
@@ -127,6 +176,10 @@ func firstShellCommandWord(words []string) int {
 	for index < len(words) {
 		word := strings.TrimSpace(words[index])
 		if word == "" || word == "&" || word == "." || isShellEnvironmentAssignment(word) {
+			index++
+			continue
+		}
+		if psVarAssignTokenPattern.MatchString(word) {
 			index++
 			continue
 		}
