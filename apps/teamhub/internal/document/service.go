@@ -187,10 +187,11 @@ type Service struct {
 	nativeImportMu        sync.Mutex
 	nativeImportInFlight  map[string]struct{}
 	testHooks             struct {
-		beforePurgeGCLock      func(objectKey string)
-		beforePurgeGCDelete    func(objectKey string)
-		afterAssetPutIfAbsent  func(assetID string)
-		afterAgentAssetsStored func(documentID string) error
+		beforePurgeGCLock               func(objectKey string)
+		beforePurgeGCDelete             func(objectKey string)
+		afterAssetPutIfAbsent           func(assetID string)
+		afterAgentOrphanGuardRegistered func(documentID string)
+		afterAgentAssetsStored          func(documentID string) error
 	}
 }
 

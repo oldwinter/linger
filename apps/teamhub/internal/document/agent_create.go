@@ -153,37 +153,62 @@ func (s *Service) commitAgentDocumentCreation(
 	computed ImportedState,
 ) (res CreateAgentDocumentResult, retErr error) {
 	var writtenAssetObjects []purgeObjectCandidate
-	var preRegisteredKeys []string
+	var preRegistered []purgeObjectCandidate
 	committed := false
+	replayed := false
 	defer func() {
 		if committed {
 			return
 		}
+		if replayed {
+			if len(preRegistered) > 0 {
+				// Reclaim or drop our pre-registered guard rows AFTER tx.Commit
+				// released the pool connection (safe on MaxConns=1). Because
+				// DrainPurgedObjectGC runs reclaimOnePurgedObject under
+				// artifact-object|<key> with a full DB reference check, it
+				// safely drops guard rows for still-referenced active docs AND
+				// never silently deletes a PurgeTrash-upgraded real GC entry.
+				cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), documentPurgeOrphanCompensateTimeout)
+				defer cancel()
+				_ = s.DrainPurgedObjectGC(cleanCtx, purgeCandidateKeys(preRegistered))
+			}
+			return
+		}
+		candidates := mergePurgeObjectCandidates(preRegistered, writtenAssetObjects)
+		if len(candidates) == 0 {
+			return
+		}
 		if len(writtenAssetObjects) > 0 {
-			if compErr := s.enqueueAndDrainOrphanObjects(ctx, writtenAssetObjects); compErr != nil {
+			if compErr := s.enqueueAndDrainOrphanObjects(ctx, candidates); compErr != nil {
 				slog.Error(
 					"agent document creation failed to compensate orphan objects",
 					"document_id", documentID,
-					"object_count", len(writtenAssetObjects),
+					"object_count", len(candidates),
 					"error", compErr,
 				)
 				retErr = errors.Join(retErr, compErr)
 			}
-		} else if len(preRegisteredKeys) > 0 {
-			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), documentPurgeOrphanCompensateTimeout)
-			defer cancel()
-			_, _ = s.pool.Exec(cleanCtx, `DELETE FROM document_purge_object_gc WHERE object_key = ANY($1)`, preRegisteredKeys)
+			return
 		}
+		// Early failure before any bytes were written to disk: reconcile guard
+		// rows under artifact-object|<key> with full DB reference checks
+		// instead of blindly deleting rows PurgeTrash may have upgraded.
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), documentPurgeOrphanCompensateTimeout)
+		defer cancel()
+		_ = s.DrainPurgedObjectGC(cleanCtx, purgeCandidateKeys(candidates))
 	}()
-	// Pre-register delayed GC guard rows BEFORE BeginTx so:
+	// Pre-register delayed GC guard rows atomically BEFORE BeginTx so:
 	// 1. We never borrow a second pool connection while holding tx (safe even
 	//    when pool MaxConns == 1 or under pool saturation).
 	// 2. The Serializable transaction's snapshot is guaranteed to observe the
 	//    pre-registered rows and delete them atomically on commit.
 	var err error
-	preRegisteredKeys, err = s.preRegisterAgentAssetOrphanGuards(ctx, assets)
+	preRegistered, err = s.preRegisterAgentAssetOrphanGuards(ctx, assets)
 	if err != nil {
 		return CreateAgentDocumentResult{}, err
+	}
+	if s.testHooks.afterAgentOrphanGuardRegistered != nil {
+		s.testHooks.afterAgentOrphanGuardRegistered(documentID)
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
@@ -197,12 +222,11 @@ func (s *Service) commitAgentDocumentCreation(
 	if replay, err := agentCreationReplay(ctx, tx, preflight.AgentActorID, input.SourceInvocationID,
 		requestHash); err != nil || replay != nil {
 		if replay != nil {
-			if len(preRegisteredKeys) > 0 {
-				if _, delErr := tx.Exec(ctx, `DELETE FROM document_purge_object_gc WHERE object_key = ANY($1)`, preRegisteredKeys); delErr != nil {
-					return CreateAgentDocumentResult{}, delErr
-				}
+			if commitErr := tx.Commit(ctx); commitErr != nil {
+				return CreateAgentDocumentResult{}, commitErr
 			}
-			return *replay, tx.Commit(ctx)
+			replayed = true
+			return *replay, nil
 		}
 		return CreateAgentDocumentResult{}, err
 	}
@@ -248,12 +272,7 @@ func (s *Service) commitAgentDocumentCreation(
 	if err != nil {
 		return CreateAgentDocumentResult{}, err
 	}
-	if len(writtenAssetObjects) > 0 || len(preRegisteredKeys) > 0 {
-		guardKeys := make([]string, 0, len(writtenAssetObjects)+len(preRegisteredKeys))
-		for _, obj := range writtenAssetObjects {
-			guardKeys = append(guardKeys, obj.Key)
-		}
-		guardKeys = append(guardKeys, preRegisteredKeys...)
+	if guardKeys := purgeCandidateKeys(mergePurgeObjectCandidates(preRegistered, writtenAssetObjects)); len(guardKeys) > 0 {
 		if _, err := tx.Exec(ctx, `DELETE FROM document_purge_object_gc WHERE object_key = ANY($1)`, guardKeys); err != nil {
 			return CreateAgentDocumentResult{}, err
 		}

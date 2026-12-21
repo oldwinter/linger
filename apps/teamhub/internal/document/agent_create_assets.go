@@ -52,37 +52,126 @@ func (s *Service) planAgentDocumentAssets(commandID, documentID, markdown string
 	return request, assets, nil
 }
 
-// preRegisterAgentAssetOrphanGuards writes delayed GC guard rows BEFORE the
-// committing creation transaction starts, returning ONLY the keys newly inserted
-// by this call. Because this commits before BeginTx(Serializable), the creation
-// transaction's snapshot is guaranteed to see the inserted rows and delete them
-// atomically alongside document_assets under artifact-object|<key>.
-func (s *Service) preRegisterAgentAssetOrphanGuards(ctx context.Context, assets []agentDocumentAsset) ([]string, error) {
+// preRegisterAgentAssetOrphanGuards atomically inserts delayed GC guard rows
+// for all embedded assets in one SQL statement BEFORE BeginTx(Serializable),
+// returning ONLY the candidates newly inserted by this call. Because all keys
+// register in a single statement, partial multi-asset pre-registration cannot
+// strand uncompensated rows, and the subsequent Serializable snapshot is
+// guaranteed to observe the inserted rows.
+func (s *Service) preRegisterAgentAssetOrphanGuards(ctx context.Context, assets []agentDocumentAsset) ([]purgeObjectCandidate, error) {
 	if len(assets) == 0 || s.pool == nil {
 		return nil, nil
 	}
-	keys := make([]string, 0, len(assets))
+	if s.objects == nil {
+		return nil, ErrObjectStoreUnavailable
+	}
+	dedup := make(map[string]int64, len(assets))
 	for _, asset := range assets {
 		objectKey := assetObjectID(asset.Plan.IdempotencyKey)
 		if objectKey == "" {
 			continue
 		}
-		var insertedKey string
-		err := s.pool.QueryRow(ctx, `
-			INSERT INTO document_purge_object_gc (object_key, expected_size_bytes, enqueued_at, next_attempt_at)
-			VALUES ($1, $2, clock_timestamp(), clock_timestamp() + interval '1 minute')
-			ON CONFLICT (object_key) DO NOTHING
-			RETURNING object_key
-		`, objectKey, int64(len(asset.Contents))).Scan(&insertedKey)
-		if errors.Is(err, pgx.ErrNoRows) {
+		size := int64(len(asset.Contents))
+		if existing, ok := dedup[objectKey]; !ok || size > existing {
+			dedup[objectKey] = size
+		}
+	}
+	if len(dedup) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(dedup))
+	for key := range dedup {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	sizes := make([]int64, len(keys))
+	for i, key := range keys {
+		sizes[i] = dedup[key]
+	}
+	rows, err := s.pool.Query(ctx, `
+		INSERT INTO document_purge_object_gc (object_key, expected_size_bytes, enqueued_at, next_attempt_at)
+		SELECT t.object_key, t.expected_size_bytes, clock_timestamp(), clock_timestamp() + interval '1 minute'
+		FROM unnest($1::text[], $2::bigint[]) AS t(object_key, expected_size_bytes)
+		ON CONFLICT (object_key) DO NOTHING
+		RETURNING object_key, expected_size_bytes
+	`, keys, sizes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	inserted := make([]purgeObjectCandidate, 0, len(keys))
+	for rows.Next() {
+		var c purgeObjectCandidate
+		if scanErr := rows.Scan(&c.Key, &c.Size); scanErr != nil {
+			return nil, scanErr
+		}
+		inserted = append(inserted, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.SortFunc(inserted, func(a, b purgeObjectCandidate) int {
+		if a.Key < b.Key {
+			return -1
+		}
+		if a.Key > b.Key {
+			return 1
+		}
+		return 0
+	})
+	return inserted, nil
+}
+
+// mergePurgeObjectCandidates returns the sorted, deduplicated union of two
+// candidate lists, keeping the larger expected size on duplicate keys.
+func mergePurgeObjectCandidates(a, b []purgeObjectCandidate) []purgeObjectCandidate {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	merged := make(map[string]int64, len(a)+len(b))
+	for _, c := range a {
+		if c.Key == "" {
 			continue
 		}
-		if err != nil {
-			return nil, err
+		if prev, ok := merged[c.Key]; !ok || c.Size > prev {
+			merged[c.Key] = c.Size
 		}
-		keys = append(keys, insertedKey)
 	}
-	return keys, nil
+	for _, c := range b {
+		if c.Key == "" {
+			continue
+		}
+		if prev, ok := merged[c.Key]; !ok || c.Size > prev {
+			merged[c.Key] = c.Size
+		}
+	}
+	out := make([]purgeObjectCandidate, 0, len(merged))
+	for k, sz := range merged {
+		out = append(out, purgeObjectCandidate{Key: k, Size: sz})
+	}
+	slices.SortFunc(out, func(x, y purgeObjectCandidate) int {
+		if x.Key < y.Key {
+			return -1
+		}
+		if x.Key > y.Key {
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+
+func purgeCandidateKeys(candidates []purgeObjectCandidate) []string {
+	if len(candidates) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		if c.Key != "" {
+			keys = append(keys, c.Key)
+		}
+	}
+	return keys
 }
 
 // storeAgentDocumentAssetsTx acquires canonical artifact-object advisory locks

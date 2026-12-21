@@ -46,6 +46,25 @@ func (f *failingDeleteObjectStore) Delete(ctx context.Context, key string) error
 	return f.ObjectStore.Delete(ctx, key)
 }
 
+type failPutKeyObjectStore struct {
+	artifactstore.ObjectStore
+	failKey string
+	putErr  error
+}
+
+func (f *failPutKeyObjectStore) PutIfAbsent(
+	ctx context.Context,
+	key string,
+	contents io.Reader,
+	expectedSize int64,
+	expectedSHA256 [sha256.Size]byte,
+) (artifactstore.Object, bool, error) {
+	if key == f.failKey {
+		return artifactstore.Object{}, false, f.putErr
+	}
+	return f.ObjectStore.PutIfAbsent(ctx, key, contents, expectedSize, expectedSHA256)
+}
+
 // waitForAdvisoryLockWaiter polls pg_locks until another PostgreSQL backend is
 // actively blocked (NOT granted) waiting for pg_advisory_xact_lock(hashtextextended(lockKey, 0)).
 func waitForAdvisoryLockWaiter(ctx context.Context, pool *pgxpool.Pool, lockKey string, timeout time.Duration) error {
@@ -1888,6 +1907,211 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 		}
 		if remainingGuardCount != 0 {
 			t.Fatalf("rolled-back agent_create left %d residual guard row(s) in document_purge_object_gc", remainingGuardCount)
+		}
+	})
+
+	// 23. [Round 5 P1] Slow agent_create pre-registers guard row, PurgeTrash upgrades it
+	// to a real GC task (with transient disk delete failure), and slow replay hits
+	// idempotency replay: MUST NOT delete the upgraded GC row, and object MUST be
+	// reclaimed cleanly once disk delete recovers.
+	t.Run("Round 5 P1 slow agent_create replay preserves PurgeTrash-upgraded GC row until object is reclaimed", func(t *testing.T) {
+		roomSlow := "room_ag_slow_replay_" + suffix
+		mustExec(`INSERT INTO rooms(id,tenant_id,name,created_by_actor_id) VALUES($1,$2,'SlowReplayRoom',$3)`, roomSlow, tenantID, actorAlice)
+		mustExec(`INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id) VALUES
+			($1,$2,$3,'owner',$3),($1,$2,$4,'member',$3)`, roomSlow, tenantID, actorAlice, actorAgent)
+		credSlow := "cred_ag_slow_" + suffix
+		credSlowHash := sha256.Sum256([]byte("cred-slow-" + suffix))
+		mustExec(`INSERT INTO agent_access_credentials(id,token_hash,tenant_id,agent_actor_id,agent_management_id,label,expires_at)
+			VALUES($1,$2,$3,$4,$5,'slow-replay-test',clock_timestamp()+interval '1 hour')`,
+			credSlow, credSlowHash[:], tenantID, actorAgent, agentMgmt)
+
+		mdSlow := "![slow](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4DwAAAQEBAQUY2E4AAAAASUVORK5CYII=)\n"
+		invSlow := "inv_slow_replay_" + suffix
+		cmdSlow := stableCreateID("document_agent_creation_", actorAgent, invSlow)
+		docSlow := stableCreateID("document_", actorAgent, invSlow)
+		preparedSlow, err := PrepareImport([]byte(mdSlow))
+		if err != nil {
+			t.Fatalf("PrepareImport slow: %v", err)
+		}
+		_, plannedSlow, err := svc.planAgentDocumentAssets(cmdSlow, docSlow, mdSlow, preparedSlow)
+		if err != nil || len(plannedSlow) != 1 {
+			t.Fatalf("planAgentDocumentAssets slow=(%d, %v)", len(plannedSlow), err)
+		}
+		keySlow := assetObjectID(plannedSlow[0].Plan.IdempotencyKey)
+
+		failStore := &failingDeleteObjectStore{ObjectStore: objStore}
+		svcFast := NewWithRuntime(pool, stubAgentImportRuntime{assetID: plannedSlow[0].Plan.IdempotencyKey}, failStore)
+		principalSlow := &agentcredential.Principal{
+			TenantID:     tenantID,
+			AgentActorID: actorAgent,
+			AgentID:      agentMgmt,
+			CredentialID: credSlow,
+		}
+		inputSlow := CreateAgentDocumentInput{
+			Principal:          principalSlow,
+			SourceInvocationID: invSlow,
+			TargetKind:         "room",
+			TargetID:           roomSlow,
+			Title:              "Slow Replay Target",
+			Markdown:           mdSlow,
+		}
+
+		// Step 1: Fast request commits the document and writes keySlow to disk.
+		createdFast, err := svcFast.CreateAgentDocument(ctx, inputSlow)
+		if err != nil || createdFast.Replayed || createdFast.DocumentID != docSlow {
+			t.Fatalf("fast CreateAgentDocument=(%+v, %v)", createdFast, err)
+		}
+		// Step 2: Owner moves docSlow to Trash (not yet purged).
+		if err := svcFast.Trash(ctx, TrashDocumentInput{AccountID: accAlice, DocumentID: docSlow}); err != nil {
+			t.Fatalf("Trash docSlow: %v", err)
+		}
+
+		// Step 3: Simulate a slow duplicate request that already passed preflight,
+		// pre-registers its guard row for keySlow, and then BEFORE its BeginTx
+		// runs, PurgeTrash upgrades that same keySlow row into a real GC task
+		// while disk delete temporarily fails!
+		reqHash, err := validateAgentDocumentCreateInput(inputSlow)
+		if err != nil {
+			t.Fatalf("validateAgentDocumentCreateInput: %v", err)
+		}
+		strippedInput := inputSlow
+		strippedInput.Markdown = stripLeadingTitle(strippedInput.Markdown)
+		reqSlow, assetsSlow, err := svcFast.planAgentDocumentAssets(cmdSlow, docSlow, strippedInput.Markdown, preparedSlow)
+		if err != nil {
+			t.Fatalf("planAgentDocumentAssets slow 2: %v", err)
+		}
+		computedSlow, err := stubAgentImportRuntime{assetID: plannedSlow[0].Plan.IdempotencyKey}.Import(ctx, reqSlow)
+		if err != nil {
+			t.Fatalf("Import slow: %v", err)
+		}
+		authoritySlow := agentDocumentCreationAuthority{
+			TenantID:     tenantID,
+			AgentActorID: actorAgent,
+			ManagementID: agentMgmt,
+			ContextKind:  "room",
+			ContextID:    roomSlow,
+		}
+
+		svcSlow := NewWithRuntime(pool, stubAgentImportRuntime{assetID: plannedSlow[0].Plan.IdempotencyKey}, failStore)
+		var purgeTriggered bool
+		svcSlow.testHooks.afterAgentOrphanGuardRegistered = func(docID string) {
+			if docID != docSlow {
+				return
+			}
+			failStore.failDelete.Store(true)
+			purgeRes, purgeErr := svcFast.PurgeTrash(ctx, PurgeTrashInput{
+				AccountID:   accAlice,
+				TenantID:    tenantID,
+				DocumentIDs: []string{docSlow},
+			})
+			if purgeErr != nil || purgeRes.PurgedDocuments != 1 {
+				t.Errorf("PurgeTrash during slow replay window=(%+v, %v)", purgeRes, purgeErr)
+				return
+			}
+			purgeTriggered = true
+		}
+
+		replayRes, err := svcSlow.commitAgentDocumentCreation(
+			ctx, strippedInput, reqHash, authoritySlow, cmdSlow, docSlow, assetsSlow, computedSlow,
+		)
+		if err != nil || !replayRes.Replayed || replayRes.DocumentID != docSlow {
+			t.Fatalf("slow commitAgentDocumentCreation replay=(%+v, %v)", replayRes, err)
+		}
+		if !purgeTriggered {
+			t.Fatalf("expected PurgeTrash hook to run after pre-registration")
+		}
+		// Disk delete was still failing -> real GC row MUST still be persisted (never blindly deleted by replay!).
+		var gcRowsRemaining int
+		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM document_purge_object_gc WHERE object_key=$1`, keySlow).Scan(&gcRowsRemaining); err != nil {
+			t.Fatalf("query gc rows after slow replay: %v", err)
+		}
+		if gcRowsRemaining != 1 {
+			t.Fatalf("slow replay deleted PurgeTrash-upgraded GC row! remaining=%d want 1", gcRowsRemaining)
+		}
+		if _, headErr := objStore.Head(ctx, keySlow); headErr != nil {
+			t.Fatalf("expected object still on disk while failDelete=true: %v", headErr)
+		}
+
+		// Step 4: Disk delete recovers -> GC drains cleanly, deleting object from disk and clearing queue row.
+		failStore.failDelete.Store(false)
+		freed := svcFast.DrainPurgedObjectGC(ctx, []string{keySlow})
+		if freed <= 0 {
+			t.Fatalf("DrainPurgedObjectGC after recovery freed=%d want >0", freed)
+		}
+		if _, headErr := objStore.Head(ctx, keySlow); !errors.Is(headErr, os.ErrNotExist) {
+			t.Fatalf("purged object leaked after recovery: %v", headErr)
+		}
+		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM document_purge_object_gc WHERE object_key=$1`, keySlow).Scan(&gcRowsRemaining); err != nil || gcRowsRemaining != 0 {
+			t.Fatalf("expected 0 gc rows after recovery drain: count=%d err=%v", gcRowsRemaining, err)
+		}
+	})
+
+	// 24. [Round 5 P2] Multi-asset agent_create failing on asset 2 cleans up BOTH
+	// asset 1's written disk file AND all pre-registered GC guard rows (zero residue).
+	t.Run("Round 5 P2 multi-asset agent_create partial write failure cleans up all disk files and GC guard rows", func(t *testing.T) {
+		roomMulti := "room_ag_multi_" + suffix
+		mustExec(`INSERT INTO rooms(id,tenant_id,name,created_by_actor_id) VALUES($1,$2,'MultiAssetRoom',$3)`, roomMulti, tenantID, actorAlice)
+		mustExec(`INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id) VALUES
+			($1,$2,$3,'owner',$3),($1,$2,$4,'member',$3)`, roomMulti, tenantID, actorAlice, actorAgent)
+		credMulti := "cred_ag_multi_" + suffix
+		credMultiHash := sha256.Sum256([]byte("cred-multi-" + suffix))
+		mustExec(`INSERT INTO agent_access_credentials(id,token_hash,tenant_id,agent_actor_id,agent_management_id,label,expires_at)
+			VALUES($1,$2,$3,$4,$5,'multi-asset-test',clock_timestamp()+interval '1 hour')`,
+			credMulti, credMultiHash[:], tenantID, actorAgent, agentMgmt)
+
+		// Two distinct valid 1x1 PNGs so PrepareImport produces 2 distinct asset keys.
+		png1 := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4DwAAAQEBAQUY2E4AAAAASUVORK5CYII="
+		png2 := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+		mdMulti := fmt.Sprintf("![one](data:image/png;base64,%s)\n\n![two](data:image/png;base64,%s)\n", png1, png2)
+		invMulti := "inv_multi_fail_" + suffix
+		cmdMulti := stableCreateID("document_agent_creation_", actorAgent, invMulti)
+		docMulti := stableCreateID("document_", actorAgent, invMulti)
+		preparedMulti, err := PrepareImport([]byte(mdMulti))
+		if err != nil {
+			t.Fatalf("PrepareImport multi: %v", err)
+		}
+		_, plannedMulti, err := svc.planAgentDocumentAssets(cmdMulti, docMulti, mdMulti, preparedMulti)
+		if err != nil || len(plannedMulti) != 2 {
+			t.Fatalf("planAgentDocumentAssets multi=(%d, %v) want 2", len(plannedMulti), err)
+		}
+		keysMulti := []string{
+			assetObjectID(plannedMulti[0].Plan.IdempotencyKey),
+			assetObjectID(plannedMulti[1].Plan.IdempotencyKey),
+		}
+		slices.Sort(keysMulti)
+		firstKey, secondKey := keysMulti[0], keysMulti[1]
+
+		putFailErr := errors.New("injected put failure on second asset")
+		partialObjStore := &failPutKeyObjectStore{
+			ObjectStore: objStore,
+			failKey:     secondKey,
+			putErr:      putFailErr,
+		}
+		svcMulti := NewWithRuntime(pool, stubAgentImportRuntime{}, partialObjStore)
+		_, err = svcMulti.CreateAgentDocument(ctx, CreateAgentDocumentInput{
+			Principal:          &agentcredential.Principal{TenantID: tenantID, AgentActorID: actorAgent, AgentID: agentMgmt, CredentialID: credMulti},
+			SourceInvocationID: invMulti,
+			TargetKind:         "room",
+			TargetID:           roomMulti,
+			Title:              "Multi Asset Partial Failure",
+			Markdown:           mdMulti,
+		})
+		if !errors.Is(err, putFailErr) {
+			t.Fatalf("multi-asset CreateAgentDocument err=%v want %v", err, putFailErr)
+		}
+		// Asset 1 was written before asset 2 failed -> BOTH disk files must be absent!
+		for _, k := range []string{firstKey, secondKey} {
+			if _, headErr := objStore.Head(ctx, k); !errors.Is(headErr, os.ErrNotExist) {
+				t.Fatalf("multi-asset failure left orphan object %s on disk: %v", k, headErr)
+			}
+		}
+		// BOTH pre-registered GC guard rows must be cleaned up (zero residue blocking 01033 Down)!
+		var residualRows int
+		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM document_purge_object_gc WHERE object_key = ANY($1)`, keysMulti).Scan(&residualRows); err != nil {
+			t.Fatalf("check multi-asset GC residue: %v", err)
+		}
+		if residualRows != 0 {
+			t.Fatalf("multi-asset partial failure left %d residual guard row(s) in document_purge_object_gc", residualRows)
 		}
 	})
 }
