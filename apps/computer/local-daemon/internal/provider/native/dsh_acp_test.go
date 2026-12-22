@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -466,7 +467,7 @@ func TestDSHACPHelperProcess(t *testing.T) {
 				},
 			})
 			switch mode {
-			case "bridge_ready_ok", "bridge_ready_ok_then_session_new_fail", "bridge_ready_ok_empty_session_id", "bridge_ready_ok_null_session":
+			case "bridge_ready_ok", "bridge_ready_ok_then_session_new_fail", "bridge_ready_ok_empty_session_id", "bridge_ready_ok_null_session", "bridge_ready_ok_whitespace_session_id", "bridge_ready_ok_resume_whitespace_session_id":
 				// Ensure parent stripped LINGER_DSH_BRIDGE_NONCE from child env.
 				if os.Getenv(localworkspace.DSHBridgeNonceEnvKey) != "" {
 					os.Exit(9)
@@ -558,6 +559,12 @@ func TestDSHACPHelperProcess(t *testing.T) {
 					"id":      req.ID,
 					"error":   map[string]any{"code": -32601, "message": "Method not found"},
 				})
+			case "bridge_ready_ok_resume_whitespace_session_id":
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"sessionId": "   \t  "},
+				})
 			}
 		case "session/load":
 			_ = enc.Encode(map[string]any{
@@ -587,6 +594,14 @@ func TestDSHACPHelperProcess(t *testing.T) {
 					"jsonrpc": "2.0",
 					"id":      req.ID,
 					"result":  nil,
+				})
+				continue
+			}
+			if mode == "bridge_ready_ok_whitespace_session_id" {
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"sessionId": "   \t  "},
 				})
 				continue
 			}
@@ -1905,6 +1920,176 @@ func TestDSHRound4ExitUnconfirmedDefersProfileLeaseReleaseUntilTreeGone(t *testi
 	case <-leaseReleased:
 	case <-time.After(3 * time.Second):
 		t.Fatal("expected asynchronous exit reaper to release DSHProfileLeaseRelease after process tree exited")
+	}
+}
+
+func TestDSHRound5WhitespaceSessionIDRejectedAndRevokesReadiness(t *testing.T) {
+	wrapper := makeDSHTestWrapper(t)
+	localworkspace.ResetDSHBridgeVerificationForTest()
+	t.Cleanup(localworkspace.ResetDSHBridgeVerificationForTest)
+
+	seedReady := func() {
+		localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
+			BinaryPath:           wrapper,
+			DSHVersion:           "0.3.0-rc.4",
+			BridgeVersion:        localworkspace.DSHBridgeVersion,
+			ProtocolVersion:      localworkspace.DSHBridgeProtocolVersion,
+			ReadOnlySweep:        true,
+			PreExecuteRegistered: true,
+			ToolsGuardRegistered: true,
+			Verified:             true,
+		})
+	}
+
+	// 1. Probe path: valid bridge_ready + whitespace sessionId MUST fail and revoke readiness.
+	seedReady()
+	invProbe := NewInvocation(wrapper, nil).WithEnvironment(map[string]string{
+		"HOME":                 t.TempDir(),
+		"LINGER_DSH_FAKE_MODE": "bridge_ready_ok_whitespace_session_id",
+	})
+	if _, err := ProbeDSHACPWithVersion(context.Background(), invProbe, t.TempDir(), "0.3.0-rc.4"); err == nil {
+		t.Fatal("ProbeDSHACPWithVersion MUST fail on whitespace-only sessionId")
+	}
+	if ok, _ := localworkspace.DSHBridgeReadOnlyVerifiedForVersion(wrapper, "0.3.0-rc.4"); ok {
+		t.Fatal("ProbeDSHACPWithVersion whitespace sessionId MUST revoke (wrapper, 0.3.0-rc.4) readiness")
+	}
+
+	// 2. Live turn session/new AND session/resume paths: valid bridge_ready +
+	// whitespace sessionId MUST fail, revoke readiness, and NEVER send session/prompt.
+	for _, tc := range []struct {
+		name     string
+		mode     string
+		resumeID string
+	}{
+		{name: "live_session_new_whitespace", mode: "bridge_ready_ok_whitespace_session_id"},
+		{name: "live_session_resume_whitespace", mode: "bridge_ready_ok_resume_whitespace_session_id", resumeID: "sess-prev"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seedReady()
+			tmpDir := t.TempDir()
+			recordPath := filepath.Join(tmpDir, "rec.json")
+			nonce := "test-round5-nonce-" + tc.name
+			patchBytes, err := localworkspace.BuildDSHOverlayPatch(localworkspace.DSHOverlayPatchOptions{
+				BridgeModuleRef: "./" + localworkspace.DSHBridgeFileName,
+				BridgeNonce:     nonce,
+				ReadOnlySweep:   true,
+			})
+			if err != nil {
+				t.Fatalf("BuildDSHOverlayPatch: %v", err)
+			}
+			patchPath := filepath.Join(tmpDir, "overlay.patch.json")
+			if err := os.WriteFile(patchPath, patchBytes, 0o600); err != nil {
+				t.Fatalf("write overlay patch: %v", err)
+			}
+			rt, err := newBYORACPRuntime("dsh", Profile{
+				Program:        wrapper,
+				RuntimeVersion: "0.3.0-rc.4",
+				DSHBridgeNonce: nonce,
+				Env: map[string]string{
+					"HOME":                                 t.TempDir(),
+					"LINGER_DSH_FAKE_MODE":                 tc.mode,
+					"LINGER_DSH_FAKE_RECORD":               recordPath,
+					permission.EnvPolicyMode:               string(permission.PolicyModeReadOnlySweep),
+					localworkspace.DSHOverlayPatchEnvKey:   patchPath,
+					localworkspace.DSHBridgeModuleEnvKey:   filepath.Join(tmpDir, localworkspace.DSHBridgeFileName),
+					localworkspace.DSHBridgeReadOnlyEnvKey: "1",
+				},
+			})
+			if err != nil {
+				t.Fatalf("newBYORACPRuntime: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			run, err := rt.Start(ctx, "inspect repo", RunSpec{
+				Dir:      t.TempDir(),
+				ResumeID: tc.resumeID,
+			})
+			if err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			for range run.Events {
+			}
+			outcome := <-run.Outcome
+			if outcome.Status == "completed" {
+				t.Fatalf("%s MUST fail on whitespace sessionId, got %+v", tc.name, outcome)
+			}
+			var rec dshFakeRPCRecord
+			if raw, rErr := os.ReadFile(recordPath); rErr == nil {
+				_ = json.Unmarshal(raw, &rec)
+			}
+			if slices.Contains(rec.Methods, "session/prompt") {
+				t.Fatalf("%s MUST NOT send session/prompt after blank sessionId! methods=%v", tc.name, rec.Methods)
+			}
+			if ok, _ := localworkspace.DSHBridgeReadOnlyVerifiedForVersion(wrapper, "0.3.0-rc.4"); ok {
+				t.Fatalf("%s MUST immediately revoke (wrapper, 0.3.0-rc.4) readiness", tc.name)
+			}
+		})
+	}
+}
+
+func TestDSHRound5AsyncReaperBackoffAvoidsBusySpinAndHoldsLease(t *testing.T) {
+	var checks atomic.Int32
+	allowExit := make(chan struct{})
+	checkFn := func(_ *exec.Cmd, _ time.Duration) bool {
+		checks.Add(1)
+		select {
+		case <-allowExit:
+			return true
+		default:
+			// Simulate process.WaitEmpty returning false immediately (0ms) on OS query error.
+			return false
+		}
+	}
+	prevCheck := byorTreeCheck.Swap(&checkFn)
+	t.Cleanup(func() { byorTreeCheck.Store(prevCheck) })
+
+	exited := make(chan struct{})
+	close(exited)
+	leaseReleased := make(chan struct{}, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		reapUnconfirmedDSHProcessTree(
+			&byorACPProcess{exited: exited},
+			15*time.Millisecond,
+			60*time.Millisecond,
+			func() error {
+				select {
+				case leaseReleased <- struct{}{}:
+				default:
+				}
+				return nil
+			},
+		)
+	}()
+
+	// During ~180ms of sustained immediate-false query errors:
+	// 1. Lease MUST remain held (never released on query error).
+	// 2. Check count MUST stay strictly bounded by exponential backoff (15ms -> 30ms -> 60ms -> 60ms),
+	//    proving zero busy-spin!
+	select {
+	case <-leaseReleased:
+		close(allowExit)
+		t.Fatal("async reaper MUST NOT release profile lease while tree check returns false")
+	case <-time.After(180 * time.Millisecond):
+	}
+	observedChecks := checks.Load()
+	if observedChecks < 2 || observedChecks > 10 {
+		close(allowExit)
+		t.Fatalf("expected bounded backoff check count in [2,10] over 180ms, got %d (possible busy-spin)", observedChecks)
+	}
+
+	// Once tree exit is genuinely confirmed, reaper releases the lease and exits cleanly.
+	close(allowExit)
+	select {
+	case <-leaseReleased:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected async reaper to release profile lease once tree exit confirmed")
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected async reaper goroutine to exit cleanly after releasing lease")
 	}
 }
 

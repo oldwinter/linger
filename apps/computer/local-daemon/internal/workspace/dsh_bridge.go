@@ -170,41 +170,60 @@ func LookupDSHBridgeVerification(binaryPath string) (DSHBridgeVerification, bool
 }
 
 // LookupDSHBridgeVerificationForVersion returns the live bridge verification
-// record strictly matching (binaryPath, runtimeVersion) when both are provided,
-// never matching an older or unversioned entry against a known runtimeVersion.
+// record strictly scoped to (binaryPath, runtimeVersion). Empty or whitespace
+// binaryPath ALWAYS returns false and NEVER falls back to the global latest
+// verification record (use LookupDSHBridgeVerification("") solely for
+// read-only summary/display views).
 func LookupDSHBridgeVerificationForVersion(binaryPath, runtimeVersion string) (DSHBridgeVerification, bool) {
 	key := normalizeDSHBridgeBinaryKey(binaryPath)
+	if key == "" {
+		return DSHBridgeVerification{}, false
+	}
 	ver := strings.TrimSpace(runtimeVersion)
 	dshBridgeVerifyMu.RLock()
 	defer dshBridgeVerifyMu.RUnlock()
-	if key != "" && ver != "" {
+	if ver != "" {
 		v, ok := dshBridgeVerifyByKey[dshBridgeVerifyKey{binaryPath: key, dshVersion: ver}]
 		return v, ok
 	}
-	if key != "" {
-		v, ok := dshBridgeVerifyByPath[key]
-		return v, ok
-	}
-	if dshBridgeVerifyLatest == nil {
-		return DSHBridgeVerification{}, false
-	}
-	return *dshBridgeVerifyLatest, true
+	v, ok := dshBridgeVerifyByPath[key]
+	return v, ok
 }
 
 // DSHBridgeReadOnlyVerified reports whether @lingerx/dsh-bridge is packaged AND
 // has passed live subprocess handshake verification proving protocol version,
 // read-only policy activation, and tools/pre-execute interceptor registration.
-// Embedded JS presence alone NEVER counts as verified.
+// Embedded JS presence alone NEVER counts as verified. Passing an empty
+// binaryPath is restricted to read-only summary/display checks; preflight gates
+// must use DSHBridgeReadOnlyVerifiedForVersion with a concrete executable path.
 func DSHBridgeReadOnlyVerified(binaryPath string) (bool, string) {
-	return DSHBridgeReadOnlyVerifiedForVersion(binaryPath, "")
+	if !DSHBridgeAvailable() {
+		return false, "embedded @lingerx/dsh-bridge module is unavailable"
+	}
+	v, ok := LookupDSHBridgeVerification(binaryPath)
+	if !ok {
+		return false, "DeepSeek Harness read-only bridge handshake has not been verified for this runtime"
+	}
+	if !v.IsReadOnlyReady() {
+		reason := strings.TrimSpace(v.FailureReason)
+		if reason == "" {
+			reason = "DeepSeek Harness read-only bridge failed live tools/pre-execute registration or protocol version check"
+		}
+		return false, reason
+	}
+	return true, ""
 }
 
 // DSHBridgeReadOnlyVerifiedForVersion reports whether @lingerx/dsh-bridge is
-// packaged AND has passed full live subprocess handshake verification for the
-// exact (binaryPath, runtimeVersion) pair when runtimeVersion is provided.
+// packaged AND has passed full live subprocess handshake verification strictly
+// for the target (binaryPath, runtimeVersion). Empty or whitespace binaryPath
+// ALWAYS fails closed and never borrows a global latest verification record.
 func DSHBridgeReadOnlyVerifiedForVersion(binaryPath, runtimeVersion string) (bool, string) {
 	if !DSHBridgeAvailable() {
 		return false, "embedded @lingerx/dsh-bridge module is unavailable"
+	}
+	if strings.TrimSpace(binaryPath) == "" {
+		return false, "DeepSeek Harness executable path is required to verify read-only bridge readiness"
 	}
 	v, ok := LookupDSHBridgeVerificationForVersion(binaryPath, runtimeVersion)
 	if !ok {

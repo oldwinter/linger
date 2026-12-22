@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -427,7 +428,7 @@ func TestByorLiveReplyDSHHelperProcess(t *testing.T) {
 				"id":      req.ID,
 				"result":  map[string]any{"protocolVersion": 1},
 			})
-			if mode == "with_handshake" {
+			if mode == "with_handshake" || mode == "whitespace_session_id" {
 				_ = enc.Encode(map[string]any{
 					"jsonrpc": "2.0",
 					"method":  localworkspace.DSHBridgeReadyMethod,
@@ -443,10 +444,14 @@ func TestByorLiveReplyDSHHelperProcess(t *testing.T) {
 				})
 			}
 		case "session/new":
+			sid := "live-probe-sess"
+			if mode == "whitespace_session_id" {
+				sid = "   \t  "
+			}
 			_ = enc.Encode(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
-				"result":  map[string]any{"sessionId": "live-probe-sess"},
+				"result":  map[string]any{"sessionId": sid},
 			})
 		case "session/prompt":
 			_ = enc.Encode(map[string]any{
@@ -668,5 +673,313 @@ func TestDSHRound4TargetScopedReadinessLivePrepRevokeAndUnconfirmedLeaseHandoff(
 	reclaimed, inUse, rcErr = localworkspace.ReclaimUnusedDSHGeneration(stateDir, genID)
 	if rcErr != nil || !reclaimed || inUse {
 		t.Fatalf("expected G1 reclaimed once reaper released lease (reclaimed=%v inUse=%v err=%v)", reclaimed, inUse, rcErr)
+	}
+}
+
+func TestDSHRound5ByorLiveReplyWhitespaceSessionIDRevokesAndSkipsPrompt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX wrapper script")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapper := filepath.Join(t.TempDir(), "fake-dsh-live-ws")
+	script := "#!/bin/sh\nexec \"" + exe + "\" -test.run=^TestByorLiveReplyDSHHelperProcess$ -- \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	localworkspace.ResetDSHBridgeVerificationForTest()
+	t.Cleanup(localworkspace.ResetDSHBridgeVerificationForTest)
+
+	localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
+		BinaryPath:           wrapper,
+		DSHVersion:           "0.3.0-rc.4",
+		BridgeVersion:        localworkspace.DSHBridgeVersion,
+		ProtocolVersion:      localworkspace.DSHBridgeProtocolVersion,
+		ReadOnlySweep:        true,
+		PreExecuteRegistered: true,
+		ToolsGuardRegistered: true,
+		Verified:             true,
+	})
+
+	recPath := filepath.Join(t.TempDir(), "rec-whitespace-sid.json")
+	_, err = byorLiveReplyWithVersion(context.Background(), "dsh", wrapper, "0.3.0-rc.4", map[string]string{
+		"HOME":                         t.TempDir(),
+		"LINGER_DSH_LIVE_PROBE_MODE":   "whitespace_session_id",
+		"LINGER_DSH_LIVE_PROBE_RECORD": recPath,
+	}, t.TempDir(), 10*time.Second)
+	if err == nil {
+		t.Fatal("byorLiveReplyWithVersion MUST fail when session/new returns whitespace-only sessionId")
+	}
+	rawMethods, rErr := os.ReadFile(recPath)
+	if rErr != nil {
+		t.Fatalf("read recorded methods: %v", rErr)
+	}
+	if strings.Contains(string(rawMethods), "session/prompt") {
+		t.Fatalf("byorLiveReplyWithVersion MUST NOT send session/prompt after whitespace sessionId! methods=%s", string(rawMethods))
+	}
+	if ok, _ := localworkspace.DSHBridgeReadOnlyVerifiedForVersion(wrapper, "0.3.0-rc.4"); ok {
+		t.Fatal("byorLiveReplyWithVersion whitespace sessionId MUST revoke (wrapper, 0.3.0-rc.4) readiness")
+	}
+}
+
+func TestDSHRound5TargetScopedBlankPathRejectedAndDefaultResolution(t *testing.T) {
+	localworkspace.ResetDSHBridgeVerificationForTest()
+	t.Cleanup(localworkspace.ResetDSHBridgeVerificationForTest)
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	binName := "dsh"
+	if runtime.GOOS == "windows" {
+		binName = "dsh.exe"
+	}
+	pathA := filepath.Join(dirA, binName)
+	pathB := filepath.Join(dirB, binName)
+	if err := os.WriteFile(pathA, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pathB, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify ONLY binary A (which becomes the global latest verification record).
+	localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
+		BinaryPath:           pathA,
+		DSHVersion:           "0.3.0-rc.4",
+		BridgeVersion:        localworkspace.DSHBridgeVersion,
+		ProtocolVersion:      localworkspace.DSHBridgeProtocolVersion,
+		ReadOnlySweep:        true,
+		PreExecuteRegistered: true,
+		ToolsGuardRegistered: true,
+		Verified:             true,
+	})
+
+	// 1. Blank and whitespace executablePath MUST be rejected by ALL target-scoped
+	// lookups and NEVER borrow global latest A!
+	for _, blank := range []string{"", "   ", "\t\n"} {
+		if _, ok := localworkspace.LookupDSHBridgeVerificationForVersion(blank, "0.3.0-rc.4"); ok {
+			t.Fatalf("LookupDSHBridgeVerificationForVersion(%q) MUST NOT borrow global latest A", blank)
+		}
+		if verified, _ := localworkspace.DSHBridgeReadOnlyVerifiedForVersion(blank, "0.3.0-rc.4"); verified {
+			t.Fatalf("DSHBridgeReadOnlyVerifiedForVersion(%q) MUST NOT borrow global latest A", blank)
+		}
+		caps, ok := LookupRuntimeSecurityCapabilitiesForTarget("dsh", blank, "0.3.0-rc.4")
+		if !ok || caps.ReadOnlySweepHardEnforced || !caps.UnverifiedIsolation {
+			t.Fatalf("LookupRuntimeSecurityCapabilitiesForTarget(dsh, %q) MUST reject blank path, got %+v (ok=%v)", blank, caps, ok)
+		}
+		if err := ValidateReadOnlySweepRuntimeForTarget("dsh", blank, "0.3.0-rc.4"); !errors.Is(err, ErrReadOnlySweepRuntimeUnsupported) {
+			t.Fatalf("ValidateReadOnlySweepRuntimeForTarget(dsh, %q) = %v, want ErrReadOnlySweepRuntimeUnsupported", blank, err)
+		}
+		health := OfflineRuntimeHealth(context.Background(), RuntimeDiagnostic{
+			Type:           "dsh",
+			Status:         "ready",
+			ExecutablePath: blank,
+			Version:        "0.3.0-rc.4",
+			Models:         []RuntimeModel{{ID: "deepseek-official/deepseek-chat", Label: "DeepSeek Chat"}},
+		})
+		if health.Permissions.State != HealthStateFailed {
+			t.Fatalf("OfflineRuntimeHealth with blank ExecutablePath=%q MUST fail permissions probe, got %+v", blank, health.Permissions)
+		}
+	}
+
+	// Executor.Start with whitespace ExecutablePath MUST fail immediately.
+	execInst := Executor{StateDirectory: t.TempDir(), RuntimeHomeRoot: t.TempDir()}
+	if _, err := execInst.Start(context.Background(), OperationSpec{
+		OperationKind:    "run.start",
+		Provider:         "dsh",
+		ExecutablePath:   "   ",
+		CodexVersion:     "0.3.0-rc.4",
+		WorkingDirectory: t.TempDir(),
+		Prompt:           "sweep",
+		Environment: map[string]string{
+			"HOME":                   t.TempDir(),
+			"PATH":                   dirB,
+			permission.EnvPolicyMode: string(permission.PolicyModeReadOnlySweep),
+		},
+	}, func(context.Context, protocol.Event) error { return nil }); err == nil {
+		t.Fatal("Executor.Start MUST reject whitespace ExecutablePath")
+	}
+
+	// 2. When default dsh on PATH resolves to binary B while ONLY A is verified,
+	// preflight MUST fail closed (never authorize B via A)!
+	if _, err := ResolveAndValidateReadOnlySweepRuntime("dsh", "", "0.3.0-rc.4", map[string]string{"PATH": dirB}); !errors.Is(err, ErrReadOnlySweepRuntimeUnsupported) {
+		t.Fatalf("ResolveAndValidateReadOnlySweepRuntime(default->B, only A verified) = %v, want ErrReadOnlySweepRuntimeUnsupported", err)
+	}
+	if _, err := ResolveAndValidateReadOnlySweepRuntime("dsh", "dsh", "0.3.0-rc.4", map[string]string{"PATH": dirB}); !errors.Is(err, ErrReadOnlySweepRuntimeUnsupported) {
+		t.Fatalf("ResolveAndValidateReadOnlySweepRuntime(dsh->B, only A verified) = %v, want ErrReadOnlySweepRuntimeUnsupported", err)
+	}
+	if _, err := execInst.Start(context.Background(), OperationSpec{
+		OperationKind:    "run.start",
+		Provider:         "dsh",
+		ExecutablePath:   "dsh",
+		CodexVersion:     "0.3.0-rc.4",
+		WorkingDirectory: t.TempDir(),
+		Prompt:           "sweep",
+		Environment: map[string]string{
+			"HOME":                   t.TempDir(),
+			"PATH":                   dirB,
+			permission.EnvPolicyMode: string(permission.PolicyModeReadOnlySweep),
+		},
+	}, func(context.Context, protocol.Event) error { return nil }); !errors.Is(err, ErrReadOnlySweepRuntimeUnsupported) {
+		t.Fatalf("Executor.Start(dsh->B, only A verified) = %v, want ErrReadOnlySweepRuntimeUnsupported", err)
+	}
+
+	// 3. When even the default dsh binary cannot be resolved on PATH, preflight MUST fail closed.
+	for _, unresolvablePath := range []string{"", t.TempDir()} {
+		if _, err := ResolveAndValidateReadOnlySweepRuntime("dsh", "", "0.3.0-rc.4", map[string]string{"PATH": unresolvablePath}); !errors.Is(err, ErrReadOnlySweepRuntimeUnsupported) {
+			t.Fatalf("ResolveAndValidateReadOnlySweepRuntime(unresolvable PATH=%q) = %v, want ErrReadOnlySweepRuntimeUnsupported", unresolvablePath, err)
+		}
+	}
+
+	// 4. Once binary B itself is verified, default resolution to B succeeds and
+	// Executor pins the exact resolved pathB into the launched native.Profile!
+	localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
+		BinaryPath:           pathB,
+		DSHVersion:           "0.3.0-rc.4",
+		BridgeVersion:        localworkspace.DSHBridgeVersion,
+		ProtocolVersion:      localworkspace.DSHBridgeProtocolVersion,
+		ReadOnlySweep:        true,
+		PreExecuteRegistered: true,
+		ToolsGuardRegistered: true,
+		Verified:             true,
+	})
+	resolved, err := ResolveAndValidateReadOnlySweepRuntime("dsh", "", "0.3.0-rc.4", map[string]string{"PATH": dirB})
+	if err != nil {
+		t.Fatalf("ResolveAndValidateReadOnlySweepRuntime(default->B, B verified) = %v, want nil", err)
+	}
+	if filepath.Clean(resolved) != filepath.Clean(pathB) {
+		t.Fatalf("resolved executable = %q, want %q", resolved, pathB)
+	}
+
+	var capturedProgram string
+	execOK := Executor{
+		StateDirectory:  t.TempDir(),
+		RuntimeHomeRoot: t.TempDir(),
+		NewBackend: func(_ string, profile native.Profile) (native.Runtime, error) {
+			capturedProgram = profile.Program
+			msgs := make(chan native.Event)
+			close(msgs)
+			outcomes := make(chan native.Outcome, 1)
+			outcomes <- native.Outcome{Status: "completed", Output: "sweep-ok"}
+			close(outcomes)
+			return fakeBackend{session: &native.Run{Events: msgs, Outcome: outcomes}}, nil
+		},
+	}
+	ex, err := execOK.Start(context.Background(), OperationSpec{
+		OperationKind:    "run.start",
+		Provider:         "dsh",
+		ExecutablePath:   "dsh",
+		CodexVersion:     "0.3.0-rc.4",
+		WorkingDirectory: t.TempDir(),
+		Prompt:           "sweep",
+		Environment: map[string]string{
+			"HOME":                   t.TempDir(),
+			"PATH":                   dirB,
+			"DEEPSEEK_API_KEY":       "sk-test-only",
+			permission.EnvPolicyMode: string(permission.PolicyModeReadOnlySweep),
+		},
+		TenantID:     "t-r5",
+		OwnerActorID: "u-r5",
+		AgentID:      "a-r5",
+		ScopeID:      "s-r5",
+	}, func(context.Context, protocol.Event) error { return nil })
+	if err != nil {
+		t.Fatalf("Executor.Start(dsh->B, B verified): %v", err)
+	}
+	res := <-ex.Result
+	if res.Status != "completed" {
+		t.Fatalf("expected completed sweep on verified B, got %+v", res)
+	}
+	if filepath.Clean(capturedProgram) != filepath.Clean(pathB) {
+		t.Fatalf("launched profile.Program = %q, want resolved %q", capturedProgram, pathB)
+	}
+}
+
+func TestDSHRound5ExecutorExitUnconfirmedFinalEmitFailureKeepsLease(t *testing.T) {
+	stateDir := t.TempDir()
+	genID := "gen-unconfirmed-emit-fail-1"
+	genProfileDir := filepath.Join(localworkspace.DSHManagedGenerationsDir(stateDir), genID, "profiles", "linger-acp")
+	if err := os.MkdirAll(genProfileDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(genProfileDir, "package.json"), []byte(`{
+		"name": "dsh-profile-linger-acp",
+		"private": true,
+		"dsh": { "profile": { "bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-acp-app", "@deepseek-ai/dsh-timeline"] } }
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ptrBytes, _ := json.Marshal(localworkspace.DSHManagedActiveProfilePointer{
+		Schema:       localworkspace.DSHManagedActiveProfilePointerSchema,
+		GenerationID: genID,
+	})
+	if err := os.WriteFile(localworkspace.DSHManagedActiveProfilePointerPath(stateDir), ptrBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var handedOffRelease func() error
+	execInst := Executor{
+		StateDirectory:  stateDir,
+		RuntimeHomeRoot: t.TempDir(),
+		NewBackend: func(_ string, profile native.Profile) (native.Runtime, error) {
+			handedOffRelease = profile.DSHProfileLeaseRelease
+			// Emit zero text events, then complete with non-empty Output AND ExitUnconfirmed=true
+			// so Executor enters the post-completion closing text emit branch.
+			msgs := make(chan native.Event)
+			close(msgs)
+			outcomes := make(chan native.Outcome, 1)
+			outcomes <- native.Outcome{
+				Status:          "completed",
+				Output:          "final unstreamed reply",
+				ExitUnconfirmed: true,
+			}
+			close(outcomes)
+			return fakeBackend{session: &native.Run{Events: msgs, Outcome: outcomes}}, nil
+		},
+	}
+
+	ex, err := execInst.Start(context.Background(), OperationSpec{
+		OperationKind:    "run.start",
+		Provider:         "dsh",
+		ExecutablePath:   "/bin/dsh",
+		WorkingDirectory: t.TempDir(),
+		Prompt:           "hello",
+		Environment:      map[string]string{"HOME": t.TempDir(), "PATH": "/usr/bin:/bin"},
+		TenantID:         "t1",
+		OwnerActorID:     "u1",
+		AgentID:          "a1",
+		ScopeID:          "s1",
+		TaskID:           "task-r5-emit-fail",
+	}, func(context.Context, protocol.Event) error {
+		return errors.New("simulated ledger emit failure")
+	})
+	if err != nil {
+		t.Fatalf("Executor.Start: %v", err)
+	}
+	res := <-ex.Result
+	if res.Status != "failed" || !strings.Contains(res.Error, "emit final provider output") {
+		t.Fatalf("expected failed result from final emit error, got %+v", res)
+	}
+	if !res.CleanupUnconfirmed {
+		t.Fatalf("expected CleanupUnconfirmed=true preserved on final emit failure, got %+v", res)
+	}
+	if handedOffRelease == nil {
+		t.Fatal("expected Executor to pass DSHProfileLeaseRelease to native.Profile")
+	}
+
+	// Even though final text emit failed, G1 MUST remain leased (never prematurely closed!).
+	reclaimed, inUse, rcErr := localworkspace.ReclaimUnusedDSHGeneration(stateDir, genID)
+	if rcErr != nil || reclaimed || !inUse {
+		t.Fatalf("final emit failure with ExitUnconfirmed MUST keep G1 leased (reclaimed=%v inUse=%v err=%v)", reclaimed, inUse, rcErr)
+	}
+
+	// Only after the reaper confirms process tree exit and invokes handedOffRelease may GC reclaim G1.
+	if err := handedOffRelease(); err != nil {
+		t.Fatalf("handedOffRelease: %v", err)
+	}
+	reclaimed, inUse, rcErr = localworkspace.ReclaimUnusedDSHGeneration(stateDir, genID)
+	if rcErr != nil || !reclaimed || inUse {
+		t.Fatalf("expected G1 reclaimed after handedOffRelease (reclaimed=%v inUse=%v err=%v)", reclaimed, inUse, rcErr)
 	}
 }

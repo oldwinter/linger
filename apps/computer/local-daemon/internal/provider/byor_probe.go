@@ -84,16 +84,27 @@ func byorLiveReply(ctx context.Context, kind, executable string, environment map
 func byorLiveReplyWithVersion(ctx context.Context, kind, executable, runtimeVersion string, environment map[string]string, tempBase string, timeout time.Duration) (string, error) {
 	scoped := scrubBYORUnrelatedSecrets(kind, environment)
 	workDir := environment["HOME"]
-	profile := native.Profile{Program: executable, RuntimeVersion: strings.TrimSpace(runtimeVersion), Env: scoped}
+	resolvedExecutable := strings.TrimSpace(executable)
+	if kind == "dsh" {
+		resolved, err := native.ResolveBYORProgram("dsh", resolvedExecutable, scoped)
+		if err != nil {
+			if resolvedExecutable != "" {
+				localworkspace.RevokeDSHBridgeVerification(resolvedExecutable, runtimeVersion, "DeepSeek Harness executable could not be resolved")
+			}
+			return "", err
+		}
+		resolvedExecutable = resolved
+	}
+	profile := native.Profile{Program: resolvedExecutable, RuntimeVersion: strings.TrimSpace(runtimeVersion), Env: scoped}
 	if kind == "dsh" {
 		overlay, err := native.PrepareDSHProbeOverlay(tempBase, scoped)
 		if err != nil {
-			localworkspace.RevokeDSHBridgeVerification(executable, runtimeVersion, "failed to prepare DeepSeek Harness live check overlay")
+			localworkspace.RevokeDSHBridgeVerification(resolvedExecutable, runtimeVersion, "failed to prepare DeepSeek Harness live check overlay")
 			return "", err
 		}
 		defer overlay.Release()
 		if strings.TrimSpace(overlay.BridgeModulePath) == "" || strings.TrimSpace(overlay.BridgeNonce) == "" {
-			localworkspace.RevokeDSHBridgeVerification(executable, runtimeVersion, "DeepSeek Harness live check overlay missing read-only bridge")
+			localworkspace.RevokeDSHBridgeVerification(resolvedExecutable, runtimeVersion, "DeepSeek Harness live check overlay missing read-only bridge")
 			return "", errors.New("LOOK_AROUND_RUNTIME_UNSUPPORTED: DeepSeek Harness live check requires @lingerx/dsh-bridge hard read-only overlay")
 		}
 		parentEnv := make(map[string]string, len(overlay.ChildEnv)+4)
@@ -111,14 +122,14 @@ func byorLiveReplyWithVersion(ctx context.Context, kind, executable, runtimeVers
 	backend, err := native.Open(kind, profile)
 	if err != nil {
 		if kind == "dsh" {
-			localworkspace.RevokeDSHBridgeVerification(executable, runtimeVersion, "DeepSeek Harness live check failed to open runtime")
+			localworkspace.RevokeDSHBridgeVerification(resolvedExecutable, runtimeVersion, "DeepSeek Harness live check failed to open runtime")
 		}
 		return "", err
 	}
 	run, err := backend.Start(ctx, liveCheckPrompt, native.RunSpec{Dir: workDir, Budget: timeout})
 	if err != nil {
 		if kind == "dsh" {
-			localworkspace.RevokeDSHBridgeVerification(executable, runtimeVersion, "DeepSeek Harness live check failed to start")
+			localworkspace.RevokeDSHBridgeVerification(resolvedExecutable, runtimeVersion, "DeepSeek Harness live check failed to start")
 		}
 		return "", err
 	}
@@ -127,13 +138,13 @@ func byorLiveReplyWithVersion(ctx context.Context, kind, executable, runtimeVers
 	outcome, ok := <-run.Outcome
 	if !ok {
 		if kind == "dsh" {
-			localworkspace.RevokeDSHBridgeVerification(executable, runtimeVersion, "DeepSeek Harness live check ended without a result")
+			localworkspace.RevokeDSHBridgeVerification(resolvedExecutable, runtimeVersion, "DeepSeek Harness live check ended without a result")
 		}
 		return "", errors.New("Runtime live check ended without a result")
 	}
 	if outcome.Status != "completed" {
 		if kind == "dsh" {
-			localworkspace.RevokeDSHBridgeVerification(executable, runtimeVersion, "DeepSeek Harness live check did not complete")
+			localworkspace.RevokeDSHBridgeVerification(resolvedExecutable, runtimeVersion, "DeepSeek Harness live check did not complete")
 		}
 		return "", errors.New(outcome.Error)
 	}

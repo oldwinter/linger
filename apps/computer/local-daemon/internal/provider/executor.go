@@ -563,15 +563,21 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 	if emit == nil {
 		return nil, errors.New("provider executor requires an event emitter")
 	}
-	if spec.Provider == "" || spec.ExecutablePath == "" {
+	if strings.TrimSpace(spec.Provider) == "" || strings.TrimSpace(spec.ExecutablePath) == "" {
 		return nil, errors.New("provider and executable path are required")
 	}
+	spec.Provider = strings.TrimSpace(spec.Provider)
+	spec.ExecutablePath = strings.TrimSpace(spec.ExecutablePath)
 	if spec.WorkingDirectory == "" {
 		return nil, errors.New("working directory is required")
 	}
 	if permission.PolicyModeFromEnv(spec.Environment) == permission.PolicyModeReadOnlySweep {
-		if err := ValidateReadOnlySweepRuntimeForTarget(spec.Provider, spec.ExecutablePath, spec.CodexVersion); err != nil {
+		resolvedExe, err := ResolveAndValidateReadOnlySweepRuntime(spec.Provider, spec.ExecutablePath, spec.CodexVersion, spec.Environment)
+		if err != nil {
 			return nil, err
+		}
+		if resolvedExe != "" {
+			spec.ExecutablePath = resolvedExe
 		}
 	}
 	// For isolated dsh operations without an external gateway, defer Air-Gap
@@ -650,8 +656,12 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	}
 	readOnlySweep := permission.PolicyModeFromEnv(spec.Environment) == permission.PolicyModeReadOnlySweep
 	if readOnlySweep {
-		if err := ValidateReadOnlySweepRuntimeForTarget(spec.Provider, spec.ExecutablePath, spec.CodexVersion); err != nil {
+		resolvedExe, err := ResolveAndValidateReadOnlySweepRuntime(spec.Provider, spec.ExecutablePath, spec.CodexVersion, spec.Environment)
+		if err != nil {
 			return nil, err
+		}
+		if resolvedExe != "" {
+			spec.ExecutablePath = resolvedExe
 		}
 		spec.PermissionReview = true
 		spec.WithoutNativeWebTools = true
@@ -1562,6 +1572,12 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			}
 		}
 		providerResult, ok := <-session.Outcome
+		if ok && providerResult.ExitUnconfirmed && dshManagedProfileLease != nil {
+			// Immediately mark lease ownership transferred to the native exit
+			// reaper as soon as ExitUnconfirmed is observed so NO subsequent
+			// cleanup/marshal/emit error branch can prematurely close the lease.
+			keepDSHLeaseForUnconfirmedExit.Store(true)
+		}
 		execution.mu.Lock()
 		execution.done = true
 		execution.mu.Unlock()
@@ -1605,11 +1621,21 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			for _, projected := range projection.project(native.Event{Kind: native.EventText, ID: stableEventID("message", spec.TaskID+"\x00final"), Body: providerResult.Output}) {
 				payload, marshalErr := json.Marshal(projected)
 				if marshalErr != nil {
-					finish(Result{Status: "failed", Error: fmt.Sprintf("marshal final provider output: %v", marshalErr)})
+					finish(Result{
+						Status:             "failed",
+						Error:              fmt.Sprintf("marshal final provider output: %v", marshalErr),
+						CleanupConfirmed:   cleanupConfirmed,
+						CleanupUnconfirmed: providerResult.ExitUnconfirmed,
+					})
 					return
 				}
 				if emitErr := emit(ctx, protocol.Event{Type: protocol.EventOperationEvent, SentAt: time.Now().UTC(), Payload: payload}); emitErr != nil {
-					finish(Result{Status: "failed", Error: fmt.Sprintf("emit final provider output: %v", emitErr)})
+					finish(Result{
+						Status:             "failed",
+						Error:              fmt.Sprintf("emit final provider output: %v", emitErr),
+						CleanupConfirmed:   cleanupConfirmed,
+						CleanupUnconfirmed: providerResult.ExitUnconfirmed,
+					})
 					return
 				}
 			}
