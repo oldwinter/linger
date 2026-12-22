@@ -62,12 +62,12 @@ func (d *Daemon) ensureContextView(ctx context.Context, command protocol.Command
 	}
 	_, err := d.contextViews.Ensure(ctx, req, source)
 	if errors.Is(err, lingercontext.ErrContextViewInstanceConflict) {
-		owner := d.legacyContextViewOwner()
-		if owner.RunnerID != "" && len(owner.TenantIDs) > 0 {
+		if owner, ok := d.legacyContextViewOwnerFor(command); ok {
 			adopted, adoptErr := d.contextViews.AdoptLegacyInstanceViews(ctx, owner)
 			if adoptErr != nil {
 				slog.Warn("runner.context_view.legacy_instance_adopt_failed",
 					"command_id", command.CommandID, "agent_id", command.AgentID, "error", adoptErr.Error())
+				err = adoptErr
 			} else {
 				if adopted > 0 {
 					slog.Info("runner.context_view.legacy_instance_adopted",
@@ -86,17 +86,24 @@ func (d *Daemon) ensureContextView(ctx context.Context, command protocol.Command
 	return err
 }
 
-func (d *Daemon) legacyContextViewOwner() lingercontext.LegacyInstanceOwner {
-	tenantIDs := make([]string, 0, len(d.owners))
+func (d *Daemon) legacyContextViewOwnerFor(command protocol.Command) (lingercontext.LegacyInstanceOwner, bool) {
+	runnerID := strings.TrimSpace(d.computerID)
+	if runnerID == "" || strings.TrimSpace(command.RunnerID) != runnerID {
+		return lingercontext.LegacyInstanceOwner{}, false
+	}
+	commandTenant := strings.TrimSpace(command.TenantID)
+	if commandTenant == "" {
+		return lingercontext.LegacyInstanceOwner{}, false
+	}
 	for _, owner := range d.owners {
-		if trimmed := strings.TrimSpace(owner.TenantID); trimmed != "" {
-			tenantIDs = append(tenantIDs, trimmed)
+		if strings.TrimSpace(owner.TenantID) == commandTenant {
+			return lingercontext.LegacyInstanceOwner{
+				RunnerID:  runnerID,
+				TenantIDs: []string{commandTenant},
+			}, true
 		}
 	}
-	return lingercontext.LegacyInstanceOwner{
-		RunnerID:  d.computerID,
-		TenantIDs: tenantIDs,
-	}
+	return lingercontext.LegacyInstanceOwner{}, false
 }
 
 // contextViewFailure reports why an Operation could not get its View. Only a
@@ -115,7 +122,7 @@ func contextViewFailure(err error) map[string]any {
 	return map[string]any{
 		"code":      code,
 		"message":   boundOperationFailureMessage(rawMessage, code),
-		"retryable": errors.Is(err, lingercontext.ErrInputDownloadUnavailable),
+		"retryable": errors.Is(err, lingercontext.ErrInputDownloadUnavailable) || errors.Is(err, lingercontext.ErrContextStorageBusy),
 	}
 }
 
@@ -206,6 +213,10 @@ func preAdmissionFailureReason(err error, fallback string) string {
 		return "skill_package_unavailable"
 	case errors.Is(err, lingercontext.ErrContextConflict):
 		return "context_conflict"
+	case errors.Is(err, lingercontext.ErrContextStorageBusy):
+		return "storage_busy"
+	case errors.Is(err, lingercontext.ErrContextStorage):
+		return "storage_failed"
 	case errors.Is(err, lingercontext.ErrInputDownloadUnavailable):
 		return "input_download_unavailable"
 	case errors.Is(err, clicredential.ErrNotInstalled):

@@ -16,6 +16,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/daemon"
 	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/sqlitedb"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/storagemanager"
 )
 
@@ -415,24 +416,45 @@ func TestDaemonWiringUpgradeAdoptsOwnLegacyViewsWithoutLeakingForeignInstances(t
 	}
 	_ = viewsLegacy.Close()
 
-	// 1. Upgrade and boot Home A with real authenticated ComputerID + Owners.
+	// 1. Upgrade and boot Home A following main.go's exact single-entry startup flow:
+	// configureViewStoreInstanceOwnership runs once, then newDaemonStorageManager wires
+	// StorageManager without triggering a duplicate SQLite write transaction.
 	viewsA, err := lingercontext.OpenViewStore(dbPath, cvDir, nil)
 	if err != nil {
 		t.Fatalf("OpenViewStore A: %v", err)
 	}
+	cfgA := computerconfig.Config{
+		ComputerID:                    "run-home-a",
+		Owners:                        []computerconfig.Owner{{TenantID: "ten-home-a", OwnerActorID: "owner-a"}},
+		StateDirectory:                stateDir,
+		AssistantWorkspacesInstanceID: "inst-home-a",
+	}
+	adoptedA, err := configureViewStoreInstanceOwnership(context.Background(), viewsA, cfgA)
+	if err != nil || adoptedA != 1 {
+		t.Fatalf("configureViewStoreInstanceOwnership A = (%d, %v), want (1, nil)", adoptedA, err)
+	}
+	// Hold a real SQLite write lock across newDaemonStorageManager to prove it
+	// never runs a redundant AdoptLegacyInstanceViews write transaction.
+	lockDB, err := sqlitedb.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open lockDB: %v", err)
+	}
+	lockTx, err := lockDB.Begin()
+	if err != nil {
+		_ = lockDB.Close()
+		t.Fatalf("acquire write lock: %v", err)
+	}
 	svcA := newDaemonStorageManager(
-		computerconfig.Config{
-			ComputerID:                    "run-home-a",
-			Owners:                        []computerconfig.Owner{{TenantID: "ten-home-a", OwnerActorID: "owner-a"}},
-			StateDirectory:                stateDir,
-			AssistantWorkspacesInstanceID: "inst-home-a",
-		},
+		cfgA,
 		"",
 		homeDir,
 		viewsA,
 		func() *daemon.Daemon { return nil },
 		func() *localtools.Manager { return nil },
 	)
+	_ = lockTx.Rollback()
+	_ = lockDB.Close()
+
 	sumA, err := svcA.AssistantWorkspacesSummary(context.Background())
 	if err != nil {
 		t.Fatalf("Summary A: %v", err)
@@ -458,13 +480,18 @@ func TestDaemonWiringUpgradeAdoptsOwnLegacyViewsWithoutLeakingForeignInstances(t
 		t.Fatalf("OpenViewStore B: %v", err)
 	}
 	defer func() { _ = viewsB.Close() }()
+	cfgB := computerconfig.Config{
+		ComputerID:                    "run-home-b",
+		Owners:                        []computerconfig.Owner{{TenantID: "ten-home-b", OwnerActorID: "owner-b"}},
+		StateDirectory:                stateDir,
+		AssistantWorkspacesInstanceID: "inst-home-b",
+	}
+	adoptedB, err := configureViewStoreInstanceOwnership(context.Background(), viewsB, cfgB)
+	if err != nil || adoptedB != 1 {
+		t.Fatalf("configureViewStoreInstanceOwnership B = (%d, %v), want (1, nil)", adoptedB, err)
+	}
 	svcB := newDaemonStorageManager(
-		computerconfig.Config{
-			ComputerID:                    "run-home-b",
-			Owners:                        []computerconfig.Owner{{TenantID: "ten-home-b", OwnerActorID: "owner-b"}},
-			StateDirectory:                stateDir,
-			AssistantWorkspacesInstanceID: "inst-home-b",
-		},
+		cfgB,
 		"",
 		homeDir,
 		viewsB,

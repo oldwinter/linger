@@ -32,8 +32,11 @@ var (
 	ErrContextViewInstanceConflict = errors.New("Context View belongs to another instance")
 	// ErrContextClosed reports a call after the store closed.
 	ErrContextClosed = errors.New("Context View store is closed")
-	// ErrContextStorage wraps the SQLite cause of a failed View read.
+	// ErrContextStorage wraps the SQLite cause of a failed View store operation.
 	ErrContextStorage = errors.New("Context View store read failed")
+	// ErrContextStorageBusy reports transient SQLite lock contention
+	// (SQLITE_BUSY or SQLITE_LOCKED) that may succeed once the writer lock clears.
+	ErrContextStorageBusy = errors.New("Context View store is temporarily busy")
 )
 
 func contextInstanceConflict() error {
@@ -189,6 +192,9 @@ type ViewStore struct {
 	assistantWorkspaceResolver  func(agentID string) (string, error)
 	assistantWorkspaceValidator func(dir string) error
 	visibleCommitFault          func() error
+	adoptBusyMaxAttempts        int
+	adoptBusyInitialWait        time.Duration
+	adoptBusyMaxWait            time.Duration
 }
 
 // SetInstanceID binds this ViewStore to an active desktop/home instance ID.
@@ -208,9 +214,20 @@ type LegacyInstanceOwner struct {
 	TenantIDs []string
 }
 
+const (
+	defaultAdoptBusyMaxAttempts = 3
+	defaultAdoptBusyInitialWait = 25 * time.Millisecond
+	defaultAdoptBusyMaxWait     = 100 * time.Millisecond
+)
+
 // AdoptLegacyInstanceViews atomically claims pre-instance-isolation Context
 // Views (instance_id == "") owned by owner.RunnerID and any tenant in
 // owner.TenantIDs into this ViewStore's active instance ID.
+//
+// Transient SQLite lock contention (SQLITE_BUSY / SQLITE_LOCKED) is retried
+// with bounded exponential backoff while respecting ctx cancellation. If lock
+// contention persists past the retry budget, the returned error wraps
+// ErrContextStorage and ErrContextStorageBusy (never ErrContextConflict).
 //
 // Adoption is strictly fail-closed:
 //   - If this ViewStore has no non-empty instance ID, nothing is modified.
@@ -221,6 +238,59 @@ type LegacyInstanceOwner struct {
 //     different non-empty instance ID, unowned rows for that pair are left
 //     untouched so a foreign instance sharing StateDirectory cannot claim them.
 func (s *ViewStore) AdoptLegacyInstanceViews(ctx context.Context, owner LegacyInstanceOwner) (int64, error) {
+	maxAttempts, initialWait, maxWait := s.adoptBusyRetrySettings()
+	wait := initialWait
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		adopted, err := s.adoptLegacyInstanceViewsOnce(ctx, owner)
+		if err == nil {
+			return adopted, nil
+		}
+		if errors.Is(err, ErrContextClosed) {
+			return 0, err
+		}
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		if isSQLiteLockError(err) {
+			if attempt < maxAttempts {
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return 0, ctx.Err()
+				case <-timer.C:
+				}
+				wait = min(wait*2, maxWait)
+				continue
+			}
+			_ = s.observeStorage(ctx, "adopt_legacy_instance_views", err)
+			return 0, fmt.Errorf("%w: %w: %w", ErrContextStorage, ErrContextStorageBusy, err)
+		}
+		_ = s.observeStorage(ctx, "adopt_legacy_instance_views", err)
+		return 0, fmt.Errorf("%w: %w", ErrContextStorage, err)
+	}
+	return 0, nil
+}
+
+func (s *ViewStore) adoptBusyRetrySettings() (maxAttempts int, initialWait, maxWait time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	maxAttempts = s.adoptBusyMaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = defaultAdoptBusyMaxAttempts
+	}
+	initialWait = s.adoptBusyInitialWait
+	if initialWait <= 0 {
+		initialWait = defaultAdoptBusyInitialWait
+	}
+	maxWait = s.adoptBusyMaxWait
+	if maxWait <= 0 {
+		maxWait = defaultAdoptBusyMaxWait
+	}
+	return maxAttempts, initialWait, maxWait
+}
+
+func (s *ViewStore) adoptLegacyInstanceViewsOnce(ctx context.Context, owner LegacyInstanceOwner) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -234,7 +304,7 @@ func (s *ViewStore) AdoptLegacyInstanceViews(ctx context.Context, owner LegacyIn
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, s.observeStorage(ctx, "adopt_legacy_instance_views", err)
+		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -255,16 +325,16 @@ func (s *ViewStore) AdoptLegacyInstanceViews(ctx context.Context, owner LegacyIn
 	for _, tenantID := range tenants {
 		res, err := tx.ExecContext(ctx, adoptQuery, inst, runnerID, tenantID, inst, runnerID, tenantID)
 		if err != nil {
-			return 0, s.observeStorage(ctx, "adopt_legacy_instance_views", err)
+			return 0, err
 		}
 		n, err := res.RowsAffected()
 		if err != nil {
-			return 0, s.observeStorage(ctx, "adopt_legacy_instance_views", err)
+			return 0, err
 		}
 		adopted += n
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, s.observeStorage(ctx, "adopt_legacy_instance_views", err)
+		return 0, err
 	}
 	return adopted, nil
 }

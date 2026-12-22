@@ -55,11 +55,10 @@ func newDaemonStorageManager(
 		}
 	}
 	if views != nil {
-		if _, err := configureViewStoreInstanceOwnership(context.Background(), views, computer); err != nil {
-			slog.Warn("runner.context_view.legacy_instance_adopt_failed",
-				"instance_id", computer.AssistantWorkspacesInstanceID,
-				"error", err)
-		}
+		// Legacy pre-v0.12.0 Context View adoption runs once during daemon
+		// startup via configureViewStoreInstanceOwnership in main.go; keep
+		// newDaemonStorageManager free of duplicate SQLite write transactions.
+		views.SetInstanceID(computer.AssistantWorkspacesInstanceID)
 	}
 	return storagemanager.NewService(storagemanager.Dependencies{
 		StateDirectory:                       computer.StateDirectory,

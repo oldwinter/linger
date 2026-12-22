@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/sqlitedb"
 )
@@ -381,5 +382,151 @@ func TestAdoptLegacyInstanceViewsConcurrentEnsureAndIdempotency(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Error(err)
+	}
+}
+
+func TestAdoptLegacyInstanceViewsSQLiteBusyRetriesAndRecovers(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "context-views.sqlite")
+	viewsRoot := filepath.Join(root, "context-views")
+
+	_, digest := makeEmptyViewManifest("ctx-busy-recover", "rt-1")
+	ws := contextWorkspace(viewsRoot, "ctx-busy-recover")
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ := json.Marshal(View{
+		TenantID: "ten-busy", RunnerID: "run-busy", AgentID: "agent-busy",
+		WorkspaceGrantID: "grant-1", ExecutionContextKey: "ctx-busy-recover",
+		RuntimeInstanceID: "rt-1", ViewDigest: digest,
+	})
+	seedRawV0110Store(t, dbPath, viewsRoot, true, func(exec func(string, ...any)) {
+		exec(`INSERT INTO context_views_v3 VALUES(?, ?, ?, 1, NULL, '')`,
+			"ctx-busy-recover", string(encoded), ws)
+	})
+
+	store, err := OpenViewStore(dbPath, viewsRoot, nil)
+	if err != nil {
+		t.Fatalf("OpenViewStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	store.SetInstanceID("default-busy-inst")
+	if _, err := store.db.Exec(`PRAGMA busy_timeout = 25`); err != nil {
+		t.Fatalf("set busy_timeout: %v", err)
+	}
+	store.adoptBusyMaxAttempts = 5
+	store.adoptBusyInitialWait = 25 * time.Millisecond
+	store.adoptBusyMaxWait = 50 * time.Millisecond
+
+	blockerDB, err := sqlitedb.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open blocker db: %v", err)
+	}
+	defer func() { _ = blockerDB.Close() }()
+	blockerTx, err := blockerDB.Begin()
+	if err != nil {
+		t.Fatalf("acquire blocker write lock: %v", err)
+	}
+	// Release the write lock after attempt 1 fails with SQLITE_BUSY so retry succeeds.
+	released := make(chan struct{})
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		_ = blockerTx.Rollback()
+		close(released)
+	}()
+
+	adopted, err := store.AdoptLegacyInstanceViews(context.Background(), LegacyInstanceOwner{
+		RunnerID: "run-busy", TenantIDs: []string{"ten-busy"},
+	})
+	<-released
+	if err != nil {
+		t.Fatalf("AdoptLegacyInstanceViews after brief write lock = %v, want nil", err)
+	}
+	if adopted != 1 {
+		t.Fatalf("adopted = %d, want 1", adopted)
+	}
+	rec, err := store.CurrentView(context.Background(), "ctx-busy-recover", digest)
+	if err != nil || rec.InstanceID != "default-busy-inst" {
+		t.Fatalf("CurrentView after recovery = (%+v, %v)", rec, err)
+	}
+}
+
+func TestAdoptLegacyInstanceViewsSQLiteBusyExhaustedAndCancel(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "context-views.sqlite")
+	viewsRoot := filepath.Join(root, "context-views")
+
+	_, digest := makeEmptyViewManifest("ctx-busy-exhausted", "rt-1")
+	ws := contextWorkspace(viewsRoot, "ctx-busy-exhausted")
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ := json.Marshal(View{
+		TenantID: "ten-busy", RunnerID: "run-busy", AgentID: "agent-busy",
+		WorkspaceGrantID: "grant-1", ExecutionContextKey: "ctx-busy-exhausted",
+		RuntimeInstanceID: "rt-1", ViewDigest: digest,
+	})
+	seedRawV0110Store(t, dbPath, viewsRoot, true, func(exec func(string, ...any)) {
+		exec(`INSERT INTO context_views_v3 VALUES(?, ?, ?, 1, NULL, '')`,
+			"ctx-busy-exhausted", string(encoded), ws)
+	})
+
+	store, err := OpenViewStore(dbPath, viewsRoot, nil)
+	if err != nil {
+		t.Fatalf("OpenViewStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	store.SetInstanceID("default-busy-inst")
+	if _, err := store.db.Exec(`PRAGMA busy_timeout = 20`); err != nil {
+		t.Fatalf("set busy_timeout: %v", err)
+	}
+	store.adoptBusyMaxAttempts = 3
+	store.adoptBusyInitialWait = 15 * time.Millisecond
+	store.adoptBusyMaxWait = 30 * time.Millisecond
+
+	blockerDB, err := sqlitedb.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open blocker db: %v", err)
+	}
+	defer func() { _ = blockerDB.Close() }()
+	blockerTx, err := blockerDB.Begin()
+	if err != nil {
+		t.Fatalf("acquire blocker write lock: %v", err)
+	}
+	defer func() { _ = blockerTx.Rollback() }()
+
+	owner := LegacyInstanceOwner{RunnerID: "run-busy", TenantIDs: []string{"ten-busy"}}
+
+	// 1. Sustained write lock past retry budget returns ErrContextStorage + ErrContextStorageBusy,
+	// never ErrContextConflict or ErrContextViewInstanceConflict.
+	adopted, err := store.AdoptLegacyInstanceViews(context.Background(), owner)
+	if adopted != 0 {
+		t.Fatalf("adopted under lock = %d, want 0", adopted)
+	}
+	if !errors.Is(err, ErrContextStorage) || !errors.Is(err, ErrContextStorageBusy) {
+		t.Fatalf("exhausted busy err = %v, want ErrContextStorage + ErrContextStorageBusy", err)
+	}
+	if errors.Is(err, ErrContextConflict) || errors.Is(err, ErrContextViewInstanceConflict) {
+		t.Fatalf("exhausted busy err MUST NOT match ErrContextConflict: %v", err)
+	}
+
+	// 2. Context cancellation during backoff returns context.Canceled immediately.
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	_, cancelErr := store.AdoptLegacyInstanceViews(cancelCtx, owner)
+	if !errors.Is(cancelErr, context.DeadlineExceeded) {
+		t.Fatalf("canceled busy err = %v, want context.DeadlineExceeded", cancelErr)
+	}
+	if errors.Is(cancelErr, ErrContextConflict) {
+		t.Fatalf("deadline err MUST NOT match ErrContextConflict: %v", cancelErr)
+	}
+
+	// 3. Once the write lock is released, the very next call succeeds immediately.
+	if err := blockerTx.Rollback(); err != nil {
+		t.Fatalf("release blocker write lock: %v", err)
+	}
+	adopted, err = store.AdoptLegacyInstanceViews(context.Background(), owner)
+	if err != nil || adopted != 1 {
+		t.Fatalf("AdoptLegacyInstanceViews after unlock = (%d, %v), want (1, nil)", adopted, err)
 	}
 }

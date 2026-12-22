@@ -1034,8 +1034,43 @@ func TestV0110ToV0120UpgradeResumeAntigravityAndCodexE2E(t *testing.T) {
 				t.Fatalf("Codex turn 2 terminal = %s payload=%s", ev.Type, string(ev.Payload))
 			}
 
-			// Simulate daemon restart / binary rotation and verify Turn 3 works seamlessly.
+			// Verify Phase 1 (pre-restart) records strictly before restarting the daemon.
 			h1.shutdown()
+
+			preAgyRecords := readWorkspaceFakeRecords(t, agyWS)
+			preCodexRecords := readWorkspaceFakeRecords(t, codexWS)
+			assertRuntimePhaseRecords(t, "pre-restart antigravity", preAgyRecords, runtimePhaseExpectation{
+				runtimeName:       "antigravity",
+				forbiddenMethod:   "session/new",
+				resumeMethod:      "session/resume",
+				promptMethod:      "session/prompt",
+				wantSessionID:     agySessionID,
+				wantCwd:           agyWS,
+				wantLegacyContent: agyLegacyNote,
+				minResumeCount:    1,
+				wantPrompts: []promptExpectation{
+					{substring: "continue antigravity turn 1", memoryContent: strings.TrimSpace(memV1)},
+					{substring: "continue antigravity turn 2", memoryContent: strings.TrimSpace(memV2)},
+				},
+			})
+			assertRuntimePhaseRecords(t, "pre-restart codex", preCodexRecords, runtimePhaseExpectation{
+				runtimeName:       "codex",
+				forbiddenMethod:   "thread/start",
+				resumeMethod:      "thread/resume",
+				promptMethod:      "turn/start",
+				wantSessionID:     codexThreadID,
+				wantCwd:           codexWS,
+				wantLegacyContent: codexLegacyMsg,
+				minResumeCount:    1,
+				wantPrompts: []promptExpectation{
+					{substring: "continue codex turn 1", memoryContent: strings.TrimSpace(memV1)},
+					{substring: "continue codex turn 2", memoryContent: strings.TrimSpace(memV2)},
+				},
+			})
+			preAgyCount := len(preAgyRecords)
+			preCodexCount := len(preCodexRecords)
+
+			// Simulate daemon restart / binary rotation and verify Turn 3 works seamlessly.
 			h2 := bootUpgradedDaemon(t, stateDir, homeDir, grantDir, instanceID, runnerID, tenantID, content, true, "", nil)
 			defer h2.shutdown()
 
@@ -1093,31 +1128,106 @@ func TestV0110ToV0120UpgradeResumeAntigravityAndCodexE2E(t *testing.T) {
 				t.Fatalf("missing Codex turn marker in original workspace: %v", err)
 			}
 
-			// Verify fake runtimes actually received session/resume and thread/resume with
-			// exact original v0.11.0 workspaces, retained session IDs, and refreshed memory.
-			records := readWorkspaceFakeRecords(t, agyWS, codexWS)
-			var sawAgyResume, sawCodexResume, sawAgyUpdatedMem, sawCodexUpdatedMem bool
-			for _, rec := range records {
-				if rec.Runtime == "antigravity" && rec.Method == "session/resume" && rec.SessionID == agySessionID &&
-					canonicalTestPath(rec.Cwd) == canonicalTestPath(agyWS) && rec.LegacyContent == agyLegacyNote {
-					sawAgyResume = true
-				}
-				if rec.Runtime == "codex" && rec.Method == "thread/resume" && rec.SessionID == codexThreadID &&
-					canonicalTestPath(rec.Cwd) == canonicalTestPath(codexWS) && rec.LegacyContent == codexLegacyMsg {
-					sawCodexResume = true
-				}
-				if rec.Runtime == "antigravity" && rec.Method == "session/prompt" && rec.MemoryContent == strings.TrimSpace(memV2) {
-					sawAgyUpdatedMem = true
-				}
-				if rec.Runtime == "codex" && rec.Method == "turn/start" && rec.MemoryContent == strings.TrimSpace(memV2) {
-					sawCodexUpdatedMem = true
-				}
-			}
-			if !sawAgyResume || !sawCodexResume || !sawAgyUpdatedMem || !sawCodexUpdatedMem {
-				t.Fatalf("missing expected runtime resume/memory evidence: agyResume=%v codexResume=%v agyMem=%v codexMem=%v records=%+v",
-					sawAgyResume, sawCodexResume, sawAgyUpdatedMem, sawCodexUpdatedMem, records)
-			}
+			// Verify Phase 2 (post-restart) records independently so a wrong session ID
+			// or silent new-session fallback after restart can never be masked by Phase 1.
+			allAgyRecords := readWorkspaceFakeRecords(t, agyWS)
+			allCodexRecords := readWorkspaceFakeRecords(t, codexWS)
+			postAgyRecords := allAgyRecords[preAgyCount:]
+			postCodexRecords := allCodexRecords[preCodexCount:]
+			assertRuntimePhaseRecords(t, "post-restart antigravity", postAgyRecords, runtimePhaseExpectation{
+				runtimeName:       "antigravity",
+				forbiddenMethod:   "session/new",
+				resumeMethod:      "session/resume",
+				promptMethod:      "session/prompt",
+				wantSessionID:     agySessionID,
+				wantCwd:           agyWS,
+				wantLegacyContent: agyLegacyNote,
+				minResumeCount:    1,
+				wantPrompts: []promptExpectation{
+					{substring: "continue antigravity turn 3 after restart", memoryContent: strings.TrimSpace(memV2)},
+				},
+			})
+			assertRuntimePhaseRecords(t, "post-restart codex", postCodexRecords, runtimePhaseExpectation{
+				runtimeName:       "codex",
+				forbiddenMethod:   "thread/start",
+				resumeMethod:      "thread/resume",
+				promptMethod:      "turn/start",
+				wantSessionID:     codexThreadID,
+				wantCwd:           codexWS,
+				wantLegacyContent: codexLegacyMsg,
+				minResumeCount:    1,
+				wantPrompts: []promptExpectation{
+					{substring: "continue codex turn 3 after restart", memoryContent: strings.TrimSpace(memV2)},
+				},
+			})
 		})
+	}
+}
+
+type promptExpectation struct {
+	substring     string
+	memoryContent string
+}
+
+type runtimePhaseExpectation struct {
+	runtimeName       string
+	forbiddenMethod   string
+	resumeMethod      string
+	promptMethod      string
+	wantSessionID     string
+	wantCwd           string
+	wantLegacyContent string
+	minResumeCount    int
+	wantPrompts       []promptExpectation
+}
+
+func assertRuntimePhaseRecords(t *testing.T, phase string, records []upgradeFakeRecord, want runtimePhaseExpectation) {
+	t.Helper()
+	if len(records) == 0 {
+		t.Fatalf("%s: expected non-empty runtime records", phase)
+	}
+	wantCanonicalCwd := canonicalTestPath(want.wantCwd)
+	resumeCount := 0
+	var prompts []upgradeFakeRecord
+	for idx, rec := range records {
+		if rec.Runtime != want.runtimeName {
+			t.Fatalf("%s[%d]: runtime=%q, want %q (rec=%+v)", phase, idx, rec.Runtime, want.runtimeName, rec)
+		}
+		if rec.Method == want.forbiddenMethod {
+			t.Fatalf("%s[%d]: unexpectedly created new session via %q instead of resuming %q (rec=%+v)",
+				phase, idx, rec.Method, want.wantSessionID, rec)
+		}
+		if rec.SessionID != want.wantSessionID {
+			t.Fatalf("%s[%d]: session_id=%q, want %q (method=%q rec=%+v)",
+				phase, idx, rec.SessionID, want.wantSessionID, rec.Method, rec)
+		}
+		if canonicalTestPath(rec.Cwd) != wantCanonicalCwd {
+			t.Fatalf("%s[%d]: cwd=%q, want %q (rec=%+v)", phase, idx, rec.Cwd, want.wantCwd, rec)
+		}
+		if rec.LegacyContent != want.wantLegacyContent {
+			t.Fatalf("%s[%d]: legacy_content=%q, want %q (rec=%+v)", phase, idx, rec.LegacyContent, want.wantLegacyContent, rec)
+		}
+		switch rec.Method {
+		case want.resumeMethod:
+			resumeCount++
+		case want.promptMethod:
+			prompts = append(prompts, rec)
+		}
+	}
+	if resumeCount < want.minResumeCount {
+		t.Fatalf("%s: %s count = %d, want >= %d (records=%+v)", phase, want.resumeMethod, resumeCount, want.minResumeCount, records)
+	}
+	if len(prompts) != len(want.wantPrompts) {
+		t.Fatalf("%s: %s count = %d, want %d (records=%+v)", phase, want.promptMethod, len(prompts), len(want.wantPrompts), records)
+	}
+	for i, exp := range want.wantPrompts {
+		got := prompts[i]
+		if !strings.Contains(got.PromptText, exp.substring) {
+			t.Fatalf("%s: prompt[%d]=%q does not contain %q", phase, i, got.PromptText, exp.substring)
+		}
+		if got.MemoryContent != exp.memoryContent {
+			t.Fatalf("%s: prompt[%d] memory=%q, want %q", phase, i, got.MemoryContent, exp.memoryContent)
+		}
 	}
 }
 
@@ -1420,6 +1530,26 @@ func TestForeignInstanceContextViewRemainsFailClosedE2E(t *testing.T) {
 			},
 		},
 		{
+			name:             "command_forging_unauthenticated_tenant_rejected_without_adoption",
+			daemonInstanceID: localInst,
+			commandTenantID:  "tenant-unauthenticated",
+			commandRunnerID:  localRunner,
+			seedRows: func(viewsRoot, digest string) []seededLegacyContext {
+				return []seededLegacyContext{{
+					TenantID:            "tenant-unauthenticated",
+					RunnerID:            localRunner,
+					AgentID:             agentID,
+					WorkspaceGrantID:    "grant-1",
+					ExecutionContextKey: ctxKey,
+					RuntimeInstanceID:   "rt-1",
+					ViewDigest:          digest,
+					WorkspacePath:       legacyContextWorkspacePath(viewsRoot, ctxKey),
+					MemoryBody:          memV1,
+					InstanceID:          "",
+				}}
+			},
+		},
+		{
 			name:             "uninstanced_daemon_cannot_access_instanced_row",
 			daemonInstanceID: "",
 			commandTenantID:  localTenant,
@@ -1601,4 +1731,221 @@ func TestV0110UpgradeConcurrentOperationStartAdoptionE2E(t *testing.T) {
 			t.Fatalf("concurrent %s terminal = %s payload=%s", cmd.OperationID, ev.Type, string(ev.Payload))
 		}
 	}
+}
+
+func TestV0110UpgradeAdoptionSQLiteBusyE2E(t *testing.T) {
+	t.Cleanup(func() { _, _ = native.StopAllParkedResidents() })
+
+	const (
+		runnerID   = "runner-busy-e2e"
+		tenantID   = "tenant-busy-e2e"
+		instanceID = "default-busy12345678"
+		agentID    = "agent-busy-e2e"
+		sessionID  = "agy-sess-busy-retained"
+		memV1      = "memory retained across sqlite lock\n"
+		legacyNote = "legacy-file-preserved-across-sqlite-busy"
+	)
+
+	ctxKeyBytes, _ := json.Marshal([]string{"meta", agentID, "room", "room-busy"})
+	ctxKey := string(ctxKeyBytes)
+
+	setupCase := func(t *testing.T) (dbPath, agyWS string, ref json.RawMessage, h *upgradeDaemonHarness) {
+		t.Helper()
+		root := t.TempDir()
+		makeCleanupWritable(t, root)
+		stateDir := filepath.Join(root, "state")
+		homeDir := filepath.Join(root, "home")
+		grantDir := filepath.Join(root, "grant")
+		if err := os.MkdirAll(homeDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(grantDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		viewsRoot := filepath.Join(stateDir, "context-views")
+		dbPath = filepath.Join(stateDir, "context-views.sqlite")
+		content := newTestViewContent(t)
+		ref = content.publish(t, protocol.Command{
+			ExecutionContextKey: ctxKey,
+			RuntimeInstanceID:   "rt-busy-1",
+		}, content.mapping("MEMORY.md", memV1))
+		var viewRef lingercontext.ViewRef
+		_ = json.Unmarshal(ref, &viewRef)
+		agyWS = legacyContextWorkspacePath(viewsRoot, ctxKey)
+		seedV0110ContextViewDB(t, dbPath, viewsRoot, true, []seededLegacyContext{{
+			TenantID:            tenantID,
+			RunnerID:            runnerID,
+			AgentID:             agentID,
+			WorkspaceGrantID:    "grant-1",
+			ExecutionContextKey: ctxKey,
+			RuntimeInstanceID:   "rt-busy-1",
+			ViewDigest:          viewRef.ViewDigest,
+			WorkspacePath:       agyWS,
+			MemoryBody:          memV1,
+			LegacyFileBody:      legacyNote,
+			InstanceID:          "",
+		}})
+		h = bootUpgradedDaemon(t, stateDir, homeDir, grantDir, instanceID, runnerID, tenantID, content, true, "", nil)
+		return dbPath, agyWS, ref, h
+	}
+
+	makeCmd := func(opID string, ref json.RawMessage, prompt string) protocol.Command {
+		return buildRealOperationStartCommand(
+			opID, tenantID, runnerID, agentID, "reg-agy", "antigravity",
+			ctxKey, "rt-busy-1", ref,
+			map[string]any{
+				"kind":    "run.start",
+				"runtime": map[string]any{"type": "antigravity", "model": "gemini-pro"},
+				"session": map[string]any{"sessionId": sessionID, "lingerMaterialized": true},
+				"input":   map[string]any{"text": prompt},
+			},
+		)
+	}
+
+	t.Run("brief_write_lock_retries_and_completes", func(t *testing.T) {
+		dbPath, agyWS, ref, h := setupCase(t)
+		defer h.shutdown()
+
+		blockerDB, err := sqlitedb.Open(dbPath)
+		if err != nil {
+			t.Fatalf("open blocker db: %v", err)
+		}
+		defer func() { _ = blockerDB.Close() }()
+		blockerTx, err := blockerDB.Begin()
+		if err != nil {
+			t.Fatalf("acquire blocker write lock: %v", err)
+		}
+		released := make(chan struct{})
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			_ = blockerTx.Rollback()
+			close(released)
+		}()
+
+		cmd := makeCmd("op-busy-brief", ref, "resume after brief sqlite lock")
+		if err := h.daemon.handleOperationStart(t.Context(), h.stream, cmd); err != nil {
+			t.Fatalf("handleOperationStart: %v", err)
+		}
+		<-released
+		ev := waitTerminalOperationEvent(t, h.stream, cmd.OperationID)
+		if ev.Type != protocol.EventOperationCompleted {
+			t.Fatalf("expected operation.completed after brief write lock, got %s payload=%s", ev.Type, string(ev.Payload))
+		}
+		assertRuntimePhaseRecords(t, "brief-lock antigravity", readWorkspaceFakeRecords(t, agyWS), runtimePhaseExpectation{
+			runtimeName:       "antigravity",
+			forbiddenMethod:   "session/new",
+			resumeMethod:      "session/resume",
+			promptMethod:      "session/prompt",
+			wantSessionID:     sessionID,
+			wantCwd:           agyWS,
+			wantLegacyContent: legacyNote,
+			minResumeCount:    1,
+			wantPrompts: []promptExpectation{
+				{substring: "resume after brief sqlite lock", memoryContent: strings.TrimSpace(memV1)},
+			},
+		})
+	})
+
+	t.Run("context_deadline_during_write_lock_not_misclassified_as_conflict", func(t *testing.T) {
+		dbPath, _, ref, h := setupCase(t)
+		defer h.shutdown()
+
+		blockerDB, err := sqlitedb.Open(dbPath)
+		if err != nil {
+			t.Fatalf("open blocker db: %v", err)
+		}
+		defer func() { _ = blockerDB.Close() }()
+		blockerTx, err := blockerDB.Begin()
+		if err != nil {
+			t.Fatalf("acquire blocker write lock: %v", err)
+		}
+		defer func() { _ = blockerTx.Rollback() }()
+
+		shortCtx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
+		defer cancel()
+		cmd1 := makeCmd("op-busy-deadline", ref, "deadline while locked")
+		if err := h.daemon.handleOperationStart(shortCtx, h.stream, cmd1); err != nil {
+			t.Fatalf("handleOperationStart(shortCtx): %v", err)
+		}
+		ev1 := waitTerminalOperationEvent(t, h.stream, cmd1.OperationID)
+		if ev1.Type != protocol.EventOperationFailed {
+			t.Fatalf("expected operation.failed on lock deadline, got %s payload=%s", ev1.Type, string(ev1.Payload))
+		}
+		if strings.Contains(string(ev1.Payload), "context_conflict") || strings.Contains(string(ev1.Payload), "belongs to another instance") {
+			t.Fatalf("lock timeout was misclassified as context_conflict: %s", string(ev1.Payload))
+		}
+		var payload struct {
+			Code    string                            `json:"code"`
+			Failure *provider.RuntimeExecutionFailure `json:"failure"`
+		}
+		if err := json.Unmarshal(ev1.Payload, &payload); err != nil {
+			t.Fatalf("decode failure payload: %v", err)
+		}
+		if payload.Code != "CONTEXT_VIEW_FAILED" || payload.Failure == nil || !strings.Contains(payload.Failure.Detail, "reason=deadline_exceeded") {
+			t.Fatalf("unexpected deadline failure payload: %+v raw=%s", payload, string(ev1.Payload))
+		}
+
+		// Once lock is released, the very next operation succeeds cleanly.
+		if err := blockerTx.Rollback(); err != nil {
+			t.Fatalf("release blocker lock: %v", err)
+		}
+		cmd2 := makeCmd("op-busy-after-deadline-unlock", ref, "resume after unlock")
+		if err := h.daemon.handleOperationStart(t.Context(), h.stream, cmd2); err != nil {
+			t.Fatalf("handleOperationStart(after unlock): %v", err)
+		}
+		if ev2 := waitTerminalOperationEvent(t, h.stream, cmd2.OperationID); ev2.Type != protocol.EventOperationCompleted {
+			t.Fatalf("expected operation.completed after unlock, got %s payload=%s", ev2.Type, string(ev2.Payload))
+		}
+	})
+
+	t.Run("sustained_write_lock_exhausted_returns_retryable_non_conflict_then_recovers", func(t *testing.T) {
+		dbPath, _, ref, h := setupCase(t)
+		defer h.shutdown()
+
+		blockerDB, err := sqlitedb.Open(dbPath)
+		if err != nil {
+			t.Fatalf("open blocker db: %v", err)
+		}
+		defer func() { _ = blockerDB.Close() }()
+		blockerTx, err := blockerDB.Begin()
+		if err != nil {
+			t.Fatalf("acquire blocker write lock: %v", err)
+		}
+		defer func() { _ = blockerTx.Rollback() }()
+
+		cmd1 := makeCmd("op-busy-exhausted", ref, "exhaust sqlite busy")
+		if err := h.daemon.handleOperationStart(t.Context(), h.stream, cmd1); err != nil {
+			t.Fatalf("handleOperationStart(locked): %v", err)
+		}
+		ev1 := waitTerminalOperationEvent(t, h.stream, cmd1.OperationID)
+		if ev1.Type != protocol.EventOperationFailed {
+			t.Fatalf("expected operation.failed when lock persists, got %s payload=%s", ev1.Type, string(ev1.Payload))
+		}
+		if strings.Contains(string(ev1.Payload), "context_conflict") || strings.Contains(string(ev1.Payload), "belongs to another instance") {
+			t.Fatalf("SQLITE_BUSY exhaustion was misclassified as context_conflict: %s", string(ev1.Payload))
+		}
+		var payload struct {
+			Code      string                            `json:"code"`
+			Retryable bool                              `json:"retryable"`
+			Failure   *provider.RuntimeExecutionFailure `json:"failure"`
+		}
+		if err := json.Unmarshal(ev1.Payload, &payload); err != nil {
+			t.Fatalf("decode busy failure payload: %v", err)
+		}
+		if payload.Code != "CONTEXT_VIEW_FAILED" || !payload.Retryable || payload.Failure != nil {
+			t.Fatalf("expected retryable CONTEXT_VIEW_FAILED without non-retryable failure block, got %+v raw=%s", payload, string(ev1.Payload))
+		}
+
+		// Unlock and retry: next operation must immediately adopt and complete.
+		if err := blockerTx.Rollback(); err != nil {
+			t.Fatalf("release blocker lock: %v", err)
+		}
+		cmd2 := makeCmd("op-busy-after-exhausted-unlock", ref, "resume after sustained lock clears")
+		if err := h.daemon.handleOperationStart(t.Context(), h.stream, cmd2); err != nil {
+			t.Fatalf("handleOperationStart(unlocked): %v", err)
+		}
+		if ev2 := waitTerminalOperationEvent(t, h.stream, cmd2.OperationID); ev2.Type != protocol.EventOperationCompleted {
+			t.Fatalf("expected operation.completed after unlock, got %s payload=%s", ev2.Type, string(ev2.Payload))
+		}
+	})
 }
