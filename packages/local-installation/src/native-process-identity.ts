@@ -36,7 +36,7 @@ function decodeClixml(text: string): string {
 }
 
 /** Condenses and redacts inspector stderr so failure messages stay safe and readable. */
-export function sanitizeInspectionStderr(stderr: string): string {
+export function sanitizeInspectionStderr(stderr = ""): string {
   const raw = stderr.trimStart().startsWith("#< CLIXML")
     ? decodeClixml(stderr)
     : stderr;
@@ -60,7 +60,12 @@ function formatInspectionFailure(
 function runProcess(
   executable: string,
   args: string[],
-  options: { timeoutMs: number; locale?: "c" | "inherited"; stepName?: string },
+  options: {
+    timeoutMs: number;
+    locale?: "c" | "inherited";
+    stepName?: string;
+    signal?: AbortSignal;
+  },
 ): Promise<ProcessResult> {
   // Inspectors must not inherit the lease and appear among the owned processes.
   // ps prints lstart in the caller's locale (a zh-CN Mac prints a different
@@ -71,27 +76,58 @@ function runProcess(
       ? { ...process.env }
       : { ...process.env, LC_ALL: "C", LANG: "C" };
   delete env[leaseKey];
-  const startedAt = Date.now();
+  const timeoutMs = Math.max(1, Math.floor(options.timeoutMs));
+  const startedAt = performance.now();
   return new Promise<ProcessResult>((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(
+        options.signal.reason instanceof Error
+          ? options.signal.reason
+          : Object.assign(new Error("The operation was aborted."), {
+              name: "AbortError",
+              code: "ABORT_ERR",
+            }),
+      );
+      return;
+    }
     execFile(
       executable,
       args,
       // Inspectors run in the background, including during Windows startup.
       {
         env,
-        timeout: options.timeoutMs,
+        timeout: timeoutMs,
         maxBuffer: MAX_INSPECTION_BUFFER,
         windowsHide: true,
+        ...(options.signal ? { signal: options.signal } : {}),
       },
       (error, stdout, stderr) => {
         if (error && error.code !== 1) {
-          const elapsedMs = Math.max(0, Date.now() - startedAt);
+          if (
+            options.signal?.aborted ||
+            error.name === "AbortError" ||
+            error.code === "ABORT_ERR"
+          ) {
+            reject(
+              error instanceof Error
+                ? error
+                : new Error("The operation was aborted."),
+            );
+            return;
+          }
+          const elapsedMs = Math.max(
+            0,
+            Math.round(performance.now() - startedAt),
+          );
           if (error.killed && error.signal) {
+            const detail = formatInspectionFailure(error, stderr);
             const substep = options.stepName ?? "native_process_identity";
             const commandName = path.basename(executable);
             const timeoutError = Object.assign(
               new Error(
-                `Native process identity inspection timed out (${substep}, ${elapsedMs}ms / ${options.timeoutMs}ms).`,
+                detail
+                  ? `Native process identity could not be inspected (${detail}).`
+                  : `Native process identity inspection timed out (${substep}, ${elapsedMs}ms / ${timeoutMs}ms).`,
                 { cause: error },
               ),
               {
@@ -99,7 +135,7 @@ function runProcess(
                 substep,
                 commandName,
                 elapsedMs,
-                timeoutMs: options.timeoutMs,
+                timeoutMs,
                 retryable: true,
               },
             );
@@ -427,7 +463,9 @@ export async function nativeProcessIdentity(
   lease: string,
   requireLeader = true,
   locale: "c" | "inherited" = "c",
+  options?: { timeoutMs?: number; signal?: AbortSignal },
 ): Promise<string | undefined> {
+  options?.signal?.throwIfAborted();
   try {
     if (process.platform === "win32") {
       const tree = windowsLeaseTree(await windowsProcesses(), lease);
@@ -436,10 +474,13 @@ export async function nativeProcessIdentity(
       return `win32:${found.pid}:${found.created}`;
     }
     if (process.platform === "linux") {
+      const readOpts = options?.signal
+        ? { encoding: "utf8" as const, signal: options.signal }
+        : ("utf8" as const);
       const [stat, status, environment] = await Promise.all([
-        readFile(`/proc/${pid}/stat`, "utf8"),
-        readFile(`/proc/${pid}/status`, "utf8"),
-        readFile(`/proc/${pid}/environ`, "utf8"),
+        readFile(`/proc/${pid}/stat`, readOpts),
+        readFile(`/proc/${pid}/status`, readOpts),
+        readFile(`/proc/${pid}/environ`, readOpts),
       ]);
       const closeParen = stat.lastIndexOf(")");
       if (closeParen < 0) return;
@@ -459,21 +500,27 @@ export async function nativeProcessIdentity(
       return `linux:${uid}:${startTime}`;
     }
     if (process.platform === "darwin") {
+      const timeoutMs =
+        options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)
+          ? Math.min(15_000, Math.max(1, Math.floor(options.timeoutMs)))
+          : 15_000;
       const [identity, environment] = await Promise.all([
         runProcess(
           "/bin/ps",
           ["-p", String(pid), "-o", "lstart=,uid=,pgid=,stat="],
           {
-            timeoutMs: 15_000,
+            timeoutMs,
             locale,
             stepName: "native_process_identity_birth",
+            signal: options?.signal,
           },
         ),
         // Read only this candidate. Never print the output: it contains
         // environment values. The unguessable launch lease survives execve.
         runProcess("/bin/ps", ["eww", "-p", String(pid), "-o", "command="], {
-          timeoutMs: 15_000,
+          timeoutMs,
           stepName: "native_process_identity_lease",
+          signal: options?.signal,
         }),
       ]);
       if (
@@ -493,13 +540,16 @@ export async function nativeProcessIdentity(
       return parsed.birth;
     }
   } catch (error) {
-    // Distinguish an indeterminate inspector timeout from a confirmed absent
-    // process so callers never treat an alive service as missing or enqueue
-    // it for rollback termination.
+    // Distinguish an indeterminate inspector timeout or caller abort from a
+    // confirmed absent process so callers never treat an alive service as
+    // missing or enqueue it for rollback termination.
     if (
-      error &&
-      typeof error === "object" &&
-      (error as { code?: unknown }).code === "COMMAND_TIMEOUT"
+      options?.signal?.aborted ||
+      (error &&
+        typeof error === "object" &&
+        ((error as { code?: unknown }).code === "COMMAND_TIMEOUT" ||
+          (error as { code?: unknown }).code === "ABORT_ERR" ||
+          (error as { name?: unknown }).name === "AbortError"))
     ) {
       throw error;
     }

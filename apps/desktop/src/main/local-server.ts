@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import {
   createHash,
@@ -880,12 +881,16 @@ export class LocalServerModule implements Module {
   #activeResume: Promise<void> | undefined;
   #activeResumeAbort: AbortController | undefined;
   #resumeEpoch = 0;
-  #retryTask: Promise<void> | undefined;
+  #resetTask: Promise<void> | undefined;
+  readonly #retryPreflightContext = new AsyncLocalStorage<symbol>();
+  #retryTask:
+    | { readonly promise: Promise<void>; readonly preflightToken: symbol }
+    | undefined;
   #autoRetryWake: (() => void) | undefined;
   #coldStartRecovery: ColdStartRecoveryState | undefined;
   #interruptedColdStartRecovery:
     | {
-        readonly record: LocalRecord;
+        readonly record?: LocalRecord;
         readonly metadata: ColdStartFailureMetadata;
         readonly attempt: number;
         readonly maxAutoAttempts: number;
@@ -1025,7 +1030,7 @@ export class LocalServerModule implements Module {
     // before this computer connected (the app quit or the computer went off
     // during its last steps) is not resumed: setup shows instead, and its
     // Install finishes that installation.
-    let record = await this.#readRecord();
+    const record = await this.#readRecord();
     if (this.#abort.signal.aborted) return;
     // The record stays in the default home, but the installation it names
     // may be in a location the person chose; that home converts too, and
@@ -1109,7 +1114,7 @@ export class LocalServerModule implements Module {
       this.#daemonConnection = undefined;
     });
     this.#offRetry = ctx.bus.on("local-server.retry", () => {
-      if (this.#recoverySuspendCount > 0) return;
+      if (this.#resetTask || this.#recoverySuspendCount > 0) return;
       if (this.#activeResume) {
         // Deduplicate against the active single-flight resume; if it is
         // sleeping in an auto-retry backoff delay, wake it immediately.
@@ -1122,17 +1127,48 @@ export class LocalServerModule implements Module {
         return;
       }
       if (this.#phase !== "failed") return;
+      const retryEpoch = this.#resumeEpoch;
+      const priorRecovery = this.#coldStartRecovery;
+      const priorMessage = this.#message || "LingerX could not start.";
+      const priorMetadata: ColdStartFailureMetadata = {
+        ...(priorRecovery?.diagnostics.stage
+          ? { stage: priorRecovery.diagnostics.stage }
+          : {}),
+        ...(priorRecovery?.diagnostics.substep
+          ? { substep: priorRecovery.diagnostics.substep }
+          : {}),
+        ...(priorRecovery?.diagnostics.elapsedMs !== undefined
+          ? { elapsedMs: priorRecovery.diagnostics.elapsedMs }
+          : {}),
+        ...(priorRecovery?.diagnostics.timeoutMs !== undefined
+          ? { timeoutMs: priorRecovery.diagnostics.timeoutMs }
+          : {}),
+        ...(priorRecovery?.diagnostics.totalMs !== undefined
+          ? { totalMs: priorRecovery.diagnostics.totalMs }
+          : {}),
+        ...(priorRecovery?.diagnostics.errorCode
+          ? { errorCode: priorRecovery.diagnostics.errorCode }
+          : {}),
+        ...(priorRecovery?.diagnostics.causeCode
+          ? { causeCode: priorRecovery.diagnostics.causeCode }
+          : {}),
+        ...(this.#beforeResumeBlocked
+          ? { stage: "before_resume", errorCode: "BEFORE_RESUME_FAILED" }
+          : {}),
+      };
+      const autoDelays =
+        this.#options.coldStartAutoRetryDelaysMs ??
+        COLD_START_AUTO_RETRY_DELAYS_MS;
+      const maxAutoAttempts =
+        priorRecovery?.maxAutoAttempts ?? 1 + autoDelays.length;
+      const priorAttempt = priorRecovery?.attempt ?? 1;
       this.#interruptedColdStartRecovery = undefined;
       const windows = ctx.get<WindowManagerModule>("WindowManager");
       if (typeof windows?.showColdStartRecovery === "function") {
-        const autoDelays =
-          this.#options.coldStartAutoRetryDelaysMs ??
-          COLD_START_AUTO_RETRY_DELAYS_MS;
-        const maxAutoAttempts = 1 + autoDelays.length;
         const ackState = buildColdStartRecoveryState({
           phase: "retrying",
           metadata: {
-            ...this.#coldStartRecovery?.diagnostics,
+            ...priorMetadata,
             stage: this.#beforeResumeBlocked
               ? "before_resume"
               : "installer_resume",
@@ -1143,12 +1179,38 @@ export class LocalServerModule implements Module {
         this.#coldStartRecovery = ackState;
         windows.showColdStartRecovery(ackState);
       }
+      const preflightToken = Symbol("retry-preflight");
+      const isRetryStale = (): boolean =>
+        retryEpoch !== this.#resumeEpoch ||
+        this.#resetTask !== undefined ||
+        this.#abort.signal.aborted;
+      const recordInterruptedRetry = (latestRecord?: LocalRecord): void => {
+        const effectiveMetadata: ColdStartFailureMetadata =
+          !this.#beforeResumeBlocked &&
+          priorMetadata.errorCode === "BEFORE_RESUME_FAILED"
+            ? { stage: "installer_resume" }
+            : {
+                ...priorMetadata,
+                stage: priorMetadata.stage ?? "installer_resume",
+              };
+        this.#interruptedColdStartRecovery = {
+          ...(latestRecord ? { record: latestRecord } : {}),
+          metadata: effectiveMetadata,
+          attempt: priorAttempt,
+          maxAutoAttempts,
+          message: priorMessage,
+        };
+      };
       const retryRun = (async () => {
         if (this.#beforeResumeBlocked && this.#options.beforeResume) {
           try {
-            await this.#options.beforeResume();
+            await this.#retryPreflightContext.run(preflightToken, () =>
+              this.#options.beforeResume!(),
+            );
+            if (isRetryStale()) return;
             this.#beforeResumeBlocked = false;
           } catch (error) {
+            if (isRetryStale()) return;
             const retryFailure =
               error instanceof Error ? error.message : String(error);
             ctx.log.error("local_server.before_resume_failed", {
@@ -1166,26 +1228,46 @@ export class LocalServerModule implements Module {
             return;
           }
         }
+        if (isRetryStale()) return;
+        if (this.#recoverySuspendCount > 0) {
+          recordInterruptedRetry();
+          return;
+        }
         const latest = await this.#readRecord();
-        const target = latest ?? record;
+        if (isRetryStale()) return;
+        if (this.#recoverySuspendCount > 0) {
+          recordInterruptedRetry(latest);
+          return;
+        }
+        if (!latest) {
+          if (this.#phase === "failed") {
+            this.#presentStartFailure(
+              ctx.get<WindowManagerModule>("WindowManager"),
+              priorMessage,
+              priorMetadata,
+              {
+                attempt: priorAttempt,
+                maxAutoAttempts,
+                exhausted: priorRecovery?.phase === "exhausted",
+              },
+            );
+          }
+          return;
+        }
         if (
-          target &&
           this.#phase === "failed" &&
-          this.#recoverySuspendCount === 0 &&
           !this.#beforeResumeBlocked &&
           !this.#activeResume
         ) {
-          record = target;
-          await this.#resume(target, this.#abort.signal);
+          await this.#resume(latest, this.#abort.signal);
         }
       })().finally(() => {
-        if (this.#retryTask === retryRun) this.#retryTask = undefined;
+        if (this.#retryTask?.promise === retryRun) this.#retryTask = undefined;
       });
-      this.#retryTask = retryRun;
+      this.#retryTask = { promise: retryRun, preflightToken };
       void retryRun;
     });
     this.#offReset = ctx.bus.on("local-server.reset", () => {
-      record = undefined;
       void this.#reset();
     });
     this.#offServerChanged = ctx.bus.on("server.changed", (serverUrl) => {
@@ -1694,9 +1776,12 @@ export class LocalServerModule implements Module {
   }
 
   async #waitForInFlightResume(waitMs = RESUME_ABORT_WAIT_MS): Promise<void> {
+    const inCurrentRetryPreflight =
+      this.#retryTask !== undefined &&
+      this.#retryPreflightContext.getStore() === this.#retryTask.preflightToken;
     const active = [
       this.#activeResume,
-      this.#retryTask,
+      inCurrentRetryPreflight ? undefined : this.#retryTask?.promise,
       this.#activeReconcile,
       ...this.#activeBackgroundTools,
     ].filter((task): task is Promise<void> => task !== undefined);
@@ -4170,6 +4255,7 @@ export class LocalServerModule implements Module {
         if (
           interrupted &&
           !this.#abort.signal.aborted &&
+          !this.#resetTask &&
           !this.#beforeResumeBlocked &&
           !this.#activeResume &&
           this.#phase !== "ready" &&
@@ -6649,6 +6735,10 @@ export class LocalServerModule implements Module {
    * opening setup.
    */
   async requestRecoveryReset(): Promise<boolean> {
+    if (this.#resetTask) {
+      await this.#resetTask;
+      return true;
+    }
     if (
       this.#activeResume ||
       this.#retryTask ||
@@ -6719,6 +6809,9 @@ export class LocalServerModule implements Module {
       readonly rethrowOnError?: boolean;
     },
   ): Promise<void> {
+    if (this.#resetTask) {
+      return Promise.resolve();
+    }
     if (this.#activeResume) {
       return this.#activeResume;
     }
@@ -6741,7 +6834,10 @@ export class LocalServerModule implements Module {
     const resumeAbort = new AbortController();
     this.#activeResumeAbort = resumeAbort;
     const resumeSignal = AbortSignal.any([signal, resumeAbort.signal]);
-    const isStale = () => epoch !== this.#resumeEpoch || resumeSignal.aborted;
+    const isStale = () =>
+      epoch !== this.#resumeEpoch ||
+      resumeSignal.aborted ||
+      this.#resetTask !== undefined;
     const retryingFromFailed = this.#phase === "failed";
     this.#interruptedColdStartRecovery = undefined;
     this.#cancelBackgroundReconcile();
@@ -7230,6 +7326,12 @@ export class LocalServerModule implements Module {
   // Install sets this computer up again in the same location, keeping what
   // is left of that instance.
   async #reset(): Promise<void> {
+    if (this.#resetTask) {
+      return this.#resetTask;
+    }
+    // Synchronously fence the reset before the first await so concurrent
+    // Cmd+R / local-server.retry / resume calls cannot race in and launch a
+    // second installer or overwrite idle state after setup.open.
     this.#resumeEpoch += 1;
     this.#interruptedColdStartRecovery = undefined;
     this.#coldStartRecovery = undefined;
@@ -7239,23 +7341,33 @@ export class LocalServerModule implements Module {
     this.#autoRetryWake?.();
     this.#cancelBackgroundReconcile();
     void this.#cancelBackgroundLocalmodelsTool();
-    await this.#waitForInFlightResume(RESUME_ABORT_WAIT_MS);
-    const ctx = this.#ctx!;
-    try {
-      await rm(this.#recordFile(), { force: true });
-      this.#origin = undefined;
-      this.#set("idle", "");
-      ctx.log.info("local_server.reset");
-      await ctx.get<EnrollmentModule>("Enrollment").unenroll();
-      ctx.config.update({ serverUrl: undefined, localServer: undefined });
-      const windows = ctx.get<WindowManagerModule>("WindowManager");
-      windows?.clearColdStartRecovery?.();
-      windows?.hide?.();
-      windows?.loadServer();
-    } catch (error) {
-      ctx.log.warn("local_server.reset_failed", { error: String(error) });
-    }
-    ctx.bus.emit("setup.open");
+    this.#ctx
+      ?.get<WindowManagerModule>("WindowManager")
+      ?.clearColdStartRecovery?.();
+    const task = (async () => {
+      await this.#waitForInFlightResume(RESUME_ABORT_WAIT_MS);
+      const ctx = this.#ctx;
+      if (!ctx) return;
+      try {
+        await rm(this.#recordFile(), { force: true });
+        this.#origin = undefined;
+        this.#set("idle", "");
+        ctx.log.info("local_server.reset");
+        await ctx.get<EnrollmentModule>("Enrollment").unenroll();
+        ctx.config.update({ serverUrl: undefined, localServer: undefined });
+        const windows = ctx.get<WindowManagerModule>("WindowManager");
+        windows?.clearColdStartRecovery?.();
+        windows?.hide?.();
+        windows?.loadServer();
+      } catch (error) {
+        ctx.log.warn("local_server.reset_failed", { error: String(error) });
+      }
+      ctx.bus.emit("setup.open");
+    })().finally(() => {
+      if (this.#resetTask === task) this.#resetTask = undefined;
+    });
+    this.#resetTask = task;
+    return task;
   }
 
   // An unreadable instance counts as pending so the resume runs in front.
@@ -7286,6 +7398,7 @@ export class LocalServerModule implements Module {
     // resuming now would race pre-backup stop, write-fence, health probe, or
     // rollback and could revive the previous release mid-switch.
     if (
+      this.#resetTask !== undefined ||
       this.#beforeResumeBlocked ||
       this.#recoverySuspendCount > 0 ||
       this.#resuming ||
@@ -7319,6 +7432,7 @@ export class LocalServerModule implements Module {
           const config = this.#ctx?.config.get();
           if (
             graceSignal.aborted ||
+            this.#resetTask !== undefined ||
             this.#recoverySuspendCount > 0 ||
             this.#resuming ||
             this.#reconcileAbort ||
@@ -7482,16 +7596,34 @@ export class LocalServerModule implements Module {
           escalationTimer = undefined;
         }
       };
+      const safeSpawnErrnoCodes = new Set([
+        "ENOENT",
+        "EACCES",
+        "EPERM",
+        "EISDIR",
+        "ENOTDIR",
+        "ENOEXEC",
+        "EAGAIN",
+        "EMFILE",
+        "ENFILE",
+        "ENOMEM",
+      ]);
       const toInstallerSpawnFailure = (err: unknown): ResumeStageFailure => {
-        const spawnMessage =
-          err instanceof Error
-            ? err.message
-            : typeof err === "string"
-              ? err
-              : "The installer resume failed to start";
+        const rawCode =
+          err &&
+          typeof err === "object" &&
+          typeof (err as { code?: unknown }).code === "string"
+            ? (err as { code: string }).code.trim().toUpperCase()
+            : undefined;
+        const safeCode =
+          rawCode && safeSpawnErrnoCodes.has(rawCode) ? rawCode : undefined;
+        const spawnMessage = safeCode
+          ? `The installer resume failed to start (${safeCode}).`
+          : "The installer resume failed to start.";
         return new ResumeStageFailure(spawnMessage, {
           stage: "installer_resume",
           errorCode: "INSTALLER_SPAWN_FAILED",
+          ...(safeCode ? { causeCode: safeCode } : {}),
         });
       };
       const finish = (code: number | null, destroyStdout = false) => {

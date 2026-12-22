@@ -7261,9 +7261,10 @@ test("continues Native startup with RUSTXNG_URL cleared when optional RustXNG fa
     settingsPath: path.join(f.home, "search", "settings.toml"),
   });
   vi.mocked(readRustXNGSettings).mockResolvedValueOnce({ httpPort: 29483 });
-  vi.mocked(startNativeRustXNG).mockRejectedValueOnce(
-    new Error("rustxng blocked by endpoint security"),
-  );
+  vi.mocked(startNativeRustXNG).mockImplementationOnce(async (opts) => {
+    opts.onStarted?.();
+    throw new Error("rustxng blocked by endpoint security");
+  });
 
   const events: string[] = [];
   const outcome = await installNativeSource({
@@ -7289,6 +7290,52 @@ test("continues Native startup with RUSTXNG_URL cleared when optional RustXNG fa
     .mock.calls.map(([options]) => options)
     .find((options) => options.name === "teamhub");
   expect(teamhubCall?.env?.RUSTXNG_URL).toBe("");
+});
+
+test("does not stop pre-existing RustXNG when identity check times out or reused sidecar fails readiness (#1993 R2)", async () => {
+  for (const failure of [
+    Object.assign(new Error("Native process identity timed out"), {
+      code: "COMMAND_TIMEOUT",
+      substep: "native_process_identity_birth",
+      timeoutMs: 15_000,
+      retryable: true,
+    }),
+    new Error("reused rustxng health probe failed"),
+  ]) {
+    vi.mocked(stopNativeProcess).mockClear();
+    const f = await fixture();
+    vi.mocked(prepareRuntime).mockResolvedValue({
+      code: 0,
+      state: "ready",
+      message: "ready",
+    });
+    vi.mocked(hasNativeSearchToolsForHost).mockReturnValueOnce(true);
+    const searchBin = path.join(f.home, "search", "bin");
+    vi.mocked(prepareNativeSearchTools).mockResolvedValueOnce({
+      bin: searchBin,
+      rustxng: path.join(searchBin, "rustxng"),
+      settingsPath: path.join(f.home, "search", "settings.toml"),
+    });
+    vi.mocked(readRustXNGSettings).mockResolvedValueOnce({ httpPort: 29483 });
+    // Existing RustXNG was NOT newly launched this run (`onStarted` never fired).
+    vi.mocked(startNativeRustXNG).mockRejectedValueOnce(failure);
+
+    const outcome = await installNativeSource({
+      home: f.home,
+      repo: f.repo,
+      name: "native-rustxng-existing",
+      setupChoice: "pi",
+      externalComputer: true,
+      signal: new AbortController().signal,
+      onEvent: () => {},
+    });
+
+    expect(outcome.code).toBe(0);
+    expect(stopNativeProcess).not.toHaveBeenCalledWith(
+      expect.anything(),
+      "rustxng",
+    );
+  }
 });
 
 test("records structured substep timeout metadata in logs and outcome details when services time out (#1993)", async () => {

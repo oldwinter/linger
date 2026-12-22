@@ -291,19 +291,26 @@ function recordedTree(
  * earlier release may never exit on its own; counting it as running kept
  * every start waiting for a service that was gone.
  */
-async function serving(record: Lease): Promise<boolean> {
+async function serving(
+  record: Lease,
+  options?: { timeoutMs?: number; signal?: AbortSignal },
+): Promise<boolean> {
   if (process.platform !== "win32")
-    return (await observed(record.pid, record.lease)) === record.birth;
+    return (
+      (await observed(record.pid, record.lease, true, "c", options)) ===
+      record.birth
+    );
   return recordedTree(await windowsProcesses(), record).length > 1;
 }
 export async function inspectNativeProcess(
   root: string,
   name: NativeService,
+  options?: { timeoutMs?: number; signal?: AbortSignal },
 ): Promise<NativeProcessState> {
   const record = await stored(root, name);
   if (!record) return { running: false };
   return {
-    running: await serving(record),
+    running: await serving(record, options),
     pid: record.pid,
     ...(record.releaseVersion ? { releaseVersion: record.releaseVersion } : {}),
   };

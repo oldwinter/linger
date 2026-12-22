@@ -13,7 +13,13 @@ interface PsResult {
 }
 
 const calls = vi.hoisted(
-  () => [] as Array<{ args: string[]; env: NodeJS.ProcessEnv }>,
+  () =>
+    [] as Array<{
+      args: string[];
+      env: NodeJS.ProcessEnv;
+      timeout?: number;
+      signal?: AbortSignal;
+    }>,
 );
 const spawnCalls = vi.hoisted(
   () => [] as Array<{ file: string; args: string[]; env: NodeJS.ProcessEnv }>,
@@ -28,10 +34,19 @@ vi.mock("node:child_process", () => ({
   execFile: (
     _executable: string,
     args: string[],
-    options: { env: NodeJS.ProcessEnv },
+    options: {
+      env: NodeJS.ProcessEnv;
+      timeout?: number;
+      signal?: AbortSignal;
+    },
     callback: (error: ExecFileException | null, stdout: string) => void,
   ) => {
-    calls.push({ args, env: options.env });
+    calls.push({
+      args,
+      env: options.env,
+      ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
     if (output.psHandler) {
       const result = output.psHandler(args);
       if (result.timedOut) {
@@ -774,5 +789,43 @@ describe("stopLease on macOS", () => {
     });
     expect(await readFile(recordPath, "utf8")).toContain('"pid":73285');
     expect(signalled).toEqual([]);
+
+    // 4. Positive remaining budget clamps Darwin /bin/ps timeout and forwards signal.
+    calls.length = 0;
+    const controller = new AbortController();
+    await expect(
+      inspectNativeProcess(root, "postgres", {
+        timeoutMs: 1_250,
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({
+      code: "COMMAND_TIMEOUT",
+      timeoutMs: 1_250,
+    });
+    expect(calls).toHaveLength(2);
+    for (const call of calls) {
+      expect(call.timeout).toBe(1_250);
+      expect(call.signal).toBe(controller.signal);
+    }
+
+    // 5. Never passes <= 0 timeout (which Node execFile treats as unbounded) and aborts immediately when signal is already aborted.
+    calls.length = 0;
+    await expect(
+      inspectNativeProcess(root, "postgres", { timeoutMs: 0 }),
+    ).rejects.toMatchObject({
+      code: "COMMAND_TIMEOUT",
+      timeoutMs: 1,
+    });
+    expect(calls.every((call) => call.timeout === 1)).toBe(true);
+
+    calls.length = 0;
+    controller.abort(new DOMException("Cancelled", "AbortError"));
+    await expect(
+      inspectNativeProcess(root, "postgres", {
+        timeoutMs: 1_250,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("Cancelled");
+    expect(calls).toHaveLength(0);
   });
 });

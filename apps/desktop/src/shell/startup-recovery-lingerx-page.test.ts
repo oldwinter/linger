@@ -232,8 +232,11 @@ describe("startup-recovery-lingerx.html (standalone recovery shell page)", () =>
     }
   });
 
-  it("has zero external network references and works completely offline via app://shell", () => {
+  it("has zero external network references and works completely offline via app://shell without fetch API", () => {
     expect(rawHtml).toContain("default-src 'none'");
+    expect(rawHtml).not.toContain("connect-src");
+    expect(rawHtml).not.toContain("startup-recovery/state");
+    expect(rawHtml).not.toMatch(/\bfetch\s*\(/);
     expect(rawHtml).not.toMatch(/https?:\/\//i);
     expect(rawHtml).not.toContain("127.0.0.1");
     expect(rawHtml).not.toContain("localhost");
@@ -340,17 +343,17 @@ describe("startup-recovery-lingerx.html (standalone recovery shell page)", () =>
     }
   });
 
-  it("queries authoritative main state when retry POST receives no acknowledgement within 60s (P2-3)", async () => {
+  it("submits CSRF-protected POST /startup-recovery/sync when retry gets no ack in 60s, ignores stale revisions, and unlocks if main never responds (P2-3, P2-4)", async () => {
     vi.useFakeTimers();
-    const state = buildColdStartRecoveryState({
-      phase: "failed",
-      attempt: 1,
-      maxAutoAttempts: 3,
-    });
-    const fetchSpy = vi.fn(async () => ({
-      ok: true,
-      json: async () => ({ state: { ...state, phase: "failed" } }),
-    }));
+    const state: ColdStartRecoveryState = {
+      ...buildColdStartRecoveryState({
+        phase: "failed",
+        attempt: 1,
+        maxAutoAttempts: 3,
+      }),
+      revision: 3,
+    };
+    const fetchSpy = vi.fn();
     vi.stubGlobal("fetch", fetchSpy);
     const page = mountRecoveryPage({ language: "zh-CN", state, theme: "dark" });
     try {
@@ -359,12 +362,54 @@ describe("startup-recovery-lingerx.html (standalone recovery shell page)", () =>
       ) as HTMLButtonElement;
       retryBtn.click();
       expect(retryBtn.disabled).toBe(true);
+      expect(page.submitted).toEqual([
+        {
+          action: "app://shell/startup-recovery/retry",
+          fields: { token: page.token },
+        },
+      ]);
 
+      // After 60s with no main-process ack, page requests authoritative sync via
+      // form POST (no fetch("app://...") dependency!).
       await vi.advanceTimersByTimeAsync(60_001);
-      expect(fetchSpy).toHaveBeenCalledWith(
-        "app://shell/startup-recovery/state",
-        { cache: "no-store" },
-      );
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(page.submitted).toHaveLength(2);
+      expect(page.submitted[1]).toEqual({
+        action: "app://shell/startup-recovery/sync",
+        fields: { token: page.token },
+      });
+
+      // Main process responds to /sync with an authoritative retrying state
+      // (revision 4) -> page stays busy and cancels the 5s fallback unlock.
+      const push = (
+        window as unknown as {
+          __lingerUpdateColdStartRecovery: (s: ColdStartRecoveryState) => void;
+        }
+      ).__lingerUpdateColdStartRecovery;
+      push({ ...state, phase: "retrying", revision: 4 });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(document.getElementById("card")?.dataset.phase).toBe("retrying");
+      expect(retryBtn.disabled).toBe(true);
+
+      // Out-of-order stale push (revision 2 < 4) must be ignored.
+      push({ ...state, phase: "failed", revision: 2 });
+      expect(document.getElementById("card")?.dataset.phase).toBe("retrying");
+      expect(retryBtn.disabled).toBe(true);
+
+      // Newer authoritative failure (revision 5) unlocks cleanly.
+      push({ ...state, phase: "failed", revision: 5 });
+      expect(document.getElementById("card")?.dataset.phase).toBe("failed");
+      expect(retryBtn.disabled).toBe(false);
+
+      // If main process never responds to /sync either, 5s secondary fallback unlocks.
+      retryBtn.click();
+      expect(retryBtn.disabled).toBe(true);
+      await vi.advanceTimersByTimeAsync(60_001);
+      expect(page.submitted.at(-1)).toEqual({
+        action: "app://shell/startup-recovery/sync",
+        fields: { token: page.token },
+      });
+      await vi.advanceTimersByTimeAsync(5_001);
       expect(document.getElementById("card")?.dataset.phase).toBe("failed");
       expect(retryBtn.disabled).toBe(false);
     } finally {

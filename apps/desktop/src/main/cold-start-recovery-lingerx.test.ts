@@ -1,4 +1,10 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 
 import {
@@ -123,12 +129,14 @@ const mocks = vi.hoisted(() => {
   }
 
   const forceSpawnEnoent = { enabled: false };
+  const registeredSchemes: unknown[] = [];
 
   const reset = (): void => {
     windows.length = 0;
     views.length = 0;
     protocolHandlers.clear();
     clipboardWrites.length = 0;
+    registeredSchemes.length = 0;
     theme.removeAllListeners();
     screen.removeAllListeners();
     forceSpawnEnoent.enabled = false;
@@ -139,6 +147,7 @@ const mocks = vi.hoisted(() => {
     views,
     protocolHandlers,
     clipboardWrites,
+    registeredSchemes,
     theme,
     screen,
     forceSpawnEnoent,
@@ -190,7 +199,9 @@ vi.mock("electron", () => ({
   nativeTheme: mocks.theme,
   net: { fetch: vi.fn() },
   protocol: {
-    registerSchemesAsPrivileged: vi.fn(),
+    registerSchemesAsPrivileged: vi.fn((schemes: unknown[]) => {
+      mocks.registeredSchemes.push(...schemes);
+    }),
     handle: (
       scheme: string,
       handler: (request: Request) => Promise<Response> | Response,
@@ -252,13 +263,14 @@ import { LanguageModule } from "./language.js";
 import { LocalServerModule } from "./local-server.js";
 import { EventBus, ModuleHost } from "./modules.js";
 import { navigationDecision, permissionAllowed } from "./navigation.js";
+import { applyShellTheme } from "./shell-theme.js";
 import {
   fixtureNode,
   stubModule,
   tempDirectory,
   waitForInstaller,
 } from "./test-support.js";
-import { WindowManagerModule } from "./window-manager.js";
+import { WindowManagerModule, registerAppScheme } from "./window-manager.js";
 
 vi.setConfig({ testTimeout: 20_000 });
 
@@ -1001,6 +1013,43 @@ describe("Cold-start recovery end-to-end integration (LocalServer + WindowManage
     } finally {
       await fTakeover.host.stop("quit");
     }
+
+    // Branch 4: Real ready takeover (resumeLocalServicesFromGatewayMode) while
+    // suspended transitions to ready, and release() keeps ready cleanly.
+    const fReadyTakeover = setupColdStartStack(
+      `
+        const fs = require("node:fs");
+        const path = require("node:path");
+        const runsFile = path.join(__dirname, "runs");
+        const n = (fs.existsSync(runsFile) ? fs.readFileSync(runsFile, "utf8").length : 0) + 1;
+        fs.appendFileSync(runsFile, "1");
+        if (n === 1) {
+          console.log(JSON.stringify({ code: 1, state: "failed", details: { causeCode: "COMMAND_TIMEOUT" } }));
+        } else {
+          console.log(JSON.stringify({ code: 0, state: "ready", details: { origin: "http://127.0.0.1:4310" } }));
+        }
+      `,
+      { autoRetryDelaysMs: [1_500] },
+    );
+    await fReadyTakeover.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(
+          fReadyTakeover.windowManager.coldStartRecoveryState()?.phase,
+        ).toBe("auto-retrying"),
+      );
+      const release =
+        await fReadyTakeover.localServer.suspendRecovery("gateway_takeover");
+      await fReadyTakeover.localServer.resumeLocalServicesFromGatewayMode();
+      expect(fReadyTakeover.localServer.status().phase).toBe("ready");
+      release();
+      expect(fReadyTakeover.localServer.status().phase).toBe("ready");
+      expect(
+        fReadyTakeover.windowManager.coldStartRecoveryState(),
+      ).toBeUndefined();
+    } finally {
+      await fReadyTakeover.host.stop("quit");
+    }
   });
 
   it("caps repeated render-process-gone bursts and recovers mid-transition workspace crashes without restarting ready server (P2-2)", async () => {
@@ -1124,7 +1173,7 @@ describe("Cold-start recovery end-to-end integration (LocalServer + WindowManage
     }
   });
 
-  it("wraps installer spawn ENOENT without PID in structured INSTALLER_SPAWN_FAILED without leaking paths (P2-6)", async () => {
+  it("wraps installer spawn ENOENT without PID in structured INSTALLER_SPAWN_FAILED without leaking paths in status, logs, or diagnostics (P2-6)", async () => {
     mocks.forceSpawnEnoent.enabled = true;
     const f = setupColdStartStack("process.exit(42)", {
       autoRetryDelaysMs: [],
@@ -1136,9 +1185,32 @@ describe("Cold-start recovery end-to-end integration (LocalServer + WindowManage
       );
       const state = f.windowManager.coldStartRecoveryState()!;
       expect(state.diagnostics.errorCode).toBe("INSTALLER_SPAWN_FAILED");
+      expect(state.diagnostics.causeCode).toBe("ENOENT");
       expect(state.diagnostics.stage).toBe("installer_resume");
       expect(state.diagnosticsText).not.toContain("r1-missing-installer");
       expect(state.diagnosticsText).not.toContain(f.root);
+
+      const statusMessage = f.localServer.status().message;
+      expect(statusMessage).toBe(
+        "The installer resume failed to start (ENOENT).",
+      );
+      expect(statusMessage).not.toContain("r1-missing-installer");
+      expect(statusMessage).not.toContain(f.root);
+
+      const failedLog = f.logs.find(
+        (entry) => entry.event === "local_server.resume_failed",
+      );
+      expect(failedLog?.fields?.error_code).toBe("INSTALLER_SPAWN_FAILED");
+      expect(failedLog?.fields?.cause_code).toBe("ENOENT");
+      const loggedError =
+        typeof failedLog?.fields?.error === "string"
+          ? failedLog.fields.error
+          : "";
+      expect(loggedError).toBe(
+        "The installer resume failed to start (ENOENT).",
+      );
+      expect(loggedError).not.toContain("r1-missing-installer");
+      expect(loggedError).not.toContain(f.root);
     } finally {
       mocks.forceSpawnEnoent.enabled = false;
       await f.host.stop("quit");
@@ -1237,6 +1309,493 @@ describe("Cold-start recovery end-to-end integration (LocalServer + WindowManage
       });
       expect(postRecoveryReload.preventDefault).not.toHaveBeenCalled();
       expect(runs()).toBe(2);
+    } finally {
+      await f.host.stop("quit");
+    }
+  });
+
+  it("blocks concurrent Cmd+R, direct retry, and duplicate reset during requestRecoveryReset() and ignores late exit (R2 P1-1)", async () => {
+    const f = setupColdStartStack(
+      `
+        const fs = require("node:fs");
+        const path = require("node:path");
+        fs.appendFileSync(path.join(__dirname, "runs"), "1");
+        console.log(JSON.stringify({ code: 1, state: "failed", details: { causeCode: "COMMAND_TIMEOUT" } }));
+      `,
+      { autoRetryDelaysMs: [] },
+    );
+    await f.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(f.localServer.status().phase).toBe("failed"),
+      );
+      const w = mocks.views.at(-1)!.webContents;
+      await vi.waitFor(() => expect(w.getURL()).toBe(COLD_START_RECOVERY_URL));
+      w.emit("did-finish-load");
+
+      let phaseAtSetupOpen: string | undefined;
+      let setupOpenCount = 0;
+      f.bus.on("setup.open", () => {
+        setupOpenCount += 1;
+        phaseAtSetupOpen = f.localServer.status().phase;
+      });
+
+      // Trigger reset and synchronously race Cmd+R, direct retry, and a second reset
+      // before the async unlink/unenroll finishes.
+      const reset1 = f.localServer.requestRecoveryReset();
+      const reset2 = f.localServer.requestRecoveryReset();
+      const cmdREvent = { preventDefault: vi.fn() };
+      w.emit("before-input-event", cmdREvent, {
+        key: "r",
+        type: "keyDown",
+        meta: process.platform === "darwin",
+        control: process.platform !== "darwin",
+        alt: false,
+      });
+      f.bus.emit("local-server.retry");
+
+      const [accepted1, accepted2] = await Promise.all([reset1, reset2]);
+      expect(accepted1).toBe(true);
+      expect(accepted2).toBe(true);
+      expect(cmdREvent.preventDefault).toHaveBeenCalledOnce();
+      expect(setupOpenCount).toBe(1);
+
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      const runs = readFileSync(
+        path.join(f.installerDirectory, "runs"),
+        "utf8",
+      ).length;
+      expect([
+        phaseAtSetupOpen,
+        runs,
+        f.localServer.status().phase,
+        f.windowManager.coldStartRecoveryState()?.phase,
+      ]).toEqual(["idle", 1, "idle", undefined]);
+      expect(
+        existsSync(path.join(f.home, "desktop", "local-server.json")),
+      ).toBe(false);
+    } finally {
+      await f.host.stop("quit");
+    }
+
+    // Sub-case: late installer exit output after local-server.reset aborts an active run
+    // must never overwrite idle state or re-open the recovery page.
+    const fLate = setupColdStartStack(
+      `
+        const fs = require("node:fs");
+        const path = require("node:path");
+        fs.appendFileSync(path.join(__dirname, "runs"), "1");
+        process.on("SIGTERM", () => {
+          setTimeout(() => {
+            console.log(JSON.stringify({ code: 1, state: "failed", details: { causeCode: "COMMAND_TIMEOUT" } }));
+            process.exit(1);
+          }, 80);
+        });
+        setInterval(() => {}, 1000);
+      `,
+      { autoRetryDelaysMs: [] },
+    );
+    await fLate.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(existsSync(path.join(fLate.installerDirectory, "runs"))).toBe(
+          true,
+        ),
+      );
+      let lateSetupOpened = false;
+      fLate.bus.on("setup.open", () => {
+        lateSetupOpened = true;
+      });
+      fLate.bus.emit("local-server.reset");
+      await waitForInstaller(() => expect(lateSetupOpened).toBe(true));
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      expect(fLate.localServer.status().phase).toBe("idle");
+      expect(fLate.windowManager.coldStartRecoveryState()).toBeUndefined();
+    } finally {
+      await fLate.host.stop("quit");
+    }
+  });
+
+  it("restores interrupted failed state on outermost release() when suspendRecovery interrupts manual retry before #resumeInner (R2 P1-2)", async () => {
+    const f = setupColdStartStack(
+      `
+        const fs = require("node:fs");
+        const path = require("node:path");
+        const file = path.join(__dirname, "runs");
+        fs.appendFileSync(file, "1");
+        const count = fs.readFileSync(file, "utf8").length;
+        console.log(JSON.stringify(
+          count === 1
+            ? { code: 1, state: "failed", details: { causeCode: "COMMAND_TIMEOUT" } }
+            : { code: 0, state: "ready", details: { origin: "http://127.0.0.1:4310" } }
+        ));
+      `,
+      { autoRetryDelaysMs: [] },
+    );
+    await f.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(f.localServer.status().phase).toBe("failed"),
+      );
+      const w = mocks.views.at(-1)!.webContents;
+      await vi.waitFor(() => expect(w.getURL()).toBe(COLD_START_RECOVERY_URL));
+      w.emit("did-finish-load");
+
+      // Emit manual retry (synchronously pushes retrying ack and enters #readRecord),
+      // then immediately suspendRecovery before installer starts.
+      f.bus.emit("local-server.retry");
+      expect(f.windowManager.coldStartRecoveryState()?.phase).toBe("retrying");
+
+      const releaseOuter = await f.localServer.suspendRecovery("outer");
+      const releaseInner = await f.localServer.suspendRecovery("inner");
+
+      // Releasing inner nested suspend must NOT prematurely restore failed state.
+      releaseInner();
+      expect(f.windowManager.coldStartRecoveryState()?.phase).toBe("retrying");
+
+      // Outermost release (even called twice) must synchronously restore interrupted failed state.
+      releaseOuter();
+      releaseOuter();
+      expect(f.localServer.status().phase).toBe("failed");
+      expect(f.windowManager.coldStartRecoveryState()?.phase).toBe("failed");
+      expect(f.windowManager.coldStartRecoveryState()?.reason).toBe(
+        "interrupted",
+      );
+      expect(
+        readFileSync(path.join(f.installerDirectory, "runs"), "utf8").length,
+      ).toBe(1);
+
+      // First Cmd+R must now work and launch strictly 1 new installer run -> ready.
+      const reloadEvent = { preventDefault: vi.fn() };
+      w.emit("before-input-event", reloadEvent, {
+        key: "r",
+        type: "keyDown",
+        meta: process.platform === "darwin",
+        control: process.platform !== "darwin",
+        alt: false,
+      });
+      expect(reloadEvent.preventDefault).toHaveBeenCalledOnce();
+      await waitForInstaller(() =>
+        expect(f.localServer.status().phase).toBe("ready"),
+      );
+      expect(
+        readFileSync(path.join(f.installerDirectory, "runs"), "utf8").length,
+      ).toBe(2);
+    } finally {
+      await f.host.stop("quit");
+    }
+
+    // Sub-case: after interrupted release(), requestRecoveryReset() is also accepted immediately.
+    const fReset = setupColdStartStack(
+      `console.log(JSON.stringify({ code: 1, state: "failed", details: { causeCode: "COMMAND_TIMEOUT" } }));`,
+      { autoRetryDelaysMs: [] },
+    );
+    await fReset.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(fReset.localServer.status().phase).toBe("failed"),
+      );
+      fReset.bus.emit("local-server.retry");
+      const release = await fReset.localServer.suspendRecovery("release_check");
+      release();
+      expect(fReset.windowManager.coldStartRecoveryState()?.phase).toBe(
+        "failed",
+      );
+      expect(await fReset.localServer.requestRecoveryReset()).toBe(true);
+      expect(fReset.localServer.status().phase).toBe("idle");
+    } finally {
+      await fReset.host.stop("quit");
+    }
+  });
+
+  it("caps render-process-gone reloads across 8 rapid did-finish-load -> crash cycles within 10s (R2 P2-3)", async () => {
+    const f = setupColdStartStack(
+      `
+        const fs = require("node:fs");
+        const path = require("node:path");
+        fs.appendFileSync(path.join(__dirname, "runs"), "1");
+        console.log(JSON.stringify({ code: 1, state: "failed", details: { causeCode: "COMMAND_TIMEOUT" } }));
+      `,
+      { autoRetryDelaysMs: [] },
+    );
+    await f.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(f.localServer.status().phase).toBe("failed"),
+      );
+      const w = mocks.views.at(-1)!.webContents;
+      await vi.waitFor(() => expect(w.getURL()).toBe(COLD_START_RECOVERY_URL));
+      const initialLoads = w.loadURL.mock.calls.length;
+
+      for (let i = 0; i < 8; i += 1) {
+        w.emit("did-finish-load");
+        w.emit("render-process-gone", {}, { reason: "crashed" });
+      }
+
+      const extraLoads = w.loadURL.mock.calls.length - initialLoads;
+      expect(extraLoads).toBeLessThanOrEqual(3);
+      expect(w.loadURL.mock.calls.at(-1)?.[0]).toMatch(
+        /^app:\/\/offline\/\?failed=/,
+      );
+      const crashWarns = f.logs.filter(
+        (entry) => entry.event === "window.render_process_gone",
+      );
+      expect(crashWarns.length).toBeLessThanOrEqual(3);
+      expect(
+        crashWarns.filter((entry) => entry.fields?.limit_reached === true),
+      ).toHaveLength(1);
+      expect(
+        readFileSync(path.join(f.installerDirectory, "runs"), "utf8").length,
+      ).toBe(1);
+    } finally {
+      await f.host.stop("quit");
+    }
+  });
+
+  it("uses registerAppScheme() without supportFetchAPI, removes GET /startup-recovery/state, and gates POST /startup-recovery/sync with CSRF checks (R2 P2-4)", async () => {
+    registerAppScheme();
+    expect(mocks.registeredSchemes).toEqual([
+      { scheme: "app", privileges: { standard: true, secure: true } },
+    ]);
+
+    const f = setupColdStartStack(
+      `console.log(JSON.stringify({ code: 1, state: "failed", details: { causeCode: "COMMAND_TIMEOUT" } }));`,
+      { autoRetryDelaysMs: [] },
+    );
+    await f.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(f.localServer.status().phase).toBe("failed"),
+      );
+      const w = mocks.views.at(-1)!.webContents;
+      await vi.waitFor(() => expect(w.getURL()).toBe(COLD_START_RECOVERY_URL));
+      const appHandler = mocks.protocolHandlers.get("app")!;
+
+      // Unprotected GET /startup-recovery/state must no longer exist.
+      const legacyGet = await appHandler(
+        new Request("app://shell/startup-recovery/state"),
+      );
+      expect(legacyGet.status).toBe(404);
+
+      const pageHtml = await (
+        await appHandler(new Request(COLD_START_RECOVERY_URL))
+      ).text();
+      const token =
+        /name="linger-recovery-token"\s+content="([0-9a-f]{64})"/u.exec(
+          pageHtml,
+        )?.[1];
+      expect(token).toMatch(/^[0-9a-f]{64}$/);
+      w.emit("did-finish-load");
+
+      // Untrusted / missing-token / GET sync requests must be rejected with 403.
+      const badGet = await appHandler(
+        new Request("app://shell/startup-recovery/sync"),
+      );
+      expect(badGet.status).toBe(403);
+      const badToken = await appHandler(
+        new Request("app://shell/startup-recovery/sync", {
+          method: "POST",
+          headers: {
+            origin: "app://shell",
+            referer: COLD_START_RECOVERY_URL,
+            "content-type": "application/x-www-form-urlencoded",
+          },
+          body: "token=deadbeef",
+        }),
+      );
+      expect(badToken.status).toBe(403);
+
+      // Trusted POST /startup-recovery/sync pushes authoritative state with revision.
+      w.executeJavaScript.mockClear();
+      const validSync = await appHandler(
+        new Request("app://shell/startup-recovery/sync", {
+          method: "POST",
+          headers: {
+            origin: "app://shell",
+            referer: COLD_START_RECOVERY_URL,
+            "sec-fetch-dest": "document",
+            "sec-fetch-mode": "navigate",
+            "content-type": "application/x-www-form-urlencoded",
+          },
+          body: `token=${token}`,
+        }),
+      );
+      expect(validSync.status).toBe(204);
+      expect(w.executeJavaScript).toHaveBeenCalledWith(
+        expect.stringContaining("window.__lingerUpdateColdStartRecovery?.("),
+      );
+      expect(w.executeJavaScript).toHaveBeenCalledWith(
+        expect.stringContaining('"revision":'),
+      );
+    } finally {
+      await f.host.stop("quit");
+    }
+  });
+
+  it("syncs dark <-> black theme via applyShellTheme without nativeTheme updated, refuses symlinks, and fences non-local or cross-navigation writes (R2 P2-5)", async () => {
+    const sharedVariantFile = path.join(tempDirectory(), "shell-theme.json");
+    const f1 = setupColdStartStack(
+      `console.log(JSON.stringify({ code: 0, state: "ready", details: { origin: "http://127.0.0.1:4310" } }));`,
+      { theme: "dark", themeVariantFile: sharedVariantFile },
+    );
+    await f1.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(f1.localServer.status().phase).toBe("ready"),
+      );
+      const w = mocks.views.at(-1)!.webContents;
+      await vi.waitFor(() => expect(w.getURL()).toBe("http://127.0.0.1:4310"));
+      // Initial load: dark.
+      w.executeJavaScript.mockResolvedValueOnce("dark" as never);
+      w.emit("did-finish-load");
+      await vi.waitFor(() =>
+        expect(readFileSync(sharedVariantFile, "utf8")).toContain('"dark"'),
+      );
+
+      // Switch dark -> black inside same dark native appearance (no nativeTheme "updated").
+      w.executeJavaScript.mockResolvedValueOnce("black" as never);
+      applyShellTheme("dark");
+      await vi.waitFor(() =>
+        expect(readFileSync(sharedVariantFile, "utf8")).toContain('"black"'),
+      );
+
+      // Cross-navigation fence: if navigation starts before executeJavaScript resolves,
+      // stale result ("light") must NOT overwrite persisted "black".
+      let resolveStale!: (value: unknown) => void;
+      w.executeJavaScript.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveStale = resolve;
+          }) as never,
+      );
+      applyShellTheme("dark");
+      w.emit(
+        "did-start-navigation",
+        {},
+        "http://127.0.0.1:4310/other",
+        false,
+        true,
+      );
+      resolveStale("light");
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(readFileSync(sharedVariantFile, "utf8")).toContain('"black"');
+
+      // Non-local server must NEVER read or overwrite the local sidecar.
+      f1.config.update({ localServer: false });
+      w.executeJavaScript.mockClear();
+      applyShellTheme("dark");
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(w.executeJavaScript).not.toHaveBeenCalled();
+      expect(readFileSync(sharedVariantFile, "utf8")).toContain('"black"');
+    } finally {
+      await f1.host.stop("quit");
+    }
+
+    // Symlink refusal test on both write and read.
+    const symlinkDir = tempDirectory();
+    const targetFile = path.join(symlinkDir, "outside-secret.json");
+    writeFileSync(targetFile, '{"theme":"black","secret":"untouched"}\n');
+    const symlinkPath = path.join(symlinkDir, "theme-symlink.json");
+    symlinkSync(targetFile, symlinkPath);
+
+    const fSym = setupColdStartStack(
+      `console.log(JSON.stringify({ code: 0, state: "ready", details: { origin: "http://127.0.0.1:4310" } }));`,
+      { theme: "dark", themeVariantFile: symlinkPath },
+    );
+    await fSym.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(fSym.localServer.status().phase).toBe("ready"),
+      );
+      const w = mocks.views.at(-1)!.webContents;
+      await vi.waitFor(() => expect(w.getURL()).toBe("http://127.0.0.1:4310"));
+      w.executeJavaScript.mockResolvedValueOnce("light" as never);
+      w.emit("did-finish-load");
+      await vi.waitFor(() =>
+        expect(
+          fSym.logs.some(
+            (entry) => entry.event === "window.theme_variant_write_rejected",
+          ),
+        ).toBe(true),
+      );
+      expect(readFileSync(targetFile, "utf8")).toBe(
+        '{"theme":"black","secret":"untouched"}\n',
+      );
+    } finally {
+      await fSym.host.stop("quit");
+    }
+
+    // Cold-start recovery read must also refuse the symlink and fall back to "dark".
+    const fSymRead = setupColdStartStack(
+      `console.log(JSON.stringify({ code: 1, state: "failed", details: { causeCode: "COMMAND_TIMEOUT" } }));`,
+      {
+        theme: "dark",
+        themeVariantFile: symlinkPath,
+        autoRetryDelaysMs: [],
+      },
+    );
+    await fSymRead.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(fSymRead.localServer.status().phase).toBe("failed"),
+      );
+      const appHandler = mocks.protocolHandlers.get("app")!;
+      const html = await (
+        await appHandler(new Request(COLD_START_RECOVERY_URL))
+      ).text();
+      expect(html).toContain('data-theme="dark"');
+      expect(html).not.toContain('data-theme="black"');
+      expect(
+        fSymRead.logs.some(
+          (entry) => entry.event === "window.theme_variant_read_rejected",
+        ),
+      ).toBe(true);
+    } finally {
+      await fSymRead.host.stop("quit");
+    }
+  });
+
+  it("does not self-deadlock for 30s when manual retry beforeResume re-entrantly calls suspendRecovery (R2 P2-7)", async () => {
+    let calls = 0;
+    let suspendDurationMs = -1;
+    const ref: { localServer?: LocalServerModule } = {};
+    const f = setupColdStartStack(
+      `console.log(JSON.stringify({ code: 0, state: "ready", details: { origin: "http://127.0.0.1:4310" } }));`,
+      {
+        autoRetryDelaysMs: [],
+        beforeResume: async () => {
+          calls += 1;
+          if (calls === 1) {
+            throw new Error("initial beforeResume failure");
+          }
+          const t0 = performance.now();
+          const release =
+            await ref.localServer!.suspendRecovery("rollback:fixture");
+          suspendDurationMs = performance.now() - t0;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          release();
+        },
+      },
+    );
+    ref.localServer = f.localServer;
+    await f.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(f.localServer.status().phase).toBe("failed"),
+      );
+      expect(f.windowManager.coldStartRecoveryState()?.reason).toBe(
+        "manual-recovery",
+      );
+
+      // Manual retry invokes beforeResume, which re-entrantly calls suspendRecovery().
+      // Must return immediately without hitting the 30s SUSPEND_RESUME_WAIT_MS timeout.
+      f.bus.emit("local-server.retry");
+      await waitForInstaller(() =>
+        expect(f.localServer.status().phase).toBe("ready"),
+      );
+      expect(calls).toBe(2);
+      expect(suspendDurationMs).toBeGreaterThanOrEqual(0);
+      expect(suspendDurationMs).toBeLessThan(1_000);
     } finally {
       await f.host.stop("quit");
     }

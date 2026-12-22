@@ -28,10 +28,34 @@ export function currentShellColors(): ShellColors {
   return shellColors(nativeTheme?.shouldUseDarkColors ?? false);
 }
 
+const appliedListeners = new Set<(preference: ThemePreference) => void>();
+
 /** Syncs Electron's nativeTheme source so titlebars and shell pages match the SPA. */
 export function applyShellTheme(preference: ThemePreference): void {
-  if (!nativeTheme) return;
-  nativeTheme.themeSource = preference;
+  if (nativeTheme) {
+    nativeTheme.themeSource = preference;
+  }
+  for (const listener of appliedListeners) {
+    try {
+      listener(preference);
+    } catch {
+      // Best-effort notification; never block theme application.
+    }
+  }
+}
+
+/**
+ * Fires whenever `applyShellTheme` is called, including transitions within the
+ * same native dark appearance (such as `dark` <-> `black`) where Electron's
+ * `nativeTheme` does not emit an `"updated"` event.
+ */
+export function onShellThemeApplied(
+  listener: (preference: ThemePreference) => void,
+): () => void {
+  appliedListeners.add(listener);
+  return () => {
+    appliedListeners.delete(listener);
+  };
 }
 
 export function currentShellThemeSource(): ThemePreference {

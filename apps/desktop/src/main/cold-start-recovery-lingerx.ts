@@ -2,11 +2,11 @@ import { redact } from "@linger/local-installation/redaction";
 
 export const COLD_START_RECOVERY_PATH = "/startup-recovery-lingerx.html";
 export const COLD_START_RECOVERY_URL = `app://shell${COLD_START_RECOVERY_PATH}`;
-export const COLD_START_RECOVERY_STATE_PATH = "/startup-recovery/state";
 export const COLD_START_RECOVERY_ACTION_PREFIX = "/startup-recovery/";
 
 export const COLD_START_RECOVERY_ACTIONS = [
   "/startup-recovery/retry",
+  "/startup-recovery/sync",
   "/startup-recovery/logs",
   "/startup-recovery/diagnostics",
   "/startup-recovery/send",
@@ -76,6 +76,7 @@ export interface ColdStartRecoveryState {
   readonly attempt: number;
   readonly maxAutoAttempts: number;
   readonly nextRetryDelayMs?: number;
+  readonly revision?: number;
   readonly canSendDiagnostics: boolean;
   readonly diagnostics: ColdStartRecoveryDiagnostics;
   readonly diagnosticsText: string;

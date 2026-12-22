@@ -2426,6 +2426,7 @@ async function runNativeSource(
           const rustXNG =
             searchTools && (await readRustXNGSettings(current.root));
           if (searchTools && rustXNG) {
+            let launchedThisRun = false;
             try {
               await startNativeRustXNG({
                 root: current.root,
@@ -2434,13 +2435,23 @@ async function runNativeSource(
                 settings: rustXNG,
                 proxyEnvSource: env,
                 signal,
-                onStarted: () => recordStarted("rustxng"),
+                onStarted: () => {
+                  launchedThisRun = true;
+                  recordStarted("rustxng");
+                },
               });
             } catch (error: unknown) {
               if (signal.aborted) throw error;
-              await stopNativeProcess(current.root, "rustxng").catch(
-                () => undefined,
-              );
+              // Clean up only if this run actually acquired a new RustXNG lease;
+              // never stop a pre-existing RustXNG on an indeterminate identity timeout
+              // or reused-process health probe failure.
+              if (launchedThisRun) {
+                await stopNativeProcess(current.root, "rustxng").catch(
+                  () => undefined,
+                );
+                const startedIndex = started.indexOf("rustxng");
+                if (startedIndex >= 0) started.splice(startedIndex, 1);
+              }
               searchTools = undefined;
               env = buildEnv();
               teamhubSettings = buildTeamhubSettings();

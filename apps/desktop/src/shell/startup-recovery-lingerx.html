@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src app://shell; font-src app://shell; connect-src app://shell; form-action app://shell"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src app://shell; font-src app://shell; form-action app://shell"
     />
     <meta name="linger-recovery-token" content="__LINGER_RECOVERY_TOKEN__" />
     <title data-t="pageTitle">LingerX</title>
@@ -1273,7 +1273,10 @@
 
       let retryLocked = false;
       let awaitingRetryAck = false;
+      let lastAuthoritativeRevision =
+        typeof currentState?.revision === "number" ? currentState.revision : 0;
       let retryUnlockTimer;
+      let syncFallbackTimer;
       let countdownTimer;
       let toastTimer;
 
@@ -1308,6 +1311,13 @@
         }
       };
 
+      const clearSyncFallback = () => {
+        if (syncFallbackTimer !== undefined) {
+          clearTimeout(syncFallbackTimer);
+          syncFallbackTimer = undefined;
+        }
+      };
+
       const setDisclosureOpen = (open) => {
         $("disclosure").dataset.open = open ? "true" : "false";
         $("disclosure-btn").setAttribute("aria-expanded", String(open));
@@ -1322,6 +1332,22 @@
 
       const renderState = (state, options = {}) => {
         if (!state || typeof state !== "object") return;
+        if (options.authoritative === true) {
+          const incomingRevision =
+            typeof state.revision === "number" &&
+            Number.isFinite(state.revision)
+              ? state.revision
+              : undefined;
+          if (
+            incomingRevision !== undefined &&
+            incomingRevision < lastAuthoritativeRevision
+          ) {
+            return;
+          }
+          if (incomingRevision !== undefined) {
+            lastAuthoritativeRevision = incomingRevision;
+          }
+        }
         currentState = state;
         clearCountdown();
 
@@ -1332,11 +1358,13 @@
         if (options.authoritative === true) {
           awaitingRetryAck = false;
           clearRetryUnlock();
+          clearSyncFallback();
           if (!busy) retryLocked = false;
         } else if (!busy) {
           awaitingRetryAck = false;
           retryLocked = false;
           clearRetryUnlock();
+          clearSyncFallback();
         }
 
         const card = $("card");
@@ -1505,29 +1533,22 @@
         $("send-btn").hidden = state.canSendDiagnostics !== true;
       };
 
-      const reconcileUnacknowledgedRetry = async () => {
+      const reconcileUnacknowledgedRetry = () => {
         if (!awaitingRetryAck) return;
-        try {
-          if (typeof fetch === "function") {
-            const response = await fetch("app://shell/startup-recovery/state", {
-              cache: "no-store",
-            });
-            if (response.ok) {
-              const payload = await response.json();
-              if (payload && payload.state) {
-                renderState(payload.state, { authoritative: true });
-                return;
-              }
-            }
-          }
-        } catch {}
-        if (awaitingRetryAck) {
+        // Request main-process authoritative state push via the same CSRF-protected
+        // POST form transport used by recovery actions (works on Electron app://
+        // schemes without requiring supportFetchAPI).
+        postAction("app://shell/startup-recovery/sync");
+        clearSyncFallback();
+        syncFallbackTimer = setTimeout(() => {
+          syncFallbackTimer = undefined;
+          if (!awaitingRetryAck) return;
           awaitingRetryAck = false;
           retryLocked = false;
           if (currentState?.phase === "retrying") {
             renderState({ ...currentState, phase: "failed" });
           }
-        }
+        }, 5_000);
       };
 
       const triggerRetry = () => {
@@ -1543,9 +1564,10 @@
         // Safety fallback only when the main process never acknowledges the
         // retry POST; cleared immediately once main pushes any state update.
         clearRetryUnlock();
+        clearSyncFallback();
         retryUnlockTimer = setTimeout(() => {
           retryUnlockTimer = undefined;
-          void reconcileUnacknowledgedRetry();
+          reconcileUnacknowledgedRetry();
         }, 60_000);
         postAction("app://shell/startup-recovery/retry");
       };
