@@ -192,6 +192,92 @@ func TestProjectMessageReplyTelemetryHonestSpeedAndCacheRules(t *testing.T) {
 		t.Fatalf("duration_ms = %v, want 2000", gotCtx.DurationMs)
 	}
 
+	// New RunTimeline pure context_used snapshot (cumulative_usage == 0, last_usage == 8192)
+	// must NOT copy last_usage into token consumption.
+	pureCtxNewRow := store.ListMessageReplyTelemetryRow{
+		MessageID: "msg_ctx_new",
+		RunID:     "run_ctx_new",
+		RunStatus: "succeeded",
+		UsageEventPayload: []byte(`{
+			"type":"usage.updated",
+			"model":"gemini-2.5-pro",
+			"engine":"gemini",
+			"granularity":"item",
+			"started_at_unix_ms":1000,
+			"responded_at_unix_ms":2500,
+			"last_usage":{"input":8192,"cache_read":0,"cache_write":0,"output":0},
+			"last_usage_source":"context_used",
+			"cumulative_usage":{"input":0,"cache_read":0,"cache_write":0,"output":0},
+			"request_count":1,
+			"tool_count":0,
+			"steps":[{"sequence":1,"granularity":"item","started_at_unix_ms":1000,"responded_at_unix_ms":2500,"usage":{"input":0,"cache_read":0,"cache_write":0,"output":0}}],
+			"final":true
+		}`),
+	}
+	gotPureCtxNew := projectMessageReplyTelemetry(pureCtxNewRow)
+	if gotPureCtxNew == nil || gotPureCtxNew.TotalTokens != nil || gotPureCtxNew.InputTokens != nil {
+		t.Fatalf("new pure context_used snapshot leaked tokens: %+v", gotPureCtxNew)
+	}
+
+	// usage-verified-step-1 real 150 in / 0 out (last_usage_source="context_used"
+	// with real step usage) must preserve and render 150 tokens.
+	verifiedInputOnlyRow := store.ListMessageReplyTelemetryRow{
+		MessageID: "msg_verified_150_0",
+		RunID:     "run_verified_150_0",
+		RunStatus: "succeeded",
+		UsageEventPayload: []byte(`{
+			"type":"usage.updated",
+			"model":"gemini-2.5-pro",
+			"engine":"gemini",
+			"granularity":"delta",
+			"started_at_unix_ms":1000,
+			"responded_at_unix_ms":1600,
+			"last_usage":{"input":150,"cache_read":0,"cache_write":0,"output":0},
+			"last_usage_source":"context_used",
+			"cumulative_usage":{"input":150,"cache_read":0,"cache_write":0,"output":0},
+			"request_count":1,
+			"tool_count":0,
+			"steps":[{"sequence":1,"granularity":"delta","started_at_unix_ms":1000,"responded_at_unix_ms":1600,"usage":{"input":150,"cache_read":0,"cache_write":0,"output":0}}],
+			"final":true
+		}`),
+	}
+	gotVerified150 := projectMessageReplyTelemetry(verifiedInputOnlyRow)
+	if gotVerified150 == nil || gotVerified150.TotalTokens == nil || *gotVerified150.TotalTokens != 150 ||
+		gotVerified150.InputTokens == nil || *gotVerified150.InputTokens != 150 {
+		t.Fatalf("usage-verified-step-1 150/0 swallowed by last_usage_source=context_used: %+v", gotVerified150)
+	}
+
+	// Real 150 in / 0 out step followed by later context_used 8192 step must
+	// project cumulative 150 tokens (never swallowed and never 8192/8342).
+	realThenCtxRow := store.ListMessageReplyTelemetryRow{
+		MessageID: "msg_real_then_ctx",
+		RunID:     "run_real_then_ctx",
+		RunStatus: "succeeded",
+		UsageEventPayload: []byte(`{
+			"type":"usage.updated",
+			"model":"gemini-2.5-pro",
+			"engine":"gemini",
+			"granularity":"delta",
+			"started_at_unix_ms":1000,
+			"responded_at_unix_ms":2200,
+			"last_usage":{"input":8192,"cache_read":0,"cache_write":0,"output":0},
+			"last_usage_source":"context_used",
+			"cumulative_usage":{"input":150,"cache_read":0,"cache_write":0,"output":0},
+			"request_count":2,
+			"tool_count":0,
+			"steps":[
+				{"sequence":1,"granularity":"delta","started_at_unix_ms":1000,"responded_at_unix_ms":1500,"usage":{"input":150,"cache_read":0,"cache_write":0,"output":0}},
+				{"sequence":2,"granularity":"item","started_at_unix_ms":1600,"responded_at_unix_ms":2200,"usage":{"input":0,"cache_read":0,"cache_write":0,"output":0}}
+			],
+			"final":true
+		}`),
+	}
+	gotRealThenCtx := projectMessageReplyTelemetry(realThenCtxRow)
+	if gotRealThenCtx == nil || gotRealThenCtx.TotalTokens == nil || *gotRealThenCtx.TotalTokens != 150 ||
+		gotRealThenCtx.InputTokens == nil || *gotRealThenCtx.InputTokens != 150 {
+		t.Fatalf("real 150 followed by context_used 8192 swallowed or polluted: %+v", gotRealThenCtx)
+	}
+
 	// Single-request historical delta event with tool_count > 0 must NOT derive fake tok/s.
 	acpToolDeltaRow := store.ListMessageReplyTelemetryRow{
 		MessageID: "msg_acp_tool",

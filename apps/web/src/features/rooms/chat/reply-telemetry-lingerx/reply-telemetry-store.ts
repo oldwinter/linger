@@ -19,6 +19,9 @@ export interface RunTelemetryBinding {
   readonly targetMessageId?: string;
   readonly outputOrdinal?: bigint;
   readonly targetRoomSeq?: number;
+  readonly parkedTargetMessageId?: string;
+  readonly parkedOutputOrdinal?: bigint;
+  readonly provenSupersededMessageIds?: readonly string[];
   readonly supersededByOtherRoom?: boolean;
   readonly targetMarkedContinuing?: boolean;
   readonly latestTelemetry?: TeamHubMessageReplyTelemetry;
@@ -31,9 +34,14 @@ export interface RoomRunTelemetryObservation {
   readonly targetMessageId?: string;
   readonly outputOrdinal?: bigint;
   readonly targetRoomSeq?: number;
+  readonly parkedTargetMessageId?: string;
+  readonly parkedOutputOrdinal?: bigint;
+  readonly provenSupersededMessageIds?: readonly string[];
   readonly hasTargetUpdate?: boolean;
   readonly usageOrdinal?: bigint;
   readonly usageTelemetry?: TeamHubMessageReplyTelemetry;
+  readonly persistedBaselineTelemetry?: TeamHubMessageReplyTelemetry;
+  readonly persistedBaselineOnly?: boolean;
   readonly supersededByOtherRoom?: boolean;
   readonly targetMarkedContinuing?: boolean;
   readonly entry?: LiveReplyTelemetryEntry;
@@ -124,6 +132,34 @@ function sameTelemetry(
   );
 }
 
+function sameStringList(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return (a?.length ?? 0) === (b?.length ?? 0);
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function mergeStringSet(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (!a?.length && !b?.length) return undefined;
+  const merged = new Set<string>();
+  if (a) {
+    for (const id of a) merged.add(id);
+  }
+  if (b) {
+    for (const id of b) merged.add(id);
+  }
+  return Array.from(merged);
+}
+
 function sameRunBinding(
   a: RunTelemetryBinding | undefined,
   b: RunTelemetryBinding | undefined,
@@ -136,6 +172,12 @@ function sameRunBinding(
     a.targetMessageId === b.targetMessageId &&
     a.outputOrdinal === b.outputOrdinal &&
     a.targetRoomSeq === b.targetRoomSeq &&
+    a.parkedTargetMessageId === b.parkedTargetMessageId &&
+    a.parkedOutputOrdinal === b.parkedOutputOrdinal &&
+    sameStringList(
+      a.provenSupersededMessageIds,
+      b.provenSupersededMessageIds,
+    ) &&
     a.supersededByOtherRoom === b.supersededByOtherRoom &&
     a.targetMarkedContinuing === b.targetMarkedContinuing &&
     a.usageOrdinal === b.usageOrdinal &&
@@ -218,12 +260,21 @@ export function isMessageSupersededByRun(
   if (!persistedRunId) return false;
   const binding = runBindingByKey.get(runBindingKey(roomId, persistedRunId));
   if (!binding) return false;
+  if (binding.provenSupersededMessageIds?.includes(messageId)) {
+    return true;
+  }
   if (binding.targetMessageId === undefined) {
     return Boolean(
       binding.supersededByOtherRoom || binding.targetMarkedContinuing,
     );
   }
   if (binding.targetMessageId === messageId) {
+    return false;
+  }
+  // Never hide a persisted message with a known room_seq based solely on an
+  // unloaded/parked target whose room_seq is unknown unless explicitly proven
+  // superseded in the Run's output stream.
+  if (binding.targetRoomSeq === undefined && persistedRoomSeq !== undefined) {
     return false;
   }
   if (
@@ -240,6 +291,9 @@ interface ResolvedRunTarget {
   readonly targetMessageId?: string;
   readonly outputOrdinal?: bigint;
   readonly targetRoomSeq?: number;
+  readonly parkedTargetMessageId?: string;
+  readonly parkedOutputOrdinal?: bigint;
+  readonly provenSupersededMessageIds?: readonly string[];
   readonly supersededByOtherRoom?: boolean;
   readonly targetMarkedContinuing?: boolean;
 }
@@ -257,8 +311,59 @@ function targetFieldsFromBinding(
     ...(binding.targetRoomSeq !== undefined
       ? { targetRoomSeq: binding.targetRoomSeq }
       : {}),
+    ...(binding.parkedTargetMessageId !== undefined
+      ? { parkedTargetMessageId: binding.parkedTargetMessageId }
+      : {}),
+    ...(binding.parkedOutputOrdinal !== undefined
+      ? { parkedOutputOrdinal: binding.parkedOutputOrdinal }
+      : {}),
+    ...(binding.provenSupersededMessageIds?.length
+      ? { provenSupersededMessageIds: binding.provenSupersededMessageIds }
+      : {}),
     ...(binding.supersededByOtherRoom ? { supersededByOtherRoom: true } : {}),
     ...(binding.targetMarkedContinuing ? { targetMarkedContinuing: true } : {}),
+  };
+}
+
+function mergeParkedTarget(
+  existing: RunTelemetryBinding | undefined,
+  incomingId: string | undefined,
+  incomingOrdinal: bigint | undefined,
+  activeTargetId: string | undefined,
+  activeOutputOrdinal: bigint | undefined,
+): {
+  readonly parkedTargetMessageId?: string;
+  readonly parkedOutputOrdinal?: bigint;
+} {
+  let id = existing?.parkedTargetMessageId;
+  let ordinal = existing?.parkedOutputOrdinal;
+
+  if (incomingId !== undefined) {
+    if (
+      id === undefined ||
+      ordinal === undefined ||
+      (incomingOrdinal !== undefined && incomingOrdinal >= ordinal)
+    ) {
+      id = incomingId;
+      ordinal = incomingOrdinal ?? ordinal;
+    }
+  }
+
+  // Clear parked entry once the parked message becomes active or is strictly
+  // outranked by a confirmed output ordinal.
+  if (
+    id === undefined ||
+    id === activeTargetId ||
+    (activeOutputOrdinal !== undefined &&
+      ordinal !== undefined &&
+      activeOutputOrdinal > ordinal)
+  ) {
+    return {};
+  }
+
+  return {
+    parkedTargetMessageId: id,
+    ...(ordinal !== undefined ? { parkedOutputOrdinal: ordinal } : {}),
   };
 }
 
@@ -271,6 +376,17 @@ function targetFieldsFromObservation(
     existing?.targetMessageId === obs.targetMessageId;
   const targetRoomSeq =
     obs.targetRoomSeq ?? (sameTarget ? existing.targetRoomSeq : undefined);
+  const provenSuperseded = mergeStringSet(
+    existing?.provenSupersededMessageIds,
+    obs.provenSupersededMessageIds,
+  );
+  const parked = mergeParkedTarget(
+    existing,
+    obs.parkedTargetMessageId,
+    obs.parkedOutputOrdinal,
+    obs.targetMessageId,
+    obs.outputOrdinal,
+  );
   return {
     ...(obs.targetMessageId !== undefined
       ? { targetMessageId: obs.targetMessageId }
@@ -279,6 +395,10 @@ function targetFieldsFromObservation(
       ? { outputOrdinal: obs.outputOrdinal }
       : {}),
     ...(targetRoomSeq !== undefined ? { targetRoomSeq } : {}),
+    ...parked,
+    ...(provenSuperseded?.length
+      ? { provenSupersededMessageIds: provenSuperseded }
+      : {}),
     ...(obs.supersededByOtherRoom ? { supersededByOtherRoom: true } : {}),
     ...(obs.targetMarkedContinuing ? { targetMarkedContinuing: true } : {}),
   };
@@ -288,7 +408,8 @@ function targetFieldsFromObservation(
  * Resolves the Run's authoritative output target independently from usage
  * snapshots so:
  * - newer targets (by outputOrdinal or higher room_seq) replace older targets,
- * - persisted higher-room_seq targets are never downgraded by stale batches,
+ * - persisted higher-room_seq targets are never hidden or downgraded by
+ *   missing-page outputs with unknown room_seq (those are parked instead),
  * - missing-page replays never retract an already-established target.
  */
 function resolveRunTarget(
@@ -298,6 +419,8 @@ function resolveRunTarget(
   const incomingCarriesTarget = Boolean(
     incoming.hasTargetUpdate ||
     incoming.targetMessageId !== undefined ||
+    incoming.parkedTargetMessageId !== undefined ||
+    incoming.provenSupersededMessageIds?.length ||
     incoming.supersededByOtherRoom ||
     incoming.targetMarkedContinuing,
   );
@@ -316,21 +439,60 @@ function resolveRunTarget(
     existing.targetMarkedContinuing,
   );
   if (!existingHasTargetAxis) {
-    return targetFieldsFromObservation(incoming, undefined);
+    return targetFieldsFromObservation(incoming, existing);
   }
 
-  const keepExisting = (): ResolvedRunTarget => {
+  const keepExisting = (
+    extraParkedId?: string,
+    extraParkedOrdinal?: bigint,
+  ): ResolvedRunTarget => {
     const base = targetFieldsFromBinding(existing);
-    if (
+    const mergedSuperseded = mergeStringSet(
+      existing.provenSupersededMessageIds,
+      incoming.provenSupersededMessageIds,
+    );
+    const nextRoomSeq =
       incoming.targetMessageId !== undefined &&
       incoming.targetMessageId === existing.targetMessageId &&
       existing.targetRoomSeq === undefined &&
       incoming.targetRoomSeq !== undefined
-    ) {
-      return { ...base, targetRoomSeq: incoming.targetRoomSeq };
-    }
-    return base;
+        ? incoming.targetRoomSeq
+        : base.targetRoomSeq;
+    const parked = mergeParkedTarget(
+      existing,
+      extraParkedId ?? incoming.parkedTargetMessageId,
+      extraParkedOrdinal ?? incoming.parkedOutputOrdinal,
+      base.targetMessageId,
+      base.outputOrdinal,
+    );
+    return {
+      ...base,
+      ...(nextRoomSeq !== undefined ? { targetRoomSeq: nextRoomSeq } : {}),
+      ...parked,
+      ...(mergedSuperseded?.length
+        ? { provenSupersededMessageIds: mergedSuperseded }
+        : {}),
+    };
   };
+
+  // Never let an unloaded target with unknown room_seq overwrite or hide an
+  // established target with a known room_seq unless the event stream explicitly
+  // proved the established target was superseded. Park the unknown-seq target.
+  const existingTargetId = existing.targetMessageId;
+  const provenSupersedesExisting = Boolean(
+    existingTargetId &&
+    incoming.provenSupersededMessageIds?.includes(existingTargetId),
+  );
+  if (
+    existingTargetId !== undefined &&
+    existing.targetRoomSeq !== undefined &&
+    incoming.targetMessageId !== undefined &&
+    incoming.targetMessageId !== existingTargetId &&
+    incoming.targetRoomSeq === undefined &&
+    !provenSupersedesExisting
+  ) {
+    return keepExisting(incoming.targetMessageId, incoming.outputOrdinal);
+  }
 
   if (
     existing.outputOrdinal !== undefined &&
@@ -415,6 +577,28 @@ function resolveRunTarget(
         outputOrdinal: existing.outputOrdinal,
       };
     }
+    const mergedSuperseded = mergeStringSet(
+      existing.provenSupersededMessageIds,
+      incoming.provenSupersededMessageIds,
+    );
+    if (
+      existing.targetMessageId !== undefined &&
+      existing.targetRoomSeq === undefined &&
+      incoming.targetMessageId !== undefined &&
+      incoming.targetRoomSeq !== undefined &&
+      !mergedSuperseded?.includes(incoming.targetMessageId)
+    ) {
+      return {
+        ...targetFieldsFromObservation(incoming, existing),
+        ...mergeParkedTarget(
+          existing,
+          existing.targetMessageId,
+          existing.outputOrdinal,
+          incoming.targetMessageId,
+          undefined,
+        ),
+      };
+    }
     return keepExisting();
   }
 
@@ -464,119 +648,140 @@ interface ResolvedRunUsage {
   readonly usageOrdinal?: bigint;
 }
 
+function isTelemetryStrictlyNewerThanBaseline(
+  baseline: TeamHubMessageReplyTelemetry,
+  incoming: TeamHubMessageReplyTelemetry,
+): boolean {
+  const baseSteps = baseline.step_count ?? 0;
+  const inSteps = incoming.step_count ?? 0;
+  if (inSteps !== baseSteps) {
+    return inSteps > baseSteps;
+  }
+  const baseTokens = baseline.total_tokens ?? 0;
+  const inTokens = incoming.total_tokens ?? 0;
+  if (inTokens !== baseTokens) {
+    return inTokens > baseTokens;
+  }
+  return Boolean(incoming.final && !baseline.final);
+}
+
 /**
  * Resolves the Run's authoritative usage snapshot strictly monotonically by
- * `usageOrdinal` (independent of target message changes) so switching from
- * message A to newer target B never downgrades telemetry (e.g. 210 -> 100).
+ * `usageOrdinal` (independent of target message changes) and seeds from any
+ * persisted Run snapshot baseline so switching from persisted A (210 tok) to
+ * newer target B never downgrades telemetry to 100 tok.
  */
 function resolveRunUsage(
   existing: RunTelemetryBinding | undefined,
   incomingTelemetry: TeamHubMessageReplyTelemetry | undefined,
   incomingUsageOrdinal: bigint | undefined,
+  persistedBaselineTelemetry?: TeamHubMessageReplyTelemetry,
 ): ResolvedRunUsage {
-  const hasExisting = hasRenderableReplyTelemetry(existing?.latestTelemetry);
+  // First seed the Run's usage baseline from any persisted message snapshot so
+  // even a single-render target switch A (persisted 210) -> B (stale 100)
+  // starts from the 210 tok baseline.
+  let baseTelemetry = hasRenderableReplyTelemetry(existing?.latestTelemetry)
+    ? existing?.latestTelemetry
+    : undefined;
+  let baseOrdinal = existing?.usageOrdinal;
+
+  if (hasRenderableReplyTelemetry(persistedBaselineTelemetry)) {
+    if (!baseTelemetry) {
+      baseTelemetry = persistedBaselineTelemetry;
+      baseOrdinal = undefined;
+    } else if (
+      baseOrdinal === undefined &&
+      isTelemetryStrictlyNewerThanBaseline(
+        baseTelemetry,
+        persistedBaselineTelemetry,
+      )
+    ) {
+      baseTelemetry = persistedBaselineTelemetry;
+    }
+  }
+
   const hasIncoming = hasRenderableReplyTelemetry(incomingTelemetry);
   if (!hasIncoming) {
     return {
-      ...(hasExisting ? { latestTelemetry: existing?.latestTelemetry } : {}),
-      ...(existing?.usageOrdinal !== undefined
-        ? { usageOrdinal: existing.usageOrdinal }
+      ...(baseTelemetry !== undefined
+        ? { latestTelemetry: baseTelemetry }
         : {}),
+      ...(baseOrdinal !== undefined ? { usageOrdinal: baseOrdinal } : {}),
     };
   }
-  if (!hasExisting || !existing?.latestTelemetry) {
+  if (!baseTelemetry) {
     return {
       latestTelemetry: incomingTelemetry,
       ...(incomingUsageOrdinal !== undefined
         ? { usageOrdinal: incomingUsageOrdinal }
-        : existing?.usageOrdinal !== undefined
-          ? { usageOrdinal: existing.usageOrdinal }
+        : baseOrdinal !== undefined
+          ? { usageOrdinal: baseOrdinal }
           : {}),
     };
   }
 
-  if (
-    existing.usageOrdinal !== undefined &&
-    incomingUsageOrdinal !== undefined
-  ) {
-    if (incomingUsageOrdinal > existing.usageOrdinal) {
+  if (baseOrdinal !== undefined && incomingUsageOrdinal !== undefined) {
+    if (incomingUsageOrdinal > baseOrdinal) {
       return {
         latestTelemetry: incomingTelemetry,
         usageOrdinal: incomingUsageOrdinal,
       };
     }
-    if (incomingUsageOrdinal < existing.usageOrdinal) {
+    if (incomingUsageOrdinal < baseOrdinal) {
       return {
-        latestTelemetry: existing.latestTelemetry,
-        usageOrdinal: existing.usageOrdinal,
+        latestTelemetry: baseTelemetry,
+        usageOrdinal: baseOrdinal,
       };
     }
-    if (existing.latestTelemetry.final && !incomingTelemetry.final) {
+    if (baseTelemetry.final && !incomingTelemetry.final) {
       return {
-        latestTelemetry: existing.latestTelemetry,
-        usageOrdinal: existing.usageOrdinal,
+        latestTelemetry: baseTelemetry,
+        usageOrdinal: baseOrdinal,
       };
     }
-    if (incomingTelemetry.final && !existing.latestTelemetry.final) {
+    if (incomingTelemetry.final && !baseTelemetry.final) {
       return {
         latestTelemetry: incomingTelemetry,
         usageOrdinal: incomingUsageOrdinal,
       };
     }
-    const winner = mergeReplyTelemetry(
-      existing.latestTelemetry,
-      incomingTelemetry,
-    );
+    const winner = mergeReplyTelemetry(baseTelemetry, incomingTelemetry);
     return {
-      latestTelemetry: winner ?? existing.latestTelemetry,
-      usageOrdinal: existing.usageOrdinal,
+      latestTelemetry: winner ?? baseTelemetry,
+      usageOrdinal: baseOrdinal,
     };
   }
 
-  if (
-    existing.usageOrdinal === undefined &&
-    incomingUsageOrdinal !== undefined
-  ) {
-    const winner = mergeReplyTelemetry(
-      existing.latestTelemetry,
-      incomingTelemetry,
-    );
-    if (winner === existing.latestTelemetry) {
-      return { latestTelemetry: existing.latestTelemetry };
+  if (baseOrdinal === undefined && incomingUsageOrdinal !== undefined) {
+    if (
+      isTelemetryStrictlyNewerThanBaseline(baseTelemetry, incomingTelemetry)
+    ) {
+      return {
+        latestTelemetry: incomingTelemetry,
+        usageOrdinal: incomingUsageOrdinal,
+      };
     }
-    return {
-      latestTelemetry: incomingTelemetry,
-      usageOrdinal: incomingUsageOrdinal,
-    };
+    return { latestTelemetry: baseTelemetry };
   }
 
-  if (
-    existing.usageOrdinal !== undefined &&
-    incomingUsageOrdinal === undefined
-  ) {
-    if (incomingTelemetry.final && !existing.latestTelemetry.final) {
-      const winner = mergeReplyTelemetry(
-        existing.latestTelemetry,
-        incomingTelemetry,
-      );
+  if (baseOrdinal !== undefined && incomingUsageOrdinal === undefined) {
+    if (incomingTelemetry.final && !baseTelemetry.final) {
+      const winner = mergeReplyTelemetry(baseTelemetry, incomingTelemetry);
       if (winner === incomingTelemetry) {
         return {
           latestTelemetry: incomingTelemetry,
-          usageOrdinal: existing.usageOrdinal,
+          usageOrdinal: baseOrdinal,
         };
       }
     }
     return {
-      latestTelemetry: existing.latestTelemetry,
-      usageOrdinal: existing.usageOrdinal,
+      latestTelemetry: baseTelemetry,
+      usageOrdinal: baseOrdinal,
     };
   }
 
-  const winner = mergeReplyTelemetry(
-    existing.latestTelemetry,
-    incomingTelemetry,
-  );
-  return { latestTelemetry: winner ?? existing.latestTelemetry };
+  const winner = mergeReplyTelemetry(baseTelemetry, incomingTelemetry);
+  return { latestTelemetry: winner ?? baseTelemetry };
 }
 
 function resolveLiveEntry(
@@ -698,6 +903,7 @@ function applyRunObservationUnlocked(
     existingBinding,
     incomingUsage,
     incomingUsageOrdinal,
+    obs.persistedBaselineTelemetry,
   );
 
   const nextBinding: RunTelemetryBinding = {
@@ -711,6 +917,15 @@ function applyRunObservationUnlocked(
       : {}),
     ...(nextTarget.targetRoomSeq !== undefined
       ? { targetRoomSeq: nextTarget.targetRoomSeq }
+      : {}),
+    ...(nextTarget.parkedTargetMessageId !== undefined
+      ? { parkedTargetMessageId: nextTarget.parkedTargetMessageId }
+      : {}),
+    ...(nextTarget.parkedOutputOrdinal !== undefined
+      ? { parkedOutputOrdinal: nextTarget.parkedOutputOrdinal }
+      : {}),
+    ...(nextTarget.provenSupersededMessageIds?.length
+      ? { provenSupersededMessageIds: nextTarget.provenSupersededMessageIds }
       : {}),
     ...(nextTarget.supersededByOtherRoom
       ? { supersededByOtherRoom: true }
@@ -744,6 +959,7 @@ function applyRunObservationUnlocked(
   }
 
   if (
+    !obs.persistedBaselineOnly &&
     nextBinding.targetMessageId &&
     hasRenderableReplyTelemetry(nextBinding.latestTelemetry)
   ) {

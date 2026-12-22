@@ -931,12 +931,140 @@ describe("RunTimeline turn metrics and Pi KV diagnostics", () => {
       granularity: "delta",
       model: "gemini-2.5-pro",
       engine: "gemini",
+      messageId: "usage-step-1",
       usage: { input: 150, cacheRead: 0, cacheWrite: 0, output: 0 },
     });
     const realInputPlusContextFinal =
       realInputPlusContext.takeFinalUsageUpdate();
     expect(realInputPlusContextFinal?.cumulativeUsage).toEqual({
       input: 150,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+    });
+
+    // 10c. usage-verified-step-1 real 150 in / 0 out, AND real 150 followed by
+    //      context_used 8192 keep cumulativeUsage=150 and non-zero step usage
+    //      even though lastUsageSource="context_used".
+    const verifiedInputOnly = new RunTimeline(
+      logger,
+      "run-acp-verified-input-only",
+      1,
+      {
+        midTurnThrottleMs: 0,
+        runtimeType: "gemini",
+      },
+    );
+    verifiedInputOnly.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      respondedAtUnixMs: 1_400,
+      granularity: "delta",
+      model: "gemini-2.5-pro",
+      engine: "gemini",
+      messageId: "usage-verified-step-1",
+      usage: { input: 150, cacheRead: 0, cacheWrite: 0, output: 0 },
+    });
+    const verifiedInputOnlyFinal = verifiedInputOnly.takeFinalUsageUpdate();
+    expect(verifiedInputOnlyFinal?.cumulativeUsage).toEqual({
+      input: 150,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+    });
+    expect(verifiedInputOnlyFinal?.lastUsageSource).toBe("context_used");
+    expect(verifiedInputOnlyFinal?.steps?.[0]?.usage).toEqual({
+      input: 150,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+    });
+
+    const realThenContextUsed = new RunTimeline(
+      logger,
+      "run-acp-real-then-ctx",
+      1,
+      {
+        midTurnThrottleMs: 0,
+        runtimeType: "gemini",
+      },
+    );
+    realThenContextUsed.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      respondedAtUnixMs: 1_400,
+      granularity: "delta",
+      model: "gemini-2.5-pro",
+      engine: "gemini",
+      messageId: "usage-step-1",
+      usage: { input: 150, cacheRead: 0, cacheWrite: 0, output: 0 },
+    });
+    realThenContextUsed.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_500,
+      respondedAtUnixMs: 1_800,
+      granularity: "item",
+      model: "gemini-2.5-pro",
+      engine: "gemini",
+      messageId: "context-used-step-1",
+      usage: { input: 8_192, cacheRead: 0, cacheWrite: 0, output: 0 },
+    });
+    const realThenContextUsedFinal = realThenContextUsed.takeFinalUsageUpdate();
+    expect(realThenContextUsedFinal?.cumulativeUsage).toEqual({
+      input: 150,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+    });
+    expect(realThenContextUsedFinal?.lastUsage).toEqual({
+      input: 8_192,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+    });
+    expect(realThenContextUsedFinal?.lastUsageSource).toBe("context_used");
+    expect(realThenContextUsedFinal?.steps?.[0]?.usage.input).toBe(150);
+    expect(realThenContextUsedFinal?.steps?.[1]?.usage.input).toBe(0);
+
+    // 10d. Legacy Local Daemon (no usageSource / no step prefix) sending 8192
+    //      window occupancy + real 100 in / 50 out on ACP must conservatively
+    //      isolate 8192 and yield 150 total (NEVER 8342).
+    const legacyDaemonMixed = new RunTimeline(
+      logger,
+      "run-acp-legacy-daemon-8192",
+      1,
+      {
+        midTurnThrottleMs: 0,
+        runtimeType: "gemini",
+      },
+    );
+    legacyDaemonMixed.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      respondedAtUnixMs: 1_300,
+      granularity: "item",
+      model: "gemini-2.5-pro",
+      engine: "gemini",
+      usage: { input: 8_192, cacheRead: 0, cacheWrite: 0, output: 0 },
+    });
+    legacyDaemonMixed.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_400,
+      respondedAtUnixMs: 1_900,
+      granularity: "delta",
+      model: "gemini-2.5-pro",
+      engine: "gemini",
+      usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 50 },
+    });
+    const legacyDaemonMixedFinal = legacyDaemonMixed.takeFinalUsageUpdate();
+    expect(legacyDaemonMixedFinal?.cumulativeUsage).toEqual({
+      input: 100,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 50,
+    });
+    expect(legacyDaemonMixedFinal?.steps?.[0]?.usage).toEqual({
+      input: 0,
       cacheRead: 0,
       cacheWrite: 0,
       output: 0,

@@ -300,10 +300,15 @@ export class RunTimeline {
           ...(reasoning === undefined ? {} : { reasoning }),
         };
         // Strictly distinguish per-step context-window occupancy readings
-        // (`context_used`) from real token consumption using explicit source
-        // provenance (never by guessing from `output === 0`) so real input-only
-        // usage (e.g. 150 input / 0 output) is preserved while pure occupancy
-        // readings (e.g. 8192 context_used) are excluded from consumption sums.
+        // (`context_used`) from real token consumption:
+        // - Explicit `usageSource` (or daemon messageId prefix `usage-step-`,
+        //   `usage-verified-step-`, `transcript-step-`, `context-used-step-`)
+        //   is authoritative, so real input-only usage (150 in / 0 out) is
+        //   preserved.
+        // - For older Local Daemons that omit `usageSource` / step prefixes on
+        //   ACP runtimes, conservatively isolate used-only readings (input > 0,
+        //   output/cache == 0) as window occupancy so legacy 8192 context_used
+        //   is never summed with real 100/50 consumption into 8342.
         const explicitUsageSource: "usage" | "context_used" | undefined =
           event.usageSource ??
           (typeof event.messageId === "string"
@@ -317,7 +322,11 @@ export class RunTimeline {
                 ? "usage"
                 : undefined
             : undefined);
-        const isContextUsedOnlyStep = explicitUsageSource === "context_used";
+        const isContextUsedOnlyStep =
+          explicitUsageSource === "context_used" ||
+          (explicitUsageSource === undefined &&
+            isACPRuntimeType(this.#runtimeType) &&
+            isUsedOnlyUsage(usageRecord));
 
         this.#requestCount += 1;
         if (agent !== MAIN_AGENT) {

@@ -108,8 +108,42 @@ func projectReplyTelemetryFromUsageEvent(
 	runTerminal bool,
 	row store.ListMessageReplyTelemetryRow,
 ) *httpapi.MessageReplyTelemetry {
+	hasCumulativeCounts := payload.CumulativeUsage.Input > 0 ||
+		payload.CumulativeUsage.Output > 0 ||
+		payload.CumulativeUsage.CacheRead > 0 ||
+		payload.CumulativeUsage.CacheWrite > 0
+	hasRealStepUsage := false
+	for _, step := range payload.Steps {
+		if step.Usage.Input > 0 || step.Usage.Output > 0 || step.Usage.CacheRead > 0 || step.Usage.CacheWrite > 0 {
+			hasRealStepUsage = true
+			break
+		}
+	}
+	isLastContextUsed := payload.LastUsageSource != nil && *payload.LastUsageSource == "context_used"
+	// Separate last-step occupancy provenance (`last_usage_source`) from
+	// run-wide cumulative consumption so real usage steps (including
+	// `usage-verified-step-1` 150 in / 0 out, or real 150 followed by a later
+	// `context_used` reading) still project their real cumulative totals.
+	// Suppress tokens only when:
+	// 1. RunTimeline emitted pure `context_used` (`cumulative_usage` == 0 and
+	//    `last_usage_source` == "context_used") — never fall back to `last_usage`; or
+	// 2. Legacy pre-separation single-step snapshot with no `steps` proving
+	//    real usage, `request_count <= 1`, `last_usage_source == "context_used"`,
+	//    zero output/cache, and `cumulative_usage.input == last_usage.input`.
+	isPureContextUsedNew := !hasCumulativeCounts && isLastContextUsed
+	isPureContextUsedLegacy := hasCumulativeCounts &&
+		!hasRealStepUsage &&
+		len(payload.Steps) == 0 &&
+		payload.RequestCount <= 1 &&
+		isLastContextUsed &&
+		payload.CumulativeUsage.Output <= 0 &&
+		payload.CumulativeUsage.CacheRead <= 0 &&
+		payload.CumulativeUsage.CacheWrite <= 0 &&
+		payload.CumulativeUsage.Input == payload.LastUsage.Input
+	isContextUsedOnly := isPureContextUsedNew || isPureContextUsedLegacy
+
 	counts := payload.CumulativeUsage
-	if counts.Input <= 0 && counts.Output <= 0 && counts.CacheRead <= 0 && counts.CacheWrite <= 0 {
+	if !hasCumulativeCounts && !isContextUsedOnly {
 		counts = payload.LastUsage
 	}
 	inputTokens := max(counts.Input, 0)
@@ -120,14 +154,6 @@ func projectReplyTelemetryFromUsageEvent(
 	if counts.Reasoning != nil && *counts.Reasoning > 0 {
 		reasoningTokens = *counts.Reasoning
 	}
-	// Context-occupancy-only ACP snapshots (`last_usage_source == "context_used"`
-	// with zero output/cache counters) report window occupancy rather than turn
-	// token consumption and must never be projected as consumed tokens.
-	isContextUsedOnly := payload.LastUsageSource != nil &&
-		*payload.LastUsageSource == "context_used" &&
-		outputTokens == 0 &&
-		cacheReadTokens == 0 &&
-		cacheWriteTokens == 0
 	var promptTotal, totalTokens int64
 	if !isContextUsedOnly {
 		promptTotal = saturatingAddInt64(saturatingAddInt64(inputTokens, cacheReadTokens), cacheWriteTokens)
