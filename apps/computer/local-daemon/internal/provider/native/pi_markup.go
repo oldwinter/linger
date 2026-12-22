@@ -311,6 +311,7 @@ type piMarkupFilter struct {
 	privPendingOpen     bool
 	channelRuneBuf      []byte
 	sawToolTag          bool
+	attrQuote           byte
 	leadRuneBuf         []byte
 	leadInvisiblePrefix []byte
 }
@@ -619,6 +620,10 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			lower := strings.ToLower(body)
 			f.tagTool = !piIsPrivateBlockTag(body)
 			if f.tagTool {
+				f.sawToolTag = true
+			}
+			f.attrQuote = 0
+			if f.tagTool {
 				f.closeTag = piToolBlockCloseTag(lower)
 				f.held = append(f.held, c)
 			} else {
@@ -744,14 +749,28 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 	case piXMLToolBlock:
 		f.held = append(f.held, c)
 		if f.privPendingOpen {
+			if f.attrQuote != 0 {
+				if c == f.attrQuote {
+					f.attrQuote = 0
+					f.tagLastByte = c
+				}
+				f.trimXMLHeld()
+				return
+			}
+			if c == '\'' || c == '"' {
+				f.attrQuote = c
+				f.tagLastByte = c
+				f.trimXMLHeld()
+				return
+			}
 			if c != '>' {
 				f.tagLastByte = c
 			} else {
 				f.privPendingOpen = false
+				if piToolTagNames[f.privPendingName] {
+					f.sawToolTag = true
+				}
 				if f.tagLastByte != '/' {
-					if piToolTagNames[f.privPendingName] {
-						f.sawToolTag = true
-					}
 					if len(f.privStack) >= piPrivateMaxDepth || f.privMismatch {
 						f.privMismatch = true
 						f.toolOverflow = true
@@ -798,6 +817,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			} else {
 				f.privPendingOpen = true
 				f.privPendingName = name
+				f.attrQuote = 0
 				f.tagLastByte = c
 			}
 			f.trimXMLHeld()
@@ -815,14 +835,28 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 	case piPrivateBlock:
 		f.held = append(f.held, c)
 		if f.privPendingOpen {
+			if f.attrQuote != 0 {
+				if c == f.attrQuote {
+					f.attrQuote = 0
+					f.tagLastByte = c
+				}
+				f.trimPrivateWindow()
+				return
+			}
+			if c == '\'' || c == '"' {
+				f.attrQuote = c
+				f.tagLastByte = c
+				f.trimPrivateWindow()
+				return
+			}
 			if c != '>' {
 				f.tagLastByte = c
 			} else {
 				f.privPendingOpen = false
+				if piToolTagNames[f.privPendingName] {
+					f.sawToolTag = true
+				}
 				if f.tagLastByte != '/' {
-					if piToolTagNames[f.privPendingName] {
-						f.sawToolTag = true
-					}
 					if len(f.privStack) >= piPrivateMaxDepth {
 						f.privMismatch = true
 					} else {
@@ -867,6 +901,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			} else {
 				f.privPendingOpen = true
 				f.privPendingName = name
+				f.attrQuote = 0
 				f.tagLastByte = c
 			}
 			f.trimPrivateWindow()
@@ -950,6 +985,20 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 					f.held = f.held[:piPrivateWindowLimit]
 				}
 			}
+		}
+		// Track single/double quotes across chunks: '>' and '/>' are only
+		// recognized outside quotes; an unclosed quote stays in piTagAttrs.
+		if f.attrQuote != 0 {
+			if c == f.attrQuote {
+				f.attrQuote = 0
+				f.tagLastByte = c
+			}
+			return
+		}
+		if c == '\'' || c == '"' {
+			f.attrQuote = c
+			f.tagLastByte = c
+			return
 		}
 		if c == '>' {
 			if f.angleSuppress {
@@ -1200,6 +1249,9 @@ func piPrivateOpenSuffix(held []byte) (string, bool, bool) {
 }
 
 func (f *piMarkupFilter) trimXMLHeld() {
+	if !f.toolOverflow && len(f.held) >= piToolBlockLimit {
+		f.toolOverflow = true
+	}
 	if f.toolOverflow && len(f.held) > piPrivateWindowLimit {
 		trim := len(f.held) - piPrivateWindowLimit
 		copy(f.held, f.held[trim:])

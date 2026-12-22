@@ -1538,6 +1538,9 @@ func TestPiLengthTruncationRejectsEnvelopesAndPrivateChannelsWithoutStreamingLea
 		{"nested uppercase tool tags", []string{"<TOOL_CALL><tool_call>x</tool_call>private-note</TOOL_CALL>OK"}, "<TOOL_CALL><tool_call>x</tool_call>private-note</TOOL_CALL>OK", "private-note"},
 		{"crossed tool and think tags", []string{"<TOOL_CALL><think>x</TOOL_CALL>y</think>"}, "<TOOL_CALL><think>x</TOOL_CALL>y</think>", "y</think>"},
 		{"mixed nesting depth overflow", []string{strings.Repeat("<think><tool_call>", 17) + "private-note"}, strings.Repeat("<think><tool_call>", 17) + "private-note", "private-note"},
+		{"quoted self-close marker in nested attr", []string{`<think><think arg="a/>b">x</think>private-note`}, `<think><think arg="a/>b">x</think>private-note`, "private-note"},
+		{"quoted angle bracket in nested attr", []string{`<think><think arg='a>b'>x</think>private-note`}, `<think><think arg='a>b'>x</think>private-note`, "private-note"},
+		{"self-closing tool tag", []string{"<TOOL_CALL/>OK"}, "<TOOL_CALL/>OK", "<TOOL_CALL"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

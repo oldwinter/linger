@@ -132,6 +132,12 @@ var piMarkupExamples = map[string]string{
 	// Round-7 P1-2: one unified stack for private + tool tags.
 	`<TOOL_CALL><tool_call>x</tool_call>private-note</TOOL_CALL>OK`: "OK",
 	`<TOOL_CALL><think>x</TOOL_CALL>y</think>`:                      "",
+
+	// Round-8 P1: quoted attribute values never self-close or end headers.
+	`<think><think arg="a/>b">x</think>private-note`:    "",
+	`<think><think arg='a>b'>x</think>private-note`:     "",
+	`<think><think arg="a/>b">x</think></think>Visible`: "Visible",
+	`<TOOL_CALL/>OK`: "OK",
 }
 
 func TestPiMarkupToolBlockOverflowNeverReplays(t *testing.T) {
@@ -186,6 +192,20 @@ func TestPiMarkupOverflowBoundsBuffers(t *testing.T) {
 	}
 	if got := af.push(`">secret</tool_call>Visible`); got != "Visible" {
 		t.Fatalf("after attr overflow close pushed = %q, want Visible", got)
+	}
+
+	// P2-1: cap enforcement reaches the pending-attribute early return in
+	// piXMLToolBlock (quoted 131072-char attribute value stays bounded).
+	xmlInput := `<TOOL_CALL><think id="` + strings.Repeat("a", 131072)
+	var xf piMarkupFilter
+	if got := xf.push(xmlInput); got != "" {
+		t.Fatalf("overflow xml pending stream emitted %d bytes", len(got))
+	}
+	if xf.state != piXMLToolBlock || !xf.toolOverflow || len(xf.held) >= piToolBlockLimit {
+		t.Fatalf("xml pending overflow state=%v toolOverflow=%v held=%d bytes", xf.state, xf.toolOverflow, len(xf.held))
+	}
+	if got := xf.push(`">x</think></TOOL_CALL>Visible`); got != "Visible" {
+		t.Fatalf("after xml pending overflow close pushed = %q, want Visible", got)
 	}
 }
 

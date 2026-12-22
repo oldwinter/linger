@@ -261,6 +261,69 @@ function hasControlEnvelope(text) {
   return false;
 }
 
+// Quote-aware XML tag scanner: single/double quotes inside tag attributes
+// are tracked across the header so ">" and "/>" are recognized only outside
+// quotes (mirrors Go piTagAttrs attrQuote). Unclosed headers yield nothing.
+function* scanXMLTags(text, from = 0) {
+  let i = from;
+  while (i < text.length) {
+    const lt = text.indexOf("<", i);
+    if (lt < 0) {
+      return;
+    }
+    let j = lt + 1;
+    let isClose = false;
+    if (text[j] === "/") {
+      isClose = true;
+      j += 1;
+    }
+    const nameMatch = /^[A-Za-z][A-Za-z0-9_-]*/.exec(text.slice(j));
+    if (!nameMatch) {
+      i = lt + 1;
+      continue;
+    }
+    const name = nameMatch[0].toLowerCase();
+    j += nameMatch[0].length;
+    let quote = "";
+    let lastNonWS = "";
+    let k = j;
+    let closed = false;
+    for (; k < text.length; k += 1) {
+      const c = text[k];
+      if (quote) {
+        if (c === quote) {
+          quote = "";
+          lastNonWS = c;
+        }
+        continue;
+      }
+      if (c === '"' || c === "'") {
+        quote = c;
+        lastNonWS = c;
+        continue;
+      }
+      if (c === ">") {
+        closed = true;
+        break;
+      }
+      if (!/\s/.test(c)) {
+        lastNonWS = c;
+      }
+    }
+    if (!closed) {
+      return;
+    }
+    yield {
+      name,
+      isClose,
+      selfClose: !isClose && lastNonWS === "/",
+      start: lt,
+      end: k + 1,
+    };
+    i = k + 1;
+  }
+}
+
 // Removes closed private spans (XML-like private/tool tags with same-name
 // nesting, and private channel payloads up to their public boundary) so
 // envelope scanning and visibility only see sanitized public text. Unclosed
@@ -268,40 +331,34 @@ function hasControlEnvelope(text) {
 function stripClosedPrivateSpans(text) {
   let result = "";
   let copyFrom = 0;
-  const tagPattern = /<\/?([A-Za-z][A-Za-z0-9_-]*)[^>]*>/g;
-  let match;
-  while ((match = tagPattern.exec(text)) !== null) {
-    const raw = match[0];
-    const name = match[1].toLowerCase();
-    if (
-      raw.startsWith("</") ||
-      !CONTROL_TAG_NAMES.includes(name) ||
-      /\/\s*>$/.test(raw)
-    ) {
+  for (const tag of scanXMLTags(text)) {
+    if (tag.start < copyFrom) {
       continue;
     }
-    const inner = new RegExp(`</?${name}(?:\\s[^>]*)?/?>`, "gi");
-    inner.lastIndex = tagPattern.lastIndex;
+    if (tag.isClose || !CONTROL_TAG_NAMES.includes(tag.name) || tag.selfClose) {
+      continue;
+    }
     let depth = 1;
     let spanEnd = -1;
-    let innerMatch;
-    while ((innerMatch = inner.exec(text)) !== null) {
-      if (innerMatch[0].startsWith("</")) {
+    for (const inner of scanXMLTags(text, tag.end)) {
+      if (inner.name !== tag.name) {
+        continue;
+      }
+      if (inner.isClose) {
         depth -= 1;
         if (depth === 0) {
-          spanEnd = inner.lastIndex;
+          spanEnd = inner.end;
           break;
         }
-      } else if (!/\/\s*>$/.test(innerMatch[0])) {
+      } else if (!inner.selfClose) {
         depth += 1;
       }
     }
     if (spanEnd < 0) {
       continue;
     }
-    result += text.slice(copyFrom, match.index);
+    result += text.slice(copyFrom, tag.start);
     copyFrom = spanEnd;
-    tagPattern.lastIndex = spanEnd;
   }
   result += text.slice(copyFrom);
   return stripClosedChannelSpans(result);
@@ -439,26 +496,24 @@ function hasUnclosedPrivateMarkup(text) {
   // top close; mismatch or overflow sticks fail-closed through EOF.
   const stack = [];
   let stackFailed = false;
-  const tagPattern = /<\/?([A-Za-z][A-Za-z0-9_-]*)[^>]*>/g;
   let match;
-  while ((match = tagPattern.exec(text)) !== null) {
-    const name = match[1].toLowerCase();
-    if (!CONTROL_TAG_NAMES.includes(name)) {
+  for (const tag of scanXMLTags(text)) {
+    if (!CONTROL_TAG_NAMES.includes(tag.name)) {
       continue;
     }
-    if (match[0].startsWith("</")) {
+    if (tag.isClose) {
       if (!stackFailed && stack.length > 0) {
-        if (stack[stack.length - 1] === name) {
+        if (stack[stack.length - 1] === tag.name) {
           stack.pop();
         } else {
           stackFailed = true;
         }
       }
-    } else if (!/\/\s*>$/.test(match[0])) {
+    } else if (!tag.selfClose) {
       if (stack.length >= 32) {
         stackFailed = true;
       } else {
-        stack.push(name);
+        stack.push(tag.name);
       }
     }
   }

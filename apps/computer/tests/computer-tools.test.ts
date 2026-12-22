@@ -12002,6 +12002,7 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
     '{"summary":"ok"}',
     "<|channel|> analysis<|message|>private-note<|end|> OK",
     "<|channel|>\u0085analysis<|message|>private-note<|end|> OK",
+    '<think><think arg="a/>b">x</think></think>Visible answer',
   ]) {
     handlers.get("before_provider_request")?.(
       { payload: { max_tokens: 4096 } },
@@ -12177,6 +12178,20 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
         text: "<think><tool_call>".repeat(17) + "private-note",
       },
     ],
+    // Round-8 mirrors: quoted attribute markers and self-closing tool tag.
+    [
+      {
+        type: "text",
+        text: '<think><think arg="a/>b">x</think>private-note',
+      },
+    ],
+    [
+      {
+        type: "text",
+        text: "<think><think arg='a>b'>x</think>private-note",
+      },
+    ],
+    [{ type: "text", text: "<TOOL_CALL/>OK" }],
     [
       { type: "text", text: "Pre-thought text" },
       { type: "thinking", thinking: "Cut off mid-thinking" },
