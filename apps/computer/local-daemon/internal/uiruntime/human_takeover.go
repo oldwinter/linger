@@ -2407,9 +2407,11 @@ func IsValidFreshObservationResult(raw json.RawMessage) bool {
 }
 
 // extractJSONPositiveIntStrict scans EVERY supported alias key in m and
-// requires all populated aliases to agree on the same positive integer value.
-// If two aliases disagree (e.g. {"window_id": 77, "windowId": 88}), conflict
-// is returned true so callers fail closed.
+// requires all populated non-null aliases to be valid positive integers and
+// agree on the same value. Any present non-null malformed alias (e.g. "bad",
+// 0, -1, non-integer float, empty string, object) or disagreeing values
+// (e.g. {"window_id": 77, "windowId": 88}) symmetrically fails closed
+// regardless of alias order.
 func extractJSONPositiveIntStrict(m map[string]any, keys ...string) (int64, bool) {
 	var found int64
 	for _, k := range keys {
@@ -2421,7 +2423,7 @@ func extractJSONPositiveIntStrict(m map[string]any, keys ...string) (int64, bool
 		var valid bool
 		switch v := raw.(type) {
 		case float64:
-			if v > 0 && math.Trunc(v) == v {
+			if !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 && math.Trunc(v) == v && v < 9223372036854775808.0 {
 				n, valid = int64(v), true
 			}
 		case int64:
@@ -2442,10 +2444,7 @@ func extractJSONPositiveIntStrict(m map[string]any, keys ...string) (int64, bool
 			}
 		}
 		if !valid {
-			if found > 0 {
-				return 0, true
-			}
-			continue
+			return 0, true
 		}
 		if found > 0 && found != n {
 			return 0, true

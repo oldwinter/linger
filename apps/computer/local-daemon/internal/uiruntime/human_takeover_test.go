@@ -2052,3 +2052,79 @@ func TestRoundFiveLaunchAppPostResumeReobservationPath(t *testing.T) {
 		t.Fatalf("launch_app after get_desktop_state should succeed: value=%s sent=%d", resDesk.Value, launchSent.Load())
 	}
 }
+
+func TestRoundSixSymmetricMalformedIdentityAliasRejection(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		fields    string
+		wantMut   int32
+		wantValue string
+	}{
+		// Valid aliases (single, mirrored, equal, and explicit null unset alias).
+		{"snake", `"pid":500,"window_id":77`, 1, "sent"},
+		{"camel", `"pid":500,"windowId":77`, 1, "sent"},
+		{"equal", `"pid":500,"app_pid":500,"appPid":500,"window_id":77,"windowId":77`, 1, "sent"},
+		{"pidSnake", `"app_pid":500,"windowId":77`, 1, "sent"},
+		{"pidCamel", `"appPid":500,"window_id":77`, 1, "sent"},
+		{"windowNullFirst", `"pid":500,"window_id":null,"windowId":77`, 1, "sent"},
+		{"windowNullLast", `"pid":500,"window_id":77,"windowId":null`, 1, "sent"},
+		{"pidNullFirst", `"pid":null,"app_pid":500,"window_id":77`, 1, "sent"},
+		{"pidNullLast", `"pid":500,"app_pid":null,"window_id":77`, 1, "sent"},
+
+		// Conflicting positive aliases.
+		{"conflictWindow", `"pid":500,"window_id":77,"windowId":88`, 0, "COMPUTER_STALE_SNAPSHOT"},
+		{"conflictPID", `"pid":500,"appPid":501,"window_id":77`, 0, "COMPUTER_STALE_SNAPSHOT"},
+		{"conflictPID2", `"app_pid":501,"appPid":500,"window_id":77`, 0, "COMPUTER_STALE_SNAPSHOT"},
+
+		// Malformed non-null window aliases MUST be rejected symmetrically in BOTH orders.
+		{"windowInvalidFirst", `"pid":500,"window_id":"bad","windowId":77`, 0, "COMPUTER_STALE_SNAPSHOT"},
+		{"windowInvalidLast", `"pid":500,"window_id":77,"windowId":"bad"`, 0, "COMPUTER_STALE_SNAPSHOT"},
+		{"windowZeroFirst", `"pid":500,"window_id":0,"windowId":77`, 0, "COMPUTER_STALE_SNAPSHOT"},
+		{"windowZeroLast", `"pid":500,"window_id":77,"windowId":0`, 0, "COMPUTER_STALE_SNAPSHOT"},
+		{"windowNegFirst", `"pid":500,"window_id":-7,"windowId":77`, 0, "COMPUTER_STALE_SNAPSHOT"},
+		{"windowNegLast", `"pid":500,"window_id":77,"windowId":-7`, 0, "COMPUTER_STALE_SNAPSHOT"},
+		{"windowFloatFirst", `"pid":500,"window_id":77.5,"windowId":77`, 0, "COMPUTER_STALE_SNAPSHOT"},
+		{"windowFloatLast", `"pid":500,"window_id":77,"windowId":77.5`, 0, "COMPUTER_STALE_SNAPSHOT"},
+		{"windowEmptyFirst", `"pid":500,"window_id":"","windowId":77`, 0, "COMPUTER_STALE_SNAPSHOT"},
+		{"windowEmptyLast", `"pid":500,"window_id":77,"windowId":""`, 0, "COMPUTER_STALE_SNAPSHOT"},
+		{"windowObjectFirst", `"pid":500,"window_id":{"id":77},"windowId":77`, 0, "COMPUTER_STALE_SNAPSHOT"},
+		{"windowObjectLast", `"pid":500,"window_id":77,"windowId":{"id":77}`, 0, "COMPUTER_STALE_SNAPSHOT"},
+
+		// Malformed non-null PID aliases MUST be rejected symmetrically in BOTH orders.
+		{"pidInvalidFirst", `"pid":"bad","app_pid":500,"window_id":77`, 0, "COMPUTER_STALE_SNAPSHOT"},
+		{"pidInvalidLast", `"pid":500,"app_pid":"bad","window_id":77`, 0, "COMPUTER_STALE_SNAPSHOT"},
+		{"pidCamelInvalidFirst", `"app_pid":"bad","appPid":500,"window_id":77`, 0, "COMPUTER_STALE_SNAPSHOT"},
+		{"pidCamelInvalidLast", `"app_pid":500,"appPid":"bad","window_id":77`, 0, "COMPUTER_STALE_SNAPSHOT"},
+		{"pidZeroFirst", `"pid":0,"appPid":500,"window_id":77`, 0, "COMPUTER_STALE_SNAPSHOT"},
+		{"pidZeroLast", `"pid":500,"appPid":0,"window_id":77`, 0, "COMPUTER_STALE_SNAPSHOT"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := NewHumanTakeoverController(HumanTakeoverOptions{Monitor: &fakeInputMonitor{}, CountdownTickInterval: -1})
+			defer h.Close()
+			var sent atomic.Int32
+			r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+				if c.Method == "click" {
+					sent.Add(1)
+				}
+				return json.RawMessage(`{"content":[{"type":"text","text":"[1] AXButton"}],"structuredContent":{` + tc.fields + `}}`), nil
+			}, Limits{})
+			r.opts.HumanTakeover = h
+			r.opts.Operation = HumanTakeoverOperation{OperationID: "r6-id-" + tc.name, RoomID: "A"}
+			execute(t, r, "return 1")
+			h.KeepControl()
+			h.ResumeNow()
+
+			res := execute(t, r, `try{await ui.computer.get_window_state({pid:500,window_id:77});await ui.computer.click({pid:500,window_id:77,x:10,y:10});return "sent"}catch(e){return String(e&&e.message||e)}`)
+			if sent.Load() != tc.wantMut {
+				t.Fatalf("%s: mutations=%d, want %d (value=%s)", tc.name, sent.Load(), tc.wantMut, res.Value)
+			}
+			if !strings.Contains(string(res.Value), tc.wantValue) {
+				t.Fatalf("%s: value=%s, want substring %q", tc.name, res.Value, tc.wantValue)
+			}
+		})
+	}
+}
