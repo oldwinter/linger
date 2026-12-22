@@ -299,6 +299,16 @@ export interface SetTargetResidencyOptions {
    * row as owned by concurrent input and must not roll it back to `suspended`.
    */
   readonly onOwnershipNotAcquired?: () => void;
+  /**
+   * Authoritative TeamHub `next_input_sequence` upper bound for conditional
+   * `"suspended"` transitions (e.g. retry-exhaustion suspend). After the
+   * pre-write `get(ref)` read completes and before sending `setContextResidency`,
+   * if the server's `next_input_sequence` exceeds this bound (or CAS returns
+   * 409), return `"aborted"` so a stale suspend never overwrites newer input.
+   */
+  readonly maxInputSequence?: string;
+  /** Cancels in-flight residency reads/writes (e.g. on registry close). */
+  readonly signal?: AbortSignal;
 }
 
 export interface ExecutionContextStore {

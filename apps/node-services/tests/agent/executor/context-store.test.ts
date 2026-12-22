@@ -650,6 +650,56 @@ describe("TeamHub Execution Context store", () => {
     }
   });
 
+  it("Round 5 P2-2: aborts suspended CAS when pre-write get observes next_input_sequence > maxInputSequence or when CAS conflicts", async () => {
+    // Subcase A: pre-write get sees next_input_sequence=2 > maxInputSequence=1
+    // -> aborts without sending setContextResidency!
+    const ctxA: RuntimeContext = {
+      ...runtimeContext("active"),
+      state_revision: "9",
+      next_input_sequence: "2",
+    };
+    const writeA = vi.fn(async () => ctxA);
+    const storeA = await startedStore({
+      getContext: async () => ctxA,
+      setContextResidency: writeA,
+    });
+    try {
+      expect(
+        await storeA.setTargetResidency(roomRef, "suspended", {
+          maxInputSequence: "1",
+        }),
+      ).toBe("aborted");
+      expect(writeA).not.toHaveBeenCalled();
+    } finally {
+      await storeA.close();
+    }
+
+    // Subcase B: concurrent input commits between get and POST -> 409 returns
+    // "aborted" instead of throwing when maxInputSequence guards the suspend.
+    const ctxB: RuntimeContext = {
+      ...runtimeContext("active"),
+      state_revision: "8",
+      next_input_sequence: "1",
+    };
+    const writeB = vi.fn(async () => {
+      throw Object.assign(new Error("conflict"), { status: 409 });
+    });
+    const storeB = await startedStore({
+      getContext: async () => ctxB,
+      setContextResidency: writeB,
+    });
+    try {
+      expect(
+        await storeB.setTargetResidency(roomRef, "suspended", {
+          maxInputSequence: "1",
+        }),
+      ).toBe("aborted");
+      expect(writeB).toHaveBeenCalledTimes(1);
+    } finally {
+      await storeB.close();
+    }
+  });
+
   it("does not retry active residency 409 on terminal or non-revision conflicts, nor suspended 409", async () => {
     const conflict = Object.assign(new Error("conflict"), { status: 409 });
 

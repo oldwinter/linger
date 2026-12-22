@@ -593,12 +593,18 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
         this.#contexts.get(contextKey)?.next_input_sequence;
       const observation = this.#beginObservation();
       try {
-        if (options.shouldAbort?.()) return "aborted";
-        const updated = await this.#client.setContextResidency({
+        if (options.shouldAbort?.() || options.signal?.aborted) {
+          return "aborted";
+        }
+        const request = {
           context_key: contextKey,
           expected_revision: options.expectedRevision,
           target_residency: targetResidency,
-        });
+        };
+        const updated =
+          options.signal !== undefined
+            ? await this.#client.setContextResidency(request, options.signal)
+            : await this.#client.setContextResidency(request);
         const inputAdvancedInFlight =
           beforeNextInputSequence !== undefined &&
           BigInt(updated.next_input_sequence) > BigInt(beforeNextInputSequence);
@@ -615,6 +621,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
         );
         return "updated";
       } catch (error) {
+        if (options.signal?.aborted) return "aborted";
         if (isTeamHubNotFound(error)) return "not_found";
         if (isConflict(error)) return "aborted";
         throw error;
@@ -623,14 +630,31 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
       }
     }
     const maxAttempts = targetResidency === "active" ? 4 : 1;
-    let current = await this.get(ref);
-    if (options?.shouldAbort?.()) return "aborted";
+    let current: ExecutionContextRecord | null;
+    try {
+      current =
+        options?.signal !== undefined
+          ? await this.get(ref, options.signal)
+          : await this.get(ref);
+    } catch (error) {
+      if (options?.signal?.aborted) return "aborted";
+      throw error;
+    }
+    if (options?.shouldAbort?.() || options?.signal?.aborted) return "aborted";
     const alreadyAtTargetBeforeWrite =
       targetResidency === "active" && current?.targetResidency === "active";
     const initialNextInputSequence =
       this.#contexts.get(contextKey)?.next_input_sequence;
+    if (
+      options?.maxInputSequence !== undefined &&
+      initialNextInputSequence !== undefined &&
+      BigInt(initialNextInputSequence) > BigInt(options.maxInputSequence)
+    ) {
+      return "aborted";
+    }
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      if (options?.shouldAbort?.()) return "aborted";
+      if (options?.shouldAbort?.() || options?.signal?.aborted)
+        return "aborted";
       if (!current) return "not_found";
       const revision = this.#contexts.get(contextKey)?.state_revision;
       if (!revision)
@@ -638,12 +662,17 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
       let conflictError: unknown;
       const observation = this.#beginObservation();
       try {
-        if (options?.shouldAbort?.()) return "aborted";
-        const updated = await this.#client.setContextResidency({
+        if (options?.shouldAbort?.() || options?.signal?.aborted)
+          return "aborted";
+        const request = {
           context_key: contextKey,
           expected_revision: revision,
           target_residency: targetResidency,
-        });
+        };
+        const updated =
+          options?.signal !== undefined
+            ? await this.#client.setContextResidency(request, options.signal)
+            : await this.#client.setContextResidency(request);
         const inputAdvancedInFlight =
           initialNextInputSequence !== undefined &&
           BigInt(updated.next_input_sequence) >
@@ -661,7 +690,15 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
         );
         return "updated";
       } catch (error) {
+        if (options?.signal?.aborted) return "aborted";
         if (isTeamHubNotFound(error)) return "not_found";
+        if (
+          targetResidency === "suspended" &&
+          options?.maxInputSequence !== undefined &&
+          isConflict(error)
+        ) {
+          return "aborted";
+        }
         if (
           targetResidency !== "active" ||
           !isConflict(error) ||
@@ -676,8 +713,18 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
       // Concurrent Run claims, session checkpoints, and steers advance
       // state_revision without activating residency; retry active writes only
       // when a fresh read confirms the record is live and its revision moved.
-      const refreshed = await this.get(ref);
-      if (options?.shouldAbort?.()) return "aborted";
+      let refreshed: ExecutionContextRecord | null;
+      try {
+        refreshed =
+          options?.signal !== undefined
+            ? await this.get(ref, options.signal)
+            : await this.get(ref);
+      } catch (error) {
+        if (options?.signal?.aborted) return "aborted";
+        throw error;
+      }
+      if (options?.shouldAbort?.() || options?.signal?.aborted)
+        return "aborted";
       if (!refreshed) return "not_found";
       if (refreshed.terminalReason !== undefined) throw conflictError;
       const nextContext = this.#contexts.get(contextKey);

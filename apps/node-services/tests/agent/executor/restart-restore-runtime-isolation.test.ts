@@ -2991,7 +2991,10 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
     await h.application.startRuntimeState();
     await h.application.agentManager.restore().catch(() => undefined);
     // Insert current-epoch orphaned steer AFTER startEpoch and deliver its
-    // real-time wake hint (matching TeamHub post-epoch steer delivery).
+    // real-time wake hint (matching TeamHub post-epoch steer delivery). On a
+    // warm active Context whose cached sequence predates arrival, Round 1
+    // abandons without post-start widening and refreshes the boundary before
+    // the controlled 1s backoff retry settles the steer.
     h.addCurrentEpochSteer(
       agKey,
       "steer-ag-auth-orphaned",
@@ -2999,6 +3002,8 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
       "Orphaned steer under auth failure [msg-steer-ag-auth-orphaned]",
     );
     h.application.runWakes!.wake(agKey, "steered");
+    await flushIO(6);
+    await vi.advanceTimersByTimeAsync(1_500);
     await waitUntil(
       () =>
         h.finishedRuns.some((entry) =>
@@ -3567,6 +3572,8 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
       "Orphaned steer lost ack [msg-steer-r2-p1-5]",
     );
     h.application.runWakes!.wake(agKey, "steered");
+    await flushIO(6);
+    await vi.advanceTimersByTimeAsync(1_500);
     await waitUntil(
       () => droppedClaims >= 1,
       "inline auth sweep enqueued steer and dropped claim ack",
@@ -5203,8 +5210,14 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
     const agRefS = refOf("agent-ag-r4-p1-1s", "room-ag-r4-p1-1s");
     const agKeyS = encodeExecutionContextRef(agRefS);
 
-    let getContextCountQ = 0;
-    let getContextCountS = 0;
+    // Round 5 P2-4: anchor interception strictly to the TRUE final retry at
+    // T=750s (30+60+120+240+300s) rather than raw GET count (which fired early
+    // at T=210s), and explicitly assert exact elapsed virtual time === 750_000ms.
+    let interceptedQ = false;
+    let interceptedS = false;
+    let interceptedElapsedMsQ = -1;
+    let interceptedElapsedMsS = -1;
+    let restoreStartMs = 0;
     const blockedQ = deferredSignal();
     const blockedS = deferredSignal();
     const gateQ = deferredSignal();
@@ -5251,19 +5264,18 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
           },
         },
         onGetContext: async (contextKey, execute) => {
-          if (contextKey === agKeyQ) {
-            getContextCountQ += 1;
-            if (getContextCountQ === 6) {
-              blockedQ.resolve();
-              await gateQ.promise;
-            }
+          const elapsed = restoreStartMs > 0 ? Date.now() - restoreStartMs : 0;
+          if (contextKey === agKeyQ && !interceptedQ && elapsed >= 750_000) {
+            interceptedQ = true;
+            interceptedElapsedMsQ = elapsed;
+            blockedQ.resolve();
+            await gateQ.promise;
           }
-          if (contextKey === agKeyS) {
-            getContextCountS += 1;
-            if (getContextCountS === 6) {
-              blockedS.resolve();
-              await gateS.promise;
-            }
+          if (contextKey === agKeyS && !interceptedS && elapsed >= 750_000) {
+            interceptedS = true;
+            interceptedElapsedMsS = elapsed;
+            blockedS.resolve();
+            await gateS.promise;
           }
           return execute();
         },
@@ -5272,15 +5284,18 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
     cleanups.push(h.cleanup);
 
     await h.application.startRuntimeState();
+    restoreStartMs = Date.now();
     await h.application.agentManager.restore();
 
     // Advance retries 1..4 (30+60+120+240 = 450s), then advance to 750s so
-    // final retry #5 blocks inside getContext BEFORE requestActive.
+    // the TRUE final retry #5 blocks inside getContext BEFORE requestActive.
     for (let elapsed = 0; elapsed < 750_000; elapsed += 30_000) {
       await vi.advanceTimersByTimeAsync(30_000);
       await h.sendHeartbeat();
     }
     await Promise.all([blockedQ.promise, blockedS.promise]);
+    expect(interceptedElapsedMsQ).toBe(750_000);
+    expect(interceptedElapsedMsS).toBe(750_000);
 
     // +510ms into blocked getContext: submit queued B and steered S with normal
     // wakes, AND switch Antigravity from error -> authentication_required so
@@ -6140,12 +6155,15 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
       canceled: 0,
     });
 
-    // Subcase B: when Antigravity remains authentication_required on 503
-    // snapshot_unavailable, pause under await_recovery / snapshot_unavailable,
-    // suppress 1h waiting-scan storm, and recover IMMEDIATELY upon re-auth!
+    // Subcase B: when Antigravity remains authentication_required under
+    // persistent 503 snapshot_unavailable, exhaust 5 bounded backoff retries
+    // (1s+2s+4s+8s+16s = 31s), pause cleanly in await_recovery /
+    // snapshot_unavailable, suppress 1h waiting-scan storm, and recover
+    // IMMEDIATELY upon re-auth!
     const agRefB = refOf("agent-ag-r4-p2-3b", "room-ag-r4-p2-3b");
     const agKeyB = encodeExecutionContextRef(agRefB);
     let getWorkStateCountB = 0;
+    let failSnapshotPersistent503 = true;
 
     const hB = await createIsolatedHarness(
       [
@@ -6162,11 +6180,12 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
         onGetWorkState: async (contextKey, execute) => {
           if (contextKey === agKeyB) {
             getWorkStateCountB += 1;
-            // Call 1: context.open(); Call 2: inline sweep snapshot -> 503.
-            if (getWorkStateCountB === 2) {
+            // Call 1: context.open(); Calls 2+: persistent 503 during inline
+            // sweep snapshots until cleared upon recovery.
+            if (getWorkStateCountB >= 2 && failSnapshotPersistent503) {
               throw new TeamHubRuntimeStateError(
                 503,
-                "snapshot 503 while still unauthenticated",
+                "persistent snapshot 503 while still unauthenticated",
                 "UNAVAILABLE",
                 true,
               );
@@ -6192,6 +6211,11 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
       "Persistent 503 snapshot_unavailable [msg-run-ag-r4-p2-3b-1]",
     );
     hB.application.runWakes!.wake(agKeyB, "queued");
+    // Advance past the 5 bounded backoff retries (1+2+4+8+16 = 31s).
+    for (let elapsed = 0; elapsed < 35_000; elapsed += 1_000) {
+      await vi.advanceTimersByTimeAsync(1_000);
+      await flushIO(2);
+    }
     await waitUntil(
       () =>
         hB.logs.some(
@@ -6199,11 +6223,12 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
             entry.event === "activation.claim_reconcile_paused" &&
             entry.fields.reason === "snapshot_unavailable",
         ),
-      "inline snapshot_unavailable paused cleanly in await_recovery",
+      "persistent inline 503 exhausted 5 bounded retries and paused cleanly in await_recovery",
     );
     const pausedState = registryB.inspectPendingClaimReconcile(agRefB);
     expect(pausedState?.mode).toBe("await_recovery");
     expect(pausedState?.pausedReason).toBe("snapshot_unavailable");
+    expect(pausedState?.attempts).toBe(5);
 
     const workStateCallsAfterPause = getWorkStateCountB;
     for (let elapsed = 0; elapsed < 3_600_000; elapsed += 60_000) {
@@ -6214,7 +6239,8 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
     }
     expect(getWorkStateCountB).toBe(workStateCallsAfterPause);
 
-    // Re-authenticate Antigravity -> Run executes IMMEDIATELY without scanNow!
+    // Clear 503 and re-authenticate Antigravity -> Run executes IMMEDIATELY!
+    failSnapshotPersistent503 = false;
     await hB.sendDiagnostics(
       makeDiagnostics({ codexReady: true, antigravityStatus: "ready" }),
     );
@@ -6231,7 +6257,7 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
     });
   });
 
-  it("Round 4 P2-4: reclaims lastExhaustedSuspendAt together with input revision maps once an exhaustion-suspended Context is released", async () => {
+  it("Round 4 P2-4: reclaims lastExhaustedSuspendAt together with input revision maps upon NATURAL idle release (before any context_deleted)", async () => {
     vi.useFakeTimers({
       toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
     });
@@ -6264,8 +6290,8 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
     const registry = h.application.agentManager;
 
     // Exhaust retries at T=750s (30+60+120+240+300) so Run A fails
-    // computer_unavailable, Context suspends, and #lastExhaustedSuspendAt is
-    // written before idle release / unbind.
+    // computer_unavailable, Context suspends, and naturally releases via
+    // releaseIfIdle -> binding.unbound (ZERO terminal_reason / context_deleted).
     for (let elapsed = 0; elapsed < 760_000; elapsed += 30_000) {
       await vi.advanceTimersByTimeAsync(30_000);
       await h.sendHeartbeat();
@@ -6273,22 +6299,19 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
     await waitUntil(
       () =>
         h.storedContexts.get(agKey)?.target_residency === "suspended" &&
-        h.finishedRuns.some((r) => r.runId === "run-ag-r4-p2-4-1"),
-      "exhaustion finished Run A and suspended Context",
+        h.finishedRuns.some((r) => r.runId === "run-ag-r4-p2-4-1") &&
+        h.logs.some(
+          (entry) =>
+            entry.event === "binding.unbound" &&
+            entry.fields.contextKey === agKey,
+        ),
+      "exhaustion finished Run A, suspended Context, and naturally unbound it",
     );
 
-    // Release the idle suspended Context (mark terminal or idle-unbind) and
-    // advance 1 full hour: EVERY tracking map (both input revision maps AND
-    // #lastExhaustedSuspendAt) must be reclaimed to 0!
-    h.storedContexts.set(agKey, {
-      ...h.storedContexts.get(agKey)!,
-      state_revision: (
-        BigInt(h.storedContexts.get(agKey)!.state_revision) + 1n
-      ).toString(),
-      terminal_reason: "context_deleted",
-      terminated_at: new Date().toISOString(),
-    });
-    await h.application.refreshRuntimeContext(agKey);
+    // Round 5 P2-4: BEFORE injecting any terminal/context_deleted event, prove
+    // natural release alone reclaims EVERY tracking map (both input revision
+    // tables AND #lastExhaustedSuspendAt) to 0 even after advancing 1 full hour!
+    expect(h.storedContexts.get(agKey)?.terminal_reason).toBeUndefined();
     await vi.advanceTimersByTimeAsync(3_600_000);
     await flushIO(6);
 
@@ -6297,5 +6320,764 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
       freshInputRevisions: 0,
     });
     expect(registry.retainedExhaustedSuspendTrackingSize()).toBe(0);
+  });
+
+  it("Round 5 P1-1: preparation active CAS freezes and propagates pre-CAS attemptObservation into inline sweep so queued B and steered B are never killed across restart_restore and room_presence (all 4 combinations)", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+
+    for (const prepKind of ["restart_restore", "room_presence"] as const) {
+      const specs: Array<{
+        readonly label: string;
+        readonly ref: ExecutionContextRef;
+        readonly key: string;
+        readonly inputKind: "queued" | "steered";
+      }> = [
+        {
+          label: `${prepKind} + queued`,
+          ref: refOf(
+            `agent-ag-r5-p1-1-${prepKind}-q`,
+            `room-ag-r5-p1-1-${prepKind}-q`,
+          ),
+          key: encodeExecutionContextRef(
+            refOf(
+              `agent-ag-r5-p1-1-${prepKind}-q`,
+              `room-ag-r5-p1-1-${prepKind}-q`,
+            ),
+          ),
+          inputKind: "queued",
+        },
+        {
+          label: `${prepKind} + steered`,
+          ref: refOf(
+            `agent-ag-r5-p1-1-${prepKind}-s`,
+            `room-ag-r5-p1-1-${prepKind}-s`,
+          ),
+          key: encodeExecutionContextRef(
+            refOf(
+              `agent-ag-r5-p1-1-${prepKind}-s`,
+              `room-ag-r5-p1-1-${prepKind}-s`,
+            ),
+          ),
+          inputKind: "steered",
+        },
+      ];
+
+      const casBlocked = new Map(
+        specs.map((s) => [s.key, deferredSignal()] as const),
+      );
+      const casGate = deferredSignal();
+      const blockedKeys = new Set<string>();
+      const prepFailedKeys = new Set<string>();
+      const finishedAtPrepFailure = new Map<string, number>();
+      let reauthed = false;
+      const mcpWaitForReauth = deferredSignal();
+
+      const h = await createIsolatedHarness(
+        specs.map((s) => ({
+          agentId: s.ref.agentId,
+          roomId: s.ref.kind === "meta" ? s.ref.roomId : "",
+          runtimeType: "antigravity" as const,
+          model: ANTIGRAVITY_MODEL,
+          initialResidency: "suspended" as const,
+        })),
+        {
+          initialAntigravityStatus: "ready",
+          mcpContextResolver: {
+            resolve: async () => {
+              if (prepFailedKeys.size === specs.length && !reauthed) {
+                await mcpWaitForReauth.promise;
+              }
+              return {};
+            },
+          },
+          onSetContextResidency: async (body, execute) => {
+            if (
+              body.target_residency === "active" &&
+              !blockedKeys.has(body.context_key) &&
+              casBlocked.has(body.context_key)
+            ) {
+              blockedKeys.add(body.context_key);
+              casBlocked.get(body.context_key)!.resolve();
+              await casGate.promise;
+            }
+            return execute();
+          },
+        },
+      );
+      cleanups.push(async () => {
+        casGate.resolve();
+        mcpWaitForReauth.resolve();
+        await h.cleanup();
+      });
+
+      await h.application.startRuntimeState();
+      await h.application.agentManager.restore();
+
+      // Trigger the real production entrypoint for restart_restore or
+      // room_presence; both block at their preparation active CAS write!
+      let restorePromise: Promise<void> | undefined;
+      const restoreController = new AbortController();
+      if (prepKind === "restart_restore") {
+        restorePromise = h.application.restoreRecentlyUsedRuntimeContexts(
+          restoreController.signal,
+        );
+      } else {
+        for (const spec of specs) {
+          h.application.prepareRuntimeContextForPresence(spec.key);
+        }
+      }
+      cleanups.push(async () => {
+        restoreController.abort();
+      });
+      await Promise.all([...casBlocked.values()].map((d) => d.promise));
+
+      // While preparation active CAS is blocked: submit queued B and steered B
+      // with normal wakes, AND switch Antigravity ready -> authentication_required.
+      for (const spec of specs) {
+        if (spec.inputKind === "queued") {
+          h.enqueueRun(
+            spec.key,
+            `run-${spec.ref.agentId}-b`,
+            `msg-${spec.ref.agentId}-b`,
+            `Queued B during ${spec.label} [msg-${spec.ref.agentId}-b]`,
+            { activateContext: true },
+          );
+          h.application.runWakes!.wake(spec.key, "queued");
+        } else {
+          h.addCurrentEpochSteer(
+            spec.key,
+            `steer-${spec.ref.agentId}-b`,
+            `msg-${spec.ref.agentId}-b`,
+            `Steered B during ${spec.label} [msg-${spec.ref.agentId}-b]`,
+            "trusted_inbox_notification",
+            { activateContext: true },
+          );
+          h.application.runWakes!.wake(spec.key, "steered");
+        }
+      }
+      await h.sendDiagnostics(
+        makeDiagnostics({
+          codexReady: true,
+          antigravityStatus: "authentication_required",
+        }),
+      );
+
+      // Re-authenticate right when preparation logs activation.failed (before
+      // queued_input runs) and capture finishedRuns at that exact moment!
+      const origPush = h.logs.push.bind(h.logs);
+      h.logs.push = (...items) => {
+        const len = origPush(...items);
+        for (const entry of items) {
+          if (
+            entry.event === "activation.failed" &&
+            entry.fields.reason === prepKind &&
+            typeof entry.fields.contextKey === "string"
+          ) {
+            const ck = entry.fields.contextKey;
+            if (!prepFailedKeys.has(ck)) {
+              prepFailedKeys.add(ck);
+              finishedAtPrepFailure.set(
+                ck,
+                h.finishedRuns.filter((r) => r.contextKey === ck).length,
+              );
+              if (prepFailedKeys.size === specs.length) {
+                queueMicrotask(() => {
+                  if (!reauthed) {
+                    reauthed = true;
+                    void h
+                      .sendDiagnostics(
+                        makeDiagnostics({
+                          codexReady: true,
+                          antigravityStatus: "ready",
+                        }),
+                      )
+                      .then(() => mcpWaitForReauth.resolve());
+                  }
+                });
+              }
+            }
+          }
+        }
+        return len;
+      };
+
+      casGate.resolve();
+      if (restorePromise) await restorePromise;
+      await waitUntil(
+        () => prepFailedKeys.size === specs.length,
+        `${prepKind}: both preparation activations failed and aborted inline sweep`,
+      );
+
+      // ZERO inputs may have been killed during preparation's inline sweep!
+      for (const spec of specs) {
+        expect(finishedAtPrepFailure.get(spec.key)).toBe(0);
+      }
+
+      // After re-authentication, BOTH queued B and steered B succeed exact-once!
+      await waitUntil(
+        () =>
+          specs.every((spec) =>
+            h.finishedRuns.some((r) =>
+              r.promptText.includes(`msg-${spec.ref.agentId}-b`),
+            ),
+          ),
+        `${prepKind}: queued B and steered B executed exact-once after re-auth`,
+      );
+      expect(h.runStatusCounts()).toEqual({
+        queued: 0,
+        running: 0,
+        succeeded: 2,
+        failed: 0,
+        canceled: 0,
+      });
+      for (const spec of specs) {
+        expect(
+          h.operationStarts.filter((op) =>
+            op.deliveredText.includes(`msg-${spec.ref.agentId}-b`),
+          ),
+        ).toHaveLength(1);
+      }
+    }
+  });
+
+  it("Round 5 P1-2: stale cache never widens frozen sequence ceiling via post-start getContext (covers both T=750s exhaustion and warm-context inline auth sweep under -500ms skew)", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+
+    // Subcase A: T=748s B + wake expires cache; T=750s getContext blocks;
+    // +310ms C & S arrive with delayed wakes (-500ms clock skew, seq -> 4);
+    // releasing getContext MUST NOT widen ceiling to 4 -> ZERO runs killed!
+    const agRefA = refOf("agent-ag-r5-p1-2a", "room-ag-r5-p1-2a");
+    const agKeyA = encodeExecutionContextRef(agRefA);
+    let restoreStartMsA = 0;
+    let interceptedT750 = false;
+    const t750Blocked = deferredSignal();
+    const t750Gate = deferredSignal();
+
+    const hA = await createIsolatedHarness(
+      [
+        {
+          agentId: "agent-ag-r5-p1-2a",
+          roomId: "room-ag-r5-p1-2a",
+          runtimeType: "antigravity",
+          model: ANTIGRAVITY_MODEL,
+          initialResidency: "active",
+          queuedRunId: "run-ag-r5-p1-2a-a",
+        },
+      ],
+      {
+        initialAntigravityStatus: "error",
+        clockSkewMs: -500,
+        onGetContext: async (contextKey, execute) => {
+          const elapsed =
+            restoreStartMsA > 0 ? Date.now() - restoreStartMsA : 0;
+          if (contextKey === agKeyA && !interceptedT750 && elapsed >= 750_000) {
+            interceptedT750 = true;
+            t750Blocked.resolve();
+            await t750Gate.promise;
+          }
+          return execute();
+        },
+      },
+    );
+    cleanups.push(hA.cleanup);
+    await hA.application.startRuntimeState();
+    restoreStartMsA = Date.now();
+    await hA.application.agentManager.restore();
+
+    // Advance to T=748s (just before final T=750s retry).
+    for (let elapsed = 0; elapsed < 720_000; elapsed += 30_000) {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await hA.sendHeartbeat();
+    }
+    await vi.advanceTimersByTimeAsync(28_000);
+    // At T=748s enqueue B + wake -> marks store cache stale!
+    hA.enqueueRun(
+      agKeyA,
+      "run-ag-r5-p1-2a-b",
+      "msg-run-ag-r5-p1-2a-b",
+      "B at T=748s expiring cache [msg-run-ag-r5-p1-2a-b]",
+    );
+    hA.application.runWakes!.wake(agKeyA, "queued");
+    await flushIO(4);
+
+    // Advance 2s to T=750s -> final retry blocks inside getContext!
+    await vi.advanceTimersByTimeAsync(2_000);
+    await t750Blocked.promise;
+
+    // +310ms while T=750s getContext is blocked: C (seq 3) and S (seq 4) commit
+    // with delayed wakes (next_input_sequence advances to 4)!
+    await vi.advanceTimersByTimeAsync(310);
+    hA.enqueueRun(
+      agKeyA,
+      "run-ag-r5-p1-2a-c",
+      "msg-run-ag-r5-p1-2a-c",
+      "C arriving during blocked T=750s read [msg-run-ag-r5-p1-2a-c]",
+    );
+    hA.addCurrentEpochSteer(
+      agKeyA,
+      "steer-ag-r5-p1-2a-s",
+      "msg-steer-ag-r5-p1-2a-s",
+      "S arriving during blocked T=750s read [msg-steer-ag-r5-p1-2a-s]",
+    );
+    expect(hA.storedContexts.get(agKeyA)?.next_input_sequence).toBe("4");
+
+    // Unblock T=750s getContext: exhaustion sweep MUST abandon (boundary_unknown)
+    // instead of widening its ceiling to 4! ZERO runs may be failed!
+    t750Gate.resolve();
+    await waitUntil(
+      () =>
+        hA.logs.some(
+          (entry) =>
+            entry.event ===
+            "activation.restore_exhaustion_snapshot_unavailable",
+        ),
+      "exhaustion abandoned uncertain sweep instead of widening sequence ceiling",
+    );
+    await flushIO(6);
+    expect(hA.finishedRuns).toEqual([]);
+
+    // Runtime recovers -> A, B, C, and S ALL execute exact-once!
+    await hA.sendDiagnostics(
+      makeDiagnostics({ codexReady: true, antigravityStatus: "ready" }),
+    );
+    await waitUntil(
+      () =>
+        hA.finishedRuns.some((r) => r.runId === "run-ag-r5-p1-2a-a") &&
+        hA.finishedRuns.some((r) => r.runId === "run-ag-r5-p1-2a-b") &&
+        hA.finishedRuns.some((r) => r.runId === "run-ag-r5-p1-2a-c") &&
+        hA.finishedRuns.some((r) =>
+          r.promptText.includes("msg-steer-ag-r5-p1-2a-s"),
+        ),
+      "A, B, C, and S all succeed after recovery",
+    );
+    expect(hA.runStatusCounts()).toEqual({
+      queued: 0,
+      running: 0,
+      succeeded: 4,
+      failed: 0,
+      canceled: 0,
+    });
+
+    // Subcase B: warm active Context inline authentication_required sweep with
+    // stale cache: must abandon Round 1 (zero runs killed while post-abandon
+    // refresh getContext is blocked and C/S arrive) and execute all on re-auth!
+    const agRefB = refOf("agent-ag-r5-p1-2b", "room-ag-r5-p1-2b");
+    const agKeyB = encodeExecutionContextRef(agRefB);
+    let blockWarmRefresh = false;
+    const warmRefreshBlocked = deferredSignal();
+    const warmRefreshGate = deferredSignal();
+
+    const hB = await createIsolatedHarness(
+      [
+        {
+          agentId: "agent-ag-r5-p1-2b",
+          roomId: "room-ag-r5-p1-2b",
+          runtimeType: "antigravity",
+          model: ANTIGRAVITY_MODEL,
+          initialResidency: "active",
+        },
+      ],
+      {
+        initialAntigravityStatus: "authentication_required",
+        clockSkewMs: -500,
+        onGetContext: async (contextKey, execute) => {
+          if (contextKey === agKeyB && blockWarmRefresh) {
+            blockWarmRefresh = false;
+            warmRefreshBlocked.resolve();
+            await warmRefreshGate.promise;
+          }
+          return execute();
+        },
+      },
+    );
+    cleanups.push(hB.cleanup);
+    await hB.application.startRuntimeState();
+    await hB.application.agentManager.restore().catch(() => undefined);
+
+    // Warm active Context gets B + wake while cache is stale -> Round 1 must
+    // abandon without widening and fire background refresh getContext!
+    blockWarmRefresh = true;
+    hB.enqueueRun(
+      agKeyB,
+      "run-ag-r5-p1-2b-b",
+      "msg-run-ag-r5-p1-2b-b",
+      "Warm Context B [msg-run-ag-r5-p1-2b-b]",
+    );
+    hB.application.runWakes!.wake(agKeyB, "queued");
+    await warmRefreshBlocked.promise;
+
+    // While background refresh is blocked, C & S arrive with delayed wakes.
+    await vi.advanceTimersByTimeAsync(310);
+    hB.enqueueRun(
+      agKeyB,
+      "run-ag-r5-p1-2b-c",
+      "msg-run-ag-r5-p1-2b-c",
+      "Warm Context C during refresh [msg-run-ag-r5-p1-2b-c]",
+    );
+    hB.addCurrentEpochSteer(
+      agKeyB,
+      "steer-ag-r5-p1-2b-s",
+      "msg-steer-ag-r5-p1-2b-s",
+      "Warm Context S during refresh [msg-steer-ag-r5-p1-2b-s]",
+    );
+    warmRefreshGate.resolve();
+    await flushIO(6);
+
+    // ZERO runs killed in Round 1!
+    expect(hB.finishedRuns).toEqual([]);
+    expect(
+      hB.logs.some(
+        (entry) =>
+          entry.event === "activation.inline_snapshot_retry_deferred" &&
+          entry.fields.reason === "boundary_unknown",
+      ),
+    ).toBe(true);
+
+    // Re-authenticate before the 1s backoff timer fires -> B, C, and S ALL
+    // execute exact-once!
+    await hB.sendDiagnostics(
+      makeDiagnostics({ codexReady: true, antigravityStatus: "ready" }),
+    );
+    await waitUntil(
+      () =>
+        hB.finishedRuns.some((r) => r.runId === "run-ag-r5-p1-2b-b") &&
+        hB.finishedRuns.some((r) => r.runId === "run-ag-r5-p1-2b-c") &&
+        hB.finishedRuns.some((r) =>
+          r.promptText.includes("msg-steer-ag-r5-p1-2b-s"),
+        ),
+      "warm-context B, C, and S all succeed after re-auth",
+    );
+    expect(hB.runStatusCounts()).toEqual({
+      queued: 0,
+      running: 0,
+      succeeded: 3,
+      failed: 0,
+      canceled: 0,
+    });
+  });
+
+  it("Round 5 P2-1: already-ready Codex model_not_offered recovers from single retryable 503 snapshot error via bounded backoff timer and settles both B and lost-wake C without stranding", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    const codexRef = refOf("agent-codex-r5-p2-1", "room-codex-r5-p2-1");
+    const codexKey = encodeExecutionContextRef(codexRef);
+    let injectSingle503ForB = false;
+    let injectedSingle503 = false;
+
+    const h = await createIsolatedHarness(
+      [
+        {
+          agentId: "agent-codex-r5-p2-1",
+          roomId: "room-codex-r5-p2-1",
+          runtimeType: "codex",
+          model: "codex-unoffered-r5-p2-1",
+          initialResidency: "suspended",
+        },
+      ],
+      {
+        onGetWorkState: async (contextKey, execute) => {
+          if (
+            contextKey === codexKey &&
+            injectSingle503ForB &&
+            !injectedSingle503
+          ) {
+            injectedSingle503 = true;
+            throw new TeamHubRuntimeStateError(
+              503,
+              "single transient 503 during B inline snapshot",
+              "UNAVAILABLE",
+              true,
+            );
+          }
+          return execute();
+        },
+      },
+    );
+    cleanups.push(h.cleanup);
+
+    await h.application.startRuntimeState();
+    await h.application.agentManager.restore();
+
+    if (!(h.application.agentManager instanceof ExecutorRegistry)) {
+      throw new Error("Expected ExecutorRegistry instance");
+    }
+    const registry = h.application.agentManager;
+
+    // A fails cleanly with model_not_offered on already-ready Codex.
+    h.enqueueRun(
+      codexKey,
+      "run-codex-r5-p2-1-a",
+      "msg-run-codex-r5-p2-1-a",
+      "Run A model mismatch [msg-run-codex-r5-p2-1-a]",
+    );
+    h.application.runWakes!.wake(codexKey, "queued");
+    await waitUntil(
+      () => h.finishedRuns.some((r) => r.runId === "run-codex-r5-p2-1-a"),
+      "Run A failed cleanly with model_not_offered",
+    );
+
+    // B arrives on warm active Context; arm single retryable 503 for B's
+    // snapshot read, and enqueue C with a LOST wake (no wake event).
+    injectSingle503ForB = true;
+    h.enqueueRun(
+      codexKey,
+      "run-codex-r5-p2-1-b",
+      "msg-run-codex-r5-p2-1-b",
+      "Run B hitting single 503 [msg-run-codex-r5-p2-1-b]",
+    );
+    h.application.runWakes!.wake(codexKey, "queued");
+    h.enqueueRun(
+      codexKey,
+      "run-codex-r5-p2-1-c",
+      "msg-run-codex-r5-p2-1-c",
+      "Run C with lost wake [msg-run-codex-r5-p2-1-c]",
+    );
+
+    // Bounded backoff retries settle BOTH B and lost-wake C within seconds
+    // (NOT stranding for 1 hour with 82 scans and await_recovery.attempts=0!).
+    for (let elapsed = 0; elapsed < 10_000; elapsed += 1_000) {
+      await vi.advanceTimersByTimeAsync(1_000);
+      await flushIO(4);
+    }
+    await waitUntil(
+      () =>
+        h.finishedRuns.some((r) => r.runId === "run-codex-r5-p2-1-b") &&
+        h.finishedRuns.some((r) => r.runId === "run-codex-r5-p2-1-c"),
+      "both B and lost-wake C settled via bounded backoff retries",
+    );
+
+    expect(injectedSingle503).toBe(true);
+    expect(registry.inspectPendingClaimReconcile(codexRef)).toBeNull();
+    expect(h.runStatusCounts()).toEqual({
+      queued: 0,
+      running: 0,
+      succeeded: 0,
+      failed: 3,
+      canceled: 0,
+    });
+    for (const runId of [
+      "run-codex-r5-p2-1-a",
+      "run-codex-r5-p2-1-b",
+      "run-codex-r5-p2-1-c",
+    ]) {
+      expect(
+        h.finishedRuns.find((r) => r.runId === runId)?.terminal,
+      ).toMatchObject({
+        type: "failed",
+        failure: { code: "model_not_offered" },
+      });
+    }
+  });
+
+  it("Round 5 P2-2: exhaustion pre-suspend GET observing newer B aborts suspended CAS via maxInputSequence so sole ready executes B without manual wake", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    const agRef = refOf("agent-ag-r5-p2-2", "room-ag-r5-p2-2");
+    const agKey = encodeExecutionContextRef(agRef);
+    let runAExhausted = false;
+    let interceptedPreSuspendGet = false;
+    const preSuspendGetBlocked = deferredSignal();
+    const preSuspendGetGate = deferredSignal();
+
+    const h = await createIsolatedHarness(
+      [
+        {
+          agentId: "agent-ag-r5-p2-2",
+          roomId: "room-ag-r5-p2-2",
+          runtimeType: "antigravity",
+          model: ANTIGRAVITY_MODEL,
+          initialResidency: "active",
+          queuedRunId: "run-ag-r5-p2-2-a",
+        },
+      ],
+      {
+        initialAntigravityStatus: "error",
+        onFinishRun: async (body, execute) => {
+          const res = await execute();
+          if (
+            body.run_id === "run-ag-r5-p2-2-a" &&
+            body.terminal.type === "failed"
+          ) {
+            runAExhausted = true;
+          }
+          return res;
+        },
+        onGetContext: async (contextKey, execute) => {
+          if (
+            contextKey === agKey &&
+            runAExhausted &&
+            !interceptedPreSuspendGet
+          ) {
+            interceptedPreSuspendGet = true;
+            preSuspendGetBlocked.resolve();
+            await preSuspendGetGate.promise;
+          }
+          return execute();
+        },
+      },
+    );
+    cleanups.push(h.cleanup);
+
+    await h.application.startRuntimeState();
+    await h.application.agentManager.restore();
+
+    for (let elapsed = 0; elapsed < 750_000; elapsed += 30_000) {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await h.sendHeartbeat();
+    }
+    await preSuspendGetBlocked.promise;
+
+    // While pre-suspend GET is blocked, B commits in TeamHub with active
+    // residency and a delayed wake (no wake delivered yet!).
+    h.enqueueRun(
+      agKey,
+      "run-ag-r5-p2-2-b",
+      "msg-run-ag-r5-p2-2-b",
+      "New B during pre-suspend GET [msg-run-ag-r5-p2-2-b]",
+      { activateContext: true },
+    );
+    const revBeforeSuspendAttempt = h.storedContexts.get(agKey)!.state_revision;
+
+    // Unblock pre-suspend GET -> setTargetResidency("suspended") MUST see
+    // next_input_sequence=2 > maxInputSequence=1 and abort WITHOUT sending
+    // POST /residency suspended!
+    preSuspendGetGate.resolve();
+    await flushIO(10);
+
+    expect(
+      h.residencyWrites.filter(
+        (w) => w.contextKey === agKey && w.targetResidency === "suspended",
+      ),
+    ).toEqual([]);
+    expect(h.storedContexts.get(agKey)?.target_residency).toBe("active");
+    expect(h.storedContexts.get(agKey)?.state_revision).toBe(
+      revBeforeSuspendAttempt,
+    );
+
+    // Deliver the SOLE ready event (ZERO manual wake for B!) -> B executes
+    // exact-once immediately!
+    await h.sendDiagnostics(
+      makeDiagnostics({ codexReady: true, antigravityStatus: "ready" }),
+    );
+    await waitUntil(
+      () => h.finishedRuns.some((r) => r.runId === "run-ag-r5-p2-2-b"),
+      "B executed exact-once on sole ready without manual wake",
+    );
+    expect(h.runStatusCounts()).toEqual({
+      queued: 0,
+      running: 0,
+      succeeded: 1,
+      failed: 1,
+      canceled: 0,
+    });
+    expect(
+      h.operationStarts.filter((op) => op.runId === "run-ag-r5-p2-2-b"),
+    ).toHaveLength(1);
+  });
+
+  it("Round 5 P2-3: post-reconcile getContext honors closeAbort.signal so registry.close() returns immediately without 12s hang", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    const agRef = refOf("agent-ag-r5-p2-3", "room-ag-r5-p2-3");
+    const agKey = encodeExecutionContextRef(agRef);
+    let claimCalls = 0;
+    let requeuedAfterReady = false;
+    let postReconcileGetAborted = false;
+    const postReconcileGetBlocked = deferredSignal();
+
+    const h = await createIsolatedHarness(
+      [
+        {
+          agentId: "agent-ag-r5-p2-3",
+          roomId: "room-ag-r5-p2-3",
+          runtimeType: "antigravity",
+          model: ANTIGRAVITY_MODEL,
+          initialResidency: "active",
+          queuedRunId: "run-ag-r5-p2-3-a",
+        },
+      ],
+      {
+        initialAntigravityStatus: "error",
+        onClaimRun: async (body, execute) => {
+          if (body.context_key === agKey) {
+            claimCalls += 1;
+            if (claimCalls === 1) {
+              await execute();
+              throw new TeamHubRuntimeStateError(
+                null,
+                "lost claim ack",
+                undefined,
+                true,
+              );
+            }
+          }
+          return execute();
+        },
+        onRequeueRun: async (body, execute) => {
+          const res = await execute();
+          if (body.run_id === "run-ag-r5-p2-3-a") {
+            requeuedAfterReady = true;
+          }
+          return res;
+        },
+        onGetContext: async (contextKey, execute, signal) => {
+          if (contextKey === agKey && requeuedAfterReady) {
+            requeuedAfterReady = false;
+            postReconcileGetBlocked.resolve();
+            return new Promise((_resolve, reject) => {
+              const onAbort = () => {
+                postReconcileGetAborted = true;
+                reject(
+                  new TeamHubRuntimeStateError(
+                    null,
+                    "aborted post-reconcile getContext",
+                    undefined,
+                    true,
+                  ),
+                );
+              };
+              if (signal?.aborted) {
+                onAbort();
+                return;
+              }
+              signal?.addEventListener("abort", onAbort, { once: true });
+            });
+          }
+          return execute();
+        },
+      },
+    );
+    cleanups.push(h.cleanup);
+
+    await h.application.startRuntimeState();
+    await h.application.agentManager.restore();
+
+    for (let elapsed = 0; elapsed < 750_000; elapsed += 30_000) {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await h.sendHeartbeat();
+    }
+    await waitUntil(
+      () => claimCalls === 1,
+      "initial lost-ack claim committed on TeamHub",
+    );
+
+    // Deliver ready -> reconcile reclaims & requeues A, then blocks inside
+    // post-reconcile this.#contextStore.get(ref, signal)!
+    await h.sendDiagnostics(
+      makeDiagnostics({ codexReady: true, antigravityStatus: "ready" }),
+    );
+    await postReconcileGetBlocked.promise;
+
+    // registry.close() must abort post-reconcile getContext immediately with
+    // ZERO timer advance!
+    await h.application.agentManager.close();
+    expect(postReconcileGetAborted).toBe(true);
   });
 });

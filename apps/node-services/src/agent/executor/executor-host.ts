@@ -38,17 +38,15 @@ export interface UnsettledFailureClaim {
 export interface RestoreAttemptObservation {
   readonly freshInputRevisionAtStart: number;
   readonly readyWakeGenerationAtStart: number;
-  /** Authoritative TeamHub `next_input_sequence` (int64 decimal string) observed before the attempt. */
+  /**
+   * Authoritative TeamHub `next_input_sequence` (int64 decimal string) proven
+   * BEFORE the attempt started. Undefined when the store cache was missing or
+   * predated a recent input arrival — destructive sweeps MUST NOT widen this
+   * bound via a post-start `getContext` read.
+   */
   readonly maxInputSequence?: string;
   /** True when the backing Context store supports authoritative TeamHub input sequences. */
   readonly sequenceAuthorityAvailable: boolean;
-  /**
-   * True when the cached `next_input_sequence` predates the triggering input
-   * (already-bound active Context woken without an intervening `getContext`),
-   * requiring one authoritative `getContext` read on the failure path before
-   * sweeping.
-   */
-  readonly sequenceNeedsRefresh?: boolean;
 }
 
 /** Frozen steer group captured once at the start of a failure sweep. */
@@ -69,15 +67,15 @@ export interface FrozenSteerGroup {
 export interface FrozenFailureBatch {
   readonly failure: RuntimeExecutionFailure;
   /**
-   * Authoritative TeamHub `next_input_sequence` upper bound (int64 decimal
-   * string). Any steer or claimed Run with `sequence > maxInputSequence`
-   * arrived after the batch boundary and must never be failed.
+   * Immutable authoritative TeamHub `next_input_sequence` upper bound (int64
+   * decimal string) proven BEFORE the attempt started. Any steer or claimed
+   * Run with `sequence > maxInputSequence` arrived after the batch boundary
+   * and must never be failed; when undefined on a sequence-capable store,
+   * destructive sweeping is abandoned rather than widened post-start.
    */
-  maxInputSequence?: string;
+  readonly maxInputSequence?: string;
   /** True when the backing Context store supports authoritative TeamHub input sequences. */
   readonly sequenceAuthorityAvailable: boolean;
-  /** True while `maxInputSequence` still needs one failure-path `getContext` refresh. */
-  sequenceNeedsRefresh?: boolean;
   readonly freshInputRevisionAtStart: number;
   readonly readyWakeGenerationAtStart: number;
   readonly wasRuntimeReadyAtStart: boolean;
@@ -98,11 +96,11 @@ export interface InlineFailureSweepSession {
   readonly shouldAbort: () => boolean;
   getClaim(): UnsettledFailureClaim | null;
   setClaim(claim: UnsettledFailureClaim | null): void;
-  refreshAuthoritativeSequence(
-    signal?: AbortSignal,
-  ): Promise<string | undefined>;
   scheduleReconcile(error: unknown): void;
-  onSnapshotUnavailable(error: unknown): void;
+  onSnapshotUnavailable(
+    error: unknown,
+    reason?: "snapshot_error" | "boundary_unknown",
+  ): void;
   complete(outcome: "completed" | "aborted"): void;
 }
 

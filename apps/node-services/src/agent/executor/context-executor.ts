@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { asError } from "@linger/service-kit";
 import {
   isLocalComputerOfflineError,
   localComputerRunFailure,
@@ -179,10 +178,6 @@ export interface FailPendingRunsOptions {
    * survives Context suspension, unbinding, or executor recreation.
    */
   readonly claimAccessor?: FailureClaimAccessor;
-  /** Refreshes authoritative TeamHub `next_input_sequence` when cache predates triggering input. */
-  readonly refreshAuthoritativeSequence?: (
-    signal?: AbortSignal,
-  ) => Promise<string | undefined>;
   /** Cancels in-flight claim/finish/requeue calls immediately on registry close. */
   readonly signal?: AbortSignal;
 }
@@ -2537,28 +2532,13 @@ export class ContextExecutor<TRuntimeSettings> {
       await this.requeueUnsettledFailureClaim(claimAccessor, signal);
       return { status: "aborted" };
     }
-    const boundary = await ensureAuthoritativeSequenceBoundary(batch, {
-      ...(options?.refreshAuthoritativeSequence
-        ? {
-            refreshAuthoritativeSequence: options.refreshAuthoritativeSequence,
-          }
-        : {}),
-      ...(signal ? { signal } : {}),
-      ...(shouldAbort ? { shouldAbort } : {}),
-    });
-    if (boundary.status === "aborted") {
+    const boundary = checkAuthoritativeSequenceBoundary(batch, shouldAbort);
+    if (boundary === "aborted") {
       await this.requeueUnsettledFailureClaim(claimAccessor, signal);
       return { status: "aborted" };
     }
-    if (boundary.status === "boundary_unknown") {
+    if (boundary === "boundary_unknown") {
       batch.steerSnapshotTaken = true;
-      if (
-        boundary.error !== undefined &&
-        (claimAccessor.get() !== null ||
-          isNonRetryableClaimReconcileError(boundary.error))
-      ) {
-        throw asError(boundary.error);
-      }
       if (claimAccessor.get() !== null) {
         await this.requeueUnsettledFailureClaim(claimAccessor, signal);
       }
@@ -2766,9 +2746,6 @@ export class ContextExecutor<TRuntimeSettings> {
         : {}),
       sequenceAuthorityAvailable:
         observedBefore?.sequenceAuthorityAvailable ?? false,
-      ...(observedBefore?.sequenceNeedsRefresh
-        ? { sequenceNeedsRefresh: true }
-        : {}),
       freshInputRevisionAtStart: observedBefore?.freshInputRevisionAtStart ?? 0,
       readyWakeGenerationAtStart:
         observedBefore?.readyWakeGenerationAtStart ?? 0,
@@ -2786,31 +2763,15 @@ export class ContextExecutor<TRuntimeSettings> {
     const shouldAbort = session?.shouldAbort;
     const sweepSignal = session?.signal;
     try {
-      const boundary = await ensureAuthoritativeSequenceBoundary(batch, {
-        ...(session
-          ? {
-              refreshAuthoritativeSequence: (signal) =>
-                session.refreshAuthoritativeSequence(signal),
-            }
-          : {}),
-        ...(sweepSignal ? { signal: sweepSignal } : {}),
-        ...(shouldAbort ? { shouldAbort } : {}),
-      });
-      if (boundary.status === "aborted") {
+      const boundary = checkAuthoritativeSequenceBoundary(batch, shouldAbort);
+      if (boundary === "aborted") {
         await this.requeueUnsettledFailureClaim(claimAccessor, sweepSignal);
         this.#lastInlineFailureAborted = true;
         session?.complete("aborted");
         return;
       }
-      if (boundary.status === "boundary_unknown") {
+      if (boundary === "boundary_unknown") {
         batch.steerSnapshotTaken = true;
-        if (
-          boundary.error !== undefined &&
-          (claimAccessor.get() !== null ||
-            isNonRetryableClaimReconcileError(boundary.error))
-        ) {
-          throw asError(boundary.error);
-        }
         if (claimAccessor.get() !== null) {
           await this.requeueUnsettledFailureClaim(claimAccessor, sweepSignal);
         }
@@ -2819,9 +2780,12 @@ export class ContextExecutor<TRuntimeSettings> {
           session?.complete("aborted");
           return;
         }
+        this.#lastInlineFailureAborted = true;
         session?.onSnapshotUnavailable(
-          boundary.error ??
-            new Error("Authoritative input sequence boundary unavailable"),
+          new Error(
+            "Authoritative pre-attempt input sequence boundary unavailable",
+          ),
+          "boundary_unknown",
         );
         return;
       }
@@ -2841,7 +2805,10 @@ export class ContextExecutor<TRuntimeSettings> {
           session?.complete("aborted");
           return;
         }
-        session?.onSnapshotUnavailable(steerOutcome.error);
+        if (!isNonRetryableClaimReconcileError(steerOutcome.error)) {
+          this.#lastInlineFailureAborted = true;
+        }
+        session?.onSnapshotUnavailable(steerOutcome.error, "snapshot_error");
         return;
       }
       if (steerOutcome.status === "aborted") {
@@ -3601,41 +3568,16 @@ const isPostBoundaryClaimedRun = (
   return seq > bound;
 };
 
-async function ensureAuthoritativeSequenceBoundary(
+function checkAuthoritativeSequenceBoundary(
   batch: FrozenFailureBatch,
-  options?: {
-    readonly refreshAuthoritativeSequence?: (
-      signal?: AbortSignal,
-    ) => Promise<string | undefined>;
-    readonly signal?: AbortSignal;
-    readonly shouldAbort?: () => boolean;
-  },
-): Promise<
-  | { readonly status: "ready" }
-  | { readonly status: "aborted" }
-  | { readonly status: "boundary_unknown"; readonly error?: unknown }
-> {
-  if (!batch.sequenceAuthorityAvailable) return { status: "ready" };
-  if (batch.sequenceNeedsRefresh) {
-    if (options?.shouldAbort?.()) return { status: "aborted" };
-    try {
-      const refreshed = await options?.refreshAuthoritativeSequence?.(
-        options?.signal,
-      );
-      if (options?.shouldAbort?.()) return { status: "aborted" };
-      if (refreshed === undefined) {
-        return { status: "boundary_unknown" };
-      }
-      batch.maxInputSequence = refreshed;
-      batch.sequenceNeedsRefresh = false;
-    } catch (error) {
-      return { status: "boundary_unknown", error };
-    }
-  }
+  shouldAbort?: () => boolean,
+): "ready" | "aborted" | "boundary_unknown" {
+  if (!batch.sequenceAuthorityAvailable) return "ready";
+  if (shouldAbort?.()) return "aborted";
   if (parseNonNegativeSequence(batch.maxInputSequence) === undefined) {
-    return { status: "boundary_unknown" };
+    return "boundary_unknown";
   }
-  return { status: "ready" };
+  return "ready";
 }
 
 async function requeueOrVerifySettled(
