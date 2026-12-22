@@ -474,6 +474,7 @@ interface FramesSegments {
 
 interface MathPlanContext {
   readonly blockRanges: readonly SourceRange[];
+  forwardLineFrames: ReadonlyMap<number, readonly ContainerFrame[]> | null;
   readonly lines: readonly SourceLineRange[];
   mergedPlans: Set<ContainerMatchPlan>;
   mergedRejectedOffsets: Set<number>;
@@ -513,6 +514,7 @@ function createMathPlanContext(
 ): MathPlanContext {
   return {
     blockRanges: ranges.filter((range) => range.kind === "code"),
+    forwardLineFrames: null,
     lines: buildSourceLines(source),
     mergedPlans: new Set<ContainerMatchPlan>(),
     mergedRejectedOffsets: new Set<number>(),
@@ -1174,74 +1176,38 @@ function computeSegmentMatchPlan(
   return { matchedOpenToClose, rejectedOpenOffsets };
 }
 
-function explicitContainerFramesForLine(
-  line: string,
-): readonly ContainerFrame[] {
-  const frames: ContainerFrame[] = [];
-  const cursor: LineCursor = { col: 0, idx: 0, virtualSpaces: 0 };
-  while (cursor.idx < line.length || cursor.virtualSpaces > 0) {
-    const frameStartCol = cursor.col;
-    const spaces = consumeWhitespaceCols(line, cursor);
-    if (spaces > 3 || isRemainingBlank(line, cursor)) break;
-    if (line[cursor.idx] === ">") {
-      cursor.idx += 1;
-      cursor.col += 1;
-      if (line[cursor.idx] === " ") {
-        cursor.idx += 1;
-        cursor.col += 1;
-      } else if (line[cursor.idx] === "\t") {
-        const width = 4 - (cursor.col % 4);
-        cursor.idx += 1;
-        cursor.col += 1;
-        cursor.virtualSpaces = width - 1;
-      }
-      frames.push({ kind: "blockquote" });
-      continue;
+function buildForwardLineFrames(
+  context: MathPlanContext,
+): ReadonlyMap<number, readonly ContainerFrame[]> {
+  const framesByLineStart = new Map<number, readonly ContainerFrame[]>();
+  let activeFrames: ContainerFrame[] = [];
+  for (const sourceLine of context.lines) {
+    const line = context.source.slice(sourceLine.start, sourceLine.end);
+    const partial = matchContainerFramesPartial(line, activeFrames);
+    const effectiveFrames = activeFrames.slice(0, partial.matchedFrameCount);
+    const effectiveCursor = snapshotCursor(partial.cursor);
+    if (!isRemainingBlank(line, effectiveCursor)) {
+      openChildContainers(
+        line,
+        effectiveCursor,
+        effectiveFrames,
+        sourceLine.start,
+        context.ranges,
+      );
     }
-    if (THEMATIC_BREAK_RE.test(line.slice(cursor.idx))) break;
-    const listMatch = LIST_PREFIX_RE.exec(line.slice(cursor.idx));
-    if (!listMatch) break;
-    const matched = listMatch[0];
-    cursor.col = advanceVisualCols(matched, cursor.col);
-    cursor.idx += matched.length;
-    frames.push({ indent: cursor.col - frameStartCol, kind: "list" });
+    activeFrames = effectiveFrames;
+    framesByLineStart.set(sourceLine.start, [...effectiveFrames]);
   }
-  return frames;
+  return framesByLineStart;
 }
 
-function mergeContainerFrames(
-  primary: readonly ContainerFrame[],
-  secondary: readonly ContainerFrame[],
-): readonly ContainerFrame[] {
-  const result: ContainerFrame[] = [];
-  let primaryIndex = 0;
-  let secondaryIndex = 0;
-  while (primaryIndex < primary.length || secondaryIndex < secondary.length) {
-    const primaryFrame = primary[primaryIndex];
-    const secondaryFrame = secondary[secondaryIndex];
-    if (
-      primaryFrame !== undefined &&
-      secondaryFrame !== undefined &&
-      primaryFrame.kind === secondaryFrame.kind
-    ) {
-      result.push(primaryFrame);
-      primaryIndex += 1;
-      secondaryIndex += 1;
-    } else if (
-      primaryFrame !== undefined &&
-      (secondaryFrame === undefined || primaryFrame.kind === "list")
-    ) {
-      result.push(primaryFrame);
-      primaryIndex += 1;
-    } else if (secondaryFrame !== undefined) {
-      result.push(secondaryFrame);
-      secondaryIndex += 1;
-    } else if (primaryFrame !== undefined) {
-      result.push(primaryFrame);
-      primaryIndex += 1;
-    }
+function getForwardLineFrames(
+  context: MathPlanContext,
+): ReadonlyMap<number, readonly ContainerFrame[]> {
+  if (context.forwardLineFrames === null) {
+    context.forwardLineFrames = buildForwardLineFrames(context);
   }
-  return result;
+  return context.forwardLineFrames;
 }
 
 /**
@@ -1269,50 +1235,27 @@ function resolveMatchedClosingMathFence(
   const openLineStart = openBounds.lineStart;
   let frames: readonly ContainerFrame[] = parsedPrefix.frames;
 
-  // Round-12/13: on continuation lines such as `  > $$` inside `- > $$`,
+  // Round-15: on continuation lines such as `  > $$` inside `- > $$`,
   // leading spaces before `>` may be the active list width plus 0..3
-  // optional blockquote indent. Round-14: resolve this deterministically
-  // in O(depth) from the actual container opener line that starts the
-  // parsed segment's preceding run — never by guessing synthetic widths.
-  // With no active list (deeply nested plain quotes), the explicit frames
-  // are empty and the parsed `[quote, ...]` identity is kept unchanged.
+  // optional blockquote indent. The cached forward pass records the
+  // actual active container frames for every line (only real list/quote
+  // containers opened by earlier lines), so the canonical frames for
+  // this line are a single O(1) map lookup with zero lookback.
   if (parsedPrefix.blockquoteSpaces.some((record) => record.spaces >= 1)) {
-    const parsedFrames = parsedPrefix.frames;
-    const parsedBuilt = buildSegmentsForFrames(context, parsedFrames);
-    const parsedSegmentIndex =
-      parsedBuilt.segmentIndexByLineStart.get(openLineStart);
-    if (parsedSegmentIndex !== undefined) {
-      const parsedSegment = parsedBuilt.segments[parsedSegmentIndex]!;
-      if (!parsedSegment.startsWithListOpener) {
-        const stopLineIndex = parsedSegment.startLineIndex - 1;
-        if (stopLineIndex >= 0) {
-          const stopLine = context.lines[stopLineIndex]!;
-          const explicitFrames = explicitContainerFramesForLine(
-            source.slice(stopLine.start, stopLine.end),
-          );
-          if (explicitFrames.length > 0) {
-            const candidate = mergeContainerFrames(
-              explicitFrames,
-              parsedFrames,
-            );
-            if (
-              serializeContainerFrames(candidate) !==
-              serializeContainerFrames(parsedFrames)
-            ) {
-              const openLine = source.slice(openLineStart, openBounds.lineEnd);
-              if (
-                (matchContainerFrames(openLine, candidate).matched ||
-                  matchListOpenerLine(openLine, candidate).matched) &&
-                buildSegmentsForFrames(
-                  context,
-                  candidate,
-                ).segmentIndexByLineStart.has(openLineStart)
-              ) {
-                frames = candidate;
-              }
-            }
-          }
-        }
+    const candidate = getForwardLineFrames(context).get(openLineStart);
+    if (
+      candidate !== undefined &&
+      serializeContainerFrames(candidate) !== serializeContainerFrames(frames)
+    ) {
+      const openLine = source.slice(openLineStart, openBounds.lineEnd);
+      if (
+        (matchContainerFrames(openLine, candidate).matched ||
+          matchListOpenerLine(openLine, candidate).matched) &&
+        buildSegmentsForFrames(context, candidate).segmentIndexByLineStart.has(
+          openLineStart,
+        )
+      ) {
+        frames = candidate;
       }
     }
   }

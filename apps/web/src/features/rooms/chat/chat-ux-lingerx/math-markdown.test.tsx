@@ -1658,4 +1658,37 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
       unmount();
     },
   );
+
+  it("keeps list-quote identity across blank quote lines and preserves the verbatim indented code block (Round-15)", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    const { container } = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={'- > a\n    >\n  > $$\n  > x\n    > $$\n  >     echo "$x$"'}
+      />,
+    );
+    await waitFor(() =>
+      expect(container.querySelectorAll(".katex-display")).toHaveLength(1),
+    );
+    expect(container.querySelectorAll(".katex")).toHaveLength(1);
+    expect(container.querySelector(".katex-error")).toBeNull();
+    expect(
+      container.querySelector(
+        '.katex-display annotation[encoding="application/x-tex"]',
+      )?.textContent,
+    ).toBe("x");
+    const code = container.querySelector("pre code");
+    expect(code).not.toBeNull();
+    expect(code?.textContent?.trim()).toBe('echo "$x$"');
+    const copyBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Copy code"]',
+    );
+    expect(copyBtn).not.toBeNull();
+    fireEvent.click(copyBtn!);
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('echo "$x$"'));
+  });
 });
