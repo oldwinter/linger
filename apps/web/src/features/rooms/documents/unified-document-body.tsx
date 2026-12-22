@@ -6,6 +6,7 @@ import {
 import type { QueryClient } from "@tanstack/react-query";
 import {
   useEffect,
+  useState,
   useSyncExternalStore,
   type MutableRefObject,
   type ReactNode,
@@ -18,6 +19,8 @@ import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { documentLogicalTitle } from "@/features/library/document-display-name";
+import { useDirtyDocumentIds } from "@/features/library/markdown-preview-editor-lingerx/dirty-guard-registry";
+import { markdownPreviewGuardMessages } from "@/features/library/markdown-preview-editor-lingerx/markdown-preview-guard.messages";
 import { myDocumentTreeQueryKey } from "@/features/library/library-queries";
 import { WikiCarriedSentence } from "@/features/wiki/wiki-carried-voice";
 import { WikiConnectionsPanel } from "@/features/wiki/wiki-connections-panel";
@@ -78,13 +81,59 @@ export function UnifiedDocumentBody({
     currentVersion,
     document,
     documentActionError,
+    documentId,
     error,
     exportError,
     retryLoad,
     session,
     tenantId,
   } = model;
-  const wikiPath = isWikiPage && document ? wikiPagePath(document) : undefined;
+  const dirtyDocumentIds = useDirtyDocumentIds();
+  const [retainedDocState, setRetainedDocState] = useState<{
+    readonly documentId: string;
+    readonly document: TeamHubDocument;
+  } | null>(null);
+  if (
+    document &&
+    (retainedDocState?.documentId !== document.id ||
+      retainedDocState.document !== document)
+  ) {
+    setRetainedDocState({ documentId: document.id, document });
+  }
+  const activeDocument =
+    document ??
+    (documentId &&
+    retainedDocState?.documentId === documentId &&
+    dirtyDocumentIds.has(documentId)
+      ? retainedDocState.document
+      : undefined);
+  const wikiPath =
+    isWikiPage && activeDocument ? wikiPagePath(activeDocument) : undefined;
+  const keepDirtyPreviewMounted = Boolean(
+    error &&
+    activeDocument &&
+    dirtyDocumentIds.has(activeDocument.id) &&
+    (activeDocument.format !== "blocknote" ||
+      activeDocument.representation_format === "html"),
+  );
+  const dirtyErrorBannerMessage = (() => {
+    if (!error) return null;
+    // Preserve structured TeamHub business errors (e.g. RESOURCE_NOT_FOUND,
+    // FORBIDDEN) and known localized page errors; only substitute the friendly
+    // localized fallback for raw unstructured JS Error.message strings.
+    if (model.errorCode !== undefined) {
+      return error;
+    }
+    const knownLocalized = new Set([
+      t(m.documentUnavailable),
+      t(m.metadataUnavailable),
+      t(m.collaborationOpenFailed),
+      t(m.previewLoadFailed),
+    ]);
+    return knownLocalized.has(error)
+      ? error
+      : t(markdownPreviewGuardMessages.backgroundRefreshFailed);
+  })();
   const onRequestLintFix = useWikiLintFixRequest({
     client,
     pagePath: wikiPath,
@@ -116,7 +165,7 @@ export function UnifiedDocumentBody({
           {wikiLinks.error}
         </p>
       ) : null}
-      {error ? (
+      {error && !keepDirtyPreviewMounted ? (
         <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
           <div className="max-w-md text-sm text-app-danger" role="alert">
             <Icon icon={Alert02Icon} size={20} className="mx-auto mb-3" />
@@ -139,17 +188,62 @@ export function UnifiedDocumentBody({
             </Link>
           </div>
         </div>
-      ) : document &&
-        (document.format !== "blocknote" ||
-          document.representation_format === "html") ? (
-        <DocumentVersionPreview
-          client={client}
-          document={document}
-          documentTitle={knowledgeTitle}
-          knownVersion={currentVersion}
-          onRequestLintFix={onRequestLintFix}
-          pageResource={wikiPath}
-        />
+      ) : activeDocument &&
+        (activeDocument.format !== "blocknote" ||
+          activeDocument.representation_format === "html") ? (
+        <>
+          {keepDirtyPreviewMounted ? (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--app-danger-border)] bg-[var(--app-status-danger-surface)] px-4 py-2 text-xs text-destructive"
+              data-testid="unified-document-dirty-error-banner"
+              role="alert"
+            >
+              <span>{dirtyErrorBannerMessage}</span>
+              {canRetryLoad ? (
+                <Button onClick={retryLoad} size="compact" tone="ghost">
+                  {t(commonMessages.retry)}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+          <DocumentVersionPreview
+            client={client}
+            document={activeDocument}
+            documentTitle={knowledgeTitle}
+            knownVersion={currentVersion}
+            onRequestLintFix={onRequestLintFix}
+            onVersionSaved={(savedVersion) => {
+              model.queryClient.setQueryData<TeamHubDocument>(
+                documentQueryKey(tenantId, activeDocument.id),
+                (previous) => {
+                  if (!previous) return previous;
+                  const previousVersionNumber =
+                    previous.current_version?.version_number;
+                  if (
+                    previousVersionNumber !== undefined &&
+                    savedVersion.version_number < previousVersionNumber
+                  ) {
+                    return previous;
+                  }
+                  return {
+                    ...previous,
+                    current_version: {
+                      id: savedVersion.id,
+                      sha256: savedVersion.sha256,
+                      version_number: savedVersion.version_number,
+                    },
+                    title: savedVersion.filename || previous.title,
+                    updated_at: savedVersion.created_at,
+                  };
+                },
+              );
+              void model.queryClient.invalidateQueries({
+                queryKey: myDocumentTreeQueryKey(tenantId),
+              });
+            }}
+            pageResource={wikiPath}
+          />
+        </>
       ) : session && document && actor ? (
         <UnifiedDocumentEditorLayout
           actorId={actor.id}

@@ -18,7 +18,11 @@ import type {
   TeamHubMessageFileSegment,
 } from "@/features/teamhub/teamhub-types";
 
-import type { PanelAgentInfoSubTab } from "../task-sidebar/panel-tab-types";
+import { markdownDirtyGuardRegistry } from "@/features/library/markdown-preview-editor-lingerx/dirty-guard-registry";
+import {
+  panelTabKey,
+  type PanelAgentInfoSubTab,
+} from "../task-sidebar/panel-tab-types";
 import { useRoomOutletContext } from "../room-connectivity";
 import { messageLinkId } from "../message-link";
 import { readSourceJumpNonce } from "../source-jump";
@@ -201,6 +205,28 @@ export function useRoomChatNavigation(
       async openMessageFile(
         segment: TeamHubMessageFileSegment | TeamHubMessageDocumentSegment,
       ) {
+        const fileTabId = panelTabKey("file", {
+          documentId: segment.document_id,
+        });
+        const hasDirtyEditor =
+          markdownDirtyGuardRegistry.isTabDirty(fileTabId) ||
+          markdownDirtyGuardRegistry.hasDirtyDocument(segment.document_id);
+        if (hasDirtyEditor) {
+          // Focus the live dirty editor tab without removing the cached query
+          // or rewriting its mount mode (`previewCurrentVersion`).
+          openPanelTab({
+            kind: "file",
+            documentId: segment.document_id,
+            title:
+              segment.type === "document"
+                ? segment.content
+                : (segment.filename ?? segment.content),
+            ...(segment.type === "document"
+              ? {}
+              : { previewCurrentVersion: true }),
+          });
+          return;
+        }
         const knownDocument = knownRoomDocument(segment.document_id);
         // Code preparation may use known server metadata; access still requires the fresh open below.
         if (
