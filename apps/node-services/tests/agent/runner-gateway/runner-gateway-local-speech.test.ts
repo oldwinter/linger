@@ -639,4 +639,440 @@ describe("Runner Gateway local speech", () => {
       nowSpy.mockRestore();
     }
   });
+
+  it("actively withdraws stale silero observation after 5m TTL with only heartbeats and ignores stale timers after disconnect/reconnect/close", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-22T00:00:00.000Z"));
+      const recorded: LocalSpeechSnapshot[] = [];
+      const registry = createTestLocalComputerRegistry();
+      registry.recordLocalSpeech = vi.fn(async (_id, snap) => {
+        recorded.push(snap);
+      });
+      const { gateway, connection, sent } = await connect(registry);
+
+      const completeTranscribe = async (
+        vadDetector: "silero" | "rms_fallback" | "unknown",
+      ) => {
+        const pending = gateway.transcribeLocalAsr({
+          ...target,
+          audioWavBase64: "UklGRg==",
+          vadDetector,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        const req = [...sent].reverse().find(isLocalAsrTranscribeCommand);
+        if (!req) throw new Error("Missing local_asr_transcribe command");
+        sent.splice(sent.indexOf(req), 1);
+        await connection.receive({
+          type: "executed",
+          kind: "local_asr_transcribe",
+          outcome: "succeeded",
+          ...identityOf(req),
+          text: "ok",
+          model: "sensevoice-small",
+          requested_device: "cpu",
+        });
+        await pending;
+      };
+
+      const sendHeartbeat = async (conn: RunnerGatewayConnection) => {
+        await conn.receive({
+          type: "runner.heartbeat",
+          protocol_version: "2",
+          runner_id: target.computerId,
+          sent_at: new Date().toISOString(),
+          active_operation_ids: [],
+        });
+      };
+
+      // 1. Daemon sends initial loaded/running=true/unknown snapshot.
+      const baseSnap = speechSnapshot("v1");
+      baseSnap.runtime!.vad_detector = "unknown";
+      await connection.receive({
+        type: "runner.local_speech",
+        protocol_version: "2",
+        runner_id: target.computerId,
+        sent_at: new Date().toISOString(),
+        revision: 1,
+        local_speech: baseSnap,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(recorded.map((s) => s.runtime?.vad_detector)).toEqual(["unknown"]);
+
+      // 2. Voice runtime reports silero -> immediately relayed to TeamHub.
+      await completeTranscribe("silero");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(recorded.map((s) => s.runtime?.vad_detector)).toEqual([
+        "unknown",
+        "silero",
+      ]);
+
+      // 3. Send 10 consecutive 30s heartbeats with NO new runner.local_speech frames.
+      // Through 270s (9 heartbeats) silero remains valid; at 300s-301s expiry actively republishes raw "unknown".
+      for (let i = 1; i <= 9; i += 1) {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await sendHeartbeat(connection);
+        expect(recorded.map((s) => s.runtime?.vad_detector)).toEqual([
+          "unknown",
+          "silero",
+        ]);
+      }
+      await vi.advanceTimersByTimeAsync(30_000);
+      await sendHeartbeat(connection);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(recorded.map((s) => s.runtime?.vad_detector)).toEqual([
+        "unknown",
+        "silero",
+        "unknown",
+      ]);
+
+      // 4. Re-report silero, then disconnect & reconnect a fresh connection before TTL expires:
+      // the cancelled timer from the old connection must never fire or interfere with the new connection.
+      await completeTranscribe("silero");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(recorded.map((s) => s.runtime?.vad_detector)).toEqual([
+        "unknown",
+        "silero",
+        "unknown",
+        "silero",
+      ]);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      connection.disconnect();
+
+      const sent2: AgentToDaemonEnvelope[] = [];
+      const connection2 = await gateway.acceptConnection(
+        {
+          runnerId: target.computerId,
+          credentialGeneration: 0,
+          tenantOwners: [
+            { tenantId: target.tenantId, ownerActorId: target.ownerActorId },
+          ],
+        },
+        {
+          type: "runner.hello",
+          platform: "linux",
+          protocol_version: "2",
+          daemon_version: "0.68.0",
+          ...currentRunnerIdentity(),
+          capabilities: [...CURRENT_RUNNER_CAPABILITIES],
+          runner_id: target.computerId,
+          display_name: "Studio",
+          connection_nonce: "nonce-speech-reconnect",
+          sent_at: new Date().toISOString(),
+          runtimes: ["codex"],
+          runtime_diagnostics: runtimeDiagnostics(),
+          workspace_grants: [],
+          agent_runners: [],
+          active_operations: [],
+        },
+        {
+          send: vi.fn(async (envelope: AgentToDaemonEnvelope) => {
+            sent2.push(envelope);
+          }),
+          close: vi.fn(),
+        },
+      );
+      connections.push(connection2);
+
+      const reconnectSnap = speechSnapshot("v1-reconnected");
+      reconnectSnap.runtime!.vad_detector = "unknown";
+      await connection2.receive({
+        type: "runner.local_speech",
+        protocol_version: "2",
+        runner_id: target.computerId,
+        sent_at: new Date().toISOString(),
+        revision: 1,
+        local_speech: reconnectSnap,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const countAfterReconnect = recorded.length;
+      expect(recorded.at(-1)!.runtime?.vad_detector).toBe("unknown");
+
+      // Advance past old connection's original expiry with heartbeats on connection2 -> no stale publish!
+      for (let i = 0; i < 10; i += 1) {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await sendHeartbeat(connection2);
+      }
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(recorded).toHaveLength(countAfterReconnect);
+
+      // 5. Reporting silero on connection2 then calling gateway.close() cancels the timer cleanly.
+      const pClose = gateway.transcribeLocalAsr({
+        ...target,
+        audioWavBase64: "UklGRg==",
+        vadDetector: "silero",
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      const reqClose = [...sent2].reverse().find(isLocalAsrTranscribeCommand);
+      if (!reqClose) throw new Error("Missing reconnect transcribe command");
+      await connection2.receive({
+        type: "executed",
+        kind: "local_asr_transcribe",
+        outcome: "succeeded",
+        ...identityOf(reqClose),
+        text: "before-close",
+        model: "sensevoice-small",
+        requested_device: "cpu",
+      });
+      await pClose;
+      await vi.advanceTimersByTimeAsync(0);
+      const countBeforeClose = recorded.length;
+      expect(recorded.at(-1)!.runtime?.vad_detector).toBe("silero");
+
+      gateway.close();
+      await vi.advanceTimersByTimeAsync(310_000);
+      expect(recorded).toHaveLength(countBeforeClose);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("extends voice vad_detector TTL on renewal before expiry and withdraws after renewed TTL elapses", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-22T01:00:00.000Z"));
+      const recorded: LocalSpeechSnapshot[] = [];
+      const registry = createTestLocalComputerRegistry();
+      registry.recordLocalSpeech = vi.fn(async (_id, snap) => {
+        recorded.push(snap);
+      });
+      const { gateway, connection, sent } = await connect(registry);
+
+      const completeTranscribe = async (
+        vadDetector: "silero" | "rms_fallback" | "unknown",
+      ) => {
+        const pending = gateway.transcribeLocalAsr({
+          ...target,
+          audioWavBase64: "UklGRg==",
+          vadDetector,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        const req = [...sent].reverse().find(isLocalAsrTranscribeCommand);
+        if (!req) throw new Error("Missing local_asr_transcribe command");
+        sent.splice(sent.indexOf(req), 1);
+        await connection.receive({
+          type: "executed",
+          kind: "local_asr_transcribe",
+          outcome: "succeeded",
+          ...identityOf(req),
+          text: "ok",
+          model: "sensevoice-small",
+          requested_device: "cpu",
+        });
+        await pending;
+      };
+
+      const advanceWithHeartbeats = async (totalMs: number) => {
+        let remaining = totalMs;
+        while (remaining > 0) {
+          const step = Math.min(30_000, remaining);
+          await vi.advanceTimersByTimeAsync(step);
+          remaining -= step;
+          await connection.receive({
+            type: "runner.heartbeat",
+            protocol_version: "2",
+            runner_id: target.computerId,
+            sent_at: new Date().toISOString(),
+            active_operation_ids: [],
+          });
+        }
+      };
+
+      // t=0: Daemon reports loaded/unknown, voice reports silero.
+      const baseSnap = speechSnapshot("v1");
+      baseSnap.runtime!.vad_detector = "unknown";
+      await connection.receive({
+        type: "runner.local_speech",
+        protocol_version: "2",
+        runner_id: target.computerId,
+        sent_at: new Date().toISOString(),
+        revision: 1,
+        local_speech: baseSnap,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      await completeTranscribe("silero");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(recorded.map((s) => s.runtime?.vad_detector)).toEqual([
+        "unknown",
+        "silero",
+      ]);
+
+      // t=200s: Renew silero before the 300s TTL expires.
+      await advanceWithHeartbeats(200_000);
+      await completeTranscribe("silero");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(recorded.map((s) => s.runtime?.vad_detector)).toEqual([
+        "unknown",
+        "silero",
+      ]);
+
+      // t=350s: Past the original 300s window, must STILL hold silero (not withdrawn).
+      await advanceWithHeartbeats(150_000);
+      expect(recorded.map((s) => s.runtime?.vad_detector)).toEqual([
+        "unknown",
+        "silero",
+      ]);
+
+      // t=501s (301s after t=200s renewal): No further renewals -> actively withdraws back to unknown.
+      await advanceWithHeartbeats(151_000);
+      expect(recorded.map((s) => s.runtime?.vad_detector)).toEqual([
+        "unknown",
+        "silero",
+        "unknown",
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears cached vad_detector and expiry timer when daemon reports unavailable or missing runtime, never reinjecting stale silero on recovery", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-22T02:00:00.000Z"));
+      const recorded: LocalSpeechSnapshot[] = [];
+      const registry = createTestLocalComputerRegistry();
+      registry.recordLocalSpeech = vi.fn(async (_id, snap) => {
+        recorded.push(snap);
+      });
+      const { gateway, connection, sent } = await connect(registry);
+
+      const completeTranscribe = async (
+        vadDetector: "silero" | "rms_fallback" | "unknown",
+      ) => {
+        const pending = gateway.transcribeLocalAsr({
+          ...target,
+          audioWavBase64: "UklGRg==",
+          vadDetector,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        const req = [...sent].reverse().find(isLocalAsrTranscribeCommand);
+        if (!req) throw new Error("Missing local_asr_transcribe command");
+        sent.splice(sent.indexOf(req), 1);
+        await connection.receive({
+          type: "executed",
+          kind: "local_asr_transcribe",
+          outcome: "succeeded",
+          ...identityOf(req),
+          text: "ok",
+          model: "sensevoice-small",
+          requested_device: "cpu",
+        });
+        await pending;
+      };
+
+      // 1. loaded/unknown
+      const snap1 = speechSnapshot("v1");
+      snap1.runtime!.vad_detector = "unknown";
+      await connection.receive({
+        type: "runner.local_speech",
+        protocol_version: "2",
+        runner_id: target.computerId,
+        sent_at: new Date().toISOString(),
+        revision: 1,
+        local_speech: snap1,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // 2. voice silero
+      await completeTranscribe("silero");
+      await vi.advanceTimersByTimeAsync(0);
+
+      // 3. Daemon reports available=false, TOOL_NOT_INSTALLED (no runtime) -> MUST clear silero & timer.
+      await connection.receive({
+        type: "runner.local_speech",
+        protocol_version: "2",
+        runner_id: target.computerId,
+        sent_at: new Date().toISOString(),
+        revision: 2,
+        local_speech: {
+          available: false,
+          reason: {
+            code: "TOOL_NOT_INSTALLED",
+            detail: "speech tool not installed",
+          },
+          observed_at: new Date().toISOString(),
+          models: [],
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // 4. Daemon recovers with loaded/unknown (no new voice report) -> MUST stay unknown, never reinject silero!
+      const snap3 = speechSnapshot("v3");
+      snap3.runtime!.vad_detector = "unknown";
+      await connection.receive({
+        type: "runner.local_speech",
+        protocol_version: "2",
+        runner_id: target.computerId,
+        sent_at: new Date().toISOString(),
+        revision: 3,
+        local_speech: snap3,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(recorded.map((s) => s.runtime?.vad_detector)).toEqual([
+        "unknown",
+        "silero",
+        undefined,
+        "unknown",
+      ]);
+
+      // 5. Variant: available=true with missing runtime also clears cached silero.
+      await completeTranscribe("silero");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(recorded.at(-1)!.runtime?.vad_detector).toBe("silero");
+
+      await connection.receive({
+        type: "runner.local_speech",
+        protocol_version: "2",
+        runner_id: target.computerId,
+        sent_at: new Date().toISOString(),
+        revision: 4,
+        local_speech: {
+          available: true,
+          observed_at: new Date().toISOString(),
+          models: [],
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const snap5 = speechSnapshot("v5");
+      snap5.runtime!.vad_detector = "unknown";
+      await connection.receive({
+        type: "runner.local_speech",
+        protocol_version: "2",
+        runner_id: target.computerId,
+        sent_at: new Date().toISOString(),
+        revision: 5,
+        local_speech: snap5,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(recorded.slice(4).map((s) => s.runtime?.vad_detector)).toEqual([
+        "silero",
+        undefined,
+        "unknown",
+      ]);
+
+      // Advance past 5m TTL to verify no stale expiry fires after clearing.
+      const countBeforeAdvance = recorded.length;
+      for (let i = 0; i < 11; i += 1) {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await connection.receive({
+          type: "runner.heartbeat",
+          protocol_version: "2",
+          runner_id: target.computerId,
+          sent_at: new Date().toISOString(),
+          active_operation_ids: [],
+        });
+      }
+      expect(recorded).toHaveLength(countBeforeAdvance);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
