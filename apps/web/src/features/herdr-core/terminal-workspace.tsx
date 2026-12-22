@@ -1,5 +1,7 @@
 import {
   Add01Icon,
+  ArrowExpand01Icon,
+  ArrowShrink01Icon,
   Attachment01Icon,
   Cancel01Icon,
   Delete02Icon,
@@ -108,6 +110,8 @@ interface Props {
   };
   desktopApi?: DesktopHerdrCoreApi | null;
   dialogOpen?: boolean;
+  fullscreen?: boolean;
+  onToggleFullscreen?: () => void;
   isDesktopLocalComputer?: boolean;
   onSendToRoomChat?: (text: string) => boolean;
   roomFiltered?: boolean;
@@ -144,6 +148,8 @@ export function TerminalWorkspace({
   initialTarget,
   desktopApi = null,
   dialogOpen = true,
+  fullscreen = false,
+  onToggleFullscreen,
   isDesktopLocalComputer = false,
   onSendToRoomChat,
   roomFiltered = false,
@@ -590,7 +596,11 @@ export function TerminalWorkspace({
   return (
     <div
       ref={root}
-      className="flex h-full min-h-0 min-w-0 flex-col"
+      className={cn(
+        "flex h-full min-h-0 min-w-0 flex-col bg-card",
+        fullscreen && "px-2.5 pb-2",
+      )}
+      data-fullscreen={fullscreen ? "true" : undefined}
       data-testid="terminal-workspace"
       onKeyDownCapture={(event) => {
         if (
@@ -786,6 +796,25 @@ export function TerminalWorkspace({
             setHelp((v) => !v),
           )}
           {tool(RefreshIcon, t(m.refresh), refresh)}
+          {onToggleFullscreen ? (
+            <Button
+              aria-label={
+                fullscreen ? t(m.collapseWorkbench) : t(m.expandWorkbench)
+              }
+              aria-pressed={fullscreen}
+              data-testid="herdr-toggle-fullscreen"
+              data-voice-risk="confirm"
+              onClick={onToggleFullscreen}
+              size="compactIcon"
+              title={fullscreen ? t(m.collapseWorkbench) : t(m.expandWorkbench)}
+              tone="ghost"
+            >
+              <Icon
+                icon={fullscreen ? ArrowShrink01Icon : ArrowExpand01Icon}
+                size={15}
+              />
+            </Button>
+          ) : null}
         </div>
       </div>
       {prefix ? (
