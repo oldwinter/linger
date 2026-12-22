@@ -200,6 +200,95 @@ func (s *ViewStore) SetInstanceID(instanceID string) {
 	s.instanceID = strings.TrimSpace(instanceID)
 }
 
+// LegacyInstanceOwner names the authenticated Computer and Tenant scope whose
+// pre-instance-isolation (empty instance_id) Context Views belong to this
+// Daemon instance when upgrading from v0.11.0 or earlier to v0.12.x.
+type LegacyInstanceOwner struct {
+	RunnerID  string
+	TenantIDs []string
+}
+
+// AdoptLegacyInstanceViews atomically claims pre-instance-isolation Context
+// Views (instance_id == "") owned by owner.RunnerID and any tenant in
+// owner.TenantIDs into this ViewStore's active instance ID.
+//
+// Adoption is strictly fail-closed:
+//   - If this ViewStore has no non-empty instance ID, nothing is modified.
+//   - If owner.RunnerID is empty or owner.TenantIDs contains no non-empty
+//     tenant ID, nothing is modified.
+//   - Rows already owned by another non-empty instance ID are never modified.
+//   - For any (runner_id, tenant_id) pair that already has a row owned by a
+//     different non-empty instance ID, unowned rows for that pair are left
+//     untouched so a foreign instance sharing StateDirectory cannot claim them.
+func (s *ViewStore) AdoptLegacyInstanceViews(ctx context.Context, owner LegacyInstanceOwner) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, ErrContextClosed
+	}
+	inst := strings.TrimSpace(s.instanceID)
+	runnerID := strings.TrimSpace(owner.RunnerID)
+	tenants := dedupeNonEmptyStrings(owner.TenantIDs)
+	if inst == "" || runnerID == "" || len(tenants) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, s.observeStorage(ctx, "adopt_legacy_instance_views", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const adoptQuery = `UPDATE context_views_v3
+		SET instance_id = ?
+		WHERE instance_id = ''
+			AND CASE WHEN json_valid(view_json) THEN json_extract(view_json, '$.runner_id') END = ?
+			AND CASE WHEN json_valid(view_json) THEN json_extract(view_json, '$.tenant_id') END = ?
+			AND NOT EXISTS (
+				SELECT 1
+				FROM context_views_v3 existing
+				WHERE existing.instance_id <> ''
+					AND existing.instance_id <> ?
+					AND CASE WHEN json_valid(existing.view_json) THEN json_extract(existing.view_json, '$.runner_id') END = ?
+					AND CASE WHEN json_valid(existing.view_json) THEN json_extract(existing.view_json, '$.tenant_id') END = ?
+			)`
+	var adopted int64
+	for _, tenantID := range tenants {
+		res, err := tx.ExecContext(ctx, adoptQuery, inst, runnerID, tenantID, inst, runnerID, tenantID)
+		if err != nil {
+			return 0, s.observeStorage(ctx, "adopt_legacy_instance_views", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, s.observeStorage(ctx, "adopt_legacy_instance_views", err)
+		}
+		adopted += n
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, s.observeStorage(ctx, "adopt_legacy_instance_views", err)
+	}
+	return adopted, nil
+}
+
+func dedupeNonEmptyStrings(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			continue
+		}
+		if _, exists := seen[trimmed]; exists {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
 // SetAssistantWorkspaceResolver wires the resolver used when creating a brand
 // new Execution Context to bind the assistant's user-visible workspace folder.
 // Existing contexts retain their previously bound path unchanged.

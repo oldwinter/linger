@@ -338,3 +338,156 @@ func TestSharedStateDirectoryViewStoreIsolatesContextsAcrossInstances(t *testing
 		t.Fatalf("expected A2 migration to copy 1 file for inst-shared-a, got %+v", migA)
 	}
 }
+
+func TestDaemonWiringUpgradeAdoptsOwnLegacyViewsWithoutLeakingForeignInstances(t *testing.T) {
+	// Simulates two separate homes (A and B) whose pre-v0.12.0 legacy rows
+	// (instance_id == "") coexist in a shared StateDirectory. Upgrading Home A
+	// must immediately adopt ONLY Home A's (runner_id, tenant_id) rows so
+	// StorageManager sees Home A's legacy files before any operation.start,
+	// while keeping Home B's rows completely isolated until Home B boots.
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(stateDir, "context-views.sqlite")
+	cvDir := filepath.Join(stateDir, "context-views")
+
+	manifestJSON := func(ctxKey string) ([]byte, string) {
+		doc := map[string]any{
+			"version":               1,
+			"execution_context_key": ctxKey,
+			"runtime_instance_id":   "rt-1",
+			"mappings":              []any{},
+			"skills":                []any{},
+		}
+		raw, _ := json.Marshal(doc)
+		sum := sha256.Sum256(raw)
+		return raw, hex.EncodeToString(sum[:])
+	}
+	mARaw, mADigest := manifestJSON("ctx-home-a-v0110")
+	mBRaw, mBDigest := manifestJSON("ctx-home-b-v0110")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/views/" + mADigest:
+			_, _ = w.Write(mARaw)
+		case "/views/" + mBDigest:
+			_, _ = w.Write(mBRaw)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Seed pre-v0.12.0 unowned rows for both Home A and Home B.
+	viewsLegacy, err := lingercontext.OpenViewStore(dbPath, cvDir, nil)
+	if err != nil {
+		t.Fatalf("OpenViewStore legacy: %v", err)
+	}
+	recA, err := viewsLegacy.Ensure(context.Background(), lingercontext.ViewRequest{
+		TenantID: "ten-home-a", RunnerID: "run-home-a", AgentID: "agent-home-a",
+		WorkspaceGrantID: "grant-a", ExecutionContextKey: "ctx-home-a-v0110",
+		RuntimeInstanceID: "rt-1", ViewDigest: mADigest,
+	}, lingercontext.ContentSource{ContentURL: srv.URL})
+	if err != nil {
+		t.Fatalf("seed legacy A: %v", err)
+	}
+	recB, err := viewsLegacy.Ensure(context.Background(), lingercontext.ViewRequest{
+		TenantID: "ten-home-b", RunnerID: "run-home-b", AgentID: "agent-home-b",
+		WorkspaceGrantID: "grant-b", ExecutionContextKey: "ctx-home-b-v0110",
+		RuntimeInstanceID: "rt-1", ViewDigest: mBDigest,
+	}, lingercontext.ContentSource{ContentURL: srv.URL})
+	if err != nil {
+		t.Fatalf("seed legacy B: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(recA.WorkspacePath, "playground"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(recA.WorkspacePath, "playground", "a.txt"), []byte("home-a-legacy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(recB.WorkspacePath, "playground"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(recB.WorkspacePath, "playground", "b.txt"), []byte("home-b-legacy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = viewsLegacy.Close()
+
+	// 1. Upgrade and boot Home A with real authenticated ComputerID + Owners.
+	viewsA, err := lingercontext.OpenViewStore(dbPath, cvDir, nil)
+	if err != nil {
+		t.Fatalf("OpenViewStore A: %v", err)
+	}
+	svcA := newDaemonStorageManager(
+		computerconfig.Config{
+			ComputerID:                    "run-home-a",
+			Owners:                        []computerconfig.Owner{{TenantID: "ten-home-a", OwnerActorID: "owner-a"}},
+			StateDirectory:                stateDir,
+			AssistantWorkspacesInstanceID: "inst-home-a",
+		},
+		"",
+		homeDir,
+		viewsA,
+		func() *daemon.Daemon { return nil },
+		func() *localtools.Manager { return nil },
+	)
+	sumA, err := svcA.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatalf("Summary A: %v", err)
+	}
+	if len(sumA.Assistants) != 1 || sumA.Assistants[0].AgentID != "agent-home-a" || !sumA.Assistants[0].Legacy.HasLegacyOutputs {
+		t.Fatalf("Home A should immediately see ONLY agent-home-a legacy outputs, got %+v", sumA.Assistants)
+	}
+	if _, err := viewsA.Ensure(context.Background(), lingercontext.ViewRequest{
+		TenantID: "ten-home-a", RunnerID: "run-home-a", AgentID: "agent-home-a",
+		WorkspaceGrantID: "grant-a", ExecutionContextKey: "ctx-home-a-v0110",
+		RuntimeInstanceID: "rt-1", ViewDigest: mADigest,
+	}, lingercontext.ContentSource{ContentURL: srv.URL}); err != nil {
+		t.Fatalf("Home A Ensure on adopted legacy context failed: %v", err)
+	}
+	if _, err := viewsA.CurrentView(context.Background(), "ctx-home-b-v0110", mBDigest); !errors.Is(err, lingercontext.ErrContextViewInstanceConflict) {
+		t.Fatalf("Home A must NOT access Home B legacy context, got %v", err)
+	}
+	_ = viewsA.Close()
+
+	// 2. Upgrade and boot Home B: adopts ONLY Home B's row and cannot touch Home A's row.
+	viewsB, err := lingercontext.OpenViewStore(dbPath, cvDir, nil)
+	if err != nil {
+		t.Fatalf("OpenViewStore B: %v", err)
+	}
+	defer func() { _ = viewsB.Close() }()
+	svcB := newDaemonStorageManager(
+		computerconfig.Config{
+			ComputerID:                    "run-home-b",
+			Owners:                        []computerconfig.Owner{{TenantID: "ten-home-b", OwnerActorID: "owner-b"}},
+			StateDirectory:                stateDir,
+			AssistantWorkspacesInstanceID: "inst-home-b",
+		},
+		"",
+		homeDir,
+		viewsB,
+		func() *daemon.Daemon { return nil },
+		func() *localtools.Manager { return nil },
+	)
+	sumB, err := svcB.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatalf("Summary B: %v", err)
+	}
+	if len(sumB.Assistants) != 1 || sumB.Assistants[0].AgentID != "agent-home-b" || !sumB.Assistants[0].Legacy.HasLegacyOutputs {
+		t.Fatalf("Home B should immediately see ONLY agent-home-b legacy outputs, got %+v", sumB.Assistants)
+	}
+	if _, err := viewsB.CurrentView(context.Background(), "ctx-home-a-v0110", mADigest); !errors.Is(err, lingercontext.ErrContextViewInstanceConflict) {
+		t.Fatalf("Home B must NOT access Home A adopted context, got %v", err)
+	}
+	migB, err := svcB.MigrateAssistantLegacyOutputs(context.Background(), storagemanager.AssistantWorkspaceMigrateRequest{
+		AgentID: "agent-home-b",
+	})
+	if err != nil {
+		t.Fatalf("Migrate B: %v", err)
+	}
+	if migB.Status != storagemanager.MigrationStatusCompleted || migB.CopiedFiles != 1 {
+		t.Fatalf("expected Home B to migrate 1 legacy file, got %+v", migB)
+	}
+}

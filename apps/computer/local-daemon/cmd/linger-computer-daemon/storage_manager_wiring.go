@@ -15,6 +15,27 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/storagemanager"
 )
 
+func configureViewStoreInstanceOwnership(
+	ctx context.Context,
+	views *lingercontext.ViewStore,
+	computer computerconfig.Config,
+) (int64, error) {
+	if views == nil {
+		return 0, nil
+	}
+	views.SetInstanceID(computer.AssistantWorkspacesInstanceID)
+	tenantIDs := make([]string, 0, len(computer.Owners))
+	for _, owner := range computer.Owners {
+		if trimmed := strings.TrimSpace(owner.TenantID); trimmed != "" {
+			tenantIDs = append(tenantIDs, trimmed)
+		}
+	}
+	return views.AdoptLegacyInstanceViews(ctx, lingercontext.LegacyInstanceOwner{
+		RunnerID:  computer.ComputerID,
+		TenantIDs: tenantIDs,
+	})
+}
+
 func newDaemonStorageManager(
 	computer computerconfig.Config,
 	configPath string,
@@ -34,7 +55,11 @@ func newDaemonStorageManager(
 		}
 	}
 	if views != nil {
-		views.SetInstanceID(computer.AssistantWorkspacesInstanceID)
+		if _, err := configureViewStoreInstanceOwnership(context.Background(), views, computer); err != nil {
+			slog.Warn("runner.context_view.legacy_instance_adopt_failed",
+				"instance_id", computer.AssistantWorkspacesInstanceID,
+				"error", err)
+		}
 	}
 	return storagemanager.NewService(storagemanager.Dependencies{
 		StateDirectory:                       computer.StateDirectory,

@@ -51,14 +51,32 @@ func (d *Daemon) ensureContextView(ctx context.Context, command protocol.Command
 		contentURL = *current
 	}
 	startedAt := time.Now()
-	_, err := d.contextViews.Ensure(ctx, lingercontext.ViewRequest{
+	req := lingercontext.ViewRequest{
 		TenantID: command.TenantID, RunnerID: command.RunnerID, AgentID: command.AgentID,
 		WorkspaceGrantID: command.WorkspaceGrantID, ExecutionContextKey: command.ExecutionContextKey,
 		RuntimeInstanceID: command.RuntimeInstanceID, ViewDigest: ref.ViewDigest,
-	}, lingercontext.ContentSource{
+	}
+	source := lingercontext.ContentSource{
 		ContentURL:        contentURL,
 		FetchSkillPackage: d.skillPackageFetcher(command.TenantID, command.AgentID),
-	})
+	}
+	_, err := d.contextViews.Ensure(ctx, req, source)
+	if errors.Is(err, lingercontext.ErrContextViewInstanceConflict) {
+		owner := d.legacyContextViewOwner()
+		if owner.RunnerID != "" && len(owner.TenantIDs) > 0 {
+			adopted, adoptErr := d.contextViews.AdoptLegacyInstanceViews(ctx, owner)
+			if adoptErr != nil {
+				slog.Warn("runner.context_view.legacy_instance_adopt_failed",
+					"command_id", command.CommandID, "agent_id", command.AgentID, "error", adoptErr.Error())
+			} else {
+				if adopted > 0 {
+					slog.Info("runner.context_view.legacy_instance_adopted",
+						"command_id", command.CommandID, "agent_id", command.AgentID, "adopted_count", adopted)
+				}
+				_, err = d.contextViews.Ensure(ctx, req, source)
+			}
+		}
+	}
 	attributes := []any{"command_id", command.CommandID, "agent_id", command.AgentID,
 		"view_digest", ref.ViewDigest, "duration_ms", time.Since(startedAt).Milliseconds(), "ok", err == nil}
 	if err != nil {
@@ -66,6 +84,19 @@ func (d *Daemon) ensureContextView(ctx context.Context, command protocol.Command
 	}
 	slog.Info("runner.context_view.ensured", attributes...)
 	return err
+}
+
+func (d *Daemon) legacyContextViewOwner() lingercontext.LegacyInstanceOwner {
+	tenantIDs := make([]string, 0, len(d.owners))
+	for _, owner := range d.owners {
+		if trimmed := strings.TrimSpace(owner.TenantID); trimmed != "" {
+			tenantIDs = append(tenantIDs, trimmed)
+		}
+	}
+	return lingercontext.LegacyInstanceOwner{
+		RunnerID:  d.computerID,
+		TenantIDs: tenantIDs,
+	}
 }
 
 // contextViewFailure reports why an Operation could not get its View. Only a
