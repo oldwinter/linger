@@ -244,7 +244,6 @@ describe("RunnerLookAround live sweep dispatch", () => {
       "cursor",
       "opencode",
       "hermes",
-      "dsh",
     ] as const) {
       await expect(
         gateway.runLookAroundSweep({

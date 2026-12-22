@@ -112,7 +112,8 @@ export type ServiceFeature =
   | "host_memory_pressure_policy"
   | "compaction_token_details"
   | "dsh_runtime"
-  | "model_response_telemetry";
+  | "model_response_telemetry"
+  | "dsh_extensions";
 export type JsonValue =
   | null
   | boolean
@@ -428,6 +429,12 @@ export type LocalAiControlAction =
   | "hardware_accel_set"
   | "dsh_settings_get"
   | "dsh_settings_set"
+  | "dsh_extensions_list"
+  | "dsh_extensions_set_enabled"
+  | "dsh_extensions_install"
+  | "dsh_extensions_uninstall"
+  | "dsh_extensions_probe"
+  | "dsh_extensions_refresh_market"
   | "local_benchmark_start"
   | "local_benchmark_status"
   | "local_benchmark_cancel"

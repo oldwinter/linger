@@ -1591,6 +1591,204 @@ paths:
           $ref: '../components/common.yaml#/components/responses/BadGateway'
         '503':
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    get:
+      tags: [Local Computers]
+      operationId: getLocalComputerDshExtensions
+      summary: Read managed DeepSeek Harness extensions, connectors, MCP summaries, and Skills for an owned Local Computer.
+      responses:
+        '200':
+          description: Current managed DeepSeek Harness extensions snapshot.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-ai-lab.yaml#/components/schemas/LocalDshExtensionsView'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/toggle:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    post:
+      tags: [Local Computers]
+      operationId: toggleLocalComputerDshExtension
+      summary: Enable or disable a DeepSeek Harness extension with mandatory isolated startup verification.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-ai-lab.yaml#/components/schemas/LocalDshExtensionToggleRequest'
+      responses:
+        '200':
+          description: Toggle outcome with optional automatic rollback diagnostic.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-ai-lab.yaml#/components/schemas/LocalDshExtensionToggleResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/install:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    post:
+      tags: [Local Computers]
+      operationId: installLocalComputerDshExtension
+      summary: Install an official connector or confirmed extension into the isolated DeepSeek Harness environment.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-ai-lab.yaml#/components/schemas/LocalDshExtensionInstallRequest'
+      responses:
+        '200':
+          description: Install outcome with startup verification status.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-ai-lab.yaml#/components/schemas/LocalDshExtensionInstallResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/uninstall:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    post:
+      tags: [Local Computers]
+      operationId: uninstallLocalComputerDshExtension
+      summary: Remove a non-core installed DeepSeek Harness extension.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-ai-lab.yaml#/components/schemas/LocalDshExtensionUninstallRequest'
+      responses:
+        '200':
+          description: Uninstall outcome.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-ai-lab.yaml#/components/schemas/LocalDshExtensionUninstallResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/probe:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    post:
+      tags: [Local Computers]
+      operationId: probeLocalComputerDshExtensions
+      summary: Run an on-demand isolated startup self-check for managed DeepSeek Harness extensions.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-ai-lab.yaml#/components/schemas/LocalDshExtensionProbeRequest'
+      responses:
+        '200':
+          description: Self-check result.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-ai-lab.yaml#/components/schemas/LocalDshExtensionProbeResponse'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/market-refresh:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    post:
+      tags: [Local Computers]
+      operationId: refreshLocalComputerDshMarket
+      summary: Refresh and strictly validate an online DeepSeek extension catalog index.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-ai-lab.yaml#/components/schemas/LocalDshMarketRefreshRequest'
+      responses:
+        '200':
+          description: Validated catalog index and refreshed snapshot.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-ai-lab.yaml#/components/schemas/LocalDshMarketRefreshResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel:
     parameters:
       - $ref: '#/components/parameters/TenantId'

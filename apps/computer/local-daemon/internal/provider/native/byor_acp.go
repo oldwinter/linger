@@ -142,7 +142,9 @@ func BYORBuildLaunchArgs(kind string, spec RunSpec) ([]string, error) {
 		return nil, fmt.Errorf("BYOR runtime %q is unsupported", kind)
 	}
 	if spec.PermissionReviewer != nil && spec.PermissionReviewer.PolicyMode() == permission.PolicyModeReadOnlySweep {
-		return nil, fmt.Errorf("LOOK_AROUND_RUNTIME_UNSUPPORTED: BYOR runtime %q does not support PolicyModeReadOnlySweep", kind)
+		if kind != "dsh" || !localworkspace.DSHBridgeAvailable() {
+			return nil, fmt.Errorf("LOOK_AROUND_RUNTIME_UNSUPPORTED: BYOR runtime %q does not support PolicyModeReadOnlySweep", kind)
+		}
 	}
 	if len(spec.ComputerArgs) > 0 || len(spec.AgentArgs) > 0 {
 		return nil, fmt.Errorf("%s accepts no custom launch arguments", byor.DisplayName)
@@ -800,9 +802,17 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 	if spec.PrepareOnly {
 		return nil, ErrProviderPrepareNotEligible
 	}
-	if permission.PolicyModeFromEnv(r.profile.Env) == permission.PolicyModeReadOnlySweep ||
-		(spec.PermissionReviewer != nil && spec.PermissionReviewer.PolicyMode() == permission.PolicyModeReadOnlySweep) {
-		return nil, fmt.Errorf("LOOK_AROUND_RUNTIME_UNSUPPORTED: BYOR runtime %q does not support PolicyModeReadOnlySweep", r.spec.Kind)
+	readOnlySweep := permission.PolicyModeFromEnv(r.profile.Env) == permission.PolicyModeReadOnlySweep ||
+		(spec.PermissionReviewer != nil && spec.PermissionReviewer.PolicyMode() == permission.PolicyModeReadOnlySweep)
+	if readOnlySweep {
+		if r.spec.Kind != "dsh" || !localworkspace.DSHBridgeAvailable() {
+			return nil, fmt.Errorf("LOOK_AROUND_RUNTIME_UNSUPPORTED: BYOR runtime %q does not support PolicyModeReadOnlySweep", r.spec.Kind)
+		}
+		if strings.TrimSpace(localworkspace.EnvLookup(r.profile.Env, localworkspace.DSHOverlayPatchEnvKey)) == "" ||
+			strings.TrimSpace(localworkspace.EnvLookup(r.profile.Env, localworkspace.DSHBridgeModuleEnvKey)) == "" ||
+			strings.TrimSpace(localworkspace.EnvLookup(r.profile.Env, localworkspace.DSHBridgeReadOnlyEnvKey)) != "1" {
+			return nil, fmt.Errorf("LOOK_AROUND_RUNTIME_UNSUPPORTED: DeepSeek Harness read_only_sweep requires @lingerx/dsh-bridge hard enforcement overlay")
+		}
 	}
 	if spec.AssignSessionID != "" {
 		return nil, fmt.Errorf("%s names its own sessions", r.spec.DisplayName)
@@ -822,6 +832,14 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 	dshEffectiveHome := ""
 	dshOverlayPatchPath := ""
 	if r.spec.Kind == "dsh" {
+		if !readOnlySweep && strings.TrimSpace(localworkspace.EnvLookup(childEnv, localworkspace.DSHProfileNameEnvKey)) == "linger-acp" {
+			for i := 0; i+1 < len(launchArgs); i++ {
+				if launchArgs[i] == "--profile" {
+					launchArgs[i+1] = "linger-acp"
+					break
+				}
+			}
+		}
 		if patchPath := strings.TrimSpace(localworkspace.EnvLookup(childEnv, localworkspace.DSHOverlayPatchEnvKey)); patchPath != "" {
 			launchArgs = append(launchArgs, "--patch", patchPath)
 			dshOverlayPatchPath = patchPath
@@ -831,10 +849,14 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 			hostHome = localworkspace.EnvLookup(childEnv, "USERPROFILE")
 		}
 		dshEffectiveHome = localworkspace.ResolveHostDSHHome(childEnv, hostHome)
-		dshHostPlugins = strings.TrimSpace(localworkspace.EnvLookup(childEnv, localworkspace.DSHHostPluginsEnvKey)) == "1"
+		dshHostPlugins = !readOnlySweep && strings.TrimSpace(localworkspace.EnvLookup(childEnv, localworkspace.DSHHostPluginsEnvKey)) == "1"
 		sanitized := SanitizeDSHEnvironment(childEnv)
 		for k := range sanitized {
-			if strings.EqualFold(k, localworkspace.DSHOverlayPatchEnvKey) || strings.EqualFold(k, localworkspace.DSHHostPluginsEnvKey) {
+			if strings.EqualFold(k, localworkspace.DSHOverlayPatchEnvKey) ||
+				strings.EqualFold(k, localworkspace.DSHHostPluginsEnvKey) ||
+				strings.EqualFold(k, localworkspace.DSHBridgeModuleEnvKey) ||
+				strings.EqualFold(k, localworkspace.DSHBridgeReadOnlyEnvKey) ||
+				strings.EqualFold(k, localworkspace.DSHProfileNameEnvKey) {
 				delete(sanitized, k)
 			}
 		}
@@ -962,6 +984,9 @@ type byorACPTurn struct {
 	pendingContextWindowAnon  int
 	latestUsedTokens          *int64
 	toolCallCount             int
+	dshStreamAttemptID        string
+	dshStreamedText           string
+	dshStreamedReasoning      string
 }
 
 func (t *byorACPTurn) emit(event Event) {
@@ -1196,10 +1221,24 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 		if text == "" {
 			return
 		}
-		if t.requests != nil {
-			t.requests.item("", observed)
-		}
 		t.mu.Lock()
+		if t.spec.Kind == "dsh" {
+			if update.Meta != nil && update.Meta.LingerxStream {
+				if update.Meta.AttemptID != "" && update.Meta.AttemptID != t.dshStreamAttemptID {
+					t.dshStreamAttemptID = update.Meta.AttemptID
+					t.dshStreamedText = ""
+					t.dshStreamedReasoning = ""
+				}
+				t.dshStreamedText += text
+			} else if t.dshStreamedText != "" {
+				var skip bool
+				text, t.dshStreamedText, skip = reconcileDSHCommittedChunk(t.dshStreamedText, text)
+				if skip {
+					t.mu.Unlock()
+					return
+				}
+			}
+		}
 		if t.textID == "" {
 			t.textID = t.spec.Kind + "-text-" + piRandomHex(12)
 			t.output.Reset()
@@ -1209,15 +1248,35 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 		t.output.WriteString(text)
 		t.transcript.appendAssistantChunk(text)
 		t.mu.Unlock()
+		if t.requests != nil {
+			t.requests.item("", observed)
+		}
 		t.emit(Event{Kind: EventText, ObservedAt: observed, ID: id, ModelMessageID: update.MessageID, Body: text})
 	case "agent_thought_chunk":
 		if text := acpContentText(update.Content, ""); text != "" {
+			t.mu.Lock()
+			if t.spec.Kind == "dsh" {
+				if update.Meta != nil && update.Meta.LingerxStream {
+					if update.Meta.AttemptID != "" && update.Meta.AttemptID != t.dshStreamAttemptID {
+						t.dshStreamAttemptID = update.Meta.AttemptID
+						t.dshStreamedText = ""
+						t.dshStreamedReasoning = ""
+					}
+					t.dshStreamedReasoning += text
+				} else if t.dshStreamedReasoning != "" {
+					var skip bool
+					text, t.dshStreamedReasoning, skip = reconcileDSHCommittedChunk(t.dshStreamedReasoning, text)
+					if skip {
+						t.mu.Unlock()
+						return
+					}
+				}
+			}
+			t.sawActivity = true
+			t.mu.Unlock()
 			if t.requests != nil {
 				t.requests.item("", observed)
 			}
-			t.mu.Lock()
-			t.sawActivity = true
-			t.mu.Unlock()
 			t.emit(Event{Kind: EventReasoning, ObservedAt: observed, ModelMessageID: update.MessageID, Body: text})
 		}
 	case "tool_call":
@@ -1232,6 +1291,9 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 		t.sawActivity = true
 		t.toolCallCount++
 		t.textID = ""
+		t.dshStreamAttemptID = ""
+		t.dshStreamedText = ""
+		t.dshStreamedReasoning = ""
 		if t.tools == nil {
 			t.tools = map[byorToolCallKey]BackgroundTool{}
 		}

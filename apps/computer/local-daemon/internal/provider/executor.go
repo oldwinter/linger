@@ -604,6 +604,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	var ownedDSHOverlayDir string
 	var releaseDSHOverlayDir func() error
 	var dshOverlayPatchPath string
+	var dshBridgeModulePath string
 	var releaseGatewayOnce sync.Once
 	releaseGateway := func() {
 		releaseGatewayOnce.Do(func() {
@@ -612,6 +613,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			}
 			if dshOverlayPatchPath != "" {
 				_ = os.Remove(dshOverlayPatchPath)
+			}
+			if dshBridgeModulePath != "" {
+				_ = os.Remove(dshBridgeModulePath)
 			}
 			if releaseDSHOverlayDir != nil {
 				_ = releaseDSHOverlayDir()
@@ -862,8 +866,18 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	if e.RuntimeHomeRoot != "" && native.IsBYORACPRuntime(spec.Provider) {
 		var byorOpts localworkspace.BYORHomeOptions
 		if spec.Provider == "dsh" {
-			if dshSettings, settingsErr := localworkspace.ReadDSHSettings(e.StateDirectory); settingsErr == nil {
-				byorOpts.DSHAllowHostPlugins = dshSettings.AllowHostPlugins
+			if readOnlySweep {
+				byorOpts.DSHReadOnlySweep = true
+				byorOpts.DSHWithoutNativeWebTools = true
+				byorOpts.DSHAllowHostPlugins = false
+			} else {
+				byorOpts.DSHWithoutNativeWebTools = spec.WithoutNativeWebTools
+				if dshSettings, settingsErr := localworkspace.ReadDSHSettings(e.StateDirectory); settingsErr == nil {
+					byorOpts.DSHAllowHostPlugins = dshSettings.AllowHostPlugins
+				}
+				if managedDir := localworkspace.ActiveDSHManagedProfileDir(e.StateDirectory); managedDir != "" {
+					byorOpts.DSHManagedProfileDir = managedDir
+				}
 			}
 			byorOpts.DSHOuterOSSandbox = operationUsesRunSandbox(spec.OperationKind) && (runtime.GOOS == "darwin" || e.SandboxHelper != "")
 			if operationTemp != nil && operationTemp.Path != "" {
@@ -956,6 +970,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		runtimeHome = byorHome
 		if spec.Provider == "dsh" {
 			dshOverlayPatchPath = localworkspace.EnvLookup(byorOverrides, localworkspace.DSHOverlayPatchEnvKey)
+			dshBridgeModulePath = localworkspace.EnvLookup(byorOverrides, localworkspace.DSHBridgeModuleEnvKey)
 		}
 		environment = localworkspace.ApplyIsolatedVars(environment, byorOverrides)
 	}
@@ -1074,8 +1089,13 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 	}
 	sandboxPolicy, sandboxOpts := buildOperationSandboxPolicy(spec, readOnlySweep, hostHome, runtimeHomePathForProfile, operationTempPath, e.SandboxHelper, e.StateDirectory, e.DesktopBridgeSocket, logger)
-	if spec.Provider == "dsh" && sandboxPolicy != nil && dshOverlayPatchPath != "" {
-		sandboxPolicy.ReadOnlyPaths = appendUniqueSandboxPath(sandboxPolicy.ReadOnlyPaths, dshOverlayPatchPath)
+	if spec.Provider == "dsh" && sandboxPolicy != nil {
+		if dshOverlayPatchPath != "" {
+			sandboxPolicy.ReadOnlyPaths = appendUniqueSandboxPath(sandboxPolicy.ReadOnlyPaths, dshOverlayPatchPath)
+		}
+		if dshBridgeModulePath != "" {
+			sandboxPolicy.ReadOnlyPaths = appendUniqueSandboxPath(sandboxPolicy.ReadOnlyPaths, dshBridgeModulePath)
+		}
 	}
 	if spec.Provider == "pi" && sandboxPolicy != nil {
 		if piSourceAgentDir != "" {

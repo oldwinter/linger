@@ -632,3 +632,22 @@ func dshHostPluginStdoutDiagnostic(err error, stdoutSample string) string {
 		err,
 	)
 }
+
+// reconcileDSHCommittedChunk enforces Daemon-side idempotent deduplication
+// between token deltas emitted by @lingerx/dsh-bridge (`_meta.lingerxStream`)
+// and committed `assistant/message` chunks emitted by `dsh-acp`.
+func reconcileDSHCommittedChunk(streamed, committed string) (emitText, nextStreamed string, skip bool) {
+	if streamed == "" {
+		return committed, "", false
+	}
+	if committed == streamed {
+		return "", "", true
+	}
+	if strings.HasPrefix(streamed, committed) {
+		return "", streamed[len(committed):], true
+	}
+	if strings.HasPrefix(committed, streamed) {
+		return committed[len(streamed):], "", false
+	}
+	return committed, "", false
+}

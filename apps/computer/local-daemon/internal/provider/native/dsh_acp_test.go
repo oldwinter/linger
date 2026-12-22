@@ -1490,6 +1490,78 @@ func TestDSHReviewHardeningP0P1P2Invariants(t *testing.T) {
 	})
 }
 
+func TestDSHDaemonSideStreamDeltaDedupDefenseInDepth(t *testing.T) {
+	t.Parallel()
+
+	turn := &byorACPTurn{
+		spec:      byorSpecByKind["dsh"],
+		runCtx:    context.Background(),
+		events:    make(chan Event, 32),
+		tools:     map[byorToolCallKey]BackgroundTool{},
+		toolCalls: map[byorToolCallKey]acpUpdate{},
+		prompting: true,
+	}
+
+	sendUpdate := func(update map[string]any) {
+		params := mustMarshalJSON(t, map[string]any{
+			"sessionId": "sess-dedup",
+			"update":    update,
+		})
+		turn.handleSessionUpdate(params)
+	}
+
+	// Token-by-token reasoning and text deltas from @lingerx/dsh-bridge.
+	sendUpdate(map[string]any{
+		"sessionUpdate": "agent_thought_chunk",
+		"content":       map[string]any{"type": "text", "text": "Plan: "},
+		"_meta":         map[string]any{"lingerxStream": true, "attemptId": "sess-dedup:1", "seq": 0},
+	})
+	sendUpdate(map[string]any{
+		"sessionUpdate": "agent_thought_chunk",
+		"content":       map[string]any{"type": "text", "text": "read file."},
+		"_meta":         map[string]any{"lingerxStream": true, "attemptId": "sess-dedup:1", "seq": 1},
+	})
+	sendUpdate(map[string]any{
+		"sessionUpdate": "agent_message_chunk",
+		"content":       map[string]any{"type": "text", "text": "Done "},
+		"_meta":         map[string]any{"lingerxStream": true, "attemptId": "sess-dedup:1", "seq": 0},
+	})
+	sendUpdate(map[string]any{
+		"sessionUpdate": "agent_message_chunk",
+		"content":       map[string]any{"type": "text", "text": "now"},
+		"_meta":         map[string]any{"lingerxStream": true, "attemptId": "sess-dedup:1", "seq": 1},
+	})
+
+	// Simulate committed assistant/message chunks bypassing bridge stdout filter.
+	sendUpdate(map[string]any{
+		"sessionUpdate": "agent_thought_chunk",
+		"messageId":     "msg-1",
+		"content":       map[string]any{"type": "text", "text": "Plan: read file."},
+	})
+	sendUpdate(map[string]any{
+		"sessionUpdate": "agent_message_chunk",
+		"messageId":     "msg-1",
+		"content":       map[string]any{"type": "text", "text": "Done now!"},
+	})
+
+	close(turn.events)
+	var textParts, thoughtParts []string
+	for ev := range turn.events {
+		switch ev.Kind {
+		case EventText:
+			textParts = append(textParts, ev.Body)
+		case EventReasoning:
+			thoughtParts = append(thoughtParts, ev.Body)
+		}
+	}
+	if strings.Join(thoughtParts, "") != "Plan: read file." || len(thoughtParts) != 2 {
+		t.Fatalf("unexpected deduplicated thoughts: %#v", thoughtParts)
+	}
+	if strings.Join(textParts, "") != "Done now!" || len(textParts) != 3 {
+		t.Fatalf("unexpected deduplicated text parts (want 2 deltas + 1 tail '!'): %#v", textParts)
+	}
+}
+
 func mustMarshalJSON(t *testing.T, v any) json.RawMessage {
 	t.Helper()
 	b, err := json.Marshal(v)

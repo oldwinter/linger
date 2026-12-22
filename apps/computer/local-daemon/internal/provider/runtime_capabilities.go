@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 // ErrCodeReadOnlySweepRuntimeUnsupported is the stable machine-readable error
@@ -87,9 +89,9 @@ var runtimeSecurityCapabilities = []RuntimeSecurityCapabilities{
 		RuntimeType:               "dsh",
 		IsolatedHome:              true,
 		ForcedApprovalFlags:       true,
-		ReadOnlySweepHardEnforced: false,
-		UnverifiedIsolation:       true,
-		Reason:                    "DeepSeek Harness Phase 1 ACP adapter relies on declarative approval.policy=ask without code-level tools/pre-execute hard read-only enforcement",
+		ReadOnlySweepHardEnforced: localworkspace.DSHBridgeAvailable(),
+		UnverifiedIsolation:       !localworkspace.DSHBridgeAvailable(),
+		Reason:                    "",
 	},
 }
 
@@ -121,7 +123,7 @@ func ValidateReadOnlySweepRuntime(runtimeType string) error {
 	normalized := strings.ToLower(strings.TrimSpace(runtimeType))
 	if normalized == "" {
 		return fmt.Errorf(
-			"%w (%s): runtime type is empty; switch to codex, claude, pi, or antigravity",
+			"%w (%s): runtime type is empty; switch to codex, claude, pi, antigravity, or dsh",
 			ErrReadOnlySweepRuntimeUnsupported,
 			ErrCodeReadOnlySweepRuntimeUnsupported,
 		)
@@ -129,7 +131,7 @@ func ValidateReadOnlySweepRuntime(runtimeType string) error {
 	caps, ok := LookupRuntimeSecurityCapabilities(normalized)
 	if !ok {
 		return fmt.Errorf(
-			"%w (%s): runtime %q is unknown; switch to codex, claude, pi, or antigravity",
+			"%w (%s): runtime %q is unknown; switch to codex, claude, pi, antigravity, or dsh",
 			ErrReadOnlySweepRuntimeUnsupported,
 			ErrCodeReadOnlySweepRuntimeUnsupported,
 			normalized,
@@ -141,7 +143,7 @@ func ValidateReadOnlySweepRuntime(runtimeType string) error {
 			reason = "runtime lacks code-level read_only_sweep enforcement"
 		}
 		return fmt.Errorf(
-			"%w (%s): runtime %q cannot run in PolicyModeReadOnlySweep (%s); switch to codex, claude, pi, or antigravity",
+			"%w (%s): runtime %q cannot run in PolicyModeReadOnlySweep (%s); switch to codex, claude, pi, antigravity, or dsh",
 			ErrReadOnlySweepRuntimeUnsupported,
 			ErrCodeReadOnlySweepRuntimeUnsupported,
 			normalized,

@@ -117,7 +117,7 @@ func TestSecurityContractMatrixNineRuntimesByPolicyMode(t *testing.T) {
 		"cursor":      {readOnlyEnforced: false, isBYOR: true},
 		"opencode":    {readOnlyEnforced: false, isBYOR: true},
 		"hermes":      {readOnlyEnforced: false, isBYOR: true},
-		"dsh":         {readOnlyEnforced: false, isBYOR: true},
+		"dsh":         {readOnlyEnforced: true, isBYOR: true},
 	}
 
 	for _, caps := range allCaps {

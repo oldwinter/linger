@@ -7,6 +7,7 @@
     "descUnavailable": "暂时无法确认这台电脑当前的 DeepSeek Harness 扩展设置，请重试读取后再进行修改。",
     "descriptionDsh": "DeepSeek 的编程 Agent",
     "loadFailed": "读取这台电脑的 DeepSeek Harness 扩展设置失败，请重试。",
+    "manageExtensionsLink": "管理 DeepSeek 扩展能力",
     "offlineHint": "此电脑离线，重新上线后将自动同步并允许调整扩展设置。",
     "regionLabel": "DeepSeek Harness 扩展隔离",
     "retryLoad": "重试读取",

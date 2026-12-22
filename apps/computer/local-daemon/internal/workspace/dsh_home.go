@@ -79,6 +79,17 @@ type DSHOverlayPatchOptions struct {
 	// Gateway injects an openai-completions route into llm-pi-ai via env-backed
 	// apiKeyEnv (never writing secrets to disk).
 	Gateway *BYORDSHGatewayConfig
+	// BridgeModuleRef mounts @lingerx/dsh-bridge declaratively via `--patch`
+	// (relative "./lingerx-dsh-bridge.mjs" or absolute path).
+	BridgeModuleRef string
+	// StreamDeltas controls token-by-token streaming in @lingerx/dsh-bridge
+	// (defaults to true when BridgeModuleRef is non-empty).
+	StreamDeltas *bool
+	// ReadOnlySweep enables code-level hard read-only tool interception in
+	// @lingerx/dsh-bridge and tightens sandbox-policy when no outer OS sandbox is active.
+	ReadOnlySweep bool
+	// WithoutNativeWebTools disables dsh's built-in tool-web row.
+	WithoutNativeWebTools bool
 }
 
 // DSHSettingsPath returns <stateDir>/dsh-settings.json.
@@ -88,6 +99,61 @@ func DSHSettingsPath(stateDir string) string {
 		return ""
 	}
 	return filepath.Join(filepath.Clean(trimmed), DSHSettingsFileName)
+}
+
+// DSHManagedHomeDir returns the LingerX-isolated managed DeepSeek Harness home
+// directory (`<stateDir>/dsh-managed`).
+func DSHManagedHomeDir(stateDir string) string {
+	trimmed := strings.TrimSpace(stateDir)
+	if trimmed == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Clean(trimmed), "dsh-managed")
+}
+
+// DSHManagedProfileDir returns `<stateDir>/dsh-managed/profiles/linger-acp`.
+func DSHManagedProfileDir(stateDir string) string {
+	home := DSHManagedHomeDir(stateDir)
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, "profiles", "linger-acp")
+}
+
+// ActiveDSHManagedProfileDir returns the managed linger-acp profile directory
+// only when it exists and declares at least one user-enabled bundle beyond the
+// two core ACP template bundles (`@deepseek-ai/dsh-base`, `@deepseek-ai/dsh-acp-app`).
+func ActiveDSHManagedProfileDir(stateDir string) string {
+	dir := DSHManagedProfileDir(stateDir)
+	if dir == "" {
+		return ""
+	}
+	pkgPath := filepath.Join(dir, "package.json")
+	info, err := os.Lstat(pkgPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > dshProfileCopyFileLimit {
+		return ""
+	}
+	raw, err := os.ReadFile(pkgPath)
+	if err != nil {
+		return ""
+	}
+	var manifest struct {
+		DSH struct {
+			Profile struct {
+				Bundles []string `json:"bundles"`
+			} `json:"profile"`
+		} `json:"dsh"`
+	}
+	if json.Unmarshal(raw, &manifest) != nil {
+		return ""
+	}
+	for _, b := range manifest.DSH.Profile.Bundles {
+		trimmed := strings.TrimSpace(b)
+		if trimmed != "" && trimmed != "@deepseek-ai/dsh-base" && trimmed != "@deepseek-ai/dsh-acp-app" {
+			return dir
+		}
+	}
+	return ""
 }
 
 // ReadDSHSettings reads <stateDir>/dsh-settings.json with owner-only privatefs
@@ -155,6 +221,8 @@ func BuildDSHOverlayPatch(opts DSHOverlayPatchOptions) ([]byte, error) {
 	sandboxMode := "workspace-write"
 	if opts.OuterOSSandboxActive {
 		sandboxMode = "danger-full-access"
+	} else if opts.ReadOnlySweep {
+		sandboxMode = "read-only"
 	}
 
 	patches := []map[string]any{
@@ -178,6 +246,33 @@ func BuildDSHOverlayPatch(opts DSHOverlayPatchOptions) ([]byte, error) {
 				"policy": "ask",
 			},
 		},
+	}
+
+	if opts.WithoutNativeWebTools || opts.ReadOnlySweep {
+		patches = append(patches, map[string]any{
+			"id":       "tool-web",
+			"disabled": true,
+		})
+	}
+
+	if bridgeRef := strings.TrimSpace(opts.BridgeModuleRef); bridgeRef != "" {
+		streamDeltas := true
+		if opts.StreamDeltas != nil {
+			streamDeltas = *opts.StreamDeltas
+		}
+		patches = append(patches, map[string]any{
+			"insert": []map[string]any{
+				{
+					"id":   "lingerx-dsh-bridge",
+					"name": bridgeRef,
+					"config": map[string]any{
+						"streamDeltas":       streamDeltas,
+						"readOnlySweep":      opts.ReadOnlySweep,
+						"blockPluginManager": true,
+					},
+				},
+			},
+		})
 	}
 
 	if root := strings.TrimSpace(opts.ProbeSessionsRoot); root != "" {
@@ -305,7 +400,7 @@ func prepareDSHBYORHome(
 	sourceVars map[string]string,
 	hostHome string,
 	opts BYORHomeOptions,
-) (string, error) {
+) (patchPath string, bridgePath string, profileName string, err error) {
 	hostDSHHome := ResolveHostDSHHome(sourceVars, hostHome)
 	skipNativeAuth := opts.SkipNativeOAuth || opts.DSHGateway != nil
 
@@ -315,16 +410,16 @@ func prepareDSHBYORHome(
 		credRel := filepath.Join(targetRel, DSHCredentialsFileName)
 		dotenvRel := filepath.Join(targetRel, ".env")
 		if err := removeProjectionFile(homeRoot, dotenvRel); err != nil {
-			return "", fmt.Errorf("remove stale dsh .env: %w", err)
+			return "", "", "", fmt.Errorf("remove stale dsh .env: %w", err)
 		}
 		if skipNativeAuth {
 			if err := removeProjectionFile(homeRoot, credRel); err != nil {
-				return "", fmt.Errorf("remove stale dsh credentials: %w", err)
+				return "", "", "", fmt.Errorf("remove stale dsh credentials: %w", err)
 			}
 			continue
 		}
 		if err := seedOptionalBYORAuthFile(homeRoot, hostDSHHome, DSHCredentialsFileName, credRel); err != nil {
-			return "", err
+			return "", "", "", err
 		}
 	}
 
@@ -333,55 +428,145 @@ func prepareDSHBYORHome(
 	if hostDSHHome != "" {
 		hostDSHSkills := filepath.Join(hostDSHHome, "skills")
 		if err := syncOptionalDirectoryLink(hostDSHSkills, filepath.Join(homePath, "dsh", "skills")); err != nil {
-			return "", fmt.Errorf("link host dsh skills: %w", err)
+			return "", "", "", fmt.Errorf("link host dsh skills: %w", err)
 		}
 	}
 	if strings.TrimSpace(hostHome) != "" && filepath.IsAbs(hostHome) {
 		hostAgentsSkills := filepath.Join(filepath.Clean(hostHome), ".agents", "skills")
 		isolatedAgentsDir := filepath.Join(homePath, "home", ".agents")
 		if err := privatefs.EnsureDir(isolatedAgentsDir); err != nil {
-			return "", err
+			return "", "", "", err
 		}
 		if err := syncOptionalDirectoryLink(hostAgentsSkills, filepath.Join(isolatedAgentsDir, "skills")); err != nil {
-			return "", fmt.Errorf("link host agents skills: %w", err)
+			return "", "", "", fmt.Errorf("link host agents skills: %w", err)
 		}
 	}
 
-	// 3. Host plugin isolation (default) vs controlled opt-in reuse.
-	if err := syncDSHHostPluginBridge(homeRoot, homePath, hostDSHHome, opts.DSHAllowHostPlugins); err != nil {
-		return "", err
+	// 3. Extension isolation (default) vs managed linger-acp profile vs controlled
+	// host opt-in reuse. Read-only sweeps ALWAYS run cleanly isolated with zero
+	// user extensions.
+	profileName = "acp"
+	allowHostPlugins := opts.DSHAllowHostPlugins && !opts.DSHReadOnlySweep
+	managedProfileDir := ""
+	if !opts.DSHReadOnlySweep {
+		managedProfileDir = strings.TrimSpace(opts.DSHManagedProfileDir)
+	}
+	if err := syncDSHHostPluginBridge(homeRoot, homePath, hostDSHHome, allowHostPlugins); err != nil {
+		return "", "", "", err
+	}
+	managedActive, err := syncDSHManagedProfileBridge(homeRoot, homePath, managedProfileDir)
+	if err != nil {
+		return "", "", "", err
+	}
+	if managedActive {
+		profileName = "linger-acp"
 	}
 
-	// 4. Write declarative LingerX --patch overlay (always applied last via CLI
-	// --patch flag and sealed read-only by OS sandboxes). When an ephemeral
-	// per-Operation directory is provided, write the patch there and purge any
-	// legacy persistent patch from the RuntimeHome so gateway configuration
-	// never lingers on disk across sessions.
+	// 4. Materialize @lingerx/dsh-bridge beside the declarative --patch overlay
+	// and seal both read-only by OS sandboxes.
+	bridgeModuleRef := ""
+	if DSHBridgeAvailable() {
+		bridgeModuleRef = "./" + DSHBridgeFileName
+	} else if opts.DSHReadOnlySweep {
+		return "", "", "", errors.New("LOOK_AROUND_RUNTIME_UNSUPPORTED: @lingerx/dsh-bridge is unavailable for read_only_sweep")
+	}
+
 	patchBytes, err := BuildDSHOverlayPatch(DSHOverlayPatchOptions{
-		OuterOSSandboxActive: opts.DSHOuterOSSandbox,
-		Gateway:              opts.DSHGateway,
+		OuterOSSandboxActive:  opts.DSHOuterOSSandbox,
+		Gateway:               opts.DSHGateway,
+		BridgeModuleRef:       bridgeModuleRef,
+		ReadOnlySweep:         opts.DSHReadOnlySweep,
+		WithoutNativeWebTools: opts.DSHWithoutNativeWebTools,
 	})
 	if err != nil {
-		return "", fmt.Errorf("build dsh overlay patch: %w", err)
+		return "", "", "", fmt.Errorf("build dsh overlay patch: %w", err)
 	}
 	patchRel := filepath.Join("dsh", DSHOverlayPatchFileName)
+	bridgeRel := filepath.Join("dsh", DSHBridgeFileName)
 	if ephemeralDir := strings.TrimSpace(opts.DSHOverlayPatchDir); ephemeralDir != "" {
 		if err := removeProjectionFile(homeRoot, patchRel); err != nil {
-			return "", fmt.Errorf("remove stale persistent dsh overlay patch: %w", err)
+			return "", "", "", fmt.Errorf("remove stale persistent dsh overlay patch: %w", err)
+		}
+		if err := removeProjectionFile(homeRoot, bridgeRel); err != nil {
+			return "", "", "", fmt.Errorf("remove stale persistent dsh bridge: %w", err)
 		}
 		if err := privatefs.EnsureDir(ephemeralDir); err != nil {
-			return "", fmt.Errorf("prepare dsh ephemeral patch dir: %w", err)
+			return "", "", "", fmt.Errorf("prepare dsh ephemeral patch dir: %w", err)
+		}
+		if bridgeModuleRef != "" {
+			bridgePath, err = WriteDSHBridgeModule(ephemeralDir)
+			if err != nil {
+				return "", "", "", fmt.Errorf("write ephemeral dsh bridge module: %w", err)
+			}
 		}
 		ephemeralPatchPath := filepath.Join(ephemeralDir, DSHOverlayPatchFileName)
 		if err := privatefs.WriteFile(ephemeralPatchPath, patchBytes, false); err != nil {
-			return "", fmt.Errorf("write ephemeral dsh overlay patch: %w", err)
+			return "", "", "", fmt.Errorf("write ephemeral dsh overlay patch: %w", err)
 		}
-		return ephemeralPatchPath, nil
+		return ephemeralPatchPath, bridgePath, profileName, nil
+	}
+	if bridgeModuleRef != "" {
+		if err := replaceProjectionFile(homeRoot, bridgeRel, DSHBridgeSource()); err != nil {
+			return "", "", "", fmt.Errorf("write dsh bridge module: %w", err)
+		}
+		bridgePath = filepath.Join(homePath, bridgeRel)
 	}
 	if err := replaceProjectionFile(homeRoot, patchRel, patchBytes); err != nil {
-		return "", fmt.Errorf("write dsh overlay patch: %w", err)
+		return "", "", "", fmt.Errorf("write dsh overlay patch: %w", err)
 	}
-	return filepath.Join(homePath, patchRel), nil
+	return filepath.Join(homePath, patchRel), bridgePath, profileName, nil
+}
+
+func syncDSHManagedProfileBridge(homeRoot *os.Root, homePath, managedProfileDir string) (bool, error) {
+	profileRel := filepath.Join("dsh", "profiles", "linger-acp")
+	profileAbs := filepath.Join(homePath, profileRel)
+	nodeModulesLink := filepath.Join(profileAbs, "node_modules")
+	if managedProfileDir == "" {
+		for _, stale := range []string{
+			filepath.Join(profileRel, "package.json"),
+			filepath.Join(profileRel, "cordis.patch.yml"),
+			filepath.Join(profileRel, "cordis.yml"),
+		} {
+			if err := removeProjectionFile(homeRoot, stale); err != nil {
+				return false, err
+			}
+		}
+		if err := os.Remove(nodeModulesLink); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		return false, nil
+	}
+
+	pkgPath := filepath.Join(managedProfileDir, "package.json")
+	info, statErr := os.Lstat(pkgPath)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, statErr
+	}
+	if !info.Mode().IsRegular() || info.Size() > dshProfileCopyFileLimit {
+		return false, nil
+	}
+	if err := privatefs.EnsureDir(profileAbs); err != nil {
+		return false, err
+	}
+	if err := localProjectionDirectory(homeRoot, profileRel); err != nil {
+		return false, err
+	}
+	if err := seedOptionalDSHConfigFile(homeRoot, managedProfileDir, "package.json", filepath.Join(profileRel, "package.json")); err != nil {
+		return false, err
+	}
+	if err := seedOptionalDSHConfigFile(homeRoot, managedProfileDir, "cordis.patch.yml", filepath.Join(profileRel, "cordis.patch.yml")); err != nil {
+		return false, err
+	}
+	if err := replaceProjectionFile(homeRoot, filepath.Join(profileRel, "cordis.yml"), []byte("[]\n")); err != nil {
+		return false, err
+	}
+	if err := syncOptionalDirectoryLink(filepath.Join(managedProfileDir, "node_modules"), nodeModulesLink); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func syncOptionalDirectoryLink(sourceDir, destLink string) error {

@@ -310,6 +310,24 @@ export const FIRST_LOCAL_SKILL_IMPORT_COMPUTER_VERSION = "0.85.0";
 // for releases below this floor.
 export const FIRST_MODEL_INVOKE_SAMPLING_COMPUTER_VERSION = "0.86.0";
 
+// The first release that handles managed DeepSeek Harness extension control
+// actions (`dsh_extensions_*`) inside the isolated `linger-acp` profile. Older
+// Computers reject unknown actions, so Gateway refuses them fail-closed before
+// sending.
+export const FIRST_DSH_EXTENSIONS_COMPUTER_VERSION = "0.86.0";
+
+const DSH_EXTENSIONS_CONTROL_ACTIONS: ReadonlySet<string> = new Set([
+  "dsh_extensions_list",
+  "dsh_extensions_set_enabled",
+  "dsh_extensions_install",
+  "dsh_extensions_uninstall",
+  "dsh_extensions_probe",
+  "dsh_extensions_refresh_market",
+]);
+
+export const isDshExtensionsControlAction = (action: string): boolean =>
+  DSH_EXTENSIONS_CONTROL_ACTIONS.has(action);
+
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
 /** Source builds report `dev` and follow the current wire contract. */

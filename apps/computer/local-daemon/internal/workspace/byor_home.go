@@ -60,6 +60,7 @@ func BYORManagedReadOnlyPaths(providerType, homePath string) []string {
 	case "dsh":
 		rels = []string{
 			filepath.Join("dsh", DSHOverlayPatchFileName),
+			filepath.Join("dsh", DSHBridgeFileName),
 		}
 	default:
 		return nil
@@ -118,6 +119,14 @@ type BYORHomeOptions struct {
 	// --patch file inside an ephemeral temp directory (such as OperationTemp)
 	// instead of the persistent RuntimeHome so gateway metadata never lingers on disk.
 	DSHOverlayPatchDir string
+	// DSHReadOnlySweep enables code-level hard read-only tool interception in
+	// @lingerx/dsh-bridge and suppresses host/managed extension loading.
+	DSHReadOnlySweep bool
+	// DSHWithoutNativeWebTools disables dsh's built-in tool-web plugin.
+	DSHWithoutNativeWebTools bool
+	// DSHManagedProfileDir optionally points to Linger's managed
+	// profiles/linger-acp directory when managed DeepSeek extensions are enabled.
+	DSHManagedProfileDir string
 }
 
 // BuildOpenCodeManagedConfigJSON returns OpenCode's lockdown JSON config,
@@ -300,23 +309,39 @@ func PrepareBYORRuntimeHomeWithOptions(
 		overrides["HERMES_YOLO_MODE"] = "false"
 
 	case "dsh":
-		patchPath, err := prepareDSHBYORHome(homeRoot, home.Path, sourceVars, hostHome, opts)
+		patchPath, bridgePath, profileName, err := prepareDSHBYORHome(homeRoot, home.Path, sourceVars, hostHome, opts)
 		if err != nil {
 			return nil, nil, err
 		}
 		legacyPatchPath := filepath.Join(home.Path, "dsh", DSHOverlayPatchFileName)
+		legacyBridgePath := filepath.Join(home.Path, "dsh", DSHBridgeFileName)
 		home.onClose = append(home.onClose, func() {
 			if patchPath != "" {
 				_ = os.Remove(patchPath)
 			}
+			if bridgePath != "" {
+				_ = os.Remove(bridgePath)
+			}
 			if legacyPatchPath != "" && legacyPatchPath != patchPath {
 				_ = os.Remove(legacyPatchPath)
+			}
+			if legacyBridgePath != "" && legacyBridgePath != bridgePath {
+				_ = os.Remove(legacyBridgePath)
 			}
 		})
 		overrides["DSH_HOME"] = providerDir
 		overrides["DSH_TELEMETRY_DISABLED"] = "1"
 		overrides[DSHOverlayPatchEnvKey] = patchPath
-		if opts.DSHAllowHostPlugins {
+		if bridgePath != "" {
+			overrides[DSHBridgeModuleEnvKey] = bridgePath
+		}
+		if profileName != "" {
+			overrides[DSHProfileNameEnvKey] = profileName
+		}
+		if opts.DSHReadOnlySweep && bridgePath != "" {
+			overrides[DSHBridgeReadOnlyEnvKey] = "1"
+		}
+		if opts.DSHAllowHostPlugins && !opts.DSHReadOnlySweep {
 			overrides[DSHHostPluginsEnvKey] = "1"
 		}
 	}

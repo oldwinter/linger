@@ -4,6 +4,7 @@ import {
   Globe02Icon,
   LayoutGridIcon,
   LockKeyIcon,
+  PuzzleIcon,
   Search01Icon,
   WebhookIcon,
 } from "@hugeicons/core-free-icons";
@@ -22,6 +23,7 @@ export const SETTINGS_TOOL_IDS = [
   "ui-widgets",
   "connectors",
   "credential-vault",
+  "deepseek-extensions",
 ] as const;
 
 export type SettingsToolId = (typeof SETTINGS_TOOL_IDS)[number];
@@ -201,6 +203,30 @@ export const SETTINGS_TOOLS_REGISTRY: readonly SettingsToolDefinition[] = [
       "\u51ed\u636e",
       "\u94a5\u5319\u4e32",
       "\u5bc6\u94a5",
+    ],
+  },
+  {
+    id: "deepseek-extensions",
+    icon: PuzzleIcon,
+    label: tm.toolDeepSeekExtensions,
+    description: tm.toolDeepSeekExtensionsDescription,
+    keywords: [
+      "deepseek",
+      "deepseek extensions",
+      "deepseek harness",
+      "dsh",
+      "extensions",
+      "connectors",
+      "feishu",
+      "dingtalk",
+      "notion",
+      "linear",
+      "kuozhan",
+      "deepseekkuozhan",
+      "\u6269\u5c55\u80fd\u529b",
+      "\u5b98\u65b9\u6269\u5c55",
+      "\u98de\u4e66",
+      "\u9489\u9489",
     ],
   },
 ];

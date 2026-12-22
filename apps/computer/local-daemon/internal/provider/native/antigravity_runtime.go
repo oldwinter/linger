@@ -1921,6 +1921,14 @@ func (t *antigravityTurn) handle(frame acpFrame) {
 	}
 }
 
+type acpUpdateMeta struct {
+	LingerxStream bool   `json:"lingerxStream,omitempty"`
+	AttemptID     string `json:"attemptId,omitempty"`
+	Turn          int    `json:"turn,omitempty"`
+	Step          int    `json:"step,omitempty"`
+	Seq           int    `json:"seq,omitempty"`
+}
+
 type acpUpdate struct {
 	Locations []struct {
 		Path string `json:"path"`
@@ -1938,6 +1946,7 @@ type acpUpdate struct {
 	Used          *int64            `json:"used,omitempty"`
 	Size          json.RawMessage   `json:"size,omitempty"`
 	ConfigOptions []acpConfigOption `json:"configOptions,omitempty"`
+	Meta          *acpUpdateMeta    `json:"_meta,omitempty"`
 	Entries       []struct {
 		Content string `json:"content"`
 		Status  string `json:"status"`

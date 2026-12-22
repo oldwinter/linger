@@ -32,6 +32,7 @@ import {
   tenantAgentsQueryOptions,
 } from "@/features/rooms/room-queries";
 import { SettingsPageHeading } from "@/features/settings/settings-page-heading";
+import { DshExtensionsSkillsSection } from "@/features/settings/tools-lingerx/dsh-extensions-skills-section";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubAgentSkillBinding,
@@ -1155,6 +1156,13 @@ export function SkillsSettingsPage() {
             </section>
           </div>
         )
+      ) : null}
+
+      {activeTab === "library" ? (
+        <DshExtensionsSkillsSection
+          existingSkillNames={catalogGroups.map((group) => group.name)}
+          tenantId={tenantId}
+        />
       ) : null}
 
       {activeTab === "agents" ? (

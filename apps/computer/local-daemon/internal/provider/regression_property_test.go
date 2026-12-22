@@ -266,13 +266,13 @@ func TestPropertyReadOnlySweepRuntimeCapabilityGate_bdee29b37(t *testing.T) {
 		"claude":      true,
 		"pi":          true,
 		"antigravity": true,
+		"dsh":         true,
 	}
 	canonicalBYOR := map[string]bool{
 		"gemini":   true,
 		"cursor":   true,
 		"opencode": true,
 		"hermes":   true,
-		"dsh":      true,
 	}
 
 	rapid.Check(t, func(rt *rapid.T) {

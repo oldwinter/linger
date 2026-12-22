@@ -51,6 +51,11 @@ const LazyCredentialVaultPanel = lazy(() =>
     default: mod.ToolCredentialVaultPanel,
   })),
 );
+const LazyDshExtensionsPanel = lazy(() =>
+  import("./panels/tool-dsh-extensions-panel").then((mod) => ({
+    default: mod.ToolDshExtensionsPanel,
+  })),
+);
 
 function ToolDetailFallback({ label }: { readonly label: string }) {
   return (
@@ -158,6 +163,8 @@ export function SettingsToolDetailPage() {
             return <LazyConnectorsPanel />;
           case "credential-vault":
             return <LazyCredentialVaultPanel />;
+          case "deepseek-extensions":
+            return <LazyDshExtensionsPanel />;
           default: {
             const _exhaustive: never = toolId;
             return _exhaustive;

@@ -426,6 +426,9 @@ type Daemon struct {
 	// serviceFeatureDSHRuntime in its welcome, allowing "dsh" in runtime
 	// diagnostics, registrations, and usage payloads.
 	dshRuntime atomic.Bool
+	// dshExtensions holds whether the current Agent Service declared
+	// serviceFeatureDSHExtensions in its welcome.
+	dshExtensions atomic.Bool
 	// antigravityHistory holds whether the current Agent Service declared
 	// serviceFeatureAntigravityHistory in its welcome.
 	antigravityHistory atomic.Bool
