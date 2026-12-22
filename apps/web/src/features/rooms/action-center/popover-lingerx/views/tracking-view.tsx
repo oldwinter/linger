@@ -24,6 +24,7 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
+  TeamHubNeedsYouInbox,
   TeamHubNeedsYouTrackingItem,
   TeamHubRoomListItem,
 } from "@/features/teamhub/teamhub-types";
@@ -77,6 +78,46 @@ import {
 const ACTION_HOME_DEFAULT_LIMIT = 20;
 const ACTION_HOME_MAX_LIMIT = 50;
 const NEEDS_YOU_INBOX_LIMIT = 100;
+
+/**
+ * Per-tenant monotonic refresh generation guarding `setQueryData` writes from
+ * `fetchAuthoritativeInboxTrackingItem` so a slow/late 409 refresh can NEVER
+ * roll back a newer tracking revision (e.g. 7 -> 6) or clobber a concurrent
+ * snooze/unsnooze update on another item.
+ */
+const inboxRefreshGenerationByTenant = new Map<string, number>();
+
+function nextInboxRefreshGeneration(tenantId: string): number {
+  const next = (inboxRefreshGenerationByTenant.get(tenantId) ?? 0) + 1;
+  inboxRefreshGenerationByTenant.set(tenantId, next);
+  return next;
+}
+
+function hasRegressedTrackingRevision(
+  current: TeamHubNeedsYouInbox | undefined,
+  incoming: TeamHubNeedsYouInbox,
+): boolean {
+  const currentItems = current?.due_tracking_items;
+  const incomingItems = incoming.due_tracking_items;
+  if (!currentItems?.length || !incomingItems?.length) return false;
+  const incomingById = new Map<string, number>();
+  for (const entry of incomingItems) {
+    const rev = readInlineTrackingRevision(entry);
+    if (rev !== undefined) incomingById.set(entry.id, rev);
+  }
+  for (const entry of currentItems) {
+    const currentRev = readInlineTrackingRevision(entry);
+    const incomingRev = incomingById.get(entry.id);
+    if (
+      currentRev !== undefined &&
+      incomingRev !== undefined &&
+      incomingRev < currentRev
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function isActionHomeFeedPossiblyTruncated(
   feed: ActionHomeFeedResponse | undefined,
@@ -449,6 +490,11 @@ export function TrackingPopoverView({
    * Refetches the full 100-item Needs You inbox to obtain an authoritative
    * inline `revision` when the server supports `due_tracking_items[].revision`
    * (covering items #51–#100 and snoozed items without Action Home's 50-cap).
+   *
+   * Strictly checks request generation and TanStack Query cache timestamps /
+   * revision monotonicity before writing to cache so a late 409 refresh can
+   * NEVER roll back a newer revision (e.g. 7 -> 6) or overwrite a concurrent
+   * snooze/unsnooze change on another item.
    */
   async function fetchAuthoritativeInboxTrackingItem(): Promise<
     | { readonly error: unknown; readonly kind: "error" }
@@ -457,6 +503,16 @@ export function TrackingPopoverView({
     | { readonly kind: "revision"; readonly revision: number }
     | { readonly kind: "window_exhausted" }
   > {
+    const inboxKey = needsYouInboxQueryKey(tenantId);
+    const beforeState =
+      queryClient.getQueryState<TeamHubNeedsYouInbox>(inboxKey);
+    const beforeUpdateCount = beforeState?.dataUpdateCount ?? 0;
+    const beforeUpdatedAt = beforeState?.dataUpdatedAt ?? 0;
+    const beforeGeneratedAt = beforeState?.data?.generated_at
+      ? Date.parse(beforeState.data.generated_at)
+      : Number.NaN;
+    const requestGen = nextInboxRefreshGeneration(tenantId);
+
     try {
       const raw = await teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/inbox/needs-you", {
@@ -467,8 +523,45 @@ export function TrackingPopoverView({
         }),
       );
       const normalized = normalizeNeedsYouInbox(raw);
-      queryClient.setQueryData(needsYouInboxQueryKey(tenantId), normalized);
-      const items = normalized.due_tracking_items ?? [];
+
+      const currentState =
+        queryClient.getQueryState<TeamHubNeedsYouInbox>(inboxKey);
+      const currentUpdateCount = currentState?.dataUpdateCount ?? 0;
+      const currentUpdatedAt = currentState?.dataUpdatedAt ?? 0;
+      const incomingGeneratedAt = normalized.generated_at
+        ? Date.parse(normalized.generated_at)
+        : Number.NaN;
+      const supersededByNewerRefresh =
+        inboxRefreshGenerationByTenant.get(tenantId) !== requestGen;
+      const cacheUpdatedWhileInFlight =
+        currentUpdateCount !== beforeUpdateCount ||
+        currentUpdatedAt > beforeUpdatedAt ||
+        currentState?.fetchStatus === "fetching";
+      const generatedAtRegressed =
+        Number.isFinite(beforeGeneratedAt) &&
+        Number.isFinite(incomingGeneratedAt) &&
+        incomingGeneratedAt < beforeGeneratedAt;
+      const revisionRegressed = hasRegressedTrackingRevision(
+        currentState?.data,
+        normalized,
+      );
+
+      const isStaleResponse =
+        supersededByNewerRefresh ||
+        cacheUpdatedWhileInFlight ||
+        generatedAtRegressed ||
+        revisionRegressed;
+
+      if (!isStaleResponse) {
+        queryClient.setQueryData(inboxKey, normalized);
+      }
+
+      // When a fresher cache snapshot already superseded this late response,
+      // read from the fresher cache snapshot so callers never adopt a rolled-
+      // back revision (and never mutate the fresher cache).
+      const authoritativeInbox =
+        isStaleResponse && currentState?.data ? currentState.data : normalized;
+      const items = authoritativeInbox.due_tracking_items ?? [];
       const match = items.find((entry) => entry.id === item.id);
       if (!match) {
         return items.length < NEEDS_YOU_INBOX_LIMIT

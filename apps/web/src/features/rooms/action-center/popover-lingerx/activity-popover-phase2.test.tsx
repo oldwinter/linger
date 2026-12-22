@@ -36,6 +36,7 @@ import {
 } from "../live-center-model";
 import { useLiveCenterActions } from "../use-live-center-actions";
 import {
+  needsYouInboxQueryKey,
   type NeedsYouInboxController,
   useNeedsYouInbox,
 } from "../use-needs-you-inbox";
@@ -53,6 +54,7 @@ import { WorkItemPopoverView } from "./views/work-item-view";
 
 interface MockVoiceConnectionHandle {
   readonly acquireMicrophone: () => Promise<() => Promise<void>>;
+  readonly cancelSignal?: AbortSignal;
   readonly close: ReturnType<typeof vi.fn<() => Promise<void>>>;
   readonly fail: (error: unknown) => void;
   readonly level: (level: number) => void;
@@ -234,6 +236,7 @@ function setupDefaultVoiceTransportMock() {
       });
       const handle: MockVoiceConnectionHandle = {
         acquireMicrophone: input.acquireMicrophone,
+        cancelSignal: input.cancelSignal,
         close,
         fail: input.fail,
         level: input.level,
@@ -1327,5 +1330,546 @@ describe("Activity Popover Phase 2 — SSE comments, inline tracking revision, a
     // mistaken for a nested dialog opened on top of the popover).
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("P1-1: empty draft dictating in running task room W aborts on SSE W->O switch and never locks or posts W speech to O", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const owner = runtime.seed.identity.actors[0]!;
+    const roomW = makeRoom(tenantId, owner, { id: "room-w", name: "Task W" });
+    const roomO = makeRoom(tenantId, owner, { id: "room-o", name: "Origin O" });
+    const postedRooms: string[] = [];
+
+    let currentWorkItem: TeamHubWorkItem = makeWorkItem(tenantId, owner, {
+      id: "wi-p1-1",
+      kind: "task",
+      number: 71,
+      origin_room_id: roomO.id,
+      origin_room_name: roomO.name,
+      task_execution: {
+        control_revision: 1,
+        control_settled_revision: 1,
+        desired_control: "run",
+        execution_revision: 1,
+        execution_updated_at: "2026-12-22T10:00:00Z",
+        generation: 1,
+        pending_control: false,
+        status: "running",
+      },
+      title: "Managed deployment task",
+      work_room_id: roomW.id,
+    });
+
+    runtime.server
+      .on("GET", "/v0/work-items/{workItemId}", () => currentWorkItem)
+      .on("GET", "/v0/work-items/{workItemId}/timeline", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tasks/{taskId}/execution", () => ({
+        execution: currentWorkItem.task_execution,
+      }))
+      .on("GET", "/v0/tasks/{taskId}/runtime-presentation-runs", () => ({
+        items: [],
+      }))
+      .on("GET", "/v0/rooms/{roomId}/messages", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("POST", "/v0/rooms/{roomId}/messages", ({ params }) => {
+        if (params.roomId) postedRooms.push(params.roomId);
+        return {
+          author: owner,
+          created_at: "2026-12-22T10:05:00Z",
+          id: "msg-sent",
+          message_kind: "conversation",
+          raw_message: "sent",
+          room_id: params.roomId ?? roomO.id,
+          segments: [{ content: "sent", type: "text" }],
+          tenant_id: tenantId,
+        };
+      });
+
+    const queryClient = makeQueryClient();
+    const roomsById = new Map([
+      [roomW.id, roomW],
+      [roomO.id, roomO],
+    ]);
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <TeamHubEventSync />
+            <WorkItemPopoverView
+              activeRoomId={roomO.id}
+              decisions={[]}
+              fallbackItem={currentWorkItem}
+              itemKey={`work_item:${currentWorkItem.id}`}
+              nowMs={Date.parse("2026-12-22T10:00:00Z")}
+              onJumpToRoom={vi.fn()}
+              onOpenWorkItem={vi.fn()}
+              roomsById={roomsById}
+              tenantId={tenantId}
+              workItemId={currentWorkItem.id}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Start dictation in W while draft is completely empty
+    const micBtn = await screen.findByTestId("activity-popover-dictate");
+    await waitFor(() => expect(micBtn).not.toBeDisabled());
+    expect(screen.getByTestId("activity-popover-input")).toHaveValue("");
+
+    fireEvent.click(micBtn);
+    await waitFor(() => expect(voiceTransportMock.connections).toHaveLength(1));
+    const connW = voiceTransportMock.connections[0]!;
+    expect(connW.roomId).toBe(roomW.id);
+    await screen.findByTestId("activity-popover-dictation-bar");
+
+    // Background task finishes via SSE -> WorkItemView switches target from W to O
+    currentWorkItem = {
+      ...currentWorkItem,
+      task_execution: {
+        control_revision: 1,
+        control_settled_revision: 1,
+        desired_control: "run",
+        execution_revision: 2,
+        execution_updated_at: "2026-12-22T10:02:00Z",
+        generation: 1,
+        pending_control: false,
+        status: "idle",
+      },
+      version: 2,
+    };
+    act(() => {
+      runtime.events.emitSignal({
+        event: {
+          event_id: "evt-wi-p1-1-done",
+          event_type: "work_item.changed",
+          occurred_at: "2026-12-22T10:02:00Z",
+          payload: {
+            kind: "work_item.changed",
+            version: 2,
+            work_item_id: currentWorkItem.id,
+          },
+          room_id: roomO.id,
+          room_seq: 6,
+          tenant_id: tenantId,
+        },
+        type: "room.event",
+      });
+    });
+
+    // Dictation MUST abort immediately on W -> O drift
+    await waitFor(() => expect(connW.signal.aborted).toBe(true));
+    await waitFor(() => expect(connW.close).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId("activity-popover-dictation-bar")).toBeNull();
+
+    // Late speech turn from W MUST be dropped and NEVER lock or write into O
+    await act(async () => {
+      connW.receive({
+        endOffsetMs: 900,
+        id: "late-turn-from-w",
+        kind: "turn",
+        text: "abort rollout in W",
+      });
+    });
+
+    expect(
+      getActivityPopoverDraft(`work_item:${currentWorkItem.id}`).text,
+    ).toBe("");
+    expect(
+      getActivityPopoverDraft(`work_item:${currentWorkItem.id}`).lockedTarget,
+    ).toBeUndefined();
+    expect(screen.getByTestId("activity-popover-send")).toBeDisabled();
+    expect(postedRooms).toEqual([]);
+  });
+
+  it("P1-2: manual clear or edit during recording/transcribing immediately cancels dictation and blocks stale tail backfill", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const queryClient = makeQueryClient();
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ActivityPopoverComposer
+            canSendToRoom
+            itemKey="work_item:wi-p1-2"
+            onSubmit={vi.fn(async () => undefined)}
+            placeholder="Reply…"
+            targetRoomId="room-1"
+            tenantId={tenantId}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const input = screen.getByTestId("activity-popover-input");
+    const micBtn = screen.getByTestId("activity-popover-dictate");
+    await waitFor(() => expect(micBtn).not.toBeDisabled());
+
+    // Case 1: Start recording with existing text, then user clears textarea
+    fireEvent.change(input, { target: { value: "Old text" } });
+    fireEvent.click(micBtn);
+    await waitFor(() => expect(voiceTransportMock.connections).toHaveLength(1));
+    const conn1 = voiceTransportMock.connections[0]!;
+    await screen.findByTestId("activity-popover-dictation-bar");
+
+    fireEvent.change(input, { target: { value: "" } });
+    expect(conn1.signal.aborted).toBe(true);
+    await waitFor(() => expect(conn1.close).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId("activity-popover-dictation-bar")).toBeNull();
+
+    // Late turn from cancelled recording must NOT backfill cleared draft
+    await act(async () => {
+      conn1.receive({
+        endOffsetMs: 700,
+        id: "stale-after-clear",
+        kind: "turn",
+        text: "stale words after clear",
+      });
+    });
+    expect(input).toHaveValue("");
+
+    // Case 2: Start recording, click Done (transcribing drain pending), then
+    // user manually rewrites textarea -> drain cancels and tail never appends!
+    fireEvent.click(micBtn);
+    await waitFor(() => expect(voiceTransportMock.connections).toHaveLength(2));
+    const conn2 = voiceTransportMock.connections[1]!;
+    let resolveDrain: (() => void) | undefined;
+    conn2.close.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDrain = () => {
+            void conn2.releaseMic().then(() => resolve());
+          };
+        }),
+    );
+    await screen.findByTestId("activity-popover-dictation-bar");
+    await act(async () => {
+      conn2.receive({
+        endOffsetMs: 800,
+        id: "speech-before-manual-edit",
+        kind: "speech",
+        text: "old voice tail",
+      });
+    });
+
+    fireEvent.click(screen.getByTestId("activity-popover-dictation-stop"));
+    expect(
+      screen.getByTestId("activity-popover-dictation-bar"),
+    ).toHaveAttribute("data-dictation-status", "transcribing");
+
+    // User manually rewrites draft while transcribing drain is in flight
+    fireEvent.change(input, { target: { value: "Manual rewrite only" } });
+    expect(conn2.cancelSignal?.aborted).toBe(true);
+    expect(screen.queryByTestId("activity-popover-dictation-bar")).toBeNull();
+
+    // Late drain finishes now -> must NEVER append "old voice tail"
+    await act(async () => {
+      resolveDrain?.();
+    });
+    expect(input).toHaveValue("Manual rewrite only");
+  });
+
+  it("P1-3: MediaDevicesError during popover dictation still runs connection.close() and releases the microphone lease", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const releaseLease = vi.fn();
+    const hardware = makeVoiceControlStub({
+      acquireComposerMicrophone: vi.fn(async () => async () => {
+        releaseLease();
+      }),
+    });
+    const queryClient = makeQueryClient();
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <VoiceControlContext value={hardware}>
+            <ActivityPopoverComposer
+              canSendToRoom
+              itemKey="work_item:wi-p1-3"
+              onSubmit={vi.fn(async () => undefined)}
+              placeholder="Reply…"
+              targetRoomId="room-1"
+              tenantId={tenantId}
+            />
+          </VoiceControlContext>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const micBtn = screen.getByTestId("activity-popover-dictate");
+    await waitFor(() => expect(micBtn).not.toBeDisabled());
+    fireEvent.click(micBtn);
+    await waitFor(() => expect(voiceTransportMock.connections).toHaveLength(1));
+    const conn = voiceTransportMock.connections[0]!;
+    await screen.findByTestId("activity-popover-dictation-bar");
+
+    // Trigger non-recoverable MediaDevicesError: controller subscriber runs
+    // abortActiveRun() synchronously, yet connection.close() and mic lease
+    // release MUST still execute cleanly.
+    await act(async () => {
+      conn.fail(new DOMException("Microphone unplugged", "NotReadableError"));
+    });
+
+    await waitFor(() => expect(conn.close).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(releaseLease).toHaveBeenCalledTimes(1));
+    expect(
+      screen.getByTestId("activity-popover-dictation-error"),
+    ).toBeVisible();
+  });
+
+  it("P2-1: late 409 inbox refresh never rolls back revision 7->6 or clobbers item B snooze state", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const owner = runtime.seed.identity.actors[0]!;
+    const room = makeRoom(tenantId, owner, { id: "room-trk", name: "Ops" });
+    const itemAId = "ti_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const itemBId = "ti_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    const makeItem = (
+      id: string,
+      revision: number,
+      snoozed: boolean,
+    ): TeamHubNeedsYouTrackingItem => ({
+      content: id === itemAId ? "Follow-up A" : "Follow-up B",
+      created_at: "2026-12-20T09:00:00Z",
+      due_at: "2026-12-22T09:00:00Z",
+      id,
+      kind: "todo",
+      overdue: false,
+      revision,
+      snoozed,
+      source_ref: `/t/${tenantId}/rooms/${room.id}/chat`,
+      updated_at: "2026-12-22T09:00:00Z",
+    });
+
+    let resolveSlowInboxRefresh:
+      | ((value: Record<string, unknown>) => void)
+      | undefined;
+    const actRevisions: number[] = [];
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => {
+        return new Promise((resolve) => {
+          resolveSlowInboxRefresh = resolve;
+        });
+      })
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/action-home/tracking-items/{trackingItemId}/act",
+        ({ body }) => {
+          const payload = body as { expected_revision: number };
+          actRevisions.push(payload.expected_revision);
+          if (payload.expected_revision === 5) {
+            return new Response(
+              JSON.stringify({
+                error: { code: "CONFLICT", message: "stale revision" },
+              }),
+              {
+                headers: { "Content-Type": "application/json" },
+                status: 409,
+              },
+            );
+          }
+          return {
+            id: itemAId,
+            revision: payload.expected_revision + 1,
+            status: "completed",
+          };
+        },
+      );
+
+    const queryClient = makeQueryClient();
+    const inboxKey = needsYouInboxQueryKey(tenantId);
+    const initialItemA = makeItem(itemAId, 5, false);
+    const initialItemB = makeItem(itemBId, 3, false);
+    queryClient.setQueryData(inboxKey, {
+      counts: { due_tracking_items: 2, needs_you: 2, snoozed: 0, waiting: 0 },
+      decisions: [],
+      due_tracking_items: [initialItemA, initialItemB],
+      generated_at: "2026-12-22T10:00:00Z",
+      herdr_terminals: [],
+      waiting_work_items: [],
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <TrackingPopoverView
+              activeRoomId={room.id}
+              item={initialItemA}
+              itemKey={`tracking:${initialItemA.id}`}
+              nowMs={Date.parse("2026-12-22T10:00:00Z")}
+              onClose={vi.fn()}
+              onNavigate={vi.fn()}
+              onSnooze={vi.fn()}
+              onUnsnooze={vi.fn()}
+              presentInInbox
+              roomsById={new Map([[room.id, room]])}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Trigger 409 on revision 5 -> starts slow GET /inbox/needs-you refresh
+    fireEvent.click(screen.getByTestId("activity-popover-tracking-complete"));
+    await waitFor(() => expect(resolveSlowInboxRefresh).toBeDefined());
+
+    // While slow 409 refresh is still in flight, a newer cache update lands:
+    // Item A advances to revision 7 AND Item B is snoozed!
+    const fresherItemA = makeItem(itemAId, 7, false);
+    const snoozedItemB = makeItem(itemBId, 3, true);
+    queryClient.setQueryData(inboxKey, {
+      counts: { due_tracking_items: 2, needs_you: 1, snoozed: 1, waiting: 0 },
+      decisions: [],
+      due_tracking_items: [fresherItemA, snoozedItemB],
+      generated_at: "2026-12-22T10:00:05Z",
+      herdr_terminals: [],
+      waiting_work_items: [],
+    });
+
+    // Now the stale 409 refresh resolves with OLD Item A rev 6 and Item B snoozed=false
+    await act(async () => {
+      resolveSlowInboxRefresh?.({
+        counts: { due_tracking_items: 2, needs_you: 2, snoozed: 0, waiting: 0 },
+        decisions: [],
+        due_tracking_items: [makeItem(itemAId, 6, false), initialItemB],
+        generated_at: "2026-12-22T10:00:01Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      });
+    });
+
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("activity-popover-tracking-complete"),
+      ).not.toBeDisabled(),
+    );
+
+    // Cache MUST retain fresher Item A rev 7 AND Item B snoozed=true!
+    const cached = queryClient.getQueryData<{
+      due_tracking_items?: TeamHubNeedsYouTrackingItem[];
+    }>(inboxKey);
+    expect(
+      cached?.due_tracking_items?.find((entry) => entry.id === itemAId)
+        ?.revision,
+    ).toBe(7);
+    expect(
+      cached?.due_tracking_items?.find((entry) => entry.id === itemBId)
+        ?.snoozed,
+    ).toBe(true);
+
+    // Retrying Mark done uses revision 7 (NOT rolled-back revision 6)
+    fireEvent.click(screen.getByTestId("activity-popover-tracking-complete"));
+    await waitFor(() => expect(actRevisions).toEqual([5, 7]));
+  });
+
+  it("P2-2/3/4/5/6: speechLoading keeps Done enabled, drain timeout surfaces partial-text notice, Cancel/Done restore focus, and long Expert errors wrap cleanly", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const queryClient = makeQueryClient();
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ActivityPopoverComposer
+            canSendToRoom
+            itemKey="work_item:wi-p2-bundle"
+            onSubmit={vi.fn(async () => undefined)}
+            placeholder="Reply…"
+            targetRoomId="room-1"
+            tenantId={tenantId}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const input = screen.getByTestId("activity-popover-input");
+    const micBtn = screen.getByTestId("activity-popover-dictate");
+    await waitFor(() => expect(micBtn).not.toBeDisabled());
+
+    // P2-3: Model loading while microphone is active keeps recording active & Done enabled
+    fireEvent.click(micBtn);
+    await waitFor(() => expect(voiceTransportMock.connections).toHaveLength(1));
+    const conn1 = voiceTransportMock.connections[0]!;
+    await screen.findByTestId("activity-popover-dictation-bar");
+
+    await act(async () => {
+      conn1.receive({ kind: "loading", loading: true });
+    });
+    expect(
+      screen.getByTestId("activity-popover-dictation-bar"),
+    ).toHaveAttribute("data-dictation-status", "recording");
+    expect(
+      screen.getByTestId("activity-popover-dictation-stop"),
+    ).not.toBeDisabled();
+    expect(micBtn).not.toBeDisabled();
+
+    // P2-2 & P2-5 (Cancel): Clicking Cancel aborts cancelSignal immediately and
+    // returns focus directly to the composer textarea (never document.body)
+    const cancelBtn = screen.getByTestId("activity-popover-dictation-cancel");
+    cancelBtn.focus();
+    fireEvent.click(cancelBtn);
+    expect(conn1.cancelSignal?.aborted).toBe(true);
+    expect(screen.queryByTestId("activity-popover-dictation-bar")).toBeNull();
+    expect(document.activeElement).toBe(input);
+
+    // P2-4 & P2-5 (Done with drain timeout): unconfirmed partial text is
+    // inserted WITH a clear review notice, and focus returns to textarea
+    fireEvent.click(micBtn);
+    await waitFor(() => expect(voiceTransportMock.connections).toHaveLength(2));
+    const conn2 = voiceTransportMock.connections[1]!;
+    conn2.close.mockImplementationOnce(async () => {
+      await conn2.releaseMic();
+      throw new Error("Voice shutdown unconfirmed after 15s");
+    });
+    await screen.findByTestId("activity-popover-dictation-bar");
+    await act(async () => {
+      conn2.receive({
+        endOffsetMs: 900,
+        id: "unconfirmed-partial",
+        kind: "partial",
+        text: "unconfirmed trailing words",
+      });
+    });
+
+    const doneBtn = screen.getByTestId("activity-popover-dictation-stop");
+    doneBtn.focus();
+    fireEvent.click(doneBtn);
+    // Done must NOT abort cancelSignal during normal drain
+    expect(conn2.cancelSignal?.aborted).toBe(false);
+
+    const notice = await screen.findByTestId(
+      "activity-popover-dictation-notice",
+    );
+    expect(notice).toHaveTextContent(/timed out/i);
+    expect(input).toHaveValue("unconfirmed trailing words");
+    expect(document.activeElement).toBe(input);
+
+    // P2-6: Long unbroken Expert Mode error wraps cleanly without horizontal overflow
+    const longTokenError = `ERR_UNBROKEN_${"X".repeat(140)}`;
+    voiceTransportMock.openVoiceMode.mockRejectedValueOnce(
+      new Error(longTokenError),
+    );
+    fireEvent.click(micBtn);
+    const errBanner = await screen.findByTestId(
+      "activity-popover-dictation-error",
+    );
+    expect(errBanner).toHaveTextContent(longTokenError);
+    expect(errBanner.className).toContain("min-w-0");
+    expect(errBanner.className).toContain("overflow-hidden");
+    const errTextSpan = errBanner.querySelector("span");
+    expect(errTextSpan?.className).toContain("break-words");
+    expect(errTextSpan?.className).toContain("[overflow-wrap:anywhere]");
   });
 });

@@ -5,6 +5,8 @@ import {
   StopIcon,
 } from "@hugeicons/core-free-icons";
 
+import type { RefObject } from "react";
+
 import { Icon } from "@/components/ui/icon";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -16,15 +18,17 @@ const LEVEL_WEIGHTS = [0.65, 1, 0.78] as const;
 
 export interface PopoverDictationStatusStripProps {
   readonly dictation: PopoverDictationState;
+  readonly onReturnFocus?: () => void;
 }
 
 /**
  * Compact inline status strip rendered above the popover input while voice
- * dictation is connecting, recording, or transcribing, plus a clean inline
- * error bar when dictation cannot start or complete.
+ * dictation is connecting, recording, or transcribing, plus clean inline
+ * notice/error banners that wrap safely on narrow mobile viewports.
  */
 export function PopoverDictationStatusStrip({
   dictation,
+  onReturnFocus,
 }: PopoverDictationStatusStripProps) {
   const { t } = useTranslation();
 
@@ -39,10 +43,18 @@ export function PopoverDictationStatusStrip({
     const amplitude = isRecording
       ? Math.sqrt(Math.min(1, Math.max(0, dictation.level)))
       : 0;
+    const previewText =
+      dictation.liveText.trim() ||
+      (isRecording && dictation.speechLoading
+        ? t(pm.dictationSpeechModelLoading)
+        : "");
 
     return (
       <div
-        className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-app-surface-soft px-2.5 py-1.5 text-xs"
+        className="mb-2 flex min-w-0 items-center justify-between gap-2 overflow-hidden rounded-lg border border-border/80 bg-app-surface-soft px-2.5 py-1.5 text-xs"
+        data-dictation-speech-loading={
+          dictation.speechLoading ? "true" : undefined
+        }
         data-dictation-status={dictation.status}
         data-testid="activity-popover-dictation-bar"
         role="status"
@@ -82,12 +94,12 @@ export function PopoverDictationStatusStrip({
             {statusLabel}
           </span>
 
-          {dictation.liveText.trim() ? (
+          {previewText ? (
             <span
               className="min-w-0 flex-1 truncate text-muted-foreground"
               data-testid="activity-popover-dictation-live-text"
             >
-              {dictation.liveText.trim()}
+              {previewText}
             </span>
           ) : null}
         </div>
@@ -97,7 +109,10 @@ export function PopoverDictationStatusStrip({
             aria-label={t(pm.dictationCancel)}
             className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             data-testid="activity-popover-dictation-cancel"
-            onClick={dictation.cancel}
+            onClick={() => {
+              dictation.cancel();
+              onReturnFocus?.();
+            }}
             title={t(pm.dictationCancel)}
             type="button"
           >
@@ -110,7 +125,12 @@ export function PopoverDictationStatusStrip({
             className="inline-flex h-6 items-center gap-1 rounded-md bg-foreground px-2 text-[11px] font-medium text-background transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-45"
             data-testid="activity-popover-dictation-stop"
             disabled={isTranscribing || dictation.status === "connecting"}
-            onClick={() => void dictation.stop()}
+            onClick={() => {
+              onReturnFocus?.();
+              void dictation.stop().finally(() => {
+                onReturnFocus?.();
+              });
+            }}
             title={t(pm.dictationStop)}
             type="button"
           >
@@ -125,17 +145,45 @@ export function PopoverDictationStatusStrip({
   if (dictation.errorMessage) {
     return (
       <div
-        className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-1.5 text-xs text-(--app-status-danger-text)"
+        className="mb-2 flex min-w-0 items-start justify-between gap-2 overflow-hidden rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-1.5 text-xs text-(--app-status-danger-text)"
         data-testid="activity-popover-dictation-error"
         role="alert"
       >
-        <span className="min-w-0 flex-1 leading-4">
+        <span className="min-w-0 flex-1 break-words leading-4 [overflow-wrap:anywhere]">
           {dictation.errorMessage}
         </span>
         <button
           aria-label={t(pm.dictationClearNotice)}
           className="inline-flex size-5 shrink-0 items-center justify-center rounded hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          onClick={dictation.clearError}
+          onClick={() => {
+            dictation.clearError();
+            onReturnFocus?.();
+          }}
+          type="button"
+        >
+          <Icon icon={Cancel01Icon} size={11} />
+        </button>
+      </div>
+    );
+  }
+
+  if (dictation.noticeMessage) {
+    return (
+      <div
+        className="mb-2 flex min-w-0 items-start justify-between gap-2 overflow-hidden rounded-lg border border-app-warning/40 bg-(--app-status-warning-surface) px-2.5 py-1.5 text-xs text-(--app-status-warning-text)"
+        data-testid="activity-popover-dictation-notice"
+        role="status"
+      >
+        <span className="min-w-0 flex-1 break-words leading-4 [overflow-wrap:anywhere]">
+          {dictation.noticeMessage}
+        </span>
+        <button
+          aria-label={t(pm.dictationClearNotice)}
+          className="inline-flex size-5 shrink-0 items-center justify-center rounded hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          onClick={() => {
+            dictation.clearNotice();
+            onReturnFocus?.();
+          }}
           type="button"
         >
           <Icon icon={Cancel01Icon} size={11} />
@@ -148,8 +196,10 @@ export function PopoverDictationStatusStrip({
 }
 
 export interface PopoverDictationMicButtonProps {
+  readonly buttonRef?: RefObject<HTMLButtonElement | null>;
   readonly dictation: PopoverDictationState;
   readonly disabled: boolean;
+  readonly onReturnFocus?: () => void;
 }
 
 /**
@@ -157,8 +207,10 @@ export interface PopoverDictationMicButtonProps {
  * the Send button inside `ActivityPopoverComposer`.
  */
 export function PopoverDictationMicButton({
+  buttonRef,
   dictation,
   disabled,
+  onReturnFocus,
 }: PopoverDictationMicButtonProps) {
   const { t } = useTranslation();
   const isRecording = dictation.status === "recording";
@@ -195,11 +247,15 @@ export function PopoverDictationMicButton({
       disabled={isDisabled}
       onClick={() => {
         if (isRecording) {
-          void dictation.stop();
+          onReturnFocus?.();
+          void dictation.stop().finally(() => {
+            onReturnFocus?.();
+          });
         } else if (!dictation.active) {
           dictation.start();
         }
       }}
+      ref={buttonRef}
       title={title}
       type="button"
     >

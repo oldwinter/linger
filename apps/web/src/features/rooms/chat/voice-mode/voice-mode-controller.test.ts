@@ -820,4 +820,55 @@ describe("Voice Mode microphone refusal", () => {
     releaseFirst();
     await tick();
   });
+
+  it("runs connection.close() even when a subscriber synchronously calls pause() on non-recoverable fail()", async () => {
+    let triggerFail!: (error: unknown) => void;
+    let resolveClose!: () => void;
+    const closeSpy = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveClose = resolve;
+        }),
+    );
+    const controller = new VoiceModeController({
+      open: async (_receive, fail) => {
+        triggerFail = fail;
+        return {
+          close: closeSpy,
+          commit: async () => undefined,
+        };
+      },
+      send: async () => undefined,
+    });
+
+    await controller.start();
+
+    let pausePromise: Promise<void> | undefined;
+    controller.subscribe((next) => {
+      if (next.error) {
+        // Re-entrant synchronous pause() inside subscriber MUST share the real
+        // close() promise started by fail() instead of preempting `closing`.
+        pausePromise = controller.pause();
+      }
+    });
+
+    triggerFail(new DOMException("Hardware audio lost", "NotReadableError"));
+
+    // connection.close() must have been invoked synchronously before publish
+    // so unsubscribe, DELETE /v0/voice-sessions, and mic lease release execute.
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(pausePromise).toBeDefined();
+
+    let pauseSettled = false;
+    void pausePromise!.then(() => {
+      pauseSettled = true;
+    });
+    await tick();
+    expect(pauseSettled).toBe(false);
+
+    resolveClose();
+    await pausePromise;
+    expect(pauseSettled).toBe(true);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
 });

@@ -38,16 +38,28 @@ export type PopoverDictationError =
   | { readonly kind: "permission_denied" }
   | { readonly kind: "runtime"; readonly detail?: string };
 
+export interface PopoverDictationNotice {
+  readonly kind: "partial_unconfirmed";
+}
+
 export interface UsePopoverDictationOptions {
   /**
-   * Stable key scoping one dictation lifecycle (e.g. `itemKey + mode`).
+   * Stable key scoping one dictation lifecycle (e.g. `itemKey + mode + room`).
    * Changing `contextKey` immediately aborts any active recording/transcription
    * and invalidates all late callbacks from prior runs.
    */
   readonly contextKey: string;
   readonly disabled: boolean;
+  /**
+   * Monotonic manual-edit generation reader. Any change in generation between
+   * `start()` and a transcript callback/drain immediately invalidates late
+   * speech so cleared or manually edited drafts never get stale tail words.
+   */
+  readonly getEditGeneration?: () => number;
   readonly isSimpleMode: boolean;
   readonly onAppendText: (spokenText: string) => void;
+  /** Invoked synchronously when a new dictation run is accepted by `start()`. */
+  readonly onRunStart?: () => void;
   readonly roomId?: string;
   readonly tenantId?: string;
 }
@@ -56,10 +68,15 @@ export interface PopoverDictationState {
   readonly active: boolean;
   readonly available: boolean;
   readonly cancel: () => void;
+  /** Cancels only when a run or non-idle dictation UI is active; no-op when idle. */
+  readonly cancelIfActive: () => void;
   readonly clearError: () => void;
+  readonly clearNotice: () => void;
   readonly errorMessage: string | null;
   readonly level: number;
   readonly liveText: string;
+  readonly noticeMessage: string | null;
+  readonly speechLoading: boolean;
   readonly start: () => void;
   readonly status: PopoverDictationStatus;
   readonly stop: () => Promise<void>;
@@ -72,6 +89,8 @@ interface InternalViewState {
   readonly error: PopoverDictationError | null;
   readonly level: number;
   readonly liveText: string;
+  readonly notice: PopoverDictationNotice | null;
+  readonly speechLoading: boolean;
   readonly status: PopoverDictationStatus;
 }
 
@@ -79,6 +98,8 @@ const IDLE_VIEW_BASE = {
   error: null,
   level: 0,
   liveText: "",
+  notice: null,
+  speechLoading: false,
   status: "idle" as const,
 };
 
@@ -147,8 +168,10 @@ class PopoverDictationOfflineError extends Error {
 export function usePopoverDictation({
   contextKey,
   disabled,
+  getEditGeneration,
   isSimpleMode,
   onAppendText,
+  onRunStart,
   roomId,
   tenantId,
 }: UsePopoverDictationOptions): PopoverDictationState {
@@ -168,6 +191,7 @@ export function usePopoverDictation({
 
   const mountedRef = useRef(true);
   const activeRunRef = useRef<symbol | null>(null);
+  const activeEditGenerationRef = useRef<number | null>(null);
   const stoppingRunRef = useRef<symbol | null>(null);
   const controllerRef = useRef<VoiceModeController | undefined>(undefined);
   const abortControllerRef = useRef<AbortController | undefined>(undefined);
@@ -212,7 +236,9 @@ export function usePopoverDictation({
   const active = status !== "idle";
   const liveText = inCurrentContext ? viewState.liveText : "";
   const level = inCurrentContext ? viewState.level : 0;
+  const speechLoading = inCurrentContext && viewState.speechLoading;
   const error = viewState.contextKey === contextKey ? viewState.error : null;
+  const notice = viewState.contextKey === contextKey ? viewState.notice : null;
 
   const micBusyByOther = Boolean(
     externalVoiceConflict || (hardware?.composerMicrophoneActive && !active),
@@ -221,9 +247,11 @@ export function usePopoverDictation({
   const latestRef = useRef({
     contextKey,
     disabled,
+    getEditGeneration,
     hardware,
     micBusyByOther,
     onAppendText,
+    onRunStart,
     online,
     roomId,
     runtime,
@@ -234,9 +262,11 @@ export function usePopoverDictation({
     latestRef.current = {
       contextKey,
       disabled,
+      getEditGeneration,
       hardware,
       micBusyByOther,
       onAppendText,
+      onRunStart,
       online,
       roomId,
       runtime,
@@ -265,6 +295,7 @@ export function usePopoverDictation({
 
   const abortActiveRun = useCallback(() => {
     activeRunRef.current = null;
+    activeEditGenerationRef.current = null;
     stoppingRunRef.current = null;
     detachActiveTransport();
   }, [detachActiveTransport]);
@@ -305,10 +336,8 @@ export function usePopoverDictation({
         abortActiveRun();
         setViewState({
           contextKey: latestRef.current.contextKey,
+          ...IDLE_VIEW_BASE,
           error: { kind: "offline" },
-          level: 0,
-          liveText: "",
-          status: "idle",
         });
       }
     };
@@ -350,6 +379,15 @@ export function usePopoverDictation({
     );
   }, []);
 
+  const clearNotice = useCallback(() => {
+    setViewState((current) =>
+      current.contextKey === latestRef.current.contextKey &&
+      current.notice !== null
+        ? { ...current, notice: null }
+        : current,
+    );
+  }, []);
+
   const cancel = useCallback(() => {
     abortActiveRun();
     if (!mountedRef.current) return;
@@ -359,30 +397,46 @@ export function usePopoverDictation({
     });
   }, [abortActiveRun]);
 
+  const cancelIfActive = useCallback(() => {
+    if (activeRunRef.current === null) return;
+    cancel();
+  }, [cancel]);
+
   const stop = useCallback(async () => {
     const runId = activeRunRef.current;
     const controller = controllerRef.current;
     if (!runId || stoppingRunRef.current === runId) return;
-    if (!controller) {
-      // Still loading/connecting before a controller existed: cancel immediately.
+    if (
+      !controller ||
+      (controller.getState().status === "connecting" &&
+        !controller.getState().microphoneActive)
+    ) {
+      // Still loading/connecting before capture started: cancel immediately.
       cancel();
       return;
     }
 
     stoppingRunRef.current = runId;
     const expectedContextKey = latestRef.current.contextKey;
+    const expectedEditGeneration = activeEditGenerationRef.current;
     if (mountedRef.current) {
       setViewState((current) =>
         current.contextKey === expectedContextKey
-          ? { ...current, level: 0, status: "transcribing" }
+          ? {
+              ...current,
+              level: 0,
+              speechLoading: false,
+              status: "transcribing",
+            }
           : current,
       );
     }
 
-    // Cut the physical microphone track immediately while draining final words.
-    abortControllerRef.current?.abort();
-    abortControllerRef.current = undefined;
-
+    // Do NOT abort `abortControllerRef` here: `controller.pause()` cuts the
+    // physical mic immediately via `detachInput()` and performs a bounded drain
+    // of trailing finals. Keeping `abortControllerRef` intact allows clicking
+    // Cancel (or switching items / editing / Esc) mid-transcribing to abort
+    // that 15s drain poll instantaneously via `cancelSignal`.
     let leftover: string;
     let pauseError: string | undefined;
     try {
@@ -400,6 +454,7 @@ export function usePopoverDictation({
         controllerRef.current = undefined;
       }
       if (activeRunRef.current === runId) {
+        abortControllerRef.current = undefined;
         pagehideCleanupRef.current?.();
         pagehideCleanupRef.current = undefined;
         unsubscribeRef.current?.();
@@ -407,19 +462,28 @@ export function usePopoverDictation({
       }
     }
 
-    // Strictly verify this exact run is STILL active, mounted, and scoped to
-    // the exact same item/mode before applying trailing transcribed words.
+    const editGenerationUnchanged =
+      expectedEditGeneration === null ||
+      (latestRef.current.getEditGeneration?.() ?? expectedEditGeneration) ===
+        expectedEditGeneration;
+
+    // Strictly verify this exact run is STILL active, mounted, scoped to the
+    // exact same item/mode/room, and no manual draft edit occurred before
+    // applying trailing transcribed words.
     if (
       !mountedRef.current ||
       activeRunRef.current !== runId ||
       latestRef.current.contextKey !== expectedContextKey ||
-      latestRef.current.disabled
+      latestRef.current.disabled ||
+      !editGenerationUnchanged
     ) {
       return;
     }
 
     activeRunRef.current = null;
+    activeEditGenerationRef.current = null;
     stoppingRunRef.current = null;
+    const insertedUnconfirmedAfterError = Boolean(pauseError && leftover);
     setViewState({
       contextKey: expectedContextKey,
       error:
@@ -428,6 +492,10 @@ export function usePopoverDictation({
           : null,
       level: 0,
       liveText: "",
+      notice: insertedUnconfirmedAfterError
+        ? { kind: "partial_unconfirmed" }
+        : null,
+      speechLoading: false,
       status: "idle",
     });
     if (leftover) {
@@ -450,20 +518,16 @@ export function usePopoverDictation({
     if (!current.online) {
       setViewState({
         contextKey: current.contextKey,
+        ...IDLE_VIEW_BASE,
         error: { kind: "offline" },
-        level: 0,
-        liveText: "",
-        status: "idle",
       });
       return;
     }
     if (current.micBusyByOther || current.voiceModeBusy) {
       setViewState({
         contextKey: current.contextKey,
+        ...IDLE_VIEW_BASE,
         error: { kind: "busy" },
-        level: 0,
-        liveText: "",
-        status: "idle",
       });
       return;
     }
@@ -472,20 +536,25 @@ export function usePopoverDictation({
     }
 
     pauseBotFmForExclusiveAudio();
+    current.onRunStart?.();
 
     const runId = Symbol(current.contextKey);
     const expectedContextKey = current.contextKey;
+    const expectedEditGeneration = current.getEditGeneration?.() ?? null;
     const capturedRoomId = current.roomId;
     const capturedTenantId = current.tenantId;
     const capturedRuntime = current.runtime;
 
     activeRunRef.current = runId;
+    activeEditGenerationRef.current = expectedEditGeneration;
     stoppingRunRef.current = null;
     setViewState({
       contextKey: expectedContextKey,
       error: null,
       level: 0,
       liveText: "",
+      notice: null,
+      speechLoading: false,
       status: "connecting",
     });
 
@@ -493,7 +562,10 @@ export function usePopoverDictation({
       mountedRef.current &&
       activeRunRef.current === runId &&
       latestRef.current.contextKey === expectedContextKey &&
-      !latestRef.current.disabled;
+      !latestRef.current.disabled &&
+      (expectedEditGeneration === null ||
+        (latestRef.current.getEditGeneration?.() ?? expectedEditGeneration) ===
+          expectedEditGeneration);
 
     void (async () => {
       try {
@@ -548,6 +620,7 @@ export function usePopoverDictation({
               },
               adoptDevice: (deviceId) =>
                 void latestRef.current.hardware?.adoptMicrophone?.(deviceId),
+              cancelSignal: abort.signal,
               client: capturedRuntime.client,
               deviceId: latestRef.current.hardware?.boundDevice?.deviceId,
               events: capturedRuntime.voiceEvents,
@@ -612,15 +685,16 @@ export function usePopoverDictation({
             abortActiveRun();
             setViewState({
               contextKey: expectedContextKey,
+              ...IDLE_VIEW_BASE,
               error: classifyDictationError(lastRawError, next.error),
-              level: 0,
-              liveText: "",
-              status: "idle",
             });
             return;
           }
+          // Keep `recording` active even while the speech model is warming up
+          // (`next.speechLoading`) so Done/Stop stays enabled; reserve
+          // `transcribing` strictly for an explicit `stop()` drain.
           const nextStatus: PopoverDictationStatus =
-            stoppingRunRef.current === runId || next.speechLoading
+            stoppingRunRef.current === runId
               ? "transcribing"
               : next.status === "listening" || next.microphoneActive
                 ? "recording"
@@ -632,6 +706,9 @@ export function usePopoverDictation({
             error: null,
             level: nextStatus === "recording" ? prev.level : 0,
             liveText: next.text,
+            notice: null,
+            speechLoading:
+              nextStatus === "recording" && Boolean(next.speechLoading),
             status: nextStatus,
           }));
         });
@@ -642,10 +719,8 @@ export function usePopoverDictation({
         abortActiveRun();
         setViewState({
           contextKey: expectedContextKey,
+          ...IDLE_VIEW_BASE,
           error: classifyDictationError(cause),
-          level: 0,
-          liveText: "",
-          status: "idle",
         });
       }
     })();
@@ -668,14 +743,23 @@ export function usePopoverDictation({
     return error.detail;
   })();
 
+  const noticeMessage =
+    notice?.kind === "partial_unconfirmed"
+      ? t(pm.dictationPartialTimeoutNotice)
+      : null;
+
   return {
     active,
     available,
     cancel,
+    cancelIfActive,
     clearError,
+    clearNotice,
     errorMessage,
     level,
     liveText,
+    noticeMessage,
+    speechLoading,
     start,
     status,
     stop,

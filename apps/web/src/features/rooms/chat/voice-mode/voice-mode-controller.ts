@@ -282,12 +282,13 @@ export class VoiceModeController {
     this.recoveryAttempts = 0;
     if (this.recoveryTimer !== undefined) clearTimeout(this.recoveryTimer);
     if (this.closing) return this.closing;
+    const connection = this.connection;
+    this.connection = undefined;
     this.microphone = undefined;
-    this.publish({ status: "closing", microphoneActive: false });
     const operation = (async () => {
       try {
         // The transport cuts the physical track before its bounded final drain.
-        await this.connection?.close();
+        await connection?.close();
         await this.opening;
         this.publish({
           status: this.state.error ? "error" : "paused",
@@ -300,14 +301,13 @@ export class VoiceModeController {
           errorCode: voiceModeErrorCode(error),
           flushing: false,
         });
-      } finally {
-        this.connection = undefined;
       }
     })();
     this.closing = operation;
     void operation.finally(() => {
       if (this.closing === operation) this.closing = undefined;
     });
+    this.publish({ status: "closing", microphoneActive: false });
     return operation;
   }
 
@@ -488,12 +488,10 @@ export class VoiceModeController {
       return;
     }
     this.automatic = false;
-    this.publish({
-      status: "error",
-      microphoneActive: false,
-      error: describe(error),
-      errorCode: voiceModeErrorCode(error),
-    });
+    // Start and hold the real connection close/cleanup promise BEFORE notifying
+    // subscribers so synchronous re-entrant pause() calls share this cleanup
+    // instead of preempting `this.closing` with a no-op and leaking the session
+    // or microphone lease.
     if (connection && !this.closing) {
       const operation = connection.close().catch(() => undefined);
       this.closing = operation;
@@ -501,6 +499,12 @@ export class VoiceModeController {
         if (this.closing === operation) this.closing = undefined;
       });
     }
+    this.publish({
+      status: "error",
+      microphoneActive: false,
+      error: describe(error),
+      errorCode: voiceModeErrorCode(error),
+    });
   }
 
   private publish(update: Partial<VoiceModeState>) {

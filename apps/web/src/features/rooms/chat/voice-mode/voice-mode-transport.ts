@@ -72,6 +72,12 @@ export async function openVoiceMode(input: {
   onConnection?: (connection: VoiceModeConnection | undefined) => void;
   /** Initial speaker mute state for non-Live reply audio playback. */
   soundOff?: boolean;
+  /**
+   * Optional cancellation signal that immediately aborts the bounded final
+   * drain loop inside `connection.close()` (while still disconnecting LiveKit,
+   * sending `DELETE /v0/voice-sessions/{id}`, and releasing the mic lease).
+   */
+  cancelSignal?: AbortSignal;
   signal: AbortSignal;
 }): Promise<VoiceModeConnection> {
   const requests = new VoiceRequestScope();
@@ -523,45 +529,55 @@ export async function openVoiceMode(input: {
           const drainTimer = setTimeout(() => {
             drain.abort(new Error(translate(m.shutdownUnconfirmed)));
           }, 15_000);
-          const drainSignal = AbortSignal.any([feedAbort.signal, drain.signal]);
+          const drainSignal = input.cancelSignal
+            ? AbortSignal.any([
+                input.cancelSignal,
+                feedAbort.signal,
+                drain.signal,
+              ])
+            : AbortSignal.any([feedAbort.signal, drain.signal]);
           try {
             await detachInput();
-            for (;;) {
-              const current = await requests.run(
-                (requestSignal) =>
-                  teamHubData(
-                    client.api.GET("/v0/voice-sessions/{voiceSessionId}", {
-                      params: { path: { voiceSessionId: sessionId } },
-                      signal: requestSignal,
-                    }),
-                  ),
-                drainSignal,
-              );
-              if (
-                current.id !== sessionId ||
-                current.purpose !== "chat_dictation" ||
-                current.credential_generation !== credential.generation
-              )
-                throw new Error(translate(m.identityChanged));
-              const started = current.input_started_offset_ms;
-              const ended = current.input_ended_offset_ms;
-              if (
-                started !== undefined &&
-                ended !== undefined &&
-                started >= (inputStartedOffsetMs ?? 0) &&
-                ended >= started
-              )
-                break;
-              if (current.last_failure_code || current.status === "closed")
-                throw new Error(translate(m.shutdownUnconfirmed));
-              await waitForVoiceDelay(200, drainSignal);
-              drainSignal.throwIfAborted();
+            if (!input.cancelSignal?.aborted) {
+              for (;;) {
+                const current = await requests.run(
+                  (requestSignal) =>
+                    teamHubData(
+                      client.api.GET("/v0/voice-sessions/{voiceSessionId}", {
+                        params: { path: { voiceSessionId: sessionId } },
+                        signal: requestSignal,
+                      }),
+                    ),
+                  drainSignal,
+                );
+                if (
+                  current.id !== sessionId ||
+                  current.purpose !== "chat_dictation" ||
+                  current.credential_generation !== credential.generation
+                )
+                  throw new Error(translate(m.identityChanged));
+                const started = current.input_started_offset_ms;
+                const ended = current.input_ended_offset_ms;
+                if (
+                  started !== undefined &&
+                  ended !== undefined &&
+                  started >= (inputStartedOffsetMs ?? 0) &&
+                  ended >= started
+                )
+                  break;
+                if (current.last_failure_code || current.status === "closed")
+                  throw new Error(translate(m.shutdownUnconfirmed));
+                await waitForVoiceDelay(200, drainSignal);
+                drainSignal.throwIfAborted();
+              }
+              // Persisted track_ended follows accepted transcript callbacks, so
+              // one read of the feed after it confirms the last words and turn.
+              await feed!.catchUp(drainSignal);
             }
-            // Persisted track_ended follows accepted transcript callbacks, so
-            // one read of the feed after it confirms the last words and turn.
-            await feed!.catchUp(drainSignal);
           } catch (error) {
-            failure = error;
+            if (!input.cancelSignal?.aborted) {
+              failure = error;
+            }
           } finally {
             clearTimeout(drainTimer);
             closed = true;
