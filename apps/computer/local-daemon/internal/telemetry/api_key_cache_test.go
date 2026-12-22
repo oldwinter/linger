@@ -669,4 +669,46 @@ func TestCollectorLlamaScrapeSupportsNestedPiSpecAPIKeyFileAndEmptyPathDrift(t *
 	if srcA.indexKey != "secret-for-A" || srcA.indexKeyPath != filepath.Clean(keyPathA) {
 		t.Fatalf("api_key_cache(endpointA) = %+v, want secret-for-A at %q", srcA, filepath.Clean(keyPathA))
 	}
+	// Round 8 P2-2: Nested endpointB aliases MUST NOT leak onto top-level endpointA.
+	if leakByModel := crossCache.lookupSources(crossDir, "Spark-B", "", "http://127.0.0.1:18501/v1"); leakByModel.indexKey != "" || leakByModel.indexKeyPath != "" {
+		t.Fatalf("api_key_cache leaked nested endpointB model alias Spark-B onto endpointA: %+v", leakByModel)
+	}
+	if leakByPi := crossCache.lookupSources(crossDir, "", "localmodels-lib-spark/Spark-B", "http://127.0.0.1:18501/v1"); leakByPi.indexKey != "" || leakByPi.indexKeyPath != "" {
+		t.Fatalf("api_key_cache leaked nested endpointB pi_model onto endpointA: %+v", leakByPi)
+	}
+}
+
+func TestLoopbackAPIKeyCachePreservesURLPathCase(t *testing.T) {
+	// Round 8 P2-3: Scheme and host are normalized case-insensitively while URL
+	// path case is preserved so /Alpha/v1 and /alpha/v1 are treated as distinct
+	// endpoints matching concurrency_probe.go.
+	if got := normalizeLoopbackKeyURL("HTTP://LOCALHOST:18501/Alpha/v1/"); got != "http://localhost:18501/Alpha" {
+		t.Fatalf("normalizeLoopbackKeyURL(Alpha) = %q, want http://localhost:18501/Alpha", got)
+	}
+	if got := normalizeLoopbackKeyURL("http://localhost:18501/alpha/v1"); got != "http://localhost:18501/alpha" {
+		t.Fatalf("normalizeLoopbackKeyURL(alpha) = %q, want http://localhost:18501/alpha", got)
+	}
+
+	stateDir := t.TempDir()
+	keyPathAlpha := filepath.Join(stateDir, "key-Alpha")
+	if err := os.WriteFile(keyPathAlpha, []byte("secret-Alpha\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	indexJSON := fmt.Sprintf(
+		`{"schema":"linger.local-models-runtime-index/v1","models":[{"id":"spark-case","base_url":"http://127.0.0.1:18501/Alpha/v1","api_key_file":%q,"pi_spec":{"model":"Spark-Lower","pi_model":"localmodels-lib-spark/Spark-Lower","base_url":"http://127.0.0.1:18501/alpha/v1"}}]}`,
+		keyPathAlpha,
+	)
+	if err := os.WriteFile(filepath.Join(stateDir, "runtime-index.json"), []byte(indexJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cache := newLoopbackAPIKeyCache()
+	upper := cache.lookupSources(stateDir, "spark-case", "", "HTTP://127.0.0.1:18501/Alpha/v1/")
+	if upper.indexKey != "secret-Alpha" || upper.indexKeyPath != filepath.Clean(keyPathAlpha) {
+		t.Fatalf("lookupSources(/Alpha/v1) = %+v, want secret-Alpha at %q", upper, filepath.Clean(keyPathAlpha))
+	}
+	lower := cache.lookupSources(stateDir, "spark-case", "localmodels-lib-spark/Spark-Lower", "http://127.0.0.1:18501/alpha/v1")
+	if lower.indexKey != "" || lower.indexKeyPath != "" {
+		t.Fatalf("lookupSources(/alpha/v1) erroneously inherited /Alpha/v1 key due to path case folding: %+v", lower)
+	}
 }

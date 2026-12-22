@@ -412,30 +412,49 @@ func lookupDeployRecord(toolStateDir, modelID, baseURL string) *deployRecord {
 	return nil
 }
 
-func readDeployRecordAPIKeyWithPath(rec *deployRecord) (keyPath, apiKey string) {
+// deployRecordAuthPair returns the canonical (primary, pinned) key file pair
+// owned by a real deployment record's deploy_dir.
+func deployRecordAuthPair(rec *deployRecord) (primaryPath, pinnedPath string, ok bool) {
 	if rec == nil || rec.Plan == nil || rec.Plan.Service == nil {
-		return "", ""
+		return "", "", false
 	}
 	deployDir := strings.TrimSpace(rec.Plan.Service.DeployDir)
 	if !isSafeAbsolutePath(deployDir) {
+		return "", "", false
+	}
+	return filepath.Clean(filepath.Join(deployDir, "api-key")),
+		filepath.Clean(filepath.Join(deployDir, ".pinned-api-key")),
+		true
+}
+
+// deployRecordMatchesAuthPath reports whether keyPath belongs to the
+// primary/pinned key pair owned by rec (a real deployment record matching
+// modelID and baseURL).
+func deployRecordMatchesAuthPath(rec *deployRecord, keyPath string) bool {
+	if strings.TrimSpace(keyPath) == "" {
+		return false
+	}
+	primaryPath, pinnedPath, ok := deployRecordAuthPair(rec)
+	if !ok {
+		return false
+	}
+	clean := filepath.Clean(keyPath)
+	return clean == primaryPath || clean == pinnedPath
+}
+
+func readDeployRecordAPIKeyWithPath(rec *deployRecord) (keyPath, apiKey string) {
+	primaryPath, pinnedPath, ok := deployRecordAuthPair(rec)
+	if !ok {
 		return "", ""
 	}
-	primaryPath := filepath.Clean(filepath.Join(deployDir, "api-key"))
 	if key := readTelemetryAPIKey(primaryPath); key != "" {
 		return primaryPath, key
 	}
-	pinnedPath := filepath.Clean(filepath.Join(deployDir, ".pinned-api-key"))
 	if key := readTelemetryAPIKey(pinnedPath); key != "" {
 		return pinnedPath, key
 	}
-	// Preserve the configured metadata key path even when the file is
-	// temporarily empty or missing so path-drift checks compare metadata paths
-	// rather than mistaking a stable empty file for a binding change.
-	if info, err := os.Lstat(pinnedPath); err == nil && info.Mode().IsRegular() {
-		if _, primaryErr := os.Lstat(primaryPath); primaryErr != nil {
-			return pinnedPath, ""
-		}
-	}
+	// Preserve the canonical primary path when both files are empty or missing
+	// so probeTarget stays deterministic across refreshes regardless of l.specs.
 	return primaryPath, ""
 }
 
@@ -473,51 +492,14 @@ func lookupEndpointBoundDeployAuth(toolStateDir, modelID, baseURL string) (reque
 	return requestModel, apiKey
 }
 
-// canonicalProbeAuthPath collapses a deploy directory's primary/pinned pair
-// (`api-key` and `.pinned-api-key`) to one canonical path (`deploy_dir/api-key`)
-// so probeTarget equality treats primary and pinned keys in the same deploy
-// directory identically across refreshes.
-func canonicalProbeAuthPath(keyPath string) string {
-	trimmed := strings.TrimSpace(keyPath)
-	if trimmed == "" {
-		return ""
-	}
-	clean := filepath.Clean(trimmed)
-	if filepath.Base(clean) == ".pinned-api-key" {
-		return filepath.Join(filepath.Dir(clean), "api-key")
-	}
-	return clean
-}
-
-// sameDeployAuthPair reports whether pathA and pathB either point to the exact
-// same cleaned path or are the primary/pinned key pair (`api-key` and
-// `.pinned-api-key`) inside the exact same deploy directory.
-func sameDeployAuthPair(pathA, pathB string) bool {
-	if strings.TrimSpace(pathA) == "" || strings.TrimSpace(pathB) == "" {
-		return false
-	}
-	return canonicalProbeAuthPath(pathA) == canonicalProbeAuthPath(pathB)
-}
-
-// probeAuthKeyState computes a lightweight secret-free version token for
-// keyPath (falling back to sibling `.pinned-api-key` when `api-key` is empty)
-// so writing a valid key in-place automatically invalidates stale probeUnknown
-// entries while stably empty/missing files keep a deterministic "empty" token.
-func probeAuthKeyState(keyPath string) string {
-	trimmed := strings.TrimSpace(keyPath)
-	if trimmed == "" {
-		return ""
-	}
-	clean := filepath.Clean(trimmed)
-	key := readTelemetryAPIKey(clean)
-	if key == "" && filepath.Base(clean) == "api-key" {
-		siblingPinned := filepath.Join(filepath.Dir(clean), ".pinned-api-key")
-		key = readTelemetryAPIKey(siblingPinned)
-	}
-	if key == "" {
+// hashProbeAPIKey computes a lightweight secret-free version token for the
+// exact resolved API key value so in-place writes to the actually selected key
+// file invalidate stale probeUnknown entries without reading sibling files.
+func hashProbeAPIKey(apiKey string) string {
+	if apiKey == "" {
 		return "empty"
 	}
-	sum := sha256.Sum256([]byte(key))
+	sum := sha256.Sum256([]byte(apiKey))
 	return "key:" + hex.EncodeToString(sum[:8])
 }
 
@@ -533,30 +515,22 @@ func lookupRuntimeIndexAuthWithModelAndPath(toolStateDir, modelID, baseURL strin
 	}
 	var fallbackModel, fallbackEmptyPath string
 	for _, record := range index.models {
-		matchesModel := record.ID == trimmedModel ||
-			(record.PiModel != "" && record.PiModel == trimmedModel) ||
-			(record.PiSpec != nil && (strings.TrimSpace(record.PiSpec.Model) == trimmedModel || NormalizeLocalPiModel(record.PiSpec.PiModel) == trimmedModel))
-		if !matchesModel {
+		// Atomic same-layer endpoint + key + model/alias lookup: never inherit
+		// a key path, request model name, or alias across different endpoints.
+		binding, matched := record.resolveAuthBindingForEndpoint(baseURL, trimmedModel)
+		if !matched || binding.apiKeyFile == "" {
 			continue
 		}
-		// Atomic same-layer endpoint+key lookup: never inherit a key path from
-		// a different endpoint layer.
-		cleanPath, matchedEndpoint := record.resolveAPIKeyFileForEndpoint(baseURL)
-		if !matchedEndpoint || cleanPath == "" {
-			continue
+		resolvedModel := binding.requestModel
+		if resolvedModel == "" {
+			resolvedModel = modelID
 		}
-		resolvedModel := modelID
-		if record.PiSpec != nil {
-			if m := strings.TrimSpace(record.PiSpec.Model); m != "" {
-				resolvedModel = m
-			}
-		}
-		if key := readTelemetryAPIKey(cleanPath); key != "" {
-			return resolvedModel, key, cleanPath
+		if key := readTelemetryAPIKey(binding.apiKeyFile); key != "" {
+			return resolvedModel, key, binding.apiKeyFile
 		}
 		if fallbackEmptyPath == "" {
 			fallbackModel = resolvedModel
-			fallbackEmptyPath = cleanPath
+			fallbackEmptyPath = binding.apiKeyFile
 		}
 	}
 	if fallbackEmptyPath != "" {
@@ -571,19 +545,43 @@ func lookupRuntimeIndexAuthWithPath(toolStateDir, modelID, baseURL string) (apiK
 }
 
 // verifyProbeDiskBinding checks whether expectedKeyPath still matches the
-// configured metadata key path (or its same-deploy primary/pinned pair) for
-// (modelID, baseURL) in runtime-index.json or library/models/*.json,
-// independent of whether the key file is currently readable or non-empty.
+// configured metadata key path for (modelID, baseURL), independent of whether
+// the key file is currently readable or non-empty:
+//   - Explicit runtime-index.json paths ALWAYS require strict path equality.
+//   - Primary/pinned (`api-key` <-> `.pinned-api-key`) equivalence is permitted
+//     ONLY when backed by a real deployment record matching (modelID, baseURL).
 func verifyProbeDiskBinding(toolStateDir, modelID, baseURL, expectedKeyPath string) bool {
-	if toolStateDir == "" || expectedKeyPath == "" {
+	if toolStateDir == "" || strings.TrimSpace(expectedKeyPath) == "" {
 		return true
 	}
 	cleanExpected := filepath.Clean(expectedKeyPath)
-	if _, idxPath := lookupRuntimeIndexAuthWithPath(toolStateDir, modelID, baseURL); idxPath != "" && sameDeployAuthPair(idxPath, cleanExpected) {
+	if _, idxPath := lookupRuntimeIndexAuthWithPath(toolStateDir, modelID, baseURL); idxPath != "" {
+		return filepath.Clean(idxPath) == cleanExpected
+	}
+	deployRec := lookupDeployRecord(toolStateDir, modelID, baseURL)
+	return deployRecordMatchesAuthPath(deployRec, cleanExpected)
+}
+
+// verifyProbeDeployBinding verifies a credential resolved from a deployment
+// record: the deploy record must still match (modelID, baseURL) and own
+// expectedKeyPath, and any explicit runtime-index entry for the same target
+// must either match expectedKeyPath strictly or point to that deploy record's
+// primary api-key (justifying fallback to its sibling .pinned-api-key).
+func verifyProbeDeployBinding(toolStateDir, modelID, baseURL, expectedKeyPath string) bool {
+	if toolStateDir == "" || strings.TrimSpace(expectedKeyPath) == "" {
 		return true
 	}
-	_, _, deployPath := lookupEndpointBoundDeployAuthWithPath(toolStateDir, modelID, baseURL)
-	return deployPath != "" && sameDeployAuthPair(deployPath, cleanExpected)
+	cleanExpected := filepath.Clean(expectedKeyPath)
+	deployRec := lookupDeployRecord(toolStateDir, modelID, baseURL)
+	primaryPath, pinnedPath, ok := deployRecordAuthPair(deployRec)
+	if !ok || (cleanExpected != primaryPath && cleanExpected != pinnedPath) {
+		return false
+	}
+	if _, idxPath := lookupRuntimeIndexAuthWithPath(toolStateDir, modelID, baseURL); idxPath != "" {
+		cleanIdx := filepath.Clean(idxPath)
+		return cleanIdx == cleanExpected || (cleanIdx == primaryPath && cleanExpected == pinnedPath)
+	}
+	return true
 }
 
 func normalizeEndpointURL(raw string) string {
@@ -640,12 +638,22 @@ func (p *concurrencyProber) readPolyStrataSlots(ctx context.Context, modelID, ba
 	// The managed endpoint is the OpenAI API base, which can already end in /v1.
 	root := strings.TrimSuffix(baseURL, "/v1")
 	apiKey, keyPath := lookupRuntimeIndexAuthWithPath(p.toolStateDir, modelID, baseURL)
+	fromDeploy := false
 	if apiKey == "" {
-		if _, deployKey, deployPath := lookupEndpointBoundDeployAuthWithPath(p.toolStateDir, modelID, baseURL); deployKey != "" {
-			apiKey = deployKey
-			keyPath = deployPath
-		} else if keyPath == "" {
-			keyPath = deployPath
+		if deployRec := lookupDeployRecord(p.toolStateDir, modelID, baseURL); deployRec != nil {
+			deployPath, deployKey := readDeployRecordAPIKeyWithPath(deployRec)
+			primaryPath, pinnedPath, hasPair := deployRecordAuthPair(deployRec)
+			indexAllowed := keyPath == "" ||
+				filepath.Clean(keyPath) == filepath.Clean(deployPath) ||
+				(hasPair && filepath.Clean(keyPath) == primaryPath && filepath.Clean(deployPath) == pinnedPath)
+			if deployKey != "" && indexAllowed {
+				apiKey = deployKey
+				keyPath = deployPath
+				fromDeploy = true
+			} else if keyPath == "" {
+				keyPath = deployPath
+				fromDeploy = deployPath != ""
+			}
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, fastPathHealthTimeout)
@@ -660,8 +668,16 @@ func (p *concurrencyProber) readPolyStrataSlots(ctx context.Context, modelID, ba
 	if ctx.Err() != nil || isConnectionRefused(err) || (errors.As(err, &opErr) && opErr.Op == "dial") {
 		return 0, statusInfo
 	}
-	if keyPath != "" && !verifyProbeDiskBinding(p.toolStateDir, modelID, baseURL, keyPath) {
-		return 0, statusInfo
+	if keyPath != "" {
+		var valid bool
+		if fromDeploy {
+			valid = verifyProbeDeployBinding(p.toolStateDir, modelID, baseURL, keyPath)
+		} else {
+			valid = verifyProbeDiskBinding(p.toolStateDir, modelID, baseURL, keyPath)
+		}
+		if !valid {
+			return 0, statusInfo
+		}
 	}
 	props, _ := p.readSlotsJSON(ctx, root+"/props", apiKey)
 	return extractLlamaPropsSlots(props, maxLocalModelConcurrency), statusInfo
@@ -782,7 +798,8 @@ type probeAuthBinding struct {
 	apiKey       string
 	keyPath      string
 	fromCallback bool
-	fromDisk     bool
+	fromIndex    bool
+	fromDeploy   bool
 }
 
 func (p *concurrencyProber) resolveAuthWithBinding(model wire.LocalModel, baseURL string) probeAuthBinding {
@@ -824,8 +841,10 @@ func (p *concurrencyProber) resolveAuthWithBinding(model wire.LocalModel, baseUR
 	// Check runtime-index.json (including atomic same-layer pi_spec.api_key_file)
 	// before legacy deploy records so first-load probes launched before l.specs is
 	// published — and empty PiSpec callbacks — resolve valid credentials cleanly.
+	// Explicit runtime-index paths ALWAYS require strict path equality against
+	// any callback path.
 	idxModel, idxKey, idxPath := lookupRuntimeIndexAuthWithModelAndPath(p.toolStateDir, model.ID, baseURL)
-	if idxKey != "" && (emptyCallback == nil || emptyCallback.keyPath == "" || sameDeployAuthPair(emptyCallback.keyPath, idxPath)) {
+	if idxKey != "" && (emptyCallback == nil || emptyCallback.keyPath == "" || filepath.Clean(emptyCallback.keyPath) == filepath.Clean(idxPath)) {
 		reqModel := idxModel
 		if emptyCallback != nil && emptyCallback.requestModel != "" {
 			reqModel = emptyCallback.requestModel
@@ -834,22 +853,60 @@ func (p *concurrencyProber) resolveAuthWithBinding(model wire.LocalModel, baseUR
 			requestModel: reqModel,
 			apiKey:       idxKey,
 			keyPath:      idxPath,
-			fromDisk:     idxPath != "",
+			fromIndex:    idxPath != "",
 		}
 	}
-	reqModel, key, keyPath := lookupEndpointBoundDeployAuthWithPath(p.toolStateDir, model.ID, baseURL)
-	if key != "" && (emptyCallback == nil || emptyCallback.keyPath == "" || sameDeployAuthPair(emptyCallback.keyPath, keyPath)) {
-		if emptyCallback != nil && emptyCallback.requestModel != "" {
-			reqModel = emptyCallback.requestModel
+	// Primary/pinned (`api-key` <-> `.pinned-api-key`) fallback is allowed ONLY
+	// when proven by a real deployment record matching BOTH model and endpoint,
+	// and never overrides an explicit non-primary runtime-index path.
+	deployRec := lookupDeployRecord(p.toolStateDir, model.ID, baseURL)
+	reqModel := model.ID
+	var deployKey, deployPath string
+	if deployRec != nil {
+		if deployRec.Plan != nil && deployRec.Plan.Endpoint != nil {
+			if m := strings.TrimSpace(deployRec.Plan.Endpoint.Model); m != "" {
+				reqModel = m
+			}
 		}
-		return probeAuthBinding{
-			requestModel: reqModel,
-			apiKey:       key,
-			keyPath:      keyPath,
-			fromDisk:     keyPath != "",
+		deployPath, deployKey = readDeployRecordAPIKeyWithPath(deployRec)
+	}
+	if deployKey != "" {
+		primaryPath, pinnedPath, hasPair := deployRecordAuthPair(deployRec)
+		callbackAllowed := emptyCallback == nil || emptyCallback.keyPath == "" || deployRecordMatchesAuthPath(deployRec, emptyCallback.keyPath)
+		indexAllowed := idxPath == "" ||
+			filepath.Clean(idxPath) == filepath.Clean(deployPath) ||
+			(hasPair && filepath.Clean(idxPath) == primaryPath && filepath.Clean(deployPath) == pinnedPath)
+		if callbackAllowed && indexAllowed {
+			if emptyCallback != nil && emptyCallback.requestModel != "" {
+				reqModel = emptyCallback.requestModel
+			}
+			return probeAuthBinding{
+				requestModel: reqModel,
+				apiKey:       deployKey,
+				keyPath:      deployPath,
+				fromDeploy:   deployPath != "",
+			}
 		}
 	}
 	if emptyCallback != nil {
+		if emptyCallback.keyPath == "" {
+			if idxPath != "" {
+				return probeAuthBinding{
+					requestModel: emptyCallback.requestModel,
+					apiKey:       "",
+					keyPath:      idxPath,
+					fromIndex:    true,
+				}
+			}
+			if deployPath != "" {
+				return probeAuthBinding{
+					requestModel: emptyCallback.requestModel,
+					apiKey:       "",
+					keyPath:      deployPath,
+					fromDeploy:   true,
+				}
+			}
+		}
 		return *emptyCallback
 	}
 	if idxPath != "" {
@@ -857,14 +914,14 @@ func (p *concurrencyProber) resolveAuthWithBinding(model wire.LocalModel, baseUR
 			requestModel: idxModel,
 			apiKey:       "",
 			keyPath:      idxPath,
-			fromDisk:     true,
+			fromIndex:    true,
 		}
 	}
 	return probeAuthBinding{
 		requestModel: reqModel,
 		apiKey:       "",
-		keyPath:      keyPath,
-		fromDisk:     keyPath != "",
+		keyPath:      deployPath,
+		fromDeploy:   deployPath != "",
 	}
 }
 
@@ -891,14 +948,22 @@ func (p *concurrencyProber) verifyAuthBinding(model wire.LocalModel, baseURL str
 			if strings.TrimSpace(reqModel) == "" {
 				reqModel = model.ID
 			}
-			if reqModel != binding.requestModel || (binding.keyPath != "" && !sameDeployAuthPair(keyPath, binding.keyPath)) || (binding.keyPath == "" && keyPath != "") {
+			cleanCurrent := ""
+			if strings.TrimSpace(keyPath) != "" {
+				cleanCurrent = filepath.Clean(keyPath)
+			}
+			cleanBound := ""
+			if strings.TrimSpace(binding.keyPath) != "" {
+				cleanBound = filepath.Clean(binding.keyPath)
+			}
+			if reqModel != binding.requestModel || cleanCurrent != cleanBound {
 				return false
 			}
-			if keyPath == "" && key != binding.apiKey {
+			if cleanCurrent == "" && key != binding.apiKey {
 				return false
 			}
-			if binding.keyPath != "" && p.toolStateDir != "" && hasDiskModelRegistry(p.toolStateDir) {
-				return verifyProbeDiskBinding(p.toolStateDir, model.ID, baseURL, binding.keyPath)
+			if cleanBound != "" && p.toolStateDir != "" && hasDiskModelRegistry(p.toolStateDir) {
+				return verifyProbeDiskBinding(p.toolStateDir, model.ID, baseURL, cleanBound)
 			}
 			return true
 		}
@@ -914,8 +979,11 @@ func (p *concurrencyProber) verifyAuthBinding(model wire.LocalModel, baseURL str
 		}
 		return true
 	}
-	if binding.fromDisk {
+	if binding.fromIndex {
 		return verifyProbeDiskBinding(p.toolStateDir, model.ID, baseURL, binding.keyPath)
+	}
+	if binding.fromDeploy {
+		return verifyProbeDeployBinding(p.toolStateDir, model.ID, baseURL, binding.keyPath)
 	}
 	return true
 }
@@ -1302,47 +1370,32 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 		lookup.slots, lookup.status = l.prober.readPolyStrataSlots(ctx, lookup.modelID, lookup.target.baseURL)
 	}
 
-	// Resolve disk auth key paths and key-state tokens outside l.mu so
-	// refresh 1 (before l.specs is populated) and refresh 2 (after l.specs is
-	// populated) produce identical target keys when unchanged, while in-place
-	// key writes automatically invalidate stale probeUnknown entries.
-	diskAuthPaths := make(map[string]string)
-	diskAuthStates := make(map[string]string)
+	// Resolve the exact selected auth path and key-content version token via
+	// resolveAuthWithBinding outside l.mu so probeTarget always tracks the
+	// actual selected key file and its content (never collapsing explicit
+	// runtime-index paths or hashing a sibling file).
+	type resolvedProbeAuth struct {
+		keyPath  string
+		keyState string
+	}
+	resolvedAuth := make(map[string]resolvedProbeAuth)
 	if l.prober != nil {
-		l.mu.Lock()
-		specsSnapshot := make(map[string]string, len(snapshot.Models))
 		for _, model := range snapshot.Models {
-			if model.State != "loaded" || model.Endpoint == nil {
+			if model.State != "loaded" || model.Endpoint == nil || model.Concurrency == nil || *model.Concurrency <= 1 || isOMLXOrMLXEngine(model.Engine) {
 				continue
 			}
 			baseURL, ok := parseLoopbackBaseURL(model.Endpoint.BaseURL)
 			if !ok {
 				continue
 			}
-			if specPath := l.lookupSpecAuthKeyPathLocked(model, baseURL); specPath != "" {
-				specsSnapshot[model.ID] = specPath
+			binding := l.prober.resolveAuthWithBinding(model, baseURL)
+			var cleanPath string
+			if strings.TrimSpace(binding.keyPath) != "" {
+				cleanPath = filepath.Clean(binding.keyPath)
 			}
-		}
-		l.mu.Unlock()
-		for _, model := range snapshot.Models {
-			if model.State != "loaded" || model.Endpoint == nil {
-				continue
-			}
-			baseURL, ok := parseLoopbackBaseURL(model.Endpoint.BaseURL)
-			if !ok {
-				continue
-			}
-			keyPath := specsSnapshot[model.ID]
-			if keyPath == "" && l.prober.toolStateDir != "" {
-				_, keyPath = lookupRuntimeIndexAuthWithPath(l.prober.toolStateDir, model.ID, baseURL)
-				if keyPath == "" {
-					_, _, keyPath = lookupEndpointBoundDeployAuthWithPath(l.prober.toolStateDir, model.ID, baseURL)
-				}
-			}
-			if keyPath != "" {
-				canonical := canonicalProbeAuthPath(keyPath)
-				diskAuthPaths[model.ID] = canonical
-				diskAuthStates[model.ID] = probeAuthKeyState(canonical)
+			resolvedAuth[model.ID] = resolvedProbeAuth{
+				keyPath:  cleanPath,
+				keyState: hashProbeAPIKey(binding.apiKey),
 			}
 		}
 	}
@@ -1450,19 +1503,12 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 			model.Concurrency = nil
 			continue
 		}
-		authKeyPath := canonicalProbeAuthPath(l.lookupSpecAuthKeyPathLocked(*model, baseURL))
-		if authKeyPath == "" {
-			authKeyPath = diskAuthPaths[model.ID]
-		}
-		authKeyState := diskAuthStates[model.ID]
-		if authKeyPath != "" && authKeyPath != diskAuthPaths[model.ID] {
-			authKeyState = probeAuthKeyState(authKeyPath)
-		}
+		auth := resolvedAuth[model.ID]
 		target := probeTarget{
 			baseURL:      baseURL,
 			fp:           fp,
-			authKeyPath:  authKeyPath,
-			authKeyState: authKeyState,
+			authKeyPath:  auth.keyPath,
+			authKeyState: auth.keyState,
 		}
 		loadedTargets[model.ID] = target
 		promptWords := l.prober.cfg.promptWords

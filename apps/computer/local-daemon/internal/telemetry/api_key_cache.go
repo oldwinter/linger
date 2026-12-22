@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"encoding/json"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -79,8 +80,19 @@ func newLoopbackAPIKeyCache() *loopbackAPIKeyCache {
 }
 
 func normalizeLoopbackKeyURL(raw string) string {
-	trimmed := strings.TrimRight(strings.ToLower(strings.TrimSpace(raw)), "/")
-	return strings.TrimSuffix(trimmed, "/v1")
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return strings.TrimSuffix(strings.TrimRight(trimmed, "/"), "/v1")
+	}
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	parsed.Host = strings.ToLower(parsed.Host)
+	parsed.Path = strings.TrimSuffix(strings.TrimRight(parsed.Path, "/"), "/v1")
+	parsed.RawPath = ""
+	return parsed.String()
 }
 
 // invalidate drops cached runtime-index, deploy descriptor, and api-key file
@@ -291,34 +303,35 @@ func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, piMode
 					specKey = filepath.Clean(nested)
 				}
 			}
-			piModelVal := strings.TrimSpace(m.PiModel)
-			if piModelVal == "" && m.PiSpec != nil {
-				piModelVal = strings.TrimSpace(m.PiSpec.PiModel)
-			}
-			endpointModelVal := strings.TrimSpace(m.Model)
-			if endpointModelVal == "" && m.PiSpec != nil {
-				endpointModelVal = strings.TrimSpace(m.PiSpec.Model)
+			topPiModel := strings.TrimSpace(m.PiModel)
+			topGatewayModel := strings.TrimSpace(m.GatewayModel)
+			topEndpointModel := strings.TrimSpace(m.Model)
+			var specPiModel, specEndpointModel string
+			if m.PiSpec != nil {
+				specPiModel = strings.TrimSpace(m.PiSpec.PiModel)
+				specEndpointModel = strings.TrimSpace(m.PiSpec.Model)
 			}
 			normTop := normalizeLoopbackKeyURL(topURL)
 			normSpec := normalizeLoopbackKeyURL(specURL)
-			appendEntry := func(normURL, keyFile string) {
+			appendEntry := func(normURL, keyFile, piModel, gatewayModel, endpointModel string) {
 				if normURL == "" || keyFile == "" {
 					return
 				}
 				entries = append(entries, cachedRuntimeIndexEntry{
 					id:            strings.TrimSpace(m.ID),
-					piModel:       piModelVal,
-					gatewayModel:  strings.TrimSpace(m.GatewayModel),
-					endpointModel: endpointModelVal,
+					piModel:       piModel,
+					gatewayModel:  gatewayModel,
+					endpointModel: endpointModel,
 					normalizedURL: normURL,
 					apiKeyFile:    keyFile,
 				})
 			}
 			// Atomic same-layer binding: when top-level and nested pi_spec declare
-			// different canonical endpoints, NEVER inherit a key across layers.
+			// different canonical endpoints, NEVER inherit key paths or model
+			// aliases across layers.
 			if normSpec != "" && normTop != "" && normSpec != normTop {
-				appendEntry(normSpec, specKey)
-				appendEntry(normTop, topKey)
+				appendEntry(normSpec, specKey, specPiModel, "", specEndpointModel)
+				appendEntry(normTop, topKey, topPiModel, topGatewayModel, topEndpointModel)
 				continue
 			}
 			effectiveNorm := normSpec
@@ -329,7 +342,15 @@ func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, piMode
 			if effectiveKey == "" {
 				effectiveKey = topKey
 			}
-			appendEntry(effectiveNorm, effectiveKey)
+			mergedPiModel := topPiModel
+			if mergedPiModel == "" {
+				mergedPiModel = specPiModel
+			}
+			mergedEndpointModel := topEndpointModel
+			if mergedEndpointModel == "" {
+				mergedEndpointModel = specEndpointModel
+			}
+			appendEntry(effectiveNorm, effectiveKey, mergedPiModel, topGatewayModel, mergedEndpointModel)
 		}
 		k.runtimeIndexSize = info.Size()
 		k.runtimeIndexMod = modNano

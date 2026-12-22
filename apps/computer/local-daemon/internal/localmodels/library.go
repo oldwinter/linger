@@ -4453,24 +4453,6 @@ func (l *Library) SupportsNativeJSONSchema(piModel string, streaming bool) bool 
 		(!streaming || (st.streamBuffered != nil && !*st.streamBuffered))
 }
 
-func (l *Library) lookupSpecAuthKeyPathLocked(model wire.LocalModel, baseURL string) string {
-	for _, spec := range l.specs {
-		if !sameEndpointRoot(spec.BaseURL, baseURL) {
-			continue
-		}
-		matchesPi := model.PiModel != "" && sameLocalPiModel(spec.PiModel, model.PiModel)
-		matchesID := model.ID != "" && (strings.TrimSpace(spec.Model) == strings.TrimSpace(model.ID) || strings.TrimSpace(spec.PiModel) == strings.TrimSpace(model.ID))
-		if !matchesPi && !matchesID {
-			continue
-		}
-		if trimmedPath := strings.TrimSpace(spec.APIKeyFile); trimmedPath != "" {
-			return filepath.Clean(trimmedPath)
-		}
-		return ""
-	}
-	return ""
-}
-
 func (l *Library) lookupProbeAuth(model wire.LocalModel, baseURL string) (requestModel, apiKey string, ok bool) {
 	reqModel, key, _, found := l.lookupProbeAuthWithBinding(model, baseURL)
 	return reqModel, key, found

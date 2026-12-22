@@ -1291,10 +1291,34 @@ func TestAtomicSameLayerEndpointKeyBindingNeverCrossesEndpoints(t *testing.T) {
 	if err := os.WriteFile(keyPathA, []byte("secret-endpoint-A\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	const (
-		endpointA = "http://127.0.0.1:18401/v1"
-		endpointB = "http://127.0.0.1:18402/v1"
-	)
+	var mu sync.Mutex
+	var seenModels []string
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer secret-endpoint-A" {
+			http.Error(w, "Invalid API Key", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/v1/models" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"data":[{"id":"spark-cross-layer"}]}`)
+			return
+		}
+		var req probeChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		seenModels = append(seenModels, req.Model)
+		mu.Unlock()
+		time.Sleep(15 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer srvA.Close()
+
+	endpointA := srvA.URL + "/v1"
+	const endpointB = "http://127.0.0.1:18402/v1"
 	writeRuntimeIndex(t, stateDir, map[string]any{
 		"schema": runtimeIndexSchemaV1,
 		"models": []any{
@@ -1345,8 +1369,45 @@ func TestAtomicSameLayerEndpointKeyBindingNeverCrossesEndpoints(t *testing.T) {
 	if _, keyB, pathB := lookupRuntimeIndexAuthWithModelAndPath(stateDir, "spark-cross-layer", endpointB); keyB != "" || pathB != "" {
 		t.Fatalf("lookupRuntimeIndexAuthWithModelAndPath(endpointB) = (%q, %q), want empty (no cross-endpoint inheritance)", keyB, pathB)
 	}
-	if _, keyA, pathA := lookupRuntimeIndexAuthWithModelAndPath(stateDir, "spark-cross-layer", endpointA); keyA != "secret-endpoint-A" || pathA != filepath.Clean(keyPathA) {
-		t.Fatalf("lookupRuntimeIndexAuthWithModelAndPath(endpointA) = (%q, %q), want (secret-endpoint-A, %q)", keyA, pathA, filepath.Clean(keyPathA))
+	// P2-2: Nested endpointB aliases ("Spark-B" / "localmodels-lib-spark/Spark-B")
+	// MUST NOT match endpointA, and endpointA MUST resolve its own request model
+	// ("spark-cross-layer") rather than endpointB's "Spark-B".
+	if _, keyCross, pathCross := lookupRuntimeIndexAuthWithModelAndPath(stateDir, "Spark-B", endpointA); keyCross != "" || pathCross != "" {
+		t.Fatalf("lookupRuntimeIndexAuthWithModelAndPath(Spark-B on endpointA) = (%q, %q), want empty", keyCross, pathCross)
+	}
+	if _, keyCrossPi, pathCrossPi := lookupRuntimeIndexAuthWithModelAndPath(stateDir, "localmodels-lib-spark/Spark-B", endpointA); keyCrossPi != "" || pathCrossPi != "" {
+		t.Fatalf("lookupRuntimeIndexAuthWithModelAndPath(pi_model Spark-B on endpointA) = (%q, %q), want empty", keyCrossPi, pathCrossPi)
+	}
+	reqModelA, keyA, pathA := lookupRuntimeIndexAuthWithModelAndPath(stateDir, "spark-cross-layer", endpointA)
+	if reqModelA != "spark-cross-layer" || keyA != "secret-endpoint-A" || pathA != filepath.Clean(keyPathA) {
+		t.Fatalf("lookupRuntimeIndexAuthWithModelAndPath(endpointA) = (%q, %q, %q), want (spark-cross-layer, secret-endpoint-A, %q)", reqModelA, keyA, pathA, filepath.Clean(keyPathA))
+	}
+
+	// Prove end-to-end HTTP probe against endpointA sends request body model="spark-cross-layer", never "Spark-B".
+	prober := newConcurrencyProber(t.TempDir(), stateDir)
+	prober.authLookupWithBinding = func(wire.LocalModel, string) (string, string, string, bool) {
+		return "", "", "", false
+	}
+	prober.cfg.readinessPollInterval = 1 * time.Millisecond
+	detected, measured, invalidated := prober.probeModelWithStatus(
+		context.Background(),
+		wire.LocalModel{ID: "spark-cross-layer", Engine: "llama.cpp", State: "loaded", Pool: "unified"},
+		endpointA,
+		2,
+		16,
+	)
+	if !measured || detected != 2 || invalidated {
+		t.Fatalf("probeModelWithStatus(endpointA) = (%d, %v, %v), want (2, true, false)", detected, measured, invalidated)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenModels) == 0 {
+		t.Fatal("expected chat completions probes against endpointA")
+	}
+	for _, m := range seenModels {
+		if m != "spark-cross-layer" {
+			t.Fatalf("probe POST body sent cross-endpoint model %q to endpointA, want spark-cross-layer", m)
+		}
 	}
 }
 
@@ -1498,5 +1559,265 @@ func TestConcurrencyProbeEmptyCallbackDoesNotShadowIndexAndInPlaceKeyWriteInvali
 	recovered := libB.Snapshot()
 	if len(recovered.Models) != 1 || recovered.Models[0].Concurrency == nil || *recovered.Models[0].Concurrency != 2 {
 		t.Fatalf("in-place key write failed to evict probeUnknown and re-probe to 2: %+v", recovered.Models)
+	}
+}
+
+func TestConcurrencyProbeRuntimeIndexStrictPathNoCrossModelSecretLeak(t *testing.T) {
+	t.Parallel()
+
+	// Round 8 P1-1: Without a deploy record, runtime-index assigns Model A to
+	// D/api-key and Model B to D/.pinned-api-key in the SAME directory D.
+	// A stale callback for Model B pointing to D/api-key (which now holds
+	// Model A's secret) MUST fail strict disk binding verification with zero
+	// requests sent to Model B's server, and Refresh must recover cleanly using
+	// Model B's D/.pinned-api-key.
+	fake := newFakeTool(t)
+	sharedDir := filepath.Join(fake.state, "shared-keys")
+	if err := os.MkdirAll(sharedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keyPathA := filepath.Join(sharedDir, "api-key")
+	keyPathB := filepath.Join(sharedDir, ".pinned-api-key")
+	if err := os.WriteFile(keyPathA, []byte("secret-model-A\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPathB, []byte("secret-model-B\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawModelASecretOnB atomic.Bool
+	var hitsOnB atomic.Int32
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitsOnB.Add(1)
+		auth := r.Header.Get("Authorization")
+		if auth == "Bearer secret-model-A" {
+			sawModelASecretOnB.Store(true)
+			http.Error(w, "Cross-model secret leak!", http.StatusUnauthorized)
+			return
+		}
+		if auth != "Bearer secret-model-B" {
+			http.Error(w, "Invalid API Key", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/v1/models" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"data":[{"id":"Model-B"}]}`)
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer srvB.Close()
+
+	writeRuntimeIndex(t, fake.state, map[string]any{
+		"schema": runtimeIndexSchemaV1,
+		"models": []any{
+			map[string]any{
+				"id":           "model-a",
+				"state":        "loaded",
+				"pool":         "unified",
+				"engine":       "llama.cpp",
+				"base_url":     "http://127.0.0.1:18601/v1",
+				"api_key_file": keyPathA,
+			},
+			map[string]any{
+				"id":           testModel,
+				"state":        "loaded",
+				"pool":         "unified",
+				"engine":       "llama.cpp",
+				"base_url":     srvB.URL + "/v1",
+				"api_key_file": keyPathB,
+				"pi_spec": map[string]any{
+					"provider":     "localmodels-lib-qwen3-4b-q4-k-m",
+					"model":        "Model-B",
+					"pi_model":     "localmodels-lib-qwen3-4b-q4-k-m/Model-B",
+					"base_url":     srvB.URL + "/v1",
+					"api_key_file": keyPathB,
+				},
+			},
+		},
+	})
+
+	// Explicit runtime-index path D/.pinned-api-key MUST reject D/api-key when no deploy record exists.
+	if verifyProbeDiskBinding(fake.state, testModel, srvB.URL+"/v1", keyPathA) {
+		t.Fatal("verifyProbeDiskBinding relaxed explicit runtime-index path D/.pinned-api-key to sibling D/api-key without a deploy record")
+	}
+	if !verifyProbeDiskBinding(fake.state, testModel, srvB.URL+"/v1", keyPathB) {
+		t.Fatal("verifyProbeDiskBinding rejected exact matching runtime-index path D/.pinned-api-key")
+	}
+
+	// Direct probe with stale l.specs pointing Model B to D/api-key MUST abort before sending ANY HTTP request.
+	staleLib := &Library{
+		stateDir: fake.state,
+		specs: []DirectPiModelSpec{{
+			Provider:   "localmodels-lib-qwen3-4b-q4-k-m",
+			Model:      "Model-B",
+			PiModel:    "localmodels-lib-qwen3-4b-q4-k-m/Model-B",
+			BaseURL:    srvB.URL + "/v1",
+			APIKeyFile: keyPathA,
+		}},
+	}
+	directProber := newConcurrencyProber(t.TempDir(), fake.state)
+	directProber.authLookup = staleLib.lookupProbeAuth
+	directProber.authLookupWithBinding = staleLib.lookupProbeAuthWithBinding
+	directProber.cfg.readinessPollInterval = 1 * time.Millisecond
+	detected, measured, bindingInvalidated := directProber.probeModelWithStatus(
+		context.Background(),
+		wire.LocalModel{ID: testModel, PiModel: "localmodels-lib-qwen3-4b-q4-k-m/Model-B", Engine: "llama.cpp", State: "loaded", Pool: "unified"},
+		srvB.URL+"/v1",
+		2,
+		16,
+	)
+	if measured || detected != 0 || !bindingInvalidated {
+		t.Fatalf("stale Model B callback using Model A's D/api-key = (%d, %v, %v), want (0, false, true)", detected, measured, bindingInvalidated)
+	}
+	if hitsOnB.Load() != 0 || sawModelASecretOnB.Load() {
+		t.Fatalf("stale callback leaked HTTP requests (%d) or Model A secret (%v) to Model B", hitsOnB.Load(), sawModelASecretOnB.Load())
+	}
+
+	// Full Library.Refresh starting with stale l.specs MUST recover cleanly via D/.pinned-api-key with zero Model A secret leaks.
+	row := loadedModelWithConcurrency(srvB.URL, "llama.cpp", 2)
+	row["pool"] = "unified"
+	row["pi_model"] = "localmodels-lib-qwen3-4b-q4-k-m/Model-B"
+	fake.write("status.json", status(row))
+	record := &recorder{}
+	lib := newProbeTestLibrary(t, fake, t.TempDir(), record)
+	lib.progressInterval = time.Hour
+	lib.prober.cfg.readinessPollInterval = 1 * time.Millisecond
+	lib.mu.Lock()
+	lib.specs = []DirectPiModelSpec{{
+		Provider:   "localmodels-lib-qwen3-4b-q4-k-m",
+		Model:      "Model-B",
+		PiModel:    "localmodels-lib-qwen3-4b-q4-k-m/Model-B",
+		BaseURL:    srvB.URL + "/v1",
+		APIKeyFile: keyPathA,
+	}}
+	lib.mu.Unlock()
+
+	_ = lib.Refresh(context.Background())
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := lib.Snapshot()
+		if len(snap.Models) == 1 && snap.Models[0].State == "loaded" && snap.Models[0].Concurrency != nil && *snap.Models[0].Concurrency == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if sawModelASecretOnB.Load() {
+		t.Fatal("Library.Refresh leaked Model A's secret from D/api-key to Model B")
+	}
+	finalSnap := lib.Snapshot()
+	if len(finalSnap.Models) != 1 || finalSnap.Models[0].Concurrency == nil || *finalSnap.Models[0].Concurrency != 2 {
+		t.Fatalf("Library.Refresh failed to recover Model B with D/.pinned-api-key: %+v", finalSnap.Models)
+	}
+}
+
+func TestConcurrencyProbeExplicitPinnedKeyRotationInvalidatesProbeUnknownEvenWhenPrimaryKeyNonEmpty(t *testing.T) {
+	t.Parallel()
+
+	// Round 8 P2-1: runtime-index explicitly selects D/.pinned-api-key while
+	// sibling D/api-key is ALSO present and non-empty. authKeyState MUST hash
+	// the actually selected D/.pinned-api-key (never D/api-key), so fixing
+	// D/.pinned-api-key in-place after an initial 401 evicts probeUnknown and
+	// re-probes cleanly to concurrency 2 without touching D/api-key.
+	fake := newFakeTool(t)
+	sharedDir := filepath.Join(fake.state, "dual-key-dir")
+	if err := os.MkdirAll(sharedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	primaryPath := filepath.Join(sharedDir, "api-key")
+	pinnedPath := filepath.Join(sharedDir, ".pinned-api-key")
+	if err := os.WriteFile(primaryPath, []byte("unrelated-non-empty-primary\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pinnedPath, []byte("wrong-pinned-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer valid-pinned-key" {
+			http.Error(w, "Invalid API Key", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/v1/models" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"data":[{"id":"Qwen3-4B"}]}`)
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer srv.Close()
+
+	writeRuntimeIndex(t, fake.state, map[string]any{
+		"schema": runtimeIndexSchemaV1,
+		"models": []any{
+			map[string]any{
+				"id":           testModel,
+				"state":        "loaded",
+				"pool":         "unified",
+				"engine":       "llama.cpp",
+				"base_url":     srv.URL + "/v1",
+				"api_key_file": pinnedPath,
+				"pi_spec": map[string]any{
+					"provider":     "localmodels-lib-qwen3-4b-q4-k-m",
+					"model":        "Qwen3-4B",
+					"pi_model":     "localmodels-lib-qwen3-4b-q4-k-m/Qwen3-4B",
+					"base_url":     srv.URL + "/v1",
+					"api_key_file": pinnedPath,
+				},
+			},
+		},
+	})
+
+	row := loadedModelWithConcurrency(srv.URL, "llama.cpp", 2)
+	row["pool"] = "unified"
+	fake.write("status.json", status(row))
+	record := &recorder{}
+	lib := newProbeTestLibrary(t, fake, t.TempDir(), record)
+	lib.progressInterval = time.Hour
+	lib.prober.cfg.readinessPollInterval = 1 * time.Millisecond
+	lib.prober.cfg.readinessTimeout = 50 * time.Millisecond
+
+	_ = lib.Refresh(context.Background())
+	deadline1 := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline1) {
+		snap := lib.Snapshot()
+		if len(snap.Models) == 1 && snap.Models[0].State == "loaded" && snap.Models[0].ConcurrencyProbing == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	lib.mu.Lock()
+	unknownTarget, inUnknown := lib.probeUnknown[testModel]
+	lib.mu.Unlock()
+	if !inUnknown {
+		t.Fatal("expected initial wrong .pinned-api-key to settle in probeUnknown")
+	}
+	if unknownTarget.authKeyPath != filepath.Clean(pinnedPath) {
+		t.Fatalf("probeUnknown.authKeyPath = %q, want raw selected path %q", unknownTarget.authKeyPath, filepath.Clean(pinnedPath))
+	}
+	if unknownTarget.authKeyState != hashProbeAPIKey("wrong-pinned-key") {
+		t.Fatalf("probeUnknown.authKeyState = %q, want hash of .pinned-api-key (%q), not primary api-key", unknownTarget.authKeyState, hashProbeAPIKey("wrong-pinned-key"))
+	}
+
+	// Rotate ONLY .pinned-api-key in-place while leaving primary api-key completely untouched.
+	if err := os.WriteFile(pinnedPath, []byte("valid-pinned-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = lib.Refresh(context.Background())
+	deadline2 := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline2) {
+		snap := lib.Snapshot()
+		if len(snap.Models) == 1 && snap.Models[0].State == "loaded" && snap.Models[0].Concurrency != nil && *snap.Models[0].Concurrency == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	recovered := lib.Snapshot()
+	if len(recovered.Models) != 1 || recovered.Models[0].Concurrency == nil || *recovered.Models[0].Concurrency != 2 {
+		t.Fatalf("in-place .pinned-api-key rotation failed to evict probeUnknown while primary api-key was non-empty: %+v", recovered.Models)
 	}
 }
