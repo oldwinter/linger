@@ -157,6 +157,10 @@ export class OptionalPackManager {
   #manifestLoadInflight: Promise<void> | undefined;
   #lastManifestFailureAt = 0;
   readonly #statuses = new Map<OptionalPackId, OptionalPackStatus>();
+  readonly #activeDownloadListeners = new Set<
+    (ids: readonly OptionalPackId[]) => void
+  >();
+  #lastActiveDownloadKey = "";
   readonly #activeControllers = new Map<OptionalPackId, AbortController>();
   readonly #inflight = new Map<OptionalPackId, Promise<OptionalPackStatus>>();
 
@@ -449,6 +453,35 @@ export class OptionalPackManager {
     return true;
   }
 
+  /**
+   * Pure in-memory read of optional packs currently downloading, verifying, or
+   * extracting. Performs zero disk I/O and zero network/manifest requests so
+   * background guards (such as PowerAwakeGuard) stay 100% air-gap safe.
+   */
+  activeDownloadPackIds(): readonly OptionalPackId[] {
+    const ids: OptionalPackId[] = [];
+    for (const [id, status] of this.#statuses) {
+      if (
+        status.state === "downloading" ||
+        status.state === "verifying" ||
+        status.state === "extracting"
+      ) {
+        ids.push(id);
+      }
+    }
+    ids.sort();
+    return ids;
+  }
+
+  onActiveDownloadsChange(
+    listener: (ids: readonly OptionalPackId[]) => void,
+  ): () => void {
+    this.#activeDownloadListeners.add(listener);
+    return () => {
+      this.#activeDownloadListeners.delete(listener);
+    };
+  }
+
   #publishStatus(
     status: OptionalPackStatus,
     onProgress?: (status: OptionalPackStatus) => void,
@@ -456,6 +489,18 @@ export class OptionalPackManager {
     this.#statuses.set(status.id, status);
     onProgress?.(status);
     this.#onStatusChange?.(status);
+    const activeIds = this.activeDownloadPackIds();
+    const nextKey = activeIds.join(",");
+    if (nextKey !== this.#lastActiveDownloadKey) {
+      this.#lastActiveDownloadKey = nextKey;
+      for (const listener of this.#activeDownloadListeners) {
+        try {
+          listener(activeIds);
+        } catch {
+          // Listener errors must never destabilize pack installation.
+        }
+      }
+    }
     return status;
   }
 

@@ -1353,14 +1353,15 @@ func run(args []string) (resultErr error) {
 		return snap.Draining, snap.ActiveOperations, snap.ActiveModelInvokes
 	}, controller.InterruptForUpdate)
 	wireDesktopAirgapHandlers(desktopBridgeServer, desktop, controller)
+	desktopStatusSrc := newDaemonDesktopStatusSource(localDaemon, unifiedGateway, localModels, localSpeech, localTts)
 	if desktopBridgeServer != nil {
-		if err := desktopBridgeServer.Start(ctx, localDaemon, controller.ShutdownWithReason); err != nil {
+		if err := desktopBridgeServer.Start(ctx, desktopStatusSrc, controller.ShutdownWithReason); err != nil {
 			return err
 		}
 		defer func() { resultErr = errors.Join(resultErr, desktopBridgeServer.Close()) }()
 	} else if desktop != nil {
 		go desktop.readWithShutdown(os.Stdin, controller.ShutdownWithReason)
-		go reportDesktopStatus(ctx, desktop.encode, localDaemon, desktopStatusInterval)
+		go reportDesktopStatus(ctx, desktop.encode, desktopStatusSrc, desktopStatusInterval)
 	}
 	inventory.start(ctx, localDaemon)
 	localModels.StartStartupRestore(ctx, localmodels.RestoreOptions{ModelSource: modelSource})

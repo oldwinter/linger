@@ -137,6 +137,11 @@ import {
   PowerGuardModule,
   type PowerApi,
 } from "./power-guard.js";
+import {
+  createPlatformBatteryReader,
+  PowerAwakeLingerxModule,
+  type PowerAwakeHostApi,
+} from "./power-awake-lingerx.js";
 import { QuickNoteModule } from "./quick-note.js";
 import { createQuitGuard } from "./quit-guard.js";
 import { ReleaseOrchestratorModule } from "./release-orchestrator.js";
@@ -753,7 +758,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     ...desktopPermissions,
   });
   daemonRef.current = daemon;
-  const power = new PowerGuardModule(electronPower());
+  const power = new PowerGuardModule(electronPower(), {
+    delegateActivityBlocking: true,
+  });
   const herdrCoreBridge = new HerdrCoreBridgeModule({
     daemonStateDirectory: path.join(daemonDirectory, "state"),
     stateDir: path.join(userData, "worktrees"),
@@ -1318,6 +1325,17 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       return kind === "downloading" || kind === "installing";
     },
   });
+  const powerAwake = new PowerAwakeLingerxModule({
+    host: electronPowerAwake(),
+    ...(localVaultsHost.unifiedGateway
+      ? { unifiedGateway: localVaultsHost.unifiedGateway }
+      : {}),
+    optionalPacks: optionalPacks.manager,
+    driverUpdater,
+  });
+  process.once("exit", () => {
+    powerAwake.forceRelease("process_exit");
+  });
   const modules: Module[] = [
     {
       name: "Config",
@@ -1341,6 +1359,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     deferredUpgrade,
     status,
     power,
+    powerAwake,
     windows,
     localServer,
     mobileCompanion,
@@ -1513,6 +1532,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       language,
     }),
     prepareQuit: () => {
+      // Only release PowerAwakeGuard once quit is confirmed (never before
+      // busy-quit confirmation, so cancelling quit preserves sleep blocking).
+      powerAwake.forceRelease("prepare_quit");
       const stopReason = lifecycle.beginQuit();
       host.abortStart();
       windows.prepareQuit();
@@ -1589,7 +1611,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     },
   });
   requestQuit = () => quitGuard.requestQuit();
-  app.on("before-quit", (event) => quitGuard.handleBeforeQuit(event));
+  app.on("before-quit", (event) => {
+    quitGuard.handleBeforeQuit(event);
+  });
 
   try {
     await host.start();
@@ -1728,6 +1752,34 @@ function electronPower(): PowerApi {
         powerMonitor.off("unlock-screen", unlock);
         powerMonitor.off("resume", resume);
       };
+    },
+  };
+}
+
+function electronPowerAwake(): PowerAwakeHostApi {
+  const readBatteryStatus = createPlatformBatteryReader({
+    platform: process.platform,
+    isOnBatteryPower: () => powerMonitor.isOnBatteryPower(),
+  });
+  return {
+    blocker: {
+      start: (mode) => powerSaveBlocker.start(mode),
+      stop: (id) => powerSaveBlocker.stop(id),
+      isStarted: (id) => powerSaveBlocker.isStarted(id),
+    },
+    battery: {
+      isOnBatteryPower: () => powerMonitor.isOnBatteryPower(),
+      readBatteryStatus,
+      onBatterySourceChange: (listener) => {
+        const onAc = (): void => listener(false);
+        const onBattery = (): void => listener(true);
+        powerMonitor.on("on-ac", onAc);
+        powerMonitor.on("on-battery", onBattery);
+        return () => {
+          powerMonitor.off("on-ac", onAc);
+          powerMonitor.off("on-battery", onBattery);
+        };
+      },
     },
   };
 }

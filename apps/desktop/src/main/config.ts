@@ -19,6 +19,12 @@ import {
   MIN_DEVELOPER_CDP_PORT,
 } from "../shared/developer-mode-api.js";
 import {
+  DEFAULT_POWER_AWAKE_MODE,
+  DEFAULT_POWER_AWAKE_PAUSE_ON_LOW_BATTERY,
+  POWER_AWAKE_MODES,
+  type PowerAwakeMode,
+} from "../shared/power-awake-api.js";
+import {
   DEFAULT_POINT_CHAT_ACCELERATOR,
   DEFAULT_POINT_CHAT_QUICK_ACTIONS,
   POINT_CHAT_AUTO_CLOSE_MODES,
@@ -54,6 +60,8 @@ export type ThemePreference = (typeof THEME_PREFERENCES)[number];
 export const APP_MODES = ["full", "gateway"] as const;
 export type AppMode = (typeof APP_MODES)[number];
 
+export { POWER_AWAKE_MODES, type PowerAwakeMode };
+
 export const GATEWAY_CONSOLE_THEMES = [
   "system",
   "light",
@@ -61,6 +69,39 @@ export const GATEWAY_CONSOLE_THEMES = [
   "black",
 ] as const;
 export type GatewayConsoleTheme = (typeof GATEWAY_CONSOLE_THEMES)[number];
+
+const powerAwakeConfigStrictField = z
+  .object({
+    mode: z.enum(POWER_AWAKE_MODES).default(DEFAULT_POWER_AWAKE_MODE),
+    pauseOnLowBattery: z
+      .boolean()
+      .default(DEFAULT_POWER_AWAKE_PAUSE_ON_LOW_BATTERY),
+  })
+  .default({
+    mode: DEFAULT_POWER_AWAKE_MODE,
+    pauseOnLowBattery: DEFAULT_POWER_AWAKE_PAUSE_ON_LOW_BATTERY,
+  });
+
+const powerAwakeConfigTolerantField = z
+  .object({
+    mode: z
+      .enum(POWER_AWAKE_MODES)
+      .default(DEFAULT_POWER_AWAKE_MODE)
+      .catch(DEFAULT_POWER_AWAKE_MODE),
+    pauseOnLowBattery: z
+      .boolean()
+      .default(DEFAULT_POWER_AWAKE_PAUSE_ON_LOW_BATTERY)
+      .catch(DEFAULT_POWER_AWAKE_PAUSE_ON_LOW_BATTERY),
+  })
+  .default({
+    mode: DEFAULT_POWER_AWAKE_MODE,
+    pauseOnLowBattery: DEFAULT_POWER_AWAKE_PAUSE_ON_LOW_BATTERY,
+  })
+  .catch({
+    mode: DEFAULT_POWER_AWAKE_MODE,
+    pauseOnLowBattery: DEFAULT_POWER_AWAKE_PAUSE_ON_LOW_BATTERY,
+  });
+export type PowerAwakeConfig = z.infer<typeof powerAwakeConfigStrictField>;
 
 const workspaceGrant = z.object({
   grantId: z.string().min(1),
@@ -713,6 +754,7 @@ export const strictDesktopConfig = z.object({
   companionAutoSync: desktopCompanionAutoSyncField,
   developerMode: developerModeConfigSchema.optional(),
   assistantWorkspaces: assistantWorkspacesConfig.optional(),
+  powerAwake: powerAwakeConfigStrictField,
 });
 
 // Non-secret desktop settings. The Gateway credential is kept apart
@@ -801,6 +843,9 @@ export const desktopConfig = z.object({
   developerMode: developerModeConfigSchema.optional().catch(undefined),
   // LingerX Assistant visible working folder root and per-assistant overrides.
   assistantWorkspaces: assistantWorkspacesConfig.optional().catch(undefined),
+  // Smart Power Awake Guard preferences (on-demand sleep prevention while
+  // assistants or local models are active, with low-battery auto-pause).
+  powerAwake: powerAwakeConfigTolerantField,
 });
 export type DesktopConfig = z.infer<typeof desktopConfig>;
 

@@ -50,6 +50,8 @@ import {
   registerDeveloperModeIpc,
   type DesktopDeveloperModeHost,
 } from "./desktop-ipc-developer-mode.js";
+import { registerPowerAwakeIpc } from "./desktop-ipc-power-awake.js";
+import type { PowerAwakeLingerxModule } from "./power-awake-lingerx.js";
 import { DEVELOPER_CDP_HOST } from "../shared/developer-mode-api.js";
 import { registerWrappedIpc } from "./desktop-ipc-wrapped.js";
 import { registerPointChatDesktopIpc } from "./point-chat/ipc.js";
@@ -608,6 +610,8 @@ export class DesktopIpcModule implements Module {
     const grants = ctx.get<WorkspaceGrantsModule>("WorkspaceGrants");
     const windows = ctx.get<WindowManagerModule>("WindowManager");
     const power = ctx.get<PowerGuardModule>("PowerGuard");
+    const powerAwake =
+      optionalModule<PowerAwakeLingerxModule>("PowerAwakeGuard");
     const localServer = optionalModule<LocalServerModule>("LocalServer");
     const updater = ctx.get<UpdaterModule>("Updater");
     const language = ctx.get<LanguageModule>("Language");
@@ -657,7 +661,8 @@ export class DesktopIpcModule implements Module {
         runtime: daemon.state(),
         ...(computerId ? { computerId } : {}),
         activeOperations: daemon.running(),
-        preventSleep: power.active(),
+        preventSleep:
+          power.active() || Boolean(powerAwake?.snapshot().blocking),
       };
     };
     const settings = (): DesktopSettings => {
@@ -1717,6 +1722,9 @@ export class DesktopIpcModule implements Module {
         push();
         pushSettings();
       }),
+      ctx.bus.on("power-awake.changed", () => {
+        push();
+      }),
       ctx.bus.on("computer.renamed", pushSettings),
       ctx.bus.on("computer.changed", push),
       ctx.bus.on("update.changed", pushUpdate),
@@ -1860,6 +1868,15 @@ export class DesktopIpcModule implements Module {
           openDevTools: () => windows.openDevTools(),
         },
       ),
+      registerPowerAwakeIpc({
+        ctx,
+        powerAwake,
+        handleMainFrame,
+        handleMainOrGateway,
+        sendToWindowAndGateway,
+        rejectForbiddenKeys,
+        getMainWebContents: () => windows.webContents(),
+      }),
     );
   }
 

@@ -174,6 +174,9 @@ const AnotherMeArrivedBanner = lazy(async () => ({
   default: (await import("./another-me-arrived-banner")).AnotherMeArrivedBanner,
 }));
 const LazyCrewHost = lazy(() => import("@/features/crew/crew-shell-host"));
+const LazyDesktopPowerAwakeSync = lazy(
+  () => import("@/features/local-computer/desktop-power-awake-sync"),
+);
 
 const EMPTY_ROOMS: TeamHubRoomListItem[] = [];
 
@@ -455,6 +458,11 @@ function RoomShellReady({
           tenantId={tenantId}
         >
           <TeamHubEventSync />
+          {isDesktopShell() ? (
+            <Suspense fallback={null}>
+              <LazyDesktopPowerAwakeSync tenantId={tenantId} />
+            </Suspense>
+          ) : null}
           {/* Voice Mode lives above the Room routes so it survives navigation. */}
           <VoiceModeSessionProvider key={`${identity.account.id}:${tenantId}`}>
             {gateBlocking ? (
@@ -834,6 +842,19 @@ function RoomShellContent({
       subscribeDesktopWindowNavigate((path) => {
         if (path === "/settings") {
           void navigate(`/t/${encodeURIComponent(tenantId)}/settings/general`);
+          return;
+        }
+        if (
+          path === "/settings#power-awake" ||
+          path === "/settings/general#power-awake"
+        ) {
+          requestPocketNoteClose();
+          closeGlobalSearch();
+          setAccountMenuOpen(false);
+          setMobileNavigationOpen(false);
+          void navigate(
+            `/t/${encodeURIComponent(tenantId)}/settings/general#power-awake`,
+          );
           return;
         }
         if (path === "/settings/about") {

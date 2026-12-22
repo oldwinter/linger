@@ -131,6 +131,11 @@ import {
   type DesktopDeveloperModeApi,
 } from "./developer-mode-api.js";
 export * from "./developer-mode-api.js";
+import {
+  POWER_AWAKE_IPC,
+  type DesktopPowerAwakeApi,
+} from "./power-awake-api.js";
+export * from "./power-awake-api.js";
 import { WORLD_RADIO_IPC, type WorldRadioDesktopApi } from "./world-radio.js";
 export type * from "./world-radio.js";
 
@@ -1099,6 +1104,7 @@ export interface LingerDesktopApi {
   readonly teachTask?: import("./teach-task.js").DesktopTeachTaskApi;
   readonly wrapped?: import("./wrapped.js").DesktopWrappedApi;
   readonly developerMode?: DesktopDeveloperModeApi;
+  readonly powerAwake?: DesktopPowerAwakeApi;
 }
 
 export interface DesktopLocalGatewayDisclosure {
@@ -1542,4 +1548,5 @@ export const IPC = {
   ...ASSISTANT_WORKSPACES_IPC,
   ...UNIFIED_GATEWAY_IPC,
   ...DEVELOPER_MODE_IPC,
+  ...POWER_AWAKE_IPC,
 } as const;

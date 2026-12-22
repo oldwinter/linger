@@ -34,6 +34,7 @@ import {
   syncDesktopLocalAccountEmail,
   syncDesktopLocalAccountPassword,
 } from "@/features/auth/desktop-local-account";
+import { DesktopPowerAwakeSettings } from "@/features/local-computer/desktop-power-awake-settings";
 import { DesktopPreventSleep } from "@/features/local-computer/desktop-prevent-sleep";
 import { usePrimaryNavPreferences } from "@/features/rooms/primary-navigation/primary-nav-storage";
 import { navigationMessages } from "@/features/rooms/room-navigation.messages";
@@ -231,6 +232,7 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
           </SettingRow>
         ) : null}
         <DesktopNotificationsSettings accountId={accountId} embedded />
+        <DesktopPowerAwakeSettings />
         <DesktopPreventSleep />
       </SettingsCard>
       {navCustomizerOpen && !mode?.simple ? (

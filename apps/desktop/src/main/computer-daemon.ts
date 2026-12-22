@@ -833,7 +833,10 @@ export class ComputerDaemonModule implements Module {
   #state: RuntimeState = "stopped";
   #connection = "disconnected";
   #running = 0;
+  #executing: number | undefined;
   #modelInvokes = 0;
+  #gatewayActiveRequests: number | undefined;
+  #localModelBusyIds: readonly string[] | undefined;
   #computerUseApps: readonly ComputerUseApp[] = [];
   #failures = 0;
   #startedAt = 0;
@@ -1064,6 +1067,30 @@ export class ComputerDaemonModule implements Module {
   // Operations the daemon is executing right now.
   running(): number {
     return this.#running;
+  }
+
+  // Operations actively executing (excluding operations waiting for human
+  // approval/input). Falls back to `running()` for older daemons that omit
+  // `executing_operations`.
+  executingOperations(): number {
+    return this.#executing ?? this.#running;
+  }
+
+  // True once the connected daemon reports explicit `executing_operations`.
+  reportsExecutingOperations(): boolean {
+    return this.#executing !== undefined;
+  }
+
+  // Live Unified Gateway active request count pushed by the daemon, or
+  // undefined when the daemon does not report it.
+  gatewayActiveRequests(): number | undefined {
+    return this.#gatewayActiveRequests;
+  }
+
+  // Live busy (downloading/loading/active) local model IDs pushed by the
+  // daemon, or undefined when the daemon does not report them.
+  localModelBusyIds(): readonly string[] | undefined {
+    return this.#localModelBusyIds;
   }
 
   // One-shot background model invocations the daemon is executing right now.
@@ -1584,8 +1611,7 @@ export class ComputerDaemonModule implements Module {
     }
     this.#child = undefined;
     const closingDriver = this.#closeDriver();
-    this.#setRunning(0);
-    this.#setModelInvokes(0);
+    this.#resetAllActivity();
     this.#setComputerUseApps([]);
     this.#setConnection("disconnected");
     try {
@@ -2427,7 +2453,10 @@ export class ComputerDaemonModule implements Module {
       draining?: unknown;
       gateway_state?: unknown;
       active_operations?: unknown;
+      executing_operations?: unknown;
       active_model_invokes?: unknown;
+      active_gateway_requests?: unknown;
+      local_model_busy_ids?: unknown;
       computer_use_apps?: unknown;
       executable_path?: unknown;
       app_version?: unknown;
@@ -2555,10 +2584,42 @@ export class ComputerDaemonModule implements Module {
     this.#setState("ready");
     if (typeof status.gateway_state === "string")
       this.#setConnection(connectionState(status.gateway_state));
-    if (typeof status.active_operations === "number")
-      this.#setRunning(status.active_operations);
-    if (typeof status.active_model_invokes === "number")
-      this.#setModelInvokes(status.active_model_invokes);
+    const nextRunning =
+      typeof status.active_operations === "number"
+        ? status.active_operations
+        : this.#running;
+    const nextExecuting =
+      typeof status.executing_operations === "number" &&
+      Number.isFinite(status.executing_operations)
+        ? Math.max(0, Math.trunc(status.executing_operations))
+        : this.#executing;
+    const nextModelInvokes =
+      typeof status.active_model_invokes === "number"
+        ? status.active_model_invokes
+        : this.#modelInvokes;
+    const nextGatewayActiveRequests =
+      typeof status.active_gateway_requests === "number" &&
+      Number.isFinite(status.active_gateway_requests)
+        ? Math.max(0, Math.trunc(status.active_gateway_requests))
+        : this.#gatewayActiveRequests;
+    let nextLocalModelBusyIds = this.#localModelBusyIds;
+    if (Array.isArray(status.local_model_busy_ids)) {
+      nextLocalModelBusyIds = status.local_model_busy_ids
+        .filter(
+          (id): id is string => typeof id === "string" && id.trim().length > 0,
+        )
+        .map((id) => id.trim());
+    } else if (typeof status.active_gateway_requests === "number") {
+      // Daemon supports gateway/model activity fields and omitted empty array via omitempty.
+      nextLocalModelBusyIds = [];
+    }
+    this.#applyActivityFrame({
+      running: nextRunning,
+      executing: nextExecuting,
+      modelInvokes: nextModelInvokes,
+      gatewayActiveRequests: nextGatewayActiveRequests,
+      localModelBusyIds: nextLocalModelBusyIds,
+    });
     if (
       typeof status.executable_path === "string" &&
       isSafeExecutablePath(status.executable_path)
@@ -2598,8 +2659,7 @@ export class ComputerDaemonModule implements Module {
         reason ?? `Local computer daemon exited (${String(code)})`,
       );
       void this.#closeDriver();
-      this.#setRunning(0);
-      this.#setModelInvokes(0);
+      this.#resetAllActivity();
       this.#setComputerUseApps([]);
       this.#setConnection("disconnected");
       if (this.#stopping) return;
@@ -2770,8 +2830,7 @@ export class ComputerDaemonModule implements Module {
     if (!child) return this.#waitDriver(closingDriver);
     this.#child = undefined;
     this.#resolvePendingDrainAcksUnconfirmed();
-    this.#setRunning(0);
-    this.#setModelInvokes(0);
+    this.#resetAllActivity();
     this.#setComputerUseApps([]);
     this.#setConnection("disconnected");
     await this.#terminateHandle(child, shutdownReason);
@@ -2839,16 +2898,83 @@ export class ComputerDaemonModule implements Module {
     this.#ctx?.bus.emit("computer.failed", failure);
   }
 
-  #setRunning(running: number): void {
-    if (this.#running === running) return;
-    this.#running = running;
-    this.#ctx?.bus.emit("runtime.activity", running);
+  #applyActivityFrame(next: {
+    readonly running: number;
+    readonly executing: number | undefined;
+    readonly modelInvokes: number;
+    readonly gatewayActiveRequests: number | undefined;
+    readonly localModelBusyIds: readonly string[] | undefined;
+  }): void {
+    const runningChanged = this.#running !== next.running;
+    const executingChanged = this.#executing !== next.executing;
+    const modelInvokesChanged = this.#modelInvokes !== next.modelInvokes;
+    const gatewayChanged =
+      this.#gatewayActiveRequests !== next.gatewayActiveRequests;
+    const prevModels = this.#localModelBusyIds;
+    const nextModels = next.localModelBusyIds;
+    const localModelsChanged =
+      prevModels === undefined || nextModels === undefined
+        ? prevModels !== nextModels
+        : prevModels.length !== nextModels.length ||
+          prevModels.some((v, i) => v !== nextModels[i]);
+
+    if (
+      !runningChanged &&
+      !executingChanged &&
+      !modelInvokesChanged &&
+      !gatewayChanged &&
+      !localModelsChanged
+    ) {
+      return;
+    }
+
+    // Mutate all fields atomically before emitting any bus event so listeners
+    // observe a coherent frame and never see a transient zero-run dip during a
+    // same-frame handoff (e.g. gateway request -> local model download).
+    this.#running = next.running;
+    this.#executing = next.executing;
+    this.#modelInvokes = next.modelInvokes;
+    this.#gatewayActiveRequests = next.gatewayActiveRequests;
+    this.#localModelBusyIds = next.localModelBusyIds;
+
+    this.#ctx?.bus.emit("runtime.activity_frame", {
+      running: this.#running,
+      executing: this.#executing,
+      modelInvokes: this.#modelInvokes,
+      gatewayActiveRequests: this.#gatewayActiveRequests,
+      localModelBusyIds: this.#localModelBusyIds,
+    });
+    if (runningChanged) {
+      this.#ctx?.bus.emit("runtime.activity", this.#running);
+    }
+    if (executingChanged) {
+      this.#ctx?.bus.emit("runtime.executing_activity", this.#executing ?? 0);
+    }
+    if (modelInvokesChanged) {
+      this.#ctx?.bus.emit("runtime.model_activity", this.#modelInvokes);
+    }
+    if (gatewayChanged) {
+      this.#ctx?.bus.emit(
+        "runtime.gateway_activity",
+        this.#gatewayActiveRequests ?? 0,
+      );
+    }
+    if (localModelsChanged) {
+      this.#ctx?.bus.emit(
+        "runtime.local_model_activity",
+        this.#localModelBusyIds ?? [],
+      );
+    }
   }
 
-  #setModelInvokes(modelInvokes: number): void {
-    if (this.#modelInvokes === modelInvokes) return;
-    this.#modelInvokes = modelInvokes;
-    this.#ctx?.bus.emit("runtime.model_activity", modelInvokes);
+  #resetAllActivity(): void {
+    this.#applyActivityFrame({
+      running: 0,
+      executing: undefined,
+      modelInvokes: 0,
+      gatewayActiveRequests: undefined,
+      localModelBusyIds: undefined,
+    });
   }
 
   #setComputerUseApps(apps: readonly ComputerUseApp[]): void {
