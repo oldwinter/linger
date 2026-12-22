@@ -394,6 +394,25 @@ export function resolveActiveBlockingSyncErrorCode(
 }
 
 /**
+ * Shared unblock predicate for both Storage Settings and Edit Assistant dialog
+ * (Round 12 R12-2): an explicit user retry (or mutation summary) may clear an
+ * active blocking error ONLY when the returned summary is confirmed online,
+ * carries no sync error code, and has no pending unsynced changes.
+ */
+export function isSummaryHealthyForUnblock(
+  summary: Pick<
+    DesktopAssistantWorkspacesSummary,
+    "daemonStatus" | "hasPendingSync" | "syncErrorCode"
+  >,
+): boolean {
+  return (
+    summary.daemonStatus === "online" &&
+    !summary.syncErrorCode &&
+    summary.hasPendingSync !== true
+  );
+}
+
+/**
  * Shared availability rule for both Storage Settings and Edit Assistant dialog
  * (Round 7 P2-06, Round 8 R8-3):
  * - Explicit row `allocationUnavailable` or explicit blocking summary errors

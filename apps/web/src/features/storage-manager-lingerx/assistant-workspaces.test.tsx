@@ -2447,6 +2447,20 @@ describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => 
           },
         ],
       });
+      const retryStillPendingUnknownSummary = makeAssistantWorkspacesSummary({
+        daemonStatus: "online",
+        hasPendingSync: true,
+        syncErrorCode: "OUTCOME_UNKNOWN",
+        assistants: [
+          {
+            ...baseCodex,
+            folderName: "StagedPending",
+            isCustomOverride: true,
+            customPath: "/Users/alice/StagedPending",
+            effectivePath: "/Users/alice/StagedPending",
+          },
+        ],
+      });
       const confirmedCustomSummary = makeAssistantWorkspacesSummary({
         daemonStatus: "online",
         hasPendingSync: false,
@@ -2601,9 +2615,43 @@ describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => 
         "assistant-folders-sync-error-banner",
       );
 
-      // Explicit Retry recovers and restores normal path + Open button.
+      // Intermediate explicit Retry still returning pending_sync + OUTCOME_UNKNOWN
+      // with staged effectivePath MUST NOT lift INSTANCE_MISMATCH (Round 12 R12-2)!
+      (
+        storageClient.getSummary as ReturnType<typeof vi.fn>
+      ).mockResolvedValueOnce(retryStillPendingUnknownSummary);
+      const storageRetryCallsBefore = (
+        storageClient.getSummary as ReturnType<typeof vi.fn>
+      ).mock.calls.length;
       fireEvent.click(
         within(storageMismatchBanner).getByRole("button", { name: "Retry" }),
+      );
+      await waitFor(() =>
+        expect(
+          (storageClient.getSummary as ReturnType<typeof vi.fn>).mock.calls
+            .length,
+        ).toBeGreaterThan(storageRetryCallsBefore),
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      expect(
+        screen.getByTestId("assistant-folders-pending-sync-badge"),
+      ).toBeVisible();
+      expect(storageRow).not.toHaveTextContent("StagedPending");
+      expect(
+        within(storageRow).getByRole("button", { name: "Open folder" }),
+      ).toBeDisabled();
+      expect(
+        within(storageRow).getByRole("button", { name: "Custom location" }),
+      ).not.toBeDisabled();
+      const storageBannerStillBlocked = screen.getByTestId(
+        "assistant-folders-sync-error-banner",
+      );
+
+      // Subsequent healthy explicit Retry recovers and restores normal path + Open button.
+      fireEvent.click(
+        within(storageBannerStillBlocked).getByRole("button", {
+          name: "Retry",
+        }),
       );
       await waitFor(() =>
         expect(
@@ -2742,6 +2790,46 @@ describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => 
         within(dialogPanel).getByRole("button", { name: "Change location" }),
       );
       await screen.findByTestId("assistant-dialog-pending-sync-badge");
+      expect(dialogPanel).not.toHaveTextContent("StagedPending");
+      expect(
+        within(dialogPanel).getByRole("button", { name: "Open folder" }),
+      ).toBeDisabled();
+      expect(
+        within(dialogPanel).getByRole("button", { name: "Change location" }),
+      ).not.toBeDisabled();
+      expect(
+        within(
+          within(dialogPanel).getByTestId(
+            "assistant-dialog-location-unavailable-hint",
+          ),
+        ).getByRole("button", { name: "Retry" }),
+      ).not.toBeDisabled();
+
+      // Intermediate explicit Retry still returning pending_sync + OUTCOME_UNKNOWN
+      // with staged effectivePath MUST NOT lift INSTANCE_MISMATCH (Round 12 R12-2)!
+      (
+        dialogClient.getSummary as ReturnType<typeof vi.fn>
+      ).mockResolvedValueOnce(retryStillPendingUnknownSummary);
+      const dialogRetryCallsBefore = (
+        dialogClient.getSummary as ReturnType<typeof vi.fn>
+      ).mock.calls.length;
+      fireEvent.click(
+        within(
+          within(dialogPanel).getByTestId(
+            "assistant-dialog-location-unavailable-hint",
+          ),
+        ).getByRole("button", { name: "Retry" }),
+      );
+      await waitFor(() =>
+        expect(
+          (dialogClient.getSummary as ReturnType<typeof vi.fn>).mock.calls
+            .length,
+        ).toBeGreaterThan(dialogRetryCallsBefore),
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      expect(
+        screen.getByTestId("assistant-dialog-pending-sync-badge"),
+      ).toBeVisible();
       expect(dialogPanel).not.toHaveTextContent("StagedPending");
       expect(
         within(dialogPanel).getByRole("button", { name: "Open folder" }),

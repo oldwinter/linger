@@ -43,6 +43,7 @@ import {
   getDesktopStorageManagerApi,
   isBlockingSyncErrorCode,
   isIndeterminatePurgeError,
+  isSummaryHealthyForUnblock,
   isTrashSnapshotConflict,
   resolveActiveBlockingSyncErrorCode,
   resolveAssistantWorkspaceErrorMessage,
@@ -385,15 +386,16 @@ export function StorageManagerTab({
           : undefined,
         currentCached,
       );
-      if (isExplicitRetry) {
+      if (isExplicitRetry && isSummaryHealthyForUnblock(fetched)) {
         if (activeTenantIdRef.current === reqTenant) {
           setAssistantBlockingErrorForTenant(null);
         }
         return fetched;
       }
-      // Automatic/background fetches (e.g., refetchOnWindowFocus) must NEVER
-      // clear an active blocking error; only explicit user retry or a
-      // successful mutation may lift blocking state (Round 11 R11-2).
+      // Automatic/background fetches OR explicit retries that still return
+      // pending_sync / offline / syncErrorCode must NEVER clear an active
+      // blocking error; only a healthy online retry or healthy successful
+      // mutation may lift blocking state (Round 11 R11-2, Round 12 R12-2).
       if (activeBlockingCode) {
         const preservedCode = isBlockingSyncErrorCode(fetched.syncErrorCode)
           ? fetched.syncErrorCode
@@ -439,17 +441,35 @@ export function StorageManagerTab({
 
   const applySucceededAssistantSummary = useCallback(
     (reqTenantId: string, summary: DesktopAssistantWorkspacesSummary) => {
-      bumpAssistantWorkspacesReadEpoch(queryClient, reqTenantId);
-      queryClient.setQueryData(
-        assistantWorkspacesQueryKey(reqTenantId),
-        summary,
+      const queryKey = assistantWorkspacesQueryKey(reqTenantId);
+      const currentCached =
+        queryClient.getQueryData<DesktopAssistantWorkspacesSummary>(queryKey);
+      const existingBlockingCode = resolveActiveBlockingSyncErrorCode(
+        assistantBlockingErrorRef.current?.tenantId === reqTenantId
+          ? assistantBlockingErrorRef.current.code
+          : undefined,
+        currentCached,
       );
-      if (activeTenantIdRef.current === reqTenantId) {
-        setAssistantBlockingErrorForTenant(
-          isBlockingSyncErrorCode(summary.syncErrorCode)
-            ? { tenantId: reqTenantId, code: summary.syncErrorCode }
-            : null,
-        );
+      bumpAssistantWorkspacesReadEpoch(queryClient, reqTenantId);
+      if (isSummaryHealthyForUnblock(summary)) {
+        queryClient.setQueryData(queryKey, summary);
+        if (activeTenantIdRef.current === reqTenantId) {
+          setAssistantBlockingErrorForTenant(null);
+        }
+        return;
+      }
+      const preservedCode = isBlockingSyncErrorCode(summary.syncErrorCode)
+        ? summary.syncErrorCode
+        : existingBlockingCode;
+      const mergedSummary: DesktopAssistantWorkspacesSummary = preservedCode
+        ? { ...summary, syncErrorCode: preservedCode }
+        : summary;
+      queryClient.setQueryData(queryKey, mergedSummary);
+      if (activeTenantIdRef.current === reqTenantId && preservedCode) {
+        setAssistantBlockingErrorForTenant({
+          tenantId: reqTenantId,
+          code: preservedCode,
+        });
       }
     },
     [queryClient, setAssistantBlockingErrorForTenant],

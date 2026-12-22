@@ -21,6 +21,7 @@ import {
   getAssistantWorkspacesReadEpoch,
   getDesktopAssistantWorkspacesApi,
   isBlockingSyncErrorCode,
+  isSummaryHealthyForUnblock,
   resolveActiveBlockingSyncErrorCode,
   resolveAssistantFolderAvailability,
   resolveAssistantWorkspaceErrorMessage,
@@ -134,15 +135,16 @@ export function AssistantFileLocationRow({
           : undefined,
         currentCached,
       );
-      if (isExplicitRetry) {
+      if (isExplicitRetry && isSummaryHealthyForUnblock(fetched)) {
         if (scopeRef.current.tenantId === reqTenant) {
           setBlockingErrorForTenant(null);
         }
         return fetched;
       }
-      // Automatic/background fetches (e.g., refetchOnWindowFocus) must NEVER
-      // clear an active blocking error; only explicit user retry or a
-      // successful mutation may lift blocking state (Round 11 R11-2).
+      // Automatic/background fetches OR explicit retries that still return
+      // pending_sync / offline / syncErrorCode must NEVER clear an active
+      // blocking error; only a healthy online retry or healthy successful
+      // mutation may lift blocking state (Round 11 R11-2, Round 12 R12-2).
       if (activeBlockingCode) {
         const preservedCode = isBlockingSyncErrorCode(fetched.syncErrorCode)
           ? fetched.syncErrorCode
@@ -238,6 +240,41 @@ export function AssistantFileLocationRow({
   async function handleRetrySummary() {
     if (!api || !trimmedAgentId || busyAction) return;
     await runAuthorizedSummaryRefetch(tenantId);
+  }
+
+  function applySucceededMutationSummary(
+    reqTenant: string,
+    summary: DesktopAssistantWorkspacesSummary,
+  ): DesktopAssistantWorkspacesSummary {
+    const queryKey = assistantWorkspacesQueryKey(reqTenant);
+    const currentCached =
+      queryClient.getQueryData<DesktopAssistantWorkspacesSummary>(queryKey);
+    const existingBlockingCode = resolveActiveBlockingSyncErrorCode(
+      openBlockingErrorRef.current?.tenantId === reqTenant
+        ? openBlockingErrorRef.current.code
+        : undefined,
+      currentCached,
+    );
+    bumpAssistantWorkspacesReadEpoch(queryClient, reqTenant);
+    if (isSummaryHealthyForUnblock(summary)) {
+      queryClient.setQueryData(queryKey, summary);
+      setBlockingErrorForTenant(null);
+      return summary;
+    }
+    const preservedCode = isBlockingSyncErrorCode(summary.syncErrorCode)
+      ? summary.syncErrorCode
+      : existingBlockingCode;
+    const mergedSummary: DesktopAssistantWorkspacesSummary = preservedCode
+      ? { ...summary, syncErrorCode: preservedCode }
+      : summary;
+    queryClient.setQueryData(queryKey, mergedSummary);
+    if (preservedCode) {
+      setBlockingErrorForTenant({
+        tenantId: reqTenant,
+        code: preservedCode,
+      });
+    }
+    return mergedSummary;
   }
 
   function applyFailedMutationSummary(
@@ -398,16 +435,11 @@ export function AssistantFileLocationRow({
         });
         return;
       }
+      let appliedSuccessSummary: DesktopAssistantWorkspacesSummary | undefined;
       if (res.summary) {
-        bumpAssistantWorkspacesReadEpoch(queryClient, reqTenant);
-        queryClient.setQueryData(
-          assistantWorkspacesQueryKey(reqTenant),
+        appliedSuccessSummary = applySucceededMutationSummary(
+          reqTenant,
           res.summary,
-        );
-        setBlockingErrorForTenant(
-          isBlockingSyncErrorCode(res.summary.syncErrorCode)
-            ? { tenantId: reqTenant, code: res.summary.syncErrorCode }
-            : null,
         );
       } else {
         await runAuthorizedSummaryRefetch(reqTenant);
@@ -417,7 +449,7 @@ export function AssistantFileLocationRow({
         res.summary?.hasPendingSync === true ||
         res.summary?.daemonStatus === "offline";
       pendingMarkedSummaryRef.current = pending
-        ? (res.summary ?? summaryQuery.data)
+        ? (appliedSuccessSummary ?? summaryQuery.data)
         : undefined;
       setLocalPendingSync(pending);
       showToast({
@@ -483,16 +515,11 @@ export function AssistantFileLocationRow({
         });
         return;
       }
+      let appliedSuccessSummary: DesktopAssistantWorkspacesSummary | undefined;
       if (res.summary) {
-        bumpAssistantWorkspacesReadEpoch(queryClient, reqTenant);
-        queryClient.setQueryData(
-          assistantWorkspacesQueryKey(reqTenant),
+        appliedSuccessSummary = applySucceededMutationSummary(
+          reqTenant,
           res.summary,
-        );
-        setBlockingErrorForTenant(
-          isBlockingSyncErrorCode(res.summary.syncErrorCode)
-            ? { tenantId: reqTenant, code: res.summary.syncErrorCode }
-            : null,
         );
       } else {
         await runAuthorizedSummaryRefetch(reqTenant);
@@ -502,7 +529,7 @@ export function AssistantFileLocationRow({
         res.summary?.hasPendingSync === true ||
         res.summary?.daemonStatus === "offline";
       pendingMarkedSummaryRef.current = pending
-        ? (res.summary ?? summaryQuery.data)
+        ? (appliedSuccessSummary ?? summaryQuery.data)
         : undefined;
       setLocalPendingSync(pending);
       showToast({

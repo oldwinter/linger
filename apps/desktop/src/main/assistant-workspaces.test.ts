@@ -8133,6 +8133,7 @@ describe("AssistantWorkspacesBridge", () => {
       // regressed rev 3 -> must reject, preserve baseRevision=4 & conflict,
       // expose CONFIG_CONFLICT via public getSummary(), reject non-200 (202),
       // and recover only on HTTP 200 rev 5.
+      const cachedOldPathA = path.join(env.homeDir, "R12CachedOldA");
       const regressedPathA = path.join(builtIn, "RegressedRev3A");
       const authPathRev5A = path.join(builtIn, "AuthoritativeRev5A");
       env.config.update({
@@ -8141,12 +8142,23 @@ describe("AssistantWorkspacesBridge", () => {
             [instId]: {
               hasConfirmedBaseline: true,
               baseRevision: 4,
+              overrides: {
+                "mgmt-r11-a": {
+                  customPath: cachedOldPathA,
+                  folderName: "R12CachedOldA",
+                },
+              },
             },
           },
         },
       });
 
-      let phase1: "rev3" | "non200_202" | "rev5" = "rev3";
+      let phase1:
+        | "rev3"
+        | "non200_202"
+        | "http_500"
+        | "instance_mismatch"
+        | "rev5" = "rev3";
       let putCount1 = 0;
       const putExpectedRevs1: Array<number | undefined> = [];
       const openCalls1: string[] = [];
@@ -8189,6 +8201,28 @@ describe("AssistantWorkspacesBridge", () => {
                   effective_path: authPathRev5A,
                 },
               ]),
+            };
+          }
+          if (phase1 === "http_500") {
+            return {
+              status: 500,
+              body: {
+                error: {
+                  code: "assistant_workspaces_summary_failed",
+                  message: "summary failed",
+                },
+              },
+            };
+          }
+          if (phase1 === "instance_mismatch") {
+            return {
+              status: 409,
+              body: {
+                error: {
+                  code: "INSTANCE_MISMATCH",
+                  message: "instance mismatch",
+                },
+              },
             };
           }
           return {
@@ -8250,8 +8284,11 @@ describe("AssistantWorkspacesBridge", () => {
       expect(savedAfterPublicRev3.baseRevision).toBe(4);
       expect(savedAfterPublicRev3.hasConfirmedConflict).toBe(true);
 
-      // Non-200 2xx (HTTP 202) with rev 5 MUST NOT be accepted as fresh.
+      // Non-200 2xx (HTTP 202) with rev 5 MUST NOT be accepted as fresh, and
+      // public getSummary() MUST keep CONFIG_CONFLICT priority (Round 12 R12-1).
       phase1 = "non200_202";
+      const publicSummary202 = await unprimedBridge1.getSummary();
+      expect(publicSummary202.syncErrorCode).toBe("CONFIG_CONFLICT");
       const open202Res = await unprimedBridge1.openFolder({
         target: "assistant_current",
         agentId: "mgmt-r11-a",
@@ -8267,6 +8304,34 @@ describe("AssistantWorkspacesBridge", () => {
       );
       expect(savedAfter202.baseRevision).toBe(4);
       expect(savedAfter202.hasConfirmedConflict).toBe(true);
+
+      // Generic HTTP 500 (assistant_workspaces_summary_failed) with cached
+      // non-empty path MUST keep CONFIG_CONFLICT priority on public getSummary()
+      // instead of downgrading to FAILED (Round 12 R12-1).
+      phase1 = "http_500";
+      const publicSummary500 = await unprimedBridge1.getSummary();
+      expect(publicSummary500.syncErrorCode).toBe("CONFIG_CONFLICT");
+      expect(
+        publicSummary500.assistants.find((a) => a.agentId === "mgmt-r11-a")
+          ?.effectivePath,
+      ).toBe(cachedOldPathA);
+      const savedAfter500 = resolveScopedAssistantWorkspacesConfig(
+        env.config.get().assistantWorkspaces,
+        instId,
+      );
+      expect(savedAfter500.baseRevision).toBe(4);
+      expect(savedAfter500.hasConfirmedConflict).toBe(true);
+
+      // More specific blocking codes (e.g., INSTANCE_MISMATCH) keep priority!
+      phase1 = "instance_mismatch";
+      const publicSummaryMismatch = await unprimedBridge1.getSummary();
+      expect(publicSummaryMismatch.syncErrorCode).toBe("INSTANCE_MISMATCH");
+      const savedAfterMismatch = resolveScopedAssistantWorkspacesConfig(
+        env.config.get().assistantWorkspaces,
+        instId,
+      );
+      expect(savedAfterMismatch.baseRevision).toBe(4);
+      expect(savedAfterMismatch.hasConfirmedConflict).toBe(true);
 
       // HTTP 200 rev 5 recovers cleanly, clears conflict, and opens rev 5 path.
       phase1 = "rev5";

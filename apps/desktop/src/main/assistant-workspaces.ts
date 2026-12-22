@@ -1667,11 +1667,16 @@ export class AssistantWorkspacesBridge {
       DEFAULT_MAX_FOLDER_COLLISION_PROBES;
     const rawOverrides = saved.overrides ?? {};
     let effectiveSyncErrorCode = syncErrorCode;
+    // Preserve persisted CONFIG_CONFLICT over generic non-blocking errors
+    // (including FAILED from HTTP 202 / HTTP 500, DAEMON_OFFLINE, OUTCOME_UNKNOWN,
+    // or absent code), while keeping more specific blocking error codes
+    // (INSTANCE_MISMATCH / FOLDER_ALLOCATION_EXHAUSTED / PENDING_QUEUE_FULL)
+    // intact (Round 12 R12-1).
     if (
       saved.hasConfirmedConflict &&
-      (!effectiveSyncErrorCode ||
-        effectiveSyncErrorCode === "DAEMON_OFFLINE" ||
-        effectiveSyncErrorCode === "OUTCOME_UNKNOWN")
+      effectiveSyncErrorCode !== "INSTANCE_MISMATCH" &&
+      effectiveSyncErrorCode !== "FOLDER_ALLOCATION_EXHAUSTED" &&
+      effectiveSyncErrorCode !== "PENDING_QUEUE_FULL"
     ) {
       effectiveSyncErrorCode = "CONFIG_CONFLICT";
     }
@@ -3528,9 +3533,10 @@ export class AssistantWorkspacesBridge {
         const preSaved = this.#readScopedConfig(reqInstanceId);
         if (scope.pendingSync || (preSaved.pendingOps?.length ?? 0) > 0) {
           return {
-            summary:
-              scope.summary ??
-              this.#buildOfflineSummary(reqInstanceId, undefined, "online"),
+            summary: preSaved.hasConfirmedConflict
+              ? buildRejectedSummary(preSaved, false)
+              : (scope.summary ??
+                this.#buildOfflineSummary(reqInstanceId, undefined, "online")),
             acceptedFresh: false,
           };
         }
@@ -3564,9 +3570,10 @@ export class AssistantWorkspacesBridge {
         const latestSaved = this.#readScopedConfig(reqInstanceId);
         if (scope.pendingSync || (latestSaved.pendingOps?.length ?? 0) > 0) {
           return {
-            summary:
-              scope.summary ??
-              this.#buildOfflineSummary(reqInstanceId, undefined, "online"),
+            summary: latestSaved.hasConfirmedConflict
+              ? buildRejectedSummary(latestSaved, false)
+              : (scope.summary ??
+                this.#buildOfflineSummary(reqInstanceId, undefined, "online")),
             acceptedFresh: false,
           };
         }
