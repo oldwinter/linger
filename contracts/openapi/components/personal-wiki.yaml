@@ -288,6 +288,8 @@ components:
         hybrid when local semantic vector retrieval or reranking contributed to
         the ranking; lexical when search fell back to PostgreSQL keyword matching.
       enum: [hybrid, lexical]
+      x-enum-varnames:
+        [PersonalWikiSearchModeHybrid, PersonalWikiSearchModeLexical]
     PersonalWikiSearchMatchSource:
       type: string
       description: >-

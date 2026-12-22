@@ -83,11 +83,13 @@ describe("local models rules", () => {
     ]);
   });
 
-  it("formats every size in GB with at most one decimal", () => {
+  it("formats every size in GB with at most one decimal and preserves small positive MB sizes", () => {
     expect(formatGigabytes(gb(0.6), translate)).toBe("0.6 GB");
     expect(formatGigabytes(0, translate)).toBe("0 GB");
     expect(formatGigabytes(gb(46), translate)).toBe("46 GB");
     expect(formatGigabytes(gb(21.44), translate)).toBe("21.4 GB");
+    expect(formatGigabytes(32 * 1024 * 1024, translate)).toBe("32 MB");
+    expect(formatGigabytes(512 * 1024, translate)).toBe("1 MB");
   });
 
   it("names pools from what the Computer reported", () => {

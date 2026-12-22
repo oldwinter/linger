@@ -63,6 +63,21 @@ export const localAiTopologyMessages = defineMessages("localAiTopology", {
   memoryRerankerLabel: "qwen3-reranker",
   memoryDecisionLabel: "SystemOne ({model})",
   memoryPinnedFootprint: "Pinned {size}",
+  memoryFootprintMeasured: "Measured resident {size}",
+  memoryFootprintMeasuredWithReserve:
+    "Measured resident {size} · {reserve} reserve",
+  memoryFootprintEstimated: "Estimated resident ~{size}",
+  memoryFootprintEstimatedWithReserve:
+    "Estimated resident ~{size} · {reserve} reserve",
+  memoryFootprintEstimatedOnnx: "Estimated resident ~{size} (ONNX)",
+  memoryFootprintEstimatedOnnxWithReserve:
+    "Estimated resident ~{size} (ONNX) · {reserve} reserve",
+  memoryFootprintInactive: "Resident 0 GB",
+  memoryFootprintInactiveWithReserve:
+    "Resident 0 GB · {reserve} estimated when enabled",
+  memoryFootprintTelemetryUnavailable: "Resident memory telemetry unavailable",
+  memoryFootprintTelemetryUnavailableWithReserve:
+    "Resident memory unavailable · {reserve} reference budget",
   healthHealthy: "Healthy",
   healthDisabled: "Disabled",
   healthCircuitOpen: "Circuit open ({failures} fails)",
@@ -103,6 +118,8 @@ export const localAiTopologyMessages = defineMessages("localAiTopology", {
   // Summary strip when collapsed
   collapsedLoadedModels: "{count} resident",
   collapsedCompanionOk: "Memory AI healthy",
+  collapsedCompanionPartial: "Memory AI partial ({active}/{total})",
+  collapsedCompanionStandby: "Memory AI standby",
   collapsedCompanionDegraded: "Memory AI degraded",
   openSystemMonitor: "System Monitor",
 });

@@ -603,6 +603,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.runnerDraining.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRunnerDraining))
 	d.hostMemoryPressureFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHostMemoryPressure))
 	d.hostMemoryPressurePolicyFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHostMemoryPressurePolicy))
+	d.systemTelemetryPinnedSource.Store(slices.Contains(command.ServiceFeatures, serviceFeatureSystemTelemetryPinnedSource))
 	localModels := slices.Contains(command.ServiceFeatures, serviceFeatureLocalModels)
 	localModelsKit := slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsKitUpdate)
 	d.localModelsKitCurrentEngines.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsKitCurrentEngines))
@@ -958,6 +959,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.localModelLoadingStatus.Store(false)
 		d.browserPairing.Store(false)
 		d.localGatewayV1.Store(false)
+		d.systemTelemetryPinnedSource.Store(false)
 		cleared = true
 	}
 	if d.localModelsStream == stream {
@@ -1684,6 +1686,10 @@ const serviceFeatureRuntimeHealth = "runtime_health"
 // type in diagnostics, registrations, and usage payloads.
 const serviceFeatureDSHRuntime = "dsh_runtime"
 const serviceFeatureDSHExtensions = "dsh_extensions"
+
+// serviceFeatureSystemTelemetryPinnedSource in runner.welcome's service_features
+// says the Agent Service accepts pinned_retrieval_source on system_telemetry snapshots.
+const serviceFeatureSystemTelemetryPinnedSource = "system_telemetry_pinned_source"
 
 func (d *Daemon) applyHostMemoryPressure(effectivePressure string) {
 	d.lastHostMemoryPressure.Store(effectivePressure)

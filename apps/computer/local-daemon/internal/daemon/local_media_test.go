@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 )
 
@@ -921,5 +922,221 @@ func TestP1_9DaemonCacheCapacityProtectsRemoveReceiptsAndCapsConcurrentFlood(t *
 	})
 	if err != nil || removeExecutions.Load() != 2 {
 		t.Fatalf("expected expired receipt to re-execute cleanly after TTL, err=%v executions=%d", err, removeExecutions.Load())
+	}
+}
+
+func TestLocalMediaServicePinnedRetrievalResidencyFourStates(t *testing.T) {
+	stateDir := t.TempDir()
+	var omlxRunning bool
+	var scrapedSnap localmodels.EngineTelemetrySnapshot
+	var scrapeErr error
+
+	svc, err := NewLocalMediaService(LocalMediaOptions{
+		StateDirectory:   stateDir,
+		OMLXRunningProbe: func() bool { return omlxRunning },
+		EngineTelemetryScraper: func(context.Context) (localmodels.EngineTelemetrySnapshot, error) {
+			return scrapedSnap, scrapeErr
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close(context.Background()) })
+
+	// 1. Disabled / stopped oMLX: static reserve stays 1.3 GiB, live resident is measured 0.
+	omlxRunning = false
+	payload := svc.StatusPayloadContext(context.Background())
+	arb, ok := payload["arbiter"].(multimodal.ArbiterStatus)
+	if !ok {
+		t.Fatalf("expected ArbiterStatus, got %T", payload["arbiter"])
+	}
+	if arb.PinnedBytes != multimodal.DefaultPinnedReserveBytes {
+		t.Fatalf("expected static reserve PinnedBytes=%d, got %d", multimodal.DefaultPinnedReserveBytes, arb.PinnedBytes)
+	}
+	if arb.PinnedResidentBytes == nil || *arb.PinnedResidentBytes != 0 {
+		t.Fatalf("expected measured 0 pinned_resident_bytes when oMLX stopped, got %v", arb.PinnedResidentBytes)
+	}
+	if arb.PinnedResidentBasis != multimodal.PinnedResidentBasisMeasured {
+		t.Fatalf("expected basis=measured when oMLX confirmed stopped, got %q", arb.PinnedResidentBasis)
+	}
+
+	// 2. Partial measured resident: oMLX running with only qwen3-embedding-0.6b loaded.
+	omlxRunning = true
+	scrapedSnap = localmodels.EngineTelemetrySnapshot{
+		Available: true,
+		OMLX: &localmodels.EngineOMLXRuntimeStatus{
+			Running:                 true,
+			Healthy:                 true,
+			RetrievalTelemetryKnown: true,
+			LoadedRetrievalBytes:    750_000_000,
+			LoadedRetrievalMeasured: true,
+			LoadedRetrievalModels:   []string{"qwen3-embedding-0.6b"},
+		},
+	}
+	payload = svc.StatusPayloadContext(context.Background())
+	arb = payload["arbiter"].(multimodal.ArbiterStatus)
+	if arb.PinnedResidentBytes == nil || *arb.PinnedResidentBytes != 750_000_000 {
+		t.Fatalf("expected partial measured resident 750MB, got %v", arb.PinnedResidentBytes)
+	}
+	if arb.PinnedResidentBasis != multimodal.PinnedResidentBasisMeasured {
+		t.Fatalf("expected basis=measured, got %q", arb.PinnedResidentBasis)
+	}
+	if len(arb.PinnedActiveModels) != 1 || arb.PinnedActiveModels[0] != "qwen3-embedding-0.6b" {
+		t.Fatalf("unexpected active retrieval models: %+v", arb.PinnedActiveModels)
+	}
+
+	// 3. Estimated resident when oMLX exposes loaded flag without actual byte size.
+	scrapedSnap.OMLX.LoadedRetrievalMeasured = false
+	scrapedSnap.OMLX.LoadedRetrievalBytes = multimodal.DefaultPinnedReserveBytes
+	scrapedSnap.OMLX.LoadedRetrievalModels = []string{"qwen3-embedding-0.6b", "qwen3-reranker-0.6b"}
+	payload = svc.StatusPayloadContext(context.Background())
+	arb = payload["arbiter"].(multimodal.ArbiterStatus)
+	if arb.PinnedResidentBytes == nil || *arb.PinnedResidentBytes != multimodal.DefaultPinnedReserveBytes {
+		t.Fatalf("expected estimated resident bytes, got %v", arb.PinnedResidentBytes)
+	}
+	if arb.PinnedResidentBasis != multimodal.PinnedResidentBasisEstimated {
+		t.Fatalf("expected basis=estimated, got %q", arb.PinnedResidentBasis)
+	}
+
+	// 4. Telemetry missing / unavailable when oMLX is running but scrape fails.
+	scrapeErr = errors.New("probe timeout")
+	payload = svc.StatusPayloadContext(context.Background())
+	arb = payload["arbiter"].(multimodal.ArbiterStatus)
+	if arb.PinnedResidentBytes != nil {
+		t.Fatalf("expected nil pinned_resident_bytes when telemetry unavailable, got %d", *arb.PinnedResidentBytes)
+	}
+	if arb.PinnedResidentBasis != multimodal.PinnedResidentBasisUnavailable {
+		t.Fatalf("expected basis=unavailable, got %q", arb.PinnedResidentBasis)
+	}
+
+	// Idle ONNX worker reports 0 retrieval and 0 non-retrieval resident memory.
+	if b, models := svc.ONNXRetrievalResidentMemory(); b != 0 || len(models) != 0 {
+		t.Fatalf("expected idle ONNX retrieval 0, got %d %+v", b, models)
+	}
+	if b := svc.ONNXNonRetrievalResidentMemory(); b != 0 {
+		t.Fatalf("expected idle ONNX non-retrieval 0, got %d", b)
+	}
+
+	// 5. Loaded oMLX model with missing size retains model ID while reporting unavailable.
+	scrapeErr = nil
+	scrapedSnap = localmodels.EngineTelemetrySnapshot{
+		Available: true,
+		OMLX: &localmodels.EngineOMLXRuntimeStatus{
+			Configured:              true,
+			Running:                 true,
+			Healthy:                 true,
+			RetrievalTelemetryKnown: false,
+			LoadedRetrievalModels:   []string{"e"},
+		},
+	}
+	payload = svc.StatusPayloadContext(context.Background())
+	arb = payload["arbiter"].(multimodal.ArbiterStatus)
+	if arb.PinnedResidentBytes != nil || arb.PinnedResidentBasis != multimodal.PinnedResidentBasisUnavailable {
+		t.Fatalf("expected unavailable on missing size, got bytes=%v basis=%q", arb.PinnedResidentBytes, arb.PinnedResidentBasis)
+	}
+	if len(arb.PinnedActiveModels) != 1 || arb.PinnedActiveModels[0] != "e" {
+		t.Fatalf("expected model ID 'e' retained, got %+v", arb.PinnedActiveModels)
+	}
+
+	// 6. Health timeout is NOT treated as confirmed stopped (even if omlxRunning probe returns false).
+	omlxRunning = false
+	scrapedSnap = localmodels.EngineTelemetrySnapshot{
+		Available: false,
+		OMLX: &localmodels.EngineOMLXRuntimeStatus{
+			Configured: true,
+			Running:    true,
+			Healthy:    false,
+			Reason:     "timeout",
+		},
+	}
+	payload = svc.StatusPayloadContext(context.Background())
+	arb = payload["arbiter"].(multimodal.ArbiterStatus)
+	if arb.PinnedResidentBytes != nil || arb.PinnedResidentBasis != multimodal.PinnedResidentBasisUnavailable {
+		t.Fatalf("expected unavailable on health timeout, got bytes=%v basis=%q", arb.PinnedResidentBytes, arb.PinnedResidentBasis)
+	}
+
+	// 7. Reconciling ONNX-only retrieval + OCR and mixed oMLX + ONNX retrieval in one authoritative model.
+	onnxEmbedBytes := uint64(750_000_000)
+	onnxOCRBytes := uint64(512 << 20)
+	onnxMixed := multimodal.ONNXResidentMemoryBreakdown{
+		TotalBytes:         onnxEmbedBytes + onnxOCRBytes,
+		ActiveModels:       []string{multimodal.ONNXModelEmbeddingID, multimodal.ONNXModelOCRID},
+		RetrievalBytes:     onnxEmbedBytes,
+		RetrievalModels:    []string{multimodal.ONNXModelEmbeddingID},
+		NonRetrievalBytes:  onnxOCRBytes,
+		NonRetrievalModels: []string{multimodal.ONNXModelOCRID},
+	}
+
+	// 7a. ONNX-only retrieval + OCR with oMLX confirmed stopped.
+	scrapedSnap = localmodels.EngineTelemetrySnapshot{
+		OMLX: &localmodels.EngineOMLXRuntimeStatus{
+			Configured: true,
+			Running:    false,
+			Reason:     localmodels.OMLXHealthReasonUnreachable,
+		},
+	}
+	rec, _, _ := svc.reconcilePinnedRetrievalResidency(context.Background(), nil, onnxMixed)
+	if rec.ResidentBytes == nil || *rec.ResidentBytes != onnxEmbedBytes || rec.Basis != multimodal.PinnedResidentBasisEstimated || rec.ONNXOverlapBytes != onnxEmbedBytes || rec.ONNXUnclaimedBytes != 0 {
+		t.Fatalf("ONNX-only reconciliation mismatch: %+v", rec)
+	}
+	if len(rec.ActiveModels) != 1 || rec.ActiveModels[0] != multimodal.ONNXModelEmbeddingID {
+		t.Fatalf("unexpected ONNX-only models: %+v", rec.ActiveModels)
+	}
+
+	// 7b. Mixed oMLX reranker (measured) + ONNX embedding (estimated) -> combined estimated + explicit overlap.
+	omlxRerankBytes := uint64(645_864_371)
+	scrapedSnap = localmodels.EngineTelemetrySnapshot{
+		Available: true,
+		OMLX: &localmodels.EngineOMLXRuntimeStatus{
+			Configured:              true,
+			Running:                 true,
+			Healthy:                 true,
+			RetrievalTelemetryKnown: true,
+			LoadedRetrievalBytes:    omlxRerankBytes,
+			LoadedRetrievalMeasured: true,
+			LoadedRetrievalModels:   []string{"qwen3-reranker-0.6b"},
+		},
+	}
+	rec, _, _ = svc.reconcilePinnedRetrievalResidency(context.Background(), nil, onnxMixed)
+	wantCombined := omlxRerankBytes + onnxEmbedBytes
+	if rec.ResidentBytes == nil || *rec.ResidentBytes != wantCombined || rec.Basis != multimodal.PinnedResidentBasisEstimated || rec.ONNXOverlapBytes != onnxEmbedBytes || rec.ONNXUnclaimedBytes != 0 {
+		t.Fatalf("mixed reconciliation mismatch: %+v want=%d", rec, wantCombined)
+	}
+	if len(rec.ActiveModels) != 2 || rec.ActiveModels[0] != multimodal.ONNXModelEmbeddingID || rec.ActiveModels[1] != "qwen3-reranker-0.6b" {
+		t.Fatalf("unexpected mixed active models: %+v", rec.ActiveModels)
+	}
+
+	// 7c. Mixed ONNX embedding + OCR with unsized loaded oMLX reranker -> unavailable,
+	// zero overlap deducted (full ONNX kept in ONNX bucket) and valid model IDs retained.
+	scrapedSnap = localmodels.EngineTelemetrySnapshot{
+		Available: true,
+		OMLX: &localmodels.EngineOMLXRuntimeStatus{
+			Configured:              true,
+			Running:                 true,
+			Healthy:                 true,
+			RetrievalTelemetryKnown: false,
+			LoadedRetrievalModels:   []string{"qwen3-reranker-0.6b"},
+		},
+	}
+	rec, _, _ = svc.reconcilePinnedRetrievalResidency(context.Background(), nil, onnxMixed)
+	if rec.ResidentBytes != nil || rec.Basis != multimodal.PinnedResidentBasisUnavailable || rec.ONNXOverlapBytes != 0 || rec.ONNXUnclaimedBytes != onnxEmbedBytes {
+		t.Fatalf("mixedNoSize reconciliation mismatch: %+v", rec)
+	}
+	if len(rec.ActiveModels) != 2 || rec.ActiveModels[0] != multimodal.ONNXModelEmbeddingID || rec.ActiveModels[1] != "qwen3-reranker-0.6b" {
+		t.Fatalf("unexpected mixedNoSize active models: %+v", rec.ActiveModels)
+	}
+
+	// 7d. Truncated /health EOF (read_error) -> unavailable, NEVER measured 0.
+	scrapedSnap = localmodels.EngineTelemetrySnapshot{
+		OMLX: &localmodels.EngineOMLXRuntimeStatus{
+			Configured: true,
+			Running:    true,
+			Healthy:    false,
+			Reason:     "read_error",
+		},
+	}
+	rec, _, _ = svc.reconcilePinnedRetrievalResidency(context.Background(), nil, onnxMixed)
+	if rec.ResidentBytes != nil || rec.Basis != multimodal.PinnedResidentBasisUnavailable || rec.ONNXOverlapBytes != 0 || rec.ONNXUnclaimedBytes != onnxEmbedBytes {
+		t.Fatalf("read_error reconciliation mismatch: %+v", rec)
 	}
 }

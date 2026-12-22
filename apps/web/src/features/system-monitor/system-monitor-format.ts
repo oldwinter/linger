@@ -18,20 +18,43 @@ function getNumberFormat(locale: string, digits: number): Intl.NumberFormat {
   return formatter;
 }
 
+export type PositiveMemoryDisplay =
+  | { readonly unit: "GB"; readonly value: number }
+  | { readonly unit: "MB"; readonly value: number };
+
+/**
+ * Splits a byte size into GB or MB so non-zero small footprints (for example
+ * 32 MiB) never round down to `0 GB` across Local Models and Hardware Monitor.
+ */
+export function computePositiveMemoryDisplay(
+  bytes: number,
+): PositiveMemoryDisplay {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return { unit: "GB", value: 0 };
+  }
+  const gib = bytes / GIB_BYTES;
+  if (gib < 0.1) {
+    return {
+      unit: "MB",
+      value: Math.max(1, Math.round(bytes / MIB_BYTES)),
+    };
+  }
+  return { unit: "GB", value: gib };
+}
+
 export function formatGiB(
   bytes: number | null | undefined,
   language: Language = "en",
 ): string {
   if (bytes == null || !Number.isFinite(bytes)) return "—";
-  if (bytes === 0) return "0 GB";
+  if (bytes <= 0) return "0 GB";
   const locale = formatLocale(language);
-  const gib = bytes / GIB_BYTES;
-  if (gib < 0.1) {
-    const mib = bytes / MIB_BYTES;
-    return `${getNumberFormat(locale, 0).format(mib)} MB`;
+  const display = computePositiveMemoryDisplay(bytes);
+  if (display.unit === "MB") {
+    return `${getNumberFormat(locale, 0).format(display.value)} MB`;
   }
-  const digits = gib >= 100 ? 0 : 1;
-  return `${getNumberFormat(locale, digits).format(gib)} GB`;
+  const digits = display.value >= 100 ? 0 : 1;
+  return `${getNumberFormat(locale, digits).format(display.value)} GB`;
 }
 
 export function formatMs(

@@ -3,6 +3,7 @@ import type {
   CapabilitySystemTelemetry,
   SystemTelemetrySnapshot,
 } from "@linger/wire-contracts/runner-gateway/types";
+import { parseDaemonToAgentEnvelope } from "@linger/wire-contracts/runner-gateway/validator";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -211,5 +212,61 @@ describe("Runner Gateway system telemetry", () => {
     );
     connection.disconnect();
     await expect(reading).rejects.toBeInstanceOf(LocalComputerOfflineError);
+  });
+
+  it("advertises system_telemetry_pinned_source in runner.welcome and validates both legacy and provenance-bearing snapshots", async () => {
+    const { gateway, connection, sent } = await connect("dev");
+    const welcome = sent.find((frame) => frame.type === "runner.welcome");
+    expect(welcome?.type).toBe("runner.welcome");
+    if (welcome?.type !== "runner.welcome") return;
+    expect(welcome.service_features).toContain(
+      "system_telemetry_pinned_source",
+    );
+
+    for (const source of [
+      undefined,
+      "measured",
+      "estimated",
+      "unavailable",
+    ] as const) {
+      const reading = gateway.systemTelemetry(target);
+      await vi.waitFor(() =>
+        expect(sent.some(isSystemTelemetryCommand)).toBe(true),
+      );
+      const request = [...sent].reverse().find(isSystemTelemetryCommand);
+      if (!request) throw new Error("Missing system telemetry command");
+      const snapshot: SystemTelemetrySnapshot = {
+        ...sampleSnapshot,
+        hardware: {
+          ...sampleSnapshot.hardware,
+          memory: {
+            ...sampleSnapshot.hardware.memory,
+            ...(source === "measured" || source === "estimated"
+              ? { pinned_retrieval_bytes: 750_000_000 }
+              : {}),
+            ...(source !== undefined
+              ? { pinned_retrieval_source: source }
+              : {}),
+          },
+        },
+      };
+      const rawEnvelope = {
+        type: "executed" as const,
+        kind: "system_telemetry" as const,
+        action: "snapshot" as const,
+        outcome: "succeeded" as const,
+        protocol_version: request.protocol_version,
+        command_id: request.command_id,
+        runner_id: request.runner_id,
+        tenant_id: request.tenant_id,
+        owner_actor_id: request.owner_actor_id,
+        connection_epoch: request.connection_epoch,
+        expires_at: request.expires_at,
+        telemetry: snapshot,
+      };
+      const parsed = parseDaemonToAgentEnvelope(rawEnvelope);
+      await connection.receive(parsed);
+      await expect(reading).resolves.toEqual(snapshot);
+    }
   });
 });

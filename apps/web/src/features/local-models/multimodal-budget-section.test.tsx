@@ -1,8 +1,11 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
+
+import { containsSimpleModeJargon } from "./locmodel-ux-lingerx/simple-mode-copy";
 
 import type {
   LocalModelsView,
@@ -19,6 +22,7 @@ import {
 import {
   computeUnifiedMultimodalBudget,
   DEFAULT_24GB_SAFE_CEILING_BYTES,
+  PINNED_RETRIEVAL_BYTES,
 } from "./multimodal-budget";
 import { MultimodalBudgetSection } from "./multimodal-budget-section";
 
@@ -105,7 +109,15 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
       screen.getByRole("region", { name: "Unified memory multimodal budget" }),
     ).toBeVisible();
     expect(screen.getByText("Safe ceiling 15.5 GB / 24 GB")).toBeVisible();
-    expect(screen.getByText("8.8 GB / 15.5 GB active")).toBeVisible();
+    // Without live retrieval telemetry, active memory counts only confirmed loaded LLMs (7.5 GB),
+    // never fabricating the 1.3 GB static arbiter reserve into active usage.
+    expect(screen.getByText("7.5 GB / 15.5 GB active")).toBeVisible();
+    expect(screen.getByText("Telemetry unavailable")).toBeVisible();
+    expect(
+      screen.getByText(
+        "Pinned retrieval · telemetry unavailable (1.3 GB reserve)",
+      ),
+    ).toBeVisible();
     expect(screen.getByText("Qwen3.5-9B-oQ4e")).toBeVisible();
     expect(screen.getByText("FLUX.2 Klein 4B")).toBeVisible();
     expect(screen.getByText("Z-Image-Turbo")).toBeVisible();
@@ -236,7 +248,10 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
         exclusive_active: false,
         host_total_memory_bytes: gb(24),
         loaded_llm_bytes: 0,
+        pinned_active_models: ["qwen3-embedding-0.6b", "qwen3-reranker-0.6b"],
         pinned_bytes: gb(1.3),
+        pinned_resident_basis: "measured",
+        pinned_resident_bytes: gb(1.3),
         queued_waiters: 2,
         safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
         yielded_models: ["Qwen3.5-9B-MLX-4bit"],
@@ -507,5 +522,596 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
       target_id: "mlx-video",
       target_type: "engine",
     });
+  });
+
+  it("distinguishes partial measured, full measured, disabled, and telemetry-unavailable retrieval states with jargon-free Simple Mode copy", async () => {
+    const view = mac24GbView();
+
+    // 1. Partial measured resident (only embedding loaded ~0.7 GB)
+    const partialStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: 0,
+        pinned_active_models: ["qwen3-embedding-0.6b"],
+        pinned_bytes: gb(1.3),
+        pinned_resident_basis: "measured",
+        pinned_resident_bytes: 750_000_000,
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "computer-m6-24gb",
+      online: true,
+    };
+    const { container, rerender } = render(
+      <MultimodalBudgetSection liveStatus={partialStatus} view={view} />,
+    );
+    expect(
+      container.querySelector(
+        '[data-resident-retrieval-card="measured_resident"]',
+      ),
+    ).toBeVisible();
+    expect(screen.getByText("Partially resident")).toBeVisible();
+    expect(
+      screen.getByText(/Measured resident 0\.7 GB currently loaded/u),
+    ).toBeVisible();
+
+    // 2. Simple Mode disabled state must contain zero developer jargon in en & zh-CN.
+    const disabledStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: 0,
+        pinned_active_models: [],
+        pinned_bytes: gb(1.3),
+        pinned_resident_basis: "measured",
+        pinned_resident_bytes: 0,
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "computer-m6-24gb",
+      online: true,
+    };
+    rerender(
+      <InterfaceContext value={{ simple: true } as never}>
+        <MultimodalBudgetSection liveStatus={disabledStatus} view={view} />
+      </InterfaceContext>,
+    );
+    const simpleCardEn = container.querySelector<HTMLElement>(
+      '[data-resident-retrieval-card="inactive"]',
+    )!;
+    expect(simpleCardEn).toBeVisible();
+    expect(simpleCardEn.textContent).toContain("0 GB currently resident");
+    expect(containsSimpleModeJargon(simpleCardEn.textContent ?? "")).toBe(
+      false,
+    );
+
+    await setLanguage("zh-CN");
+    rerender(
+      <InterfaceContext value={{ simple: true } as never}>
+        <MultimodalBudgetSection liveStatus={disabledStatus} view={view} />
+      </InterfaceContext>,
+    );
+    const simpleCardZh = container.querySelector<HTMLElement>(
+      '[data-resident-retrieval-card="inactive"]',
+    )!;
+    expect(simpleCardZh.textContent).toContain(
+      zhCN.localModels.multimodalGroupResidentInactiveSimpleNote.replace(
+        "{size}",
+        "1.3 GB",
+      ),
+    );
+    expect(containsSimpleModeJargon(simpleCardZh.textContent ?? "")).toBe(
+      false,
+    );
+  });
+
+  it("uses static reserve for capacity planning while keeping live usage honest (matches arbiter.go)", () => {
+    // 4.5 GiB chat + 10.5 GiB image under 15.5 GiB safe budget with 0 live resident
+    // retrieval: current usage is 4.5 GB, but arbiter.go still reserves 1.3 GiB so
+    // 1.3 + 4.5 + 10.5 > 15.5 -> Soft yield (not Coexist).
+    const view = mac24GbView({
+      id: "qwen3-8b-q4",
+      memoryGb: 4.5,
+      name: "Qwen3 8B",
+    });
+    const disabledStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: gb(4.5),
+        pinned_active_models: [],
+        pinned_bytes: 1_395_864_371,
+        pinned_resident_basis: "measured",
+        pinned_resident_bytes: 0,
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "computer-m6-24gb",
+      online: true,
+    };
+
+    const budget = computeUnifiedMultimodalBudget(view, disabledStatus);
+    expect(budget).not.toBeNull();
+    expect(budget?.pinnedBytes).toBe(0);
+    expect(budget?.activeModelBytes).toBe(gb(4.5));
+    expect(budget?.imagePresets[0].strategy).toBe("soft_yield");
+    expect(budget?.imagePresets[1].strategy).toBe("coexist");
+  });
+
+  it("reconciles ONNX-only retrieval + OCR and mixed oMLX + ONNX without double-counting and ignores speech-only legacy holders", () => {
+    const view = mac24GbView();
+    const onnxOcrBytes = 512 * 1024 ** 2;
+
+    // 1. ONNX-only embedding (750MB) + OCR (512MiB): Retrieval card is active estimated 750MB,
+    // ONNX segment keeps only 512MiB OCR, total active == 750MB + 512MiB.
+    const onnxOnlyStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: 0,
+        onnx_active_models: ["qwen3-embedding-0.6b-onnx", "pp-ocrv6-medium"],
+        onnx_resident_bytes: 750_000_000 + onnxOcrBytes,
+        onnx_retrieval_resident_bytes: 750_000_000,
+        pinned_active_models: ["qwen3-embedding-0.6b-onnx"],
+        pinned_bytes: 1_395_864_371,
+        pinned_resident_basis: "estimated",
+        pinned_resident_bytes: 750_000_000,
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "computer-m6-24gb",
+      online: true,
+    };
+    const onnxBudget = computeUnifiedMultimodalBudget(view, onnxOnlyStatus);
+    expect(onnxBudget?.retrievalFootprint.kind).toBe("estimated_resident");
+    expect(onnxBudget?.pinnedBytes).toBe(750_000_000);
+    expect(onnxBudget?.onnxResidentBytes).toBe(onnxOcrBytes);
+    expect(onnxBudget?.onnxActiveModels).toEqual(["pp-ocrv6-medium"]);
+    expect(onnxBudget?.activeModelBytes).toBe(750_000_000 + onnxOcrBytes);
+
+    // 2. Mixed oMLX reranker (645,864,371 B) + ONNX embedding (750,000,000 B) + OCR (512 MiB).
+    const mixedStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: 0,
+        onnx_active_models: ["qwen3-embedding-0.6b-onnx", "pp-ocrv6-medium"],
+        onnx_resident_bytes: 750_000_000 + onnxOcrBytes,
+        onnx_retrieval_resident_bytes: 750_000_000,
+        pinned_active_models: [
+          "qwen3-embedding-0.6b-onnx",
+          "qwen3-reranker-0.6b",
+        ],
+        pinned_bytes: 1_395_864_371,
+        pinned_resident_basis: "estimated",
+        pinned_resident_bytes: 1_395_864_371,
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "computer-m6-24gb",
+      online: true,
+    };
+    const mixedBudget = computeUnifiedMultimodalBudget(view, mixedStatus);
+    expect(mixedBudget?.pinnedBytes).toBe(1_395_864_371);
+    expect(mixedBudget?.onnxResidentBytes).toBe(onnxOcrBytes);
+    expect(mixedBudget?.activeModelBytes).toBe(1_395_864_371 + onnxOcrBytes);
+
+    // 3. Speech-only 1 GiB component holder alongside 1 GiB audio_resident_bytes
+    // must NOT be double-counted as 2 GiB.
+    const speechView: LocalModelsView = {
+      ...mac24GbView(),
+      pools: [
+        {
+          ...memoryPool("unified", 17.8),
+          holders: [
+            {
+              bytes: gb(1),
+              id: "speech-whisper-v3",
+              kind: "component",
+              name: "Speech Whisper",
+            },
+          ],
+          used_bytes: gb(1),
+        },
+      ],
+    };
+    const speechAudioStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        audio_active_models: ["whisper-large-v3"],
+        audio_resident_bytes: gb(1),
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: 0,
+        pinned_bytes: 1_395_864_371,
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "computer-m6-24gb",
+      online: true,
+    };
+    const speechBudget = computeUnifiedMultimodalBudget(
+      speechView,
+      speechAudioStatus,
+    );
+    expect(speechBudget?.pinnedBytes).toBe(0);
+    expect(speechBudget?.audioResidentBytes).toBe(gb(1));
+    expect(speechBudget?.activeModelBytes).toBe(gb(1));
+
+    // 4. Runtime null pinned_resident_basis does not crash computeUnifiedMultimodalBudget.
+    const nullBasisStatus: LocalMultimodalStatusView = {
+      ...speechAudioStatus,
+      arbiter: {
+        ...speechAudioStatus.arbiter!,
+        pinned_resident_basis: null as unknown as "measured",
+      },
+    };
+    const safeNullBudget = computeUnifiedMultimodalBudget(
+      view,
+      nullBasisStatus,
+    );
+    expect(safeNullBudget?.retrievalFootprint.kind).toBe(
+      "telemetry_unavailable",
+    );
+  });
+
+  it("renders zero developer jargon in Simple Mode even with populated managed engines and models (en & zh-CN)", async () => {
+    const view = mac24GbView();
+    const populatedStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: 0,
+        pinned_active_models: [],
+        pinned_bytes: 1_395_864_371,
+        pinned_resident_basis: "measured",
+        pinned_resident_bytes: 0,
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "computer-m6-24gb",
+      engines: [
+        {
+          can_install: false,
+          can_uninstall: true,
+          id: "omlx",
+          installed: true,
+          modality: "retrieval",
+          name: "oMLX",
+          origin: "managed",
+          running: false,
+          state: "installed",
+          supports_service_control: true,
+          version: "0.8.5",
+        },
+        {
+          can_install: true,
+          can_uninstall: false,
+          id: "mflux",
+          installed: false,
+          modality: "image",
+          name: "mflux",
+          origin: "none",
+          running: false,
+          state: "absent",
+          supports_service_control: false,
+        },
+        {
+          can_install: false,
+          can_uninstall: true,
+          id: "mlx-video",
+          installed: true,
+          modality: "video",
+          name: "mlx-video",
+          origin: "managed",
+          running: false,
+          state: "installed",
+          supports_service_control: false,
+          version: "0.1.0",
+        },
+      ],
+      management_available: true,
+      models: [
+        {
+          can_download: true,
+          can_remove: false,
+          disk_bytes: 0,
+          engine: "omlx",
+          estimated_disk_bytes: 680_000_000,
+          estimated_peak_bytes: 750_000_000,
+          id: "qwen3-embedding-0.6b",
+          installed: false,
+          license: "Apache-2.0",
+          modality: "retrieval",
+          name: "Qwen3-Embedding-0.6B",
+          origin: "none",
+          quantization: "8-bit MLX",
+          repo_id: "mlx-community/Qwen3-Embedding-0.6B-8bit",
+          requires_exclusive_lease: false,
+          resident: true,
+          role: "embedding",
+          state: "absent",
+          supports_edit: false,
+        },
+        {
+          can_download: true,
+          can_remove: false,
+          disk_bytes: 0,
+          engine: "mflux",
+          estimated_disk_bytes: gb(4.3),
+          estimated_peak_bytes: gb(10.5),
+          id: "flux2-klein-4b",
+          installed: false,
+          license: "Apache-2.0",
+          modality: "image",
+          name: "FLUX.2 Klein 4B",
+          origin: "none",
+          quantization: "4-bit MLX",
+          repo_id: "mflux-community/flux2-klein-4b-mflux-q4",
+          requires_exclusive_lease: false,
+          resident: false,
+          role: "image_generation",
+          state: "absent",
+          supports_edit: true,
+        },
+      ],
+      online: true,
+      platform_supported: true,
+    };
+
+    const { container, rerender } = render(
+      <InterfaceContext value={{ simple: true } as never}>
+        <MultimodalBudgetSection liveStatus={populatedStatus} view={view} />
+      </InterfaceContext>,
+    );
+    const enText = container.textContent ?? "";
+    expect(enText).not.toContain("oMLX");
+    expect(enText).not.toContain("8-bit MLX");
+    expect(enText).not.toContain("4-bit MLX");
+    expect(containsSimpleModeJargon(enText)).toBe(false);
+
+    await setLanguage("zh-CN");
+    rerender(
+      <InterfaceContext value={{ simple: true } as never}>
+        <MultimodalBudgetSection liveStatus={populatedStatus} view={view} />
+      </InterfaceContext>,
+    );
+    const zhText = container.textContent ?? "";
+    expect(zhText).not.toContain("oMLX");
+    expect(zhText).not.toContain("8-bit MLX");
+    expect(zhText).not.toContain("4-bit MLX");
+    expect(containsSimpleModeJargon(zhText)).toBe(false);
+  });
+
+  it("plans preset coexistence against validated arbiter pinned_bytes (matching Go arbiter even when live retrieval exceeds reserve or reserve is 0)", () => {
+    const view = mac24GbView({
+      id: "qwen3.5-4b",
+      memoryGb: 3.5,
+      name: "Qwen3.5-4B",
+    });
+    // aboveReserve: 15.5 GiB ceiling, 1.3 GiB static reserve, 3.5 GiB LLM, 10.5 GiB FLUX,
+    // 2 GiB live retrieval -> 1.3 + 3.5 + 10.5 = 15.3 GiB <= 15.5 GiB -> coexist!
+    const aboveReserveStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: gb(3.5),
+        pinned_active_models: ["qwen3-embedding-0.6b", "qwen3-reranker-0.6b"],
+        pinned_bytes: PINNED_RETRIEVAL_BYTES,
+        pinned_resident_basis: "measured",
+        pinned_resident_bytes: gb(2),
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "computer-m6-24gb",
+      management_available: true,
+      online: true,
+      platform_supported: true,
+    };
+    const aboveReserveBudget = computeUnifiedMultimodalBudget(
+      view,
+      aboveReserveStatus,
+    );
+    expect(aboveReserveBudget).not.toBeNull();
+    // Live usage display reflects actual 2 GiB resident + 3.5 GiB LLM = 5.5 GiB.
+    expect(aboveReserveBudget?.pinnedBytes).toBe(gb(2));
+    expect(aboveReserveBudget?.activeModelBytes).toBe(gb(5.5));
+    // Capacity planning uses static arbiter pinned_bytes (1.3 GiB), matching Go Acquire -> coexist.
+    expect(aboveReserveBudget?.imagePresets[0].strategy).toBe("coexist");
+
+    // Explicit pinned_bytes = 0 from arbiter: 0 + 5.0 GiB LLM + 10.5 GiB FLUX = 15.5 GiB -> coexist.
+    const zeroReserveView = mac24GbView({
+      id: "qwen3.5-7b",
+      memoryGb: 5,
+      name: "Qwen3.5-7B",
+    });
+    const zeroReserveStatus: LocalMultimodalStatusView = {
+      ...aboveReserveStatus,
+      arbiter: {
+        ...aboveReserveStatus.arbiter!,
+        loaded_llm_bytes: gb(5),
+        pinned_bytes: 0,
+        pinned_resident_bytes: gb(1),
+      },
+    };
+    const zeroReserveBudget = computeUnifiedMultimodalBudget(
+      zeroReserveView,
+      zeroReserveStatus,
+    );
+    expect(zeroReserveBudget?.imagePresets[0].strategy).toBe("coexist");
+  });
+
+  it("hides raw engine install progress and error strings (e.g. Installing oMLX via uv) in Simple Mode in both en and zh-CN while keeping them in Expert Mode", async () => {
+    const view = mac24GbView();
+    const installingAndFailedStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: 0,
+        pinned_bytes: PINNED_RETRIEVAL_BYTES,
+        pinned_resident_basis: "measured",
+        pinned_resident_bytes: 0,
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "computer-m6-24gb",
+      engines: [
+        {
+          can_install: false,
+          can_uninstall: false,
+          id: "omlx",
+          installed: false,
+          job: {
+            action: "install",
+            id: "job-omlx-1",
+            message: "Installing oMLX via uv",
+            phase: "install",
+            started_at: "2026-12-22T00:00:00Z",
+            status: "running",
+          },
+          modality: "retrieval",
+          name: "oMLX",
+          origin: "none",
+          running: false,
+          state: "installing",
+          supports_service_control: true,
+        },
+        {
+          can_install: true,
+          can_uninstall: false,
+          error: {
+            code: "INSTALL_FAILED",
+            message: "uv pip install mflux failed in Python venv",
+          },
+          id: "mflux",
+          installed: false,
+          modality: "image",
+          name: "mflux",
+          origin: "none",
+          running: false,
+          state: "failed",
+          supports_service_control: false,
+        },
+      ],
+      management_available: true,
+      models: [
+        {
+          can_download: true,
+          can_remove: false,
+          disk_bytes: 0,
+          engine: "omlx",
+          error: {
+            code: "DOWNLOAD_FAILED",
+            message: "hf_hub download failed for oMLX 8-bit MLX weights",
+          },
+          estimated_disk_bytes: 680_000_000,
+          estimated_peak_bytes: 750_000_000,
+          id: "qwen3-embedding-0.6b",
+          installed: false,
+          license: "Apache-2.0",
+          modality: "retrieval",
+          name: "Qwen3-Embedding-0.6B",
+          origin: "none",
+          quantization: "8-bit MLX",
+          repo_id: "mlx-community/Qwen3-Embedding-0.6B-8bit",
+          requires_exclusive_lease: false,
+          resident: true,
+          role: "embedding",
+          state: "failed",
+          supports_edit: false,
+        },
+      ],
+      online: true,
+      platform_supported: true,
+    };
+
+    const { container, rerender } = render(
+      <InterfaceContext value={{ simple: true } as never}>
+        <MultimodalBudgetSection
+          liveStatus={installingAndFailedStatus}
+          view={view}
+        />
+      </InterfaceContext>,
+    );
+    const simpleEn = container.textContent ?? "";
+    expect(simpleEn).not.toContain("Installing oMLX via uv");
+    expect(simpleEn).not.toContain("uv pip install");
+    expect(simpleEn).not.toContain("hf_hub");
+    expect(simpleEn).not.toContain("oMLX");
+    expect(simpleEn).not.toContain("8-bit MLX");
+    expect(simpleEn).toContain("Installing service components");
+    expect(simpleEn).toContain("Installation didn't finish. Try again.");
+    expect(simpleEn).toContain("Download didn't finish. Try again.");
+    expect(containsSimpleModeJargon(simpleEn)).toBe(false);
+
+    await setLanguage("zh-CN");
+    rerender(
+      <InterfaceContext value={{ simple: true } as never}>
+        <MultimodalBudgetSection
+          liveStatus={installingAndFailedStatus}
+          view={view}
+        />
+      </InterfaceContext>,
+    );
+    const simpleZh = container.textContent ?? "";
+    expect(simpleZh).not.toContain("Installing oMLX via uv");
+    expect(simpleZh).not.toContain("uv pip install");
+    expect(simpleZh).not.toContain("hf_hub");
+    expect(simpleZh).not.toContain("oMLX");
+    expect(simpleZh).not.toContain("8-bit MLX");
+    expect(simpleZh).toContain(
+      zhCN.localModels.multimodalSimpleEnginePhaseInstalling,
+    );
+    expect(simpleZh).toContain(
+      zhCN.localModels.multimodalSimpleEngineFailedNote,
+    );
+    expect(simpleZh).toContain(
+      zhCN.localModels.multimodalSimpleModelFailedNote,
+    );
+    expect(containsSimpleModeJargon(simpleZh)).toBe(false);
+
+    // Expert Mode retains raw diagnostic progress and error strings.
+    await setLanguage("en");
+    rerender(
+      <InterfaceContext value={{ simple: false } as never}>
+        <MultimodalBudgetSection
+          liveStatus={installingAndFailedStatus}
+          view={view}
+        />
+      </InterfaceContext>,
+    );
+    const expertEn = container.textContent ?? "";
+    expect(expertEn).toContain("Installing oMLX via uv");
+    expect(expertEn).toContain("uv pip install mflux failed in Python venv");
+    expect(expertEn).toContain(
+      "hf_hub download failed for oMLX 8-bit MLX weights",
+    );
   });
 });

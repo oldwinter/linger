@@ -2560,19 +2560,19 @@ func (e PersonalWikiRelatedMode) Valid() bool {
 
 // Defines values for PersonalWikiSearchMatchSource.
 const (
-	PersonalWikiSearchMatchSourceHybrid   PersonalWikiSearchMatchSource = "hybrid"
-	PersonalWikiSearchMatchSourceLexical  PersonalWikiSearchMatchSource = "lexical"
-	PersonalWikiSearchMatchSourceSemantic PersonalWikiSearchMatchSource = "semantic"
+	Hybrid   PersonalWikiSearchMatchSource = "hybrid"
+	Lexical  PersonalWikiSearchMatchSource = "lexical"
+	Semantic PersonalWikiSearchMatchSource = "semantic"
 )
 
 // Valid indicates whether the value is a known member of the PersonalWikiSearchMatchSource enum.
 func (e PersonalWikiSearchMatchSource) Valid() bool {
 	switch e {
-	case PersonalWikiSearchMatchSourceHybrid:
+	case Hybrid:
 		return true
-	case PersonalWikiSearchMatchSourceLexical:
+	case Lexical:
 		return true
-	case PersonalWikiSearchMatchSourceSemantic:
+	case Semantic:
 		return true
 	default:
 		return false
@@ -2885,6 +2885,27 @@ func (e SystemTelemetryEventSeverity) Valid() bool {
 	case SystemTelemetryEventSeverityInfo:
 		return true
 	case SystemTelemetryEventSeverityWarn:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SystemTelemetryMemoryPinnedRetrievalSource.
+const (
+	SystemTelemetryMemoryPinnedRetrievalSourceEstimated   SystemTelemetryMemoryPinnedRetrievalSource = "estimated"
+	SystemTelemetryMemoryPinnedRetrievalSourceMeasured    SystemTelemetryMemoryPinnedRetrievalSource = "measured"
+	SystemTelemetryMemoryPinnedRetrievalSourceUnavailable SystemTelemetryMemoryPinnedRetrievalSource = "unavailable"
+)
+
+// Valid indicates whether the value is a known member of the SystemTelemetryMemoryPinnedRetrievalSource enum.
+func (e SystemTelemetryMemoryPinnedRetrievalSource) Valid() bool {
+	switch e {
+	case SystemTelemetryMemoryPinnedRetrievalSourceEstimated:
+		return true
+	case SystemTelemetryMemoryPinnedRetrievalSourceMeasured:
+		return true
+	case SystemTelemetryMemoryPinnedRetrievalSourceUnavailable:
 		return true
 	default:
 		return false
@@ -5662,17 +5683,20 @@ type SystemTelemetryMemory struct {
 	MultimodalBytes *int64 `json:"multimodal_bytes,omitempty"`
 	OsWiredBytes    *int64 `json:"os_wired_bytes,omitempty"`
 
-	// PinnedRetrievalBytes Pinned local retrieval models (embedding and reranker) from the memory arbiter.
-	PinnedRetrievalBytes       *int64   `json:"pinned_retrieval_bytes,omitempty"`
-	RecommendedWorkingSetBytes *int64   `json:"recommended_working_set_bytes,omitempty"`
-	SwapIoMbS                  *float32 `json:"swap_io_mb_s,omitempty"`
-	SwapTotalBytes             *int64   `json:"swap_total_bytes,omitempty"`
-	SwapUsedBytes              *int64   `json:"swap_used_bytes,omitempty"`
-	SystemRamAvailableBytes    int64    `json:"system_ram_available_bytes"`
-	SystemRamTotalBytes        int64    `json:"system_ram_total_bytes"`
-	SystemRamUsedBytes         int64    `json:"system_ram_used_bytes"`
-	TotalBytes                 int64    `json:"total_bytes"`
-	UsedBytes                  int64    `json:"used_bytes"`
+	// PinnedRetrievalBytes Live resident local retrieval models (embedding and reranker) memory in bytes when actually loaded; omitted when no retrieval model is resident.
+	PinnedRetrievalBytes *int64 `json:"pinned_retrieval_bytes,omitempty"`
+
+	// PinnedRetrievalSource Provenance of pinned_retrieval_bytes (measured from live engine telemetry, estimated from an active runtime, or unavailable when residency cannot be verified; absent on legacy daemons that reported static arbiter reserve).
+	PinnedRetrievalSource      *SystemTelemetryMemoryPinnedRetrievalSource `json:"pinned_retrieval_source,omitempty"`
+	RecommendedWorkingSetBytes *int64                                      `json:"recommended_working_set_bytes,omitempty"`
+	SwapIoMbS                  *float32                                    `json:"swap_io_mb_s,omitempty"`
+	SwapTotalBytes             *int64                                      `json:"swap_total_bytes,omitempty"`
+	SwapUsedBytes              *int64                                      `json:"swap_used_bytes,omitempty"`
+	SystemRamAvailableBytes    int64                                       `json:"system_ram_available_bytes"`
+	SystemRamTotalBytes        int64                                       `json:"system_ram_total_bytes"`
+	SystemRamUsedBytes         int64                                       `json:"system_ram_used_bytes"`
+	TotalBytes                 int64                                       `json:"total_bytes"`
+	UsedBytes                  int64                                       `json:"used_bytes"`
 
 	// VoiceBytes Resident local speech-to-text and text-to-speech runtime memory footprint.
 	VoiceBytes     *int64 `json:"voice_bytes,omitempty"`
@@ -5680,6 +5704,9 @@ type SystemTelemetryMemory struct {
 	VramTotalBytes *int64 `json:"vram_total_bytes,omitempty"`
 	VramUsedBytes  *int64 `json:"vram_used_bytes,omitempty"`
 }
+
+// SystemTelemetryMemoryPinnedRetrievalSource Provenance of pinned_retrieval_bytes (measured from live engine telemetry, estimated from an active runtime, or unavailable when residency cannot be verified; absent on legacy daemons that reported static arbiter reserve).
+type SystemTelemetryMemoryPinnedRetrievalSource string
 
 // SystemTelemetryMemoryPressure defines model for SystemTelemetryMemoryPressure.
 type SystemTelemetryMemoryPressure string

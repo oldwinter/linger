@@ -211,10 +211,22 @@ components:
           format: int64
           minimum: 0
         pinned_retrieval_bytes:
-          description: Pinned local retrieval models (embedding and reranker) from the memory arbiter.
+          description: Live resident local retrieval models (embedding and reranker) memory in bytes when actually loaded; omitted when no retrieval model is resident.
           type: integer
           format: int64
           minimum: 0
+          nullable: true
+        pinned_retrieval_source:
+          description: Provenance of pinned_retrieval_bytes (measured from live engine telemetry, estimated from an active runtime, or unavailable when residency cannot be verified; absent on legacy daemons that reported static arbiter reserve).
+          type: string
+          enum:
+            - measured
+            - estimated
+            - unavailable
+          x-enum-varnames:
+            - SystemTelemetryMemoryPinnedRetrievalSourceMeasured
+            - SystemTelemetryMemoryPinnedRetrievalSourceEstimated
+            - SystemTelemetryMemoryPinnedRetrievalSourceUnavailable
           nullable: true
         multimodal_bytes:
           description: Active on-demand multimodal leases (image and video engines) from the memory arbiter.

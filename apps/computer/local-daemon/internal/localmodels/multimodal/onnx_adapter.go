@@ -542,41 +542,88 @@ func onnxModelDirName(modelID string) string {
 	}
 }
 
-// ResidentMemory returns the real estimated resident RAM used by currently
-// loaded ONNX models when the loopback onnx_server.py worker is alive, or 0
-// when unloaded/idle. Never spawns Python or fakes non-zero numbers.
-func (a *ONNXAdapter) ResidentMemory() (uint64, []string) {
+// ONNXResidentMemoryBreakdown captures total, retrieval-only, and non-retrieval
+// estimated ONNX worker resident memory atomically under a single adapter lock.
+type ONNXResidentMemoryBreakdown struct {
+	TotalBytes         uint64
+	ActiveModels       []string
+	RetrievalBytes     uint64
+	RetrievalModels    []string
+	NonRetrievalBytes  uint64
+	NonRetrievalModels []string
+}
+
+func isONNXRetrievalModelID(modelID string) bool {
+	return modelID == ONNXModelEmbeddingID || modelID == ONNXModelRerankerID
+}
+
+func onnxModelEstimatedBytes(modelID string) uint64 {
+	switch modelID {
+	case ONNXModelEmbeddingID:
+		return 750_000_000
+	case ONNXModelRerankerID:
+		return 645_864_371
+	case ONNXModelOCRID:
+		return 512 << 20
+	default:
+		return 256 << 20
+	}
+}
+
+// ResidentMemoryBreakdown returns an atomic single-lock split of active ONNX
+// worker memory across retrieval (embedding/reranker) and non-retrieval (OCR)
+// models. Never spawns Python or fakes non-zero numbers.
+func (a *ONNXAdapter) ResidentMemoryBreakdown() ONNXResidentMemoryBreakdown {
 	if a == nil {
-		return 0, nil
+		return ONNXResidentMemoryBreakdown{}
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.cmd == nil || a.serverURL == "" {
-		return 0, nil
+		return ONNXResidentMemoryBreakdown{}
 	}
-	var total uint64
-	active := make([]string, 0, len(a.loadedModels))
+	var out ONNXResidentMemoryBreakdown
 	for modelID, loaded := range a.loadedModels {
 		if !loaded {
 			continue
 		}
-		active = append(active, modelID)
-		switch modelID {
-		case ONNXModelEmbeddingID:
-			total += 750_000_000
-		case ONNXModelRerankerID:
-			total += 645_864_371
-		case ONNXModelOCRID:
-			total += 512 << 20
-		default:
-			total += 256 << 20
+		bytes := onnxModelEstimatedBytes(modelID)
+		out.TotalBytes += bytes
+		out.ActiveModels = append(out.ActiveModels, modelID)
+		if isONNXRetrievalModelID(modelID) {
+			out.RetrievalBytes += bytes
+			out.RetrievalModels = append(out.RetrievalModels, modelID)
+		} else {
+			out.NonRetrievalBytes += bytes
+			out.NonRetrievalModels = append(out.NonRetrievalModels, modelID)
 		}
 	}
-	slices.Sort(active)
-	if len(active) == 0 {
+	slices.Sort(out.ActiveModels)
+	slices.Sort(out.RetrievalModels)
+	slices.Sort(out.NonRetrievalModels)
+	return out
+}
+
+// ResidentMemory returns the real estimated resident RAM used by currently
+// loaded ONNX models when the loopback onnx_server.py worker is alive, or 0
+// when unloaded/idle. Never spawns Python or fakes non-zero numbers.
+func (a *ONNXAdapter) ResidentMemory() (uint64, []string) {
+	b := a.ResidentMemoryBreakdown()
+	if len(b.ActiveModels) == 0 {
 		return 0, nil
 	}
-	return total, active
+	return b.TotalBytes, b.ActiveModels
+}
+
+// RetrievalResidentMemory returns estimated resident RAM held specifically by
+// currently loaded ONNX retrieval models (embedding and reranker), or 0 when
+// unloaded/idle.
+func (a *ONNXAdapter) RetrievalResidentMemory() (uint64, []string) {
+	b := a.ResidentMemoryBreakdown()
+	if len(b.RetrievalModels) == 0 {
+		return 0, nil
+	}
+	return b.RetrievalBytes, b.RetrievalModels
 }
 
 // Status returns a live summary of ONNX Runtime, installed models, active EP,
