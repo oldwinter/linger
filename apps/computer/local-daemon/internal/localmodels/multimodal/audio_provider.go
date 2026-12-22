@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -633,6 +634,93 @@ func (p *AudioProvider) evictResidentMLX(ctx context.Context) error {
 	}
 	p.UnloadEngine(ctx, EngineMLXAudio)
 	return nil
+}
+
+// ResidentMemory returns the combined live resident memory footprint across
+// active Sherpa-ONNX and MLX Audio workers, or 0 when no audio worker is loaded.
+func (p *AudioProvider) ResidentMemory() (uint64, []string) {
+	if p == nil {
+		return 0, nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var total uint64
+	seen := make(map[string]struct{})
+	active := make([]string, 0, 4)
+	addModel := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		active = append(active, id)
+	}
+
+	if w := p.workers[EngineMLXAudio]; w != nil && w.alive() {
+		var mlxBytes uint64
+		for id, loaded := range w.loadedModels {
+			if !loaded {
+				continue
+			}
+			addModel(id)
+			if entry, ok := lookupAudioCatalog(id); ok && entry.RamEstimateBytes > mlxBytes {
+				mlxBytes = entry.RamEstimateBytes
+			}
+		}
+		for id, count := range w.inFlightByModel {
+			if count <= 0 {
+				continue
+			}
+			addModel(id)
+			if entry, ok := lookupAudioCatalog(id); ok && entry.RamEstimateBytes > mlxBytes {
+				mlxBytes = entry.RamEstimateBytes
+			}
+		}
+		if mlxBytes == 0 {
+			if entry, ok := lookupAudioCatalog(w.lastModelID); ok {
+				addModel(entry.ID)
+				mlxBytes = entry.RamEstimateBytes
+			} else if entry, ok := lookupAudioCatalog(ModelIDQwen3ASR8Bit); ok {
+				mlxBytes = entry.RamEstimateBytes
+			}
+		}
+		total += mlxBytes
+	}
+
+	if w := p.workers[EngineSherpaONNX]; w != nil && w.alive() {
+		counted := make(map[string]struct{})
+		for id, loaded := range w.loadedModels {
+			if !loaded {
+				continue
+			}
+			if _, ok := counted[id]; ok {
+				continue
+			}
+			counted[id] = struct{}{}
+			addModel(id)
+			if entry, ok := lookupAudioCatalog(id); ok {
+				total += entry.RamEstimateBytes
+			}
+		}
+		for id, count := range w.inFlightByModel {
+			if count <= 0 {
+				continue
+			}
+			if _, ok := counted[id]; ok {
+				continue
+			}
+			counted[id] = struct{}{}
+			addModel(id)
+			if entry, ok := lookupAudioCatalog(id); ok {
+				total += entry.RamEstimateBytes
+			}
+		}
+	}
+
+	sort.Strings(active)
+	return total, active
 }
 
 // ReloadHardwareAccel advances hwAccelGen synchronously and invalidates any

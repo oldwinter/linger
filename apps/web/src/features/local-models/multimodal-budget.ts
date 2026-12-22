@@ -49,6 +49,10 @@ export interface UnifiedMultimodalBudget {
   readonly pinnedBytes: number;
   readonly loadedLlmBytes: number;
   readonly loadedLlmNames: readonly string[];
+  readonly onnxResidentBytes: number;
+  readonly audioResidentBytes: number;
+  readonly onnxActiveModels: readonly string[];
+  readonly audioActiveModels: readonly string[];
   readonly activeMultimodalBytes: number;
   readonly activeModelBytes: number;
   readonly headroomBytes: number;
@@ -57,6 +61,8 @@ export interface UnifiedMultimodalBudget {
   readonly safeCeilingPercent: number;
   readonly pinnedPercent: number;
   readonly llmPercent: number;
+  readonly onnxPercent: number;
+  readonly audioPercent: number;
   readonly multimodalPercent: number;
   readonly hostReservePercent: number;
   readonly liveConnected: boolean;
@@ -274,11 +280,27 @@ export function computeUnifiedMultimodalBudget(
       ? []
       : loadedModels.map((entry) => entry.model.name);
 
+  const onnxResidentBytes = Math.max(0, liveArbiter?.onnx_resident_bytes ?? 0);
+  const audioResidentBytes = Math.max(
+    0,
+    liveArbiter?.audio_resident_bytes ?? 0,
+  );
+  const onnxActiveModels = Array.isArray(liveArbiter?.onnx_active_models)
+    ? liveArbiter.onnx_active_models
+    : [];
+  const audioActiveModels = Array.isArray(liveArbiter?.audio_active_models)
+    ? liveArbiter.audio_active_models
+    : [];
   const activeMultimodalBytes = Math.max(
     0,
     liveArbiter?.active_multimodal_bytes ?? 0,
   );
-  const activeModelBytes = pinnedBytes + loadedLlmBytes + activeMultimodalBytes;
+  const activeModelBytes =
+    pinnedBytes +
+    loadedLlmBytes +
+    onnxResidentBytes +
+    audioResidentBytes +
+    activeMultimodalBytes;
   const headroomBytes = Math.max(0, safeCeilingBytes - activeModelBytes);
   const overSafeCeiling = activeModelBytes > safeCeilingBytes;
   const nearSafeCeiling =
@@ -289,8 +311,16 @@ export function computeUnifiedMultimodalBudget(
 
   const pinnedPercent = toPct(pinnedBytes);
   const llmPercent = Math.min(100 - pinnedPercent, toPct(loadedLlmBytes));
-  const multimodalPercent = Math.min(
+  const onnxPercent = Math.min(
     Math.max(0, 100 - pinnedPercent - llmPercent),
+    toPct(onnxResidentBytes),
+  );
+  const audioPercent = Math.min(
+    Math.max(0, 100 - pinnedPercent - llmPercent - onnxPercent),
+    toPct(audioResidentBytes),
+  );
+  const multimodalPercent = Math.min(
+    Math.max(0, 100 - pinnedPercent - llmPercent - onnxPercent - audioPercent),
     toPct(activeMultimodalBytes),
   );
   const safeCeilingPercent = toPct(safeCeilingBytes);
@@ -369,6 +399,10 @@ export function computeUnifiedMultimodalBudget(
     pinnedBytes,
     loadedLlmBytes,
     loadedLlmNames,
+    onnxResidentBytes,
+    audioResidentBytes,
+    onnxActiveModels,
+    audioActiveModels,
     activeMultimodalBytes,
     activeModelBytes,
     headroomBytes,
@@ -377,6 +411,8 @@ export function computeUnifiedMultimodalBudget(
     safeCeilingPercent,
     pinnedPercent,
     llmPercent,
+    onnxPercent,
+    audioPercent,
     multimodalPercent,
     hostReservePercent,
     liveConnected,

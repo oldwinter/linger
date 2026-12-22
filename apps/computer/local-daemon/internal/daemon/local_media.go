@@ -127,6 +127,7 @@ type LocalMediaService struct {
 	manager             *multimodal.Manager
 	omlxRunningProbe    func() bool
 	onOMLXControl       func(ctx context.Context, action string) error
+	audioMemoryProbe    func() (uint64, []string)
 	stateDirectory      string
 	computerID          string
 	onnxInstanceID      string
@@ -521,6 +522,17 @@ func (s *LocalMediaService) SetOMLXController(
 	s.SyncONNXRetrievalFallback()
 }
 
+// SetAudioMemoryProbe wires live resident audio memory (Sherpa-ONNX + MLX Audio)
+// reporting into the unified memory arbiter snapshot without spawning Python.
+func (s *LocalMediaService) SetAudioMemoryProbe(fn func() (uint64, []string)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.audioMemoryProbe = fn
+	s.mu.Unlock()
+}
+
 // StatusPayload returns a lightweight JSON-friendly summary of local media
 // presets, mflux/Wan2.1 installation state, companion package engine/model
 // status, and 24 GiB MemoryArbiter state suitable for control-plane frames.
@@ -604,6 +616,19 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 	wv := s.wanVideo.Status()
 	ox := s.onnx.Status()
 	arb := s.arbiter.Status()
+	if s.onnx != nil {
+		onnxBytes, onnxModels := s.onnx.ResidentMemory()
+		arb.ONNXResidentBytes = onnxBytes
+		arb.ONNXActiveModels = onnxModels
+	}
+	s.mu.Lock()
+	audioProbe := s.audioMemoryProbe
+	s.mu.Unlock()
+	if audioProbe != nil {
+		audioBytes, audioModels := audioProbe()
+		arb.AudioResidentBytes = audioBytes
+		arb.AudioActiveModels = audioModels
+	}
 	payload := map[string]any{
 		"available":            true,
 		"installed":            mf.Installed,
@@ -645,6 +670,9 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 		payload["platform_supported"] = mgrStatus.Platform.Supported
 		payload["managed_engines"] = mgrStatus.Engines
 		payload["managed_models"] = mgrStatus.Models
+		if mgrStatus.CustomModels != nil {
+			payload["custom_models"] = mgrStatus.CustomModels
+		}
 	} else if s.manager != nil {
 		if mgrStatus, err := s.manager.Status(ctx); err == nil {
 			s.overlayLiveEngineStates(&mgrStatus, mf.Running, wv.Running, ox.Running)
@@ -652,6 +680,9 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 			payload["platform_supported"] = mgrStatus.Platform.Supported
 			payload["managed_engines"] = mgrStatus.Engines
 			payload["managed_models"] = mgrStatus.Models
+			if mgrStatus.CustomModels != nil {
+				payload["custom_models"] = mgrStatus.CustomModels
+			}
 		} else {
 			slog.Debug("local_media.manager_status_failed", "error", err)
 		}
@@ -788,6 +819,104 @@ func (s *LocalMediaService) OCR(ctx context.Context, rawPayload json.RawMessage)
 		"latency_ms": res.LatencyMs,
 		"provider":   res.Provider,
 		"model":      res.Model,
+	}, nil
+}
+
+// ListCustomModels returns read-only custom model registrations (zero disk writes).
+func (s *LocalMediaService) ListCustomModels(ctx context.Context) (map[string]any, error) {
+	if s == nil || s.manager == nil {
+		return map[string]any{
+			"available": false,
+			"models":    []multimodal.CustomModelView{},
+		}, nil
+	}
+	models, err := s.manager.ListCustomModels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"available": true,
+		"models":    models,
+	}, nil
+}
+
+// ProbeCustomModel inspects a remote HuggingFace/ModelScope repo tree.
+func (s *LocalMediaService) ProbeCustomModel(ctx context.Context, rawPayload json.RawMessage) (map[string]any, error) {
+	if s == nil || s.manager == nil {
+		return nil, &multimodal.ManagerActionError{
+			Code:    "MANAGER_UNAVAILABLE",
+			Message: "Local multimodal management is not available on this computer.",
+		}
+	}
+	var req multimodal.CustomModelProbeRequest
+	if len(rawPayload) == 0 || json.Unmarshal(rawPayload, &req) != nil {
+		return nil, &multimodal.ManagerActionError{
+			Code:    "INVALID_REQUEST",
+			Message: "Invalid custom model probe payload.",
+		}
+	}
+	res, err := s.manager.ProbeCustomModel(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return marshalToJSONMap(res)
+}
+
+// InstallCustomModel registers a local weights directory (read-only reference)
+// or starts a managed remote download from HuggingFace/ModelScope.
+func (s *LocalMediaService) InstallCustomModel(ctx context.Context, rawPayload json.RawMessage) (map[string]any, error) {
+	if s == nil || s.manager == nil {
+		return nil, &multimodal.ManagerActionError{
+			Code:    "MANAGER_UNAVAILABLE",
+			Message: "Local multimodal management is not available on this computer.",
+		}
+	}
+	var req multimodal.CustomModelInstallRequest
+	if len(rawPayload) == 0 || json.Unmarshal(rawPayload, &req) != nil {
+		return nil, &multimodal.ManagerActionError{
+			Code:    "INVALID_REQUEST",
+			Message: "Invalid custom model install payload.",
+		}
+	}
+	model, models, err := s.manager.InstallCustomModel(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{
+		"accepted": true,
+		"models":   models,
+	}
+	if model != nil {
+		out["model"] = model
+	}
+	return out, nil
+}
+
+// RemoveCustomModel removes or cancels a custom model registration.
+func (s *LocalMediaService) RemoveCustomModel(ctx context.Context, rawPayload json.RawMessage) (map[string]any, error) {
+	if s == nil || s.manager == nil {
+		return nil, &multimodal.ManagerActionError{
+			Code:    "MANAGER_UNAVAILABLE",
+			Message: "Local multimodal management is not available on this computer.",
+		}
+	}
+	var req multimodal.CustomModelRemoveRequest
+	if len(rawPayload) == 0 || json.Unmarshal(rawPayload, &req) != nil {
+		return nil, &multimodal.ManagerActionError{
+			Code:    "INVALID_REQUEST",
+			Message: "Invalid custom model remove payload.",
+		}
+	}
+	res, models, err := s.manager.RemoveCustomModel(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"removed":       res.Removed,
+		"id":            res.ID,
+		"origin":        res.Origin,
+		"deleted_files": res.DeletedFiles,
+		"models":        models,
 	}, nil
 }
 

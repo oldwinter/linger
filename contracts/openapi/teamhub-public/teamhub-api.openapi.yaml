@@ -1530,6 +1530,160 @@ paths:
           $ref: '../components/common.yaml#/components/responses/BadGateway'
         '503':
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/custom:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    get:
+      tags: [Local Computers]
+      operationId: listLocalComputerCustomModels
+      summary: List user-registered custom local models on an owned Local Computer.
+      description: >-
+        Read-only listing of remotely installed custom models and read-only locally imported
+        weight directories registered on the owned Local Computer. Performs zero disk writes.
+      responses:
+        '200':
+          description: Registered custom local models.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-models.yaml#/components/schemas/LocalCustomModelListResponse'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+    post:
+      tags: [Local Computers]
+      operationId: installLocalComputerCustomModel
+      summary: Install a remote HuggingFace/ModelScope custom model or import an existing local weights directory.
+      description: >-
+        Registers and downloads a remote repository into managed custom storage or registers a
+        local weights directory in non-destructive read-only reference mode. Remote installs are
+        blocked with 409 AIRGAP_BLOCKED when Air-Gapped Mode is active.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-models.yaml#/components/schemas/LocalCustomModelInstallRequest'
+      responses:
+        '200':
+          description: Custom model installation started or local directory imported.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-models.yaml#/components/schemas/LocalCustomModelInstallResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+        '504':
+          description: Local Computer request timed out.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/common.yaml#/components/schemas/ErrorResponse'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/custom/probe:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    post:
+      tags: [Local Computers]
+      operationId: probeLocalComputerCustomModel
+      summary: Probe a remote HuggingFace or ModelScope repository for weight format, category, engine, and size.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-models.yaml#/components/schemas/LocalCustomModelProbeRequest'
+      responses:
+        '200':
+          description: Detected repository format, suggested category/engine, and host memory fit.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-models.yaml#/components/schemas/LocalCustomModelProbeResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+        '504':
+          description: Local Computer probe timed out.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/common.yaml#/components/schemas/ErrorResponse'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/custom/{modelId}:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+      - name: modelId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: '^custom-[a-z0-9][a-z0-9._-]{1,62}$'
+          maxLength: 80
+    delete:
+      tags: [Local Computers]
+      operationId: removeLocalComputerCustomModel
+      summary: Remove or cancel a custom local model registration.
+      description: >-
+        For locally imported folders, removes only the registry entry without deleting or touching
+        the user's external folder. For remotely downloaded models, removes managed weights and
+        registry metadata. Pass ?cancel=true to cancel an in-progress download.
+      parameters:
+        - name: cancel
+          in: query
+          required: false
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: Custom model removed or download cancelled.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-models.yaml#/components/schemas/LocalCustomModelRemoveResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel:
     parameters:
       - $ref: '#/components/parameters/TenantId'

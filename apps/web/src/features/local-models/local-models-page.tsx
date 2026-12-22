@@ -110,6 +110,7 @@ import {
   VoiceModelsOverviewCard,
   VoiceModelsUnifiedSection,
 } from "./multi-angle/multi-angle-sections";
+import { VadStatusCard } from "./multi-angle/vad-status-card";
 import { useAutoDownloadSource } from "./use-auto-download-source";
 import {
   MakeRoomDialog,
@@ -2099,6 +2100,9 @@ function Library({
       : 1;
   const asrCount = voiceCounts.asrTotal ?? 0;
   const ttsCount = voiceCounts.ttsTotal ?? 0;
+  const liveCustomCount = multimodalStatusQuery.data?.available
+    ? (multimodalStatusQuery.data.custom_models?.length ?? 0)
+    : null;
   const angleCounts: LocalModelAngleCounts = {
     all:
       allChatGroups.length +
@@ -2106,10 +2110,11 @@ function Library({
       ttsCount +
       retrievalCount +
       ocrCount +
-      mediaCount,
+      mediaCount +
+      (liveCustomCount ?? 0),
     asr: voiceCounts.asrTotal,
     chat_vision: allChatGroups.length,
-    custom: null,
+    custom: liveCustomCount,
     media: mediaCount,
     ocr: ocrCount,
     retrieval: retrievalCount,
@@ -2409,6 +2414,13 @@ function Library({
                 />
               ) : null}
               {computerId ? (
+                <VadStatusCard
+                  compact
+                  computerId={computerId}
+                  tenantId={tenantId}
+                />
+              ) : null}
+              {computerId ? (
                 <LocalAiTopologyPanel
                   computerId={computerId}
                   liveMultimodalStatus={multimodalStatusQuery.data}
@@ -2491,6 +2503,7 @@ function Library({
           {selectedAngle === "custom" ? (
             <CustomModelsAnglePanel
               computerId={computerId}
+              offline={offline}
               onSwitchToByok={onSwitchToByok}
               readOnly={readOnly}
               tenantId={tenantId}

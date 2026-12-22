@@ -469,10 +469,11 @@ func (c *LocalAiController) executeLocalBenchmarkCancel(rawPayload json.RawMessa
 
 func (c *LocalAiController) executeLocalModelsHubSearch(ctx context.Context, rawPayload json.RawMessage) (map[string]any, error) {
 	var req struct {
-		Query  string `json:"query"`
-		Hub    string `json:"hub"`
-		Format string `json:"format"`
-		Limit  int    `json:"limit"`
+		Query    string `json:"query"`
+		Hub      string `json:"hub"`
+		Format   string `json:"format"`
+		Modality string `json:"modality"`
+		Limit    int    `json:"limit"`
 	}
 	if len(rawPayload) > 0 {
 		if err := json.Unmarshal(rawPayload, &req); err != nil {
@@ -490,6 +491,10 @@ func (c *LocalAiController) executeLocalModelsHubSearch(ctx context.Context, raw
 	format := strings.ToLower(strings.TrimSpace(req.Format))
 	if format == "" {
 		format = "auto"
+	}
+	modality := strings.ToLower(strings.TrimSpace(req.Modality))
+	if modality == "" {
+		modality = "all"
 	}
 
 	c.mu.RLock()
@@ -559,6 +564,7 @@ func (c *LocalAiController) executeLocalModelsHubSearch(ctx context.Context, raw
 		Hub:                  hub,
 		Query:                query,
 		Format:               format,
+		Modality:             modality,
 		Limit:                req.Limit,
 		RegionFile:           regionFile,
 		LegacyRegionFile:     legacyRegionFile,

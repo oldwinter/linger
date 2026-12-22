@@ -1382,6 +1382,26 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 		svc := c.localMedia
 		c.mu.RUnlock()
 		return svc.OCR(ctx, rawPayload)
+	case "local_custom_models_list":
+		c.mu.RLock()
+		svc := c.localMedia
+		c.mu.RUnlock()
+		return svc.ListCustomModels(ctx)
+	case "local_custom_models_probe":
+		c.mu.RLock()
+		svc := c.localMedia
+		c.mu.RUnlock()
+		return svc.ProbeCustomModel(ctx, rawPayload)
+	case "local_custom_models_install":
+		c.mu.RLock()
+		svc := c.localMedia
+		c.mu.RUnlock()
+		return svc.InstallCustomModel(ctx, rawPayload)
+	case "local_custom_models_remove":
+		c.mu.RLock()
+		svc := c.localMedia
+		c.mu.RUnlock()
+		return svc.RemoveCustomModel(ctx, rawPayload)
 	case "hardware_accel_get":
 		return c.hardwareAccelGet(), nil
 	case "hardware_accel_set":

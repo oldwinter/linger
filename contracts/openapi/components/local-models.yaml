@@ -1593,6 +1593,26 @@ components:
           type: integer
           format: int64
           minimum: 0
+        onnx_resident_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        audio_resident_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        onnx_active_models:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            maxLength: 128
+        audio_active_models:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            maxLength: 128
         yielded_to_modality:
           type: string
           maxLength: 64
@@ -1805,20 +1825,22 @@ components:
       properties:
         id:
           type: string
-          enum: [omlx, mflux, mlx-video, onnx-runtime]
+          enum: [omlx, mflux, mlx-video, onnx-runtime, sherpa-onnx, mlx-audio]
           x-enum-varnames:
             [
               LocalMultimodalEngineViewIdOmlx,
               LocalMultimodalEngineViewIdMflux,
               LocalMultimodalEngineViewIdMlxVideo,
               LocalMultimodalEngineViewIdOnnxRuntime,
+              LocalMultimodalEngineViewIdSherpaOnnx,
+              LocalMultimodalEngineViewIdMlxAudio,
             ]
         name:
           type: string
           maxLength: 64
         modality:
           type: string
-          enum: [retrieval, image, video, ocr, onnx]
+          enum: [retrieval, image, video, ocr, onnx, audio]
           x-enum-varnames:
             [
               LocalMultimodalEngineViewModalityRetrieval,
@@ -1826,6 +1848,7 @@ components:
               LocalMultimodalEngineViewModalityVideo,
               LocalMultimodalEngineViewModalityOcr,
               LocalMultimodalEngineViewModalityOnnx,
+              LocalMultimodalEngineViewModalityAudio,
             ]
         state:
           type: string
@@ -1914,23 +1937,26 @@ components:
           maxLength: 128
         engine:
           type: string
-          enum: [omlx, mflux, mlx-video, onnx-runtime]
+          enum: [omlx, mflux, mlx-video, onnx-runtime, sherpa-onnx, mlx-audio]
           x-enum-varnames:
             [
               LocalMultimodalModelViewEngineOmlx,
               LocalMultimodalModelViewEngineMflux,
               LocalMultimodalModelViewEngineMlxVideo,
               LocalMultimodalModelViewEngineOnnxRuntime,
+              LocalMultimodalModelViewEngineSherpaOnnx,
+              LocalMultimodalModelViewEngineMlxAudio,
             ]
         modality:
           type: string
-          enum: [retrieval, image, video, ocr]
+          enum: [retrieval, image, video, ocr, audio]
           x-enum-varnames:
             [
               LocalMultimodalModelViewModalityRetrieval,
               LocalMultimodalModelViewModalityImage,
               LocalMultimodalModelViewModalityVideo,
               LocalMultimodalModelViewModalityOcr,
+              LocalMultimodalModelViewModalityAudio,
             ]
         role:
           type: string
@@ -2178,6 +2204,11 @@ components:
           maxItems: 32
           items:
             $ref: "#/components/schemas/LocalMultimodalModelView"
+        custom_models:
+          type: array
+          maxItems: 128
+          items:
+            $ref: "#/components/schemas/LocalCustomModelView"
     HubSearchFitGrade:
       description: 24 GiB unified memory / host budget fit grade computed by the Local Computer Daemon.
       type: string
@@ -2264,6 +2295,10 @@ components:
         format:
           type: string
           maxLength: 32
+        modality:
+          type: string
+          maxLength: 32
+          nullable: true
         family:
           type: string
           maxLength: 64
@@ -2279,11 +2314,20 @@ components:
           type: string
           maxLength: 32
           nullable: true
+        suggested_engine:
+          type: string
+          maxLength: 32
+          nullable: true
         quantization:
           type: string
           maxLength: 64
           nullable: true
         estimated_memory_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        estimated_disk_bytes:
           type: integer
           format: int64
           minimum: 0
@@ -2370,14 +2414,31 @@ components:
             - LocalModelsHubSearchHubModelscope
         format:
           type: string
-          enum: [auto, compatible, gguf, mlx, omlx, all]
+          enum: [auto, compatible, gguf, mlx, omlx, onnx, sherpa-onnx, all]
           x-enum-varnames:
             - LocalModelsHubSearchFormatAuto
             - LocalModelsHubSearchFormatCompatible
             - LocalModelsHubSearchFormatGguf
             - LocalModelsHubSearchFormatMlx
             - LocalModelsHubSearchFormatOmlx
+            - LocalModelsHubSearchFormatOnnx
+            - LocalModelsHubSearchFormatSherpaOnnx
             - LocalModelsHubSearchFormatAll
+        modality:
+          type: string
+          enum:
+            [all, llm, vlm, embedding, reranker, asr, tts, ocr, image, video]
+          x-enum-varnames:
+            - LocalModelsHubSearchModalityAll
+            - LocalModelsHubSearchModalityLlm
+            - LocalModelsHubSearchModalityVlm
+            - LocalModelsHubSearchModalityEmbedding
+            - LocalModelsHubSearchModalityReranker
+            - LocalModelsHubSearchModalityAsr
+            - LocalModelsHubSearchModalityTts
+            - LocalModelsHubSearchModalityOcr
+            - LocalModelsHubSearchModalityImage
+            - LocalModelsHubSearchModalityVideo
         platform:
           type: string
           maxLength: 32
@@ -2403,3 +2464,267 @@ components:
           maxItems: 8
           items:
             $ref: "#/components/schemas/HubSearchWarning"
+    LocalCustomModelCategory:
+      type: string
+      enum: [llm, vlm, embedding, reranker, asr, tts, ocr, image, video, other]
+      x-enum-varnames:
+        - LocalCustomModelCategoryLlm
+        - LocalCustomModelCategoryVlm
+        - LocalCustomModelCategoryEmbedding
+        - LocalCustomModelCategoryReranker
+        - LocalCustomModelCategoryAsr
+        - LocalCustomModelCategoryTts
+        - LocalCustomModelCategoryOcr
+        - LocalCustomModelCategoryImage
+        - LocalCustomModelCategoryVideo
+        - LocalCustomModelCategoryOther
+    LocalCustomModelSource:
+      type: string
+      enum: [huggingface, modelscope, auto]
+      x-enum-varnames:
+        - LocalCustomModelSourceHuggingface
+        - LocalCustomModelSourceModelscope
+        - LocalCustomModelSourceAuto
+    LocalCustomModelOrigin:
+      type: string
+      enum: [remote, local_import]
+      x-enum-varnames:
+        - LocalCustomModelOriginRemote
+        - LocalCustomModelOriginLocalImport
+    LocalCustomModelView:
+      description: One user-registered custom local model (remote HF/ModelScope install or read-only local directory import).
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - origin
+        - category
+        - format
+        - engine
+        - disk_bytes
+        - estimated_disk_bytes
+        - state
+        - installed
+        - can_remove
+      properties:
+        id:
+          type: string
+          pattern: "^custom-[a-z0-9][a-z0-9._-]{1,62}$"
+          maxLength: 80
+        name:
+          type: string
+          maxLength: 128
+        origin:
+          $ref: "#/components/schemas/LocalCustomModelOrigin"
+        category:
+          $ref: "#/components/schemas/LocalCustomModelCategory"
+        format:
+          type: string
+          maxLength: 32
+        engine:
+          type: string
+          maxLength: 64
+        source:
+          type: string
+          maxLength: 32
+        repo_id:
+          type: string
+          maxLength: 256
+        local_path:
+          type: string
+          maxLength: 4096
+        disk_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        estimated_disk_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        estimated_peak_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        file_count:
+          type: integer
+          minimum: 0
+        state:
+          type: string
+          enum: [absent, downloading, installed, removing, failed, missing]
+          x-enum-varnames:
+            - LocalCustomModelStateAbsent
+            - LocalCustomModelStateDownloading
+            - LocalCustomModelStateInstalled
+            - LocalCustomModelStateRemoving
+            - LocalCustomModelStateFailed
+            - LocalCustomModelStateMissing
+        installed:
+          type: boolean
+        can_remove:
+          type: boolean
+        deletes_files_on_remove:
+          type: boolean
+        created_at:
+          type: string
+          maxLength: 64
+        job:
+          $ref: "#/components/schemas/LocalMultimodalJobStatus"
+        error:
+          $ref: "#/components/schemas/LocalMultimodalError"
+    LocalCustomModelListResponse:
+      type: object
+      additionalProperties: false
+      required: [computer_id, online, models]
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        online:
+          type: boolean
+        models:
+          type: array
+          maxItems: 128
+          items:
+            $ref: "#/components/schemas/LocalCustomModelView"
+    LocalCustomModelProbeRequest:
+      type: object
+      additionalProperties: false
+      required: [repo_id]
+      properties:
+        repo_id:
+          type: string
+          minLength: 3
+          maxLength: 256
+        source:
+          $ref: "#/components/schemas/LocalCustomModelSource"
+    LocalCustomModelProbeResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - repo_id
+        - source
+        - suggested_id
+        - suggested_name
+        - detected_format
+        - suggested_category
+        - suggested_engine
+        - estimated_disk_bytes
+        - estimated_peak_bytes
+        - file_count
+        - weight_file_count
+        - has_weights
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        repo_id:
+          type: string
+          maxLength: 256
+        source:
+          type: string
+          maxLength: 32
+        source_host:
+          type: string
+          maxLength: 128
+        suggested_id:
+          type: string
+          maxLength: 80
+        suggested_name:
+          type: string
+          maxLength: 128
+        detected_format:
+          type: string
+          maxLength: 32
+        suggested_category:
+          $ref: "#/components/schemas/LocalCustomModelCategory"
+        suggested_engine:
+          type: string
+          maxLength: 64
+        estimated_disk_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        estimated_peak_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        file_count:
+          type: integer
+          minimum: 0
+        weight_file_count:
+          type: integer
+          minimum: 0
+        has_weights:
+          type: boolean
+        sample_files:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            maxLength: 256
+        fit:
+          allOf:
+            - $ref: "#/components/schemas/HubSearchFitGrade"
+          nullable: true
+    LocalCustomModelInstallRequest:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode:
+          $ref: "#/components/schemas/LocalCustomModelOrigin"
+        repo_id:
+          type: string
+          maxLength: 256
+        source:
+          $ref: "#/components/schemas/LocalCustomModelSource"
+        local_path:
+          type: string
+          maxLength: 4096
+        category:
+          $ref: "#/components/schemas/LocalCustomModelCategory"
+        name:
+          type: string
+          maxLength: 128
+        model_id:
+          type: string
+          pattern: "^custom-[a-z0-9][a-z0-9._-]{1,62}$"
+          maxLength: 80
+    LocalCustomModelInstallResponse:
+      type: object
+      additionalProperties: false
+      required: [accepted, computer_id, models]
+      properties:
+        accepted:
+          type: boolean
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        model:
+          $ref: "#/components/schemas/LocalCustomModelView"
+        models:
+          type: array
+          maxItems: 128
+          items:
+            $ref: "#/components/schemas/LocalCustomModelView"
+    LocalCustomModelRemoveResponse:
+      type: object
+      additionalProperties: false
+      required: [computer_id, id, removed, deleted_files, models]
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        id:
+          type: string
+          maxLength: 80
+        origin:
+          type: string
+          maxLength: 32
+        removed:
+          type: boolean
+        deleted_files:
+          type: boolean
+        models:
+          type: array
+          maxItems: 128
+          items:
+            $ref: "#/components/schemas/LocalCustomModelView"

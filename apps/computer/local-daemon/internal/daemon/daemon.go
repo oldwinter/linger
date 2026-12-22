@@ -717,6 +717,9 @@ func New(options Options) (*Daemon, error) {
 		sharedArbiter = localMedia.arbiter
 	}
 	audioProvider := resolveDefaultAudioProvider(options.AudioProvider, options.StateDirectory, options.LocalModels, sharedArbiter)
+	if localMedia != nil && audioProvider != nil {
+		localMedia.SetAudioMemoryProbe(audioProvider.ResidentMemory)
+	}
 	d := &Daemon{
 		controlPlane:                   options.ControlPlane,
 		identityStore:                  options.IdentityStore,

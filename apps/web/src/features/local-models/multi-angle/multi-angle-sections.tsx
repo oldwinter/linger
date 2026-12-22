@@ -1,12 +1,9 @@
 import {
-  ArrowRight01Icon,
   ArrowUpRight01Icon,
   CpuIcon,
   EyeIcon,
-  Search01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -33,7 +30,6 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { HubSearchDrawer } from "../hub-search-drawer";
 import { localModelsMessages } from "../local-models.messages";
 import type {
   LocalMultimodalActionRequest,
@@ -42,11 +38,13 @@ import type {
   LocalMultimodalStatusView,
 } from "../local-models-queries";
 import { formatGigabytes, type ModelCardGroup } from "../local-models-rules";
+import { CustomModelsSection } from "./custom-models-section";
 import type { LocalHardwareAccelView } from "./hardware-accel-queries";
 import { localModelsMultiAngleMessages as m } from "./multi-angle.messages";
 import type { LocalModelAngle } from "./model-angle-tabs";
 import { formatOcrProviderLabel } from "./ocr-queries";
 import { OcrTesterCard } from "./ocr-tester-card";
+import { VadStatusCard } from "./vad-status-card";
 
 function voiceSettingsPath(tenantId: string) {
   return `/t/${tenantId}/settings/voice`;
@@ -334,6 +332,10 @@ export function VoiceModelsUnifiedSection({
           <Icon icon={ArrowUpRight01Icon} size={13} />
         </Link>
       </div>
+
+      {mode === "asr" ? (
+        <VadStatusCard computerId={computerId} tenantId={tenantId} />
+      ) : null}
 
       {!localSpeechEnabled ? (
         <section
@@ -1036,81 +1038,24 @@ export function OcrAnglePanel({
 
 export function CustomModelsAnglePanel({
   computerId,
+  offline = false,
   onSwitchToByok,
   readOnly,
   tenantId,
 }: {
   readonly computerId: string;
+  readonly offline?: boolean;
   readonly onSwitchToByok?: () => void;
   readonly readOnly: boolean;
   readonly tenantId: string;
 }) {
-  const t = useT();
-  const { client } = useTeamHubRuntime();
-  const [drawerOpen, setDrawerOpen] = useState(false);
-
   return (
-    <section
-      aria-label={t(m.customSectionTitle)}
-      className="mt-4 rounded-2xl border border-border bg-card px-4 py-4"
-      data-custom-models-panel=""
-    >
-      <h2 className="text-sm font-medium text-foreground">
-        {t(m.customSectionTitle)}
-      </h2>
-      <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-        {t(m.customSectionDesc)}
-      </p>
-
-      <div className="mt-3.5 grid gap-3 sm:grid-cols-2">
-        <div className="flex flex-col justify-between gap-3 rounded-xl border border-border/70 bg-muted/25 p-3.5">
-          <div>
-            <p className="text-xs font-medium text-foreground">
-              {t(m.customHubTitle)}
-            </p>
-            <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-              {t(m.customHubDesc)}
-            </p>
-          </div>
-          <div>
-            <Button
-              onClick={() => setDrawerOpen(true)}
-              size="compact"
-              tone="primary"
-            >
-              <Icon icon={Search01Icon} size={14} />
-              <span>{t(m.customHubAction)}</span>
-            </Button>
-          </div>
-        </div>
-
-        <div className="flex flex-col justify-between gap-3 rounded-xl border border-border/70 bg-muted/25 p-3.5">
-          <div>
-            <p className="text-xs font-medium text-foreground">
-              {t(m.customByokTitle)}
-            </p>
-            <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-              {t(m.customByokDesc)}
-            </p>
-          </div>
-          {onSwitchToByok && !readOnly ? (
-            <div>
-              <Button onClick={onSwitchToByok} size="compact" tone="secondary">
-                <span>{t(m.customByokAction)}</span>
-                <Icon icon={ArrowRight01Icon} size={14} />
-              </Button>
-            </div>
-          ) : null}
-        </div>
-      </div>
-
-      <HubSearchDrawer
-        client={client}
-        computerId={computerId}
-        onClose={() => setDrawerOpen(false)}
-        open={drawerOpen}
-        tenantId={tenantId}
-      />
-    </section>
+    <CustomModelsSection
+      computerId={computerId}
+      offline={offline}
+      onSwitchToByok={onSwitchToByok}
+      readOnly={readOnly}
+      tenantId={tenantId}
+    />
   );
 }

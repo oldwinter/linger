@@ -1099,6 +1099,10 @@ const (
 	LocalBenchmarkCancel        LocalAiControlRequestAction = "local_benchmark_cancel"
 	LocalBenchmarkStart         LocalAiControlRequestAction = "local_benchmark_start"
 	LocalBenchmarkStatus        LocalAiControlRequestAction = "local_benchmark_status"
+	LocalCustomModelsInstall    LocalAiControlRequestAction = "local_custom_models_install"
+	LocalCustomModelsList       LocalAiControlRequestAction = "local_custom_models_list"
+	LocalCustomModelsProbe      LocalAiControlRequestAction = "local_custom_models_probe"
+	LocalCustomModelsRemove     LocalAiControlRequestAction = "local_custom_models_remove"
 	LocalGatewayModels          LocalAiControlRequestAction = "local_gateway_models"
 	LocalGatewayRestore         LocalAiControlRequestAction = "local_gateway_restore"
 	LocalGatewayStatus          LocalAiControlRequestAction = "local_gateway_status"
@@ -1166,6 +1170,14 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case LocalBenchmarkStart:
 		return true
 	case LocalBenchmarkStatus:
+		return true
+	case LocalCustomModelsInstall:
+		return true
+	case LocalCustomModelsList:
+		return true
+	case LocalCustomModelsProbe:
+		return true
+	case LocalCustomModelsRemove:
 		return true
 	case LocalGatewayModels:
 		return true

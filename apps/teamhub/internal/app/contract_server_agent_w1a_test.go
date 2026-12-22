@@ -233,11 +233,15 @@ func TestW1ARegistersAllTenTierCExecutors(t *testing.T) {
 	t.Parallel()
 	app, _ := newW1ATestApp(t, &fakeW1AComputers{}, nil)
 	want := []string{
+		"models.custom.install",
+		"models.custom.remove",
 		"models.download",
 		"models.kit.apply",
 		"models.load.force_memory",
 		"models.magpie.restore",
 		"models.magpie.takeover",
+		"models.multimodal.install",
+		"models.multimodal.remove",
 		"models.remove",
 		"models.source.switch",
 		"privacy.glossary.remove_or_clear",

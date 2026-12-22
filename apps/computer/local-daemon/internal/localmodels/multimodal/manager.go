@@ -152,6 +152,7 @@ type ManagerStatus struct {
 	HardwareAccel *HardwareAccelStatus  `json:"hardware_accel,omitempty"`
 	Engines       []ManagedEngineStatus `json:"engines"`
 	Models        []ManagedModelStatus  `json:"models"`
+	CustomModels  []CustomModelView     `json:"custom_models,omitempty"`
 }
 
 // ManagerActionRequest describes one owner-initiated non-LLM engine or model mutation.

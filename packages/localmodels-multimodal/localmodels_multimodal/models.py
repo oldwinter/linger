@@ -517,10 +517,24 @@ def ordered_endpoints(
     explicit_endpoint: Optional[str] = None,
     *,
     include_modelscope: bool = False,
+    source_override: Optional[str] = None,
 ) -> List[Tuple[str, str]]:
     if explicit_endpoint and explicit_endpoint.strip():
         return [_validate_hf_endpoint(explicit_endpoint.strip(), allow_loopback=True)]
+    norm_source = (source_override or "").strip().lower()
     norm = region.strip().lower()
+    if norm_source == "modelscope":
+        return [("https://modelscope.cn", "modelscope")]
+    if norm_source == "huggingface":
+        if norm == "cn":
+            return [
+                ("https://hf-mirror.com", "hf-mirror"),
+                ("https://huggingface.co", "huggingface"),
+            ]
+        return [
+            ("https://huggingface.co", "huggingface"),
+            ("https://hf-mirror.com", "hf-mirror"),
+        ]
     if norm == "modelscope":
         return [
             ("https://modelscope.cn", "modelscope"),
@@ -1609,6 +1623,7 @@ def download_model(
     region: Optional[str] = None,
     hf_endpoint: Optional[str] = None,
     spec_override: Optional[ModelSpec] = None,
+    source_override: Optional[str] = None,
     job_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     spec = spec_override if spec_override is not None else MODELS_BY_ID.get(model_id)
@@ -1656,6 +1671,7 @@ def download_model(
         resolved_region,
         explicit_endpoint=hf_endpoint,
         include_modelscope=has_modelscope,
+        source_override=source_override,
     )
 
     tracker = _TransferTracker()
@@ -2088,8 +2104,10 @@ def cancel_model(
     model_id: str,
     paths: RuntimePaths,
     platform_info: Dict[str, Any],
+    *,
+    spec_override: Optional[ModelSpec] = None,
 ) -> Dict[str, Any]:
-    spec = MODELS_BY_ID.get(model_id)
+    spec = spec_override if spec_override is not None else MODELS_BY_ID.get(model_id)
     if spec is None:
         raise MultimodalError("MODEL_UNKNOWN", f"Unknown model: {model_id}")
 

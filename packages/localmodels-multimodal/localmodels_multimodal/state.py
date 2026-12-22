@@ -74,6 +74,10 @@ class RuntimePaths:
     def hardware_accel_file(self) -> Path:
         return self.multimodal_state_root / "hardware_accel.json"
 
+    @property
+    def custom_models_file(self) -> Path:
+        return self.multimodal_state_root / "custom-models.json"
+
     def resolved_home(self) -> Path:
         if self.home_dir is not None:
             return self.home_dir

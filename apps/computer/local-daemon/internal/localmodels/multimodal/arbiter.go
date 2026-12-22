@@ -297,6 +297,10 @@ type ArbiterStatus struct {
 	PinnedBytes           uint64   `json:"pinned_bytes"`
 	LoadedLLMBytes        uint64   `json:"loaded_llm_bytes"`
 	ActiveMultimodalBytes uint64   `json:"active_multimodal_bytes"`
+	ONNXResidentBytes     uint64   `json:"onnx_resident_bytes,omitempty"`
+	AudioResidentBytes    uint64   `json:"audio_resident_bytes,omitempty"`
+	ONNXActiveModels      []string `json:"onnx_active_models,omitempty"`
+	AudioActiveModels     []string `json:"audio_active_models,omitempty"`
 	YieldedToModality     string   `json:"yielded_to_modality,omitempty"`
 	YieldedModels         []string `json:"yielded_models,omitempty"`
 	ActiveLeases          int      `json:"active_leases"`

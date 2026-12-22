@@ -793,7 +793,7 @@ func validMultimodalActionRequest(targetType, targetID, action string) bool {
 	switch targetType {
 	case "engine":
 		switch targetID {
-		case "omlx", "mflux", "mlx-video", "onnx-runtime":
+		case "omlx", "mflux", "mlx-video", "onnx-runtime", "sherpa-onnx", "mlx-audio":
 		default:
 			return false
 		}
@@ -809,7 +809,9 @@ func validMultimodalActionRequest(targetType, targetID, action string) bool {
 		switch targetID {
 		case "qwen3-embedding-0.6b", "qwen3-reranker-0.6b",
 			"qwen3-embedding-0.6b-onnx", "qwen3-reranker-0.6b-onnx", "pp-ocrv6-medium",
-			"flux2-klein-4b", "z-image-turbo", "wan2.1-t2v-1.3b":
+			"flux2-klein-4b", "z-image-turbo", "wan2.1-t2v-1.3b",
+			"lx-kokoro-v1.1-multi", "lx-funasr-nano-int8",
+			"lx-qwen3-asr-1.7b-8bit", "lx-qwen3-tts-0.6b-customvoice":
 		default:
 			return false
 		}
@@ -885,11 +887,21 @@ func projectLocalMultimodalStatusView(
 			PinnedBytes:           localAiNonNegInt64(rawArbiter, "pinned_bytes"),
 			LoadedLlmBytes:        localAiNonNegInt64(rawArbiter, "loaded_llm_bytes"),
 			ActiveMultimodalBytes: localAiNonNegInt64(rawArbiter, "active_multimodal_bytes"),
+			OnnxActiveModels:      localAiOptStringSlice(rawArbiter, "onnx_active_models", 16, 128),
+			AudioActiveModels:     localAiOptStringSlice(rawArbiter, "audio_active_models", 16, 128),
 			YieldedToModality:     localAiOptString(rawArbiter, "yielded_to_modality", 64),
 			YieldedModels:         localAiOptStringSlice(rawArbiter, "yielded_models", 64, 256),
 			ActiveLeases:          localAiNonNegInt(rawArbiter, "active_leases"),
 			ExclusiveActive:       localAiBool(rawArbiter, "exclusive_active"),
 			QueuedWaiters:         localAiNonNegInt(rawArbiter, "queued_waiters"),
+		}
+		if _, exists := rawArbiter["onnx_resident_bytes"]; exists && rawArbiter["onnx_resident_bytes"] != nil {
+			v := localAiNonNegInt64(rawArbiter, "onnx_resident_bytes")
+			arb.OnnxResidentBytes = &v
+		}
+		if _, exists := rawArbiter["audio_resident_bytes"]; exists && rawArbiter["audio_resident_bytes"] != nil {
+			v := localAiNonNegInt64(rawArbiter, "audio_resident_bytes")
+			arb.AudioResidentBytes = &v
 		}
 		view.Arbiter = arb
 	}
@@ -899,6 +911,9 @@ func projectLocalMultimodalStatusView(
 	}
 	if models := projectLocalMultimodalModels(raw["managed_models"]); len(models) > 0 {
 		view.Models = &models
+	}
+	if customModels := projectLocalCustomModels(raw["custom_models"]); len(customModels) > 0 {
+		view.CustomModels = &customModels
 	}
 
 	return view
@@ -984,7 +999,9 @@ func projectLocalMultimodalEngines(raw any) []httpapi.LocalMultimodalEngineView 
 		case httpapi.LocalMultimodalEngineViewIdOmlx,
 			httpapi.LocalMultimodalEngineViewIdMflux,
 			httpapi.LocalMultimodalEngineViewIdMlxVideo,
-			httpapi.LocalMultimodalEngineViewIdOnnxRuntime:
+			httpapi.LocalMultimodalEngineViewIdOnnxRuntime,
+			httpapi.LocalMultimodalEngineViewIdSherpaOnnx,
+			httpapi.LocalMultimodalEngineViewIdMlxAudio:
 		default:
 			continue
 		}
@@ -994,7 +1011,8 @@ func projectLocalMultimodalEngines(raw any) []httpapi.LocalMultimodalEngineView 
 			httpapi.LocalMultimodalEngineViewModalityImage,
 			httpapi.LocalMultimodalEngineViewModalityVideo,
 			httpapi.LocalMultimodalEngineViewModalityOcr,
-			httpapi.LocalMultimodalEngineViewModalityOnnx:
+			httpapi.LocalMultimodalEngineViewModalityOnnx,
+			httpapi.LocalMultimodalEngineViewModalityAudio:
 		default:
 			continue
 		}
@@ -1066,7 +1084,9 @@ func projectLocalMultimodalModels(raw any) []httpapi.LocalMultimodalModelView {
 		case httpapi.LocalMultimodalModelViewEngineOmlx,
 			httpapi.LocalMultimodalModelViewEngineMflux,
 			httpapi.LocalMultimodalModelViewEngineMlxVideo,
-			httpapi.LocalMultimodalModelViewEngineOnnxRuntime:
+			httpapi.LocalMultimodalModelViewEngineOnnxRuntime,
+			httpapi.LocalMultimodalModelViewEngineSherpaOnnx,
+			httpapi.LocalMultimodalModelViewEngineMlxAudio:
 		default:
 			continue
 		}
@@ -1075,7 +1095,8 @@ func projectLocalMultimodalModels(raw any) []httpapi.LocalMultimodalModelView {
 		case httpapi.LocalMultimodalModelViewModalityRetrieval,
 			httpapi.LocalMultimodalModelViewModalityImage,
 			httpapi.LocalMultimodalModelViewModalityVideo,
-			httpapi.LocalMultimodalModelViewModalityOcr:
+			httpapi.LocalMultimodalModelViewModalityOcr,
+			httpapi.LocalMultimodalModelViewModalityAudio:
 		default:
 			continue
 		}

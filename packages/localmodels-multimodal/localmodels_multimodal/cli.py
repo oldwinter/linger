@@ -10,6 +10,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import SCHEMA_ACTION, SCHEMA_EVENT, SCHEMA_STATUS, VERSION
+from .custom_models import (
+    cancel_custom_model,
+    import_custom_local,
+    install_custom_remote,
+    probe_all_custom_models,
+    probe_custom_repo,
+    remove_custom_model,
+)
 from .engines import (
     MultimodalError,
     cancel_engine,
@@ -70,6 +78,7 @@ def build_status_document(
         "hardware_accel": detect_hardware_accel(paths, platform_info),
         "engines": probe_all_engines(paths, platform_info, extra_path_dirs),
         "models": probe_all_models(paths, platform_info),
+        "custom_models": probe_all_custom_models(paths, platform_info),
     }
 
 
@@ -134,6 +143,45 @@ def build_parser() -> argparse.ArgumentParser:
     accel_set = accel_sub.add_parser("set")
     accel_set.add_argument("--enabled", required=True, choices=("true", "false"))
     _add_common_flags(accel_set)
+
+    custom_cmd = sub.add_parser("custom", help="Manage custom local or remote models.")
+    custom_sub = custom_cmd.add_subparsers(dest="action", required=True)
+
+    custom_list = custom_sub.add_parser("list")
+    _add_common_flags(custom_list)
+
+    custom_probe = custom_sub.add_parser("probe")
+    custom_probe.add_argument("repo_id")
+    custom_probe.add_argument("--source", default="auto")
+    custom_probe.add_argument("--region", default="")
+    custom_probe.add_argument("--hf-endpoint", default="")
+    _add_common_flags(custom_probe)
+
+    custom_install = custom_sub.add_parser("install")
+    custom_install.add_argument("repo_id")
+    custom_install.add_argument("--source", default="auto")
+    custom_install.add_argument("--category", default="")
+    custom_install.add_argument("--name", default="")
+    custom_install.add_argument("--model-id", default="")
+    custom_install.add_argument("--region", default="")
+    custom_install.add_argument("--hf-endpoint", default="")
+    custom_install.add_argument("--job-id", default="")
+    _add_common_flags(custom_install)
+
+    custom_import = custom_sub.add_parser("import")
+    custom_import.add_argument("local_path")
+    custom_import.add_argument("--category", default="")
+    custom_import.add_argument("--name", default="")
+    custom_import.add_argument("--model-id", default="")
+    _add_common_flags(custom_import)
+
+    custom_remove = custom_sub.add_parser("remove")
+    custom_remove.add_argument("model_id")
+    _add_common_flags(custom_remove)
+
+    custom_cancel = custom_sub.add_parser("cancel")
+    custom_cancel.add_argument("model_id")
+    _add_common_flags(custom_cancel)
 
     return parser
 
@@ -248,6 +296,94 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "ok": True,
                         "action": "set",
                         "hardware_accel": detect_hardware_accel(paths, platform_info),
+                    }
+                )
+                return 0
+
+        if args.command == "custom":
+            if args.action == "list":
+                _emit_json(
+                    {
+                        "schema": SCHEMA_ACTION,
+                        "ok": True,
+                        "action": "list",
+                        "models": probe_all_custom_models(paths, platform_info),
+                    }
+                )
+                return 0
+            if args.action == "probe":
+                result = probe_custom_repo(
+                    args.repo_id,
+                    paths,
+                    source=args.source or "auto",
+                    region=args.region or None,
+                    hf_endpoint=args.hf_endpoint or None,
+                )
+                _emit_json(
+                    {
+                        "schema": SCHEMA_ACTION,
+                        "ok": True,
+                        "action": "probe",
+                        "probe": result,
+                        "transfers": result.get("transfers", []),
+                    }
+                )
+                return 0
+            if args.action == "install":
+                install_custom_remote(
+                    args.repo_id,
+                    paths,
+                    platform_info,
+                    _emit_json,
+                    source=args.source or "auto",
+                    category=args.category or None,
+                    name=args.name or None,
+                    model_id=args.model_id or None,
+                    region=args.region or None,
+                    hf_endpoint=args.hf_endpoint or None,
+                    job_id=args.job_id or None,
+                )
+                return 0
+            if args.action == "import":
+                model_view = import_custom_local(
+                    args.local_path,
+                    paths,
+                    platform_info,
+                    category=args.category or None,
+                    name=args.name or None,
+                    model_id=args.model_id or None,
+                )
+                _emit_json(
+                    {
+                        "schema": SCHEMA_ACTION,
+                        "ok": True,
+                        "action": "import",
+                        "model": model_view,
+                        "models": probe_all_custom_models(paths, platform_info),
+                    }
+                )
+                return 0
+            if args.action == "remove":
+                outcome = remove_custom_model(args.model_id, paths, platform_info)
+                _emit_json(
+                    {
+                        "schema": SCHEMA_ACTION,
+                        "ok": True,
+                        "action": "remove",
+                        "result": outcome,
+                        "models": probe_all_custom_models(paths, platform_info),
+                    }
+                )
+                return 0
+            if args.action == "cancel":
+                model_view = cancel_custom_model(args.model_id, paths, platform_info)
+                _emit_json(
+                    {
+                        "schema": SCHEMA_ACTION,
+                        "ok": True,
+                        "action": "cancel",
+                        "model": model_view,
+                        "models": probe_all_custom_models(paths, platform_info),
                     }
                 )
                 return 0
