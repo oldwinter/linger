@@ -25,6 +25,7 @@ interface CompileContextLike {
 }
 
 interface MdastPositionOffset {
+  readonly column?: number;
   readonly offset?: number;
 }
 
@@ -136,24 +137,14 @@ const sentinelParsers = {
 function computeListItemMarkerAndPadding(
   source: string,
   markerOffset: number,
+  markerColumn: number | undefined,
 ): number | null {
   const markerMatch = /^([-*+]|\d{1,9}[.)])/.exec(
     source.slice(markerOffset, markerOffset + 12),
   );
   if (!markerMatch) return null;
   const markerWidth = markerMatch[0].length;
-  let lineStart = markerOffset;
-  while (
-    lineStart > 0 &&
-    source[lineStart - 1] !== "\n" &&
-    source[lineStart - 1] !== "\r"
-  ) {
-    lineStart -= 1;
-  }
-  let col = 0;
-  for (let index = lineStart; index < markerOffset + markerWidth; index += 1) {
-    col += source[index] === "\t" ? 4 - (col % 4) : 1;
-  }
+  let col = (markerColumn ?? 1) - 1 + markerWidth;
   const markerEndCol = col;
   let index = markerOffset + markerWidth;
   while (
@@ -208,7 +199,11 @@ export function extractMathScanContext(
     if (node.type === "listItem") {
       const start = node.position?.start?.offset;
       if (typeof start === "number") {
-        const width = computeListItemMarkerAndPadding(markdown, start);
+        const width = computeListItemMarkerAndPadding(
+          markdown,
+          start,
+          node.position?.start?.column,
+        );
         if (width !== null) listItemWidths.set(start, width);
       }
     }

@@ -418,7 +418,7 @@ function matchListOpenerLine(
   line: string,
   frames: readonly ContainerFrame[],
   lineStartOffset = 0,
-  listItemWidths?: ReadonlyMap<number, number>,
+  listItemWidthAt?: (offset: number) => number | undefined,
 ): MatchedContainerLine {
   const cursor: LineCursor = { col: 0, idx: 0, virtualSpaces: 0 };
   let sawListMarker = false;
@@ -447,8 +447,8 @@ function matchListOpenerLine(
         return { cursor, isBlank: false, matched: false };
       }
       if (
-        listItemWidths !== undefined &&
-        !listItemWidths.has(lineStartOffset + cursor.idx)
+        listItemWidthAt !== undefined &&
+        listItemWidthAt(lineStartOffset + cursor.idx) === undefined
       ) {
         return { cursor, isBlank: false, matched: false };
       }
@@ -490,11 +490,19 @@ interface ContainerSegment {
 interface FramesSegments {
   readonly segmentIndexByLineStart: ReadonlyMap<number, number>;
   readonly segments: readonly ContainerSegment[];
+  readonly version: number;
+}
+
+interface LiveListItemState {
+  collect: () => void;
+  version: number;
+  readonly widths: Map<number, number>;
 }
 
 interface MathPlanContext {
   readonly blockRanges: readonly SourceRange[];
   readonly listItemWidths: ReadonlyMap<number, number>;
+  readonly liveListItemState: LiveListItemState;
   confirmedMathLines: Set<number>;
   forwardActiveFrames: ContainerFrame[];
   forwardFramesByLineStart: Map<number, readonly ContainerFrame[]>;
@@ -503,7 +511,10 @@ interface MathPlanContext {
   mergedPlans: Set<ContainerMatchPlan>;
   mergedRejectedOffsets: Set<number>;
   mergedRejectedSet: Set<number> | null;
-  readonly plansBySegment: Map<string, ContainerMatchPlan>;
+  readonly plansBySegment: Map<
+    string,
+    { plan: ContainerMatchPlan; version: number }
+  >;
   readonly ranges: readonly SourceRange[];
   readonly segmentsByFrames: Map<string, FramesSegments>;
   readonly source: string;
@@ -536,10 +547,12 @@ function createMathPlanContext(
   source: string,
   ranges: readonly SourceRange[],
   listItemWidths: ReadonlyMap<number, number>,
+  liveListItemState: LiveListItemState,
 ): MathPlanContext {
   return {
     blockRanges: ranges.filter((range) => range.kind === "code"),
     listItemWidths,
+    liveListItemState,
     confirmedMathLines: new Set<number>(),
     forwardActiveFrames: [],
     forwardFramesByLineStart: new Map<number, readonly ContainerFrame[]>(),
@@ -548,28 +561,11 @@ function createMathPlanContext(
     mergedPlans: new Set<ContainerMatchPlan>(),
     mergedRejectedOffsets: new Set<number>(),
     mergedRejectedSet: null,
-    plansBySegment: new Map<string, ContainerMatchPlan>(),
+    plansBySegment: new Map(),
     ranges,
     segmentsByFrames: new Map<string, FramesSegments>(),
     source,
   };
-}
-
-function findLineIndexForOffset(
-  lines: readonly SourceLineRange[],
-  offset: number,
-): number {
-  let lo = 0;
-  let hi = lines.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (lines[mid]!.start <= offset) {
-      lo = mid + 1;
-    } else {
-      hi = mid;
-    }
-  }
-  return Math.max(0, lo - 1);
 }
 
 function snapshotCursor(cursor: LineCursor): LineCursor {
@@ -621,7 +617,7 @@ function openChildContainers(
   extraFrames: ContainerFrame[],
   lineStart: number,
   protectedRanges: readonly SourceRange[],
-  listItemWidths: ReadonlyMap<number, number>,
+  listItemWidthAt: (offset: number) => number | undefined,
 ): void {
   while (!isRemainingBlank(line, cursor)) {
     const saved = snapshotCursor(cursor);
@@ -642,7 +638,7 @@ function openChildContainers(
     const spaces = consumeWhitespaceCols(line, listCursor);
     if (spaces > 3 || listCursor.idx >= line.length) break;
     if (isOffsetInRanges(lineStart + listCursor.idx, protectedRanges)) break;
-    const markerAndPadding = listItemWidths.get(lineStart + listCursor.idx);
+    const markerAndPadding = listItemWidthAt(lineStart + listCursor.idx);
     if (markerAndPadding === undefined) break;
     const markerMatch = /^([-*+]|\d{1,9}[.)])/.exec(line.slice(listCursor.idx));
     if (!markerMatch) break;
@@ -663,7 +659,9 @@ function buildSegmentsForFrames(
 ): FramesSegments {
   const framesKey = serializeContainerFrames(frames);
   const cached = context.segmentsByFrames.get(framesKey);
-  if (cached) return cached;
+  if (cached && cached.version === context.liveListItemState.version) {
+    return cached;
+  }
 
   const segments: ContainerSegment[] = [];
   const segmentIndexByLineStart = new Map<number, number>();
@@ -703,7 +701,9 @@ function buildSegmentsForFrames(
           line,
           frames,
           sourceLine.start,
-          context.listItemWidths,
+          (offset) =>
+            context.liveListItemState.widths.get(offset) ??
+            context.listItemWidths.get(offset),
         ).matched
       ) {
         segments.push({
@@ -719,7 +719,11 @@ function buildSegmentsForFrames(
     });
   }
 
-  const built: FramesSegments = { segmentIndexByLineStart, segments };
+  const built: FramesSegments = {
+    segmentIndexByLineStart,
+    segments,
+    version: context.liveListItemState.version,
+  };
   context.segmentsByFrames.set(framesKey, built);
   return built;
 }
@@ -755,6 +759,9 @@ function computeSegmentMatchPlan(
   const source = context.source;
   const protectedRanges = context.ranges;
   const blockRanges = context.blockRanges;
+  const listItemWidthAt = (offset: number): number | undefined =>
+    context.liveListItemState.widths.get(offset) ??
+    context.listItemWidths.get(offset);
 
   const fences: FenceLineEntry[] = [];
   let nonSpaceCount = 0;
@@ -785,7 +792,7 @@ function computeSegmentMatchPlan(
         line,
         frames,
         sourceLine.start,
-        context.listItemWidths,
+        listItemWidthAt,
       );
       if (!openerMatch.matched) break;
       parentCursor = snapshotCursor(openerMatch.cursor);
@@ -858,7 +865,7 @@ function computeSegmentMatchPlan(
         effectiveExtra,
         sourceLine.start,
         protectedRanges,
-        context.listItemWidths,
+        listItemWidthAt,
       );
     }
     extraFrames = effectiveExtra;
@@ -1254,7 +1261,7 @@ function advanceForwardLineFrames(
           effectiveFrames,
           sourceLine.start,
           context.ranges,
-          context.listItemWidths,
+          (offset) => context.liveListItemState.widths.get(offset),
         );
       }
     }
@@ -1300,14 +1307,16 @@ function resolveMatchedClosingMathFence(
   rejectedFenceOffsets: Set<number>,
   context: MathPlanContext,
   isLazyLine: (lineIndex: number) => boolean,
+  openLineIndex: number,
 ): number | null {
   if (!source) return -1;
   void protectedRanges;
+  context.liveListItemState.collect();
   const parsedPrefix = parseOpeningContainerPrefix(
     source,
     openStartOffset,
     initialSize,
-    context.listItemWidths,
+    context.liveListItemState.widths,
   );
   const openBounds = findLineBounds(source, openStartOffset);
   const openLineStart = openBounds.lineStart;
@@ -1319,7 +1328,6 @@ function resolveMatchedClosingMathFence(
   // actual active container frames for every line (only real list/quote
   // containers opened by earlier lines), so the canonical frames for
   // this line are a single O(1) map lookup with zero lookback.
-  const openLineIndex = findLineIndexForOffset(context.lines, openStartOffset);
   if (parsedPrefix.blockquoteSpaces.some((record) => record.spaces >= 1)) {
     const candidate = advanceForwardLineFrames(
       context,
@@ -1337,7 +1345,9 @@ function resolveMatchedClosingMathFence(
             openLine,
             candidate,
             openLineStart,
-            context.listItemWidths,
+            (offset) =>
+              context.liveListItemState.widths.get(offset) ??
+              context.listItemWidths.get(offset),
           ).matched) &&
         buildSegmentsForFrames(context, candidate).segmentIndexByLineStart.has(
           openLineStart,
@@ -1364,10 +1374,19 @@ function resolveMatchedClosingMathFence(
     };
   }
   const planKey = `${serializeContainerFrames(frames)}|${segment.startLineIndex}|${segment.endLineIndex}|${segment.startsWithListOpener ? "1" : "0"}`;
-  let plan = context.plansBySegment.get(planKey);
-  if (!plan) {
+  const cachedPlan = context.plansBySegment.get(planKey);
+  let plan: ContainerMatchPlan;
+  if (
+    cachedPlan !== undefined &&
+    cachedPlan.version === context.liveListItemState.version
+  ) {
+    plan = cachedPlan.plan;
+  } else {
     plan = computeSegmentMatchPlan(context, frames, segment);
-    context.plansBySegment.set(planKey, plan);
+    context.plansBySegment.set(planKey, {
+      plan,
+      version: context.liveListItemState.version,
+    });
   }
   if (context.mergedRejectedSet !== rejectedFenceOffsets) {
     context.mergedRejectedSet = rejectedFenceOffsets;
@@ -1868,6 +1887,7 @@ export function singleLineMathFlow(
  */
 export function multilineMathFlow(
   protectedRangesRef: ProtectedCodeRangesRef,
+  liveListItemState: LiveListItemState,
 ): Construct {
   let cachedSource = "";
   let cachedRanges: readonly SourceRange[] | null = null;
@@ -1971,6 +1991,7 @@ export function multilineMathFlow(
           protectedRangesRef.source,
           protectedRangesRef.current,
           protectedRangesRef.listItemWidths,
+          liveListItemState,
         );
         cachedSource = protectedRangesRef.source;
         cachedRanges = protectedRangesRef.current;
@@ -1983,6 +2004,7 @@ export function multilineMathFlow(
         protectedRangesRef.rejectedFenceOffsets,
         planContext,
         (lineIndex) => self.parser.lazy[lineIndex + 1] === true,
+        openLineIndex,
       );
       if (matchedCloseOffset === null) {
         return nok(code);
@@ -2511,11 +2533,91 @@ export function currencySafeMathText(
 export function safeMathMicromarkExtension(
   protectedRangesRef: ProtectedCodeRangesRef,
 ): Extension {
+  let scannedDocumentEvents: readonly Event[] | null = null;
+  let scannedDocumentIndex = 0;
+  let livePendingListItemPrefix: {
+    column: number;
+    offset: number;
+    sawWhitespace: boolean;
+  } | null = null;
+
+  const liveListItemState: LiveListItemState = {
+    collect() {
+      const events = scannedDocumentEvents;
+      if (events === null) return;
+      let index = Math.min(scannedDocumentIndex, events.length);
+      let added = false;
+      while (index < events.length) {
+        const event = events[index]!;
+        index += 1;
+        const token = event[1];
+        if (event[0] === "enter" && token.type === "listItemPrefix") {
+          const startPoint = token.start;
+          livePendingListItemPrefix =
+            startPoint === undefined
+              ? null
+              : {
+                  column: startPoint.column,
+                  offset: startPoint.offset,
+                  sawWhitespace: false,
+                };
+        } else if (
+          event[0] === "enter" &&
+          token.type === "listItemPrefixWhitespace" &&
+          livePendingListItemPrefix !== null
+        ) {
+          livePendingListItemPrefix.sawWhitespace = true;
+        } else if (
+          event[0] === "exit" &&
+          token.type === "listItemPrefix" &&
+          livePendingListItemPrefix !== null
+        ) {
+          const pending = livePendingListItemPrefix;
+          const endPoint = token.end;
+          if (endPoint === undefined) {
+            livePendingListItemPrefix = null;
+            continue;
+          }
+          const width =
+            endPoint.column - pending.column + (pending.sawWhitespace ? 0 : 1);
+          if (liveListItemState.widths.get(pending.offset) !== width) {
+            liveListItemState.widths.set(pending.offset, width);
+            added = true;
+          }
+          livePendingListItemPrefix = null;
+        }
+      }
+      scannedDocumentIndex = index;
+      if (added) liveListItemState.version += 1;
+    },
+    version: 0,
+    widths: new Map<number, number>(),
+  };
+
+  const listItemPrefixObserver: Construct = {
+    partial: true,
+    tokenize(effects, ok, nok) {
+      // eslint-disable-next-line @typescript-eslint/no-this-alias -- micromark tokenizer receives context via `this`
+      const self = this;
+      if (self.events !== scannedDocumentEvents) {
+        scannedDocumentEvents = self.events;
+        scannedDocumentIndex = 0;
+        livePendingListItemPrefix = null;
+        liveListItemState.widths.clear();
+        liveListItemState.version += 1;
+      }
+      return (code) => nok(code);
+    },
+  };
+
   return {
+    document: {
+      null: [listItemPrefixObserver],
+    },
     flow: {
       36: [
         singleLineMathFlow(protectedRangesRef),
-        multilineMathFlow(protectedRangesRef),
+        multilineMathFlow(protectedRangesRef, liveListItemState),
       ],
     },
     text: {

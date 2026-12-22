@@ -59,6 +59,9 @@ export const remarkSafeMath: Plugin<[RemarkSafeMathOptions?]> =
     });
     for (let i = beforeCount; i < extensions.length; i += 1) {
       const ext = extensions[i];
+      if (ext && safeExt.document) {
+        ext.document = { ...safeExt.document, ...(ext.document ?? {}) };
+      }
       if (ext?.flow && 36 in ext.flow) {
         ext.flow = {
           ...ext.flow,

@@ -1804,4 +1804,57 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
       unmount();
     },
   );
+
+  it("records live listItemPrefix widths after a math block so a following ordered list item parses as a list (Round-18)", async () => {
+    const body = '$$a$$\n2. $$\n   x\n   $$\n       echo "$x$"';
+    expect(containsMathSyntax(body)).toBe(true);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    const { container, unmount } = render(
+      <MessageMarkdown authorKind="agent" body={body} />,
+    );
+    await waitFor(() =>
+      expect(container.querySelectorAll(".katex-display")).toHaveLength(2),
+    );
+    expect(container.querySelector(".katex-error")).toBeNull();
+    expect(
+      Array.from(
+        container.querySelectorAll(
+          '.katex-display annotation[encoding="application/x-tex"]',
+        ),
+      ).map((el) => el.textContent),
+    ).toEqual(["a", "x"]);
+    const code = container.querySelector("pre code");
+    expect(code?.textContent?.trim()).toBe('echo "$x$"');
+    const copyBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Copy code"]',
+    );
+    expect(copyBtn).not.toBeNull();
+    fireEvent.click(copyBtn!);
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('echo "$x$"'));
+    unmount();
+  });
+
+  it("scans deeply nested list markers in linear time (Round-18 perf)", async () => {
+    const body = "- ".repeat(200) + "$x$";
+    expect(containsMathSyntax("- ".repeat(2) + "$x$")).toBe(true);
+    const start = performance.now();
+    const detected = containsMathSyntax(body);
+    const elapsed = performance.now() - start;
+    expect(detected).toBe(true);
+    expect(elapsed).toBeLessThan(50);
+
+    const { container, unmount } = render(
+      <MessageMarkdown authorKind="agent" body={body} />,
+    );
+    await waitFor(
+      () => expect(container.querySelector(".katex")).not.toBeNull(),
+      { timeout: 10_000 },
+    );
+    expect(container.querySelector(".katex-error")).toBeNull();
+    unmount();
+  });
 });
