@@ -3,6 +3,7 @@ package localskills
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -199,5 +200,100 @@ func TestCatalogScansAntigravityAndPiSkillTrees(t *testing.T) {
 	piOutcome := handleOutcome[scannedOutcome](t, catalog, piScan)
 	if len(piOutcome.Items) != 2 {
 		t.Fatalf("expected 2 pi skills, got %+v", piOutcome.Items)
+	}
+}
+
+func TestCatalogCodexBoundary255_256_257PluginsAndRecovery(t *testing.T) {
+	home := t.TempDir()
+	agentsRoot := filepath.Join(home, ".agents", "skills")
+	codexRoot := filepath.Join(home, ".codex", "skills")
+	pluginSkillsRoot := filepath.Join(home, ".codex", "plugins", "cache", "market", "acme", "v1", "skills")
+
+	writeSkillFile(t, filepath.Join(codexRoot, ".system", "imagegen", "SKILL.md"),
+		"---\nname: imagegen\ndescription: Bundled system skill\n---\n", 0o600)
+	writeSkillFile(t, filepath.Join(home, ".codex", "config.toml"),
+		"[plugins.\"acme@market\"]\nenabled = true\n", 0o600)
+	for i := 1; i <= 255; i++ {
+		name := fmt.Sprintf("skill-%03d", i)
+		writeSkillFile(t, filepath.Join(agentsRoot, name, "SKILL.md"),
+			fmt.Sprintf("---\nname: %s\ndescription: Synthetic skill %03d\n---\n", name, i), 0o600)
+	}
+	// Duplicate symlink in ~/.codex/skills must not count twice.
+	if err := createTestDirectoryLink(filepath.Join(agentsRoot, "skill-001"), filepath.Join(codexRoot, "skill-001")); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	catalog := openTestCatalog(t, home, now)
+	runScan := func() scannedOutcome {
+		t.Helper()
+		scan := testCommand(now)
+		scan.RuntimeType = "codex"
+		return handleOutcome[scannedOutcome](t, catalog, scan)
+	}
+
+	// 255 user skills.
+	out255 := runScan()
+	if out255.Outcome != wire.OutcomeSucceeded || len(out255.Items) != 255 {
+		t.Fatalf("255 scan outcome=%q len=%d", out255.Outcome, len(out255.Items))
+	}
+
+	// 256 user skills (+ .system + duplicate symlink).
+	writeSkillFile(t, filepath.Join(agentsRoot, "skill-256", "SKILL.md"),
+		"---\nname: skill-256\ndescription: Synthetic skill 256\n---\n", 0o600)
+	out256 := runScan()
+	if out256.Outcome != wire.OutcomeSucceeded || len(out256.Items) != 256 {
+		t.Fatalf("256 scan outcome=%q len=%d", out256.Outcome, len(out256.Items))
+	}
+	for _, item := range out256.Items {
+		if item.NativeSource != "user" || item.NativeEnabled == nil || !*item.NativeEnabled {
+			t.Fatalf("256 scan lost native metadata on %+v", item)
+		}
+	}
+
+	// 257 user skills + 2 plugin skills: capped cleanly at 256 without failing, preserving native metadata.
+	writeSkillFile(t, filepath.Join(agentsRoot, "skill-257", "SKILL.md"),
+		"---\nname: skill-257\ndescription: Synthetic skill 257\n---\n", 0o600)
+	writeSkillFile(t, filepath.Join(pluginSkillsRoot, "plugin-a", "SKILL.md"),
+		"---\nname: plugin-a\ndescription: Plugin skill A\n---\n", 0o600)
+	writeSkillFile(t, filepath.Join(pluginSkillsRoot, "plugin-b", "SKILL.md"),
+		"---\nname: plugin-b\ndescription: Plugin skill B\n---\n", 0o600)
+	out257 := runScan()
+	if out257.Outcome != wire.OutcomeSucceeded || len(out257.Items) != 256 {
+		t.Fatalf("257 scan outcome=%q len=%d", out257.Outcome, len(out257.Items))
+	}
+	if out257.Items[0].NativeSource != "user" || out257.Items[0].NativeEnabled == nil || !*out257.Items[0].NativeEnabled {
+		t.Fatalf("257 scan lost native metadata: %+v", out257.Items[0])
+	}
+
+	// Shrink back to 253 user skills + 2 plugin skills = 255 total: deterministic recovery with plugin skills included.
+	for _, removed := range []string{"skill-001", "skill-002", "skill-003", "skill-004"} {
+		if err := os.RemoveAll(filepath.Join(agentsRoot, removed)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.Remove(filepath.Join(codexRoot, "skill-001"))
+	outRecovered1 := runScan()
+	outRecovered2 := runScan()
+	if outRecovered1.Outcome != wire.OutcomeSucceeded || len(outRecovered1.Items) != 255 {
+		t.Fatalf("recovered scan outcome=%q len=%d", outRecovered1.Outcome, len(outRecovered1.Items))
+	}
+	if len(outRecovered2.Items) != len(outRecovered1.Items) {
+		t.Fatalf("recovered scan not deterministic: %d vs %d", len(outRecovered1.Items), len(outRecovered2.Items))
+	}
+	foundPluginA, foundSkill257 := false, false
+	for i, item := range outRecovered1.Items {
+		if item.Name != outRecovered2.Items[i].Name {
+			t.Fatalf("recovered scan order diverged at %d: %q vs %q", i, item.Name, outRecovered2.Items[i].Name)
+		}
+		if item.Name == "plugin-a" && item.NativeSource == "acme" {
+			foundPluginA = true
+		}
+		if item.Name == "skill-257" && item.NativeSource == "user" {
+			foundSkill257 = true
+		}
+	}
+	if !foundPluginA || !foundSkill257 {
+		t.Fatalf("recovered scan missing expected skills: plugin-a=%v skill-257=%v", foundPluginA, foundSkill257)
 	}
 }

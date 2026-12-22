@@ -351,6 +351,9 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 	roots := c.skillRootsForRuntime(command.RuntimeType)
 	seenDirs := map[string]bool{}
 	for _, root := range roots {
+		if len(items) >= maxCandidates {
+			break
+		}
 		directories, err := immediateDirectories(root)
 		if err != nil {
 			return scannedOutcome{}, err
@@ -381,9 +384,25 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 			items = append(items, *item)
 		}
 	}
+	remainingNative := make([]nativeSkill, 0, len(nativeByPath))
 	for _, native := range nativeByPath {
+		remainingNative = append(remainingNative, native)
+	}
+	sort.Slice(remainingNative, func(i, j int) bool {
+		if remainingNative[i].Enabled != remainingNative[j].Enabled {
+			return remainingNative[i].Enabled
+		}
+		if remainingNative[i].Name != remainingNative[j].Name {
+			return remainingNative[i].Name < remainingNative[j].Name
+		}
+		if remainingNative[i].Source != remainingNative[j].Source {
+			return remainingNative[i].Source < remainingNative[j].Source
+		}
+		return remainingNative[i].Path < remainingNative[j].Path
+	})
+	for _, native := range remainingNative {
 		if len(items) >= maxCandidates {
-			return scannedOutcome{}, errors.New("Local Skill catalog exceeds limit")
+			break
 		}
 		ref, err := newCandidateRef()
 		if err != nil {

@@ -226,10 +226,15 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		if err := localProjectionDirectory(root, "skills"); err != nil {
 			return CodexProjection{}, err
 		}
-		skillDigest, err = syncCodexSkills(home, opts.SharedHome, userHome)
+		skillDigest, err = syncCodexSkills(root, home, opts.SharedHome, userHome, files["config.toml"], logger)
 		if err != nil {
 			if logger != nil {
-				logger.Warn("Codex Skill projection unavailable", "error", err)
+				logger.Warn(
+					"Codex Skill projection unavailable",
+					"error", err,
+					"impact", "stale inherited skill links were cleared from CODEX_HOME; workspace skills and Codex execution remain unaffected",
+					"remediation", "fix the Codex config.toml or skill directory error and re-run; skill projection recovers automatically",
+				)
 			}
 			// Skills that could not be projected stay unprojected the same way for
 			// every Operation until the source is fixed, so the identity does too.
