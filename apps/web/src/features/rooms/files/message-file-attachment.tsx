@@ -44,6 +44,10 @@ import { chatMessages } from "../chat/chat.messages";
 import { FileVoiceMaterialButton } from "../chat/voice-mode/file-voice-material-button";
 import { useOptionalMediaAnnotationHost } from "../media-annotation-lingerx/media-annotation-context";
 import { mediaAnnotationEntryMessages } from "../media-annotation-lingerx/media-annotation-entry.messages";
+import {
+  useVideoHoverPreview,
+  VideoHoverPreviewOverlay,
+} from "./video-hover-preview-lingerx";
 
 /**
  * A Document-backed file in a Message. An image shows itself in the chat
@@ -209,10 +213,19 @@ function MessageVideo({
   const { client } = useTeamHubRuntime();
   const t = useT();
   const mediaAnnotation = useOptionalMediaAnnotationHost();
+  const cardRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const [url, setUrl] = useState<string>();
   const [failed, setFailed] = useState(false);
   const [annotateError, setAnnotateError] = useState(false);
+  const hoverPreview = useVideoHoverPreview({
+    cardRef,
+    enabled: Boolean(url) && !failed,
+    srcKey: url,
+    stageRef,
+    videoRef,
+  });
 
   useEffect(() => {
     let active = true;
@@ -239,6 +252,7 @@ function MessageVideo({
   async function handleAnnotateFrame() {
     if (!mediaAnnotation?.canAnnotate || !url) return;
     setAnnotateError(false);
+    const captureSession = hoverPreview.beginFrameCapture();
     const videoEl = videoRef.current;
     videoEl?.pause();
     const currentTime =
@@ -247,6 +261,8 @@ function MessageVideo({
       videoEl && Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
 
     if (!videoEl) {
+      if (!captureSession.isActive()) return;
+      captureSession.finish();
       mediaAnnotation.openVideoAnnotation({
         durationSec: duration,
         filename,
@@ -261,7 +277,14 @@ function MessageVideo({
         () =>
           import("../media-annotation-lingerx/media-annotation-video-capture"),
       );
+      if (!captureSession.isActive()) {
+        return;
+      }
       const captured = captureVideoElementFrame(videoEl);
+      if (!captureSession.isActive()) {
+        return;
+      }
+      captureSession.finish();
       if (captured.ok) {
         mediaAnnotation.openVideoAnnotation({
           durationSec: duration,
@@ -282,6 +305,10 @@ function MessageVideo({
         videoUrl: url,
       });
     } catch {
+      if (!captureSession.isActive()) {
+        return;
+      }
+      captureSession.finish();
       // Surface an independent inline alert without relying on another lazy
       // module chunk that may fail under the same offline/load condition.
       setAnnotateError(true);
@@ -290,18 +317,62 @@ function MessageVideo({
 
   if (failed) return fallback;
   return (
-    <div className="w-fit max-w-[28rem] overflow-hidden rounded-xl border border-app-border/60 bg-black">
-      {/* eslint-disable-next-line jsx-a11y/media-has-caption -- user-provided media has no caption track to reference */}
-      <video
-        aria-label={filename}
-        className="block h-auto max-h-[360px] max-w-full"
-        controls
-        onError={() => setFailed(true)}
-        playsInline
-        preload="metadata"
-        ref={videoRef}
-        src={url}
-      />
+    <div
+      className="w-fit max-w-[min(100%,28rem)] overflow-hidden rounded-xl border border-app-border/60 bg-black"
+      onPointerEnter={hoverPreview.handleCardPointerEnter}
+      onPointerLeave={hoverPreview.handleCardPointerLeave}
+      ref={cardRef}
+    >
+      <div
+        className="relative"
+        data-video-preview-phase={hoverPreview.phase}
+        onPointerDown={hoverPreview.handleStagePointerDown}
+        onPointerEnter={hoverPreview.handleStagePointerEnter}
+        onPointerLeave={hoverPreview.handleStagePointerLeave}
+        onPointerMove={hoverPreview.handleStagePointerMove}
+        ref={stageRef}
+      >
+        {/* eslint-disable-next-line jsx-a11y/media-has-caption -- user-provided media has no caption track to reference */}
+        <video
+          aria-label={filename}
+          className="block h-auto max-h-[360px] max-w-full"
+          controls={hoverPreview.showNativeControls}
+          onDurationChange={hoverPreview.handleDurationChange}
+          onEmptied={hoverPreview.handleEmptied}
+          onEnded={hoverPreview.handleVideoEnded}
+          onError={() => setFailed(true)}
+          onKeyDown={hoverPreview.handleVideoKeyDown}
+          onLoadedMetadata={hoverPreview.handleLoadedMetadata}
+          onPause={hoverPreview.handleVideoPause}
+          onPlay={hoverPreview.handleVideoPlay}
+          onRateChange={hoverPreview.handleVideoRateChange}
+          onSeeked={hoverPreview.handleVideoSeeked}
+          onSeeking={hoverPreview.handleVideoSeeking}
+          onTimeUpdate={hoverPreview.handleTimeUpdate}
+          onVolumeChange={hoverPreview.handleVideoVolumeChange}
+          playsInline
+          preload="metadata"
+          ref={videoRef}
+          src={url}
+        />
+        <VideoHoverPreviewOverlay
+          activateButtonRef={hoverPreview.activateButtonRef}
+          currentTimeSec={hoverPreview.currentTimeSec}
+          durationSec={hoverPreview.durationSec}
+          filename={filename}
+          isScrubbing={hoverPreview.isScrubbing}
+          onActivateFullPlayback={hoverPreview.activateFullPlayback}
+          onScrubBlur={hoverPreview.handleScrubBlur}
+          onScrubClick={hoverPreview.handleScrubClick}
+          onScrubKeyDown={hoverPreview.handleScrubKeyDown}
+          onScrubKeyUp={hoverPreview.handleScrubKeyUp}
+          onScrubPointerEnter={hoverPreview.handleScrubPointerEnter}
+          onScrubPointerLeave={hoverPreview.handleScrubPointerLeave}
+          onScrubPointerMove={hoverPreview.handleScrubPointerMove}
+          phase={hoverPreview.phase}
+          scrubTrackRef={hoverPreview.scrubTrackRef}
+        />
+      </div>
       {mediaAnnotation?.canAnnotate && url ? (
         <div className="flex flex-col border-t border-app-border bg-app-surface">
           <div className="flex items-center justify-end px-2.5 py-1.5">
