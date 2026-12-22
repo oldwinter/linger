@@ -48,6 +48,10 @@ describe("math-detection CommonMark sentinel", () => {
     "$$\nsee `$?`\n$$\n\n## Result",
     "$$\nsee `$?`\n$$\n\n## Result\n\n$$",
     "$$\n~~~\n$?\n~~~\n$$\n## Result\n$$",
+    "$$\n## Sample\n~~~\n$?\n~~~\n$$\n## Result",
+    "$$\nsee `$?`\n$$\nResult\n$$",
+    '   echo "$HOME" && echo "$?"',
+    "   echo '$HOME' && echo '$?'",
     "> - $$\n>   x\n>\n> $$",
     "1. Type `foo\n2. `echo $x$`",
     "Price $5 and $10, check `$?`",
@@ -81,6 +85,11 @@ describe("math-detection CommonMark sentinel", () => {
     "$$\nsee `$?`\n$$\n\n## Result\n\n$$\nx\n$$",
     "$$\nsee `$?`\n\n## Result\n$$\nx\n$$",
     "$$\n~~~\n$?\n~~~\n$$\n## Result\n$$\nx\n$$",
+    "$$\n## Sample\n~~~\n$?\n~~~\n$$\n## Result\n$$\nx\n$$",
+    "$$\nsee `$?`\n\nResult\n$$\nx\n$$\nNext\n$$\ny\n$$",
+    "$$\nsee `$?`\n$$\nResult\n$$\nx\n$$",
+    "$$\na = 1\n\nb = 2\n$$",
+    "What is $f'$?",
   ])("detects genuine math in: %s", (input) => {
     expect(containsMathSyntax(input)).toBe(true);
   });
@@ -115,6 +124,9 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
       "$$\nsee `$?`\n$$",
       "$$\nsee `$?`\n$$\n\n## Result\n\n$$",
       "$$\n~~~\n$?\n~~~\n$$\n## Result\n$$",
+      "$$\n## Sample\n~~~\n$?\n~~~\n$$\n## Result",
+      "$$\nsee `$?`\n$$\nResult\n$$",
+      '   echo "$HOME" && echo "$?"',
       "1. Type `foo\n2. `echo $x$`",
       "Price $5 and $10, check `$?`",
       "foo$bar$",
@@ -820,6 +832,227 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
       }
       unmount();
     }
+  });
+
+  it("matches maximum non-overlapping valid math pairs via 1-D Interval DP across headings, fenced code, tainted closers, and internal blank lines", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    // 1. Round-10 P1-1: `## Sample` + fenced code inside rejected `$$...$$`, followed by `## Result` and valid `$$\nx\n$$`.
+    const p1One = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={[
+          "$$",
+          "## Sample",
+          "~~~",
+          "$?",
+          "~~~",
+          "$$",
+          "## Result",
+          "$$",
+          "x",
+          "$$",
+        ].join("\n")}
+      />,
+    );
+    await waitFor(() =>
+      expect(p1One.container.querySelectorAll(".katex-display")).toHaveLength(
+        1,
+      ),
+    );
+    expect(p1One.container.querySelector(".katex-error")).toBeNull();
+    expect(
+      p1One.container.querySelector(
+        '.katex-display annotation[encoding="application/x-tex"]',
+      )?.textContent,
+    ).toBe("x");
+    expect(
+      Array.from(p1One.container.querySelectorAll("h2")).map(
+        (h) => h.textContent,
+      ),
+    ).toEqual(["Sample", "Result"]);
+    expect(p1One.container.querySelector("pre code")?.textContent?.trim()).toBe(
+      "$?",
+    );
+    const p1Copy = p1One.container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Copy code"]',
+    );
+    expect(p1Copy).not.toBeNull();
+    fireEvent.click(p1Copy!);
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("$?"));
+    p1One.unmount();
+
+    // Also verify soft-tainted closer preference when `Result:` has no `##` heading.
+    const p1OnePlain = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={[
+          "$$",
+          "## Sample",
+          "~~~",
+          "$?",
+          "~~~",
+          "$$",
+          "Result:",
+          "$$",
+          "x",
+          "$$",
+        ].join("\n")}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        p1OnePlain.container.querySelectorAll(".katex-display"),
+      ).toHaveLength(1),
+    );
+    expect(p1OnePlain.container.querySelector(".katex-error")).toBeNull();
+    expect(
+      p1OnePlain.container.querySelector(
+        '.katex-display annotation[encoding="application/x-tex"]',
+      )?.textContent,
+    ).toBe("x");
+    expect(p1OnePlain.container.querySelector("h2")?.textContent).toBe(
+      "Sample",
+    );
+    expect(p1OnePlain.container).toHaveTextContent("Result:");
+    p1OnePlain.unmount();
+
+    // 2. Round-10 P1-2: DP maximizes valid matched pairs (`{(x), (y)}` = 2 > `{(Next)}` = 1).
+    const p1Two = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={[
+          "$$",
+          "see `$?`",
+          "",
+          "Result",
+          "$$",
+          "x",
+          "$$",
+          "Next",
+          "$$",
+          "y",
+          "$$",
+        ].join("\n")}
+      />,
+    );
+    await waitFor(() =>
+      expect(p1Two.container.querySelectorAll(".katex-display")).toHaveLength(
+        2,
+      ),
+    );
+    expect(p1Two.container.querySelector(".katex-error")).toBeNull();
+    expect(
+      Array.from(
+        p1Two.container.querySelectorAll(
+          '.katex-display annotation[encoding="application/x-tex"]',
+        ),
+      ).map((el) => el.textContent),
+    ).toEqual(["x", "y"]);
+    expect(p1Two.container.querySelector("code")?.textContent).toBe("$?");
+    expect(p1Two.container).toHaveTextContent("Result");
+    expect(p1Two.container).toHaveTextContent("Next");
+    p1Two.unmount();
+
+    // 3. Tainted closer tie-break: `$$\nsee \`$?\`\n$$\nResult\n$$\nx\n$$` picks `(x)` over `(Result)`.
+    const taintedTie = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={["$$", "see `$?`", "$$", "Result", "$$", "x", "$$"].join("\n")}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        taintedTie.container.querySelectorAll(".katex-display"),
+      ).toHaveLength(1),
+    );
+    expect(taintedTie.container.querySelector(".katex-error")).toBeNull();
+    expect(
+      taintedTie.container.querySelector(
+        '.katex-display annotation[encoding="application/x-tex"]',
+      )?.textContent,
+    ).toBe("x");
+    expect(taintedTie.container.querySelector("code")?.textContent).toBe("$?");
+    expect(taintedTie.container).toHaveTextContent("Result");
+    taintedTie.unmount();
+
+    // 4. Normal multiline display math with an internal blank line still renders cleanly.
+    const internalBlank = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={["$$", "a = 1", "", "b = 2", "$$"].join("\n")}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        internalBlank.container.querySelectorAll(".katex-display"),
+      ).toHaveLength(1),
+    );
+    expect(internalBlank.container.querySelector(".katex-error")).toBeNull();
+    const blankTex =
+      internalBlank.container.querySelector(
+        '.katex-display annotation[encoding="application/x-tex"]',
+      )?.textContent ?? "";
+    expect(blankTex).toContain("a = 1");
+    expect(blankTex).toContain("b = 2");
+    internalBlank.unmount();
+  });
+
+  it('never lets quoted shell parameters like "$?" close "$HOME" in 3-space indented paragraphs while preserving Lagrange prime math like $f\'$?', async () => {
+    // Round-10 P2 exact repro (3 leading spaces = paragraph, not 4-space code block).
+    const doubleQuoted = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={'$$x$$\n   echo "$HOME" && echo "$?"'}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        doubleQuoted.container.querySelectorAll(".katex-display"),
+      ).toHaveLength(1),
+    );
+    expect(doubleQuoted.container.querySelectorAll(".katex")).toHaveLength(1);
+    expect(doubleQuoted.container.querySelector(".katex-error")).toBeNull();
+    expect(doubleQuoted.container).toHaveTextContent(
+      'echo "$HOME" && echo "$?"',
+    );
+    doubleQuoted.unmount();
+
+    // Single-quoted shell variables stay literal too.
+    const singleQuoted = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={"$$x$$\n   echo '$HOME' && echo '$?'"}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        singleQuoted.container.querySelectorAll(".katex-display"),
+      ).toHaveLength(1),
+    );
+    expect(singleQuoted.container.querySelectorAll(".katex")).toHaveLength(1);
+    expect(singleQuoted.container.querySelector(".katex-error")).toBeNull();
+    expect(singleQuoted.container).toHaveTextContent(
+      "echo '$HOME' && echo '$?'",
+    );
+    singleQuoted.unmount();
+
+    // Legitimate Lagrange prime `$f'$?` and quoted `"$x$"` still render as KaTeX.
+    const primeMath = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={'What is $f\'$? Compare with "$x$".'}
+      />,
+    );
+    await waitFor(() =>
+      expect(primeMath.container.querySelectorAll(".katex")).toHaveLength(2),
+    );
+    expect(primeMath.container.querySelector(".katex-error")).toBeNull();
+    primeMath.unmount();
   });
 
   it("matches authorKind parse plugins for agent CJK autolink boundary and human non-GFM tables", async () => {

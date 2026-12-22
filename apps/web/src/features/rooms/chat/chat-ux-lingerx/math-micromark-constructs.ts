@@ -39,16 +39,24 @@ interface MatchedContainerLine {
   readonly matched: boolean;
 }
 
-interface FencePairScanResult {
-  readonly clean: boolean;
-  readonly closeDollarCount: number;
-  readonly closeFenceEnd: number;
-  readonly closeFenceStart: number;
-  readonly crossedBlockCode: boolean;
-  readonly hasNonSpaceContent: boolean;
-  readonly intersectsCode: boolean;
-  readonly sawNonCodeBlankLine: boolean;
-  readonly sawNonCodeBlockBreak: boolean;
+interface FenceLineEntry {
+  readonly blockBreakAfter: number;
+  readonly blockBreakBefore: number;
+  readonly dollarCount: number;
+  readonly hasMeta: boolean;
+  readonly lastNonCodeBlankOffset: number;
+  readonly lastNonCodeBlockBreakOffset: number;
+  readonly lineEnd: number;
+  readonly nonCodeBlankAfter: number;
+  readonly nonCodeBlankBefore: number;
+  readonly nonSpaceAfter: number;
+  readonly nonSpaceBefore: number;
+  readonly startOffset: number;
+}
+
+interface ContainerMatchPlan {
+  readonly matchedOpenToClose: ReadonlyMap<number, number>;
+  readonly rejectedOpenOffsets: ReadonlySet<number>;
 }
 
 const LIST_PREFIX_RE = /^([-*+]|\d{1,9}[.)])[ \t]+/u;
@@ -309,65 +317,258 @@ function isNonCodeBlockBreakLine(
   return false;
 }
 
-/**
- * Pure read-only lookahead over raw `source` scanning from `afterOpenLineOffset`
- * to the next non-code same-container closing `$$` fence (`>= sizeOpen`).
- *
- * Lines belonging to pre-extracted protected block `code` nodes are treated as
- * opaque code content (never mistaken for closing `$$` fences or Markdown block
- * breaks such as `# comments`, blank lines, or `> redirects`).
- */
-function scanToNextClosingMathFence(
+function serializeContainerFrames(frames: readonly ContainerFrame[]): string {
+  return frames
+    .map((frame) => (frame.kind === "blockquote" ? "q" : `l${frame.indent}`))
+    .join(",");
+}
+
+function findLineBounds(
   source: string,
-  openStartOffset: number,
-  afterOpenLineOffset: number,
-  sizeOpen: number,
+  offset: number,
+): { readonly lineEnd: number; readonly lineStart: number } {
+  let lineStart = offset;
+  while (
+    lineStart > 0 &&
+    source[lineStart - 1] !== "\n" &&
+    source[lineStart - 1] !== "\r"
+  ) {
+    lineStart -= 1;
+  }
+  let lineEnd = offset;
+  while (
+    lineEnd < source.length &&
+    source[lineEnd] !== "\n" &&
+    source[lineEnd] !== "\r"
+  ) {
+    lineEnd += 1;
+  }
+  return { lineEnd, lineStart };
+}
+
+function nextLineStartOffset(source: string, lineEnd: number): number {
+  if (lineEnd >= source.length) return source.length + 1;
+  if (source[lineEnd] === "\r" && source[lineEnd + 1] === "\n") {
+    return lineEnd + 2;
+  }
+  return lineEnd + 1;
+}
+
+function prevLineStartOffset(source: string, lineStart: number): number {
+  if (lineStart <= 0) return -1;
+  let end = lineStart - 1;
+  if (end > 0 && source[end] === "\n" && source[end - 1] === "\r") {
+    end -= 1;
+  }
+  let start = end;
+  while (
+    start > 0 &&
+    source[start - 1] !== "\n" &&
+    source[start - 1] !== "\r"
+  ) {
+    start -= 1;
+  }
+  return start;
+}
+
+/**
+ * Matches a list-item opening line (e.g. `> - $$`, `- - > $$`, `> - Item`,
+ * `>   - Sub`) that establishes the same ordered `frames` sequence as
+ * continuation lines, allowing one or more `list` frames to match via a
+ * `LIST_PREFIX_RE` marker instead of pure leading spaces.
+ */
+function matchListOpenerLine(
+  line: string,
   frames: readonly ContainerFrame[],
-  protectedRanges: readonly SourceRange[],
-): FencePairScanResult | null {
-  let pos = afterOpenLineOffset;
-  if (pos >= source.length) return null;
-  if (source[pos] === "\r" && source[pos + 1] === "\n") {
-    pos += 2;
-  } else if (source[pos] === "\n" || source[pos] === "\r") {
-    pos += 1;
-  } else {
-    return null;
+): MatchedContainerLine {
+  const cursor: LineCursor = { col: 0, idx: 0, virtualSpaces: 0 };
+  let sawListMarker = false;
+
+  for (const frame of frames) {
+    if (frame.kind === "blockquote") {
+      if (!consumeBlockquoteMarker(line, cursor)) {
+        return { cursor, isBlank: false, matched: false };
+      }
+      continue;
+    }
+    const baseCol = cursor.col;
+    const consumedSpaces = consumeWhitespaceCols(line, cursor, frame.indent);
+    if (consumedSpaces === frame.indent) {
+      continue;
+    }
+    // Consume spaces + list markers up to `frame.indent` visual columns.
+    while (cursor.col - baseCol < frame.indent) {
+      const remaining = frame.indent - (cursor.col - baseCol);
+      consumeWhitespaceCols(line, cursor, remaining);
+      if (cursor.col - baseCol >= frame.indent) {
+        break;
+      }
+      const listMatch = LIST_PREFIX_RE.exec(line.slice(cursor.idx));
+      if (!listMatch) {
+        return { cursor, isBlank: false, matched: false };
+      }
+      const matchedStr = listMatch[0];
+      const nextCol = advanceVisualCols(matchedStr, cursor.col);
+      if (nextCol - baseCol > frame.indent) {
+        return { cursor, isBlank: false, matched: false };
+      }
+      cursor.col = nextCol;
+      cursor.idx += matchedStr.length;
+      sawListMarker = true;
+    }
+    if (cursor.col - baseCol !== frame.indent) {
+      return { cursor, isBlank: false, matched: false };
+    }
   }
 
-  let hasNonSpaceContent = false;
-  let sawNonCodeBlankLine = false;
-  let sawNonCodeBlockBreak = false;
+  if (!sawListMarker) {
+    return { cursor, isBlank: false, matched: false };
+  }
+  return {
+    cursor,
+    isBlank: isRemainingBlank(line, cursor),
+    matched: true,
+  };
+}
+
+function lastIntersectedCodeEnd(
+  start: number,
+  end: number,
+  ranges: readonly SourceRange[],
+): number {
+  let maxEnd = -1;
+  for (const range of ranges) {
+    if (end <= range.start) break;
+    if (start < range.end && range.end > maxEnd) {
+      maxEnd = range.end;
+    }
+  }
+  return maxEnd;
+}
+
+interface DpState {
+  readonly blanks: number;
+  readonly count: number;
+  readonly tainted: number;
+  readonly take: boolean;
+}
+
+function isBetterOrEqualDp(take: DpState, skip: DpState): boolean {
+  if (take.count !== skip.count) return take.count > skip.count;
+  if (take.tainted !== skip.tainted) return take.tainted < skip.tainted;
+  if (take.blanks !== skip.blanks) return take.blanks < skip.blanks;
+  // Equal score: prefer taking earlier left-to-right pair.
+  return true;
+}
+
+/**
+ * Computes the exact O(N) 1-D Interval DP matching of standalone `$$` fence
+ * lines within the contiguous container region containing `openStartOffset`.
+ *
+ * Maximizes lexicographically:
+ *   1. Total valid non-overlapping matched `$$...$$` pairs
+ *   2. Fewest pairs starting at a soft-tainted closer (a `$$` flush after a
+ *      protected code block that invalidated its preceding pair)
+ *   3. Fewest pairs crossing a non-code blank line (earliest left-to-right tie-break)
+ *
+ * Hard-tainted closers (same-paragraph `$$\nsee \`$?\`\n$$` or empty `$$\n$$`
+ * with zero blank lines, zero block breaks, and zero block code) are excluded
+ * as openers and added to `rejectedOpenOffsets` so neither flow math nor inline
+ * `currencySafeMathText` can pair them with later blocks.
+ */
+function computeContainerMatchPlan(
+  source: string,
+  openStartOffset: number,
+  frames: readonly ContainerFrame[],
+  protectedRanges: readonly SourceRange[],
+  planCache: Map<string, ContainerMatchPlan>,
+): ContainerMatchPlan {
+  const openBounds = findLineBounds(source, openStartOffset);
+  const openLine = source.slice(openBounds.lineStart, openBounds.lineEnd);
+  const openIsContinuation = matchContainerFrames(openLine, frames).matched;
+
+  // Locate contiguous container region start by scanning backward.
+  let regionStart = openBounds.lineStart;
+  let regionStartsWithListOpener = !openIsContinuation;
+  if (openIsContinuation) {
+    let probeStart = prevLineStartOffset(source, regionStart);
+    while (probeStart >= 0) {
+      const bounds = findLineBounds(source, probeStart);
+      const line = source.slice(bounds.lineStart, bounds.lineEnd);
+      if (matchContainerFrames(line, frames).matched) {
+        regionStart = bounds.lineStart;
+        probeStart = prevLineStartOffset(source, regionStart);
+        continue;
+      }
+      if (matchListOpenerLine(line, frames).matched) {
+        regionStart = bounds.lineStart;
+        regionStartsWithListOpener = true;
+      }
+      break;
+    }
+  }
+
+  // Locate contiguous container region end by scanning forward.
+  let regionEnd = openBounds.lineEnd;
+  let nextPos = nextLineStartOffset(source, openBounds.lineEnd);
+  while (nextPos <= source.length) {
+    const bounds = findLineBounds(source, nextPos);
+    const line = source.slice(bounds.lineStart, bounds.lineEnd);
+    if (!matchContainerFrames(line, frames).matched) {
+      break;
+    }
+    regionEnd = bounds.lineEnd;
+    nextPos = nextLineStartOffset(source, bounds.lineEnd);
+  }
+
+  const cacheKey = `${regionStart}:${regionEnd}:${serializeContainerFrames(frames)}`;
+  const cached = planCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  // Single O(L) pass collecting standalone `$$` fence lines & running summaries.
+  const fences: FenceLineEntry[] = [];
+  let nonSpaceCount = 0;
+  let nonCodeBlankCount = 0;
+  let blockBreakCount = 0;
   let prevLineWasBlank = false;
   let prevLineWasNonCodeNonBlank = false;
+  let lastNonCodeBlankOffset = -1;
+  let lastNonCodeBlockBreakOffset = -1;
 
-  while (pos <= source.length) {
-    let lineEnd = pos;
-    while (
-      lineEnd < source.length &&
-      source[lineEnd] !== "\n" &&
-      source[lineEnd] !== "\r"
-    ) {
-      lineEnd += 1;
-    }
-    const line = source.slice(pos, lineEnd);
-    const matched = matchContainerFrames(line, frames);
+  let pos = regionStart;
+  let isFirstLine = true;
+  while (pos <= regionEnd) {
+    const bounds = findLineBounds(source, pos);
+    const line = source.slice(bounds.lineStart, bounds.lineEnd);
+    const matched =
+      isFirstLine && regionStartsWithListOpener
+        ? matchListOpenerLine(line, frames)
+        : matchContainerFrames(line, frames);
+    isFirstLine = false;
+
     if (!matched.matched) {
-      return null;
+      break;
     }
 
     const { cursor, isBlank } = matched;
     const fenceIndent = isBlank ? 0 : consumeWhitespaceCols(line, cursor);
     const contentStart = cursor.idx;
-    const contentOffset = pos + contentStart;
+    const contentOffset = bounds.lineStart + contentStart;
     const insideBlockCode = isLineInsideBlockCode(
-      pos,
+      bounds.lineStart,
       contentOffset,
-      lineEnd,
+      bounds.lineEnd,
       isBlank,
       protectedRanges,
     );
 
+    const nonSpaceBefore = nonSpaceCount;
+    const nonCodeBlankBefore = nonCodeBlankCount;
+    const blockBreakBefore = blockBreakCount;
+
+    let isFenceLine = false;
     if (
       !insideBlockCode &&
       !isBlank &&
@@ -381,7 +582,7 @@ function scanToNextClosingMathFence(
       ) {
         dollarCount += 1;
       }
-      if (dollarCount >= sizeOpen) {
+      if (dollarCount >= 2) {
         let restIdx = contentStart + dollarCount;
         while (
           restIdx < line.length &&
@@ -389,58 +590,61 @@ function scanToNextClosingMathFence(
         ) {
           restIdx += 1;
         }
-        if (
-          restIdx === line.length &&
-          !isOffsetInRanges(contentOffset, protectedRanges)
-        ) {
-          const intersectsCode = rangeIntersectsRanges(
-            openStartOffset,
-            lineEnd,
-            protectedRanges,
-          );
-          const crossedBlockCode =
-            intersectsCode &&
-            rangeIntersectsBlockCode(
-              openStartOffset,
+        const rest = line.slice(restIdx);
+        const hasMeta = rest.length > 0;
+        const validMeta =
+          !hasMeta || (!rest.includes("$") && !rest.includes("`"));
+        const fenceRangeProtected = hasMeta
+          ? rangeIntersectsRanges(
               contentOffset,
+              bounds.lineEnd,
               protectedRanges,
-            );
-          return {
-            clean:
-              hasNonSpaceContent && !intersectsCode && !sawNonCodeBlockBreak,
-            closeDollarCount: dollarCount,
-            closeFenceEnd: lineEnd,
-            closeFenceStart: contentOffset,
-            crossedBlockCode,
-            hasNonSpaceContent,
-            intersectsCode,
-            sawNonCodeBlankLine,
-            sawNonCodeBlockBreak,
-          };
+            )
+          : isOffsetInRanges(contentOffset, protectedRanges);
+        if (validMeta && !fenceRangeProtected) {
+          isFenceLine = true;
+          fences.push({
+            blockBreakAfter: blockBreakBefore,
+            blockBreakBefore,
+            dollarCount,
+            hasMeta,
+            lastNonCodeBlankOffset,
+            lastNonCodeBlockBreakOffset,
+            lineEnd: bounds.lineEnd,
+            nonCodeBlankAfter: nonCodeBlankBefore,
+            nonCodeBlankBefore,
+            nonSpaceAfter: nonSpaceBefore + 1,
+            nonSpaceBefore,
+            startOffset: contentOffset,
+          });
         }
       }
     }
 
     if (!isBlank) {
-      hasNonSpaceContent = true;
+      nonSpaceCount += 1;
     }
 
     if (!insideBlockCode) {
       if (isBlank) {
-        sawNonCodeBlankLine = true;
+        nonCodeBlankCount += 1;
+        lastNonCodeBlankOffset = bounds.lineStart;
         prevLineWasBlank = true;
         prevLineWasNonCodeNonBlank = false;
       } else {
-        const rest = line.slice(contentStart);
-        if (
-          isNonCodeBlockBreakLine(
-            rest,
-            fenceIndent,
-            prevLineWasBlank,
-            prevLineWasNonCodeNonBlank,
-          )
-        ) {
-          sawNonCodeBlockBreak = true;
+        if (!isFenceLine) {
+          const rest = line.slice(contentStart);
+          if (
+            isNonCodeBlockBreakLine(
+              rest,
+              fenceIndent,
+              prevLineWasBlank,
+              prevLineWasNonCodeNonBlank,
+            )
+          ) {
+            blockBreakCount += 1;
+            lastNonCodeBlockBreakOffset = bounds.lineStart;
+          }
         }
         prevLineWasBlank = false;
         prevLineWasNonCodeNonBlank = true;
@@ -450,107 +654,163 @@ function scanToNextClosingMathFence(
       prevLineWasNonCodeNonBlank = false;
     }
 
-    if (lineEnd >= source.length) {
-      break;
+    pos = nextLineStartOffset(source, bounds.lineEnd);
+  }
+
+  // Classify each fence's first matching closer, pair validity, and closer taint.
+  const n = fences.length;
+  const nextCloseIdx = new Int32Array(n).fill(-1);
+  const pairValid = new Uint8Array(n);
+  const pairHasBlank = new Uint8Array(n);
+  const hardTainted = new Uint8Array(n);
+  const softTainted = new Uint8Array(n);
+
+  for (let i = 0; i < n; i += 1) {
+    const open = fences[i]!;
+    let closeIdx = -1;
+    for (let j = i + 1; j < n; j += 1) {
+      const candidate = fences[j]!;
+      if (!candidate.hasMeta && candidate.dollarCount >= open.dollarCount) {
+        closeIdx = j;
+        break;
+      }
     }
-    if (source[lineEnd] === "\r" && source[lineEnd + 1] === "\n") {
-      pos = lineEnd + 2;
+    if (closeIdx === -1) continue;
+    nextCloseIdx[i] = closeIdx;
+
+    const close = fences[closeIdx]!;
+    const hasNonSpace = close.nonSpaceBefore - open.nonSpaceAfter > 0;
+    const hasBlank = close.nonCodeBlankBefore - open.nonCodeBlankAfter > 0;
+    const hasBlockBreak = close.blockBreakBefore - open.blockBreakAfter > 0;
+    const intersectsCode = rangeIntersectsRanges(
+      open.startOffset,
+      close.lineEnd,
+      protectedRanges,
+    );
+
+    if (hasNonSpace && !intersectsCode && !hasBlockBreak) {
+      pairValid[i] = 1;
+      pairHasBlank[i] = hasBlank ? 1 : 0;
+      continue;
+    }
+
+    if (intersectsCode) {
+      const crossedBlockCode = rangeIntersectsBlockCode(
+        open.startOffset,
+        close.startOffset,
+        protectedRanges,
+      );
+      if (!hasBlockBreak && !hasBlank && !crossedBlockCode) {
+        hardTainted[closeIdx] = 1;
+      } else {
+        const lastCodeEnd = lastIntersectedCodeEnd(
+          open.startOffset,
+          close.lineEnd,
+          protectedRanges,
+        );
+        const separatedAfterCode =
+          close.lastNonCodeBlankOffset >= lastCodeEnd ||
+          close.lastNonCodeBlockBreakOffset >= lastCodeEnd;
+        if (!separatedAfterCode) {
+          softTainted[closeIdx] = 1;
+        }
+      }
+    } else if (!hasNonSpace && !hasBlockBreak && !hasBlank) {
+      // Adjacent empty `$$\n$$` pair: second `$$` closes the empty pair.
+      hardTainted[closeIdx] = 1;
+    }
+  }
+
+  // Exact O(N) 1-D Interval DP from right to left.
+  const dp: DpState[] = new Array<DpState>(n + 1);
+  dp[n] = { blanks: 0, count: 0, tainted: 0, take: false };
+
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const skip = dp[i + 1]!;
+    let best: DpState = {
+      blanks: skip.blanks,
+      count: skip.count,
+      tainted: skip.tainted,
+      take: false,
+    };
+
+    if (pairValid[i] === 1 && hardTainted[i] === 0) {
+      const j = nextCloseIdx[i]!;
+      const after = dp[j + 1]!;
+      const take: DpState = {
+        blanks: after.blanks + pairHasBlank[i]!,
+        count: after.count + 1,
+        tainted: after.tainted + softTainted[i]!,
+        take: true,
+      };
+      if (isBetterOrEqualDp(take, best)) {
+        best = take;
+      }
+    }
+    dp[i] = best;
+  }
+
+  const matchedOpenToClose = new Map<number, number>();
+  let idx = 0;
+  while (idx < n) {
+    if (dp[idx]!.take) {
+      const j = nextCloseIdx[idx]!;
+      matchedOpenToClose.set(fences[idx]!.startOffset, fences[j]!.startOffset);
+      idx = j + 1;
     } else {
-      pos = lineEnd + 1;
+      idx += 1;
     }
   }
 
-  return null;
+  const rejectedOpenOffsets = new Set<number>();
+  for (let i = 0; i < n; i += 1) {
+    const startOffset = fences[i]!.startOffset;
+    if (
+      (hardTainted[i] === 1 || softTainted[i] === 1) &&
+      !matchedOpenToClose.has(startOffset)
+    ) {
+      rejectedOpenOffsets.add(startOffset);
+    }
+  }
+
+  const plan: ContainerMatchPlan = {
+    matchedOpenToClose,
+    rejectedOpenOffsets,
+  };
+  planCache.set(cacheKey, plan);
+  return plan;
 }
 
 /**
- * Decides whether a closing `$$` fence from a rejected pair `(open, close)`
- * genuinely belonged to `open` (and must be skipped so it cannot hijack later
- * headings or math blocks) vs. belonging to a clean downstream `$$...$$` block
- * after an unclosed `open`.
+ * Resolves the exact DP-matched closing `$$` offset for a `multilineMathFlow`
+ * opener at `openStartOffset`, returning `null` if the opener is not part of
+ * the optimal non-overlapping valid math matching for its container.
  */
-function shouldRejectClosingFence(
-  source: string,
-  pair: FencePairScanResult,
-  frames: readonly ContainerFrame[],
-  protectedRanges: readonly SourceRange[],
-): boolean {
-  if (pair.sawNonCodeBlockBreak) {
-    return false;
-  }
-  const fromClose = scanToNextClosingMathFence(
-    source,
-    pair.closeFenceStart,
-    pair.closeFenceEnd,
-    pair.closeDollarCount,
-    frames,
-    protectedRanges,
-  );
-  if (!fromClose || !fromClose.clean) {
-    return true;
-  }
-  if (!pair.sawNonCodeBlankLine && !pair.crossedBlockCode) {
-    return true;
-  }
-  const fromNextClose = scanToNextClosingMathFence(
-    source,
-    fromClose.closeFenceStart,
-    fromClose.closeFenceEnd,
-    fromClose.closeDollarCount,
-    frames,
-    protectedRanges,
-  );
-  return Boolean(fromNextClose?.clean);
-}
-
-/**
- * Pure lookahead over raw `source` verifying that a `multilineMathFlow` opener
- * at `openStartOffset` has a matching same-container non-lazy closing `$$`
- * fence, non-empty content, and ZERO overlap with any protected CommonMark
- * `code` / `inlineCode` range across `[openStartOffset, closeFenceEnd]`.
- *
- * When a paired closing `$$` fence is rejected due to protected code overlap
- * (or an empty `$$` pair), its offset is recorded in `rejectedFenceOffsets`
- * whenever it genuinely closed `open` so subsequent tokenization does not treat
- * that closing `$$` as a brand-new opener that swallows later blocks.
- *
- * Running this before consuming any `lineEnding` avoids advancing micromark's
- * document container stream during `self.interrupt === true`.
- */
-function hasValidClosingMathFence(
+function resolveMatchedClosingMathFence(
   source: string,
   openStartOffset: number,
-  afterOpenLineOffset: number,
-  sizeOpen: number,
   initialSize: number,
   protectedRanges: readonly SourceRange[],
   rejectedFenceOffsets: Set<number>,
-): boolean {
-  if (!source) return true;
-
+  planCache: Map<string, ContainerMatchPlan>,
+): number | null {
+  if (!source) return -1;
   const frames = parseOpeningContainerPrefix(
     source,
     openStartOffset,
     initialSize,
   );
-  const pair = scanToNextClosingMathFence(
+  const plan = computeContainerMatchPlan(
     source,
     openStartOffset,
-    afterOpenLineOffset,
-    sizeOpen,
     frames,
     protectedRanges,
+    planCache,
   );
-  if (!pair) {
-    return false;
+  for (const rejectedOffset of plan.rejectedOpenOffsets) {
+    rejectedFenceOffsets.add(rejectedOffset);
   }
-  if (!pair.intersectsCode && pair.hasNonSpaceContent) {
-    return true;
-  }
-  if (shouldRejectClosingFence(source, pair, frames, protectedRanges)) {
-    rejectedFenceOffsets.add(pair.closeFenceStart);
-  }
-  return false;
+  return plan.matchedOpenToClose.get(openStartOffset) ?? null;
 }
 
 const MATH_TEXT_DATA_TOKEN = "mathTextData" as Token["type"];
@@ -567,6 +827,43 @@ function isAsciiAlnum(code: Code): boolean {
 
 function isForbiddenAfterSingleClose(code: Code): boolean {
   return code === 36 || code === 95 || isAsciiAlnum(code);
+}
+
+function isPrimeHostCode(code: Code): boolean {
+  return (
+    isAsciiAlnum(code) ||
+    code === 41 || // )
+    code === 93 || // ]
+    code === 125 || // }
+    code === 39 // '
+  );
+}
+
+function isOpeningQuoteBeforeDollar(
+  prevCode: Code,
+  prevPrevCode: Code,
+): boolean {
+  if (prevCode === 34) return true; // `"`
+  if (prevCode === 39) return !isPrimeHostCode(prevPrevCode); // `'` not Lagrange prime like `$f'$?`
+  return false;
+}
+
+function isShellParamStarter(code: Code): boolean {
+  if (typeof code !== "number") return false;
+  // Shell parameter / variable starters after `$`: `?`, `!`, `#`, `*`, `@`, `$`, `_`, `{`, `(`, `0-9`, `A-Z`
+  return (
+    code === 63 ||
+    code === 33 ||
+    code === 35 ||
+    code === 42 ||
+    code === 64 ||
+    code === 36 ||
+    code === 95 ||
+    code === 123 ||
+    code === 40 ||
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90)
+  );
 }
 
 export function isOffsetInRanges(
@@ -1003,6 +1300,10 @@ export function singleLineMathFlow(
 export function multilineMathFlow(
   protectedRangesRef: ProtectedCodeRangesRef,
 ): Construct {
+  let cachedSource = "";
+  let cachedRanges: readonly SourceRange[] | null = null;
+  const planCache = new Map<string, ContainerMatchPlan>();
+
   const tokenize: Tokenizer = function tokenizeMultilineMathFlow(
     effects,
     ok,
@@ -1019,6 +1320,16 @@ export function multilineMathFlow(
     let sizeOpen = 0;
     let closedByFence = false;
     let hasNonSpaceContent = false;
+    let matchedCloseOffset: number | null = null;
+
+    if (
+      protectedRangesRef.source !== cachedSource ||
+      protectedRangesRef.current !== cachedRanges
+    ) {
+      cachedSource = protectedRangesRef.source;
+      cachedRanges = protectedRangesRef.current;
+      planCache.clear();
+    }
 
     return start;
 
@@ -1076,17 +1387,19 @@ export function multilineMathFlow(
           openStartOffset,
           self.now().offset,
           protectedRangesRef.current,
-        ) ||
-        !hasValidClosingMathFence(
-          protectedRangesRef.source,
-          openStartOffset,
-          self.now().offset,
-          sizeOpen,
-          initialSize,
-          protectedRangesRef.current,
-          protectedRangesRef.rejectedFenceOffsets,
         )
       ) {
+        return nok(code);
+      }
+      matchedCloseOffset = resolveMatchedClosingMathFence(
+        protectedRangesRef.source,
+        openStartOffset,
+        initialSize,
+        protectedRangesRef.current,
+        protectedRangesRef.rejectedFenceOffsets,
+        planCache,
+      );
+      if (matchedCloseOffset === null) {
         return nok(code);
       }
       effects.exit("mathFlowFence" as Token["type"]);
@@ -1185,7 +1498,13 @@ export function multilineMathFlow(
         if (code !== 36) {
           return subNok(code);
         }
-        if (isOffsetInRanges(self.now().offset, protectedRangesRef.current)) {
+        const closeStart = self.now().offset;
+        if (
+          isOffsetInRanges(closeStart, protectedRangesRef.current) ||
+          (matchedCloseOffset !== null &&
+            matchedCloseOffset >= 0 &&
+            closeStart !== matchedCloseOffset)
+        ) {
           return subNok(code);
         }
         subEffects.enter("mathFlowFence" as Token["type"]);
@@ -1312,9 +1631,15 @@ export function currencySafeMathText(
     const charBeforeOpen: Code = self.previous;
     let sizeOpen = 0;
     let hasNonSpace = false;
+    let prevPrevCode: Code = null;
     let prevCode: Code = null;
     let closeSize = 0;
     let closeToken: Token | undefined;
+
+    function recordSinglePrev(code: Code): void {
+      prevPrevCode = prevCode;
+      prevCode = code;
+    }
 
     return start;
 
@@ -1384,7 +1709,7 @@ export function currencySafeMathText(
         effects.enter("space");
         effects.consume(code);
         effects.exit("space");
-        prevCode = code;
+        recordSinglePrev(code);
         return singleBetween;
       }
       effects.enter("mathTextData" as Token["type"]);
@@ -1400,7 +1725,7 @@ export function currencySafeMathText(
       if (code === 96) {
         effects.consume(code);
         hasNonSpace = true;
-        prevCode = code;
+        recordSinglePrev(code);
         return singleUnmatchedBackticksMore;
       }
       return singleData(code);
@@ -1420,14 +1745,14 @@ export function currencySafeMathText(
       if (code === 92) {
         effects.consume(code);
         hasNonSpace = true;
-        prevCode = code;
+        recordSinglePrev(code);
         return singleEscaped;
       }
       effects.consume(code);
       if (!markdownSpace(code)) {
         hasNonSpace = true;
       }
-      prevCode = code;
+      recordSinglePrev(code);
       return singleData;
     }
 
@@ -1437,12 +1762,16 @@ export function currencySafeMathText(
       }
       effects.consume(code);
       hasNonSpace = true;
-      prevCode = code;
+      recordSinglePrev(code);
       return singleData;
     }
 
     function afterSingleClose(code: Code): State | undefined {
-      if (isForbiddenAfterSingleClose(code)) {
+      if (
+        isForbiddenAfterSingleClose(code) ||
+        (isOpeningQuoteBeforeDollar(prevCode, prevPrevCode) &&
+          isShellParamStarter(code))
+      ) {
         return nok(code);
       }
       if (
