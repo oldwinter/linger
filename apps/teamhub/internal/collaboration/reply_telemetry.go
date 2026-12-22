@@ -43,26 +43,27 @@ type storedUsageUpdatedStep struct {
 }
 
 type storedUsageUpdatedPayload struct {
-	Type                 string                        `json:"type"`
-	Model                *string                       `json:"model,omitempty"`
-	Granularity          *string                       `json:"granularity,omitempty"`
-	StartedAtUnixMs      *int64                        `json:"started_at_unix_ms,omitempty"`
-	FirstItemAtUnixMs    *int64                        `json:"first_item_at_unix_ms,omitempty"`
-	RespondedAtUnixMs    *int64                        `json:"responded_at_unix_ms,omitempty"`
-	LastUsage            storedUsageUpdatedTokenCounts `json:"last_usage"`
-	LastUsageSource      *string                       `json:"last_usage_source,omitempty"`
-	CumulativeUsage      storedUsageUpdatedTokenCounts `json:"cumulative_usage"`
-	RequestCount         int32                         `json:"request_count"`
-	ToolCount            int32                         `json:"tool_count"`
-	KVHitRatio           *float64                      `json:"kv_hit_ratio,omitempty"`
-	CumulativeKVHitRatio *float64                      `json:"cumulative_kv_hit_ratio,omitempty"`
-	Engine               *string                       `json:"engine,omitempty"`
-	IsLocal              *bool                         `json:"is_local,omitempty"`
-	PromptMs             *int64                        `json:"prompt_ms,omitempty"`
-	DecodeMs             *int64                        `json:"decode_ms,omitempty"`
-	TokensPerSecond      *float64                      `json:"tokens_per_second,omitempty"`
-	Final                *bool                         `json:"final,omitempty"`
-	Steps                []storedUsageUpdatedStep      `json:"steps,omitempty"`
+	Type                  string                        `json:"type"`
+	Model                 *string                       `json:"model,omitempty"`
+	Granularity           *string                       `json:"granularity,omitempty"`
+	StartedAtUnixMs       *int64                        `json:"started_at_unix_ms,omitempty"`
+	FirstItemAtUnixMs     *int64                        `json:"first_item_at_unix_ms,omitempty"`
+	RespondedAtUnixMs     *int64                        `json:"responded_at_unix_ms,omitempty"`
+	LastUsage             storedUsageUpdatedTokenCounts `json:"last_usage"`
+	LastUsageSource       *string                       `json:"last_usage_source,omitempty"`
+	CumulativeUsage       storedUsageUpdatedTokenCounts `json:"cumulative_usage"`
+	CumulativeUsageSource *string                       `json:"cumulative_usage_source,omitempty"`
+	RequestCount          int32                         `json:"request_count"`
+	ToolCount             int32                         `json:"tool_count"`
+	KVHitRatio            *float64                      `json:"kv_hit_ratio,omitempty"`
+	CumulativeKVHitRatio  *float64                      `json:"cumulative_kv_hit_ratio,omitempty"`
+	Engine                *string                       `json:"engine,omitempty"`
+	IsLocal               *bool                         `json:"is_local,omitempty"`
+	PromptMs              *int64                        `json:"prompt_ms,omitempty"`
+	DecodeMs              *int64                        `json:"decode_ms,omitempty"`
+	TokensPerSecond       *float64                      `json:"tokens_per_second,omitempty"`
+	Final                 *bool                         `json:"final,omitempty"`
+	Steps                 []storedUsageUpdatedStep      `json:"steps,omitempty"`
 }
 
 // hydrateReplyTelemetry projects Human-only inference telemetry onto each
@@ -112,35 +113,48 @@ func projectReplyTelemetryFromUsageEvent(
 		payload.CumulativeUsage.Output > 0 ||
 		payload.CumulativeUsage.CacheRead > 0 ||
 		payload.CumulativeUsage.CacheWrite > 0
-	hasRealStepUsage := false
+	isLastContextUsed := payload.LastUsageSource != nil && *payload.LastUsageSource == "context_used"
+	isLastNativeStep := payload.LastUsageSource != nil && *payload.LastUsageSource == "native_step"
+	isUsedOnlyCounts := func(c storedUsageUpdatedTokenCounts) bool {
+		return c.Input > 0 && c.Output <= 0 && c.CacheRead <= 0 && c.CacheWrite <= 0
+	}
+	hasSuspectUsedOnlyStep := false
 	for _, step := range payload.Steps {
-		if step.Usage.Input > 0 || step.Usage.Output > 0 || step.Usage.CacheRead > 0 || step.Usage.CacheWrite > 0 {
-			hasRealStepUsage = true
+		if isUsedOnlyCounts(step.Usage) {
+			hasSuspectUsedOnlyStep = true
 			break
 		}
 	}
-	isLastContextUsed := payload.LastUsageSource != nil && *payload.LastUsageSource == "context_used"
-	// Separate last-step occupancy provenance (`last_usage_source`) from
-	// run-wide cumulative consumption so real usage steps (including
-	// `usage-verified-step-1` 150 in / 0 out, or real 150 followed by a later
-	// `context_used` reading) still project their real cumulative totals.
-	// Suppress tokens only when:
-	// 1. RunTimeline emitted pure `context_used` (`cumulative_usage` == 0 and
-	//    `last_usage_source` == "context_used") — never fall back to `last_usage`; or
-	// 2. Legacy pre-separation single-step snapshot with no `steps` proving
-	//    real usage, `request_count <= 1`, `last_usage_source == "context_used"`,
-	//    zero output/cache, and `cumulative_usage.input == last_usage.input`.
-	isPureContextUsedNew := !hasCumulativeCounts && isLastContextUsed
-	isPureContextUsedLegacy := hasCumulativeCounts &&
-		!hasRealStepUsage &&
-		len(payload.Steps) == 0 &&
-		payload.RequestCount <= 1 &&
-		isLastContextUsed &&
-		payload.CumulativeUsage.Output <= 0 &&
-		payload.CumulativeUsage.CacheRead <= 0 &&
-		payload.CumulativeUsage.CacheWrite <= 0 &&
-		payload.CumulativeUsage.Input == payload.LastUsage.Input
-	isContextUsedOnly := isPureContextUsedNew || isPureContextUsedLegacy
+
+	// Separate explicit cumulative consumption provenance from last-step
+	// occupancy (`last_usage_source`) and conservatively suppress ambiguous
+	// legacy Agent Service payloads (which omit `cumulative_usage_source` and
+	// previously wrote ACP context_used occupancy directly into `steps` and
+	// `cumulative_usage`, producing false 8192 or 8342 totals):
+	// 1. Explicit `cumulative_usage_source == "usage"` (new Agent Service):
+	//    trust `cumulative_usage` (preserving `usage-verified-step-1` 150/0
+	//    and mixed real 150 + later context_used 8192).
+	// 2. Explicit `cumulative_usage_source == "context_used"`: suppress tokens.
+	// 3. Legacy payload (`cumulative_usage_source == nil`): suppress tokens if
+	//    it is pure context_used, has a used-only context_used last_usage, or
+	//    is a non-native_step payload whose `steps` contain any suspect
+	//    input-only (0 output / 0 cache) occupancy reading.
+	var isContextUsedOnly bool
+	if payload.CumulativeUsageSource != nil {
+		isContextUsedOnly = *payload.CumulativeUsageSource == "context_used"
+	} else {
+		isPureContextUsedNew := !hasCumulativeCounts && isLastContextUsed
+		isLegacyPureContextUsed := isLastContextUsed &&
+			payload.CumulativeUsage.Output <= 0 &&
+			payload.CumulativeUsage.CacheRead <= 0 &&
+			payload.CumulativeUsage.CacheWrite <= 0
+		isLegacyLastUsedOnlyContext := isLastContextUsed && isUsedOnlyCounts(payload.LastUsage)
+		isLegacyNonNativeWithSuspectStep := !isLastNativeStep && hasSuspectUsedOnlyStep
+		isContextUsedOnly = isPureContextUsedNew ||
+			isLegacyPureContextUsed ||
+			isLegacyLastUsedOnlyContext ||
+			isLegacyNonNativeWithSuspectStep
+	}
 
 	counts := payload.CumulativeUsage
 	if !hasCumulativeCounts && !isContextUsedOnly {

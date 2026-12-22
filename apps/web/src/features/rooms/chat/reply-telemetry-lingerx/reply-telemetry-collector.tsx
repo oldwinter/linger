@@ -9,6 +9,10 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import {
+  collectPersistedRunReplyTargets,
+  isEligibleReplyTelemetryMessage,
+} from "./reply-telemetry-persisted-sync";
+import {
   hasRenderableReplyTelemetry,
   mergeReplyTelemetry,
   syncRoomReplyTelemetry,
@@ -264,31 +268,47 @@ export function buildReplyTelemetryFromUsageEvent(
     usageEvent.cumulative_usage.cache_read > 0 ||
     usageEvent.cumulative_usage.cache_write > 0;
   const steps = usageEvent.steps ?? [];
-  const hasRealStepUsage = steps.some(
-    (step) =>
-      step.usage.input > 0 ||
-      step.usage.output > 0 ||
-      step.usage.cache_read > 0 ||
-      step.usage.cache_write > 0,
+  const isUsedOnlyCounts = (counts: {
+    readonly input: number;
+    readonly output: number;
+    readonly cache_read: number;
+    readonly cache_write: number;
+  }): boolean =>
+    counts.input > 0 &&
+    counts.output <= 0 &&
+    counts.cache_read <= 0 &&
+    counts.cache_write <= 0;
+  const hasSuspectUsedOnlyStep = steps.some((step) =>
+    isUsedOnlyCounts(step.usage),
   );
   const isLastContextUsed = usageEvent.last_usage_source === "context_used";
+  const isLastNativeStep = usageEvent.last_usage_source === "native_step";
 
-  // Separate last-step occupancy provenance (`last_usage_source`) from
-  // run-wide cumulative consumption so real usage steps (including
-  // `usage-verified-step-1` 150 in / 0 out, or real 150 followed by a later
-  // `context_used` reading) still project their real cumulative totals.
-  const isPureContextUsedNew = !hasCumulativeCounts && isLastContextUsed;
-  const isPureContextUsedLegacy =
-    hasCumulativeCounts &&
-    !hasRealStepUsage &&
-    steps.length === 0 &&
-    usageEvent.request_count <= 1 &&
-    isLastContextUsed &&
-    usageEvent.cumulative_usage.output <= 0 &&
-    usageEvent.cumulative_usage.cache_read <= 0 &&
-    usageEvent.cumulative_usage.cache_write <= 0 &&
-    usageEvent.cumulative_usage.input === usageEvent.last_usage.input;
-  const isContextUsedOnly = isPureContextUsedNew || isPureContextUsedLegacy;
+  // Separate explicit cumulative consumption provenance from last-step
+  // occupancy (`last_usage_source`) and conservatively suppress ambiguous
+  // legacy Agent Service payloads (which omit `cumulative_usage_source` and
+  // wrote ACP context_used occupancy directly into `steps` and
+  // `cumulative_usage`, producing false 8192 or 8342 totals).
+  let isContextUsedOnly: boolean;
+  if (usageEvent.cumulative_usage_source !== undefined) {
+    isContextUsedOnly = usageEvent.cumulative_usage_source === "context_used";
+  } else {
+    const isPureContextUsedNew = !hasCumulativeCounts && isLastContextUsed;
+    const isLegacyPureContextUsed =
+      isLastContextUsed &&
+      usageEvent.cumulative_usage.output <= 0 &&
+      usageEvent.cumulative_usage.cache_read <= 0 &&
+      usageEvent.cumulative_usage.cache_write <= 0;
+    const isLegacyLastUsedOnlyContext =
+      isLastContextUsed && isUsedOnlyCounts(usageEvent.last_usage);
+    const isLegacyNonNativeWithSuspectStep =
+      !isLastNativeStep && hasSuspectUsedOnlyStep;
+    isContextUsedOnly =
+      isPureContextUsedNew ||
+      isLegacyPureContextUsed ||
+      isLegacyLastUsedOnlyContext ||
+      isLegacyNonNativeWithSuspectStep;
+  }
 
   const counts =
     hasCumulativeCounts || isContextUsedOnly
@@ -391,15 +411,6 @@ export function buildReplyTelemetryFromUsageEvent(
   return hasRenderableReplyTelemetry(telemetry) ? telemetry : undefined;
 }
 
-function isEligibleFinalReplyMessage(message: TeamHubMessage): boolean {
-  return (
-    message.author.kind === "agent" &&
-    message.message_kind === "conversation" &&
-    !message.card &&
-    !message.continues
-  );
-}
-
 export interface DeriveRoomReplyTelemetryInput {
   readonly roomId: string;
   readonly messages: readonly TeamHubMessage[];
@@ -429,39 +440,10 @@ export function deriveRoomReplyTelemetryObservations(
   }
 
   const messageById = new Map<string, TeamHubMessage>();
-  const persistedTargetByRunId = new Map<
-    string,
-    {
-      readonly messageId: string;
-      readonly roomSeq?: number;
-      readonly telemetry: TeamHubMessageReplyTelemetry;
-    }
-  >();
   for (const message of messages) {
     messageById.set(message.id, message);
-    const persisted = message.reply_telemetry;
-    if (
-      persisted?.run_id &&
-      hasRenderableReplyTelemetry(persisted) &&
-      isEligibleFinalReplyMessage(message)
-    ) {
-      const prev = persistedTargetByRunId.get(persisted.run_id);
-      const isNewer =
-        !prev ||
-        (message.room_seq !== undefined &&
-          (prev.roomSeq === undefined || message.room_seq >= prev.roomSeq)) ||
-        (message.room_seq === undefined && prev.roomSeq === undefined);
-      if (isNewer) {
-        persistedTargetByRunId.set(persisted.run_id, {
-          messageId: message.id,
-          ...(message.room_seq !== undefined
-            ? { roomSeq: message.room_seq }
-            : {}),
-          telemetry: persisted,
-        });
-      }
-    }
   }
+  const persistedTargetByRunId = collectPersistedRunReplyTargets(messages);
 
   const observations: RoomRunTelemetryObservation[] = [];
   const handledRunIds = new Set<string>();
@@ -583,7 +565,7 @@ export function deriveRoomReplyTelemetryObservations(
         continue;
       }
       if (
-        isEligibleFinalReplyMessage(candidate) &&
+        isEligibleReplyTelemetryMessage(candidate) &&
         !continuingMessageIds.has(record.message_id)
       ) {
         if (
@@ -678,15 +660,24 @@ export function deriveRoomReplyTelemetryObservations(
         ? buildReplyTelemetryFromUsageEvent(latestUsageRecord.event, runStatus)
         : undefined;
     // Never downgrade a newer persisted target (e.g. 210 tok) with usage from
-    // an older stale batch (e.g. 100 tok) that only referenced an older seq.
-    const usageTelemetry =
+    // an older stale batch (e.g. 100 tok), even if the stale batch is promoted
+    // to `final: true` when the Run reaches `completed`.
+    let usageTelemetry = rawUsageTelemetry;
+    if (
       overriddenByNewerPersistedTarget &&
       persistedTarget &&
-      rawUsageTelemetry &&
-      mergeReplyTelemetry(persistedTarget.telemetry, rawUsageTelemetry) ===
-        persistedTarget.telemetry
-        ? undefined
-        : rawUsageTelemetry;
+      rawUsageTelemetry
+    ) {
+      const merged = mergeReplyTelemetry(
+        persistedTarget.telemetry,
+        rawUsageTelemetry,
+      );
+      if (merged === persistedTarget.telemetry) {
+        usageTelemetry = undefined;
+      } else if (merged !== rawUsageTelemetry) {
+        usageTelemetry = merged;
+      }
+    }
 
     const effectiveOutputOrdinal =
       targetOutputOrdinal ??

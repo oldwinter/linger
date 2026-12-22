@@ -192,8 +192,8 @@ func TestProjectMessageReplyTelemetryHonestSpeedAndCacheRules(t *testing.T) {
 		t.Fatalf("duration_ms = %v, want 2000", gotCtx.DurationMs)
 	}
 
-	// New RunTimeline pure context_used snapshot (cumulative_usage == 0, last_usage == 8192)
-	// must NOT copy last_usage into token consumption.
+	// New RunTimeline pure context_used snapshot (cumulative_usage_source="context_used",
+	// cumulative_usage == 0, last_usage == 8192) must NOT copy last_usage into token consumption.
 	pureCtxNewRow := store.ListMessageReplyTelemetryRow{
 		MessageID: "msg_ctx_new",
 		RunID:     "run_ctx_new",
@@ -208,6 +208,7 @@ func TestProjectMessageReplyTelemetryHonestSpeedAndCacheRules(t *testing.T) {
 			"last_usage":{"input":8192,"cache_read":0,"cache_write":0,"output":0},
 			"last_usage_source":"context_used",
 			"cumulative_usage":{"input":0,"cache_read":0,"cache_write":0,"output":0},
+			"cumulative_usage_source":"context_used",
 			"request_count":1,
 			"tool_count":0,
 			"steps":[{"sequence":1,"granularity":"item","started_at_unix_ms":1000,"responded_at_unix_ms":2500,"usage":{"input":0,"cache_read":0,"cache_write":0,"output":0}}],
@@ -219,8 +220,9 @@ func TestProjectMessageReplyTelemetryHonestSpeedAndCacheRules(t *testing.T) {
 		t.Fatalf("new pure context_used snapshot leaked tokens: %+v", gotPureCtxNew)
 	}
 
-	// usage-verified-step-1 real 150 in / 0 out (last_usage_source="context_used"
-	// with real step usage) must preserve and render 150 tokens.
+	// usage-verified-step-1 real 150 in / 0 out from new Agent Service
+	// (cumulative_usage_source="usage", last_usage_source="context_used") must
+	// preserve and render 150 tokens.
 	verifiedInputOnlyRow := store.ListMessageReplyTelemetryRow{
 		MessageID: "msg_verified_150_0",
 		RunID:     "run_verified_150_0",
@@ -235,6 +237,7 @@ func TestProjectMessageReplyTelemetryHonestSpeedAndCacheRules(t *testing.T) {
 			"last_usage":{"input":150,"cache_read":0,"cache_write":0,"output":0},
 			"last_usage_source":"context_used",
 			"cumulative_usage":{"input":150,"cache_read":0,"cache_write":0,"output":0},
+			"cumulative_usage_source":"usage",
 			"request_count":1,
 			"tool_count":0,
 			"steps":[{"sequence":1,"granularity":"delta","started_at_unix_ms":1000,"responded_at_unix_ms":1600,"usage":{"input":150,"cache_read":0,"cache_write":0,"output":0}}],
@@ -247,8 +250,8 @@ func TestProjectMessageReplyTelemetryHonestSpeedAndCacheRules(t *testing.T) {
 		t.Fatalf("usage-verified-step-1 150/0 swallowed by last_usage_source=context_used: %+v", gotVerified150)
 	}
 
-	// Real 150 in / 0 out step followed by later context_used 8192 step must
-	// project cumulative 150 tokens (never swallowed and never 8192/8342).
+	// Real 150 in / 0 out step followed by later context_used 8192 step from new
+	// Agent Service (cumulative_usage_source="usage") must project 150 tokens.
 	realThenCtxRow := store.ListMessageReplyTelemetryRow{
 		MessageID: "msg_real_then_ctx",
 		RunID:     "run_real_then_ctx",
@@ -263,6 +266,7 @@ func TestProjectMessageReplyTelemetryHonestSpeedAndCacheRules(t *testing.T) {
 			"last_usage":{"input":8192,"cache_read":0,"cache_write":0,"output":0},
 			"last_usage_source":"context_used",
 			"cumulative_usage":{"input":150,"cache_read":0,"cache_write":0,"output":0},
+			"cumulative_usage_source":"usage",
 			"request_count":2,
 			"tool_count":0,
 			"steps":[
@@ -276,6 +280,88 @@ func TestProjectMessageReplyTelemetryHonestSpeedAndCacheRules(t *testing.T) {
 	if gotRealThenCtx == nil || gotRealThenCtx.TotalTokens == nil || *gotRealThenCtx.TotalTokens != 150 ||
 		gotRealThenCtx.InputTokens == nil || *gotRealThenCtx.InputTokens != 150 {
 		t.Fatalf("real 150 followed by context_used 8192 swallowed or polluted: %+v", gotRealThenCtx)
+	}
+
+	// Legacy Agent Service (5c2e46337, no cumulative_usage_source) that wrote ACP
+	// context_used occupancy directly into steps:
+	// 1. Pure 8192 occupancy in steps must NOT leak 8192.
+	legacyAgentPureStepsRow := store.ListMessageReplyTelemetryRow{
+		MessageID: "msg_legacy_5c2_pure",
+		RunID:     "run_legacy_5c2_pure",
+		RunStatus: "succeeded",
+		UsageEventPayload: []byte(`{
+			"type":"usage.updated",
+			"model":"gemini-2.5-pro",
+			"granularity":"item",
+			"started_at_unix_ms":1000,
+			"responded_at_unix_ms":2000,
+			"last_usage":{"input":8192,"cache_read":0,"cache_write":0,"output":0},
+			"last_usage_source":"context_used",
+			"cumulative_usage":{"input":8192,"cache_read":0,"cache_write":0,"output":0},
+			"request_count":1,
+			"tool_count":0,
+			"steps":[{"sequence":1,"granularity":"item","started_at_unix_ms":1000,"responded_at_unix_ms":2000,"usage":{"input":8192,"cache_read":0,"cache_write":0,"output":0}}],
+			"final":true
+		}`),
+	}
+	gotLegacyPureSteps := projectMessageReplyTelemetry(legacyAgentPureStepsRow)
+	if gotLegacyPureSteps == nil || gotLegacyPureSteps.TotalTokens != nil || gotLegacyPureSteps.InputTokens != nil {
+		t.Fatalf("legacy Agent Service pure occupancy in steps leaked 8192: %+v", gotLegacyPureSteps)
+	}
+
+	// 2. Mixed 8192 occupancy + 100/50 real usage in legacy steps (both orders)
+	//    must NOT leak polluted 8342.
+	legacyAgentMixedStepsRow := store.ListMessageReplyTelemetryRow{
+		MessageID: "msg_legacy_5c2_mixed",
+		RunID:     "run_legacy_5c2_mixed",
+		RunStatus: "succeeded",
+		UsageEventPayload: []byte(`{
+			"type":"usage.updated",
+			"model":"gemini-2.5-pro",
+			"granularity":"item",
+			"started_at_unix_ms":1000,
+			"responded_at_unix_ms":3000,
+			"last_usage":{"input":100,"cache_read":0,"cache_write":0,"output":50},
+			"cumulative_usage":{"input":8292,"cache_read":0,"cache_write":0,"output":50},
+			"request_count":2,
+			"tool_count":1,
+			"steps":[
+				{"sequence":1,"granularity":"item","started_at_unix_ms":1000,"responded_at_unix_ms":2000,"usage":{"input":8192,"cache_read":0,"cache_write":0,"output":0}},
+				{"sequence":2,"granularity":"item","started_at_unix_ms":2100,"responded_at_unix_ms":3000,"usage":{"input":100,"cache_read":0,"cache_write":0,"output":50}}
+			],
+			"final":true
+		}`),
+	}
+	gotLegacyMixedSteps := projectMessageReplyTelemetry(legacyAgentMixedStepsRow)
+	if gotLegacyMixedSteps == nil || gotLegacyMixedSteps.TotalTokens != nil || gotLegacyMixedSteps.InputTokens != nil {
+		t.Fatalf("legacy Agent Service mixed 8192+150 steps leaked 8342: %+v", gotLegacyMixedSteps)
+	}
+
+	legacyAgentMixedReverseRow := store.ListMessageReplyTelemetryRow{
+		MessageID: "msg_legacy_5c2_mixed_rev",
+		RunID:     "run_legacy_5c2_mixed_rev",
+		RunStatus: "succeeded",
+		UsageEventPayload: []byte(`{
+			"type":"usage.updated",
+			"model":"gemini-2.5-pro",
+			"granularity":"item",
+			"started_at_unix_ms":1000,
+			"responded_at_unix_ms":3000,
+			"last_usage":{"input":8192,"cache_read":0,"cache_write":0,"output":0},
+			"last_usage_source":"context_used",
+			"cumulative_usage":{"input":8292,"cache_read":0,"cache_write":0,"output":50},
+			"request_count":2,
+			"tool_count":1,
+			"steps":[
+				{"sequence":1,"granularity":"item","started_at_unix_ms":1000,"responded_at_unix_ms":2000,"usage":{"input":100,"cache_read":0,"cache_write":0,"output":50}},
+				{"sequence":2,"granularity":"item","started_at_unix_ms":2100,"responded_at_unix_ms":3000,"usage":{"input":8192,"cache_read":0,"cache_write":0,"output":0}}
+			],
+			"final":true
+		}`),
+	}
+	gotLegacyMixedRev := projectMessageReplyTelemetry(legacyAgentMixedReverseRow)
+	if gotLegacyMixedRev == nil || gotLegacyMixedRev.TotalTokens != nil || gotLegacyMixedRev.InputTokens != nil {
+		t.Fatalf("legacy Agent Service reverse mixed steps leaked 8342: %+v", gotLegacyMixedRev)
 	}
 
 	// Single-request historical delta event with tool_count > 0 must NOT derive fake tok/s.

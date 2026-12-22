@@ -24,6 +24,8 @@ export interface RunTelemetryBinding {
   readonly provenSupersededMessageIds?: readonly string[];
   readonly supersededByOtherRoom?: boolean;
   readonly targetMarkedContinuing?: boolean;
+  readonly persistedBaselineTelemetry?: TeamHubMessageReplyTelemetry;
+  readonly liveUsageTelemetry?: TeamHubMessageReplyTelemetry;
   readonly latestTelemetry?: TeamHubMessageReplyTelemetry;
   readonly usageOrdinal?: bigint;
 }
@@ -181,6 +183,8 @@ function sameRunBinding(
     a.supersededByOtherRoom === b.supersededByOtherRoom &&
     a.targetMarkedContinuing === b.targetMarkedContinuing &&
     a.usageOrdinal === b.usageOrdinal &&
+    sameTelemetry(a.persistedBaselineTelemetry, b.persistedBaselineTelemetry) &&
+    sameTelemetry(a.liveUsageTelemetry, b.liveUsageTelemetry) &&
     sameTelemetry(a.latestTelemetry, b.latestTelemetry)
   );
 }
@@ -226,17 +230,32 @@ export function mergeReplyTelemetry(
     return persisted;
   }
 
-  if (live.final && !persisted.final) {
-    return live;
-  }
-  if (persisted.final && !live.final) {
-    return persisted;
-  }
-
   const liveSteps = live.step_count ?? 0;
   const persistedSteps = persisted.step_count ?? 0;
   const liveTokens = live.total_tokens ?? 0;
   const persistedTokens = persisted.total_tokens ?? 0;
+  const liveIsSmaller =
+    liveSteps < persistedSteps ||
+    (liveSteps === persistedSteps && liveTokens < persistedTokens);
+  const persistedIsSmaller =
+    persistedSteps < liveSteps ||
+    (persistedSteps === liveSteps && persistedTokens < liveTokens);
+
+  if (live.final && !persisted.final) {
+    // Never let a smaller live snapshot (e.g. stale 100 tok promoted to final
+    // when Run transitions to completed) downgrade a larger persisted baseline.
+    if (liveIsSmaller) {
+      return { ...persisted, final: true };
+    }
+    return live;
+  }
+  if (persisted.final && !live.final) {
+    if (persistedIsSmaller) {
+      return { ...live, final: true };
+    }
+    return persisted;
+  }
+
   if (
     liveSteps > persistedSteps ||
     (liveSteps === persistedSteps && liveTokens > persistedTokens)
@@ -644,32 +663,57 @@ function resolveRunTarget(
 }
 
 interface ResolvedRunUsage {
+  readonly persistedBaselineTelemetry?: TeamHubMessageReplyTelemetry;
+  readonly liveUsageTelemetry?: TeamHubMessageReplyTelemetry;
   readonly latestTelemetry?: TeamHubMessageReplyTelemetry;
   readonly usageOrdinal?: bigint;
 }
 
-function isTelemetryStrictlyNewerThanBaseline(
-  baseline: TeamHubMessageReplyTelemetry,
-  incoming: TeamHubMessageReplyTelemetry,
+function isTelemetrySmallerThan(
+  candidate: TeamHubMessageReplyTelemetry,
+  floor: TeamHubMessageReplyTelemetry,
 ): boolean {
-  const baseSteps = baseline.step_count ?? 0;
-  const inSteps = incoming.step_count ?? 0;
-  if (inSteps !== baseSteps) {
-    return inSteps > baseSteps;
+  const floorSteps = floor.step_count ?? 0;
+  const candidateSteps = candidate.step_count ?? 0;
+  if (candidateSteps !== floorSteps) {
+    return candidateSteps < floorSteps;
   }
-  const baseTokens = baseline.total_tokens ?? 0;
-  const inTokens = incoming.total_tokens ?? 0;
-  if (inTokens !== baseTokens) {
-    return inTokens > baseTokens;
+  const floorTokens = floor.total_tokens ?? 0;
+  const candidateTokens = candidate.total_tokens ?? 0;
+  return candidateTokens < floorTokens;
+}
+
+function applyPersistedUsageFloor(
+  floor: TeamHubMessageReplyTelemetry | undefined,
+  live: TeamHubMessageReplyTelemetry | undefined,
+): TeamHubMessageReplyTelemetry | undefined {
+  const hasFloor = hasRenderableReplyTelemetry(floor);
+  const hasLive = hasRenderableReplyTelemetry(live);
+  if (!hasFloor && !hasLive) return undefined;
+  if (!hasFloor) return live;
+  if (!hasLive) return floor;
+
+  if (isTelemetrySmallerThan(live, floor)) {
+    return live.final && !floor.final ? { ...floor, final: true } : floor;
   }
-  return Boolean(incoming.final && !baseline.final);
+  if (isTelemetrySmallerThan(floor, live)) {
+    return floor.final && !live.final ? { ...live, final: true } : live;
+  }
+  if (floor.final && !live.final) {
+    return floor;
+  }
+  return live;
 }
 
 /**
- * Resolves the Run's authoritative usage snapshot strictly monotonically by
- * `usageOrdinal` (independent of target message changes) and seeds from any
- * persisted Run snapshot baseline so switching from persisted A (210 tok) to
- * newer target B never downgrades telemetry to 100 tok.
+ * Resolves the Run's usage across two strictly separated axes:
+ * 1. `persistedBaselineTelemetry`: monotonic persisted floor (even when a
+ *    persisted 210 tok snapshot arrives late after live 100 tok events).
+ * 2. `liveUsageTelemetry` + `usageOrdinal`: monotonic live SSE event stream.
+ *
+ * The effective `latestTelemetry` is always the envelope of both axes so
+ * promoting a stale live snapshot (100 tok) to `final` on `completed` can
+ * never downgrade a higher persisted baseline (210 tok).
  */
 function resolveRunUsage(
   existing: RunTelemetryBinding | undefined,
@@ -677,111 +721,86 @@ function resolveRunUsage(
   incomingUsageOrdinal: bigint | undefined,
   persistedBaselineTelemetry?: TeamHubMessageReplyTelemetry,
 ): ResolvedRunUsage {
-  // First seed the Run's usage baseline from any persisted message snapshot so
-  // even a single-render target switch A (persisted 210) -> B (stale 100)
-  // starts from the 210 tok baseline.
-  let baseTelemetry = hasRenderableReplyTelemetry(existing?.latestTelemetry)
-    ? existing?.latestTelemetry
+  const existingPersistedBaseline = hasRenderableReplyTelemetry(
+    existing?.persistedBaselineTelemetry,
+  )
+    ? existing?.persistedBaselineTelemetry
     : undefined;
-  let baseOrdinal = existing?.usageOrdinal;
+  const incomingPersistedBaseline = hasRenderableReplyTelemetry(
+    persistedBaselineTelemetry,
+  )
+    ? persistedBaselineTelemetry
+    : undefined;
+  const nextPersistedBaseline = mergeReplyTelemetry(
+    existingPersistedBaseline,
+    incomingPersistedBaseline,
+  );
 
-  if (hasRenderableReplyTelemetry(persistedBaselineTelemetry)) {
-    if (!baseTelemetry) {
-      baseTelemetry = persistedBaselineTelemetry;
-      baseOrdinal = undefined;
+  const existingLive = hasRenderableReplyTelemetry(existing?.liveUsageTelemetry)
+    ? existing?.liveUsageTelemetry
+    : existing?.usageOrdinal !== undefined &&
+        hasRenderableReplyTelemetry(existing?.latestTelemetry)
+      ? existing.latestTelemetry
+      : undefined;
+  const existingLiveOrdinal = existing?.usageOrdinal;
+
+  let nextLiveUsage = existingLive;
+  let nextUsageOrdinal = existingLiveOrdinal;
+
+  if (hasRenderableReplyTelemetry(incomingTelemetry)) {
+    if (!existingLive) {
+      nextLiveUsage = incomingTelemetry;
+      nextUsageOrdinal = incomingUsageOrdinal ?? existingLiveOrdinal;
     } else if (
-      baseOrdinal === undefined &&
-      isTelemetryStrictlyNewerThanBaseline(
-        baseTelemetry,
-        persistedBaselineTelemetry,
-      )
+      existingLiveOrdinal !== undefined &&
+      incomingUsageOrdinal !== undefined
     ) {
-      baseTelemetry = persistedBaselineTelemetry;
-    }
-  }
-
-  const hasIncoming = hasRenderableReplyTelemetry(incomingTelemetry);
-  if (!hasIncoming) {
-    return {
-      ...(baseTelemetry !== undefined
-        ? { latestTelemetry: baseTelemetry }
-        : {}),
-      ...(baseOrdinal !== undefined ? { usageOrdinal: baseOrdinal } : {}),
-    };
-  }
-  if (!baseTelemetry) {
-    return {
-      latestTelemetry: incomingTelemetry,
-      ...(incomingUsageOrdinal !== undefined
-        ? { usageOrdinal: incomingUsageOrdinal }
-        : baseOrdinal !== undefined
-          ? { usageOrdinal: baseOrdinal }
-          : {}),
-    };
-  }
-
-  if (baseOrdinal !== undefined && incomingUsageOrdinal !== undefined) {
-    if (incomingUsageOrdinal > baseOrdinal) {
-      return {
-        latestTelemetry: incomingTelemetry,
-        usageOrdinal: incomingUsageOrdinal,
-      };
-    }
-    if (incomingUsageOrdinal < baseOrdinal) {
-      return {
-        latestTelemetry: baseTelemetry,
-        usageOrdinal: baseOrdinal,
-      };
-    }
-    if (baseTelemetry.final && !incomingTelemetry.final) {
-      return {
-        latestTelemetry: baseTelemetry,
-        usageOrdinal: baseOrdinal,
-      };
-    }
-    if (incomingTelemetry.final && !baseTelemetry.final) {
-      return {
-        latestTelemetry: incomingTelemetry,
-        usageOrdinal: incomingUsageOrdinal,
-      };
-    }
-    const winner = mergeReplyTelemetry(baseTelemetry, incomingTelemetry);
-    return {
-      latestTelemetry: winner ?? baseTelemetry,
-      usageOrdinal: baseOrdinal,
-    };
-  }
-
-  if (baseOrdinal === undefined && incomingUsageOrdinal !== undefined) {
-    if (
-      isTelemetryStrictlyNewerThanBaseline(baseTelemetry, incomingTelemetry)
-    ) {
-      return {
-        latestTelemetry: incomingTelemetry,
-        usageOrdinal: incomingUsageOrdinal,
-      };
-    }
-    return { latestTelemetry: baseTelemetry };
-  }
-
-  if (baseOrdinal !== undefined && incomingUsageOrdinal === undefined) {
-    if (incomingTelemetry.final && !baseTelemetry.final) {
-      const winner = mergeReplyTelemetry(baseTelemetry, incomingTelemetry);
-      if (winner === incomingTelemetry) {
-        return {
-          latestTelemetry: incomingTelemetry,
-          usageOrdinal: baseOrdinal,
-        };
+      if (incomingUsageOrdinal > existingLiveOrdinal) {
+        nextLiveUsage = incomingTelemetry;
+        nextUsageOrdinal = incomingUsageOrdinal;
+      } else if (incomingUsageOrdinal === existingLiveOrdinal) {
+        nextLiveUsage =
+          mergeReplyTelemetry(existingLive, incomingTelemetry) ?? existingLive;
+        nextUsageOrdinal = existingLiveOrdinal;
       }
+    } else if (
+      existingLiveOrdinal === undefined &&
+      incomingUsageOrdinal !== undefined
+    ) {
+      nextLiveUsage = incomingTelemetry;
+      nextUsageOrdinal = incomingUsageOrdinal;
+    } else if (
+      existingLiveOrdinal !== undefined &&
+      incomingUsageOrdinal === undefined
+    ) {
+      if (incomingTelemetry.final && !existingLive.final) {
+        nextLiveUsage =
+          mergeReplyTelemetry(existingLive, incomingTelemetry) ?? existingLive;
+      }
+      nextUsageOrdinal = existingLiveOrdinal;
+    } else {
+      nextLiveUsage =
+        mergeReplyTelemetry(existingLive, incomingTelemetry) ?? existingLive;
     }
-    return {
-      latestTelemetry: baseTelemetry,
-      usageOrdinal: baseOrdinal,
-    };
   }
 
-  const winner = mergeReplyTelemetry(baseTelemetry, incomingTelemetry);
-  return { latestTelemetry: winner ?? baseTelemetry };
+  const latestTelemetry = applyPersistedUsageFloor(
+    nextPersistedBaseline,
+    nextLiveUsage,
+  );
+
+  return {
+    ...(nextPersistedBaseline !== undefined
+      ? { persistedBaselineTelemetry: nextPersistedBaseline }
+      : {}),
+    ...(nextLiveUsage !== undefined
+      ? { liveUsageTelemetry: nextLiveUsage }
+      : {}),
+    ...(latestTelemetry !== undefined ? { latestTelemetry } : {}),
+    ...(nextUsageOrdinal !== undefined
+      ? { usageOrdinal: nextUsageOrdinal }
+      : {}),
+  };
 }
 
 function resolveLiveEntry(
@@ -809,32 +828,47 @@ function resolveLiveEntry(
     if (incoming.eventOrdinal < existing.eventOrdinal) {
       return existing;
     }
-    if (existing.telemetry.final && !incoming.telemetry.final) {
+    const winner = mergeReplyTelemetry(existing.telemetry, incoming.telemetry);
+    if (!winner || sameTelemetry(winner, existing.telemetry)) {
       return existing;
     }
-    return incoming;
+    return {
+      ...incoming,
+      telemetry: winner,
+    };
   }
   if (
     incoming.eventOrdinal !== undefined &&
     existing.eventOrdinal === undefined
   ) {
-    return incoming;
+    const winner = mergeReplyTelemetry(existing.telemetry, incoming.telemetry);
+    return {
+      ...incoming,
+      telemetry: winner ?? incoming.telemetry,
+    };
   }
   if (
     existing.eventOrdinal !== undefined &&
     incoming.eventOrdinal === undefined
   ) {
-    if (incoming.telemetry.final && !existing.telemetry.final) {
-      return incoming;
+    const winner = mergeReplyTelemetry(existing.telemetry, incoming.telemetry);
+    if (!winner || sameTelemetry(winner, existing.telemetry)) {
+      return existing;
     }
-    return existing;
+    return {
+      ...existing,
+      telemetry: winner,
+    };
   }
 
   const winner = mergeReplyTelemetry(existing.telemetry, incoming.telemetry);
-  if (winner === existing.telemetry) {
+  if (!winner || sameTelemetry(winner, existing.telemetry)) {
     return existing;
   }
-  return incoming;
+  return {
+    ...incoming,
+    telemetry: winner,
+  };
 }
 
 function retractRunTargetMessage(
@@ -933,6 +967,12 @@ function applyRunObservationUnlocked(
     ...(nextTarget.targetMarkedContinuing
       ? { targetMarkedContinuing: true }
       : {}),
+    ...(nextUsage.persistedBaselineTelemetry !== undefined
+      ? { persistedBaselineTelemetry: nextUsage.persistedBaselineTelemetry }
+      : {}),
+    ...(nextUsage.liveUsageTelemetry !== undefined
+      ? { liveUsageTelemetry: nextUsage.liveUsageTelemetry }
+      : {}),
     ...(nextUsage.latestTelemetry !== undefined
       ? { latestTelemetry: nextUsage.latestTelemetry }
       : {}),
@@ -958,8 +998,16 @@ function applyRunObservationUnlocked(
     changedRunKeys.add(bindKey);
   }
 
+  const existingTargetLive = nextBinding.targetMessageId
+    ? liveTelemetryByMessageId.get(nextBinding.targetMessageId)
+    : undefined;
+  const shouldSyncLiveEntry =
+    !obs.persistedBaselineOnly ||
+    (existingTargetLive !== undefined &&
+      existingTargetLive.telemetry.run_id === obs.runId);
+
   if (
-    !obs.persistedBaselineOnly &&
+    shouldSyncLiveEntry &&
     nextBinding.targetMessageId &&
     hasRenderableReplyTelemetry(nextBinding.latestTelemetry)
   ) {

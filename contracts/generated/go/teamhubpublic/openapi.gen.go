@@ -941,6 +941,24 @@ func (e AgentRuntimeCreatePlacementType) Valid() bool {
 	}
 }
 
+// Defines values for AgentRuntimeCumulativeUsageSource.
+const (
+	AgentRuntimeCumulativeUsageSourceContextUsed AgentRuntimeCumulativeUsageSource = "context_used"
+	AgentRuntimeCumulativeUsageSourceUsage       AgentRuntimeCumulativeUsageSource = "usage"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeCumulativeUsageSource enum.
+func (e AgentRuntimeCumulativeUsageSource) Valid() bool {
+	switch e {
+	case AgentRuntimeCumulativeUsageSourceContextUsed:
+		return true
+	case AgentRuntimeCumulativeUsageSourceUsage:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimeEstimatedContextBreakdownMethod.
 const (
 	CharEstimateV1 AgentRuntimeEstimatedContextBreakdownMethod = "char_estimate_v1"
@@ -18314,6 +18332,9 @@ type AgentRuntimeCreatePlacement struct {
 // AgentRuntimeCreatePlacementType defines model for AgentRuntimeCreatePlacement.Type.
 type AgentRuntimeCreatePlacementType string
 
+// AgentRuntimeCumulativeUsageSource Explicit provenance of cumulative_usage: usage (verified real token consumption aggregated across non-occupancy steps) or context_used (run only observed context-window occupancy readings with zero real consumption). Omitted on legacy payloads predating cumulative provenance.
+type AgentRuntimeCumulativeUsageSource string
+
 // AgentRuntimeEstimatedContextBreakdown defines model for AgentRuntimeEstimatedContextBreakdown.
 type AgentRuntimeEstimatedContextBreakdown struct {
 	Estimated                bool                                        `json:"estimated"`
@@ -18465,8 +18486,11 @@ type AgentRuntimeUsageTokenCounts struct {
 
 // AgentRuntimeUsageUpdatedEvent defines model for AgentRuntimeUsageUpdatedEvent.
 type AgentRuntimeUsageUpdatedEvent struct {
-	CumulativeKvHitRatio      *float64                               `json:"cumulative_kv_hit_ratio,omitempty"`
-	CumulativeUsage           AgentRuntimeUsageTokenCounts           `json:"cumulative_usage"`
+	CumulativeKvHitRatio *float64                     `json:"cumulative_kv_hit_ratio,omitempty"`
+	CumulativeUsage      AgentRuntimeUsageTokenCounts `json:"cumulative_usage"`
+
+	// CumulativeUsageSource Explicit provenance of cumulative_usage: usage (verified real token consumption aggregated across non-occupancy steps) or context_used (run only observed context-window occupancy readings with zero real consumption). Omitted on legacy payloads predating cumulative provenance.
+	CumulativeUsageSource     *AgentRuntimeCumulativeUsageSource     `json:"cumulative_usage_source,omitempty"`
 	DecodeMs                  *int64                                 `json:"decode_ms,omitempty"`
 	Engine                    *string                                `json:"engine,omitempty"`
 	EstimatedContextBreakdown *AgentRuntimeEstimatedContextBreakdown `json:"estimated_context_breakdown,omitempty"`

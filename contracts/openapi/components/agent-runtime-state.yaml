@@ -1726,6 +1726,17 @@ components:
         response on non-ACP runtimes), transcript_step (per-step transcript
         record on ACP runtimes), or context_used (single-step usage_update.used
         context reading). Omitted when unverified or scrubbed.
+    AgentRuntimeCumulativeUsageSource:
+      type: string
+      enum: [usage, context_used]
+      x-enum-varnames:
+        - AgentRuntimeCumulativeUsageSourceUsage
+        - AgentRuntimeCumulativeUsageSourceContextUsed
+      description: >-
+        Explicit provenance of cumulative_usage: usage (verified real token
+        consumption aggregated across non-occupancy steps) or context_used
+        (run only observed context-window occupancy readings with zero real
+        consumption). Omitted on legacy payloads predating cumulative provenance.
     AgentRuntimeTurnMetricsStep:
       type: object
       additionalProperties: false
@@ -1871,6 +1882,8 @@ components:
           $ref: "#/components/schemas/AgentRuntimeLastUsageSource"
         cumulative_usage:
           $ref: "#/components/schemas/AgentRuntimeUsageTokenCounts"
+        cumulative_usage_source:
+          $ref: "#/components/schemas/AgentRuntimeCumulativeUsageSource"
         request_count:
           type: integer
           format: int32

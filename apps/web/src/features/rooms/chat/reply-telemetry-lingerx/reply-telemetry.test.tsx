@@ -36,6 +36,7 @@ import {
   REPLY_TELEMETRY_VISIBILITY_STORAGE_KEY,
   writeReplyTelemetryVisibility,
 } from "./reply-telemetry-preference";
+import { ReplyTelemetryPersistedBaselineSync } from "./reply-telemetry-persisted-sync";
 import { ReplyTelemetrySettingsRow } from "./reply-telemetry-settings-row";
 import { MessageReplyTelemetrySlot } from "./reply-telemetry-slot";
 import {
@@ -865,9 +866,9 @@ describe("reply-telemetry-lingerx", () => {
     expect(overflowTps?.tokens_per_second).toBeUndefined();
     expect(overflowTps?.total_tokens).toBe(420);
 
-    // 5. usage-verified-step-1 real 150 in / 0 out (last_usage_source="context_used"
-    //    with real step usage) AND real 150 followed by a context_used 8192 step
-    //    must preserve 150 tokens instead of being swallowed by last_usage_source.
+    // 5. New Agent Service (cumulative_usage_source="usage"):
+    //    usage-verified-step-1 real 150 in / 0 out AND real 150 followed by a
+    //    context_used 8192 step must preserve 150 tokens despite last_usage_source.
     const verifiedInputOnly = buildReplyTelemetryFromUsageEvent(
       {
         cumulative_usage: {
@@ -876,6 +877,7 @@ describe("reply-telemetry-lingerx", () => {
           input: 150,
           output: 0,
         },
+        cumulative_usage_source: "usage",
         engine: "gemini",
         final: true,
         granularity: "delta",
@@ -912,6 +914,7 @@ describe("reply-telemetry-lingerx", () => {
           input: 150,
           output: 0,
         },
+        cumulative_usage_source: "usage",
         engine: "gemini",
         final: true,
         granularity: "delta",
@@ -947,8 +950,8 @@ describe("reply-telemetry-lingerx", () => {
     expect(realThenContextUsed?.total_tokens).toBe(150);
     expect(realThenContextUsed?.input_tokens).toBe(150);
 
-    // 6. New RunTimeline pure context_used snapshot (cumulative_usage == 0,
-    //    last_usage == 8192) must never fall back to last_usage.
+    // 6. New RunTimeline pure context_used snapshot (cumulative_usage_source="context_used",
+    //    cumulative_usage == 0, last_usage == 8192) must never fall back to last_usage.
     const pureContextUsedNew = buildReplyTelemetryFromUsageEvent(
       {
         cumulative_usage: {
@@ -957,6 +960,7 @@ describe("reply-telemetry-lingerx", () => {
           input: 0,
           output: 0,
         },
+        cumulative_usage_source: "context_used",
         engine: "gemini",
         final: true,
         granularity: "item",
@@ -985,6 +989,85 @@ describe("reply-telemetry-lingerx", () => {
     expect(pureContextUsedNew?.total_tokens).toBeUndefined();
     expect(pureContextUsedNew?.input_tokens).toBeUndefined();
     expect(pureContextUsedNew?.duration_ms).toBe(1200);
+
+    // 7. Legacy Agent Service (5c2e46337, omitting cumulative_usage_source) that
+    //    wrote ACP context_used occupancy directly into steps must NEVER leak
+    //    pure 8192 or mixed 8342 (8192 + 100/50) token counts.
+    const legacyAgentPureSteps = buildReplyTelemetryFromUsageEvent(
+      {
+        cumulative_usage: {
+          cache_read: 0,
+          cache_write: 0,
+          input: 8192,
+          output: 0,
+        },
+        final: true,
+        granularity: "item",
+        last_usage: { cache_read: 0, cache_write: 0, input: 8192, output: 0 },
+        last_usage_source: "context_used",
+        model: "gemini-2.5-pro",
+        request_count: 1,
+        responded_at_unix_ms: 2000,
+        started_at_unix_ms: 1000,
+        steps: [
+          {
+            granularity: "item",
+            responded_at_unix_ms: 2000,
+            sequence: 1,
+            started_at_unix_ms: 1000,
+            usage: { cache_read: 0, cache_write: 0, input: 8192, output: 0 },
+          },
+        ],
+        tool_count: 0,
+        tool_error_count: 0,
+        tool_total_ms: 0,
+        type: "usage.updated",
+      },
+      runStatus,
+    );
+    expect(legacyAgentPureSteps?.total_tokens).toBeUndefined();
+    expect(legacyAgentPureSteps?.input_tokens).toBeUndefined();
+
+    const legacyAgentMixedSteps = buildReplyTelemetryFromUsageEvent(
+      {
+        cumulative_usage: {
+          cache_read: 0,
+          cache_write: 0,
+          input: 8292,
+          output: 50,
+        },
+        final: true,
+        granularity: "item",
+        last_usage: { cache_read: 0, cache_write: 0, input: 100, output: 50 },
+        model: "gemini-2.5-pro",
+        request_count: 2,
+        responded_at_unix_ms: 3000,
+        started_at_unix_ms: 1000,
+        steps: [
+          {
+            granularity: "item",
+            responded_at_unix_ms: 2000,
+            sequence: 1,
+            started_at_unix_ms: 1000,
+            usage: { cache_read: 0, cache_write: 0, input: 8192, output: 0 },
+          },
+          {
+            granularity: "item",
+            responded_at_unix_ms: 3000,
+            sequence: 2,
+            started_at_unix_ms: 2100,
+            usage: { cache_read: 0, cache_write: 0, input: 100, output: 50 },
+          },
+        ],
+        tool_count: 1,
+        tool_error_count: 0,
+        tool_total_ms: 0,
+        type: "usage.updated",
+      },
+      runStatus,
+    );
+    expect(legacyAgentMixedSteps?.total_tokens).toBeUndefined();
+    expect(legacyAgentMixedSteps?.input_tokens).toBeUndefined();
   });
 
   it("supports interactive Settings select switching across visibility modes and purges both localStorage and volatile store on logout", async () => {
@@ -2223,5 +2306,336 @@ describe("reply-telemetry-lingerx", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("seeds persisted Run baseline when runStatuses is empty so A=210 leaving the page still protects live B#4 + usage#3=100", async () => {
+    const persistedMsgA = makeMessage({
+      created_at: "2026-12-21T10:00:02.000Z",
+      id: "msg-r5-persisted-a",
+      raw_message: "Persisted reply A at seq 10.",
+      reply_telemetry: {
+        duration_ms: 2400,
+        engine: "llama.cpp",
+        final: true,
+        granularity: "delta",
+        input_tokens: 150,
+        is_local: true,
+        model: "Qwen3-14B",
+        output_tokens: 60,
+        run_id: "run-r5-seed-empty-statuses",
+        step_count: 2,
+        total_tokens: 210,
+      },
+      room_seq: 10,
+    });
+    const liveMsgB = makeMessage({
+      created_at: "2026-12-21T10:00:06.000Z",
+      id: "msg-r5-live-b",
+      raw_message: "New reply B at seq 11 after A leaves the page.",
+      room_seq: 11,
+    });
+    const runStatus = makeRunStatus({
+      id: "run-status-r5-seed",
+      run_id: "run-r5-seed-empty-statuses",
+      status: "completed",
+    });
+
+    // Pass 1: Mirrors RoomChatTimelineSection when runStatuses=[] —
+    // ReplyTelemetryCollector is NOT mounted, ONLY ReplyTelemetryPersistedBaselineSync is.
+    const view = render(
+      <>
+        <ReplyTelemetryPersistedBaselineSync
+          messages={[persistedMsgA]}
+          roomId="room-1"
+        />
+        <MessageReplyTelemetrySlot message={persistedMsgA} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers).toHaveLength(1);
+      expect(footers[0]?.textContent).toContain("210 tok");
+    });
+
+    // Pass 2: A scrolls off-page (`messages=[liveMsgB]`), runStatuses becomes
+    // non-empty and ReplyTelemetryCollector mounts with B#4 + stale usage#3=100.
+    // B must keep the seeded 210 tok floor instead of dropping to 100 tok.
+    view.rerender(
+      <>
+        <ReplyTelemetryPersistedBaselineSync
+          messages={[liveMsgB]}
+          roomId="room-1"
+        />
+        <ReplyTelemetryCollector
+          messages={[liveMsgB]}
+          roomId="room-1"
+          runStatuses={[runStatus]}
+          runtimePresentationEventsByRunStatusId={{
+            [runStatus.id]: [
+              {
+                event: {
+                  output_id: "out-r5-b",
+                  output_kind: "message",
+                  surface: "room_timeline",
+                  type: "presentation.output_created",
+                },
+                event_ordinal: "4",
+                message_id: liveMsgB.id,
+                message_room_id: "room-1",
+                segment_id: "seg-2",
+              },
+              {
+                event: {
+                  cumulative_usage: {
+                    cache_read: 0,
+                    cache_write: 0,
+                    input: 70,
+                    output: 30,
+                  },
+                  cumulative_usage_source: "usage",
+                  engine: "llama.cpp",
+                  final: false,
+                  granularity: "delta",
+                  is_local: true,
+                  last_usage: {
+                    cache_read: 0,
+                    cache_write: 0,
+                    input: 70,
+                    output: 30,
+                  },
+                  model: "Qwen3-14B",
+                  request_count: 1,
+                  responded_at_unix_ms: 1900,
+                  started_at_unix_ms: 1000,
+                  tool_count: 0,
+                  tool_error_count: 0,
+                  tool_total_ms: 0,
+                  type: "usage.updated",
+                },
+                event_ordinal: "3",
+                segment_id: "seg-1",
+              },
+            ],
+          }}
+        />
+        <MessageReplyTelemetrySlot message={liveMsgB} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers).toHaveLength(1);
+      expect(footers[0]?.textContent).toContain("210 tok");
+      expect(footers[0]?.textContent).not.toContain("100 tok");
+    });
+  });
+
+  it("merges late non-final persisted B=210 after A#2 + 100#3 so Run transitioning to completed never regresses B to 100 tok", async () => {
+    const persistedNonFinalB = makeMessage({
+      created_at: "2026-12-21T10:00:05.000Z",
+      id: "msg-r5-late-b",
+      raw_message: "Persisted non-final B at seq 11.",
+      reply_telemetry: {
+        duration_ms: 2100,
+        engine: "llama.cpp",
+        final: false,
+        granularity: "delta",
+        input_tokens: 150,
+        is_local: true,
+        model: "Qwen3-14B",
+        output_tokens: 60,
+        run_id: "run-r5-late-baseline",
+        step_count: 2,
+        total_tokens: 210,
+      },
+      room_seq: 11,
+    });
+    const activeRun = makeRunStatus({
+      finished_at: undefined,
+      id: "run-status-r5-late",
+      run_id: "run-r5-late-baseline",
+      status: "active",
+    });
+    const completedRun = makeRunStatus({
+      id: "run-status-r5-late",
+      run_id: "run-r5-late-baseline",
+      status: "completed",
+    });
+    const missingPageAAndUsage100: readonly TeamHubRuntimePresentationEventRecord[] =
+      [
+        {
+          event: {
+            output_id: "out-r5-missing-a",
+            output_kind: "message",
+            surface: "room_timeline",
+            type: "presentation.output_created",
+          },
+          event_ordinal: "2",
+          message_id: "msg-r5-missing-a",
+          message_room_id: "room-1",
+          segment_id: "seg-1",
+        },
+        {
+          event: {
+            cumulative_usage: {
+              cache_read: 0,
+              cache_write: 0,
+              input: 70,
+              output: 30,
+            },
+            cumulative_usage_source: "usage",
+            engine: "llama.cpp",
+            final: false,
+            granularity: "delta",
+            is_local: true,
+            last_usage: {
+              cache_read: 0,
+              cache_write: 0,
+              input: 70,
+              output: 30,
+            },
+            model: "Qwen3-14B",
+            request_count: 1,
+            responded_at_unix_ms: 1800,
+            started_at_unix_ms: 1000,
+            tool_count: 0,
+            tool_error_count: 0,
+            tool_total_ms: 0,
+            type: "usage.updated",
+          },
+          event_ordinal: "3",
+          segment_id: "seg-1",
+        },
+      ];
+
+    // Step 1: Missing-page A#2 + live 100#3 arrive BEFORE persisted B loads.
+    const view = render(
+      <>
+        <ReplyTelemetryPersistedBaselineSync messages={[]} roomId="room-1" />
+        <ReplyTelemetryCollector
+          messages={[]}
+          roomId="room-1"
+          runStatuses={[activeRun]}
+          runtimePresentationEventsByRunStatusId={{
+            [activeRun.id]: missingPageAAndUsage100,
+          }}
+        />
+      </>,
+    );
+
+    // Step 2: Late non-final persisted B (seq 11, 210 tok) loads while live
+    // stream still only holds A#2 + 100#3.
+    view.rerender(
+      <>
+        <ReplyTelemetryPersistedBaselineSync
+          messages={[persistedNonFinalB]}
+          roomId="room-1"
+        />
+        <ReplyTelemetryCollector
+          messages={[persistedNonFinalB]}
+          roomId="room-1"
+          runStatuses={[activeRun]}
+          runtimePresentationEventsByRunStatusId={{
+            [activeRun.id]: missingPageAAndUsage100,
+          }}
+        />
+        <MessageReplyTelemetrySlot message={persistedNonFinalB} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers).toHaveLength(1);
+      expect(footers[0]?.textContent).toContain("210 tok");
+      expect(footers[0]?.textContent).not.toContain("100 tok");
+    });
+
+    // Step 3: Run transitions to `completed`, promoting usage#3=100 to final=true.
+    // B MUST stay at 210 tok (never regress to 100 tok) and stop showing updating.
+    view.rerender(
+      <>
+        <ReplyTelemetryPersistedBaselineSync
+          messages={[persistedNonFinalB]}
+          roomId="room-1"
+        />
+        <ReplyTelemetryCollector
+          messages={[persistedNonFinalB]}
+          roomId="room-1"
+          runStatuses={[completedRun]}
+          runtimePresentationEventsByRunStatusId={{
+            [completedRun.id]: missingPageAAndUsage100,
+          }}
+        />
+        <MessageReplyTelemetrySlot message={persistedNonFinalB} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers).toHaveLength(1);
+      expect(footers[0]?.textContent).toContain("210 tok");
+      expect(footers[0]?.textContent).not.toContain("100 tok");
+      expect(screen.queryByTestId("reply-telemetry-updating")).toBeNull();
+    });
+
+    // Step 4: When a genuinely newer live usage#5 (260 tok, final=true) arrives,
+    // B advances monotonically to 260 tok.
+    view.rerender(
+      <>
+        <ReplyTelemetryPersistedBaselineSync
+          messages={[persistedNonFinalB]}
+          roomId="room-1"
+        />
+        <ReplyTelemetryCollector
+          messages={[persistedNonFinalB]}
+          roomId="room-1"
+          runStatuses={[completedRun]}
+          runtimePresentationEventsByRunStatusId={{
+            [completedRun.id]: [
+              ...missingPageAAndUsage100,
+              {
+                event: {
+                  cumulative_usage: {
+                    cache_read: 0,
+                    cache_write: 0,
+                    input: 180,
+                    output: 80,
+                  },
+                  cumulative_usage_source: "usage",
+                  engine: "llama.cpp",
+                  final: true,
+                  granularity: "delta",
+                  is_local: true,
+                  last_usage: {
+                    cache_read: 0,
+                    cache_write: 0,
+                    input: 180,
+                    output: 80,
+                  },
+                  model: "Qwen3-14B",
+                  request_count: 2,
+                  responded_at_unix_ms: 2900,
+                  started_at_unix_ms: 1000,
+                  tool_count: 0,
+                  tool_error_count: 0,
+                  tool_total_ms: 0,
+                  type: "usage.updated",
+                },
+                event_ordinal: "5",
+                segment_id: "seg-2",
+              },
+            ],
+          }}
+        />
+        <MessageReplyTelemetrySlot message={persistedNonFinalB} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers).toHaveLength(1);
+      expect(footers[0]?.textContent).toContain("260 tok");
+    });
   });
 });

@@ -233,11 +233,26 @@ func TestNormalizeUsageUpdatedReplyTelemetryValidation(t *testing.T) {
 			name: "explicit null step decode_ms",
 			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"steps":[{"sequence":1,"granularity":"delta","started_at_unix_ms":1,"responded_at_unix_ms":2,"usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"decode_ms":null}]}`,
 		},
+		{
+			name: "explicit null cumulative_usage_source",
+			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage_source":null,"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0}`,
+		},
+		{
+			name: "invalid cumulative_usage_source",
+			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage_source":"bogus","request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := normalizeOfferedPresentationEvent(json.RawMessage(tc.raw)); !errors.Is(err, ErrInvalid) {
 				t.Fatalf("got err=%v, want ErrInvalid", err)
 			}
 		})
+	}
+
+	for _, src := range []string{"usage", "context_used"} {
+		raw := `{"type":"usage.updated","last_usage":{"input":150,"cache_read":0,"cache_write":0,"output":0},"last_usage_source":"context_used","cumulative_usage":{"input":150,"cache_read":0,"cache_write":0,"output":0},"cumulative_usage_source":"` + src + `","request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0}`
+		if _, err := normalizeOfferedPresentationEvent(json.RawMessage(raw)); err != nil {
+			t.Fatalf("cumulative_usage_source=%q unexpectedly rejected: %v", src, err)
+		}
 	}
 }

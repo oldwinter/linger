@@ -19951,6 +19951,11 @@ export interface components {
       | "native_step"
       | "transcript_step"
       | "context_used";
+    /**
+     * @description Explicit provenance of cumulative_usage: usage (verified real token consumption aggregated across non-occupancy steps) or context_used (run only observed context-window occupancy readings with zero real consumption). Omitted on legacy payloads predating cumulative provenance.
+     * @enum {string}
+     */
+    AgentRuntimeCumulativeUsageSource: "usage" | "context_used";
     AgentRuntimeTurnMetricsStep: {
       /** Format: int32 */
       sequence: number;
@@ -20007,6 +20012,7 @@ export interface components {
       last_usage: components["schemas"]["AgentRuntimeUsageTokenCounts"];
       last_usage_source?: components["schemas"]["AgentRuntimeLastUsageSource"];
       cumulative_usage: components["schemas"]["AgentRuntimeUsageTokenCounts"];
+      cumulative_usage_source?: components["schemas"]["AgentRuntimeCumulativeUsageSource"];
       /** Format: int32 */
       request_count: number;
       /** Format: int32 */

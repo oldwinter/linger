@@ -1,6 +1,7 @@
 import type { AgentLogger } from "../observability/agent-log.js";
 import type { RunEvent, RuntimeExecutionFailure } from "./provider.js";
 import type {
+  RuntimeCumulativeUsageSource,
   RuntimeLastUsageSource,
   RuntimeTurnMetricsGranularity,
   RuntimeTurnMetricsStep,
@@ -211,6 +212,8 @@ export class RunTimeline {
   #lastMainResponseUsageVerified = false;
   #lastMainResponseContextUsed = false;
   #lastMainResponseUsageSource: "usage" | "context_used" | undefined;
+  #hasContextUsedOnlyStep = false;
+  #hasRealUsedOnlyStep = false;
   #firstStartedAtUnixMs: number | undefined;
   #firstItemAtUnixMs: number | undefined;
   #firstStepGranularity: RuntimeTurnMetricsGranularity | undefined;
@@ -332,7 +335,12 @@ export class RunTimeline {
         if (agent !== MAIN_AGENT) {
           this.#hasSubAgentRequests = true;
         }
-        if (!isContextUsedOnlyStep) {
+        if (isContextUsedOnlyStep) {
+          this.#hasContextUsedOnlyStep = true;
+        } else {
+          if (isUsedOnlyUsage(usageRecord)) {
+            this.#hasRealUsedOnlyStep = true;
+          }
           this.#cumulativeInput += input;
           this.#cumulativeCacheRead += cacheRead;
           this.#cumulativeCacheWrite += cacheWrite;
@@ -831,6 +839,21 @@ export class RunTimeline {
       output: this.#cumulativeOutput,
       ...(this.#hasReasoning ? { reasoning: this.#cumulativeReasoning } : {}),
     };
+    const hasCumulativeRealUsage =
+      this.#cumulativeInput > 0 ||
+      this.#cumulativeOutput > 0 ||
+      this.#cumulativeCacheRead > 0 ||
+      this.#cumulativeCacheWrite > 0;
+    const needsExplicitCumulativeSource =
+      this.#hasContextUsedOnlyStep ||
+      this.#hasRealUsedOnlyStep ||
+      lastUsageSource === "context_used";
+    const cumulativeUsageSource: RuntimeCumulativeUsageSource | undefined =
+      needsExplicitCumulativeSource
+        ? hasCumulativeRealUsage
+          ? "usage"
+          : "context_used"
+        : undefined;
     const isLocal = resolveIsLocalInference(this.#lastEngine, this.#lastModel);
     const aggregatePromptMs = this.#hasPromptMs
       ? sanitizeDurationMs(Math.round(this.#totalPromptMs), true)
@@ -870,6 +893,7 @@ export class RunTimeline {
         exposeLastUsage && this.#lastUsage ? { ...this.#lastUsage } : zeroUsage,
       ...(lastUsageSource === undefined ? {} : { lastUsageSource }),
       cumulativeUsage,
+      ...(cumulativeUsageSource === undefined ? {} : { cumulativeUsageSource }),
       requestCount: this.#requestCount,
       toolCount: this.#toolCount,
       toolErrorCount: this.#toolErrorCount,

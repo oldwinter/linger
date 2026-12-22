@@ -973,6 +973,7 @@ describe("RunTimeline turn metrics and Pi KV diagnostics", () => {
       output: 0,
     });
     expect(verifiedInputOnlyFinal?.lastUsageSource).toBe("context_used");
+    expect(verifiedInputOnlyFinal?.cumulativeUsageSource).toBe("usage");
     expect(verifiedInputOnlyFinal?.steps?.[0]?.usage).toEqual({
       input: 150,
       cacheRead: 0,
@@ -1023,6 +1024,7 @@ describe("RunTimeline turn metrics and Pi KV diagnostics", () => {
       output: 0,
     });
     expect(realThenContextUsedFinal?.lastUsageSource).toBe("context_used");
+    expect(realThenContextUsedFinal?.cumulativeUsageSource).toBe("usage");
     expect(realThenContextUsedFinal?.steps?.[0]?.usage.input).toBe(150);
     expect(realThenContextUsedFinal?.steps?.[1]?.usage.input).toBe(0);
 
@@ -1063,7 +1065,36 @@ describe("RunTimeline turn metrics and Pi KV diagnostics", () => {
       cacheWrite: 0,
       output: 50,
     });
+    expect(legacyDaemonMixedFinal?.cumulativeUsageSource).toBe("usage");
     expect(legacyDaemonMixedFinal?.steps?.[0]?.usage).toEqual({
+      input: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+    });
+
+    const pureContextUsed = new RunTimeline(
+      logger,
+      "run-acp-pure-context-used",
+      1,
+      {
+        midTurnThrottleMs: 0,
+        runtimeType: "gemini",
+      },
+    );
+    pureContextUsed.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      respondedAtUnixMs: 1_400,
+      granularity: "item",
+      model: "gemini-2.5-pro",
+      engine: "gemini",
+      messageId: "context-used-step-1",
+      usage: { input: 8_192, cacheRead: 0, cacheWrite: 0, output: 0 },
+    });
+    const pureContextUsedFinal = pureContextUsed.takeFinalUsageUpdate();
+    expect(pureContextUsedFinal?.cumulativeUsageSource).toBe("context_used");
+    expect(pureContextUsedFinal?.cumulativeUsage).toEqual({
       input: 0,
       cacheRead: 0,
       cacheWrite: 0,

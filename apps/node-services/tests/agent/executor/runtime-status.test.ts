@@ -1163,6 +1163,7 @@ describe("TeamHub Runtime status publisher", () => {
         cacheWrite: 0,
         output: 284,
       },
+      cumulativeUsageSource: "usage" as const,
       requestCount: 1,
       toolCount: 0,
       toolErrorCount: 0,
@@ -1196,6 +1197,7 @@ describe("TeamHub Runtime status publisher", () => {
     await modernSession.publish([richUpdate]);
     expect(modernTeamHub.offers.at(-1)?.event).toMatchObject({
       type: "usage.updated",
+      cumulative_usage_source: "usage",
       engine: "llama.cpp",
       is_local: true,
       prompt_ms: 380,
@@ -1217,7 +1219,8 @@ describe("TeamHub Runtime status publisher", () => {
     const olderTeamHub = createClientFixture((offered) => {
       if (
         offered.event.type === "usage.updated" &&
-        ("engine" in offered.event ||
+        ("cumulative_usage_source" in offered.event ||
+          "engine" in offered.event ||
           "is_local" in offered.event ||
           "decode_ms" in offered.event ||
           "tokens_per_second" in offered.event ||
@@ -1238,6 +1241,7 @@ describe("TeamHub Runtime status publisher", () => {
       last_usage_source: "native_step",
       request_count: 1,
     });
+    expect(retried && "cumulative_usage_source" in retried).toBe(false);
     expect(retried && "engine" in retried).toBe(false);
     expect(retried && "decode_ms" in retried).toBe(false);
     expect(retried && "tokens_per_second" in retried).toBe(false);

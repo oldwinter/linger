@@ -586,6 +586,7 @@ type usageUpdatedEvent struct {
 	LastUsage                 usageUpdatedTokenCounts    `json:"last_usage"`
 	LastUsageSource           *string                    `json:"last_usage_source,omitempty"`
 	CumulativeUsage           usageUpdatedTokenCounts    `json:"cumulative_usage"`
+	CumulativeUsageSource     *string                    `json:"cumulative_usage_source,omitempty"`
 	RequestCount              int32                      `json:"request_count"`
 	ToolCount                 int32                      `json:"tool_count"`
 	ToolErrorCount            int32                      `json:"tool_error_count"`
@@ -689,6 +690,10 @@ func validUsageUpdatedGranularity(value string) bool {
 
 func validUsageUpdatedLastUsageSource(value string) bool {
 	return value == "native_step" || value == "transcript_step" || value == "context_used"
+}
+
+func validUsageUpdatedCumulativeUsageSource(value string) bool {
+	return value == "usage" || value == "context_used"
 }
 
 func validUsageUpdatedCounts(counts usageUpdatedTokenCounts) bool {
@@ -839,6 +844,9 @@ func validUsageUpdatedEvent(event usageUpdatedEvent) bool {
 		return false
 	}
 	if event.LastUsageSource != nil && !validUsageUpdatedLastUsageSource(*event.LastUsageSource) {
+		return false
+	}
+	if event.CumulativeUsageSource != nil && !validUsageUpdatedCumulativeUsageSource(*event.CumulativeUsageSource) {
 		return false
 	}
 	if event.StartedAtUnixMs != nil && *event.StartedAtUnixMs < 0 {

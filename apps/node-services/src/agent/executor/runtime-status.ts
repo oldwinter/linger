@@ -27,6 +27,8 @@ export type RuntimeLastUsageSource =
   | "transcript_step"
   | "context_used";
 
+export type RuntimeCumulativeUsageSource = "usage" | "context_used";
+
 export interface RuntimeTurnMetricsStep {
   readonly sequence: number;
   readonly model?: string;
@@ -54,6 +56,7 @@ export interface RuntimeUsageUpdatedEvent {
   readonly lastUsage: RuntimeUsageTokenCounts;
   readonly lastUsageSource?: RuntimeLastUsageSource;
   readonly cumulativeUsage: RuntimeUsageTokenCounts;
+  readonly cumulativeUsageSource?: RuntimeCumulativeUsageSource;
   readonly requestCount: number;
   readonly toolCount: number;
   readonly toolErrorCount: number;
@@ -278,7 +281,8 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
       const hasReplyTelemetryFields = events.some(
         ({ event }) =>
           event.type === "usage.updated" &&
-          ("engine" in event ||
+          ("cumulative_usage_source" in event ||
+            "engine" in event ||
             "is_local" in event ||
             "prompt_ms" in event ||
             "decode_ms" in event ||
@@ -308,6 +312,7 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
         if (hasReplyTelemetryFields) {
           if (event.type === "usage.updated") {
             const {
+              cumulative_usage_source: _cumulativeUsageSource,
               engine: _engine,
               is_local: _isLocal,
               prompt_ms: _promptMs,
@@ -677,6 +682,13 @@ const toContractUsageUpdatedEvent = (
     throw new TypeError("Runtime usage last_usage_source is invalid");
   }
   if (
+    update.cumulativeUsageSource !== undefined &&
+    update.cumulativeUsageSource !== "usage" &&
+    update.cumulativeUsageSource !== "context_used"
+  ) {
+    throw new TypeError("Runtime usage cumulative_usage_source is invalid");
+  }
+  if (
     update.kvDegradedReason !== undefined &&
     (update.kvDegradedReason.trim().length === 0 ||
       [...update.kvDegradedReason].length > 64)
@@ -805,6 +817,9 @@ const toContractUsageUpdatedEvent = (
       ? {}
       : { last_usage_source: update.lastUsageSource }),
     cumulative_usage: toContractUsageTokenCounts(update.cumulativeUsage),
+    ...(update.cumulativeUsageSource === undefined
+      ? {}
+      : { cumulative_usage_source: update.cumulativeUsageSource }),
     request_count: assertNonNegativeInt(update.requestCount, "request_count"),
     tool_count: assertNonNegativeInt(update.toolCount, "tool_count"),
     tool_error_count: assertNonNegativeInt(
