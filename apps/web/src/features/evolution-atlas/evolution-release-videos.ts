@@ -1,3 +1,4 @@
+import { formatVersionMinorKey } from "./evolution-manifest";
 import rawManifest from "./evolution-release-videos.manifest.json";
 
 export type AtlasReleaseVideoStatus = "ready" | "upcoming";
@@ -41,14 +42,14 @@ export const ATLAS_RELEASE_VIDEO_BY_VERSION: Readonly<
 const MINOR_SERIES_MAP: Readonly<Record<string, AtlasReleaseVideoEntry>> =
   Object.fromEntries(
     ATLAS_RELEASE_VIDEOS.map((entry) => {
-      const minorMatch = /^(v\d+\.\d+)/iu.exec(entry.version);
-      return [minorMatch ? minorMatch[1]!.toLowerCase() : entry.version, entry];
+      const minorKey = formatVersionMinorKey(entry.version);
+      return [minorKey ?? entry.version, entry];
     }),
   );
 
 /**
  * Resolves a release video entry from an exact tag (`v0.9.0`), a patch tag
- * (`v0.3.3`, `v0.7.1`), or a minor prefix (`v0.3`).
+ * (`v0.3.3`, `v0.7.1`, `0.10.4`), or a minor series (`v0.3`, `0.10`).
  */
 export function resolveAtlasReleaseVideo(
   versionOrPrefix: string | undefined,
@@ -58,9 +59,9 @@ export function resolveAtlasReleaseVideo(
   if (!trimmed) return null;
   const direct = ATLAS_RELEASE_VIDEO_BY_VERSION[trimmed];
   if (direct) return direct;
-  const minorMatch = /^(v\d+\.\d+)/iu.exec(trimmed);
-  if (!minorMatch) return null;
-  return MINOR_SERIES_MAP[minorMatch[1]!.toLowerCase()] ?? null;
+  const minorKey = formatVersionMinorKey(trimmed);
+  if (!minorKey) return null;
+  return MINOR_SERIES_MAP[minorKey] ?? null;
 }
 
 export function normalizeAtlasVideoBaseUrl(raw: string | undefined): string {

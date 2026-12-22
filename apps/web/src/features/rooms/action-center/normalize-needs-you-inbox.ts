@@ -103,9 +103,18 @@ function normalizeTrackingItem(
   item: unknown,
 ): TeamHubNeedsYouTrackingItem | null {
   if (!isRecord(item) || typeof item.id !== "string") return null;
+  const rawRevision = item.revision;
+  const revision =
+    typeof rawRevision === "number" &&
+    Number.isSafeInteger(rawRevision) &&
+    rawRevision >= 1
+      ? rawRevision
+      : undefined;
+  const { revision: _discardedRevision, ...rest } = item;
   return {
-    ...(item as unknown as TeamHubNeedsYouTrackingItem),
+    ...(rest as unknown as TeamHubNeedsYouTrackingItem),
     content: safeString(item.content),
+    ...(revision !== undefined ? { revision } : {}),
     snoozed: Boolean(item.snoozed),
     source_ref: safeString(item.source_ref),
   };

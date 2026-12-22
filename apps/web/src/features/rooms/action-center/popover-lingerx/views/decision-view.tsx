@@ -36,6 +36,7 @@ export interface DecisionPopoverViewProps {
   readonly activeRoomId?: string;
   readonly currentActorId?: string;
   readonly decision: TeamHubNeedsYouDecisionItem;
+  readonly dictationRoomId?: string;
   readonly itemKey: string;
   readonly nowMs: number;
   readonly onDecisionSubmitted?: () => void;
@@ -50,6 +51,7 @@ export function DecisionPopoverView({
   activeRoomId,
   currentActorId,
   decision,
+  dictationRoomId,
   itemKey,
   nowMs,
   onDecisionSubmitted,
@@ -197,6 +199,7 @@ export function DecisionPopoverView({
       <ActivityPopoverComposer
         attachmentRoomId={decision.room_id}
         canSendToRoom={Boolean(decision.room_id)}
+        dictationRoomId={dictationRoomId ?? decision.room_id}
         helperHint={t(pm.composerReplyToChatHint, {
           target: decision.room_name || t(pm.assistantFallback),
         })}
@@ -204,6 +207,7 @@ export function DecisionPopoverView({
         onSubmit={handleFollowUpSubmit}
         placeholder={t(pm.composerPlaceholderDecision)}
         targetRoomId={decision.room_id}
+        tenantId={tenantId}
       />
     </div>
   );

@@ -169,6 +169,28 @@ export function ActivityPopoverHost({
     (candidate) => activityPopoverTargetKey(candidate) === targetKey,
   );
 
+  // Pick a guaranteed Human-accessible Room for popover voice dictation even on
+  // room-less Work Items, Note-only drafts, or Suggestions.
+  const fallbackDictationRoomId = useMemo(() => {
+    if (activeRoomId) {
+      const activeRoom = roomsById.get(activeRoomId);
+      if (
+        activeRoom &&
+        !activeRoom.archived_at &&
+        activeRoom.kind !== "thread"
+      ) {
+        return activeRoom.id;
+      }
+    }
+    for (const room of roomsById.values()) {
+      if (!room.archived_at && room.kind === "direct") return room.id;
+    }
+    for (const room of roomsById.values()) {
+      if (!room.archived_at && room.kind !== "thread") return room.id;
+    }
+    return activeRoomId;
+  }, [activeRoomId, roomsById]);
+
   const handleStep = (delta: -1 | 1) => {
     if (currentIndex < 0) return;
     const next = selectableTargets[currentIndex + delta];
@@ -265,6 +287,7 @@ export function ActivityPopoverHost({
           activeRoomId={activeRoomId}
           currentActorId={currentActorId}
           decisions={entry?.decisions ?? []}
+          dictationRoomId={fallbackDictationRoomId}
           fallbackItem={rawItem}
           itemKey={targetKey}
           key={targetKey}
@@ -322,6 +345,7 @@ export function ActivityPopoverHost({
             activeRoomId={activeRoomId}
             currentActorId={currentActorId}
             decision={decision}
+            dictationRoomId={fallbackDictationRoomId}
             itemKey={targetKey}
             key={targetKey}
             nowMs={nowMs}
@@ -381,6 +405,7 @@ export function ActivityPopoverHost({
         <RunningTaskPopoverView
           activeRoomId={activeRoomId}
           currentActorId={currentActorId}
+          dictationRoomId={fallbackDictationRoomId}
           itemKey={targetKey}
           key={targetKey}
           now={workingNow}
@@ -423,6 +448,7 @@ export function ActivityPopoverHost({
           <ActiveRoomPopoverView
             activeRoomId={activeRoomId}
             currentActorId={currentActorId}
+            dictationRoomId={fallbackDictationRoomId}
             isRunning={isRoomActuallyRunning}
             itemKey={targetKey}
             key={targetKey}
@@ -478,6 +504,7 @@ export function ActivityPopoverHost({
           <AttentionPopoverView
             activeRoomId={activeRoomId}
             currentActorId={currentActorId}
+            dictationRoomId={fallbackDictationRoomId}
             dismissing={
               actions.dismissingAllFailed ||
               Boolean(
@@ -552,6 +579,7 @@ export function ActivityPopoverHost({
         };
         content = (
           <RoutinePopoverView
+            dictationRoomId={fallbackDictationRoomId}
             itemKey={targetKey}
             key={targetKey}
             nowMs={nowMs}
@@ -582,6 +610,7 @@ export function ActivityPopoverHost({
       };
       content = (
         <SuggestionPopoverView
+          dictationRoomId={fallbackDictationRoomId}
           itemKey={targetKey}
           key={targetKey}
           onClose={() => closeIfCurrent(targetToken)}
@@ -671,6 +700,7 @@ export function ActivityPopoverHost({
           <TrackingPopoverView
             activeRoomId={activeRoomId}
             currentActorId={currentActorId}
+            dictationRoomId={fallbackDictationRoomId}
             item={item}
             itemKey={targetKey}
             key={targetKey}

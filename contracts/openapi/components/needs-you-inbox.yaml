@@ -55,6 +55,13 @@ components:
           type: string
           minLength: 1
           maxLength: 2048
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+          description: >-
+            Authoritative optimistic-concurrency revision for completing or
+            rescheduling the Tracking Item directly from the Needs You inbox.
         overdue:
           type: boolean
         created_at:

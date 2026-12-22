@@ -59,6 +59,14 @@ import {
 } from "./activity-popover-drafts";
 import { formatPopoverError } from "./activity-popover-types";
 import { activityPopoverMessages as pm } from "./activity-popover.messages";
+import {
+  PopoverDictationMicButton,
+  PopoverDictationStatusStrip,
+} from "./popover-dictation-bar";
+import {
+  appendDictationText,
+  usePopoverDictation,
+} from "./use-popover-dictation";
 
 export interface ActivityPopoverFinalRequestPayload {
   readonly attachmentIds?: readonly string[];
@@ -85,6 +93,7 @@ export interface ActivityPopoverComposerSubmitPayload {
 export interface ActivityPopoverComposerProps {
   readonly attachmentRoomId?: string;
   readonly canSendToRoom?: boolean;
+  readonly dictationRoomId?: string;
   readonly disabled?: boolean;
   readonly helperHint?: string;
   readonly itemKey: string;
@@ -99,6 +108,7 @@ export interface ActivityPopoverComposerProps {
   readonly showNoteOnlyToggle?: boolean;
   readonly submitLabel?: string;
   readonly targetRoomId?: string;
+  readonly tenantId?: string;
 }
 
 function computeLiveComposerState(params: {
@@ -248,6 +258,7 @@ function computeLiveComposerState(params: {
 export function ActivityPopoverComposer({
   attachmentRoomId,
   canSendToRoom = true,
+  dictationRoomId,
   disabled = false,
   helperHint,
   itemKey,
@@ -260,6 +271,7 @@ export function ActivityPopoverComposer({
   showNoteOnlyToggle = false,
   submitLabel,
   targetRoomId,
+  tenantId,
 }: ActivityPopoverComposerProps) {
   const { t } = useTranslation();
   const runtime = useOptionalTeamHubRuntime();
@@ -268,6 +280,22 @@ export function ActivityPopoverComposer({
   const { draft, submitting, update } = useActivityPopoverDraft(itemKey);
   const [submitErrorCause, setSubmitErrorCause] = useState<unknown>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const micButtonRef = useRef<HTMLButtonElement>(null);
+  // Monotonic human-edit generation: incremented on every manual text edit or
+  // clear so active dictation is cancelled and late voice callbacks never
+  // backfill cleared or manually rewritten text.
+  const userEditGenerationRef = useRef(0);
+  // Frozen target route snapshot captured synchronously when dictation starts
+  // so empty-draft dictation started in work room W can NEVER silently lock to
+  // origin room O if an SSE task completion switches the default room mid-run.
+  const dictationFrozenTargetRef = useRef<{
+    readonly canSendToRoom: boolean;
+    readonly editGeneration: number;
+    readonly itemKey: string;
+    readonly mode: "chat" | "note";
+    readonly resolvedDefaultRoomId: string | undefined;
+    readonly targetRoomId: string | undefined;
+  } | null>(null);
 
   const sender = useMemo(
     () => (runtime?.client ? roomMessageSender(runtime.client) : null),
@@ -403,6 +431,76 @@ export function ActivityPopoverComposer({
     resolvedDefaultRoomId,
     targetConflictActive,
   } = viewState;
+
+  const resolvedDictationRoomId =
+    dictationRoomId ?? targetRoomId ?? attachmentRoomId;
+  // Scope dictation lifecycle to item, note/chat mode, room eligibility, AND
+  // resolved target rooms so any W -> O target drift aborts immediately.
+  const dictationContextKey = `${itemKey}::${effectiveNoteOnly ? "note" : "chat"}::${canSendToRoom ? "1" : "0"}::${effectiveTargetRoomId ?? ""}::${resolvedDefaultRoomId ?? ""}`;
+  const dictationDisabled = disabled || submitting || targetConflictActive;
+
+  const returnFocusToComposer = useCallback(() => {
+    const textarea = textareaRef.current;
+    if (textarea?.isConnected && !textarea.disabled) {
+      textarea.focus({ preventScroll: true });
+      return;
+    }
+    const mic = micButtonRef.current;
+    if (mic?.isConnected && !mic.disabled) {
+      mic.focus({ preventScroll: true });
+    }
+  }, []);
+
+  const dictation = usePopoverDictation({
+    contextKey: dictationContextKey,
+    disabled: dictationDisabled,
+    getEditGeneration: () => userEditGenerationRef.current,
+    isSimpleMode,
+    onAppendText: (spoken) => {
+      const live = readLive();
+      const frozen = dictationFrozenTargetRef.current;
+      if (
+        live.submitting ||
+        disabled ||
+        live.state.targetConflictActive ||
+        !frozen ||
+        frozen.itemKey !== itemKey ||
+        frozen.editGeneration !== userEditGenerationRef.current ||
+        frozen.mode !== (live.state.effectiveNoteOnly ? "note" : "chat") ||
+        frozen.canSendToRoom !== canSendToRoom ||
+        frozen.targetRoomId !== live.state.effectiveTargetRoomId ||
+        frozen.resolvedDefaultRoomId !== live.state.resolvedDefaultRoomId
+      ) {
+        dictationFrozenTargetRef.current = null;
+        dictation.cancelIfActive();
+        return;
+      }
+      const nextText = appendDictationText(live.draft.text, spoken);
+      if (nextText === live.draft.text) return;
+      applyDictatedText(nextText, frozen);
+    },
+    onRunStart: () => {
+      const live = readLive();
+      dictationFrozenTargetRef.current = {
+        canSendToRoom,
+        editGeneration: userEditGenerationRef.current,
+        itemKey,
+        mode: live.state.effectiveNoteOnly ? "note" : "chat",
+        resolvedDefaultRoomId: live.state.resolvedDefaultRoomId,
+        targetRoomId: live.state.effectiveTargetRoomId,
+      };
+    },
+    roomId: resolvedDictationRoomId,
+    tenantId,
+  });
+
+  // Clear frozen dictation snapshot whenever contextKey changes or dictation
+  // becomes blocked so a drifted session can never reuse an old target lock.
+  useEffect(() => {
+    return () => {
+      dictationFrozenTargetRef.current = null;
+    };
+  }, [dictationContextKey, dictationDisabled]);
 
   // Backfill origin room metadata for any attachment staged before room
   // tracking (e.g. seeded tests) only while the target has not drifted.
@@ -542,9 +640,53 @@ export function ActivityPopoverComposer({
     attachments.retryAttachment(file);
   };
 
-  const handleTextChange = (nextText: string) => {
+  const applyDictatedText = (
+    nextText: string,
+    frozen: {
+      readonly mode: "chat" | "note";
+      readonly resolvedDefaultRoomId: string | undefined;
+    },
+  ) => {
     const live = readLive();
     if (live.submitting) return;
+    if (dictation.errorMessage) {
+      dictation.clearError();
+    }
+    const frozenNoteOnly = frozen.mode === "note";
+    const nextHasContent = nextText.trim().length > 0 || live.files.length > 0;
+    const nextLockedTarget = !nextHasContent
+      ? undefined
+      : (live.draft.lockedTarget ??
+        buildCurrentTargetLock(frozenNoteOnly, frozen.resolvedDefaultRoomId));
+    const nextOriginLockedRoomId = !nextHasContent
+      ? undefined
+      : lockDraftTarget
+        ? (live.draft.originLockedRoomId ??
+          (!frozenNoteOnly ? frozen.resolvedDefaultRoomId : undefined))
+        : undefined;
+    setActivityPopoverDraft(itemKey, {
+      ...(!nextHasContent ? { idempotencyBinding: undefined } : {}),
+      lockedTarget: nextLockedTarget,
+      originLockedRoomId: nextOriginLockedRoomId,
+      ...(frozenNoteOnly && !live.draft.noteOnly && nextHasContent
+        ? { noteOnly: true }
+        : {}),
+      text: nextText,
+    });
+  };
+
+  const handleManualTextChange = (nextText: string) => {
+    const live = readLive();
+    if (live.submitting) return;
+    userEditGenerationRef.current += 1;
+    dictationFrozenTargetRef.current = null;
+    dictation.cancelIfActive();
+    if (dictation.errorMessage) {
+      dictation.clearError();
+    }
+    if (dictation.noticeMessage) {
+      dictation.clearNotice();
+    }
     const nextHasContent = nextText.trim().length > 0 || live.files.length > 0;
     const nextLockedTarget = !nextHasContent
       ? undefined
@@ -581,6 +723,9 @@ export function ActivityPopoverComposer({
   const handleToggleNoteOnly = () => {
     const live = readLive();
     if (live.submitting || disabled || !canSendToRoom) return;
+    userEditGenerationRef.current += 1;
+    dictationFrozenTargetRef.current = null;
+    dictation.cancelIfActive();
     const nextNoteOnly = !live.state.effectiveNoteOnly;
     const liveHasContent =
       live.draft.text.trim().length > 0 || live.files.length > 0;
@@ -610,6 +755,9 @@ export function ActivityPopoverComposer({
     const live = readLive();
     const target = live.state.resolvedDefaultRoomId;
     if (live.submitting || !target) return;
+    userEditGenerationRef.current += 1;
+    dictationFrozenTargetRef.current = null;
+    dictation.cancelIfActive();
     // Always cancel & purge attachments staged for another room before switching
     // the draft target so stale upload IDs can never cross rooms.
     if (live.files.length > 0) {
@@ -638,6 +786,9 @@ export function ActivityPopoverComposer({
   const handleConfirmSaveAsNote = () => {
     const live = readLive();
     if (live.submitting) return;
+    userEditGenerationRef.current += 1;
+    dictationFrozenTargetRef.current = null;
+    dictation.cancelIfActive();
     // Preserve `originLockedRoomId` even when switching to Note only so
     // toggling back off later still enforces explicit retarget confirmation.
     setActivityPopoverDraft(itemKey, {
@@ -710,6 +861,7 @@ export function ActivityPopoverComposer({
 
   async function handleFormSubmit(event?: FormEvent<HTMLFormElement>) {
     event?.preventDefault();
+    if (dictation.active) return;
     const live = readLive();
     if (!live.state.canSubmit) return;
     if (!beginActivityPopoverSubmit(itemKey)) return;
@@ -1035,7 +1187,7 @@ export function ActivityPopoverComposer({
 
       {shownError ? (
         <p
-          className="mb-2 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-1.5 text-xs text-(--app-status-danger-text)"
+          className="mb-2 min-w-0 break-words rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-1.5 text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
           data-testid="activity-popover-composer-error"
           role="alert"
         >
@@ -1043,7 +1195,12 @@ export function ActivityPopoverComposer({
         </p>
       ) : null}
 
-      <div className="flex items-end gap-2 rounded-xl border border-border bg-background px-2.5 py-2 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring">
+      <PopoverDictationStatusStrip
+        dictation={dictation}
+        onReturnFocus={returnFocusToComposer}
+      />
+
+      <div className="flex items-end gap-1.5 rounded-xl border border-border bg-background px-2.5 py-2 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring sm:gap-2">
         {attachmentEnabled ||
         (submitting &&
           !effectiveNoteOnly &&
@@ -1096,7 +1253,7 @@ export function ActivityPopoverComposer({
           className="max-h-36 min-h-[28px] min-w-0 flex-1 resize-none bg-transparent py-1 text-[13px] leading-5 text-foreground placeholder:text-app-placeholder focus:outline-none"
           data-testid="activity-popover-input"
           disabled={disabled || submitting}
-          onChange={(event) => handleTextChange(event.target.value)}
+          onChange={(event) => handleManualTextChange(event.target.value)}
           onKeyDown={(event) => {
             if (isImeComposition(event)) return;
             if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
@@ -1111,6 +1268,13 @@ export function ActivityPopoverComposer({
           value={draft.text}
         />
 
+        <PopoverDictationMicButton
+          buttonRef={micButtonRef}
+          dictation={dictation}
+          disabled={dictationDisabled}
+          onReturnFocus={returnFocusToComposer}
+        />
+
         <button
           aria-label={
             submitLabel ?? t(pm.composerSendHint, { shortcut: sendShortcut })
@@ -1118,7 +1282,7 @@ export function ActivityPopoverComposer({
           className="inline-flex size-7.5 shrink-0 items-center justify-center rounded-lg bg-foreground text-background transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-35"
           data-testid="activity-popover-send"
           data-voice-risk="never"
-          disabled={!canSubmit}
+          disabled={!canSubmit || dictation.active}
           title={
             submitLabel ?? t(pm.composerSendHint, { shortcut: sendShortcut })
           }

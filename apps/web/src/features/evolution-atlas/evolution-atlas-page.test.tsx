@@ -17,6 +17,7 @@ import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { EvolutionAtlasPage } from "./evolution-atlas-page";
+import { EvolutionGenesisStrip } from "./evolution-genesis-strip";
 import { GENESIS_TELEMETRY } from "./evolution-manifest";
 import {
   EVOLUTION_ATLAS_EXPLORED_KEY,
@@ -32,6 +33,19 @@ function RouteProbe() {
       {location.pathname}
       {location.search}
     </div>
+  );
+}
+
+function getActiveSpineTickLabels(): string[] {
+  return Array.from(
+    document.querySelectorAll(
+      '[data-testid^="evolution-spine-tick-"][data-active="true"]',
+    ),
+  ).map((element) =>
+    (element.getAttribute("data-testid") ?? "").replace(
+      "evolution-spine-tick-",
+      "",
+    ),
   );
 }
 
@@ -684,5 +698,155 @@ describe("EvolutionAtlasPage", () => {
     expect(
       window.localStorage.getItem(EVOLUTION_ATLAS_INSPECTOR_PINNED_KEY),
     ).toBe("collapsed");
+  });
+
+  it("uniquely highlights the active minor spine tick for v0.10.x, v0.11.x, v0.12.x, v0.1.x, and v0.9.0 searches and tick clicks without falsely lighting v0.1.0 (#2009)", async () => {
+    await setLanguage("zh-CN");
+    renderAtlas();
+
+    // Open inspector so filtered results auto-select the single matching milestone
+    fireEvent.click(screen.getByTestId("evolution-inspector-toggle"));
+    const search = screen.getByTestId("evolution-atlas-search");
+    const nowLabel = zhCN.evolutionAtlas.genesisNowLabel;
+
+    // 1) Control: search "1385" (v0.9.0) -> only v0.9.0 active, v0.1.0 inactive
+    fireEvent.change(search, { target: { value: "1385" } });
+    expect(
+      screen.getByTestId("atlas-node-horizon-pluggable-im-channels"),
+    ).toBeInTheDocument();
+    expect(getActiveSpineTickLabels()).toEqual(["v0.9.0"]);
+    expect(
+      screen.getByTestId("evolution-spine-tick-v0.1.0"),
+    ).not.toHaveAttribute("data-active");
+    expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
+      `v0.12.0 · ${nowLabel}`,
+    );
+
+    // 2) Repro 1: search "1392" (v0.10.0) -> ONLY v0.10.0 active, never v0.1.0
+    fireEvent.change(search, { target: { value: "1392" } });
+    expect(
+      screen.getByTestId("atlas-node-horizon-crew-async-diagnosis"),
+    ).toBeInTheDocument();
+    expect(getActiveSpineTickLabels()).toEqual(["v0.10.0"]);
+    expect(
+      screen.getByTestId("evolution-spine-tick-v0.1.0"),
+    ).not.toHaveAttribute("data-active");
+
+    // Clicking v0.1.0 spine tick while filtered to v0.10.0 clears search and navigates to v0.1.0 (not stuck on v0.10.0)
+    fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.1.0"));
+    expect(search).toHaveValue("");
+    expect(screen.getByTestId("atlas-node-lingerx-rebrand")).toHaveAttribute(
+      "data-selected",
+      "true",
+    );
+    expect(getActiveSpineTickLabels()).toEqual(["v0.1.0"]);
+    expect(
+      screen.getByTestId("evolution-spine-tick-v0.10.0"),
+    ).not.toHaveAttribute("data-active");
+    expect(
+      screen.getByTestId("evolution-spine-tick-v0.11.0"),
+    ).not.toHaveAttribute("data-active");
+    expect(
+      screen.getByTestId("evolution-spine-tick-v0.12.0"),
+    ).not.toHaveAttribute("data-active");
+
+    // Clicking v0.11.0 spine tick while filtered to same-epoch v0.10.0 clears search and jumps to v0.11.0
+    fireEvent.change(search, { target: { value: "1392" } });
+    fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.11.0"));
+    expect(search).toHaveValue("");
+    expect(
+      screen.getByTestId("atlas-node-ios-swift-android-local-v011"),
+    ).toHaveAttribute("data-selected", "true");
+    expect(getActiveSpineTickLabels()).toEqual(["v0.11.0"]);
+
+    // 3) Repro 2: search group-threads zh-CN query (v0.11.0) -> ONLY v0.11.0 active, never v0.1.0, orange NOW preserved
+    const groupThreadsQuery =
+      zhCN.evolutionAtlas.node_group_threads_steer_calm_ux_title.slice(0, 6);
+    fireEvent.change(search, { target: { value: groupThreadsQuery } });
+    expect(
+      screen.getByTestId("atlas-node-group-threads-steer-calm-ux"),
+    ).toBeInTheDocument();
+    expect(getActiveSpineTickLabels()).toEqual(["v0.11.0"]);
+    expect(
+      screen.getByTestId("evolution-spine-tick-v0.1.0"),
+    ).not.toHaveAttribute("data-active");
+    expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
+      `v0.12.0 · ${nowLabel}`,
+    );
+
+    // 4) Clicking each spine tick sequentially keeps unique selection across v0.1.0, v0.9.0, v0.10.0, v0.11.0, v0.12.0
+    for (const tickLabel of [
+      "v0.1.0",
+      "v0.9.0",
+      "v0.10.0",
+      "v0.11.0",
+      "v0.12.0",
+    ]) {
+      fireEvent.click(screen.getByTestId(`evolution-spine-tick-${tickLabel}`));
+      expect(getActiveSpineTickLabels()).toEqual([tickLabel]);
+    }
+    expect(
+      screen.getByTestId("evolution-spine-tick-v0.1.0"),
+    ).not.toHaveAttribute("data-active");
+    expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
+      `v0.12.0 · ${nowLabel}`,
+    );
+  });
+
+  it("keeps the orange NOW marker independent and avoids highlighting v0.1.0 when running on v0.11.0 or rendering patch/future versions (#2009)", async () => {
+    await setLanguage("zh-CN");
+    const win = window as unknown as {
+      lingerDesktop?: { version?: string };
+    };
+    const previousDesktop = win.lingerDesktop;
+    win.lingerDesktop = { version: "0.11.0" };
+    try {
+      const first = renderAtlas();
+      fireEvent.click(screen.getByTestId("evolution-inspector-toggle"));
+      const groupThreadsQuery =
+        zhCN.evolutionAtlas.node_group_threads_steer_calm_ux_title.slice(0, 6);
+      fireEvent.change(screen.getByTestId("evolution-atlas-search"), {
+        target: { value: groupThreadsQuery },
+      });
+      expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
+        `v0.11.0 · ${zhCN.evolutionAtlas.genesisNowLabel}`,
+      );
+      expect(getActiveSpineTickLabels()).toEqual(["v0.11.0"]);
+      expect(
+        screen.getByTestId("evolution-spine-tick-v0.1.0"),
+      ).not.toHaveAttribute("data-active");
+      first.unmount();
+    } finally {
+      win.lingerDesktop = previousDesktop;
+    }
+
+    // Direct Genesis strip checks for patch versions and future multi-digit/major versions
+    const cases: ReadonlyArray<readonly [string, readonly string[]]> = [
+      ["v0.1.0", ["v0.1.0"]],
+      ["v0.1.1", ["v0.1.0"]],
+      ["v0.1.9", ["v0.1.0"]],
+      ["v0.10.4", ["v0.10.0"]],
+      ["v0.11.2", ["v0.11.0"]],
+      ["v0.12.0", ["v0.12.0"]],
+      ["v0.100.0", []],
+      ["v1.10.0", []],
+    ];
+    for (const [activeNodeVersion, expectedActive] of cases) {
+      const rendered = render(
+        <EvolutionGenesisStrip
+          activeNodeVersion={activeNodeVersion}
+          awakenedCount={10}
+          currentVersionTag="v0.12.0"
+          onJumpEpoch={vi.fn()}
+          showHorizon={false}
+          totalLandedCount={67}
+        />,
+      );
+      expect(
+        getActiveSpineTickLabels(),
+        `activeNodeVersion=${activeNodeVersion}`,
+      ).toEqual(expectedActive);
+      rendered.unmount();
+    }
   });
 });
