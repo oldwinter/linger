@@ -351,6 +351,78 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 		}
 	}
 
+	// finishAfterWriteFailure handles stdin write failures (such as EPIPE when
+	// a subprocess writes startup pollution to stdout and exits before
+	// initialize or session/new is sent). Drain buffered stdout before reaping
+	// so stdout pollution is still surfaced with its redacted sample instead of
+	// being masked by a generic write error.
+	finishAfterWriteFailure := func(fallbackReason, fallbackDiag string) ProbeResult {
+		_ = stdinPipe.Close()
+		inspectWriteFailLine := func(item lineRead, open bool) (ProbeResult, bool) {
+			if !open {
+				killAndReap()
+				return failResult(fallbackReason, fallbackDiag, ""), true
+			}
+			if item.err != nil {
+				killAndReap()
+				if errors.Is(item.err, errProbeLineTooLong) {
+					return failResult(
+						RollbackReasonProcessExitFailed,
+						"Extension startup self-check failed while reading the assistant output channel; the extension was automatically turned off.",
+						"",
+					), true
+				}
+				return failResult(fallbackReason, fallbackDiag, ""), true
+			}
+			trimmed := strings.TrimSpace(item.line)
+			if trimmed == "" {
+				killAndReap()
+				return failResult(
+					RollbackReasonStdoutPolluted,
+					"The extension wrote unexpected blank output into the assistant communication channel and was automatically turned off.",
+					"<blank line>",
+				), true
+			}
+			var frame struct {
+				JSONRPC string `json:"jsonrpc"`
+			}
+			if json.Unmarshal([]byte(trimmed), &frame) != nil || frame.JSONRPC != "2.0" {
+				killAndReap()
+				return failResult(
+					RollbackReasonStdoutPolluted,
+					"The extension wrote unexpected text into the assistant output channel during startup and was automatically turned off so normal conversations stay reliable.",
+					sanitizeProbeSample(trimmed),
+				), true
+			}
+			return ProbeResult{}, false
+		}
+
+		drainTimer := time.NewTimer(probeCleanupWaitTimeout)
+		defer drainTimer.Stop()
+		for {
+			select {
+			case item, open := <-lineCh:
+				if res, done := inspectWriteFailLine(item, open); done {
+					return res
+				}
+				continue
+			default:
+			}
+			select {
+			case item, open := <-lineCh:
+				if res, done := inspectWriteFailLine(item, open); done {
+					return res
+				}
+			case <-drainTimer.C:
+				killAndReap()
+				return failResult(fallbackReason, fallbackDiag, "")
+			case <-probeCtx.Done():
+				killAndReap()
+				return failResult(fallbackReason, fallbackDiag, "")
+			}
+		}
+	}
+
 	if err := writeFrame(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
@@ -361,8 +433,7 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 			"clientInfo":         map[string]any{"name": "linger-dsh-extension-probe", "version": "1.0.0"},
 		},
 	}); err != nil {
-		killAndReap()
-		return failResult(RollbackReasonHandshakeFailed, "Failed to send startup handshake during extension verification.", "")
+		return finishAfterWriteFailure(RollbackReasonHandshakeFailed, "Failed to send startup handshake during extension verification.")
 	}
 
 	var initOK, sessionOK bool
@@ -468,8 +539,7 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 						"mcpServers": []any{},
 					},
 				}); err != nil {
-					killAndReap()
-					return failResult(RollbackReasonSessionFailed, "Failed to start a verification session after extension change.", "")
+					return finishAfterWriteFailure(RollbackReasonSessionFailed, "Failed to start a verification session after extension change.")
 				}
 			} else if idStr == "2" {
 				if frame.Error != nil {
