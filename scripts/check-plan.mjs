@@ -264,6 +264,21 @@ export const TARGETS = [
       "apps/teamhub/go.sum",
     ],
   },
+  {
+    // CI-only job with no Make target: ensures edits to the P0 Agent Runtime
+    // gate script, live smoke runner, or P0 E2E test harness always run the
+    // macOS + Linux P0 Agent Runtime Gate even without app source changes.
+    target: "p0-agent-runtime",
+    lane: "fast",
+    ci: "p0-agent-runtime",
+    local: false,
+    paths: [
+      "scripts/ci/p0-agent-runtime-gate.sh",
+      "scripts/ci/test-upgrade-resume-live.mjs",
+      "scripts/ci/test-upgrade-resume-live.test.ts",
+      "apps/node-services/tests/agent/runner-gateway/",
+    ],
+  },
 ];
 
 export const CI_KEYS = TARGETS.filter((entry) => entry.ci).map(

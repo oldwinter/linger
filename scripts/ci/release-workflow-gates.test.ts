@@ -28,6 +28,7 @@ import {
   expectedMainDeliverablesForVersion,
   verifyReleaseAssembly,
 } from "./verify-release-assembly.mjs";
+import { planChecks, readWorkspace } from "../check-plan.mjs";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const workflowsDir = path.join(repoRoot, ".github/workflows");
@@ -59,6 +60,8 @@ interface WorkflowJob {
   "runs-on"?: unknown;
   needs?: string | string[];
   outputs?: Record<string, string>;
+  env?: Record<string, unknown>;
+  services?: Record<string, Record<string, unknown>>;
   strategy?: {
     matrix?: Record<string, unknown>;
   };
@@ -1159,6 +1162,7 @@ describe("Release workflow & packaging static gates", () => {
       ".github/workflows/release.yml",
       ".github/workflows/release-channels.yml",
       ".github/workflows/computer-go-race-stress.yml",
+      ".github/workflows/p0-agent-runtime-gate.yml",
     ]) {
       const workflow = readWorkflow(relPath);
       for (const [jobId, job] of Object.entries(workflow.jobs ?? {})) {
@@ -1258,28 +1262,72 @@ describe("Release workflow & packaging static gates", () => {
       .map((s) => s.run ?? "")
       .join("\n");
     expect(macRuns).toContain("go mod download");
+    expect(macRuns).toContain("LINGER_P0_PG_BIN=");
     expect(macRuns).toContain("LINGER_P0_DAEMON_BINARY=");
+    expect(macRuns).toContain("LINGER_P0_TEAMHUB_BINARY=");
+    expect(macRuns).toContain("LINGER_P0_TEAMHUB_MIGRATE_BINARY=");
+    expect(macRuns).toContain("LINGER_P0_TEAMHUB_ACCOUNT_BINARY=");
     expect(macRuns).toContain("LINGER_P0_TEAMHUB_CLI_DIR=");
     expect(macRuns).toContain("pnpm test:p0:agent-runtime");
     expect(macRuns.indexOf("LINGER_P0_DAEMON_BINARY=")).toBeLessThan(
       macRuns.indexOf("pnpm test:p0:agent-runtime"),
     );
+    expect(macRuns.indexOf("LINGER_P0_TEAMHUB_BINARY=")).toBeLessThan(
+      macRuns.indexOf("pnpm test:p0:agent-runtime"),
+    );
+    expect(linuxJob?.services?.postgres?.image).toContain(
+      "pgvector/pgvector:0.8.6-pg17-bookworm",
+    );
+    expect(String(linuxJob?.env?.LINGER_P0_POSTGRES_ADMIN_URL ?? "")).toContain(
+      "postgres://teamhub:teamhub@127.0.0.1:5432/postgres",
+    );
     expect(linuxRuns).toContain("go mod download");
     expect(linuxRuns).toContain("LINGER_P0_DAEMON_BINARY=");
+    expect(linuxRuns).toContain("LINGER_P0_TEAMHUB_BINARY=");
+    expect(linuxRuns).toContain("LINGER_P0_TEAMHUB_MIGRATE_BINARY=");
+    expect(linuxRuns).toContain("LINGER_P0_TEAMHUB_ACCOUNT_BINARY=");
     expect(linuxRuns).toContain("LINGER_P0_TEAMHUB_CLI_DIR=");
     expect(linuxRuns).toContain("pnpm test:p0:agent-runtime");
     expect(linuxRuns.indexOf("LINGER_P0_DAEMON_BINARY=")).toBeLessThan(
       linuxRuns.indexOf("pnpm test:p0:agent-runtime"),
     );
+    expect(linuxRuns.indexOf("LINGER_P0_TEAMHUB_BINARY=")).toBeLessThan(
+      linuxRuns.indexOf("pnpm test:p0:agent-runtime"),
+    );
 
     const ciYml = readWorkflow(".github/workflows/ci.yml");
+    expect(ciYml.jobs?.changes?.outputs?.["p0-agent-runtime"]).toBe(
+      "${{ steps.filter.outputs['p0-agent-runtime'] }}",
+    );
     expect(ciYml.jobs?.p0_agent_runtime_gate?.uses).toBe(
       "./.github/workflows/p0-agent-runtime-gate.yml",
+    );
+    expect(String(ciYml.jobs?.p0_agent_runtime_gate?.if ?? "")).toContain(
+      "needs.changes.outputs['p0-agent-runtime'] == 'true'",
     );
     expect(ciYml.jobs?.p0_agent_runtime?.needs).toEqual([
       "changes",
       "p0_agent_runtime_gate",
     ]);
+    const p0CheckStep = ciYml.jobs?.p0_agent_runtime?.steps?.[0];
+    expect(p0CheckStep?.env?.P0_AGENT_RUNTIME_CHANGED).toBe(
+      "${{ needs.changes.outputs['p0-agent-runtime'] }}",
+    );
+    expect(p0CheckStep?.run ?? "").toContain(
+      '"$P0_AGENT_RUNTIME_CHANGED" = true',
+    );
+
+    // Regression: editing only scripts/ci/p0-agent-runtime-gate.sh MUST select p0-agent-runtime.
+    const workspace = readWorkspace(repoRoot);
+    const gateScriptOnlyPlan = planChecks(
+      ["scripts/ci/p0-agent-runtime-gate.sh"],
+      workspace,
+    );
+    expect(
+      gateScriptOnlyPlan.selected.some(
+        (entry) => entry.ci === "p0-agent-runtime",
+      ),
+    ).toBe(true);
 
     for (const relWorkflow of [
       ".github/workflows/release.yml",

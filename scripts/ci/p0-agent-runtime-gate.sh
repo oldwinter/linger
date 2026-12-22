@@ -6,7 +6,8 @@ set -euo pipefail
 # Runs deterministic, zero-API-key checks that block PR merges and releases
 # whenever any built-in Agent runtime (Antigravity, Claude, Codex, Pi) loses
 # required OS sandbox permissions, breaks credential isolation, regresses
-# end-to-end Room reply delivery, or fails cross-version upgrade session resume.
+# end-to-end Room reply delivery, or fails real TeamHub + PostgreSQL
+# cross-version upgrade session resume.
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
@@ -86,20 +87,63 @@ prebuild_p0_e2e_binaries() {
   if [ -n "${LINGER_P0_DAEMON_BINARY:-}" ] &&
     [ -x "${LINGER_P0_DAEMON_BINARY}" ] &&
     [ -n "${LINGER_P0_TEAMHUB_CLI_DIR:-}" ] &&
-    [ -r "${LINGER_P0_TEAMHUB_CLI_DIR}/teamhub.js" ]; then
-    echo "==> [P0-0] Reusing prebuilt P0 E2E binaries (daemon=$LINGER_P0_DAEMON_BINARY, cli=$LINGER_P0_TEAMHUB_CLI_DIR)"
+    [ -r "${LINGER_P0_TEAMHUB_CLI_DIR}/teamhub.js" ] &&
+    [ -n "${LINGER_P0_TEAMHUB_BINARY:-}" ] &&
+    [ -x "${LINGER_P0_TEAMHUB_BINARY}" ] &&
+    [ -n "${LINGER_P0_TEAMHUB_MIGRATE_BINARY:-}" ] &&
+    [ -x "${LINGER_P0_TEAMHUB_MIGRATE_BINARY}" ] &&
+    [ -n "${LINGER_P0_TEAMHUB_ACCOUNT_BINARY:-}" ] &&
+    [ -x "${LINGER_P0_TEAMHUB_ACCOUNT_BINARY}" ]; then
+    echo "==> [P0-0] Reusing prebuilt P0 full-stack binaries (daemon=$LINGER_P0_DAEMON_BINARY, teamhub=$LINGER_P0_TEAMHUB_BINARY, cli=$LINGER_P0_TEAMHUB_CLI_DIR)"
     return 0
   fi
 
   local bin_dir="$GATE_TMPDIR/p0-e2e-bins"
   mkdir -p "$bin_dir"
-  echo "==> [P0-0] Prebuilding linger-computer-daemon (fixture tag) and teamhub-cli"
+  echo "==> [P0-0] Prebuilding linger-computer-daemon, teamhub, migrate, account, and teamhub-cli in parallel"
+
   (
     cd "$REPO_ROOT/apps/computer/local-daemon"
     CGO_ENABLED=0 go build -trimpath -tags=linger_daemon_fixture -o "$bin_dir/linger-computer-daemon" ./cmd/linger-computer-daemon
-  )
-  node "$REPO_ROOT/apps/teamhub-cli/scripts/build-cli.mjs" --outdir "$bin_dir/cli"
+  ) &
+  local pid_daemon=$!
+
+  (
+    cd "$REPO_ROOT/apps/teamhub"
+    CGO_ENABLED=0 go build -trimpath -o "$bin_dir/teamhub" ./cmd/teamhub
+  ) &
+  local pid_teamhub=$!
+
+  (
+    cd "$REPO_ROOT/apps/teamhub"
+    CGO_ENABLED=0 go build -trimpath -o "$bin_dir/teamhub-migrate" ./cmd/migrate
+  ) &
+  local pid_migrate=$!
+
+  (
+    cd "$REPO_ROOT/apps/teamhub"
+    CGO_ENABLED=0 go build -trimpath -o "$bin_dir/teamhub-account" ./cmd/account
+  ) &
+  local pid_account=$!
+
+  node "$REPO_ROOT/apps/teamhub-cli/scripts/build-cli.mjs" --outdir "$bin_dir/cli" &
+  local pid_cli=$!
+
+  local build_failed=0
+  wait "$pid_daemon" || build_failed=1
+  wait "$pid_teamhub" || build_failed=1
+  wait "$pid_migrate" || build_failed=1
+  wait "$pid_account" || build_failed=1
+  wait "$pid_cli" || build_failed=1
+  if [ "$build_failed" -ne 0 ]; then
+    echo "p0-agent-runtime-gate: failed to prebuild P0 full-stack binaries" >&2
+    exit 1
+  fi
+
   export LINGER_P0_DAEMON_BINARY="$bin_dir/linger-computer-daemon"
+  export LINGER_P0_TEAMHUB_BINARY="$bin_dir/teamhub"
+  export LINGER_P0_TEAMHUB_MIGRATE_BINARY="$bin_dir/teamhub-migrate"
+  export LINGER_P0_TEAMHUB_ACCOUNT_BINARY="$bin_dir/teamhub-account"
   export LINGER_P0_TEAMHUB_CLI_DIR="$bin_dir/cli"
 }
 
@@ -126,7 +170,7 @@ if [ "$UPGRADE_RESUME_ONLY" != "true" ]; then
     --retry 0
 fi
 
-echo "==> [P0-3] Cross-Version Upgrade & Antigravity/Codex Session Resume Real-Process E2E"
+echo "==> [P0-3] Cross-Version Upgrade & Antigravity/Codex Session Resume Real-Process E2E (Real TeamHub + PostgreSQL)"
 LINGER_GO_LOCAL_DAEMON_TEST=1 \
   pnpm --filter @linger/node-services exec vitest run \
   --project agent \
