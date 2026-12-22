@@ -1445,6 +1445,152 @@ async function respond(request: Request): Promise<Response> {
       action_summary: "Restore runtime configs after Magpie takeover",
     });
   }
+  if (endpoint === "/api/agent/v1/models/accel") {
+    return Response.json({
+      computer_id: "lc_one",
+      online: true,
+      enabled: true,
+      detected_backend: "metal",
+      effective_backend: "metal",
+      device_label: "Apple Silicon",
+      available_providers: ["metal", "coreml", "cpu"],
+      voice_use_gpu_synced: true,
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/multimodal") {
+    return Response.json({
+      computer_id: "lc_one",
+      online: true,
+      available: true,
+      onnx_resident_bytes: 134217728,
+      audio_resident_bytes: 67108864,
+      engines: [
+        {
+          id: "sherpa-onnx",
+          name: "Sherpa-ONNX",
+          kind: "engine",
+          modality: "audio",
+          state: "installed",
+          installed: true,
+          supported: true,
+        },
+      ],
+      models: [
+        {
+          id: "lx-kokoro-v1.1-multi",
+          name: "Kokoro 82M",
+          kind: "model",
+          engine: "sherpa-onnx",
+          modality: "audio",
+          state: "installed",
+          installed: true,
+          supported: true,
+          disk_bytes: 180000000,
+        },
+      ],
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/multimodal/install") {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_mm_1",
+      room_id: "room_one",
+      message_id: "msg_mm_1",
+      expires_at: "2026-12-08T15:00:00Z",
+      action_code: "models.multimodal.install",
+      action_summary: "Install local multimodal model lx-kokoro-v1.1-multi",
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/multimodal/remove") {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_mm_2",
+      room_id: "room_one",
+      message_id: "msg_mm_2",
+      expires_at: "2026-12-08T15:00:00Z",
+      action_code: "models.multimodal.remove",
+      action_summary: "Remove local multimodal model lx-kokoro-v1.1-multi",
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/custom") {
+    return Response.json({
+      computer_id: "lc_one",
+      online: true,
+      models: [
+        {
+          id: "custom-baai-bge-m3-onnx",
+          name: "bge-m3-onnx",
+          origin: "remote",
+          category: "embedding",
+          format: "onnx",
+          engine: "onnx-runtime",
+          repo_id: "BAAI/bge-m3-onnx",
+          state: "installed",
+          installed: true,
+          disk_bytes: 524288000,
+          deletes_files_on_remove: true,
+        },
+      ],
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/custom/probe") {
+    return Response.json({
+      computer_id: "lc_one",
+      repo_id: "BAAI/bge-m3-onnx",
+      source: "huggingface",
+      suggested_id: "custom-baai-bge-m3-onnx",
+      suggested_name: "bge-m3-onnx",
+      detected_format: "onnx",
+      suggested_category: "embedding",
+      suggested_engine: "onnx-runtime",
+      estimated_disk_bytes: 524288000,
+      estimated_peak_bytes: 681574400,
+      file_count: 4,
+      has_weights: true,
+      fit: "comfortable",
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/custom/install") {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_cm_1",
+      room_id: "room_one",
+      message_id: "msg_cm_1",
+      expires_at: "2026-12-08T15:00:00Z",
+      action_code: "models.custom.install",
+      action_summary: "Install custom model BAAI/bge-m3-onnx",
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/custom/import") {
+    return Response.json({
+      computer_id: "lc_one",
+      accepted: true,
+      model: {
+        id: "custom-my-onnx",
+        name: "my-onnx",
+        origin: "local_import",
+        category: "embedding",
+        format: "onnx",
+        engine: "onnx-runtime",
+        local_path: "/Users/demo/models/my-onnx",
+        state: "installed",
+        installed: true,
+        disk_bytes: 1024000,
+        deletes_files_on_remove: false,
+      },
+    });
+  }
+  if (endpoint === "/api/agent/v1/models/custom/remove") {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_cm_2",
+      room_id: "room_one",
+      message_id: "msg_cm_2",
+      expires_at: "2026-12-08T15:00:00Z",
+      action_code: "models.custom.remove",
+      action_summary: "Remove custom model custom-baai-bge-m3-onnx",
+    });
+  }
   if (endpoint === "/api/agent/v1/system/status") {
     return Response.json({
       computer_id: "lc_one",

@@ -96,16 +96,20 @@ func (a *App) registerW1ACliActionHandlers() {
 		return
 	}
 	registrations := map[string]CliActionHandler{
-		cliActionCodePrivacyPolicyDowngrade: a.privacyPolicyDowngradeExecutor(),
-		cliActionCodePrivacyGlossaryMutate:  a.privacyGlossaryMutateExecutor(),
-		cliActionCodePrivacyVaultClear:      a.privacyVaultClearExecutor(),
-		cliActionCodeModelsDownload:         a.modelsConfirmActionExecutor("download"),
-		cliActionCodeModelsRemove:           a.modelsConfirmActionExecutor("remove"),
-		cliActionCodeModelsLoadForce:        a.modelsConfirmActionExecutor("load"),
-		cliActionCodeModelsKitApply:         a.modelsKitApplyExecutor(),
-		cliActionCodeModelsSourceSwitch:     a.modelsSourceSwitchExecutor(),
-		cliActionCodeModelsMagpieTakeover:   a.modelsMagpieTakeoverExecutor(),
-		cliActionCodeModelsMagpieRestore:    a.modelsMagpieRestoreExecutor(),
+		cliActionCodePrivacyPolicyDowngrade:  a.privacyPolicyDowngradeExecutor(),
+		cliActionCodePrivacyGlossaryMutate:   a.privacyGlossaryMutateExecutor(),
+		cliActionCodePrivacyVaultClear:       a.privacyVaultClearExecutor(),
+		cliActionCodeModelsDownload:          a.modelsConfirmActionExecutor("download"),
+		cliActionCodeModelsRemove:            a.modelsConfirmActionExecutor("remove"),
+		cliActionCodeModelsLoadForce:         a.modelsConfirmActionExecutor("load"),
+		cliActionCodeModelsKitApply:          a.modelsKitApplyExecutor(),
+		cliActionCodeModelsSourceSwitch:      a.modelsSourceSwitchExecutor(),
+		cliActionCodeModelsMagpieTakeover:    a.modelsMagpieTakeoverExecutor(),
+		cliActionCodeModelsMagpieRestore:     a.modelsMagpieRestoreExecutor(),
+		cliActionCodeModelsMultimodalInstall: a.modelsMultimodalConfirmExecutor("install"),
+		cliActionCodeModelsMultimodalRemove:  a.modelsMultimodalConfirmExecutor("remove"),
+		cliActionCodeModelsCustomInstall:     a.modelsCustomInstallExecutor(),
+		cliActionCodeModelsCustomRemove:      a.modelsCustomRemoveExecutor(),
 	}
 	for code, handler := range registrations {
 		if _, exists := a.cliActions.Lookup(code); exists {

@@ -386,4 +386,30 @@ func TestLocalSpeechSnapshotForwardCompatEngineAndQualityRating(t *testing.T) {
 	if validLocalSpeechSnapshot(badEngine) {
 		t.Fatal("expected control-char speech engine to be rejected")
 	}
+
+	// P1-8: Valid vad_detector values are preserved through sanitization and invalid values are stripped.
+	for _, validDet := range []teamhubinternal.LocalSpeechRuntimeVadDetector{
+		teamhubinternal.LocalSpeechVadDetectorSilero,
+		teamhubinternal.LocalSpeechVadDetectorRmsFallback,
+		teamhubinternal.LocalSpeechVadDetectorUnknown,
+	} {
+		detCopy := validDet
+		s := snap
+		rtCopy := *snap.Runtime
+		rtCopy.VadDetector = &detCopy
+		s.Runtime = &rtCopy
+		sanitizeLocalSpeechSnapshot(&s)
+		if s.Runtime.VadDetector == nil || *s.Runtime.VadDetector != validDet {
+			t.Fatalf("vad_detector %q not preserved after sanitize: %+v", validDet, s.Runtime.VadDetector)
+		}
+	}
+	bogusDet := teamhubinternal.LocalSpeechRuntimeVadDetector("bogus")
+	sBogus := snap
+	rtBogus := *snap.Runtime
+	rtBogus.VadDetector = &bogusDet
+	sBogus.Runtime = &rtBogus
+	sanitizeLocalSpeechSnapshot(&sBogus)
+	if sBogus.Runtime.VadDetector != nil {
+		t.Fatalf("expected bogus vad_detector to be stripped, got %q", *sBogus.Runtime.VadDetector)
+	}
 }

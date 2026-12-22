@@ -948,14 +948,34 @@ localModelsHubSearch:
         required: false
         schema:
           type: string
-          enum: [auto, compatible, gguf, mlx, omlx, all]
+          enum: [auto, compatible, gguf, mlx, omlx, onnx, sherpa-onnx, all]
           x-enum-varnames:
             - SearchLocalModelsHubParamFormatAuto
             - SearchLocalModelsHubParamFormatCompatible
             - SearchLocalModelsHubParamFormatGguf
             - SearchLocalModelsHubParamFormatMlx
             - SearchLocalModelsHubParamFormatOmlx
+            - SearchLocalModelsHubParamFormatOnnx
+            - SearchLocalModelsHubParamFormatSherpaOnnx
             - SearchLocalModelsHubParamFormatAll
+      - name: modality
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+            [all, llm, vlm, embedding, reranker, asr, tts, ocr, image, video]
+          x-enum-varnames:
+            - SearchLocalModelsHubParamModalityAll
+            - SearchLocalModelsHubParamModalityLlm
+            - SearchLocalModelsHubParamModalityVlm
+            - SearchLocalModelsHubParamModalityEmbedding
+            - SearchLocalModelsHubParamModalityReranker
+            - SearchLocalModelsHubParamModalityAsr
+            - SearchLocalModelsHubParamModalityTts
+            - SearchLocalModelsHubParamModalityOcr
+            - SearchLocalModelsHubParamModalityImage
+            - SearchLocalModelsHubParamModalityVideo
       - name: limit
         in: query
         required: false
@@ -986,3 +1006,9 @@ localModelsHubSearch:
         $ref: "../components/common.yaml#/components/responses/BadGateway"
       "503":
         $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Community model hub search timed out on the Local Computer or upstream hub.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"

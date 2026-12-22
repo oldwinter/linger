@@ -4209,6 +4209,11 @@ export interface components {
       keep_loaded_seconds: number;
       idle_remaining_seconds?: number | null;
       active_sessions: number;
+      /**
+       * @description Active voice activity detector reported by the live voice runtime when detected.
+       * @enum {string|null}
+       */
+      vad_detector?: "silero" | "rms_fallback" | "unknown" | null;
     };
     /**
      * @description Known speech quality tier, or empty string when a newer kit reports an unrecognized tier.

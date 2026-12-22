@@ -425,6 +425,10 @@ export type LocalAiControlAction =
   | "local_media_models"
   | "local_media_manage"
   | "local_ocr"
+  | "local_custom_models_list"
+  | "local_custom_models_probe"
+  | "local_custom_models_install"
+  | "local_custom_models_remove"
   | "hardware_accel_get"
   | "hardware_accel_set"
   | "dsh_settings_get"
@@ -4072,6 +4076,7 @@ export interface LocalSpeechRuntime {
   keep_loaded_seconds: number;
   idle_remaining_seconds?: number;
   active_sessions: NonNegativeInteger;
+  vad_detector?: "silero" | "rms_fallback" | "unknown";
 }
 export interface LocalSpeechModel {
   id: LocalSpeechModelId;

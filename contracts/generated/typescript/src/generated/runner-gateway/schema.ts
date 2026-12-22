@@ -3906,6 +3906,10 @@ export const runnerGatewayEnvelopeSchema = {
         "local_media_models",
         "local_media_manage",
         "local_ocr",
+        "local_custom_models_list",
+        "local_custom_models_probe",
+        "local_custom_models_install",
+        "local_custom_models_remove",
         "hardware_accel_get",
         "hardware_accel_set",
         "dsh_settings_get",
@@ -7340,6 +7344,10 @@ export const runnerGatewayEnvelopeSchema = {
         },
         active_sessions: {
           $ref: "#/$defs/NonNegativeInteger",
+        },
+        vad_detector: {
+          type: "string",
+          enum: ["silero", "rms_fallback", "unknown"],
         },
       },
     },

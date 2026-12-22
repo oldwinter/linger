@@ -62,6 +62,8 @@ export type LocalSpeechActionAck =
   | { readonly outcome: "accepted" }
   | { readonly outcome: "refused"; readonly refusal: LocalSpeechActionRefusal };
 
+export type LocalSpeechVadDetector = "silero" | "rms_fallback" | "unknown";
+
 /** One local ASR transcription request relayed to an owned Computer. */
 export interface LocalAsrTranscribeCommand {
   readonly tenantId: string;
@@ -71,6 +73,7 @@ export interface LocalAsrTranscribeCommand {
   readonly language?: string;
   readonly useGpu?: boolean;
   readonly keepLoadedSeconds?: number;
+  readonly vadDetector?: LocalSpeechVadDetector;
   readonly audioWavBase64: string;
   readonly signal?: AbortSignal;
 }
@@ -139,6 +142,20 @@ interface TranscribeWaiter {
 
 const MAX_ACTION_ACK_WAIT_MS = 30_000;
 const LOCAL_ASR_TRANSCRIBE_TIMEOUT_MS = 60_000;
+const VOICE_VAD_OBSERVATION_TTL_MS = 5 * 60 * 1_000;
+
+interface RawDaemonSpeechEntry {
+  readonly connection: ConnectedRunner;
+  readonly snapshot: LocalSpeechSnapshot;
+}
+
+interface VoiceVadObservation {
+  readonly connection: ConnectedRunner;
+  readonly detector: "silero" | "rms_fallback";
+  readonly observedAtMs: number;
+  readonly generation: number;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
 
 /**
  * Relays a Computer's local speech snapshots to TeamHub, local speech library
@@ -149,6 +166,19 @@ export class RunnerLocalSpeech {
   readonly #actionWaiters = new Map<string, ActionWaiter>();
 
   readonly #transcribeWaiters = new Map<string, TranscribeWaiter>();
+
+  // Keep raw daemon snapshots separate from transient voice-runtime VAD
+  // observations so derived snapshots never overwrite raw daemon state and
+  // explicit "unknown", unavailable/missing-runtime or stopped/error daemon
+  // snapshots, disconnect, reconnect replacement, shutdown, or active TTL
+  // expiry cleanly clear stale voice observations and republish raw state.
+  readonly #rawDaemonSnapshots = new Map<string, RawDaemonSpeechEntry>();
+
+  readonly #voiceVadObservations = new Map<string, VoiceVadObservation>();
+
+  readonly #relayOwners = new Map<string, ConnectedRunner>();
+
+  #nextVadGeneration = 0;
 
   readonly #snapshotRelay: RunnerSnapshotRelay<LocalSpeechSnapshot>;
 
@@ -179,9 +209,24 @@ export class RunnerLocalSpeech {
       });
       return;
     }
+    const rawSnapshot = frame.local_speech;
+    const existingObs = this.#voiceVadObservations.get(connection.runnerId);
+    if (existingObs && existingObs.connection !== connection) {
+      this.#clearVoiceVadObservation(connection.runnerId);
+    }
+    this.#rawDaemonSnapshots.set(connection.runnerId, {
+      connection,
+      snapshot: rawSnapshot,
+    });
+    const derived = this.#deriveSnapshot(
+      connection.runnerId,
+      connection,
+      rawSnapshot,
+      Date.now(),
+    );
     connection.localSpeechRevision = frame.revision;
-    connection.localSpeechSnapshot = frame.local_speech;
-    this.#snapshotRelay.enqueue(connection.runnerId, frame.local_speech);
+    connection.localSpeechSnapshot = derived;
+    this.#enqueueSnapshot(connection, derived);
   }
 
   async act(command: LocalSpeechActionCommand): Promise<LocalSpeechActionAck> {
@@ -261,6 +306,30 @@ export class RunnerLocalSpeech {
       command.tenantId,
       command.ownerActorId,
     );
+    if (command.vadDetector !== undefined) {
+      const nowMs = Date.now();
+      if (command.vadDetector === "unknown") {
+        this.#clearVoiceVadObservation(connection.runnerId);
+      } else {
+        this.#setVoiceVadObservation(connection, command.vadDetector, nowMs);
+      }
+      const rawEntry = this.#rawDaemonSnapshots.get(connection.runnerId);
+      if (rawEntry && rawEntry.connection === connection) {
+        const derived = this.#deriveSnapshot(
+          connection.runnerId,
+          connection,
+          rawEntry.snapshot,
+          nowMs,
+        );
+        if (
+          derived.runtime?.vad_detector !==
+          connection.localSpeechSnapshot?.runtime?.vad_detector
+        ) {
+          connection.localSpeechSnapshot = derived;
+          this.#enqueueSnapshot(connection, derived);
+        }
+      }
+    }
     const commandId = this.context.createId();
     const expiresAt = new Date(
       Date.now() + LOCAL_ASR_TRANSCRIBE_TIMEOUT_MS,
@@ -403,6 +472,17 @@ export class RunnerLocalSpeech {
   }
 
   disconnected(connection: ConnectedRunner): void {
+    if (
+      this.#rawDaemonSnapshots.get(connection.runnerId)?.connection ===
+      connection
+    ) {
+      this.#rawDaemonSnapshots.delete(connection.runnerId);
+    }
+    this.#clearVoiceVadObservation(connection.runnerId, connection);
+    if (this.#relayOwners.get(connection.runnerId) === connection) {
+      this.#relayOwners.delete(connection.runnerId);
+      this.#snapshotRelay.cancel(connection.runnerId);
+    }
     for (const [commandId, waiter] of this.#actionWaiters) {
       if (waiter.connection !== connection) continue;
       this.#actionWaiters.delete(commandId);
@@ -413,6 +493,158 @@ export class RunnerLocalSpeech {
       this.#transcribeWaiters.delete(commandId);
       waiter.reject(new LocalComputerOfflineError());
     }
+  }
+
+  close(): void {
+    for (const obs of this.#voiceVadObservations.values()) {
+      clearTimeout(obs.timer);
+    }
+    this.#voiceVadObservations.clear();
+    this.#rawDaemonSnapshots.clear();
+    this.#relayOwners.clear();
+    this.#snapshotRelay.close();
+  }
+
+  #enqueueSnapshot(
+    connection: ConnectedRunner,
+    snapshot: LocalSpeechSnapshot,
+  ): void {
+    const previousOwner = this.#relayOwners.get(connection.runnerId);
+    if (previousOwner && previousOwner !== connection) {
+      this.#snapshotRelay.cancel(connection.runnerId);
+    }
+    this.#relayOwners.set(connection.runnerId, connection);
+    this.#snapshotRelay.enqueue(connection.runnerId, snapshot);
+  }
+
+  #setVoiceVadObservation(
+    connection: ConnectedRunner,
+    detector: "silero" | "rms_fallback",
+    nowMs: number,
+  ): void {
+    const computerId = connection.runnerId;
+    this.#clearVoiceVadObservation(computerId);
+    const generation = ++this.#nextVadGeneration;
+    const timer = setTimeout(() => {
+      this.#onVoiceVadObservationExpired(computerId, connection, generation);
+    }, VOICE_VAD_OBSERVATION_TTL_MS);
+    timer.unref?.();
+    this.#voiceVadObservations.set(computerId, {
+      connection,
+      detector,
+      observedAtMs: nowMs,
+      generation,
+      timer,
+    });
+  }
+
+  #clearVoiceVadObservation(
+    computerId: string,
+    expectedConnection?: ConnectedRunner,
+  ): void {
+    const existing = this.#voiceVadObservations.get(computerId);
+    if (!existing) return;
+    if (
+      expectedConnection !== undefined &&
+      existing.connection !== expectedConnection
+    ) {
+      return;
+    }
+    clearTimeout(existing.timer);
+    this.#voiceVadObservations.delete(computerId);
+  }
+
+  #onVoiceVadObservationExpired(
+    computerId: string,
+    connection: ConnectedRunner,
+    generation: number,
+  ): void {
+    try {
+      const current = this.#voiceVadObservations.get(computerId);
+      if (
+        !current ||
+        current.generation !== generation ||
+        current.connection !== connection
+      ) {
+        return;
+      }
+      this.#voiceVadObservations.delete(computerId);
+
+      const activeConnection = this.owners
+        .connections()
+        .getConnection(computerId);
+      if (
+        activeConnection !== connection ||
+        !isServingConnection(activeConnection)
+      ) {
+        return;
+      }
+
+      const rawEntry = this.#rawDaemonSnapshots.get(computerId);
+      if (!rawEntry || rawEntry.connection !== connection) {
+        return;
+      }
+
+      const derived = this.#deriveSnapshot(
+        computerId,
+        connection,
+        rawEntry.snapshot,
+        Date.now(),
+      );
+      if (
+        derived.runtime?.vad_detector !==
+        connection.localSpeechSnapshot?.runtime?.vad_detector
+      ) {
+        connection.localSpeechSnapshot = derived;
+        this.#enqueueSnapshot(connection, derived);
+      }
+    } catch (error) {
+      logAgentEvent("warn", "runner.local_speech.vad_expiry_failed", {
+        runnerId: computerId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  #deriveSnapshot(
+    computerId: string,
+    connection: ConnectedRunner,
+    rawSnapshot: LocalSpeechSnapshot,
+    nowMs: number,
+  ): LocalSpeechSnapshot {
+    const rt = rawSnapshot.runtime;
+    if (rawSnapshot.available === false || !rt) {
+      this.#clearVoiceVadObservation(computerId);
+      return rawSnapshot;
+    }
+    const runtimeActive =
+      rt.running === true && rt.state !== "stopped" && rt.state !== "error";
+    if (!runtimeActive) {
+      this.#clearVoiceVadObservation(computerId);
+      return rawSnapshot;
+    }
+    // Explicit daemon-reported known detector always takes precedence.
+    if (rt.vad_detector === "silero" || rt.vad_detector === "rms_fallback") {
+      return rawSnapshot;
+    }
+    const obs = this.#voiceVadObservations.get(computerId);
+    if (!obs) {
+      return rawSnapshot;
+    }
+    if (
+      obs.connection !== connection ||
+      nowMs - obs.observedAtMs >= VOICE_VAD_OBSERVATION_TTL_MS
+    ) {
+      this.#clearVoiceVadObservation(computerId);
+      return rawSnapshot;
+    }
+    return {
+      ...rawSnapshot,
+      runtime: {
+        ...rt,
+        vad_detector: obs.detector,
+      },
+    };
   }
 
   #requireCapableConnection(
