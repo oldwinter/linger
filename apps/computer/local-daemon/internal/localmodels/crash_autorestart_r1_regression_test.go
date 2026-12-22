@@ -36,7 +36,7 @@ func runFakeOMLXServer(args []string) int {
 	if os.Getenv("LINGER_FAKE_OMLX_TWO_MODELS") == "1" {
 		modelIDs = []string{"fake/Model-A", "fake/Model-B"}
 	}
-	holdLoad := os.Getenv("LINGER_FAKE_OMLX_HOLD_LOAD") == "1"
+	holdMode := os.Getenv("LINGER_FAKE_OMLX_HOLD_LOAD")
 	healthDelay := time.Duration(0)
 	if v := os.Getenv("LINGER_FAKE_OMLX_HEALTH_DELAY_MS"); v != "" {
 		if ms, err := strconv.Atoi(v); err == nil {
@@ -115,9 +115,15 @@ func runFakeOMLXServer(args []string) int {
 		status := http.StatusOK
 		if ok {
 			if strings.HasSuffix(r.URL.Path, "/load") {
-				if holdLoad {
+				if holdMode == "1" {
 					m.loaded = false
 					m.loading = true
+					status = http.StatusAccepted
+				} else if holdMode == "2" {
+					// Queued: reports loaded:false and not loading, yet the
+					// accepted operation still commits later on release.
+					m.loaded = false
+					m.loading = false
 					status = http.StatusAccepted
 				} else {
 					m.loaded = true

@@ -20,10 +20,10 @@ type crashFenceRecordingLibrary struct {
 	reloadDepth  atomic.Int64
 }
 
-func (f *crashFenceRecordingLibrary) FenceCrashAutoRestartsForTuning(reason string) func() {
+func (f *crashFenceRecordingLibrary) FenceCrashAutoRestartsForTuning(reason string) (func(), error) {
 	f.fenceCalls.Add(1)
 	f.fenceReasons.Store(reason)
-	return func() { f.releaseCalls.Add(1) }
+	return func() { f.releaseCalls.Add(1) }, nil
 }
 
 // ReloadAndWaitLoaded records the fence depth observed during the reload:

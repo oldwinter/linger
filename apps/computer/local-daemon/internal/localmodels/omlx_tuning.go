@@ -163,7 +163,10 @@ func (b *OMLXBackend) ApplyRuntimeRestartTuning(
 	// the hook when it registers this backend; daemon tuning/rollback and
 	// ResetToDefaults callers are covered through the same entry point.
 	if hook := b.restartFenceHook(); hook != nil {
-		release := hook("runtime_restart_tuning")
+		release, err := hook("runtime_restart_tuning")
+		if err != nil {
+			return err
+		}
 		defer release()
 	}
 

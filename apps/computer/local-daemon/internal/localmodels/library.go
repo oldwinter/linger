@@ -320,6 +320,12 @@ type Library struct {
 	// from admission through settled completion. Guarded by mu.
 	loadReservations      map[string]*loadReservation
 	nextLoadReservationID uint64
+	// crashFailureKinds holds producer-typed failure classifications by
+	// model, and carriedRows marks rows preserved from cache after a
+	// backend read failure (stale: excluded from promotion/stability).
+	// Both guarded by mu.
+	crashFailureKinds map[string]crashFailureKind
+	carriedRows       map[string]bool
 }
 
 type cachedHealthEndpoint struct {
@@ -404,6 +410,8 @@ func New(options Options) *Library {
 		launchCancel:          launchCancel,
 		crashRestart:          newCrashAutoRestartManager(),
 		loadReservations:      make(map[string]*loadReservation),
+		crashFailureKinds:     make(map[string]crashFailureKind),
+		carriedRows:           make(map[string]bool),
 	}
 	// Managed oMLX runtime restarts (tuning, rollback, reset-to-defaults)
 	// fence and drain crash auto-restart through this Library for the
@@ -1592,7 +1600,7 @@ func (l *Library) refreshForKitSwap(
 	}
 	populateHostModelsDir(&snapshot, newTool)
 	l.restoreCauses(&snapshot)
-	snapshot, parsedSpecs = l.mergeConfiguredBackends(verifyCtx, now, snapshot, parsedSpecs)
+	snapshot, parsedSpecs, _ = l.mergeConfiguredBackends(verifyCtx, now, snapshot, parsedSpecs)
 	if prevAvailable && prevModelCount > 0 && len(snapshot.Models) == 0 {
 		return fmt.Errorf("post-swap library refresh returned 0 models (previously %d)", prevModelCount)
 	}
@@ -2260,7 +2268,8 @@ func (l *Library) read(ctx context.Context) (wire.LocalModelsSnapshot, []DirectP
 			}
 		}
 	}
-	return l.mergeConfiguredBackends(ctx, now, baseSnapshot, baseSpecs)
+	mergedSnap, mergedSpecs, _ := l.mergeConfiguredBackends(ctx, now, baseSnapshot, baseSpecs)
+	return mergedSnap, mergedSpecs
 }
 
 func (l *Library) mergeConfiguredBackends(
@@ -2268,9 +2277,11 @@ func (l *Library) mergeConfiguredBackends(
 	now time.Time,
 	baseSnapshot wire.LocalModelsSnapshot,
 	baseSpecs []DirectPiModelSpec,
-) (wire.LocalModelsSnapshot, []DirectPiModelSpec) {
+) (wire.LocalModelsSnapshot, []DirectPiModelSpec, map[string]bool) {
+	transientIDs := make(map[string]bool)
 	if len(l.backends) == 0 {
-		return baseSnapshot, baseSpecs
+		l.recordProducerSignals(baseSnapshot, transientIDs)
+		return baseSnapshot, baseSpecs, transientIDs
 	}
 	backendSnapshots := make([]wire.LocalModelsSnapshot, 0, len(l.backends))
 	backendSpecs := make([][]DirectPiModelSpec, 0, len(l.backends))
@@ -2282,6 +2293,11 @@ func (l *Library) mergeConfiguredBackends(
 			failedBackends = append(failedBackends, backend)
 			continue
 		}
+		if tc, ok := backend.(interface{ TransientCrashModelIDs() []string }); ok {
+			for _, id := range tc.TransientCrashModelIDs() {
+				transientIDs[id] = true
+			}
+		}
 		backendSnapshots = append(backendSnapshots, snap)
 		backendSpecs = append(backendSpecs, specs)
 	}
@@ -2289,7 +2305,9 @@ func (l *Library) mergeConfiguredBackends(
 	// Preserve desired rows of backends whose read failed in this pass when
 	// a peer (or the base) still produced an available snapshot: dropping
 	// them would make the observer disarm their crash recovery merely
-	// because one backend read blipped.
+	// because one backend read blipped. Preserved rows are CARRIED (stale):
+	// freshness metadata excludes them from promotion/stability/reset.
+	var preservedIDs []string
 	if merged.Available && len(failedBackends) > 0 {
 		if prev := l.Snapshot(); prev != nil {
 			present := make(map[string]struct{}, len(merged.Models))
@@ -2308,12 +2326,54 @@ func (l *Library) mergeConfiguredBackends(
 					if handler.HandlesModel(row) {
 						merged.Models = append(merged.Models, row)
 						present[row.ID] = struct{}{}
+						preservedIDs = append(preservedIDs, row.ID)
 					}
 				}
 			}
 		}
 	}
-	return merged, specs
+	l.recordProducerSignals(merged, transientIDs, preservedIDs)
+	return merged, specs, transientIDs
+}
+
+// recordProducerSignals updates per-model typed failure kinds and carried
+// (stale-preserved) row freshness from a merged snapshot. Fresh rows come
+// from the base snapshot or a successful backend snapshot this pass;
+// preserved rows (previous snapshot carried forward after a backend read
+// failure) are marked carried until a fresh successful read.
+func (l *Library) recordProducerSignals(merged wire.LocalModelsSnapshot, transientIDs map[string]bool, preservedIDsOpt ...[]string) {
+	var preservedIDs []string
+	if len(preservedIDsOpt) > 0 {
+		preservedIDs = preservedIDsOpt[0]
+	}
+	preserved := make(map[string]bool, len(preservedIDs))
+	for _, id := range preservedIDs {
+		preserved[id] = true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.crashFailureKinds == nil {
+		l.crashFailureKinds = make(map[string]crashFailureKind)
+	}
+	if l.carriedRows == nil {
+		l.carriedRows = make(map[string]bool)
+	}
+	for _, row := range merged.Models {
+		if preserved[row.ID] {
+			l.carriedRows[row.ID] = true
+		} else {
+			delete(l.carriedRows, row.ID)
+		}
+		if row.State == "failed" {
+			if transientIDs[row.ID] {
+				l.crashFailureKinds[row.ID] = crashKindTransientCrash
+			} else {
+				l.crashFailureKinds[row.ID] = crashFailureKindForError(row.Error)
+			}
+		} else {
+			delete(l.crashFailureKinds, row.ID)
+		}
+	}
 }
 
 // populateHostModelsDir derives <base_dir>/models for older localmodels kits
@@ -2760,6 +2820,16 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 	if !ok {
 		return
 	}
+	// Accepted async (HTTP 202) operations are owned by the backend until
+	// confirmed terminal settlement; a queued loaded:false snapshot is not
+	// settlement. Wait for the owner's terminal signal first.
+	if settler, ok := backend.(interface {
+		WaitModelLoadSettled(ctx context.Context, modelID string) error
+	}); ok {
+		settleCtx, settleCancel := context.WithTimeout(context.Background(), crashBackendDrainTimeout)
+		_ = settler.WaitModelLoadSettled(settleCtx, modelID)
+		settleCancel()
+	}
 	owns := func() bool {
 		if ownReservation == nil {
 			return true
@@ -2994,12 +3064,37 @@ func (l *Library) runBackendUnloadAction(
 		// backend load. If settlement cannot be established in time, refuse
 		// as busy instead of acking: suppression stays in force and the
 		// worker's drain still reconciles when the server settles.
-		if len(settleChans) > 0 && !waitCrashSettleChansTimeout(settleChans, crashBackendTeardownTimeout) {
-			answer.give(&wire.LocalModelActionRefusal{
-				Code:   CodeModelBusy,
-				Detail: "model load is still settling after cancellation",
-			})
-			return
+		if len(settleChans) > 0 {
+			// Bound the wait by the caller's deadline (with margin) so an
+			// explicit MODEL_BUSY reaches the caller before its deadline
+			// expires instead of expiring unanswered.
+			waitBound := crashBackendTeardownTimeout
+			if d := time.Until(deadline); d > 0 && d < waitBound {
+				waitBound = d - 250*time.Millisecond
+			}
+			var settled bool
+			if waitBound > 0 {
+				settled = waitCrashSettleChansTimeout(settleChans, waitBound)
+			} else {
+				settled = true
+				for _, ch := range settleChans {
+					if ch == nil {
+						continue
+					}
+					select {
+					case <-ch:
+					default:
+						settled = false
+					}
+				}
+			}
+			if !settled {
+				answer.give(&wire.LocalModelActionRefusal{
+					Code:   CodeModelBusy,
+					Detail: "model load is still settling after cancellation",
+				})
+				return
+			}
 		}
 		l.mu.Lock()
 		releaseUnload, reserveErr := l.tryReserveUnloadLocked([]string{modelID}, action.Force || action.ForceTerminate)

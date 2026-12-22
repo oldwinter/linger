@@ -500,6 +500,17 @@ func (c OMLXConfig) BuildServeCommand(ctx context.Context, baseEnv map[string]st
 	return cmd, nil
 }
 
+var (
+	errOMLXDeliberateStop    = errors.New("omlx process deliberately stopped")
+	errOMLXGenerationChanged = errors.New("omlx process generation changed")
+)
+
+// omlxAsyncLoadOp tracks one accepted async (HTTP 202) load operation.
+type omlxAsyncLoadOp struct {
+	served string
+	done   chan struct{}
+}
+
 // OMLXBackend implements LocalModelBackend for a headless or loopback-attached
 // oMLX inference server without depending on the external localmodels kit.
 type OMLXBackend struct {
@@ -538,11 +549,20 @@ type OMLXBackend struct {
 	// and readiness across all models (single shared barrier).
 	consecutiveUnhealthy int
 	restartMu            sync.Mutex
-	startEnv             map[string]string
-	lastLoaded           []wire.LocalModel
-	lastHost             *wire.LocalModelHost
-	lastPools            []wire.LocalModelPool
-	restartFence         func(reason string) func()
+	// processGeneration increments on every spawn and every deliberate
+	// Stop intent, so readiness waiters can atomically recheck whether
+	// the process they are waiting on is still the current deliberate one.
+	processGeneration uint64
+	// asyncLoads tracks accepted HTTP 202 load operations per wire model
+	// ID until the backend confirms a terminal state (loaded, gone, or
+	// tracked timeout). Ownership outlives the LoadModel caller's context.
+	asyncLoads   map[string]*omlxAsyncLoadOp
+	startEnv     map[string]string
+	lastLoaded   []wire.LocalModel
+	lastCrashIDs []string
+	lastHost     *wire.LocalModelHost
+	lastPools    []wire.LocalModelPool
+	restartFence func(reason string) (func(), error)
 }
 
 // NewOMLXBackend constructs an OMLXBackend validated for direct loopback use.
@@ -612,7 +632,7 @@ func (b *OMLXBackend) Config() OMLXConfig {
 	return b.cfg
 }
 
-func (b *OMLXBackend) setRestartFenceHook(hook func(reason string) func()) {
+func (b *OMLXBackend) setRestartFenceHook(hook func(reason string) (func(), error)) {
 	if b == nil {
 		return
 	}
@@ -621,7 +641,7 @@ func (b *OMLXBackend) setRestartFenceHook(hook func(reason string) func()) {
 	b.mu.Unlock()
 }
 
-func (b *OMLXBackend) restartFenceHook() func(reason string) func() {
+func (b *OMLXBackend) restartFenceHook() func(reason string) (func(), error) {
 	if b == nil {
 		return nil
 	}
@@ -641,6 +661,13 @@ func (b *OMLXBackend) Telemetry() *OMLXTelemetryClient {
 // Start launches the configured headless oMLX binary as a supervised child
 // process. Calling Start when already running is a no-op.
 func (b *OMLXBackend) Start(ctx context.Context, baseEnv map[string]string) error {
+	return b.startInternal(ctx, baseEnv, 0, false)
+}
+
+// startInternal spawns the managed process. When requireGeneration is set,
+// the spawn is aborted if any deliberate Stop intent or other spawn changed
+// the process generation since expectGeneration was captured.
+func (b *OMLXBackend) startInternal(ctx context.Context, baseEnv map[string]string, expectGeneration uint64, requireGeneration bool) error {
 	if b == nil {
 		return errors.New("omlx backend is nil")
 	}
@@ -648,6 +675,10 @@ func (b *OMLXBackend) Start(ctx context.Context, baseEnv map[string]string) erro
 	if b.running {
 		b.mu.Unlock()
 		return nil
+	}
+	if requireGeneration && b.processGeneration != expectGeneration {
+		b.mu.Unlock()
+		return errOMLXGenerationChanged
 	}
 	cmd, err := b.cfg.BuildServeCommand(context.Background(), baseEnv)
 	if err != nil {
@@ -683,6 +714,7 @@ func (b *OMLXBackend) Start(ctx context.Context, baseEnv map[string]string) erro
 	b.deliberateStop = false
 	b.unexpectedExit = false
 	b.consecutiveUnhealthy = 0
+	b.processGeneration++
 	if baseEnv != nil {
 		envClone := make(map[string]string, len(baseEnv))
 		for k, v := range baseEnv {
@@ -747,9 +779,10 @@ func (b *OMLXBackend) Stop(ctx context.Context) error {
 	cmd := b.cmd
 	exited := b.exited
 	running := b.running
-	if running {
-		b.deliberateStop = true
-	}
+	// Deliberate intent is recorded even when the process is already down,
+	// so a readiness waiter racing a replacement spawn always loses.
+	b.deliberateStop = true
+	b.processGeneration++
 	gracefulTimeout := b.cfg.EffectiveGracefulShutdownTimeout()
 	b.mu.Unlock()
 	if !running || cmd == nil || cmd.Process == nil {
@@ -984,6 +1017,114 @@ func (b *OMLXBackend) unloadDrainTimeout() time.Duration {
 // POST /admin/api/models/{id}/load, falling back to POST /v1/models/{id}/load
 // when the admin endpoint returns HTTP 401 or 404. On darwin/arm64, Qwen3.5
 // models receive a best-effort a8_prefill_enabled=true setting beforehand.
+// trackAsyncLoad registers ownership of an accepted HTTP 202 load and
+// spawns the settlement tracker. It returns the operation's done channel.
+func (b *OMLXBackend) trackAsyncLoad(served string) chan struct{} {
+	wireID := normalizeOMLXWireModelID(served)
+	if wireID == "" {
+		wireID = served
+	}
+	b.mu.Lock()
+	if b.asyncLoads == nil {
+		b.asyncLoads = make(map[string]*omlxAsyncLoadOp)
+	}
+	if op, ok := b.asyncLoads[wireID]; ok {
+		done := op.done
+		b.mu.Unlock()
+		return done
+	}
+	op := &omlxAsyncLoadOp{served: served, done: make(chan struct{})}
+	b.asyncLoads[wireID] = op
+	b.mu.Unlock()
+	go b.runAsyncLoadTracker(wireID, op)
+	return op.done
+}
+
+func (b *OMLXBackend) runAsyncLoadTracker(wireID string, op *omlxAsyncLoadOp) {
+	defer func() {
+		b.mu.Lock()
+		if cur, ok := b.asyncLoads[wireID]; ok && cur == op {
+			delete(b.asyncLoads, wireID)
+		}
+		b.mu.Unlock()
+		close(op.done)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	missing := 0
+	ticker := time.NewTicker(defaultOMLXLoadPollInterval)
+	defer ticker.Stop()
+	for {
+		entries, _, ok, _ := b.fetchModelsStatus(ctx, "/v1/models/status")
+		if !ok {
+			entries, _, ok, _ = b.fetchModelsStatus(ctx, "/admin/api/models")
+		}
+		if ok {
+			found := false
+			for _, entry := range entries {
+				entryID := strings.TrimSpace(entry.ID)
+				if entryID == op.served || normalizeOMLXWireModelID(entryID) == wireID {
+					found = true
+					if entry.Loaded {
+						return
+					}
+					break
+				}
+			}
+			if found {
+				missing = 0
+			} else {
+				missing++
+				if missing >= 12 {
+					return
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// WaitModelLoadSettled blocks until any accepted async load for modelID
+// reaches a confirmed terminal state, the caller's ctx ends, or no async
+// operation is pending (synchronous loads settle immediately).
+func (b *OMLXBackend) WaitModelLoadSettled(ctx context.Context, modelID string) error {
+	if b == nil {
+		return nil
+	}
+	wireID := normalizeOMLXWireModelID(modelID)
+	b.mu.Lock()
+	var done chan struct{}
+	for key, op := range b.asyncLoads {
+		if key == wireID || key == modelID || op.served == modelID || op.served == b.resolveServedModelIDLocked(modelID) {
+			done = op.done
+			break
+		}
+	}
+	b.mu.Unlock()
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (b *OMLXBackend) resolveServedModelIDLocked(modelID string) string {
+	// Caller holds b.mu (via WaitModelLoadSettled's lookup loop helper path);
+	// resolveServedModelID acquires b.mu itself, so inline the map read.
+	if served, ok := b.servedModels[strings.TrimSpace(modelID)]; ok {
+		return served
+	}
+	return strings.TrimSpace(modelID)
+}
+
 // ensureManagedProcessForLoad is the single shared managed-process
 // restart + readiness barrier for all models of this backend: callers
 // serialize on restartMu, so a cold start's readiness wait is paid once
@@ -991,7 +1132,9 @@ func (b *OMLXBackend) unloadDrainTimeout() time.Duration {
 // per-model attempts against a not-yet-ready server. It restarts the
 // process only for confirmed unexpected exits or persistent (3+)
 // consecutive unhealthy reads; attached external servers and deliberate
-// stops are excluded and proceed to the HTTP load as before.
+// stops are excluded and proceed to the HTTP load as before. A deliberate
+// Stop landing any time before a replacement spawn aborts the restart
+// via the process generation check.
 func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 	if b == nil {
 		return nil
@@ -1005,6 +1148,7 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 	deliberate := b.deliberateStop
 	running := b.running
 	persistent := b.consecutiveUnhealthy >= 3
+	gen := b.processGeneration
 	env := b.startEnv
 	b.mu.Unlock()
 	if !managed || deliberate {
@@ -1014,7 +1158,10 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 		if !unexpected && !persistent {
 			return nil
 		}
-		if err := b.Start(ctx, env); err != nil {
+		if err := b.startInternal(ctx, env, gen, true); err != nil {
+			if errors.Is(err, errOMLXGenerationChanged) {
+				return err
+			}
 			b.mu.Lock()
 			b.unexpectedExit = true
 			b.mu.Unlock()
@@ -1029,23 +1176,40 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 		b.clearManagedFailureLocked()
 		return nil
 	}
-	if b.pollManagedReady(ctx) == nil {
+	if err := b.pollManagedReady(ctx); err == nil {
 		b.clearManagedFailureLocked()
 		return nil
+	} else if errors.Is(err, errOMLXDeliberateStop) || errors.Is(err, errOMLXGenerationChanged) {
+		return err
 	}
 	// Still unhealthy after the readiness window: restart a hung process
 	// only when failure is persistent/confirmed; otherwise surface the
 	// not-ready error (the attempt is charged once, after the barrier).
 	b.mu.Lock()
 	needsRestart := b.unexpectedExit || b.consecutiveUnhealthy >= 3
+	deliberateNow := b.deliberateStop
 	b.mu.Unlock()
+	if deliberateNow {
+		return errOMLXDeliberateStop
+	}
 	if !needsRestart {
 		return errors.New("omlx managed process not ready")
 	}
 	if err := b.Stop(ctx); err != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if err := b.Start(ctx, env); err != nil {
+	// Our own Stop recorded deliberate intent + bumped the generation.
+	// Atomically clear that intent and capture the generation the
+	// replacement spawn must still match; any external Stop after this
+	// point bumps the generation again and aborts the spawn.
+	b.mu.Lock()
+	b.deliberateStop = false
+	genAfterStop := b.processGeneration
+	b.mu.Unlock()
+	if err := b.startInternal(ctx, env, genAfterStop, true); err != nil {
+		if errors.Is(err, errOMLXGenerationChanged) {
+			return err
+		}
 		b.mu.Lock()
 		b.unexpectedExit = true
 		b.consecutiveUnhealthy = 3
@@ -1062,9 +1226,15 @@ func (b *OMLXBackend) clearManagedFailureLocked() {
 	b.mu.Unlock()
 }
 
-// pollManagedReady waits boundedly (30s real time or ctx) for the managed
-// process to report healthy. Caller holds restartMu (not b.mu).
+// pollManagedReady waits boundedly (45s real time or ctx) for the managed
+// process to report healthy. Caller holds restartMu (not b.mu). A
+// deliberate Stop at any point aborts immediately with
+// errOMLXDeliberateStop and never marks the exit unexpected; a process
+// generation change (external restart/stop) is adopted and rechecked.
 func (b *OMLXBackend) pollManagedReady(ctx context.Context) error {
+	b.mu.Lock()
+	gen0 := b.processGeneration
+	b.mu.Unlock()
 	deadline := time.NewTimer(45 * time.Second)
 	defer deadline.Stop()
 	ticker := time.NewTicker(100 * time.Millisecond)
@@ -1074,21 +1244,49 @@ func (b *OMLXBackend) pollManagedReady(ctx context.Context) error {
 			b.clearManagedFailureLocked()
 			return nil
 		}
-		if !b.Running() {
-			b.mu.Lock()
-			b.unexpectedExit = true
-			b.consecutiveUnhealthy = 3
-			b.mu.Unlock()
-			return errors.New("omlx process exited during restart")
+		b.mu.Lock()
+		deliberate := b.deliberateStop
+		running := b.running
+		genNow := b.processGeneration
+		b.mu.Unlock()
+		if deliberate {
+			return errOMLXDeliberateStop
+		}
+		if !running {
+			if genNow != gen0 {
+				// Process was replaced/stopped by another actor: adopt
+				// the new generation and keep waiting on it.
+				gen0 = genNow
+			} else {
+				b.mu.Lock()
+				b.unexpectedExit = true
+				b.consecutiveUnhealthy = 3
+				b.mu.Unlock()
+				return errors.New("omlx process exited during restart")
+			}
+		} else if genNow != gen0 {
+			gen0 = genNow
 		}
 		select {
 		case <-ctx.Done():
+			b.mu.Lock()
+			deliberateNow := b.deliberateStop
+			b.mu.Unlock()
+			if deliberateNow {
+				return errOMLXDeliberateStop
+			}
 			b.mu.Lock()
 			b.unexpectedExit = true
 			b.consecutiveUnhealthy = 3
 			b.mu.Unlock()
 			return ctx.Err()
 		case <-deadline.C:
+			b.mu.Lock()
+			deliberateNow := b.deliberateStop
+			b.mu.Unlock()
+			if deliberateNow {
+				return errOMLXDeliberateStop
+			}
 			b.mu.Lock()
 			b.unexpectedExit = true
 			b.consecutiveUnhealthy = 3
@@ -1139,6 +1337,11 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		}
 	}
 	if statusCode == http.StatusAccepted {
+		// Retain ownership of the accepted async operation beyond this
+		// caller's context: a queued load reporting loaded:false is NOT
+		// settlement. The tracker confirms terminal completion; unload
+		// paths wait for it before corrective unload.
+		b.trackAsyncLoad(served)
 		if err := b.waitModelLoadedState(ctx, served, true, defaultOMLXLoadPollInterval, defaultOMLXLoadTimeout, true); err != nil {
 			return err
 		}
@@ -1206,6 +1409,11 @@ func (b *OMLXBackend) UnloadModel(ctx context.Context, modelID string) error {
 	served := b.resolveServedModelID(modelID)
 	if served == "" {
 		return errors.New("omlx unload requires a model ID")
+	}
+	// An accepted async load owns the model until terminal settlement:
+	// unload must not race its queued completion.
+	if err := b.WaitModelLoadSettled(ctx, modelID); err != nil {
+		return err
 	}
 	endpoint := b.baseURL + "/admin/api/models/" + url.PathEscape(served) + "/unload"
 	if validatedLoopbackURL(endpoint) == "" {
@@ -1912,6 +2120,7 @@ func (b *OMLXBackend) cacheLoadedSnapshot(snapshot wire.LocalModelsSnapshot) {
 	}
 	b.mu.Lock()
 	b.lastLoaded = loaded
+	b.lastCrashIDs = nil
 	if snapshot.Host != nil {
 		host := *snapshot.Host
 		b.lastHost = &host
@@ -1967,7 +2176,9 @@ func (b *OMLXBackend) notePersistentUnhealthySnapshot(now time.Time) (wire.Local
 // Caller holds b.mu and has verified len(lastLoaded) > 0.
 func (b *OMLXBackend) buildCrashSnapshotLocked(now time.Time) wire.LocalModelsSnapshot {
 	models := make([]wire.LocalModel, 0, len(b.lastLoaded))
+	b.lastCrashIDs = nil
 	for _, cached := range b.lastLoaded {
+		b.lastCrashIDs = append(b.lastCrashIDs, cached.ID)
 		row := cached
 		row.State = "failed"
 		row.Endpoint = nil
@@ -1999,6 +2210,18 @@ func (b *OMLXBackend) buildCrashSnapshotLocked(now time.Time) wire.LocalModelsSn
 		Pools:       pools,
 		Models:      models,
 	}
+}
+
+// TransientCrashModelIDs returns the model IDs reported by the most
+// recent unexpected-exit / persistent-unhealthy crash snapshot (typed
+// transient-crash producer signal), or nil after a healthy snapshot.
+func (b *OMLXBackend) TransientCrashModelIDs() []string {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.lastCrashIDs...)
 }
 
 // Snapshot queries oMLX's loopback /v1/models/status (falling back to

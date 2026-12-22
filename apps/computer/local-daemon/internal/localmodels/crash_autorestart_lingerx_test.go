@@ -159,6 +159,7 @@ func failedRow(id, code, detail string) map[string]any {
 // IdleUnloadableBackend for fast deterministic unit and race stress testing.
 type fakeCrashBackend struct {
 	mu           sync.Mutex
+	snapshotErr  error
 	healthy      bool
 	rows         map[string]wire.LocalModel
 	loadCalls    []string
@@ -212,9 +213,18 @@ func (b *fakeCrashBackend) SetModel(m wire.LocalModel) {
 func (b *fakeCrashBackend) SupportsNativeJSONSchema(wire.LocalModel) bool { return true }
 func (b *fakeCrashBackend) Close(context.Context) error                   { return nil }
 
+func (b *fakeCrashBackend) SetSnapshotErr(err error) {
+	b.mu.Lock()
+	b.snapshotErr = err
+	b.mu.Unlock()
+}
+
 func (b *fakeCrashBackend) Snapshot(_ context.Context, now time.Time) (wire.LocalModelsSnapshot, []DirectPiModelSpec, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.snapshotErr != nil {
+		return wire.LocalModelsSnapshot{}, nil, b.snapshotErr
+	}
 	ids := make([]string, 0, len(b.rows))
 	for id := range b.rows {
 		ids = append(ids, id)

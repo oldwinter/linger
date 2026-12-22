@@ -73,6 +73,7 @@ func TestR2BackendFatalWrapped(t *testing.T) {
 	for _, tc := range []struct{ name, detail string }{
 		{name: "worker_exited_oom", detail: "worker exited: OOM"},
 		{name: "unchanged_configuration", detail: "unchanged configuration"},
+		{name: "invalid_startup_options", detail: "health check failed: invalid startup options"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
@@ -418,11 +419,17 @@ func TestR2TuneAndRollbackFence(t *testing.T) {
 	lib.Refresh(context.Background())
 	tm1 := timers.waitNext(t)
 
-	releaseOuter := lib.FenceCrashAutoRestartsForTuning("runtime_restart_tuning")
+	releaseOuter, err := lib.FenceCrashAutoRestartsForTuning("runtime_restart_tuning")
+	if err != nil {
+		t.Fatalf("fence acquire: %v", err)
+	}
 	if !tm1.Stopped() {
 		t.Fatal("fence acquire did not cancel pending timer")
 	}
-	releaseInner := lib.FenceCrashAutoRestartsForTuning("rollback")
+	releaseInner, err := lib.FenceCrashAutoRestartsForTuning("rollback")
+	if err != nil {
+		t.Fatalf("nested fence acquire: %v", err)
+	}
 
 	// While fenced (even after inner release), observation is blocked: the
 	// still-failed row cannot schedule a new timer.

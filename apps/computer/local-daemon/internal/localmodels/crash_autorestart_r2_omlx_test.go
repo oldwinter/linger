@@ -65,7 +65,7 @@ func killManagedProcess(t *testing.T, backend *OMLXBackend) {
 // unload cannot undo it: the worker drains to terminal settlement and
 // corrective-unloads before teardown is acknowledged.
 func TestR2ManagedLate202(t *testing.T) {
-	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "1"})
+	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "2"})
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	lib := newOMLXCrashLibrary(t, backend, clock, timers)
@@ -84,13 +84,15 @@ func TestR2ManagedLate202(t *testing.T) {
 
 	// Attempt restarts the process and issues the held 202 load; wait until
 	// the server reports the model loading.
-	waitFor(t, "restarted process loading held 202", func() bool {
+	// Queued 202: the restarted server reports loaded:false (idle row in
+	// library terms) while the accepted load is still pending settlement.
+	waitFor(t, "restarted process with queued 202 load", func() bool {
 		if !backend.Running() {
 			return false
 		}
 		lib.Refresh(context.Background())
 		row := modelState(*lib.Snapshot(), modelID)
-		return row != nil && row.State == "loading"
+		return row != nil && row.State == "idle"
 	})
 
 	unloadDone := make(chan error, 1)
