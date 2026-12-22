@@ -28,6 +28,8 @@ import { gatewayMessages } from "../shell/gateway.messages.js";
 import messagesHtml from "../shell/messages.html";
 import offlineHtml from "../shell/offline.html";
 import { offlineMessages } from "../shell/offline.messages.js";
+import startupRecoveryHtml from "../shell/startup-recovery-lingerx.html";
+import { startupRecoveryMessages } from "../shell/startup-recovery-lingerx.messages.js";
 import titlebarHtml from "../shell/titlebar.html";
 import { titlebarMessages } from "../shell/titlebar.messages.js";
 import {
@@ -43,6 +45,16 @@ import {
   type GatewayConsoleNavigateTarget,
   type VoiceWindowBoundsResult,
 } from "../shared/api.js";
+import {
+  COLD_START_RECOVERY_PATH,
+  COLD_START_RECOVERY_URL,
+  type ColdStartRecoveryState,
+  buildColdStartRecoveryState,
+  embedColdStartRecoveryPayload,
+  isBlankOrErrorDocumentUrl,
+  isColdStartRecoveryActionPath,
+  isColdStartRecoveryUrl,
+} from "./cold-start-recovery-lingerx.js";
 import { attachContentContextMenu } from "./context-menu.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
 import { diagnosticsDialogs } from "./diagnostics-dialogs.js";
@@ -463,6 +475,11 @@ export class WindowManagerModule implements Module {
   #updatingProgress: UpdatingProgressState | undefined;
   #updatingPageLoaded = false;
   #offlineActionToken: string | undefined;
+  #coldStartRecoveryState: ColdStartRecoveryState | undefined;
+  #coldStartRecoveryLoaded = false;
+  #recoveryActionToken: string | undefined;
+  #pendingStartFailure: string | undefined;
+  #recoveryReloadAttempted = false;
   // Tracks the active floating voice window, when there is one.
   #closeBriefing?: () => void;
   #voiceWindow:
@@ -528,6 +545,17 @@ export class WindowManagerModule implements Module {
         if (this.#gatewayView && !this.#gatewayView.webContents.isDestroyed()) {
           this.#gatewayView.webContents.reload();
         }
+        if (
+          this.#coldStartRecoveryState &&
+          this.#content &&
+          !this.#content.webContents.isDestroyed() &&
+          isColdStartRecoveryUrl(this.#content.webContents.getURL())
+        ) {
+          this.#coldStartRecoveryLoaded = false;
+          void this.#content.webContents
+            .loadURL(COLD_START_RECOVERY_URL)
+            .catch(() => undefined);
+        }
       }),
     );
     if (
@@ -547,6 +575,11 @@ export class WindowManagerModule implements Module {
     this.#pendingShowBeforeStart = false;
     this.#pendingNavigatePath = undefined;
     this.#offlineActionToken = undefined;
+    this.#recoveryActionToken = undefined;
+    this.#coldStartRecoveryState = undefined;
+    this.#coldStartRecoveryLoaded = false;
+    this.#pendingStartFailure = undefined;
+    this.#recoveryReloadAttempted = false;
     this.#clearRevealTimer();
     if (this.#pendingNavigationTimer !== undefined) {
       clearImmediate(this.#pendingNavigationTimer);
@@ -982,12 +1015,48 @@ export class WindowManagerModule implements Module {
       if (!this.#content || this.#content.webContents.isDestroyed()) {
         this.#attachFullContentView(this.#window);
         this.#relayout?.();
+        if (this.#coldStartRecoveryState) {
+          this.showColdStartRecovery(this.#coldStartRecoveryState);
+          if (!this.#isWindowHidden(this.#window)) {
+            this.#window.show();
+            this.#window.focus();
+          } else {
+            this.#pendingShow = true;
+            this.#scheduleRevealFallback();
+          }
+          return;
+        }
+        if (this.#pendingStartFailure !== undefined) {
+          this.#loadLocal("failed", this.#pendingStartFailure);
+          if (!this.#isWindowHidden(this.#window)) {
+            this.#window.show();
+            this.#window.focus();
+          } else {
+            this.#pendingShow = true;
+            this.#scheduleRevealFallback();
+          }
+          return;
+        }
         this.#reloadForShow(this.#isWindowHidden(this.#window));
         return;
       }
       if (
+        this.#coldStartRecoveryState &&
+        (!isColdStartRecoveryUrl(this.#content.webContents.getURL()) ||
+          isBlankOrErrorDocumentUrl(this.#content.webContents.getURL()))
+      ) {
+        this.#loadColdStartRecoveryPage();
+      } else if (
+        this.#pendingStartFailure !== undefined &&
+        this.#showingShellPage === "start-failed" &&
+        isBlankOrErrorDocumentUrl(this.#content.webContents.getURL())
+      ) {
+        this.#loadLocal("failed", this.#pendingStartFailure);
+      }
+      if (
         this.#isWindowHidden(this.#window) &&
         this.#serverUrl() &&
+        !this.#coldStartRecoveryState &&
         (this.#showingShellPage === "offline" ||
           (this.#showingShellPage === "none" && this.#loadFailed))
       ) {
@@ -1010,7 +1079,13 @@ export class WindowManagerModule implements Module {
     this.#pendingShow = true;
     this.#ensureWindow();
     this.#scheduleRevealFallback();
-    this.#loadConfiguredServer("boot");
+    if (this.#coldStartRecoveryState) {
+      this.#loadColdStartRecoveryPage();
+    } else if (this.#pendingStartFailure !== undefined) {
+      this.#loadLocal("failed", this.#pendingStartFailure);
+    } else {
+      this.#loadConfiguredServer("boot");
+    }
     if (process.env.LINGER_NO_FOCUS !== "1") {
       this.#content?.webContents.focus();
     }
@@ -1497,6 +1572,19 @@ export class WindowManagerModule implements Module {
     if (process.platform === "win32") {
       window.setTitleBarOverlay?.(titleBarOverlayOptions(colors));
     }
+    if (
+      this.#coldStartRecoveryLoaded &&
+      this.#content &&
+      !this.#content.webContents.isDestroyed() &&
+      isColdStartRecoveryUrl(this.#content.webContents.getURL())
+    ) {
+      const theme = this.#ctx?.config.get().theme ?? "system";
+      void this.#content.webContents
+        .executeJavaScript(
+          `window.__lingerSetColdStartTheme?.(${JSON.stringify(theme)})`,
+        )
+        .catch(() => undefined);
+    }
   }
 
   #quitFromClose(window: BaseWindow): void {
@@ -1673,6 +1761,11 @@ export class WindowManagerModule implements Module {
     this.#shellPageMode = "none";
     this.#shellPageContent = undefined;
     this.#offlineActionToken = undefined;
+    this.#recoveryActionToken = undefined;
+    this.#coldStartRecoveryState = undefined;
+    this.#coldStartRecoveryLoaded = false;
+    this.#pendingStartFailure = undefined;
+    this.#recoveryReloadAttempted = false;
     this.#updatingProgress = undefined;
     this.#updatingPageLoaded = false;
     this.#loadFailed = false;
@@ -1741,11 +1834,99 @@ export class WindowManagerModule implements Module {
 
   // The services on this computer did not start; Try Again starts them again.
   showStartFailed(reason: string): void {
+    this.#coldStartRecoveryState = undefined;
+    this.#coldStartRecoveryLoaded = false;
+    this.#recoveryActionToken = undefined;
+    this.#pendingStartFailure = reason;
     this.#loadLocal("failed", reason);
+  }
+
+  // Shows the standalone cold-start recovery shell page (app://shell/startup-recovery-lingerx.html),
+  // completely independent of the local Web/TeamHub server. Persists recovery state
+  // even if the window has not been created yet (e.g. --background boot) so opening
+  // the window later never lands on a blank white screen.
+  showColdStartRecovery(state: ColdStartRecoveryState): void {
+    const canSend = this.#canSendDiagnostics();
+    const enriched: ColdStartRecoveryState = {
+      ...state,
+      canSendDiagnostics: canSend || state.canSendDiagnostics,
+    };
+    this.#coldStartRecoveryState = enriched;
+    this.#pendingStartFailure = undefined;
+    this.#updatingProgress = undefined;
+    this.#updatingPageLoaded = false;
+    this.#recoveryReloadAttempted = false;
+    const busy =
+      enriched.phase === "starting" ||
+      enriched.phase === "auto-retrying" ||
+      enriched.phase === "retrying";
+    this.#pendingTargetOrigin = undefined;
+    this.#showingShellPage = busy ? "starting" : "start-failed";
+    this.#shellPageMode = busy ? "starting" : "start-failed";
+    this.#loadFailed = !busy;
+    this.#awaitingFailedLoadCommit = false;
+    const contents = this.#content?.webContents;
+    if (!contents || contents.isDestroyed()) {
+      this.#shellPageContent = undefined;
+      this.#coldStartRecoveryLoaded = false;
+      return;
+    }
+    this.#shellPageContent = contents;
+    if (
+      this.#coldStartRecoveryLoaded &&
+      isColdStartRecoveryUrl(contents.getURL())
+    ) {
+      this.#pushColdStartRecoveryState(contents, enriched);
+      return;
+    }
+    this.#loadColdStartRecoveryPage();
+  }
+
+  clearColdStartRecovery(): void {
+    this.#coldStartRecoveryState = undefined;
+    this.#coldStartRecoveryLoaded = false;
+    this.#recoveryActionToken = undefined;
+    this.#pendingStartFailure = undefined;
+    this.#recoveryReloadAttempted = false;
+  }
+
+  coldStartRecoveryState(): ColdStartRecoveryState | undefined {
+    return this.#coldStartRecoveryState;
+  }
+
+  #canSendDiagnostics(): boolean {
+    try {
+      return Boolean(
+        this.#ctx?.get<DiagnosticsModule>("Diagnostics").uploadUrl(),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  #loadColdStartRecoveryPage(): void {
+    const contents = this.#content?.webContents;
+    if (!contents || contents.isDestroyed()) return;
+    this.#loadFailureSeq += 1;
+    this.#coldStartRecoveryLoaded = false;
+    this.#shellPageContent = contents;
+    void contents.loadURL(COLD_START_RECOVERY_URL).catch(() => undefined);
+  }
+
+  #pushColdStartRecoveryState(
+    contents: WebContents,
+    state: ColdStartRecoveryState,
+  ): void {
+    if (contents.isDestroyed()) return;
+    const script = `window.__lingerUpdateColdStartRecovery?.(${JSON.stringify(state)})`;
+    void contents.executeJavaScript(script).catch(() => undefined);
   }
 
   #loadLocal(mode: "updating" | "starting" | "failed", value: string): void {
     if (this.deferBackendNavigation && mode !== "failed") return;
+    if (mode !== "failed") {
+      this.#pendingStartFailure = undefined;
+    }
     this.#updatingProgress = undefined;
     this.#updatingPageLoaded = false;
     const contents = this.#content?.webContents;
@@ -2027,7 +2208,30 @@ export class WindowManagerModule implements Module {
     );
     contents.on("did-fail-load", (_event, code, description, url, isMain) => {
       // -3 is an aborted load, usually a navigation replacing another.
-      if (!isMain || code === -3 || url.startsWith(OFFLINE_ORIGIN)) return;
+      if (!isMain || code === -3) return;
+      if (isColdStartRecoveryUrl(url)) {
+        this.#revealIfPending();
+        this.#ctx?.log.warn("window.recovery_page_load_failed", {
+          code,
+          description,
+        });
+        if (!this.#recoveryReloadAttempted && !this.#quitting) {
+          this.#recoveryReloadAttempted = true;
+          this.#loadColdStartRecoveryPage();
+        } else if (this.#coldStartRecoveryState) {
+          this.#loadLocal(
+            "failed",
+            this.#coldStartRecoveryState.diagnosticsText || description,
+          );
+        }
+        return;
+      }
+      if (url.startsWith(OFFLINE_ORIGIN)) return;
+      if (this.#coldStartRecoveryState) {
+        this.#revealIfPending();
+        this.#loadColdStartRecoveryPage();
+        return;
+      }
       const serverUrl = this.#serverUrl();
       // Ignore late failures from an older origin after the server moved or
       // changed, so they never clobber the active navigation with Starting.
@@ -2060,6 +2264,10 @@ export class WindowManagerModule implements Module {
           this.#serverUrl() !== serverUrl
         )
           return;
+        if (this.#coldStartRecoveryState) {
+          this.#loadColdStartRecoveryPage();
+          return;
+        }
         if (resumable) this.showStarting();
         else {
           this.#loadOffline(description, managed);
@@ -2070,6 +2278,17 @@ export class WindowManagerModule implements Module {
     contents.on("did-finish-load", () => {
       this.#revealIfPending();
       const loadedUrl = contents.getURL();
+      if (isColdStartRecoveryUrl(loadedUrl)) {
+        this.#coldStartRecoveryLoaded = true;
+        this.#recoveryReloadAttempted = false;
+        if (this.#coldStartRecoveryState) {
+          this.#pushColdStartRecoveryState(
+            contents,
+            this.#coldStartRecoveryState,
+          );
+        }
+        return;
+      }
       const isOffline = loadedUrl.startsWith(OFFLINE_ORIGIN);
       if (isOffline && this.#updatingProgress) {
         this.#updatingPageLoaded = true;
@@ -2088,6 +2307,10 @@ export class WindowManagerModule implements Module {
         this.#shellPageMode = "none";
         this.#shellPageContent = undefined;
         this.#offlineActionToken = undefined;
+        this.#recoveryActionToken = undefined;
+        this.#coldStartRecoveryState = undefined;
+        this.#coldStartRecoveryLoaded = false;
+        this.#pendingStartFailure = undefined;
         this.#loadFailed = false;
         if (this.#lastLoadReason !== undefined) {
           const durationMs =
@@ -2115,9 +2338,62 @@ export class WindowManagerModule implements Module {
         ms: Date.now() - startedAt,
       });
     });
+    // Intercept Cmd+R / Ctrl+R / F5 while cold-start recovery is active or the
+    // view is blank/errored so manual refresh never leaves a white screen and
+    // routes safely through single-flight local-server recovery.
+    contents.on("before-input-event", (event, input) => {
+      if (input.type !== "keyDown") return;
+      const key = input.key.toLowerCase();
+      const isReloadKey =
+        key === "f5" ||
+        (key === "r" &&
+          (process.platform === "darwin"
+            ? input.meta && !input.control && !input.alt
+            : input.control && !input.meta && !input.alt));
+      if (!isReloadKey) return;
+      const currentUrl = contents.getURL();
+      const recovery = this.#coldStartRecoveryState;
+      if (recovery) {
+        event.preventDefault();
+        if (!isColdStartRecoveryUrl(currentUrl)) {
+          this.#loadColdStartRecoveryPage();
+        }
+        if (recovery.phase === "failed" || recovery.phase === "exhausted") {
+          this.#ctx?.bus.emit("local-server.retry");
+        }
+        return;
+      }
+      if (
+        this.#pendingStartFailure !== undefined &&
+        (this.#showingShellPage === "start-failed" ||
+          isBlankOrErrorDocumentUrl(currentUrl))
+      ) {
+        event.preventDefault();
+        this.#loadLocal("failed", this.#pendingStartFailure);
+        return;
+      }
+      if (isBlankOrErrorDocumentUrl(currentUrl) && this.#serverUrl()) {
+        event.preventDefault();
+        this.#loadConfiguredServer("retry");
+      }
+    });
     // A new page in the window no longer knows the previews of the last one.
     contents.on("did-navigate", () => this.#previews.closeAll());
-    contents.on("render-process-gone", () => this.#previews.closeAll());
+    contents.on("render-process-gone", (_event, details) => {
+      this.#previews.closeAll();
+      this.#coldStartRecoveryLoaded = false;
+      this.#ctx?.log.warn("window.render_process_gone", {
+        reason: details?.reason ?? "unknown",
+      });
+      if (this.#quitting || contents.isDestroyed()) return;
+      if (this.#coldStartRecoveryState) {
+        this.#loadColdStartRecoveryPage();
+      } else if (this.#pendingStartFailure !== undefined) {
+        this.#loadLocal("failed", this.#pendingStartFailure);
+      } else if (this.#showingShellPage === "starting") {
+        this.showStarting();
+      }
+    });
     attachContentContextMenu({
       contents,
       getWindow: () => this.#window,
@@ -2375,6 +2651,29 @@ export class WindowManagerModule implements Module {
     }
   }
 
+  #isTrustedRecoveryAction(
+    request: Request,
+    formParams: URLSearchParams,
+  ): boolean {
+    if (request.method !== "POST") return false;
+    if (this.#showingShellPage === "none") return false;
+    const expectedToken = this.#recoveryActionToken;
+    if (!expectedToken) return false;
+    const contents = this.#content?.webContents;
+    if (contents && !contents.isDestroyed?.()) {
+      if (!isColdStartRecoveryUrl(contents.getURL())) return false;
+    }
+    const fetchDest = request.headers.get("sec-fetch-dest");
+    if (fetchDest && fetchDest !== "document") return false;
+    const fetchMode = request.headers.get("sec-fetch-mode");
+    if (fetchMode && fetchMode !== "navigate") return false;
+    const originHeader = request.headers.get("origin");
+    if (originHeader && originHeader !== SHELL_ORIGIN) return false;
+    const referrer = request.headers.get("referer") || request.referrer;
+    if (referrer && !isColdStartRecoveryUrl(referrer)) return false;
+    return timingSafeTokenMatch(expectedToken, formParams.get("token") ?? "");
+  }
+
   async #serveApp(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.host === "shell") {
@@ -2382,6 +2681,87 @@ export class WindowManagerModule implements Module {
         return html(this.#localize(titlebarHtml, titlebarMessages));
       if (url.pathname === "/gateway.html" || url.pathname === "/gateway")
         return html(this.#localize(gatewayHtml, gatewayMessages));
+      if (url.pathname === COLD_START_RECOVERY_PATH) {
+        if (request.method !== "GET")
+          return new Response(null, { status: 405 });
+        const token = randomBytes(32).toString("hex");
+        this.#recoveryActionToken = token;
+        const recoveryState =
+          this.#coldStartRecoveryState ??
+          buildColdStartRecoveryState({
+            phase: "failed",
+            attempt: 1,
+            maxAutoAttempts: 3,
+            canSendDiagnostics: this.#canSendDiagnostics(),
+          });
+        return html(
+          embedColdStartRecoveryPayload(
+            this.#localize(startupRecoveryHtml, startupRecoveryMessages),
+            {
+              token,
+              state: recoveryState,
+              theme: this.#ctx?.config.get().theme ?? "system",
+              platform: process.platform,
+            },
+          ),
+        );
+      }
+      if (isColdStartRecoveryActionPath(url.pathname)) {
+        const formParams =
+          request.method === "POST"
+            ? await this.#parseOfflineActionForm(request)
+            : undefined;
+        if (
+          !formParams ||
+          !this.#isTrustedRecoveryAction(request, formParams)
+        ) {
+          this.#ctx?.log.warn("window.recovery_action_rejected", {
+            pathname: url.pathname,
+            method: request.method,
+          });
+          return new Response(null, { status: 403 });
+        }
+        if (url.pathname === "/startup-recovery/retry") {
+          this.#ctx!.bus.emit("local-server.retry");
+          return new Response(null, { status: 204 });
+        }
+        if (
+          url.pathname === "/startup-recovery/logs" ||
+          url.pathname === "/startup-recovery/diagnostics"
+        ) {
+          const diagnostics = this.#ctx!.get<DiagnosticsModule>("Diagnostics");
+          void (
+            url.pathname === "/startup-recovery/logs"
+              ? diagnostics.openLogs()
+              : diagnostics.save()
+          ).catch((error: unknown) =>
+            this.#ctx?.log.warn("window.diagnostics_failed", {
+              error: String(error),
+            }),
+          );
+          return new Response(null, { status: 204 });
+        }
+        if (url.pathname === "/startup-recovery/send") {
+          void sendWithPrompts(
+            this.#ctx!.get<DiagnosticsModule>("Diagnostics").sender,
+            diagnosticsDialogs(() => this.#window, this.#language().t),
+          );
+          return new Response(null, { status: 204 });
+        }
+        if (url.pathname === "/startup-recovery/copy-diagnostics") {
+          const text = this.#coldStartRecoveryState?.diagnosticsText;
+          if (text) void clipboard.writeText(text);
+          return new Response(null, { status: 204 });
+        }
+        if (url.pathname === "/startup-recovery/reset") {
+          this.#recoveryActionToken = undefined;
+          this.#coldStartRecoveryState = undefined;
+          this.#coldStartRecoveryLoaded = false;
+          this.hide();
+          this.#ctx!.bus.emit("local-server.reset");
+          return new Response(null, { status: 204 });
+        }
+      }
       if (url.pathname === "/logo.png")
         return new Response(Buffer.from(iconPng), {
           headers: { "content-type": "image/png" },

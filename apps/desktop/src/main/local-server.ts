@@ -172,6 +172,15 @@ import {
   nodeRuntimeDownloadUrls,
 } from "../../../../scripts/local-computer-node-distributions.mjs";
 import { applyAirgapChildEnv } from "./airgap-guard.js";
+import {
+  COLD_START_AUTO_RETRY_DELAYS_MS,
+  type ColdStartFailureMetadata,
+  type ColdStartRecoveryState,
+  buildColdStartRecoveryState,
+  extractColdStartFailureMetadata,
+  isRecoverableColdStartTimeout,
+  nextColdStartAutoRetryDelayMs,
+} from "./cold-start-recovery-lingerx.js";
 import type { DesktopConfig } from "./config.js";
 import type { Logger } from "./log.js";
 import {
@@ -654,9 +663,21 @@ export interface LocalServerOptions extends DeferredSourceUpgradeOptions {
   // services resume (used by V2 ReleaseOrchestrator to complete interrupted
   // pre-commit upgrade rollback before LocalServer boots services).
   readonly beforeResume?: () => Promise<void>;
+  // Bounded auto-retry backoff delays (ms) when cold-start resume hits a
+  // recoverable timeout; COLD_START_AUTO_RETRY_DELAYS_MS ([2s, 5s]) by default.
+  readonly coldStartAutoRetryDelaysMs?: readonly number[];
   // Optional Ed25519 signing keys for localmodels active.json verification;
   // defaults to the pinned production key registry.
   readonly kitPublicKeys?: Readonly<Record<string, KeyObject | string>>;
+}
+
+class ResumeStageFailure extends Error {
+  readonly metadata: ColdStartFailureMetadata;
+  constructor(message: string, metadata: ColdStartFailureMetadata) {
+    super(message);
+    this.name = "ResumeStageFailure";
+    this.metadata = metadata;
+  }
 }
 
 // The starter Room the server makes for a new owner, with their Agents.
@@ -856,6 +877,9 @@ export class LocalServerModule implements Module {
   #resuming = false;
   #deferredSourceUpgradePending = false;
   #activeResume: Promise<void> | undefined;
+  #retryTask: Promise<void> | undefined;
+  #autoRetryWake: (() => void) | undefined;
+  #coldStartRecovery: ColdStartRecoveryState | undefined;
   #activeReconcile: Promise<void> | undefined;
   readonly #activeBackgroundTools = new Set<Promise<void>>();
   #busyCount = 0;
@@ -1053,10 +1077,15 @@ export class LocalServerModule implements Module {
       // un-restored non-rollbackSafe V2 database; fail closed until recovery
       // succeeds.
       this.#set("failed", startFailure);
-      if (resumes)
-        ctx
-          .get<WindowManagerModule>("WindowManager")
-          ?.showStartFailed(startFailure);
+      if (resumes) {
+        const windows = ctx.get<WindowManagerModule>("WindowManager");
+        this.#presentStartFailure(windows, startFailure, {
+          stage: beforeResumeFailure ? "before_resume" : "legacy_migration",
+          errorCode: beforeResumeFailure
+            ? "BEFORE_RESUME_FAILED"
+            : "LEGACY_MIGRATION_FAILED",
+        });
+      }
     } else if (record && resumes) void this.#resume(record, this.#abort.signal);
     this.#offDaemon = ctx.bus.on("computer.failed", (reason) => {
       this.#daemonFailure = reason;
@@ -1069,12 +1098,19 @@ export class LocalServerModule implements Module {
     });
     this.#offRetry = ctx.bus.on("local-server.retry", () => {
       if (this.#recoverySuspendCount > 0) return;
+      if (this.#activeResume) {
+        // Deduplicate against the active single-flight resume; if it is
+        // sleeping in an auto-retry backoff delay, wake it immediately.
+        this.#autoRetryWake?.();
+        return;
+      }
+      if (this.#retryTask) return;
       if (this.#phase === "ready") {
         void this.#recoverUnreachable("retry", 0, false);
         return;
       }
       if (this.#phase !== "failed") return;
-      void (async () => {
+      const retryRun = (async () => {
         if (this.#beforeResumeBlocked && this.#options.beforeResume) {
           try {
             await this.#options.beforeResume();
@@ -1086,9 +1122,14 @@ export class LocalServerModule implements Module {
               error: retryFailure,
             });
             this.#set("failed", retryFailure);
-            ctx
-              .get<WindowManagerModule>("WindowManager")
-              ?.showStartFailed(retryFailure);
+            this.#presentStartFailure(
+              ctx.get<WindowManagerModule>("WindowManager"),
+              retryFailure,
+              {
+                stage: "before_resume",
+                errorCode: "BEFORE_RESUME_FAILED",
+              },
+            );
             return;
           }
         }
@@ -1098,12 +1139,17 @@ export class LocalServerModule implements Module {
           target &&
           this.#phase === "failed" &&
           this.#recoverySuspendCount === 0 &&
-          !this.#beforeResumeBlocked
+          !this.#beforeResumeBlocked &&
+          !this.#activeResume
         ) {
           record = target;
-          void this.#resume(target, this.#abort.signal);
+          await this.#resume(target, this.#abort.signal);
         }
-      })();
+      })().finally(() => {
+        if (this.#retryTask === retryRun) this.#retryTask = undefined;
+      });
+      this.#retryTask = retryRun;
+      void retryRun;
     });
     this.#offReset = ctx.bus.on("local-server.reset", () => {
       record = undefined;
@@ -6518,6 +6564,60 @@ export class LocalServerModule implements Module {
     });
   }
 
+  coldStartRecoveryState(): ColdStartRecoveryState | undefined {
+    return this.#coldStartRecovery;
+  }
+
+  #presentStartFailure(
+    windows: WindowManagerModule | undefined,
+    message: string,
+    metadata: ColdStartFailureMetadata,
+    options?: {
+      readonly attempt?: number;
+      readonly maxAutoAttempts?: number;
+      readonly exhausted?: boolean;
+    },
+  ): void {
+    const autoDelays =
+      this.#options.coldStartAutoRetryDelaysMs ??
+      COLD_START_AUTO_RETRY_DELAYS_MS;
+    const maxAutoAttempts = options?.maxAutoAttempts ?? 1 + autoDelays.length;
+    const state = buildColdStartRecoveryState({
+      phase: options?.exhausted ? "exhausted" : "failed",
+      metadata,
+      attempt: options?.attempt ?? 1,
+      maxAutoAttempts,
+    });
+    this.#coldStartRecovery = state;
+    if (typeof windows?.showColdStartRecovery === "function") {
+      windows.showColdStartRecovery(state);
+    } else {
+      windows?.showStartFailed(message);
+    }
+  }
+
+  async #waitForAutoRetryDelay(
+    delayMs: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (delayMs <= 0 || signal.aborted) return;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        if (this.#autoRetryWake === done) this.#autoRetryWake = undefined;
+        resolve();
+      };
+      const timer = setTimeout(done, delayMs);
+      timer.unref?.();
+      this.#autoRetryWake = done;
+      signal.addEventListener("abort", done, { once: true });
+    });
+  }
+
   #resume(
     record: LocalRecord,
     signal: AbortSignal,
@@ -6526,6 +6626,9 @@ export class LocalServerModule implements Module {
       readonly rethrowOnError?: boolean;
     },
   ): Promise<void> {
+    if (this.#activeResume) {
+      return this.#activeResume;
+    }
     const task = this.#resumeInner(record, signal, options).finally(() => {
       if (this.#activeResume === task) this.#activeResume = undefined;
     });
@@ -6548,8 +6651,29 @@ export class LocalServerModule implements Module {
     this.#resuming = true;
     const startedAt = Date.now();
     let stage = "fast_ready_check";
+    const autoRetryDelays =
+      this.#options.coldStartAutoRetryDelaysMs ??
+      COLD_START_AUTO_RETRY_DELAYS_MS;
+    const maxAutoAttempts = 1 + autoRetryDelays.length;
+    let attempt = 1;
     this.#ctx?.log.info("local_server.resume_started");
     const windows = this.#ctx?.get<WindowManagerModule>("WindowManager");
+    if (
+      retryingFromFailed &&
+      typeof windows?.showColdStartRecovery === "function"
+    ) {
+      const retryingState = buildColdStartRecoveryState({
+        phase: "retrying",
+        metadata: {
+          ...this.#coldStartRecovery?.diagnostics,
+          stage: "installer_resume",
+        },
+        attempt,
+        maxAutoAttempts,
+      });
+      this.#coldStartRecovery = retryingState;
+      windows.showColdStartRecovery(retryingState);
+    }
     this.#acquireBusy();
     try {
       const update = this.#sourceUpdate(currentRecord);
@@ -6629,7 +6753,12 @@ export class LocalServerModule implements Module {
           ms: Date.now() - checkStartedAt,
         });
         if (!reachable) {
-          windows?.showStarting();
+          if (
+            !retryingFromFailed ||
+            typeof windows?.showColdStartRecovery !== "function"
+          ) {
+            windows?.showStarting();
+          }
         } else {
           repoValid = await validateSourceRepository(currentRecord.repo).then(
             () => true,
@@ -6694,8 +6823,11 @@ export class LocalServerModule implements Module {
             }
           }
           // Fast-ready did not return, so foreground resume will run next;
-          // replace the start-failed page with Starting before #ensureSource / #runResume.
-          if (retryingFromFailed) {
+          // replace the legacy start-failed page with Starting before #ensureSource / #runResume.
+          if (
+            retryingFromFailed &&
+            typeof windows?.showColdStartRecovery !== "function"
+          ) {
             windows?.showStarting();
           }
         }
@@ -6716,15 +6848,84 @@ export class LocalServerModule implements Module {
           ))
           ? await this.#ensureSource(currentRecord.home, signal)
           : currentRecord.repo;
-      const serving = await this.#runResume(
-        currentRecord,
-        repo,
-        signal,
-        (next) => {
-          stage = next;
-        },
-        { skipAdoptKeys: keysAlreadyAdopted },
-      );
+      let serving: { source?: string; origin?: string; revived: boolean };
+      for (;;) {
+        try {
+          serving = await this.#runResume(
+            currentRecord,
+            repo,
+            signal,
+            (next) => {
+              stage = next;
+            },
+            { skipAdoptKeys: keysAlreadyAdopted && attempt === 1 },
+          );
+          break;
+        } catch (error) {
+          if (signal.aborted) return;
+          const failureMeta: ColdStartFailureMetadata =
+            error instanceof ResumeStageFailure ? error.metadata : { stage };
+          const delayMs =
+            !options?.rethrowOnError &&
+            this.#recoverySuspendCount === 0 &&
+            !this.#beforeResumeBlocked &&
+            isRecoverableColdStartTimeout(failureMeta)
+              ? nextColdStartAutoRetryDelayMs(attempt, autoRetryDelays)
+              : undefined;
+          if (delayMs === undefined) throw error;
+          const nextAttempt = attempt + 1;
+          this.#ctx?.log.warn("local_server.resume_auto_retry_scheduled", {
+            stage: failureMeta.stage ?? stage,
+            ...(failureMeta.substep ? { substep: failureMeta.substep } : {}),
+            ...(failureMeta.elapsedMs !== undefined
+              ? { substep_elapsed_ms: failureMeta.elapsedMs }
+              : {}),
+            ...(failureMeta.timeoutMs !== undefined
+              ? { substep_timeout_ms: failureMeta.timeoutMs }
+              : {}),
+            ...(failureMeta.causeCode
+              ? { cause_code: failureMeta.causeCode }
+              : {}),
+            attempt,
+            next_attempt: nextAttempt,
+            max_attempts: maxAutoAttempts,
+            delay_ms: delayMs,
+          });
+          const waitingState = buildColdStartRecoveryState({
+            phase: "auto-retrying",
+            metadata: {
+              ...failureMeta,
+              stage: failureMeta.stage ?? stage,
+              totalMs: Date.now() - startedAt,
+            },
+            attempt: nextAttempt,
+            maxAutoAttempts,
+            nextRetryDelayMs: delayMs,
+          });
+          this.#coldStartRecovery = waitingState;
+          if (typeof windows?.showColdStartRecovery === "function") {
+            windows.showColdStartRecovery(waitingState);
+          }
+          await this.#waitForAutoRetryDelay(delayMs, signal);
+          signal.throwIfAborted();
+          if (this.#recoverySuspendCount > 0) return;
+          attempt = nextAttempt;
+          const retryingState = buildColdStartRecoveryState({
+            phase: "retrying",
+            metadata: {
+              ...failureMeta,
+              stage: failureMeta.stage ?? stage,
+              totalMs: Date.now() - startedAt,
+            },
+            attempt,
+            maxAutoAttempts,
+          });
+          this.#coldStartRecovery = retryingState;
+          if (typeof windows?.showColdStartRecovery === "function") {
+            windows.showColdStartRecovery(retryingState);
+          }
+        }
+      }
       // The installer moves the web port off one another program took. The
       // record and the window follow the origin together (a launch resumes
       // only while they agree), and so does this computer's enrollment: it
@@ -6762,6 +6963,8 @@ export class LocalServerModule implements Module {
           source: path.basename(repo),
           from: currentRecord.version,
         });
+      this.#coldStartRecovery = undefined;
+      windows?.clearColdStartRecovery?.();
       this.#ready(
         origin,
         currentRecord.origin,
@@ -6776,21 +6979,53 @@ export class LocalServerModule implements Module {
       this.#scheduleBackgroundLocalmodelsTool(currentRecord.home);
       this.#ctx?.log.info("local_server.resume_succeeded", {
         total_ms: Date.now() - startedAt,
+        ...(attempt > 1 ? { attempt } : {}),
       });
       if (repo !== currentRecord.repo)
         void this.#schedulePruneSources(currentRecord.home, [repo]);
     } catch (error) {
       if (signal.aborted) return;
       const message = error instanceof Error ? error.message : String(error);
+      const totalMs = Date.now() - startedAt;
+      const failureMeta: ColdStartFailureMetadata =
+        error instanceof ResumeStageFailure
+          ? {
+              ...error.metadata,
+              stage: error.metadata.stage ?? stage,
+              totalMs,
+            }
+          : { stage, totalMs };
+      const exhausted =
+        isRecoverableColdStartTimeout(failureMeta) &&
+        attempt >= maxAutoAttempts;
+      this.#installerStage = failureMeta.stage ?? stage;
+      this.#installerErrorCode = failureMeta.errorCode;
+      this.#installerErrorCauseCode = failureMeta.causeCode;
       this.#ctx?.log.warn("local_server.resume_failed", {
         stage,
-        total_ms: Date.now() - startedAt,
+        total_ms: totalMs,
+        ...(failureMeta.substep ? { substep: failureMeta.substep } : {}),
+        ...(failureMeta.elapsedMs !== undefined
+          ? { substep_elapsed_ms: failureMeta.elapsedMs }
+          : {}),
+        ...(failureMeta.timeoutMs !== undefined
+          ? { substep_timeout_ms: failureMeta.timeoutMs }
+          : {}),
+        ...(failureMeta.errorCode ? { error_code: failureMeta.errorCode } : {}),
+        ...(failureMeta.causeCode ? { cause_code: failureMeta.causeCode } : {}),
+        ...(attempt > 1 ? { attempt, max_attempts: maxAutoAttempts } : {}),
+        ...(exhausted ? { exhausted: true } : {}),
         error: this.#formatResumeError(message),
       });
       this.#set("failed", message);
-      windows?.showStartFailed(message);
+      this.#presentStartFailure(windows, message, failureMeta, {
+        attempt,
+        maxAutoAttempts,
+        exhausted,
+      });
       if (options?.rethrowOnError) throw error;
     } finally {
+      this.#autoRetryWake = undefined;
       this.#releaseBusy();
       this.#resuming = false;
     }
@@ -7099,20 +7334,32 @@ export class LocalServerModule implements Module {
           return;
         }
         if (spawnError !== undefined) {
-          reject(
+          const spawnMessage =
             spawnError instanceof Error
-              ? spawnError
-              : new Error(
-                  typeof spawnError === "string"
-                    ? spawnError
-                    : "The installer resume failed to start",
-                ),
+              ? spawnError.message
+              : typeof spawnError === "string"
+                ? spawnError
+                : "The installer resume failed to start";
+          reject(
+            new ResumeStageFailure(spawnMessage, {
+              stage: "installer_resume",
+              errorCode: "INSTALLER_SPAWN_FAILED",
+            }),
           );
           return;
         }
         const parsed = parseResumeOutcome(output);
         if (parsed) resolve(parsed);
-        else reject(new Error(`The installer exited with code ${code}`));
+        else
+          reject(
+            new ResumeStageFailure(`The installer exited with code ${code}`, {
+              stage: "installer_resume",
+              errorCode:
+                typeof code === "number"
+                  ? `INSTALLER_EXIT_${code}`
+                  : "INSTALLER_CRASHED",
+            }),
+          );
       };
       // Handle abort manually instead of passing a signal option to Node's
       // child process spawner, which rejects immediately before the child
@@ -7220,10 +7467,15 @@ export class LocalServerModule implements Module {
             ? RESUME_ACTIONS[code]
             : undefined;
       const notReady = localModelNotReadyMessage(reasons);
-      throw new Error(
+      const failureMetadata = extractColdStartFailureMetadata(
+        outcome.details,
+        "installer_resume",
+      );
+      throw new ResumeStageFailure(
         [notReady, outcome.message || "The installation stopped", action]
           .filter(Boolean)
           .join(" "),
+        failureMetadata,
       );
     }
     // The services run without the BYOK gateway; the Computer mounts it
@@ -7902,6 +8154,13 @@ interface ResumeOutcome {
   details?: {
     source?: unknown;
     origin?: unknown;
+    stage?: unknown;
+    substep?: unknown;
+    commandName?: unknown;
+    elapsedMs?: unknown;
+    timeoutMs?: unknown;
+    idleTimeoutMs?: unknown;
+    retryable?: unknown;
     code?: unknown;
     causeCode?: unknown;
     reasons?: unknown;

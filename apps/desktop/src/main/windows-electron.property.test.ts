@@ -404,6 +404,10 @@ vi.mock("../shell/titlebar.html", () => ({
 vi.mock("../shell/gateway.html", () => ({
   default: '<html lang="en"><script>/* gateway */</script></html>',
 }));
+vi.mock("../shell/startup-recovery-lingerx.html", () => ({
+  default:
+    '<html lang="en"><head><meta name="linger-recovery-token" content="__LINGER_RECOVERY_TOKEN__" /></head><script>/* recovery */</script></html>',
+}));
 vi.mock("../shell/messages.html", () => ({
   default: "<script>/* messages */</script>",
 }));

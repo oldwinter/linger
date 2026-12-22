@@ -59,6 +59,7 @@ vi.mock("./shell-font.js", () => ({ shellGeistFontResponse: vi.fn() }));
 vi.mock("../shell/offline.html", () => ({ default: "" }));
 vi.mock("../shell/titlebar.html", () => ({ default: "" }));
 vi.mock("../shell/gateway.html", () => ({ default: "" }));
+vi.mock("../shell/startup-recovery-lingerx.html", () => ({ default: "" }));
 vi.mock("../shell/messages.html", () => ({ default: "" }));
 
 const origin = "http://localhost:3000";
