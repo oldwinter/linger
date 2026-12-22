@@ -1635,6 +1635,7 @@ const localAiControlErrorStatus = (code: string): LocalComputerHttpStatus => {
   if (code === "LOCAL_HEALTH_NOT_FOUND") return 404;
   if (
     code === "HUB_SEARCH_RATE_LIMITED" ||
+    code === "IDEMPOTENCY_STORE_FULL" ||
     code === "LOCAL_MEDIA_NOT_INSTALLED"
   )
     return 503;

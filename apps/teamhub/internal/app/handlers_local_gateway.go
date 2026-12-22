@@ -169,7 +169,7 @@ func mapLocalGatewayErrorStatus(upstreamStatus int, code string) int {
 		return http.StatusRequestEntityTooLarge
 	case "POLICY_LOCKED", "AUTOREVIEW_POLICY_LOCKED":
 		return http.StatusForbidden
-	case "HUB_SEARCH_RATE_LIMITED":
+	case "HUB_SEARCH_RATE_LIMITED", "IDEMPOTENCY_STORE_FULL":
 		return http.StatusTooManyRequests
 	case "PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL", "EXTGW_UNSUPPORTED_PROTOCOL",
 		"EXTGW_HERMES_IGNORE_USER_CONFIG", "EXTGW_AIRLOCK_PROXY_REQUIRED",

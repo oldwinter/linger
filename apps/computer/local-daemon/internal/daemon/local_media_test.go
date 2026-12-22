@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -12,6 +14,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -740,5 +744,147 @@ func TestLocalAiControllerOperationIDDeduplicationAndSeqSafety(t *testing.T) {
 	}
 	if len(accelValues) != 2 || accelValues[0] != false || accelValues[1] != true {
 		t.Fatalf("unexpected callback sequence: %v", accelValues)
+	}
+}
+
+func TestP1_9DaemonCacheCapacityProtectsRemoveReceiptsAndCapsConcurrentFlood(t *testing.T) {
+	// 1. Exact TestR3DaemonAtCapacity reproduction:
+	// Record a destructive remove receipt ("confirm-1"), fill cache to 512 AND
+	// add 20 more non-protected entries -> replaying "confirm-1" MUST hit cached
+	// receipt without re-executing destructive deletion!
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	cache := &daemonOpIdempotencyCache{
+		now: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		},
+	}
+
+	var removeExecutions atomic.Int32
+	removePayload := multimodal.CustomModelRemoveRequest{
+		ModelID: "custom-demo",
+		Mode:    "remove",
+	}
+	resRm, err := cache.Execute(context.Background(), "local_custom_models_remove", "confirm-1", removePayload, func() (map[string]any, error) {
+		removeExecutions.Add(1)
+		return map[string]any{"id": "custom-demo", "removed": true, "deleted_files": true}, nil
+	})
+	if err != nil || resRm["removed"] != true {
+		t.Fatalf("initial confirm-1 remove failed: res=%+v err=%v", resRm, err)
+	}
+
+	// Fill remaining 511 slots + 25 overflow non-protected entries (total 536 sequential ops).
+	for i := 0; i < daemonOpIdemMaxEntries+24; i++ {
+		_, fillErr := cache.Execute(context.Background(), "hardware_accel_set", fmt.Sprintf("fill-%d", i), map[string]any{"enabled": true, "seq": i + 1}, func() (map[string]any, error) {
+			return map[string]any{"enabled": true, "seq": i + 1}, nil
+		})
+		if fillErr != nil {
+			t.Fatalf("fill #%d failed: %v", i, fillErr)
+		}
+	}
+
+	cache.mu.Lock()
+	if len(cache.entries) > daemonOpIdemMaxEntries {
+		t.Fatalf("cache exceeded maxEntries: %d > %d", len(cache.entries), daemonOpIdemMaxEntries)
+	}
+	cache.mu.Unlock()
+
+	// Replay confirm-1: MUST hit protected remove receipt and NEVER execute callback a second time!
+	resRmReplay, err := cache.Execute(context.Background(), "local_custom_models_remove", "confirm-1", removePayload, func() (map[string]any, error) {
+		removeExecutions.Add(1)
+		return map[string]any{"id": "custom-demo", "removed": true, "deleted_files": true}, nil
+	})
+	if err != nil || resRmReplay["removed"] != true {
+		t.Fatalf("confirm-1 replay at capacity failed: res=%+v err=%v", resRmReplay, err)
+	}
+	if got := removeExecutions.Load(); got != 1 {
+		t.Fatalf("confirm-1 was evicted at capacity and re-executed destructive remove! executions=%d", got)
+	}
+
+	// 2. Exact TestR3DaemonFlood: 532 concurrent distinct IDs MUST stay strictly <= 512 during & after!
+	floodCache := &daemonOpIdempotencyCache{}
+	entered := make(chan struct{}, daemonOpIdemMaxEntries)
+	release := make(chan struct{})
+	var succeeded, rejected atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < daemonOpIdemMaxEntries+20; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, execErr := floodCache.Execute(context.Background(), "hardware_accel_set", fmt.Sprintf("flood-%d", idx), idx, func() (map[string]any, error) {
+				entered <- struct{}{}
+				<-release
+				return map[string]any{"idx": idx}, nil
+			})
+			if execErr == nil {
+				succeeded.Add(1)
+				return
+			}
+			var mmErr *multimodal.ManagerActionError
+			if errors.As(execErr, &mmErr) && mmErr.Code == "IDEMPOTENCY_STORE_FULL" {
+				rejected.Add(1)
+				return
+			}
+			t.Errorf("unexpected flood error for idx=%d: %v", idx, execErr)
+		}(i)
+	}
+	// Wait until all 512 slots are actively in-flight.
+	for i := 0; i < daemonOpIdemMaxEntries; i++ {
+		<-entered
+	}
+	floodCache.mu.Lock()
+	inFlightLen := len(floodCache.entries)
+	floodCache.mu.Unlock()
+	if inFlightLen > daemonOpIdemMaxEntries {
+		t.Fatalf("concurrent flood bypassed capacity cap while in-flight: %d > %d", inFlightLen, daemonOpIdemMaxEntries)
+	}
+	close(release)
+	wg.Wait()
+
+	if succeeded.Load() != daemonOpIdemMaxEntries || rejected.Load() != 20 {
+		t.Fatalf("expected 512 succeeded and 20 IDEMPOTENCY_STORE_FULL, got succeeded=%d rejected=%d", succeeded.Load(), rejected.Load())
+	}
+	floodCache.mu.Lock()
+	afterLen := len(floodCache.entries)
+	floodCache.mu.Unlock()
+	if afterLen > daemonOpIdemMaxEntries {
+		t.Fatalf("cache remained over capacity after flood: %d > %d", afterLen, daemonOpIdemMaxEntries)
+	}
+
+	// 3. 128 concurrent identical IDs execute exactly once.
+	sameCache := &daemonOpIdempotencyCache{}
+	var sameCalls atomic.Int32
+	var sameWG sync.WaitGroup
+	for i := 0; i < 128; i++ {
+		sameWG.Add(1)
+		go func() {
+			defer sameWG.Done()
+			_, e := sameCache.Execute(context.Background(), "hardware_accel_set", "same-op", true, func() (map[string]any, error) {
+				time.Sleep(10 * time.Millisecond)
+				sameCalls.Add(1)
+				return map[string]any{"enabled": true}, nil
+			})
+			if e != nil {
+				t.Errorf("same-op concurrent error: %v", e)
+			}
+		}()
+	}
+	sameWG.Wait()
+	if sameCalls.Load() != 1 {
+		t.Fatalf("128 concurrent identical IDs executed %d times, want 1", sameCalls.Load())
+	}
+
+	// 4. After 15m TTL expiry, protected remove receipt expires cleanly.
+	clockMu.Lock()
+	now = now.Add(daemonOpIdemTTL + time.Second)
+	clockMu.Unlock()
+	_, err = cache.Execute(context.Background(), "local_custom_models_remove", "confirm-1", removePayload, func() (map[string]any, error) {
+		removeExecutions.Add(1)
+		return map[string]any{"id": "custom-demo", "removed": true}, nil
+	})
+	if err != nil || removeExecutions.Load() != 2 {
+		t.Fatalf("expected expired receipt to re-execute cleanly after TTL, err=%v executions=%d", err, removeExecutions.Load())
 	}
 }

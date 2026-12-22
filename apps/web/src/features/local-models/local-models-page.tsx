@@ -2417,6 +2417,7 @@ function Library({
                 <VadStatusCard
                   compact
                   computerId={computerId}
+                  offline={offline}
                   tenantId={tenantId}
                 />
               ) : null}

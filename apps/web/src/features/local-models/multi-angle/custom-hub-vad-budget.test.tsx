@@ -401,7 +401,16 @@ describe("Phase 4 Web UI: Custom Models, Multi-Modality Hub, VAD Card & ONNX/Aud
 
   it("renders honest VAD runtime state: never claims silero without runtime confirmation", async () => {
     const runtime = createTestTeamHubRuntime();
-    const vadState: { detector?: "silero" | "rms_fallback" } = {};
+    const vadState: {
+      detector?: "silero" | "rms_fallback" | "unknown";
+      running: boolean;
+      state: "loaded" | "stopped" | "standby";
+      computerStatus: "online" | "offline";
+    } = {
+      running: true,
+      state: "loaded",
+      computerStatus: "online",
+    };
     runtime.server.on(
       "GET",
       "/v0/tenants/{tenantId}/voice-media-policy",
@@ -417,17 +426,22 @@ describe("Phase 4 Web UI: Custom Models, Multi-Modality Hub, VAD Card & ONNX/Aud
       "/v0/tenants/{tenantId}/local-computers/{computerId}/local-speech",
       () => ({
         available: true,
+        computer: {
+          computer_id: computerId,
+          display_name: "Demo Studio Mac",
+          status: vadState.computerStatus,
+        },
         models: [],
         ...(vadState.detector
           ? {
               runtime: {
-                running: true,
-                state: "loaded",
+                running: vadState.running,
+                state: vadState.state,
                 requested_device: "gpu",
                 vram_used_bytes: 0,
                 ram_used_bytes: 0,
                 keep_loaded_seconds: 900,
-                active_sessions: 1,
+                active_sessions: vadState.running ? 1 : 0,
                 vad_detector: vadState.detector,
               },
             }
@@ -640,6 +654,142 @@ describe("Phase 4 Web UI: Custom Models, Multi-Modality Hub, VAD Card & ONNX/Aud
           ?.getAttribute("data-vad-engine"),
       ).toBe("silero");
     });
+
+    cleanup();
+
+    // Case 7 (Round-3 P1-8): Runtime stopped (running=false, state="stopped") even with stale vad_detector="silero"
+    // MUST NOT display "Ready" or "Confirmed active"!
+    vadState.detector = "silero";
+    vadState.running = false;
+    vadState.state = "stopped";
+    vadState.computerStatus = "online";
+    const qcStopped = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const resStopped = render(
+      <MemoryRouter>
+        <QueryClientProvider client={qcStopped}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <VadStatusCard computerId={computerId} tenantId={tenantId} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    await waitFor(() => {
+      expect(
+        resStopped.container
+          .querySelector("[data-vad-status-pill]")
+          ?.getAttribute("data-vad-status-pill"),
+      ).toBe("stopped");
+      expect(
+        resStopped.container
+          .querySelector("[data-vad-status-card]")
+          ?.getAttribute("data-vad-engine"),
+      ).toBe("unknown");
+    });
+    expect(resStopped.container.textContent).not.toMatch(
+      /Confirmed active|Ready/i,
+    );
+
+    cleanup();
+
+    // Case 8 (Round-3 P1-8): Computer offline with stale vad_detector="silero" MUST show offline, NEVER Ready/Confirmed active!
+    vadState.detector = "silero";
+    vadState.running = true;
+    vadState.state = "loaded";
+    vadState.computerStatus = "offline";
+    const qcOffline = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const resOffline = render(
+      <MemoryRouter>
+        <QueryClientProvider client={qcOffline}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <VadStatusCard computerId={computerId} tenantId={tenantId} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    await waitFor(() => {
+      expect(
+        resOffline.container
+          .querySelector("[data-vad-status-pill]")
+          ?.getAttribute("data-vad-status-pill"),
+      ).toBe("offline");
+      expect(
+        resOffline.container
+          .querySelector("[data-vad-status-card]")
+          ?.getAttribute("data-vad-engine"),
+      ).toBe("unknown");
+    });
+    expect(resOffline.container.textContent).not.toMatch(
+      /Confirmed active|Ready/i,
+    );
+
+    cleanup();
+
+    // Case 9 (Round-3 P1-8): rms_fallback with unconfirmed pack (no Desktop bridge) -> neutral copy, NEVER "Voice Pack is not installed"!
+    delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    vadState.detector = "rms_fallback";
+    vadState.running = true;
+    vadState.state = "loaded";
+    vadState.computerStatus = "online";
+    const qcNeutralNoBridge = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const resNeutralNoBridge = render(
+      <MemoryRouter>
+        <QueryClientProvider client={qcNeutralNoBridge}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <VadStatusCard computerId={computerId} tenantId={tenantId} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    await waitFor(() => {
+      expect(
+        resNeutralNoBridge.container
+          .querySelector("[data-vad-status-pill]")
+          ?.getAttribute("data-vad-status-pill"),
+      ).toBe("rms_fallback");
+    });
+    expect(resNeutralNoBridge.container.textContent).not.toMatch(
+      /Voice Pack is not installed/i,
+    );
+
+    cleanup();
+
+    // Case 10 (Round-3 P1-8): rms_fallback with pack state "verifying" -> neutral copy, NEVER "Voice Pack is not installed"!
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      optionalPacks: {
+        getSnapshot: async () => ({
+          profile: "slim",
+          packs: [{ id: "voice", state: "verifying", supported: true }],
+        }),
+      },
+    };
+    const qcNeutralVerifying = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const resNeutralVerifying = render(
+      <MemoryRouter>
+        <QueryClientProvider client={qcNeutralVerifying}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <VadStatusCard computerId={computerId} tenantId={tenantId} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    await waitFor(() => {
+      expect(
+        resNeutralVerifying.container
+          .querySelector("[data-vad-status-pill]")
+          ?.getAttribute("data-vad-status-pill"),
+      ).toBe("rms_fallback");
+    });
+    expect(resNeutralVerifying.container.textContent).not.toMatch(
+      /Voice Pack is not installed/i,
+    );
   });
 
   it("aborts stale probe when repo changes, preserves user-edited fields, handles already-installed cancel, and sanitizes unknown errors", async () => {

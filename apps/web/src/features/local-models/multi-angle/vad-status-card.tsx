@@ -22,6 +22,7 @@ export type RuntimeVadDetector = "silero" | "rms_fallback" | "unknown";
 export interface VadStatusCardProps {
   readonly compact?: boolean;
   readonly computerId: string;
+  readonly offline?: boolean;
   readonly tenantId: string;
   /** Optional live VAD detector reported by the active voice runtime. */
   readonly vadDetector?: RuntimeVadDetector | null;
@@ -30,12 +31,14 @@ export interface VadStatusCardProps {
 /**
  * Compact, honest Voice Activity Detection (VAD) status card shown in
  * Settings › Local Models › ASR and the "All" overview. Reflects the real
- * voice-runtime VAD detector when reported, and explicitly displays standby or
- * unverified states rather than assuming Silero is active from pack/speech flags.
+ * voice-runtime VAD detector only when the computer is online and local speech
+ * runtime is active; never claims Silero is active when stopped/offline, and
+ * uses neutral RMS copy whenever Desktop Voice Pack status is unconfirmed.
  */
 export function VadStatusCard({
   compact = false,
   computerId,
+  offline = false,
   tenantId,
   vadDetector,
 }: VadStatusCardProps) {
@@ -58,31 +61,66 @@ export function VadStatusCard({
     packState === "downloading" ||
     packState === "verifying" ||
     packState === "extracting";
-  const packInstalled = packState === "installed" || packState === "bundled";
+  const packConfirmedInstalled =
+    packState === "installed" || packState === "bundled";
+  const packConfirmedMissing = Boolean(
+    !packConfirmedInstalled &&
+    !packInstalling &&
+    packAvailability.bridgeAvailable &&
+    packAvailability.pack?.supported &&
+    (packState === "not-installed" || packState === "error"),
+  );
 
-  const reportedDetector: RuntimeVadDetector | undefined =
+  const computerOffline = Boolean(
+    offline || speechQuery.data?.computer?.status === "offline",
+  );
+  const speechRuntime = speechQuery.data?.runtime;
+  const runtimeState = (speechRuntime?.state ?? "") as string;
+  const runtimeStopped = Boolean(
+    speechRuntime &&
+    (speechRuntime.running === false ||
+      runtimeState === "stopped" ||
+      runtimeState === "error" ||
+      runtimeState === "idle" ||
+      runtimeState === "not_installed"),
+  );
+
+  const rawReportedDetector: RuntimeVadDetector | undefined =
     vadDetector ?? speechQuery.data?.runtime?.vad_detector ?? undefined;
+  const liveDetector: RuntimeVadDetector | undefined =
+    computerOffline || runtimeStopped ? undefined : rawReportedDetector;
 
   type VadCardMode =
     | "silero"
     | "rms_fallback"
+    | "offline"
+    | "stopped"
     | "installing"
     | "pack_missing"
     | "standby"
     | "unverified";
 
-  const mode: VadCardMode =
-    reportedDetector === "silero"
-      ? "silero"
-      : reportedDetector === "rms_fallback"
-        ? "rms_fallback"
-        : packInstalling
-          ? "installing"
-          : packInstalled
-            ? "standby"
-            : packAvailability.installableOnSlim
-              ? "pack_missing"
-              : "unverified";
+  const mode: VadCardMode = computerOffline
+    ? "offline"
+    : runtimeStopped
+      ? packInstalling
+        ? "installing"
+        : packConfirmedInstalled
+          ? "standby"
+          : packConfirmedMissing
+            ? "pack_missing"
+            : "stopped"
+      : liveDetector === "silero"
+        ? "silero"
+        : liveDetector === "rms_fallback"
+          ? "rms_fallback"
+          : packInstalling
+            ? "installing"
+            : packConfirmedInstalled
+              ? "standby"
+              : packConfirmedMissing
+                ? "pack_missing"
+                : "unverified";
 
   const statusTone =
     mode === "silero"
@@ -97,48 +135,61 @@ export function VadStatusCard({
   const statusText =
     mode === "silero"
       ? t(m.vadStatusReady)
-      : mode === "installing"
-        ? t(m.vadStatusInstalling)
-        : mode === "standby"
-          ? t(m.vadStatusStandby)
-          : mode === "pack_missing"
-            ? t(m.vadStatusPackMissing)
-            : mode === "rms_fallback"
-              ? t(m.vadStatusFallback)
-              : t(m.vadStatusUnverified);
+      : mode === "offline"
+        ? t(m.vadStatusOffline)
+        : mode === "stopped"
+          ? t(m.vadStatusStopped)
+          : mode === "installing"
+            ? t(m.vadStatusInstalling)
+            : mode === "standby"
+              ? t(m.vadStatusStandby)
+              : mode === "pack_missing"
+                ? t(m.vadStatusPackMissing)
+                : mode === "rms_fallback"
+                  ? t(m.vadStatusFallback)
+                  : t(m.vadStatusUnverified);
 
   const engineLabel =
     mode === "silero"
       ? t(m.vadEngineSilero)
-      : mode === "standby"
-        ? t(m.vadEngineStandby)
-        : mode === "pack_missing"
-          ? t(m.vadEnginePackMissing)
-          : mode === "rms_fallback"
-            ? t(m.vadEngineRms)
-            : t(m.vadEngineUnverified);
+      : mode === "offline" || mode === "stopped"
+        ? t(m.vadEngineInactive)
+        : mode === "standby"
+          ? t(m.vadEngineStandby)
+          : mode === "pack_missing"
+            ? t(m.vadEnginePackMissing)
+            : mode === "rms_fallback"
+              ? t(m.vadEngineRms)
+              : t(m.vadEngineUnverified);
 
   const description =
     mode === "silero"
       ? t(m.vadDescSilero)
-      : mode === "installing"
-        ? t(m.vadDescInstalling)
-        : mode === "standby"
-          ? t(m.vadDescStandby)
-          : mode === "pack_missing"
-            ? t(m.vadDescPackMissing)
-            : mode === "rms_fallback"
-              ? packInstalled
-                ? t(m.vadDescRmsWithPack)
-                : t(m.vadDescRmsNoPack)
-              : localSpeechEnabled
-                ? t(m.vadDescUnverified)
-                : t(m.vadDescRmsDisabled);
+      : mode === "offline"
+        ? t(m.vadDescOffline)
+        : mode === "stopped"
+          ? t(m.vadDescStopped)
+          : mode === "installing"
+            ? t(m.vadDescInstalling)
+            : mode === "standby"
+              ? t(m.vadDescStandby)
+              : mode === "pack_missing"
+                ? t(m.vadDescPackMissing)
+                : mode === "rms_fallback"
+                  ? packConfirmedInstalled
+                    ? t(m.vadDescRmsWithPack)
+                    : packConfirmedMissing
+                      ? t(m.vadDescRmsNoPack)
+                      : t(m.vadDescRmsNeutral)
+                  : localSpeechEnabled
+                    ? t(m.vadDescUnverified)
+                    : t(m.vadDescRmsDisabled);
 
   const bridge = getDesktopOptionalPacksBridge();
   const canInstallPack = Boolean(
-    (mode === "pack_missing" || (mode === "rms_fallback" && !packInstalled)) &&
-    packAvailability.installableOnSlim &&
+    !computerOffline &&
+    packConfirmedMissing &&
+    (mode === "pack_missing" || mode === "rms_fallback") &&
     bridge?.install,
   );
 

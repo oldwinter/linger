@@ -334,7 +334,11 @@ export function VoiceModelsUnifiedSection({
       </div>
 
       {mode === "asr" ? (
-        <VadStatusCard computerId={computerId} tenantId={tenantId} />
+        <VadStatusCard
+          computerId={computerId}
+          offline={computerOffline}
+          tenantId={tenantId}
+        />
       ) : null}
 
       {!localSpeechEnabled ? (

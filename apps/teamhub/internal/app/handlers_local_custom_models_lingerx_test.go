@@ -1,7 +1,10 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -940,4 +943,203 @@ func TestP1_9LostAckTimeoutDoesNotOverwriteNewerSettingAndVadSanitization(t *tes
 		t.Fatalf("superseded op-ci-1 re-dispatched! history=%v opIDs=%v", importHistory, importOpIDs)
 	}
 	mu.Unlock()
+}
+
+func TestP1_9CapacityProtectionUncertainNotEvictedAndEpochsReclaimed(t *testing.T) {
+	// 1. Exact TestR3AtCapacity / TestR3HttpSequence reproduction:
+	// old(false) times out (504, uncertain), then 4095 other completed entries fill
+	// the 4096-entry store to exact capacity. Retrying old(false) MUST hit the
+	// preserved 504 WITHOUT self-eviction, 0 new dispatch, 0 new seq. Even adding
+	// additional brand-new true IDs beyond 4096 MUST NOT evict unexpired old(false)!
+	var (
+		mu           sync.Mutex
+		accelHistory []bool
+		accelSeqs    []int64
+		failFirst    atomic.Bool
+	)
+	failFirst.Store(true)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Action  string         `json:"action"`
+			Payload map[string]any `json:"payload"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		if body.Action != "hardware_accel_set" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		enabled, _ := body.Payload["enabled"].(bool)
+		seq := parseHardwareAccelRawSeq(body.Payload)
+		mu.Lock()
+		accelHistory = append(accelHistory, enabled)
+		accelSeqs = append(accelSeqs, seq)
+		mu.Unlock()
+		if failFirst.Swap(false) {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{"code": "LOCAL_AI_CONTROL_TIMEOUT", "message": "lost ack"},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"result": map[string]any{
+				"enabled":             enabled,
+				"seq":                 seq,
+				"detected_backend":    "metal",
+				"effective_backend":   map[bool]string{true: "metal", false: "cpu"}[enabled],
+				"available_providers": []string{"metal", "cpu"},
+				"device_label":        "Apple Silicon",
+			},
+		})
+	}))
+	defer upstream.Close()
+
+	agentApp, _ := newW1ATestApp(t, &fakeW1AComputers{}, nil)
+	agentApp.cfg.NodeServicesURL = upstream.URL
+	agentApp.cfg.NodeServicesInternalToken = "test-internal-token"
+
+	// Step A: old(false) applies upstream then returns 504 (uncertain).
+	recOld := invokeAgentJSON(agentApp.setAgentModelsAccel, http.MethodPut, "/api/agent/v1/models/accel", map[string]any{
+		"enabled":      false,
+		"operation_id": "op-old-false",
+	})
+	if recOld.Code != http.StatusGatewayTimeout {
+		t.Fatalf("old(false) expected 504, got %d", recOld.Code)
+	}
+
+	// Step B: Newer op sets enabled=true via real HTTP handler.
+	recNew := invokeAgentJSON(agentApp.setAgentModelsAccel, http.MethodPut, "/api/agent/v1/models/accel", map[string]any{
+		"enabled":      true,
+		"operation_id": "op-true-1",
+	})
+	if recNew.Code != http.StatusOK {
+		t.Fatalf("op-true-1 expected 200, got %d", recNew.Code)
+	}
+
+	// Step C: Fill the remaining 4094 slots with completed entries so total == 4096 (exact capacity).
+	scopeKey := localModelOpScopeKey("tenant_w1a", "comp_w1a", "models_accel_set")
+	for i := 2; i <= localModelOpIdemMaxEntries-1; i++ {
+		k := fmt.Sprintf("tenant_w1a|actor_agent|comp_w1a|models_accel_set|op-fill-%d", i)
+		c, _, _, conflict, err := agentApp.localModelOpIdem.Claim(
+			context.Background(),
+			k,
+			scopeKey,
+			hashLocalModelOpPayload(struct {
+				Enabled bool `json:"enabled"`
+			}{Enabled: true}),
+			0,
+		)
+		if err != nil || conflict || c == nil {
+			t.Fatalf("fill #%d failed: err=%v conflict=%v", i, err, conflict)
+		}
+		if _, err := c.Commit(http.StatusOK, map[string]any{"ok": true}); err != nil {
+			t.Fatalf("commit #%d: %v", i, err)
+		}
+	}
+	agentApp.localModelOpIdem.mu.Lock()
+	filledCount := len(agentApp.localModelOpIdem.entries)
+	agentApp.localModelOpIdem.mu.Unlock()
+	if filledCount != localModelOpIdemMaxEntries {
+		t.Fatalf("expected exact capacity %d, got %d", localModelOpIdemMaxEntries, filledCount)
+	}
+
+	// Step D: Immediately retry old(false) at exact capacity -> MUST hit preserved 504 without self-evicting!
+	recRetryAtCap := invokeAgentJSON(agentApp.setAgentModelsAccel, http.MethodPut, "/api/agent/v1/models/accel", map[string]any{
+		"enabled":      false,
+		"operation_id": "op-old-false",
+	})
+	if recRetryAtCap.Code != http.StatusGatewayTimeout {
+		t.Fatalf("retry old(false) at capacity expected 504, got %d: %s", recRetryAtCap.Code, recRetryAtCap.Body.String())
+	}
+
+	// Step E: Add 10 brand-new true ops BEYOND 4096 -> MUST evict only oldest completed entries, NEVER old(false)!
+	for i := 0; i < 10; i++ {
+		recExtra := invokeAgentJSON(agentApp.setAgentModelsAccel, http.MethodPut, "/api/agent/v1/models/accel", map[string]any{
+			"enabled":      true,
+			"operation_id": fmt.Sprintf("op-beyond-cap-%d", i),
+		})
+		if recExtra.Code != http.StatusOK {
+			t.Fatalf("extra op #%d expected 200, got %d", i, recExtra.Code)
+		}
+	}
+	recRetryAfterFlood := invokeAgentJSON(agentApp.setAgentModelsAccel, http.MethodPut, "/api/agent/v1/models/accel", map[string]any{
+		"enabled":      false,
+		"operation_id": "op-old-false",
+	})
+	if recRetryAfterFlood.Code != http.StatusGatewayTimeout {
+		t.Fatalf("retry old(false) after beyond-capacity flood expected 504, got %d: %s", recRetryAfterFlood.Code, recRetryAfterFlood.Body.String())
+	}
+
+	mu.Lock()
+	// History must be: [false (initial 504), true (op-true-1), true x 10 (extra)] = 12 dispatches, NEVER ending with false!
+	if len(accelHistory) != 12 || accelHistory[0] != false || accelHistory[len(accelHistory)-1] != true {
+		t.Fatalf("unexpected upstream history after capacity stress: len=%d history=%v", len(accelHistory), accelHistory)
+	}
+	for i := 1; i < len(accelHistory); i++ {
+		if !accelHistory[i] {
+			t.Fatalf("old(false) leaked past capacity check at index %d: %v", i, accelHistory)
+		}
+	}
+	if len(accelSeqs) != 12 {
+		t.Fatalf("expected 12 seqs, got %d", len(accelSeqs))
+	}
+	mu.Unlock()
+
+	agentApp.localModelOpIdem.mu.Lock()
+	if len(agentApp.localModelOpIdem.entries) > localModelOpIdemMaxEntries {
+		t.Fatalf("entries exceeded hard cap: %d > %d", len(agentApp.localModelOpIdem.entries), localModelOpIdemMaxEntries)
+	}
+	agentApp.localModelOpIdem.mu.Unlock()
+
+	// 2. All in-flight over-capacity rate limiting + idle scope epoch reclamation on TTL expiry.
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	store := &localModelOpIdempotencyStore{
+		maxEntries: 8,
+		now: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		},
+	}
+
+	// Claim 8 concurrent in-flight keys -> 9th MUST fail with errLocalModelOpIdemStoreFull (never exceed cap=8).
+	claims := make([]*localModelOpIdemClaim, 0, 8)
+	for i := 0; i < 8; i++ {
+		cl, _, _, _, err := store.Claim(context.Background(), fmt.Sprintf("k-%d", i), fmt.Sprintf("scope-%d", i), hashLocalModelOpPayload(i), 0)
+		if err != nil {
+			t.Fatalf("claim %d failed: %v", i, err)
+		}
+		claims = append(claims, cl)
+	}
+	if _, _, _, _, err := store.Claim(context.Background(), "k-overflow", "scope-overflow", hashLocalModelOpPayload(999), 0); !errors.Is(err, errLocalModelOpIdemStoreFull) {
+		t.Fatalf("expected errLocalModelOpIdemStoreFull when all 8 slots are in-flight, got %v", err)
+	}
+	for _, cl := range claims {
+		if _, err := cl.Commit(http.StatusOK, map[string]any{"ok": true}); err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+	}
+	store.mu.Lock()
+	if len(store.entries) != 8 || len(store.epochs) != 8 {
+		t.Fatalf("expected 8 entries and 8 epochs, got entries=%d epochs=%d", len(store.entries), len(store.epochs))
+	}
+	store.mu.Unlock()
+
+	// Advance past 15-minute TTL -> idle scopes MUST be reclaimed from epochs & scopeRefCounts!
+	clockMu.Lock()
+	now = now.Add(localModelOpIdemTTL + time.Second)
+	clockMu.Unlock()
+	freshClaim, _, _, _, err := store.Claim(context.Background(), "k-fresh", "scope-fresh", hashLocalModelOpPayload("fresh"), 0)
+	if err != nil {
+		t.Fatalf("fresh claim after TTL failed: %v", err)
+	}
+	_, _ = freshClaim.Commit(http.StatusOK, map[string]any{"ok": true})
+	store.mu.Lock()
+	if len(store.entries) != 1 || len(store.epochs) != 1 || len(store.scopeRefCounts) != 1 {
+		t.Fatalf("idle epochs leaked after TTL expiry: entries=%d epochs=%d refCounts=%d",
+			len(store.entries), len(store.epochs), len(store.scopeRefCounts))
+	}
+	store.mu.Unlock()
 }

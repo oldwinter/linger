@@ -498,5 +498,145 @@ describe("Runner Gateway local speech", () => {
       expect(recorded).toHaveLength(4);
     });
     expect(recorded[3]!.runtime?.vad_detector).toBe("rms_fallback");
+
+    // 5. Explicit voice-runtime "unknown" (e.g. external-VAD session) MUST clear stale cached detector -> emits "unknown"!
+    const p3 = gateway.transcribeLocalAsr({
+      ...target,
+      audioWavBase64: "UklGRg==",
+      vadDetector: "unknown",
+    });
+    const req3 = await nextTranscribeCommand();
+    await connection.receive({
+      type: "executed",
+      kind: "local_asr_transcribe",
+      outcome: "succeeded",
+      ...identityOf(req3),
+      text: "external",
+      model: "sensevoice-small",
+      requested_device: "cpu",
+    });
+    await p3;
+    await vi.waitFor(() => {
+      expect(recorded).toHaveLength(5);
+    });
+    expect(recorded[4]!.runtime?.vad_detector).toBe("unknown");
+
+    // 6. Re-assert silero, then receive stopped / running=false Daemon snapshot -> MUST clear cached silero and emit stopped/unknown!
+    const p4 = gateway.transcribeLocalAsr({
+      ...target,
+      audioWavBase64: "UklGRg==",
+      vadDetector: "silero",
+    });
+    const req4 = await nextTranscribeCommand();
+    await connection.receive({
+      type: "executed",
+      kind: "local_asr_transcribe",
+      outcome: "succeeded",
+      ...identityOf(req4),
+      text: "silero-again",
+      model: "sensevoice-small",
+      requested_device: "cpu",
+    });
+    await p4;
+    await vi.waitFor(() => {
+      expect(recorded).toHaveLength(6);
+    });
+    expect(recorded[5]!.runtime?.vad_detector).toBe("silero");
+
+    const stoppedSnap = speechSnapshot("v3");
+    stoppedSnap.runtime!.running = false;
+    stoppedSnap.runtime!.state = "stopped";
+    stoppedSnap.runtime!.vad_detector = "unknown";
+    await connection.receive({
+      type: "runner.local_speech",
+      protocol_version: "2",
+      runner_id: target.computerId,
+      sent_at: new Date().toISOString(),
+      revision: 3,
+      local_speech: stoppedSnap,
+    });
+    await vi.waitFor(() => {
+      expect(recorded).toHaveLength(7);
+    });
+    expect(recorded[6]!.runtime?.state).toBe("stopped");
+    expect(recorded[6]!.runtime?.running).toBe(false);
+    expect(recorded[6]!.runtime?.vad_detector).toBe("unknown");
+
+    // 7. Daemon explicit known detector takes precedence, and voice observation expires after 5m TTL.
+    const daemonExplicit = speechSnapshot("v4");
+    daemonExplicit.runtime!.vad_detector = "rms_fallback";
+    await connection.receive({
+      type: "runner.local_speech",
+      protocol_version: "2",
+      runner_id: target.computerId,
+      sent_at: new Date().toISOString(),
+      revision: 4,
+      local_speech: daemonExplicit,
+    });
+    await vi.waitFor(() => {
+      expect(recorded).toHaveLength(8);
+    });
+    expect(recorded[7]!.runtime?.vad_detector).toBe("rms_fallback");
+
+    // Reset daemon to unknown, record silero, then advance Date.now past 5m TTL -> next daemon unknown snapshot MUST stay unknown!
+    const nowSpy = vi.spyOn(Date, "now");
+    const t0 = 1_800_000_000_000;
+    try {
+      nowSpy.mockReturnValue(t0);
+      const loadedAgain = speechSnapshot("v5");
+      loadedAgain.runtime!.vad_detector = "unknown";
+      await connection.receive({
+        type: "runner.local_speech",
+        protocol_version: "2",
+        runner_id: target.computerId,
+        sent_at: new Date(t0).toISOString(),
+        revision: 5,
+        local_speech: loadedAgain,
+      });
+      await vi.waitFor(() => {
+        expect(recorded).toHaveLength(9);
+      });
+      expect(recorded[8]!.runtime?.vad_detector).toBe("unknown");
+
+      const p5 = gateway.transcribeLocalAsr({
+        ...target,
+        audioWavBase64: "UklGRg==",
+        vadDetector: "silero",
+      });
+      const req5 = await nextTranscribeCommand();
+      await connection.receive({
+        type: "executed",
+        kind: "local_asr_transcribe",
+        outcome: "succeeded",
+        ...identityOf(req5),
+        text: "ttl-check",
+        model: "sensevoice-small",
+        requested_device: "cpu",
+      });
+      await p5;
+      await vi.waitFor(() => {
+        expect(recorded).toHaveLength(10);
+      });
+      expect(recorded[9]!.runtime?.vad_detector).toBe("silero");
+
+      // Advance clock 6 minutes (past 5-minute TTL) -> stale silero observation expires!
+      nowSpy.mockReturnValue(t0 + 6 * 60 * 1_000);
+      const afterTtl = speechSnapshot("v6");
+      afterTtl.runtime!.vad_detector = "unknown";
+      await connection.receive({
+        type: "runner.local_speech",
+        protocol_version: "2",
+        runner_id: target.computerId,
+        sent_at: new Date(t0 + 6 * 60 * 1_000).toISOString(),
+        revision: 6,
+        local_speech: afterTtl,
+      });
+      await vi.waitFor(() => {
+        expect(recorded).toHaveLength(11);
+      });
+      expect(recorded[10]!.runtime?.vad_detector).toBe("unknown");
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });

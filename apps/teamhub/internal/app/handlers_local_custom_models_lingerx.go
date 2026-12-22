@@ -32,12 +32,16 @@ const (
 	localModelOpIdemMaxEntries = 4096
 )
 
+var errLocalModelOpIdemStoreFull = errors.New("local model operation idempotency store is at capacity")
+
 type localModelOpIdemEntry struct {
 	payloadHash [32]byte
+	scopeKey    string
 	inFlight    bool
 	done        chan struct{}
 	completed   bool
 	uncertain   bool
+	protected   bool
 	status      int
 	body        []byte
 	originalSeq int64
@@ -50,12 +54,25 @@ type localModelOpIdemEntry struct {
 // claims so replays never allocate a newer write sequence that could overwrite
 // a subsequent operation.
 //
+// Invariants:
+//   - Always prune expired entries (now >= expiresAt) FIRST, then look up the
+//     requested key BEFORE considering capacity/eviction so a retry at capacity
+//     never evicts itself.
+//   - Only evict oldest completed non-protected entries when inserting a brand-new
+//     key at capacity; never evict unexpired in-flight, uncertain, or protected
+//     entries, and never exceed maxEntries (returning errLocalModelOpIdemStoreFull
+//     instead).
+//   - Recycle idle scope epochs immediately once no entry references the scope.
+//
 // Scope boundary: single-process in-memory store with a 15-minute TTL and
-// bounded 4096-entry capacity eviction (not a cross-restart durable guarantee).
+// bounded 4096-entry capacity (not a cross-restart durable guarantee).
 type localModelOpIdempotencyStore struct {
-	mu      sync.Mutex
-	entries map[string]*localModelOpIdemEntry
-	epochs  map[string]uint64
+	mu             sync.Mutex
+	entries        map[string]*localModelOpIdemEntry
+	epochs         map[string]uint64
+	scopeRefCounts map[string]int
+	maxEntries     int
+	now            func() time.Time
 }
 
 type localModelOpIdemClaim struct {
@@ -69,15 +86,74 @@ func localModelOpScopeKey(tenantID, computerID, opFamily string) string {
 	return tenantID + "|" + computerID + "|" + opFamily
 }
 
+func (s *localModelOpIdempotencyStore) nowTime() time.Time {
+	if s != nil && s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func (s *localModelOpIdempotencyStore) capacity() int {
+	if s != nil && s.maxEntries > 0 {
+		return s.maxEntries
+	}
+	return localModelOpIdemMaxEntries
+}
+
+func (s *localModelOpIdempotencyStore) deleteEntryLocked(key string) {
+	e, ok := s.entries[key]
+	if !ok {
+		return
+	}
+	delete(s.entries, key)
+	if e.scopeKey != "" && s.scopeRefCounts != nil {
+		if remaining := s.scopeRefCounts[e.scopeKey] - 1; remaining <= 0 {
+			delete(s.scopeRefCounts, e.scopeKey)
+			delete(s.epochs, e.scopeKey)
+		} else {
+			s.scopeRefCounts[e.scopeKey] = remaining
+		}
+	}
+}
+
+func (s *localModelOpIdempotencyStore) pruneExpiredLocked(now time.Time) {
+	for k, e := range s.entries {
+		if !e.inFlight && !e.expiresAt.IsZero() && !now.Before(e.expiresAt) {
+			s.deleteEntryLocked(k)
+		}
+	}
+}
+
+func (s *localModelOpIdempotencyStore) evictOneEvictableLocked() bool {
+	var oldestKey string
+	var oldestExp time.Time
+	for k, e := range s.entries {
+		if e.inFlight || e.uncertain || e.protected {
+			continue
+		}
+		if oldestKey == "" || e.expiresAt.Before(oldestExp) {
+			oldestKey = k
+			oldestExp = e.expiresAt
+		}
+	}
+	if oldestKey == "" {
+		return false
+	}
+	s.deleteEntryLocked(oldestKey)
+	return true
+}
+
 func (s *localModelOpIdempotencyStore) BumpScope(scopeKey string) {
 	if s == nil || scopeKey == "" {
 		return
 	}
 	s.mu.Lock()
-	if s.epochs == nil {
-		s.epochs = make(map[string]uint64)
+	if s.scopeRefCounts != nil && s.scopeRefCounts[scopeKey] > 0 {
+		if s.epochs == nil {
+			s.epochs = make(map[string]uint64)
+		}
+		s.epochs[scopeKey]++
 	}
-	s.epochs[scopeKey]++
 	s.mu.Unlock()
 }
 
@@ -119,7 +195,7 @@ func (c *localModelOpIdemClaim) Commit(status int, payload any) ([]byte, error) 
 		c.entry.uncertain = false
 		c.entry.status = status
 		c.entry.body = encoded
-		c.entry.expiresAt = time.Now().Add(localModelOpIdemTTL)
+		c.entry.expiresAt = c.store.nowTime().Add(localModelOpIdemTTL)
 		close(c.entry.done)
 	}
 	c.store.mu.Unlock()
@@ -142,7 +218,7 @@ func (c *localModelOpIdemClaim) MarkUncertain(status int, body []byte) {
 		c.entry.uncertain = true
 		c.entry.status = status
 		c.entry.body = append([]byte(nil), body...)
-		c.entry.expiresAt = time.Now().Add(localModelOpIdemTTL)
+		c.entry.expiresAt = c.store.nowTime().Add(localModelOpIdemTTL)
 		close(c.entry.done)
 	}
 	c.store.mu.Unlock()
@@ -160,7 +236,7 @@ func (c *localModelOpIdemClaim) Abort() {
 		c.done = true
 		if !c.entry.uncertain {
 			if cur, ok := c.store.entries[c.key]; ok && cur == c.entry {
-				delete(c.store.entries, c.key)
+				c.store.deleteEntryLocked(c.key)
 			}
 		}
 		c.entry.inFlight = false
@@ -169,35 +245,10 @@ func (c *localModelOpIdemClaim) Abort() {
 	c.store.mu.Unlock()
 }
 
-func (s *localModelOpIdempotencyStore) pruneLocked(now time.Time) {
-	for k, e := range s.entries {
-		if !e.inFlight && !e.expiresAt.IsZero() && now.After(e.expiresAt) {
-			delete(s.entries, k)
-		}
-	}
-	if len(s.entries) < localModelOpIdemMaxEntries {
-		return
-	}
-	// Evict oldest settled (completed or uncertain) entry when at capacity.
-	var oldestKey string
-	var oldestExp time.Time
-	for k, e := range s.entries {
-		if e.inFlight {
-			continue
-		}
-		if oldestKey == "" || e.expiresAt.Before(oldestExp) {
-			oldestKey = k
-			oldestExp = e.expiresAt
-		}
-	}
-	if oldestKey != "" {
-		delete(s.entries, oldestKey)
-	}
-}
-
 // Claim atomically deduplicates a mutating local-model operation by key + payloadHash.
 //   - replayStatus > 0: replay cached response (or preserved uncertain outcome when superseded) without re-dispatching upstream.
 //   - conflict == true: same operation_id reused with different inputs -> 409 idempotency_conflict.
+//   - err == errLocalModelOpIdemStoreFull: capacity saturated with unexpired in-flight/protected entries -> 429 rate_limited.
 //   - claim != nil: caller owns execution (or serialized reconciliation of an unsuperseded uncertain claim)
 //     and MUST call Commit, MarkUncertain, or Abort.
 func (s *localModelOpIdempotencyStore) Claim(
@@ -211,7 +262,7 @@ func (s *localModelOpIdempotencyStore) Claim(
 		return &localModelOpIdemClaim{}, 0, nil, false, nil
 	}
 	for {
-		now := time.Now()
+		now := s.nowTime()
 		s.mu.Lock()
 		if s.entries == nil {
 			s.entries = make(map[string]*localModelOpIdemEntry)
@@ -219,76 +270,79 @@ func (s *localModelOpIdempotencyStore) Claim(
 		if s.epochs == nil {
 			s.epochs = make(map[string]uint64)
 		}
-		s.pruneLocked(now)
-		existing, ok := s.entries[key]
-		if !ok {
-			var epoch uint64
-			if scopeKey != "" {
-				s.epochs[scopeKey]++
-				epoch = s.epochs[scopeKey]
+		if s.scopeRefCounts == nil {
+			s.scopeRefCounts = make(map[string]int)
+		}
+
+		// Step 1: Prune ONLY genuinely expired entries (now >= expiresAt).
+		s.pruneExpiredLocked(now)
+
+		// Step 2: Check existing key BEFORE any capacity eviction so an at-capacity
+		// retry NEVER evicts itself.
+		if existing, ok := s.entries[key]; ok {
+			if existing.payloadHash != payloadHash {
+				s.mu.Unlock()
+				return nil, 0, nil, true, nil
 			}
-			entry := &localModelOpIdemEntry{
-				payloadHash: payloadHash,
-				inFlight:    true,
-				scopeEpoch:  epoch,
-				done:        make(chan struct{}),
-			}
-			s.entries[key] = entry
-			s.mu.Unlock()
-			return &localModelOpIdemClaim{store: s, key: key, entry: entry}, 0, nil, false, nil
-		}
-		if existing.payloadHash != payloadHash {
-			s.mu.Unlock()
-			return nil, 0, nil, true, nil
-		}
-		if existing.completed && !now.After(existing.expiresAt) {
-			st := existing.status
-			body := append([]byte(nil), existing.body...)
-			s.mu.Unlock()
-			return nil, st, body, false, nil
-		}
-		if existing.uncertain && !existing.inFlight && !now.After(existing.expiresAt) {
-			superseded := (scopeKey != "" && s.epochs[scopeKey] > existing.scopeEpoch) ||
-				(existing.originalSeq > 0 && currentSeq > existing.originalSeq)
-			if superseded {
+			if existing.completed {
 				st := existing.status
 				body := append([]byte(nil), existing.body...)
 				s.mu.Unlock()
 				return nil, st, body, false, nil
 			}
-			// Not superseded by any newer mutation: allow serialized reconciliation
-			// reusing existing.originalSeq (never allocating a larger sequence).
-			existing.inFlight = true
-			existing.done = make(chan struct{})
-			s.mu.Unlock()
-			return &localModelOpIdemClaim{store: s, key: key, entry: existing}, 0, nil, false, nil
-		}
-		if !existing.inFlight {
-			// Expired entry: replace atomically.
-			var epoch uint64
-			if scopeKey != "" {
-				s.epochs[scopeKey]++
-				epoch = s.epochs[scopeKey]
+			if existing.uncertain && !existing.inFlight {
+				superseded := (scopeKey != "" && s.epochs[scopeKey] > existing.scopeEpoch) ||
+					(existing.originalSeq > 0 && currentSeq > existing.originalSeq)
+				if superseded {
+					st := existing.status
+					body := append([]byte(nil), existing.body...)
+					s.mu.Unlock()
+					return nil, st, body, false, nil
+				}
+				// Not superseded by any newer mutation: allow serialized reconciliation
+				// reusing existing.originalSeq (never allocating a larger sequence).
+				existing.inFlight = true
+				existing.done = make(chan struct{})
+				s.mu.Unlock()
+				return &localModelOpIdemClaim{store: s, key: key, entry: existing}, 0, nil, false, nil
 			}
-			entry := &localModelOpIdemEntry{
-				payloadHash: payloadHash,
-				inFlight:    true,
-				scopeEpoch:  epoch,
-				done:        make(chan struct{}),
-			}
-			s.entries[key] = entry
+			waitCh := existing.done
 			s.mu.Unlock()
-			return &localModelOpIdemClaim{store: s, key: key, entry: entry}, 0, nil, false, nil
-		}
-		waitCh := existing.done
-		s.mu.Unlock()
 
-		select {
-		case <-waitCh:
-			// Loop to observe the committed/uncertain result or retry if aborted before dispatch.
-		case <-ctx.Done():
-			return nil, 0, nil, false, ctx.Err()
+			select {
+			case <-waitCh:
+				// Loop to observe the committed/uncertain result or retry if aborted before dispatch.
+			case <-ctx.Done():
+				return nil, 0, nil, false, ctx.Err()
+			}
+			continue
 		}
+
+		// Step 3: Inserting a brand-new key; enforce strict capacity without ever
+		// evicting unexpired in-flight, uncertain, or protected entries.
+		if len(s.entries) >= s.capacity() {
+			if !s.evictOneEvictableLocked() {
+				s.mu.Unlock()
+				return nil, 0, nil, false, errLocalModelOpIdemStoreFull
+			}
+		}
+
+		var epoch uint64
+		if scopeKey != "" {
+			s.epochs[scopeKey]++
+			epoch = s.epochs[scopeKey]
+			s.scopeRefCounts[scopeKey]++
+		}
+		entry := &localModelOpIdemEntry{
+			payloadHash: payloadHash,
+			scopeKey:    scopeKey,
+			inFlight:    true,
+			scopeEpoch:  epoch,
+			done:        make(chan struct{}),
+		}
+		s.entries[key] = entry
+		s.mu.Unlock()
+		return &localModelOpIdemClaim{store: s, key: key, entry: entry}, 0, nil, false, nil
 	}
 }
 
@@ -780,7 +834,8 @@ func isUncertainLocalModelDispatchError(err error) bool {
 			"LOCAL_COMPUTER_OFFLINE",
 			"RUNNER_OFFLINE",
 			"LOCAL_COMPUTER_NOT_FOUND",
-			"UNSUPPORTED_ACTION":
+			"UNSUPPORTED_ACTION",
+			"IDEMPOTENCY_STORE_FULL":
 			return false
 		}
 		if upErr.Status >= http.StatusBadRequest && upErr.Status < http.StatusInternalServerError {
@@ -792,9 +847,15 @@ func isUncertainLocalModelDispatchError(err error) bool {
 }
 
 func resolveAgentLocalCustomError(err error) (int, teamhubagentapi.AgentApiErrorCode, string, *teamhubagentapi.AgentApiErrorDetails) {
+	if errors.Is(err, errLocalModelOpIdemStoreFull) {
+		return http.StatusTooManyRequests, teamhubagentapi.AgentApiErrorCodeRateLimited, "Local model idempotency store is temporarily at capacity; retry shortly", nil
+	}
 	var upErr *localGatewayUpstreamError
 	if errors.As(err, &upErr) {
 		msg := StripHostPaths(upErr.Message)
+		if upErr.Code == "IDEMPOTENCY_STORE_FULL" || upErr.Status == http.StatusTooManyRequests {
+			return http.StatusTooManyRequests, teamhubagentapi.AgentApiErrorCodeRateLimited, msg, nil
+		}
 		if upErr.Code == "AIRGAP_BLOCKED" || upErr.Code == "HUB_SEARCH_AIRGAP_BLOCKED" {
 			reason := teamhubagentapi.AgentApiErrorDetailsReasonAirgapBlocked
 			return http.StatusConflict, teamhubagentapi.AgentApiErrorCodeOperationForbidden, msg, &teamhubagentapi.AgentApiErrorDetails{Reason: &reason}

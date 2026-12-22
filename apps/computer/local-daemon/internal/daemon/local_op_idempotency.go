@@ -20,6 +20,7 @@ type daemonOpIdemEntry struct {
 	payloadHash [32]byte
 	inFlight    bool
 	completed   bool
+	protected   bool
 	encodedBody []byte
 	done        chan struct{}
 	expiresAt   time.Time
@@ -27,10 +28,39 @@ type daemonOpIdemEntry struct {
 
 // daemonOpIdempotencyCache deduplicates retried local-model control mutations
 // carrying the same operation_id inside one daemon process (15-minute TTL,
-// bounded 512-entry capacity; single-process in-memory cache).
+// hard 512-entry capacity; single-process in-memory cache).
+//
+// Invariants:
+//   - Prune only expired settled entries (now >= expiresAt) before lookup.
+//   - Look up existing keys BEFORE considering capacity/eviction so a retry at
+//     capacity never evicts itself.
+//   - When inserting a brand-new key at capacity, evict only the oldest
+//     completed non-protected entry; never evict unexpired in-flight or
+//     destructive-removal receipts and never exceed maxEntries (failing closed
+//     with IDEMPOTENCY_STORE_FULL instead).
 type daemonOpIdempotencyCache struct {
-	mu      sync.Mutex
-	entries map[string]*daemonOpIdemEntry
+	mu         sync.Mutex
+	entries    map[string]*daemonOpIdemEntry
+	maxEntries int
+	now        func() time.Time
+}
+
+func isProtectedDaemonIdemAction(action string) bool {
+	return action == "local_custom_models_remove"
+}
+
+func (c *daemonOpIdempotencyCache) nowTime() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *daemonOpIdempotencyCache) capacity() int {
+	if c != nil && c.maxEntries > 0 {
+		return c.maxEntries
+	}
+	return daemonOpIdemMaxEntries
 }
 
 func (c *daemonOpIdempotencyCache) Execute(
@@ -53,53 +83,62 @@ func (c *daemonOpIdempotencyCache) Execute(
 
 	var owned *daemonOpIdemEntry
 	for {
-		now := time.Now()
+		now := c.nowTime()
 		c.mu.Lock()
 		if c.entries == nil {
 			c.entries = make(map[string]*daemonOpIdemEntry)
 		}
-		c.pruneLocked(now)
-		existing, ok := c.entries[key]
-		if !ok {
-			owned = &daemonOpIdemEntry{
-				payloadHash: payloadHash,
-				inFlight:    true,
-				done:        make(chan struct{}),
-			}
-			c.entries[key] = owned
-			c.mu.Unlock()
-			break
-		}
-		if existing.payloadHash != payloadHash {
-			c.mu.Unlock()
-			return nil, &multimodal.ManagerActionError{
-				Code:    "CUSTOM_MODEL_CONFLICT",
-				Message: "operation_id already used with different request parameters",
-			}
-		}
-		if existing.completed && !now.After(existing.expiresAt) {
-			copied := append([]byte(nil), existing.encodedBody...)
-			c.mu.Unlock()
-			return decodeDaemonIdemMap(copied)
-		}
-		if !existing.inFlight {
-			owned = &daemonOpIdemEntry{
-				payloadHash: payloadHash,
-				inFlight:    true,
-				done:        make(chan struct{}),
-			}
-			c.entries[key] = owned
-			c.mu.Unlock()
-			break
-		}
-		waitCh := existing.done
-		c.mu.Unlock()
 
-		select {
-		case <-waitCh:
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		// Step 1: Prune ONLY genuinely expired entries (now >= expiresAt).
+		c.pruneExpiredLocked(now)
+
+		// Step 2: Check existing key BEFORE any capacity eviction so an
+		// at-capacity retry never evicts itself.
+		if existing, ok := c.entries[key]; ok {
+			if existing.payloadHash != payloadHash {
+				c.mu.Unlock()
+				return nil, &multimodal.ManagerActionError{
+					Code:    "CUSTOM_MODEL_CONFLICT",
+					Message: "operation_id already used with different request parameters",
+				}
+			}
+			if existing.completed {
+				copied := append([]byte(nil), existing.encodedBody...)
+				c.mu.Unlock()
+				return decodeDaemonIdemMap(copied)
+			}
+			waitCh := existing.done
+			c.mu.Unlock()
+
+			select {
+			case <-waitCh:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			continue
 		}
+
+		// Step 3: Inserting a brand-new key; enforce strict capacity without
+		// evicting unexpired in-flight or protected destructive-removal receipts.
+		if len(c.entries) >= c.capacity() {
+			if !c.evictOneEvictableLocked() {
+				c.mu.Unlock()
+				return nil, &multimodal.ManagerActionError{
+					Code:    "IDEMPOTENCY_STORE_FULL",
+					Message: "Local operation idempotency cache is at capacity; retry shortly",
+				}
+			}
+		}
+
+		owned = &daemonOpIdemEntry{
+			payloadHash: payloadHash,
+			inFlight:    true,
+			protected:   isProtectedDaemonIdemAction(action),
+			done:        make(chan struct{}),
+		}
+		c.entries[key] = owned
+		c.mu.Unlock()
+		break
 	}
 
 	res, err := fn()
@@ -119,7 +158,7 @@ func (c *daemonOpIdempotencyCache) Execute(
 	if encErr == nil {
 		owned.completed = true
 		owned.encodedBody = encoded
-		owned.expiresAt = time.Now().Add(daemonOpIdemTTL)
+		owned.expiresAt = c.nowTime().Add(daemonOpIdemTTL)
 	} else if cur, ok := c.entries[key]; ok && cur == owned {
 		delete(c.entries, key)
 	}
@@ -133,19 +172,19 @@ func (c *daemonOpIdempotencyCache) Execute(
 	return res, nil
 }
 
-func (c *daemonOpIdempotencyCache) pruneLocked(now time.Time) {
+func (c *daemonOpIdempotencyCache) pruneExpiredLocked(now time.Time) {
 	for k, e := range c.entries {
-		if !e.inFlight && !e.expiresAt.IsZero() && now.After(e.expiresAt) {
+		if !e.inFlight && !e.expiresAt.IsZero() && !now.Before(e.expiresAt) {
 			delete(c.entries, k)
 		}
 	}
-	if len(c.entries) < daemonOpIdemMaxEntries {
-		return
-	}
+}
+
+func (c *daemonOpIdempotencyCache) evictOneEvictableLocked() bool {
 	var oldestKey string
 	var oldestExp time.Time
 	for k, e := range c.entries {
-		if e.inFlight {
+		if e.inFlight || e.protected {
 			continue
 		}
 		if oldestKey == "" || e.expiresAt.Before(oldestExp) {
@@ -153,9 +192,11 @@ func (c *daemonOpIdempotencyCache) pruneLocked(now time.Time) {
 			oldestExp = e.expiresAt
 		}
 	}
-	if oldestKey != "" {
-		delete(c.entries, oldestKey)
+	if oldestKey == "" {
+		return false
 	}
+	delete(c.entries, oldestKey)
+	return true
 }
 
 func decodeDaemonIdemMap(encoded []byte) (map[string]any, error) {

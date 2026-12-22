@@ -153,8 +153,11 @@ export const localModelsCustomHubMessages = defineMessages(
     vadEngineRms: "RMS energy detection",
     vadEnginePackMissing: "Voice Pack required",
     vadEngineStandby: "Voice Pack installed",
+    vadEngineInactive: "Not active",
     vadEngineUnverified: "Not reported",
     vadStatusReady: "Ready",
+    vadStatusOffline: "Offline",
+    vadStatusStopped: "Stopped",
     vadStatusStandby: "Standby",
     vadStatusPackMissing: "Not installed",
     vadStatusUnverified: "Not verified",
@@ -162,6 +165,10 @@ export const localModelsCustomHubMessages = defineMessages(
     vadStatusFallback: "RMS fallback",
     vadDescSilero:
       "Confirmed active in the local voice runtime for neural speech boundary detection before local transcription.",
+    vadDescOffline:
+      "This computer is currently offline. Reconnect it to inspect live voice activity detection status.",
+    vadDescStopped:
+      "The local voice runtime is currently stopped. Start a local voice session to activate speech boundary detection.",
     vadDescStandby:
       "The local Voice Pack is installed, but the voice runtime has not reported an active detector yet. Start a voice session to verify Silero VAD.",
     vadDescPackMissing:
@@ -174,6 +181,8 @@ export const localModelsCustomHubMessages = defineMessages(
       "The local Voice Pack is installed, but the voice runtime fell back to RMS energy detection instead of Silero VAD.",
     vadDescRmsNoPack:
       "The Voice Pack is not installed, and the voice runtime is currently using RMS energy detection.",
+    vadDescRmsNeutral:
+      "The voice runtime is currently using RMS energy detection instead of Silero VAD.",
     vadDescRmsDisabled:
       "Local speech processing is turned off in this workspace. Enable local speech in Voice settings to activate on-device VAD.",
     vadInstallPackButton: "Install Voice Pack",
