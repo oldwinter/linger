@@ -7,7 +7,7 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
 import { ActionHomeFeed } from "./action-home-feed";
 import { useActionHomeController } from "./action-home-queries";
-import type { ActionHomeVariant } from "./types";
+import type { ActionHomeItem, ActionHomeVariant } from "./types";
 
 function ActionHomeHostInner({
   className,
@@ -15,6 +15,7 @@ function ActionHomeHostInner({
   limit,
   onHasItemsChange,
   onNavigate,
+  onReviewItem,
   tenantId,
   variant,
 }: {
@@ -23,6 +24,7 @@ function ActionHomeHostInner({
   readonly limit?: number;
   readonly onHasItemsChange?: (hasItems: boolean) => void;
   readonly onNavigate?: () => void;
+  readonly onReviewItem?: (item: ActionHomeItem) => boolean;
   readonly tenantId: string;
   readonly variant: ActionHomeVariant;
 }) {
@@ -30,6 +32,7 @@ function ActionHomeHostInner({
     client,
     limit,
     onNavigate,
+    onReviewItem,
     tenantId,
   });
   const hasActiveContent =
@@ -54,6 +57,7 @@ function ActionHomeConnectedGuard({
   limit,
   onHasItemsChange,
   onNavigate,
+  onReviewItem,
   tenantId,
   variant,
 }: {
@@ -61,6 +65,7 @@ function ActionHomeConnectedGuard({
   readonly limit?: number;
   readonly onHasItemsChange?: (hasItems: boolean) => void;
   readonly onNavigate?: () => void;
+  readonly onReviewItem?: (item: ActionHomeItem) => boolean;
   readonly tenantId: string;
   readonly variant: ActionHomeVariant;
 }) {
@@ -83,6 +88,7 @@ function ActionHomeConnectedGuard({
       limit={limit}
       onHasItemsChange={onHasItemsChange}
       onNavigate={onNavigate}
+      onReviewItem={onReviewItem}
       tenantId={tenantId}
       variant={variant}
     />
@@ -139,10 +145,12 @@ export function BriefingActionHomeBar({
 export function LiveCenterActionHomeStrip({
   onHasItemsChange,
   onNavigate,
+  onReviewItem,
   tenantId,
 }: {
   readonly onHasItemsChange?: (hasItems: boolean) => void;
   readonly onNavigate?: () => void;
+  readonly onReviewItem?: (item: ActionHomeItem) => boolean;
   readonly tenantId: string;
 }) {
   return (
@@ -150,6 +158,7 @@ export function LiveCenterActionHomeStrip({
       limit={8}
       onHasItemsChange={onHasItemsChange}
       onNavigate={onNavigate}
+      onReviewItem={onReviewItem}
       tenantId={tenantId}
       variant="live-center"
     />

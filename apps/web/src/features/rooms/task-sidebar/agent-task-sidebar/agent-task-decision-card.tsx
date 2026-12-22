@@ -28,6 +28,7 @@ import { agentTaskSidebarMessages as m } from "./agent-task-sidebar.messages";
 interface AgentTaskDecisionCardProps {
   currentActorId?: string;
   decision: TeamHubNeedsYouDecisionItem;
+  onRefreshed?: () => void;
   onResolved?: () => void;
   tenantId: string;
 }
@@ -43,6 +44,7 @@ interface AgentTaskDecisionCardProps {
 export function AgentTaskDecisionCard({
   currentActorId,
   decision,
+  onRefreshed,
   onResolved,
   tenantId,
 }: AgentTaskDecisionCardProps) {
@@ -65,14 +67,15 @@ export function AgentTaskDecisionCard({
               }),
             ]);
           }
-          onResolved?.();
+          onRefreshed?.();
         },
         roomId: decision.room_id,
         tenantId,
       });
       await controller.decide(action);
+      onResolved?.();
     },
-    [decision.room_id, onResolved, queryClient, runtime, tenantId],
+    [decision.room_id, onRefreshed, onResolved, queryClient, runtime, tenantId],
   );
 
   if (decision.card.kind === "question") {

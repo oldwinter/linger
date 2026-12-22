@@ -10,6 +10,7 @@ import { useTranslation } from "@/i18n/use-translation";
 
 import { actionCenterMessages as m } from "./action-center.messages";
 import {
+  type AggregatedRoutineEntry,
   LiveCenterAutomationsSection,
   selectLiveCenterAutomations,
 } from "./live-center-automations";
@@ -19,18 +20,23 @@ import {
   LiveCenterUpNextSection,
   useLiveCenterUpNextData,
 } from "./live-center-up-next";
+import type { PopoverSuggestionTarget } from "./popover-lingerx/activity-popover-types";
 
 export interface LiveCenterScheduleViewProps {
   agentActorId: string | null;
   agentOptions: readonly LiveCenterUpNextAgentOption[];
+  hasDraft?: (key: string) => boolean;
   nowMs: number;
   onClearFilter: () => void;
   onJumpToRoom: (roomId: string) => void;
   onPromoted: (workItemId: string) => void;
+  onSelectRoutine?: (entry: AggregatedRoutineEntry) => void;
+  onSelectSuggestion?: (suggestion: PopoverSuggestionTarget) => void;
   query: string;
   rooms: readonly TeamHubRoomListItem[];
   routines: readonly TeamHubRoutine[] | undefined;
   routinesLoading: boolean;
+  selectedTargetKey?: string | null;
   tenantId: string;
 }
 
@@ -76,14 +82,18 @@ function LiveCenterScheduleViewConnected(props: LiveCenterScheduleViewProps) {
 function LiveCenterScheduleViewContent({
   agentActorId,
   agentOptions,
+  hasDraft,
   nowMs,
   onClearFilter,
   onJumpToRoom,
   onPromoted,
+  onSelectRoutine,
+  onSelectSuggestion,
   query,
   rooms,
   routines,
   routinesLoading,
+  selectedTargetKey,
   tenantId,
   upNextCount,
   upNextLoading,
@@ -120,19 +130,25 @@ function LiveCenterScheduleViewContent({
     <div className="flex flex-col gap-4">
       <LiveCenterAutomationsSection
         agentActorId={agentActorId}
+        hasDraft={hasDraft}
         hideWhenEmpty={scheduleFilterActive}
         nowMs={nowMs}
         onJumpToRoom={onJumpToRoom}
+        onSelectRoutine={onSelectRoutine}
         query={query}
         rooms={rooms}
+        selectedTargetKey={selectedTargetKey}
         tenantId={tenantId}
       />
       <LiveCenterUpNextSection
         agentActorId={agentActorId}
         agentOptions={agentOptions}
+        hasDraft={hasDraft}
         hideWhenEmpty={scheduleFilterActive}
         onPromoted={onPromoted}
+        onSelectSuggestion={onSelectSuggestion}
         query={query}
+        selectedTargetKey={selectedTargetKey}
         tenantId={tenantId}
       />
       {showFilteredEmptyState ? (
