@@ -113,6 +113,7 @@ function createBaseParser(authorKind: MarkdownAuthorKind) {
 
 const activeProtectedRangesRef: ProtectedCodeRangesRef = {
   current: EMPTY_RANGES,
+  rejectedFenceOffsets: new Set<number>(),
   source: "",
 };
 
@@ -151,7 +152,7 @@ export function extractProtectedCodeRanges(
       const start = node.position?.start?.offset;
       const end = node.position?.end?.offset;
       if (typeof start === "number" && typeof end === "number" && end > start) {
-        ranges.push({ end, start });
+        ranges.push({ end, kind: node.type, start });
       }
       return;
     }
@@ -202,6 +203,7 @@ export function containsMathSyntax(
   }
   const protectedRanges = extractProtectedCodeRanges(markdown, authorKind);
   activeProtectedRangesRef.current = protectedRanges;
+  activeProtectedRangesRef.rejectedFenceOffsets.clear();
   activeProtectedRangesRef.source = markdown;
   try {
     const tree = sentinelParsers[authorKind].parse(
@@ -210,6 +212,7 @@ export function containsMathSyntax(
     return treeContainsMathNode(tree);
   } finally {
     activeProtectedRangesRef.current = EMPTY_RANGES;
+    activeProtectedRangesRef.rejectedFenceOffsets.clear();
     activeProtectedRangesRef.source = "";
   }
 }

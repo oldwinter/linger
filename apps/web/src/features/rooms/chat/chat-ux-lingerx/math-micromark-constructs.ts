@@ -13,17 +13,30 @@ import type {
 
 export interface SourceRange {
   readonly end: number;
+  readonly kind?: "code" | "inlineCode";
   readonly start: number;
 }
 
 export interface ProtectedCodeRangesRef {
   current: readonly SourceRange[];
+  readonly rejectedFenceOffsets: Set<number>;
   source: string;
 }
 
-interface ContainerPrefixSpec {
-  readonly blockquoteDepth: number;
-  readonly listIndent: number;
+type ContainerFrame =
+  | { readonly kind: "blockquote" }
+  | { readonly indent: number; readonly kind: "list" };
+
+interface LineCursor {
+  col: number;
+  idx: number;
+  virtualSpaces: number;
+}
+
+interface MatchedContainerLine {
+  readonly cursor: LineCursor;
+  readonly isBlank: boolean;
+  readonly matched: boolean;
 }
 
 const LIST_PREFIX_RE = /^([-*+]|\d{1,9}[.)])[ \t]+/u;
@@ -40,14 +53,94 @@ function advanceVisualCols(text: string, startCol: number): number {
   return col;
 }
 
+function consumeWhitespaceCols(
+  line: string,
+  cursor: LineCursor,
+  maxCols?: number,
+): number {
+  let consumed = 0;
+  while (
+    cursor.virtualSpaces > 0 &&
+    (maxCols === undefined || consumed < maxCols)
+  ) {
+    cursor.virtualSpaces -= 1;
+    cursor.col += 1;
+    consumed += 1;
+  }
+  while (
+    cursor.idx < line.length &&
+    (maxCols === undefined || consumed < maxCols)
+  ) {
+    const ch = line[cursor.idx];
+    if (ch === " ") {
+      cursor.idx += 1;
+      cursor.col += 1;
+      consumed += 1;
+      continue;
+    }
+    if (ch === "\t") {
+      const width = 4 - (cursor.col % 4);
+      if (maxCols === undefined || consumed + width <= maxCols) {
+        cursor.idx += 1;
+        cursor.col += width;
+        consumed += width;
+        continue;
+      }
+      const take = maxCols - consumed;
+      cursor.idx += 1;
+      cursor.col += take;
+      cursor.virtualSpaces = width - take;
+      consumed += take;
+      break;
+    }
+    break;
+  }
+  return consumed;
+}
+
+function consumeBlockquoteMarker(line: string, cursor: LineCursor): boolean {
+  const savedCol = cursor.col;
+  const savedIdx = cursor.idx;
+  const savedVirtual = cursor.virtualSpaces;
+  const spaces = consumeWhitespaceCols(line, cursor, 3);
+  if (spaces <= 3 && cursor.virtualSpaces === 0 && line[cursor.idx] === ">") {
+    cursor.idx += 1;
+    cursor.col += 1;
+    if (line[cursor.idx] === " ") {
+      cursor.idx += 1;
+      cursor.col += 1;
+    } else if (line[cursor.idx] === "\t") {
+      const width = 4 - (cursor.col % 4);
+      cursor.idx += 1;
+      cursor.col += 1;
+      cursor.virtualSpaces = width - 1;
+    }
+    return true;
+  }
+  cursor.col = savedCol;
+  cursor.idx = savedIdx;
+  cursor.virtualSpaces = savedVirtual;
+  return false;
+}
+
+function isRemainingBlank(line: string, cursor: LineCursor): boolean {
+  for (let i = cursor.idx; i < line.length; i += 1) {
+    if (line[i] !== " " && line[i] !== "\t") {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
- * Extracts the enclosing blockquote depth and minimum list-item content indent
- * from the portion of the opening line preceding `openStartOffset`.
+ * Extracts the ordered sequence of enclosing blockquote and list-item frames
+ * from the portion of the opening line preceding `openStartOffset`, measuring
+ * every list-item indent relative to its enclosing container prefix.
  */
 function parseOpeningContainerPrefix(
   source: string,
   openStartOffset: number,
-): ContainerPrefixSpec {
+): readonly ContainerFrame[] {
   let lineStart = openStartOffset;
   while (
     lineStart > 0 &&
@@ -57,54 +150,125 @@ function parseOpeningContainerPrefix(
     lineStart -= 1;
   }
   const prefix = source.slice(lineStart, openStartOffset);
-  let idx = 0;
-  let col = 0;
-  let blockquoteDepth = 0;
-  let listIndent = 0;
+  const cursor: LineCursor = { col: 0, idx: 0, virtualSpaces: 0 };
+  const frames: ContainerFrame[] = [];
 
-  while (idx < prefix.length) {
-    const wsStart = idx;
-    let spaces = 0;
-    while (
-      idx < prefix.length &&
-      (prefix[idx] === " " || prefix[idx] === "\t")
-    ) {
-      const width = prefix[idx] === "\t" ? 4 - (col % 4) : 1;
-      spaces += width;
-      col += width;
-      idx += 1;
-    }
-    if (idx >= prefix.length) {
-      // Trailing spaces after the last container marker (e.g. indented list continuation).
-      if (wsStart === 0 && spaces >= 4) {
-        listIndent = spaces;
+  while (cursor.idx < prefix.length || cursor.virtualSpaces > 0) {
+    const frameStartCol = cursor.col;
+    const spaces = consumeWhitespaceCols(prefix, cursor);
+    if (cursor.idx >= prefix.length && cursor.virtualSpaces === 0) {
+      // Trailing indent after the last container marker (e.g. a continuation
+      // line inside a list item whose marker appeared on an earlier line).
+      if (spaces >= 4) {
+        frames.push({ indent: spaces, kind: "list" });
       }
       break;
     }
-    if (prefix[idx] === ">") {
-      blockquoteDepth += 1;
-      idx += 1;
-      col += 1;
-      if (prefix[idx] === " " || prefix[idx] === "\t") {
-        const width = prefix[idx] === "\t" ? 4 - (col % 4) : 1;
-        col += width;
-        idx += 1;
+    if (prefix[cursor.idx] === ">") {
+      if (spaces >= 4) {
+        frames.push({ indent: spaces, kind: "list" });
       }
-      listIndent = 0;
+      cursor.idx += 1;
+      cursor.col += 1;
+      if (prefix[cursor.idx] === " ") {
+        cursor.idx += 1;
+        cursor.col += 1;
+      } else if (prefix[cursor.idx] === "\t") {
+        const width = 4 - (cursor.col % 4);
+        cursor.idx += 1;
+        cursor.col += 1;
+        cursor.virtualSpaces = width - 1;
+      }
+      frames.push({ kind: "blockquote" });
       continue;
     }
-    const listMatch = LIST_PREFIX_RE.exec(prefix.slice(idx));
+    const listMatch = LIST_PREFIX_RE.exec(prefix.slice(cursor.idx));
     if (listMatch) {
       const matched = listMatch[0];
-      col = advanceVisualCols(matched, col);
-      idx += matched.length;
-      listIndent = col;
+      if (spaces >= 4) {
+        frames.push({ indent: spaces, kind: "list" });
+        const nestedStartCol = cursor.col;
+        cursor.col = advanceVisualCols(matched, cursor.col);
+        cursor.idx += matched.length;
+        frames.push({ indent: cursor.col - nestedStartCol, kind: "list" });
+        continue;
+      }
+      cursor.col = advanceVisualCols(matched, cursor.col);
+      cursor.idx += matched.length;
+      frames.push({ indent: cursor.col - frameStartCol, kind: "list" });
       continue;
     }
     break;
   }
 
-  return { blockquoteDepth, listIndent };
+  return frames;
+}
+
+function matchContainerFrames(
+  line: string,
+  frames: readonly ContainerFrame[],
+): MatchedContainerLine {
+  const cursor: LineCursor = { col: 0, idx: 0, virtualSpaces: 0 };
+  for (const frame of frames) {
+    if (frame.kind === "blockquote") {
+      if (!consumeBlockquoteMarker(line, cursor)) {
+        return { cursor, isBlank: false, matched: false };
+      }
+      continue;
+    }
+    if (isRemainingBlank(line, cursor)) {
+      continue;
+    }
+    const consumed = consumeWhitespaceCols(line, cursor, frame.indent);
+    if (consumed < frame.indent) {
+      return { cursor, isBlank: false, matched: false };
+    }
+  }
+  return {
+    cursor,
+    isBlank: isRemainingBlank(line, cursor),
+    matched: true,
+  };
+}
+
+function isNextLineBlankOrContainerEnd(
+  source: string,
+  lineEnd: number,
+  frames: readonly ContainerFrame[],
+): boolean {
+  if (lineEnd >= source.length) {
+    return true;
+  }
+  const nextPos =
+    source[lineEnd] === "\r" && source[lineEnd + 1] === "\n"
+      ? lineEnd + 2
+      : lineEnd + 1;
+  if (nextPos >= source.length) {
+    return true;
+  }
+  let nextLineEnd = nextPos;
+  while (
+    nextLineEnd < source.length &&
+    source[nextLineEnd] !== "\n" &&
+    source[nextLineEnd] !== "\r"
+  ) {
+    nextLineEnd += 1;
+  }
+  const nextLine = source.slice(nextPos, nextLineEnd);
+  const matched = matchContainerFrames(nextLine, frames);
+  return !matched.matched || matched.isBlank;
+}
+
+function rangeIntersectsBlockCode(
+  start: number,
+  end: number,
+  ranges: readonly SourceRange[],
+): boolean {
+  for (const range of ranges) {
+    if (end <= range.start) return false;
+    if (start < range.end && range.kind === "code") return true;
+  }
+  return false;
 }
 
 /**
@@ -112,6 +276,11 @@ function parseOpeningContainerPrefix(
  * at `openStartOffset` has a matching same-container non-lazy closing `$$`
  * fence, non-empty content, and ZERO overlap with any protected CommonMark
  * `code` / `inlineCode` range across `[openStartOffset, closeFenceEnd]`.
+ *
+ * When a paired closing `$$` fence is rejected due to protected code overlap
+ * (or an empty `$$` pair), its offset is recorded in `rejectedFenceOffsets` so
+ * subsequent tokenization does not treat that closing `$$` as a brand-new
+ * opener that swallows later blocks.
  *
  * Running this before consuming any `lineEnding` avoids advancing micromark's
  * document container stream during `self.interrupt === true`.
@@ -122,6 +291,7 @@ function hasValidClosingMathFence(
   afterOpenLineOffset: number,
   sizeOpen: number,
   protectedRanges: readonly SourceRange[],
+  rejectedFenceOffsets: Set<number>,
 ): boolean {
   if (!source) return true;
 
@@ -135,11 +305,10 @@ function hasValidClosingMathFence(
     return false;
   }
 
-  const { blockquoteDepth, listIndent } = parseOpeningContainerPrefix(
-    source,
-    openStartOffset,
-  );
+  const frames = parseOpeningContainerPrefix(source, openStartOffset);
   let hasNonSpaceContent = false;
+  let prevLineWasBlank = false;
+  let prevLineWasContainerBreak = false;
 
   while (pos <= source.length) {
     let lineEnd = pos;
@@ -151,62 +320,16 @@ function hasValidClosingMathFence(
       lineEnd += 1;
     }
     const line = source.slice(pos, lineEnd);
-
-    // Strip matching blockquote markers.
-    let cursor = 0;
-    let col = 0;
-    let matchedQuotes = 0;
-    while (matchedQuotes < blockquoteDepth && cursor < line.length) {
-      let spaces = 0;
-      let probe = cursor;
-      let probeCol = col;
-      while (
-        probe < line.length &&
-        (line[probe] === " " || line[probe] === "\t")
-      ) {
-        const w = line[probe] === "\t" ? 4 - (probeCol % 4) : 1;
-        spaces += w;
-        probeCol += w;
-        probe += 1;
-      }
-      if (spaces <= 3 && line[probe] === ">") {
-        matchedQuotes += 1;
-        cursor = probe + 1;
-        col = probeCol + 1;
-        if (line[cursor] === " " || line[cursor] === "\t") {
-          const w = line[cursor] === "\t" ? 4 - (col % 4) : 1;
-          col += w;
-          cursor += 1;
-        }
-      } else {
-        break;
-      }
-    }
-    if (matchedQuotes < blockquoteDepth) {
+    const matched = matchContainerFrames(line, frames);
+    if (!matched.matched) {
       return false;
     }
 
-    // Measure leading spaces after blockquote prefix.
-    let leadingCols = 0;
-    let contentStart = cursor;
-    let contentCol = col;
-    while (
-      contentStart < line.length &&
-      (line[contentStart] === " " || line[contentStart] === "\t")
-    ) {
-      const w = line[contentStart] === "\t" ? 4 - (contentCol % 4) : 1;
-      leadingCols += w;
-      contentCol += w;
-      contentStart += 1;
-    }
-    const isBlank = contentStart >= line.length;
-
-    if (!isBlank && listIndent > 0 && leadingCols < listIndent) {
-      return false;
-    }
+    const { cursor, isBlank } = matched;
+    const fenceIndent = isBlank ? 0 : consumeWhitespaceCols(line, cursor);
+    const contentStart = cursor.idx;
 
     // Check whether this line is a closing `$$` fence.
-    const fenceIndent = Math.max(0, leadingCols - listIndent);
     if (!isBlank && fenceIndent <= 3 && line[contentStart] === "$") {
       let dollarCount = 0;
       while (
@@ -227,26 +350,49 @@ function hasValidClosingMathFence(
           const closeFenceStart = pos + contentStart;
           const closeFenceEnd = lineEnd;
           if (isOffsetInRanges(closeFenceStart, protectedRanges)) {
-            // Closing fence itself sits inside code; keep scanning? No — any
-            // subsequent fence would still enclose this protected code range!
             return false;
           }
-          if (
-            rangeIntersectsRanges(
-              openStartOffset,
-              closeFenceEnd,
-              protectedRanges,
-            )
-          ) {
+          const intersectsCode = rangeIntersectsRanges(
+            openStartOffset,
+            closeFenceEnd,
+            protectedRanges,
+          );
+          if (intersectsCode || !hasNonSpaceContent) {
+            const nextEndsBlock = isNextLineBlankOrContainerEnd(
+              source,
+              lineEnd,
+              frames,
+            );
+            const crossedBlockCode =
+              intersectsCode &&
+              rangeIntersectsBlockCode(
+                openStartOffset,
+                closeFenceStart,
+                protectedRanges,
+              );
+            if (
+              (nextEndsBlock && !(prevLineWasBlank && crossedBlockCode)) ||
+              (!prevLineWasBlank &&
+                !prevLineWasContainerBreak &&
+                !crossedBlockCode)
+            ) {
+              rejectedFenceOffsets.add(closeFenceStart);
+            }
             return false;
           }
-          return hasNonSpaceContent;
+          return true;
         }
       }
     }
 
     if (!isBlank) {
       hasNonSpaceContent = true;
+      prevLineWasBlank = false;
+      prevLineWasContainerBreak =
+        fenceIndent <= 3 && line[contentStart] === ">";
+    } else {
+      prevLineWasBlank = true;
+      prevLineWasContainerBreak = false;
     }
 
     if (lineEnd >= source.length) {
@@ -732,7 +878,10 @@ export function multilineMathFlow(
     return start;
 
     function start(code: Code): State | undefined {
-      if (isOffsetInRanges(openStartOffset, protectedRangesRef.current)) {
+      if (
+        isOffsetInRanges(openStartOffset, protectedRangesRef.current) ||
+        protectedRangesRef.rejectedFenceOffsets.has(openStartOffset)
+      ) {
         return nok(code);
       }
       effects.enter("mathFlow" as Token["type"]);
@@ -789,6 +938,7 @@ export function multilineMathFlow(
           self.now().offset,
           sizeOpen,
           protectedRangesRef.current,
+          protectedRangesRef.rejectedFenceOffsets,
         )
       ) {
         return nok(code);
@@ -1023,7 +1173,10 @@ export function currencySafeMathText(
     return start;
 
     function start(code: Code): State | undefined {
-      if (isOffsetInRanges(openStartOffset, protectedRangesRef.current)) {
+      if (
+        isOffsetInRanges(openStartOffset, protectedRangesRef.current) ||
+        protectedRangesRef.rejectedFenceOffsets.has(openStartOffset)
+      ) {
         return nok(code);
       }
       effects.enter("mathText" as Token["type"]);

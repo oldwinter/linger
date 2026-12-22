@@ -45,6 +45,9 @@ describe("math-detection CommonMark sentinel", () => {
     "- Type ``echo\n$$ && echo $$``",
     "$$ see `$?` $$",
     "$$\nsee `$?`\n$$",
+    "$$\nsee `$?`\n$$\n\n## Result",
+    "$$\nsee `$?`\n$$\n\n## Result\n\n$$",
+    "> - $$\n>   x\n>\n> $$",
     "1. Type `foo\n2. `echo $x$`",
     "Price $5 and $10, check `$?`",
     "Price $5 and $10, check ``echo $HOME``",
@@ -71,6 +74,9 @@ describe("math-detection CommonMark sentinel", () => {
     "Title ``\r=====\r$x$\r``",
     "1. Type `foo\n2. $x$ plus `bar",
     "\u53c2\u8003 https://example.com\uff0c\u7ed3\u679c\u4e3a$x$\u3002",
+    '> - $$\n>   x\n>   $$\n>       echo "$HOME" && echo "$?"',
+    "- - > $$\n    > x\n    > $$",
+    "$$\nsee `$?`\n$$\n\n## Result\n\n$$\nx\n$$",
   ])("detects genuine math in: %s", (input) => {
     expect(containsMathSyntax(input)).toBe(true);
   });
@@ -103,6 +109,7 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
       "> Type ``echo\n> $$\n> ok``\n\n```sh\necho $HOME\n```",
       "$$ see `$?` $$",
       "$$\nsee `$?`\n$$",
+      "$$\nsee `$?`\n$$\n\n## Result\n\n$$",
       "1. Type `foo\n2. `echo $x$`",
       "Price $5 and $10, check `$?`",
       "foo$bar$",
@@ -380,6 +387,170 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
     expect(copyBtn).not.toBeNull();
     fireEvent.click(copyBtn!);
     await waitFor(() => expect(writeText).toHaveBeenCalledWith("echo $HOME"));
+  });
+
+  it("matches relative list indent inside nested blockquote-list containers and preserves following indented code and Copy button", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const { container, unmount } = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={[
+          "> - $$",
+          ">   x",
+          ">   $$",
+          '>       echo "$HOME" && echo "$?"',
+        ].join("\n")}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(container.querySelectorAll(".katex-display")).toHaveLength(1),
+    );
+    expect(container.querySelector(".katex-error")).toBeNull();
+    expect(
+      container.querySelector(
+        '.katex-display annotation[encoding="application/x-tex"]',
+      )?.textContent,
+    ).toBe("x");
+
+    const nestedCode = container.querySelector("blockquote ul li pre code");
+    expect(nestedCode).not.toBeNull();
+    expect(nestedCode?.textContent?.trim()).toBe('echo "$HOME" && echo "$?"');
+    expect(nestedCode?.textContent).not.toContain("\\$");
+
+    const copyBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Copy code"]',
+    );
+    expect(copyBtn).not.toBeNull();
+    fireEvent.click(copyBtn!);
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith('echo "$HOME" && echo "$?"'),
+    );
+    unmount();
+
+    // Also verify blockquote nested inside multi-level lists (`- - > $$`).
+    const listQuote = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={["- - > $$", "    > y", "    > $$"].join("\n")}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        listQuote.container.querySelectorAll(".katex-display"),
+      ).toHaveLength(1),
+    );
+    expect(listQuote.container.querySelector(".katex-error")).toBeNull();
+    expect(
+      listQuote.container.querySelector(
+        '.katex-display annotation[encoding="application/x-tex"]',
+      )?.textContent,
+    ).toBe("y");
+    listQuote.unmount();
+  });
+
+  it("never lets a rejected closing $$ hijack following headings or subsequent display math blocks", async () => {
+    const cases = [
+      ["$$", "see `$?`", "$$", "", "## Result", "", "$$", "x", "$$"].join("\n"),
+      ["$$", "see `$?`", "$$", "## Result", "$$", "x", "$$"].join("\n"),
+      [
+        "> $$",
+        "> see `$?`",
+        "> $$",
+        ">",
+        "> ## Result",
+        ">",
+        "> $$",
+        "> x",
+        "> $$",
+      ].join("\n"),
+      [
+        "> - $$",
+        ">   see `$?`",
+        ">   $$",
+        ">",
+        ">   ## Result",
+        ">",
+        ">   $$",
+        ">   x",
+        ">   $$",
+      ].join("\n"),
+    ];
+
+    for (const body of cases) {
+      const { container, unmount } = render(
+        <MessageMarkdown authorKind="agent" body={body} />,
+      );
+
+      await waitFor(() =>
+        expect(container.querySelectorAll(".katex-display")).toHaveLength(1),
+      );
+      expect(container.querySelector(".katex-error")).toBeNull();
+
+      const heading = container.querySelector("h2");
+      expect(heading?.textContent).toBe("Result");
+
+      const inlineCodes = Array.from(container.querySelectorAll("code")).map(
+        (el) => el.textContent ?? "",
+      );
+      expect(inlineCodes).toContain("$?");
+
+      expect(
+        container.querySelector(
+          '.katex-display annotation[encoding="application/x-tex"]',
+        )?.textContent,
+      ).toBe("x");
+      unmount();
+    }
+
+    // Empty `$$\n$$` pair before a heading and real display math must also not hijack `## Result`.
+    const emptyPair = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={["$$", "$$", "", "## Result", "", "$$", "x", "$$"].join("\n")}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        emptyPair.container.querySelectorAll(".katex-display"),
+      ).toHaveLength(1),
+    );
+    expect(emptyPair.container.querySelector(".katex-error")).toBeNull();
+    expect(emptyPair.container.querySelector("h2")?.textContent).toBe("Result");
+    expect(
+      emptyPair.container.querySelector(
+        '.katex-display annotation[encoding="application/x-tex"]',
+      )?.textContent,
+    ).toBe("x");
+    emptyPair.unmount();
+
+    // Rejected closing `$$` must also not pair via inline mathText with later `$$y$$` in the same paragraph.
+    const sameParagraph = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={["$$", "see `$?`", "$$", "Same paragraph $$y$$"].join("\n")}
+      />,
+    );
+    await waitFor(() =>
+      expect(sameParagraph.container.querySelectorAll(".katex")).toHaveLength(
+        1,
+      ),
+    );
+    expect(sameParagraph.container.querySelector(".katex-error")).toBeNull();
+    expect(
+      sameParagraph.container.querySelector(
+        '.katex annotation[encoding="application/x-tex"]',
+      )?.textContent,
+    ).toBe("y");
+    expect(sameParagraph.container.querySelector("code")?.textContent).toBe(
+      "$?",
+    );
+    sameParagraph.unmount();
   });
 
   it("matches authorKind parse plugins for agent CJK autolink boundary and human non-GFM tables", async () => {

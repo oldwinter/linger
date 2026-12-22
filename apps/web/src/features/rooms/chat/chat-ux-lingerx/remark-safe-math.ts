@@ -51,6 +51,7 @@ export const remarkSafeMath: Plugin<[RemarkSafeMathOptions?]> =
 
     const safeExt = safeMathMicromarkExtension({
       current: options?.protectedCodeRanges ?? EMPTY_RANGES,
+      rejectedFenceOffsets: new Set<number>(),
       source: options?.source ?? "",
     });
     for (let i = beforeCount; i < extensions.length; i += 1) {
