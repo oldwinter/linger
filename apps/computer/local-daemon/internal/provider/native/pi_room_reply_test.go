@@ -551,6 +551,7 @@ func TestPiTruncatedRoomReplyDeliveryAndGuards(t *testing.T) {
 		// Round-4: nested unclosed think, sticky lead-JSON control keys.
 		{"<think><think>plan</think>private-note", piReplyInvalidContent},
 		{"<think><analysis>plan</think>private-note", piReplyInvalidContent},
+		{"<TOOL_CALL>private-note", piReplyInvalidContent},
 		{`{"meta":0,"\u0061ction":"NO_REPLY","content":"private-note`, piReplyInvalidContent},
 	} {
 		if body, reason := piSafeTruncatedPublicBody(tc.raw); body != "" || reason != tc.wantReason {
@@ -577,6 +578,9 @@ func TestPiTruncatedRoomReplyDeliveryAndGuards(t *testing.T) {
 	}
 	if body, reason := piSafeTruncatedPublicBody(`{"summary":"ok","id":1}`); body != `{"summary":"ok","id":1}` || reason != "" {
 		t.Fatalf("summary+id JSON = (%q, %q), want intact delivery", body, reason)
+	}
+	if body, reason := piSafeTruncatedPublicBody("<|channel|> analysis<|message|>private-note<|end|> OK"); body != "OK" || reason != "" {
+		t.Fatalf("whitespace channel prose = (%q, %q), want clean OK delivery", body, reason)
 	}
 
 	if runtime.GOOS == "windows" {

@@ -12000,6 +12000,8 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
     "<think><analysis>plan</analysis></think>Visible answer",
     '{"summary":"ok","id":1}',
     '{"summary":"ok"}',
+    "<|channel|> analysis<|message|>private-note<|end|> OK",
+    "<TOOL_CALL>private-note</TOOL_CALL>OK",
   ]) {
     handlers.get("before_provider_request")?.(
       { payload: { max_tokens: 4096 } },
@@ -12149,6 +12151,17 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
     ],
     [{ type: "text", text: "<THINK>plan</THINK>" }],
     [{ type: "text", text: '{"summary":"ok' }],
+    // Round-6 mirrors: crossed nesting, depth-33 overflow, NEL prefix,
+    // uppercase unclosed tool tag.
+    [{ type: "text", text: "<think><analysis>x</think>y</analysis>" }],
+    [
+      {
+        type: "text",
+        text: "<think>".repeat(33) + "plan" + "</think>".repeat(33),
+      },
+    ],
+    [{ type: "text", text: '\u0085{"summary":"ok' }],
+    [{ type: "text", text: "<TOOL_CALL>private-note" }],
     [
       { type: "text", text: "Pre-thought text" },
       { type: "thinking", thinking: "Cut off mid-thinking" },

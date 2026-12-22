@@ -84,7 +84,15 @@ const CONTROL_ENVELOPE_FIRST_KEYS = [
 ];
 
 function isJSONSpace(c) {
-  return c === " " || c === "\t" || c === "\n" || c === "\r";
+  return (
+    c === " " ||
+    c === "\t" ||
+    c === "\n" ||
+    c === "\v" ||
+    c === "\f" ||
+    c === "\r" ||
+    c === ""
+  );
 }
 
 // Decodes JSON string escapes (\uXXXX including surrogate pairs, \", \\,
@@ -327,7 +335,9 @@ function stripClosedChannelSpans(text) {
       .toLowerCase();
     i = end + 2;
     if (core === "channel") {
-      const nameMatch = /^\s*([A-Za-z0-9_-]+)/.exec(text.slice(i));
+      const nameMatch = /^[\p{White_Space}\p{Cf}]*([A-Za-z0-9_-]+)/u.exec(
+        text.slice(i),
+      );
       pendingChannel = nameMatch ? nameMatch[1].toLowerCase() : "";
       if (nameMatch) {
         i += nameMatch[0].length;
@@ -365,7 +375,7 @@ function stripClosedChannelSpans(text) {
 // visible token is "{", quote-aware brace tracking must return to depth 0
 // (closed) by EOF or the unfinished object fails closed.
 function hasUnclosedLeadingJSON(text) {
-  const lead = /^[\s\p{Cf}]*/u.exec(text);
+  const lead = /^[\p{White_Space}\p{Cf}]*/u.exec(text);
   let i = lead ? lead[0].length : 0;
   if (text[i] !== "{") {
     return false;
@@ -419,8 +429,11 @@ function hasUnclosedPrivateMarkup(text) {
       }
     }
   }
-  const counts = new Map();
-  let depthOverflow = false;
+  // Single global tag-name stack (depth cap 32), mirroring Go piPrivateBlock
+  // exactly: push on any private/control open tag, pop only on a matching
+  // top close; mismatch or overflow sticks fail-closed through EOF.
+  const stack = [];
+  let stackFailed = false;
   const tagPattern = /<\/?([A-Za-z][A-Za-z0-9_-]*)[^>]*>/g;
   let match;
   while ((match = tagPattern.exec(text)) !== null) {
@@ -429,22 +442,23 @@ function hasUnclosedPrivateMarkup(text) {
       continue;
     }
     if (match[0].startsWith("</")) {
-      counts.set(name, Math.max(0, (counts.get(name) ?? 0) - 1));
+      if (!stackFailed && stack.length > 0) {
+        if (stack[stack.length - 1] === name) {
+          stack.pop();
+        } else {
+          stackFailed = true;
+        }
+      }
     } else if (!/\/\s*>$/.test(match[0])) {
-      const next = (counts.get(name) ?? 0) + 1;
-      counts.set(name, next);
-      if (next > 32) {
-        depthOverflow = true;
+      if (stack.length >= 32) {
+        stackFailed = true;
+      } else {
+        stack.push(name);
       }
     }
   }
-  if (depthOverflow) {
+  if (stackFailed || stack.length > 0) {
     return true;
-  }
-  for (const count of counts.values()) {
-    if (count > 0) {
-      return true;
-    }
   }
   const tokenPattern = /<\|([^|>]*)\|>/g;
   let inPrivate = false;
@@ -452,7 +466,7 @@ function hasUnclosedPrivateMarkup(text) {
   while ((match = tokenPattern.exec(text)) !== null) {
     const core = match[1].trim().toLowerCase();
     if (core === "channel") {
-      const nameMatch = /^\s*([A-Za-z0-9_-]+)/.exec(
+      const nameMatch = /^[\p{White_Space}\p{Cf}]*([A-Za-z0-9_-]+)/u.exec(
         text.slice(tokenPattern.lastIndex),
       );
       pendingChannel = nameMatch ? nameMatch[1].toLowerCase() : "";
@@ -692,7 +706,7 @@ function hasVisibleAssistantText(content) {
       combined += block.text;
     }
   }
-  return /[^\s\p{Cf}]/u.test(stripClosedPrivateSpans(combined));
+  return /[^\p{White_Space}\p{Cf}]/u.test(stripClosedPrivateSpans(combined));
 }
 
 function extractTruncatedToolNames(content) {

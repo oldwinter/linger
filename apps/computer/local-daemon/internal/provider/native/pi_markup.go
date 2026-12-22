@@ -625,10 +625,11 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		core := strings.Trim(body, "|")
 		if c == '>' && core != "" && !strings.Contains(core, "|") && (body[0] == '|' || body[len(body)-1] == '|') {
 			leadingPipe := body[0] == '|'
+			lowerCore := strings.ToLower(core)
 			f.held = f.held[:0]
 			if f.angleSuppress {
 				f.angleSuppress = false
-				switch core {
+				switch lowerCore {
 				case "channel":
 					f.state = piChannelName
 					f.channelBuf = f.channelBuf[:0]
@@ -645,7 +646,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			}
 			f.state = piPlain
 			if leadingPipe {
-				switch core {
+				switch lowerCore {
 				case "channel":
 					f.state = piChannelName
 					f.channelBuf = f.channelBuf[:0]
@@ -663,8 +664,12 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 						return
 					}
 					return
+				case "end", "return", "final":
+					// Delimiters are consumed cleanly without skipping
+					// subsequent public prose.
+					return
 				default:
-					if piPrivateDirectTokens[strings.ToLower(core)] {
+					if piPrivateDirectTokens[lowerCore] {
 						// Direct private special token (<|analysis|>, ...):
 						// suppress like a private channel payload until an
 						// explicit public/final boundary.
@@ -694,7 +699,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			return
 		}
 		if c == '>' {
-			if closeTag := piToolBlockCloseTag(body); closeTag != "" {
+			if closeTag := piToolBlockCloseTag(strings.ToLower(body)); closeTag != "" {
 				if f.angleSuppress {
 					f.held = f.held[:0]
 					f.angleSuppress = false
@@ -726,7 +731,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		f.consume(c, out)
 	case piXMLToolBlock:
 		f.held = append(f.held, c)
-		if c == '>' && len(f.held) >= len(f.closeTag) && string(f.held[len(f.held)-len(f.closeTag):]) == f.closeTag {
+		if c == '>' && len(f.held) >= len(f.closeTag) && strings.EqualFold(string(f.held[len(f.held)-len(f.closeTag):]), f.closeTag) {
 			f.held = f.held[:0]
 			f.closeTag = ""
 			f.toolOverflow = false
@@ -813,6 +818,11 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		}
 		f.trimPrivateWindow()
 	case piChannelName:
+		if len(f.channelBuf) == 0 && unicode.IsSpace(rune(c)) {
+			// Skip whitespace between <|channel|> and the channel name so
+			// "<|channel|> analysis<|message|>" is the private channel.
+			return
+		}
 		if piNameByte(c) {
 			if len(f.channelBuf) < 128 {
 				f.channelBuf = append(f.channelBuf, c)

@@ -1533,6 +1533,8 @@ func TestPiLengthTruncationRejectsEnvelopesAndPrivateChannelsWithoutStreamingLea
 		{"mismatched nested private tags", []string{"<think><analysis>plan</think>private-note"}, "<think><analysis>plan</think>private-note", "private-note"},
 		{"vertical tab prefix envelope", []string{"\v{\"action\":\"NO_REPLY\",\"content\":\"private-note"}, "\v{\"action\":\"NO_REPLY\",\"content\":\"private-note", "private-note"},
 		{"form feed prefix envelope", []string{"\f{\"action\":\"NO_REPLY\",\"content\":\"private-note"}, "\f{\"action\":\"NO_REPLY\",\"content\":\"private-note", "private-note"},
+		{"crossed nested private tags", []string{"<think><analysis>x</think>y</analysis>"}, "<think><analysis>x</think>y</analysis>", "y</analysis>"},
+		{"NEL prefix unfinished JSON", []string{"\u0085{\"summary\":\"ok"}, "\u0085{\"summary\":\"ok", `"summary"`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1586,6 +1588,9 @@ func TestPiLengthTruncationPreservesClosedBlockPublicProse(t *testing.T) {
 		{"balanced mixed nested tags", []string{"<think><analysis>plan</analysis></think>Visible answer"}, "<think><analysis>plan</analysis></think>Visible answer", "Visible answer"},
 		{"summary with id key", []string{`{"summary":"ok","id":1}`}, `{"summary":"ok","id":1}`, `{"summary":"ok","id":1}`},
 		{"id key first", []string{`{"id":1,"summary":"ok"}`}, `{"id":1,"summary":"ok"}`, `{"id":1,"summary":"ok"}`},
+		{"whitespace before channel name", []string{"<|channel|> analysis<|message|>private-note<|end|> OK"}, "<|channel|> analysis<|message|>private-note<|end|> OK", " OK"},
+		{"uppercase channel markers", []string{"<|CHANNEL|>ANALYSIS<|MESSAGE|>private-note<|END|>OK"}, "<|CHANNEL|>ANALYSIS<|MESSAGE|>private-note<|END|>OK", "OK"},
+		{"uppercase tool call tags", []string{"<TOOL_CALL>private-note</TOOL_CALL>OK"}, "<TOOL_CALL>private-note</TOOL_CALL>OK", "OK"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1600,8 +1605,8 @@ func TestPiLengthTruncationPreservesClosedBlockPublicProse(t *testing.T) {
 				}, now)
 			}
 			for _, ev := range piDrainEmitted(turn) {
-				if ev.Kind == EventText && strings.Contains(ev.Body, "plan") {
-					t.Fatalf("streamed private block payload %q as EventText: %+v", "plan", ev)
+				if ev.Kind == EventText && (strings.Contains(ev.Body, "plan") || strings.Contains(ev.Body, "private-note")) {
+					t.Fatalf("streamed private block payload as EventText: %+v", ev)
 				}
 			}
 			turn.apply(piAssistantEndFrame(t, "length", "", []any{
@@ -1620,8 +1625,8 @@ func TestPiLengthTruncationPreservesClosedBlockPublicProse(t *testing.T) {
 			if gotResp == nil || gotResp.IsError || gotResp.Response == nil || gotResp.Response.TruncatedReason != TruncatedReasonMaxTokens {
 				t.Fatalf("model response = %+v, want non-error max_tokens response", gotResp)
 			}
-			if body, reason := piSafeTruncatedPublicBody(tc.raw); body != tc.wantOutput || reason != "" {
-				t.Fatalf("piSafeTruncatedPublicBody(%q) = (%q, %q), want clean %q delivery", tc.raw, body, reason, tc.wantOutput)
+			if body, reason := piSafeTruncatedPublicBody(tc.raw); body != strings.TrimSpace(tc.wantOutput) || reason != "" {
+				t.Fatalf("piSafeTruncatedPublicBody(%q) = (%q, %q), want clean %q delivery", tc.raw, body, reason, strings.TrimSpace(tc.wantOutput))
 			}
 		})
 	}

@@ -111,6 +111,17 @@ var piMarkupExamples = map[string]string{
 	// Round-5 P2-1: "id" alone is not a sticky control key.
 	`{"summary":"ok","id":1}`: `{"summary":"ok","id":1}`,
 	`{"id":1,"summary":"ok"}`: `{"id":1,"summary":"ok"}`,
+
+	// Round-6 P1-1: whitespace-skipping, case-insensitive channel markers;
+	// delimiters consume cleanly without eating following public prose.
+	`<|channel|> analysis<|message|>private-note<|end|> OK`: " OK",
+	`<|CHANNEL|>ANALYSIS<|MESSAGE|>private-note<|END|>OK`:   "OK",
+	`<|channel|>final<|message|>Visible<|end|>tail`:         "Visibletail",
+
+	// Round-6 P1-2: case-insensitive XML tool tags, open and close.
+	`<TOOL_CALL>private-note</TOOL_CALL>OK`:        "OK",
+	`<Tool_Call Id="1">private-note</TOOL_CALL>OK`: "OK",
+	`<think><analysis>x</think>y</analysis>`:       "",
 }
 
 func TestPiMarkupToolBlockOverflowNeverReplays(t *testing.T) {
