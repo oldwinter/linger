@@ -663,6 +663,8 @@ func TestR5P2DeferredCredentialNotificationReconciledOnUnchangedFreshProbeBefore
 		initCredSeen  atomic.Bool
 	)
 	initCredReady := make(chan struct{})
+	checkCredsCh := make(chan struct{}, 4)
+	credObservedCh := make(chan struct{}, 8)
 	refreshRuntimeCh := make(chan string, 4)
 	appliedCh := make(chan provider.RuntimeDiagnostic, 8)
 	credNotifiedCh := make(chan struct{}, 4)
@@ -677,20 +679,30 @@ func TestR5P2DeferredCredentialNotificationReconciledOnUnchangedFreshProbeBefore
 		monitorDone <- provider.MonitorRuntimeDiagnostics(monitorCtx, provider.RuntimeMonitorOptions{
 			Initial:               initial,
 			Discovery:             provider.DiscoveryOptions{Runtimes: []string{"antigravity"}},
-			RefreshInterval:       50 * time.Millisecond,
+			RefreshInterval:       10 * time.Minute,
 			FullRefreshEveryTicks: 1,
 			ReadyRefreshInterval:  10 * time.Minute,
 			RefreshRuntime:        refreshRuntimeCh,
+			CheckCredentials:      checkCredsCh,
 			QuotaCooldown:         f.localDaemon.QuotaCooldown(),
 			HasPendingAntigravityCredentialReconciliation: f.localDaemon.HasPendingAntigravityCredentialNotification,
 			AntigravityCredentialFingerprint: func(map[string]string) string {
 				if initCredSeen.CompareAndSwap(false, true) {
 					close(initCredReady)
-				}
-				if hostCredPhase.Load() == 0 {
+					// Always return the initial baseline fingerprint even if the
+					// test goroutine wakes on initCredReady and updates
+					// hostCredPhase before this initial call returns.
 					return "host-fp-v1"
 				}
-				return "host-fp-v2"
+				fp := "host-fp-v1"
+				if hostCredPhase.Load() != 0 {
+					fp = "host-fp-v2"
+				}
+				select {
+				case credObservedCh <- struct{}{}:
+				default:
+				}
+				return fp
 			},
 			OnCredentialsChanged: func(rt string) {
 				if rt == "antigravity" {
@@ -760,6 +772,7 @@ func TestR5P2DeferredCredentialNotificationReconciledOnUnchangedFreshProbeBefore
 	// 1. Trigger external credential change -> NotifyAntigravityCredentialsChanged -> retained cached tick.
 	probePhase.Store(1)
 	hostCredPhase.Store(1)
+	checkCredsCh <- struct{}{}
 	select {
 	case <-credNotifiedCh:
 	case <-time.After(3 * time.Second):
@@ -852,6 +865,18 @@ func TestR5P2DeferredCredentialNotificationReconciledOnUnchangedFreshProbeBefore
 	case <-transientDiscoveredCh:
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for retained transient probe after direct notify")
+	}
+	// Wait for the monitor loop to finish processing the retained transient
+	// probe before asserting pending state (a no-op CheckCredentials wake only
+	// observes credentials on the next loop iteration).
+	for len(credObservedCh) > 0 {
+		<-credObservedCh
+	}
+	checkCredsCh <- struct{}{}
+	select {
+	case <-credObservedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for retained transient probe tick to settle")
 	}
 	if !f.localDaemon.HasPendingAntigravityCredentialNotification() {
 		t.Fatal("retained timeout tick cleared direct pending credential notification")
