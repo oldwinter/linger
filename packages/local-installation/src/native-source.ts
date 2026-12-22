@@ -124,7 +124,7 @@ import { prepareSourceComputer } from "./source-computer.js";
 import { connectComputer, stopComputer } from "./computer.js";
 import { prepareLocalEnrollment } from "./local-enrollment.js";
 import { excerptLine, lineRedactor, redact } from "./redaction.js";
-import { runProcess } from "./process.js";
+import { extractCommandTimeoutInfo, runProcess } from "./process.js";
 import {
   DEFAULT_NO_PROXY,
   noProxyValue,
@@ -2138,6 +2138,7 @@ async function runNativeSource(
                 env: { ...env, ...extraEnv },
                 signal: commandSignal,
                 timeoutMs: 30 * 60_000,
+                stepName: `source_native_${operation}`,
                 input,
                 capture: false,
                 onOutput: (chunk) => {
@@ -3257,6 +3258,7 @@ async function runNativeSource(
     const interrupted =
       options.signal.aborted || Boolean(options.runtimeSignal?.aborted);
     const versionFailure = runtimeVersionFailure(error);
+    const timeoutInfo = extractCommandTimeoutInfo(error);
     // An abort nobody asked for has no cause of its own to show; name the
     // step instead of the bare "This operation was aborted".
     const unexplained =
@@ -3270,16 +3272,26 @@ async function runNativeSource(
               ? error.message
               : "Native source installation failed.",
           ));
-    if (error instanceof Error)
+    if (error instanceof Error) {
+      const timeoutTag = timeoutInfo
+        ? ` [substep=${timeoutInfo.substep} elapsed_ms=${timeoutInfo.elapsedMs}${
+            timeoutInfo.timeoutMs !== undefined
+              ? ` timeout_ms=${timeoutInfo.timeoutMs}`
+              : timeoutInfo.idleTimeoutMs !== undefined
+                ? ` idle_timeout_ms=${timeoutInfo.idleTimeoutMs}`
+                : ""
+          }]`
+        : "";
       emit({
         kind: "log",
         stage,
-        message: `Native source installation ended in ${stage}: ${error.name}: ${error.message}${
+        message: `Native source installation ended in ${stage}: ${error.name}: ${error.message}${timeoutTag}${
           error.cause instanceof Error
             ? ` (caused by ${error.cause.name}: ${error.cause.message})`
             : ""
         }\n`,
       });
+    }
     emit({ kind: "stage", stage, state: "failed", message: detail });
     return {
       code: interrupted ? 130 : 1,
@@ -3288,6 +3300,21 @@ async function runNativeSource(
       details: {
         code: versionFailure?.code ?? "NATIVE_SOURCE_INSTALLATION_FAILED",
         stage,
+        ...(timeoutInfo
+          ? {
+              causeCode: timeoutInfo.code,
+              substep: timeoutInfo.substep,
+              commandName: timeoutInfo.commandName,
+              elapsedMs: timeoutInfo.elapsedMs,
+              ...(timeoutInfo.timeoutMs !== undefined
+                ? { timeoutMs: timeoutInfo.timeoutMs }
+                : {}),
+              ...(timeoutInfo.idleTimeoutMs !== undefined
+                ? { idleTimeoutMs: timeoutInfo.idleTimeoutMs }
+                : {}),
+              retryable: true,
+            }
+          : {}),
         ...(instance ? { origin: instance.origin } : {}),
       },
     };
@@ -3725,6 +3752,7 @@ export async function switchNativeRelease(
             env: { ...baseEnv, ...migrateCmd.env },
             signal,
             timeoutMs: 10 * 60_000,
+            stepName: "release_migrate",
           },
         );
         if (code !== 0) {

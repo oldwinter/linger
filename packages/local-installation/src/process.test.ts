@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { PassThrough } from "node:stream";
-import { runProcess } from "./process.js";
+import { extractCommandTimeoutInfo, runProcess } from "./process.js";
 it("executes argument arrays literally and preserves JSON output", async () => {
   const value = "$(touch /tmp/never-linger); a b";
   const result = await runProcess(process.execPath, [
@@ -308,3 +308,33 @@ gc.unref();`;
     }
   },
 );
+
+it("records sanitized substep and elapsed duration on stepName timeouts and extracts nested causes", async () => {
+  const err = await runProcess(
+    process.execPath,
+    ["-e", "setInterval(()=>{},1000)"],
+    {
+      timeoutMs: 40,
+      stepName: "postgres_isready",
+    },
+  ).then(
+    () => undefined,
+    (caught: unknown) => caught,
+  );
+  expect(err).toBeInstanceOf(Error);
+  expect((err as Error).message).toMatch(
+    /^Command timed out during postgres_isready after \d+ms \(limit 40ms\)$/,
+  );
+  expect(extractCommandTimeoutInfo(err)).toMatchObject({
+    code: "COMMAND_TIMEOUT",
+    substep: "postgres_isready",
+    timeoutMs: 40,
+  });
+
+  const wrapped = new Error("outer wrapper", { cause: err });
+  expect(extractCommandTimeoutInfo(wrapped)).toMatchObject({
+    code: "COMMAND_TIMEOUT",
+    substep: "postgres_isready",
+    timeoutMs: 40,
+  });
+});

@@ -441,12 +441,12 @@ export async function nativeProcessIdentity(
         runProcess(
           "/bin/ps",
           ["-p", String(pid), "-o", "lstart=,uid=,pgid=,stat="],
-          { timeoutMs: 5_000, locale },
+          { timeoutMs: 15_000, locale },
         ),
         // Read only this candidate. Never print the output: it contains
         // environment values. The unguessable launch lease survives execve.
         runProcess("/bin/ps", ["eww", "-p", String(pid), "-o", "command="], {
-          timeoutMs: 5_000,
+          timeoutMs: 15_000,
         }),
       ]);
       if (
@@ -662,7 +662,7 @@ export async function nativeLeaseProcesses(
     );
   else {
     const result = await runProcess("/bin/ps", ["-axo", "pid=,uid=,stat="], {
-      timeoutMs: 5000,
+      timeoutMs: 15_000,
     });
     if (result.code !== 0)
       throw new Error("Native processes could not be enumerated.");
@@ -729,7 +729,7 @@ export async function posixLivePids(
     const result = await runProcess(
       "/bin/ps",
       ["-p", unique.join(","), "-o", "pid=,stat="],
-      { timeoutMs: 5_000 },
+      { timeoutMs: 15_000 },
     );
     if (result.code !== 0) return live;
     for (const line of result.stdout.split("\n")) {

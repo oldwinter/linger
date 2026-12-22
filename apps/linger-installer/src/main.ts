@@ -338,10 +338,12 @@ async function resume(options: ReturnType<typeof parseInstallerArguments>) {
   const [
     { resumeSourceInstance },
     { withLocalmodelsToolCache },
+    { extractCommandTimeoutInfo },
     { openResumeLog },
   ] = await Promise.all([
     import("./server/resume.js"),
     import("@linger/local-installation/localmodels-tool"),
+    import("@linger/local-installation/process"),
     import("./server/resume-log.js"),
   ]);
   const resumeLog = await openResumeLog(options.home);
@@ -372,14 +374,50 @@ async function resume(options: ReturnType<typeof parseInstallerArguments>) {
             process.stderr.write(message.replace(/\n?$/, "\n"));
             resumeLog.write(message);
           },
-        }).catch((error: unknown) => ({
-          code: 1,
-          state: "failed",
-          message: error instanceof Error ? error.message : String(error),
-          details: undefined,
-        }));
+        }).catch((error: unknown) => {
+          const timeoutInfo = extractCommandTimeoutInfo(error);
+          return {
+            code: 1,
+            state: "failed",
+            message: error instanceof Error ? error.message : String(error),
+            details: timeoutInfo
+              ? {
+                  code: timeoutInfo.code,
+                  causeCode: timeoutInfo.code,
+                  substep: timeoutInfo.substep,
+                  commandName: timeoutInfo.commandName,
+                  elapsedMs: timeoutInfo.elapsedMs,
+                  ...(timeoutInfo.timeoutMs !== undefined
+                    ? { timeoutMs: timeoutInfo.timeoutMs }
+                    : {}),
+                  ...(timeoutInfo.idleTimeoutMs !== undefined
+                    ? { idleTimeoutMs: timeoutInfo.idleTimeoutMs }
+                    : {}),
+                  retryable: true,
+                }
+              : undefined,
+          };
+        });
+        const outcomeDetails =
+          resumeOutcome.details &&
+          typeof resumeOutcome.details === "object" &&
+          !Array.isArray(resumeOutcome.details)
+            ? (resumeOutcome.details as Record<string, unknown>)
+            : undefined;
+        const metaParts: string[] = [];
+        if (typeof outcomeDetails?.stage === "string")
+          metaParts.push(`stage=${outcomeDetails.stage}`);
+        if (typeof outcomeDetails?.substep === "string")
+          metaParts.push(`substep=${outcomeDetails.substep}`);
+        if (typeof outcomeDetails?.elapsedMs === "number")
+          metaParts.push(`elapsed_ms=${outcomeDetails.elapsedMs}`);
+        if (typeof outcomeDetails?.timeoutMs === "number")
+          metaParts.push(`timeout_ms=${outcomeDetails.timeoutMs}`);
+        if (typeof outcomeDetails?.causeCode === "string")
+          metaParts.push(`cause=${outcomeDetails.causeCode}`);
+        const metaSuffix = metaParts.length ? ` (${metaParts.join(" ")})` : "";
         resumeLog.write(
-          `outcome code=${resumeOutcome.code} state=${resumeOutcome.state}: ${resumeOutcome.message}`,
+          `outcome code=${resumeOutcome.code} state=${resumeOutcome.state}${metaSuffix}: ${resumeOutcome.message}`,
         );
         // The desktop's own Computer takes the runtime and localmodels tool paths
         // from every resume, so an install from before it knew one gains it.

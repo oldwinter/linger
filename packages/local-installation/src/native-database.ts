@@ -59,6 +59,12 @@ export async function windowsElevated(
 // data-directory fsync past 30 seconds while the server process stays alive.
 const POSTGRES_READY_TIMEOUT_MS = 120_000;
 const POSTGRES_READY_PROGRESS_MS = 15_000;
+// Cold boot after an OS restart can trigger first-run code-signature checks
+// and heavy disk I/O while PostgreSQL replays WAL, so keep individual probe
+// timeouts wide enough to avoid premature 5s aborts while staying bounded by
+// POSTGRES_READY_TIMEOUT_MS overall.
+const POSTGRES_WARM_PROBE_TIMEOUT_MS = 10_000;
+const POSTGRES_ISREADY_TIMEOUT_MS = 15_000;
 const POSTGRES_COLD_POLL_MS = [100, 100, 200] as const;
 
 // Combines cold-start readiness with idempotent database creation in one psql
@@ -95,7 +101,7 @@ export async function prepareNativeDatabase(options: {
     (await readPrivate(path.join(instance.root, "services.env")))!,
   ).LINGER_POSTGRES_PASSWORD!;
   await atomicPrivate(passwordFile, `${password}\n`);
-  const env = { ...options.env, PGPASSWORD: password, PGCONNECT_TIMEOUT: "3" };
+  const env = { ...options.env, PGPASSWORD: password, PGCONNECT_TIMEOUT: "5" };
   const formatFailure = (name: string, stderr: string) => {
     // The program's own last lines are what the person and the report need:
     // "inspect the log" alone sends them looking for a file in a directory
@@ -119,6 +125,7 @@ export async function prepareNativeDatabase(options: {
       env,
       signal,
       timeoutMs,
+      stepName: `postgres_${name}`,
       onOutput: options.onOutput,
     });
     if (result.code !== 0) {
@@ -266,6 +273,7 @@ export async function prepareNativeDatabase(options: {
               env,
               signal,
               timeoutMs,
+              stepName: "postgres_cold_init_psql",
               input: COLD_CREATE_DATABASE_SQL,
             },
           );
@@ -295,8 +303,17 @@ export async function prepareNativeDatabase(options: {
         }
         const now = Date.now();
         if (now >= deadline)
-          throw new Error(
-            `Native PostgreSQL did not become ready within ${Math.round(POSTGRES_READY_TIMEOUT_MS / 1000)}s (${failureDetail}); inspect its instance log.`,
+          throw Object.assign(
+            new Error(
+              `Native PostgreSQL did not become ready within ${Math.round(POSTGRES_READY_TIMEOUT_MS / 1000)}s (${failureDetail}); inspect its instance log.`,
+            ),
+            {
+              code: "COMMAND_TIMEOUT",
+              substep: "postgres_cold_init_psql",
+              commandName: "psql",
+              elapsedMs: Math.max(0, now - startedAt),
+              timeoutMs: POSTGRES_READY_TIMEOUT_MS,
+            },
           );
         if (now >= nextProgressAt) {
           options.onOutput(
@@ -333,7 +350,13 @@ export async function prepareNativeDatabase(options: {
           "ON_ERROR_STOP=1",
           "--no-psqlrc",
         ],
-        { env, signal, timeoutMs: 5_000, input: WARM_DATABASE_PROBE_SQL },
+        {
+          env,
+          signal,
+          timeoutMs: POSTGRES_WARM_PROBE_TIMEOUT_MS,
+          stepName: "postgres_warm_probe",
+          input: WARM_DATABASE_PROBE_SQL,
+        },
       );
     } catch (error) {
       if (signal.aborted) throw error;
@@ -357,18 +380,52 @@ export async function prepareNativeDatabase(options: {
     let nextProgressAt = startedAt + POSTGRES_READY_PROGRESS_MS;
     for (;;) {
       signal.throwIfAborted();
-      const ready = await runProcess(
-        postgresProgram(postgresBin, "pg_isready"),
-        connection,
-        { env, signal, timeoutMs: 5_000 },
+      const attemptTimeoutMs = Math.min(
+        POSTGRES_ISREADY_TIMEOUT_MS,
+        Math.max(5_000, deadline - Date.now()),
       );
-      if (ready.code === 0) break;
+      let ready: { stdout: string; stderr: string; code: number } | undefined;
+      let failureDetail = "";
+      let timeoutCause: unknown;
+      try {
+        ready = await runProcess(
+          postgresProgram(postgresBin, "pg_isready"),
+          connection,
+          {
+            env,
+            signal,
+            timeoutMs: attemptTimeoutMs,
+            stepName: "postgres_isready",
+          },
+        );
+      } catch (error) {
+        if (signal.aborted) throw error;
+        const errorCode = (error as { code?: unknown } | null)?.code;
+        if (errorCode !== "COMMAND_TIMEOUT") throw error;
+        timeoutCause = error;
+        failureDetail = "pg_isready timed out";
+      }
+      if (ready?.code === 0) break;
+      if (ready) failureDetail = `pg_isready exit ${ready.code}`;
       if (!(await inspectNativeProcess(instance.root, "postgres")).running)
-        throw new Error("Native PostgreSQL stopped; inspect its instance log.");
+        throw new Error(
+          "Native PostgreSQL stopped; inspect its instance log.",
+          timeoutCause ? { cause: timeoutCause } : undefined,
+        );
       const now = Date.now();
       if (now >= deadline)
-        throw new Error(
-          `Native PostgreSQL did not become ready within ${Math.round(POSTGRES_READY_TIMEOUT_MS / 1000)}s (pg_isready exit ${ready.code}); inspect its instance log.`,
+        throw Object.assign(
+          new Error(
+            `Native PostgreSQL did not become ready within ${Math.round(POSTGRES_READY_TIMEOUT_MS / 1000)}s (${failureDetail}); inspect its instance log.`,
+            timeoutCause ? { cause: timeoutCause } : undefined,
+          ),
+          {
+            code: "COMMAND_TIMEOUT",
+            substep: "postgres_isready",
+            commandName: "pg_isready",
+            elapsedMs: Math.max(0, now - startedAt),
+            timeoutMs: POSTGRES_READY_TIMEOUT_MS,
+          },
         );
       if (now >= nextProgressAt) {
         options.onOutput(

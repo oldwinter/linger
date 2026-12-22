@@ -177,6 +177,8 @@ async function adoptLegacyDarwinBirth(
   await atomicPrivate(paths(root, name).record, JSON.stringify(converted));
   return converted;
 }
+const POSIX_PS_INSPECT_TIMEOUT_MS = 15_000;
+
 async function stillLive(pid: number): Promise<boolean> {
   try {
     if (process.platform === "win32") {
@@ -188,7 +190,10 @@ async function stillLive(pid: number): Promise<boolean> {
       const state = await runProcess(
         "/bin/ps",
         ["-p", String(pid), "-o", "stat="],
-        { timeoutMs: 5_000 },
+        {
+          timeoutMs: POSIX_PS_INSPECT_TIMEOUT_MS,
+          stepName: "native_process_pid_state",
+        },
       );
       if (state.code === 0 && state.stdout.trim().startsWith("Z")) return false;
     }
@@ -211,7 +216,10 @@ async function stillLive(pid: number): Promise<boolean> {
         const ownerResult = await runProcess(
           "/bin/ps",
           ["-p", String(pid), "-o", "uid="],
-          { timeoutMs: 5_000 },
+          {
+            timeoutMs: POSIX_PS_INSPECT_TIMEOUT_MS,
+            stepName: "native_process_pid_owner",
+          },
         );
         if (ownerResult.code === 1) return false;
         if (ownerResult.code !== 0)
@@ -243,7 +251,8 @@ async function groupLive(group: number): Promise<boolean> {
     "/bin/ps",
     ["-axo", "pid=,uid=,pgid=,stat="],
     {
-      timeoutMs: 5_000,
+      timeoutMs: POSIX_PS_INSPECT_TIMEOUT_MS,
+      stepName: "native_process_group_live",
     },
   );
   if (result.code !== 0)
@@ -667,10 +676,20 @@ export async function startNativeProcess(
               ? options.signal.reason
               : new DOMException("Interrupted", "AbortError"),
           );
+        const supervisorStartedAt = Date.now();
         const timer = setTimeout(
           () =>
             finish(
-              new Error(`Native ${options.name} supervisor start timed out.`),
+              Object.assign(
+                new Error(`Native ${options.name} supervisor start timed out.`),
+                {
+                  code: "COMMAND_TIMEOUT",
+                  substep: `native_supervisor_${options.name}`,
+                  commandName: options.name,
+                  elapsedMs: Math.max(0, Date.now() - supervisorStartedAt),
+                  timeoutMs: SUPERVISOR_READY_MS,
+                },
+              ),
             ),
           SUPERVISOR_READY_MS,
         );
@@ -1851,7 +1870,8 @@ async function ownCommands(): Promise<Array<{ pid: number; command: string }>> {
     return listed.filter((entry) => entry !== undefined);
   }
   const result = await runProcess("/bin/ps", ["-axo", "pid=,uid=,command="], {
-    timeoutMs: 5_000,
+    timeoutMs: POSIX_PS_INSPECT_TIMEOUT_MS,
+    stepName: "native_process_list_commands",
   });
   if (result.code !== 0)
     throw new Error("Native processes could not be enumerated.");

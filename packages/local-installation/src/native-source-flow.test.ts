@@ -95,7 +95,10 @@ import { prepareNativeDatabase } from "./native-database.js";
 import { prepareSourceComputer } from "./source-computer.js";
 import { connectComputer } from "./computer.js";
 import { loadInstance } from "./instance.js";
-vi.mock("./process.js", () => ({ runProcess: vi.fn() }));
+vi.mock("./process.js", async (original) => ({
+  ...(await original<typeof import("./process.js")>()),
+  runProcess: vi.fn(),
+}));
 vi.mock("./apple-developer-tools.js", () => ({
   needsAppleDeveloperTools: vi.fn(),
   installAppleDeveloperTools: vi.fn(),
@@ -7273,4 +7276,60 @@ test("continues Native startup with RUSTXNG_URL cleared when optional RustXNG fa
     .mock.calls.map(([options]) => options)
     .find((options) => options.name === "teamhub");
   expect(teamhubCall?.env?.RUSTXNG_URL).toBe("");
+});
+
+test("records structured substep timeout metadata in logs and outcome details when services time out (#1993)", async () => {
+  const f = await fixture();
+  vi.mocked(prepareRuntime).mockResolvedValue({
+    code: 0,
+    state: "ready",
+    message: "ready",
+  });
+  vi.mocked(prepareNativeDatabase).mockRejectedValueOnce(
+    Object.assign(
+      new Error(
+        "Native PostgreSQL did not become ready within 120s (pg_isready timed out); inspect its instance log.",
+      ),
+      {
+        code: "COMMAND_TIMEOUT",
+        substep: "postgres_isready",
+        commandName: "pg_isready",
+        elapsedMs: 120_005,
+        timeoutMs: 120_000,
+      },
+    ),
+  );
+
+  const events: InstallerEvent[] = [];
+  const outcome = await installNativeSource({
+    home: f.home,
+    repo: f.repo,
+    name: "native-services-timeout-meta",
+    setupChoice: "pi",
+    externalComputer: true,
+    signal: new AbortController().signal,
+    onEvent: (event) => events.push(event),
+  });
+
+  expect(outcome.code).toBe(1);
+  expect(outcome.state).toBe("failed");
+  expect(outcome.details).toMatchObject({
+    code: "NATIVE_SOURCE_INSTALLATION_FAILED",
+    causeCode: "COMMAND_TIMEOUT",
+    stage: "services",
+    substep: "postgres_isready",
+    commandName: "pg_isready",
+    elapsedMs: 120_005,
+    timeoutMs: 120_000,
+    retryable: true,
+  });
+  expect(
+    events.some(
+      (event) =>
+        event.kind === "log" &&
+        event.message.includes(
+          "[substep=postgres_isready elapsed_ms=120005 timeout_ms=120000]",
+        ),
+    ),
+  ).toBe(true);
 });
