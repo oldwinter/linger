@@ -3,10 +3,12 @@ package workspace
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -36,19 +38,22 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 	}
 	var result []ClaudeSkill
 	seen := map[string]bool{}
+	scannedEntries := 0
 	scan := func(root, source string) error {
-		entries, err := os.ReadDir(root)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
+		entries, exceeded, err := readBoundedDirEntries(root, MaxCodexSkillScanEntries-scannedEntries)
 		if err != nil {
 			return err
 		}
+		if exceeded {
+			return fmt.Errorf("%w (%d entries)", ErrSkillScanLimitExceeded, MaxCodexSkillScanEntries)
+		}
+		scannedEntries += len(entries)
 		for _, entry := range entries {
-			if len(result) >= 256 {
-				return errors.New("Claude Skill catalog exceeds 256 entries")
-			}
 			if strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
+			entryType := entry.Type()
+			if entryType.IsRegular() || entryType&os.ModeIrregular != 0 {
 				continue
 			}
 			path := filepath.Join(root, entry.Name(), "SKILL.md")
@@ -57,6 +62,9 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 				continue
 			}
 			if err != nil {
+				if isPermissionError(err) {
+					return ErrSkillDirectoryUnreadable
+				}
 				return err
 			}
 			if !info.Mode().IsRegular() || info.Size() > 64*1024 {
@@ -64,6 +72,9 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 			}
 			raw, err := os.ReadFile(path)
 			if err != nil {
+				if isPermissionError(err) {
+					return ErrSkillDirectoryUnreadable
+				}
 				return err
 			}
 			meta, ok := parseSkillFrontmatter(raw)
@@ -72,10 +83,16 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 			}
 			canonical, err := filepath.EvalSymlinks(path)
 			if err != nil {
+				if isPermissionError(err) {
+					return ErrSkillDirectoryUnreadable
+				}
 				return err
 			}
 			if seen[canonical] {
 				continue
+			}
+			if len(result) >= 256 {
+				return errors.New("Claude Skill catalog exceeds 256 entries")
 			}
 			seen[canonical] = true
 			result = append(result, ClaudeSkill{
@@ -146,13 +163,52 @@ type skillFrontmatter struct {
 	Name, Description string
 }
 
+// extractSkillFrontmatterBlock extracts YAML frontmatter delimited by
+// standalone "---" lines (supporting LF and CRLF line endings while ignoring
+// surrounding whitespace on delimiter lines). Inline "---" inside field values
+// (e.g. `description: "Split text at --- markers"`) and non-delimiter lines
+// like "---end" are never treated as closing fences.
+func extractSkillFrontmatterBlock(raw []byte, allowLeadingBlankLines bool) (string, bool) {
+	lines := strings.Split(string(raw), "\n")
+	start := 0
+	if allowLeadingBlankLines {
+		for start < len(lines) && strings.TrimSpace(strings.TrimSuffix(lines[start], "\r")) == "" {
+			start++
+		}
+	}
+	if len(lines)-start < 3 {
+		return "", false
+	}
+	if strings.TrimSpace(strings.TrimSuffix(lines[start], "\r")) != "---" {
+		return "", false
+	}
+	var fmLines []string
+	foundClose := false
+	for _, rawLine := range lines[start+1:] {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if strings.TrimSpace(line) == "---" {
+			foundClose = true
+			break
+		}
+		fmLines = append(fmLines, line)
+	}
+	if !foundClose || len(fmLines) == 0 {
+		return "", false
+	}
+	return strings.Join(fmLines, "\n"), true
+}
+
+func collapseSkillWhitespace(value string) string {
+	return strings.Join(strings.Fields(value), " ")
+}
+
 func parseSkillFrontmatter(raw []byte) (skillFrontmatter, bool) {
-	parts := strings.SplitN(strings.ReplaceAll(string(raw), "\r\n", "\n"), "---", 3)
-	if len(parts) != 3 || strings.TrimSpace(parts[0]) != "" {
+	block, ok := extractSkillFrontmatterBlock(raw, true)
+	if !ok {
 		return skillFrontmatter{}, false
 	}
 	var meta skillFrontmatter
-	if yaml.Unmarshal([]byte(parts[1]), &meta) != nil {
+	if yaml.Unmarshal([]byte(block), &meta) != nil {
 		return skillFrontmatter{}, false
 	}
 	meta.Name = strings.TrimSpace(meta.Name)
@@ -164,6 +220,22 @@ func parseSkillFrontmatter(raw []byte) (skillFrontmatter, bool) {
 		meta.Description = string(description[:1024])
 	}
 	return meta, true
+}
+
+// parseSkillFrontmatterName extracts a trimmed frontmatter name from a bounded
+// prefix even when the manifest is oversized or missing a valid description.
+func parseSkillFrontmatterName(raw []byte) string {
+	block, ok := extractSkillFrontmatterBlock(raw, false)
+	if !ok || !utf8.ValidString(block) {
+		return ""
+	}
+	var meta struct {
+		Name string
+	}
+	if yaml.Unmarshal([]byte(block), &meta) != nil {
+		return ""
+	}
+	return collapseSkillWhitespace(meta.Name)
 }
 
 // SyncClaudeSkills links inherited Skills into the isolated Claude
@@ -193,9 +265,15 @@ func SyncClaudeSkills(configRoot, configHome, platformSkillRoot string) ([]strin
 		skills = nil
 	}
 	platform := map[string]bool{}
-	if entries, err := os.ReadDir(platformSkillRoot); err == nil {
-		for _, entry := range entries {
-			platform[entry.Name()] = true
+	if platformSkillRoot != "" {
+		entries, exceeded, err := readBoundedDirEntries(platformSkillRoot, MaxCodexSkillScanEntries)
+		if exceeded {
+			return nil, fmt.Errorf("%w (%d entries)", ErrSkillScanLimitExceeded, MaxCodexSkillScanEntries)
+		}
+		if err == nil {
+			for _, entry := range entries {
+				platform[entry.Name()] = true
+			}
 		}
 	}
 	expected := map[string]string{}
@@ -205,26 +283,27 @@ func SyncClaudeSkills(configRoot, configHome, platformSkillRoot string) ([]strin
 		}
 		expected[skill.Name] = filepath.Dir(skill.Path)
 	}
-	entries, err := os.ReadDir(root)
+	skillsRoot, err := os.OpenRoot(root)
 	if err != nil {
 		return nil, err
 	}
-	for _, entry := range entries {
-		path := filepath.Join(root, entry.Name())
-		linked, err := os.Readlink(path)
-		if err != nil {
+	defer skillsRoot.Close()
+	if err := forEachRootDirEntryBatched(skillsRoot, skillDirReadBatchSize, func(entry os.DirEntry) error {
+		name := entry.Name()
+		linked, linkErr := skillsRoot.Readlink(name)
+		if linkErr != nil {
 			// This directory is daemon-owned. Anything in it that is no longer a
 			// link is stale state to replace, not an Operation failure.
-			if err := os.RemoveAll(path); err != nil {
-				return nil, err
-			}
-			continue
+			return os.RemoveAll(filepath.Join(root, name))
 		}
-		if expected[entry.Name()] != linked {
-			if err := os.Remove(path); err != nil {
-				return nil, err
+		if expected[name] != linked {
+			if removeErr := skillsRoot.Remove(name); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				return removeErr
 			}
 		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	names := make([]string, 0, len(expected))
 	for name, source := range expected {
