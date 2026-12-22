@@ -8333,10 +8333,6 @@ func (c *cuaSession) scalePointerArgs(name string, arguments map[string]any) {
 	scalePair("end_x", "end_y")
 }
 
-func (c *cuaSession) restoreFocusIfStolen(ctx context.Context, prevFrontPID, targetPID int) {
-	c.restoreFocusIfStolenForOS(ctx, runtime.GOOS, prevFrontPID, targetPID)
-}
-
 func (c *cuaSession) restoreFocusIfStolenWithLeaseRev(ctx context.Context, prevFrontPID, targetPID int, leaseToken uint64, opID string, expectedRev uint64) {
 	c.restoreFocusIfStolenForLeaseOS(ctx, runtime.GOOS, prevFrontPID, targetPID, leaseToken, opID, expectedRev, true)
 }
