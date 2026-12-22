@@ -387,10 +387,25 @@ export function DocumentVersionPreview({
           return;
         }
 
-        probeGenRef.current += 1;
+        const currentDoc = currentDocumentRef.current;
+        const existingProbed = probedVersionFilenameRef.current;
+        const probedMatchesLoadedVersion = Boolean(
+          existingProbed &&
+          existingProbed.documentId === document.id &&
+          loadedVerId !== undefined &&
+          existingProbed.versionId === loadedVerId,
+        );
+        const propHasFresherSameVersionTitle = Boolean(
+          probedMatchesLoadedVersion &&
+          existingProbed &&
+          currentDoc.current_version?.id === loadedVerId &&
+          currentDoc.title !== existingProbed.observedPropTitle,
+        );
+        const preserveProbedTitle =
+          probedMatchesLoadedVersion && !propHasFresherSameVersionTitle;
         if (
-          loadedVerId === versionId &&
-          probedVersionFilenameRef.current?.documentId === document.id
+          existingProbed?.documentId === document.id &&
+          (!probedMatchesLoadedVersion || propHasFresherSameVersionTitle)
         ) {
           probedVersionFilenameRef.current = null;
         }
@@ -413,11 +428,17 @@ export function DocumentVersionPreview({
             recordKnownVersion(document.id, loadedVerId, loadedVerNum);
             replaceRemoteUpdate({
               documentId: document.id,
-              latestFilename: resolveMarkdownSaveFilename(
-                currentDocumentRef.current,
-                loaded.version.filename,
-              ),
-              observedPropTitle: currentDocumentRef.current.title,
+              latestFilename:
+                preserveProbedTitle && existingProbed
+                  ? existingProbed.filename
+                  : resolveMarkdownSaveFilename(
+                      currentDoc,
+                      loaded.version.filename,
+                    ),
+              observedPropTitle:
+                preserveProbedTitle && existingProbed
+                  ? existingProbed.observedPropTitle
+                  : currentDoc.title,
               preview: loaded,
               versionId: loadedVerId,
               versionNumber: loadedVerNum,
@@ -428,6 +449,7 @@ export function DocumentVersionPreview({
           return;
         }
 
+        probeGenRef.current += 1;
         setBackgroundLoadError(null);
         lastSavedRef.current = null;
         replaceRemoteUpdate(null);
@@ -510,15 +532,33 @@ export function DocumentVersionPreview({
         // async body download) so a same-version rename arriving while bytes
         // are downloading is recognized as fresher than this probe.
         const observedPropTitleAtProbe = currentDocumentRef.current.title;
+        const existingRemoteForVersion =
+          remoteUpdateRef.current &&
+          remoteUpdateRef.current.documentId === targetDocId &&
+          remoteUpdateRef.current.versionId === latestVersionId
+            ? remoteUpdateRef.current
+            : null;
+        const probedFilename = resolveMarkdownSaveFilename(
+          latestDoc,
+          existingRemoteForVersion?.preview.version.filename ??
+            previewRef.current?.version.filename,
+        );
         probedVersionFilenameRef.current = {
           documentId: targetDocId,
           versionId: latestVersionId,
-          filename: resolveMarkdownSaveFilename(
-            latestDoc,
-            previewRef.current?.version.filename,
-          ),
+          filename: probedFilename,
           observedPropTitle: observedPropTitleAtProbe,
         };
+        if (existingRemoteForVersion) {
+          const updatedRemote: PendingRemoteDocumentPreview = {
+            ...existingRemoteForVersion,
+            latestFilename: probedFilename,
+            observedPropTitle: observedPropTitleAtProbe,
+          };
+          remoteUpdateRef.current = updatedRemote;
+          setRemoteUpdate(updatedRemote);
+          return;
+        }
         if (latestVersionId === loadedScopeRef.current?.versionId) {
           return;
         }

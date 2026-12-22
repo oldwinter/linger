@@ -220,13 +220,20 @@ function findMatchingBacktickSpanEnd(
   return -1;
 }
 
+interface UnclosedBacktickInfo {
+  readonly tickLen: number;
+  readonly startIndex: number;
+  readonly endIndex: number;
+}
+
 /**
- * Returns the length of an unclosed backtick run inside a single cell segment,
- * or `0` if every backtick run in the segment is paired (balanced).
+ * Finds the first unclosed backtick run inside a single cell segment, or
+ * `null` if every backtick run in the segment is paired (balanced).
  */
-function findTrailingUnclosedBacktickLen(segment: string): number {
+function findTrailingUnclosedBacktick(
+  segment: string,
+): UnclosedBacktickInfo | null {
   let i = 0;
-  let unclosedLen = 0;
   while (i < segment.length) {
     if (segment[i] === "`") {
       let runEnd = i;
@@ -234,28 +241,54 @@ function findTrailingUnclosedBacktickLen(segment: string): number {
         runEnd += 1;
       }
       const tickLen = runEnd - i;
-      if (unclosedLen === 0) {
-        const spanEnd = findMatchingBacktickSpanEnd(segment, i, tickLen);
-        if (spanEnd !== -1) {
-          i = spanEnd;
-          continue;
-        }
-        unclosedLen = tickLen;
+      const spanEnd = findMatchingBacktickSpanEnd(segment, i, tickLen);
+      if (spanEnd !== -1) {
+        i = spanEnd;
+        continue;
       }
-      i = runEnd;
-      continue;
+      return { tickLen, startIndex: i, endIndex: runEnd };
     }
     i += 1;
   }
-  return unclosedLen;
+  return null;
+}
+
+/**
+ * Returns the length of an unclosed backtick run inside a single cell segment,
+ * or `0` if every backtick run in the segment is paired (balanced).
+ */
+function findTrailingUnclosedBacktickLen(segment: string): number {
+  return findTrailingUnclosedBacktick(segment)?.tickLen ?? 0;
+}
+
+/**
+ * Returns whether `segment`'s unclosed backtick run of length `tickLen` is
+ * shaped like the opening half of a split inline code span (e.g. `` `foo``,
+ * `` `B``, or ``text `B``) rather than a closing half (e.g. `` `. ``,
+ * `` `.``, ``eta` ``) or a stray trailing backtick (e.g. ``Alpha` ``).
+ */
+function isOpeningBacktickFragment(segment: string, tickLen: number): boolean {
+  const info = findTrailingUnclosedBacktick(segment);
+  if (!info || info.tickLen !== tickLen) return false;
+  const before = segment.slice(0, info.startIndex);
+  const after = segment.slice(info.endIndex);
+  if (before !== "" && !/\s$/u.test(before)) {
+    return false;
+  }
+  if (after.length === 0 || /^\s/u.test(after)) {
+    return false;
+  }
+  if (before === "" && (/\s$/u.test(after) || /^[.,;:!?)\]}]+$/u.test(after))) {
+    return false;
+  }
+  return true;
 }
 
 /**
  * Checks whether `segment` contains a closing backtick run of length `tickLen`
  * whose remainder after that closing run is itself completely backtick-balanced
  * (so merging with a preceding open backtick fragment never steals a backtick
- * from an already-balanced inline code span like `` `Beta` `` or from a new
- * opening code span like `` `B `` at the start of a sibling cell).
+ * from an already-balanced inline code span like `` `Beta` ``).
  */
 function closesBacktickRunCleanly(segment: string, tickLen: number): boolean {
   let i = 0;
@@ -266,21 +299,46 @@ function closesBacktickRunCleanly(segment: string, tickLen: number): boolean {
         runEnd += 1;
       }
       if (runEnd - i === tickLen) {
-        const beforeTick = segment.slice(0, i);
-        const afterTick = segment.slice(runEnd);
-        if (
-          beforeTick.trim() === "" &&
-          afterTick.length > 0 &&
-          !/^\s/u.test(afterTick)
-        ) {
-          return false;
-        }
-        return findTrailingUnclosedBacktickLen(afterTick) === 0;
+        return findTrailingUnclosedBacktickLen(segment.slice(runEnd)) === 0;
       }
       i = runEnd;
       continue;
     }
     i += 1;
+  }
+  return false;
+}
+
+/**
+ * Checks whether `merged[candidateIdx]` is actually an opening backtick
+ * fragment of a sibling cell's code span that cleanly pairs forward with a
+ * later closing segment (e.g. ``| Alpha` | `B|eta` |``), in which case a
+ * non-opening stray backtick in `merged[idx]` must defer instead of stealing
+ * `merged[candidateIdx]`.
+ */
+function hasDownstreamCodeSpanCloser(
+  merged: readonly string[],
+  candidateIdx: number,
+  tickLen: number,
+  expectedColumns: number | undefined,
+): boolean {
+  for (let k = candidateIdx + 1; k < merged.length; k += 1) {
+    if (
+      expectedColumns !== undefined &&
+      merged.length - (k - candidateIdx) < expectedColumns
+    ) {
+      break;
+    }
+    if (findTrailingUnclosedBacktickLen(merged[k]!) === 0) {
+      if (merged[k]!.includes("`")) {
+        break;
+      }
+      continue;
+    }
+    return (
+      closesBacktickRunCleanly(merged[k]!, tickLen) &&
+      !isOpeningBacktickFragment(merged[k]!, tickLen)
+    );
   }
   return false;
 }
@@ -329,9 +387,10 @@ export function splitMarkdownTableRowRaw(
   rawSegments.push(current);
 
   // Step 2: Re-join ONLY fragments genuinely split inside a paired inline code
-  // span (e.g. ``| Code | `a|b` | Preserved |``) without ever crossing into an
-  // already-balanced sibling cell (e.g. ``| Alpha` | `Beta` |``) or collapsing
-  // below `expectedColumns`.
+  // span (e.g. ``| Code | `a|b` | Preserved |`` or ``| `foo|`. | Beta |``)
+  // without ever crossing into an already-balanced sibling cell (e.g.
+  // ``| Alpha` | `Beta` |``), stealing a sibling cell's opening code span
+  // (e.g. ``| Alpha` | `B|eta` |``), or collapsing below `expectedColumns`.
   const merged = [...rawSegments];
   let idx = 0;
   while (idx < merged.length) {
@@ -343,6 +402,10 @@ export function splitMarkdownTableRowRaw(
       idx += 1;
       continue;
     }
+    const currentIsOpener = isOpeningBacktickFragment(
+      merged[idx]!,
+      openTickLen,
+    );
     let closeIdx = -1;
     for (let j = idx + 1; j < merged.length; j += 1) {
       if (
@@ -359,6 +422,13 @@ export function splitMarkdownTableRowRaw(
         continue;
       }
       if (closesBacktickRunCleanly(merged[j]!, openTickLen)) {
+        if (
+          !currentIsOpener &&
+          isOpeningBacktickFragment(merged[j]!, openTickLen) &&
+          hasDownstreamCodeSpanCloser(merged, j, openTickLen, expectedColumns)
+        ) {
+          break;
+        }
         closeIdx = j;
         break;
       }

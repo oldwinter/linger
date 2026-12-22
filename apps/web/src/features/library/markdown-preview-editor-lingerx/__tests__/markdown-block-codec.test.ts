@@ -466,4 +466,49 @@ describe("markdown-block-codec surgical lossless fidelity", () => {
       "`foo|` bar",
     ]);
   });
+
+  it("Round 5 P2: keeps closed inline code spans followed by punctuation (`| `foo|`. | Beta |`) in a single cell", () => {
+    expect(splitMarkdownTableRow("| `foo|`. | Beta |", 2)).toEqual([
+      "`foo|`.",
+      "Beta",
+    ]);
+    expect(splitMarkdownTableRow("| `foo|`. | Beta |")).toEqual([
+      "`foo|`.",
+      "Beta",
+    ]);
+    expect(splitMarkdownTableRowRaw("| `foo|`. | Beta |", 2)).toEqual([
+      "`foo|`.",
+      "Beta",
+    ]);
+    expect(splitMarkdownTableRow("|`foo|`.|Beta|", 2)).toEqual([
+      "`foo|`.",
+      "Beta",
+    ]);
+    expect(splitMarkdownTableRow("| (`foo|`) | Beta |", 2)).toEqual([
+      "(`foo|`)",
+      "Beta",
+    ]);
+    expect(splitMarkdownTableRow("| `foo|`. | `bar|baz` |", 2)).toEqual([
+      "`foo|`.",
+      "`bar|baz`",
+    ]);
+    expect(splitMarkdownTableRow("| Alpha` | text `B|eta` |", 2)).toEqual([
+      "Alpha`",
+      "text `B|eta`",
+    ]);
+    expect(splitMarkdownTableRow("| Alpha` | `B|eta` | Gamma` |", 3)).toEqual([
+      "Alpha`",
+      "`B|eta`",
+      "Gamma`",
+    ]);
+
+    const blocks = parseMarkdownBlocks(
+      "| Col1 | Col2 |\n| --- | --- |\n| `foo|`. | Beta |",
+    );
+    const table = blocks.find(
+      (b): b is MarkdownTableBlock => b.kind === "table",
+    )!;
+    expect(table.headers).toEqual(["Col1", "Col2"]);
+    expect(table.rows).toEqual([["`foo|`.", "Beta"]]);
+  });
 });

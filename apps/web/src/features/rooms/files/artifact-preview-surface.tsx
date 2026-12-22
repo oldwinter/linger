@@ -383,10 +383,28 @@ export function ArtifactPreviewSurface({
           return;
         }
 
-        probeGenRef.current += 1;
+        const currentDoc =
+          currentFullDocumentRef.current ?? currentNodeRef.current;
+        const currentPropVersionId =
+          currentDoc.current_version?.id ??
+          currentNodeRef.current.current_version?.id;
+        const existingProbed = probedVersionFilenameRef.current;
+        const probedMatchesLoadedVersion = Boolean(
+          existingProbed &&
+          existingProbed.documentId === documentId &&
+          existingProbed.versionId === loadedVerId,
+        );
+        const propHasFresherSameVersionTitle = Boolean(
+          probedMatchesLoadedVersion &&
+          existingProbed &&
+          currentPropVersionId === loadedVerId &&
+          currentDoc.title !== existingProbed.observedPropTitle,
+        );
+        const preserveProbedTitle =
+          probedMatchesLoadedVersion && !propHasFresherSameVersionTitle;
         if (
-          loadedVerId === versionId &&
-          probedVersionFilenameRef.current?.documentId === documentId
+          existingProbed?.documentId === documentId &&
+          (!probedMatchesLoadedVersion || propHasFresherSameVersionTitle)
         ) {
           probedVersionFilenameRef.current = null;
         }
@@ -404,15 +422,19 @@ export function ArtifactPreviewSurface({
           );
           if (loadedScopeRef.current?.versionId !== loadedVerId) {
             recordKnownVersion(documentId, loadedVerId, loadedVerNum);
-            const currentDoc =
-              currentFullDocumentRef.current ?? currentNodeRef.current;
             replaceRemoteUpdate({
               documentId,
-              latestFilename: resolveMarkdownSaveFilename(
-                currentDoc,
-                loadedPreview.version.filename,
-              ),
-              observedPropTitle: currentDoc.title,
+              latestFilename:
+                preserveProbedTitle && existingProbed
+                  ? existingProbed.filename
+                  : resolveMarkdownSaveFilename(
+                      currentDoc,
+                      loadedPreview.version.filename,
+                    ),
+              observedPropTitle:
+                preserveProbedTitle && existingProbed
+                  ? existingProbed.observedPropTitle
+                  : currentDoc.title,
               preview: loadedPreview,
               versionId: loadedVerId,
               versionNumber: loadedVerNum,
@@ -423,6 +445,7 @@ export function ArtifactPreviewSurface({
           return;
         }
 
+        probeGenRef.current += 1;
         setBackgroundLoadError(null);
         lastSavedRef.current = null;
         replaceRemoteUpdate(null);
@@ -511,15 +534,33 @@ export function ArtifactPreviewSurface({
         const observedPropTitleAtProbe = (
           currentFullDocumentRef.current ?? currentNodeRef.current
         ).title;
+        const existingRemoteForVersion =
+          remoteUpdateRef.current &&
+          remoteUpdateRef.current.documentId === targetDocId &&
+          remoteUpdateRef.current.versionId === latestVersionId
+            ? remoteUpdateRef.current
+            : null;
+        const probedFilename = resolveMarkdownSaveFilename(
+          latestDoc,
+          existingRemoteForVersion?.preview.version.filename ??
+            previewRef.current?.version.filename,
+        );
         probedVersionFilenameRef.current = {
           documentId: targetDocId,
           versionId: latestVersionId,
-          filename: resolveMarkdownSaveFilename(
-            latestDoc,
-            previewRef.current?.version.filename,
-          ),
+          filename: probedFilename,
           observedPropTitle: observedPropTitleAtProbe,
         };
+        if (existingRemoteForVersion) {
+          const updatedRemote: PendingRemoteArtifactPreview = {
+            ...existingRemoteForVersion,
+            latestFilename: probedFilename,
+            observedPropTitle: observedPropTitleAtProbe,
+          };
+          remoteUpdateRef.current = updatedRemote;
+          setRemoteUpdate(updatedRemote);
+          return;
+        }
         if (latestVersionId === loadedScopeRef.current?.versionId) {
           return;
         }

@@ -3126,3 +3126,195 @@ describe("Codex Round 4 regressions (final 2 P1 + 2 P2 findings)", () => {
     await runScenario("artifact");
   });
 });
+
+describe("Codex Round 5 regressions (final 1 P1 + 1 P2 findings)", () => {
+  it("Round 5 P1: stale-prop regular load finishing AFTER 409 probe metadata preserves same-version probed title on overwrite save (both DocumentVersionPreview and ArtifactPreviewSurface)", async () => {
+    const runtime = createDocumentTestRuntime();
+
+    const runOrderScenario = async (surface: "document" | "artifact") => {
+      const docV1 = await seedRoomUpload(
+        runtime,
+        `r5-p1-${surface}`,
+        {
+          file: new File(["# Plan\n\nBody v1"], `${surface}-v1.md`, {
+            type: "text/markdown",
+          }),
+          representationFormat: "markdown",
+        },
+        "tenant-northstar",
+      );
+      const v2 = await seedNextMarkdownVersion(
+        runtime,
+        docV1,
+        `ver-r5-p1-${surface}-2`,
+        2,
+        "# Plan\n\nRemote v2 body",
+        `${surface}-v2-old.md`,
+      );
+      const stalePropDocV2: TeamHubDocument = {
+        ...docV1,
+        title: `${surface}-v2-old.md`,
+        current_version: v2,
+      };
+      const serverRenamedDocV2: TeamHubDocument = {
+        ...stalePropDocV2,
+        title: `${surface}-v2-renamed-on-server.md`,
+      };
+
+      let probeGetCount = 0;
+      runtime.server.on("GET", "/v0/documents/{documentId}", () => {
+        probeGetCount += 1;
+        return serverRenamedDocV2;
+      });
+
+      let sessionCallCount = 0;
+      let probeSessionHeld = false;
+      runtime.server.on(
+        "POST",
+        "/v0/document-versions/{documentVersionId}/preview-sessions",
+        () => {
+          sessionCallCount += 1;
+          if (sessionCallCount === 3) {
+            // Call 1 = initial v1 load; Call 2 = earlier stale-prop regular v2 load;
+            // Call 3 = 409 probe's v2 load (held indefinitely so ONLY the regular load completes).
+            probeSessionHeld = true;
+            return new Promise(() => undefined);
+          }
+          return {
+            expires_at: new Date(Date.now() + 300_000).toISOString(),
+            preview_url: `https://preview.example.test/v0/document-previews/r5-${surface}-${sessionCallCount}/${surface}.md`,
+          };
+        },
+      );
+
+      const uploadedFilenames: string[] = [];
+      const uploadSpy = vi.spyOn(runtime.client, "uploadDocumentVersion");
+      uploadSpy.mockImplementationOnce(async () => {
+        throw new TeamHubError({
+          code: "VERSION_CONFLICT",
+          message: "Version conflict",
+          status: 409,
+        });
+      });
+      uploadSpy.mockImplementationOnce(async (_docId, payload) => {
+        uploadedFilenames.push(payload.file.name);
+        return seedNextMarkdownVersion(
+          runtime,
+          serverRenamedDocV2,
+          `ver-r5-p1-${surface}-3`,
+          3,
+          await payload.file.text(),
+          payload.file.name,
+        );
+      });
+
+      const pendingV2Downloads: Array<
+        (res: { blob: Blob; mediaType: string }) => void
+      > = [];
+      const originalDownload = runtime.client.downloadDocumentVersion.bind(
+        runtime.client,
+      );
+      const downloadSpy = vi
+        .spyOn(runtime.client, "downloadDocumentVersion")
+        .mockImplementation((verId, options) => {
+          if (verId === v2.id) {
+            return new Promise((resolve) => {
+              pendingV2Downloads.push(resolve);
+            });
+          }
+          return originalDownload(verId, options);
+        });
+
+      const renderTree = (doc: TeamHubDocument) => (
+        <MemoryRouter>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            {surface === "document" ? (
+              <DocumentVersionPreview client={runtime.client} document={doc} />
+            ) : (
+              <ArtifactPreviewSurface document={doc} node={doc} />
+            )}
+          </TeamHubRuntimeProvider>
+        </MemoryRouter>
+      );
+
+      try {
+        const view = render(renderTree(docV1));
+        expect(await screen.findByTestId("md-preview-editor")).toBeVisible();
+
+        // 1. User makes dirty edits on v1.
+        fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+        fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+          target: { value: `Dirty draft on ${surface}` },
+        });
+
+        // 2. Regular load starts FIRST using stale v2 props (`v2-old.md`) and stays pending.
+        view.rerender(renderTree(stalePropDocV2));
+        await waitFor(() => expect(pendingV2Downloads).toHaveLength(1));
+
+        // 3. User clicks Save -> 409 -> probe GET metadata arrives with same-version renamed
+        //    title (`v2-renamed-on-server.md`) and records probedVersionFilenameRef.
+        fireEvent.click(screen.getByTestId("md-editor-save"));
+        await waitFor(() => expect(probeGetCount).toBe(1));
+        // Allow probe's continuation after GET /v0/documents/{id} to write probedVersionFilenameRef
+        // and join the shared in-flight v2 download before we resolve it.
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        });
+
+        // 4. Resolve shared v2 download: call #2 (earlier stale-prop regular load) completes,
+        //    while call #3 (409 probe's own load) is held indefinitely!
+        const v2Blob = documentSeeds(runtime).contents.get(v2.id)!;
+        await act(async () => {
+          pendingV2Downloads[0]!({ blob: v2Blob, mediaType: "text/markdown" });
+          await Promise.resolve();
+        });
+
+        expect(
+          await screen.findByTestId("md-editor-remote-conflict"),
+        ).toBeVisible();
+        await waitFor(() => expect(probeSessionHeld).toBe(true));
+
+        // 5. Overwrite & save MUST preserve the 409-probed same-version new title!
+        fireEvent.click(screen.getByTestId("md-conflict-overwrite"));
+        await waitFor(() => expect(uploadedFilenames).toHaveLength(1));
+        expect(uploadedFilenames[0]).toBe(`${surface}-v2-renamed-on-server.md`);
+        view.unmount();
+      } finally {
+        downloadSpy.mockRestore();
+        uploadSpy.mockRestore();
+      }
+    };
+
+    await runOrderScenario("document");
+    await runOrderScenario("artifact");
+  });
+
+  it("Round 5 P2: renders two-column table with closed piped code span (`| `foo|`. | Beta |`) keeping Beta visible and editable", async () => {
+    const savedSnapshots: string[] = [];
+    render(
+      <MarkdownPreviewEditor
+        ariaLabel="table-closed-pipe-punct.md"
+        initialMarkdown={"| Col1 | Col2 |\n| --- | --- |\n| `foo|`. | Beta |"}
+        onSave={async (next) => {
+          savedSnapshots.push(next);
+        }}
+        resetKey="table-closed-pipe-punct-doc"
+      />,
+    );
+
+    expect(screen.getByTestId("md-table-cell-0-0")).toHaveTextContent("foo|.");
+    expect(screen.getByTestId("md-table-cell-0-1")).toHaveTextContent("Beta");
+
+    // Editing Beta preserves the left cell verbatim.
+    fireEvent.click(screen.getByTestId("md-table-cell-0-1"));
+    const input = screen.getByTestId("md-inline-block-input");
+    fireEvent.change(input, { target: { value: "Beta updated" } });
+    fireEvent.blur(input);
+
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+    await waitFor(() => expect(savedSnapshots).toHaveLength(1));
+    expect(savedSnapshots[0]).toBe(
+      "| Col1 | Col2 |\n| --- | --- |\n| `foo|`. | Beta updated |",
+    );
+  });
+});
