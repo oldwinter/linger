@@ -3,6 +3,7 @@
 package localmodels
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -11,23 +12,23 @@ import (
 // deviceOf returns the filesystem device of path, walking up to the nearest
 // existing ancestor when path does not exist yet (e.g. a Trash directory
 // that has not been created).
-func deviceOf(path string) (uint64, error) {
+func deviceOf(path string) (string, error) {
 	current := filepath.Clean(path)
 	for {
 		info, err := os.Stat(current)
 		if err == nil {
 			stat, ok := info.Sys().(*syscall.Stat_t)
 			if !ok {
-				return 0, os.ErrInvalid
+				return "", os.ErrInvalid
 			}
-			return uint64(stat.Dev), nil
+			return fmt.Sprint(stat.Dev), nil
 		}
 		if !os.IsNotExist(err) {
-			return 0, err
+			return "", err
 		}
 		parent := filepath.Dir(current)
 		if parent == current {
-			return 0, err
+			return "", err
 		}
 		current = parent
 	}

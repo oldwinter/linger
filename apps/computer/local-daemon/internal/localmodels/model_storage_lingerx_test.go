@@ -170,7 +170,7 @@ func TestModelStorageHTTPBusyAndStorageEndpoints(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"busy":true`) {
 		t.Fatalf("GET storage = %d %s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), filepath.Join("models", "models")) {
+	if !strings.Contains(strings.ReplaceAll(rec.Body.String(), `\\`, `\`), filepath.Join("models", "models")) {
 		t.Fatalf("GET storage models_dir = %s", rec.Body.String())
 	}
 
