@@ -197,7 +197,7 @@ type MobileConfig struct {
 	// LINGER_SECRET_SEED; the Gateway is off without it.
 	StaticKeySecret []byte
 	// RelayURL is TEAMHUB_MOBILE_RELAY_URL: a Relay node TeamHub adds to its
-	// stored node list at start, beside the official nodes.
+	// stored node list at start. No upstream nodes are seeded.
 	RelayURL string
 	// RelayLinksOff is TEAMHUB_MOBILE_RELAY_URL set empty, or the public
 	// development seed: the Gateway keeps no Relay link, so phones reach it

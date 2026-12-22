@@ -1,24 +1,39 @@
 #!/bin/bash
-# Checks the official Relay nodes' public /healthz over TLS 1.2+. Only two
-# verified HTTPS 200s signal recovery via GITHUB_OUTPUT. During cutover a
-# legacy-only mainland 200 is a warning and still exits successfully.
-#
-#   apps/relay/deploy/healthcheck.sh            # both nodes
-#   apps/relay/deploy/healthcheck.sh global     # one node
-#
-# Mainland TLS verification options:
-#   RELAY_MAINLAND_HEALTH_URL   Override https://120.26.232.218:7787/healthz.
-#   RELAY_MAINLAND_CA_CERT      Custom CA bundle path for IP-SAN/private CA certs.
-#   RELAY_MAINLAND_SPKI_PINS    Comma- or semicolon-separated SHA-256 SPKI pins
-#                               (unpadded base64url or sha256//<std-base64>)
-#                               enforced via curl --pinnedpubkey (supports
-#                               primary + backup dual pins for rotation).
-#   RELAY_MAINLAND_REQUIRE_TLS  Set to 1 after the mainland TLS cutover to fail
-#                               closed without checking the legacy plaintext URL.
-set -uo pipefail
+# Companion Relay readiness and discovery. A missing deployment is idle.
+# The workflow must gate alert closure on the explicit recovered output.
+set -euo pipefail
+set -f
 
-MAINLAND_TLS_URL=${RELAY_MAINLAND_HEALTH_URL:-https://120.26.232.218:7787/healthz}
-MAINLAND_LEGACY_HTTP_URL="http://120.26.232.218:7787/healthz"
+if (( $# )); then
+  echo "Legacy node selectors are retired. Run without arguments for Companion." >&2
+  exit 2
+fi
+relay=${COMPANION_RELAY_PUBLIC_URL:-}
+if [[ -z "$relay" ]]; then
+  echo "Companion Relay is not configured. Skipping network checks."
+  exit 0
+fi
+
+fail() {
+  echo "Companion Relay check failed: $1"
+  exit 1
+}
+
+# Restrict the probe to the operator's public WSS origin. Resolve up front
+# and bind curl to that address so a second DNS lookup cannot change it.
+if [[ ! "$relay" =~ ^wss://([a-zA-Z0-9.-]+)(:([0-9]{1,5}))?/?$ ]]; then
+  fail "expected a WSS origin without credentials, path, query or fragment"
+fi
+host=$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')
+port=${BASH_REMATCH[3]:-443}
+origin="https://$host${BASH_REMATCH[2]:-}"
+case "$host" in
+  relay.heylinger.com|120.26.232.218|localhost|*.localhost|*.local|*.internal|*.|*..*|-*|.*)
+    fail "retired or invalid host" ;;
+esac
+if [[ "$host" != *.* ]] || [[ "$port" == 0* ]] || (( 10#$port > 65535 )); then
+  fail "invalid origin"
+fi
 
 # format_pinnedpubkey converts comma/semicolon-separated SPKI pins (unpadded
 # base64url or standard sha256//<base64>) into curl's --pinnedpubkey syntax.
@@ -39,6 +54,7 @@ format_pinnedpubkey() {
       2) std="${std}==" ;;
       3) std="${std}===" ;;
     esac
+    [[ "$std" =~ ^[A-Za-z0-9+/]{43}=$ ]] || return 1
     if [ -n "$out" ]; then
       out="${out};sha256//${std}"
     else
@@ -48,96 +64,47 @@ format_pinnedpubkey() {
   printf '%s' "$out"
 }
 
-# Keep curl's exit status separate from the HTTP code. --fail alone accepts
-# redirects and other 2xx responses. Ignore local curlrc options such as -L.
-probe() {
-  curl -q -fsS --globoff --retry 2 --retry-delay 5 --retry-all-errors --max-time 10 \
-    -o /dev/null --write-out '%{http_code}' "$@"
-}
-
-check_global() {
-  local url="https://relay.heylinger.com/healthz" status
-  if status=$(probe --tlsv1.2 -- "$url") && [ "$status" = 200 ]; then
-    global_tls_ok=1
-    echo "global ok ($url)"
-    return 0
-  fi
-  echo "global DOWN ($url)"
-  return 1
-}
-
-check_mainland() {
-  local url="$MAINLAND_TLS_URL" status
-  local curl_args=(--tlsv1.2)
-  local strict_tls=0
-
-  case "$url" in
-    [Hh][Tt][Tt][Pp][Ss]://*) ;;
-    *) echo "mainland DOWN (RELAY_MAINLAND_HEALTH_URL requires HTTPS)"; return 1 ;;
-  esac
-
-  if [ "${RELAY_MAINLAND_REQUIRE_TLS:-0}" = "1" ] || [ -n "${RELAY_MAINLAND_HEALTH_URL:-}" ]; then
-    strict_tls=1
-  fi
-  if [ -n "${RELAY_MAINLAND_CA_CERT:-}" ]; then
-    curl_args+=(--cacert "$RELAY_MAINLAND_CA_CERT")
-    strict_tls=1
-  fi
-  if [ -n "${RELAY_MAINLAND_SPKI_PINS:-}" ]; then
-    local pinned
-    pinned=$(format_pinnedpubkey "$RELAY_MAINLAND_SPKI_PINS")
-    if [ -z "$pinned" ]; then
-      echo "mainland DOWN (invalid RELAY_MAINLAND_SPKI_PINS)" >&2
-      return 1
-    fi
-    curl_args+=(--pinnedpubkey "$pinned")
-    if [ -z "${RELAY_MAINLAND_CA_CERT:-}" ]; then
-      # Self-signed IP-SAN certificates verify against exact leaf SPKI pins.
-      curl_args+=(--insecure)
-    fi
-    strict_tls=1
-  fi
-
-  if status=$(probe "${curl_args[@]}" -- "$url"); then
-    if [ "$status" != 200 ]; then
-      echo "mainland DOWN ($url, expected HTTP 200, got $status)"
-      return 1
-    fi
-    mainland_tls_ok=1
-    echo "mainland ok ($url)"
-    return 0
-  fi
-
-  # Pre-cutover transition window: while the live host still awaits operator TLS
-  # rollout and strict TLS flags are not set, verify the legacy plaintext
-  # endpoint and surface an explicit migration warning instead of falsely
-  # reporting an outage before cutover.
-  if [ "$strict_tls" -eq 0 ] &&
-     status=$(probe -- "$MAINLAND_LEGACY_HTTP_URL") && [ "$status" = 200 ]; then
-    legacy_used=1
-    echo "mainland WARN: only the legacy HTTP endpoint returned 200"
-    echo "mainland WARN: TLS endpoint unavailable ($url); legacy plaintext endpoint still responding ($MAINLAND_LEGACY_HTTP_URL) — complete TLS cutover per OPERATIONS.md and set RELAY_MAINLAND_REQUIRE_TLS=1" >&2
-    return 0
-  fi
-
-  echo "mainland DOWN ($url)"
-  return 1
-}
-
-failed=0
-global_tls_ok=0
-mainland_tls_ok=0
-legacy_used=0
-nodes=${*:-global mainland}
-for node in $nodes; do
-  case $node in
-    global) check_global || failed=1 ;;
-    mainland) check_mainland || failed=1 ;;
-    *) echo "unknown node: $node" >&2; exit 2 ;;
-  esac
-done
-if [ -n "${GITHUB_OUTPUT:-}" ] && [ "$failed" -eq 0 ] && [ "$legacy_used" -eq 0 ] &&
-   [ "$global_tls_ok" -eq 1 ] && [ "$mainland_tls_ok" -eq 1 ]; then
-  echo "recovered=true" >> "$GITHUB_OUTPUT" || exit 1
+args=(--proto '=https' --tlsv1.2 --noproxy '*' --globoff --retry 2 --retry-delay 5
+  --retry-all-errors --max-time 10 --max-filesize 65536)
+if [[ -n "${COMPANION_RELAY_CA_CERT:-}" ]]; then
+  args+=(--cacert "$COMPANION_RELAY_CA_CERT")
 fi
-exit $failed
+if [[ -n "${COMPANION_RELAY_SPKI_PINS:-}" ]]; then
+  pins=$(format_pinnedpubkey "$COMPANION_RELAY_SPKI_PINS") || fail "invalid SPKI pin"
+  [[ -n "$pins" ]] || fail "missing SPKI pin"
+  args+=(--pinnedpubkey "$pins")
+fi
+
+address=$(getent ahosts "$host" | python3 -I -c '
+import ipaddress, sys
+addresses = [ipaddress.ip_address(line.split()[0]) for line in sys.stdin if line.strip()]
+retired = ipaddress.ip_address("120.26.232.218")
+if not addresses or any(not ip.is_global or ip.is_multicast or ip.is_reserved or
+                        ip == retired or getattr(ip, "ipv4_mapped", None) for ip in addresses):
+    sys.exit(1)
+ip = addresses[0]
+print(f"[{ip}]" if ip.version == 6 else ip)
+') || fail "DNS did not return only public addresses"
+args+=(--resolve "$host:$port:$address")
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+probe() {
+  local path=$1 file=$2 status
+  status=$(curl -q -fsS "${args[@]}" -o "$file" --write-out '%{http_code}' -- "$origin/$path") ||
+    fail "$path transport or TLS error"
+  [[ "$status" == 200 ]] || fail "$path did not return 200"
+}
+
+probe readyz "$tmp/ready"
+probe v1/relay/info "$tmp/info"
+jq -en --slurpfile ready "$tmp/ready" --slurpfile info "$tmp/info" --arg url "${relay%/}" '
+  ($ready | length) == 1 and ($info | length) == 1 and $ready[0].status == "ready" and
+  ($ready[0].relay_pk | type == "string" and test("^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$")) and
+  $ready[0].relay_pk == $info[0].static_public_key and $info[0].relay_url == $url
+' >/dev/null || fail "readiness, identity or advertised URL mismatch"
+
+echo "Companion Relay readiness and discovery verified over HTTPS."
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  printf '%s\n' 'recovered=true' >> "$GITHUB_OUTPUT"
+fi

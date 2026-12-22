@@ -65,8 +65,7 @@ func (a *App) registerMobile(cfg config.MobileConfig) {
 	}
 }
 
-// startMobileRelays adds the official and environment nodes to the stored
-// list, then links the Gateway to every enabled node.
+// startMobileRelays seeds an explicit operator URL, then reconciles links.
 func (a *App) startMobileRelays(ctx context.Context) {
 	if a.mobileRelayLinksOff {
 		return
@@ -94,34 +93,33 @@ func (a *App) syncMobileRelays(ctx context.Context) {
 		a.mobileGateway.SetRelays(nil)
 		return
 	}
-	a.mobileGateway.SetAirGapped(false)
-
-	relays := make([]mobilegateway.Relay, 0)
-	seenURLs := map[string]struct{}{}
-	if a.mobileRelays != nil {
-		enabled, err := a.mobileRelays.Enabled(noCancel)
+	// The deployment switch also governs Companion. Drop stale links if
+	// preferences cannot be read rather than dialing with unknown consent.
+	if a.mobileRelays == nil {
+		a.mobileGateway.SetRelays(nil)
+		return
+	}
+	enabled, err := a.mobileRelays.Enabled(noCancel)
+	if err != nil || !enabled {
 		if err != nil {
 			a.logger.Error("mobile.relays_unavailable", "error", err)
-		} else if enabled {
-			nodes, listErr := a.mobileRelays.List(noCancel)
-			if listErr != nil {
-				a.logger.Error("mobile.relays_unavailable", "error", listErr)
-			} else {
-				for _, node := range nodes {
-					if !node.Enabled {
-						continue
-					}
-					relays = append(relays, mobilegateway.Relay{
-						ID:              node.ID,
-						URL:             node.URL,
-						Label:           node.Label,
-						PublicOnly:      node.PublicOnly,
-						SPKIPins:        node.SPKIPins,
-						StaticPublicKey: node.StaticPublicKey,
-					})
-					seenURLs[node.URL] = struct{}{}
-				}
-			}
+		}
+		a.mobileGateway.SetRelays(nil)
+		return
+	}
+	nodes, err := a.mobileRelays.List(noCancel)
+	if err != nil {
+		a.logger.Error("mobile.relays_unavailable", "error", err)
+		a.mobileGateway.SetRelays(nil)
+		return
+	}
+	a.mobileGateway.SetAirGapped(false)
+	relays := make([]mobilegateway.Relay, 0, len(nodes))
+	seenURLs := map[string]struct{}{}
+	for _, node := range nodes {
+		// An explicit opt-out also blocks a matching Companion advertisement.
+		if !node.Enabled {
+			seenURLs[node.URL] = struct{}{}
 		}
 	}
 	if a.companion != nil {
@@ -153,6 +151,13 @@ func (a *App) syncMobileRelays(ctx context.Context) {
 				})
 			}
 		}
+	}
+	// Prefer a verified Companion identity over an unpinned duplicate.
+	for _, node := range nodes {
+		if _, seen := seenURLs[node.URL]; seen || !node.Enabled {
+			continue
+		}
+		relays = append(relays, mobilegateway.Relay{ID: node.ID, URL: node.URL, Label: node.Label, PublicOnly: node.PublicOnly})
 	}
 	a.mobileGateway.SetRelays(relays)
 }

@@ -81,6 +81,7 @@ type TransportConfig struct {
 	LANEndpoints       []string
 	TailscaleEndpoints []string
 	RelayEndpoints     []string
+	ManualRelayURL     string
 	// RelaySPKIPins maps Relay endpoint URLs to accepted leaf certificate DER
 	// SubjectPublicKeyInfo SHA-256 digests (primary + backup for rotation).
 	RelaySPKIPins map[string][]string
@@ -123,6 +124,7 @@ type Transport struct {
 	lanEndpoints          []string
 	tailscaleEndpoints    []string
 	relayEndpoints        []string
+	manualRelayURL        string
 	relaySPKIPins         map[string][]string
 	relayStaticPublicKeys map[string]string
 	preferredRoute        string
@@ -192,6 +194,7 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 		lanEndpoints:          dedupeStrings(cfg.LANEndpoints),
 		tailscaleEndpoints:    dedupeStrings(cfg.TailscaleEndpoints),
 		relayEndpoints:        dedupeStrings(cfg.RelayEndpoints),
+		manualRelayURL:        cfg.ManualRelayURL,
 		relaySPKIPins:         relayPins,
 		relayStaticPublicKeys: relayStaticKeys,
 		preferredRoute:        NormalizePreferredRoute(cfg.PreferredRoute),
@@ -417,6 +420,14 @@ func (t *Transport) StaticPublicKeyFor(endpointURL string) string {
 	val := t.relayStaticPublicKeys[key]
 	t.mu.RUnlock()
 	return val
+}
+
+// SetRelayRoutes refreshes retries after an explicit edit, including removal.
+func (t *Transport) SetRelayRoutes(manual string, urls []string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.manualRelayURL = manual
+	t.relayEndpoints = dedupeStrings(urls)
 }
 
 // UpdateEndpoints replaces the configured LAN, Tailscale, and Relay candidate
@@ -767,10 +778,12 @@ func (t *Transport) installSessionWithReason(sess *Session, tier, endpoint, reas
 			t.tailscaleEndpoints = dedupeStrings(append(ts, t.tailscaleEndpoints...))
 		}
 	}
-	var advertisedRelays []string
-	for _, r := range welcome.Relays {
+	nodes := AdvertisedRelays(welcome.Relays, welcome.Relay)
+	if nodes != nil {
+		t.relayEndpoints = dedupeStrings(append([]string{t.manualRelayURL}, welcome.RelayURLs()...))
+	}
+	for _, r := range nodes {
 		if strings.TrimSpace(r.URL) != "" {
-			advertisedRelays = append(advertisedRelays, r.URL)
 			key := NormalizeRelayEndpointKey(r.URL)
 			if len(r.SPKIPins) > 0 {
 				if _, err := parseSPKIPins(r.SPKIPins); err == nil && key != "" {
@@ -782,13 +795,7 @@ func (t *Transport) installSessionWithReason(sess *Session, tier, endpoint, reas
 			}
 		}
 	}
-	t.relayStaticPublicKeys = MergeRelayStaticPublicKeys(t.relayStaticPublicKeys, welcome.Relays)
-	if strings.TrimSpace(welcome.Relay) != "" {
-		advertisedRelays = append(advertisedRelays, welcome.Relay)
-	}
-	if len(advertisedRelays) > 0 {
-		t.relayEndpoints = dedupeStrings(append(t.relayEndpoints, advertisedRelays...))
-	}
+	t.relayStaticPublicKeys = MergeRelayStaticPublicKeys(t.relayStaticPublicKeys, nodes)
 
 	kind := RouteTransitionInitial
 	switch {

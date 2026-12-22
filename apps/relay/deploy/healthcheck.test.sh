@@ -1,130 +1,124 @@
 #!/bin/bash
-# Offline checks for healthcheck.sh. No network, GitHub token or Actions runner needed.
+# Offline. PATH shadows DNS, curl and gh, and the probe receives a clean environment.
 set -euo pipefail
-
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-unset GLOBAL MAINLAND LEGACY STRICT URL CA PINS CLI
-
-# Only these two commands are on the check's PATH. Record each invocation even
-# on error so extra probes and unexpected plaintext fallbacks fail the test.
-ln -s "$(command -v tr)" "$tmp/tr"
-cat > "$tmp/curl" <<'CURL'
+key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+url=wss://companion.example
+cat > "$tmp/getent" <<'EOF'
 #!/bin/bash
 set -eu
-case ${!#} in
-  https://relay.heylinger.com/healthz) node=G; response=$GLOBAL ;;
-  "$RELAY_MAINLAND_HEALTH_URL") node=T; response=$MAINLAND ;;
-  https://120.26.232.218:7787/healthz) node=T; response=$MAINLAND ;;
-  http://120.26.232.218:7787/healthz) node=H; response=$LEGACY ;;
-  *) node=X; response=200 ;;
+echo dns >> "$LOG"
+[[ "$1" == ahosts && "$2" == companion.example ]] || exit 2
+case "$CASE" in
+  dns) exit 2 ;;
+  retired-dns) echo "120.26.232.218 STREAM" ;;
+  private) echo "192.168.0.10 STREAM" ;;
+  mixed) printf '11.22.33.44 STREAM\n::1 STREAM\n' ;;
+  *) echo "11.22.33.44 STREAM" ;;
 esac
-printf '%s %s\n' "$node" "$*" >> "$CALL_LOG"
-# A transfer can fail even after the server sent a 200 header.
-code=${response%%:*}
-if [[ " $* " == *" --write-out %{http_code} "* ]]; then printf '%s' "$code"; fi
-if [[ $response == *:* ]]; then exit "${response#*:}"; fi
-if [[ $code -ge 400 && " $* " == *" -fsS "* ]]; then exit 22; fi
-CURL
-chmod +x "$tmp/curl"
-
-fail() {
-  echo "FAIL $name: $*" >&2
-  cat "$tmp"/{calls,stdout,stderr,output} >&2
-  exit 1
-}
-
+EOF
+cat > "$tmp/gh" <<'EOF'
+#!/bin/bash
+echo gh >> "$LOG"
+exit 99
+EOF
+cat > "$tmp/curl" <<'EOF'
+#!/bin/bash
+set -eu
+echo "curl $*" >> "$LOG"
+[[ "$1" == -q ]] || exit 90
+while (( $# )); do
+  case "$1" in
+    -o) shift; file=$1 ;;
+    --) shift; break ;;
+    -L|--location|-k|--insecure) exit 91 ;;
+  esac
+  shift
+done
+[[ $# == 1 ]] || exit 92
+case "$1" in
+  https://companion.example/readyz|https://companion.example:9443/readyz)
+    case "$CASE" in
+      tls) echo 200; exit 60 ;;
+      timeout) exit 28 ;;
+      ready-*) echo "${CASE#ready-}"; exit 0 ;;
+      split-body) printf '{"status":"ready","relay_pk":"%s"}\n{"relay_url":"%s","static_public_key":"%s"}' "$KEY" "$COMPANION_RELAY_PUBLIC_URL" "$KEY" > "$file" ;;
+      unhealthy) echo '{"status":"starting"}' > "$file" ;;
+      *) printf '{"status":"ready","relay_pk":"%s"}' "$KEY" > "$file" ;;
+    esac ;;
+  https://companion.example/v1/relay/info|https://companion.example:9443/v1/relay/info)
+    url=${COMPANION_RELAY_PUBLIC_URL%/}
+    case "$CASE" in
+      info-*) echo "${CASE#info-}"; exit 0 ;;
+      mismatch) url=wss://other.example ;;
+      downgrade) url=ws://companion.example ;;
+      rotated) KEY="B${KEY:1}" ;;
+      split-body) : > "$file"; echo 200; exit 0 ;;
+      empty) KEY="" ;;
+      broken) echo '{' > "$file"; echo 200; exit 0 ;;
+      pin-failure) exit 90 ;;
+    esac
+    printf '{"relay_url":"%s","static_public_key":"%s"}' "$url" "$KEY" > "$file" ;;
+  *) exit 93 ;;
+esac
+printf 200
+EOF
+chmod +x "$tmp/curl" "$tmp/gh" "$tmp/getent"
 count=0
 check() {
-  local name=$1 expected_exit=$2 expected_calls=$3 expected_result=$4
+  local name=$1 target=$2 expected=$3 probes=$4 actual=0 signal="" output="$tmp/output" pin=""
   shift 4
-  local rc=0 calls="" node args output="" stream
-  local env_args=(PATH="$tmp" CALL_LOG="$tmp/calls"
-    GLOBAL="${GLOBAL:-200}" MAINLAND="${MAINLAND:-200}" LEGACY="${LEGACY:-200}"
-    RELAY_MAINLAND_REQUIRE_TLS="${STRICT:-0}" RELAY_MAINLAND_HEALTH_URL="${URL:-}"
-    RELAY_MAINLAND_CA_CERT="${CA:-}" RELAY_MAINLAND_SPKI_PINS="${PINS:-}")
-  if [[ ${CLI:-0} == 0 ]]; then env_args+=(GITHUB_OUTPUT="$tmp/output"); fi
-  : > "$tmp/calls"
-  echo 'existing=value' > "$tmp/output"
-  env -i "${env_args[@]}" /bin/bash "$here/healthcheck.sh" "$@" > "$tmp/stdout" 2> "$tmp/stderr" || rc=$?
-  [[ $rc == "$expected_exit" ]] || fail "exit $rc, expected $expected_exit"
-
-  while read -r node args; do
-    calls+=$node
-    [[ $args == '-q '* && $args != *'--location'* && $args != *' -L'* ]] || fail "redirect policy"
-    [[ $args == *'--retry 2 --retry-delay 5 --retry-all-errors --max-time 10 '* ]] || fail "retry policy"
-    [[ $node == H || $args == *'--tlsv1.2 '* ]] || fail "missing TLS minimum"
-    if [[ $node == T && -n ${URL:-} ]]; then
-      [[ $args == *" $URL" ]] || fail "missing URL override"
-    fi
-    if [[ $node == T && -n ${CA:-} ]]; then
-      [[ $args == *"--cacert $CA "* ]] || fail "missing CA"
-    fi
-    if [[ $node == T && -n ${PINS:-} ]]; then
-      [[ $args == *'--pinnedpubkey sha256//+/8=;sha256//YWI= '* ]] || fail "dual pins"
-    fi
-    if [[ $node == T && -n ${PINS:-} && -z ${CA:-} ]]; then
-      [[ $args == *'--insecure '* ]] || fail "pin-only verification"
-    else
-      [[ $args != *'--insecure '* ]] || fail "unexpected insecure request"
-    fi
-  done < "$tmp/calls"
-  [[ $calls == "$expected_calls" ]] || fail "calls $calls, expected $expected_calls"
-
-  if [[ $expected_result == recovered ]]; then output=$'\nrecovered=true'; fi
-  [[ $(<"$tmp/output") == "existing=value$output" ]] || fail "unexpected GitHub output"
-  if [[ $rc == 1 ]]; then
-    [[ $(<"$tmp/stdout")$(<"$tmp/stderr") == *' DOWN '* ]] || fail "missing failure report"
+  : > "$tmp/log"
+  : > "$tmp/output"
+  case "$name" in
+    pinned|pin-failure) pin="$key;$key" ;;
+    bad-pin) pin=invalid ;;
+    no-output) output="" ;;
+  esac
+  env -i PATH="$tmp:$PATH" HOME="$tmp" TMPDIR="$tmp" LOG="$tmp/log" CASE="$name" KEY="$key" \
+    GITHUB_OUTPUT="$output" COMPANION_RELAY_PUBLIC_URL="$target" COMPANION_RELAY_CA_CERT="$tmp/ca" \
+    COMPANION_RELAY_SPKI_PINS="$pin" RELAY_MAINLAND_HEALTH_URL=http://old.example \
+    "$here/healthcheck.sh" "$@" > "$tmp/stdout" 2>&1 || actual=$?
+  if [[ "$expected" == ok ]]; then
+    expected=0
+    signal=recovered=true
   fi
-  for stream in stdout stderr; do
-    if [[ $expected_result == warning ]]; then
-      [[ $(<"$tmp/$stream") == *'mainland WARN'* ]] || fail "missing warning on $stream"
-    else
-      [[ $(<"$tmp/$stream") != *'mainland WARN'* ]] || fail "unexpected warning on $stream"
-    fi
-  done
+  if [[ "$expected" != "$actual" || "$signal" != "$(cat "$tmp/output")" ||
+        "$(grep -c '^curl ' "$tmp/log" || true)" != "$probes" ]] || grep -q '^gh' "$tmp/log"; then
+    echo "FAIL $name: status $actual, expected $expected" >&2
+    cat "$tmp/log" "$tmp/stdout" "$tmp/output" >&2
+    exit 1
+  fi
+  if [[ "$name" == pinned ]]; then
+    grep -q -- '--proto =https --tlsv1.2' "$tmp/log"
+    grep -q -- '--retry 2 --retry-delay 5 --retry-all-errors --max-time 10' "$tmp/log"
+    grep -q -- "--cacert $tmp/ca --pinnedpubkey sha256//$key=;sha256//$key=" "$tmp/log"
+    grep -q -- '--resolve companion.example:9443:11.22.33.44' "$tmp/log"
+  fi
+  if [[ "$name" == unset ]]; then
+    [[ ! -s "$tmp/log" ]]
+  fi
   count=$((count + 1))
 }
-
-# G = global HTTPS, T = mainland HTTPS, H = legacy HTTP. Values are
-# HTTP status[:curl exit code]. All successful responses default to 200.
-check healthy 0 GT recovered
-MAINLAND=000:35 check handshake 0 GTH warning
-MAINLAND=000:60 check certificate 0 GTH warning
-MAINLAND=000:28 LEGACY=000:28 check timeout 1 GTH down
-GLOBAL=000:28 check global-timeout 1 GT down
-GLOBAL=503 MAINLAND=000:35 check global-down 1 GTH warning
-MAINLAND=500 LEGACY=503 check both-down 1 GTH down
-GLOBAL=301 check global-redirect 1 GT down
-GLOBAL=204 check global-no-content 1 GT down
-MAINLAND=302 check mainland-redirect 1 GT down
-MAINLAND=204 check mainland-no-content 1 GT down
-MAINLAND=000:35 LEGACY=302 check legacy-redirect 1 GTH down
-MAINLAND=000:35 LEGACY=204 check legacy-no-content 1 GTH down
-GLOBAL=200:28 check truncated-global 1 GT down
-MAINLAND=200:28 check truncated-mainland 0 GTH warning
-MAINLAND=000:35 LEGACY=200:28 check truncated-legacy 1 GTH down
-
-STRICT=1 check strict 0 GT recovered
-STRICT=1 MAINLAND=000:35 check strict-handshake 1 GT down
-STRICT=1 MAINLAND=302 check strict-redirect 1 GT down
-STRICT=1 MAINLAND=404 check strict-missing 1 GT down
-CA=/test/ca MAINLAND=000:60 check bad-ca 1 GT down
-PINS='-_8,sha256//YWI=' MAINLAND=000:90 check bad-pin 1 GT down
-PINS='-_8,sha256//YWI=' check pin-only 0 GT recovered
-PINS='-_8;sha256//YWI=' CA=/test/ca check ca-and-pins 0 GT recovered
-PINS=' , ' check empty-pins 1 G down
-URL=https://custom.invalid/healthz MAINLAND=000:28 check custom-timeout 1 GT down
-URL=https://custom.invalid/healthz check custom-https 0 GT recovered
-URL=http://custom.invalid/healthz check plaintext 1 G down
-URL=custom.invalid/healthz check no-scheme 1 G down
-
-check global-only 0 G none global
-check mainland-only 0 T none mainland
-MAINLAND=000:35 check mainland-transition 0 TH warning mainland
-check repeated-global 0 GG none global global
-check explicit-nodes 0 TG recovered mainland global
-check unknown 2 '' none unknown
-CLI=1 check no-output-file 0 GT none
-echo "Passed $count offline Relay health checks."
+check unset "" 0 0
+check ready "$url" ok 2
+check pinned "$url:9443/" ok 2
+check no-output "$url" 0 2
+for node in global mainland; do check "$node" "$url" 2 0 "$node"; done
+for bad in ws://companion.example http://companion.example https://companion.example wss://localhost \
+  wss://relay.heylinger.com wss://120.26.232.218:7787 wss://name@companion.example \
+  "$url/path" "$url?query" "$url#fragment" "$url:0" "$url:65536"; do
+  check invalid "$bad" 1 0
+done
+for failure in dns private mixed retired-dns bad-pin; do check "$failure" "$url" 1 0; done
+for failure in tls timeout; do check "$failure" "$url" 1 1; done
+for status in 000 204 301 302 403 500; do
+  check "ready-$status" "$url" 1 1
+  check "info-$status" "$url" 1 2
+done
+for failure in unhealthy mismatch downgrade rotated empty split-body broken pin-failure; do
+  check "$failure" "$url" 1 2
+done
+echo "PASS: $count offline Companion health checks"

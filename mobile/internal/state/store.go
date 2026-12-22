@@ -1183,8 +1183,8 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	client, err := api.NewClient(api.ClientConfig{
 		BaseURL:               profile.PrimaryURL,
 		FallbackURL:           profile.TailscaleURL,
-		RelayURL:              profile.RelayURL,
-		RelayURLs:             profile.RelayURLs,
+		RelayURL:              profile.ManualRelayURL,
+		RelayURLs:             profile.EffectiveRelayURLs(),
 		RelaySPKIPins:         profile.RelaySPKIPins,
 		RelayStaticPublicKeys: profile.RelayStaticPublicKeys,
 		LANNoiseURLs:          profile.LANNoiseURLs,

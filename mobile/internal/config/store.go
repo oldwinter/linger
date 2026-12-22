@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
 const (
@@ -57,11 +59,15 @@ const (
 
 // HostProfile describes one saved Desktop Companion, Direct TeamHub, or Noise_XK Relay host.
 type HostProfile struct {
-	ID                    string              `json:"id"`
-	Name                  string              `json:"name"`
-	Mode                  HostMode            `json:"mode"`
-	PrimaryURL            string              `json:"primary_url"`
-	TailscaleURL          string              `json:"tailscale_url,omitempty"`
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Mode         HostMode `json:"mode"`
+	PrimaryURL   string   `json:"primary_url"`
+	TailscaleURL string   `json:"tailscale_url,omitempty"`
+	// Older profiles mixed the primary URL and discovered fallbacks without
+	// provenance. Keep them on disk and suppress retired defaults at dial time.
+	ManualRelayURL        string              `json:"manual_relay_url,omitempty"`
+	RelayListKnown        bool                `json:"relay_list_known,omitempty"`
 	RelayURL              string              `json:"relay_url,omitempty"`
 	RelayURLs             []string            `json:"relay_urls,omitempty"`
 	RelaySPKIPins         map[string][]string `json:"relay_spki_pins,omitempty"`
@@ -105,7 +111,7 @@ func (h HostProfile) EffectiveRelayURLs() []string {
 	var out []string
 	add := func(raw string) {
 		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
-		if trimmed == "" {
+		if trimmed == "" || (!h.RelayListKnown && trimmed != h.ManualRelayURL && relaytransport.RetiredOrigin(trimmed)) {
 			return
 		}
 		if _, dup := seen[trimmed]; dup {
@@ -114,6 +120,7 @@ func (h HostProfile) EffectiveRelayURLs() []string {
 		seen[trimmed] = struct{}{}
 		out = append(out, trimmed)
 	}
+	add(h.ManualRelayURL)
 	add(h.RelayURL)
 	for _, u := range h.RelayURLs {
 		add(u)
@@ -706,11 +713,13 @@ func (s *Store) UpdateHostRelayConfig(id, relayURL, hostPublicKey, preferredRout
 	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
-			s.hosts[i].RelayURL = relayURL
-			if relayURL != "" {
-				s.hosts[i].RelayURLs = normalizeURLSlice(append([]string{relayURL}, s.hosts[i].RelayURLs...))
-			} else {
-				s.hosts[i].RelayURLs = nil
+			h := &s.hosts[i]
+			// Replacing a manual origin must not leave it in the retry list.
+			h.RelayURLs = slices.DeleteFunc(h.RelayURLs, func(u string) bool { return u == h.ManualRelayURL })
+			h.ManualRelayURL = relayURL
+			h.RelayURL = relayURL
+			if relayURL == "" {
+				h.RelayURLs = nil
 			}
 			s.hosts[i].HostPublicKey = hostPublicKey
 			s.hosts[i].PreferredRoute = pref
@@ -720,7 +729,33 @@ func (s *Store) UpdateHostRelayConfig(id, relayURL, hostPublicKey, preferredRout
 	return false, nil
 }
 
-// UpdateHostRelayDiscovery merges dynamically advertised LAN Noise URLs, Relay
+// UpdateHostRoutePreference never promotes a stale cached URL to a manual choice.
+func (s *Store) UpdateHostRoutePreference(id, route string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.hosts {
+		if s.hosts[i].ID == id {
+			s.hosts[i].PreferredRoute = NormalizeRoutePreference(route)
+			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+		}
+	}
+	return false, nil
+}
+
+// SetAdvertisedRelays replaces discovered routes while keeping a manual override.
+func (h *HostProfile) SetAdvertisedRelays(urls []string) {
+	if urls == nil {
+		return
+	}
+	h.RelayListKnown = true
+	h.RelayURLs = normalizeURLSlice(urls)
+	h.RelayURL = h.ManualRelayURL
+	if h.RelayURL == "" && len(h.RelayURLs) > 0 {
+		h.RelayURL = h.RelayURLs[0]
+	}
+}
+
+// UpdateHostRelayDiscovery updates dynamically advertised LAN Noise URLs, Relay
 // URLs, PhoneID, and RelayHostID received from a Noise_XK welcome payload.
 func (s *Store) UpdateHostRelayDiscovery(id string, lanNoiseURLs, relayURLs []string, phoneID, relayHostID string) (bool, error) {
 	s.mu.Lock()
@@ -730,14 +765,7 @@ func (s *Store) UpdateHostRelayDiscovery(id string, lanNoiseURLs, relayURLs []st
 			if len(lanNoiseURLs) > 0 {
 				s.hosts[i].LANNoiseURLs = normalizeURLSlice(lanNoiseURLs)
 			}
-			if len(relayURLs) > 0 {
-				merged := append([]string{}, s.hosts[i].EffectiveRelayURLs()...)
-				merged = append(merged, relayURLs...)
-				s.hosts[i].RelayURLs = normalizeURLSlice(merged)
-				if s.hosts[i].RelayURL == "" && len(s.hosts[i].RelayURLs) > 0 {
-					s.hosts[i].RelayURL = s.hosts[i].RelayURLs[0]
-				}
-			}
+			s.hosts[i].SetAdvertisedRelays(relayURLs)
 			if strings.TrimSpace(phoneID) != "" {
 				s.hosts[i].PhoneID = strings.TrimSpace(phoneID)
 			}

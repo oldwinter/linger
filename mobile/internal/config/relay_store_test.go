@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"errors"
+	"slices"
 	"testing"
 )
 
@@ -16,7 +17,7 @@ func TestStoreRelayProfileAndKeychainSecretLifecycle(t *testing.T) {
 		ID:             "relay-host-1",
 		Name:           "Studio Mac",
 		Mode:           HostModeRelay,
-		RelayURL:       "wss://relay.heylinger.com/",
+		RelayURL:       "wss://custom.example/",
 		HostPublicKey:  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 		RelayHostID:    "0123456789abcdef0123456789abcdef",
 		PreferredRoute: RoutePreferenceAuto,
@@ -28,7 +29,7 @@ func TestStoreRelayProfileAndKeychainSecretLifecycle(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected saved relay host")
 	}
-	if saved.RelayURL != "wss://relay.heylinger.com" || !saved.HasRelayConfig() {
+	if saved.RelayURL != "wss://custom.example" || !saved.HasRelayConfig() {
 		t.Fatalf("unexpected relay profile: %+v", saved)
 	}
 	if !saved.PushRepliesEnabled() || !saved.PushDecisionsEnabled() || saved.PushWhenActive {
@@ -96,7 +97,7 @@ func TestUpdateHostPushSettingsValidatesServiceURL(t *testing.T) {
 		ID:             "relay-host-url-check",
 		Name:           "Studio Mac",
 		Mode:           HostModeRelay,
-		RelayURL:       "wss://relay.heylinger.com",
+		RelayURL:       "wss://custom.example",
 		HostPublicKey:  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 		RelayHostID:    "0123456789abcdef0123456789abcdef",
 		PushServiceURL: "https://relay.heylinger.com",
@@ -139,5 +140,55 @@ func TestUpdateHostPushSettingsValidatesServiceURL(t *testing.T) {
 	saved, _ = store.Host(profile.ID)
 	if saved.PushServiceURL != "https://push.custom.example/v1" {
 		t.Fatalf("expected normalized PushServiceURL, got %q", saved.PushServiceURL)
+	}
+}
+
+func TestRelayUpgradeAndDiscoveryChanges(t *testing.T) {
+	prefs := NewMemoryPreferencesBackend()
+	secrets := NewMemorySecretsBackend()
+	legacy := HostProfile{ID: "paired", Mode: HostModeRelay, HostPublicKey: "host", PhoneID: "phone", PreferredRoute: RoutePreferenceTailscale,
+		RelayURL: "ws://120.26.232.218:7787", RelayURLs: []string{"wss://120.26.232.218:7787/", "wss://RELAY.heylinger.com.", "wss://mine.example"}, LANNoiseURLs: []string{"ws://100.64.1.2:7787"}}
+	if err := prefs.Set(prefsHostsKey, []HostProfile{legacy}); err != nil {
+		t.Fatal(err)
+	}
+	s := NewStore(prefs, secrets)
+	assertRoutes := func(expected ...string) {
+		t.Helper()
+		got, ok := s.Host("paired")
+		if !ok || got.PhoneID != "phone" || got.HostPublicKey != "host" || !got.HasRelayConfig() || !slices.Equal(got.EffectiveRelayURLs(), expected) || !slices.Equal(got.LANNoiseURLs, legacy.LANNoiseURLs) {
+			t.Fatalf("saved host %+v, expected routes %v", got, expected)
+		}
+	}
+	assertRoutes("wss://mine.example")
+	if ok, err := s.UpdateHostRoutePreference("paired", RoutePreferenceLAN); !ok || err != nil {
+		t.Fatal(err)
+	}
+	assertRoutes("wss://mine.example")
+	if saved, _ := s.Host("paired"); saved.RelayURL != legacy.RelayURL || saved.PreferredRoute != RoutePreferenceLAN {
+		t.Fatal("upgrade rewrote profile or lost preference")
+	}
+	for _, url := range []string{"wss://first.example", "wss://second.example"} {
+		if _, err := s.UpdateHostRelayDiscovery("paired", nil, []string{url}, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		assertRoutes(url)
+	}
+	if _, err := s.UpdateHostRelayDiscovery("paired", nil, nil, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	assertRoutes("wss://second.example")
+	if _, err := s.UpdateHostRelayDiscovery("paired", nil, []string{}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	assertRoutes()
+	for _, manual := range []string{"wss://relay.heylinger.com", "wss://manual.example"} {
+		if _, err := s.UpdateHostRelayConfig("paired", manual, "host", RoutePreferenceLAN); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.UpdateHostRelayDiscovery("paired", nil, []string{}, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		s = NewStore(prefs, secrets)
+		assertRoutes(manual)
 	}
 }

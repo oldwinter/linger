@@ -586,6 +586,18 @@ Example response:
 3. Paste it into **Settings › Companion › Plan & Server › Custom Ed25519 Public Key Pin** and click **Save Endpoint Settings**, or export `TEAMHUB_COMPANION_ENTITLEMENT_PUBLIC_KEY` in TeamHub's environment.
 4. Click **Refresh Entitlement** under **Offline Entitlement Inspector** and confirm the status pill reads **Self-hosted**, matching your `kid`.
 
+### Switching paired phones to a self-hosted Companion Relay
+
+There is no bundled LingerX production origin. All hostnames in the examples are placeholders. Use only a deployment you control. The hosted service is `services/companion-cloud`. The old `apps/relay/deploy` provisioning scripts are unrelated to this deployment.
+
+1. Follow section 3.2 with a persistent data directory and an approved TLS hostname. Set `COMPANION_PUBLIC_URL` to its HTTPS origin and `COMPANION_RELAY_PUBLIC_URL` to the same origin with the `wss` scheme. Preserve the external Host header and WebSocket upgrades for `/v1/host`, `/v1/host/data/{conn}` and `/v1/connect/{host_id}`. Serve `/readyz` and `/v1/relay/info` over HTTPS. Back up the identity key with the database. Never publish private keys.
+2. In TeamHub, set the **Companion** self-hosted endpoint in Settings. `TEAMHUB_COMPANION_ENDPOINT` provides the initial default for a new account. Change existing accounts through Settings. Sign in to this deployment for owner-scoped revocation. A change of endpoint invalidates the old session and discovery data. Discovery is public. Only the same HTTPS/WSS origin receives the session on the host control socket. A separate WSS origin receives no bearer and must support host proof without a session. This procedure targets self-hosted mode. Clients do not supply the optional `X-Companion-Entitlement` header.
+3. Enable Companion Relay, select **Refresh Relay Info**, and verify the identity as described below. Enable the deployment Relay switch in **Settings › Phones**. Keep `TEAMHUB_MOBILE_RELAY_URL` unset unless using an explicit custom node. Setting it to `off` disables all links. A public development seed also disables them. No migration or re-pairing is required. Reconnect upgraded phones via LAN or Tailscale once to receive the new routes. A disabled custom node stays off, including when advertised by Companion.
+4. On an approved Ubuntu monitoring host with Bash, curl, getent, Python 3 and jq, run `apps/relay/deploy/healthcheck.sh` with the public WSS origin above. Optional `COMPANION_RELAY_CA_CERT` and `COMPANION_RELAY_SPKI_PINS` configure curl verification. Only two verified HTTPS 200 responses with matching identity and advertised origin signal readiness. An unset URL skips all probes. Configure scheduled monitoring only after its workflow checks the explicit recovery output. Readiness does not prove a WebSocket splice.
+5. Before rollout, verify an encrypted request from a paired phone on a different network, then check LAN failback and Air-Gapped mode. Configure push delivery separately. A Relay advertisement grants no permission to forward push tokens.
+
+For rollback, turn off the Relay switch, remove the monitoring URL and reconnect phones locally. Restore a previously verified self-hosted endpoint through Settings, sign in again and refresh the identity before enabling links. Legacy built-in rows remain inert. Untagged old phone caches cannot distinguish a hand-entered copy of a retired address from the former default. These addresses are excluded from retries until explicitly configured again. Other custom nodes, phone keys and route preferences are preserved.
+
 ### 5.3 Verifying the Relay Ed25519 Identity & Configuring TLS SPKI Pins
 
 Your Companion server exposes its Relay cryptographic identity at `GET /v1/relay/info`:

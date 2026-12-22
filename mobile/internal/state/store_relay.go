@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"strings"
 	"time"
 
@@ -92,14 +91,15 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		Mode:                  config.HostModeRelay,
 		RelayURL:              primaryRelay,
 		RelayURLs:             relays,
+		RelayListKnown:        true,
 		RelaySPKIPins:         payload.RelaySPKIPins(),
 		RelayStaticPublicKeys: payload.RelayStaticPublicKeys(),
 		LANNoiseURLs:          payload.LAN,
 		HostPublicKey:         payload.HostKey,
 		RelayHostID:           hostID,
 		PreferredRoute:        config.RoutePreferenceAuto,
-		PushServiceURL:        derivePushServiceURL(primaryRelay),
-		AddedAt:               time.Now().UTC(),
+		// A Relay advertisement never authorizes a push token recipient.
+		AddedAt: time.Now().UTC(),
 	}
 
 	connCtx, connCancel := context.WithCancel(ctx)
@@ -157,8 +157,8 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	s.notify()
 
 	client, err := api.NewClient(api.ClientConfig{
-		RelayURL:              profile.RelayURL,
-		RelayURLs:             profile.RelayURLs,
+		RelayURL:              profile.ManualRelayURL,
+		RelayURLs:             profile.EffectiveRelayURLs(),
 		RelaySPKIPins:         profile.RelaySPKIPins,
 		RelayStaticPublicKeys: profile.RelayStaticPublicKeys,
 		LANNoiseURLs:          profile.LANNoiseURLs,
@@ -211,11 +211,10 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	if len(welcome.LAN) > 0 {
 		profile.LANNoiseURLs = append([]string(nil), welcome.LAN...)
 	}
-	if len(welcome.Relays) > 0 {
-		urls := make([]string, 0, len(welcome.Relays))
-		for _, r := range welcome.Relays {
+	profile.SetAdvertisedRelays(welcome.RelayURLs())
+	if nodes := relaytransport.AdvertisedRelays(welcome.Relays, welcome.Relay); len(nodes) > 0 {
+		for _, r := range nodes {
 			if strings.TrimSpace(r.URL) != "" {
-				urls = append(urls, r.URL)
 				if len(r.SPKIPins) > 0 {
 					if key := relaytransport.NormalizeRelayEndpointKey(r.URL); key != "" {
 						if profile.RelaySPKIPins == nil {
@@ -226,13 +225,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 				}
 			}
 		}
-		profile.RelayStaticPublicKeys = relaytransport.MergeRelayStaticPublicKeys(profile.RelayStaticPublicKeys, welcome.Relays)
-		if len(urls) > 0 {
-			profile.RelayURLs = urls
-			if profile.RelayURL == "" {
-				profile.RelayURL = urls[0]
-			}
-		}
+		profile.RelayStaticPublicKeys = relaytransport.MergeRelayStaticPublicKeys(profile.RelayStaticPublicKeys, nodes)
 	}
 
 	if err := s.cfg.SaveNoisePrivateKey(profile.ID, phoneKey.Private); err != nil {
@@ -644,11 +637,10 @@ func (s *AppStore) handleRTTUpdated(myGen uint64, rtt time.Duration) {
 }
 
 func (s *AppStore) mergeRelayWelcome(hostID string, w relaytransport.WelcomePayload) {
-	var relayURLs []string
+	nodes := relaytransport.AdvertisedRelays(w.Relays, w.Relay)
 	var relayPins map[string][]string
-	for _, r := range w.Relays {
+	for _, r := range nodes {
 		if strings.TrimSpace(r.URL) != "" {
-			relayURLs = append(relayURLs, r.URL)
 			key := relaytransport.NormalizeRelayEndpointKey(r.URL)
 			if len(r.SPKIPins) > 0 && key != "" {
 				if relayPins == nil {
@@ -658,11 +650,8 @@ func (s *AppStore) mergeRelayWelcome(hostID string, w relaytransport.WelcomePayl
 			}
 		}
 	}
-	relayStaticKeys := relaytransport.MergeRelayStaticPublicKeys(nil, w.Relays)
-	if strings.TrimSpace(w.Relay) != "" {
-		relayURLs = append(relayURLs, w.Relay)
-	}
-	_, _ = s.cfg.UpdateHostRelayDiscovery(hostID, w.LAN, relayURLs, w.PhoneID, "")
+	relayStaticKeys := relaytransport.MergeRelayStaticPublicKeys(nil, nodes)
+	_, _ = s.cfg.UpdateHostRelayDiscovery(hostID, w.LAN, w.RelayURLs(), w.PhoneID, "")
 	if len(relayPins) > 0 {
 		_, _ = s.cfg.UpdateHostRelaySPKIPins(hostID, relayPins)
 	}
@@ -712,6 +701,7 @@ func (s *AppStore) UpdateSavedHostRelay(hostID, relayURL, hostPublicKey, preferr
 	}
 	if ah, hasActive := s.cfg.ActiveHost(); hasActive && ah.ID == hostID {
 		if client := s.Client(); client != nil {
+			client.SetRelayRoutes(ah.ManualRelayURL, ah.EffectiveRelayURLs())
 			client.SetPreferredRoute(pref)
 		}
 	}
@@ -724,12 +714,12 @@ func (s *AppStore) UpdateSavedHostRelay(hostID, relayURL, hostPublicKey, preferr
 // SetHostPreferredRoute changes the 3-tier route preference ("auto", "lan",
 // "tailscale", or "relay") for hostID and re-probes if it is the active host.
 func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route string) error {
-	prof, ok := s.cfg.Host(hostID)
+	_, ok := s.cfg.Host(hostID)
 	if !ok {
 		return errors.New(i18n.T("state.err.host_not_found"))
 	}
 	pref := config.NormalizeRoutePreference(route)
-	if _, err := s.cfg.UpdateHostRelayConfig(hostID, prof.RelayURL, prof.HostPublicKey, pref); err != nil {
+	if _, err := s.cfg.UpdateHostRoutePreference(hostID, pref); err != nil {
 		s.SetTransientError(api.PresentError(err))
 		return err
 	}
@@ -1069,23 +1059,6 @@ func (s *AppStore) SyncPushGrant(ctx context.Context) (pushbridge.Status, error)
 	s.mu.Unlock()
 	s.notify()
 	return st, err
-}
-
-func derivePushServiceURL(relayURL string) string {
-	trimmed := strings.TrimSpace(relayURL)
-	if trimmed == "" {
-		return api.DefaultPushServiceURL
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil || u.Host == "" {
-		return api.DefaultPushServiceURL
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "wss", "https":
-		return fmt.Sprintf("https://%s", u.Host)
-	default:
-		return api.DefaultPushServiceURL
-	}
 }
 
 func snapshotClientRouteDiagnostics(clientRef *api.Client) *relaytransport.RouteDiagnostics {

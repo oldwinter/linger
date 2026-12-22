@@ -35,6 +35,7 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 		LANEndpoints:          lanNoise,
 		TailscaleEndpoints:    tsNoise,
 		RelayEndpoints:        allRelays,
+		ManualRelayURL:        cfg.RelayURL,
 		RelaySPKIPins:         cfg.RelaySPKIPins,
 		RelayStaticPublicKeys: cfg.RelayStaticPublicKeys,
 		PreferredRoute:        cfg.PreferredRoute,
@@ -394,6 +395,16 @@ func (c *Client) TryLANUpgrade(ctx context.Context) (bool, relaytransport.RouteD
 		onRouteEvent(ev)
 	}
 	return true, c.RouteDiagnostics(), nil
+}
+
+// SetRelayRoutes updates the active transport after the user edits a Relay.
+func (c *Client) SetRelayRoutes(manual string, urls []string) {
+	c.mu.RLock()
+	tr := c.relayTransport
+	c.mu.RUnlock()
+	if tr != nil {
+		tr.SetRelayRoutes(manual, urls)
+	}
 }
 
 // SetPreferredRoute updates the 3-tier route preference ("auto", "lan",

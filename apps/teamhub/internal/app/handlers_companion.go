@@ -111,6 +111,7 @@ func (a *App) authenticateCompanionCloud(c *gin.Context) {
 	if a.writeCompanionError(c, "authenticate companion cloud", err) {
 		return
 	}
+	a.syncMobileRelays(ctx)
 	c.Header("Cache-Control", "private, no-store")
 	c.JSON(http.StatusOK, a.toCompanionStatusResponse(status))
 }
