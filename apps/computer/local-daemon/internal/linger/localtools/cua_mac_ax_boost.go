@@ -190,6 +190,11 @@ func (c *cuaSession) tryMacBackgroundAXType(ctx context.Context, arguments map[s
 	if front, err := frontmostPID(ctx); err == nil && front == pid {
 		return nil, false, nil
 	}
+	// Final leaf check AFTER potentially blocking identity/frontmost queries
+	// and immediately BEFORE dispatching the background AX write.
+	if err := c.checkHumanTakeoverLeaf(ctx); err != nil {
+		return nil, true, err
+	}
 	var windowID int64
 	if widVal, ok := asFloat64(arguments["window_id"]); ok && widVal > 0 {
 		windowID = int64(widVal)
@@ -375,6 +380,11 @@ func (c *cuaSession) tryMacBackgroundAXPress(ctx context.Context, arguments map[
 	role, identifier, label, okParse := parseMacRowForAXPress(body)
 	if !okParse {
 		return nil, false, nil
+	}
+	// Final leaf check AFTER identity/snapshot queries and immediately BEFORE
+	// dispatching background AXPress.
+	if err := c.checkHumanTakeoverLeaf(ctx); err != nil {
+		return nil, true, err
 	}
 	res, err := backgroundAXPressFunc(ctx, macBackgroundAXPressRequest{
 		PID:        pid,

@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 )
 
 const (
@@ -109,6 +111,53 @@ func (m *Manager) OpenKitchenHTTPHandler() http.Handler {
 			writeOpenKitchenOK(w, m.ListOpenKitchenProfileSites(r.Context()))
 			return
 
+		case path == "/human-takeover/state":
+			if r.Method != http.MethodGet {
+				writeOpenKitchenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+				return
+			}
+			if m.humanTakeover == nil {
+				writeOpenKitchenError(w, http.StatusServiceUnavailable, "HUMAN_TAKEOVER_UNAVAILABLE", "Human takeover controller is unavailable")
+				return
+			}
+			writeOpenKitchenOK(w, map[string]any{
+				"state": m.humanTakeover.Snapshot(),
+				"prefs": m.humanTakeover.Prefs(),
+			})
+			return
+
+		case path == "/human-takeover/prefs":
+			if r.Method != http.MethodPut && r.Method != http.MethodPost {
+				writeOpenKitchenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+				return
+			}
+			if m.humanTakeover == nil {
+				writeOpenKitchenError(w, http.StatusServiceUnavailable, "HUMAN_TAKEOVER_UNAVAILABLE", "Human takeover controller is unavailable")
+				return
+			}
+			var patch uiruntime.HumanTakeoverPrefsPatch
+			if !decodeOpenKitchenRequiredObjectBody(w, r, &patch) {
+				return
+			}
+			if patch.Enabled == nil && patch.ResumeDelaySeconds == nil {
+				writeOpenKitchenError(w, http.StatusBadRequest, "INVALID_PREFS", "At least one preference field must be provided")
+				return
+			}
+			if _, err := m.humanTakeover.UpdatePrefs(patch); err != nil {
+				writeOpenKitchenError(w, http.StatusBadRequest, "INVALID_PREFS", err.Error())
+				return
+			}
+			writeOpenKitchenOK(w, m.openKitchen.Snapshot(false, 0))
+			return
+
+		case path == "/human-takeover/control":
+			if r.Method != http.MethodPost {
+				writeOpenKitchenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+				return
+			}
+			m.handleHumanTakeoverControlRequest(w, r, "")
+			return
+
 		case strings.HasPrefix(path, "/sessions/"):
 			m.handleOpenKitchenSessionAction(w, r, strings.TrimPrefix(path, "/sessions/"))
 			return
@@ -116,6 +165,69 @@ func (m *Manager) OpenKitchenHTTPHandler() http.Handler {
 
 		writeOpenKitchenError(w, http.StatusNotFound, "not_found", "Unknown Open Kitchen route")
 	})
+}
+
+func (m *Manager) handleHumanTakeoverControlRequest(w http.ResponseWriter, r *http.Request, forcedAction string) {
+	if m.humanTakeover == nil {
+		writeOpenKitchenError(w, http.StatusServiceUnavailable, "HUMAN_TAKEOVER_UNAVAILABLE", "Human takeover controller is unavailable")
+		return
+	}
+	var req struct {
+		Action            string `json:"action"`
+		PauseID           string `json:"pause_id,omitempty"`
+		RoomID            string `json:"room_id,omitempty"`
+		SessionID         string `json:"session_id,omitempty"`
+		Scope             string `json:"scope,omitempty"`
+		Reason            string `json:"reason,omitempty"`
+		FaultStopToken    string `json:"fault_stop_token,omitempty"`
+		MonitorGeneration uint64 `json:"monitor_generation,omitempty"`
+	}
+	if !decodeOpenKitchenRequiredObjectBody(w, r, &req) {
+		return
+	}
+	action := strings.TrimSpace(req.Action)
+	if forcedAction != "" {
+		action = forcedAction
+	}
+	scope := strings.TrimSpace(req.Scope)
+	if scope != "room" && scope != "device" {
+		writeOpenKitchenError(w, http.StatusBadRequest, "INVALID_SCOPE", "Control scope must be 'room' or 'device'")
+		return
+	}
+	target := uiruntime.HumanTakeoverControlTarget{
+		PauseID:           strings.TrimSpace(req.PauseID),
+		RoomID:            strings.TrimSpace(req.RoomID),
+		SessionID:         strings.TrimSpace(req.SessionID),
+		Scope:             scope,
+		FaultStopReason:   strings.TrimSpace(req.Reason),
+		FaultStopToken:    strings.TrimSpace(req.FaultStopToken),
+		MonitorGeneration: req.MonitorGeneration,
+	}
+	var ctrlErr error
+	switch action {
+	case "resume_now":
+		_, ctrlErr = m.humanTakeover.ResumeNowWithStrictTarget(target)
+	case "keep_control":
+		_, ctrlErr = m.humanTakeover.KeepControlWithStrictTarget(target)
+	case "stop_control":
+		_, ctrlErr = m.humanTakeover.StopControlWithStrictTarget(target)
+	default:
+		writeOpenKitchenError(w, http.StatusBadRequest, "INVALID_ACTION", "Unsupported human takeover action")
+		return
+	}
+	if ctrlErr != nil {
+		code := uiruntime.ErrorCode(ctrlErr)
+		if code == "" {
+			code = "CONTROL_REJECTED"
+		}
+		status := http.StatusConflict
+		if errors.Is(ctrlErr, uiruntime.ErrInvalidControlTarget) {
+			status = http.StatusBadRequest
+		}
+		writeOpenKitchenErrorWithData(w, status, code, ctrlErr.Error(), m.openKitchen.Snapshot(false, 0))
+		return
+	}
+	writeOpenKitchenOK(w, m.openKitchen.Snapshot(false, 0))
 }
 
 func (m *Manager) handleOpenKitchenSessionAction(w http.ResponseWriter, r *http.Request, rest string) {
@@ -134,6 +246,19 @@ func (m *Manager) handleOpenKitchenSessionAction(w http.ResponseWriter, r *http.
 	if !isValidOpenKitchenSessionID(sessionID) {
 		writeOpenKitchenError(w, http.StatusBadRequest, "bad_request", "Invalid session ID")
 		return
+	}
+	if sessionID == "cua:human-takeover" && m.humanTakeover != nil {
+		switch action {
+		case "takeover/resume":
+			m.handleHumanTakeoverControlRequest(w, r, "resume_now")
+			return
+		case "takeover/start":
+			m.handleHumanTakeoverControlRequest(w, r, "keep_control")
+			return
+		case "stop":
+			m.handleHumanTakeoverControlRequest(w, r, "stop_control")
+			return
+		}
 	}
 
 	switch action {
@@ -229,6 +354,35 @@ func (m *Manager) serveOpenKitchenSSE(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func decodeOpenKitchenRequiredObjectBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, openKitchenMaxBodyBytes+1))
+	if err != nil {
+		writeOpenKitchenError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
+		return false
+	}
+	if len(raw) > openKitchenMaxBodyBytes {
+		writeOpenKitchenError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Request body too large")
+		return false
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		writeOpenKitchenError(w, http.StatusBadRequest, "bad_request", "JSON object body is required")
+		return false
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		writeOpenKitchenError(w, http.StatusBadRequest, "bad_request", "Malformed JSON request")
+		return false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		writeOpenKitchenError(w, http.StatusBadRequest, "bad_request", "Unexpected trailing JSON")
+		return false
+	}
+	return true
+}
+
 func decodeOpenKitchenBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, openKitchenMaxBodyBytes+1))
 	if err != nil {
@@ -268,11 +422,19 @@ func writeOpenKitchenOK(w http.ResponseWriter, data any) {
 }
 
 func writeOpenKitchenError(w http.ResponseWriter, status int, code, message string) {
-	encoded, err := json.Marshal(map[string]any{
+	writeOpenKitchenErrorWithData(w, status, code, message, nil)
+}
+
+func writeOpenKitchenErrorWithData(w http.ResponseWriter, status int, code, message string, data any) {
+	payload := map[string]any{
 		"version": 1,
 		"ok":      false,
 		"error":   map[string]any{"code": code, "message": message},
-	})
+	}
+	if data != nil {
+		payload["data"] = data
+	}
+	encoded, err := json.Marshal(payload)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return

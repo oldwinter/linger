@@ -144,18 +144,21 @@ type uiExecution struct {
 	noActionStreak   int
 	lastNoActionHash string
 	// Lazy first-call OS-scoped playbook state (reset by ui_reset).
-	guideInjected     bool
-	injectedAppHints  map[string]bool
-	lastAppHintKey    string
-	pendingAppHints   []string
-	appHintPIDLookup  func(context.Context, int) (string, string, bool)
-	features          computerconfig.UIFeatures
-	saveReceipts      saveReceiptTracker
-	ledger            uiStateLedger
-	pauseGate         *pauseGate
-	lastPauseRev      uint64
-	onPauseResumed    func()
-	progressPublisher *progressScreenshotPublisher
+	guideInjected        bool
+	injectedAppHints     map[string]bool
+	lastAppHintKey       string
+	pendingAppHints      []string
+	appHintPIDLookup     func(context.Context, int) (string, string, bool)
+	features             computerconfig.UIFeatures
+	saveReceipts         saveReceiptTracker
+	ledger               uiStateLedger
+	pauseGate            *pauseGate
+	lastPauseRev         uint64
+	humanTakeover        *uiruntime.HumanTakeoverController
+	humanTakeoverOp      *operation
+	lastHumanTakeoverRev uint64
+	onPauseResumed       func()
+	progressPublisher    *progressScreenshotPublisher
 	// goos overrides runtime.GOOS in tests.
 	goos string
 }
@@ -172,8 +175,9 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	u := &uiExecution{cancel: cancel, set: set, endpoints: map[string]mcpproxy.ToolEndpoint{}, catalogs: map[string][]tool{}, slot: make(chan struct{}, 1), blocked: map[string]bool{}, images: map[string]retainedImage{}, features: m.features(), progressPublisher: m.newProgressScreenshotPublisher(ctx, spec), goos: m.goos}
+	u := &uiExecution{cancel: cancel, set: set, endpoints: map[string]mcpproxy.ToolEndpoint{}, catalogs: map[string][]tool{}, slot: make(chan struct{}, 1), blocked: map[string]bool{}, images: map[string]retainedImage{}, features: m.features(), humanTakeover: m.humanTakeover, progressPublisher: m.newProgressScreenshotPublisher(ctx, spec), goos: m.goos}
 	if op := m.operationForIdentity(identity); op != nil {
+		u.humanTakeoverOp = op
 		u.phoneBrowser = m.takeover != nil && op.userChrome == nil && !op.live && op.spec.ExecutionRunRef != ""
 		if u.phoneBrowser {
 			u.phoneOperation = op
@@ -181,6 +185,15 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		}
 		u.pauseGate = op.pauseGate
 		u.onPauseResumed = op.invalidateCuaSnapshotsAfterPause
+	}
+	if m.humanTakeover != nil {
+		var leaseToken uint64
+		var opID string
+		if u.humanTakeoverOp != nil {
+			leaseToken = u.humanTakeoverOp.humanTakeoverLeaseToken()
+			opID = u.humanTakeoverOp.humanTakeoverOpID()
+		}
+		u.lastHumanTakeoverRev = m.humanTakeover.LeaseRevision(leaseToken, opID)
 	}
 	for _, endpoint := range endpoints {
 		if endpoint.Name != "computer" && endpoint.Name != "browser" {
@@ -200,7 +213,14 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		QuickJSDirectory: quickJSDir,
 		Platform:         u.targetOS(),
 		Features:         flags,
-		Dispatch:         u.dispatch,
+		HumanTakeover:    m.humanTakeover,
+		Operation: uiruntime.HumanTakeoverOperation{
+			OperationID: strings.TrimSpace(identity.OperationID),
+			RoomID:      strings.TrimSpace(spec.ScopeID),
+			RunRef:      strings.TrimSpace(spec.ExecutionRunRef),
+			AgentID:     strings.TrimSpace(spec.AgentID),
+		},
+		Dispatch: u.dispatch,
 		ValidateHumanSession: func(ctx context.Context, session uiruntime.HumanSession) bool {
 			return u.validateHumanSession(ctx, m.operationForIdentity(identity), session)
 		},
@@ -404,6 +424,43 @@ func outputHasRetainedImage(outputs []json.RawMessage) bool {
 	return false
 }
 
+func (u *uiExecution) takeoverOpID() string {
+	if u == nil {
+		return ""
+	}
+	if u.humanTakeoverOp != nil {
+		return u.humanTakeoverOp.ensureHumanTakeoverActive()
+	}
+	return ""
+}
+
+func (u *uiExecution) waitHumanTakeover(ctx context.Context, failBoundBrowser bool) error {
+	if u == nil || u.humanTakeover == nil {
+		return nil
+	}
+	opID := u.takeoverOpID()
+	var leaseToken uint64
+	if u.humanTakeoverOp != nil {
+		leaseToken = u.humanTakeoverOp.humanTakeoverLeaseToken()
+	}
+	resumed, waitErr := u.humanTakeover.WaitIfPausedForLease(ctx, leaseToken, opID)
+	if waitErr != nil {
+		return waitErr
+	}
+	rev := u.humanTakeover.LeaseRevision(leaseToken, opID)
+	if resumed || rev != u.lastHumanTakeoverRev {
+		u.lastHumanTakeoverRev = rev
+		u.viewportObservation, u.viewportImageIDs, u.viewportDelivered, u.viewportDeliveredFull, u.viewportDeliveredRects = "", nil, false, false, nil
+		if u.onPauseResumed != nil {
+			u.onPauseResumed()
+		}
+		if failBoundBrowser {
+			return errViewportExpired
+		}
+	}
+	return nil
+}
+
 func (u *uiExecution) targetOS() string {
 	if u.goos != "" {
 		return u.goos
@@ -552,7 +609,13 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		// receives the full requested script time before dispatch stops.
 		budget = min(time.Duration(*input.TimeoutMS)*time.Millisecond+uiDispatchReserve, 9*time.Minute)
 	}
-	ctx, cancel := pauseAwareBudgetContext(ctx, budget, defaultMaxPauseBudget, u.pauseGate)
+	var htOpID string
+	var htLeaseToken uint64
+	if u.humanTakeoverOp != nil {
+		htOpID = u.humanTakeoverOp.ensureHumanTakeoverActive()
+		htLeaseToken = u.humanTakeoverOp.humanTakeoverLeaseToken()
+	}
+	ctx, cancel := pauseAwareBudgetContextWithTakeoverForLease(ctx, budget, defaultMaxPauseBudget, u.pauseGate, u.humanTakeover, htLeaseToken, htOpID)
 	defer cancel()
 	scheduling, stop := schedulingContext(ctx)
 	defer stop()
@@ -2046,6 +2109,9 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 	var object map[string]json.RawMessage
 	validObject := json.Unmarshal(call.Arguments, &object) == nil && object != nil
 	name := call.Method
+	if err := u.waitHumanTakeover(ctx, false); err != nil {
+		return nil, err
+	}
 	if u.pauseGate != nil {
 		_, resumed, waitErr := u.pauseGate.Wait(ctx)
 		if waitErr != nil {
@@ -2109,6 +2175,9 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 				sentinels: []error{uiruntime.ErrNoAutoContext},
 			}
 		}
+	}
+	if err := u.waitHumanTakeover(ctx, false); err != nil {
+		return nil, err
 	}
 	if u.pauseGate != nil {
 		_, resumed, waitErr := u.pauseGate.Wait(ctx)
@@ -2198,6 +2267,12 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		return nil, classifiedUIError{err: err, sentinels: []error{uiruntime.ErrNoAutoContext}}
 	}
 	if err = schedulingError(ctx); err != nil {
+		return nil, err
+	}
+	if err := u.waitHumanTakeover(ctx, call.Namespace == "browser" && (call.Method == "mouse_click_xy" || browserBound)); err != nil {
+		if errors.Is(err, errViewportExpired) {
+			u.receipts[index].Status = "not_dispatched"
+		}
 		return nil, err
 	}
 	if u.pauseGate != nil {

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 )
 
 const (
@@ -213,24 +215,145 @@ func (m *Manager) StopComputerUseApp(bundleID string, pid int) {
 	}
 }
 
+// StopComputerUseForLeases stops active ScreenCaptureKit overlays and cancels
+// ONLY operations whose exact non-reusable human-takeover LeaseToken appears in
+// leases. Unleased operations, label/runRef aliases, and newer generations that
+// reused an OperationID string are NEVER matched or cancelled.
+func (m *Manager) StopComputerUseForLeases(leases []uiruntime.HumanTakeoverLeaseRef) {
+	if m == nil || len(leases) == 0 {
+		return
+	}
+	tokenSet := make(map[uint64]bool, len(leases))
+	for _, l := range leases {
+		if l.LeaseToken != 0 {
+			tokenSet[l.LeaseToken] = true
+		}
+	}
+	if len(tokenSet) == 0 {
+		return
+	}
+	m.stopComputerUseMatching(func(op *operation) bool {
+		if op == nil {
+			return false
+		}
+		tok := op.humanTakeoverLeaseToken()
+		return tok != 0 && tokenSet[tok]
+	})
+}
+
+// StopComputerUseForTarget stops active ScreenCaptureKit overlays and cancels
+// only Computer Use Operations belonging to the specified roomID or
+// operationIDs so unrelated rooms continue unaffected.
+func (m *Manager) StopComputerUseForTarget(roomID string, operationIDs []string) {
+	if m == nil {
+		return
+	}
+	roomID = strings.TrimSpace(roomID)
+	opIDSet := make(map[string]bool, len(operationIDs))
+	for _, id := range operationIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			opIDSet[trimmed] = true
+		}
+	}
+	if roomID == "" && len(opIDSet) == 0 {
+		return
+	}
+	m.stopComputerUseMatching(func(op *operation) bool {
+		if op == nil {
+			return false
+		}
+		// When exact operation IDs were supplied, match ONLY leased operations
+		// whose assigned humanTakeoverOpID is in that set (never aliases or
+		// roomID OR-matching).
+		if len(opIDSet) > 0 {
+			return op.humanTakeoverLeaseToken() != 0 && opIDSet[op.humanTakeoverOpID()]
+		}
+		return roomID != "" && strings.TrimSpace(op.spec.ScopeID) == roomID
+	})
+}
+
+func (m *Manager) stopComputerUseMatching(matchesOp func(*operation) bool) {
+	matchedSet := map[*operation]bool{}
+	m.mu.Lock()
+	for op := range m.operations {
+		if matchesOp(op) {
+			matchedSet[op] = true
+		}
+	}
+	m.mu.Unlock()
+
+	m.computerUseMu.Lock()
+	for op := range m.computerUseWindows {
+		if !matchedSet[op] && !matchesOp(op) {
+			continue
+		}
+		matchedSet[op] = true
+		delete(m.computerUseWindows, op)
+	}
+	m.computerUseMu.Unlock()
+
+	if shared := m.sharedWindowShareIfStarted(); shared != nil {
+		// Stop ONLY the matched operations' exact task IDs on the shared
+		// windowShareWatcher (never stopApp by PID/bundle) so another running
+		// operation controlling a different or shared window of the same app
+		// retains its ScreenCaptureKit indicator and user stop control.
+		stoppedTasks := map[string]bool{}
+		for op := range matchedSet {
+			taskID := strings.TrimSpace(op.label)
+			if taskID == "" || stoppedTasks[taskID] {
+				continue
+			}
+			stoppedTasks[taskID] = true
+			shared.stopTask(taskID)
+		}
+	}
+	for op := range matchedSet {
+		var watcher *windowShareWatcher
+		var isShared bool
+		op.cuaMu.Lock()
+		if op.cua != nil {
+			watcher, isShared = op.cua.windowShare, op.cua.windowShareShared
+		}
+		op.cuaMu.Unlock()
+		if watcher != nil && !isShared {
+			watcher.stopAll()
+		}
+		if op.cancel != nil {
+			op.cancel()
+		}
+	}
+}
+
 // StopAllComputerUse stops all active ScreenCaptureKit overlays and cancels all
-// active Computer Use Operations.
+// active Computer Use Operations, including active operations that have not yet
+// registered a desktop window.
 func (m *Manager) StopAllComputerUse() {
 	if m == nil {
 		return
 	}
 	m.takeover.revoke()
+	matchedSet := map[*operation]bool{}
+	m.mu.Lock()
+	for op := range m.operations {
+		if op != nil {
+			matchedSet[op] = true
+		}
+	}
+	m.mu.Unlock()
+
 	m.computerUseMu.Lock()
-	matchedOps := make([]*operation, 0, len(m.computerUseWindows))
 	for op := range m.computerUseWindows {
-		matchedOps = append(matchedOps, op)
+		if op != nil {
+			matchedSet[op] = true
+		}
 	}
 	clear(m.computerUseWindows)
 	m.computerUseMu.Unlock()
+
 	if shared := m.sharedWindowShareIfStarted(); shared != nil {
 		shared.stopAll()
 	}
-	for _, op := range matchedOps {
+	for op := range matchedSet {
 		var watcher *windowShareWatcher
 		var isShared bool
 		op.cuaMu.Lock()

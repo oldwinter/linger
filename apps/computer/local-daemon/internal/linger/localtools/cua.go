@@ -96,9 +96,12 @@ type cuaSession struct {
 	// and cancels the Operation immediately if the user clicks "Stop Sharing".
 	// windowShareShared is true when windowShare is the Manager-level singleton
 	// shared across concurrent CUA tasks (released via stopTask instead of close).
-	windowShare       *windowShareWatcher
-	windowShareShared bool
-	lastPauseRev      atomic.Uint64
+	windowShare          *windowShareWatcher
+	windowShareShared    bool
+	lastPauseRev         atomic.Uint64
+	lastHumanTakeoverRev atomic.Uint64
+	registeredSelfPID    int
+	releaseSelfPID       func()
 	// offscreen tracks window_ids last reported as hidden or minimized on macOS
 	// (excluding live open windows on another Space) so get_window_state can
 	// warn when reading a hidden ghost window.
@@ -341,6 +344,27 @@ func (m *Manager) openCuaWithCatalog(ctx context.Context, op *operation, needCat
 			sharedWatcher = watcher != nil
 		}
 		session = &cuaSession{op: op, client: client, label: "linger-" + rand.Text(), servicePID: servicePID, permitted: permitted, permittedAt: permittedAt, snapshots: newSnapshotRows(&m.cuaInputGeneration), windowShare: watcher, windowShareShared: sharedWatcher}
+		if m.humanTakeover != nil {
+			var leaseToken uint64
+			var opID string
+			if op != nil {
+				leaseToken = op.humanTakeoverLeaseToken()
+				opID = op.humanTakeoverOpID()
+			}
+			session.lastHumanTakeoverRev.Store(m.humanTakeover.LeaseRevision(leaseToken, opID))
+			if servicePID > 0 {
+				m.humanTakeover.RegisterSelfPID(servicePID)
+				session.registeredSelfPID = servicePID
+				ht := m.humanTakeover
+				pid := servicePID
+				var once sync.Once
+				session.releaseSelfPID = func() {
+					once.Do(func() {
+						ht.UnregisterSelfPID(pid)
+					})
+				}
+			}
+		}
 		client.setObserve(session.snapshots.observe)
 	}
 	if err != nil {
@@ -555,7 +579,11 @@ const macInputResult = " With pid and window_id, the result includes the changed
 
 // cuaQuietEnvironment keeps the pinned driver offline: no telemetry and no
 // update check. Computer upgrades replace it with a reviewed release.
-var cuaQuietEnvironment = []string{"CUA_TELEMETRY_ENABLED=false", "CUA_DRIVER_RS_UPDATE_CHECK=0"}
+var cuaQuietEnvironment = []string{
+	"CUA_TELEMETRY_ENABLED=false",
+	"CUA_DRIVER_RS_UPDATE_CHECK=0",
+	"CUA_DRIVER_EVENT_SOURCE_USER_DATA=" + strconv.FormatInt(uiruntime.SelfInjectMagic, 10),
+}
 
 // cuaServiceEnvironment also stops the macOS service from waiting up to a
 // second after each action for a window to change. As in Codex, the Agent
@@ -638,7 +666,163 @@ func (c *cuaSession) permissions(ctx context.Context) (json.RawMessage, error) {
 	return c.client.request(ctx, "tools/call", map[string]any{"name": checkPermissionsTool, "arguments": arguments})
 }
 
+func (c *cuaSession) humanTakeover() *uiruntime.HumanTakeoverController {
+	if c == nil || c.op == nil || c.op.manager == nil {
+		return nil
+	}
+	return c.op.manager.humanTakeover
+}
+
+func (c *cuaSession) unregisterSelfPID() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	rel := c.releaseSelfPID
+	c.releaseSelfPID = nil
+	pid := c.registeredSelfPID
+	c.registeredSelfPID = 0
+	c.mu.Unlock()
+	if rel != nil {
+		rel()
+		return
+	}
+	if pid > 0 {
+		if ht := c.humanTakeover(); ht != nil {
+			ht.UnregisterSelfPID(pid)
+		}
+	}
+}
+
+func isCuaMutatingTool(name string) bool {
+	return !cuaReadTools[name] && name != "clipboard_read"
+}
+
+func isCuaFreshObservationTool(name string) bool {
+	return name == "get_window_state" || name == "get_desktop_state"
+}
+
+func cuaActionTargetKeys(name string, args json.RawMessage) []string {
+	return uiruntime.ResolveDesktopActionTargetKeys(name, args)
+}
+
+type cuaHumanTakeoverLeafCheckKey struct{}
+
+func withCuaHumanTakeoverLeafCheck(ctx context.Context, fn func() error) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, cuaHumanTakeoverLeafCheckKey{}, fn)
+}
+
+func (c *cuaSession) checkHumanTakeoverLeaf(ctx context.Context) error {
+	if ctx != nil {
+		if fn, ok := ctx.Value(cuaHumanTakeoverLeafCheckKey{}).(func() error); ok && fn != nil {
+			return fn()
+		}
+	}
+	ht := c.humanTakeover()
+	if ht == nil {
+		return nil
+	}
+	var htOpID string
+	var htLeaseToken uint64
+	if c.op != nil {
+		htOpID = c.op.humanTakeoverOpID()
+		htLeaseToken = c.op.humanTakeoverLeaseToken()
+	}
+	if ht.IsStoppedForLease(htLeaseToken, htOpID) {
+		return fmt.Errorf("%w: %w", uiruntime.ErrHumanKeptControl, errNotSent)
+	}
+	if ht.IsMonitorPendingStart() || ht.IsPausedForLease(htLeaseToken, htOpID) {
+		c.invalidateSnapshotsAfterPause()
+		return codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input before dispatch; capture a fresh window observation before acting: %w", errNotSent)
+	}
+	return nil
+}
+
+func (c *cuaSession) checkHumanTakeoverBeforeWrite(
+	ht *uiruntime.HumanTakeoverController,
+	htLeaseToken uint64,
+	htOpID string,
+	preCallHTRev uint64,
+	targetKeys []string,
+	requireFresh bool,
+) error {
+	if ht == nil {
+		return nil
+	}
+	if ht.IsStoppedForLease(htLeaseToken, htOpID) {
+		return fmt.Errorf("%w: %w", uiruntime.ErrHumanKeptControl, errNotSent)
+	}
+	if ht.IsMonitorPendingStart() {
+		c.invalidateSnapshotsAfterPause()
+		return codedErrorf("COMPUTER_STALE_SNAPSHOT", "input monitor is still starting; retry once monitor is ready: %w", errNotSent)
+	}
+	if ht.IsPausedForLease(htLeaseToken, htOpID) || ht.LeaseRevision(htLeaseToken, htOpID) != preCallHTRev {
+		c.invalidateSnapshotsAfterPause()
+		return codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input before dispatch; capture a fresh window observation before acting: %w", errNotSent)
+	}
+	if requireFresh {
+		for _, targetKey := range targetKeys {
+			if needsFresh, _ := ht.RequiresFreshObservationForLease(htLeaseToken, htOpID, targetKey); needsFresh {
+				c.invalidateSnapshotsAfterPause()
+				return codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh window observation before acting: %w", errNotSent)
+			}
+		}
+	}
+	return nil
+}
+
 func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage) (output json.RawMessage, callErr error) {
+	ht := c.humanTakeover()
+	var htOpID string
+	var htLeaseToken uint64
+	var preCallHTRev uint64
+	mutating := isCuaMutatingTool(name)
+	targetKeys := cuaActionTargetKeys(name, args)
+	if ht != nil {
+		if c.op != nil {
+			htOpID = c.op.ensureHumanTakeoverActive()
+			htLeaseToken = c.op.humanTakeoverLeaseToken()
+		}
+		if ctx.Value(cuaInternalInput{}) != nil {
+			if ht.IsStoppedForLease(htLeaseToken, htOpID) {
+				return nil, fmt.Errorf("%w: %w", uiruntime.ErrHumanKeptControl, errNotSent)
+			}
+			if ht.IsMonitorPendingStart() || ht.IsPausedForLease(htLeaseToken, htOpID) || ht.LeaseRevision(htLeaseToken, htOpID) != c.lastHumanTakeoverRev.Load() {
+				c.invalidateSnapshotsAfterPause()
+				return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input during batch; observe again: %w", errNotSent)
+			}
+			if mutating {
+				for _, targetKey := range targetKeys {
+					if needsFresh, _ := ht.RequiresFreshObservationForLease(htLeaseToken, htOpID, targetKey); needsFresh {
+						c.invalidateSnapshotsAfterPause()
+						return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh window observation before acting: %w", errNotSent)
+					}
+				}
+			}
+		} else {
+			resumed, waitErr := ht.WaitIfPausedForLease(ctx, htLeaseToken, htOpID)
+			if waitErr != nil {
+				return nil, waitErr
+			}
+			rev := ht.LeaseRevision(htLeaseToken, htOpID)
+			prevRev := c.lastHumanTakeoverRev.Swap(rev)
+			if resumed || rev != prevRev {
+				c.invalidateSnapshotsAfterPause()
+			}
+			if mutating {
+				for _, targetKey := range targetKeys {
+					if needsFresh, _ := ht.RequiresFreshObservationForLease(htLeaseToken, htOpID, targetKey); needsFresh {
+						c.invalidateSnapshotsAfterPause()
+						return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh window observation before acting: %w", errNotSent)
+					}
+				}
+			}
+		}
+		preCallHTRev = ht.LeaseRevision(htLeaseToken, htOpID)
+	}
 	if c.op != nil && c.op.pauseGate != nil {
 		if ctx.Value(cuaInternalInput{}) != nil {
 			// Inside a run_actions batch already holding desktopLane and
@@ -672,6 +856,29 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 			return nil, err
 		}
 		defer releaseFocus()
+	}
+	// Re-verify human takeover AFTER acquiring desktopLane/focus locks and
+	// before touching journals or dispatching to the driver so human input that
+	// arrived while queued never gets overridden by a stale action.
+	if ht != nil {
+		if ht.IsStoppedForLease(htLeaseToken, htOpID) {
+			return nil, fmt.Errorf("%w: %w", uiruntime.ErrHumanKeptControl, errNotSent)
+		}
+		if ht.IsMonitorPendingStart() || ht.IsPausedForLease(htLeaseToken, htOpID) || ht.LeaseRevision(htLeaseToken, htOpID) != preCallHTRev {
+			c.invalidateSnapshotsAfterPause()
+			if mutating || ctx.Value(cuaInternalInput{}) != nil {
+				return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input while queued; capture a fresh window observation before acting: %w", errNotSent)
+			}
+		}
+		if mutating {
+			for _, targetKey := range targetKeys {
+				if needsFresh, _ := ht.RequiresFreshObservationForLease(htLeaseToken, htOpID, targetKey); needsFresh {
+					c.invalidateSnapshotsAfterPause()
+					return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh window observation before acting: %w", errNotSent)
+				}
+			}
+		}
+		preCallHTRev = ht.LeaseRevision(htLeaseToken, htOpID)
 	}
 	c.mu.Lock()
 	pending := c.unknown != nil
@@ -840,6 +1047,11 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 	}
 	// Only a call that passed every refusal above may un-minimize a window.
 	if runtime.GOOS == "windows" {
+		if mutating {
+			if err := c.checkHumanTakeoverBeforeWrite(ht, htLeaseToken, htOpID, preCallHTRev, targetKeys, mutating); err != nil {
+				return nil, err
+			}
+		}
 		pid, window := c.targetWindow(arguments)
 		restoreErr := windowsRestore(name, pid, window, restoreMinimizedWindow)
 		if inputTools[name] && pid > 0 && window > 0 {
@@ -1015,15 +1227,45 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 			c.trackActiveWindow(ctx, arguments)
 		}
 	}
+	finalTargetKeys := targetKeys
+	if mutating && name != "run_actions" {
+		if resolvedKey := uiruntime.ResolveDesktopActionTargetKeyFromMap(name, arguments); resolvedKey != "" && !slices.Contains(finalTargetKeys, resolvedKey) {
+			finalTargetKeys = append(slices.Clone(finalTargetKeys), resolvedKey)
+		}
+	}
+	if ht != nil && mutating {
+		leafCheck := func() error {
+			return c.checkHumanTakeoverBeforeWrite(ht, htLeaseToken, htOpID, preCallHTRev, finalTargetKeys, mutating)
+		}
+		ctx = withCuaHumanTakeoverLeafCheck(ctx, leafCheck)
+		ctx = withMCPPreWriteCheck(ctx, func(method string, params any) error {
+			if method != "tools/call" {
+				return nil
+			}
+			if toolName := mcpToolCallName(params); toolName != "" && !isCuaMutatingTool(toolName) {
+				return nil
+			}
+			return leafCheck()
+		})
+	}
 	if name == "launch_app" && runtime.GOOS == "darwin" {
+		if err := c.checkHumanTakeoverBeforeWrite(ht, htLeaseToken, htOpID, preCallHTRev, finalTargetKeys, mutating); err != nil {
+			return nil, err
+		}
 		if c.snapshots != nil {
 			c.snapshots.sent(name)
 		}
 		result, err := c.launchApp(ctx, arguments)
 		confirmed = !errors.Is(err, errOutcomeUnknown)
+		if err == nil && ht != nil {
+			ht.InvalidateFreshObservationForLease(htLeaseToken, htOpID, "desktop:")
+		}
 		return result, err
 	}
 	if name == "launch_app" && runtime.GOOS == "windows" {
+		if err := c.checkHumanTakeoverBeforeWrite(ht, htLeaseToken, htOpID, preCallHTRev, finalTargetKeys, mutating); err != nil {
+			return nil, err
+		}
 		if own, _ := arguments["agent_browser"].(bool); own {
 			selector, _ := arguments["bundle_id"].(string)
 			if selector == "" {
@@ -1041,6 +1283,9 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 			reopen, _ := arguments["reopen"].(bool)
 			result, err := c.launchWindowsAgentBrowserWithOptions(ctx, selector, addresses, allowDeepLinkArg(arguments), reopen)
 			confirmed = !errors.Is(err, errOutcomeUnknown)
+			if err == nil && ht != nil {
+				ht.InvalidateFreshObservationForLease(htLeaseToken, htOpID, "desktop:")
+			}
 			return result, err
 		}
 		rawURLs, _ := arguments["urls"].([]any)
@@ -1059,7 +1304,17 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 	var extraFocusMs int64
 	bgAXHandled := false
 	if runtime.GOOS == "darwin" && appKeys && name == "type_text" && !agentChrome && !foregroundInput(name, arguments) {
+		if err := c.checkHumanTakeoverBeforeWrite(ht, htLeaseToken, htOpID, preCallHTRev, finalTargetKeys, mutating); err != nil {
+			return nil, err
+		}
+		var endSelfInject func()
+		if ht != nil {
+			endSelfInject = ht.BeginSelfInjection(uiruntime.DefaultSelfInjectTail)
+		}
 		bgResult, handled, bgErr := c.tryMacBackgroundAXType(ctx, arguments)
+		if endSelfInject != nil {
+			endSelfInject()
+		}
 		if bgErr != nil {
 			confirmed = !errors.Is(bgErr, errOutcomeUnknown)
 			return nil, bgErr
@@ -1070,6 +1325,9 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		}
 	}
 	if !bgAXHandled && (appKeys || runtime.GOOS == "darwin" && foregroundInput(name, arguments)) {
+		if err := c.checkHumanTakeoverBeforeWrite(ht, htLeaseToken, htOpID, preCallHTRev, finalTargetKeys, mutating); err != nil {
+			return nil, err
+		}
 		focusStarted := time.Now()
 		targetPanel, err := c.focusAppWithPanel(ctx, name, arguments)
 		focusMs = time.Since(focusStarted).Milliseconds()
@@ -1097,7 +1355,17 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		*batch.dispatched = true
 	}
 	if !bgAXHandled && runtime.GOOS == "darwin" && !appKeys && name == "click" && !agentChrome && !foregroundInput(name, arguments) {
+		if err := c.checkHumanTakeoverBeforeWrite(ht, htLeaseToken, htOpID, preCallHTRev, finalTargetKeys, mutating); err != nil {
+			return nil, err
+		}
+		var endSelfInject func()
+		if ht != nil {
+			endSelfInject = ht.BeginSelfInjection(uiruntime.DefaultSelfInjectTail)
+		}
 		pressRes, pressHandled, pressErr := c.tryMacBackgroundAXPress(ctx, arguments)
+		if endSelfInject != nil {
+			endSelfInject()
+		}
 		if pressErr != nil {
 			confirmed = !errors.Is(pressErr, errOutcomeUnknown)
 			return nil, pressErr
@@ -1108,15 +1376,29 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		}
 	}
 	if !bgAXHandled {
+		if mutating {
+			if err := c.checkHumanTakeoverBeforeWrite(ht, htLeaseToken, htOpID, preCallHTRev, finalTargetKeys, mutating); err != nil {
+				return nil, err
+			}
+		}
+		var endSelfInject func()
+		if ht != nil && mutating {
+			endSelfInject = ht.BeginSelfInjection(uiruntime.DefaultSelfInjectTail)
+		}
 		result, activatedForeground, extraFocusMs, err = c.sendInputDetailed(ctx, name, arguments, appKeys, agentChrome)
+		if endSelfInject != nil {
+			endSelfInject()
+		}
 	}
 	focusMs += extraFocusMs
 	if inBatch && activatedForeground && batch.escalated != nil {
 		*batch.escalated = true
 	}
 	if err == nil && prevFrontPID > 0 && !activatedForeground && !foregroundInput(name, arguments) {
-		if targetPID, ok := asFloat64(arguments["pid"]); ok && targetPID > 0 {
-			c.restoreFocusIfStolen(ctx, prevFrontPID, int(targetPID))
+		if ht == nil || (!ht.IsPausedForLease(htLeaseToken, htOpID) && !ht.IsStoppedForLease(htLeaseToken, htOpID) && !ht.IsMonitorPendingStart() && ht.LeaseRevision(htLeaseToken, htOpID) == preCallHTRev) {
+			if targetPID, ok := asFloat64(arguments["pid"]); ok && targetPID > 0 {
+				c.restoreFocusIfStolenWithLeaseRev(ctx, prevFrontPID, int(targetPID), htLeaseToken, htOpID, preCallHTRev)
+			}
 		}
 	}
 	if err == nil && pagePress && !failed(result) {
@@ -1189,15 +1471,28 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 			err = scriptInputError(result)
 		}
 	}
+	rawObsResult := result
 	finishStarted := time.Now()
 	result, err = c.finishInput(ctx, name, arguments, appKeys, namedWindow, visual, result, err)
 	finishMs = time.Since(finishStarted).Milliseconds()
 	if err == nil && prevFrontPID > 0 && !appKeys && !activatedForeground && !foregroundInput(name, arguments) && !inBatch {
 		// Re-check after finishInput's post-action settle/readback window so
 		// delayed self-activation (e.g. wxWidgets dialogs/dropdowns popping up
-		// 150-300 ms after a background click) is silently pushed back too.
-		if targetPID, ok := asFloat64(arguments["pid"]); ok && targetPID > 0 {
-			c.restoreFocusIfStolen(ctx, prevFrontPID, int(targetPID))
+		// 150-300 ms after a background click) is silently pushed back too,
+		// unless the human paused, stopped, or advanced this lease's revision.
+		if ht == nil || (!ht.IsPausedForLease(htLeaseToken, htOpID) && !ht.IsStoppedForLease(htLeaseToken, htOpID) && !ht.IsMonitorPendingStart() && ht.LeaseRevision(htLeaseToken, htOpID) == preCallHTRev) {
+			if targetPID, ok := asFloat64(arguments["pid"]); ok && targetPID > 0 {
+				c.restoreFocusIfStolenWithLeaseRev(ctx, prevFrontPID, int(targetPID), htLeaseToken, htOpID, preCallHTRev)
+			}
+		}
+	}
+	if err == nil && ht != nil {
+		if isCuaFreshObservationTool(name) && !failed(result) && !failed(rawObsResult) {
+			for _, obsKey := range uiruntime.ResolveDesktopObservedTargetKeys(name, args, rawObsResult) {
+				ht.RecordFreshObservationForLease(htLeaseToken, htOpID, obsKey, preCallHTRev)
+			}
+		} else if name == "launch_app" && !failed(result) {
+			ht.InvalidateFreshObservationForLease(htLeaseToken, htOpID, "desktop:")
 		}
 	}
 	if err != nil {
@@ -3798,6 +4093,16 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 			}
 		}
 	}
+	var batchFocusOpID string
+	var batchFocusLeaseToken uint64
+	var batchFocusPreRev uint64
+	if ht := c.humanTakeover(); ht != nil {
+		if c.op != nil {
+			batchFocusOpID = c.op.humanTakeoverOpID()
+			batchFocusLeaseToken = c.op.humanTakeoverLeaseToken()
+		}
+		batchFocusPreRev = ht.LeaseRevision(batchFocusLeaseToken, batchFocusOpID)
+	}
 	batchPrevFrontPID := 0
 	if allBackground && batchTargetPID > 0 {
 		if front, frontErr := frontmostPID(ctx); frontErr == nil && front > 0 {
@@ -3819,7 +4124,7 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 	if batchFocusManaged {
 		defer func() {
 			if batchDispatched && !batchEscalated {
-				c.restoreFocusIfStolen(ctx, batchPrevFrontPID, batchTargetPID)
+				c.restoreFocusIfStolenWithLeaseRev(ctx, batchPrevFrontPID, batchTargetPID, batchFocusLeaseToken, batchFocusOpID, batchFocusPreRev)
 			}
 		}()
 	}
@@ -3846,6 +4151,21 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 			return errors.Join(mcpproxy.ErrCleanupUnconfirmed, finErr)
 		}
 		return nil
+	}
+	if ht := c.humanTakeover(); ht != nil {
+		var batchOpID string
+		var batchLeaseToken uint64
+		if c.op != nil {
+			batchOpID = c.op.humanTakeoverOpID()
+			batchLeaseToken = c.op.humanTakeoverLeaseToken()
+		}
+		if ht.IsStoppedForLease(batchLeaseToken, batchOpID) {
+			return nil, fmt.Errorf("%w: %w", uiruntime.ErrHumanKeptControl, errNotSent)
+		}
+		if ht.IsMonitorPendingStart() || ht.IsPausedForLease(batchLeaseToken, batchOpID) || ht.LeaseRevision(batchLeaseToken, batchOpID) != c.lastHumanTakeoverRev.Load() {
+			c.invalidateSnapshotsAfterPause()
+			return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input before batch; observe again: %w", errNotSent)
+		}
 	}
 	if c.op != nil && c.op.pauseGate != nil && (c.op.pauseGate.IsPaused() || c.op.pauseGate.Revision() != c.lastPauseRev.Load()) {
 		c.invalidateSnapshotsAfterPause()
@@ -4000,7 +4320,7 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 		return nil, fmt.Errorf("Steps 1-%d completed; journal cleanup failed: %w", total, finErr)
 	}
 	if batchFocusManaged && batchDispatched && !batchEscalated {
-		c.restoreFocusIfStolen(ctx, batchPrevFrontPID, batchTargetPID)
+		c.restoreFocusIfStolenWithLeaseRev(ctx, batchPrevFrontPID, batchTargetPID, batchFocusLeaseToken, batchFocusOpID, batchFocusPreRev)
 	}
 	if runtime.GOOS == "darwin" && params.Read == nil && target != nil {
 		// Every input call ends with a read, as Codex's REPL ends a script
@@ -6227,6 +6547,9 @@ func (c *cuaSession) bringOtherSpaceWindowOnScreen(ctx context.Context, pid int,
 	// Phase 2: if pid was already frontmost (e.g. user swiped Spaces without
 	// clicking another app), activate alone does not switch Spaces; send one
 	// Launch Services reopen event and give it a fresh settle window.
+	if err := c.checkHumanTakeoverLeaf(ctx); err != nil {
+		return err
+	}
 	if reopenMacApp(ctx, pid) {
 		syncLeasedIfFront()
 		reopenDeadline := time.Now().Add(spaceSwitchWait)
@@ -6445,6 +6768,9 @@ func (c *cuaSession) activateWindowlessApp(ctx context.Context, pid int) (bool, 
 	if _, _, alive := pidAppIdentity(ctx, pid); !alive {
 		return false, nil
 	}
+	if err := c.checkHumanTakeoverLeaf(ctx); err != nil {
+		return false, err
+	}
 	activateAppPID(ctx, pid)
 	reopened := false
 	started := time.Now()
@@ -6457,6 +6783,9 @@ func (c *cuaSession) activateWindowlessApp(ctx context.Context, pid int) (bool, 
 			return true, nil
 		}
 		if !reopened && time.Since(started) >= 150*time.Millisecond {
+			if err := c.checkHumanTakeoverLeaf(ctx); err != nil {
+				return false, err
+			}
 			reopened = true
 			reopenMacApp(ctx, pid)
 		}
@@ -7463,6 +7792,7 @@ func (c *cuaSession) close() error {
 	if c.op != nil && c.op.manager != nil {
 		c.op.manager.clearComputerUseOperation(c.op)
 	}
+	c.unregisterSelfPID()
 	c.releaseWindowShare()
 	if c.isPooled() {
 		return nil
@@ -7566,6 +7896,32 @@ func (c *cuaSession) launchApp(ctx context.Context, arguments map[string]any) (j
 			}
 		}
 	}
+	ht := c.humanTakeover()
+	var htOpID string
+	var htLeaseToken uint64
+	var preLaunchRev uint64
+	if ht != nil {
+		if c.op != nil {
+			htOpID = c.op.humanTakeoverOpID()
+			htLeaseToken = c.op.humanTakeoverLeaseToken()
+		}
+		preLaunchRev = ht.LeaseRevision(htLeaseToken, htOpID)
+	}
+	checkBeforeLaunch := func() error {
+		if err := c.checkHumanTakeoverLeaf(ctx); err != nil {
+			return err
+		}
+		if ht != nil {
+			if ht.IsStoppedForLease(htLeaseToken, htOpID) {
+				return fmt.Errorf("%w: %w", uiruntime.ErrHumanKeptControl, errNotSent)
+			}
+			if ht.IsMonitorPendingStart() || ht.IsPausedForLease(htLeaseToken, htOpID) || ht.LeaseRevision(htLeaseToken, htOpID) != preLaunchRev {
+				c.invalidateSnapshotsAfterPause()
+				return codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input before launch_app; capture a fresh observation before acting: %w", errNotSent)
+			}
+		}
+		return nil
+	}
 	prevFrontPID := 0
 	if runtime.GOOS == "darwin" {
 		if front, frontErr := frontmostPID(ctx); frontErr == nil && front > 0 {
@@ -7584,6 +7940,11 @@ func (c *cuaSession) launchApp(ctx context.Context, arguments map[string]any) (j
 			before[item.WindowID] = true
 		}
 	}
+	// Leaf check AFTER frontmostPID / lookupRunningAppPID / appWindows queries
+	// and immediately BEFORE invoking runMacOpen.
+	if err := checkBeforeLaunch(); err != nil {
+		return nil, err
+	}
 	if output, err := runMacOpen(ctx, open...); err != nil {
 		// open -a knows an app by its file name only. A name the bundle
 		// declares, such as "Bambu Studio" for BambuStudio.app, opens by path.
@@ -7593,6 +7954,11 @@ func (c *cuaSession) launchApp(ctx context.Context, arguments map[string]any) (j
 		}
 		if path == "" {
 			return nil, fmt.Errorf("launch_app: %s: %w", strings.TrimSpace(string(output)), err)
+		}
+		// Leaf check AFTER appPathByName lookup and immediately BEFORE the
+		// fallback path-based runMacOpen invocation.
+		if err := checkBeforeLaunch(); err != nil {
+			return nil, err
 		}
 		if output, err := runMacOpen(ctx, append([]string{"-g", "-a", path}, addresses...)...); err != nil {
 			return nil, fmt.Errorf("launch_app: %s: %w", strings.TrimSpace(string(output)), err)
@@ -7629,7 +7995,9 @@ func (c *cuaSession) launchApp(ctx context.Context, arguments map[string]any) (j
 				return nil, fmt.Errorf("launch_app: %s did not start", app)
 			}
 			if runtime.GOOS == "darwin" && prevFrontPID > 0 {
-				c.restoreFocusIfStolen(ctx, prevFrontPID, pid)
+				if ht == nil || (!ht.IsPausedForLease(htLeaseToken, htOpID) && !ht.IsStoppedForLease(htLeaseToken, htOpID) && !ht.IsMonitorPendingStart() && ht.LeaseRevision(htLeaseToken, htOpID) == preLaunchRev) {
+					c.restoreFocusIfStolenWithLeaseRev(ctx, prevFrontPID, pid, htLeaseToken, htOpID, preLaunchRev)
+				}
 			}
 			displayWindows := windows
 			if hasVisible {
@@ -7685,7 +8053,9 @@ func (c *cuaSession) launchApp(ctx context.Context, arguments map[string]any) (j
 			return json.Marshal(map[string]any{"content": []any{map[string]string{"type": "text", "text": text}}, "structuredContent": map[string]any{"pid": pid, "windows": listed, "note": note}})
 		}
 		if runtime.GOOS == "darwin" && pidErr == nil && prevFrontPID > 0 {
-			c.restoreFocusIfStolen(ctx, prevFrontPID, pid)
+			if ht == nil || (!ht.IsPausedForLease(htLeaseToken, htOpID) && !ht.IsStoppedForLease(htLeaseToken, htOpID) && !ht.IsMonitorPendingStart() && ht.LeaseRevision(htLeaseToken, htOpID) == preLaunchRev) {
+				c.restoreFocusIfStolenWithLeaseRev(ctx, prevFrontPID, pid, htLeaseToken, htOpID, preLaunchRev)
+			}
 		}
 		if err := sleepContext(ctx, 150*time.Millisecond); err != nil {
 			return nil, err
@@ -7963,13 +8333,37 @@ func (c *cuaSession) scalePointerArgs(name string, arguments map[string]any) {
 	scalePair("end_x", "end_y")
 }
 
-func (c *cuaSession) restoreFocusIfStolen(ctx context.Context, prevFrontPID, targetPID int) {
-	c.restoreFocusIfStolenForOS(ctx, runtime.GOOS, prevFrontPID, targetPID)
+func (c *cuaSession) restoreFocusIfStolenWithLeaseRev(ctx context.Context, prevFrontPID, targetPID int, leaseToken uint64, opID string, expectedRev uint64) {
+	c.restoreFocusIfStolenForLeaseOS(ctx, runtime.GOOS, prevFrontPID, targetPID, leaseToken, opID, expectedRev, true)
 }
 
 func (c *cuaSession) restoreFocusIfStolenForOS(ctx context.Context, goos string, prevFrontPID, targetPID int) {
+	var opID string
+	var leaseToken uint64
+	if c.op != nil {
+		opID = c.op.humanTakeoverOpID()
+		leaseToken = c.op.humanTakeoverLeaseToken()
+	}
+	c.restoreFocusIfStolenForLeaseOS(ctx, goos, prevFrontPID, targetPID, leaseToken, opID, 0, false)
+}
+
+func (c *cuaSession) restoreFocusIfStolenForLeaseOS(ctx context.Context, goos string, prevFrontPID, targetPID int, leaseToken uint64, opID string, expectedRev uint64, hasExpectedRev bool) {
 	if goos != "darwin" || prevFrontPID <= 0 || targetPID <= 0 || prevFrontPID == targetPID {
 		return
+	}
+	ht := c.humanTakeover()
+	preRev := expectedRev
+	if ht != nil {
+		if ht.IsPausedForLease(leaseToken, opID) || ht.IsStoppedForLease(leaseToken, opID) || ht.IsMonitorPendingStart() {
+			return
+		}
+		if hasExpectedRev {
+			if ht.LeaseRevision(leaseToken, opID) != expectedRev {
+				return
+			}
+		} else {
+			preRev = ht.LeaseRevision(leaseToken, opID)
+		}
 	}
 	c.mu.Lock()
 	leased := c.leased
@@ -7982,6 +8376,13 @@ func (c *cuaSession) restoreFocusIfStolenForOS(ctx context.Context, goos string,
 	}
 	currentFront, err := frontmostPID(ctx)
 	if err != nil || currentFront != targetPID {
+		return
+	}
+	// Leaf check AFTER frontmostPID query and immediately BEFORE activateAppPID
+	// so human takeover — including a fast KeepControl + ResumeNow cycle after
+	// input dispatch or during the frontmostPID query — never gets overridden
+	// by a stale focus restoration.
+	if ht != nil && (ht.IsPausedForLease(leaseToken, opID) || ht.IsStoppedForLease(leaseToken, opID) || ht.IsMonitorPendingStart() || ht.LeaseRevision(leaseToken, opID) != preRev) {
 		return
 	}
 	activateAppPID(ctx, prevFrontPID)

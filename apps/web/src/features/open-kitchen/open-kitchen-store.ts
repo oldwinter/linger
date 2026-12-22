@@ -28,6 +28,12 @@ let currentState: StoreState = {
 let desktopUnsubscribe: (() => void) | null = null;
 let subscribedBridge: OpenKitchenBridgeApi | null = null;
 let inflightRefresh: Promise<OpenKitchenSnapshot | null> | null = null;
+let bridgeEpoch = 0;
+let connectionEpoch = 0;
+let storeApplySeq = 0;
+let lastDaemonInstanceId: string | undefined;
+let lastStateSeq = 0;
+const retiredDaemonInstanceIds = new Set<string>();
 
 export function getOpenKitchenBridge(): OpenKitchenBridgeApi | undefined {
   if (typeof window === "undefined") return undefined;
@@ -115,8 +121,18 @@ function mergeIncomingSnapshot(
       updatedAt: "",
     };
   }
+  const preservedPrefs =
+    normalizedIncoming.available &&
+    normalizedIncoming.humanTakeoverPrefs === undefined &&
+    prev?.humanTakeoverPrefs !== undefined
+      ? prev.humanTakeoverPrefs
+      : normalizedIncoming.humanTakeoverPrefs;
   const prevSessions = normalizeSessions(prev?.sessions);
-  if (!prev || prevSessions.length === 0) return normalizedIncoming;
+  if (!prev || prevSessions.length === 0) {
+    return preservedPrefs !== undefined
+      ? { ...normalizedIncoming, humanTakeoverPrefs: preservedPrefs }
+      : normalizedIncoming;
+  }
   const prevById = new Map(prevSessions.map((s) => [s.sessionId, s]));
   const mergedSessions = normalizedIncoming.sessions.map((session) => {
     if (session.frameDataUrl || session.state === "stopped") {
@@ -132,7 +148,13 @@ function mergeIncomingSnapshot(
     }
     return session;
   });
-  return { ...normalizedIncoming, sessions: mergedSessions };
+  return {
+    ...normalizedIncoming,
+    ...(preservedPrefs !== undefined
+      ? { humanTakeoverPrefs: preservedPrefs }
+      : {}),
+    sessions: mergedSessions,
+  };
 }
 
 function reconcileDismissedErrors(
@@ -170,7 +192,89 @@ export function dismissOpenKitchenError(
   });
 }
 
-function applySnapshot(snapshot: OpenKitchenSnapshot | null): void {
+interface SnapshotRequestMeta {
+  readonly requestApplySeq: number;
+  readonly requestBridge: OpenKitchenBridgeApi;
+  readonly requestBridgeEpoch: number;
+  readonly requestConnectionEpoch: number;
+  readonly source: "get" | "mutation";
+}
+
+function shouldAcceptIncomingSnapshot(
+  prev: OpenKitchenSnapshot | null,
+  incoming: OpenKitchenSnapshot,
+  requestMeta?: SnapshotRequestMeta,
+): boolean {
+  if (requestMeta) {
+    if (
+      getOpenKitchenBridge() !== requestMeta.requestBridge ||
+      requestMeta.requestBridgeEpoch !== bridgeEpoch ||
+      requestMeta.requestConnectionEpoch !== connectionEpoch
+    ) {
+      return false;
+    }
+    // An in-flight GET that finishes AFTER any newer SSE, disconnect, restart,
+    // or mutation snapshot must NEVER overwrite newer state, even if it carries
+    // an older daemonInstanceId/stateSeq pair.
+    if (
+      requestMeta.source === "get" &&
+      storeApplySeq > requestMeta.requestApplySeq
+    ) {
+      return false;
+    }
+  }
+  if (!incoming.available) {
+    return true;
+  }
+  if (
+    typeof incoming.daemonInstanceId === "string" &&
+    incoming.daemonInstanceId.length > 0 &&
+    typeof incoming.stateSeq === "number"
+  ) {
+    if (retiredDaemonInstanceIds.has(incoming.daemonInstanceId)) {
+      return false;
+    }
+    if (lastDaemonInstanceId === incoming.daemonInstanceId) {
+      // Strictly require stateSeq > lastStateSeq for the same daemon instance
+      // even after a disconnect so replaying the last pre-disconnect snapshot
+      // can NEVER resurrect a dismissed banner or re-enable stale controls.
+      if (incoming.stateSeq <= lastStateSeq) {
+        return false;
+      }
+      return true;
+    }
+    if (
+      lastDaemonInstanceId &&
+      requestMeta &&
+      storeApplySeq > requestMeta.requestApplySeq
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  // Fallback ordering guard for snapshots without explicit daemon sequence
+  // numbers.
+  if (requestMeta && storeApplySeq > requestMeta.requestApplySeq) {
+    return false;
+  }
+  if (
+    prev &&
+    incoming.available &&
+    prev.available &&
+    prev.updatedAt &&
+    incoming.updatedAt &&
+    incoming.updatedAt < prev.updatedAt
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function applySnapshot(
+  snapshot: OpenKitchenSnapshot | null,
+  requestMeta?: SnapshotRequestMeta,
+): void {
   const bridge = getOpenKitchenBridge();
   if (!snapshot) {
     emitState({
@@ -180,7 +284,43 @@ function applySnapshot(snapshot: OpenKitchenSnapshot | null): void {
     });
     return;
   }
-  const merged = mergeIncomingSnapshot(currentState.snapshot, snapshot);
+  if (
+    !shouldAcceptIncomingSnapshot(currentState.snapshot, snapshot, requestMeta)
+  ) {
+    return;
+  }
+  let merged = mergeIncomingSnapshot(currentState.snapshot, snapshot);
+  // If daemon disconnected or became unavailable, increment connectionEpoch to
+  // invalidate all pre-disconnect in-flight GETs/mutations and clear paused controls.
+  if (!merged.available) {
+    connectionEpoch += 1;
+    if (merged.humanTakeover?.paused) {
+      merged = {
+        ...merged,
+        humanTakeover: {
+          ...merged.humanTakeover,
+          status: "idle",
+          paused: false,
+          manualHold: false,
+          remainingMs: 0,
+        },
+      };
+    }
+  } else if (
+    typeof merged.daemonInstanceId === "string" &&
+    merged.daemonInstanceId.length > 0 &&
+    typeof merged.stateSeq === "number"
+  ) {
+    if (
+      lastDaemonInstanceId &&
+      lastDaemonInstanceId !== merged.daemonInstanceId
+    ) {
+      retiredDaemonInstanceIds.add(lastDaemonInstanceId);
+    }
+    lastDaemonInstanceId = merged.daemonInstanceId;
+    lastStateSeq = merged.stateSeq;
+  }
+  storeApplySeq += 1;
   reconcileDismissedErrors(merged.sessions);
   emitState({
     ...currentState,
@@ -193,6 +333,12 @@ function ensureDesktopSubscription(): void {
   const bridge = getOpenKitchenBridge();
   if (!bridge) {
     if (currentState.supported || currentState.snapshot !== null) {
+      bridgeEpoch += 1;
+      connectionEpoch += 1;
+      inflightRefresh = null;
+      lastDaemonInstanceId = undefined;
+      lastStateSeq = 0;
+      retiredDaemonInstanceIds.clear();
       emitState({
         ...currentState,
         supported: false,
@@ -206,14 +352,26 @@ function ensureDesktopSubscription(): void {
   }
   desktopUnsubscribe?.();
   subscribedBridge = bridge;
-  if (!currentState.supported) {
-    emitState({
-      ...currentState,
-      supported: true,
-      snapshot: currentState.snapshot,
-    });
-  }
+  bridgeEpoch += 1;
+  connectionEpoch += 1;
+  inflightRefresh = null;
+  lastDaemonInstanceId = undefined;
+  lastStateSeq = 0;
+  retiredDaemonInstanceIds.clear();
+  emitState({
+    ...currentState,
+    supported: true,
+    snapshot: null,
+  });
+  const activeEpoch = bridgeEpoch;
+  const activeBridgeRef = bridge;
   desktopUnsubscribe = bridge.subscribe((snapshot) => {
+    if (
+      activeEpoch !== bridgeEpoch ||
+      getOpenKitchenBridge() !== activeBridgeRef
+    ) {
+      return;
+    }
     applySnapshot(snapshot);
   });
   void refreshOpenKitchenSnapshot();
@@ -224,6 +382,9 @@ function teardownDesktopSubscriptionIfIdle(): void {
   desktopUnsubscribe?.();
   desktopUnsubscribe = null;
   subscribedBridge = null;
+  bridgeEpoch += 1;
+  connectionEpoch += 1;
+  inflightRefresh = null;
 }
 
 function subscribe(listener: () => void): () => void {
@@ -251,17 +412,36 @@ export async function refreshOpenKitchenSnapshot(): Promise<OpenKitchenSnapshot 
   const bridge = getOpenKitchenBridge();
   if (!bridge) return null;
   if (inflightRefresh) return inflightRefresh;
-  inflightRefresh = bridge
+  const requestApplySeq = storeApplySeq;
+  const requestBridge = bridge;
+  const requestBridgeEpoch = bridgeEpoch;
+  const requestConnectionEpoch = connectionEpoch;
+  const pending = bridge
     .getState({ includeFrame: true })
     .then((snap) => {
-      if (snap) applySnapshot(snap);
+      if (getOpenKitchenBridge() !== requestBridge) {
+        ensureDesktopSubscription();
+        return null;
+      }
+      if (snap) {
+        applySnapshot(snap, {
+          requestApplySeq,
+          requestBridge,
+          requestBridgeEpoch,
+          requestConnectionEpoch,
+          source: "get",
+        });
+      }
       return snap;
     })
     .catch(() => null)
     .finally(() => {
-      inflightRefresh = null;
+      if (inflightRefresh === pending) {
+        inflightRefresh = null;
+      }
     });
-  return inflightRefresh;
+  inflightRefresh = pending;
+  return pending;
 }
 
 export function useOpenKitchenSnapshot(): {
@@ -274,9 +454,10 @@ export function useOpenKitchenSnapshot(): {
     getSnapshotState,
     getSnapshotState,
   );
+  const activeBridge = getOpenKitchenBridge();
   useEffect(() => {
     ensureDesktopSubscription();
-  }, []);
+  }, [activeBridge]);
   return {
     supported: state.supported,
     snapshot: state.snapshot,
@@ -356,10 +537,28 @@ async function runSessionMutation(
       error: "Desktop bridge unavailable",
     };
   }
+  const requestApplySeq = storeApplySeq;
+  const requestBridge = bridge;
+  const requestBridgeEpoch = bridgeEpoch;
+  const requestConnectionEpoch = connectionEpoch;
   try {
     const result = await fn(bridge);
+    if (getOpenKitchenBridge() !== requestBridge) {
+      ensureDesktopSubscription();
+      return {
+        ok: false,
+        code: "BRIDGE_REPLACED",
+        error: "Desktop bridge changed while request was in flight",
+      };
+    }
     if (result.snapshot) {
-      applySnapshot(result.snapshot);
+      applySnapshot(result.snapshot, {
+        requestApplySeq,
+        requestBridge,
+        requestBridgeEpoch,
+        requestConnectionEpoch,
+        source: "mutation",
+      });
     }
     return result;
   } catch (cause) {
@@ -445,6 +644,12 @@ export function resetOpenKitchenStoreForTests(): void {
   desktopUnsubscribe = null;
   subscribedBridge = null;
   inflightRefresh = null;
+  bridgeEpoch += 1;
+  connectionEpoch += 1;
+  storeApplySeq = 0;
+  lastDaemonInstanceId = undefined;
+  lastStateSeq = 0;
+  retiredDaemonInstanceIds.clear();
   dismissedErrorSessions.clear();
   listeners.clear();
   currentState = { dismissedVersion: 0, supported: false, snapshot: null };

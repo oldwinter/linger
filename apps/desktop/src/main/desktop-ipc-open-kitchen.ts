@@ -26,28 +26,171 @@ const watchSchema = z
   })
   .strict();
 
+const browserTakeoverInputFields = {
+  x: z.number().finite().min(0).max(4096).optional(),
+  y: z.number().finite().min(0).max(4096).optional(),
+  deltaX: z.number().finite().min(-4000).max(4000).optional(),
+  deltaY: z.number().finite().min(-4000).max(4000).optional(),
+  button: z.enum(["left", "right", "middle"]).optional(),
+  text: z.string().min(1).max(512).optional(),
+  key: z.string().trim().min(1).max(32).optional(),
+};
+
+const humanTakeoverDelaySchema = z.union([
+  z.literal(0),
+  z.literal(2),
+  z.literal(3),
+  z.literal(5),
+  z.literal(10),
+]);
+
 const takeoverInputSchema = z
   .object({
     sessionId: sessionIdSchema,
-    input: z
-      .object({
-        type: z.enum([
-          "click",
-          "double_click",
-          "move",
-          "scroll",
-          "type",
-          "key",
-        ]),
-        x: z.number().finite().min(0).max(4096).optional(),
-        y: z.number().finite().min(0).max(4096).optional(),
-        deltaX: z.number().finite().min(-4000).max(4000).optional(),
-        deltaY: z.number().finite().min(-4000).max(4000).optional(),
-        button: z.enum(["left", "right", "middle"]).optional(),
-        text: z.string().min(1).max(512).optional(),
-        key: z.string().trim().min(1).max(32).optional(),
-      })
-      .strict(),
+    input: z.discriminatedUnion("type", [
+      z
+        .object({
+          type: z.literal("click"),
+          ...browserTakeoverInputFields,
+        })
+        .strict(),
+      z
+        .object({
+          type: z.literal("double_click"),
+          ...browserTakeoverInputFields,
+        })
+        .strict(),
+      z
+        .object({
+          type: z.literal("move"),
+          ...browserTakeoverInputFields,
+        })
+        .strict(),
+      z
+        .object({
+          type: z.literal("scroll"),
+          ...browserTakeoverInputFields,
+        })
+        .strict(),
+      z
+        .object({
+          type: z.literal("type"),
+          ...browserTakeoverInputFields,
+        })
+        .strict(),
+      z
+        .object({
+          type: z.literal("key"),
+          ...browserTakeoverInputFields,
+        })
+        .strict(),
+      z
+        .object({
+          type: z.literal("human_takeover_prefs"),
+          enabled: z.boolean().optional(),
+          resumeDelaySeconds: humanTakeoverDelaySchema.optional(),
+        })
+        .strict()
+        .refine(
+          (v) => v.enabled !== undefined || v.resumeDelaySeconds !== undefined,
+          "At least one preference field is required",
+        ),
+      z
+        .object({
+          type: z.literal("human_takeover_control"),
+          action: z.enum(["resume_now", "keep_control", "stop_control"]),
+          pauseId: z.string().trim().min(1).max(160).optional(),
+          roomId: z.string().trim().min(1).max(160).optional(),
+          scope: z.enum(["room", "device"]),
+          reason: z.literal("listener_unavailable").optional(),
+          faultStopToken: z.string().trim().min(1).max(160).optional(),
+          monitorGeneration: z
+            .number()
+            .int()
+            .min(0)
+            .max(Number.MAX_SAFE_INTEGER)
+            .optional(),
+        })
+        .strict()
+        .superRefine((v, ctx) => {
+          if (v.scope === "room") {
+            if (!v.roomId) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: "roomId is required when scope is 'room'",
+                path: ["roomId"],
+              });
+            }
+          } else if (v.roomId !== undefined) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: "roomId must not be set when scope is 'device'",
+              path: ["roomId"],
+            });
+          }
+
+          const isFaultStop =
+            v.action === "stop_control" && v.reason === "listener_unavailable";
+          if (v.action !== "stop_control") {
+            if (v.reason !== undefined) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: "reason is only supported for stop_control",
+                path: ["reason"],
+              });
+            }
+            if (v.faultStopToken !== undefined) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: "faultStopToken is only supported for stop_control",
+                path: ["faultStopToken"],
+              });
+            }
+            if (v.monitorGeneration !== undefined) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: "monitorGeneration is only supported for stop_control",
+                path: ["monitorGeneration"],
+              });
+            }
+          }
+          if (isFaultStop) {
+            if (v.pauseId !== undefined) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message:
+                  "pauseId must not be combined with reason='listener_unavailable'",
+                path: ["pauseId"],
+              });
+            }
+            if (!v.faultStopToken) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message:
+                  "faultStopToken is required when reason='listener_unavailable'",
+                path: ["faultStopToken"],
+              });
+            }
+          } else {
+            if (v.faultStopToken !== undefined) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message:
+                  "faultStopToken requires action='stop_control' and reason='listener_unavailable'",
+                path: ["faultStopToken"],
+              });
+            }
+            if (!v.pauseId) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message:
+                  "pauseId is required unless stopping an unpaused listener_unavailable fault",
+                path: ["pauseId"],
+              });
+            }
+          }
+        }),
+    ]),
   })
   .strict();
 
