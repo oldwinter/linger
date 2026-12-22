@@ -774,18 +774,9 @@ func (h *openKitchenHub) broadcastLocked(snap OpenKitchenSnapshot) {
 	}
 }
 
-func (h *openKitchenHub) RecordStepStart(op *operation, toolName string, args json.RawMessage) openKitchenStepHandle {
-	if h == nil || op == nil {
-		return openKitchenStepHandle{}
-	}
-	h.mu.Lock()
-	if h.closed {
-		h.mu.Unlock()
-		return openKitchenStepHandle{}
-	}
+func (h *openKitchenHub) recordStepStartLocked(op *operation, toolName string, args json.RawMessage) openKitchenStepHandle {
 	rec := h.ensureSessionLocked(op)
 	if rec == nil {
-		h.mu.Unlock()
 		return openKitchenStepHandle{}
 	}
 	h.cursorSeq++
@@ -796,7 +787,11 @@ func (h *openKitchenHub) RecordStepStart(op *operation, toolName string, args js
 			rec.domain = domain
 		}
 	}
-	if rec.state != OpenKitchenStateNeedsTakeover && rec.state != OpenKitchenStateUserTakingOver && !rec.stoppedByUser {
+	gatePaused := op.openKitchenGate != nil && op.openKitchenGate.IsPaused()
+	if rec.state != OpenKitchenStateNeedsTakeover &&
+		rec.state != OpenKitchenStateUserTakingOver &&
+		!(rec.state == OpenKitchenStateResuming && gatePaused) &&
+		!rec.stoppedByUser {
 		rec.state = OpenKitchenStateBrowsing
 	}
 	rec.stepKind = stepKind
@@ -822,8 +817,45 @@ func (h *openKitchenHub) RecordStepStart(op *operation, toolName string, args js
 	}
 	snap := h.snapshotLocked(true, 0)
 	h.broadcastLocked(snap)
+	return handle
+}
+
+func (h *openKitchenHub) RecordStepStart(op *operation, toolName string, args json.RawMessage) openKitchenStepHandle {
+	if h == nil || op == nil {
+		return openKitchenStepHandle{}
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return openKitchenStepHandle{}
+	}
+	handle := h.recordStepStartLocked(op, toolName, args)
 	h.mu.Unlock()
 	return handle
+}
+
+// TryRecordStepStart atomically verifies under h.mu that op's Open Kitchen
+// pause gate is not paused (and the operation is not mid-handback with a
+// paused gate) before registering a new browser step. If a takeover or
+// in-flight handback currently holds the gate paused, it returns mustWait=true
+// without mutating state or incrementing stepSeq so the caller waits at the
+// gate and retries once handback completes.
+func (h *openKitchenHub) TryRecordStepStart(op *operation, toolName string, args json.RawMessage) (handle openKitchenStepHandle, mustWait bool) {
+	if h == nil || op == nil {
+		return openKitchenStepHandle{}, false
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return openKitchenStepHandle{}, false
+	}
+	if op.openKitchenGate != nil && op.openKitchenGate.IsPaused() {
+		h.mu.Unlock()
+		return openKitchenStepHandle{}, true
+	}
+	handle = h.recordStepStartLocked(op, toolName, args)
+	h.mu.Unlock()
+	return handle, false
 }
 
 func (h *openKitchenHub) RecordAirgapBlocked(op *operation, rawURL string) {
@@ -939,11 +971,13 @@ func (h *openKitchenHub) RecordStepResult(ctx context.Context, op *operation, to
 	}
 	displayURL, domain := SanitizeOpenKitchenDisplayURL(rawURL)
 	var (
-		endpoint       string
-		shouldCapture  bool
-		origRec        *openKitchenSessionRecord
-		origLeaseToken uint64
-		sessionID      = sessionIDForOp(op)
+		endpoint        string
+		shouldCapture   bool
+		origRec         *openKitchenSessionRecord
+		origLeaseToken  uint64
+		origStepSeq     uint64
+		origTakeoverSeq uint64
+		sessionID       = sessionIDForOp(op)
 	)
 	h.mu.Lock()
 	if h.closed {
@@ -956,14 +990,19 @@ func (h *openKitchenHub) RecordStepResult(ctx context.Context, op *operation, to
 		return
 	}
 	origRec = rec
+	origStepSeq = rec.stepSeq
+	origTakeoverSeq = rec.takeoverSeq
 	endpoint, shouldCapture, origLeaseToken = h.applyStepResultLocked(rec, op, displayURL, domain, title, forceFrame)
 	h.mu.Unlock()
 
 	if shouldCapture {
 		h.captureAndPublishFrame(ctx, sessionID, endpoint, openKitchenFrameOwner{
-			rec:        origRec,
-			op:         op,
-			leaseToken: origLeaseToken,
+			rec:         origRec,
+			op:          op,
+			leaseToken:  origLeaseToken,
+			checkSeq:    true,
+			stepSeq:     origStepSeq,
+			takeoverSeq: origTakeoverSeq,
 		})
 	}
 }
@@ -977,33 +1016,39 @@ func (h *openKitchenHub) RecordStepResultForHandle(ctx context.Context, handle o
 	}
 	displayURL, domain := SanitizeOpenKitchenDisplayURL(rawURL)
 	var (
-		endpoint       string
-		shouldCapture  bool
-		origLeaseToken uint64
+		endpoint        string
+		shouldCapture   bool
+		origLeaseToken  uint64
+		origTakeoverSeq uint64
 	)
 	h.mu.Lock()
 	if !h.verifyStepHandleLocked(handle) {
 		h.mu.Unlock()
 		return
 	}
+	origTakeoverSeq = handle.rec.takeoverSeq
 	endpoint, shouldCapture, origLeaseToken = h.applyStepResultLocked(handle.rec, handle.op, displayURL, domain, title, forceFrame)
 	h.mu.Unlock()
 
 	if shouldCapture {
 		h.captureAndPublishFrame(ctx, handle.sessionID, endpoint, openKitchenFrameOwner{
-			rec:        handle.rec,
-			op:         handle.op,
-			leaseToken: origLeaseToken,
-			stepSeq:    handle.stepSeq,
+			rec:         handle.rec,
+			op:          handle.op,
+			leaseToken:  origLeaseToken,
+			checkSeq:    true,
+			stepSeq:     handle.stepSeq,
+			takeoverSeq: origTakeoverSeq,
 		})
 	}
 }
 
 type openKitchenFrameOwner struct {
-	rec        *openKitchenSessionRecord
-	op         *operation
-	leaseToken uint64
-	stepSeq    uint64
+	rec         *openKitchenSessionRecord
+	op          *operation
+	leaseToken  uint64
+	checkSeq    bool
+	stepSeq     uint64
+	takeoverSeq uint64
 }
 
 func (h *openKitchenHub) isFrameRecordStillOwnedLocked(sessionID string, owner openKitchenFrameOwner) bool {
@@ -1019,7 +1064,7 @@ func (h *openKitchenHub) isFrameRecordStillOwnedLocked(sessionID string, owner o
 	if owner.rec.op != owner.op || owner.rec.leaseToken != owner.leaseToken {
 		return false
 	}
-	if owner.stepSeq != 0 && owner.rec.stepSeq != owner.stepSeq {
+	if owner.checkSeq && (owner.rec.stepSeq != owner.stepSeq || owner.rec.takeoverSeq != owner.takeoverSeq) {
 		return false
 	}
 	if owner.op != nil {
@@ -1061,9 +1106,12 @@ func (h *openKitchenHub) captureAndPublishFrame(ctx context.Context, sessionID, 
 	}
 	if !hasExpected {
 		expected = openKitchenFrameOwner{
-			rec:        rec,
-			op:         rec.op,
-			leaseToken: rec.leaseToken,
+			rec:         rec,
+			op:          rec.op,
+			leaseToken:  rec.leaseToken,
+			checkSeq:    true,
+			stepSeq:     rec.stepSeq,
+			takeoverSeq: rec.takeoverSeq,
 		}
 	}
 	if !h.isFrameRecordStillOwnedLocked(sessionID, expected) {
@@ -1127,9 +1175,11 @@ func (h *openKitchenHub) EnterNeedsTakeover(ctx context.Context, op *operation, 
 	}
 	sessionID := sessionIDForOp(op)
 	var (
-		endpoint       string
-		origRec        *openKitchenSessionRecord
-		origLeaseToken uint64
+		endpoint        string
+		origRec         *openKitchenSessionRecord
+		origLeaseToken  uint64
+		origStepSeq     uint64
+		origTakeoverSeq uint64
 	)
 	h.mu.Lock()
 	if h.closed || h.hasDistinctLiveOwnerLocked(sessionID, op) {
@@ -1155,15 +1205,20 @@ func (h *openKitchenHub) EnterNeedsTakeover(ctx context.Context, op *operation, 
 	endpoint = rec.browserEndpoint
 	origRec = rec
 	origLeaseToken = rec.leaseToken
+	origStepSeq = rec.stepSeq
+	origTakeoverSeq = rec.takeoverSeq
 	snap := h.snapshotLocked(true, 0)
 	h.broadcastLocked(snap)
 	h.mu.Unlock()
 
 	if endpoint != "" {
 		h.captureAndPublishFrame(ctx, sessionID, endpoint, openKitchenFrameOwner{
-			rec:        origRec,
-			op:         op,
-			leaseToken: origLeaseToken,
+			rec:         origRec,
+			op:          op,
+			leaseToken:  origLeaseToken,
+			checkSeq:    true,
+			stepSeq:     origStepSeq,
+			takeoverSeq: origTakeoverSeq,
 		})
 	}
 }
@@ -1184,7 +1239,10 @@ func (h *openKitchenHub) EnterNeedsTakeoverForHandle(
 	if h == nil || handle.rec == nil || handle.op == nil || blocker == nil {
 		return false, false, 0, 0
 	}
-	var endpoint string
+	var (
+		endpoint        string
+		origTakeoverSeq uint64
+	)
 	h.mu.Lock()
 	if !h.verifyStepHandleLocked(handle) ||
 		handle.rec.takeoverSeq != handle.initialTakeoverSeq ||
@@ -1194,6 +1252,7 @@ func (h *openKitchenHub) EnterNeedsTakeoverForHandle(
 	}
 	rec := handle.rec
 	takeoverCountBefore = rec.takeoverCount
+	origTakeoverSeq = rec.takeoverSeq
 	if autoPause && handle.op.openKitchenGate != nil {
 		gateRevBefore = handle.op.openKitchenGate.Revision()
 		handle.op.openKitchenGate.SetPaused(true)
@@ -1217,10 +1276,12 @@ func (h *openKitchenHub) EnterNeedsTakeoverForHandle(
 
 	if endpoint != "" {
 		h.captureAndPublishFrame(ctx, handle.sessionID, endpoint, openKitchenFrameOwner{
-			rec:        handle.rec,
-			op:         handle.op,
-			leaseToken: handle.leaseToken,
-			stepSeq:    handle.stepSeq,
+			rec:         handle.rec,
+			op:          handle.op,
+			leaseToken:  handle.leaseToken,
+			checkSeq:    true,
+			stepSeq:     handle.stepSeq,
+			takeoverSeq: origTakeoverSeq,
 		})
 	}
 	return true, autoPaused, gateRevBefore, takeoverCountBefore
@@ -1339,9 +1400,12 @@ func (h *openKitchenHub) watchLoop(done chan struct{}) {
 					id:       rec.sessionID,
 					endpoint: rec.browserEndpoint,
 					owner: openKitchenFrameOwner{
-						rec:        rec,
-						op:         rec.op,
-						leaseToken: rec.leaseToken,
+						rec:         rec,
+						op:          rec.op,
+						leaseToken:  rec.leaseToken,
+						checkSeq:    true,
+						stepSeq:     rec.stepSeq,
+						takeoverSeq: rec.takeoverSeq,
 					},
 				})
 			}
@@ -1369,12 +1433,14 @@ func (h *openKitchenHub) StartTakeover(ctx context.Context, sessionID string) (O
 		return OpenKitchenSnapshot{Available: false, Sessions: []OpenKitchenSessionView{}}, errors.New("open kitchen unavailable")
 	}
 	var (
-		op             *operation
-		origRec        *openKitchenSessionRecord
-		origLeaseToken uint64
-		resolvedID     string
-		endpoint       string
-		profileDir     string
+		op              *operation
+		origRec         *openKitchenSessionRecord
+		origLeaseToken  uint64
+		origStepSeq     uint64
+		origTakeoverSeq uint64
+		resolvedID      string
+		endpoint        string
+		profileDir      string
 	)
 	h.mu.Lock()
 	if h.closed {
@@ -1402,6 +1468,8 @@ func (h *openKitchenHub) StartTakeover(ctx context.Context, sessionID string) (O
 	profileDir = rec.browserProfile
 	rec.state = OpenKitchenStateUserTakingOver
 	rec.takeoverSeq++
+	origStepSeq = rec.stepSeq
+	origTakeoverSeq = rec.takeoverSeq
 	rec.stepKind = "takeover"
 	rec.stepSummary = "You are in control — hand back when ready"
 	rec.watching = true
@@ -1424,9 +1492,12 @@ func (h *openKitchenHub) StartTakeover(ctx context.Context, sessionID string) (O
 			slog.Warn("open_kitchen.bring_to_front_failed", "session_id", resolvedID, "error", err)
 		}
 		h.captureAndPublishFrame(ctx, resolvedID, endpoint, openKitchenFrameOwner{
-			rec:        origRec,
-			op:         op,
-			leaseToken: origLeaseToken,
+			rec:         origRec,
+			op:          op,
+			leaseToken:  origLeaseToken,
+			checkSeq:    true,
+			stepSeq:     origStepSeq,
+			takeoverSeq: origTakeoverSeq,
 		})
 	}
 	return h.Snapshot(true, 0), nil
@@ -1442,6 +1513,7 @@ func (h *openKitchenHub) ResumeTakeover(ctx context.Context, sessionID string) (
 		op                *operation
 		origRec           *openKitchenSessionRecord
 		origLeaseToken    uint64
+		origStepSeq       uint64
 		resumeTakeoverSeq uint64
 		endpoint          string
 		resolvedID        string
@@ -1479,6 +1551,7 @@ func (h *openKitchenHub) ResumeTakeover(ctx context.Context, sessionID string) (
 	rec.stepSummary = "Handing back to assistant and checking page state"
 	rec.takeoverCount++
 	rec.takeoverSeq++
+	origStepSeq = rec.stepSeq
 	resumeTakeoverSeq = rec.takeoverSeq
 	rec.updatedAt = h.now()
 	snap := h.snapshotLocked(true, 0)
@@ -1487,9 +1560,12 @@ func (h *openKitchenHub) ResumeTakeover(ctx context.Context, sessionID string) (
 
 	if endpoint != "" {
 		h.captureAndPublishFrame(ctx, resolvedID, endpoint, openKitchenFrameOwner{
-			rec:        origRec,
-			op:         op,
-			leaseToken: origLeaseToken,
+			rec:         origRec,
+			op:          op,
+			leaseToken:  origLeaseToken,
+			checkSeq:    true,
+			stepSeq:     origStepSeq,
+			takeoverSeq: resumeTakeoverSeq,
 		})
 	}
 	if op != nil && op.openKitchenGate != nil {
@@ -1516,11 +1592,13 @@ func (h *openKitchenHub) SendTakeoverInput(ctx context.Context, sessionID string
 		return h.Snapshot(true, 0), err
 	}
 	var (
-		origRec        *openKitchenSessionRecord
-		origOp         *operation
-		origLeaseToken uint64
-		endpoint       string
-		resolvedID     string
+		origRec         *openKitchenSessionRecord
+		origOp          *operation
+		origLeaseToken  uint64
+		origStepSeq     uint64
+		origTakeoverSeq uint64
+		endpoint        string
+		resolvedID      string
 	)
 	h.mu.Lock()
 	if h.closed {
@@ -1544,6 +1622,8 @@ func (h *openKitchenHub) SendTakeoverInput(ctx context.Context, sessionID string
 	origRec = rec
 	origOp = rec.op
 	origLeaseToken = rec.leaseToken
+	origStepSeq = rec.stepSeq
+	origTakeoverSeq = rec.takeoverSeq
 	endpoint = rec.browserEndpoint
 	rec.watchUntil = h.now().Add(openKitchenWatchTTL)
 	if input.Type == "click" || input.Type == "double_click" || input.Type == "move" || input.Type == "scroll" {
@@ -1571,9 +1651,12 @@ func (h *openKitchenHub) SendTakeoverInput(ctx context.Context, sessionID string
 		return h.Snapshot(true, 0), err
 	}
 	h.captureAndPublishFrame(ctx, resolvedID, endpoint, openKitchenFrameOwner{
-		rec:        origRec,
-		op:         origOp,
-		leaseToken: origLeaseToken,
+		rec:         origRec,
+		op:          origOp,
+		leaseToken:  origLeaseToken,
+		checkSeq:    true,
+		stepSeq:     origStepSeq,
+		takeoverSeq: origTakeoverSeq,
 	})
 	return h.Snapshot(true, 0), nil
 }
@@ -2049,23 +2132,44 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 		htOpID = op.ensureHumanTakeoverActive()
 		htLeaseToken = op.humanTakeoverLeaseToken()
 	}
-	// Unified pause loop: re-check BOTH humanTakeover (including pending
-	// monitor startup behind a draining Stop()) and openKitchenGate after
-	// either gate wakes so an Open Kitchen release or monitor transition can
-	// never dispatch an unprotected browser action.
+	hub := (*openKitchenHub)(nil)
+	if op.manager != nil {
+		hub = op.manager.openKitchen
+	}
+	var (
+		stepHandle openKitchenStepHandle
+		targetKey  string
+	)
+	// Unified pause + preflight + atomic step-registration loop: re-check BOTH
+	// humanTakeover (including pending monitor startup behind a draining
+	// Stop()) and openKitchenGate, then atomically register the step under
+	// hub.mu ONLY while the gate remains open so an in-flight call can never
+	// overwrite an in-flight ResumeTakeover's "resuming" state or dispatch
+	// while the gate is paused.
 	for {
-		if op.openKitchenStopped.Load() {
-			return nil, ErrOpenKitchenStopped
-		}
-		if ht != nil {
-			if ht.IsStoppedForLease(htLeaseToken, htOpID) {
-				if op.openKitchenStopped.Load() {
-					return nil, ErrOpenKitchenStopped
-				}
-				return nil, uiruntime.ErrHumanKeptControl
+		for {
+			if op.openKitchenStopped.Load() {
+				return nil, ErrOpenKitchenStopped
 			}
-			if ht.IsPausedForLease(htLeaseToken, htOpID) || ht.IsMonitorPendingStart() {
-				if _, waitErr := ht.WaitIfPausedForLease(ctx, htLeaseToken, htOpID); waitErr != nil {
+			if ht != nil {
+				if ht.IsStoppedForLease(htLeaseToken, htOpID) {
+					if op.openKitchenStopped.Load() {
+						return nil, ErrOpenKitchenStopped
+					}
+					return nil, uiruntime.ErrHumanKeptControl
+				}
+				if ht.IsPausedForLease(htLeaseToken, htOpID) || ht.IsMonitorPendingStart() {
+					if _, waitErr := ht.WaitIfPausedForLease(ctx, htLeaseToken, htOpID); waitErr != nil {
+						if op.openKitchenStopped.Load() {
+							return nil, ErrOpenKitchenStopped
+						}
+						return nil, waitErr
+					}
+					continue
+				}
+			}
+			if op.openKitchenGate != nil && op.openKitchenGate.IsPaused() {
+				if _, _, waitErr := op.openKitchenGate.Wait(ctx); waitErr != nil {
 					if op.openKitchenStopped.Load() {
 						return nil, ErrOpenKitchenStopped
 					}
@@ -2073,51 +2177,41 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 				}
 				continue
 			}
+			break
 		}
-		if op.openKitchenGate != nil && op.openKitchenGate.IsPaused() {
-			if _, _, waitErr := op.openKitchenGate.Wait(ctx); waitErr != nil {
-				if op.openKitchenStopped.Load() {
-					return nil, ErrOpenKitchenStopped
-				}
-				return nil, waitErr
+		targetKey = op.browserObservationTargetKey()
+		if ht != nil {
+			if ht.IsStoppedForLease(htLeaseToken, htOpID) {
+				return nil, uiruntime.ErrHumanKeptControl
 			}
-			continue
+			if !readOnly {
+				if needsFresh, _ := ht.RequiresFreshObservationForLease(htLeaseToken, htOpID, targetKey); needsFresh {
+					return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh page snapshot before acting: %w", errNotSent)
+				}
+			}
+			preCallHTRev = ht.LeaseRevision(htLeaseToken, htOpID)
+			ctx = withBrowserHumanTakeoverRev(ctx, preCallHTRev)
+		}
+		if err := op.checkBrowserAirgap(name, args); err != nil {
+			return nil, err
+		}
+		if name == "browser_take_screenshot" && op.isVaultScreenshotSuppressed() {
+			return nil, ErrVaultScreenshotBlocked
+		}
+		if op.manager != nil && !op.manager.HasManagedBrowserTools() {
+			if hub != nil {
+				hub.RecordPackRequired(op)
+			}
+			return nil, ErrManagedBrowserToolsNotInstalled
+		}
+		if hub != nil {
+			var mustWait bool
+			stepHandle, mustWait = hub.TryRecordStepStart(op, name, args)
+			if mustWait {
+				continue
+			}
 		}
 		break
-	}
-	targetKey := op.browserObservationTargetKey()
-	if ht != nil {
-		if ht.IsStoppedForLease(htLeaseToken, htOpID) {
-			return nil, uiruntime.ErrHumanKeptControl
-		}
-		if !readOnly {
-			if needsFresh, _ := ht.RequiresFreshObservationForLease(htLeaseToken, htOpID, targetKey); needsFresh {
-				return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh page snapshot before acting: %w", errNotSent)
-			}
-		}
-		preCallHTRev = ht.LeaseRevision(htLeaseToken, htOpID)
-		ctx = withBrowserHumanTakeoverRev(ctx, preCallHTRev)
-	}
-	if err := op.checkBrowserAirgap(name, args); err != nil {
-		return nil, err
-	}
-	if name == "browser_take_screenshot" && op.isVaultScreenshotSuppressed() {
-		return nil, ErrVaultScreenshotBlocked
-	}
-	if op.manager != nil && !op.manager.HasManagedBrowserTools() {
-		if op.manager.openKitchen != nil {
-			op.manager.openKitchen.RecordPackRequired(op)
-		}
-		return nil, ErrManagedBrowserToolsNotInstalled
-	}
-
-	hub := (*openKitchenHub)(nil)
-	if op.manager != nil {
-		hub = op.manager.openKitchen
-	}
-	var stepHandle openKitchenStepHandle
-	if hub != nil {
-		stepHandle = hub.RecordStepStart(op, name, args)
 	}
 
 	prevPageURL, _ := op.pages.current()

@@ -3141,3 +3141,282 @@ func TestRoundEightHTTPSameRecordTakeoverSafety(t *testing.T) {
 		})
 	}
 }
+
+type roundNineCtxTag struct{}
+
+func TestRoundNineTakeoverOverlapAndStaleFrameOwnership(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"direct", "rpc"} {
+		for _, mode := range []string{"control", "admittedStep", "newOwner", "newPage"} {
+			t.Run(path+"_"+mode, func(t *testing.T) {
+				fakePW := filepath.Join(t.TempDir(), "cli.js")
+				if writeErr := os.WriteFile(fakePW, []byte("// mock"), 0o600); writeErr != nil {
+					t.Fatal(writeErr)
+				}
+				m := laneManager(t, t.TempDir())
+				m.options = Options{NodePath: executable, PlaywrightEntry: fakePW, StateDirectory: t.TempDir()}
+				hub := newOpenKitchenHub(m)
+				m.openKitchen = hub
+				defer hub.Close()
+				h := uiruntime.NewHumanTakeoverController(uiruntime.HumanTakeoverOptions{
+					Monitor:               noopTestMonitor{},
+					CountdownTickInterval: -1,
+					OnStopControlTarget:   m.handleHumanTakeoverStopTarget,
+				})
+				defer h.Close()
+				m.humanTakeover = h
+
+				op := agentBrowserOp(t, m, "demo")
+				op.identity.OperationID = "same"
+				op.spec.ScopeID = "A"
+				op.openKitchenGate = newPauseGate(10 * time.Second)
+				defer op.openKitchenGate.Close()
+				defer op.releaseHumanTakeover()
+				op.nativeBrowser.endpoint = "mock-local"
+				m.operations[op] = true
+				hub.SetAutoPause(true)
+
+				ctx, cancel := context.WithTimeout(op.ctx, 15*time.Second)
+				defer cancel()
+
+				call := op.wrap(op.browserCall)
+				if path == "rpc" {
+					srv, srvErr := openToolServerWithOptions(
+						ctx,
+						op.identity,
+						[]tool{{Name: "browser_navigate"}, {Name: "browser_take_screenshot"}, {Name: "browser_snapshot"}},
+						call,
+						mcpproxy.LocalToolTimeout,
+						op.openKitchenGate,
+						nil,
+					)
+					if srvErr != nil {
+						t.Fatal(srvErr)
+					}
+					defer srv.server.Close()
+					var requests atomic.Uint64
+					call = func(c context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+						client := &uiExecution{sequence: requests.Add(1)}
+						raw, rpcErr := client.rpc(c, mcpproxy.ToolEndpoint{Name: "browser", URL: srv.url}, "tools/call", map[string]any{"name": name, "arguments": args})
+						if rpcErr == nil {
+							var msg struct {
+								IsError bool `json:"isError"`
+							}
+							if json.Unmarshal(raw, &msg) != nil || msg.IsError {
+								return nil, fmt.Errorf("tool error: %s", raw)
+							}
+						}
+						return raw, rpcErr
+					}
+				}
+
+				post := func(action, tag string) int {
+					w := httptest.NewRecorder()
+					req := httptest.NewRequestWithContext(context.WithValue(ctx, roundNineCtxTag{}, tag), http.MethodPost, "/open-kitchen/sessions/same/takeover/"+action, nil)
+					m.OpenKitchenHTTPHandler().ServeHTTP(w, req)
+					return w.Code
+				}
+				view := func() OpenKitchenSessionView { return hub.Snapshot(true, 0).Sessions[0] }
+				gate := op.openKitchenGate
+
+				entered, release := make(chan struct{}), make(chan struct{})
+				front, leave := make(chan struct{}), make(chan struct{})
+				hub.bringFrontFn = func(c context.Context, _ string, _ string) error {
+					if c.Value(roundNineCtxTag{}) == "slowStart" {
+						close(front)
+						select {
+						case <-leave:
+						case <-c.Done():
+							return c.Err()
+						}
+					}
+					return nil
+				}
+				hub.captureFrameFn = func(c context.Context, _ string) (*openKitchenCapturedFrame, error) {
+					f := &openKitchenCapturedFrame{Width: 200, Height: 100, Title: "current"}
+					switch c.Value(roundNineCtxTag{}) {
+					case "slowResume":
+						f.URL = "https://old.invalid/page"
+						f.Title = "old"
+						close(entered)
+						select {
+						case <-release:
+						case <-c.Done():
+							return nil, c.Err()
+						}
+					case "new":
+						f.URL = "https://fresh.invalid/page"
+					}
+					return f, nil
+				}
+
+				if _, navErr := call(ctx, "browser_navigate", json.RawMessage(`{"url":"https://old.invalid/page"}`)); navErr != nil {
+					t.Fatal(navErr)
+				}
+				if view().State != OpenKitchenStateBrowsing || gate.IsPaused() {
+					t.Fatalf("unexpected initial state=%s paused=%v", view().State, gate.IsPaused())
+				}
+
+				startDone, resumeDone, stepDone := make(chan int, 1), make(chan int, 1), make(chan error, 1)
+				if mode == "admittedStep" {
+					changes, unsub := hub.Subscribe()
+					defer unsub()
+					op.vaultScreenGuardMu.Lock()
+					locked := true
+					defer func() {
+						if locked {
+							op.vaultScreenGuardMu.Unlock()
+						}
+					}()
+					go func() {
+						_, stepErr := call(ctx, "browser_take_screenshot", json.RawMessage(`{}`))
+						stepDone <- stepErr
+					}()
+					for {
+						b := make([]byte, 512*1024)
+						n := runtime.Stack(b, true)
+						if strings.Contains(string(b[:n]), "(*operation).isVaultScreenshotSuppressed(") {
+							break
+						}
+						select {
+						case <-ctx.Done():
+							t.Fatal("timed out waiting for screenshot preflight")
+						case <-time.After(time.Millisecond):
+						}
+					}
+					go func() { startDone <- post("start", "slowStart") }()
+					select {
+					case <-front:
+					case <-ctx.Done():
+						t.Fatal("timed out waiting for slowStart")
+					}
+					go func() { resumeDone <- post("resume", "slowResume") }()
+					for waiting := true; waiting; {
+						select {
+						case s := <-changes:
+							waiting = len(s.Sessions) == 0 || s.Sessions[0].State != OpenKitchenStateResuming
+						case <-ctx.Done():
+							t.Fatal("timed out waiting for resuming state")
+						}
+					}
+					if !gate.IsPaused() {
+						t.Fatal("gate unexpectedly open before handback finished")
+					}
+					op.vaultScreenGuardMu.Unlock()
+					locked = false
+				} else {
+					if post("start", "first") != http.StatusOK {
+						t.Fatal("first takeover start failed")
+					}
+					go func() { resumeDone <- post("resume", "slowResume") }()
+				}
+
+				select {
+				case <-entered:
+				case <-ctx.Done():
+					t.Fatal("timed out waiting for resume frame capture")
+				}
+
+				if mode == "control" {
+					if !gate.IsPaused() || view().State != OpenKitchenStateResuming {
+						t.Fatalf("expected resuming+paused, got state=%s paused=%v", view().State, gate.IsPaused())
+					}
+					close(release)
+					if code := <-resumeDone; code != http.StatusOK || gate.IsPaused() {
+						t.Fatalf("control handback failed: code=%d paused=%v", code, gate.IsPaused())
+					}
+					if _, snapErr := call(ctx, "browser_snapshot", json.RawMessage(`{}`)); snapErr != nil || view().State != OpenKitchenStateBrowsing {
+						t.Fatalf("control post-handback snapshot failed: err=%v state=%s", snapErr, view().State)
+					}
+					return
+				}
+
+				if mode == "admittedStep" {
+					// The in-flight screenshot must safely wait at the paused gate
+					// rather than overwriting OpenKitchenStateResuming -> browsing!
+					waitDeadline := time.Now().Add(3 * time.Second)
+					for gate.waiters.Load() == 0 {
+						select {
+						case stepErr := <-stepDone:
+							t.Fatalf("in-flight screenshot bypassed paused gate during resuming: err=%v state=%s", stepErr, view().State)
+						default:
+						}
+						if time.Now().After(waitDeadline) {
+							t.Fatalf("in-flight screenshot did not park on paused gate: state=%s paused=%v", view().State, gate.IsPaused())
+						}
+						time.Sleep(time.Millisecond)
+					}
+					if got := view().State; got != OpenKitchenStateResuming || !gate.IsPaused() {
+						t.Fatalf("expected resuming+paused while screenshot parked on gate, got state=%s paused=%v", got, gate.IsPaused())
+					}
+
+					close(leave)
+					if code := <-startDone; code != http.StatusOK {
+						t.Fatalf("slowStart returned %d", code)
+					}
+					close(release)
+					if code := <-resumeDone; code != http.StatusOK {
+						t.Fatalf("slowResume returned %d", code)
+					}
+					if gate.IsPaused() {
+						t.Fatal("gate remained paused after completed handback")
+					}
+					select {
+					case stepErr := <-stepDone:
+						if stepErr != nil {
+							t.Fatalf("waiting screenshot failed after handback: %v", stepErr)
+						}
+					case <-ctx.Done():
+						t.Fatal("waiting screenshot did not complete after handback")
+					}
+					if _, snapErr := call(ctx, "browser_snapshot", json.RawMessage(`{}`)); snapErr != nil {
+						t.Fatalf("subsequent browser_snapshot failed: %v", snapErr)
+					}
+					if gate.IsPaused() || gate.waiters.Load() != 0 || view().State != OpenKitchenStateBrowsing {
+						t.Fatalf("unexpected final state: state=%s paused=%v waiters=%d", view().State, gate.IsPaused(), gate.waiters.Load())
+					}
+					return
+				}
+
+				// newOwner & newPage: verify late handback frame does not overwrite fresh domain/title/frameSeq!
+				if code := post("start", "new"); code != http.StatusOK {
+					t.Fatalf("second takeover start returned %d", code)
+				}
+				if mode == "newPage" {
+					if code := post("resume", "new"); code != http.StatusOK || gate.IsPaused() {
+						t.Fatalf("second takeover resume failed: code=%d paused=%v", code, gate.IsPaused())
+					}
+					if _, navErr := call(ctx, "browser_navigate", json.RawMessage(`{"url":"https://fresh.invalid/page"}`)); navErr != nil {
+						t.Fatalf("newPage navigate failed: %v", navErr)
+					}
+				}
+				before := view()
+				if before.Domain != "fresh.invalid" || before.PageTitle != "current" {
+					t.Fatalf("unexpected precondition view: %+v", before)
+				}
+
+				close(release)
+				if code := <-resumeDone; code != http.StatusOK {
+					t.Fatalf("first resume returned %d", code)
+				}
+				after := view()
+				if mode == "newOwner" {
+					if !gate.IsPaused() {
+						t.Fatal("stale first handback unlocked second takeover gate")
+					}
+					if code := post("resume", "new"); code != http.StatusOK || gate.IsPaused() {
+						t.Fatalf("second handback failed: code=%d paused=%v", code, gate.IsPaused())
+					}
+				}
+				if after.State != before.State || after.Domain != before.Domain || after.PageTitle != before.PageTitle || after.FrameSeq != before.FrameSeq {
+					t.Fatalf("stale earlier handback frame overwrote session view: before=%s/%s/%s(seq=%d) after=%s/%s/%s(seq=%d)",
+						before.State, before.Domain, before.PageTitle, before.FrameSeq,
+						after.State, after.Domain, after.PageTitle, after.FrameSeq)
+				}
+			})
+		}
+	}
+}
