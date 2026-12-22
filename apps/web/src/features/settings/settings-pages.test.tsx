@@ -730,6 +730,7 @@ describe("Browser preferences", () => {
     "wiki-recent-pages.v1:account-a.tenant-a",
     "linger:recent-skills:v1:tenant-a",
     "linger.reply-telemetry.visibility.v1",
+    "linger.read-aloud.rate.v1",
   ];
 
   it("lists every registered preference and disables Clear when nothing is stored", async () => {
@@ -770,6 +771,7 @@ describe("Browser preferences", () => {
       "Recently used Skills",
       "Skill test cases for this account",
       "Reply inference stats display",
+      "Read aloud playback speed",
     ]);
     expect(
       within(section).getByRole("button", { name: "Clear" }),

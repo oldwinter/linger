@@ -24,6 +24,13 @@ import {
   pauseBotFmForExclusiveAudio,
   resetBotFmForTest,
 } from "@/features/bot-fm/store";
+import {
+  beginReadAloudSession,
+  getReadAloudSnapshot,
+  resetReadAloudStoreForTest,
+  stopReadAloud,
+  updateReadAloudSession,
+} from "@/features/rooms/read-aloud-lingerx/read-aloud-store";
 import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { setWorldRadioFetchForTest } from "@/features/teamhub/world-radio-client";
@@ -54,6 +61,7 @@ import {
   numericIsoToAlpha2,
 } from "./geo-math";
 import {
+  applyWorldRadioAiTunePrompt,
   filterWorldRadioStations,
   getWorldRadioState,
   importWorldRadioPlaylistText,
@@ -73,6 +81,7 @@ import {
 import type { WorldRadioDesktopCommand, WorldRadioPowerEvent } from "./types";
 import {
   VolatilePcmRingBuffer,
+  createWorldRadioAudioEngine,
   type WorldRadioAudioEngine,
   type WorldRadioAudioEngineStatus,
 } from "./world-radio-audio-engine";
@@ -791,5 +800,577 @@ describe("World Radio Phases 1-3", () => {
       localHourMax: 4,
     });
     expect(relaxed.map((s) => s.id)).toEqual(["jp-ja"]);
+  });
+
+  it("invalidates in-flight tuneGen when manual single-reply read-aloud claims exclusive audio while awaiting getBridge()", async () => {
+    resetReadAloudStoreForTest();
+    const mockEngine = createMockAudioEngine(true);
+    setWorldRadioAudioEngineFactoryForTest(() => mockEngine);
+
+    let resolveBridge!: (bridge: {
+      airGapped: boolean;
+      baseUrl: string;
+      token: string;
+    }) => void;
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      worldRadio: {
+        getBridge: () =>
+          new Promise((resolve) => {
+            resolveBridge = resolve;
+          }),
+        syncState: () => undefined,
+        notifyBreakRecall: () => undefined,
+        onPowerEvent: () => () => undefined,
+        onCommand: () => () => undefined,
+      },
+    };
+
+    try {
+      const tunePromise = tuneWorldRadioStation(FALLBACK_SEED_STATIONS[0]!, {
+        playStatic: true,
+      });
+
+      // Wait until getBridge() has been invoked and tune is suspended awaiting it.
+      await vi.waitFor(() => expect(resolveBridge).toBeDefined());
+
+      // Manual single-reply read-aloud claims exclusive audio before getBridge() resolves.
+      beginReadAloudSession({
+        messageId: "msg-radio-race",
+        previewText: "Read aloud wins",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+
+      // Now getBridge() resolves; superseded tuneGen must abort without starting playback.
+      resolveBridge({
+        airGapped: false,
+        baseUrl: "http://127.0.0.1:4319",
+        token: "tok-race",
+      });
+
+      const started = await tunePromise;
+      expect(started).toBe(false);
+      expect(mockEngine.calls.playStream).toHaveLength(0);
+      expect(getWorldRadioState().playbackStatus).not.toBe("playing");
+      expect(getReadAloudSnapshot().messageId).toBe("msg-radio-race");
+    } finally {
+      stopReadAloud();
+      resetReadAloudStoreForTest();
+    }
+  });
+
+  it("invalidates in-flight aiTuneGen when manual read-aloud starts while applyWorldRadioAiTunePrompt awaits getBridge()", async () => {
+    resetReadAloudStoreForTest();
+    const mockEngine = createMockAudioEngine(true);
+    setWorldRadioAudioEngineFactoryForTest(() => mockEngine);
+
+    let resolveBridge!: (bridge: {
+      airGapped: boolean;
+      baseUrl: string;
+      token: string;
+    }) => void;
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      worldRadio: {
+        getBridge: () =>
+          new Promise((resolve) => {
+            resolveBridge = resolve;
+          }),
+        syncState: () => undefined,
+        notifyBreakRecall: () => undefined,
+        onPowerEvent: () => () => undefined,
+        onCommand: () => () => undefined,
+      },
+    };
+
+    try {
+      const aiTunePromise = applyWorldRadioAiTunePrompt("Tokyo jazz");
+      await vi.waitFor(() => expect(resolveBridge).toBeDefined());
+
+      // Manual read-aloud starts and reaches playing while AI tune is waiting on getBridge().
+      const token = beginReadAloudSession({
+        messageId: "msg-ai-tune-race",
+        previewText: "Manual read aloud wins over AI tune",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      updateReadAloudSession(token, {
+        engine: "system",
+        status: "playing",
+      });
+
+      // Now getBridge() resolves; superseded AI tune must NOT tune or kill read-aloud.
+      resolveBridge({
+        airGapped: false,
+        baseUrl: "http://127.0.0.1:4319",
+        token: "tok-ai-race",
+      });
+
+      const tuned = await aiTunePromise;
+      expect(tuned).toBe(false);
+      expect(mockEngine.calls.playStream).toHaveLength(0);
+      expect(getWorldRadioState().playbackStatus).not.toBe("playing");
+      expect(getWorldRadioState().aiTuneBusy).toBe(false);
+      expect(getReadAloudSnapshot()).toMatchObject({
+        messageId: "msg-ai-tune-race",
+        status: "playing",
+      });
+    } finally {
+      stopReadAloud();
+      resetReadAloudStoreForTest();
+    }
+  });
+
+  it("blocks late needs_you DJ voice drop from calling AudioContext.resume() or source.start() after yielding focus to manual read-aloud", async () => {
+    resetReadAloudStoreForTest();
+
+    const ctxResumeSpy = vi.fn(async () => {
+      mockAudioCtx.state = "running";
+    });
+    const ctxSuspendSpy = vi.fn(async () => {
+      mockAudioCtx.state = "suspended";
+    });
+    const sourceStartSpy = vi.fn();
+    const mockGain = () => ({
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      gain: {
+        cancelScheduledValues: vi.fn(),
+        linearRampToValueAtTime: vi.fn(),
+        setValueAtTime: vi.fn(),
+        value: 1,
+      },
+    });
+    const mockAudioCtx = {
+      createAnalyser: vi.fn(() => ({
+        connect: vi.fn(),
+        fftSize: 128,
+        frequencyBinCount: 64,
+        getByteFrequencyData: vi.fn(),
+        smoothingTimeConstant: 0.72,
+      })),
+      createBufferSource: vi.fn(() => ({
+        buffer: null,
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+        onended: null as (() => void) | null,
+        start: sourceStartSpy,
+        stop: vi.fn(),
+      })),
+      createGain: vi.fn(mockGain),
+      createMediaElementSource: vi.fn(() => ({
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      })),
+      currentTime: 0,
+      decodeAudioData: vi.fn(async () => ({ duration: 1.5 })),
+      destination: {},
+      resume: ctxResumeSpy,
+      sampleRate: 44_100,
+      state: "running" as AudioContextState,
+      suspend: ctxSuspendSpy,
+      close: vi.fn(async () => {
+        mockAudioCtx.state = "closed";
+      }),
+    };
+    vi.stubGlobal(
+      "AudioContext",
+      class FakeAudioContext {
+        constructor() {
+          return mockAudioCtx;
+        }
+      },
+    );
+    vi.stubGlobal(
+      "Audio",
+      class FakeStreamAudio {
+        crossOrigin = "";
+        muted = false;
+        oncanplay: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        onplaying: (() => void) | null = null;
+        onstalled: (() => void) | null = null;
+        paused = true;
+        preload = "none";
+        readyState = 4;
+        src = "";
+        volume = 1;
+        load = vi.fn();
+        pause = vi.fn(() => {
+          this.paused = true;
+        });
+        play = vi.fn(async () => {
+          this.paused = false;
+          this.onplaying?.();
+        });
+        removeAttribute = vi.fn();
+      },
+    );
+
+    let realEngine!: WorldRadioAudioEngine;
+    setWorldRadioAudioEngineFactoryForTest(() => {
+      realEngine = createWorldRadioAudioEngine({
+        onStatusChange: () => undefined,
+      });
+      return realEngine;
+    });
+
+    let resolveDjFetch!: (res: Response) => void;
+    setWorldRadioFetchForTest((input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/v1/voice-companion/dj/speak")) {
+        return new Promise<Response>((resolve) => {
+          resolveDjFetch = resolve;
+        });
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ ok: false }), { status: 404 }),
+      );
+    });
+
+    try {
+      // 1. World Radio tunes and plays using the real WebAudio engine.
+      const started = await tuneWorldRadioStation(FALLBACK_SEED_STATIONS[0]!, {
+        playStatic: false,
+      });
+      expect(started).toBe(true);
+      expect(getWorldRadioState().playbackStatus).toBe("playing");
+
+      // 2. A needs_you DJ whisper request goes in flight while radio is playing.
+      const whisperPromise = dispatchBotFmActivityEvent({
+        kind: "needs_you",
+        summary: "Agent needs your decision",
+      });
+      await vi.waitFor(() => expect(resolveDjFetch).toBeDefined());
+
+      // 3. Manual read-aloud claims exclusive audio focus -> World Radio suspends.
+      const token = beginReadAloudSession({
+        messageId: "msg-dj-drop-race",
+        previewText: "Manual read aloud owns audio",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      updateReadAloudSession(token, {
+        engine: "system",
+        status: "playing",
+      });
+      expect(getWorldRadioState().playbackStatus).toBe("paused");
+      expect(ctxSuspendSpy).toHaveBeenCalled();
+
+      // Reset spies after suspension to assert zero post-yield AudioContext resumes or starts.
+      ctxResumeSpy.mockClear();
+      sourceStartSpy.mockClear();
+
+      // 4. Late DJ response resolves with valid base64 audio after focus was yielded.
+      resolveDjFetch(
+        new Response(
+          JSON.stringify({
+            audio_base64: btoa("RIFF0000WAVE"),
+            ok: true,
+          }),
+          {
+            headers: { "content-type": "application/json" },
+            status: 200,
+          },
+        ),
+      );
+      await whisperPromise;
+
+      expect(ctxResumeSpy).not.toHaveBeenCalled();
+      expect(sourceStartSpy).not.toHaveBeenCalled();
+      expect(getWorldRadioState().playbackStatus).toBe("paused");
+      expect(getReadAloudSnapshot()).toMatchObject({
+        messageId: "msg-dj-drop-race",
+        status: "playing",
+      });
+
+      // 5. Defense in depth: even calling playVoiceDrop directly on the suspended
+      // real engine refuses to resume AudioContext or start any source node.
+      const directResult = await realEngine.playVoiceDrop(btoa("RIFF0000WAVE"));
+      expect(directResult).toBe(false);
+      expect(ctxResumeSpy).not.toHaveBeenCalled();
+      expect(sourceStartSpy).not.toHaveBeenCalled();
+    } finally {
+      setWorldRadioFetchForTest(null);
+      stopReadAloud();
+      resetReadAloudStoreForTest();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("tracks and stops every overlapping voice-drop AudioBufferSourceNode on preemption and focus yield", async () => {
+    const createdSources: Array<{
+      buffer: unknown;
+      connect: ReturnType<typeof vi.fn>;
+      disconnect: ReturnType<typeof vi.fn>;
+      onended: (() => void) | null;
+      start: ReturnType<typeof vi.fn>;
+      stop: ReturnType<typeof vi.fn>;
+    }> = [];
+    const mockGain = () => ({
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      gain: {
+        cancelScheduledValues: vi.fn(),
+        linearRampToValueAtTime: vi.fn(),
+        setValueAtTime: vi.fn(),
+        value: 1,
+      },
+    });
+    const mockAudioCtx = {
+      close: vi.fn(async () => undefined),
+      createAnalyser: vi.fn(() => ({
+        connect: vi.fn(),
+        fftSize: 128,
+        frequencyBinCount: 64,
+        getByteFrequencyData: vi.fn(),
+        smoothingTimeConstant: 0.72,
+      })),
+      createBufferSource: vi.fn(() => {
+        const src = {
+          buffer: null,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          onended: null as (() => void) | null,
+          start: vi.fn(),
+          stop: vi.fn(),
+        };
+        createdSources.push(src);
+        return src;
+      }),
+      createGain: vi.fn(mockGain),
+      createMediaElementSource: vi.fn(() => ({
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      })),
+      currentTime: 0,
+      decodeAudioData: vi.fn(async () => ({ duration: 2 })),
+      destination: {},
+      resume: vi.fn(async () => {
+        mockAudioCtx.state = "running";
+      }),
+      sampleRate: 44_100,
+      state: "running" as AudioContextState,
+      suspend: vi.fn(async () => {
+        mockAudioCtx.state = "suspended";
+      }),
+    };
+
+    vi.stubGlobal(
+      "AudioContext",
+      class FakeAudioContext {
+        constructor() {
+          return mockAudioCtx;
+        }
+      },
+    );
+    vi.stubGlobal(
+      "Audio",
+      class FakeStreamAudio {
+        crossOrigin = "";
+        muted = false;
+        oncanplay: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        onplaying: (() => void) | null = null;
+        onstalled: (() => void) | null = null;
+        paused = true;
+        preload = "none";
+        readyState = 4;
+        src = "";
+        volume = 1;
+        load = vi.fn();
+        pause = vi.fn(() => {
+          this.paused = true;
+        });
+        play = vi.fn(async () => {
+          this.paused = false;
+          this.onplaying?.();
+        });
+        removeAttribute = vi.fn();
+      },
+    );
+
+    try {
+      const engine = createWorldRadioAudioEngine();
+      await expect(
+        engine.playStream("https://example.com/live.mp3"),
+      ).resolves.toBe(true);
+
+      // Start two back-to-back voice drops before the first finishes.
+      const drop1 = engine.playVoiceDrop(btoa("RIFF0001WAVE"));
+      await vi.waitFor(() => expect(createdSources).toHaveLength(1));
+      const source1 = createdSources[0]!;
+      expect(source1.start).toHaveBeenCalledTimes(1);
+
+      const drop2 = engine.playVoiceDrop(btoa("RIFF0002WAVE"));
+      await vi.waitFor(() => expect(createdSources).toHaveLength(2));
+      const source2 = createdSources[1]!;
+
+      // Starting drop #2 immediately stops and disconnects source #1.
+      await expect(drop1).resolves.toBe(false);
+      expect(source1.stop).toHaveBeenCalled();
+      expect(source1.disconnect).toHaveBeenCalled();
+      expect(source2.start).toHaveBeenCalledTimes(1);
+
+      // Yielding focus via suspendSync() stops and disconnects source #2 as well.
+      engine.suspendSync();
+      await expect(drop2).resolves.toBe(false);
+      expect(source2.stop).toHaveBeenCalled();
+      expect(source2.disconnect).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("restores music streamBusGain to 0.72 when a second voice drop fails decodeAudioData while the first drop finishes naturally", async () => {
+    const createdGains: Array<{
+      connect: ReturnType<typeof vi.fn>;
+      disconnect: ReturnType<typeof vi.fn>;
+      gain: {
+        cancelScheduledValues: ReturnType<typeof vi.fn>;
+        linearRampToValueAtTime: ReturnType<typeof vi.fn>;
+        setValueAtTime: ReturnType<typeof vi.fn>;
+        value: number;
+      };
+    }> = [];
+    const createdSources: Array<{
+      buffer: unknown;
+      connect: ReturnType<typeof vi.fn>;
+      disconnect: ReturnType<typeof vi.fn>;
+      onended: (() => void) | null;
+      start: ReturnType<typeof vi.fn>;
+      stop: ReturnType<typeof vi.fn>;
+    }> = [];
+    let decodeCall = 0;
+
+    const mockAudioCtx = {
+      close: vi.fn(async () => undefined),
+      createAnalyser: vi.fn(() => ({
+        connect: vi.fn(),
+        fftSize: 128,
+        frequencyBinCount: 64,
+        getByteFrequencyData: vi.fn(),
+        smoothingTimeConstant: 0.72,
+      })),
+      createBufferSource: vi.fn(() => {
+        const src = {
+          buffer: null,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          onended: null as (() => void) | null,
+          start: vi.fn(),
+          stop: vi.fn(),
+        };
+        createdSources.push(src);
+        return src;
+      }),
+      createGain: vi.fn(() => {
+        const node = {
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          gain: {
+            cancelScheduledValues: vi.fn(),
+            linearRampToValueAtTime: vi.fn((val: number) => {
+              node.gain.value = val;
+            }),
+            setValueAtTime: vi.fn((val: number) => {
+              node.gain.value = val;
+            }),
+            value: 1,
+          },
+        };
+        createdGains.push(node);
+        return node;
+      }),
+      createMediaElementSource: vi.fn(() => ({
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      })),
+      currentTime: 0,
+      decodeAudioData: vi.fn(async () => {
+        decodeCall += 1;
+        if (decodeCall === 2) {
+          throw new Error("corrupt voice drop audio");
+        }
+        return { duration: 2 };
+      }),
+      destination: {},
+      resume: vi.fn(async () => {
+        mockAudioCtx.state = "running";
+      }),
+      sampleRate: 44_100,
+      state: "running" as AudioContextState,
+      suspend: vi.fn(async () => {
+        mockAudioCtx.state = "suspended";
+      }),
+    };
+
+    vi.stubGlobal(
+      "AudioContext",
+      class FakeAudioContext {
+        constructor() {
+          return mockAudioCtx;
+        }
+      },
+    );
+    vi.stubGlobal(
+      "Audio",
+      class FakeStreamAudio {
+        crossOrigin = "";
+        muted = false;
+        oncanplay: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        onplaying: (() => void) | null = null;
+        onstalled: (() => void) | null = null;
+        paused = true;
+        preload = "none";
+        readyState = 4;
+        src = "";
+        volume = 1;
+        load = vi.fn();
+        pause = vi.fn(() => {
+          this.paused = true;
+        });
+        play = vi.fn(async () => {
+          this.paused = false;
+          this.onplaying?.();
+        });
+        removeAttribute = vi.fn();
+      },
+    );
+
+    try {
+      const engine = createWorldRadioAudioEngine();
+      await expect(
+        engine.playStream("https://example.com/live.mp3", { volume: 0.72 }),
+      ).resolves.toBe(true);
+      // createdGains[0] = masterGain, createdGains[1] = streamBusGain.
+      const streamBusGain = createdGains[1]!;
+      expect(streamBusGain.gain.value).toBeCloseTo(0.72, 4);
+
+      // 1. First voice drop starts and ducks music gain to 0.72 * 0.2 = 0.144.
+      const drop1 = engine.playVoiceDrop(btoa("RIFF0001WAVE"), 0.2);
+      await vi.waitFor(() => expect(createdSources).toHaveLength(1));
+      expect(streamBusGain.gain.value).toBeCloseTo(0.144, 4);
+
+      // 2. Second voice drop increments request gen but fails decodeAudioData.
+      await expect(engine.playVoiceDrop(btoa("CORRUPT"), 0.2)).resolves.toBe(
+        false,
+      );
+      // Drop #1 is still playing, so music stays ducked at 0.144.
+      expect(streamBusGain.gain.value).toBeCloseTo(0.144, 4);
+
+      // 3. First voice drop finishes naturally -> no active voice drops remain,
+      //    so streamBusGain MUST restore to 0.72 (never stuck at 0.144).
+      createdSources[0]!.onended?.();
+      await expect(drop1).resolves.toBe(true);
+      expect(streamBusGain.gain.value).toBeCloseTo(0.72, 4);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
