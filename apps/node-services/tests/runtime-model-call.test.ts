@@ -420,6 +420,25 @@ describe("Runtime model call", () => {
     },
   );
 
+  it("rejects dsh model_invoke explicitly without silently falling back to Claude or Codex", async () => {
+    const placed: ModelPlacement = {
+      ...alice,
+      runtimeType: "dsh",
+    };
+    const withClaudeAndCodex = setup({
+      placements: [placed],
+      ready: (_computer, runtime) =>
+        runtime === "claude" || runtime === "codex",
+    });
+    await expect(
+      withClaudeAndCodex.modelCall.call({ ...ask, input: "x" }),
+    ).rejects.toMatchObject({
+      kind: "runtime_unavailable",
+      message: expect.stringContaining('"dsh"'),
+    });
+    expect(withClaudeAndCodex.invokeModel).not.toHaveBeenCalled();
+  });
+
   it("caches an owner's placement for 30 seconds and drops it when the Computer is offline", async () => {
     const { modelCall, placements, advance } = setup({
       placements: [alice],
@@ -3187,5 +3206,185 @@ describe("runtime-model-call reliability hardening", () => {
         reasoningEffort: "medium",
       },
     });
+  });
+
+  it("rejects explicit antigravity custom system route on older Daemon without silently falling back to Claude", async () => {
+    const invokeModel = vi.fn(async () => completed('{"answer":"ok"}'));
+    const supportsModelInvoke = vi.fn(
+      (_computerId: string, runtimeType: string) =>
+        runtimeType === "claude" || runtimeType === "codex",
+    );
+    const aliceWithExplicitAntigravity: ModelPlacement = {
+      ...alice,
+      runtimeType: "claude",
+      workloadOverrides: {
+        wiki: {
+          computerId: "computer_old_daemon",
+          runtimeType: "antigravity",
+          model: "gemini-4-neon",
+        },
+      },
+    };
+    const modelCall = createRuntimeModelCall({
+      gateway: {
+        invokeModel,
+        supportsModelInvoke,
+        runtimeModels: () => [],
+        acquireModelCall: async () => ({
+          release: () => {},
+          borrow: () => ({ release: () => {} }),
+          suspend: () => {},
+          resume: async () => {},
+        }),
+      },
+      placements: async () => [aliceWithExplicitAntigravity],
+      logger: { log: vi.fn() },
+    });
+
+    await expect(
+      modelCall.call({
+        ...ask,
+        kind: "wiki",
+        input: "summarize",
+      }),
+    ).rejects.toMatchObject({
+      kind: "runtime_unavailable",
+    });
+    expect(invokeModel).not.toHaveBeenCalled();
+  });
+
+  it("never substitutes an explicit standby Pi override with Claude via standby fallback_route", async () => {
+    const invokeModel = vi.fn(async () => ({
+      outcome: "unavailable" as const,
+      failure_code: "local_model_standby" as const,
+      reason: "Local model is on standby",
+      duration_ms: 2,
+    }));
+    const aliceWithExplicitStandbyPi: ModelPlacement = {
+      ...alice,
+      runtimeType: "claude",
+      model: "claude-sonnet-4-6",
+      workloadOverrides: {
+        memory: {
+          computerId: "computer_alice",
+          runtimeType: "pi",
+          model: "localmodels/qwen3-8b:Q4_K_M",
+        },
+      },
+    };
+    const modelCall = createRuntimeModelCall({
+      gateway: {
+        invokeModel,
+        supportsModelInvoke: () => true,
+        runtimeModels: (_computerId, runtimeType) => {
+          if (runtimeType === "claude") {
+            return [
+              {
+                id: "claude-sonnet-4-6",
+                runtimeModel: "claude-sonnet-4-6",
+                isDefault: true,
+                contextWindow: 200_000,
+              },
+            ];
+          }
+          if (runtimeType === "pi") {
+            return [
+              {
+                id: "localmodels/qwen3-8b:Q4_K_M",
+                runtimeModel: "localmodels/qwen3-8b:Q4_K_M",
+                isDefault: true,
+                contextWindow: 32_768,
+                link: "api",
+              },
+            ];
+          }
+          return [];
+        },
+        localModelsSnapshot: () => ({
+          available: true,
+          observed_at: "2026-12-22T00:00:00.000Z",
+          tool_version: "1.0.0",
+          standby_policy: "fallback_route",
+          pools: [],
+          models: [
+            {
+              id: "qwen3-8b:Q4_K_M",
+              name: "Qwen3 8B",
+              description: "",
+              quant: "Q4_K_M",
+              context_tokens: 32_768,
+              vision: false,
+              download_bytes: 5_000_000_000,
+              memory_bytes: 6_000_000_000,
+              fit: "gpu",
+              recommended: true,
+              availability: { downloadable: true },
+              pool: "gpu:0",
+              pi_model: "localmodels/qwen3-8b:Q4_K_M",
+              state: "idle",
+            },
+          ],
+        }),
+        acquireModelCall: async () => ({
+          release: () => {},
+          borrow: () => ({ release: () => {} }),
+          suspend: () => {},
+          resume: async () => {},
+        }),
+      },
+      placements: async () => [aliceWithExplicitStandbyPi],
+      logger: { log: vi.fn() },
+    });
+
+    // Context window must reflect the explicit Pi override (32_768), NOT Claude's 200_000.
+    await expect(
+      modelCall.contextWindow?.({
+        owner: alice,
+        workloadKind: "memory",
+      }),
+    ).resolves.toBe(32_768);
+
+    // Direct call MUST target explicit Pi route (and surface standby), NEVER silently swap to Claude.
+    await expect(
+      modelCall.call({
+        ...ask,
+        kind: "memory",
+        input: "extract memory",
+      }),
+    ).rejects.toMatchObject({ kind: "local_model_standby" });
+    expect(invokeModel).toHaveBeenCalledTimes(1);
+    expect(invokeModel).toHaveBeenLastCalledWith(
+      "computer_alice",
+      expect.objectContaining({
+        runtimeType: "pi",
+        model: "localmodels/qwen3-8b:Q4_K_M",
+      }),
+    );
+
+    // Chain call MUST ALSO preserve explicit Pi override without substituting Claude.
+    await expect(
+      modelCall.chain(
+        {
+          kind: "memory",
+          key: "memory:explicit-standby-chain",
+          owner: alice,
+        },
+        (chain) =>
+          chain.call({
+            step: "extract",
+            input: "extract memory",
+            schemaName: "answer",
+            outputSchema: schema,
+          }),
+      ),
+    ).rejects.toMatchObject({ kind: "local_model_standby" });
+    expect(invokeModel).toHaveBeenCalledTimes(2);
+    expect(invokeModel).toHaveBeenLastCalledWith(
+      "computer_alice",
+      expect.objectContaining({
+        runtimeType: "pi",
+        model: "localmodels/qwen3-8b:Q4_K_M",
+      }),
+    );
   });
 });

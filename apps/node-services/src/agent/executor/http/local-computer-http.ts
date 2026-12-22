@@ -1240,7 +1240,8 @@ const isModelSourceRuntime = (
   value === "gemini" ||
   value === "cursor" ||
   value === "opencode" ||
-  value === "hermes";
+  value === "hermes" ||
+  value === "dsh";
 
 const parseByokTestRequest = (value: unknown): ByokConfigInput => {
   if (!isRecord(value) || Object.keys(value).some((key) => key !== "byok")) {
@@ -1527,6 +1528,8 @@ const LOCAL_AI_CONTROL_ACTION_REGISTRY = {
   local_custom_models_remove: true,
   hardware_accel_get: true,
   hardware_accel_set: true,
+  dsh_settings_get: true,
+  dsh_settings_set: true,
   local_benchmark_start: true,
   local_benchmark_status: true,
   local_benchmark_cancel: true,

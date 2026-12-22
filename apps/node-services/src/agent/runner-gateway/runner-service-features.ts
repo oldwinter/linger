@@ -61,6 +61,7 @@ export const UNGATED_WELCOME_SERVICE_FEATURES: readonly WelcomeServiceFeature[] 
     "runtime_identity_diagnostics",
     "host_memory_pressure_policy",
     "compaction_token_details",
+    "dsh_runtime",
   ];
 
 export function buildWelcomeServiceFeatures(

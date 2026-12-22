@@ -38,6 +38,7 @@ func TestPropertyResolveDefaultSubscriptionRuntime(t *testing.T) {
 		httpapi.ModelSourceRuntimeCursor,
 		httpapi.ModelSourceRuntimeOpencode,
 		httpapi.ModelSourceRuntimeHermes,
+		httpapi.ModelSourceRuntimeDsh,
 	}
 	allModes := []httpapi.ModelSourceMode{
 		httpapi.ModelSourceModeSubscription,
@@ -66,7 +67,7 @@ func TestPropertyResolveDefaultSubscriptionRuntime(t *testing.T) {
 		diagCount := rapid.IntRange(0, 8).Draw(t, "diagCount")
 		diags := make([]diagItem, 0, diagCount)
 		for i := range diagCount {
-			rt := rapid.SampledFrom(append([]string{"unknown_legacy"}, "claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes")).Draw(t, fmt.Sprintf("diagRT_%d", i))
+			rt := rapid.SampledFrom(append([]string{"unknown_legacy"}, "claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh")).Draw(t, fmt.Sprintf("diagRT_%d", i))
 			st := rapid.SampledFrom(diagStatuses).Draw(t, fmt.Sprintf("diagSt_%d", i))
 			pref := rapid.Bool().Draw(t, fmt.Sprintf("diagPref_%d", i))
 			diags = append(diags, diagItem{Type: rt, Status: st, Preferred: pref})
@@ -75,7 +76,7 @@ func TestPropertyResolveDefaultSubscriptionRuntime(t *testing.T) {
 		rtNameCount := rapid.IntRange(0, 5).Draw(t, "rtNameCount")
 		rtNames := make([]string, 0, rtNameCount)
 		for i := range rtNameCount {
-			rtNames = append(rtNames, rapid.SampledFrom([]string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "bogus"}).Draw(t, fmt.Sprintf("rtName_%d", i)))
+			rtNames = append(rtNames, rapid.SampledFrom([]string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh", "bogus"}).Draw(t, fmt.Sprintf("rtName_%d", i)))
 		}
 
 		var rawDiags, rawRuntimes json.RawMessage

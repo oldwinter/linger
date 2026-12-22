@@ -2770,6 +2770,20 @@ operations:
     server_action: models_custom_remove
     notes: Remove a managed custom model or non-destructively unregister a locally imported directory.
   - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-settings
+    operation_id: getLocalComputerDshSettings
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive DeepSeek Harness extension isolation card in Settings > Computers.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-settings
+    operation_id: setLocalComputerDshSettings
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive DeepSeek Harness host extension reuse toggle in Settings > Computers.
+  - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-status
     operation_id: getLocalComputerMultimodalStatus
     domain: models

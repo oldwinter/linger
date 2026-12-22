@@ -73,6 +73,7 @@ const LOCAL_RUNTIME_LABELS: Record<TeamHubLocalRuntimeType, string> = {
   cursor: "Cursor CLI",
   opencode: "OpenCode",
   hermes: "Hermes",
+  dsh: "DeepSeek Harness",
 };
 
 /**

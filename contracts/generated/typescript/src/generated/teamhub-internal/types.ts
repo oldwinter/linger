@@ -2180,7 +2180,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
       /** @enum {string} */
       surface:
         | "shell"
@@ -2402,7 +2403,8 @@ export interface components {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes";
+      | "hermes"
+      | "dsh";
     AgentRuntimeSettingsSnapshot: {
       /** @constant */
       type: "local";
@@ -3299,6 +3301,7 @@ export interface components {
         | "cursor"
         | "opencode"
         | "hermes"
+        | "dsh"
       )[];
       runtime_diagnostics: {
         [key: string]: unknown;
@@ -3343,6 +3346,7 @@ export interface components {
         | "cursor"
         | "opencode"
         | "hermes"
+        | "dsh"
       )[];
       runtime_diagnostics: {
         [key: string]: unknown;
@@ -3392,6 +3396,7 @@ export interface components {
         | "cursor"
         | "opencode"
         | "hermes"
+        | "dsh"
       )[];
       runtime_diagnostics?: {
         [key: string]: unknown;

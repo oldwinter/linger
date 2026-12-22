@@ -40,7 +40,7 @@ func TestBYORACPUsageParsingSizeDiscoveryAndUnavailableFallback(t *testing.T) {
 			cancel:   runCancel,
 			events:   make(chan Event, 32),
 			outcome:  make(chan Outcome, 1),
-			tools:    map[string]BackgroundTool{},
+			tools:    map[byorToolCallKey]BackgroundTool{},
 			requests: newModelRequestClock(GranularityDelta),
 		}
 		proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
@@ -90,7 +90,7 @@ func TestBYORACPUsageParsingSizeDiscoveryAndUnavailableFallback(t *testing.T) {
 			cancel:   runCancel,
 			events:   make(chan Event, 32),
 			outcome:  make(chan Outcome, 1),
-			tools:    map[string]BackgroundTool{},
+			tools:    map[byorToolCallKey]BackgroundTool{},
 			requests: newModelRequestClock(GranularityDelta),
 		}
 		proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
@@ -125,7 +125,7 @@ func TestBYORACPUsageParsingSizeDiscoveryAndUnavailableFallback(t *testing.T) {
 			cancel:   runCancel,
 			events:   make(chan Event, 32),
 			outcome:  make(chan Outcome, 1),
-			tools:    map[string]BackgroundTool{},
+			tools:    map[byorToolCallKey]BackgroundTool{},
 			requests: newModelRequestClock(GranularityDelta),
 		}
 		proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
@@ -173,7 +173,7 @@ func TestBYORACPUsageParsingSizeDiscoveryAndUnavailableFallback(t *testing.T) {
 			cancel:   runCancel,
 			events:   make(chan Event, 32),
 			outcome:  make(chan Outcome, 1),
-			tools:    map[string]BackgroundTool{},
+			tools:    map[byorToolCallKey]BackgroundTool{},
 			requests: newModelRequestClock(GranularityDelta),
 		}
 		proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
@@ -215,7 +215,7 @@ func TestBYORACPUsageParsingSizeDiscoveryAndUnavailableFallback(t *testing.T) {
 			cancel:   runCancel,
 			events:   make(chan Event, 32),
 			outcome:  make(chan Outcome, 1),
-			tools:    map[string]BackgroundTool{},
+			tools:    map[byorToolCallKey]BackgroundTool{},
 			requests: newModelRequestClock(GranularityDelta),
 		}
 		proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
@@ -252,7 +252,7 @@ func TestBYORACPUsageParsingSizeDiscoveryAndUnavailableFallback(t *testing.T) {
 			cancel:   runCancel,
 			events:   make(chan Event, 32),
 			outcome:  make(chan Outcome, 1),
-			tools:    map[string]BackgroundTool{},
+			tools:    map[byorToolCallKey]BackgroundTool{},
 			requests: newModelRequestClock(GranularityDelta),
 		}
 		proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
@@ -294,7 +294,7 @@ func TestBYORACPUsageParsingSizeDiscoveryAndUnavailableFallback(t *testing.T) {
 			cancel:   runCancel,
 			events:   make(chan Event, 32),
 			outcome:  make(chan Outcome, 1),
-			tools:    map[string]BackgroundTool{},
+			tools:    map[byorToolCallKey]BackgroundTool{},
 			requests: newModelRequestClock(GranularityDelta),
 		}
 		proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
@@ -334,7 +334,7 @@ func TestBYORACPUsageParsingSizeDiscoveryAndUnavailableFallback(t *testing.T) {
 			cancel:   runCancel,
 			events:   make(chan Event, 32),
 			outcome:  make(chan Outcome, 1),
-			tools:    map[string]BackgroundTool{},
+			tools:    map[byorToolCallKey]BackgroundTool{},
 			requests: newModelRequestClock(GranularityDelta),
 		}
 		proc, err := startBYORACPProcess(invNoSize, byor, workDir, turn.handleFrame, nil)
@@ -366,7 +366,7 @@ func TestBYORACPUsageParsingSizeDiscoveryAndUnavailableFallback(t *testing.T) {
 			cancel:   runCancel2,
 			events:   make(chan Event, 32),
 			outcome:  make(chan Outcome, 1),
-			tools:    map[string]BackgroundTool{},
+			tools:    map[byorToolCallKey]BackgroundTool{},
 			requests: newModelRequestClock(GranularityDelta),
 		}
 		proc2, err := startBYORACPProcess(inv200k, byor, workDir, turn2.handleFrame, nil)
@@ -420,7 +420,7 @@ func TestBYORACPUsageParsingSizeDiscoveryAndUnavailableFallback(t *testing.T) {
 			cancel:   runCancel,
 			events:   make(chan Event, 32),
 			outcome:  make(chan Outcome, 1),
-			tools:    map[string]BackgroundTool{},
+			tools:    map[byorToolCallKey]BackgroundTool{},
 			requests: newModelRequestClock(GranularityDelta),
 		}
 		proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)

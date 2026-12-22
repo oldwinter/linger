@@ -780,6 +780,8 @@ components:
             - local_custom_models_remove
             - hardware_accel_get
             - hardware_accel_set
+            - dsh_settings_get
+            - dsh_settings_set
             - local_benchmark_start
             - local_benchmark_status
             - local_benchmark_cancel
@@ -1386,3 +1388,29 @@ components:
           allOf:
             - $ref: "#/components/schemas/BenchmarkSubmissionInput"
           nullable: true
+    LocalDshSettingsView:
+      description: DeepSeek Harness extension isolation preference for a Local Computer.
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - online
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        online:
+          type: boolean
+        allow_host_plugins:
+          type: boolean
+          description: Whether LingerX reuses local DeepSeek Harness extensions directly alongside the assistant (off by default). Omitted when the Computer is offline and the live value cannot be confirmed.
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    LocalDshSettingsUpdateRequest:
+      description: Request body to toggle host DeepSeek Harness extension reuse on a Local Computer.
+      type: object
+      additionalProperties: false
+      required:
+        - allow_host_plugins
+      properties:
+        allow_host_plugins:
+          type: boolean

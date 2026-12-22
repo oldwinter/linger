@@ -563,6 +563,7 @@ const (
 	AgentRuntimeLocalComputerRuntimesClaude      AgentRuntimeLocalComputerRuntimes = "claude"
 	AgentRuntimeLocalComputerRuntimesCodex       AgentRuntimeLocalComputerRuntimes = "codex"
 	AgentRuntimeLocalComputerRuntimesCursor      AgentRuntimeLocalComputerRuntimes = "cursor"
+	AgentRuntimeLocalComputerRuntimesDsh         AgentRuntimeLocalComputerRuntimes = "dsh"
 	AgentRuntimeLocalComputerRuntimesGemini      AgentRuntimeLocalComputerRuntimes = "gemini"
 	AgentRuntimeLocalComputerRuntimesHermes      AgentRuntimeLocalComputerRuntimes = "hermes"
 	AgentRuntimeLocalComputerRuntimesOpencode    AgentRuntimeLocalComputerRuntimes = "opencode"
@@ -579,6 +580,8 @@ func (e AgentRuntimeLocalComputerRuntimes) Valid() bool {
 	case AgentRuntimeLocalComputerRuntimesCodex:
 		return true
 	case AgentRuntimeLocalComputerRuntimesCursor:
+		return true
+	case AgentRuntimeLocalComputerRuntimesDsh:
 		return true
 	case AgentRuntimeLocalComputerRuntimesGemini:
 		return true
@@ -902,6 +905,7 @@ const (
 	ConnectAgentRuntimeLocalComputerRequestRuntimesClaude      ConnectAgentRuntimeLocalComputerRequestRuntimes = "claude"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesCodex       ConnectAgentRuntimeLocalComputerRequestRuntimes = "codex"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesCursor      ConnectAgentRuntimeLocalComputerRequestRuntimes = "cursor"
+	ConnectAgentRuntimeLocalComputerRequestRuntimesDsh         ConnectAgentRuntimeLocalComputerRequestRuntimes = "dsh"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesGemini      ConnectAgentRuntimeLocalComputerRequestRuntimes = "gemini"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesHermes      ConnectAgentRuntimeLocalComputerRequestRuntimes = "hermes"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesOpencode    ConnectAgentRuntimeLocalComputerRequestRuntimes = "opencode"
@@ -918,6 +922,8 @@ func (e ConnectAgentRuntimeLocalComputerRequestRuntimes) Valid() bool {
 	case ConnectAgentRuntimeLocalComputerRequestRuntimesCodex:
 		return true
 	case ConnectAgentRuntimeLocalComputerRequestRuntimesCursor:
+		return true
+	case ConnectAgentRuntimeLocalComputerRequestRuntimesDsh:
 		return true
 	case ConnectAgentRuntimeLocalComputerRequestRuntimesGemini:
 		return true
@@ -2378,6 +2384,7 @@ const (
 	LocalRuntimeTypeClaude      LocalRuntimeType = "claude"
 	LocalRuntimeTypeCodex       LocalRuntimeType = "codex"
 	LocalRuntimeTypeCursor      LocalRuntimeType = "cursor"
+	LocalRuntimeTypeDsh         LocalRuntimeType = "dsh"
 	LocalRuntimeTypeGemini      LocalRuntimeType = "gemini"
 	LocalRuntimeTypeHermes      LocalRuntimeType = "hermes"
 	LocalRuntimeTypeOpencode    LocalRuntimeType = "opencode"
@@ -2394,6 +2401,8 @@ func (e LocalRuntimeType) Valid() bool {
 	case LocalRuntimeTypeCodex:
 		return true
 	case LocalRuntimeTypeCursor:
+		return true
+	case LocalRuntimeTypeDsh:
 		return true
 	case LocalRuntimeTypeGemini:
 		return true
@@ -3062,6 +3071,7 @@ const (
 	RuntimePermissionActionRuntimeClaude      RuntimePermissionActionRuntime = "claude"
 	RuntimePermissionActionRuntimeCodex       RuntimePermissionActionRuntime = "codex"
 	RuntimePermissionActionRuntimeCursor      RuntimePermissionActionRuntime = "cursor"
+	RuntimePermissionActionRuntimeDsh         RuntimePermissionActionRuntime = "dsh"
 	RuntimePermissionActionRuntimeGemini      RuntimePermissionActionRuntime = "gemini"
 	RuntimePermissionActionRuntimeHermes      RuntimePermissionActionRuntime = "hermes"
 	RuntimePermissionActionRuntimeOpencode    RuntimePermissionActionRuntime = "opencode"
@@ -3078,6 +3088,8 @@ func (e RuntimePermissionActionRuntime) Valid() bool {
 	case RuntimePermissionActionRuntimeCodex:
 		return true
 	case RuntimePermissionActionRuntimeCursor:
+		return true
+	case RuntimePermissionActionRuntimeDsh:
 		return true
 	case RuntimePermissionActionRuntimeGemini:
 		return true
@@ -3572,6 +3584,7 @@ const (
 	TouchAgentRuntimeLocalComputerRequestRuntimesClaude      TouchAgentRuntimeLocalComputerRequestRuntimes = "claude"
 	TouchAgentRuntimeLocalComputerRequestRuntimesCodex       TouchAgentRuntimeLocalComputerRequestRuntimes = "codex"
 	TouchAgentRuntimeLocalComputerRequestRuntimesCursor      TouchAgentRuntimeLocalComputerRequestRuntimes = "cursor"
+	TouchAgentRuntimeLocalComputerRequestRuntimesDsh         TouchAgentRuntimeLocalComputerRequestRuntimes = "dsh"
 	TouchAgentRuntimeLocalComputerRequestRuntimesGemini      TouchAgentRuntimeLocalComputerRequestRuntimes = "gemini"
 	TouchAgentRuntimeLocalComputerRequestRuntimesHermes      TouchAgentRuntimeLocalComputerRequestRuntimes = "hermes"
 	TouchAgentRuntimeLocalComputerRequestRuntimesOpencode    TouchAgentRuntimeLocalComputerRequestRuntimes = "opencode"
@@ -3588,6 +3601,8 @@ func (e TouchAgentRuntimeLocalComputerRequestRuntimes) Valid() bool {
 	case TouchAgentRuntimeLocalComputerRequestRuntimesCodex:
 		return true
 	case TouchAgentRuntimeLocalComputerRequestRuntimesCursor:
+		return true
+	case TouchAgentRuntimeLocalComputerRequestRuntimesDsh:
 		return true
 	case TouchAgentRuntimeLocalComputerRequestRuntimesGemini:
 		return true

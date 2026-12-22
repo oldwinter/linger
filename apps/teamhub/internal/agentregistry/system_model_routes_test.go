@@ -140,3 +140,29 @@ func TestPickDefaultTokenSavingTarget(t *testing.T) {
 		t.Fatalf("expected online computer comp_local, got ok=%v comp=%q rt=%q model=%q", ok, computerID, runtimeType, model)
 	}
 }
+
+func TestIsSystemModelInvokeRuntimeExcludesUnsupportedRuntimes(t *testing.T) {
+	t.Parallel()
+
+	for _, supported := range []httpapi.LocalRuntimeType{
+		httpapi.LocalRuntimeTypeClaude,
+		httpapi.LocalRuntimeTypeCodex,
+		httpapi.LocalRuntimeTypeAntigravity,
+		httpapi.LocalRuntimeTypePi,
+	} {
+		if !isSystemModelInvokeRuntime(supported) {
+			t.Fatalf("expected %q to support system model_invoke", supported)
+		}
+	}
+	for _, unsupported := range []httpapi.LocalRuntimeType{
+		httpapi.LocalRuntimeTypeDsh,
+		httpapi.LocalRuntimeTypeGemini,
+		httpapi.LocalRuntimeTypeCursor,
+		httpapi.LocalRuntimeTypeOpencode,
+		httpapi.LocalRuntimeTypeHermes,
+	} {
+		if isSystemModelInvokeRuntime(unsupported) {
+			t.Fatalf("expected %q to be rejected for system model_invoke routes", unsupported)
+		}
+	}
+}

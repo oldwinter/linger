@@ -34,6 +34,7 @@ const BYOR_RUNTIMES = new Set<TeamHubLocalRuntimeType>([
   "cursor",
   "opencode",
   "hermes",
+  "dsh",
 ]);
 
 const ACP_RUNTIMES = new Set<TeamHubLocalRuntimeType>([
@@ -42,6 +43,7 @@ const ACP_RUNTIMES = new Set<TeamHubLocalRuntimeType>([
   "cursor",
   "opencode",
   "hermes",
+  "dsh",
 ]);
 
 const RUNTIME_DISPLAY_LABEL: Record<TeamHubLocalRuntimeType, string> = {
@@ -49,6 +51,7 @@ const RUNTIME_DISPLAY_LABEL: Record<TeamHubLocalRuntimeType, string> = {
   claude: "Claude",
   codex: "Codex",
   cursor: "Cursor",
+  dsh: "DeepSeek Harness",
   gemini: "Gemini",
   hermes: "Hermes",
   opencode: "OpenCode",

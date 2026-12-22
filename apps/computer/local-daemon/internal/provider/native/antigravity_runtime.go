@@ -2522,10 +2522,22 @@ func acpToolOutput(raw json.RawMessage) string {
 	return text.String()
 }
 
+type acpMCPOptions struct {
+	AbsoluteStdioCommands         bool
+	SkipUnsupportedHTTPTransports bool
+	WorkDir                       string
+	Env                           map[string]string
+	Logger                        *slog.Logger
+}
+
 // acpMCPServers turns the Operation's {"mcpServers":{...}} document into
 // ACP's server list: stdio servers with name/value environment pairs, and
 // HTTP servers with name/value headers.
 func acpMCPServers(config json.RawMessage) ([]any, error) {
+	return acpMCPServersWithOptions(config, acpMCPOptions{})
+}
+
+func acpMCPServersWithOptions(config json.RawMessage, opts acpMCPOptions) ([]any, error) {
 	_, servers, ok := decodeMCPDocument(config)
 	if !ok {
 		return nil, errors.New("MCP configuration must be an object with an mcpServers object")
@@ -2546,21 +2558,119 @@ func acpMCPServers(config json.RawMessage) ([]any, error) {
 		command, _ := server["command"].(string)
 		switch {
 		case command != "":
+			resolvedCmd := command
+			if opts.AbsoluteStdioCommands && !filepath.IsAbs(resolvedCmd) {
+				found, foundOK := resolveStdioMCPCommandPath(resolvedCmd, opts.WorkDir, opts.Env)
+				if !foundOK {
+					logger := opts.Logger
+					if logger == nil {
+						logger = slog.Default()
+					}
+					logger.Warn("acp.mcp.stdio_command_unresolved",
+						"server", name,
+						"command", redact.Text(filepath.Base(resolvedCmd)),
+					)
+					continue
+				}
+				resolvedCmd = found
+			}
 			args := []any{}
 			if list, ok := server["args"].([]any); ok {
 				args = list
 			}
-			out = append(out, map[string]any{"name": name, "command": command, "args": args, "env": acpPairs(server["env"])})
+			out = append(out, map[string]any{"name": name, "command": resolvedCmd, "args": args, "env": acpPairs(server["env"])})
 		case url != "":
 			if kind == "" || strings.EqualFold(kind, "streamable-http") {
 				kind = "http"
 			}
-			out = append(out, map[string]any{"type": strings.ToLower(kind), "name": name, "url": url, "headers": acpPairs(server["headers"])})
+			normalizedKind := strings.ToLower(kind)
+			if opts.SkipUnsupportedHTTPTransports && normalizedKind != "http" {
+				logger := opts.Logger
+				if logger == nil {
+					logger = slog.Default()
+				}
+				logger.Warn("acp.mcp.transport_skipped",
+					"server", name,
+					"transport", normalizedKind,
+				)
+				continue
+			}
+			out = append(out, map[string]any{"type": normalizedKind, "name": name, "url": url, "headers": acpPairs(server["headers"])})
 		default:
 			return nil, fmt.Errorf("MCP server %s has neither a command nor a URL", name)
 		}
 	}
 	return out, nil
+}
+
+func resolveStdioMCPCommandPath(command, workDir string, env map[string]string) (string, bool) {
+	trimmed := strings.TrimSpace(command)
+	if trimmed == "" {
+		return "", false
+	}
+	if filepath.IsAbs(trimmed) {
+		return trimmed, true
+	}
+	// Relative paths containing a path separator (e.g. ./bin/mcp or
+	// scripts/server) must resolve against the Operation's working directory
+	// rather than the Daemon's process CWD or PATH.
+	if strings.ContainsAny(trimmed, "/\\") {
+		base := strings.TrimSpace(workDir)
+		if base == "" || !filepath.IsAbs(base) {
+			return "", false
+		}
+		joined := filepath.Clean(filepath.Join(base, trimmed))
+		for _, candidate := range stdioExecutableCandidates(filepath.Dir(joined), filepath.Base(joined)) {
+			info, err := os.Stat(candidate)
+			if err != nil || info.IsDir() {
+				continue
+			}
+			if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
+				continue
+			}
+			return candidate, true
+		}
+		return "", false
+	}
+	if pathVal := localworkspace.EnvLookup(env, "PATH"); pathVal != "" {
+		for _, dir := range filepath.SplitList(pathVal) {
+			if dir == "" || !filepath.IsAbs(dir) {
+				continue
+			}
+			for _, candidate := range stdioExecutableCandidates(dir, trimmed) {
+				info, err := os.Stat(candidate)
+				if err != nil || info.IsDir() {
+					continue
+				}
+				if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
+					continue
+				}
+				return candidate, true
+			}
+		}
+	}
+	resolved, err := exec.LookPath(trimmed)
+	if err != nil {
+		return "", false
+	}
+	abs, err := filepath.Abs(resolved)
+	if err != nil || !filepath.IsAbs(abs) {
+		return "", false
+	}
+	return abs, true
+}
+
+func stdioExecutableCandidates(dir, name string) []string {
+	if runtime.GOOS != "windows" || filepath.Ext(name) != "" {
+		return []string{filepath.Join(dir, name)}
+	}
+	return []string{
+		filepath.Join(dir, name+".exe"),
+		filepath.Join(dir, name+".cmd"),
+		filepath.Join(dir, name+".bat"),
+		filepath.Join(dir, name+".com"),
+		filepath.Join(dir, name),
+	}
 }
 
 func acpPairs(value any) []any {

@@ -151,6 +151,7 @@ const agentLocalRuntimeTypeSchema = z.enum([
   "cursor",
   "opencode",
   "hermes",
+  "dsh",
 ]);
 const agentModelSchema = z
   .string()

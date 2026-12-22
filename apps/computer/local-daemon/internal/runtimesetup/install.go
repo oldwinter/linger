@@ -264,6 +264,13 @@ func runOfficialInstaller(ctx context.Context, runtimeKind string, env map[strin
 		} else {
 			cmd = exec.CommandContext(ctx, "bash", "-c", "npm install -g "+pkg)
 		}
+	case "dsh":
+		pkg := "@deepseek-ai/dsh@latest"
+		if runtime.GOOS == "windows" {
+			cmd = exec.CommandContext(ctx, "cmd.exe", "/C", "npm install -g "+pkg)
+		} else {
+			cmd = exec.CommandContext(ctx, "bash", "-c", "npm install -g "+pkg)
+		}
 	default:
 		scriptURL := officialInstallURL(runtimeKind, runtime.GOOS == "windows")
 		if scriptURL == "" {

@@ -95,7 +95,7 @@ func localSkillScanModel(scan roomagent.LocalSkillScan) httpapi.LocalSkillScan {
 
 func validLocalSkillRuntime(runtimeType string) bool {
 	switch runtimeType {
-	case "codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes":
+	case "codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh":
 		return true
 	default:
 		return false

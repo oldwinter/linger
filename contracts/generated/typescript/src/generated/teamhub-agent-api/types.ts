@@ -6656,7 +6656,8 @@ export interface components {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes";
+      | "hermes"
+      | "dsh";
     AgentReasoningEffort: string;
     /** @description A new General Agent for the calling Agent's Sponsor. Sponsor and Room are derived by TeamHub, never accepted from the caller. Runtime, model, and reasoning_effort are optional; when omitted they inherit from the initiating Agent, falling back to the Sponsor's Another Me (Linger) and then the Computer default. */
     AgentCreateAgentRequest: {
@@ -8585,7 +8586,8 @@ export interface components {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes";
+      | "hermes"
+      | "dsh";
     /** @enum {string} */
     AgentModelsSwitchScope: "all" | "follow_default" | "selected";
     /** @enum {string} */

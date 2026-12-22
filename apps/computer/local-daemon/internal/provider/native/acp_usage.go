@@ -18,7 +18,29 @@ func tokenCountPrompt(c TokenCount) int64 {
 	return max(c.Input, 0) + max(c.CacheRead, 0) + max(c.CacheWrite, 0)
 }
 
-func byorSessionCurrentModel(session acpSession) string {
+// dshConfigOptionsCurrentModel extracts the active canonical "provider/model"
+// strictly from a single ACP frame's configOptions (never falling back to an
+// earlier frame's models.currentModelId). Returns "" when missing, empty, or
+// undecodable.
+func dshConfigOptionsCurrentModel(options []acpConfigOption) string {
+	for _, option := range options {
+		if option.ID == "model" || option.Category == "model" {
+			if canonical, _, _, ok := DecodeDSHModelOptionValue(option.CurrentValue); ok {
+				return canonical
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+func byorSessionCurrentModelForKind(kind string, session acpSession) string {
+	if kind == "dsh" {
+		// DeepSeek Harness active model evidence MUST come strictly from the
+		// latest frame's configOptions so an earlier session.Models.CurrentModelID
+		// can never shadow a cloud rewrite or missing model option.
+		return dshConfigOptionsCurrentModel(session.ConfigOptions)
+	}
 	if session.Models != nil {
 		if id := strings.TrimSpace(session.Models.CurrentModelID); id != "" {
 			return id

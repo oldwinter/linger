@@ -31,7 +31,8 @@ components:
         - AgentModelsSourceModeByok
     AgentModelsRuntime:
       type: string
-      enum: [claude, codex, pi, antigravity, gemini, cursor, opencode, hermes]
+      enum:
+        [claude, codex, pi, antigravity, gemini, cursor, opencode, hermes, dsh]
       x-enum-varnames:
         - AgentModelsRuntimeClaude
         - AgentModelsRuntimeCodex
@@ -41,6 +42,7 @@ components:
         - AgentModelsRuntimeCursor
         - AgentModelsRuntimeOpencode
         - AgentModelsRuntimeHermes
+        - AgentModelsRuntimeDsh
     AgentModelsMultimodalSummary:
       type: object
       additionalProperties: false

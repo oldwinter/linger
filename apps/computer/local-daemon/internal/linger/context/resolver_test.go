@@ -1160,3 +1160,74 @@ func TestExecutionResolverInjectsCodexDirectGuideOnlyForCodex(t *testing.T) {
 		t.Fatalf("rollback Codex SystemPrompt unexpectedly included cleared CodexDirectGuide")
 	}
 }
+
+func TestResolverDSHSessionIdentitySkipsUnmaterializedAndAcceptsThreadIdAndLegacy(t *testing.T) {
+	t.Parallel()
+
+	workspace := t.TempDir()
+	resolver := ExecutionResolver{
+		Providers: map[string]ProviderInstallation{
+			"dsh": {Type: "dsh", ExecutablePath: "/usr/local/bin/dsh"},
+		},
+		WorkspaceGrants: map[string]WorkspaceGrant{
+			"grant-local": {GrantID: "grant-local", TenantID: "tenant-acme", Path: workspace},
+		},
+		Views: testContextViews{root: workspace},
+		Registrations: map[string]RegistrationBinding{
+			"registration-dsh": {
+				RegistrationID: "registration-dsh",
+				TenantID:       "tenant-acme",
+				OwnerActorID:   "actor-alice",
+				ProviderType:   "dsh",
+				Status:         registration.StatusOnline,
+			},
+		},
+	}
+	cmd := protocol.Command{
+		TenantID: "tenant-acme", RegistrationID: "registration-dsh", AssignmentRevision: 1,
+		WorkspaceGrantID: "grant-local", RuntimeType: "dsh",
+		ContextViewRef: json.RawMessage(`{"receipt_ref":"receipt-1"}`),
+	}
+
+	// 1. Unmaterialized synthetic sessionId (lingerMaterialized=false) must NOT become ResumeSessionID.
+	specFresh, err := resolver.Resolve(context.Background(), cmd, json.RawMessage(`{
+		"kind":"run.start",
+		"runtime":{"type":"dsh","model":"deepseek-official/deepseek-chat"},
+		"session":{"provider":"dsh","sessionId":"random-unmaterialized-uuid","lingerMaterialized":false},
+		"input":{"type":"text","text":"hello"}
+	}`))
+	if err != nil {
+		t.Fatalf("Resolve unmaterialized dsh: %v", err)
+	}
+	if specFresh.ResumeSessionID != "" {
+		t.Fatalf("expected empty ResumeSessionID for unmaterialized dsh session, got %q", specFresh.ResumeSessionID)
+	}
+
+	// 2. Canonical camelCase threadId resumes cleanly.
+	specCamel, err := resolver.Resolve(context.Background(), cmd, json.RawMessage(`{
+		"kind":"run.start",
+		"runtime":{"type":"dsh","model":"deepseek-official/deepseek-chat"},
+		"session":{"threadId":"dsh-real-session-1"},
+		"input":{"type":"text","text":"follow up"}
+	}`))
+	if err != nil {
+		t.Fatalf("Resolve threadId dsh: %v", err)
+	}
+	if specCamel.ResumeSessionID != "dsh-real-session-1" {
+		t.Fatalf("ResumeSessionID = %q, want dsh-real-session-1", specCamel.ResumeSessionID)
+	}
+
+	// 3. Historical snake_case thread_id remains backward compatible.
+	specLegacy, err := resolver.Resolve(context.Background(), cmd, json.RawMessage(`{
+		"kind":"run.start",
+		"runtime":{"type":"dsh","model":"deepseek-official/deepseek-chat"},
+		"session":{"thread_id":"dsh-legacy-session-2"},
+		"input":{"type":"text","text":"follow up legacy"}
+	}`))
+	if err != nil {
+		t.Fatalf("Resolve legacy thread_id dsh: %v", err)
+	}
+	if specLegacy.ResumeSessionID != "dsh-legacy-session-2" {
+		t.Fatalf("ResumeSessionID = %q, want dsh-legacy-session-2", specLegacy.ResumeSessionID)
+	}
+}

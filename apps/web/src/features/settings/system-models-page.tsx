@@ -35,6 +35,7 @@ import {
 import {
   resolveRuntimeSelectOptions,
   RUNTIME_DEFAULT_SENTINEL,
+  supportsSystemModelInvoke,
   WORKLOAD_COPY,
 } from "./system-models-shared";
 import { systemModelsMessages as m } from "./system-models.messages";
@@ -104,11 +105,21 @@ function initialDraft(
       (computer) => computer.computer_id === preferredComputerId,
     ) ?? fallbackComputer;
   const selectedRuntimes = Array.isArray(selectedComputer?.runtimes)
-    ? selectedComputer.runtimes
+    ? selectedComputer.runtimes.filter((runtime) =>
+        supportsSystemModelInvoke(runtime.type),
+      )
     : [];
+  const configuredRuntime = item.configured?.local_runtime_type;
+  const effectiveRuntime =
+    item.effective?.local_runtime_type &&
+    supportsSystemModelInvoke(item.effective.local_runtime_type)
+      ? item.effective.local_runtime_type
+      : undefined;
   const preferredRuntime =
-    item.configured?.local_runtime_type ??
-    item.effective?.local_runtime_type ??
+    (configuredRuntime && supportsSystemModelInvoke(configuredRuntime)
+      ? configuredRuntime
+      : undefined) ??
+    effectiveRuntime ??
     selectedRuntimes.find((runtime) => runtime.status === "ready")?.type ??
     selectedRuntimes[0]?.type ??
     "codex";
@@ -478,7 +489,11 @@ function WorkloadRouteCard({
     ...draft,
     computerId: effectiveComputerId,
   });
-  const canSaveCustom = Boolean(effectiveComputerId && draft.runtimeType);
+  const canSaveCustom = Boolean(
+    effectiveComputerId &&
+    draft.runtimeType &&
+    supportsSystemModelInvoke(draft.runtimeType),
+  );
 
   const statusTone =
     item.effective?.source === "another_me_fallback" ? "warning" : "info";
@@ -492,16 +507,18 @@ function WorkloadRouteCard({
       (computer) => computer.computer_id === nextComputerId,
     );
     const nextRuntimes = Array.isArray(nextComputer?.runtimes)
-      ? nextComputer.runtimes
+      ? nextComputer.runtimes.filter((runtime) =>
+          supportsSystemModelInvoke(runtime.type),
+        )
       : [];
-    const keepsRuntime = nextRuntimes.some(
-      (runtime) => runtime.type === draft.runtimeType,
-    );
+    const keepsRuntime =
+      supportsSystemModelInvoke(draft.runtimeType) &&
+      nextRuntimes.some((runtime) => runtime.type === draft.runtimeType);
     const nextRuntimeType = keepsRuntime
       ? draft.runtimeType
       : (nextRuntimes.find((runtime) => runtime.status === "ready")?.type ??
         nextRuntimes[0]?.type ??
-        draft.runtimeType);
+        "codex");
     setDraft((previous) => ({
       ...previous,
       computerId: nextComputerId,

@@ -4243,6 +4243,8 @@ type RunnerRuntimeDiagnostics struct {
 	Revision           uint64              `json:"revision"`
 	RuntimeDiagnostics []RuntimeDiagnostic `json:"runtime_diagnostics"`
 	WindowsGitBash     *bool               `json:"windows_git_bash,omitempty"`
+	ActiveOperations   []ActiveOperation   `json:"active_operations,omitempty"`
+	AgentRunners       []json.RawMessage   `json:"agent_runners,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RunnerRuntimeDiagnostics.

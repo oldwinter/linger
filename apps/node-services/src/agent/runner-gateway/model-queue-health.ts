@@ -1,5 +1,6 @@
 import {
   managedPiModelSource,
+  normalizeDshModelId,
   normalizeLocalPiModel,
 } from "@linger/service-kit/local-pi-model";
 import { admissionLimit } from "../../model-tasks.js";
@@ -167,10 +168,36 @@ export function isByokModelId(id: string | undefined): boolean {
   );
 }
 
+/** Whether a DeepSeek Harness model ID explicitly targets DeepSeek cloud,
+ * a managed ExternalGateway proxy (`extgw-*`), or BYOK cloud routing. */
+export function isExplicitCloudOrProxyDshModelId(
+  id: string | undefined,
+): boolean {
+  const normalized = normalizeDshModelId(id).toLowerCase();
+  if (!normalized) return false;
+  return (
+    normalized.startsWith("deepseek-official/") ||
+    normalized.startsWith("extgw-") ||
+    isByokModelId(normalized)
+  );
+}
+
 export function endpointModelLane(
   endpoint: ModelEndpointView,
 ): string | undefined {
-  if (endpoint.runtimeType !== "pi" || !endpoint.model) return undefined;
+  if (!endpoint.model) return undefined;
+  if (endpoint.runtimeType === "dsh") {
+    const normalized = normalizeDshModelId(endpoint.model);
+    if (!normalized || normalized === "dsh-default") return undefined;
+    if (isExplicitCloudOrProxyDshModelId(normalized)) {
+      return "cloud";
+    }
+    // Keep non-cloud dsh provider/model endpoints on their own per-model lane
+    // without inferring locality from provider name so cloud passthrough never
+    // shares endpoint state or drain limits with verified loopback dsh routes.
+    return `model:${normalized.toLowerCase()}`;
+  }
+  if (endpoint.runtimeType !== "pi") return undefined;
   if (isByokModelId(endpoint.model)) return "byok";
   if (managedPiModelSource(endpoint.model) === "local") {
     return `local:${normalizeLocalPiModel(endpoint.model)}`;

@@ -1421,6 +1421,7 @@ const (
 	AgentModelsRuntimeClaude      AgentModelsRuntime = "claude"
 	AgentModelsRuntimeCodex       AgentModelsRuntime = "codex"
 	AgentModelsRuntimeCursor      AgentModelsRuntime = "cursor"
+	AgentModelsRuntimeDsh         AgentModelsRuntime = "dsh"
 	AgentModelsRuntimeGemini      AgentModelsRuntime = "gemini"
 	AgentModelsRuntimeHermes      AgentModelsRuntime = "hermes"
 	AgentModelsRuntimeOpencode    AgentModelsRuntime = "opencode"
@@ -1437,6 +1438,8 @@ func (e AgentModelsRuntime) Valid() bool {
 	case AgentModelsRuntimeCodex:
 		return true
 	case AgentModelsRuntimeCursor:
+		return true
+	case AgentModelsRuntimeDsh:
 		return true
 	case AgentModelsRuntimeGemini:
 		return true
@@ -4550,6 +4553,7 @@ const (
 	LocalRuntimeTypeClaude      LocalRuntimeType = "claude"
 	LocalRuntimeTypeCodex       LocalRuntimeType = "codex"
 	LocalRuntimeTypeCursor      LocalRuntimeType = "cursor"
+	LocalRuntimeTypeDsh         LocalRuntimeType = "dsh"
 	LocalRuntimeTypeGemini      LocalRuntimeType = "gemini"
 	LocalRuntimeTypeHermes      LocalRuntimeType = "hermes"
 	LocalRuntimeTypeOpencode    LocalRuntimeType = "opencode"
@@ -4566,6 +4570,8 @@ func (e LocalRuntimeType) Valid() bool {
 	case LocalRuntimeTypeCodex:
 		return true
 	case LocalRuntimeTypeCursor:
+		return true
+	case LocalRuntimeTypeDsh:
 		return true
 	case LocalRuntimeTypeGemini:
 		return true

@@ -331,6 +331,8 @@ const PRICING_NAMESPACE_PREFIXES = new Set([
   "google",
   "gemini",
   "deepseek",
+  "deepseek-official",
+  "dsh",
   "qwen",
   "alibaba",
   "dashscope",

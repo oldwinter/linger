@@ -110,7 +110,8 @@ export type ServiceFeature =
   | "runtime_identity_diagnostics"
   | "runtime_health"
   | "host_memory_pressure_policy"
-  | "compaction_token_details";
+  | "compaction_token_details"
+  | "dsh_runtime";
 export type JsonValue =
   | null
   | boolean
@@ -152,7 +153,8 @@ export type CapabilitySkillsScan = LocalSkillCommandIdentity & {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   kind: "skills_scan";
 };
 export type Timestamp = string;
@@ -170,7 +172,8 @@ export type CapabilitySkillsPackage = LocalSkillCommandIdentity & {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   skill_name: string;
   expected_package_sha256?: string;
 };
@@ -368,7 +371,8 @@ export type CapabilityModelSource = LocalSkillCommandIdentity & {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   local_model_id?: LocalModelId;
   byok?: ByokConfigInput;
 };
@@ -425,6 +429,8 @@ export type LocalAiControlAction =
   | "local_custom_models_remove"
   | "hardware_accel_get"
   | "hardware_accel_set"
+  | "dsh_settings_get"
+  | "dsh_settings_set"
   | "local_benchmark_start"
   | "local_benchmark_status"
   | "local_benchmark_cancel"
@@ -768,7 +774,8 @@ export type OperationIdentity = OperationScope & {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
 };
 export type OperationStart = OperationScope & {
   type: "operation.start";
@@ -796,7 +803,8 @@ export type OperationStart = OperationScope & {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   host_access?: "trusted";
   request: RuntimeOperationRequest;
 };
@@ -893,7 +901,7 @@ export type DaemonToAgentEnvelope =
   | ComputerToolResult;
 /**
  * @minItems 1
- * @maxItems 8
+ * @maxItems 9
  */
 export type RuntimeDiagnostics =
   | [RuntimeDiagnostic]
@@ -925,6 +933,17 @@ export type RuntimeDiagnostics =
       RuntimeDiagnostic,
     ]
   | [
+      RuntimeDiagnostic,
+      RuntimeDiagnostic,
+      RuntimeDiagnostic,
+      RuntimeDiagnostic,
+      RuntimeDiagnostic,
+      RuntimeDiagnostic,
+      RuntimeDiagnostic,
+      RuntimeDiagnostic,
+    ]
+  | [
+      RuntimeDiagnostic,
       RuntimeDiagnostic,
       RuntimeDiagnostic,
       RuntimeDiagnostic,
@@ -1001,7 +1020,8 @@ export type ActiveOperation = OperationScope & {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   kind: "run.start";
   last_emitted_seq: NonNegativeInteger;
   last_acked_seq: NonNegativeInteger;
@@ -1213,7 +1233,8 @@ export type CapabilitySkillsScanned = LocalSkillCommandIdentity & {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   /**
    * @maxItems 256
    */
@@ -1244,7 +1265,8 @@ export type CapabilitySkillsPackaged = LocalSkillCommandIdentity & {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   skill_name: string;
   description: string;
   package_sha256: string;
@@ -2180,6 +2202,7 @@ export type RunUsage = [
       | "cursor"
       | "opencode"
       | "hermes"
+      | "dsh"
       | "unknown";
     last?: RunTokenCounts1;
     compaction_count?: NonNegativeInteger;
@@ -2208,6 +2231,7 @@ export type RunUsage = [
       | "cursor"
       | "opencode"
       | "hermes"
+      | "dsh"
       | "unknown";
     last?: RunTokenCounts1;
     compaction_count?: NonNegativeInteger;
@@ -2311,7 +2335,8 @@ export interface RuntimeRegistrationObservation {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   status: "online" | "offline" | "unavailable";
   revision: PositiveInteger;
   capabilities: Id[];
@@ -2339,7 +2364,8 @@ export interface RuntimeConfig {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   model?: string;
   reasoning_effort?: ReasoningEffort;
 }
@@ -2452,7 +2478,8 @@ export interface ProviderPrepare {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   execution_context_key: ExecutionContextKey;
   runtime_instance_id: ExecutionContextKey;
   context_view_ref: ContextViewRef;
@@ -2487,7 +2514,8 @@ export interface SessionCompact {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   execution_context_key: ExecutionContextKey;
   instructions?: string;
   kind: "session_compact";
@@ -2513,7 +2541,8 @@ export interface ModelInvoke {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   /**
    * Explicit provider model to run on this Runtime. Omitted leaves selection to the Runtime's own default; sent only to a Computer release that decodes it.
    */
@@ -2585,7 +2614,8 @@ export interface PreviousRuntimeSession {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   session_id: string;
 }
 export interface AgentInput {
@@ -2722,6 +2752,7 @@ export interface RunnerHello {
     | "cursor"
     | "opencode"
     | "hermes"
+    | "dsh"
   )[];
   runtime_diagnostics: RuntimeDiagnostics;
   capabilities: RunnerCapability[];
@@ -2738,7 +2769,8 @@ export interface RuntimeDiagnostic {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   status:
     | "not_installed"
     | "authentication_required"
@@ -2976,6 +3008,14 @@ export interface RunnerRuntimeDiagnostics {
    * Whether this Windows Computer has a usable non-WSL Git Bash runtime for dual-shell Pi runs. Sent only when runner.welcome service_features advertises windows_git_bash.
    */
   windows_git_bash?: boolean;
+  /**
+   * Active Operations withheld from runner.hello before runner.welcome negotiated dsh_runtime. Sent only when runner.welcome service_features advertises dsh_runtime.
+   */
+  active_operations?: ActiveOperation[];
+  /**
+   * Retained Agent Runner snapshots withheld from runner.hello before runner.welcome negotiated dsh_runtime. Sent only when runner.welcome service_features advertises dsh_runtime.
+   */
+  agent_runners?: AgentRunnerSnapshot[];
 }
 /**
  * One herdr agent pane that just became blocked, or finished work (working to idle or done), on this Computer. Sent once per pane state change while connected; nothing is resent after a reconnect.
@@ -4602,7 +4642,8 @@ export interface ModelSourceStatus {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   /**
    * After apply, the model the Computer's Agents run: the target model when the active Runtime offers it, else that Runtime's default.
    */
@@ -5446,7 +5487,8 @@ export interface RuntimeExecutionFailure {
     | "gemini"
     | "cursor"
     | "opencode"
-    | "hermes";
+    | "hermes"
+    | "dsh";
   runtime_version?: string;
   detail?: string;
   quota_resets_at?: string;

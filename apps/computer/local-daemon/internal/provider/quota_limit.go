@@ -29,7 +29,7 @@ const (
 // runtime subject to single-account quota cooldown tracking.
 func IsSubscriptionRuntime(runtime string) bool {
 	switch strings.ToLower(strings.TrimSpace(runtime)) {
-	case "claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes":
+	case "claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh":
 		return true
 	default:
 		return false
@@ -549,6 +549,8 @@ func subscriptionRuntimeDisplayName(runtime string) string {
 		return "OpenCode"
 	case "hermes":
 		return "Hermes"
+	case "dsh":
+		return "DeepSeek Harness"
 	default:
 		trimmed := strings.TrimSpace(runtime)
 		if trimmed == "" {
