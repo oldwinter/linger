@@ -731,6 +731,7 @@ export function ToolDshExtensionsPanel() {
                 <Button
                   aria-label={`${t(dm.actionUninstall)}: ${title}`}
                   data-testid={`dsh-extension-uninstall-${entry.package_name}`}
+                  data-voice-risk="never"
                   disabled={anyMutationBusy}
                   onClick={() => setPendingUninstall(entry)}
                   size="compact"
@@ -1078,7 +1079,7 @@ export function ToolDshExtensionsPanel() {
                     {t(dm.advancedCatalogUrlLabel)}
                   </label>
                   <input
-                    className="w-full rounded-lg border border-border bg-background px-3 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
+                    className="w-full rounded-lg border border-border bg-background px-3 py-1.5 text-sm text-foreground placeholder:text-app-placeholder focus:border-ring focus:outline-none"
                     data-testid="dsh-catalog-url-input"
                     id={`${dialogFormId}-catalog-url`}
                     onChange={(event) => setCatalogUrl(event.target.value)}
@@ -1181,7 +1182,7 @@ export function ToolDshExtensionsPanel() {
                 {t(dm.installSpecLabel)}
               </label>
               <input
-                className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
+                className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus:border-ring focus:outline-none"
                 data-testid="dsh-advanced-install-spec"
                 id={`${dialogFormId}-spec`}
                 onChange={(event) => setInstallSpec(event.target.value)}

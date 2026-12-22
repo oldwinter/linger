@@ -20,10 +20,12 @@ const (
 	// StateSchema versions dsh-extensions-state.json.
 	StateSchema = "linger.dsh-extensions-state/v1"
 
-	// CoreProfileBaseBundle and CoreProfileACPBundle are required for ACP sessions
+	// CoreProfileBaseBundle is the base runtime bundle required for ACP sessions
 	// and can never be disabled or uninstalled.
 	CoreProfileBaseBundle = "@deepseek-ai/dsh-base"
-	CoreProfileACPBundle  = "@deepseek-ai/dsh-acp-app"
+	// CoreProfileACPBundle is the ACP application bundle required for ACP sessions
+	// and can never be disabled or uninstalled.
+	CoreProfileACPBundle = "@deepseek-ai/dsh-acp-app"
 )
 
 // Machine-readable error codes returned across Daemon -> Gateway -> TeamHub -> UI.
@@ -77,6 +79,7 @@ func newCodedError(code, msg string, cause error) *Error {
 // ExtensionCategory groups DeepSeek Harness extensions into UI tiers.
 type ExtensionCategory string
 
+// Extension categories rendered as distinct tiers in Settings > Extensions.
 const (
 	CategoryBuiltin   ExtensionCategory = "builtin"
 	CategoryConnector ExtensionCategory = "connector"
