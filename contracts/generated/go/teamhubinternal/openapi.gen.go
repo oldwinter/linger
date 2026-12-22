@@ -5194,6 +5194,9 @@ type AgentRuntimeWorkState struct {
 	// MessageSteers Present on the work-state read. Steers a Message transaction queued for this Context that the Agent Service has not settled, in input order: a targeted Message for the running Run that reads its Inbox, or a native question's answer assigned to the Run that asked it.
 	MessageSteers *[]StoredAgentRuntimeInput    `json:"message_steers,omitempty"`
 	NextQueuedRun *AgentRuntimeQueuedRunPreview `json:"next_queued_run,omitempty"`
+
+	// WaitingInputIds Authoritative list of input_ids currently visible across claimable queued Runs and unsettled steering inputs in the same consistent work-state snapshot.
+	WaitingInputIds *[]string `json:"waiting_input_ids,omitempty"`
 }
 
 // AgentRuntimeWorkingStatusChangedEvent defines model for AgentRuntimeWorkingStatusChangedEvent.
@@ -5719,7 +5722,9 @@ type ExecutableOverrideSource string
 
 // FailUnavailableWaitingAgentContextWorkRequest defines model for FailUnavailableWaitingAgentContextWorkRequest.
 type FailUnavailableWaitingAgentContextWorkRequest struct {
-	ContextKey AgentRuntimeContextKey `json:"context_key"`
+	// AllowedInputIds Optional exact allowlist of visible input_ids frozen from a single consistent work-state snapshot before activation. When present, a queued Run is failed only when all of its associated input_ids are in this set, and a steering group is settled only when all of its input_ids are in this set, preventing out-of-order delayed PostgreSQL sequence commits from being failed.
+	AllowedInputIds *[]string              `json:"allowed_input_ids,omitempty"`
+	ContextKey      AgentRuntimeContextKey `json:"context_key"`
 
 	// Epoch The epoch a starting Agent Service process opened. Every Runtime write names it; a write naming an earlier epoch is rejected with CONTEXT_FENCED.
 	Epoch AgentServiceEpoch `json:"epoch"`

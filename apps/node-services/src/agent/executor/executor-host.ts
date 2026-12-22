@@ -3,7 +3,10 @@ import type {
   ContextTargetResidency,
   ExecutionContextRef,
 } from "./context-ref.js";
-import type { RunWakeKind } from "../agent-features/inbox-source/types.js";
+import type {
+  RunWakeKind,
+  RunWakeSource,
+} from "../agent-features/inbox-source/types.js";
 import type { AgentId } from "./types.js";
 
 /** A one-shot maintenance timer handed off to the registry on idle release. */
@@ -87,5 +90,9 @@ export interface ExecutorHost<TExecutor, TRuntimeSettings> {
    * Queued input that the executor cannot take up directly: activation and
    * any Runtime replacement go through the Context's lifecycle queue.
    */
-  takeUpQueuedInputSlow(executor: TExecutor, kind: RunWakeKind): Promise<void>;
+  takeUpQueuedInputSlow(
+    executor: TExecutor,
+    kind: RunWakeKind,
+    source?: RunWakeSource,
+  ): Promise<void>;
 }

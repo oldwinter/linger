@@ -67,6 +67,7 @@ import type { FlashbackSettings } from "../agent-features/flashback/index.js";
 import {
   RunWakeDispatcher,
   type RunWakeKind,
+  type RunWakeSource,
 } from "../agent-features/inbox-source/index.js";
 import {
   createTeamHubContextRuntimeState,
@@ -798,8 +799,11 @@ export const createAgentManagerApplication = (
     features,
     ...(runWakes
       ? {
-          redeliverWake: (contextKey: string, kind: RunWakeKind) =>
-            runWakes.wake(contextKey, kind),
+          redeliverWake: (
+            contextKey: string,
+            kind: RunWakeKind,
+            source?: RunWakeSource,
+          ) => runWakes.wake(contextKey, kind, source),
         }
       : {}),
     identityResolver: options.identityResolver,

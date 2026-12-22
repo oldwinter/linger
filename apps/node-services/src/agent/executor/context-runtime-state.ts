@@ -168,13 +168,25 @@ export interface ContextRuntimeStatePort {
   /** A run.queued hint proves queued work without another read. */
   noteQueuedRun?(): void;
   /**
-   * Returns the authoritative max waiting input_sequence observed for this
-   * Context before activation. Reuses cached work-state when fresh, refreshing
-   * only if an uninspected external wake arrived since the last read.
+   * Returns the authoritative visible waiting input_ids frozen before
+   * activation (or undefined when the backend does not expose them). Reuses
+   * cached work-state when fresh, refreshing after settlement or external
+   * wake notifications.
    */
-  captureWaitingInputSequence?(): RuntimeStateAwaitable<string | undefined>;
+  captureWaitingInputIds?(): RuntimeStateAwaitable<
+    readonly string[] | undefined
+  >;
+  /** Marks cached waiting-input snapshots stale so the next capture refreshes. */
+  invalidateWaitingInputSnapshot?(): void;
   /** Last observed max waiting input_sequence without triggering a network read. */
   observedWaitingInputSequence?(): string | undefined;
+  /** Last observed visible waiting input_ids without triggering a network read. */
+  observedWaitingInputIds?(): readonly string[] | undefined;
+  /** Reads the current authoritative waiting snapshot from TeamHub. */
+  refreshWaitingInputSnapshot?(): RuntimeStateAwaitable<{
+    readonly maxInputSequence?: string;
+    readonly waitingInputIds?: readonly string[];
+  }>;
   /** Reads the current authoritative max waiting input_sequence from TeamHub. */
   refreshWaitingInputSequence?(): RuntimeStateAwaitable<string | undefined>;
   /**
@@ -188,6 +200,7 @@ export interface ContextRuntimeStatePort {
     readonly failure: RuntimeExecutionFailure;
     readonly suspendIfEmpty: boolean;
     readonly maxInputSequence?: string;
+    readonly allowedInputIds?: readonly string[];
     readonly signal?: AbortSignal;
   }): RuntimeStateAwaitable<
     | {
@@ -464,6 +477,8 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   #nextQueuedRun: QueuedLocalRunPreview | null = null;
   #externalQueuedPending = false;
   #observedMaxInputSequence: bigint | undefined;
+  #observedWaitingInputIds: Set<string> | undefined;
+  #waitingInputSnapshotFresh = false;
   #closed = false;
   readonly #terminalRecoveryStop = new AbortController();
 
@@ -572,6 +587,13 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       // submission adds no new information: the original commit or the last
       // refresh already set the truthful local pending state.
       this.#recordQueuedWork();
+      if (this.#observedWaitingInputIds !== undefined) {
+        for (const message of messages) {
+          this.#observedWaitingInputIds.add(message.messageId);
+        }
+      }
+    } else {
+      this.#waitingInputSnapshotFresh = false;
     }
     if (result.context) {
       this.#onInputCommitted?.(result.context);
@@ -1187,16 +1209,45 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     return this.#observedMaxInputSequence?.toString();
   }
 
-  async captureWaitingInputSequence(): Promise<string | undefined> {
+  observedWaitingInputIds(): readonly string[] | undefined {
+    return this.#observedWaitingInputIds
+      ? [...this.#observedWaitingInputIds]
+      : undefined;
+  }
+
+  invalidateWaitingInputSnapshot(): void {
+    this.#waitingInputSnapshotFresh = false;
+  }
+
+  async captureWaitingInputIds(): Promise<readonly string[] | undefined> {
     this.#assertOpen();
     if (
       !this.#externalQueuedPending &&
-      this.#observedMaxInputSequence !== undefined
+      this.#waitingInputSnapshotFresh &&
+      this.#observedWaitingInputIds !== undefined
     ) {
-      return this.#observedMaxInputSequence.toString();
+      return [...this.#observedWaitingInputIds];
     }
     await this.#refreshWorkState();
-    return this.#observedMaxInputSequence?.toString();
+    return this.#observedWaitingInputIds
+      ? [...this.#observedWaitingInputIds]
+      : undefined;
+  }
+
+  async refreshWaitingInputSnapshot(): Promise<{
+    readonly maxInputSequence?: string;
+    readonly waitingInputIds?: readonly string[];
+  }> {
+    this.#assertOpen();
+    await this.#refreshWorkState();
+    return {
+      ...(this.#observedMaxInputSequence !== undefined
+        ? { maxInputSequence: this.#observedMaxInputSequence.toString() }
+        : {}),
+      ...(this.#observedWaitingInputIds !== undefined
+        ? { waitingInputIds: [...this.#observedWaitingInputIds] }
+        : {}),
+    };
   }
 
   async refreshWaitingInputSequence(): Promise<string | undefined> {
@@ -1211,6 +1262,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     readonly failure: RuntimeExecutionFailure;
     readonly suspendIfEmpty: boolean;
     readonly maxInputSequence?: string;
+    readonly allowedInputIds?: readonly string[];
     readonly signal?: AbortSignal;
   }): Promise<
     | {
@@ -1238,9 +1290,13 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
           ...(input.maxInputSequence !== undefined
             ? { max_input_sequence: input.maxInputSequence }
             : {}),
+          ...(input.allowedInputIds !== undefined
+            ? { allowed_input_ids: [...input.allowedInputIds] }
+            : {}),
         },
         input.signal,
       );
+      this.#waitingInputSnapshotFresh = false;
       if (result.remaining_waiting_count === 0) {
         this.#hasQueuedRuns = false;
         this.#hasPendingWork = false;
@@ -1249,6 +1305,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
         this.#locallyQueuedRuns.clear();
         this.#acceptedAt.clear();
         this.#observedMaxInputSequence = 0n;
+        this.#observedWaitingInputIds?.clear();
       }
       return {
         skippedRunning: result.skipped_running,
@@ -1276,6 +1333,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     this.#locallyQueuedRuns.clear();
     this.#nextQueuedRun = null;
     this.#externalQueuedPending = false;
+    this.#waitingInputSnapshotFresh = false;
     this.#terminalRecoveryStop.abort();
     this.#onClose?.();
   }
@@ -1372,8 +1430,24 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
         const parsed = parseOptionalNonNegativeInt64(state.max_input_sequence);
         if (parsed !== undefined) this.#observedMaxInputSequence = parsed;
       }
-    } else if (state.max_input_sequence !== undefined) {
-      this.#advanceObservedInputSequence(state.max_input_sequence);
+      if (state.waiting_input_ids !== undefined) {
+        this.#observedWaitingInputIds = new Set(state.waiting_input_ids);
+        this.#waitingInputSnapshotFresh = true;
+      } else {
+        this.#observedWaitingInputIds = undefined;
+        this.#waitingInputSnapshotFresh = false;
+      }
+    } else {
+      this.#waitingInputSnapshotFresh = false;
+      if (state.max_input_sequence !== undefined) {
+        this.#advanceObservedInputSequence(state.max_input_sequence);
+      }
+      if (state.waiting_input_ids !== undefined) {
+        this.#observedWaitingInputIds ??= new Set();
+        for (const id of state.waiting_input_ids) {
+          this.#observedWaitingInputIds.add(id);
+        }
+      }
     }
     const steers = (state.message_steers ?? []).flatMap((input) =>
       input.steer_group_id
@@ -1411,6 +1485,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   noteQueuedRun(): void {
     this.#nextQueuedRun = null;
     this.#externalQueuedPending = true;
+    this.#waitingInputSnapshotFresh = false;
     this.#recordQueuedWork();
   }
 

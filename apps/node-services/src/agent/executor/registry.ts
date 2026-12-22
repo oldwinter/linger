@@ -2,7 +2,10 @@ import { isDeepStrictEqual } from "node:util";
 import { asError } from "@linger/service-kit";
 import type { BuiltinAgentFeatures } from "../agent-features/builtin.js";
 import type { ContextBootstrap } from "../agent-features/contracts.js";
-import type { RunWakeKind } from "../agent-features/inbox-source/types.js";
+import type {
+  RunWakeKind,
+  RunWakeSource,
+} from "../agent-features/inbox-source/types.js";
 import {
   createAgentLogger,
   type AgentLogger,
@@ -202,7 +205,11 @@ export interface ExecutorRegistryDependencies<TRuntimeSettings> {
    * Hands a held Run wake back to the wake router once its Context can take
    * it up, so a queued Message never waits for the periodic waiting-Run scan.
    */
-  readonly redeliverWake?: (contextKey: string, kind: RunWakeKind) => void;
+  readonly redeliverWake?: (
+    contextKey: string,
+    kind: RunWakeKind,
+    source?: RunWakeSource,
+  ) => void;
 }
 
 const IDENTITY_RETRY_INITIAL_DELAY_MS = 250;
@@ -269,6 +276,7 @@ export class ExecutorRegistry<
       readonly record: ExecutionContextRecord;
       readonly runtime: TRuntimeSettings;
       readonly pausedAtMaxInputSequence?: string;
+      readonly pausedAtWaitingInputIds?: ReadonlySet<string>;
     }
   >();
   readonly #closeAbort = new AbortController();
@@ -311,7 +319,7 @@ export class ExecutorRegistry<
   // Wakes a Context received while it was stopping for an unbind, replaced,
   // or waiting for a deferred restore. The wake router delivered them once;
   // without this they would wait for the periodic waiting-Run scan.
-  readonly #heldWakes = new Map<string, Set<RunWakeKind>>();
+  readonly #heldWakes = new Map<string, Map<RunWakeKind, RunWakeSource>>();
   readonly #redeliverWake?: ExecutorRegistryDependencies<TRuntimeSettings>["redeliverWake"];
   readonly #restoreRetryDelayMs:
     | number
@@ -369,8 +377,8 @@ export class ExecutorRegistry<
     },
     canRunMaintenance: (runtime) => this.#canRunMaintenance?.(runtime) === true,
     isSuperseded: (context) => this.#isSuperseded(context),
-    takeUpQueuedInputSlow: (context, kind) =>
-      this.#takeUpQueuedInputSlow(context, kind),
+    takeUpQueuedInputSlow: (context, kind, source) =>
+      this.#takeUpQueuedInputSlow(context, kind, source),
   };
   #unsubscribeContextStore: (() => void) | null = null;
   #unsubscribeContextUnbind: (() => void) | null = null;
@@ -2306,9 +2314,19 @@ export class ExecutorRegistry<
       },
       onPauseConvergence: async () => {
         const context = this.#contexts.get(key);
-        const pausedAtMaxInputSequence =
-          context?.observedWaitingInputSequence() ??
-          (await context?.refreshWaitingInputSequence().catch(() => undefined));
+        let pausedAtMaxInputSequence = context?.observedWaitingInputSequence();
+        let observedIds = context?.observedWaitingInputIds();
+        if (
+          context &&
+          pausedAtMaxInputSequence === undefined &&
+          observedIds === undefined
+        ) {
+          const refreshed = await context
+            .refreshWaitingInputSnapshot()
+            .catch(() => undefined);
+          pausedAtMaxInputSequence = refreshed?.maxInputSequence;
+          observedIds = refreshed?.waitingInputIds;
+        }
         if (
           this.#closeAbort.signal.aborted ||
           this.#deletingAgents.has(record.ref.agentId) ||
@@ -2321,6 +2339,9 @@ export class ExecutorRegistry<
           runtime,
           ...(pausedAtMaxInputSequence !== undefined
             ? { pausedAtMaxInputSequence }
+            : {}),
+          ...(observedIds !== undefined
+            ? { pausedAtWaitingInputIds: new Set(observedIds) }
             : {}),
         });
       },
@@ -2419,6 +2440,7 @@ export class ExecutorRegistry<
   async #takeUpQueuedInputSlow(
     context: ContextExecutor<TRuntimeSettings>,
     kind: RunWakeKind,
+    source: RunWakeSource = "event",
   ): Promise<void> {
     const record = context.record;
     const ref = record.ref;
@@ -2437,7 +2459,7 @@ export class ExecutorRegistry<
         this.#unboundContextKeys.has(key) ||
         deferred?.afterUnbind
       ) {
-        this.#holdWake(ref, kind);
+        this.#holdWake(ref, kind, source);
         return;
       }
       // A failure backoff stands; the restored Runtime reads its work, and
@@ -2448,15 +2470,35 @@ export class ExecutorRegistry<
         const readyNow =
           this.#restoreRecovery?.isRuntimeReady?.(context.runtime) === true;
         let hasNewerInput = false;
-        if (!readyNow && paused.pausedAtMaxInputSequence !== undefined) {
-          const latestSeq = await context
-            .refreshWaitingInputSequence()
-            .catch(() => undefined);
-          if (
-            latestSeq !== undefined &&
-            BigInt(latestSeq) > BigInt(paused.pausedAtMaxInputSequence)
-          ) {
-            hasNewerInput = true;
+        if (!readyNow) {
+          const hasBaseline =
+            paused.pausedAtWaitingInputIds !== undefined ||
+            paused.pausedAtMaxInputSequence !== undefined;
+          if (!hasBaseline) {
+            // Older TeamHub builds omit waiting snapshot metadata; let live
+            // new-input events bypass an empty baseline pause so upgraded
+            // servers or newly arrived inputs self-heal while periodic scans
+            // stay paused.
+            hasNewerInput = source === "event";
+          } else {
+            const snapshot = await context
+              .refreshWaitingInputSnapshot()
+              .catch(() => undefined);
+            if (
+              paused.pausedAtWaitingInputIds !== undefined &&
+              snapshot?.waitingInputIds !== undefined
+            ) {
+              hasNewerInput = snapshot.waitingInputIds.some(
+                (id) => !paused.pausedAtWaitingInputIds!.has(id),
+              );
+            } else if (
+              paused.pausedAtMaxInputSequence !== undefined &&
+              snapshot?.maxInputSequence !== undefined
+            ) {
+              hasNewerInput =
+                BigInt(snapshot.maxInputSequence) >
+                BigInt(paused.pausedAtMaxInputSequence);
+            }
           }
         }
         if (!readyNow && !hasNewerInput) return;
@@ -2475,6 +2517,18 @@ export class ExecutorRegistry<
             targetResidency: "active",
           })
         : ((await this.#replaceSupersededIdleContext(context)) ?? context);
+      // Invalidate stale/empty waiting-input snapshots before activating on a
+      // queued/steered wake so post-settlement arrivals are captured before
+      // preflight (while preserving zero extra round trips on a freshly
+      // initialized Context that already observed non-empty waiting inputs).
+      const cachedIds = current.observedWaitingInputIds();
+      if (
+        current.hasAttemptedActivation ||
+        cachedIds === undefined ||
+        cachedIds.length === 0
+      ) {
+        current.invalidateWaitingInputSnapshot();
+      }
       // TeamHub needs no residency write for a Context that already targets
       // active residency; only a suspended one is recorded as wanted again.
       const wakeScopeKey = this.#scopeKey(current.runtime);
@@ -3036,13 +3090,21 @@ export class ExecutorRegistry<
     }
   }
 
-  #holdWake(ref: Readonly<ExecutionContextRef>, kind: RunWakeKind): void {
+  #holdWake(
+    ref: Readonly<ExecutionContextRef>,
+    kind: RunWakeKind,
+    source: RunWakeSource = "event",
+  ): void {
     const key = encodeExecutionContextRef(ref);
-    const kinds = this.#heldWakes.get(key) ?? new Set<RunWakeKind>();
-    kinds.add(kind);
+    const kinds =
+      this.#heldWakes.get(key) ?? new Map<RunWakeKind, RunWakeSource>();
+    if (kinds.get(kind) !== "event") {
+      kinds.set(kind, source);
+    }
     this.#heldWakes.set(key, kinds);
     this.#contextLogger(ref).log("info", "activation.wake_held", {
       kind,
+      source,
       reason: this.#unboundContextKeys.has(key) ? "unbinding" : "replaced",
     });
     this.#releaseHeldWakes(ref);
@@ -3064,7 +3126,7 @@ export class ExecutorRegistry<
     // A failure backoff stands: the restored Runtime reads its work.
     if (deferred && !deferred.afterUnbind) return;
     this.#contextLogger(ref).log("info", "activation.wake_released", {
-      kinds: [...kinds],
+      kinds: [...kinds.keys()],
       restoreStarted: deferred !== undefined,
     });
     if (deferred) {
@@ -3073,7 +3135,10 @@ export class ExecutorRegistry<
       this.#deferredContextRestores.delete(key);
       this.#launchRestoreRetry(deferred);
     }
-    for (const kind of kinds) this.#redeliverWake?.(key, kind);
+    for (const [kind, source] of kinds) {
+      if (source === "scan") this.#redeliverWake?.(key, kind, "scan");
+      else this.#redeliverWake?.(key, kind);
+    }
   }
 
   async #persistTargetResidency(

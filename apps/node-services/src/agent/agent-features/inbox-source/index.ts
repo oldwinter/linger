@@ -12,6 +12,7 @@ export type {
   NotificationContextInput,
   NotificationContextMessage,
   RunWakeKind,
+  RunWakeSource,
   RunWakeTarget,
   RunWakeTargetHandle,
   RunWakeTargetRegistrar,

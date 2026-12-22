@@ -126,6 +126,7 @@ func (a *App) failUnavailableWaitingAgentContextWork(c *gin.Context) {
 		Failure          *teamhubinternal.AgentRuntimeExecutionFailure `json:"failure"`
 		SuspendIfEmpty   *bool                                         `json:"suspend_if_empty"`
 		MaxInputSequence json.RawMessage                               `json:"max_input_sequence"`
+		AllowedInputIDs  json.RawMessage                               `json:"allowed_input_ids"`
 	}
 	if !a.decodeAgentRuntimeStateBody(c, &request) {
 		return
@@ -148,6 +149,25 @@ func (a *App) failUnavailableWaitingAgentContextWork(c *gin.Context) {
 		}
 		maxInputSequence = &parsed
 	}
+	var allowedInputIDs []string
+	if len(request.AllowedInputIDs) > 0 {
+		trimmed := bytes.TrimSpace(request.AllowedInputIDs)
+		var rawItems []json.RawMessage
+		if bytes.Equal(trimmed, []byte("null")) || json.Unmarshal(trimmed, &rawItems) != nil {
+			a.writeAgentRuntimeStateError(c, "fail unavailable waiting Context work", agentruntimestate.ErrInvalid)
+			return
+		}
+		allowedInputIDs = make([]string, 0, len(rawItems))
+		for _, item := range rawItems {
+			itemTrimmed := bytes.TrimSpace(item)
+			var value string
+			if bytes.Equal(itemTrimmed, []byte("null")) || json.Unmarshal(itemTrimmed, &value) != nil {
+				a.writeAgentRuntimeStateError(c, "fail unavailable waiting Context work", agentruntimestate.ErrInvalid)
+				return
+			}
+			allowedInputIDs = append(allowedInputIDs, value)
+		}
+	}
 	failureJSON, err := json.Marshal(request.Failure)
 	if err != nil {
 		a.writeAgentRuntimeStateError(c, "fail unavailable waiting Context work", agentruntimestate.ErrInvalid)
@@ -161,6 +181,7 @@ func (a *App) failUnavailableWaitingAgentContextWork(c *gin.Context) {
 		Failure:          failureJSON,
 		SuspendIfEmpty:   *request.SuspendIfEmpty,
 		MaxInputSequence: maxInputSequence,
+		AllowedInputIDs:  allowedInputIDs,
 	})
 	if a.writeAgentRuntimeStateError(c, "fail unavailable waiting Context work", err) {
 		return
@@ -622,37 +643,34 @@ func (a *App) clearAgentRuntimeSession(c *gin.Context) {
 
 func (a *App) getAgentRuntimeWorkState(c *gin.Context) {
 	params := contractParams[teamhubinternal.GetAgentRuntimeWorkStateParams](c)
-	pending, err := a.agentRuntimeState.ContextHasPendingWork(c.Request.Context(), params.ContextKey)
-	if a.writeAgentRuntimeStateError(c, "get Runtime pending work", err) {
+	snapshot, err := a.agentRuntimeState.GetWorkStateSnapshot(c.Request.Context(), params.ContextKey)
+	if a.writeAgentRuntimeStateError(c, "get Runtime work state", err) {
 		return
 	}
-	preview, err := a.agentRuntimeState.NextClaimableRun(c.Request.Context(), params.ContextKey)
-	if a.writeAgentRuntimeStateError(c, "get Runtime queued Runs", err) {
-		return
-	}
-	queued := preview != nil
+	queued := snapshot.NextQueuedRun != nil
 	var nextQueuedRun *teamhubinternal.AgentRuntimeQueuedRunPreview
-	if preview != nil {
+	if snapshot.NextQueuedRun != nil {
 		nextQueuedRun = &teamhubinternal.AgentRuntimeQueuedRunPreview{
-			RunId:            preview.RunID,
-			InitialSourceIds: preview.InitialSourceIDs,
+			RunId:            snapshot.NextQueuedRun.RunID,
+			InitialSourceIds: snapshot.NextQueuedRun.InitialSourceIDs,
 		}
 	}
-	steers, err := a.agentRuntimeState.ListMessageSteers(c.Request.Context(), params.ContextKey)
-	if a.writeAgentRuntimeStateError(c, "list Runtime Message steers", err) {
-		return
-	}
-	messageSteers, err := storedAgentRuntimeInputsToContract(steers)
+	messageSteers, err := storedAgentRuntimeInputsToContract(snapshot.MessageSteers)
 	if a.writeAgentRuntimeStateProjectionError(c, "project Runtime Message steers", err) {
 		return
 	}
-	maxSeq, err := a.agentRuntimeState.MaxWaitingInputSequence(c.Request.Context(), params.ContextKey)
-	if a.writeAgentRuntimeStateError(c, "get Runtime max waiting input sequence", err) {
-		return
+	maxSeqStr := strconv.FormatInt(snapshot.MaxInputSequence, 10)
+	waitingIDs := snapshot.WaitingInputIDs
+	if waitingIDs == nil {
+		waitingIDs = []string{}
 	}
-	maxSeqStr := strconv.FormatInt(maxSeq, 10)
 	c.JSON(http.StatusOK, teamhubinternal.AgentRuntimeWorkState{
-		HasPendingWork: pending, HasQueuedRuns: queued, NextQueuedRun: nextQueuedRun, MessageSteers: &messageSteers, MaxInputSequence: &maxSeqStr,
+		HasPendingWork:   snapshot.HasPendingWork,
+		HasQueuedRuns:    queued,
+		NextQueuedRun:    nextQueuedRun,
+		MessageSteers:    &messageSteers,
+		MaxInputSequence: &maxSeqStr,
+		WaitingInputIds:  &waitingIDs,
 	})
 }
 

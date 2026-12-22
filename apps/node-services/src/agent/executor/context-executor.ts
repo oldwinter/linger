@@ -11,7 +11,10 @@ import {
 } from "../observability/agent-log.js";
 import type { ComposedContextFeatures } from "../agent-features/compose.js";
 import type { BuiltinAgentFeatures } from "../agent-features/builtin.js";
-import type { RunWakeKind } from "../agent-features/inbox-source/types.js";
+import type {
+  RunWakeKind,
+  RunWakeSource,
+} from "../agent-features/inbox-source/types.js";
 import { TOOL_APPROVAL_FEATURE_ID } from "../agent-features/tool-approval/index.js";
 import { inboxInputFact } from "../agent-features/inbox-source/accepted-fact.js";
 import type {
@@ -265,6 +268,7 @@ export class ContextExecutor<TRuntimeSettings> {
   #activationFinishedAtMs: number | undefined;
   #idleSince: number | null = null;
   #lastSuspendRefusedReason: "has_waiting_work" | "unsupported" | null = null;
+  #activationAttempts = 0;
   #reportedActivity: ContextActivity | null = null;
   #stopped = false;
   readonly #lifecycleController = new AbortController();
@@ -321,8 +325,34 @@ export class ContextExecutor<TRuntimeSettings> {
     return this.#lastSuspendRefusedReason;
   }
 
+  get hasAttemptedActivation(): boolean {
+    return this.#activationAttempts > 0;
+  }
+
   observedWaitingInputSequence(): string | undefined {
     return this.#state?.observedWaitingInputSequence?.();
+  }
+
+  observedWaitingInputIds(): readonly string[] | undefined {
+    return this.#state?.observedWaitingInputIds?.();
+  }
+
+  invalidateWaitingInputSnapshot(): void {
+    this.#state?.invalidateWaitingInputSnapshot?.();
+  }
+
+  async refreshWaitingInputSnapshot(): Promise<
+    | {
+        readonly maxInputSequence?: string;
+        readonly waitingInputIds?: readonly string[];
+      }
+    | undefined
+  > {
+    if (this.#state?.refreshWaitingInputSnapshot) {
+      return await this.#state.refreshWaitingInputSnapshot();
+    }
+    const maxInputSequence = await this.#state?.refreshWaitingInputSequence?.();
+    return maxInputSequence !== undefined ? { maxInputSequence } : undefined;
   }
 
   async refreshWaitingInputSequence(): Promise<string | undefined> {
@@ -717,7 +747,10 @@ export class ContextExecutor<TRuntimeSettings> {
    * at once; otherwise activation goes through the registry's lifecycle
    * queue, and the activated Runtime reads its work.
    */
-  async takeUpQueuedInput(kind: RunWakeKind): Promise<void> {
+  async takeUpQueuedInput(
+    kind: RunWakeKind,
+    source: RunWakeSource = "event",
+  ): Promise<void> {
     // An unused preparation takes the slow path, which re-reads the Agent's
     // configuration once: a profile edit does not notify Agent Service, and
     // TeamHub accepts the first Session only at the revision its Run was
@@ -731,7 +764,7 @@ export class ContextExecutor<TRuntimeSettings> {
       return;
     }
     await this.#ready;
-    await this.#host.takeUpQueuedInputSlow(this, kind);
+    await this.#host.takeUpQueuedInputSlow(this, kind, source);
   }
 
   #isReadyForQueuedInput(): boolean {
@@ -1916,17 +1949,19 @@ export class ContextExecutor<TRuntimeSettings> {
     const wakeLocalModel =
       this.#preparation === null &&
       (explicitWakeLocalModel || state.hasPendingWork());
-    // Capture the authoritative pre-activation max input_sequence before
-    // preflight/activation so authentication_required settlement uses a fixed
-    // monotonic upper bound (never relative wall-clock elapsed time). On fresh
-    // Contexts and trusted turns this reads cached state with zero round trips;
-    // on resume it runs in parallel with requirePersistedSession.
-    const [previousSession, authFailureInputSequence] = await Promise.all([
+    this.#activationAttempts += 1;
+    // Capture the authoritative visible waiting input_ids from one consistent
+    // TeamHub snapshot before preflight/activation so authentication_required
+    // settlement never fails out-of-order delayed PostgreSQL commits or
+    // post-reauth arrivals. On fresh Contexts and trusted turns this reads
+    // cached state with zero round trips; on resume it runs in parallel with
+    // requirePersistedSession.
+    const [previousSession, authFailureInputIds] = await Promise.all([
       mode === "resume"
         ? requirePersistedSession(state)
         : Promise.resolve(undefined),
       state.failUnavailableWaiting
-        ? Promise.resolve(state.captureWaitingInputSequence?.()).catch(
+        ? Promise.resolve(state.captureWaitingInputIds?.()).catch(
             () => undefined,
           )
         : Promise.resolve(undefined),
@@ -2317,12 +2352,13 @@ export class ContextExecutor<TRuntimeSettings> {
       const preOpenedRunId = preOpenedSession
         ? preOpenedStatus.opening?.runId
         : undefined;
+      state.invalidateWaitingInputSnapshot?.();
       if (failure) {
         await this.#failQueuedRuns(
           failure,
           activationId,
           preOpenedRunId,
-          authFailureInputSequence,
+          authFailureInputIds,
         );
       } else if (preOpenedSession && !handedOffStatusToRunLoop) {
         await Promise.resolve(
@@ -2348,7 +2384,7 @@ export class ContextExecutor<TRuntimeSettings> {
     failure: RuntimeExecutionFailure,
     activationId: string,
     preOpenedStatusRunId?: string,
-    authFailureInputSequence?: string,
+    authFailureInputIds?: readonly string[],
   ): Promise<void> {
     const state = this.#requireState();
     const epoch = state.executionEpoch?.();
@@ -2358,18 +2394,19 @@ export class ContextExecutor<TRuntimeSettings> {
       failure,
     } as const;
     try {
-      // Settle authentication_required atomically in TeamHub using the fixed
-      // authoritative max_input_sequence captured before activation so lock
-      // waits, same-Inbox coalescing, and HTTP replays never fail fresher
-      // post-reauth inputs. Never fall back to an unbounded claim/fail loop
-      // when the boundary is unavailable or the endpoint is unsupported.
+      // Settle authentication_required atomically in TeamHub using the exact
+      // visible input_id allowlist frozen before activation so out-of-order
+      // delayed PostgreSQL sequence commits, lock-wait coalescing, and HTTP
+      // replays never fail inputs invisible at activation start. Never fall
+      // back to an unbounded claim/fail loop when the boundary is unavailable
+      // or the endpoint is unsupported.
       if (
         failure.code === "authentication_required" &&
         state.failUnavailableWaiting
       ) {
         if (
-          authFailureInputSequence === undefined ||
-          authFailureInputSequence === "0"
+          authFailureInputIds === undefined ||
+          authFailureInputIds.length === 0
         ) {
           this.#log(
             "warn",
@@ -2380,7 +2417,7 @@ export class ContextExecutor<TRuntimeSettings> {
         }
         const settled = await state.failUnavailableWaiting({
           minWaitMs: 0,
-          maxInputSequence: authFailureInputSequence,
+          allowedInputIds: authFailureInputIds,
           error: terminal.error,
           failure,
           suspendIfEmpty: false,

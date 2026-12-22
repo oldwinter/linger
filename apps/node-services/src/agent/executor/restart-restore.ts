@@ -176,14 +176,25 @@ export const restoreRecentlyUsedContexts = async (
   let abortListening = false;
   let stopped = false;
 
-  const readyEpoch = (computerId?: string, runtimeType?: string): number => {
-    if (computerId === undefined) return anyReadyEpoch;
-    const computerEpoch = readyEpochs.get(computerId) ?? 0;
+  const readyEpochIn = (
+    epochs: ReadonlyMap<string, number>,
+    anyEpoch: number,
+    computerId?: string,
+    runtimeType?: string,
+  ): number => {
+    if (computerId === undefined) return anyEpoch;
+    const computerEpoch = epochs.get(computerId) ?? 0;
     if (runtimeType === undefined) return computerEpoch;
-    return (
-      computerEpoch + (readyEpochs.get(`${computerId}\0${runtimeType}`) ?? 0)
-    );
+    return computerEpoch + (epochs.get(`${computerId}\0${runtimeType}`) ?? 0);
   };
+
+  const readyEpoch = (computerId?: string, runtimeType?: string): number =>
+    readyEpochIn(readyEpochs, anyReadyEpoch, computerId, runtimeType);
+
+  const snapshotReadyEpochs = () => ({
+    epochs: new Map(readyEpochs),
+    anyEpoch: anyReadyEpoch,
+  });
 
   const releaseSubscription = () => {
     unsubscribe?.();
@@ -273,6 +284,7 @@ export const restoreRecentlyUsedContexts = async (
     let runtimeUnavailableTimerRetries = 0;
     let runtimeUnavailableWakeRetries = 0;
     let claimDegradeRetries = 0;
+    let admitReadyRetries = 0;
     let recoverableRetries = 0;
     let trackingRuntimeUnavailable = false;
     activeRestoreAttempts += 1;
@@ -299,6 +311,11 @@ export const restoreRecentlyUsedContexts = async (
               return { done: true, outcome: { status: "skipped" } };
             }
             try {
+              // Subscribe before the first admit so a ready transition arriving
+              // while admit() is in flight is recorded and never lost before
+              // parking.
+              ensureSubscription();
+              const epochsBeforeAdmit = snapshotReadyEpochs();
               // Re-admit every attempt: the Agent may have switched placement or
               // Computer since the Context was listed, parked, or last retried.
               const admission = await deps.admit(ref);
@@ -312,13 +329,29 @@ export const restoreRecentlyUsedContexts = async (
                 admission.status === "offline" ||
                 admission.status === "runtime_unavailable"
               ) {
-                return { done: true, outcome: admission };
+                const epochBefore = readyEpochIn(
+                  epochsBeforeAdmit.epochs,
+                  epochsBeforeAdmit.anyEpoch,
+                  admission.computerId,
+                  admission.runtimeType,
+                );
+                const epochNow = readyEpoch(
+                  admission.computerId,
+                  admission.runtimeType,
+                );
+                if (epochNow !== epochBefore && admitReadyRetries < 2) {
+                  admitReadyRetries += 1;
+                  return { done: false, retryImmediately: true };
+                }
+                return {
+                  done: true,
+                  outcome: admission,
+                  readyEpochAtReturn: epochNow,
+                };
               }
               computerId = admission.computerId;
               runtimeType = admission.runtimeType;
-              // Subscribe before restore() so a ready event arriving during
-              // claim or secondary admit advances readyEpoch and is never lost.
-              ensureSubscription();
+              const epochsBeforeRestore = snapshotReadyEpochs();
               readyEpochBefore = readyEpoch(computerId, runtimeType);
               const outcome = await deps.restore(ref);
               if (outcome.status === "runtime_unavailable") {
@@ -351,14 +384,18 @@ export const restoreRecentlyUsedContexts = async (
                   }
                   return { done: true, outcome: { status: "skipped" } };
                 }
+                const epochBeforeRecheckPlacement = readyEpochIn(
+                  epochsBeforeRestore.epochs,
+                  epochsBeforeRestore.anyEpoch,
+                  recheck.computerId,
+                  recheck.runtimeType,
+                );
                 const currentRecheckEpoch = readyEpoch(
                   recheck.computerId,
                   recheck.runtimeType,
                 );
                 if (
-                  recheck.computerId === computerId &&
-                  recheck.runtimeType === runtimeType &&
-                  currentRecheckEpoch !== readyEpochBefore &&
+                  currentRecheckEpoch !== epochBeforeRecheckPlacement &&
                   claimDegradeRetries < 2
                 ) {
                   claimDegradeRetries += 1;

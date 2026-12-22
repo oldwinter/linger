@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/app"
@@ -596,11 +597,68 @@ func TestSetContextResidencyOnlyIfNoWaitingWorkGuardAndHTTPEndpoints(t *testing.
 			"suspend_if_empty":   false,
 			"max_input_sequence": nil,
 		},
+		{ // null allowed_input_ids
+			"context_key":       contextKey,
+			"epoch":             epoch,
+			"min_wait_ms":       0,
+			"error":             "unavailable",
+			"failure":           testUnavailableFailureJSON,
+			"suspend_if_empty":  false,
+			"allowed_input_ids": nil,
+		},
+		{ // null element in allowed_input_ids
+			"context_key":       contextKey,
+			"epoch":             epoch,
+			"min_wait_ms":       0,
+			"error":             "unavailable",
+			"failure":           testUnavailableFailureJSON,
+			"suspend_if_empty":  false,
+			"allowed_input_ids": []any{nil},
+		},
+		{ // duplicate element in allowed_input_ids
+			"context_key":       contextKey,
+			"epoch":             epoch,
+			"min_wait_ms":       0,
+			"error":             "unavailable",
+			"failure":           testUnavailableFailureJSON,
+			"suspend_if_empty":  false,
+			"allowed_input_ids": []string{"dup-id", "dup-id"},
+		},
 	}
 	for idx, payload := range invalidPayloads {
 		badStatus, badBody := agentRuntimeStateRequest(t, handler, http.MethodPost, "/v0/agent-runtime/contexts/fail-unavailable-waiting", teamHubInternalToken, payload)
 		assertAgentRuntimeHTTPError(t, badStatus, badBody, http.StatusBadRequest, "INVALID_REQUEST")
 		_ = idx
+	}
+
+	// Empty allowed_input_ids array is valid and fails 0 Runs safely.
+	status, body = agentRuntimeStateRequest(t, handler, http.MethodPost, "/v0/agent-runtime/contexts/fail-unavailable-waiting", teamHubInternalToken, map[string]any{
+		"context_key":       contextKey,
+		"epoch":             epoch,
+		"min_wait_ms":       0,
+		"error":             "unavailable",
+		"failure":           testUnavailableFailureJSON,
+		"suspend_if_empty":  true,
+		"allowed_input_ids": []string{},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("empty allowed_input_ids status=%d body=%s", status, body)
+	}
+	var emptyAllowedResp teamhubinternal.FailUnavailableWaitingAgentContextWorkResult
+	decode(t, body, &emptyAllowedResp)
+	if len(emptyAllowedResp.FailedRunIds) != 0 || emptyAllowedResp.RemainingWaitingCount != 1 || emptyAllowedResp.Suspended {
+		t.Fatalf("empty allowed_input_ids must protect queued work: %+v", emptyAllowedResp)
+	}
+
+	// Verify work-state exposes waiting_input_ids from the same consistent snapshot.
+	status, body = agentRuntimeStateRequest(t, handler, http.MethodGet, "/v0/agent-runtime/work-state?context_key="+url.QueryEscape(contextKey), teamHubInternalToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("work-state waiting_input_ids status=%d body=%s", status, body)
+	}
+	var wsSnap teamhubinternal.AgentRuntimeWorkState
+	decode(t, body, &wsSnap)
+	if wsSnap.WaitingInputIds == nil || len(*wsSnap.WaitingInputIds) != 1 {
+		t.Fatalf("expected 1 waiting_input_id in work-state, got %+v", wsSnap.WaitingInputIds)
 	}
 
 	// Verify fresh queued Run returns server-computed retry_after_ms via HTTP (P2-8).
@@ -703,6 +761,305 @@ func TestSetContextResidencyOnlyIfNoWaitingWorkGuardAndHTTPEndpoints(t *testing.
 	raceErr := <-errCh
 	if !errors.Is(raceErr, agentruntimestate.ErrContextHasWaitingWork) {
 		t.Fatalf("guarded suspend after concurrent inbox commit err=%v, want ErrContextHasWaitingWork", raceErr)
+	}
+}
+
+func TestFailUnavailableWaitingAllowedInputIDsProtectsOutOfOrderDelayedCommit(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env := newRuntimeStateTestEnv(t)
+	useAllActionableRuntimeAgent(t, env)
+
+	// Case 1: Ordinary Inbox out-of-order commit — Txn B allocates a lower
+	// input_sequence first while staying uncommitted; Txn A allocates a higher
+	// sequence and commits; snapshot freezes only A's visible input_id; B then
+	// commits and the exact same request is replayed. B must remain queued!
+	txB, err := env.pool.Begin(t.Context())
+	if err != nil {
+		t.Fatalf("begin txB: %v", err)
+	}
+	defer txB.Rollback(t.Context())
+	if _, err := txB.Exec(t.Context(), `
+		INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments)
+		VALUES('ooo-inbox-b','tenant_acme',$1,'actor_acme_alice','delayed B','[{"type":"text","content":"delayed B"}]'::jsonb)
+	`, testRuntimeInboxRoom); err != nil {
+		t.Fatalf("txB insert message: %v", err)
+	}
+	if _, err := txB.Exec(t.Context(), `
+		SELECT queue_agent_inbox_notification($1,$2,'tenant_acme','ooo-inbox-b',1,true)
+	`, env.contextKey, "room:"+testRuntimeInboxRoom); err != nil {
+		t.Fatalf("txB queue inbox notification: %v", err)
+	}
+	var runIDB, inputIDB string
+	if err := txB.QueryRow(t.Context(), `
+		SELECT input_id, coalesce(local_run_id, '') FROM agent_runtime_inputs
+		WHERE context_key=$1 AND source_message_id='ooo-inbox-b'
+	`, env.contextKey).Scan(&inputIDB, &runIDB); err != nil || runIDB == "" || inputIDB == "" {
+		t.Fatalf("txB read queued input: inputIDB=%q runIDB=%q err=%v", inputIDB, runIDB, err)
+	}
+
+	// Commit A with a higher sequence while B is still uncommitted.
+	runA := queueRuntimeInboxMessage(t, env, "ooo-inbox-a", "2", "visible A", true)
+	snapA, err := env.service.GetWorkStateSnapshot(t.Context(), env.contextKey)
+	if err != nil {
+		t.Fatalf("GetWorkStateSnapshot(A): %v", err)
+	}
+	if len(snapA.WaitingInputIDs) != 1 || snapA.WaitingInputIDs[0] != runA.InputID {
+		t.Fatalf("expected only visible A (%q) in snapshot, got %+v", runA.InputID, snapA.WaitingInputIDs)
+	}
+
+	settledA, err := env.service.FailUnavailableWaiting(t.Context(), agentruntimestate.FailUnavailableWaitingInput{
+		ContextKey:      env.contextKey,
+		Epoch:           env.epoch,
+		MinWaitMs:       0,
+		Error:           "Runtime authentication required",
+		Failure:         json.RawMessage(`{"code":"authentication_required","runtime_type":"antigravity"}`),
+		SuspendIfEmpty:  false,
+		AllowedInputIDs: snapA.WaitingInputIDs,
+	})
+	if err != nil {
+		t.Fatalf("FailUnavailableWaiting(A): %v", err)
+	}
+	if len(settledA.FailedRunIDs) != 1 || settledA.FailedRunIDs[0] != runA.RunID {
+		t.Fatalf("expected only Run A failed, got %+v", settledA)
+	}
+
+	// Now commit delayed Txn B (which holds a strictly lower input_sequence than A!).
+	if err := txB.Commit(t.Context()); err != nil {
+		t.Fatalf("commit txB: %v", err)
+	}
+	var seqA, seqB int64
+	if err := env.pool.QueryRow(t.Context(), `SELECT input_sequence FROM agent_runtime_inputs WHERE context_key=$1 AND input_id=$2`, env.contextKey, runA.InputID).Scan(&seqA); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.pool.QueryRow(t.Context(), `SELECT input_sequence FROM agent_runtime_inputs WHERE context_key=$1 AND input_id=$2`, env.contextKey, inputIDB).Scan(&seqB); err != nil {
+		t.Fatal(err)
+	}
+	if seqB >= seqA {
+		t.Fatalf("expected delayed commit seqB < seqA to exercise out-of-order sequence visibility, got seqB=%d seqA=%d", seqB, seqA)
+	}
+
+	// Replay the EXACT same request with A's frozen allowlist: B must stay queued!
+	replayedA, err := env.service.FailUnavailableWaiting(t.Context(), agentruntimestate.FailUnavailableWaitingInput{
+		ContextKey:      env.contextKey,
+		Epoch:           env.epoch,
+		MinWaitMs:       0,
+		Error:           "Runtime authentication required",
+		Failure:         json.RawMessage(`{"code":"authentication_required","runtime_type":"antigravity"}`),
+		SuspendIfEmpty:  true,
+		AllowedInputIDs: snapA.WaitingInputIDs,
+	})
+	if err != nil {
+		t.Fatalf("replay FailUnavailableWaiting(A): %v", err)
+	}
+	if len(replayedA.FailedRunIDs) != 0 || replayedA.RemainingWaitingCount != 1 || replayedA.Suspended {
+		t.Fatalf("replay with A allowlist must protect lower-sequence delayed commit B: %+v", replayedA)
+	}
+	var statusB string
+	if err := env.pool.QueryRow(t.Context(), `SELECT status FROM agent_local_runs WHERE run_id=$1`, runIDB).Scan(&statusB); err != nil {
+		t.Fatal(err)
+	}
+	if statusB != "queued" {
+		t.Fatalf("expected delayed commit Run B to remain queued, got %q", statusB)
+	}
+
+	// Clean up B before Case 2 (Trusted Turn out-of-order commit).
+	if _, err := env.service.FailUnavailableWaiting(t.Context(), agentruntimestate.FailUnavailableWaitingInput{
+		ContextKey:      env.contextKey,
+		Epoch:           env.epoch,
+		MinWaitMs:       0,
+		Error:           "cleanup B",
+		Failure:         json.RawMessage(`{"code":"authentication_required","runtime_type":"antigravity"}`),
+		SuspendIfEmpty:  false,
+		AllowedInputIDs: []string{inputIDB},
+	}); err != nil {
+		t.Fatalf("cleanup B: %v", err)
+	}
+
+	// Case 2: Trusted turn commits with higher seq while Txn B2 holds a lower uncommitted seq.
+	txB2, err := env.pool.Begin(t.Context())
+	if err != nil {
+		t.Fatalf("begin txB2: %v", err)
+	}
+	defer txB2.Rollback(t.Context())
+	if _, err := txB2.Exec(t.Context(), `
+		INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments)
+		VALUES('ooo-inbox-b2','tenant_acme',$1,'actor_acme_alice','delayed B2','[{"type":"text","content":"delayed B2"}]'::jsonb)
+	`, testRuntimeInboxRoom); err != nil {
+		t.Fatalf("txB2 insert message: %v", err)
+	}
+	if _, err := txB2.Exec(t.Context(), `
+		SELECT queue_agent_inbox_notification($1,$2,'tenant_acme','ooo-inbox-b2',3,true)
+	`, env.contextKey, "room:"+testRuntimeInboxRoom); err != nil {
+		t.Fatalf("txB2 queue inbox notification: %v", err)
+	}
+	var runIDB2, inputIDB2 string
+	if err := txB2.QueryRow(t.Context(), `
+		SELECT input_id, coalesce(local_run_id, '') FROM agent_runtime_inputs
+		WHERE context_key=$1 AND source_message_id='ooo-inbox-b2'
+	`, env.contextKey).Scan(&inputIDB2, &runIDB2); err != nil || runIDB2 == "" || inputIDB2 == "" {
+		t.Fatalf("txB2 read queued input: inputIDB2=%q runIDB2=%q err=%v", inputIDB2, runIDB2, err)
+	}
+
+	trustedA2, err := env.service.SubmitTrustedTurn(t.Context(), agentruntimestate.SubmitTrustedTurnInput{
+		ContextKey: env.contextKey,
+		Epoch:      env.epoch,
+		Inputs:     []agentruntimestate.RuntimeInput{runtimeInput("ooo-trusted-a2", "trusted_turn", "", "trusted A2")},
+	})
+	if err != nil {
+		t.Fatalf("SubmitTrustedTurn(A2): %v", err)
+	}
+	trustedAllowlist := []string{"ooo-trusted-a2"}
+	settledA2, err := env.service.FailUnavailableWaiting(t.Context(), agentruntimestate.FailUnavailableWaitingInput{
+		ContextKey:      env.contextKey,
+		Epoch:           env.epoch,
+		MinWaitMs:       0,
+		Error:           "Runtime authentication required",
+		Failure:         json.RawMessage(`{"code":"authentication_required","runtime_type":"antigravity"}`),
+		SuspendIfEmpty:  false,
+		AllowedInputIDs: trustedAllowlist,
+	})
+	if err != nil {
+		t.Fatalf("FailUnavailableWaiting(A2): %v", err)
+	}
+	if len(settledA2.FailedRunIDs) != 1 || settledA2.FailedRunIDs[0] != trustedA2.RunID {
+		t.Fatalf("expected only trusted Run A2 failed, got %+v", settledA2)
+	}
+
+	if err := txB2.Commit(t.Context()); err != nil {
+		t.Fatalf("commit txB2: %v", err)
+	}
+	var seqA2, seqB2 int64
+	if err := env.pool.QueryRow(t.Context(), `SELECT input_sequence FROM agent_runtime_inputs WHERE context_key=$1 AND input_id='ooo-trusted-a2'`, env.contextKey).Scan(&seqA2); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.pool.QueryRow(t.Context(), `SELECT input_sequence FROM agent_runtime_inputs WHERE context_key=$1 AND input_id=$2`, env.contextKey, inputIDB2).Scan(&seqB2); err != nil {
+		t.Fatal(err)
+	}
+	if seqB2 >= seqA2 {
+		t.Fatalf("expected seqB2 < seqA2 for trusted-turn out-of-order test, got seqB2=%d seqA2=%d", seqB2, seqA2)
+	}
+	replayedA2, err := env.service.FailUnavailableWaiting(t.Context(), agentruntimestate.FailUnavailableWaitingInput{
+		ContextKey:      env.contextKey,
+		Epoch:           env.epoch,
+		MinWaitMs:       0,
+		Error:           "Runtime authentication required",
+		Failure:         json.RawMessage(`{"code":"authentication_required","runtime_type":"antigravity"}`),
+		SuspendIfEmpty:  true,
+		AllowedInputIDs: trustedAllowlist,
+	})
+	if err != nil {
+		t.Fatalf("replay FailUnavailableWaiting(A2): %v", err)
+	}
+	if len(replayedA2.FailedRunIDs) != 0 || replayedA2.RemainingWaitingCount != 1 || replayedA2.Suspended {
+		t.Fatalf("replay with trusted A2 allowlist must protect delayed commit B2: %+v", replayedA2)
+	}
+	var statusB2 string
+	if err := env.pool.QueryRow(t.Context(), `SELECT status FROM agent_local_runs WHERE run_id=$1`, runIDB2).Scan(&statusB2); err != nil {
+		t.Fatal(err)
+	}
+	if statusB2 != "queued" {
+		t.Fatalf("expected delayed commit Run B2 to remain queued, got %q", statusB2)
+	}
+}
+
+func TestFailUnavailableWaitingConcurrentWithEnqueueSteerNoDeadlock(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env := newRuntimeStateTestEnv(t)
+	useAllActionableRuntimeAgent(t, env)
+
+	// Queue EnqueueSteer and FailUnavailableWaiting concurrently behind a held
+	// Context lock across multiple iterations to prove canonical lock order
+	// (no PostgreSQL 40P01 deadlock between steering input rows and Context).
+	for iter := range 3 {
+		groupID := fmt.Sprintf("steer-deadlock-group-%d", iter)
+		msgID := fmt.Sprintf("steer-deadlock-msg-%d", iter)
+		if _, err := env.pool.Exec(t.Context(), `
+			INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments)
+			VALUES($1,'tenant_acme',$2,'actor_acme_alice','race steer','[{"type":"text","content":"race steer"}]'::jsonb)
+		`, msgID, testRuntimeInboxRoom); err != nil {
+			t.Fatalf("iter %d seed message: %v", iter, err)
+		}
+		payload := fmt.Sprintf(`{"messageId":%q,"sourceInboxIds":["room:%s"],"text":"race steer"}`, msgID, testRuntimeInboxRoom)
+		if _, err := env.pool.Exec(t.Context(), `
+			INSERT INTO agent_runtime_inputs(context_key,input_id,payload,payload_hash,source_kind,source_inbox_id,source_message_id,status,selection_result,steer_group_id,created_at)
+			VALUES($1,$2,$3::jsonb,sha256($6::bytea),'inbox',$4,$2,'steering','{"selected":"trusted_inbox_notification"}'::jsonb,$5,clock_timestamp()-interval '15 minutes')
+		`, env.contextKey, msgID, payload, "room:"+testRuntimeInboxRoom, groupID, []byte(payload)); err != nil {
+			t.Fatalf("iter %d seed steer: %v", iter, err)
+		}
+
+		blockerTx, err := env.pool.Begin(t.Context())
+		if err != nil {
+			t.Fatalf("iter %d begin blocker: %v", iter, err)
+		}
+		if _, err := blockerTx.Exec(t.Context(), `SELECT 1 FROM agent_execution_contexts WHERE context_key=$1 FOR NO KEY UPDATE`, env.contextKey); err != nil {
+			_ = blockerTx.Rollback(t.Context())
+			t.Fatalf("iter %d lock context: %v", iter, err)
+		}
+
+		enqueueErrCh := make(chan error, 1)
+		failErrCh := make(chan error, 1)
+		go func() {
+			_, callErr := env.service.EnqueueSteer(t.Context(), agentruntimestate.EnqueueSteerInput{
+				ContextKey: env.contextKey,
+				Epoch:      env.epoch,
+				GroupID:    groupID,
+			})
+			enqueueErrCh <- callErr
+		}()
+		go func() {
+			_, callErr := env.service.FailUnavailableWaiting(t.Context(), agentruntimestate.FailUnavailableWaitingInput{
+				ContextKey:     env.contextKey,
+				Epoch:          env.epoch,
+				MinWaitMs:      600_000,
+				Error:          "Local Computer runtime antigravity remained unavailable",
+				Failure:        testUnavailableFailureJSON,
+				SuspendIfEmpty: false,
+			})
+			failErrCh <- callErr
+		}()
+
+		// Wait briefly so both transactions queue on the held Context row lock.
+		deadline := time.Now().Add(200 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			var waiting int
+			_ = env.pool.QueryRow(t.Context(), `
+				SELECT count(*) FROM pg_stat_activity
+				WHERE datname=current_database() AND wait_event_type='Lock'
+			`).Scan(&waiting)
+			if waiting >= 2 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if err := blockerTx.Rollback(t.Context()); err != nil {
+			t.Fatalf("iter %d rollback blocker: %v", iter, err)
+		}
+
+		enqueueErr := <-enqueueErrCh
+		failErr := <-failErrCh
+		for label, callErr := range map[string]error{"EnqueueSteer": enqueueErr, "FailUnavailableWaiting": failErr} {
+			if callErr == nil {
+				continue
+			}
+			var pgErr *pgconn.PgError
+			if errors.As(callErr, &pgErr) && pgErr.Code == "40P01" {
+				t.Fatalf("iter %d %s hit PostgreSQL 40P01 deadlock: %v", iter, label, callErr)
+			}
+			t.Fatalf("iter %d %s unexpected error: %v", iter, label, callErr)
+		}
+
+		// Clean up any queued Run created if EnqueueSteer ran before FailUnavailableWaiting.
+		ageQueuedWork(t, env.pool, env.contextKey, 15*time.Minute)
+		if _, err := env.service.FailUnavailableWaiting(t.Context(), agentruntimestate.FailUnavailableWaitingInput{
+			ContextKey:     env.contextKey,
+			Epoch:          env.epoch,
+			MinWaitMs:      600_000,
+			Error:          "cleanup",
+			Failure:        testUnavailableFailureJSON,
+			SuspendIfEmpty: false,
+		}); err != nil {
+			t.Fatalf("iter %d cleanup: %v", iter, err)
+		}
 	}
 }
 

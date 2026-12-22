@@ -2744,8 +2744,10 @@ export interface components {
       failure: components["schemas"]["AgentRuntimeExecutionFailure"];
       /** @description When true, atomically sets target_residency=suspended in the same transaction only if zero waiting Runs and zero unsettled steers remain. */
       suspend_if_empty: boolean;
-      /** @description Optional authoritative upper bound on input_sequence (captured from work-state). When set, only queued Runs whose inputs all satisfy input_sequence <= max_input_sequence and steering groups whose inputs all satisfy input_sequence <= max_input_sequence are eligible, keeping fixed-batch settlement idempotent across lock waits and HTTP replays. */
+      /** @description Optional authoritative upper bound on input_sequence (captured from work-state). When set, only queued Runs whose inputs all satisfy input_sequence <= max_input_sequence and steering groups whose inputs all satisfy input_sequence <= max_input_sequence are eligible. */
       max_input_sequence?: components["schemas"]["AgentRuntimeInt64"];
+      /** @description Optional exact allowlist of visible input_ids frozen from a single consistent work-state snapshot before activation. When present, a queued Run is failed only when all of its associated input_ids are in this set, and a steering group is settled only when all of its input_ids are in this set, preventing out-of-order delayed PostgreSQL sequence commits from being failed. */
+      allowed_input_ids?: string[];
     };
     FailUnavailableWaitingAgentContextWorkResult: {
       skipped_running: boolean;
@@ -3115,6 +3117,8 @@ export interface components {
       message_steers?: components["schemas"]["StoredAgentRuntimeInput"][];
       /** @description Authoritative maximum input_sequence across claimable queued Runs and unsettled steering inputs for this Context (0 when empty). */
       max_input_sequence?: components["schemas"]["AgentRuntimeInt64"];
+      /** @description Authoritative list of input_ids currently visible across claimable queued Runs and unsettled steering inputs in the same consistent work-state snapshot. */
+      waiting_input_ids?: string[];
     };
     OpenAgentRuntimeStatusRequest: {
       context_key: components["schemas"]["AgentRuntimeContextKey"];

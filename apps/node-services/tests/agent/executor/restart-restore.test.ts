@@ -927,4 +927,94 @@ describe("restart Context restore orchestration", () => {
       eventsOf(logs, "manager.restart_restore_completed")[0]?.fields,
     ).toMatchObject({ restoredCount: 1, runtimeUnavailableCount: 0 });
   });
+
+  it("captures ready arriving during the first admit before returning runtime_unavailable without waiting for a second ready", async () => {
+    let admitCalls = 0;
+    let restoreCalls = 0;
+    let readyFired = false;
+    const { deps, fireReady, subscribers, logs } = harness({
+      keys: [keyOf("room-ready-during-first-admit")],
+      admit: vi.fn(async (): Promise<RestartRestoreAdmission> => {
+        admitCalls += 1;
+        if (admitCalls === 1) {
+          // Only ready event arrives BEFORE the first admit resolves.
+          readyFired = true;
+          fireReady("computer-1", ["antigravity"]);
+          return {
+            status: "runtime_unavailable",
+            computerId: "computer-1",
+            runtimeType: "antigravity",
+          };
+        }
+        return {
+          status: "eligible",
+          computerId: "computer-1",
+          runtimeType: "antigravity",
+        };
+      }),
+      restore: vi.fn(async () => {
+        restoreCalls += 1;
+        return { status: "restored" as const };
+      }),
+    });
+
+    await restoreRecentlyUsedContexts(deps);
+    expect(readyFired).toBe(true);
+    expect(admitCalls).toBe(2);
+    expect(restoreCalls).toBe(1);
+    expect(subscribers()).toBe(0);
+    expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+    expect(
+      eventsOf(logs, "manager.restart_restore_completed")[0]?.fields,
+    ).toMatchObject({ restoredCount: 1, runtimeUnavailableCount: 0 });
+  });
+
+  it("retries immediately when claim degrades and secondary admit moves to a new placement whose only ready arrived during recheck", async () => {
+    let admitCalls = 0;
+    let restoreCalls = 0;
+    const { deps, fireReady, subscribers, logs } = harness({
+      keys: [keyOf("room-claim-degrade-moved-placement")],
+      admit: vi.fn(async (): Promise<RestartRestoreAdmission> => {
+        admitCalls += 1;
+        if (admitCalls === 1) {
+          return {
+            status: "eligible",
+            computerId: "c1",
+            runtimeType: "codex",
+          };
+        }
+        if (admitCalls === 2) {
+          // Placement switched to c2/antigravity and c2/antigravity's ONLY
+          // ready event fires while secondary admit is resolving.
+          fireReady("c2", ["antigravity"]);
+          return {
+            status: "runtime_unavailable",
+            computerId: "c2",
+            runtimeType: "antigravity",
+          };
+        }
+        return {
+          status: "eligible",
+          computerId: "c2",
+          runtimeType: "antigravity",
+        };
+      }),
+      restore: vi.fn(async () => {
+        restoreCalls += 1;
+        if (restoreCalls === 1) {
+          return { status: "runtime_unavailable" as const };
+        }
+        return { status: "restored" as const };
+      }),
+    });
+
+    await restoreRecentlyUsedContexts(deps);
+    expect(admitCalls).toBe(3);
+    expect(restoreCalls).toBe(2);
+    expect(subscribers()).toBe(0);
+    expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+    expect(
+      eventsOf(logs, "manager.restart_restore_completed")[0]?.fields,
+    ).toMatchObject({ restoredCount: 1, runtimeUnavailableCount: 0 });
+  });
 });

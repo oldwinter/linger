@@ -138,6 +138,17 @@ type FailUnavailableWaitingInput struct {
 	Failure          json.RawMessage `json:"failure"`
 	SuspendIfEmpty   bool            `json:"suspend_if_empty"`
 	MaxInputSequence *int64          `json:"max_input_sequence,omitempty"`
+	AllowedInputIDs  []string        `json:"allowed_input_ids,omitempty"`
+}
+
+// WorkStateSnapshot captures a Context's waiting work from a single consistent
+// PostgreSQL REPEATABLE READ snapshot.
+type WorkStateSnapshot struct {
+	HasPendingWork   bool
+	NextQueuedRun    *QueuedRunPreview
+	MessageSteers    []StoredRuntimeInput
+	MaxInputSequence int64
+	WaitingInputIDs  []string
 }
 
 // FailUnavailableWaitingResult reports the committed outcome of FailUnavailableWaiting.

@@ -13,7 +13,87 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
-const maxUnavailableWaitingMinWaitMs = 86_400_000
+const (
+	maxUnavailableWaitingMinWaitMs = 86_400_000
+	maxAllowedInputIDs             = 10_000
+)
+
+// GetWorkStateSnapshot reads a Context's pending work, next claimable Run,
+// unsettled message steers, max input_sequence, and exact visible waiting
+// input_ids inside one REPEATABLE READ read-only PostgreSQL snapshot.
+func (s *Service) GetWorkStateSnapshot(ctx context.Context, contextKey string) (WorkStateSnapshot, error) {
+	if _, err := DecodeContextKey(contextKey); err != nil {
+		return WorkStateSnapshot{}, ErrInvalid
+	}
+	if s == nil || s.pool == nil {
+		return WorkStateSnapshot{}, ErrInvalid
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return WorkStateSnapshot{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	queries := store.New(tx)
+	if _, err := queries.GetAgentExecutionContext(ctx, contextKey); isNoRows(err) {
+		return WorkStateSnapshot{}, ErrNotFound
+	} else if err != nil {
+		return WorkStateSnapshot{}, err
+	}
+	pending, err := queries.AgentRuntimeContextHasPendingWork(ctx, contextKey)
+	if err != nil {
+		return WorkStateSnapshot{}, err
+	}
+	var preview *QueuedRunPreview
+	runID, err := queries.NextClaimableAgentLocalRunID(ctx, contextKey)
+	if err != nil && !isNoRows(err) {
+		return WorkStateSnapshot{}, err
+	}
+	if err == nil {
+		inputs, err := queries.ListAgentLocalRunInputs(ctx, runID)
+		if err != nil {
+			return WorkStateSnapshot{}, err
+		}
+		provenance, err := runtimeStatusProvenance(inputs)
+		if err != nil {
+			return WorkStateSnapshot{}, err
+		}
+		sourceIDs := provenance.SourceInboxIDs
+		if sourceIDs == nil {
+			sourceIDs = []string{}
+		}
+		preview = &QueuedRunPreview{RunID: runID, InitialSourceIDs: sourceIDs}
+	}
+	steerRows, err := queries.ListAgentContextMessageSteers(ctx, contextKey)
+	if err != nil {
+		return WorkStateSnapshot{}, err
+	}
+	steers := make([]StoredRuntimeInput, 0, len(steerRows))
+	for _, row := range steerRows {
+		steer, err := storedInputFromRow(row)
+		if err != nil {
+			return WorkStateSnapshot{}, err
+		}
+		steers = append(steers, steer)
+	}
+	maxSeq, err := queries.MaxWaitingAgentContextInputSequence(ctx, contextKey)
+	if err != nil {
+		return WorkStateSnapshot{}, err
+	}
+	waitingIDs, err := queries.ListWaitingAgentContextInputIDs(ctx, contextKey)
+	if err != nil {
+		return WorkStateSnapshot{}, err
+	}
+	if waitingIDs == nil {
+		waitingIDs = []string{}
+	}
+	return WorkStateSnapshot{
+		HasPendingWork:   pending,
+		NextQueuedRun:    preview,
+		MessageSteers:    steers,
+		MaxInputSequence: maxSeq,
+		WaitingInputIDs:  waitingIDs,
+	}, nil
+}
 
 // MaxWaitingInputSequence returns the authoritative maximum input_sequence
 // across claimable queued Runs and unsettled steering inputs for contextKey
@@ -54,6 +134,19 @@ func (s *Service) FailUnavailableWaiting(
 	if input.MaxInputSequence != nil && *input.MaxInputSequence < 0 {
 		return FailUnavailableWaitingResult{}, ErrInvalid
 	}
+	var allowedSet map[string]struct{}
+	if input.AllowedInputIDs != nil {
+		if len(input.AllowedInputIDs) > maxAllowedInputIDs || hasDuplicateOrBlank(input.AllowedInputIDs) {
+			return FailUnavailableWaitingResult{}, ErrInvalid
+		}
+		allowedSet = make(map[string]struct{}, len(input.AllowedInputIDs))
+		for _, id := range input.AllowedInputIDs {
+			if utf8.RuneCountInString(id) > 256 {
+				return FailUnavailableWaitingResult{}, ErrInvalid
+			}
+			allowedSet[id] = struct{}{}
+		}
+	}
 	errorSummary := strings.TrimSpace(input.Error)
 	if errorSummary == "" || utf8.RuneCountInString(errorSummary) > 1000 {
 		return FailUnavailableWaitingResult{}, ErrInvalid
@@ -77,10 +170,10 @@ func (s *Service) FailUnavailableWaiting(
 
 	var settledTenantID, settledActorID string
 	result, err := executeEpochTx(ctx, s, input.Epoch, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (FailUnavailableWaitingResult, error) {
-		// Pre-read source inbox hints before locking the Context so
-		// lockInboxContext acquires Task and Room membership locks in canonical
-		// order before the Context row lock.
-		inboxHints, err := collectUnavailableWaitingInboxHints(ctx, queries, input.ContextKey)
+		// Pre-read source inbox hints without locking before locking the Context
+		// so lockInboxContext acquires Task and Room membership locks in
+		// canonical order before the Context row lock and any input row locks.
+		inboxHints, preLockedInboxes, err := collectUnavailableWaitingInboxHints(ctx, queries, input.ContextKey)
 		if err != nil {
 			return FailUnavailableWaitingResult{}, err
 		}
@@ -150,6 +243,12 @@ func (s *Service) FailUnavailableWaiting(
 					sawFreshWork = true
 					continue
 				}
+				if allowedSet != nil {
+					if len(row.InputIds) == 0 || !allInputIDsAllowed(row.InputIds, allowedSet) {
+						sawFreshWork = true
+						continue
+					}
+				}
 				eligibleRunIDs = append(eligibleRunIDs, row.RunID)
 			}
 		}
@@ -189,6 +288,12 @@ func (s *Service) FailUnavailableWaiting(
 						groupFresh = true
 						break
 					}
+					if allowedSet != nil {
+						if _, ok := allowedSet[row.InputID]; !ok {
+							groupFresh = true
+							break
+						}
+					}
 				}
 				if groupFresh {
 					sawFreshWork = true
@@ -196,6 +301,10 @@ func (s *Service) FailUnavailableWaiting(
 				}
 				trusted, trustedErr := trustedInboxSteerGroup(groupRows)
 				if trustedErr == nil && trusted && groupRows[0].SteerGroupID.Valid && groupRows[0].SteerGroupID.String != "" {
+					if !steerGroupInboxesPreLocked(groupRows, preLockedInboxes) {
+						sawFreshWork = true
+						continue
+					}
 					runID, err := enqueueSteerRows(ctx, queries, input.ContextKey, groupRows[0].SteerGroupID.String, groupRows, authority.memberRooms)
 					if err != nil {
 						return FailUnavailableWaitingResult{}, err
@@ -272,7 +381,7 @@ func (s *Service) FailUnavailableWaiting(
 
 		var nextEligibleAt *time.Time
 		var retryAfterMs *int64
-		if summary.WaitingCount > 0 && summary.EarliestLatestAt.Valid && input.MaxInputSequence == nil {
+		if summary.WaitingCount > 0 && summary.EarliestLatestAt.Valid && input.MaxInputSequence == nil && input.AllowedInputIDs == nil {
 			eligible := summary.EarliestLatestAt.Time.UTC().Add(minWait)
 			nextEligibleAt = &eligible
 			remaining := eligible.Sub(summary.NowAt.Time.UTC())
@@ -315,12 +424,21 @@ func collectUnavailableWaitingInboxHints(
 	ctx context.Context,
 	queries *store.Queries,
 	contextKey string,
-) ([]string, error) {
+) ([]string, map[string]struct{}, error) {
 	var inboxIDs []string
-	appendPayloadInboxes := func(sourceInboxID string, rawPayload []byte) {
-		if sourceInboxID != "" {
-			inboxIDs = append(inboxIDs, sourceInboxID)
+	seen := make(map[string]struct{})
+	appendInbox := func(inboxID string) {
+		if inboxID == "" {
+			return
 		}
+		if _, ok := seen[inboxID]; ok {
+			return
+		}
+		seen[inboxID] = struct{}{}
+		inboxIDs = append(inboxIDs, inboxID)
+	}
+	appendPayloadInboxes := func(sourceInboxID string, rawPayload []byte) {
+		appendInbox(sourceInboxID)
 		if len(rawPayload) == 0 {
 			return
 		}
@@ -328,24 +446,66 @@ func collectUnavailableWaitingInboxHints(
 			SourceInboxIDs []string `json:"sourceInboxIds"`
 		}
 		if json.Unmarshal(rawPayload, &payload) == nil {
-			inboxIDs = append(inboxIDs, payload.SourceInboxIDs...)
+			for _, id := range payload.SourceInboxIDs {
+				appendInbox(id)
+			}
 		}
 	}
-	steers, err := queries.ListAgentRuntimeSteeringInputs(ctx, contextKey)
+	// Unlocked hint query: taking FOR UPDATE on agent_runtime_inputs before
+	// lockInboxContext would invert the lock order against EnqueueSteer.
+	steers, err := queries.ListAgentRuntimeSteerInputsAuthorityHint(ctx, store.ListAgentRuntimeSteerInputsAuthorityHintParams{
+		ContextKey:   contextKey,
+		SteerGroupID: "",
+	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, row := range steers {
 		appendPayloadInboxes(row.SourceInboxID.String, row.Payload)
 	}
 	queuedHints, err := queries.ListQueuedAgentLocalRunSourceInboxHints(ctx, contextKey)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, hint := range queuedHints {
 		appendPayloadInboxes(hint.SourceInboxID.String, hint.Payload)
 	}
-	return inboxIDs, nil
+	return inboxIDs, seen, nil
+}
+
+func allInputIDsAllowed(inputIDs []string, allowed map[string]struct{}) bool {
+	for _, id := range inputIDs {
+		if _, ok := allowed[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func steerGroupInboxesPreLocked(rows []store.AgentRuntimeInput, preLocked map[string]struct{}) bool {
+	for _, row := range rows {
+		if row.SourceInboxID.Valid && row.SourceInboxID.String != "" {
+			if _, ok := preLocked[row.SourceInboxID.String]; !ok {
+				return false
+			}
+		}
+		if len(row.Payload) == 0 {
+			continue
+		}
+		var payload struct {
+			SourceInboxIDs []string `json:"sourceInboxIds"`
+		}
+		if json.Unmarshal(row.Payload, &payload) == nil {
+			for _, id := range payload.SourceInboxIDs {
+				if id != "" {
+					if _, ok := preLocked[id]; !ok {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
 }
 
 func openUnavailableRunStatus(

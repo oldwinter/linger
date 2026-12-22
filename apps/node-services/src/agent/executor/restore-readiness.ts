@@ -53,7 +53,10 @@ interface ShortCircuitedRecord {
 export class ReadyWakeGenerationTracker<TRuntimeSettings> {
   readonly #generations = new Map<string, number>();
   readonly #retainedScopes = new Map<string, number>();
-  readonly #inFlight = new Map<string, InFlightScope<TRuntimeSettings>>();
+  readonly #inFlight = new Map<
+    string,
+    Map<symbol, InFlightScope<TRuntimeSettings>>
+  >();
   readonly #lastShortCircuited = new Map<string, ShortCircuitedRecord>();
 
   get trackedScopeCount(): number {
@@ -86,7 +89,11 @@ export class ReadyWakeGenerationTracker<TRuntimeSettings> {
   }
 
   inFlightGeneration(key: string): number | undefined {
-    return this.#inFlight.get(key)?.generation;
+    const entries = this.#inFlight.get(key);
+    if (!entries || entries.size === 0) return undefined;
+    let latest: number | undefined;
+    for (const tracked of entries.values()) latest = tracked.generation;
+    return latest;
   }
 
   bump(
@@ -108,18 +115,18 @@ export class ReadyWakeGenerationTracker<TRuntimeSettings> {
     if (readyScopeKeys) {
       for (const scopeKey of readyScopeKeys) increment(scopeKey);
     }
-    for (const [key, tracked] of this.#inFlight) {
+    for (const [key, entries] of this.#inFlight) {
+      let decoded: ExecutionContextRef;
       try {
-        if (
-          matches({
-            ref: decodeExecutionContextKey(key),
-            runtime: tracked.runtime,
-          })
-        ) {
-          increment(tracked.scopeKey);
-        }
+        decoded = decodeExecutionContextKey(key);
       } catch {
         // Ignore malformed context keys defensively.
+        continue;
+      }
+      for (const tracked of entries.values()) {
+        if (matches({ ref: decoded, runtime: tracked.runtime })) {
+          increment(tracked.scopeKey);
+        }
       }
     }
   }
@@ -131,19 +138,24 @@ export class ReadyWakeGenerationTracker<TRuntimeSettings> {
     operation: () => Promise<T>,
   ): Promise<T> {
     if (!scopeKey) return operation();
-    const prev = this.#inFlight.get(key);
+    const token = Symbol("in-flight");
     const tracked: InFlightScope<TRuntimeSettings> = {
       scopeKey,
       generation: this.#generations.get(scopeKey) ?? 0,
       runtime,
     };
-    this.#inFlight.set(key, tracked);
+    let entries = this.#inFlight.get(key);
+    if (!entries) {
+      entries = new Map();
+      this.#inFlight.set(key, entries);
+    }
+    entries.set(token, tracked);
     try {
       return await operation();
     } finally {
-      if (this.#inFlight.get(key) === tracked) {
-        if (prev) this.#inFlight.set(key, prev);
-        else this.#inFlight.delete(key);
+      entries.delete(token);
+      if (entries.size === 0 && this.#inFlight.get(key) === entries) {
+        this.#inFlight.delete(key);
       }
       this.#pruneScope(scopeKey);
     }
@@ -192,8 +204,10 @@ export class ReadyWakeGenerationTracker<TRuntimeSettings> {
 
   #isScopeActive(scopeKey: string): boolean {
     if ((this.#retainedScopes.get(scopeKey) ?? 0) > 0) return true;
-    for (const tracked of this.#inFlight.values()) {
-      if (tracked.scopeKey === scopeKey) return true;
+    for (const entries of this.#inFlight.values()) {
+      for (const tracked of entries.values()) {
+        if (tracked.scopeKey === scopeKey) return true;
+      }
     }
     for (const record of this.#lastShortCircuited.values()) {
       if (record.scopeKey === scopeKey) return true;
@@ -217,7 +231,6 @@ const TRANSIENT_BASE_DELAY_MS = 500;
 
 export const computeUnavailableRecheckDelayMs = (
   result: Pick<FailUnavailableWaitingResult, "retryAfterMs" | "nextEligibleAt">,
-  nowMs = Date.now(),
 ): number => {
   if (
     result.retryAfterMs !== undefined &&
@@ -231,18 +244,10 @@ export const computeUnavailableRecheckDelayMs = (
       ),
     );
   }
-  const parsedMs = result.nextEligibleAt
-    ? Date.parse(result.nextEligibleAt)
-    : Number.NaN;
-  return Number.isNaN(parsedMs)
-    ? DEFAULT_RECHECK_DELAY_MS
-    : Math.max(
-        MIN_RECHECK_DELAY_MS,
-        Math.min(
-          MAX_RECHECK_DELAY_MS,
-          parsedMs - nowMs + CLOCK_SKEW_CUSHION_MS,
-        ),
-      );
+  // Never subtract client Date.now() from server next_eligible_at: cross-host
+  // clock skew would turn an omitted retry_after_ms into a spin or multi-minute
+  // stall. Use a bounded local recheck interval instead.
+  return DEFAULT_RECHECK_DELAY_MS;
 };
 
 export const convergeUnavailableWaitingWork = async <TRuntimeSettings>(input: {

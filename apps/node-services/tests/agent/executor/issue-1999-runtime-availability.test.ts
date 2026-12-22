@@ -29,7 +29,9 @@ import {
   convergeUnavailableWaitingWork,
   ReadyWakeGenerationTracker,
 } from "../../../src/agent/executor/restore-readiness.js";
+import { createTeamHubContextRuntimeState } from "../../../src/agent/executor/context-runtime-state.js";
 import { TeamHubExecutionContextStore } from "../../../src/agent/executor/context-store.js";
+import { RunWakeDispatcher } from "../../../src/agent/agent-features/inbox-source/index.js";
 import {
   LocalComputerOfflineError,
   LocalRuntimeAdmissionUnavailableError,
@@ -1241,8 +1243,9 @@ describe("Issue #1999 per-runtime availability and atomic waiting convergence", 
     }
 
     // LocalRuntimeAuthenticationRequiredError settles orphaned steers via failUnavailableWaiting
-    // using the authoritative pre-activation max_input_sequence boundary (never relative time),
-    // and never falls back to unbounded claim/finish when unsupported or boundary is missing.
+    // using the authoritative pre-activation allowed_input_ids allowlist (never relative time
+    // or sequence upper bounds alone), and never falls back to unbounded claim/finish when
+    // unsupported or boundary is missing.
     const authFailWaiting = vi.fn(async () => ({
       skippedRunning: false,
       failedRunIds: ["run-auth-1"],
@@ -1257,7 +1260,7 @@ describe("Issue #1999 per-runtime availability and atomic waiting convergence", 
         ref: authRef,
       }),
       {
-        captureWaitingInputSequence: vi.fn(async () => "42"),
+        captureWaitingInputIds: vi.fn(async () => ["msg-auth-1"]),
         failUnavailableWaiting: authFailWaiting,
       },
     );
@@ -1291,7 +1294,7 @@ describe("Issue #1999 per-runtime availability and atomic waiting convergence", 
       expect(authFailWaiting).toHaveBeenCalledWith(
         expect.objectContaining({
           minWaitMs: 0,
-          maxInputSequence: "42",
+          allowedInputIds: ["msg-auth-1"],
           suspendIfEmpty: false,
           failure: expect.objectContaining({
             code: "authentication_required",
@@ -1303,8 +1306,12 @@ describe("Issue #1999 per-runtime availability and atomic waiting convergence", 
       await authExecutor.stop().catch(() => undefined);
     }
 
-    // P1-1: Old TeamHub 404/405 ("unsupported") or missing boundary MUST NOT fall back to claimLocalRun.
-    for (const mode of ["unsupported", "missing_boundary"] as const) {
+    // P1-1: Old TeamHub 404/405 ("unsupported") or missing/empty boundary MUST NOT fall back to claimLocalRun.
+    for (const mode of [
+      "unsupported",
+      "missing_boundary",
+      "empty_boundary",
+    ] as const) {
       const claimSpy = vi.fn(async () => null);
       const unsupportedFail = vi.fn(async () => "unsupported" as const);
       const safeRef = metaRef("agent-ag", `room-auth-${mode}`);
@@ -1315,8 +1322,12 @@ describe("Issue #1999 per-runtime availability and atomic waiting convergence", 
         }),
         {
           claimLocalRun: claimSpy,
-          captureWaitingInputSequence: vi.fn(async () =>
-            mode === "missing_boundary" ? undefined : "42",
+          captureWaitingInputIds: vi.fn(async () =>
+            mode === "missing_boundary"
+              ? undefined
+              : mode === "empty_boundary"
+                ? []
+                : ["msg-auth-safe"],
           ),
           failUnavailableWaiting: unsupportedFail,
         },
@@ -1392,22 +1403,34 @@ describe("Issue #1999 per-runtime availability and atomic waiting convergence", 
     );
 
     try {
-      // P2-8: Server-computed retryAfterMs is completely immune to +/-30 minute client clock skew.
+      // P2-8 / R2 P2-5: Server-computed retryAfterMs is immune to +/-30m clock skew,
+      // and when an older server omits retryAfterMs, never subtract Date.now() from
+      // nextEligibleAt (always use fixed bounded 30_000ms recheck delay).
       const serverNextAt = new Date(Date.now() + 749_000).toISOString();
       expect(
-        computeUnavailableRecheckDelayMs(
-          { retryAfterMs: 749_000, nextEligibleAt: serverNextAt },
-          Date.now() + 30 * 60_000,
-        ),
+        computeUnavailableRecheckDelayMs({
+          retryAfterMs: 749_000,
+          nextEligibleAt: serverNextAt,
+        }),
       ).toBe(749_050);
-      expect(
-        computeUnavailableRecheckDelayMs(
-          { retryAfterMs: 749_000, nextEligibleAt: serverNextAt },
-          Date.now() - 30 * 60_000,
-        ),
-      ).toBe(749_050);
+      const dateNowSpy = vi.spyOn(Date, "now");
+      try {
+        const baseNow = 1_800_000_000_000;
+        const nextAt59s = new Date(baseNow + 59_000).toISOString();
+        dateNowSpy.mockReturnValue(baseNow + 30 * 60_000);
+        expect(
+          computeUnavailableRecheckDelayMs({ nextEligibleAt: nextAt59s }),
+        ).toBe(30_000);
+        dateNowSpy.mockReturnValue(baseNow - 30 * 60_000);
+        expect(
+          computeUnavailableRecheckDelayMs({ nextEligibleAt: nextAt59s }),
+        ).toBe(30_000);
+      } finally {
+        dateNowSpy.mockRestore();
+      }
 
-      // Nit: ReadyWakeGenerationTracker reclaims per-(computerId, runtimeType) generations once idle.
+      // Nit / R2 Nit: ReadyWakeGenerationTracker reclaims per-(computerId, runtimeType)
+      // generations once idle, including overlapping FIFO track() completions on the same key.
       const tracker = new ReadyWakeGenerationTracker<LocalRuntimeSettings>();
       for (let i = 0; i < 100; i += 1) {
         const scope = `ephemeral-computer-${i}\0antigravity`;
@@ -1420,6 +1443,32 @@ describe("Issue #1999 per-runtime availability and atomic waiting convergence", 
         tracker.releaseScope(scope);
         tracker.clearKey(ctxKey);
       }
+      // Overlapping FIFO completion on the same key must NOT resurrect finished call 1.
+      const fifoKey = encodeExecutionContextRef(
+        metaRef("agent-ag", "r-fifo-overlap"),
+      );
+      const fifoScope = "fifo-computer\0antigravity";
+      let releaseFirst!: () => void;
+      let releaseSecond!: () => void;
+      const firstTrack = tracker.track(
+        fifoKey,
+        fifoScope,
+        runtime,
+        () => new Promise<void>((resolve) => (releaseFirst = resolve)),
+      );
+      const secondTrack = tracker.track(
+        fifoKey,
+        fifoScope,
+        runtime,
+        () => new Promise<void>((resolve) => (releaseSecond = resolve)),
+      );
+      tracker.bump(() => true, [fifoScope]);
+      expect(tracker.trackedScopeCount).toBe(1);
+      releaseFirst();
+      await firstTrack;
+      expect(tracker.trackedScopeCount).toBe(1);
+      releaseSecond();
+      await secondTrack;
       // Bumping completely idle computers allocates zero entries.
       tracker.bump(() => false, ["never-active\0codex"]);
       expect(tracker.trackedScopeCount).toBe(0);
@@ -1669,6 +1718,307 @@ describe("Issue #1999 per-runtime availability and atomic waiting convergence", 
       } finally {
         reqSpy.mockRestore();
         await registry.close().catch(() => undefined);
+      }
+    } finally {
+      vi.useRealTimers();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("Round 2 regressions: P2-2 settles subsequent B under continued auth failure after A clears cache, and P2-4 self-heals empty-baseline legacy 405 pause on live new-input event while scans stay paused", async () => {
+    vi.useFakeTimers({
+      ...FAKE_TIMER_OPTIONS,
+      toFake: [...FAKE_TIMER_OPTIONS.toFake],
+    });
+    const root = await mkdtemp(path.join(os.tmpdir(), "linger-1999-r2-"));
+    const runtime: LocalRuntimeSettings = {
+      type: "local",
+      model: "ag-pro",
+      placement: {
+        type: "local",
+        computerId: "runner-local",
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+        runtimeType: "antigravity",
+        workspaceGrantId: "grant-owner",
+        assignmentRevision: 1,
+      },
+    };
+    const admissionError = new LocalRuntimeAdmissionUnavailableError(
+      'Local Computer runtime "antigravity" is unavailable (status: error, RUNTIME_DIAGNOSTIC_FAILED)',
+      {
+        diagnosticStatus: "error",
+        diagnosticCode: "RUNTIME_DIAGNOSTIC_FAILED",
+      },
+    );
+
+    try {
+      // P2-2: A settles on authentication_required (clearing cache to empty/0), then B
+      // arrives while auth is still missing and wakes via RunWakeDispatcher (requestActive
+      // runs before notifyQueuedInput). B MUST refresh work-state and settle cleanly!
+      const p22State = createInMemoryTeamHubRuntimeState();
+      putLocalAgent(p22State, "agent-ag", "antigravity", "ag-pro");
+      const p22Ref = metaRef("agent-ag", "room-p22-auth");
+      const p22Key = encodeExecutionContextRef(p22Ref);
+      await p22State.client.ensureContext({
+        ref: { kind: "meta", agent_id: "agent-ag", room_id: "room-p22-auth" },
+        target_residency: "active",
+      });
+      let serverWaitingIds: string[] = ["msg-a"];
+      let serverMaxSeq = "1";
+      const settledBatches: Array<readonly string[] | undefined> = [];
+      const p22Client = new Proxy(p22State.client, {
+        get(target, prop) {
+          if (prop === "getWorkState") {
+            return async () => ({
+              has_pending_work: serverWaitingIds.length > 0,
+              has_queued_runs: serverWaitingIds.length > 0,
+              message_steers: [],
+              max_input_sequence: serverMaxSeq,
+              waiting_input_ids: [...serverWaitingIds],
+            });
+          }
+          if (prop === "failUnavailableWaiting") {
+            return async (body: {
+              readonly allowed_input_ids?: readonly string[];
+            }) => {
+              settledBatches.push(body.allowed_input_ids);
+              const allowed = new Set(body.allowed_input_ids ?? []);
+              const failedIds = serverWaitingIds.filter((id) =>
+                allowed.has(id),
+              );
+              serverWaitingIds = serverWaitingIds.filter(
+                (id) => !allowed.has(id),
+              );
+              return {
+                skipped_running: false,
+                failed_run_ids: failedIds.map((id) => `run-${id}`),
+                settled_steer_count: 0,
+                remaining_waiting_count: serverWaitingIds.length,
+                suspended: false,
+              };
+            };
+          }
+          return Reflect.get(target, prop, target);
+        },
+      });
+      const p22Wakes = new RunWakeDispatcher({
+        claimContext: async () => undefined,
+        listWaitingContexts: async () =>
+          serverWaitingIds.length > 0 ? [p22Key] : [],
+      });
+      const p22GhostStore = createInMemoryGhostStore<LocalRuntimeSettings>();
+      await p22GhostStore.insert({
+        agentId: "agent-ag",
+        tenantId: "tenant-acme",
+        revision: "1",
+        agent: { name: "AG Agent", instructions: "Help" },
+        runtime,
+      });
+      await p22GhostStore.setActorId("agent-ag", "actor-ag");
+      const p22CtxStore = createInMemoryExecutionContextStore();
+      await p22CtxStore.ensure(p22Ref, "active");
+      const p22Registry = new ExecutorRegistry<LocalRuntimeSettings>({
+        identityResolver: {
+          resolveIdentity: async () => ({
+            actorId: "actor-ag",
+            agentType: "general",
+            sponsor: { actorId: "actor-alice", displayName: "Alice" },
+          }),
+        },
+        ghostStore: p22GhostStore,
+        contextStore: p22CtxStore,
+        executorServices: {
+          activator: {
+            activate: vi.fn(async () => {
+              throw new LocalRuntimeAuthenticationRequiredError("antigravity");
+            }),
+          },
+          stateFactory: async ({ ref: stateRef }) =>
+            createTeamHubContextRuntimeState({
+              client: p22Client,
+              ref: stateRef,
+              configurationRevision: "1",
+              providerKind: "antigravity",
+              nativeProviderType: "antigravity",
+            }),
+        },
+        features: createBuiltinAgentFeatures({
+          services: {
+            runWakes: p22Wakes,
+            logger: {
+              log: () => undefined,
+              child() {
+                return this;
+              },
+            },
+          },
+        }),
+      });
+      try {
+        // Restore materializes Context and settles A on auth failure (cache -> empty).
+        await expect(p22Registry.restore()).rejects.toThrow(AggregateError);
+        expect(settledBatches).toEqual([["msg-a"]]);
+        expect(serverWaitingIds).toEqual([]);
+
+        // Now B arrives while auth is STILL missing, waking via RunWakeDispatcher
+        // (where requestActive runs before notifyQueuedInput).
+        serverWaitingIds = ["msg-b"];
+        serverMaxSeq = "2";
+        p22Wakes.wake(p22Key, "queued");
+        await vi.advanceTimersByTimeAsync(20);
+        await waitUntil(() => settledBatches.length >= 2);
+        expect(settledBatches).toEqual([["msg-a"], ["msg-b"]]);
+        expect(serverWaitingIds).toEqual([]);
+      } finally {
+        p22Wakes.close();
+        await p22Registry.close().catch(() => undefined);
+      }
+
+      // P2-4: Old TeamHub omits max_input_sequence / waiting_input_ids AND returns 405
+      // on fail-unavailable-waiting -> pauses with empty baseline -> 3 periodic scans
+      // do 0 activations -> TeamHub upgrades & live queued wake for B arrives -> unpauses
+      // immediately, reads upgraded work-state, and recovers/converges B!
+      const p24State = createInMemoryTeamHubRuntimeState();
+      putLocalAgent(p24State, "agent-ag", "antigravity", "ag-pro");
+      const p24Ref = metaRef("agent-ag", "room-p24-legacy");
+      const p24Key = encodeExecutionContextRef(p24Ref);
+      await p24State.client.ensureContext({
+        ref: { kind: "meta", agent_id: "agent-ag", room_id: "room-p24-legacy" },
+        target_residency: "active",
+      });
+      let serverUpgraded = false;
+      let workStateReads = 0;
+      let failEndpointCalls = 0;
+      let activationCalls = 0;
+      const p24Client = new Proxy(p24State.client, {
+        get(target, prop) {
+          if (prop === "getWorkState") {
+            return async () => {
+              workStateReads += 1;
+              if (!serverUpgraded) {
+                return {
+                  has_pending_work: true,
+                  has_queued_runs: true,
+                  message_steers: [],
+                };
+              }
+              return {
+                has_pending_work: true,
+                has_queued_runs: true,
+                message_steers: [],
+                max_input_sequence: "2",
+                waiting_input_ids: ["msg-a", "msg-b"],
+              };
+            };
+          }
+          return Reflect.get(target, prop, target);
+        },
+      });
+      const p24Wakes = new RunWakeDispatcher({
+        claimContext: async () => undefined,
+        listWaitingContexts: async () => [p24Key],
+      });
+      const p24GhostStore = createInMemoryGhostStore<LocalRuntimeSettings>();
+      await p24GhostStore.insert({
+        agentId: "agent-ag",
+        tenantId: "tenant-acme",
+        revision: "1",
+        agent: { name: "AG Agent", instructions: "Help" },
+        runtime,
+      });
+      await p24GhostStore.setActorId("agent-ag", "actor-ag");
+      const p24CtxStore = createInMemoryExecutionContextStore();
+      await p24CtxStore.ensure(p24Ref, "active");
+      const p24Registry = new ExecutorRegistry<LocalRuntimeSettings>({
+        identityResolver: {
+          resolveIdentity: async () => ({
+            actorId: "actor-ag",
+            agentType: "general",
+            sponsor: { actorId: "actor-alice", displayName: "Alice" },
+          }),
+        },
+        ghostStore: p24GhostStore,
+        contextStore: p24CtxStore,
+        executorServices: {
+          activator: {
+            activate: vi.fn(async () => {
+              activationCalls += 1;
+              throw admissionError;
+            }),
+          },
+          stateFactory: async ({ ref: stateRef }) =>
+            createTeamHubContextRuntimeState({
+              client: p24Client,
+              ref: stateRef,
+              configurationRevision: "1",
+              providerKind: "antigravity",
+              nativeProviderType: "antigravity",
+            }),
+        },
+        features: createBuiltinAgentFeatures({
+          services: {
+            runWakes: p24Wakes,
+            logger: {
+              log: () => undefined,
+              child() {
+                return this;
+              },
+            },
+          },
+        }),
+        restoreRecovery: {
+          isRecoverable: ({ error }) =>
+            isRecoverableContextRestoreFailure({ error }),
+          classifyRetryCategory: ({ error }) =>
+            classifyContextRestoreRetryCategory({ error }),
+          maxRetryAttempts: () => 1,
+          retryDelayMs: () => 30_000,
+          readyScopeKey: (rt) =>
+            `${rt.placement.computerId}\0${rt.placement.runtimeType}`,
+          isRuntimeReady: () => false,
+          failUnavailableWaiting: async () => {
+            failEndpointCalls += 1;
+            if (!serverUpgraded) return "unsupported";
+            return {
+              skippedRunning: false,
+              failedRunIds: ["run-a", "run-b"],
+              settledSteerCount: 0,
+              remainingWaitingCount: 0,
+              suspended: true,
+            };
+          },
+        },
+      });
+      try {
+        await p24Registry.restore();
+        await vi.advanceTimersByTimeAsync(35_000);
+        await waitUntil(() => failEndpointCalls === 1);
+        const activationsAtPause = activationCalls;
+        const readsAtPause = workStateReads;
+
+        // 3 periodic scans on empty baseline pause MUST NOT trigger activations or work-state reads.
+        for (let i = 0; i < 3; i += 1) {
+          await p24Wakes.scanNow();
+          await vi.advanceTimersByTimeAsync(35_000);
+        }
+        expect(activationCalls).toBe(activationsAtPause);
+        expect(workStateReads).toBe(readsAtPause);
+        expect(failEndpointCalls).toBe(1);
+
+        // TeamHub upgrades and live new-input event ("queued") arrives for B:
+        // MUST bypass empty-baseline pause, refresh upgraded work-state, and converge!
+        serverUpgraded = true;
+        p24Wakes.wake(p24Key, "queued");
+        await vi.advanceTimersByTimeAsync(50);
+        await waitUntil(() => activationCalls > activationsAtPause);
+        expect(workStateReads).toBeGreaterThan(readsAtPause);
+        await vi.advanceTimersByTimeAsync(35_000);
+        await waitUntil(() => failEndpointCalls === 2);
+        expect(failEndpointCalls).toBe(2);
+      } finally {
+        p24Wakes.close();
+        await p24Registry.close().catch(() => undefined);
       }
     } finally {
       vi.useRealTimers();

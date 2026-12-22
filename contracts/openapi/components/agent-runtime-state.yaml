@@ -640,8 +640,21 @@ components:
             work-state). When set, only queued Runs whose inputs all satisfy
             input_sequence <= max_input_sequence and steering groups whose
             inputs all satisfy input_sequence <= max_input_sequence are
-            eligible, keeping fixed-batch settlement idempotent across lock
-            waits and HTTP replays.
+            eligible.
+        allowed_input_ids:
+          type: array
+          maxItems: 10000
+          description: >-
+            Optional exact allowlist of visible input_ids frozen from a single
+            consistent work-state snapshot before activation. When present, a
+            queued Run is failed only when all of its associated input_ids are
+            in this set, and a steering group is settled only when all of its
+            input_ids are in this set, preventing out-of-order delayed
+            PostgreSQL sequence commits from being failed.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 256
     FailUnavailableWaitingAgentContextWorkResult:
       type: object
       additionalProperties: false
@@ -1366,6 +1379,17 @@ components:
           description: >-
             Authoritative maximum input_sequence across claimable queued Runs
             and unsettled steering inputs for this Context (0 when empty).
+        waiting_input_ids:
+          type: array
+          maxItems: 10000
+          description: >-
+            Authoritative list of input_ids currently visible across claimable
+            queued Runs and unsettled steering inputs in the same consistent
+            work-state snapshot.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 256
     AgentRuntimeWaitingContexts:
       type: object
       additionalProperties: false
