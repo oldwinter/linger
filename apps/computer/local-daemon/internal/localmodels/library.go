@@ -2863,12 +2863,19 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 		defer l.mu.Unlock()
 		return l.rowByIDLocked(modelID), l.carriedRows[modelID]
 	}
-	deadline := time.NewTimer(crashBackendDrainTimeout)
-	defer deadline.Stop()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
+	// Ownership is renewed across bounded waits: this loop exits only on
+	// a fresh terminal row, confirmed process exit, ownership loss, or
+	// library shutdown — never merely because one poll window elapsed
+	// while the row is missing and the original process stays alive.
 	for {
 		if !owns() {
+			return
+		}
+		if runner, ok := backend.(interface{ Running() bool }); ok && !runner.Running() {
+			// Original child confirmed exited: queued work can never
+			// commit on it, so settlement is confirmed by exit.
 			return
 		}
 		if l.ctx.Err() != nil {
@@ -2910,11 +2917,7 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 			}
 		}
 		// nil/missing row is NEVER settlement: keep ownership and poll.
-		select {
-		case <-deadline.C:
-			return
-		case <-ticker.C:
-		}
+		<-ticker.C
 	}
 }
 

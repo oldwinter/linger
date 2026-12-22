@@ -511,6 +511,9 @@ type omlxAsyncLoadOp struct {
 	done   chan struct{}
 	gen    uint64
 	loaded bool // guarded by b.mu; set before done closes
+	// exited is the child process exit channel captured at accept time;
+	// unexpected child exit settles the operation immediately.
+	exited chan struct{}
 }
 
 // OMLXBackend implements LocalModelBackend for a headless or loopback-attached
@@ -1097,6 +1100,9 @@ func (b *OMLXBackend) acceptAsyncLoad(op *omlxAsyncLoadOp) {
 	if op == nil {
 		return
 	}
+	b.mu.Lock()
+	op.exited = b.exited
+	b.mu.Unlock()
 	wireID := normalizeOMLXWireModelID(op.served)
 	if wireID == "" {
 		wireID = op.served
@@ -1201,7 +1207,18 @@ func (b *OMLXBackend) runAsyncLoadTracker(wireID string, op *omlxAsyncLoadOp) {
 			}
 			// Missing or not-yet-loaded: still unresolved. Keep ownership.
 		}
-		<-ticker.C
+		if op.exited != nil {
+			select {
+			case <-op.exited:
+				// Original child exited (unexpectedly or deliberately):
+				// the queued operation can never commit on it. Settle
+				// immediately and release ownership.
+				return
+			case <-ticker.C:
+			}
+		} else {
+			<-ticker.C
+		}
 	}
 }
 
@@ -1335,6 +1352,32 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 		return fmt.Errorf("restart omlx after persistent unhealthy: %w", err)
 	}
 	return b.pollManagedReady(ctx)
+}
+
+func (b *OMLXBackend) managedDeliberateStop() bool {
+	if b == nil || strings.TrimSpace(b.cfg.BinaryPath) == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.deliberateStop
+}
+
+// cancellationCause maps a transport/context POST failure to the typed
+// cancellation when a deliberate stop or generation change caused it.
+func (b *OMLXBackend) cancellationCause(expectGen uint64) error {
+	if b == nil || strings.TrimSpace(b.cfg.BinaryPath) == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.deliberateStop {
+		return errOMLXDeliberateStop
+	}
+	if b.processGeneration != expectGen {
+		return errOMLXGenerationChanged
+	}
+	return nil
 }
 
 func (b *OMLXBackend) clearManagedFailureLocked() {
@@ -1524,6 +1567,9 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	reqDone()
 	if err != nil {
 		b.releaseAsyncAdmission(op, false)
+		if cause := b.cancellationCause(op.gen); cause != nil {
+			return cause
+		}
 		return errors.New("omlx load request failed")
 	}
 	if statusCode == http.StatusUnauthorized || statusCode == http.StatusNotFound {
@@ -1536,6 +1582,9 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		reqDone()
 		if err != nil {
 			b.releaseAsyncAdmission(op, false)
+			if cause := b.cancellationCause(op.gen); cause != nil {
+				return cause
+			}
 			return errors.New("omlx load request failed")
 		}
 	}
@@ -1611,6 +1660,12 @@ func (b *OMLXBackend) UnloadModel(ctx context.Context, modelID string) error {
 	if b == nil {
 		return errors.New("omlx backend is nil")
 	}
+	// Capture the process generation before any settlement wait: an unload
+	// paused across Stop()+Start() must fail the generation check instead
+	// of unloading the replacement process's model.
+	b.mu.Lock()
+	expectGen := b.processGeneration
+	b.mu.Unlock()
 	served := b.resolveServedModelID(modelID)
 	if served == "" {
 		return errors.New("omlx unload requires a model ID")
@@ -1624,7 +1679,7 @@ func (b *OMLXBackend) UnloadModel(ctx context.Context, modelID string) error {
 	if validatedLoopbackURL(endpoint) == "" {
 		return errors.New("refusing non-loopback omlx unload request")
 	}
-	reqCtx, reqDone, guardErr := b.beginManagedRequest(ctx, 0, false)
+	reqCtx, reqDone, guardErr := b.beginManagedRequest(ctx, expectGen, true)
 	if guardErr != nil {
 		return guardErr
 	}
@@ -1713,7 +1768,13 @@ func (b *OMLXBackend) waitModelLoadedState(
 		return false, true
 	}
 
+	if b.managedDeliberateStop() {
+		return errOMLXDeliberateStop
+	}
 	if done, supported := check(); done || (!supported && allowUnsupported) {
+		if b.managedDeliberateStop() {
+			return errOMLXDeliberateStop
+		}
 		return nil
 	}
 	ticker := time.NewTicker(interval)
@@ -1728,7 +1789,13 @@ func (b *OMLXBackend) waitModelLoadedState(
 			}
 			return errors.New("omlx unload drain timed out waiting for model to unload")
 		case <-ticker.C:
+			if b.managedDeliberateStop() {
+				return errOMLXDeliberateStop
+			}
 			if done, supported := check(); done || (!supported && allowUnsupported) {
+				if b.managedDeliberateStop() {
+					return errOMLXDeliberateStop
+				}
 				return nil
 			}
 		}
