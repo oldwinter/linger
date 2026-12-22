@@ -122,10 +122,11 @@ type Options struct {
 
 // nativeSkill is the Runtime-independent shape of an inherited Skill. Each
 // Runtime discovers its own Skill trees; the scan only needs the metadata a
-// candidate carries.
+// candidate carries and its deterministic selection order.
 type nativeSkill struct {
 	Name, Description, Path, Source string
 	Enabled                         bool
+	Order                           int
 }
 
 // Catalog scans the Computer user's Skill trees. A scan only reads local
@@ -201,67 +202,108 @@ func (c *Catalog) packageSkill(_ context.Context, command Command) (packagedOutc
 	if command.ExpectedPackageSHA256 != "" && !isLowerHexSHA256(command.ExpectedPackageSHA256) {
 		return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_COMMAND_INVALID", Message: "Expected Skill package digest is invalid"}
 	}
+	var (
+		matchedMismatch bool
+		firstErr        error
+	)
+	recordErr := func(err error) bool {
+		if command.ExpectedPackageSHA256 == "" {
+			return true
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		return false
+	}
 	roots := c.skillRootsForRuntime(command.RuntimeType)
 	for _, root := range roots {
-		directories, err := immediateDirectories(root)
+		source := filepath.Join(root, command.SkillName)
+		sourceInfo, sourceInfoErr := os.Lstat(source)
+		if errors.Is(sourceInfoErr, os.ErrNotExist) {
+			continue
+		}
+		if sourceInfoErr != nil || sourceInfo.Mode()&os.ModeIrregular != 0 {
+			unsafeErr := &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
+			if recordErr(unsafeErr) {
+				return packagedOutcome{}, unsafeErr
+			}
+			continue
+		}
+		if !sourceInfo.IsDir() && sourceInfo.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		canonicalRoot, rootErr := filepath.EvalSymlinks(root)
+		canonicalSource, sourceErr := filepath.EvalSymlinks(source)
+		if rootErr != nil || sourceErr != nil || !isPathInside(canonicalRoot, canonicalSource) {
+			unsafeErr := &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
+			if recordErr(unsafeErr) {
+				return packagedOutcome{}, unsafeErr
+			}
+			continue
+		}
+		dir, err := openOwnedAndPrivateSkillDir(canonicalRoot, canonicalSource, c.currentUID)
+		if err != nil {
+			if recordErr(err) {
+				return packagedOutcome{}, err
+			}
+			continue
+		}
+		inspected, inspectErr := inspectSkillDir(dir, c.currentUID)
+		closeErr := dir.Close()
+		if inspectErr != nil {
+			if recordErr(inspectErr) {
+				return packagedOutcome{}, inspectErr
+			}
+			continue
+		}
+		if closeErr != nil {
+			if recordErr(closeErr) {
+				return packagedOutcome{}, closeErr
+			}
+			continue
+		}
+		if inspected.Name != command.SkillName {
+			mismatchErr := &catalogError{Code: "LOCAL_SKILL_NAME_MISMATCH", Message: "Local Skill name does not match its directory"}
+			if recordErr(mismatchErr) {
+				return packagedOutcome{}, mismatchErr
+			}
+			continue
+		}
+		// When packaging with an expected digest, continue checking remaining
+		// roots for a validated same-name candidate matching that digest (P2-2).
+		if command.ExpectedPackageSHA256 != "" && inspected.PackageSHA256 != command.ExpectedPackageSHA256 {
+			matchedMismatch = true
+			continue
+		}
+		archive, err := archiveInspectedSkillZIP(inspected.Name, inspected.Files)
 		if err != nil {
 			return packagedOutcome{}, err
 		}
-		for _, source := range directories {
-			if filepath.Base(source) != command.SkillName {
-				continue
-			}
-			sourceInfo, sourceInfoErr := os.Lstat(source)
-			if sourceInfoErr != nil || sourceInfo.Mode()&os.ModeIrregular != 0 {
-				return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
-			}
-			canonicalRoot, rootErr := filepath.EvalSymlinks(root)
-			canonicalSource, sourceErr := filepath.EvalSymlinks(source)
-			if rootErr != nil || sourceErr != nil || !isPathInside(canonicalRoot, canonicalSource) {
-				return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
-			}
-			dir, err := openOwnedAndPrivateSkillDir(canonicalRoot, canonicalSource, c.currentUID)
-			if err != nil {
-				return packagedOutcome{}, err
-			}
-			inspected, inspectErr := inspectSkillDir(dir, c.currentUID)
-			closeErr := dir.Close()
-			if inspectErr != nil {
-				return packagedOutcome{}, inspectErr
-			}
-			if closeErr != nil {
-				return packagedOutcome{}, closeErr
-			}
-			if inspected.Name != command.SkillName {
-				return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_NAME_MISMATCH", Message: "Local Skill name does not match its directory"}
-			}
-			if command.ExpectedPackageSHA256 != "" && inspected.PackageSHA256 != command.ExpectedPackageSHA256 {
-				return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_CHANGED", Message: "Local Skill changed since it was scanned; rescan and try again"}
-			}
-			archive, err := archiveInspectedSkillZIP(inspected.Name, inspected.Files)
-			if err != nil {
-				return packagedOutcome{}, err
-			}
-			if len(archive) > maxImportArchiveBytes {
-				return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_LIMIT_EXCEEDED", Message: "Local Skill archive exceeds the import size limit"}
-			}
-			riskFlags := make([]string, len(inspected.RiskFlags))
-			copy(riskFlags, inspected.RiskFlags)
-			return packagedOutcome{
-				commandIdentity:  identity(command),
-				Type:             wire.TypeExecuted,
-				Kind:             wire.KindSkillsPackage,
-				Outcome:          wire.OutcomeSucceeded,
-				RuntimeType:      command.RuntimeType,
-				SkillName:        inspected.Name,
-				Description:      inspected.Description,
-				PackageSHA256:    inspected.PackageSHA256,
-				FileCount:        len(inspected.Files),
-				SizeBytes:        inspected.SizeBytes,
-				RiskFlags:        riskFlags,
-				ArchiveZIPBase64: base64.StdEncoding.EncodeToString(archive),
-			}, nil
+		if len(archive) > maxImportArchiveBytes {
+			return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_LIMIT_EXCEEDED", Message: "Local Skill archive exceeds the import size limit"}
 		}
+		riskFlags := make([]string, len(inspected.RiskFlags))
+		copy(riskFlags, inspected.RiskFlags)
+		return packagedOutcome{
+			commandIdentity:  identity(command),
+			Type:             wire.TypeExecuted,
+			Kind:             wire.KindSkillsPackage,
+			Outcome:          wire.OutcomeSucceeded,
+			RuntimeType:      command.RuntimeType,
+			SkillName:        inspected.Name,
+			Description:      inspected.Description,
+			PackageSHA256:    inspected.PackageSHA256,
+			FileCount:        len(inspected.Files),
+			SizeBytes:        inspected.SizeBytes,
+			RiskFlags:        riskFlags,
+			ArchiveZIPBase64: base64.StdEncoding.EncodeToString(archive),
+		}, nil
+	}
+	if matchedMismatch {
+		return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_CHANGED", Message: "Local Skill changed since it was scanned; rescan and try again"}
+	}
+	if firstErr != nil {
+		return packagedOutcome{}, firstErr
 	}
 	return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_NOT_FOUND", Message: "Local Skill was not found in allowed runtime directories"}
 }
@@ -310,80 +352,260 @@ func isLowerHexSHA256(value string) bool {
 	return true
 }
 
+func classifyNativeScanError(err error, allowConfigError bool) error {
+	if errors.Is(err, workspace.ErrSkillScanLimitExceeded) || errors.Is(err, workspace.ErrCodexConfigLimitExceeded) {
+		return &catalogError{
+			Code:    "LOCAL_SKILL_LIMIT_EXCEEDED",
+			Message: "Local Skill scan exceeds safety limits",
+		}
+	}
+	if allowConfigError && errors.Is(err, workspace.ErrCodexConfigUnreadable) {
+		return &catalogError{
+			Code:    "LOCAL_SKILL_CONFIG_UNREADABLE",
+			Message: "Codex Skill configuration could not be read",
+		}
+	}
+	if errors.Is(err, workspace.ErrSkillDirectoryUnreadable) {
+		return &catalogError{
+			Code:    "LOCAL_SKILL_DIRECTORY_UNREADABLE",
+			Message: "Local Skill directory could not be read",
+		}
+	}
+	if allowConfigError {
+		return &catalogError{
+			Code:    "LOCAL_SKILL_OPERATION_FAILED",
+			Message: "Local Skill operation failed",
+		}
+	}
+	return nil
+}
+
 func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, error) {
-	items := make([]Candidate, 0)
-	// Native inheritance metadata is additive. An unreadable Runtime config or
-	// Skill tree leaves the platform scan intact without native_source.
+	// Native inheritance metadata is additive, except bounded scan/config cap
+	// and permission errors which must be reported explicitly with sanitized
+	// messages rather than silently falling back without native_enabled=false.
 	nativeByPath := map[string]nativeSkill{}
+	nativeEnabledCount := 0
 	switch command.RuntimeType {
 	case "codex":
 		source := c.codexHome
 		if source == "" {
 			source = filepath.Join(c.home, ".codex")
 		}
-		if native, err := workspace.DiscoverCodexSkills(source, c.home); err == nil {
-			for _, skill := range native {
-				nativeByPath[filepath.Dir(skill.Path)] = nativeSkill{
-					Name: skill.Name, Description: skill.Description,
-					Path: skill.Path, Source: skill.Source, Enabled: skill.Enabled,
-				}
+		native, nativeErr := workspace.DiscoverCodexSkills(source, c.home)
+		if nativeErr != nil {
+			return scannedOutcome{}, classifyNativeScanError(nativeErr, true)
+		}
+		for idx, skill := range native {
+			nativeByPath[filepath.Dir(skill.Path)] = nativeSkill{
+				Name: skill.Name, Description: skill.Description,
+				Path: skill.Path, Source: skill.Source, Enabled: skill.Enabled,
+				Order: idx,
+			}
+			if skill.Enabled {
+				nativeEnabledCount++
 			}
 		}
 	case "claude":
-		if native, err := workspace.DiscoverClaudeSkills(filepath.Join(c.home, ".claude")); err == nil {
-			for _, skill := range native {
+		native, nativeErr := workspace.DiscoverClaudeSkills(filepath.Join(c.home, ".claude"))
+		if nativeErr != nil {
+			if classified := classifyNativeScanError(nativeErr, false); classified != nil {
+				return scannedOutcome{}, classified
+			}
+		} else {
+			for idx, skill := range native {
 				nativeByPath[filepath.Dir(skill.Path)] = nativeSkill{
 					Name: skill.Name, Description: skill.Description,
 					Path: skill.Path, Source: skill.Source, Enabled: skill.Enabled,
+					Order: idx,
+				}
+				if skill.Enabled {
+					nativeEnabledCount++
 				}
 			}
 		}
 	default:
-		if native, err := workspace.DiscoverHarnessSkills(command.RuntimeType, c.home, c.piAgentDir); err == nil {
-			for _, skill := range native {
+		native, nativeErr := workspace.DiscoverHarnessSkills(command.RuntimeType, c.home, c.piAgentDir)
+		if nativeErr != nil {
+			if classified := classifyNativeScanError(nativeErr, false); classified != nil {
+				return scannedOutcome{}, classified
+			}
+		} else {
+			for idx, skill := range native {
 				nativeByPath[filepath.Dir(skill.Path)] = nativeSkill{
 					Name: skill.Name, Description: skill.Description,
 					Path: skill.Path, Source: skill.Source, Enabled: skill.Enabled,
+					Order: idx,
+				}
+				if skill.Enabled {
+					nativeEnabledCount++
 				}
 			}
 		}
 	}
+
+	type prioritizedCandidate struct {
+		candidate Candidate
+		order     int
+		path      string
+	}
+	var (
+		selectedEnabled  []prioritizedCandidate
+		otherReady       []prioritizedCandidate
+		nativeDisabled   []prioritizedCandidate
+		otherUnsupported []prioritizedCandidate
+	)
+
 	roots := c.skillRootsForRuntime(command.RuntimeType)
-	seenDirs := map[string]bool{}
-	for _, root := range roots {
-		directories, err := immediateDirectories(root)
-		if err != nil {
-			return scannedOutcome{}, err
+	canonicalRoots := make([]string, len(roots))
+	for i, root := range roots {
+		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+			canonicalRoots[i] = filepath.Clean(resolved)
 		}
-		for _, source := range directories {
-			if len(items) >= maxCandidates {
-				break
+	}
+	seenReadyDirs := map[string]bool{}
+	type deferredUnsupportedEntry struct {
+		item   Candidate
+		source string
+	}
+	deferredUnsupported := map[string]deferredUnsupportedEntry{}
+	var deferredUnsupportedOrder []string
+	scannedEntries := 0
+	// When native discovery already selected 256 enabled Skills, all 256
+	// output slots are reserved for them so disabled or invalid leading
+	// entries never crowd out projected Skills.
+	slotsFullByNativeEnabled := nativeEnabledCount >= maxCandidates
+
+	for rootIdx, root := range roots {
+		directories, count, exceeded, err := immediateDirectoriesBounded(root, maxLocalSkillScanEntries-scannedEntries)
+		if err != nil {
+			return scannedOutcome{}, &catalogError{
+				Code:    "LOCAL_SKILL_DIRECTORY_UNREADABLE",
+				Message: "Local Skill directory could not be read",
 			}
+		}
+		if exceeded {
+			return scannedOutcome{}, &catalogError{
+				Code:    "LOCAL_SKILL_LIMIT_EXCEEDED",
+				Message: fmt.Sprintf("Local Skill directory scan exceeds %d entries", maxLocalSkillScanEntries),
+			}
+		}
+		scannedEntries += count
+		for _, source := range directories {
 			nativePath, evalErr := filepath.EvalSymlinks(source)
 			if evalErr == nil && nativePath != "" {
-				if seenDirs[nativePath] {
+				nativePath = filepath.Clean(nativePath)
+				if seenReadyDirs[nativePath] {
 					continue
 				}
-				seenDirs[nativePath] = true
+				// Defer cross-root aliases (e.g., ~/.agents/skills/alias ->
+				// ~/.codex/skills/report) to their owning root so an alias
+				// never preempts the real validated candidate with unsupported
+				// status and a zero digest (P2-2).
+				inCurrentRoot := canonicalRoots[rootIdx] != "" && isPathInside(canonicalRoots[rootIdx], nativePath)
+				if !inCurrentRoot {
+					ownedByOtherRoot := false
+					for otherIdx, otherRoot := range canonicalRoots {
+						if otherIdx != rootIdx && otherRoot != "" && isPathInside(otherRoot, nativePath) {
+							ownedByOtherRoot = true
+							break
+						}
+					}
+					if ownedByOtherRoot {
+						continue
+					}
+				}
+			}
+			native, hasNative := nativeByPath[nativePath]
+			if slotsFullByNativeEnabled && (!hasNative || !native.Enabled) {
+				continue
 			}
 			item := inspectCandidate(root, source, c.currentUID)
 			if item == nil {
 				continue
 			}
-			if native, ok := nativeByPath[nativePath]; ok {
-				item.Name = native.Name
-				item.Description = native.Description
-				item.NativeSource = native.Source
-				enabled := native.Enabled
-				item.NativeEnabled = &enabled
-				delete(nativeByPath, nativePath)
+			if item.Importability == "ready" {
+				if nativePath != "" {
+					seenReadyDirs[nativePath] = true
+					delete(deferredUnsupported, nativePath)
+				}
+				if hasNative {
+					item.Name = native.Name
+					item.Description = native.Description
+					item.NativeSource = native.Source
+					enabled := native.Enabled
+					item.NativeEnabled = &enabled
+					delete(nativeByPath, nativePath)
+					entry := prioritizedCandidate{candidate: *item, order: native.Order, path: nativePath}
+					if native.Enabled {
+						selectedEnabled = append(selectedEnabled, entry)
+					} else {
+						nativeDisabled = append(nativeDisabled, entry)
+					}
+					continue
+				}
+				otherReady = append(otherReady, prioritizedCandidate{candidate: *item, path: source})
+				continue
 			}
-			items = append(items, *item)
+			// Defer unsupported candidates keyed by canonical path so a later
+			// owning-root or canonical-name candidate can replace them as ready.
+			if nativePath != "" {
+				if _, exists := deferredUnsupported[nativePath]; !exists {
+					deferredUnsupportedOrder = append(deferredUnsupportedOrder, nativePath)
+					deferredUnsupported[nativePath] = deferredUnsupportedEntry{item: *item, source: source}
+				}
+				continue
+			}
+			otherUnsupported = append(otherUnsupported, prioritizedCandidate{candidate: *item, path: source})
 		}
 	}
+
+	for _, nativePath := range deferredUnsupportedOrder {
+		deferred, ok := deferredUnsupported[nativePath]
+		if !ok {
+			continue
+		}
+		item := deferred.item
+		if native, hasNative := nativeByPath[nativePath]; hasNative {
+			item.Name = native.Name
+			item.Description = native.Description
+			item.NativeSource = native.Source
+			enabled := native.Enabled
+			item.NativeEnabled = &enabled
+			delete(nativeByPath, nativePath)
+			entry := prioritizedCandidate{candidate: item, order: native.Order, path: nativePath}
+			if native.Enabled {
+				selectedEnabled = append(selectedEnabled, entry)
+			} else {
+				nativeDisabled = append(nativeDisabled, entry)
+			}
+			continue
+		}
+		otherUnsupported = append(otherUnsupported, prioritizedCandidate{candidate: item, path: deferred.source})
+	}
+
+	remainingNative := make([]nativeSkill, 0, len(nativeByPath))
 	for _, native := range nativeByPath {
-		if len(items) >= maxCandidates {
-			return scannedOutcome{}, errors.New("Local Skill catalog exceeds limit")
+		remainingNative = append(remainingNative, native)
+	}
+	sort.Slice(remainingNative, func(i, j int) bool {
+		if remainingNative[i].Enabled != remainingNative[j].Enabled {
+			return remainingNative[i].Enabled
+		}
+		if remainingNative[i].Order != remainingNative[j].Order {
+			return remainingNative[i].Order < remainingNative[j].Order
+		}
+		if remainingNative[i].Name != remainingNative[j].Name {
+			return remainingNative[i].Name < remainingNative[j].Name
+		}
+		if remainingNative[i].Source != remainingNative[j].Source {
+			return remainingNative[i].Source < remainingNative[j].Source
+		}
+		return remainingNative[i].Path < remainingNative[j].Path
+	})
+	for _, native := range remainingNative {
+		if slotsFullByNativeEnabled && !native.Enabled {
+			continue
 		}
 		ref, err := newCandidateRef()
 		if err != nil {
@@ -410,9 +632,58 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 			candidate.Normalizations = append([]string{}, inspected.Normalizations...)
 			candidate.RiskFlags = append([]string{}, inspected.RiskFlags...)
 		}
-		items = append(items, candidate)
+		entry := prioritizedCandidate{candidate: candidate, order: native.Order, path: native.Path}
+		if native.Enabled {
+			selectedEnabled = append(selectedEnabled, entry)
+		} else {
+			nativeDisabled = append(nativeDisabled, entry)
+		}
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
+
+	sort.Slice(selectedEnabled, func(i, j int) bool {
+		if selectedEnabled[i].order != selectedEnabled[j].order {
+			return selectedEnabled[i].order < selectedEnabled[j].order
+		}
+		if selectedEnabled[i].candidate.Name != selectedEnabled[j].candidate.Name {
+			return selectedEnabled[i].candidate.Name < selectedEnabled[j].candidate.Name
+		}
+		return selectedEnabled[i].path < selectedEnabled[j].path
+	})
+	sortByCandidateName := func(list []prioritizedCandidate) {
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].candidate.Name != list[j].candidate.Name {
+				return list[i].candidate.Name < list[j].candidate.Name
+			}
+			if list[i].candidate.NativeSource != list[j].candidate.NativeSource {
+				return list[i].candidate.NativeSource < list[j].candidate.NativeSource
+			}
+			return list[i].path < list[j].path
+		})
+	}
+	sortByCandidateName(otherReady)
+	sortByCandidateName(nativeDisabled)
+	sortByCandidateName(otherUnsupported)
+
+	items := make([]Candidate, 0, maxCandidates)
+	appendUpToCap := func(list []prioritizedCandidate) {
+		for _, entry := range list {
+			if len(items) >= maxCandidates {
+				return
+			}
+			items = append(items, entry.candidate)
+		}
+	}
+	appendUpToCap(selectedEnabled)
+	appendUpToCap(otherReady)
+	appendUpToCap(nativeDisabled)
+	appendUpToCap(otherUnsupported)
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Name != items[j].Name {
+			return items[i].Name < items[j].Name
+		}
+		return items[i].NativeSource < items[j].NativeSource
+	})
 	return scannedOutcome{
 		commandIdentity: identity(command), Type: wire.TypeExecuted, Kind: wire.KindSkillsScan,
 		Outcome: wire.OutcomeSucceeded, ScanID: command.ScanID,
