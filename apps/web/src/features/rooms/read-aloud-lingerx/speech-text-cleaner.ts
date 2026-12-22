@@ -6,8 +6,8 @@ import remarkGfm from "remark-gfm";
 
 import { stripPointChatEnvelopeForPreview } from "@/features/teamhub/point-chat-envelope";
 
-import { normalizeAgentReplyMarkdown } from "../chat/normalize-agent-reply-markdown";
-import { remarkAutolinkCjkBoundary } from "../chat/remark-autolink-cjk-boundary";
+import { normalizeAgentReplyMarkdown } from "../markdown/normalize-agent-reply-markdown";
+import { remarkAutolinkCjkBoundary } from "../markdown/remark-autolink-cjk-boundary";
 
 export type SpeechLanguage = "zh" | "en";
 
@@ -178,7 +178,9 @@ function isRawMailtoAutolink(node: MdastNode): boolean {
 }
 
 function normalizeFootnoteId(identifier: string | null | undefined): string {
-  return typeof identifier === "string" ? identifier.trim().toLowerCase() : "";
+  // Match `mdast-util-to-hast`'s `String(node.identifier).toUpperCase()` key
+  // normalization so Unicode case-folding stays 1:1 with MessageMarkdown.
+  return typeof identifier === "string" ? identifier.trim().toUpperCase() : "";
 }
 
 /**
@@ -272,6 +274,26 @@ function extractSegmentsFromMdast(root: MdastNode | null): ParsedSegment[] {
   const referencedFootnoteIds: string[] = [];
   const seenFootnoteIds = new Set<string>();
 
+  // Pass 1: iterative pre-order scan of the ENTIRE mdast tree (including
+  // descending into nested footnoteDefinition subtrees) so nested definitions
+  // like `[^x]: unused\n\n    [^a]: Visible\n\n[^a]: Hidden` are indexed in
+  // exact document order with first-definition-wins semantics.
+  const indexStack: MdastNode[] = [root];
+  while (indexStack.length > 0) {
+    const node = indexStack.pop()!;
+    if (node.type === "footnoteDefinition") {
+      const id = normalizeFootnoteId(node.identifier);
+      if (id && !footnoteDefinitions.has(id)) {
+        footnoteDefinitions.set(id, node);
+      }
+    }
+    if (node.children) {
+      for (let i = node.children.length - 1; i >= 0; i -= 1) {
+        indexStack.push(node.children[i]!);
+      }
+    }
+  }
+
   const recordFootnoteReference = (id: string) => {
     if (seenFootnoteIds.has(id)) return;
     seenFootnoteIds.add(id);
@@ -288,13 +310,9 @@ function extractSegmentsFromMdast(root: MdastNode | null): ParsedSegment[] {
           break;
         }
         case "footnoteDefinition": {
-          // Never read unreferenced footnote definitions inline; index the
-          // first definition per normalized identifier so only actually
-          // referenced footnotes are appended at the end (matching remark-gfm).
-          const id = normalizeFootnoteId(node.identifier);
-          if (id && !footnoteDefinitions.has(id)) {
-            footnoteDefinitions.set(id, node);
-          }
+          // Never read footnote definitions inline (including nested ones);
+          // only definitions referenced via `footnoteReference` are expanded
+          // in Pass 3 below.
           break;
         }
         case "thematicBreak":

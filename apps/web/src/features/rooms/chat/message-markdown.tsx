@@ -63,8 +63,8 @@ import {
 } from "./code-block-download-lingerx";
 import { codeDownloadMessages } from "./code-block-download-lingerx.messages";
 import type { CodeToken } from "./code-block-highlight";
-import { normalizeAgentReplyMarkdown } from "./normalize-agent-reply-markdown";
-import { remarkAutolinkCjkBoundary } from "./remark-autolink-cjk-boundary";
+import { normalizeAgentReplyMarkdown } from "../markdown/normalize-agent-reply-markdown";
+import { remarkAutolinkCjkBoundary } from "../markdown/remark-autolink-cjk-boundary";
 
 const LazyLocalVaultCitationsCard = lazy(
   () => import("@/features/local-vaults/local-vault-citations-card"),

@@ -49,6 +49,7 @@ import { setLanguage } from "@/i18n/language";
 import zhCnReadAloudShard from "@/i18n/locales/lingerx/read-aloud.zh-CN.json";
 
 import { MessageMarkdown } from "../chat/message-markdown";
+import { remarkAutolinkCjkBoundary } from "../markdown/remark-autolink-cjk-boundary";
 import { MessageRow } from "../chat/message-row";
 import { readAloudMessages } from "./read-aloud.messages";
 import {
@@ -3653,5 +3654,97 @@ describe("Round 6 blind-review regressions (P1-1, P1-2)", () => {
     const transitiveFootnote = "[^b]: second\n\nBody[^a]\n\n[^a]: first[^b]";
     const cleaned5 = cleanMarkdownForReadAloud(transitiveFootnote);
     expect(cleaned5.text).toBe("Body first second");
+  });
+});
+
+describe("Round 7 blind-review regressions (nested footnotes & iterative autolink trim)", () => {
+  it("P1: indexes nested footnoteDefinitions pre-order with first-definition-wins matching MessageMarkdown", () => {
+    const renderAgentMarkdown = (body: string) =>
+      render(
+        <MemoryRouter>
+          <MessageMarkdown authorKind="agent" body={body} />
+        </MemoryRouter>,
+      );
+
+    // 1. Nested `[^a]: Visible` inside unused `[^x]` beats later `[^a]: Hidden`.
+    const nestedWithShadow = [
+      "Intro[^a]",
+      "",
+      "[^x]: unused",
+      "",
+      "    [^a]: Visible",
+      "",
+      "[^a]: Hidden",
+    ].join("\n");
+    const view1 = renderAgentMarkdown(nestedWithShadow);
+    expect(view1.container.textContent).toContain("Visible");
+    expect(view1.container.textContent).not.toContain("Hidden");
+    expect(view1.container.textContent).not.toContain("unused");
+    const cleaned1 = cleanMarkdownForReadAloud(nestedWithShadow);
+    expect(cleaned1.text).toBe("Intro Visible");
+    expect(cleaned1.text).not.toContain("Hidden");
+    expect(cleaned1.text).not.toContain("unused");
+    view1.unmount();
+
+    // 2. Without the trailing duplicate, nested `[^a]: Visible` is still found and spoken.
+    const nestedOnly = [
+      "Intro[^a]",
+      "",
+      "[^x]: unused",
+      "",
+      "    [^a]: Visible",
+    ].join("\n");
+    const view2 = renderAgentMarkdown(nestedOnly);
+    expect(view2.container.textContent).toContain("Visible");
+    expect(view2.container.textContent).not.toContain("unused");
+    const cleaned2 = cleanMarkdownForReadAloud(nestedOnly);
+    expect(cleaned2.text).toBe("Intro Visible");
+    expect(cleaned2.text).not.toContain("unused");
+    view2.unmount();
+  });
+
+  it("P2: handles 9,000+ nested blockquotes without RangeError in remarkAutolinkCjkBoundary and speech-text-cleaner", () => {
+    const deepBlockquotes = `${"> ".repeat(9000)}Readable.`;
+    const cleaned = cleanMarkdownForReadAloud(deepBlockquotes);
+    expect(cleaned.text).toBe("Readable.");
+
+    // Also invoke the `remarkAutolinkCjkBoundary` transform directly on a
+    // 9,500-deep tree with a position-less runtime autolink at the leaf so
+    // `trimRuntimeAutolinks` itself is proven iterative and functionally intact.
+    const leafUrl = "https://example.org/path\u3002\u8bf7\u9605\u8bfb";
+    const leafParagraph: {
+      children: Array<{
+        children?: Array<{ type: string; value: string }>;
+        type: string;
+        url?: string;
+        value?: string;
+      }>;
+      type: string;
+    } = {
+      children: [
+        {
+          children: [{ type: "text", value: leafUrl }],
+          type: "link",
+          url: leafUrl,
+        },
+      ],
+      type: "paragraph",
+    };
+    let root: { children: unknown[]; type: string } = leafParagraph;
+    for (let i = 0; i < 9500; i += 1) {
+      root = { children: [root], type: "blockquote" };
+    }
+    const transform = remarkAutolinkCjkBoundary.call({
+      data: () => ({}),
+    } as never) as (tree: unknown) => void;
+    expect(() => transform(root)).not.toThrow();
+    expect(leafParagraph.children).toEqual([
+      {
+        children: [{ type: "text", value: "https://example.org/path" }],
+        type: "link",
+        url: "https://example.org/path",
+      },
+      { type: "text", value: "\u3002\u8bf7\u9605\u8bfb" },
+    ]);
   });
 });
