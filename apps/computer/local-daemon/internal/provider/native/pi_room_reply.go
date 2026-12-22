@@ -272,9 +272,6 @@ func piSafeTruncatedPublicBody(raw string) (body, reason string) {
 	if piExplicitSilence(trimmed) {
 		return "", piReplySilent
 	}
-	if piHasControlEnvelope(raw) {
-		return "", piReplyInvalidContent
-	}
 	if piTextHasUnclosedTruncatedControl(raw) {
 		return "", piReplyInvalidContent
 	}

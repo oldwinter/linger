@@ -11996,6 +11996,7 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
   for (const closedBlockText of [
     "<think>plan</think>Visible answer",
     "<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer",
+    '<think>{"action":"plan"}</think>Visible answer',
   ]) {
     handlers.get("before_provider_request")?.(
       { payload: { max_tokens: 4096 } },
@@ -12090,6 +12091,36 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
     ],
     [{ type: "text", text: "<|analysis|> private-note" }],
     [{ type: "text", text: '<tool_call id="1">private-note' }],
+    // Round-4 mirrors: sticky lead-JSON control keys, Cf prefix, overflow
+    // tool block, nested think, private-only output, unclosed attributed
+    // header without ">".
+    [
+      {
+        type: "text",
+        text: '{"\\u0061ction":"NO_REPLY","reason":"private-note',
+      },
+    ],
+    [
+      {
+        type: "text",
+        text: '{"meta":0,"\\u0061ction":"NO_REPLY","content":"private-note',
+      },
+    ],
+    [
+      {
+        type: "text",
+        text: '<think>plan</think>\u200B{"action":"NO_REPLY","content":"private-note',
+      },
+    ],
+    [
+      {
+        type: "text",
+        text: '<tool_call id="1">private-note' + "x".repeat(16354),
+      },
+    ],
+    [{ type: "text", text: "<think><think>plan</think>private-note" }],
+    [{ type: "text", text: "<think>plan</think>" }],
+    [{ type: "text", text: '<tool_call id="1' }],
     [
       { type: "text", text: "Pre-thought text" },
       { type: "thinking", thinking: "Cut off mid-thinking" },

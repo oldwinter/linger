@@ -248,12 +248,126 @@ function hasControlEnvelope(text) {
   return false;
 }
 
+// Removes closed private spans (XML-like private/tool tags with same-name
+// nesting, and private channel payloads up to their public boundary) so
+// envelope scanning and visibility only see sanitized public text. Unclosed
+// spans are left intact for the unclosed-state detection to fail closed.
+function stripClosedPrivateSpans(text) {
+  let result = "";
+  let copyFrom = 0;
+  const tagPattern = /<\/?([A-Za-z][A-Za-z0-9_-]*)[^>]*>/g;
+  let match;
+  while ((match = tagPattern.exec(text)) !== null) {
+    const raw = match[0];
+    const name = match[1].toLowerCase();
+    if (
+      raw.startsWith("</") ||
+      !CONTROL_TAG_NAMES.includes(name) ||
+      /\/\s*>$/.test(raw)
+    ) {
+      continue;
+    }
+    const inner = new RegExp(`</?${name}(?:\\s[^>]*)?/?>`, "g");
+    inner.lastIndex = tagPattern.lastIndex;
+    let depth = 1;
+    let spanEnd = -1;
+    let innerMatch;
+    while ((innerMatch = inner.exec(text)) !== null) {
+      if (innerMatch[0].startsWith("</")) {
+        depth -= 1;
+        if (depth === 0) {
+          spanEnd = inner.lastIndex;
+          break;
+        }
+      } else if (!/\/\s*>$/.test(innerMatch[0])) {
+        depth += 1;
+      }
+    }
+    if (spanEnd < 0) {
+      continue;
+    }
+    result += text.slice(copyFrom, match.index);
+    copyFrom = spanEnd;
+    tagPattern.lastIndex = spanEnd;
+  }
+  result += text.slice(copyFrom);
+  return stripClosedChannelSpans(result);
+}
+
+function stripClosedChannelSpans(text) {
+  const tokenPattern = /<\|([^|>]*)\|>/g;
+  let result = "";
+  let copyFrom = 0;
+  let suppressStart = -1;
+  let pendingChannel = null;
+  let match;
+  const flushSpan = (end) => {
+    result += text.slice(copyFrom, suppressStart);
+    copyFrom = end;
+    suppressStart = -1;
+  };
+  while ((match = tokenPattern.exec(text)) !== null) {
+    const core = match[1].trim().toLowerCase();
+    const tokenStart = match.index;
+    const tokenEnd = tokenPattern.lastIndex;
+    if (core === "channel") {
+      const nameMatch = /^\s*([A-Za-z0-9_-]+)/.exec(text.slice(tokenEnd));
+      if (suppressStart >= 0) {
+        flushSpan(tokenStart);
+      }
+      pendingChannel = nameMatch ? nameMatch[1].toLowerCase() : "";
+      continue;
+    }
+    if (core === "message") {
+      if (
+        pendingChannel !== null &&
+        pendingChannel !== "" &&
+        pendingChannel !== "final" &&
+        suppressStart < 0
+      ) {
+        suppressStart = tokenEnd;
+      }
+      pendingChannel = null;
+      continue;
+    }
+    if (core === "end" || core === "return" || core === "final") {
+      if (suppressStart >= 0) {
+        flushSpan(tokenStart);
+      }
+      pendingChannel = null;
+      continue;
+    }
+    if (PRIVATE_DIRECT_TOKENS.has(core) && suppressStart < 0) {
+      suppressStart = tokenEnd;
+      pendingChannel = null;
+    }
+  }
+  result += text.slice(copyFrom);
+  return result;
+}
+
 // Parser-state mirror of the Go streaming filter's EOF verdict: unclosed
 // private/tool tags (attributed headers included), an unclosed private
 // channel or direct private special token, or a pending non-final channel
 // header. Closed private blocks followed by public prose are safe.
 function hasUnclosedPrivateMarkup(text) {
+  // Unclosed attributed control header at EOF (<tool_call id="1 without ">"),
+  // mirroring Go piTagAttrs: full tag name + whitespace/slash delimiter.
+  const ltIndex = text.lastIndexOf("<");
+  if (ltIndex >= 0) {
+    const tail = text.slice(ltIndex);
+    if (!tail.includes(">")) {
+      const nameMatch = /^<\/?([A-Za-z][A-Za-z0-9_-]*)/.exec(tail);
+      if (nameMatch && CONTROL_TAG_NAMES.includes(nameMatch[1].toLowerCase())) {
+        const rest = tail.slice(nameMatch[0].length);
+        if (rest === "" || /^[\s/]/.test(rest)) {
+          return true;
+        }
+      }
+    }
+  }
   const counts = new Map();
+  let depthOverflow = false;
   const tagPattern = /<\/?([A-Za-z][A-Za-z0-9_-]*)[^>]*>/g;
   let match;
   while ((match = tagPattern.exec(text)) !== null) {
@@ -264,8 +378,15 @@ function hasUnclosedPrivateMarkup(text) {
     if (match[0].startsWith("</")) {
       counts.set(name, Math.max(0, (counts.get(name) ?? 0) - 1));
     } else if (!/\/\s*>$/.test(match[0])) {
-      counts.set(name, (counts.get(name) ?? 0) + 1);
+      const next = (counts.get(name) ?? 0) + 1;
+      counts.set(name, next);
+      if (next > 32) {
+        depthOverflow = true;
+      }
     }
+  }
+  if (depthOverflow) {
+    return true;
   }
   for (const count of counts.values()) {
     if (count > 0) {
@@ -496,7 +617,7 @@ function hasUnsafeTruncatedControlMarkup(content) {
     return false;
   }
   return (
-    hasControlEnvelope(combinedText) ||
+    hasControlEnvelope(stripClosedPrivateSpans(combinedText)) ||
     hasUnclosedPrivateMarkup(combinedText) ||
     hasTrailingPartialControlTag(combinedText) ||
     hasUnclosedInlineCallObject(combinedText)
@@ -507,16 +628,16 @@ function hasVisibleAssistantText(content) {
   if (!Array.isArray(content)) {
     return false;
   }
+  // Visibility is evaluated on sanitized public text after removing closed
+  // private blocks, so private-only output (e.g. <think>plan</think> alone)
+  // is rejected and routed through the error/context-omit path.
+  let combined = "";
   for (const block of content) {
-    if (
-      block?.type === "text" &&
-      typeof block.text === "string" &&
-      /[^\s\p{Cf}]/u.test(block.text)
-    ) {
-      return true;
+    if (block?.type === "text" && typeof block.text === "string") {
+      combined += block.text;
     }
   }
-  return false;
+  return /[^\s\p{Cf}]/u.test(stripClosedPrivateSpans(combined));
 }
 
 function extractTruncatedToolNames(content) {

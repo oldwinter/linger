@@ -271,7 +271,7 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 			t.recordTurnLink(false)
 			t.mu.Lock()
 			t.textID = "pi-text-" + piRandomHex(12)
-			t.filter = piMarkupFilter{}
+			t.filter = piMarkupFilter{leadPassthrough: t.oneShot}
 			t.thinkingOpen = false
 			t.sawThinkingDelta = false
 			t.thinkingClosed = false

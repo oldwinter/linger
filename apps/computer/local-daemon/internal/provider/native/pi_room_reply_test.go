@@ -548,6 +548,9 @@ func TestPiTruncatedRoomReplyDeliveryAndGuards(t *testing.T) {
 		{`<think>plan</think>{"action":"NO_REPLY","content":"private-note`, piReplyInvalidContent},
 		{"<|analysis|> private-note", piReplyInvalidContent},
 		{`<tool_call id="1">private-note`, piReplyInvalidContent},
+		// Round-4: nested unclosed think, sticky lead-JSON control keys.
+		{"<think><think>plan</think>private-note", piReplyInvalidContent},
+		{`{"meta":0,"\u0061ction":"NO_REPLY","content":"private-note`, piReplyInvalidContent},
 	} {
 		if body, reason := piSafeTruncatedPublicBody(tc.raw); body != "" || reason != tc.wantReason {
 			t.Fatalf("piSafeTruncatedPublicBody(%q) = (%q, %q), want (\"\", %q)", tc.raw, body, reason, tc.wantReason)
@@ -561,10 +564,15 @@ func TestPiTruncatedRoomReplyDeliveryAndGuards(t *testing.T) {
 	for _, raw := range []string{
 		"<think>plan</think>Visible answer",
 		"<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer",
+		`<think>{"action":"plan"}</think>Visible answer`,
 	} {
 		if body, reason := piSafeTruncatedPublicBody(raw); body != "Visible answer" || reason != "" {
 			t.Fatalf("closed-block prose %q rejected: (%q, %q)", raw, body, reason)
 		}
+	}
+
+	if body, reason := piSafeTruncatedPublicBody(`<tool_call id="1">private-note` + strings.Repeat("x", 16354)); body != "" || reason != piReplyInvalidContent {
+		t.Fatalf("overflow tool block = (%q, %q), want invalid_content", body, reason)
 	}
 
 	if runtime.GOOS == "windows" {

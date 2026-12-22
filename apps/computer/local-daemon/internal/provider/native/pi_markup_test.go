@@ -50,20 +50,24 @@ var piMarkupExamples = map[string]string{
 	`<|channel|>analysis<|message|>secret<|channel|>final<|message|>visible`: "visible",
 	`Partial answer <tool_cal`:                                               `Partial answer <tool_cal`,
 
-	// Round-2 P1-1: a leading control/tool JSON envelope is held while
-	// incomplete (flushed literal only for completed turns), dropped when it
-	// completes as a control envelope, and released when it diverges.
-	`{"action":"NO_REPLY","content":"private-note`:     `{"action":"NO_REPLY","content":"private-note`,
-	`{"tool_call":{"name":"read","args":"private-note`: `{"tool_call":{"name":"read","args":"private-note`,
-	`{"action":"send_message","content":"hi"}visible`:  "visible",
-	`{"key":"value"} rest`:                             `{"key":"value"} rest`,
+	// Round-2 P1-1 / Round-4 P1-1: a leading candidate JSON object is held
+	// in full until it closes (dropped when any decoded top-level key is a
+	// control key, released intact when verified non-control) and unresolved
+	// JSON bytes are NEVER flushed at EOF.
+	`{"action":"NO_REPLY","content":"private-note`:               "",
+	`{"tool_call":{"name":"read","args":"private-note`:           "",
+	`{"action":"send_message","content":"hi"}visible`:            "visible",
+	`{"key":"value"} rest`:                                       `{"key":"value"} rest`,
+	`{"summary":"ok"} rest`:                                      `{"summary":"ok"} rest`,
+	`{"\u0061ction":"NO_REPLY","reason":"private-note`:           "",
+	`{"meta":0,"\u0061ction":"NO_REPLY","content":"private-note`: "",
 
 	// Round-3 P1-1: JSON key escapes are decoded before control-key checks,
 	// and candidate JSON is buffered at the first visible token even when a
-	// closed private block precedes it (flushed literal only when complete).
-	`{"\u0061ction":"NO_REPLY","content":"private-note`:               `{"\u0061ction":"NO_REPLY","content":"private-note`,
-	`{"act\u0069on":"NO_REPLY","content":"private-note`:               `{"act\u0069on":"NO_REPLY","content":"private-note`,
-	`<think>plan</think>{"action":"NO_REPLY","content":"private-note`: `{"action":"NO_REPLY","content":"private-note`,
+	// closed private block precedes it.
+	`{"\u0061ction":"NO_REPLY","content":"private-note`:               "",
+	`{"act\u0069on":"NO_REPLY","content":"private-note`:               "",
+	`<think>plan</think>{"action":"NO_REPLY","content":"private-note`: "",
 
 	// Round-3 P1-2: direct private special tokens and attributed tool-call
 	// headers suppress until an explicit boundary/close.
@@ -79,6 +83,44 @@ var piMarkupExamples = map[string]string{
 	// Round-3 P2: closed private blocks preserve the public prose cleanly.
 	`<think>plan</think>Visible answer`:                                           "Visible answer",
 	`<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer`: "Visible answer",
+
+	// Round-4 P1-2: leading invisible Cf/whitespace runes are held across
+	// chunks and dropped when a control envelope follows.
+	"\u200B{\"action\":\"NO_REPLY\",\"content\":\"private-note":                    "",
+	"<think>plan</think>\u200B{\"action\":\"NO_REPLY\",\"content\":\"private-note": "",
+
+	// Round-4 P1-4: nested private tags need matching closes for every level.
+	`<think><think>plan</think>private-note`:              "",
+	`<think><think>plan</think></think>Visible`:           "Visible",
+	`<think><scratchpad>plan</scratchpad></think>Visible`: "Visible",
+
+	// Round-4 P2-1: JSON inside a closed private span is not a public envelope.
+	`<think>{"action":"plan"}</think>Visible answer`: "Visible answer",
+}
+
+func TestPiMarkupToolBlockOverflowNeverReplays(t *testing.T) {
+	input := `<tool_call id="1">private-note` + strings.Repeat("x", 16354)
+	if got := piFilterMarkup(input); got != "" {
+		t.Fatalf("unclosed overflow tool block flushed %d bytes, want bounded suppression to EOF", len(got))
+	}
+	var f piMarkupFilter
+	var out strings.Builder
+	for i := 0; i < len(input); i += 1024 {
+		end := i + 1024
+		if end > len(input) {
+			end = len(input)
+		}
+		out.WriteString(f.push(input[i:end]))
+	}
+	if out.Len() != 0 {
+		t.Fatalf("overflow tool block streamed %d bytes before close", out.Len())
+	}
+	if got := f.push("</tool_call>Visible"); got != "Visible" {
+		t.Fatalf("after overflow close pushed = %q, want Visible", got)
+	}
+	if got := f.flush(); got != "" {
+		t.Fatalf("flush after close = %q, want empty", got)
+	}
 }
 
 func piStreamChunks(chunks []string) string {

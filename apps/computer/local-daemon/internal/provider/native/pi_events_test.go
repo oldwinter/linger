@@ -1525,6 +1525,11 @@ func TestPiLengthTruncationRejectsEnvelopesAndPrivateChannelsWithoutStreamingLea
 		{"direct analysis token split chunks", []string{"<|analy", "sis|> private-note"}, "<|analysis|> private-note", "private-note"},
 		{"attributed tool_call tag", []string{`<tool_call id="1">private-note`}, `<tool_call id="1">private-note`, "private-note"},
 		{"attributed tool_call tag split chunks", []string{`<tool_call id="`, `1">private-note`}, `<tool_call id="1">private-note`, "private-note"},
+		{"escaped action key with extra key", []string{`{"\u0061ction":"NO_REPLY","reason":"private-note`}, `{"\u0061ction":"NO_REPLY","reason":"private-note`, "private-note"},
+		{"meta key before escaped action key", []string{`{"meta":0,"\u0061ction":"NO_REPLY","content":"private-note`}, `{"meta":0,"\u0061ction":"NO_REPLY","content":"private-note`, "private-note"},
+		{"Cf prefix after closed think", []string{"<think>plan</think>\u200B{\"action\":\"NO_REPLY\",\"content\":\"private-note"}, "<think>plan</think>\u200B{\"action\":\"NO_REPLY\",\"content\":\"private-note", "private-note"},
+		{"nested think blocks", []string{"<think><think>plan</think>private-note"}, "<think><think>plan</think>private-note", "private-note"},
+		{"overflow unclosed attributed tool_call", []string{`<tool_call id="1">private-note` + strings.Repeat("x", 16354)}, `<tool_call id="1">private-note` + strings.Repeat("x", 16354), "private-note"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1572,6 +1577,8 @@ func TestPiLengthTruncationPreservesClosedBlockPublicProse(t *testing.T) {
 		{"closed think block split chunks", []string{"<thi", "nk>plan</thi", "nk>Visible answer"}, "<think>plan</think>Visible answer"},
 		{"analysis to final channel", []string{"<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer"}, "<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer"},
 		{"closed scratchpad block", []string{"<scratchpad>plan</scratchpad>Visible answer"}, "<scratchpad>plan</scratchpad>Visible answer"},
+		{"json inside closed think block", []string{`<think>{"action":"plan"}</think>Visible answer`}, `<think>{"action":"plan"}</think>Visible answer`},
+		{"nested closed think blocks", []string{"<think><think>plan</think></think>Visible answer"}, "<think><think>plan</think></think>Visible answer"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
