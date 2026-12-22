@@ -2555,3 +2555,574 @@ describe("Codex Round 3 regressions (final 4 P1 + 2 P2 findings)", () => {
     }
   });
 });
+
+describe("Codex Round 4 regressions (final 2 P1 + 2 P2 findings)", () => {
+  it("Round 4 P1-3: same-version rename arriving while 409 probe body is downloading is never rolled back on overwrite or adopt-then-save", async () => {
+    const runtime = createDocumentTestRuntime();
+
+    // Part A (DocumentVersionPreview): overwrite save preserves live rename that arrived during probe body download.
+    const docV1 = await seedRoomUpload(
+      runtime,
+      "r4-p1-3-doc-preview",
+      {
+        file: new File(["# Doc\n\nBody v1"], "doc-v1.md", {
+          type: "text/markdown",
+        }),
+        representationFormat: "markdown",
+      },
+      "tenant-northstar",
+    );
+    const v2 = await seedNextMarkdownVersion(
+      runtime,
+      docV1,
+      "ver-r4-p1-3-doc-2",
+      2,
+      "# Doc\n\nRemote v2 body",
+      "doc-v2-old.md",
+    );
+    const remoteDocV2Old: TeamHubDocument = {
+      ...docV1,
+      title: "doc-v2-old.md",
+      current_version: v2,
+    };
+    const remoteDocV2LiveRename: TeamHubDocument = {
+      ...remoteDocV2Old,
+      title: "doc-v2-live-rename.md",
+    };
+
+    runtime.server.on(
+      "GET",
+      "/v0/documents/{documentId}",
+      () => remoteDocV2Old,
+    );
+
+    const overwriteFilenames: string[] = [];
+    const uploadSpy = vi.spyOn(runtime.client, "uploadDocumentVersion");
+    uploadSpy.mockImplementationOnce(async () => {
+      throw new TeamHubError({
+        code: "VERSION_CONFLICT",
+        message: "Version conflict",
+        status: 409,
+      });
+    });
+    uploadSpy.mockImplementationOnce(async (_docId, payload) => {
+      overwriteFilenames.push(payload.file.name);
+      return seedNextMarkdownVersion(
+        runtime,
+        remoteDocV2LiveRename,
+        "ver-r4-p1-3-doc-3",
+        3,
+        await payload.file.text(),
+        payload.file.name,
+      );
+    });
+
+    const viewA = render(
+      <MemoryRouter>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <DocumentVersionPreview client={runtime.client} document={docV1} />
+        </TeamHubRuntimeProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId("md-preview-editor")).toBeVisible();
+
+    // Hold v2 body downloads pending so we can inject a live same-version rename mid-download.
+    const pendingDownloads: Array<
+      (res: { blob: Blob; mediaType: string }) => void
+    > = [];
+    const originalDownload = runtime.client.downloadDocumentVersion.bind(
+      runtime.client,
+    );
+    const downloadSpy = vi
+      .spyOn(runtime.client, "downloadDocumentVersion")
+      .mockImplementation((verId, options) => {
+        if (verId === v2.id) {
+          return new Promise((resolve) => {
+            pendingDownloads.push(resolve);
+          });
+        }
+        return originalDownload(verId, options);
+      });
+
+    fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+    fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+      target: { value: "Dirty edit before 409 probe" },
+    });
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+
+    // Wait until probe GET has resolved and started downloading v2 bytes.
+    await waitFor(() =>
+      expect(pendingDownloads.length).toBeGreaterThanOrEqual(1),
+    );
+
+    // Same v2 receives a live prop rename WHILE probe body bytes are still downloading!
+    viewA.rerender(
+      <MemoryRouter>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <DocumentVersionPreview
+            client={runtime.client}
+            document={remoteDocV2LiveRename}
+          />
+        </TeamHubRuntimeProvider>
+      </MemoryRouter>,
+    );
+
+    // Resolve ONLY the probe's v2 body download (index 0) while leaving any effect refetch pending.
+    const v2Blob = documentSeeds(runtime).contents.get(v2.id)!;
+    await act(async () => {
+      pendingDownloads[0]!({ blob: v2Blob, mediaType: "text/markdown" });
+      await Promise.resolve();
+    });
+
+    expect(
+      await screen.findByTestId("md-editor-remote-conflict"),
+    ).toBeVisible();
+
+    // Overwrite save MUST upload with the live renamed title, never rolling back to doc-v2-old.md!
+    fireEvent.click(screen.getByTestId("md-conflict-overwrite"));
+    await waitFor(() => expect(overwriteFilenames).toHaveLength(1));
+    expect(overwriteFilenames[0]).toBe("doc-v2-live-rename.md");
+    viewA.unmount();
+
+    // Part B (ArtifactPreviewSurface): adopt-latest then save preserves live rename from during probe download.
+    const artV1 = await seedRoomUpload(
+      runtime,
+      "r4-p1-3-art-surface",
+      {
+        file: new File(["# Art\n\nBody v1"], "art-v1.md", {
+          type: "text/markdown",
+        }),
+        representationFormat: "markdown",
+      },
+      "tenant-northstar",
+    );
+    const artV2 = await seedNextMarkdownVersion(
+      runtime,
+      artV1,
+      "ver-r4-p1-3-art-2",
+      2,
+      "# Art\n\nRemote art v2",
+      "art-v2-old.md",
+    );
+    const remoteArtV2Old: TeamHubDocument = {
+      ...artV1,
+      title: "art-v2-old.md",
+      current_version: artV2,
+    };
+    const remoteArtV2LiveRename: TeamHubDocument = {
+      ...remoteArtV2Old,
+      title: "art-v2-live-rename.md",
+    };
+
+    runtime.server.on(
+      "GET",
+      "/v0/documents/{documentId}",
+      () => remoteArtV2Old,
+    );
+
+    const artFilenames: string[] = [];
+    uploadSpy.mockReset();
+    uploadSpy.mockImplementationOnce(async () => {
+      throw new TeamHubError({
+        code: "VERSION_CONFLICT",
+        message: "Version conflict",
+        status: 409,
+      });
+    });
+    uploadSpy.mockImplementationOnce(async (_docId, payload) => {
+      artFilenames.push(payload.file.name);
+      return seedNextMarkdownVersion(
+        runtime,
+        remoteArtV2LiveRename,
+        "ver-r4-p1-3-art-3",
+        3,
+        await payload.file.text(),
+        payload.file.name,
+      );
+    });
+
+    const artPendingDownloads: Array<
+      (res: { blob: Blob; mediaType: string }) => void
+    > = [];
+    downloadSpy.mockImplementation((verId, options) => {
+      if (verId === artV2.id) {
+        return new Promise((resolve) => {
+          artPendingDownloads.push(resolve);
+        });
+      }
+      return originalDownload(verId, options);
+    });
+
+    const viewB = render(
+      <MemoryRouter>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ArtifactPreviewSurface document={artV1} node={artV1} />
+        </TeamHubRuntimeProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId("md-preview-editor")).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+    fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+      target: { value: "Dirty art draft before 409" },
+    });
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+
+    await waitFor(() =>
+      expect(artPendingDownloads.length).toBeGreaterThanOrEqual(1),
+    );
+
+    // Live rename arrives in props while probe bytes are downloading.
+    viewB.rerender(
+      <MemoryRouter>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ArtifactPreviewSurface
+            document={remoteArtV2LiveRename}
+            node={remoteArtV2LiveRename}
+          />
+        </TeamHubRuntimeProvider>
+      </MemoryRouter>,
+    );
+
+    const artV2Blob = documentSeeds(runtime).contents.get(artV2.id)!;
+    await act(async () => {
+      artPendingDownloads[0]!({ blob: artV2Blob, mediaType: "text/markdown" });
+      await Promise.resolve();
+    });
+
+    expect(
+      await screen.findByTestId("md-editor-remote-conflict"),
+    ).toBeVisible();
+
+    // Adopt latest v2, edit it, and save -> MUST preserve live rename art-v2-live-rename.md!
+    fireEvent.click(screen.getByTestId("md-conflict-adopt"));
+    expect(await screen.findByText("Remote art v2")).toBeVisible();
+    fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+    fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+      target: { value: "Edited after adopting v2" },
+    });
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+
+    await waitFor(() => expect(artFilenames).toHaveLength(1));
+    expect(artFilenames[0]).toBe("art-v2-live-rename.md");
+    downloadSpy.mockRestore();
+    viewB.unmount();
+  });
+
+  it("Round 4 P1-4: editing left cell with single backtick next to escaped pipe code cell (`B\\|eta`), blurring, reopening, and replacing preserves right cell verbatim", async () => {
+    const savedSnapshots: string[] = [];
+    render(
+      <MarkdownPreviewEditor
+        ariaLabel="table-escaped-pipe.md"
+        initialMarkdown={
+          "| Col1 | Col2 |\n| --- | --- |\n| Alpha | `B\\|eta` |"
+        }
+        onSave={async (next) => {
+          savedSnapshots.push(next);
+        }}
+        resetKey="table-escaped-pipe-doc"
+      />,
+    );
+
+    expect(screen.getByTestId("md-table-cell-0-1")).toHaveTextContent("B|eta");
+
+    // 1. Open left cell, type lone backtick, blur.
+    fireEvent.click(screen.getByTestId("md-table-cell-0-0"));
+    const firstInput = screen.getByTestId("md-inline-block-input");
+    fireEvent.change(firstInput, { target: { value: "Alpha`" } });
+    fireEvent.blur(firstInput);
+
+    expect(screen.getByTestId("md-table-cell-0-0")).toHaveTextContent("Alpha`");
+    expect(screen.getByTestId("md-table-cell-0-1")).toHaveTextContent("B|eta");
+
+    // Confirm raw source kept `B\|eta` escaped verbatim (never unescaped to `B|eta`).
+    fireEvent.click(screen.getByRole("tab", { name: "Source" }));
+    expect(screen.getByTestId("md-source-textarea")).toHaveValue(
+      "| Col1 | Col2 |\n| --- | --- |\n| Alpha` | `B\\|eta` |",
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "Read & edit" }));
+
+    // 2. Reopen left cell, replace with "Gamma", blur, and save.
+    fireEvent.click(screen.getByTestId("md-table-cell-0-0"));
+    const secondInput = screen.getByTestId("md-inline-block-input");
+    expect(secondInput).toHaveValue("Alpha`");
+    fireEvent.change(secondInput, { target: { value: "Gamma" } });
+    fireEvent.blur(secondInput);
+
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+    await waitFor(() => expect(savedSnapshots).toHaveLength(1));
+    expect(savedSnapshots[0]).toBe(
+      "| Col1 | Col2 |\n| --- | --- |\n| Gamma | `B\\|eta` |",
+    );
+  });
+
+  it("Round 4 P2-1: UnifiedDocumentBody preserves structured TeamHub business errors (RESOURCE_NOT_FOUND, FORBIDDEN) while localizing raw unstructured JS errors", async () => {
+    const runtime = createDocumentTestRuntime();
+    const doc = await seedRoomUpload(
+      runtime,
+      "r4-p2-1-structured-error",
+      {
+        file: new File(["# Spec\n\nBody text"], "spec.md", {
+          type: "text/markdown",
+        }),
+        representationFormat: "markdown",
+      },
+      "tenant-northstar",
+    );
+
+    const makeModel = (
+      error: string | null,
+      errorCode?: string,
+    ): UnifiedDocumentPageModel =>
+      ({
+        actor: undefined,
+        canRetryLoad: errorCode === undefined,
+        client: runtime.client,
+        currentVersion: doc.current_version,
+        document: doc,
+        documentActionError: null,
+        documentId: doc.id,
+        error,
+        errorCode,
+        exportError: null,
+        retryLoad: vi.fn(),
+        session: null,
+        tenantId: doc.tenant_id,
+      }) as unknown as UnifiedDocumentPageModel;
+    const wikiLinks = {
+      error: null,
+      openLink: vi.fn(),
+      pending: false,
+    } as unknown as Parameters<typeof UnifiedDocumentBody>[0]["wikiLinks"];
+    const contentRef = createRef<HTMLDivElement | null>();
+
+    const view = render(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <UnifiedDocumentBody
+              documentContentRef={contentRef}
+              isWikiPage={false}
+              knowledgeTitle={doc.title}
+              model={makeModel(null)}
+              wikiLinks={wikiLinks}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId("md-preview-editor")).toBeVisible();
+    fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+    fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+      target: { value: "Dirty draft while structured error arrives" },
+    });
+
+    // Structured TeamHub RESOURCE_NOT_FOUND message must NOT be masked by generic fallback.
+    view.rerender(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <UnifiedDocumentBody
+              documentContentRef={contentRef}
+              isWikiPage={false}
+              knowledgeTitle={doc.title}
+              model={makeModel(
+                "This resource is no longer available.",
+                "RESOURCE_NOT_FOUND",
+              )}
+              wikiLinks={wikiLinks}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    const notFoundBanner = await screen.findByTestId(
+      "unified-document-dirty-error-banner",
+    );
+    expect(notFoundBanner).toHaveTextContent(
+      "This resource is no longer available.",
+    );
+
+    // Structured FORBIDDEN business error is preserved verbatim.
+    view.rerender(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <UnifiedDocumentBody
+              documentContentRef={contentRef}
+              isWikiPage={false}
+              knowledgeTitle={doc.title}
+              model={makeModel(
+                "You do not have permission to view this document.",
+                "FORBIDDEN",
+              )}
+              wikiLinks={wikiLinks}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    expect(
+      screen.getByTestId("unified-document-dirty-error-banner"),
+    ).toHaveTextContent("You do not have permission to view this document.");
+
+    // Unstructured plain JS Error.message (no errorCode) still uses localized fallback.
+    view.rerender(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <UnifiedDocumentBody
+              documentContentRef={contentRef}
+              isWikiPage={false}
+              knowledgeTitle={doc.title}
+              model={makeModel("ECONNRESET socket hang up", undefined)}
+              wikiLinks={wikiLinks}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    const rawBanner = screen.getByTestId("unified-document-dirty-error-banner");
+    expect(rawBanner).not.toHaveTextContent("ECONNRESET socket hang up");
+    expect(rawBanner).toHaveTextContent(
+      "Could not refresh the latest preview. Your unsaved draft is safely kept.",
+    );
+    view.unmount();
+  });
+
+  it("Round 4 P2-2: successful manual preview session renewal never clears an active newer-version load error banner or its Retry button", async () => {
+    const runtime = createDocumentTestRuntime();
+
+    const runScenario = async (surface: "document" | "artifact") => {
+      const docV1 = await seedRoomUpload(
+        runtime,
+        `r4-p2-2-${surface}`,
+        {
+          file: new File(["# Notes\n\nBody v1"], `${surface}.md`, {
+            type: "text/markdown",
+          }),
+          representationFormat: "markdown",
+        },
+        "tenant-northstar",
+      );
+      const v2 = await seedNextMarkdownVersion(
+        runtime,
+        docV1,
+        `ver-r4-p2-2-${surface}-2`,
+        2,
+        "# Notes\n\nRemote v2 body",
+      );
+      const docV2: TeamHubDocument = { ...docV1, current_version: v2 };
+
+      const firstExpiresAt = new Date(Date.now() + 60_000).toISOString();
+      let sessionCall = 0;
+      runtime.server.on(
+        "POST",
+        "/v0/document-versions/{documentVersionId}/preview-sessions",
+        () => {
+          sessionCall += 1;
+          if (sessionCall === 1) {
+            return {
+              expires_at: firstExpiresAt,
+              preview_url: `https://preview.example.test/v0/document-previews/${surface}-tok-1/${surface}.md`,
+            };
+          }
+          return {
+            expires_at: new Date(
+              Date.parse(firstExpiresAt) + 180_000,
+            ).toISOString(),
+            preview_url: `https://preview.example.test/v0/document-previews/${surface}-tok-${sessionCall}/${surface}.md`,
+          };
+        },
+      );
+
+      let failV2Download = true;
+      const originalDownload = runtime.client.downloadDocumentVersion.bind(
+        runtime.client,
+      );
+      const downloadSpy = vi
+        .spyOn(runtime.client, "downloadDocumentVersion")
+        .mockImplementation((verId, options) => {
+          if (verId === v2.id && failV2Download) {
+            return Promise.reject(new Error("Temporary v2 fetch failure"));
+          }
+          return originalDownload(verId, options);
+        });
+
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const renderTree = (doc: TeamHubDocument) => (
+          <MemoryRouter>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              {surface === "document" ? (
+                <DocumentVersionPreview
+                  client={runtime.client}
+                  document={doc}
+                />
+              ) : (
+                <ArtifactPreviewSurface document={doc} node={doc} />
+              )}
+            </TeamHubRuntimeProvider>
+          </MemoryRouter>
+        );
+
+        const view = render(renderTree(docV1));
+        expect(await screen.findByTestId("md-preview-editor")).toBeVisible();
+
+        // Make editor dirty on v1.
+        fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+        fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+          target: { value: `Dirty draft on ${surface}` },
+        });
+
+        // External v2 arrives -> v2 download fails -> version-load error banner appears!
+        view.rerender(renderTree(docV2));
+        const errBanner = await screen.findByTestId("md-preview-refresh-error");
+        expect(errBanner).toHaveAttribute("data-error-source", "version-load");
+        expect(
+          within(errBanner).getByRole("button", { name: "Retry" }),
+        ).toBeVisible();
+
+        // Expire v1's preview session -> "Refresh preview" appears.
+        act(() => {
+          vi.advanceTimersByTime(61_000);
+        });
+        const refreshBtn = await screen.findByRole("button", {
+          name: "Refresh preview",
+        });
+
+        // Manual session renewal SUCCEEDS -> expiry notice clears, but version-load error banner & Retry STAY!
+        fireEvent.click(refreshBtn);
+        await waitFor(() => {
+          expect(
+            screen.queryByRole("button", { name: "Refresh preview" }),
+          ).toBeNull();
+        });
+        const preservedBanner = screen.getByTestId("md-preview-refresh-error");
+        expect(preservedBanner).toHaveAttribute(
+          "data-error-source",
+          "version-load",
+        );
+        const retryBtn = within(preservedBanner).getByRole("button", {
+          name: "Retry",
+        });
+        expect(retryBtn).toBeVisible();
+
+        // Clicking Retry retries loading v2 -> succeeds, clears banner, and surfaces v2 conflict!
+        failV2Download = false;
+        fireEvent.click(retryBtn);
+        expect(
+          await screen.findByTestId("md-editor-remote-conflict"),
+        ).toBeVisible();
+        expect(screen.queryByTestId("md-preview-refresh-error")).toBeNull();
+        view.unmount();
+      } finally {
+        downloadSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    };
+
+    await runScenario("document");
+    await runScenario("artifact");
+  });
+});

@@ -89,6 +89,11 @@ interface PendingRemoteArtifactPreview {
   readonly versionNumber?: number;
 }
 
+interface BackgroundArtifactPreviewError {
+  readonly message: string;
+  readonly source: "version-load" | "session-refresh";
+}
+
 export function ArtifactPreviewSurface({
   document: fullDocument,
   documentActions,
@@ -122,9 +127,8 @@ export function ArtifactPreviewSurface({
   const [remoteUpdate, setRemoteUpdate] =
     useState<PendingRemoteArtifactPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [backgroundLoadError, setBackgroundLoadError] = useState<string | null>(
-    null,
-  );
+  const [backgroundLoadError, setBackgroundLoadError] =
+    useState<BackgroundArtifactPreviewError | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [sessionRefreshCount, setSessionRefreshCount] = useState(0);
   const mountedRef = useRef(true);
@@ -380,7 +384,12 @@ export function ArtifactPreviewSurface({
         }
 
         probeGenRef.current += 1;
-        setBackgroundLoadError(null);
+        if (
+          loadedVerId === versionId &&
+          probedVersionFilenameRef.current?.documentId === documentId
+        ) {
+          probedVersionFilenameRef.current = null;
+        }
 
         // Re-check dirty state live right before applying so edits typed while
         // the request was in flight are never discarded.
@@ -390,6 +399,9 @@ export function ArtifactPreviewSurface({
           hasUnsavedDraft();
 
         if (stillDirtySameDoc) {
+          setBackgroundLoadError((current) =>
+            current?.source === "version-load" ? null : current,
+          );
           if (loadedScopeRef.current?.versionId !== loadedVerId) {
             recordKnownVersion(documentId, loadedVerId, loadedVerNum);
             const currentDoc =
@@ -411,6 +423,7 @@ export function ArtifactPreviewSurface({
           return;
         }
 
+        setBackgroundLoadError(null);
         lastSavedRef.current = null;
         replaceRemoteUpdate(null);
         scopeGenRef.current += 1;
@@ -430,9 +443,12 @@ export function ArtifactPreviewSurface({
             previewRef.current !== null &&
             hasUnsavedDraft()
           ) {
-            setBackgroundLoadError(
-              translate(markdownPreviewGuardMessages.backgroundRefreshFailed),
-            );
+            setBackgroundLoadError({
+              message: translate(
+                markdownPreviewGuardMessages.backgroundRefreshFailed,
+              ),
+              source: "version-load",
+            });
           } else {
             setError(
               formatSafePreviewLoadError(
@@ -489,8 +505,12 @@ export function ArtifactPreviewSurface({
           return;
         }
         recordKnownVersion(targetDocId, latestVersionId, latestVersionNumber);
-        const currentPropDoc =
-          currentFullDocumentRef.current ?? currentNodeRef.current;
+        // Snapshot the current prop title when metadata arrives (before the
+        // async body download) so a same-version rename arriving while bytes
+        // are downloading is recognized as fresher than this probe.
+        const observedPropTitleAtProbe = (
+          currentFullDocumentRef.current ?? currentNodeRef.current
+        ).title;
         probedVersionFilenameRef.current = {
           documentId: targetDocId,
           versionId: latestVersionId,
@@ -498,7 +518,7 @@ export function ArtifactPreviewSurface({
             latestDoc,
             previewRef.current?.version.filename,
           ),
-          observedPropTitle: currentPropDoc.title,
+          observedPropTitle: observedPropTitleAtProbe,
         };
         if (latestVersionId === loadedScopeRef.current?.versionId) {
           return;
@@ -527,19 +547,16 @@ export function ArtifactPreviewSurface({
           latestDoc,
           loaded.version.filename,
         );
-        const observedPropTitle = (
-          currentFullDocumentRef.current ?? currentNodeRef.current
-        ).title;
         probedVersionFilenameRef.current = {
           documentId: targetDocId,
           versionId: latestVersionId,
           filename: resolvedFilename,
-          observedPropTitle,
+          observedPropTitle: observedPropTitleAtProbe,
         };
         replaceRemoteUpdate({
           documentId: targetDocId,
           latestFilename: resolvedFilename,
-          observedPropTitle,
+          observedPropTitle: observedPropTitleAtProbe,
           preview: loaded,
           versionId: latestVersionId,
           versionNumber: resolvedVerNum,
@@ -651,7 +668,9 @@ export function ArtifactPreviewSurface({
           ) {
             return;
           }
-          setBackgroundLoadError(null);
+          setBackgroundLoadError((current) =>
+            current?.source === "session-refresh" ? null : current,
+          );
           setPreview((current) => {
             if (!current || current.version.id !== targetVersionId) {
               return current;
@@ -672,8 +691,15 @@ export function ArtifactPreviewSurface({
             return;
           }
           if (hasUnsavedDraft()) {
-            setBackgroundLoadError(
-              translate(markdownPreviewGuardMessages.backgroundRefreshFailed),
+            setBackgroundLoadError((current) =>
+              current?.source === "version-load"
+                ? current
+                : {
+                    message: translate(
+                      markdownPreviewGuardMessages.backgroundRefreshFailed,
+                    ),
+                    source: "session-refresh",
+                  },
             );
           } else {
             lastSavedRef.current = null;
@@ -961,13 +987,18 @@ export function ArtifactPreviewSurface({
       {!error && backgroundLoadError ? (
         <div
           className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-1.5 text-xs text-destructive sm:px-4"
+          data-error-source={backgroundLoadError.source}
           data-testid="md-preview-refresh-error"
           role="alert"
         >
-          <span>{backgroundLoadError}</span>
+          <span>{backgroundLoadError.message}</span>
           {versionId ? (
             <Button
               onClick={() => {
+                if (backgroundLoadError.source === "session-refresh") {
+                  handleRefreshPreviewSession();
+                  return;
+                }
                 setBackgroundLoadError(null);
                 setLoadAttempt((attempt) => attempt + 1);
               }}

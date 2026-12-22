@@ -29,7 +29,7 @@ import {
   replaceTableRowCells,
   resolveSafeMarkdownImageUrl,
   resolveSafeMarkdownLinkHref,
-  splitMarkdownTableRow,
+  splitMarkdownTableRowRaw,
   toggleTaskCheckboxAtLine,
   updateFencedCodeBlock,
   updateHeadingBlockText,
@@ -323,7 +323,7 @@ export function MarkdownPreviewBody({
     const rawLines = bodyRef.current.split(/\r?\n/u);
     const existingLine = rawLines[targetLineIndex] ?? "";
     const expectedColumns = block.alignments.length || block.headers.length;
-    const parsedCells = splitMarkdownTableRow(existingLine, expectedColumns);
+    const parsedCells = splitMarkdownTableRowRaw(existingLine, expectedColumns);
     const totalCols = Math.max(
       block.headers.length,
       parsedCells.length,
@@ -332,6 +332,7 @@ export function MarkdownPreviewBody({
     while (parsedCells.length < totalCols) {
       parsedCells.push("");
     }
+    const trimmedEnd = existingLine.trimEnd();
     openSession({
       kind: "table-cell",
       sessionId: nextSessionIdRef.current++,
@@ -341,7 +342,7 @@ export function MarkdownPreviewBody({
       targetLineIndex,
       initialRowCells: parsedCells,
       hasLeadingPipe: existingLine.trimStart().startsWith("|"),
-      hasTrailingPipe: existingLine.trimEnd().endsWith("|"),
+      hasTrailingPipe: trimmedEnd.endsWith("|") && !trimmedEnd.endsWith("\\|"),
       draftValue: initialText,
       modified: false,
     });

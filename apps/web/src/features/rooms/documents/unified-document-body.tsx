@@ -118,8 +118,15 @@ export function UnifiedDocumentBody({
   );
   const dirtyErrorBannerMessage = (() => {
     if (!error) return null;
+    // Preserve structured TeamHub business errors (e.g. RESOURCE_NOT_FOUND,
+    // FORBIDDEN) and known localized page errors; only substitute the friendly
+    // localized fallback for raw unstructured JS Error.message strings.
+    if (model.errorCode !== undefined) {
+      return error;
+    }
     const knownLocalized = new Set([
       t(m.documentUnavailable),
+      t(m.metadataUnavailable),
       t(m.collaborationOpenFailed),
       t(m.previewLoadFailed),
     ]);

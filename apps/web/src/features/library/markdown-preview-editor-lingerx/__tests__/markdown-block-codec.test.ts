@@ -12,6 +12,7 @@ import {
   replaceTableRowCells,
   resolveSafeMarkdownImageUrl,
   splitMarkdownTableRow,
+  splitMarkdownTableRowRaw,
   toggleTaskCheckboxAtLine,
   toTextareaSourceValue,
   updateBlockquoteBlockText,
@@ -409,6 +410,60 @@ describe("markdown-block-codec surgical lossless fidelity", () => {
       "Code",
       "`a|b`",
       "Preserved",
+    ]);
+  });
+
+  it("Round 4 P1-4: preserves raw escaped pipes inside untouched table cells (`B\\|eta`) across lone-backtick edits and reopens", () => {
+    const rawRow = "| Alpha | `B\\|eta` |";
+    const rawCells = splitMarkdownTableRowRaw(rawRow, 2);
+    expect(rawCells).toEqual(["Alpha", "`B\\|eta`"]);
+    expect(splitMarkdownTableRow(rawRow, 2)).toEqual(["Alpha", "`B|eta`"]);
+
+    const body = ["| Col1 | Col2 |", "| --- | --- |", rawRow].join("\n");
+    const afterBacktick = replaceTableRowCells(
+      body,
+      2,
+      rawCells,
+      0,
+      "Alpha`",
+      true,
+      true,
+      { trim: true },
+    );
+    expect(afterBacktick.split("\n")[2]).toBe("| Alpha` | `B\\|eta` |");
+
+    // Re-splitting after blur preserves both columns and raw escaping.
+    const rawCellsAfterBlur = splitMarkdownTableRowRaw(
+      afterBacktick.split("\n")[2]!,
+      2,
+    );
+    expect(rawCellsAfterBlur).toEqual(["Alpha`", "`B\\|eta`"]);
+
+    const afterReplace = replaceTableRowCells(
+      afterBacktick,
+      2,
+      rawCellsAfterBlur,
+      0,
+      "Gamma",
+      true,
+      true,
+      { trim: true },
+    );
+    expect(afterReplace.split("\n")[2]).toBe("| Gamma | `B\\|eta` |");
+
+    // Even if input already contained an unescaped pipe inside inline code,
+    // a lone backtick in cell 0 never steals the opening backtick of cell 1.
+    expect(splitMarkdownTableRow("| Alpha` | `B|eta` |", 2)).toEqual([
+      "Alpha`",
+      "`B|eta`",
+    ]);
+    expect(splitMarkdownTableRow("|Alpha`|`B|eta`|", 2)).toEqual([
+      "Alpha`",
+      "`B|eta`",
+    ]);
+    expect(splitMarkdownTableRow("| Code | `foo|` bar |", 2)).toEqual([
+      "Code",
+      "`foo|` bar",
     ]);
   });
 });

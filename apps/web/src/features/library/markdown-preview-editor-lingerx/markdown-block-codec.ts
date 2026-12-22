@@ -254,7 +254,8 @@ function findTrailingUnclosedBacktickLen(segment: string): number {
  * Checks whether `segment` contains a closing backtick run of length `tickLen`
  * whose remainder after that closing run is itself completely backtick-balanced
  * (so merging with a preceding open backtick fragment never steals a backtick
- * from an already-balanced inline code span like `` `Beta` ``).
+ * from an already-balanced inline code span like `` `Beta` `` or from a new
+ * opening code span like `` `B `` at the start of a sibling cell).
  */
 function closesBacktickRunCleanly(segment: string, tickLen: number): boolean {
   let i = 0;
@@ -265,7 +266,16 @@ function closesBacktickRunCleanly(segment: string, tickLen: number): boolean {
         runEnd += 1;
       }
       if (runEnd - i === tickLen) {
-        return findTrailingUnclosedBacktickLen(segment.slice(runEnd)) === 0;
+        const beforeTick = segment.slice(0, i);
+        const afterTick = segment.slice(runEnd);
+        if (
+          beforeTick.trim() === "" &&
+          afterTick.length > 0 &&
+          !/^\s/u.test(afterTick)
+        ) {
+          return false;
+        }
+        return findTrailingUnclosedBacktickLen(afterTick) === 0;
       }
       i = runEnd;
       continue;
@@ -275,14 +285,18 @@ function closesBacktickRunCleanly(segment: string, tickLen: number): boolean {
   return false;
 }
 
+function unescapeTableCellPipes(rawCell: string): string {
+  return rawCell.replace(/\\\|/gu, "|");
+}
+
 /**
- * Splits a Markdown table row into cells while respecting escaped pipes `\|`
- * and pipes inside paired inline code spans `` `a|b` ``. Unclosed backticks
- * are bounded by cell columns so a lone backtick in one cell (such as
- * ``| Alpha` | `Beta` |``) can never cross an unescaped `|` and swallow a
- * sibling cell.
+ * Splits a Markdown table row into trimmed RAW cell slices while keeping
+ * escaped pipes `\|` intact (including inside inline code spans such as
+ * `` `B\|eta` ``) so untouched sibling cells can be re-emitted byte-for-byte.
+ * Unclosed backticks are bounded by column boundaries so a lone backtick in
+ * one cell never steals a sibling cell across an unescaped `|`.
  */
-export function splitMarkdownTableRow(
+export function splitMarkdownTableRowRaw(
   line: string,
   expectedColumns?: number,
 ): string[] {
@@ -295,14 +309,13 @@ export function splitMarkdownTableRow(
       ? withoutOuterStart.slice(0, -1)
       : withoutOuterStart;
 
-  // Step 1: Split strictly on unescaped `|` first so column boundaries are
-  // never crossed by an unclosed backtick.
+  // Step 1: Split strictly on unescaped `|` first while preserving `\|` verbatim.
   const rawSegments: string[] = [];
   let current = "";
   for (let i = 0; i < withoutOuterEnd.length; i += 1) {
     const ch = withoutOuterEnd[i]!;
     if (ch === "\\" && withoutOuterEnd[i + 1] === "|") {
-      current += "|";
+      current += "\\|";
       i += 1;
       continue;
     }
@@ -359,6 +372,19 @@ export function splitMarkdownTableRow(
   }
 
   return merged.map((segment) => segment.trim());
+}
+
+/**
+ * Splits a Markdown table row into display-unescaped cells while respecting
+ * escaped pipes `\|` and paired inline code spans `` `a|b` ``.
+ */
+export function splitMarkdownTableRow(
+  line: string,
+  expectedColumns?: number,
+): string[] {
+  return splitMarkdownTableRowRaw(line, expectedColumns).map(
+    unescapeTableCellPipes,
+  );
 }
 
 function parseTableAlignments(
@@ -732,8 +758,8 @@ export function updateListItemTextAtLine(
 }
 
 /**
- * Escapes raw pipe characters outside paired inline code spans when saving a
- * table cell. Unpaired backticks never suppress pipe escaping.
+ * Escapes raw pipe characters when saving an edited table cell (including
+ * inside inline code spans per GFM §4.10) without double-escaping existing `\|`.
  */
 function escapeTableCell(value: string, trim: boolean): string {
   const singleLine = value.replace(/\r?\n/gu, " ");
@@ -741,20 +767,9 @@ function escapeTableCell(value: string, trim: boolean): string {
   let result = "";
   for (let i = 0; i < cleaned.length; i += 1) {
     const ch = cleaned[i]!;
-    if (ch === "`") {
-      let runEnd = i;
-      while (runEnd < cleaned.length && cleaned[runEnd] === "`") {
-        runEnd += 1;
-      }
-      const tickLen = runEnd - i;
-      const spanEnd = findMatchingBacktickSpanEnd(cleaned, i, tickLen);
-      if (spanEnd !== -1) {
-        result += cleaned.slice(i, spanEnd);
-        i = spanEnd - 1;
-        continue;
-      }
-      result += cleaned.slice(i, runEnd);
-      i = runEnd - 1;
+    if (ch === "\\" && cleaned[i + 1] === "|") {
+      result += "\\|";
+      i += 1;
       continue;
     }
     if (ch === "|") {
@@ -767,14 +782,15 @@ function escapeTableCell(value: string, trim: boolean): string {
 }
 
 /**
- * Rebuilds a specific table row line from its session-anchored initial cell
- * array, replacing only `colIndex` without re-splitting the mutated row so
- * intermediate unpaired backticks can never merge or overwrite sibling cells.
+ * Rebuilds a specific table row line from its session-anchored initial RAW cell
+ * array, rewriting ONLY `colIndex` via `escapeTableCell` while preserving every
+ * untouched sibling cell (including escaped pipes inside inline code spans such
+ * as `` `B\|eta` ``) verbatim.
  */
 export function replaceTableRowCells(
   body: string,
   targetLineIndex: number,
-  initialCells: readonly string[],
+  initialRawCells: readonly string[],
   colIndex: number,
   nextValue: string,
   hasLeadingPipe: boolean,
@@ -789,14 +805,15 @@ export function replaceTableRowCells(
   const lines = body.split(/\r?\n/u);
   if (lines[targetLineIndex] === undefined) return body;
 
-  const cells = [...initialCells];
+  const cells = [...initialRawCells];
   while (cells.length <= colIndex) {
     cells.push("");
   }
-  cells[colIndex] = nextValue;
 
   const joined = cells
-    .map((cell, idx) => escapeTableCell(cell, idx === colIndex ? trim : true))
+    .map((cell, idx) =>
+      idx === colIndex ? escapeTableCell(nextValue, trim) : cell,
+    )
     .join(" | ");
   lines[targetLineIndex] =
     `${hasLeadingPipe ? "| " : ""}${joined}${hasTrailingPipe ? " |" : ""}`;
@@ -805,7 +822,8 @@ export function replaceTableRowCells(
 
 /**
  * Surgically updates a single GFM table cell (header row = -1, body rows >= 0)
- * without reformatting the alignment separator row or untouched rows.
+ * without reformatting the alignment separator row, untouched rows, or
+ * untouched sibling cells.
  */
 export function updateMarkdownTableCell(
   body: string,
@@ -825,14 +843,16 @@ export function updateMarkdownTableCell(
   if (existingLine === undefined) return body;
 
   const expectedColumns = block.alignments.length || block.headers.length;
-  const cells = splitMarkdownTableRow(existingLine, expectedColumns);
+  const cells = splitMarkdownTableRowRaw(existingLine, expectedColumns);
   const totalCols = Math.max(block.headers.length, cells.length, colIndex + 1);
   while (cells.length < totalCols) {
     cells.push("");
   }
 
   const hasLeadingPipe = existingLine.trimStart().startsWith("|");
-  const hasTrailingPipe = existingLine.trimEnd().endsWith("|");
+  const trimmedEnd = existingLine.trimEnd();
+  const hasTrailingPipe =
+    trimmedEnd.endsWith("|") && !trimmedEnd.endsWith("\\|");
   return replaceTableRowCells(
     body,
     targetLineIndex,
