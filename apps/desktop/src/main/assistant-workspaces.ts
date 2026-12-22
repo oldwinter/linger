@@ -333,6 +333,19 @@ function updateConfirmedRevision(scope: ScopeRuntimeState, rev: number): void {
       : Math.max(scope.confirmedRevision, rev);
 }
 
+function resolveMinConfirmedRevision(
+  scope: ScopeRuntimeState,
+  saved: AssistantWorkspacesScopedConfig,
+): number | undefined {
+  const persistedRev =
+    saved.hasConfirmedBaseline && typeof saved.baseRevision === "number"
+      ? saved.baseRevision
+      : undefined;
+  if (scope.confirmedRevision === undefined) return persistedRev;
+  if (persistedRev === undefined) return scope.confirmedRevision;
+  return Math.max(scope.confirmedRevision, persistedRev);
+}
+
 export interface AssistantWorkspacesGrantAuthorizer {
   list?(): WorkspaceGrant[];
   ensureAuthorizedPath(
@@ -1885,7 +1898,16 @@ export class AssistantWorkspacesBridge {
       readonly computed: boolean;
       readonly nextRefs: Record<string, string[]> | undefined;
     },
-  ): readonly string[] {
+  ):
+    | { readonly ok: true; readonly lostGrantIds: readonly string[] }
+    | {
+        readonly ok: false;
+        readonly code:
+          | "PENDING_QUEUE_FULL"
+          | "FOLDER_ALLOCATION_EXHAUSTED"
+          | "FAILED";
+        readonly message: string;
+      } {
     const prev = this.#readScopedConfig(instanceId);
     const overrides: Record<string, AssistantWorkspaceOverrideConfig> = {};
     for (const item of summary.assistants) {
@@ -1918,7 +1940,7 @@ export class AssistantWorkspacesBridge {
     const confirmedOverrides = hasOverrides
       ? cloneOverridesMap(overrides)
       : undefined;
-    this.#writeScopedConfig(instanceId, {
+    const writeRes = this.#tryWriteScopedConfig(instanceId, {
       ...(summary.isCustomDefaultRoot
         ? { defaultRoot: summary.effectiveDefaultRoot }
         : {}),
@@ -1933,7 +1955,10 @@ export class AssistantWorkspacesBridge {
       baseRevision: summary.configRevision,
       ...(nextRefs ? { autoGrantRefs: nextRefs } : {}),
     });
-    return lostGrantIds;
+    if (!writeRes.ok) {
+      return writeRes;
+    }
+    return { ok: true, lostGrantIds };
   }
 
   async #syncConfigFromSummary(
@@ -1944,7 +1969,12 @@ export class AssistantWorkspacesBridge {
     // externally cleared assistant overrides release stale grant references and
     // allow userAccess: "read_only" grants to downgrade back to read_only (F8).
     const grantCalc = await this.#computeAutoGrantRefsFromSummary(summary);
-    return this.#commitConfirmedSummarySync(summary, instanceId, grantCalc);
+    const commitRes = this.#commitConfirmedSummarySync(
+      summary,
+      instanceId,
+      grantCalc,
+    );
+    return commitRes.ok ? commitRes.lostGrantIds : [];
   }
 
   /**
@@ -3446,12 +3476,7 @@ export class AssistantWorkspacesBridge {
           acceptedFresh: false,
         };
       }
-      if (
-        res.status >= 200 &&
-        res.status < 300 &&
-        res.body &&
-        typeof res.body === "object"
-      ) {
+      if (res.status === 200 && res.body && typeof res.body === "object") {
         if (!this.#responseMatchesInstance(res.body, reqInstanceId)) {
           // Daemon responded without a matching instance_id (P1-02); never
           // pollute this instance's cache or ConfigStore!
@@ -3466,6 +3491,40 @@ export class AssistantWorkspacesBridge {
           };
         }
         const parsed = this.#parseDaemonSummary(res.body, reqInstanceId);
+        const buildRejectedSummary = (
+          saved: AssistantWorkspacesScopedConfig,
+          revisionRegressed: boolean,
+        ): DesktopAssistantWorkspacesSummary => {
+          if (saved.hasConfirmedConflict) {
+            const base =
+              scope.summary ??
+              this.#buildOfflineSummary(
+                reqInstanceId,
+                "Folder settings changed elsewhere; refresh to resolve conflict",
+                "online",
+                "CONFIG_CONFLICT",
+              );
+            return {
+              ...base,
+              syncErrorCode: "CONFIG_CONFLICT",
+              daemonError:
+                base.daemonError ??
+                "Folder settings changed elsewhere; refresh to resolve conflict",
+            };
+          }
+          if (revisionRegressed) {
+            return (
+              scope.summary ??
+              this.#buildOfflineSummary(
+                reqInstanceId,
+                "Folder settings changed elsewhere; refresh to resolve conflict",
+                "online",
+                "CONFIG_CONFLICT",
+              )
+            );
+          }
+          return scope.summary ?? parsed;
+        };
         const preSaved = this.#readScopedConfig(reqInstanceId);
         if (scope.pendingSync || (preSaved.pendingOps?.length ?? 0) > 0) {
           return {
@@ -3475,15 +3534,18 @@ export class AssistantWorkspacesBridge {
             acceptedFresh: false,
           };
         }
+        const preMinConfirmedRev = resolveMinConfirmedRevision(scope, preSaved);
+        const preRevisionRegressed =
+          preMinConfirmedRev !== undefined &&
+          parsed.configRevision < preMinConfirmedRev;
         if (
           (!allowInsideMutation &&
             (scope.mutationInFlight > 0 ||
               scope.generation !== reqGeneration)) ||
-          (scope.confirmedRevision !== undefined &&
-            parsed.configRevision < scope.confirmedRevision)
+          preRevisionRegressed
         ) {
           return {
-            summary: scope.summary ?? parsed,
+            summary: buildRejectedSummary(preSaved, preRevisionRegressed),
             acceptedFresh: false,
           };
         }
@@ -3508,28 +3570,53 @@ export class AssistantWorkspacesBridge {
             acceptedFresh: false,
           };
         }
+        const latestMinConfirmedRev = resolveMinConfirmedRevision(
+          scope,
+          latestSaved,
+        );
+        const latestRevisionRegressed =
+          latestMinConfirmedRev !== undefined &&
+          parsed.configRevision < latestMinConfirmedRev;
         if (
           (!allowInsideMutation &&
             (scope.mutationInFlight > 0 ||
               scope.generation !== reqGeneration)) ||
-          (scope.confirmedRevision !== undefined &&
-            parsed.configRevision < scope.confirmedRevision)
+          latestRevisionRegressed
         ) {
           return {
-            summary: scope.summary ?? parsed,
+            summary: buildRejectedSummary(latestSaved, latestRevisionRegressed),
+            acceptedFresh: false,
+          };
+        }
+        const commitRes = this.#commitConfirmedSummarySync(
+          parsed,
+          reqInstanceId,
+          grantCalc,
+        );
+        if (!commitRes.ok) {
+          const syncCode: AssistantWorkspaceSyncErrorCode =
+            commitRes.code === "FOLDER_ALLOCATION_EXHAUSTED"
+              ? "FOLDER_ALLOCATION_EXHAUSTED"
+              : commitRes.code === "PENDING_QUEUE_FULL"
+                ? "PENDING_QUEUE_FULL"
+                : latestSaved.hasConfirmedConflict
+                  ? "CONFIG_CONFLICT"
+                  : "OUTCOME_UNKNOWN";
+          return {
+            summary: this.#buildOfflineSummary(
+              reqInstanceId,
+              commitRes.message,
+              "online",
+              syncCode,
+            ),
             acceptedFresh: false,
           };
         }
         updateConfirmedRevision(scope, parsed.configRevision);
         scope.pendingSync = false;
         scope.summary = parsed;
-        const lostGrantIds = this.#commitConfirmedSummarySync(
-          parsed,
-          reqInstanceId,
-          grantCalc,
-        );
-        if (lostGrantIds.length > 0) {
-          await this.#revokeOrphanedAutoGrants(lostGrantIds);
+        if (commitRes.lostGrantIds.length > 0) {
+          await this.#revokeOrphanedAutoGrants(commitRes.lostGrantIds);
         }
         return { summary: parsed, acceptedFresh: true };
       }

@@ -8079,4 +8079,373 @@ describe("AssistantWorkspacesBridge", () => {
       await env.cleanup();
     }
   });
+
+  it("enforces persisted baseRevision floor on unprimed rebuilt bridge across 409 refresh, preflight, and public getSummary, and requires HTTP 200 with confirmed write for acceptedFresh (Round 11 R11-1)", async () => {
+    const env = await makeTempEnv();
+    try {
+      const builtIn = path.join(env.homeDir, "LingerX", "Assistants");
+      const instId = computeAssistantWorkspacesInstanceId({
+        activeHome: env.lingerHomeDir,
+        daemonStateDir: env.daemonStateDir,
+      });
+
+      const makeBody = (
+        rev: number,
+        assistants: Array<{
+          readonly agent_id: string;
+          readonly folder_name: string;
+          readonly effective_path: string;
+          readonly is_custom_override?: boolean;
+          readonly custom_path?: string;
+        }>,
+      ) => ({
+        scanned_at_ms: 1700000001000 + rev,
+        instance_id: instId,
+        config_revision: rev,
+        default_root: builtIn,
+        effective_default_root: builtIn,
+        is_custom_default_root: false,
+        incomplete: false,
+        assistants: assistants.map((a) => ({
+          agent_id: a.agent_id,
+          folder_name: a.folder_name,
+          registered: true,
+          effective_path: a.effective_path,
+          is_custom_override: a.is_custom_override ?? false,
+          ...(a.custom_path ? { custom_path: a.custom_path } : {}),
+          exists: false,
+          bytes: 0,
+          entry_count: 0,
+          incomplete: false,
+          active_task: false,
+          legacy: {
+            has_legacy_outputs: false,
+            bytes: 0,
+            file_count: 0,
+            incomplete: false,
+          },
+        })),
+      });
+
+      // Case 1: Persisted confirmed baseline rev 4 on disk (no pendingOps),
+      // brand-new UNPRIMED bridge (never called getSummary before openFolder).
+      // First PUT sends expected_revision=4 -> 409 -> refresh GET returns
+      // regressed rev 3 -> must reject, preserve baseRevision=4 & conflict,
+      // expose CONFIG_CONFLICT via public getSummary(), reject non-200 (202),
+      // and recover only on HTTP 200 rev 5.
+      const regressedPathA = path.join(builtIn, "RegressedRev3A");
+      const authPathRev5A = path.join(builtIn, "AuthoritativeRev5A");
+      env.config.update({
+        assistantWorkspaces: {
+          scoped: {
+            [instId]: {
+              hasConfirmedBaseline: true,
+              baseRevision: 4,
+            },
+          },
+        },
+      });
+
+      let phase1: "rev3" | "non200_202" | "rev5" = "rev3";
+      let putCount1 = 0;
+      const putExpectedRevs1: Array<number | undefined> = [];
+      const openCalls1: string[] = [];
+
+      const unprimedBridge1 = new AssistantWorkspacesBridge({
+        requestDaemon: async (method, _url, body) => {
+          if (method === "PUT") {
+            putCount1 += 1;
+            const payload = body as { expected_revision?: number } | undefined;
+            putExpectedRevs1.push(payload?.expected_revision);
+            return {
+              status: 409,
+              body: {
+                error: {
+                  code: "CONFIG_CONFLICT",
+                  message: "revision mismatch",
+                },
+              },
+            };
+          }
+          if (phase1 === "rev3") {
+            return {
+              status: 200,
+              body: makeBody(3, [
+                {
+                  agent_id: "mgmt-r11-a",
+                  folder_name: "RegressedRev3A",
+                  effective_path: regressedPathA,
+                },
+              ]),
+            };
+          }
+          if (phase1 === "non200_202") {
+            return {
+              status: 202,
+              body: makeBody(5, [
+                {
+                  agent_id: "mgmt-r11-a",
+                  folder_name: "AuthoritativeRev5A",
+                  effective_path: authPathRev5A,
+                },
+              ]),
+            };
+          }
+          return {
+            status: 200,
+            body: makeBody(5, [
+              {
+                agent_id: "mgmt-r11-a",
+                folder_name: "AuthoritativeRev5A",
+                effective_path: authPathRev5A,
+              },
+            ]),
+          };
+        },
+        config: env.config,
+        pickDirectory: async () => undefined,
+        openPath: async (p) => {
+          openCalls1.push(p);
+          return "";
+        },
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+
+      // Do NOT warm up unprimedBridge1 with getSummary(); call openFolder directly!
+      const openRev3Res = await unprimedBridge1.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-r11-a",
+        displayName: "Alpha",
+      });
+      expect(openRev3Res.ok).toBe(false);
+      expect(openRev3Res.code).toBe("CONFIG_CONFLICT");
+      expect(putCount1).toBe(1);
+      expect(putExpectedRevs1).toEqual([4]);
+      expect(openCalls1).toEqual([]);
+      expect(
+        await fs
+          .stat(regressedPathA)
+          .then(() => true)
+          .catch(() => false),
+      ).toBe(false);
+      const savedAfterRev3 = resolveScopedAssistantWorkspacesConfig(
+        env.config.get().assistantWorkspaces,
+        instId,
+      );
+      expect(savedAfterRev3.hasConfirmedBaseline).toBe(true);
+      expect(savedAfterRev3.baseRevision).toBe(4);
+      expect(savedAfterRev3.hasConfirmedConflict).toBe(true);
+
+      // Public getSummary() while Daemon still returns rev 3 MUST surface
+      // CONFIG_CONFLICT and NEVER return a seemingly healthy summary.
+      const publicSummaryRev3 = await unprimedBridge1.getSummary();
+      expect(publicSummaryRev3.syncErrorCode).toBe("CONFIG_CONFLICT");
+      const savedAfterPublicRev3 = resolveScopedAssistantWorkspacesConfig(
+        env.config.get().assistantWorkspaces,
+        instId,
+      );
+      expect(savedAfterPublicRev3.baseRevision).toBe(4);
+      expect(savedAfterPublicRev3.hasConfirmedConflict).toBe(true);
+
+      // Non-200 2xx (HTTP 202) with rev 5 MUST NOT be accepted as fresh.
+      phase1 = "non200_202";
+      const open202Res = await unprimedBridge1.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-r11-a",
+        displayName: "Alpha",
+      });
+      expect(open202Res.ok).toBe(false);
+      expect(open202Res.code).toBe("CONFIG_CONFLICT");
+      expect(putCount1).toBe(1);
+      expect(openCalls1).toEqual([]);
+      const savedAfter202 = resolveScopedAssistantWorkspacesConfig(
+        env.config.get().assistantWorkspaces,
+        instId,
+      );
+      expect(savedAfter202.baseRevision).toBe(4);
+      expect(savedAfter202.hasConfirmedConflict).toBe(true);
+
+      // HTTP 200 rev 5 recovers cleanly, clears conflict, and opens rev 5 path.
+      phase1 = "rev5";
+      const recovered1 = await unprimedBridge1.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-r11-a",
+        displayName: "Alpha",
+      });
+      expect(recovered1.ok).toBe(true);
+      expect(path.basename(recovered1.path!)).toBe("AuthoritativeRev5A");
+      expect(openCalls1).toEqual([recovered1.path!]);
+      const savedAfterRev5 = resolveScopedAssistantWorkspacesConfig(
+        env.config.get().assistantWorkspaces,
+        instId,
+      );
+      expect(savedAfterRev5.baseRevision).toBe(5);
+      expect(savedAfterRev5.hasConfirmedConflict).toBeUndefined();
+
+      // Case 2: Persisted confirmed baseline rev 4 + hasConfirmedConflict: true
+      // on disk -> brand-new UNPRIMED bridge -> openFolder enters preflight GET
+      // -> Daemon returns regressed rev 3 (rejected with 0 PUT/mkdir/openPath)
+      // -> Daemon returns rev 5 whose ConfigStore write fails (rejected, disk
+      // keeps rev 4 & conflict) -> clean HTTP 200 rev 5 recovers!
+      const regressedPathB = path.join(builtIn, "RegressedRev3B");
+      const authPathRev5B = path.join(builtIn, "AuthoritativeRev5B");
+      env.config.update({
+        assistantWorkspaces: {
+          scoped: {
+            [instId]: {
+              hasConfirmedBaseline: true,
+              baseRevision: 4,
+              hasConfirmedConflict: true,
+            },
+          },
+        },
+      });
+
+      let phase2: "rev3" | "write_fail_rev5" | "rev5" = "rev3";
+      let putCount2 = 0;
+      const openCalls2: string[] = [];
+
+      const unprimedBridge2 = new AssistantWorkspacesBridge({
+        requestDaemon: async (method) => {
+          if (method === "PUT") {
+            putCount2 += 1;
+            return {
+              status: 409,
+              body: { error: { code: "CONFIG_CONFLICT", message: "conflict" } },
+            };
+          }
+          if (phase2 === "rev3") {
+            return {
+              status: 200,
+              body: makeBody(3, [
+                {
+                  agent_id: "mgmt-r11-b",
+                  folder_name: "RegressedRev3B",
+                  effective_path: regressedPathB,
+                },
+              ]),
+            };
+          }
+          if (phase2 === "write_fail_rev5") {
+            // Exhaust every hash suffix candidate for mgmt-r11-c with
+            // maxFolderCollisionProbes: 1 so #tryWriteScopedConfig returns
+            // { ok: false, code: "FOLDER_ALLOCATION_EXHAUSTED" }.
+            const hashHex = createHash("sha256")
+              .update("mgmt-r11-c")
+              .digest("hex");
+            const occupiedHashAssistants = [6, 8, 10, 12, 14, 16].map(
+              (len) => ({
+                agent_id: `mgmt-r11-occ-${len}`,
+                folder_name: `Same-${hashHex.slice(0, len)}`,
+                effective_path: path.join(
+                  builtIn,
+                  `Same-${hashHex.slice(0, len)}`,
+                ),
+              }),
+            );
+            return {
+              status: 200,
+              body: makeBody(5, [
+                {
+                  agent_id: "mgmt-r11-b",
+                  folder_name: "Same",
+                  effective_path: path.join(builtIn, "Same"),
+                },
+                {
+                  agent_id: "mgmt-r11-c",
+                  folder_name: "Same",
+                  effective_path: path.join(builtIn, "Same"),
+                },
+                ...occupiedHashAssistants,
+              ]),
+            };
+          }
+          return {
+            status: 200,
+            body: makeBody(5, [
+              {
+                agent_id: "mgmt-r11-b",
+                folder_name: "AuthoritativeRev5B",
+                effective_path: authPathRev5B,
+              },
+            ]),
+          };
+        },
+        config: env.config,
+        pickDirectory: async () => undefined,
+        openPath: async (p) => {
+          openCalls2.push(p);
+          return "";
+        },
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+        maxFolderCollisionProbes: 1,
+      });
+
+      const preflightRev3 = await unprimedBridge2.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-r11-b",
+        displayName: "Beta",
+      });
+      expect(preflightRev3.ok).toBe(false);
+      expect(preflightRev3.code).toBe("CONFIG_CONFLICT");
+      expect(putCount2).toBe(0);
+      expect(openCalls2).toEqual([]);
+      expect(
+        await fs
+          .stat(regressedPathB)
+          .then(() => true)
+          .catch(() => false),
+      ).toBe(false);
+      const savedCase2Rev3 = resolveScopedAssistantWorkspacesConfig(
+        env.config.get().assistantWorkspaces,
+        instId,
+      );
+      expect(savedCase2Rev3.baseRevision).toBe(4);
+      expect(savedCase2Rev3.hasConfirmedConflict).toBe(true);
+
+      // Failed persistence inside #commitConfirmedSummarySync MUST NOT return
+      // acceptedFresh: true or clear the disk baseline/conflict.
+      phase2 = "write_fail_rev5";
+      const writeFailRes = await unprimedBridge2.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-r11-b",
+        displayName: "Beta",
+      });
+      expect(writeFailRes.ok).toBe(false);
+      expect(writeFailRes.code).toBe("FOLDER_ALLOCATION_EXHAUSTED");
+      expect(putCount2).toBe(0);
+      expect(openCalls2).toEqual([]);
+      const savedCase2WriteFail = resolveScopedAssistantWorkspacesConfig(
+        env.config.get().assistantWorkspaces,
+        instId,
+      );
+      expect(savedCase2WriteFail.baseRevision).toBe(4);
+      expect(savedCase2WriteFail.hasConfirmedConflict).toBe(true);
+
+      // Clean HTTP 200 rev 5 with successful write recovers completely!
+      phase2 = "rev5";
+      const recovered2 = await unprimedBridge2.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-r11-b",
+        displayName: "Beta",
+      });
+      expect(recovered2.ok).toBe(true);
+      expect(path.basename(recovered2.path!)).toBe("AuthoritativeRev5B");
+      expect(openCalls2).toEqual([recovered2.path!]);
+      const savedCase2Rev5 = resolveScopedAssistantWorkspacesConfig(
+        env.config.get().assistantWorkspaces,
+        instId,
+      );
+      expect(savedCase2Rev5.baseRevision).toBe(5);
+      expect(savedCase2Rev5.hasConfirmedConflict).toBeUndefined();
+    } finally {
+      await env.cleanup();
+    }
+  });
 });

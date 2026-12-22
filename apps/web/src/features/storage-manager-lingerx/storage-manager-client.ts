@@ -376,6 +376,24 @@ export function getAssistantWorkspacesReadEpoch(
 }
 
 /**
+ * Resolves any active blocking sync error code across component-local state
+ * and the shared React Query cache entry so background refetches and failed
+ * mutations never silently lift an unresolved blocking error (Round 11 R11-2).
+ */
+export function resolveActiveBlockingSyncErrorCode(
+  localCode: AssistantWorkspaceSyncErrorCode | undefined,
+  cached: DesktopAssistantWorkspacesSummary | undefined,
+): AssistantWorkspaceSyncErrorCode | undefined {
+  if (isBlockingSyncErrorCode(localCode)) {
+    return localCode;
+  }
+  if (isBlockingSyncErrorCode(cached?.syncErrorCode)) {
+    return cached.syncErrorCode;
+  }
+  return undefined;
+}
+
+/**
  * Shared availability rule for both Storage Settings and Edit Assistant dialog
  * (Round 7 P2-06, Round 8 R8-3):
  * - Explicit row `allocationUnavailable` or explicit blocking summary errors

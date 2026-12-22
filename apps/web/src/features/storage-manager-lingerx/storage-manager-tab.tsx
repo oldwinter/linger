@@ -44,6 +44,7 @@ import {
   isBlockingSyncErrorCode,
   isIndeterminatePurgeError,
   isTrashSnapshotConflict,
+  resolveActiveBlockingSyncErrorCode,
   resolveAssistantWorkspaceErrorMessage,
   shouldAcceptDesktopSummaryForCache,
   unwrapTrashPurgeCall,
@@ -180,6 +181,11 @@ export function StorageManagerTab({
   const desktopEpochRef = useRef(0);
   const activeTenantIdRef = useRef(tenantId);
   const assistantOpGenRef = useRef(0);
+  const explicitAssistantRetryTenantRef = useRef<string | null>(null);
+  const assistantBlockingErrorRef = useRef<{
+    readonly tenantId: string;
+    readonly code: AssistantWorkspaceSyncErrorCode;
+  } | null>(null);
   const latestDesktopWatermarkRef = useRef<{
     readonly epoch: number;
     readonly tenantId: string;
@@ -204,6 +210,7 @@ export function StorageManagerTab({
     if (activeTenantIdRef.current !== tenantId) {
       activeTenantIdRef.current = tenantId;
       assistantOpGenRef.current += 1;
+      assistantBlockingErrorRef.current = null;
     }
     if (latestDesktopWatermarkRef.current.tenantId !== tenantId) {
       desktopEpochRef.current += 1;
@@ -335,26 +342,72 @@ export function StorageManagerTab({
     retry: false,
   });
 
+  const setAssistantBlockingErrorForTenant = useCallback(
+    (
+      next: {
+        readonly tenantId: string;
+        readonly code: AssistantWorkspaceSyncErrorCode;
+      } | null,
+    ) => {
+      assistantBlockingErrorRef.current = next;
+      setAssistantBlockingError(next);
+    },
+    [],
+  );
+
   const assistantWorkspacesQuery = useQuery({
     enabled: isAssistantWorkspacesAvailable,
     queryFn: async () => {
       const reqTenant = tenantId;
+      const isExplicitRetry =
+        explicitAssistantRetryTenantRef.current === reqTenant;
+      if (isExplicitRetry) {
+        explicitAssistantRetryTenantRef.current = null;
+      }
       const reqEpoch = bumpAssistantWorkspacesReadEpoch(queryClient, reqTenant);
       const fetched = await resolvedAssistantWorkspacesApi!.getSummary();
+      const queryKey = assistantWorkspacesQueryKey(reqTenant);
       if (
         getAssistantWorkspacesReadEpoch(queryClient, reqTenant) !== reqEpoch
       ) {
         const current =
-          queryClient.getQueryData<DesktopAssistantWorkspacesSummary>(
-            assistantWorkspacesQueryKey(reqTenant),
-          );
+          queryClient.getQueryData<DesktopAssistantWorkspacesSummary>(queryKey);
         if (current) {
           return current;
         }
         return fetched;
       }
-      if (activeTenantIdRef.current === reqTenant) {
-        setAssistantBlockingError(null);
+      const currentCached =
+        queryClient.getQueryData<DesktopAssistantWorkspacesSummary>(queryKey);
+      const activeBlockingCode = resolveActiveBlockingSyncErrorCode(
+        assistantBlockingErrorRef.current?.tenantId === reqTenant
+          ? assistantBlockingErrorRef.current.code
+          : undefined,
+        currentCached,
+      );
+      if (isExplicitRetry) {
+        if (activeTenantIdRef.current === reqTenant) {
+          setAssistantBlockingErrorForTenant(null);
+        }
+        return fetched;
+      }
+      // Automatic/background fetches (e.g., refetchOnWindowFocus) must NEVER
+      // clear an active blocking error; only explicit user retry or a
+      // successful mutation may lift blocking state (Round 11 R11-2).
+      if (activeBlockingCode) {
+        const preservedCode = isBlockingSyncErrorCode(fetched.syncErrorCode)
+          ? fetched.syncErrorCode
+          : activeBlockingCode;
+        if (activeTenantIdRef.current === reqTenant) {
+          setAssistantBlockingErrorForTenant({
+            tenantId: reqTenant,
+            code: preservedCode,
+          });
+        }
+        return {
+          ...fetched,
+          syncErrorCode: preservedCode,
+        };
       }
       return fetched;
     },
@@ -362,20 +415,29 @@ export function StorageManagerTab({
     staleTime: 30_000,
   });
 
+  const runAuthorizedAssistantRefetch = useCallback(
+    async (reqTenantId: string) => {
+      const queryKey = assistantWorkspacesQueryKey(reqTenantId);
+      await queryClient.cancelQueries({ queryKey });
+      if (activeTenantIdRef.current !== reqTenantId) return;
+      explicitAssistantRetryTenantRef.current = reqTenantId;
+      try {
+        await assistantWorkspacesQuery.refetch();
+      } finally {
+        if (explicitAssistantRetryTenantRef.current === reqTenantId) {
+          explicitAssistantRetryTenantRef.current = null;
+        }
+      }
+    },
+    [assistantWorkspacesQuery, queryClient],
+  );
+
   const handleRetryAssistantWorkspaces = useCallback(() => {
     if (!isAssistantWorkspacesAvailable) return;
-    const queryKey = assistantWorkspacesQueryKey(tenantId);
-    void queryClient
-      .cancelQueries({ queryKey })
-      .then(() => assistantWorkspacesQuery.refetch());
-  }, [
-    assistantWorkspacesQuery,
-    isAssistantWorkspacesAvailable,
-    queryClient,
-    tenantId,
-  ]);
+    void runAuthorizedAssistantRefetch(tenantId);
+  }, [isAssistantWorkspacesAvailable, runAuthorizedAssistantRefetch, tenantId]);
 
-  const applyMutatedAssistantSummary = useCallback(
+  const applySucceededAssistantSummary = useCallback(
     (reqTenantId: string, summary: DesktopAssistantWorkspacesSummary) => {
       bumpAssistantWorkspacesReadEpoch(queryClient, reqTenantId);
       queryClient.setQueryData(
@@ -383,10 +445,66 @@ export function StorageManagerTab({
         summary,
       );
       if (activeTenantIdRef.current === reqTenantId) {
-        setAssistantBlockingError(null);
+        setAssistantBlockingErrorForTenant(
+          isBlockingSyncErrorCode(summary.syncErrorCode)
+            ? { tenantId: reqTenantId, code: summary.syncErrorCode }
+            : null,
+        );
       }
     },
-    [queryClient],
+    [queryClient, setAssistantBlockingErrorForTenant],
+  );
+
+  const applyFailedAssistantMutationSummary = useCallback(
+    (
+      reqTenantId: string,
+      resCode: string | undefined,
+      summary: DesktopAssistantWorkspacesSummary | undefined,
+    ) => {
+      const queryKey = assistantWorkspacesQueryKey(reqTenantId);
+      const currentCached =
+        queryClient.getQueryData<DesktopAssistantWorkspacesSummary>(queryKey);
+      const existingBlockingCode = resolveActiveBlockingSyncErrorCode(
+        assistantBlockingErrorRef.current?.tenantId === reqTenantId
+          ? assistantBlockingErrorRef.current.code
+          : undefined,
+        currentCached,
+      );
+      const nextBlockingCode = isBlockingSyncErrorCode(summary?.syncErrorCode)
+        ? summary.syncErrorCode
+        : isBlockingSyncErrorCode(resCode)
+          ? resCode
+          : existingBlockingCode;
+      if (summary) {
+        bumpAssistantWorkspacesReadEpoch(queryClient, reqTenantId);
+        const mergedSummary: DesktopAssistantWorkspacesSummary =
+          nextBlockingCode
+            ? { ...summary, syncErrorCode: nextBlockingCode }
+            : summary;
+        queryClient.setQueryData(queryKey, mergedSummary);
+        if (activeTenantIdRef.current === reqTenantId && nextBlockingCode) {
+          setAssistantBlockingErrorForTenant({
+            tenantId: reqTenantId,
+            code: nextBlockingCode,
+          });
+        }
+        return;
+      }
+      if (isBlockingSyncErrorCode(resCode)) {
+        bumpAssistantWorkspacesReadEpoch(queryClient, reqTenantId);
+        if (activeTenantIdRef.current === reqTenantId) {
+          setAssistantBlockingErrorForTenant({
+            tenantId: reqTenantId,
+            code: resCode,
+          });
+        }
+        queryClient.setQueryData<DesktopAssistantWorkspacesSummary>(
+          queryKey,
+          (prev) => (prev ? { ...prev, syncErrorCode: resCode } : prev),
+        );
+      }
+    },
+    [queryClient, setAssistantBlockingErrorForTenant],
   );
 
   const desktopQuery = useQuery({
@@ -898,15 +1016,7 @@ export function StorageManagerTab({
       }
       if (res.canceled || res.code === "CANCELLED") return;
       if (!res.ok) {
-        if (res.summary) {
-          applyMutatedAssistantSummary(
-            reqTenantId,
-            isBlockingSyncErrorCode(res.code) &&
-              !isBlockingSyncErrorCode(res.summary.syncErrorCode)
-              ? { ...res.summary, syncErrorCode: res.code }
-              : res.summary,
-          );
-        }
+        applyFailedAssistantMutationSummary(reqTenantId, res.code, res.summary);
         showToast({
           message: t(m.assistantActionErrorToast, {
             reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
@@ -916,9 +1026,9 @@ export function StorageManagerTab({
         return;
       }
       if (res.summary) {
-        applyMutatedAssistantSummary(reqTenantId, res.summary);
+        applySucceededAssistantSummary(reqTenantId, res.summary);
       } else {
-        await assistantWorkspacesQuery.refetch();
+        await runAuthorizedAssistantRefetch(reqTenantId);
       }
       const pending =
         res.syncState === "pending_sync" ||
@@ -948,9 +1058,10 @@ export function StorageManagerTab({
       setAssistantBusyAction(null);
     }
   }, [
-    applyMutatedAssistantSummary,
-    assistantWorkspacesQuery,
+    applyFailedAssistantMutationSummary,
+    applySucceededAssistantSummary,
     resolvedAssistantWorkspacesApi,
+    runAuthorizedAssistantRefetch,
     t,
     tenantId,
   ]);
@@ -969,15 +1080,7 @@ export function StorageManagerTab({
         return;
       }
       if (!res.ok) {
-        if (res.summary) {
-          applyMutatedAssistantSummary(
-            reqTenantId,
-            isBlockingSyncErrorCode(res.code) &&
-              !isBlockingSyncErrorCode(res.summary.syncErrorCode)
-              ? { ...res.summary, syncErrorCode: res.code }
-              : res.summary,
-          );
-        }
+        applyFailedAssistantMutationSummary(reqTenantId, res.code, res.summary);
         showToast({
           message: t(m.assistantActionErrorToast, {
             reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
@@ -987,9 +1090,9 @@ export function StorageManagerTab({
         return;
       }
       if (res.summary) {
-        applyMutatedAssistantSummary(reqTenantId, res.summary);
+        applySucceededAssistantSummary(reqTenantId, res.summary);
       } else {
-        await assistantWorkspacesQuery.refetch();
+        await runAuthorizedAssistantRefetch(reqTenantId);
       }
       const pending =
         res.syncState === "pending_sync" ||
@@ -1019,9 +1122,10 @@ export function StorageManagerTab({
       setAssistantBusyAction(null);
     }
   }, [
-    applyMutatedAssistantSummary,
-    assistantWorkspacesQuery,
+    applyFailedAssistantMutationSummary,
+    applySucceededAssistantSummary,
     resolvedAssistantWorkspacesApi,
+    runAuthorizedAssistantRefetch,
     t,
     tenantId,
   ]);
@@ -1046,15 +1150,11 @@ export function StorageManagerTab({
         }
         if (res.canceled || res.code === "CANCELLED") return;
         if (!res.ok) {
-          if (res.summary) {
-            applyMutatedAssistantSummary(
-              reqTenantId,
-              isBlockingSyncErrorCode(res.code) &&
-                !isBlockingSyncErrorCode(res.summary.syncErrorCode)
-                ? { ...res.summary, syncErrorCode: res.code }
-                : res.summary,
-            );
-          }
+          applyFailedAssistantMutationSummary(
+            reqTenantId,
+            res.code,
+            res.summary,
+          );
           showToast({
             message: t(m.assistantActionErrorToast, {
               reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
@@ -1064,9 +1164,9 @@ export function StorageManagerTab({
           return;
         }
         if (res.summary) {
-          applyMutatedAssistantSummary(reqTenantId, res.summary);
+          applySucceededAssistantSummary(reqTenantId, res.summary);
         } else {
-          await assistantWorkspacesQuery.refetch();
+          await runAuthorizedAssistantRefetch(reqTenantId);
         }
         const pending =
           res.syncState === "pending_sync" ||
@@ -1098,9 +1198,10 @@ export function StorageManagerTab({
       }
     },
     [
-      applyMutatedAssistantSummary,
-      assistantWorkspacesQuery,
+      applyFailedAssistantMutationSummary,
+      applySucceededAssistantSummary,
       resolvedAssistantWorkspacesApi,
+      runAuthorizedAssistantRefetch,
       t,
       tenantId,
     ],
@@ -1123,15 +1224,11 @@ export function StorageManagerTab({
           return;
         }
         if (!res.ok) {
-          if (res.summary) {
-            applyMutatedAssistantSummary(
-              reqTenantId,
-              isBlockingSyncErrorCode(res.code) &&
-                !isBlockingSyncErrorCode(res.summary.syncErrorCode)
-                ? { ...res.summary, syncErrorCode: res.code }
-                : res.summary,
-            );
-          }
+          applyFailedAssistantMutationSummary(
+            reqTenantId,
+            res.code,
+            res.summary,
+          );
           showToast({
             message: t(m.assistantActionErrorToast, {
               reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
@@ -1141,9 +1238,9 @@ export function StorageManagerTab({
           return;
         }
         if (res.summary) {
-          applyMutatedAssistantSummary(reqTenantId, res.summary);
+          applySucceededAssistantSummary(reqTenantId, res.summary);
         } else {
-          await assistantWorkspacesQuery.refetch();
+          await runAuthorizedAssistantRefetch(reqTenantId);
         }
         const pending =
           res.syncState === "pending_sync" ||
@@ -1175,9 +1272,10 @@ export function StorageManagerTab({
       }
     },
     [
-      applyMutatedAssistantSummary,
-      assistantWorkspacesQuery,
+      applyFailedAssistantMutationSummary,
+      applySucceededAssistantSummary,
       resolvedAssistantWorkspacesApi,
+      runAuthorizedAssistantRefetch,
       t,
       tenantId,
     ],
@@ -1210,7 +1308,7 @@ export function StorageManagerTab({
               queryClient,
               reqTenantId,
             );
-            setAssistantBlockingError({
+            setAssistantBlockingErrorForTenant({
               tenantId: reqTenantId,
               code: blockingCode,
             });
@@ -1251,7 +1349,13 @@ export function StorageManagerTab({
         setAssistantBusyAction(null);
       }
     },
-    [queryClient, resolvedAssistantWorkspacesApi, t, tenantId],
+    [
+      queryClient,
+      resolvedAssistantWorkspacesApi,
+      setAssistantBlockingErrorForTenant,
+      t,
+      tenantId,
+    ],
   );
 
   const handleMigrateAssistantLegacy = useCallback(

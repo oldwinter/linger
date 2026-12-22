@@ -235,6 +235,7 @@ function renderStorageTab(options: {
   readonly assistantClient?: WebDesktopAssistantWorkspacesApi | null;
   readonly desktopClient?: WebDesktopStorageManagerApi | null;
   readonly initialView?: "simple" | "expert";
+  readonly queryClient?: QueryClient;
 }) {
   const runtime = createTestTeamHubRuntime();
   runtime.server.on("GET", "/v0/tenants/{tenantId}/storage/summary", () => ({
@@ -255,9 +256,11 @@ function renderStorageTab(options: {
     by_owner: [],
     database_size_bytes: 20 * MB,
   }));
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
+  const queryClient =
+    options.queryClient ??
+    new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
   return render(
     <MemoryRouter>
       <QueryClientProvider client={queryClient}>
@@ -2401,6 +2404,376 @@ describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => 
       expect(racePanel).toHaveTextContent("~/LingerX/Assistants/Codex");
       renderedRaceDialog.unmount();
     } finally {
+      (window as { lingerDesktop?: unknown }).lingerDesktop = prevDesktop;
+    }
+  });
+
+  it("keeps blocking state intact across automatic window-focus background refetch and failed pending-sync mutations until explicit Retry or successful mutation in both views (Round 11 R11-2)", async () => {
+    await setLanguage("en");
+    const prevDesktop = (window as { lingerDesktop?: unknown }).lingerDesktop;
+    const origVisibilityDesc = Object.getOwnPropertyDescriptor(
+      Document.prototype,
+      "visibilityState",
+    );
+    const setVisibilityState = (state: "hidden" | "visible") => {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => state,
+      });
+    };
+    const triggerWindowVisibilityRefocus = () => {
+      setVisibilityState("hidden");
+      window.dispatchEvent(new Event("visibilitychange"));
+      setVisibilityState("visible");
+      window.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("focus"));
+    };
+
+    try {
+      const onlineSummary = makeAssistantWorkspacesSummary({
+        daemonStatus: "online",
+      });
+      const baseCodex = onlineSummary.assistants[0]!;
+      const stagedPendingSummary = makeAssistantWorkspacesSummary({
+        daemonStatus: "online",
+        hasPendingSync: true,
+        assistants: [
+          {
+            ...baseCodex,
+            folderName: "StagedPending",
+            isCustomOverride: true,
+            customPath: "/Users/alice/StagedPending",
+            effectivePath: "/Users/alice/StagedPending",
+          },
+        ],
+      });
+      const confirmedCustomSummary = makeAssistantWorkspacesSummary({
+        daemonStatus: "online",
+        hasPendingSync: false,
+        assistants: [
+          {
+            ...baseCodex,
+            folderName: "ConfirmedCustom",
+            isCustomOverride: true,
+            customPath: "/Users/alice/ConfirmedCustom",
+            effectivePath: "/Users/alice/ConfirmedCustom",
+          },
+        ],
+      });
+
+      // --- View 1: StorageManagerTab ---
+      // Path 1A: CONFIG_CONFLICT -> stale + automatic focus/visibilitychange
+      // background refetch returning clean summary MUST NOT clear block ->
+      // explicit Retry clears and unlocks.
+      // Path 1B: INSTANCE_MISMATCH -> Change location fails with ok:false +
+      // OUTCOME_UNKNOWN + pending_sync + staged effectivePath -> keeps pending
+      // badge AND keeps path hidden + Open disabled + Retry/Change enabled ->
+      // explicit Retry recovers.
+      const storageClient = makeAssistantWorkspacesClient(onlineSummary);
+      (storageClient.getSummary as ReturnType<typeof vi.fn>).mockResolvedValue(
+        onlineSummary,
+      );
+      (storageClient.openFolder as ReturnType<typeof vi.fn>)
+        .mockResolvedValueOnce({
+          ok: false,
+          code: "CONFIG_CONFLICT",
+          message: "Folder settings changed elsewhere",
+        })
+        .mockResolvedValueOnce({
+          ok: false,
+          code: "INSTANCE_MISMATCH",
+          message: "Local helper service instance mismatch",
+        });
+      (
+        storageClient.pickAndSetAssistantOverride as ReturnType<typeof vi.fn>
+      ).mockResolvedValueOnce({
+        ok: false,
+        code: "OUTCOME_UNKNOWN",
+        syncState: "pending_sync",
+        message: "Outcome unknown",
+        summary: stagedPendingSummary,
+      });
+
+      const qcStorage = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const renderedStorage = renderStorageTab({
+        assistantClient: storageClient,
+        desktopClient: makeStorageClient(),
+        initialView: "expert",
+        queryClient: qcStorage,
+      });
+
+      fireEvent.click(
+        await screen.findByTestId("storage-subtab-assistant-folders"),
+      );
+      const storageRow = await screen.findByTestId(
+        "assistant-folder-row-actor-codex",
+      );
+      await waitFor(() =>
+        expect(storageRow).toHaveTextContent(
+          "/Users/alice/LingerX/Assistants/Codex",
+        ),
+      );
+
+      // Trigger CONFIG_CONFLICT via Open folder.
+      fireEvent.click(
+        within(storageRow).getByRole("button", { name: "Open folder" }),
+      );
+      await waitFor(() =>
+        expect(
+          within(storageRow).getByRole("button", { name: "Open folder" }),
+        ).toBeDisabled(),
+      );
+      expect(storageRow).not.toHaveTextContent(
+        "/Users/alice/LingerX/Assistants/Codex",
+      );
+      const storageBanner = await screen.findByTestId(
+        "assistant-folders-sync-error-banner",
+      );
+
+      // Mark query stale without triggering refetch, then simulate window refocus.
+      const callsBeforeFocus1 = (
+        storageClient.getSummary as ReturnType<typeof vi.fn>
+      ).mock.calls.length;
+      await qcStorage.invalidateQueries({
+        queryKey: assistantWorkspacesQueryKey(TENANT_ID),
+        refetchType: "none",
+      });
+      triggerWindowVisibilityRefocus();
+      await waitFor(() =>
+        expect(
+          (storageClient.getSummary as ReturnType<typeof vi.fn>).mock.calls
+            .length,
+        ).toBeGreaterThan(callsBeforeFocus1),
+      );
+      await new Promise((r) => setTimeout(r, 25));
+
+      // Background refetch MUST NOT lift CONFIG_CONFLICT!
+      expect(storageRow).not.toHaveTextContent(
+        "/Users/alice/LingerX/Assistants/Codex",
+      );
+      expect(
+        within(storageRow).getByRole("button", { name: "Open folder" }),
+      ).toBeDisabled();
+      expect(
+        within(storageRow).getByRole("button", { name: "Custom location" }),
+      ).not.toBeDisabled();
+      expect(
+        within(storageBanner).getByRole("button", { name: "Retry" }),
+      ).not.toBeDisabled();
+
+      // Explicit user Retry lifts CONFIG_CONFLICT and unlocks Open folder!
+      fireEvent.click(
+        within(storageBanner).getByRole("button", { name: "Retry" }),
+      );
+      await waitFor(() =>
+        expect(
+          within(storageRow).getByRole("button", { name: "Open folder" }),
+        ).not.toBeDisabled(),
+      );
+      expect(storageRow).toHaveTextContent(
+        "/Users/alice/LingerX/Assistants/Codex",
+      );
+
+      // Path 1B: Trigger INSTANCE_MISMATCH via Open folder, then fail Custom location
+      // with OUTCOME_UNKNOWN + pending_sync + non-empty staged effectivePath.
+      fireEvent.click(
+        within(storageRow).getByRole("button", { name: "Open folder" }),
+      );
+      await waitFor(() =>
+        expect(
+          within(storageRow).getByRole("button", { name: "Open folder" }),
+        ).toBeDisabled(),
+      );
+      fireEvent.click(
+        within(storageRow).getByRole("button", { name: "Custom location" }),
+      );
+      await screen.findByTestId("assistant-folders-pending-sync-badge");
+      expect(storageRow).not.toHaveTextContent("StagedPending");
+      expect(
+        within(storageRow).getByRole("button", { name: "Open folder" }),
+      ).toBeDisabled();
+      expect(
+        within(storageRow).getByRole("button", { name: "Custom location" }),
+      ).not.toBeDisabled();
+      const storageMismatchBanner = screen.getByTestId(
+        "assistant-folders-sync-error-banner",
+      );
+
+      // Explicit Retry recovers and restores normal path + Open button.
+      fireEvent.click(
+        within(storageMismatchBanner).getByRole("button", { name: "Retry" }),
+      );
+      await waitFor(() =>
+        expect(
+          within(storageRow).getByRole("button", { name: "Open folder" }),
+        ).not.toBeDisabled(),
+      );
+      expect(storageRow).toHaveTextContent(
+        "/Users/alice/LingerX/Assistants/Codex",
+      );
+      renderedStorage.unmount();
+
+      // --- View 2: AssistantFileLocationRow ---
+      // Path 2A: CONFIG_CONFLICT -> stale + automatic focus/visibilitychange
+      // background refetch returning clean summary MUST NOT clear block ->
+      // explicit Retry clears and unlocks.
+      // Path 2B: INSTANCE_MISMATCH -> Change location fails with ok:false +
+      // OUTCOME_UNKNOWN + pending_sync + staged effectivePath -> keeps pending
+      // badge AND keeps path hidden + Open disabled + Retry/Change enabled ->
+      // subsequent successful Change location recovers and unlocks.
+      const dialogClient = makeAssistantWorkspacesClient(onlineSummary);
+      (dialogClient.getSummary as ReturnType<typeof vi.fn>).mockResolvedValue(
+        onlineSummary,
+      );
+      (dialogClient.openFolder as ReturnType<typeof vi.fn>)
+        .mockResolvedValueOnce({
+          ok: false,
+          code: "CONFIG_CONFLICT",
+          message: "Folder settings changed elsewhere",
+        })
+        .mockResolvedValueOnce({
+          ok: false,
+          code: "INSTANCE_MISMATCH",
+          message: "Local helper service instance mismatch",
+        });
+      (dialogClient.pickAndSetAssistantOverride as ReturnType<typeof vi.fn>)
+        .mockResolvedValueOnce({
+          ok: false,
+          code: "OUTCOME_UNKNOWN",
+          syncState: "pending_sync",
+          message: "Outcome unknown",
+          summary: stagedPendingSummary,
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          summary: confirmedCustomSummary,
+        });
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        assistantWorkspaces: dialogClient,
+      };
+      const qcDialog = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const renderedDialog = render(
+        <QueryClientProvider client={qcDialog}>
+          <AssistantFileLocationRow
+            agentId="actor-codex"
+            displayName="Codex"
+            tenantId={TENANT_ID}
+          />
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(
+        await screen.findByTestId("assistant-dialog-file-location-toggle"),
+      );
+      const dialogPanel = await screen.findByTestId(
+        "assistant-dialog-file-location-panel",
+      );
+      await waitFor(() =>
+        expect(dialogPanel).toHaveTextContent("~/LingerX/Assistants/Codex"),
+      );
+
+      // Path 2A: Trigger CONFIG_CONFLICT via Open folder.
+      fireEvent.click(
+        within(dialogPanel).getByRole("button", { name: "Open folder" }),
+      );
+      const dialogHint = await within(dialogPanel).findByTestId(
+        "assistant-dialog-location-unavailable-hint",
+      );
+      expect(dialogPanel).not.toHaveTextContent("~/LingerX/Assistants/Codex");
+      expect(
+        within(dialogPanel).getByRole("button", { name: "Open folder" }),
+      ).toBeDisabled();
+
+      // Mark stale and dispatch automatic window refocus.
+      const callsBeforeFocus2 = (
+        dialogClient.getSummary as ReturnType<typeof vi.fn>
+      ).mock.calls.length;
+      await qcDialog.invalidateQueries({
+        queryKey: assistantWorkspacesQueryKey(TENANT_ID),
+        refetchType: "none",
+      });
+      triggerWindowVisibilityRefocus();
+      await waitFor(() =>
+        expect(
+          (dialogClient.getSummary as ReturnType<typeof vi.fn>).mock.calls
+            .length,
+        ).toBeGreaterThan(callsBeforeFocus2),
+      );
+      await new Promise((r) => setTimeout(r, 25));
+
+      // Background refetch MUST NOT lift CONFIG_CONFLICT!
+      expect(dialogPanel).not.toHaveTextContent("~/LingerX/Assistants/Codex");
+      expect(
+        within(dialogPanel).getByRole("button", { name: "Open folder" }),
+      ).toBeDisabled();
+      expect(
+        within(dialogPanel).getByRole("button", { name: "Change location" }),
+      ).not.toBeDisabled();
+      expect(
+        within(dialogHint).getByRole("button", { name: "Retry" }),
+      ).not.toBeDisabled();
+
+      // Explicit Retry recovers!
+      fireEvent.click(
+        within(dialogHint).getByRole("button", { name: "Retry" }),
+      );
+      await waitFor(() =>
+        expect(
+          within(dialogPanel).getByRole("button", { name: "Open folder" }),
+        ).not.toBeDisabled(),
+      );
+      expect(dialogPanel).toHaveTextContent("~/LingerX/Assistants/Codex");
+
+      // Path 2B: Trigger INSTANCE_MISMATCH via Open folder, then fail Change location
+      // with OUTCOME_UNKNOWN + pending_sync + staged effectivePath.
+      fireEvent.click(
+        within(dialogPanel).getByRole("button", { name: "Open folder" }),
+      );
+      await waitFor(() =>
+        expect(
+          within(dialogPanel).getByRole("button", { name: "Open folder" }),
+        ).toBeDisabled(),
+      );
+      fireEvent.click(
+        within(dialogPanel).getByRole("button", { name: "Change location" }),
+      );
+      await screen.findByTestId("assistant-dialog-pending-sync-badge");
+      expect(dialogPanel).not.toHaveTextContent("StagedPending");
+      expect(
+        within(dialogPanel).getByRole("button", { name: "Open folder" }),
+      ).toBeDisabled();
+      expect(
+        within(dialogPanel).getByRole("button", { name: "Change location" }),
+      ).not.toBeDisabled();
+      expect(
+        within(
+          within(dialogPanel).getByTestId(
+            "assistant-dialog-location-unavailable-hint",
+          ),
+        ).getByRole("button", { name: "Retry" }),
+      ).not.toBeDisabled();
+
+      // Subsequent successful Change location recovers and displays ConfirmedCustom!
+      fireEvent.click(
+        within(dialogPanel).getByRole("button", { name: "Change location" }),
+      );
+      await waitFor(() =>
+        expect(
+          within(dialogPanel).getByRole("button", { name: "Open folder" }),
+        ).not.toBeDisabled(),
+      );
+      expect(dialogPanel).toHaveTextContent("~/ConfirmedCustom");
+      renderedDialog.unmount();
+    } finally {
+      if (origVisibilityDesc) {
+        Object.defineProperty(document, "visibilityState", origVisibilityDesc);
+      } else {
+        delete (document as { visibilityState?: unknown }).visibilityState;
+      }
       (window as { lingerDesktop?: unknown }).lingerDesktop = prevDesktop;
     }
   });

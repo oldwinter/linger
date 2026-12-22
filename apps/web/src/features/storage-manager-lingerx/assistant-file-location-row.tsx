@@ -21,6 +21,7 @@ import {
   getAssistantWorkspacesReadEpoch,
   getDesktopAssistantWorkspacesApi,
   isBlockingSyncErrorCode,
+  resolveActiveBlockingSyncErrorCode,
   resolveAssistantFolderAvailability,
   resolveAssistantWorkspaceErrorMessage,
   type AssistantWorkspaceSyncErrorCode,
@@ -70,6 +71,11 @@ export function AssistantFileLocationRow({
 
   const scopeRef = useRef({ tenantId, agentId: trimmedAgentId });
   const requestGenRef = useRef(0);
+  const explicitRetryTenantRef = useRef<string | null>(null);
+  const openBlockingErrorRef = useRef<{
+    readonly tenantId: string;
+    readonly code: AssistantWorkspaceSyncErrorCode;
+  } | null>(null);
   const pendingMarkedSummaryRef = useRef<
     DesktopAssistantWorkspacesSummary | undefined
   >(undefined);
@@ -78,31 +84,79 @@ export function AssistantFileLocationRow({
     requestGenRef.current += 1;
     pendingMarkedSummaryRef.current = undefined;
     setLocalPendingSync(false);
+    if (
+      openBlockingErrorRef.current &&
+      openBlockingErrorRef.current.tenantId !== tenantId
+    ) {
+      openBlockingErrorRef.current = null;
+    }
     setOpenBlockingError((prev) =>
       prev && prev.tenantId === tenantId ? prev : null,
     );
   }, [tenantId, trimmedAgentId]);
 
+  const setBlockingErrorForTenant = (
+    next: {
+      readonly tenantId: string;
+      readonly code: AssistantWorkspaceSyncErrorCode;
+    } | null,
+  ) => {
+    openBlockingErrorRef.current = next;
+    setOpenBlockingError(next);
+  };
+
   const summaryQuery = useQuery({
     enabled: Boolean(api && trimmedAgentId),
     queryFn: async () => {
       const reqTenant = tenantId;
+      const isExplicitRetry = explicitRetryTenantRef.current === reqTenant;
+      if (isExplicitRetry) {
+        explicitRetryTenantRef.current = null;
+      }
       const reqEpoch = bumpAssistantWorkspacesReadEpoch(queryClient, reqTenant);
       const fetched = await api!.getSummary();
+      const queryKey = assistantWorkspacesQueryKey(reqTenant);
       if (
         getAssistantWorkspacesReadEpoch(queryClient, reqTenant) !== reqEpoch
       ) {
         const current =
-          queryClient.getQueryData<DesktopAssistantWorkspacesSummary>(
-            assistantWorkspacesQueryKey(reqTenant),
-          );
+          queryClient.getQueryData<DesktopAssistantWorkspacesSummary>(queryKey);
         if (current) {
           return current;
         }
         return fetched;
       }
-      if (scopeRef.current.tenantId === reqTenant) {
-        setOpenBlockingError(null);
+      const currentCached =
+        queryClient.getQueryData<DesktopAssistantWorkspacesSummary>(queryKey);
+      const activeBlockingCode = resolveActiveBlockingSyncErrorCode(
+        openBlockingErrorRef.current?.tenantId === reqTenant
+          ? openBlockingErrorRef.current.code
+          : undefined,
+        currentCached,
+      );
+      if (isExplicitRetry) {
+        if (scopeRef.current.tenantId === reqTenant) {
+          setBlockingErrorForTenant(null);
+        }
+        return fetched;
+      }
+      // Automatic/background fetches (e.g., refetchOnWindowFocus) must NEVER
+      // clear an active blocking error; only explicit user retry or a
+      // successful mutation may lift blocking state (Round 11 R11-2).
+      if (activeBlockingCode) {
+        const preservedCode = isBlockingSyncErrorCode(fetched.syncErrorCode)
+          ? fetched.syncErrorCode
+          : activeBlockingCode;
+        if (scopeRef.current.tenantId === reqTenant) {
+          setBlockingErrorForTenant({
+            tenantId: reqTenant,
+            code: preservedCode,
+          });
+        }
+        return {
+          ...fetched,
+          syncErrorCode: preservedCode,
+        };
       }
       return fetched;
     },
@@ -167,11 +221,67 @@ export function AssistantFileLocationRow({
       : formatFriendlyHomePath(rawPath)
     : "";
 
+  async function runAuthorizedSummaryRefetch(reqTenant: string) {
+    const queryKey = assistantWorkspacesQueryKey(reqTenant);
+    await queryClient.cancelQueries({ queryKey });
+    if (scopeRef.current.tenantId !== reqTenant) return;
+    explicitRetryTenantRef.current = reqTenant;
+    try {
+      await summaryQuery.refetch();
+    } finally {
+      if (explicitRetryTenantRef.current === reqTenant) {
+        explicitRetryTenantRef.current = null;
+      }
+    }
+  }
+
   async function handleRetrySummary() {
     if (!api || !trimmedAgentId || busyAction) return;
-    const queryKey = assistantWorkspacesQueryKey(tenantId);
-    await queryClient.cancelQueries({ queryKey });
-    await summaryQuery.refetch();
+    await runAuthorizedSummaryRefetch(tenantId);
+  }
+
+  function applyFailedMutationSummary(
+    reqTenant: string,
+    resCode: string | undefined,
+    resSummary: DesktopAssistantWorkspacesSummary | undefined,
+  ): DesktopAssistantWorkspacesSummary | undefined {
+    const queryKey = assistantWorkspacesQueryKey(reqTenant);
+    const currentCached =
+      queryClient.getQueryData<DesktopAssistantWorkspacesSummary>(queryKey);
+    const existingBlockingCode = resolveActiveBlockingSyncErrorCode(
+      openBlockingErrorRef.current?.tenantId === reqTenant
+        ? openBlockingErrorRef.current.code
+        : undefined,
+      currentCached,
+    );
+    const nextBlockingCode = isBlockingSyncErrorCode(resSummary?.syncErrorCode)
+      ? resSummary.syncErrorCode
+      : isBlockingSyncErrorCode(resCode)
+        ? resCode
+        : existingBlockingCode;
+    if (resSummary) {
+      bumpAssistantWorkspacesReadEpoch(queryClient, reqTenant);
+      const mergedSummary: DesktopAssistantWorkspacesSummary = nextBlockingCode
+        ? { ...resSummary, syncErrorCode: nextBlockingCode }
+        : resSummary;
+      queryClient.setQueryData(queryKey, mergedSummary);
+      if (nextBlockingCode) {
+        setBlockingErrorForTenant({
+          tenantId: reqTenant,
+          code: nextBlockingCode,
+        });
+      }
+      return mergedSummary;
+    }
+    if (isBlockingSyncErrorCode(resCode)) {
+      bumpAssistantWorkspacesReadEpoch(queryClient, reqTenant);
+      setBlockingErrorForTenant({ tenantId: reqTenant, code: resCode });
+      queryClient.setQueryData<DesktopAssistantWorkspacesSummary>(
+        queryKey,
+        (prev) => (prev ? { ...prev, syncErrorCode: resCode } : prev),
+      );
+    }
+    return currentCached;
   }
 
   async function handleOpen() {
@@ -203,7 +313,10 @@ export function AssistantFileLocationRow({
             queryClient,
             reqTenant,
           );
-          setOpenBlockingError({ tenantId: reqTenant, code: blockingCode });
+          setBlockingErrorForTenant({
+            tenantId: reqTenant,
+            code: blockingCode,
+          });
           queryClient.setQueryData<DesktopAssistantWorkspacesSummary>(
             queryKey,
             (prev) => (prev ? { ...prev, syncErrorCode: blockingCode } : prev),
@@ -265,22 +378,16 @@ export function AssistantFileLocationRow({
       }
       if (res.canceled || res.code === "CANCELLED") return;
       if (!res.ok) {
-        if (res.summary) {
-          bumpAssistantWorkspacesReadEpoch(queryClient, reqTenant);
-          queryClient.setQueryData(
-            assistantWorkspacesQueryKey(reqTenant),
-            isBlockingSyncErrorCode(res.code) &&
-              !isBlockingSyncErrorCode(res.summary.syncErrorCode)
-              ? { ...res.summary, syncErrorCode: res.code }
-              : res.summary,
-          );
-          setOpenBlockingError(null);
-        }
+        const appliedSummary = applyFailedMutationSummary(
+          reqTenant,
+          res.code,
+          res.summary,
+        );
         if (
           res.syncState === "pending_sync" ||
           res.summary?.hasPendingSync === true
         ) {
-          pendingMarkedSummaryRef.current = res.summary ?? summaryQuery.data;
+          pendingMarkedSummaryRef.current = appliedSummary ?? summaryQuery.data;
           setLocalPendingSync(true);
         }
         showToast({
@@ -297,12 +404,13 @@ export function AssistantFileLocationRow({
           assistantWorkspacesQueryKey(reqTenant),
           res.summary,
         );
-        setOpenBlockingError(null);
+        setBlockingErrorForTenant(
+          isBlockingSyncErrorCode(res.summary.syncErrorCode)
+            ? { tenantId: reqTenant, code: res.summary.syncErrorCode }
+            : null,
+        );
       } else {
-        setOpenBlockingError(null);
-        await queryClient.invalidateQueries({
-          queryKey: assistantWorkspacesQueryKey(reqTenant),
-        });
+        await runAuthorizedSummaryRefetch(reqTenant);
       }
       const pending =
         res.syncState === "pending_sync" ||
@@ -355,22 +463,16 @@ export function AssistantFileLocationRow({
         return;
       }
       if (!res.ok) {
-        if (res.summary) {
-          bumpAssistantWorkspacesReadEpoch(queryClient, reqTenant);
-          queryClient.setQueryData(
-            assistantWorkspacesQueryKey(reqTenant),
-            isBlockingSyncErrorCode(res.code) &&
-              !isBlockingSyncErrorCode(res.summary.syncErrorCode)
-              ? { ...res.summary, syncErrorCode: res.code }
-              : res.summary,
-          );
-          setOpenBlockingError(null);
-        }
+        const appliedSummary = applyFailedMutationSummary(
+          reqTenant,
+          res.code,
+          res.summary,
+        );
         if (
           res.syncState === "pending_sync" ||
           res.summary?.hasPendingSync === true
         ) {
-          pendingMarkedSummaryRef.current = res.summary ?? summaryQuery.data;
+          pendingMarkedSummaryRef.current = appliedSummary ?? summaryQuery.data;
           setLocalPendingSync(true);
         }
         showToast({
@@ -387,12 +489,13 @@ export function AssistantFileLocationRow({
           assistantWorkspacesQueryKey(reqTenant),
           res.summary,
         );
-        setOpenBlockingError(null);
+        setBlockingErrorForTenant(
+          isBlockingSyncErrorCode(res.summary.syncErrorCode)
+            ? { tenantId: reqTenant, code: res.summary.syncErrorCode }
+            : null,
+        );
       } else {
-        setOpenBlockingError(null);
-        await queryClient.invalidateQueries({
-          queryKey: assistantWorkspacesQueryKey(reqTenant),
-        });
+        await runAuthorizedSummaryRefetch(reqTenant);
       }
       const pending =
         res.syncState === "pending_sync" ||
