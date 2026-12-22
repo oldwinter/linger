@@ -587,6 +587,115 @@ components:
         target_residency:
           type: string
           enum: [active, suspended]
+        only_if_no_waiting_work:
+          type: boolean
+          description: >-
+            When true with target_residency=suspended, atomically checks under a
+            FOR UPDATE Context lock that no queued/running Local Run or
+            unsettled steering input exists before suspending; returns 409
+            CONTEXT_HAS_WAITING_WORK otherwise.
+    FailUnavailableWaitingAgentContextWorkRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - context_key
+        - epoch
+        - min_wait_ms
+        - error
+        - failure
+        - suspend_if_empty
+      properties:
+        context_key:
+          $ref: "#/components/schemas/AgentRuntimeContextKey"
+        epoch:
+          $ref: "#/components/schemas/AgentServiceEpoch"
+        min_wait_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 86400000
+          description: >-
+            Minimum age in milliseconds on PostgreSQL's own clock
+            (clock_timestamp) that every input of a queued Run or an unsettled
+            steering group must have waited before being failed.
+        error:
+          type: string
+          minLength: 1
+          maxLength: 1000
+          description: >-
+            Internal error summary stored on failed Local Run terminals
+            alongside the structured public failure payload.
+        failure:
+          $ref: "#/components/schemas/AgentRuntimeExecutionFailure"
+        suspend_if_empty:
+          type: boolean
+          description: >-
+            When true, atomically sets target_residency=suspended in the same
+            transaction only if zero waiting Runs and zero unsettled steers
+            remain.
+        max_input_sequence:
+          $ref: "#/components/schemas/AgentRuntimeInt64"
+          description: >-
+            Optional authoritative upper bound on input_sequence (captured from
+            work-state). When set, only queued Runs whose inputs all satisfy
+            input_sequence <= max_input_sequence and steering groups whose
+            inputs all satisfy input_sequence <= max_input_sequence are
+            eligible.
+        allowed_input_ids:
+          type: array
+          maxItems: 10000
+          description: >-
+            Optional exact allowlist of visible input_ids frozen from a single
+            consistent work-state snapshot before activation. When present, a
+            queued Run is failed only when all of its associated input_ids are
+            in this set, and a steering group is settled only when all of its
+            input_ids are in this set, preventing out-of-order delayed
+            PostgreSQL sequence commits from being failed.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 256
+    FailUnavailableWaitingAgentContextWorkResult:
+      type: object
+      additionalProperties: false
+      required:
+        - skipped_running
+        - failed_run_ids
+        - settled_steer_count
+        - remaining_waiting_count
+        - suspended
+      properties:
+        skipped_running:
+          type: boolean
+        failed_run_ids:
+          type: array
+          items:
+            type: string
+        settled_steer_count:
+          type: integer
+          minimum: 0
+        remaining_waiting_count:
+          type: integer
+          minimum: 0
+        next_eligible_at:
+          type: string
+          format: date-time
+          description: >-
+            Earliest server timestamp when a still-waiting queued Run or
+            unsettled steering group will satisfy min_wait_ms, when remaining
+            work exists and no Run is running.
+        retry_after_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          description: >-
+            Server-computed relative delay in milliseconds until the earliest
+            remaining waiting Run or steering group satisfies min_wait_ms,
+            avoiding cross-host clock skew.
+        suspended:
+          type: boolean
+        context:
+          $ref: "#/components/schemas/AgentExecutionContext"
     SetAgentExecutionContextCompactionStateRequest:
       type: object
       additionalProperties: false
@@ -1265,6 +1374,22 @@ components:
             or a native question's answer assigned to the Run that asked it.
           items:
             $ref: "#/components/schemas/StoredAgentRuntimeInput"
+        max_input_sequence:
+          $ref: "#/components/schemas/AgentRuntimeInt64"
+          description: >-
+            Authoritative maximum input_sequence across claimable queued Runs
+            and unsettled steering inputs for this Context (0 when empty).
+        waiting_input_ids:
+          type: array
+          maxItems: 10000
+          description: >-
+            Authoritative list of input_ids currently visible across claimable
+            queued Runs and unsettled steering inputs in the same consistent
+            work-state snapshot.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 256
     AgentRuntimeWaitingContexts:
       type: object
       additionalProperties: false

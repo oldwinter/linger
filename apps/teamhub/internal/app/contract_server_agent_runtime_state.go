@@ -102,9 +102,10 @@ func (a *App) setAgentExecutionContextResidency(c *gin.Context) {
 		return
 	}
 	value, err := a.agentRuntimeState.SetContextResidency(c.Request.Context(), agentruntimestate.SetContextResidencyInput{
-		ContextKey:       request.ContextKey,
-		ExpectedRevision: expected,
-		TargetResidency:  string(request.TargetResidency),
+		ContextKey:          request.ContextKey,
+		ExpectedRevision:    expected,
+		TargetResidency:     string(request.TargetResidency),
+		OnlyIfNoWaitingWork: request.OnlyIfNoWaitingWork != nil && *request.OnlyIfNoWaitingWork,
 	})
 	if a.writeAgentRuntimeStateError(c, "set Execution Context residency", err) {
 		return
@@ -112,6 +113,94 @@ func (a *App) setAgentExecutionContextResidency(c *gin.Context) {
 	response, err := agentExecutionContextToContract(value)
 	if a.writeAgentRuntimeStateProjectionError(c, "project Execution Context residency", err) {
 		return
+	}
+	c.JSON(http.StatusOK, response)
+}
+
+func (a *App) failUnavailableWaitingAgentContextWork(c *gin.Context) {
+	var request struct {
+		ContextKey       string                                        `json:"context_key"`
+		Epoch            string                                        `json:"epoch"`
+		MinWaitMs        *int64                                        `json:"min_wait_ms"`
+		Error            string                                        `json:"error"`
+		Failure          *teamhubinternal.AgentRuntimeExecutionFailure `json:"failure"`
+		SuspendIfEmpty   *bool                                         `json:"suspend_if_empty"`
+		MaxInputSequence json.RawMessage                               `json:"max_input_sequence"`
+		AllowedInputIDs  json.RawMessage                               `json:"allowed_input_ids"`
+	}
+	if !a.decodeAgentRuntimeStateBody(c, &request) {
+		return
+	}
+	if request.MinWaitMs == nil || request.SuspendIfEmpty == nil || request.Failure == nil {
+		a.writeAgentRuntimeStateError(c, "fail unavailable waiting Context work", agentruntimestate.ErrInvalid)
+		return
+	}
+	var maxInputSequence *int64
+	if len(request.MaxInputSequence) > 0 {
+		trimmed := bytes.TrimSpace(request.MaxInputSequence)
+		var rawSeq string
+		if bytes.Equal(trimmed, []byte("null")) || json.Unmarshal(trimmed, &rawSeq) != nil {
+			a.writeAgentRuntimeStateError(c, "fail unavailable waiting Context work", agentruntimestate.ErrInvalid)
+			return
+		}
+		parsed, ok := a.parseAgentRuntimeInt64(c, rawSeq, false)
+		if !ok {
+			return
+		}
+		maxInputSequence = &parsed
+	}
+	var allowedInputIDs []string
+	if len(request.AllowedInputIDs) > 0 {
+		trimmed := bytes.TrimSpace(request.AllowedInputIDs)
+		var rawItems []json.RawMessage
+		if bytes.Equal(trimmed, []byte("null")) || json.Unmarshal(trimmed, &rawItems) != nil {
+			a.writeAgentRuntimeStateError(c, "fail unavailable waiting Context work", agentruntimestate.ErrInvalid)
+			return
+		}
+		allowedInputIDs = make([]string, 0, len(rawItems))
+		for _, item := range rawItems {
+			itemTrimmed := bytes.TrimSpace(item)
+			var value string
+			if bytes.Equal(itemTrimmed, []byte("null")) || json.Unmarshal(itemTrimmed, &value) != nil {
+				a.writeAgentRuntimeStateError(c, "fail unavailable waiting Context work", agentruntimestate.ErrInvalid)
+				return
+			}
+			allowedInputIDs = append(allowedInputIDs, value)
+		}
+	}
+	failureJSON, err := json.Marshal(request.Failure)
+	if err != nil {
+		a.writeAgentRuntimeStateError(c, "fail unavailable waiting Context work", agentruntimestate.ErrInvalid)
+		return
+	}
+	result, err := a.agentRuntimeState.FailUnavailableWaiting(c.Request.Context(), agentruntimestate.FailUnavailableWaitingInput{
+		ContextKey:       request.ContextKey,
+		Epoch:            request.Epoch,
+		MinWaitMs:        *request.MinWaitMs,
+		Error:            request.Error,
+		Failure:          failureJSON,
+		SuspendIfEmpty:   *request.SuspendIfEmpty,
+		MaxInputSequence: maxInputSequence,
+		AllowedInputIDs:  allowedInputIDs,
+	})
+	if a.writeAgentRuntimeStateError(c, "fail unavailable waiting Context work", err) {
+		return
+	}
+	response := teamhubinternal.FailUnavailableWaitingAgentContextWorkResult{
+		SkippedRunning:        result.SkippedRunning,
+		FailedRunIds:          result.FailedRunIDs,
+		SettledSteerCount:     result.SettledSteerCount,
+		RemainingWaitingCount: result.RemainingWaitingCount,
+		NextEligibleAt:        result.NextEligibleAt,
+		RetryAfterMs:          result.RetryAfterMs,
+		Suspended:             result.Suspended,
+	}
+	if result.Context != nil {
+		contextValue, err := agentExecutionContextToContract(*result.Context)
+		if a.writeAgentRuntimeStateProjectionError(c, "project fail unavailable waiting Context", err) {
+			return
+		}
+		response.Context = &contextValue
 	}
 	c.JSON(http.StatusOK, response)
 }
@@ -554,32 +643,34 @@ func (a *App) clearAgentRuntimeSession(c *gin.Context) {
 
 func (a *App) getAgentRuntimeWorkState(c *gin.Context) {
 	params := contractParams[teamhubinternal.GetAgentRuntimeWorkStateParams](c)
-	pending, err := a.agentRuntimeState.ContextHasPendingWork(c.Request.Context(), params.ContextKey)
-	if a.writeAgentRuntimeStateError(c, "get Runtime pending work", err) {
+	snapshot, err := a.agentRuntimeState.GetWorkStateSnapshot(c.Request.Context(), params.ContextKey)
+	if a.writeAgentRuntimeStateError(c, "get Runtime work state", err) {
 		return
 	}
-	preview, err := a.agentRuntimeState.NextClaimableRun(c.Request.Context(), params.ContextKey)
-	if a.writeAgentRuntimeStateError(c, "get Runtime queued Runs", err) {
-		return
-	}
-	queued := preview != nil
+	queued := snapshot.NextQueuedRun != nil
 	var nextQueuedRun *teamhubinternal.AgentRuntimeQueuedRunPreview
-	if preview != nil {
+	if snapshot.NextQueuedRun != nil {
 		nextQueuedRun = &teamhubinternal.AgentRuntimeQueuedRunPreview{
-			RunId:            preview.RunID,
-			InitialSourceIds: preview.InitialSourceIDs,
+			RunId:            snapshot.NextQueuedRun.RunID,
+			InitialSourceIds: snapshot.NextQueuedRun.InitialSourceIDs,
 		}
 	}
-	steers, err := a.agentRuntimeState.ListMessageSteers(c.Request.Context(), params.ContextKey)
-	if a.writeAgentRuntimeStateError(c, "list Runtime Message steers", err) {
-		return
-	}
-	messageSteers, err := storedAgentRuntimeInputsToContract(steers)
+	messageSteers, err := storedAgentRuntimeInputsToContract(snapshot.MessageSteers)
 	if a.writeAgentRuntimeStateProjectionError(c, "project Runtime Message steers", err) {
 		return
 	}
+	maxSeqStr := strconv.FormatInt(snapshot.MaxInputSequence, 10)
+	waitingIDs := snapshot.WaitingInputIDs
+	if waitingIDs == nil {
+		waitingIDs = []string{}
+	}
 	c.JSON(http.StatusOK, teamhubinternal.AgentRuntimeWorkState{
-		HasPendingWork: pending, HasQueuedRuns: queued, NextQueuedRun: nextQueuedRun, MessageSteers: &messageSteers,
+		HasPendingWork:   snapshot.HasPendingWork,
+		HasQueuedRuns:    queued,
+		NextQueuedRun:    nextQueuedRun,
+		MessageSteers:    &messageSteers,
+		MaxInputSequence: &maxSeqStr,
+		WaitingInputIds:  &waitingIDs,
 	})
 }
 
@@ -734,6 +825,8 @@ func (a *App) writeAgentRuntimeStateError(c *gin.Context, operation string, err 
 		status, code, message = http.StatusForbidden, "INBOX_NOT_AUTHORIZED", "Agent Runtime Context cannot receive this Inbox"
 	case errors.Is(err, agentruntimestate.ErrDaemonIdentityInUse):
 		status, code, message = http.StatusConflict, "DAEMON_IDENTITY_IN_USE", "Daemon Identity is already bound to another Local Computer"
+	case errors.Is(err, agentruntimestate.ErrContextHasWaitingWork):
+		status, code, message = http.StatusConflict, "CONTEXT_HAS_WAITING_WORK", "Agent Runtime Context has waiting Runs or steering inputs"
 	case errors.Is(err, agentruntimestate.ErrConflict):
 		status, code, message = http.StatusConflict, "AGENT_RUNTIME_CONFLICT", "Agent Runtime State conflicts with the request"
 		switch {
