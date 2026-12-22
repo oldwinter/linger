@@ -20,6 +20,7 @@ func TestLocalComputerDshExtensionsEndpoints(t *testing.T) {
 		nextErrorCode   string
 		nextErrorMsg    string
 		corruptResponse bool
+		customResult    map[string]any
 		lastAction      string
 		lastPayload     map[string]any
 	)
@@ -82,10 +83,12 @@ func TestLocalComputerDshExtensionsEndpoints(t *testing.T) {
 		errCode := nextErrorCode
 		errMsg := nextErrorMsg
 		corrupt := corruptResponse
+		overrideRes := customResult
 		nextStatus = 0
 		nextErrorCode = ""
 		nextErrorMsg = ""
 		corruptResponse = false
+		customResult = nil
 		mu.Unlock()
 
 		if st != 0 {
@@ -110,6 +113,10 @@ func TestLocalComputerDshExtensionsEndpoints(t *testing.T) {
 		mu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
+		if overrideRes != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": overrideRes})
+			return
+		}
 		if corrupt {
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"unexpected": true}})
 			return
@@ -294,5 +301,61 @@ func TestLocalComputerDshExtensionsEndpoints(t *testing.T) {
 	rec = invokeLocalAiLabHandler(application.refreshLocalComputerDshMarket, http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_dsh/dsh-extensions/market-refresh", `{"index_url":"https://market.example.test/index.json"}`, onlineParams)
 	if rec.Code != http.StatusOK || lastAction != "dsh_extensions_refresh_market" || lastPayload["index_url"] != "https://market.example.test/index.json" {
 		t.Fatalf("market refresh status=%d action=%q payload=%+v body=%s", rec.Code, lastAction, lastPayload, rec.Body.String())
+	}
+
+	// 8. P1-09: Partial online snapshot containing only dsh_installed MUST return 502 (never silently degrade to empty lists / false).
+	mu.Lock()
+	customResult = map[string]any{"dsh_installed": true}
+	mu.Unlock()
+	rec = invokeLocalAiLabHandler(application.getLocalComputerDshExtensions, http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_dsh/dsh-extensions", "", onlineParams)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on partial online snapshot, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 9. P1-09: Missing required boolean in toggle / probe responses MUST return 502.
+	mu.Lock()
+	customResult = map[string]any{"package_name": "@deepseek-ai/dsh-timeline", "probe_status": "passed"}
+	mu.Unlock()
+	rec = invokeLocalAiLabHandler(application.toggleLocalComputerDshExtension, http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_dsh/dsh-extensions/toggle", `{"package_name":"@deepseek-ai/dsh-timeline","enabled":true}`, onlineParams)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on toggle missing required booleans, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	mu.Lock()
+	customResult = map[string]any{"duration_ms": 10}
+	mu.Unlock()
+	rec = invokeLocalAiLabHandler(application.probeLocalComputerDshExtensions, http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_dsh/dsh-extensions/probe", `{}`, onlineParams)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on probe missing required passed boolean, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 10. P2-2: Unknown legacy field approve_build_scripts is strictly rejected (HTTP 400).
+	rec = invokeLocalAiLabHandler(
+		application.installLocalComputerDshExtension,
+		http.MethodPost,
+		"/v0/tenants/tenant_space/local-computers/comp_dsh/dsh-extensions/install",
+		`{"package_name":"acme-helper","confirm_risks":true,"approve_build_scripts":true}`,
+		onlineParams,
+	)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when legacy approve_build_scripts is sent, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 11. P1-04 & P2-2: Valid pinned market git install forwards pinned fields and never forwards approve_build_scripts.
+	rec = invokeLocalAiLabHandler(
+		application.installLocalComputerDshExtension,
+		http.MethodPost,
+		"/v0/tenants/tenant_space/local-computers/comp_dsh/dsh-extensions/install",
+		`{"package_name":"acme-helper","version":"1.2.0","source_type":"market","git_url":"https://github.com/acme/helper","git_commit":"0123456789abcdef0123456789abcdef01234567","git_path":"packages/ext","confirm_risks":true}`,
+		onlineParams,
+	)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pinned market install status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if lastPayload["source_type"] != "market" || lastPayload["git_commit"] != "0123456789abcdef0123456789abcdef01234567" || lastPayload["git_url"] != "https://github.com/acme/helper" || lastPayload["git_path"] != "packages/ext" {
+		t.Fatalf("expected pinned market git fields forwarded, got %+v", lastPayload)
+	}
+	if _, hasBuildScripts := lastPayload["approve_build_scripts"]; hasBuildScripts {
+		t.Fatalf("approve_build_scripts must never be forwarded, got %+v", lastPayload)
 	}
 }

@@ -148,4 +148,70 @@ const OFFICIAL_ON_DEMAND_CATALOG = [];
 	if code != dshplugins.ErrCodeAirgapBlocked {
 		t.Fatalf("expected AIRGAP_BLOCKED under airgap, got code=%s err=%v", code, err)
 	}
+
+	// 7. P1-13: Expired context deadline classifies cleanly as LOCAL_AI_CONTROL_EXPIRED and aborts without mutating.
+	expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	_, err = ctrl.ExecuteContext(expiredCtx, "dsh_extensions_set_enabled", json.RawMessage(`{"package_name":"@deepseek-ai/dsh-bundle-memory","enabled":false}`))
+	code, _, _ = classifyLocalAiControlErrorWithEnterprise(err)
+	if code != "LOCAL_AI_CONTROL_EXPIRED" {
+		t.Fatalf("expected LOCAL_AI_CONTROL_EXPIRED for expired context, got code=%s err=%v", code, err)
+	}
+}
+
+func TestDaemonHeartbeatDshExtensionsCapabilityGatedOnWelcomeFeature(t *testing.T) {
+	t.Parallel()
+
+	d := &Daemon{}
+	// Before welcome advertises "dsh_extensions", heartbeat MUST NOT set dsh_extensions_supported.
+	hbBefore, _ := d.buildHeartbeatPayload()
+	if hbBefore.DshExtensionsSupported != nil {
+		t.Fatalf("expected nil dsh_extensions_supported before welcome feature, got %v", *hbBefore.DshExtensionsSupported)
+	}
+
+	// After welcome advertises "dsh_extensions", heartbeat positively sets dsh_extensions_supported=true.
+	d.dshExtensions.Store(true)
+	hbAfter, _ := d.buildHeartbeatPayload()
+	if hbAfter.DshExtensionsSupported == nil || !*hbAfter.DshExtensionsSupported {
+		t.Fatalf("expected dsh_extensions_supported=true after welcome feature, got %v", hbAfter.DshExtensionsSupported)
+	}
+}
+
+func TestLocalAiControlDshRuntimeLookupSharedWithDiscovery(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	fakePkgRoot := filepath.Join(t.TempDir(), "dsh-pkg")
+	officialDir := filepath.Join(fakePkgRoot, "node_modules", "@deepseek-ai", "dsh-official-bundles")
+	if err := os.MkdirAll(filepath.Join(officialDir, "lib"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(fakePkgRoot, "package.json"), []byte(`{"name":"@deepseek-ai/dsh","version":"0.3.0-rc.4"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(officialDir, "package.json"), []byte(`{"name":"@deepseek-ai/dsh-official-bundles","version":"0.3.0-rc.4"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(officialDir, "lib", "index.js"), []byte(`
+const OPTIONAL_BUNDLES = [];
+const HIDDEN_BUNDLES = new Set([]);
+const DESKTOP_ONLY_BUNDLES = new Set([]);
+const EXPERIMENTAL_BUNDLES = new Set([]);
+const OFFICIAL_CONNECTOR_CATALOG = [];
+const OFFICIAL_ON_DEMAND_CATALOG = [];
+`), 0o644)
+	binDir := filepath.Join(fakePkgRoot, "bin")
+	_ = os.MkdirAll(binDir, 0o755)
+	fakeBin := filepath.Join(binDir, "dsh")
+	_ = os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755)
+
+	ctrl := NewLocalAiController("comp-custom-dsh")
+	ctrl.SetStateDir(stateDir)
+	ctrl.SetDSHRuntimeLookup(func(context.Context) (string, string, map[string]string, bool) {
+		return fakeBin, "0.3.0-rc.4", map[string]string{}, true
+	})
+
+	listRes, err := ctrl.ExecuteContext(context.Background(), "dsh_extensions_list", nil)
+	if err != nil {
+		t.Fatalf("dsh_extensions_list with custom runtime lookup: %v", err)
+	}
+	if listRes["dsh_installed"] != true || listRes["dsh_version"] != "0.3.0-rc.4" {
+		t.Fatalf("expected custom runtime lookup result, got %#v", listRes)
+	}
 }

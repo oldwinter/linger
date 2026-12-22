@@ -14421,11 +14421,15 @@ export interface components {
       /** @description Self-check status: unknown | passed | failed. */
       probe_status?: string;
       last_probe_at?: string;
+      rollback_reason_code?: string;
       rollback_diagnostic?: string;
       overlap_hint?: string;
+      official?: boolean;
       source_type?: string;
       source_commit?: string;
       source_registry?: string;
+      source_git_url?: string;
+      source_git_path?: string;
       can_uninstall?: boolean;
     };
     /** @description Validated DeepSeek extension catalog index summary. */
@@ -14490,6 +14494,7 @@ export interface components {
       rolled_back: boolean;
       /** @description Self-check outcome: passed | failed | skipped. */
       probe_status: string;
+      rollback_reason_code?: string;
       diagnostic?: string;
       snapshot?: components["schemas"]["LocalDshExtensionsView"];
     };
@@ -14498,11 +14503,13 @@ export interface components {
       package_name?: string;
       spec?: string;
       version?: string;
-      /** @description Install source: official | npm | git. */
+      /** @description Install source: official | npm | git | market. */
       source_type?: string;
       registry?: string;
+      git_url?: string;
+      git_commit?: string;
+      git_path?: string;
       confirm_risks?: boolean;
-      approve_build_scripts?: boolean;
     };
     /** @description Outcome of installing a DeepSeek Harness extension, including startup check rollback details. */
     LocalDshExtensionInstallResponse: {
@@ -14513,6 +14520,7 @@ export interface components {
       rolled_back: boolean;
       /** @description Self-check outcome: passed | failed | skipped. */
       probe_status: string;
+      rollback_reason_code?: string;
       diagnostic?: string;
       snapshot?: components["schemas"]["LocalDshExtensionsView"];
     };
@@ -14536,7 +14544,12 @@ export interface components {
       computer_id: components["schemas"]["Id"];
       passed: boolean;
       duration_ms: number;
+      reason_code?: string;
       diagnostic?: string;
+      bridge_verified?: boolean;
+      read_only_bridge_verified?: boolean;
+      bridge_version?: string;
+      bridge_failure_reason?: string;
       checked_at: string;
       snapshot?: components["schemas"]["LocalDshExtensionsView"];
     };

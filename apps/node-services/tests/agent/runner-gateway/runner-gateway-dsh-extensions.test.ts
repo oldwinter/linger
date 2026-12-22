@@ -84,9 +84,9 @@ describe("Runner Gateway DeepSeek Harness extensions forward compatibility", () 
     "dsh_extensions_probe",
     "dsh_extensions_refresh_market",
   ] as const)(
-    "fails closed for %s without sending frames to Daemons older than 0.86.0",
+    "fails closed for %s on same-version 0.86.0 Daemons that have not positively advertised dsh_extensions_supported",
     async (action) => {
-      const { gateway, sent } = await connectComputer("0.85.0");
+      const { gateway, sent } = await connectComputer("0.86.0");
       await expect(
         gateway.localAiControl({
           ...target,
@@ -102,8 +102,22 @@ describe("Runner Gateway DeepSeek Harness extensions forward compatibility", () 
     },
   );
 
-  it("dispatches dsh_extensions_list to Daemons >= 0.86.0 and returns the result", async () => {
+  it("dispatches dsh_extensions_list once a Daemon positively advertises dsh_extensions_supported via runtime_diagnostics and revokes on false", async () => {
     const { gateway, connection, sent } = await connectComputer("0.86.0");
+
+    // Advertise positive capability post-welcome via runner.runtime_diagnostics.
+    await connection.receive(
+      parseDaemonToAgentEnvelope({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: target.computerId,
+        sent_at: new Date().toISOString(),
+        revision: 1,
+        runtime_diagnostics: runtimeDiagnostics(),
+        dsh_extensions_supported: true,
+      }),
+    );
+
     const pending = gateway.localAiControl({
       ...target,
       action: "dsh_extensions_list",
@@ -156,6 +170,81 @@ describe("Runner Gateway DeepSeek Harness extensions forward compatibility", () 
         mcp_servers: [],
         skills: [],
       },
+    });
+
+    // Explicit false revokes capability cleanly.
+    await connection.receive(
+      parseDaemonToAgentEnvelope({
+        type: "runner.heartbeat",
+        protocol_version: "2",
+        runner_id: target.computerId,
+        sent_at: new Date().toISOString(),
+        active_operation_ids: [],
+        dsh_extensions_supported: false,
+      }),
+    );
+    await expect(
+      gateway.localAiControl({
+        ...target,
+        action: "dsh_extensions_list",
+      }),
+    ).rejects.toThrow(LocalComputerCapabilityError);
+  });
+
+  it("also enables dsh_extensions capability when positively advertised via runner.heartbeat", async () => {
+    const { gateway, connection, sent } = await connectComputer("0.86.0");
+
+    await connection.receive(
+      parseDaemonToAgentEnvelope({
+        type: "runner.heartbeat",
+        protocol_version: "2",
+        runner_id: target.computerId,
+        sent_at: new Date().toISOString(),
+        active_operation_ids: [],
+        dsh_extensions_supported: true,
+      }),
+    );
+
+    const pending = gateway.localAiControl({
+      ...target,
+      action: "dsh_extensions_probe",
+      payload: {},
+    });
+    await vi.waitFor(() =>
+      expect(
+        sent.some(
+          (env) =>
+            env.type === "execute" &&
+            env.kind === "local_ai_control" &&
+            env.action === "dsh_extensions_probe",
+        ),
+      ).toBe(true),
+    );
+    const cmd = sent.find(
+      (env) => env.type === "execute" && env.kind === "local_ai_control",
+    );
+    if (!cmd || cmd.type !== "execute" || cmd.kind !== "local_ai_control") {
+      throw new Error("expected local_ai_control command");
+    }
+    await connection.receive(
+      parseDaemonToAgentEnvelope({
+        type: "executed",
+        kind: "local_ai_control",
+        protocol_version: cmd.protocol_version,
+        command_id: cmd.command_id,
+        runner_id: cmd.runner_id,
+        tenant_id: cmd.tenant_id,
+        owner_actor_id: cmd.owner_actor_id,
+        connection_epoch: cmd.connection_epoch,
+        expires_at: cmd.expires_at,
+        action: cmd.action,
+        outcome: "succeeded",
+        result: { passed: true },
+      }),
+    );
+    await expect(pending).resolves.toEqual({
+      action: "dsh_extensions_probe",
+      result: { passed: true },
     });
   });
 });

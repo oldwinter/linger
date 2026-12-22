@@ -776,12 +776,17 @@ func (d *Daemon) updateRuntimeInventory(
 		// exist, skip emitting an empty diagnostics frame.
 		return nil
 	}
-	if err := d.diagnosticsStream.Send(ctx, protocol.Event{
+	ev := protocol.Event{
 		Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: d.protocolVersion,
 		RunnerID: d.computerID, Revision: revision, SentAt: time.Now().UTC(),
 		WindowsGitBash: d.WindowsGitBashReport(),
 		Payload:        payload,
-	}); err != nil {
+	}
+	if d.dshExtensions.Load() {
+		supported := true
+		ev.DshExtensionsSupported = &supported
+	}
+	if err := d.diagnosticsStream.Send(ctx, ev); err != nil {
 		return err
 	}
 	d.sentDiagnosticsRevision = max(d.sentDiagnosticsRevision, revision)
@@ -1241,6 +1246,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	allowRuntimeIdentity := d.runtimeIdentityDiagnostics.Load()
 	allowRuntimeHealth := d.runtimeHealth.Load()
 	allowDSHRuntime := d.dshRuntime.Load()
+	allowDSHExtensions := d.dshExtensions.Load()
 	reportWindowsGitBash := d.WindowsGitBashReport()
 	allowByokConcurrency := d.byokConcurrency.Load()
 	// Always replay retained events BEFORE sending the post-welcome diagnostics
@@ -1307,6 +1313,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		((helloRev != 0 && latestRev > d.sentDiagnosticsRevision) ||
 			unlockedByWelcome ||
 			dshSyncNeeded ||
+			allowDSHExtensions ||
 			reportWindowsGitBash != nil)
 	if needPublish && latestRev <= d.sentDiagnosticsRevision {
 		d.diagnosticsRevision = nextRevisionAbove(saturatingIncrement(d.diagnosticsRevision), d.runtimeObservations)
@@ -1325,6 +1332,10 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	if allowDSHRuntime {
 		ev.ActiveOperations = postWelcomeActiveOps
 		ev.AgentRunners = postWelcomeAgentRunners
+	}
+	if allowDSHExtensions {
+		supported := true
+		ev.DshExtensionsSupported = &supported
 	}
 	if err := stream.Send(ctx, ev); err != nil {
 		return err

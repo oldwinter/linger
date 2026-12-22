@@ -169,6 +169,7 @@ type LocalAiController struct {
 	localMedia            *LocalMediaService
 	externalGateway       *ExternalGatewayService
 	dshPlugins            *dshplugins.Manager
+	dshRuntimeLookup      dshplugins.DSHRuntimeLookup
 	localModelsSnapshot   func() *wire.LocalModelsSnapshot
 	localModelAuthLookup  func(model wire.LocalModel, baseURL string) (servedModel, apiKey string, ok bool)
 	omlxDescriptorPath    string
@@ -2082,7 +2083,9 @@ func (d *Daemon) handleLocalAiControlCommand(ctx context.Context, stream transpo
 	}
 
 	d.bindEnterpriseControlContext(request.Action, request.TenantID, request.OwnerActorID)
-	result, err := d.localAiControl.ExecuteContext(ctx, request.Action, request.Payload)
+	execCtx, cancelExec := context.WithDeadline(ctx, expiresAt)
+	defer cancelExec()
+	result, err := d.localAiControl.ExecuteContext(execCtx, request.Action, request.Payload)
 	if err != nil {
 		code, message, retryable := classifyLocalAiControlErrorWithEnterprise(err)
 		slog.Warn("local_ai_control.execute_failed", "action", request.Action, "code", code, "error", err)

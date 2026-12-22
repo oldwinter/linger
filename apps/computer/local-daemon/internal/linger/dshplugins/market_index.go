@@ -432,9 +432,12 @@ func parseMarketPluginEntry(
 		AvailableVersion: selected.version,
 		ProbeStatus:      "unknown",
 		OverlapHint:      connectorOverlapHints[pkgName],
+		Official:         strings.HasPrefix(pkgName, "@deepseek-ai/dsh-"),
 		SourceType:       selected.sourceType,
 		SourceCommit:     selected.gitCommit,
 		SourceRegistry:   selected.registry,
+		SourceGitURL:     selected.gitURL,
+		SourceGitPath:    selected.gitPath,
 		CanUninstall:     true,
 	}, nil
 }

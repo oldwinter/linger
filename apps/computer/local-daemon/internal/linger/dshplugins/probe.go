@@ -23,29 +23,46 @@ import (
 
 const (
 	defaultStdoutProbeTimeout = 20 * time.Second
+	probeShutdownDrainTimeout = 5 * time.Second
 	maxProbeLineBytes         = 1024 * 1024
 	maxProbeSampleRunes       = 160
+	expectedACPProtocolVer    = 1
 )
 
 // ProbeOptions configures an isolated one-shot ACP stdout purity self-check.
 type ProbeOptions struct {
-	DSHBinary         string
-	ManagedProfileDir string
-	HostEnv           map[string]string
-	TempBase          string
-	Timeout           time.Duration
-	Now               func() time.Time
+	DSHBinary              string
+	DSHVersion             string
+	ManagedProfileDir      string
+	HostEnv                map[string]string
+	TempBase               string
+	Timeout                time.Duration
+	RequireBridgeHandshake bool
+	Now                    func() time.Time
+}
+
+type probeBridgeReadyParams struct {
+	Package              string `json:"package"`
+	BridgeVersion        string `json:"bridgeVersion"`
+	ProtocolVersion      int    `json:"protocolVersion"`
+	ReadOnlySweep        bool   `json:"readOnlySweep"`
+	PreExecuteRegistered bool   `json:"preExecuteRegistered"`
+	ToolsGuardRegistered bool   `json:"toolsGuardRegistered"`
+	Nonce                string `json:"nonce"`
+	Error                string `json:"error,omitempty"`
 }
 
 // ProbeProfileStdoutPurity launches a one-shot isolated DeepSeek Harness ACP
-// process against the managed `linger-acp` profile and verifies that:
-//  1. Both `initialize` and `session/new` complete cleanly within the timeout;
-//  2. Every single stdout line is a valid JSON-RPC 2.0 ACP frame (zero stray
-//     logs, banners, or non-protocol bytes).
-//
-// All probe state, sessions, and temporary patches live inside a lock-tracked
-// ephemeral temp root that is removed immediately on return (and swept on
-// restart if a crash interrupts the probe).
+// process against a staged candidate `linger-acp` profile and strictly verifies:
+//  1. Candidate mirroring (manifests, credentials, bridge module, node_modules link)
+//     succeeds without silent errors;
+//  2. `initialize` succeeds and returns protocolVersion == 1;
+//  3. `session/new` succeeds and returns a non-empty sessionId;
+//  4. Every single stdout line before AND after shutdown (until EOF) is a valid
+//     non-empty JSON-RPC 2.0 ACP frame (zero stray logs, blank lines, or read errors);
+//  5. The subprocess exits cleanly with exit code 0 (never force-killed or non-zero);
+//  6. Captures any live `lingerx/bridge_ready` handshake frame with matching
+//     cryptographic nonce to record real read-only bridge readiness.
 func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResult {
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -54,14 +71,20 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 	started := nowFn()
 	checkedAt := started.UTC().Format(time.RFC3339)
 
+	failResult := func(reasonCode, diag, sample string) ProbeResult {
+		return ProbeResult{
+			Passed:               false,
+			DurationMS:           time.Since(started).Milliseconds(),
+			ReasonCode:           reasonCode,
+			Diagnostic:           diag,
+			PollutedStdoutSample: sample,
+			CheckedAt:            checkedAt,
+		}
+	}
+
 	binPath := strings.TrimSpace(opts.DSHBinary)
 	if binPath == "" {
-		return ProbeResult{
-			Passed:     false,
-			DurationMS: time.Since(started).Milliseconds(),
-			Diagnostic: "DeepSeek Harness is not installed on this computer.",
-			CheckedAt:  checkedAt,
-		}
+		return failResult(RollbackReasonStageFailed, "DeepSeek Harness is not installed on this computer.", "")
 	}
 
 	timeout := opts.Timeout
@@ -73,12 +96,7 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 
 	tmpDir, releaseRoot, err := localworkspace.PrivateTempRoot(opts.TempBase, "linger-dsh-ext-probe-*")
 	if err != nil {
-		return ProbeResult{
-			Passed:     false,
-			DurationMS: time.Since(started).Milliseconds(),
-			Diagnostic: "Could not prepare an isolated verification workspace.",
-			CheckedAt:  checkedAt,
-		}
+		return failResult(RollbackReasonStageFailed, "Could not prepare an isolated verification workspace.", "")
 	}
 	defer func() { _ = releaseRoot() }()
 
@@ -88,23 +106,14 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 	probeWorkspace := filepath.Join(tmpDir, "workspace")
 	for _, dir := range []string{probeHome, probeProfileDir, probeSessions, probeWorkspace} {
 		if mkErr := privatefs.EnsureDir(dir); mkErr != nil {
-			return ProbeResult{
-				Passed:     false,
-				DurationMS: time.Since(started).Milliseconds(),
-				Diagnostic: "Could not initialize isolated verification directories.",
-				CheckedAt:  checkedAt,
-			}
+			return failResult(RollbackReasonStageFailed, "Could not initialize isolated verification directories.", "")
 		}
 	}
 
-	// Mirror managed linger-acp profile files read-only into ephemeral probe home.
+	// Strictly mirror candidate linger-acp profile files into the ephemeral probe home.
+	// Any copy or symlink failure aborts verification immediately.
 	if err := mirrorManagedProfileForProbe(opts.ManagedProfileDir, probeProfileDir); err != nil {
-		return ProbeResult{
-			Passed:     false,
-			DurationMS: time.Since(started).Milliseconds(),
-			Diagnostic: "Could not stage managed extension configuration for verification.",
-			CheckedAt:  checkedAt,
-		}
+		return failResult(RollbackReasonStageFailed, "Could not stage managed extension configuration for verification.", "")
 	}
 
 	// Copy optional host credentials read-only so auth state matches runtime
@@ -114,39 +123,42 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 		hostHome = lookupEnvCaseInsensitive(opts.HostEnv, "USERPROFILE")
 	}
 	if hostDSHHome := localworkspace.ResolveHostDSHHome(opts.HostEnv, hostHome); hostDSHHome != "" {
-		if rawCreds, credErr := readBoundedRegularFile(filepath.Join(hostDSHHome, localworkspace.DSHCredentialsFileName), 1<<20); credErr == nil {
-			_ = os.WriteFile(filepath.Join(probeHome, localworkspace.DSHCredentialsFileName), rawCreds, 0o600)
+		credSrc := filepath.Join(hostDSHHome, localworkspace.DSHCredentialsFileName)
+		rawCreds, credErr := readBoundedRegularFile(credSrc, 1<<20)
+		if credErr != nil && !errors.Is(credErr, os.ErrNotExist) {
+			return failResult(RollbackReasonStageFailed, "Could not read local DeepSeek credentials for isolated verification.", "")
+		}
+		if credErr == nil {
+			if wErr := privatefs.WriteFile(filepath.Join(probeHome, localworkspace.DSHCredentialsFileName), rawCreds, false); wErr != nil {
+				return failResult(RollbackReasonStageFailed, "Could not stage credentials for isolated verification.", "")
+			}
 		}
 	}
 
-	bridgeRef := ""
-	if localworkspace.DSHBridgeAvailable() {
-		if _, brErr := localworkspace.WriteDSHBridgeModule(tmpDir); brErr == nil {
-			bridgeRef = "./" + localworkspace.DSHBridgeFileName
-		}
+	if !localworkspace.DSHBridgeAvailable() {
+		return failResult(RollbackReasonStageFailed, "Embedded assistant bridge module is unavailable.", "")
+	}
+	if _, brErr := localworkspace.WriteDSHBridgeModule(tmpDir); brErr != nil {
+		return failResult(RollbackReasonStageFailed, "Could not stage assistant bridge module for verification.", "")
+	}
+	bridgeNonce, nonceErr := localworkspace.NewDSHBridgeNonce()
+	if nonceErr != nil {
+		return failResult(RollbackReasonStageFailed, "Could not generate bridge handshake token for verification.", "")
 	}
 
 	patchBytes, err := localworkspace.BuildDSHOverlayPatch(localworkspace.DSHOverlayPatchOptions{
 		OuterOSSandboxActive: false,
 		ProbeSessionsRoot:    probeSessions,
-		BridgeModuleRef:      bridgeRef,
+		BridgeModuleRef:      "./" + localworkspace.DSHBridgeFileName,
+		BridgeNonce:          bridgeNonce,
+		ReadOnlySweep:        true,
 	})
 	if err != nil {
-		return ProbeResult{
-			Passed:     false,
-			DurationMS: time.Since(started).Milliseconds(),
-			Diagnostic: "Could not build verification configuration.",
-			CheckedAt:  checkedAt,
-		}
+		return failResult(RollbackReasonStageFailed, "Could not build verification configuration.", "")
 	}
 	patchPath := filepath.Join(tmpDir, "probe.patch.json")
 	if err := privatefs.WriteFile(patchPath, patchBytes, false); err != nil {
-		return ProbeResult{
-			Passed:     false,
-			DurationMS: time.Since(started).Milliseconds(),
-			Diagnostic: "Could not write verification configuration.",
-			CheckedAt:  checkedAt,
-		}
+		return failResult(RollbackReasonStageFailed, "Could not write verification configuration.", "")
 	}
 
 	probeEnvMap := native.SanitizeDSHEnvironment(opts.HostEnv)
@@ -169,39 +181,24 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
-		return ProbeResult{
-			Passed:     false,
-			DurationMS: time.Since(started).Milliseconds(),
-			Diagnostic: "Could not open input pipe for extension verification.",
-			CheckedAt:  checkedAt,
-		}
+		return failResult(RollbackReasonStageFailed, "Could not open input pipe for extension verification.", "")
 	}
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
-		return ProbeResult{
-			Passed:     false,
-			DurationMS: time.Since(started).Milliseconds(),
-			Diagnostic: "Could not open output pipe for extension verification.",
-			CheckedAt:  checkedAt,
-		}
+		return failResult(RollbackReasonStageFailed, "Could not open output pipe for extension verification.", "")
 	}
 	var stderrBuf bytes.Buffer
 	cmd.Stderr = &limitedWriter{w: &stderrBuf, limit: 16 * 1024}
 
 	if err := cmd.Start(); err != nil {
-		return ProbeResult{
-			Passed:     false,
-			DurationMS: time.Since(started).Milliseconds(),
-			Diagnostic: "Could not launch DeepSeek Harness for extension verification.",
-			CheckedAt:  checkedAt,
-		}
+		return failResult(RollbackReasonProcessExitFailed, "Could not launch DeepSeek Harness for extension verification.", "")
 	}
 
 	type lineRead struct {
 		line string
 		err  error
 	}
-	lineCh := make(chan lineRead, 32)
+	lineCh := make(chan lineRead, 64)
 	go func() {
 		defer close(lineCh)
 		reader := bufio.NewReaderSize(stdoutPipe, 64*1024)
@@ -224,6 +221,11 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 		}
 	}()
 
+	waitErrCh := make(chan error, 1)
+	go func() {
+		waitErrCh <- cmd.Wait()
+	}()
+
 	writeFrame := func(payload map[string]any) error {
 		encoded, mErr := json.Marshal(payload)
 		if mErr != nil {
@@ -234,20 +236,27 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 		return wErr
 	}
 
-	finishProcess := func() {
+	killAndReap := func() {
 		_ = stdinPipe.Close()
-		waitDone := make(chan struct{})
-		go func() {
-			_ = cmd.Wait()
-			close(waitDone)
-		}()
 		select {
-		case <-waitDone:
-		case <-time.After(2 * time.Second):
+		case <-waitErrCh:
+			return
+		case <-time.After(500 * time.Millisecond):
 			if cmd.Process != nil {
 				_ = cmd.Process.Kill()
 			}
-			<-waitDone
+			<-waitErrCh
+		}
+	}
+
+	var bridgeObserved *probeBridgeReadyParams
+	inspectBridgeFrame := func(method string, params json.RawMessage) {
+		if method != localworkspace.DSHBridgeReadyMethod {
+			return
+		}
+		var parsed probeBridgeReadyParams
+		if json.Unmarshal(params, &parsed) == nil && strings.TrimSpace(parsed.Package) == localworkspace.DSHBridgePackageName {
+			bridgeObserved = &parsed
 		}
 	}
 
@@ -256,18 +265,13 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 		"id":      1,
 		"method":  "initialize",
 		"params": map[string]any{
-			"protocolVersion":    1,
+			"protocolVersion":    expectedACPProtocolVer,
 			"clientCapabilities": map[string]any{"fs": map[string]any{"readTextFile": false, "writeTextFile": false}, "terminal": false},
 			"clientInfo":         map[string]any{"name": "linger-dsh-extension-probe", "version": "1.0.0"},
 		},
 	}); err != nil {
-		finishProcess()
-		return ProbeResult{
-			Passed:     false,
-			DurationMS: time.Since(started).Milliseconds(),
-			Diagnostic: "Failed to send startup handshake during extension verification.",
-			CheckedAt:  checkedAt,
-		}
+		killAndReap()
+		return failResult(RollbackReasonHandshakeFailed, "Failed to send startup handshake during extension verification.", "")
 	}
 
 	var initOK, sessionOK bool
@@ -276,56 +280,51 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 	for !sessionOK {
 		select {
 		case <-probeCtx.Done():
-			finishProcess()
-			return ProbeResult{
-				Passed:               false,
-				DurationMS:           time.Since(started).Milliseconds(),
-				PollutedStdoutSample: pollutedSample,
-				Diagnostic:           "Extension startup self-check timed out before the assistant became ready; the extension was automatically turned off to protect normal chats.",
-				CheckedAt:            checkedAt,
-			}
+			killAndReap()
+			return failResult(
+				RollbackReasonProbeTimeout,
+				"Extension startup self-check timed out before the assistant became ready; the extension was automatically turned off to protect normal chats.",
+				pollutedSample,
+			)
 		case item, open := <-lineCh:
 			if !open {
-				finishProcess()
-				diag := "Extension startup self-check exited before the assistant became ready; the extension was automatically turned off to protect normal chats."
+				killAndReap()
 				if pollutedSample != "" {
-					diag = "The extension printed unexpected text into the assistant output channel during startup and was automatically turned off to protect normal chats."
+					return failResult(
+						RollbackReasonStdoutPolluted,
+						"The extension printed unexpected text into the assistant output channel during startup and was automatically turned off to protect normal chats.",
+						pollutedSample,
+					)
 				}
-				return ProbeResult{
-					Passed:               false,
-					DurationMS:           time.Since(started).Milliseconds(),
-					PollutedStdoutSample: pollutedSample,
-					Diagnostic:           diag,
-					CheckedAt:            checkedAt,
-				}
+				return failResult(
+					RollbackReasonProcessExitFailed,
+					"Extension startup self-check exited before the assistant became ready; the extension was automatically turned off to protect normal chats.",
+					"",
+				)
 			}
 			if item.err != nil {
-				finishProcess()
-				return ProbeResult{
-					Passed:               false,
-					DurationMS:           time.Since(started).Milliseconds(),
-					PollutedStdoutSample: pollutedSample,
-					Diagnostic:           "Extension startup self-check failed while reading the assistant output channel; the extension was automatically turned off.",
-					CheckedAt:            checkedAt,
-				}
+				killAndReap()
+				return failResult(
+					RollbackReasonProcessExitFailed,
+					"Extension startup self-check failed while reading the assistant output channel; the extension was automatically turned off.",
+					pollutedSample,
+				)
 			}
 			trimmed := strings.TrimSpace(item.line)
 			if trimmed == "" {
-				// Empty blank line on output stream violates strict NDJSON purity.
 				pollutedSample = "<blank line>"
-				finishProcess()
-				return ProbeResult{
-					Passed:               false,
-					DurationMS:           time.Since(started).Milliseconds(),
-					PollutedStdoutSample: pollutedSample,
-					Diagnostic:           "The extension wrote unexpected blank output into the assistant communication channel and was automatically turned off.",
-					CheckedAt:            checkedAt,
-				}
+				killAndReap()
+				return failResult(
+					RollbackReasonStdoutPolluted,
+					"The extension wrote unexpected blank output into the assistant communication channel and was automatically turned off.",
+					pollutedSample,
+				)
 			}
 			var frame struct {
 				JSONRPC string          `json:"jsonrpc"`
 				ID      json.RawMessage `json:"id"`
 				Method  string          `json:"method"`
+				Params  json.RawMessage `json:"params"`
 				Result  json.RawMessage `json:"result"`
 				Error   *struct {
 					Code    int    `json:"code"`
@@ -334,26 +333,39 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 			}
 			if unmarshalErr := json.Unmarshal([]byte(trimmed), &frame); unmarshalErr != nil || frame.JSONRPC != "2.0" {
 				pollutedSample = sanitizeProbeSample(trimmed)
-				finishProcess()
-				return ProbeResult{
-					Passed:               false,
-					DurationMS:           time.Since(started).Milliseconds(),
-					PollutedStdoutSample: pollutedSample,
-					Diagnostic:           "The extension wrote unexpected text into the assistant output channel during startup and was automatically turned off so normal conversations stay reliable.",
-					CheckedAt:            checkedAt,
-				}
+				killAndReap()
+				return failResult(
+					RollbackReasonStdoutPolluted,
+					"The extension wrote unexpected text into the assistant output channel during startup and was automatically turned off so normal conversations stay reliable.",
+					pollutedSample,
+				)
 			}
+
+			inspectBridgeFrame(frame.Method, frame.Params)
 
 			idStr := strings.TrimSpace(string(frame.ID))
 			if idStr == "1" {
 				if frame.Error != nil {
-					finishProcess()
-					return ProbeResult{
-						Passed:     false,
-						DurationMS: time.Since(started).Milliseconds(),
-						Diagnostic: fmt.Sprintf("Extension startup handshake failed (%s); the extension was automatically turned off.", sanitizeProbeSample(frame.Error.Message)),
-						CheckedAt:  checkedAt,
-					}
+					killAndReap()
+					return failResult(
+						RollbackReasonHandshakeFailed,
+						fmt.Sprintf("Extension startup handshake failed (%s); the extension was automatically turned off.", sanitizeProbeSample(frame.Error.Message)),
+						"",
+					)
+				}
+				var initRes struct {
+					ProtocolVersion *int `json:"protocolVersion"`
+				}
+				if len(bytes.TrimSpace(frame.Result)) == 0 ||
+					json.Unmarshal(frame.Result, &initRes) != nil ||
+					initRes.ProtocolVersion == nil ||
+					*initRes.ProtocolVersion != expectedACPProtocolVer {
+					killAndReap()
+					return failResult(
+						RollbackReasonHandshakeFailed,
+						"Extension startup handshake returned an invalid or incompatible protocol version; the extension was automatically turned off.",
+						"",
+					)
 				}
 				initOK = true
 				if err := writeFrame(map[string]any{
@@ -365,103 +377,263 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 						"mcpServers": []any{},
 					},
 				}); err != nil {
-					finishProcess()
-					return ProbeResult{
-						Passed:     false,
-						DurationMS: time.Since(started).Milliseconds(),
-						Diagnostic: "Failed to start a verification session after extension change.",
-						CheckedAt:  checkedAt,
-					}
+					killAndReap()
+					return failResult(RollbackReasonSessionFailed, "Failed to start a verification session after extension change.", "")
 				}
 			} else if idStr == "2" {
 				if frame.Error != nil {
-					finishProcess()
-					return ProbeResult{
-						Passed:     false,
-						DurationMS: time.Since(started).Milliseconds(),
-						Diagnostic: fmt.Sprintf("Extension session check failed (%s); the extension was automatically turned off.", sanitizeProbeSample(frame.Error.Message)),
-						CheckedAt:  checkedAt,
-					}
+					killAndReap()
+					return failResult(
+						RollbackReasonSessionFailed,
+						fmt.Sprintf("Extension session check failed (%s); the extension was automatically turned off.", sanitizeProbeSample(frame.Error.Message)),
+						"",
+					)
 				}
 				var sessRes struct {
 					SessionID string `json:"sessionId"`
 				}
 				if err := json.Unmarshal(frame.Result, &sessRes); err != nil || strings.TrimSpace(sessRes.SessionID) == "" {
-					finishProcess()
-					return ProbeResult{
-						Passed:     false,
-						DurationMS: time.Since(started).Milliseconds(),
-						Diagnostic: "Extension verification session returned an invalid identifier; the extension was automatically turned off.",
-						CheckedAt:  checkedAt,
-					}
+					killAndReap()
+					return failResult(
+						RollbackReasonSessionFailed,
+						"Extension verification session returned an invalid identifier; the extension was automatically turned off.",
+						"",
+					)
 				}
 				sessionOK = true
 			}
 		}
 	}
 
-	finishProcess()
-	// Drain any residual stdout lines emitted during shutdown to catch exit-time
-	// output pollution too.
-	for item := range lineCh {
-		if item.err != nil {
-			continue
-		}
-		trimmed := strings.TrimSpace(item.line)
-		if trimmed == "" {
-			continue
-		}
-		var check map[string]any
-		if json.Unmarshal([]byte(trimmed), &check) != nil || check["jsonrpc"] != "2.0" {
-			return ProbeResult{
-				Passed:               false,
-				DurationMS:           time.Since(started).Milliseconds(),
-				PollutedStdoutSample: sanitizeProbeSample(trimmed),
-				Diagnostic:           "The extension printed unexpected text during shutdown and was automatically turned off.",
-				CheckedAt:            checkedAt,
+	// Close stdin to signal graceful shutdown, then drain ALL remaining stdout
+	// lines until EOF AND verify clean zero exit status.
+	_ = stdinPipe.Close()
+
+	drainTimer := time.NewTimer(probeShutdownDrainTimeout)
+	defer drainTimer.Stop()
+
+	var (
+		waitDone    bool
+		waitErr     error
+		forceKilled bool
+		drainErr    *ProbeResult
+	)
+
+	for lineCh != nil || !waitDone {
+		select {
+		case item, open := <-lineCh:
+			if !open {
+				lineCh = nil
+				continue
 			}
+			if drainErr != nil {
+				continue
+			}
+			if item.err != nil {
+				r := failResult(
+					RollbackReasonProcessExitFailed,
+					"Extension startup self-check failed while reading shutdown output; the extension was automatically turned off.",
+					"",
+				)
+				drainErr = &r
+				continue
+			}
+			trimmed := strings.TrimSpace(item.line)
+			if trimmed == "" {
+				r := failResult(
+					RollbackReasonStdoutPolluted,
+					"The extension wrote unexpected blank output during shutdown and was automatically turned off.",
+					"<blank line>",
+				)
+				drainErr = &r
+				continue
+			}
+			var check struct {
+				JSONRPC string          `json:"jsonrpc"`
+				Method  string          `json:"method"`
+				Params  json.RawMessage `json:"params"`
+			}
+			if json.Unmarshal([]byte(trimmed), &check) != nil || check.JSONRPC != "2.0" {
+				r := failResult(
+					RollbackReasonStdoutPolluted,
+					"The extension printed unexpected text during shutdown and was automatically turned off.",
+					sanitizeProbeSample(trimmed),
+				)
+				drainErr = &r
+				continue
+			}
+			inspectBridgeFrame(check.Method, check.Params)
+		case err := <-waitErrCh:
+			waitErr = err
+			waitDone = true
+		case <-drainTimer.C:
+			forceKilled = true
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			if !waitDone {
+				waitErr = <-waitErrCh
+				waitDone = true
+			}
+			for range lineCh {
+			}
+			lineCh = nil
+		case <-probeCtx.Done():
+			forceKilled = true
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			if !waitDone {
+				waitErr = <-waitErrCh
+				waitDone = true
+			}
+			for range lineCh {
+			}
+			lineCh = nil
 		}
 	}
 
+	if drainErr != nil {
+		return *drainErr
+	}
+	if forceKilled {
+		return failResult(
+			RollbackReasonProbeTimeout,
+			"Extension startup self-check did not shut down cleanly in time; the extension was automatically turned off.",
+			"",
+		)
+	}
+	if waitErr != nil {
+		return failResult(
+			RollbackReasonProcessExitFailed,
+			"Extension verification process exited abnormally; the extension was automatically turned off.",
+			"",
+		)
+	}
 	if !initOK || !sessionOK {
-		return ProbeResult{
-			Passed:     false,
-			DurationMS: time.Since(started).Milliseconds(),
-			Diagnostic: "Extension startup self-check did not complete cleanly; the extension was automatically turned off.",
-			CheckedAt:  checkedAt,
-		}
+		return failResult(
+			RollbackReasonProcessExitFailed,
+			"Extension startup self-check did not complete cleanly; the extension was automatically turned off.",
+			"",
+		)
+	}
+
+	// Evaluate and record live @lingerx/dsh-bridge handshake result.
+	bridgeVerified, readOnlyBridgeVerified, bridgeVersion, bridgeReason := evaluateProbeBridge(bridgeNonce, bridgeObserved)
+	localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
+		BinaryPath:           binPath,
+		DSHVersion:           strings.TrimSpace(opts.DSHVersion),
+		BridgeVersion:        bridgeVersion,
+		ProtocolVersion:      probeBridgeProtoVersion(bridgeObserved),
+		ReadOnlySweep:        bridgeObserved != nil && bridgeObserved.ReadOnlySweep,
+		PreExecuteRegistered: bridgeObserved != nil && bridgeObserved.PreExecuteRegistered,
+		ToolsGuardRegistered: bridgeObserved != nil && bridgeObserved.ToolsGuardRegistered,
+		Verified:             readOnlyBridgeVerified,
+		FailureReason:        bridgeReason,
+		VerifiedAt:           checkedAt,
+	})
+
+	if opts.RequireBridgeHandshake && !readOnlyBridgeVerified {
+		res := failResult(
+			RollbackReasonBridgeUnverified,
+			"Assistant read-only safety bridge could not be verified during startup self-check.",
+			"",
+		)
+		res.BridgeVerified = bridgeVerified
+		res.ReadOnlyBridgeVerified = false
+		res.BridgeVersion = bridgeVersion
+		res.BridgeFailureReason = bridgeReason
+		return res
 	}
 
 	return ProbeResult{
-		Passed:     true,
-		DurationMS: time.Since(started).Milliseconds(),
-		CheckedAt:  checkedAt,
+		Passed:                 true,
+		DurationMS:             time.Since(started).Milliseconds(),
+		BridgeVerified:         bridgeVerified,
+		ReadOnlyBridgeVerified: readOnlyBridgeVerified,
+		BridgeVersion:          bridgeVersion,
+		BridgeFailureReason:    bridgeReason,
+		CheckedAt:              checkedAt,
 	}
 }
 
+func probeBridgeProtoVersion(obs *probeBridgeReadyParams) int {
+	if obs == nil {
+		return 0
+	}
+	return obs.ProtocolVersion
+}
+
+func evaluateProbeBridge(expectedNonce string, obs *probeBridgeReadyParams) (bridgeVerified, readOnlyVerified bool, version, reason string) {
+	if obs == nil {
+		return false, false, "", "live @lingerx/dsh-bridge handshake notification was not received"
+	}
+	version = strings.TrimSpace(obs.BridgeVersion)
+	if obs.ProtocolVersion != localworkspace.DSHBridgeProtocolVersion {
+		return false, false, version, fmt.Sprintf("incompatible bridge protocol version %d", obs.ProtocolVersion)
+	}
+	if version == "" {
+		return false, false, "", "bridge reported an empty version"
+	}
+	if expectedNonce == "" || obs.Nonce != expectedNonce {
+		return false, false, version, "bridge handshake nonce mismatch"
+	}
+	if !obs.PreExecuteRegistered {
+		detail := strings.TrimSpace(obs.Error)
+		if detail == "" {
+			detail = "tools/pre-execute hook was not registered"
+		}
+		return false, false, version, detail
+	}
+	if !obs.ReadOnlySweep {
+		return true, false, version, "bridge did not activate readOnlySweep enforcement"
+	}
+	return true, true, version, ""
+}
+
 func mirrorManagedProfileForProbe(srcDir, dstDir string) error {
-	if strings.TrimSpace(srcDir) == "" {
+	trimmedSrc := strings.TrimSpace(srcDir)
+	if trimmedSrc == "" {
 		return nil
 	}
 	for _, name := range []string{"package.json", "cordis.patch.yml", "cordis.yml"} {
-		src := filepath.Join(srcDir, name)
+		src := filepath.Join(trimmedSrc, name)
 		data, err := readBoundedRegularFile(src, maxManifestReadBytes)
 		if errors.Is(err, os.ErrNotExist) {
+			if name == "package.json" {
+				return fmt.Errorf("candidate profile missing package.json: %w", err)
+			}
 			continue
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("read candidate %s: %w", name, err)
 		}
-		if err := os.WriteFile(filepath.Join(dstDir, name), data, 0o600); err != nil {
-			return err
+		if err := privatefs.WriteFile(filepath.Join(dstDir, name), data, false); err != nil {
+			return fmt.Errorf("write probe %s: %w", name, err)
 		}
 	}
-	if !fileExists(filepath.Join(dstDir, "cordis.yml")) {
-		_ = os.WriteFile(filepath.Join(dstDir, "cordis.yml"), []byte("[]\n"), 0o600)
+	hasCordis, err := fileExistsOrErr(filepath.Join(dstDir, "cordis.yml"))
+	if err != nil {
+		return fmt.Errorf("stat probe cordis.yml: %w", err)
 	}
-	srcNodeModules := filepath.Join(srcDir, "node_modules")
-	if info, err := os.Stat(srcNodeModules); err == nil && info.IsDir() {
-		_ = os.Symlink(srcNodeModules, filepath.Join(dstDir, "node_modules"))
+	if !hasCordis {
+		if err := privatefs.WriteFile(filepath.Join(dstDir, "cordis.yml"), []byte("[]\n"), false); err != nil {
+			return fmt.Errorf("write default probe cordis.yml: %w", err)
+		}
+	}
+	srcNodeModules := filepath.Join(trimmedSrc, "node_modules")
+	info, statErr := os.Stat(srcNodeModules)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("stat candidate node_modules: %w", statErr)
+	}
+	if !info.IsDir() {
+		return errors.New("candidate node_modules is not a directory")
+	}
+	if err := os.Symlink(srcNodeModules, filepath.Join(dstDir, "node_modules")); err != nil {
+		return fmt.Errorf("link candidate node_modules for probe: %w", err)
 	}
 	return nil
 }

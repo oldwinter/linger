@@ -395,6 +395,32 @@ func TestDSHACPHelperProcess(t *testing.T) {
 		os.Exit(1)
 	}
 
+	// Extract bridgeNonce from `--patch <path>` JSON exactly as Cordis injects
+	// it into @lingerx/dsh-bridge config, verifying LINGER_DSH_BRIDGE_NONCE is
+	// never leaked into the child process environment.
+	patchBridgeNonce := ""
+	for i := 0; i < len(os.Args)-1; i++ {
+		if os.Args[i] == "--patch" {
+			if rawPatch, err := os.ReadFile(os.Args[i+1]); err == nil {
+				var ops []struct {
+					Insert []struct {
+						Config map[string]any `json:"config"`
+					} `json:"insert"`
+				}
+				if json.Unmarshal(rawPatch, &ops) == nil {
+					for _, op := range ops {
+						for _, ins := range op.Insert {
+							if n, ok := ins.Config["bridgeNonce"].(string); ok && n != "" {
+								patchBridgeNonce = n
+							}
+						}
+					}
+				}
+			}
+			break
+		}
+	}
+
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	enc := json.NewEncoder(os.Stdout)
@@ -438,6 +464,55 @@ func TestDSHACPHelperProcess(t *testing.T) {
 					},
 				},
 			})
+			switch mode {
+			case "bridge_ready_ok":
+				// Ensure parent stripped LINGER_DSH_BRIDGE_NONCE from child env.
+				if os.Getenv(localworkspace.DSHBridgeNonceEnvKey) != "" {
+					os.Exit(9)
+				}
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  localworkspace.DSHBridgeReadyMethod,
+					"params": map[string]any{
+						"package":              localworkspace.DSHBridgePackageName,
+						"bridgeVersion":        localworkspace.DSHBridgeVersion,
+						"protocolVersion":      localworkspace.DSHBridgeProtocolVersion,
+						"readOnlySweep":        true,
+						"preExecuteRegistered": true,
+						"toolsGuardRegistered": true,
+						"nonce":                patchBridgeNonce,
+					},
+				})
+			case "bridge_ready_pre_execute_failed":
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  localworkspace.DSHBridgeReadyMethod,
+					"params": map[string]any{
+						"package":              localworkspace.DSHBridgePackageName,
+						"bridgeVersion":        localworkspace.DSHBridgeVersion,
+						"protocolVersion":      localworkspace.DSHBridgeProtocolVersion,
+						"readOnlySweep":        true,
+						"preExecuteRegistered": false,
+						"toolsGuardRegistered": true,
+						"nonce":                patchBridgeNonce,
+						"error":                "tools/pre-execute registration failed",
+					},
+				})
+			case "bridge_ready_wrong_nonce":
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  localworkspace.DSHBridgeReadyMethod,
+					"params": map[string]any{
+						"package":              localworkspace.DSHBridgePackageName,
+						"bridgeVersion":        localworkspace.DSHBridgeVersion,
+						"protocolVersion":      localworkspace.DSHBridgeProtocolVersion,
+						"readOnlySweep":        true,
+						"preExecuteRegistered": true,
+						"toolsGuardRegistered": true,
+						"nonce":                "mismatched-nonce",
+					},
+				})
+			}
 		case "session/resume":
 			switch mode {
 			case "resume_ok":
@@ -1490,7 +1565,7 @@ func TestDSHReviewHardeningP0P1P2Invariants(t *testing.T) {
 	})
 }
 
-func TestDSHDaemonSideStreamDeltaDedupDefenseInDepth(t *testing.T) {
+func TestDSHSingleLayerDedupPreservesRepeatedSuffixAndArbitraryMeta(t *testing.T) {
 	t.Parallel()
 
 	turn := &byorACPTurn{
@@ -1510,38 +1585,37 @@ func TestDSHDaemonSideStreamDeltaDedupDefenseInDepth(t *testing.T) {
 		turn.handleSessionUpdate(params)
 	}
 
-	// Token-by-token reasoning and text deltas from @lingerx/dsh-bridge.
+	// P1-03: Bridge streams "\u54c8", then forwards the already-deduped committed delta "\u54c8"
+	// (originally committed "\u54c8\u54c8" -> bridge stripped prefix "\u54c8" -> emitted tail "\u54c8").
+	// Go MUST NOT run a second dedup pass that would drop the repeated suffix!
 	sendUpdate(map[string]any{
 		"sessionUpdate": "agent_thought_chunk",
-		"content":       map[string]any{"type": "text", "text": "Plan: "},
-		"_meta":         map[string]any{"lingerxStream": true, "attemptId": "sess-dedup:1", "seq": 0},
+		"content":       map[string]any{"type": "text", "text": "\u54c8"},
+		"_meta":         map[string]any{"lingerx": map[string]any{"stream": true}},
 	})
 	sendUpdate(map[string]any{
 		"sessionUpdate": "agent_thought_chunk",
-		"content":       map[string]any{"type": "text", "text": "read file."},
-		"_meta":         map[string]any{"lingerxStream": true, "attemptId": "sess-dedup:1", "seq": 1},
+		"messageId":     "msg-1",
+		"content":       map[string]any{"type": "text", "text": "\u54c8"},
+		"_meta":         map[string]any{"lingerx": map[string]any{"deduped": true}},
 	})
 	sendUpdate(map[string]any{
 		"sessionUpdate": "agent_message_chunk",
-		"content":       map[string]any{"type": "text", "text": "Done "},
-		"_meta":         map[string]any{"lingerxStream": true, "attemptId": "sess-dedup:1", "seq": 0},
+		"content":       map[string]any{"type": "text", "text": "\u54c8"},
+		"_meta":         map[string]any{"lingerx": map[string]any{"stream": true}},
 	})
 	sendUpdate(map[string]any{
 		"sessionUpdate": "agent_message_chunk",
-		"content":       map[string]any{"type": "text", "text": "now"},
-		"_meta":         map[string]any{"lingerxStream": true, "attemptId": "sess-dedup:1", "seq": 1},
+		"messageId":     "msg-1",
+		"content":       map[string]any{"type": "text", "text": "\u54c8"},
+		"_meta":         map[string]any{"lingerx": map[string]any{"deduped": true}},
 	})
 
-	// Simulate committed assistant/message chunks bypassing bridge stdout filter.
-	sendUpdate(map[string]any{
-		"sessionUpdate": "agent_thought_chunk",
-		"messageId":     "msg-1",
-		"content":       map[string]any{"type": "text", "text": "Plan: read file."},
-	})
+	// P2-1: Arbitrary vendor _meta shapes (non-object, nested arrays/ints) MUST NOT drop session/update frames!
 	sendUpdate(map[string]any{
 		"sessionUpdate": "agent_message_chunk",
-		"messageId":     "msg-1",
-		"content":       map[string]any{"type": "text", "text": "Done now!"},
+		"content":       map[string]any{"type": "text", "text": "!"},
+		"_meta":         []any{"vendor-tag", 123, map[string]any{"nested": true}},
 	})
 
 	close(turn.events)
@@ -1554,12 +1628,100 @@ func TestDSHDaemonSideStreamDeltaDedupDefenseInDepth(t *testing.T) {
 			thoughtParts = append(thoughtParts, ev.Body)
 		}
 	}
-	if strings.Join(thoughtParts, "") != "Plan: read file." || len(thoughtParts) != 2 {
-		t.Fatalf("unexpected deduplicated thoughts: %#v", thoughtParts)
+	if strings.Join(thoughtParts, "") != "\u54c8\u54c8" || len(thoughtParts) != 2 {
+		t.Fatalf("expected repeated reasoning suffix preserved without double-dedup, got %#v", thoughtParts)
 	}
-	if strings.Join(textParts, "") != "Done now!" || len(textParts) != 3 {
-		t.Fatalf("unexpected deduplicated text parts (want 2 deltas + 1 tail '!'): %#v", textParts)
+	if strings.Join(textParts, "") != "\u54c8\u54c8!" || len(textParts) != 3 {
+		t.Fatalf("expected repeated text suffix + arbitrary _meta frame preserved, got %#v", textParts)
 	}
+}
+
+func TestDSHReadOnlySweepRequiresLiveBridgeHandshakeFailClosed(t *testing.T) {
+	wrapper := makeDSHTestWrapper(t)
+	localworkspace.ResetDSHBridgeVerificationForTest()
+	t.Cleanup(localworkspace.ResetDSHBridgeVerificationForTest)
+
+	runCase := func(t *testing.T, mode string) (Outcome, dshFakeRPCRecord) {
+		t.Helper()
+		tmpDir := t.TempDir()
+		recordPath := filepath.Join(tmpDir, "rec.json")
+		nonce := "test-bridge-nonce-" + mode
+		patchBytes, err := localworkspace.BuildDSHOverlayPatch(localworkspace.DSHOverlayPatchOptions{
+			BridgeModuleRef: "./" + localworkspace.DSHBridgeFileName,
+			BridgeNonce:     nonce,
+			ReadOnlySweep:   true,
+		})
+		if err != nil {
+			t.Fatalf("BuildDSHOverlayPatch: %v", err)
+		}
+		patchPath := filepath.Join(tmpDir, "overlay.patch.json")
+		if err := os.WriteFile(patchPath, patchBytes, 0o600); err != nil {
+			t.Fatalf("write overlay patch: %v", err)
+		}
+		rt, err := newBYORACPRuntime("dsh", Profile{
+			Program: wrapper,
+			Env: map[string]string{
+				"LINGER_DSH_FAKE_MODE":                 mode,
+				"LINGER_DSH_FAKE_RECORD":               recordPath,
+				permission.EnvPolicyMode:               string(permission.PolicyModeReadOnlySweep),
+				localworkspace.DSHOverlayPatchEnvKey:   patchPath,
+				localworkspace.DSHBridgeModuleEnvKey:   filepath.Join(tmpDir, localworkspace.DSHBridgeFileName),
+				localworkspace.DSHBridgeNonceEnvKey:    nonce,
+				localworkspace.DSHBridgeReadOnlyEnvKey: "1",
+			},
+		})
+		if err != nil {
+			t.Fatalf("newBYORACPRuntime(%s): %v", mode, err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		run, err := rt.Start(ctx, "inspect repo read-only", RunSpec{
+			Dir: t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("Start(%s): %v", mode, err)
+		}
+		for range run.Events {
+		}
+		outcome := <-run.Outcome
+		var rec dshFakeRPCRecord
+		if raw, rErr := os.ReadFile(recordPath); rErr == nil {
+			_ = json.Unmarshal(raw, &rec)
+		}
+		return outcome, rec
+	}
+
+	for _, failMode := range []string{
+		"bridge_ready_missing",
+		"bridge_ready_pre_execute_failed",
+		"bridge_ready_wrong_nonce",
+	} {
+		t.Run(failMode, func(t *testing.T) {
+			outcome, rec := runCase(t, failMode)
+			if outcome.Status == "completed" || !strings.Contains(outcome.Error, "LOOK_AROUND_RUNTIME_UNSUPPORTED") {
+				t.Fatalf("mode %s MUST fail closed with LOOK_AROUND_RUNTIME_UNSUPPORTED, got %+v", failMode, outcome)
+			}
+			if slices.Contains(rec.Methods, "session/prompt") {
+				t.Fatalf("mode %s MUST NOT send session/prompt before live bridge handshake passes! methods=%v", failMode, rec.Methods)
+			}
+			if ok, _ := localworkspace.DSHBridgeReadOnlyVerified(wrapper); ok {
+				t.Fatalf("mode %s MUST NOT mark bridge read-only verified", failMode)
+			}
+		})
+	}
+
+	t.Run("bridge_ready_ok", func(t *testing.T) {
+		outcome, rec := runCase(t, "bridge_ready_ok")
+		if outcome.Status != "completed" {
+			t.Fatalf("expected bridge_ready_ok to complete, got %+v", outcome)
+		}
+		if !slices.Contains(rec.Methods, "session/prompt") {
+			t.Fatalf("expected session/prompt sent after valid bridge_ready handshake, methods=%v", rec.Methods)
+		}
+		if ok, reason := localworkspace.DSHBridgeReadOnlyVerified(wrapper); !ok {
+			t.Fatalf("expected DSHBridgeReadOnlyVerified(wrapper) true after valid live handshake, reason=%q", reason)
+		}
+	})
 }
 
 func mustMarshalJSON(t *testing.T, v any) json.RawMessage {

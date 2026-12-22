@@ -189,3 +189,70 @@ export function pickLocalizedExtensionText(
   }
   return enText;
 }
+
+function isValidExtensionEntry(entry: unknown): boolean {
+  if (typeof entry !== "object" || entry === null) return false;
+  const e = entry as Record<string, unknown>;
+  return (
+    typeof e.package_name === "string" &&
+    e.package_name.trim().length > 0 &&
+    typeof e.category === "string" &&
+    e.category.trim().length > 0 &&
+    typeof e.title === "string" &&
+    e.title.trim().length > 0 &&
+    typeof e.status === "string" &&
+    e.status.trim().length > 0 &&
+    typeof e.installed === "boolean" &&
+    typeof e.enabled === "boolean"
+  );
+}
+
+/**
+ * Strictly validates that an online DeepSeek extensions payload contains all
+ * authoritative boolean and array fields rather than silently defaulting
+ * missing fields to false or empty lists.
+ */
+export function isValidOnlineDshExtensionsView(
+  view: LocalDshExtensionsView | undefined,
+): view is LocalDshExtensionsView {
+  if (!view || view.online !== true) return false;
+  if (view.unsupported === true) return true;
+  if (
+    typeof view.dsh_installed !== "boolean" ||
+    typeof view.managed_profile_ready !== "boolean" ||
+    typeof view.allow_host_plugins !== "boolean" ||
+    typeof view.bridge_ready !== "boolean" ||
+    typeof view.read_only_sweep_enforced !== "boolean" ||
+    typeof view.package_manager_available !== "boolean" ||
+    typeof view.updated_at !== "string" ||
+    view.updated_at.trim().length === 0
+  ) {
+    return false;
+  }
+  if (
+    !Array.isArray(view.builtin_extensions) ||
+    !Array.isArray(view.connector_extensions) ||
+    !Array.isArray(view.installed_extensions) ||
+    !Array.isArray(view.mcp_servers) ||
+    !Array.isArray(view.skills)
+  ) {
+    return false;
+  }
+  if (
+    !view.builtin_extensions.every(isValidExtensionEntry) ||
+    !view.connector_extensions.every(isValidExtensionEntry) ||
+    !view.installed_extensions.every(isValidExtensionEntry)
+  ) {
+    return false;
+  }
+  if (view.market_index !== undefined && view.market_index !== null) {
+    if (
+      typeof view.market_index.index_url !== "string" ||
+      !Array.isArray(view.market_index.plugins) ||
+      !view.market_index.plugins.every(isValidExtensionEntry)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}

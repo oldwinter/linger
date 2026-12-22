@@ -1469,15 +1469,23 @@ components:
           description: "Self-check status: unknown | passed | failed."
         last_probe_at:
           type: string
+        rollback_reason_code:
+          type: string
         rollback_diagnostic:
           type: string
         overlap_hint:
           type: string
+        official:
+          type: boolean
         source_type:
           type: string
         source_commit:
           type: string
         source_registry:
+          type: string
+        source_git_url:
+          type: string
+        source_git_path:
           type: string
         can_uninstall:
           type: boolean
@@ -1640,6 +1648,8 @@ components:
         probe_status:
           type: string
           description: "Self-check outcome: passed | failed | skipped."
+        rollback_reason_code:
+          type: string
         diagnostic:
           type: string
         snapshot:
@@ -1660,13 +1670,20 @@ components:
           maxLength: 64
         source_type:
           type: string
-          description: "Install source: official | npm | git."
+          description: "Install source: official | npm | git | market."
         registry:
           type: string
           maxLength: 512
+        git_url:
+          type: string
+          maxLength: 512
+        git_commit:
+          type: string
+          maxLength: 64
+        git_path:
+          type: string
+          maxLength: 256
         confirm_risks:
-          type: boolean
-        approve_build_scripts:
           type: boolean
     LocalDshExtensionInstallResponse:
       description: Outcome of installing a DeepSeek Harness extension, including startup check rollback details.
@@ -1693,6 +1710,8 @@ components:
         probe_status:
           type: string
           description: "Self-check outcome: passed | failed | skipped."
+        rollback_reason_code:
+          type: string
         diagnostic:
           type: string
         snapshot:
@@ -1749,7 +1768,17 @@ components:
           type: boolean
         duration_ms:
           type: integer
+        reason_code:
+          type: string
         diagnostic:
+          type: string
+        bridge_verified:
+          type: boolean
+        read_only_bridge_verified:
+          type: boolean
+        bridge_version:
+          type: string
+        bridge_failure_reason:
           type: string
         checked_at:
           type: string

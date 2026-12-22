@@ -23,17 +23,17 @@ import { useTranslation } from "@/i18n/use-translation";
 
 import { dshExtensionsMessages as dm } from "./dsh-extensions.messages";
 import {
+  isValidOnlineDshExtensionsView,
   localDshExtensionsQueryOptions,
   pickLocalizedExtensionText,
   type LocalDshExtensionMcpServer,
 } from "./dsh-extensions-queries";
-import { extractNormalizedMcpEndpoint } from "./mcp-safety";
+import { normalizeMcpEndpointForDeduplication } from "./mcp-safety";
 
 type AgentMcpServer = components["schemas"]["AgentMcpServer"];
 
 function normalizeEndpoint(raw?: string): string {
-  if (!raw) return "";
-  return extractNormalizedMcpEndpoint(raw) ?? raw.trim().toLowerCase();
+  return normalizeMcpEndpointForDeduplication(raw);
 }
 
 /**
@@ -84,6 +84,13 @@ export function DshExtensionsMcpSection({
     return set;
   }, [sharedServers]);
 
+  const isInvalidOnlineSnapshot =
+    !query.isPending &&
+    !query.isError &&
+    query.data !== undefined &&
+    query.data.online !== false &&
+    !isValidOnlineDshExtensionsView(query.data);
+
   const dshMcpServers = useMemo<readonly LocalDshExtensionMcpServer[]>(() => {
     const list = query.data?.mcp_servers;
     return Array.isArray(list) ? list : [];
@@ -95,7 +102,12 @@ export function DshExtensionsMcpSection({
   if (query.data?.unsupported || query.data?.dsh_installed === false) {
     return null;
   }
-  if (!query.isError && !query.isPending && dshMcpServers.length === 0) {
+  if (
+    !query.isError &&
+    !isInvalidOnlineSnapshot &&
+    !query.isPending &&
+    dshMcpServers.length === 0
+  ) {
     return null;
   }
 
@@ -127,7 +139,7 @@ export function DshExtensionsMcpSection({
               {t(dm.loadingText)}
             </div>
           </SettingsCard>
-        ) : query.isError ? (
+        ) : query.isError || isInvalidOnlineSnapshot ? (
           <SettingsCard divided={false}>
             <div
               className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5"

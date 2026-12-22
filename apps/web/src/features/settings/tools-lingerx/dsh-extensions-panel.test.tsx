@@ -28,6 +28,29 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+function makeValidDshSnapshot(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    allow_host_plugins: false,
+    bridge_ready: true,
+    builtin_extensions: [],
+    computer_id: "computer-jenny-mac",
+    connector_extensions: [],
+    dsh_installed: true,
+    dsh_version: "0.3.0-rc.4",
+    installed_extensions: [],
+    managed_profile_ready: true,
+    mcp_servers: [],
+    online: true,
+    package_manager_available: true,
+    read_only_sweep_enforced: true,
+    skills: [],
+    updated_at: "2026-12-22T10:00:00Z",
+    ...overrides,
+  };
+}
+
 function createDshRuntime() {
   const runtime = createTestTeamHubRuntime();
   runtime.seed.localComputers[0]!.runtimes.push({
@@ -120,7 +143,10 @@ describe("ToolDshExtensionsPanel", () => {
           package_name: "@deepseek-ai/dsh-timeline",
           probe_status: timelineRolledBack ? "failed" : "unknown",
           rollback_diagnostic: timelineRolledBack
-            ? "Startup check detected invalid assistant output."
+            ? "RAW_ENGLISH_DEBUG_MUST_NOT_APPEAR"
+            : undefined,
+          rollback_reason_code: timelineRolledBack
+            ? "stdout_polluted"
             : undefined,
           status: timelineRolledBack ? "rolled_back" : "disabled",
           title: "Timeline",
@@ -174,10 +200,11 @@ describe("ToolDshExtensionsPanel", () => {
         timelineRolledBack = true;
         return {
           computer_id: "computer-jenny-mac",
-          diagnostic: "Startup check detected invalid assistant output.",
+          diagnostic: "RAW_ENGLISH_DEBUG_MUST_NOT_APPEAR",
           enabled: false,
           package_name: "@deepseek-ai/dsh-timeline",
           probe_status: "failed",
+          rollback_reason_code: "stdout_polluted",
           rolled_back: true,
           snapshot: makeSnapshot(),
         };
@@ -208,34 +235,23 @@ describe("ToolDshExtensionsPanel", () => {
       "dsh-extension-rollback-banner",
     );
     expect(banners.length).toBeGreaterThan(0);
+    // P2-4: Maps rollback_reason_code to localized copy without leaking raw English diagnostic string.
     expect(banners[0]).toHaveTextContent(
-      /Startup check detected invalid assistant output/i,
+      /wrote unexpected output into the assistant communication channel during startup/i,
+    );
+    expect(banners[0]).not.toHaveTextContent(
+      /RAW_ENGLISH_DEBUG_MUST_NOT_APPEAR/,
     );
     expect(toggle).not.toBeChecked();
   });
 
-  it("gates advanced extension install behind explicit risk confirmation checkbox", async () => {
+  it("gates advanced extension install behind explicit risk confirmation checkbox without unused build-script checkbox", async () => {
     const runtime = createDshRuntime();
     const installSpy = vi.fn();
     runtime.server.on(
       "GET",
       "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions",
-      () => ({
-        allow_host_plugins: false,
-        bridge_ready: true,
-        builtin_extensions: [],
-        computer_id: "computer-jenny-mac",
-        connector_extensions: [],
-        dsh_installed: true,
-        dsh_version: "0.3.0-rc.4",
-        installed_extensions: [],
-        managed_profile_ready: true,
-        mcp_servers: [],
-        online: true,
-        package_manager_available: true,
-        read_only_sweep_enforced: true,
-        skills: [],
-      }),
+      () => makeValidDshSnapshot(),
     );
     runtime.server.on(
       "POST",
@@ -249,6 +265,7 @@ describe("ToolDshExtensionsPanel", () => {
           package_name: "@acme/dsh-helper",
           probe_status: "passed",
           rolled_back: false,
+          snapshot: makeValidDshSnapshot(),
         };
       },
     );
@@ -263,6 +280,10 @@ describe("ToolDshExtensionsPanel", () => {
     const riskCheckbox = screen.getByTestId(
       "dsh-advanced-install-confirm-checkbox",
     );
+    // P2-2: Unused build-scripts approval checkbox must not exist.
+    expect(
+      screen.queryByTestId("dsh-advanced-install-build-scripts-checkbox"),
+    ).toBeNull();
 
     fireEvent.change(specInput, {
       target: { value: "@acme/dsh-helper@1.0.0" },
@@ -356,9 +377,7 @@ describe("ToolDshExtensionsPanel", () => {
         ) {
           return teamHubErrorResponse(502, "DAEMON_UNAVAILABLE", "read failed");
         }
-        return {
-          allow_host_plugins: false,
-          bridge_ready: true,
+        return makeValidDshSnapshot({
           builtin_extensions: [
             {
               category: "builtin",
@@ -370,15 +389,7 @@ describe("ToolDshExtensionsPanel", () => {
             },
           ],
           computer_id: params.computerId!,
-          connector_extensions: [],
-          dsh_installed: true,
-          installed_extensions: [],
-          mcp_servers: [],
-          online: true,
-          package_manager_available: true,
-          read_only_sweep_enforced: true,
-          skills: [],
-        };
+        });
       },
     );
     runtime.server.on(
@@ -394,16 +405,23 @@ describe("ToolDshExtensionsPanel", () => {
     // Start in-flight toggle on Computer A.
     fireEvent.click(toggle);
 
-    // Switch to Computer B, then back to Computer A while Computer A GET fails.
+    // Switch to Computer B (wait for Computer B combobox + content to settle),
+    // then back to Computer A while Computer A GET fails.
     await router.navigate(
       "/t/tenant-northstar/settings/tools/deepseek-extensions?computer=computer-second-mac",
     );
+    await waitFor(() => {
+      expect(screen.getByRole("combobox")).toHaveTextContent("Second Mac");
+    });
     await screen.findByTestId("dsh-extension-toggle-@deepseek-ai/dsh-timeline");
 
     failFirstComputerGet = true;
     await router.navigate(
       "/t/tenant-northstar/settings/tools/deepseek-extensions?computer=computer-jenny-mac",
     );
+    await waitFor(() => {
+      expect(screen.getByRole("combobox")).toHaveTextContent("Jenny's Mac");
+    });
     await screen.findByTestId("dsh-ext-error");
 
     // Late toggle response from Computer A's earlier generation MUST be ignored!
@@ -413,20 +431,273 @@ describe("ToolDshExtensionsPanel", () => {
       package_name: "@deepseek-ai/dsh-timeline",
       probe_status: "passed",
       rolled_back: false,
-      snapshot: {
-        builtin_extensions: [],
-        computer_id: "computer-jenny-mac",
-        connector_extensions: [],
-        dsh_installed: true,
-        installed_extensions: [],
-        mcp_servers: [],
-        online: true,
-        skills: [],
-      },
+      snapshot: makeValidDshSnapshot(),
     });
 
     await waitFor(() => {
       expect(screen.getByTestId("dsh-ext-error")).toBeVisible();
+    });
+  });
+
+  it("shows unverified read-only badge when live bridge check has not passed (P0) and rejects partial online snapshots (P1-09)", async () => {
+    // 1. P0: Unverified live bridge shows not-yet-verified pill instead of ready.
+    const unverifiedRuntime = createDshRuntime();
+    unverifiedRuntime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions",
+      () =>
+        makeValidDshSnapshot({
+          bridge_ready: false,
+          read_only_sweep_enforced: false,
+        }),
+    );
+    renderPanel(unverifiedRuntime);
+    expect(
+      await screen.findByText(/Read-only protection unverified/i),
+    ).toBeVisible();
+    cleanup();
+
+    // 2. P1-09: Partial online snapshot missing required fields renders honest error + retry.
+    const partialRuntime = createDshRuntime();
+    partialRuntime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions",
+      () => ({
+        computer_id: "computer-jenny-mac",
+        dsh_installed: true,
+        online: true,
+      }),
+    );
+    renderPanel(partialRuntime);
+    expect(await screen.findByTestId("dsh-ext-error")).toBeVisible();
+    expect(screen.getByTestId("dsh-ext-retry")).toBeVisible();
+  });
+
+  it("pins market version/source via confirmation modal (P1-04) and closes/clears modal state on computer switch (P1-10)", async () => {
+    const runtime = createDshRuntime();
+    runtime.seed.localComputers.push({
+      active_operations: 0,
+      computer_id: "computer-second-mac",
+      display_name: "Second Mac",
+      runtimes: [
+        {
+          models: [],
+          status: "ready",
+          type: "dsh",
+          version: "0.3.0-rc.4",
+        },
+      ],
+      status: "online",
+      upgrade_required: false,
+      workspace_grants: [],
+    });
+
+    const installSpy = vi.fn();
+    const pinnedCommit = "0123456789abcdef0123456789abcdef01234567";
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions",
+      ({ params }) =>
+        makeValidDshSnapshot({
+          computer_id: params.computerId!,
+          market_index: {
+            index_url: "https://market.example.test/index.json",
+            plugin_count: 1,
+            plugins: [
+              {
+                available_version: "1.2.0",
+                category: "market",
+                description: "Community helper",
+                enabled: false,
+                installed: false,
+                official: false,
+                package_name: "acme-dsh-helper",
+                source_commit: pinnedCommit,
+                source_git_url: "https://github.com/acme/dsh-helper",
+                source_type: "git",
+                status: "not_installed",
+                title: "Acme Helper",
+              },
+            ],
+            refreshed_at: "2026-12-22T10:00:00Z",
+            title: "Community Catalog",
+          },
+        }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/install",
+      ({ body, params }) => {
+        installSpy({ body, computerId: params.computerId });
+        return {
+          computer_id: params.computerId!,
+          enabled: true,
+          installed: true,
+          package_name: "acme-dsh-helper",
+          probe_status: "passed",
+          rolled_back: false,
+          snapshot: makeValidDshSnapshot({ computer_id: params.computerId! }),
+        };
+      },
+    );
+
+    const { router } = renderPanel(runtime);
+
+    // Open community market item confirmation modal on Computer A and tick checkbox.
+    const installMarketBtn = await screen.findByTestId(
+      "dsh-extension-install-acme-dsh-helper",
+    );
+    fireEvent.click(installMarketBtn);
+    const riskBox = await screen.findByTestId(
+      "dsh-advanced-install-confirm-checkbox",
+    );
+    fireEvent.click(riskBox);
+    expect(riskBox).toBeChecked();
+
+    // P1-10: Switching route to Computer B MUST close Computer A's modal and clear checkbox!
+    await router.navigate(
+      "/t/tenant-northstar/settings/tools/deepseek-extensions?computer=computer-second-mac",
+    );
+    await waitFor(() => {
+      expect(screen.getByRole("combobox")).toHaveTextContent("Second Mac");
+      expect(
+        screen.queryByTestId("dsh-advanced-install-confirm-checkbox"),
+      ).toBeNull();
+    });
+
+    // Re-opening modal on Computer B starts unchecked and submits pinned fields to Computer B.
+    const installOnB = await screen.findByTestId(
+      "dsh-extension-install-acme-dsh-helper",
+    );
+    fireEvent.click(installOnB);
+    const riskBoxB = await screen.findByTestId(
+      "dsh-advanced-install-confirm-checkbox",
+    );
+    expect(riskBoxB).not.toBeChecked();
+    fireEvent.click(riskBoxB);
+    fireEvent.click(screen.getByTestId("dsh-advanced-install-confirm"));
+
+    await waitFor(() => {
+      expect(installSpy).toHaveBeenCalledWith({
+        body: expect.objectContaining({
+          confirm_risks: true,
+          git_commit: pinnedCommit,
+          git_url: "https://github.com/acme/dsh-helper",
+          package_name: "acme-dsh-helper",
+          source_type: "market",
+          version: "1.2.0",
+        }),
+        computerId: "computer-second-mac",
+      });
+    });
+  });
+
+  it("cancels in-flight GET before POST so stale GET cannot overwrite newer mutation snapshot (P1-11)", async () => {
+    const runtime = createDshRuntime();
+    let getCount = 0;
+    let enabledOnServer = false;
+    let resolveDelayedGet!: (val: unknown) => void;
+    const delayedGet = new Promise((resolve) => {
+      resolveDelayedGet = resolve;
+    });
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions",
+      async () => {
+        getCount += 1;
+        if (getCount === 2) {
+          return delayedGet;
+        }
+        return makeValidDshSnapshot({
+          builtin_extensions: [
+            {
+              category: "builtin",
+              enabled: enabledOnServer,
+              installed: true,
+              package_name: "@deepseek-ai/dsh-timeline",
+              probe_status: enabledOnServer ? "passed" : "unknown",
+              status: enabledOnServer ? "enabled" : "disabled",
+              title: "Timeline",
+            },
+          ],
+        });
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/toggle",
+      () => {
+        enabledOnServer = true;
+        return {
+          computer_id: "computer-jenny-mac",
+          enabled: true,
+          package_name: "@deepseek-ai/dsh-timeline",
+          probe_status: "passed",
+          rolled_back: false,
+          snapshot: makeValidDshSnapshot({
+            builtin_extensions: [
+              {
+                category: "builtin",
+                enabled: true,
+                installed: true,
+                package_name: "@deepseek-ai/dsh-timeline",
+                probe_status: "passed",
+                status: "enabled",
+                title: "Timeline",
+              },
+            ],
+          }),
+        };
+      },
+    );
+
+    const { queryClient } = renderPanel(runtime);
+    const toggle = await screen.findByTestId(
+      "dsh-extension-toggle-@deepseek-ai/dsh-timeline",
+    );
+    expect(toggle).not.toBeChecked();
+
+    // Start a slow background GET (getCount === 2) while toggling on.
+    void queryClient.refetchQueries({
+      queryKey: [
+        "teamhub",
+        "tenant-northstar",
+        "local-dsh-extensions",
+        "computer-jenny-mac",
+      ],
+    });
+    await waitFor(() => {
+      expect(getCount).toBe(2);
+    });
+
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("dsh-extension-toggle-@deepseek-ai/dsh-timeline"),
+      ).toBeChecked();
+    });
+
+    // Now resolve the stale GET with old enabled=false data — MUST NOT overwrite!
+    resolveDelayedGet(
+      makeValidDshSnapshot({
+        builtin_extensions: [
+          {
+            category: "builtin",
+            enabled: false,
+            installed: true,
+            package_name: "@deepseek-ai/dsh-timeline",
+            status: "disabled",
+            title: "Timeline",
+          },
+        ],
+      }),
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("dsh-extension-toggle-@deepseek-ai/dsh-timeline"),
+      ).toBeChecked();
     });
   });
 });
@@ -437,40 +708,35 @@ describe("DshExtensionsMcpSection & DshExtensionsSkillsSection", () => {
     runtime.server.on(
       "GET",
       "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions",
-      () => ({
-        builtin_extensions: [],
-        computer_id: "computer-jenny-mac",
-        connector_extensions: [],
-        dsh_installed: true,
-        installed_extensions: [],
-        mcp_servers: [
-          {
-            enabled: true,
-            endpoint: "https://mcp.example.test/github",
-            name: "github-docs",
-            source_extension: "@deepseek-ai/dsh-timeline",
-            source_extension_title: "Timeline",
-            transport: "streamable_http",
-          },
-          {
-            enabled: true,
-            endpoint: "https://mcp.example.test/unique",
-            name: "unique-mcp",
-            source_extension: "@deepseek-ai/dsh-timeline",
-            source_extension_title: "Timeline",
-            transport: "streamable_http",
-          },
-        ],
-        online: true,
-        skills: [
-          {
-            description: "Review diffs before merge.",
-            name: "Review Changes",
-            source_extension: "@deepseek-ai/dsh-timeline",
-            source_extension_title: "Timeline",
-          },
-        ],
-      }),
+      () =>
+        makeValidDshSnapshot({
+          mcp_servers: [
+            {
+              enabled: true,
+              endpoint: "https://mcp.example.test:443/github/",
+              name: "dsh-github-alias",
+              source_extension: "@deepseek-ai/dsh-timeline",
+              source_extension_title: "Timeline",
+              transport: "streamable_http",
+            },
+            {
+              enabled: true,
+              endpoint: "https://mcp.example.test/unique",
+              name: "unique-mcp",
+              source_extension: "@deepseek-ai/dsh-timeline",
+              source_extension_title: "Timeline",
+              transport: "streamable_http",
+            },
+          ],
+          skills: [
+            {
+              description: "Review diffs before merge.",
+              name: "Review Changes",
+              source_extension: "@deepseek-ai/dsh-timeline",
+              source_extension_title: "Timeline",
+            },
+          ],
+        }),
     );
 
     const queryClient = new QueryClient({
@@ -523,8 +789,9 @@ describe("DshExtensionsMcpSection & DshExtensionsSkillsSection", () => {
     expect(
       await screen.findByTestId("dsh-extensions-mcp-section"),
     ).toBeVisible();
+    // P2-3: Different-name MCP server with trailing slash + default port matches shared endpoint.
     expect(
-      await screen.findByTestId("dsh-mcp-duplicate-github-docs"),
+      await screen.findByTestId("dsh-mcp-duplicate-dsh-github-alias"),
     ).toBeVisible();
     expect(screen.queryByTestId("dsh-mcp-duplicate-unique-mcp")).toBeNull();
 

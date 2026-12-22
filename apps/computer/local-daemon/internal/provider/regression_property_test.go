@@ -261,6 +261,16 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 
 // Regression property test for commit bdee29b37 (daemon-read-only-sweep-runtime-capability-gate).
 func TestPropertyReadOnlySweepRuntimeCapabilityGate_bdee29b37(t *testing.T) {
+	localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
+		BinaryPath:           "/bin/dsh",
+		BridgeVersion:        "1.0.0",
+		ProtocolVersion:      localworkspace.DSHBridgeProtocolVersion,
+		ReadOnlySweep:        true,
+		PreExecuteRegistered: true,
+		Verified:             true,
+	})
+	t.Cleanup(localworkspace.ResetDSHBridgeVerificationForTest)
+
 	canonicalHardEnforced := map[string]bool{
 		"codex":       true,
 		"claude":      true,

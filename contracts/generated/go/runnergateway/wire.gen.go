@@ -4221,6 +4221,7 @@ type RunnerHeartbeat struct {
 	HostRamTotalBytes        *uint64                   `json:"host_ram_total_bytes,omitempty"`
 	HostRamAvailableBytes    *uint64                   `json:"host_ram_available_bytes,omitempty"`
 	HostMemoryPressurePolicy *HostMemoryPressurePolicy `json:"host_memory_pressure_policy,omitempty"`
+	DshExtensionsSupported   *bool                     `json:"dsh_extensions_supported,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RunnerHeartbeat.
@@ -4235,15 +4236,16 @@ func (RunnerHeartbeat) RequiredFields() []string {
 
 // RunnerRuntimeDiagnostics mirrors the RunnerRuntimeDiagnostics schema shape.
 type RunnerRuntimeDiagnostics struct {
-	Type               string              `json:"type"`
-	ProtocolVersion    string              `json:"protocol_version"`
-	RunnerID           string              `json:"runner_id"`
-	SentAt             string              `json:"sent_at"`
-	Revision           uint64              `json:"revision"`
-	RuntimeDiagnostics []RuntimeDiagnostic `json:"runtime_diagnostics"`
-	WindowsGitBash     *bool               `json:"windows_git_bash,omitempty"`
-	ActiveOperations   []ActiveOperation   `json:"active_operations,omitempty"`
-	AgentRunners       []json.RawMessage   `json:"agent_runners,omitempty"`
+	Type                   string              `json:"type"`
+	ProtocolVersion        string              `json:"protocol_version"`
+	RunnerID               string              `json:"runner_id"`
+	SentAt                 string              `json:"sent_at"`
+	Revision               uint64              `json:"revision"`
+	RuntimeDiagnostics     []RuntimeDiagnostic `json:"runtime_diagnostics"`
+	WindowsGitBash         *bool               `json:"windows_git_bash,omitempty"`
+	ActiveOperations       []ActiveOperation   `json:"active_operations,omitempty"`
+	AgentRunners           []json.RawMessage   `json:"agent_runners,omitempty"`
+	DshExtensionsSupported *bool               `json:"dsh_extensions_supported,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RunnerRuntimeDiagnostics.

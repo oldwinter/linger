@@ -8960,6 +8960,11 @@ export const runnerGatewayEnvelopeSchema = {
             "Effective host memory pressure staggering policy configured on the Computer. Sent only when runner.welcome service_features names host_memory_pressure_policy.",
           $ref: "#/$defs/HostMemoryPressurePolicy",
         },
+        dsh_extensions_supported: {
+          description:
+            "Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.",
+          type: "boolean",
+        },
       },
     },
     RunnerRuntimeDiagnostics: {
@@ -9012,6 +9017,11 @@ export const runnerGatewayEnvelopeSchema = {
           items: {
             $ref: "#/$defs/AgentRunnerSnapshot",
           },
+        },
+        dsh_extensions_supported: {
+          description:
+            "Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.",
+          type: "boolean",
         },
       },
     },

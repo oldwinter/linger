@@ -119,8 +119,12 @@ func (a *App) installLocalComputerDshExtension(c *gin.Context) {
 	if req.Spec != nil {
 		spec = strings.TrimSpace(*req.Spec)
 	}
-	if pkgName == "" && spec == "" {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "package_name or spec is required")
+	gitURL := ""
+	if req.GitUrl != nil {
+		gitURL = strings.TrimSpace(*req.GitUrl)
+	}
+	if pkgName == "" && spec == "" && gitURL == "" {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "package_name, spec, or git_url is required")
 		return
 	}
 	if !online {
@@ -144,11 +148,17 @@ func (a *App) installLocalComputerDshExtension(c *gin.Context) {
 	if req.Registry != nil && strings.TrimSpace(*req.Registry) != "" {
 		payload["registry"] = strings.TrimSpace(*req.Registry)
 	}
+	if gitURL != "" {
+		payload["git_url"] = gitURL
+	}
+	if req.GitCommit != nil && strings.TrimSpace(*req.GitCommit) != "" {
+		payload["git_commit"] = strings.TrimSpace(*req.GitCommit)
+	}
+	if req.GitPath != nil && strings.TrimSpace(*req.GitPath) != "" {
+		payload["git_path"] = strings.TrimSpace(*req.GitPath)
+	}
 	if req.ConfirmRisks != nil {
 		payload["confirm_risks"] = *req.ConfirmRisks
-	}
-	if req.ApproveBuildScripts != nil {
-		payload["approve_build_scripts"] = *req.ApproveBuildScripts
 	}
 
 	raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "dsh_extensions_install", payload)
@@ -332,15 +342,126 @@ func (a *App) writeDshExtensionsUpstreamError(c *gin.Context, err error, fallbac
 	a.writeError(c, http.StatusBadGateway, "DAEMON_REQUEST_FAILED", fallbackMsg)
 }
 
+func hasRequiredBool(m map[string]any, key string) bool {
+	_, ok := m[key].(bool)
+	return ok
+}
+
+func hasNonEmptyString(m map[string]any, key string) bool {
+	v, ok := m[key].(string)
+	return ok && strings.TrimSpace(v) != ""
+}
+
+func validateExtensionEntryArray(raw any) bool {
+	arr, ok := raw.([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return false
+		}
+		if !hasNonEmptyString(m, "package_name") ||
+			!hasNonEmptyString(m, "category") ||
+			!hasNonEmptyString(m, "title") ||
+			!hasNonEmptyString(m, "status") ||
+			!hasRequiredBool(m, "installed") ||
+			!hasRequiredBool(m, "enabled") {
+			return false
+		}
+	}
+	return true
+}
+
+func validateMCPServerArray(raw any) bool {
+	arr, ok := raw.([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return false
+		}
+		if !hasNonEmptyString(m, "name") ||
+			!hasNonEmptyString(m, "transport") ||
+			!hasNonEmptyString(m, "source_extension") ||
+			!hasRequiredBool(m, "enabled") {
+			return false
+		}
+	}
+	return true
+}
+
+func validateSkillArray(raw any) bool {
+	arr, ok := raw.([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return false
+		}
+		if !hasNonEmptyString(m, "name") || !hasNonEmptyString(m, "source_extension") {
+			return false
+		}
+	}
+	return true
+}
+
+func validateMarketIndexMap(raw any) bool {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return false
+	}
+	if !hasNonEmptyString(m, "index_url") ||
+		!hasNonEmptyString(m, "title") ||
+		!hasNonEmptyString(m, "refreshed_at") {
+		return false
+	}
+	if _, ok := m["plugin_count"].(float64); !ok {
+		return false
+	}
+	return validateExtensionEntryArray(m["plugins"])
+}
+
 func projectLocalDshExtensionsView(computerID string, online bool, raw map[string]any) (httpapi.LocalDshExtensionsView, bool) {
 	if raw == nil {
 		return httpapi.LocalDshExtensionsView{}, false
 	}
-	// Require explicit boolean presence of dsh_installed so empty/corrupt daemon
-	// responses are never silently treated as an empty list.
-	if _, ok := raw["dsh_installed"].(bool); !ok {
+	// Strictly require every authoritative boolean, array, and timestamp field
+	// so partial or malformed daemon responses are never silently coerced into
+	// empty lists or false booleans.
+	for _, boolKey := range []string{
+		"dsh_installed",
+		"managed_profile_ready",
+		"allow_host_plugins",
+		"bridge_ready",
+		"read_only_sweep_enforced",
+		"package_manager_available",
+	} {
+		if !hasRequiredBool(raw, boolKey) {
+			return httpapi.LocalDshExtensionsView{}, false
+		}
+	}
+	if !hasNonEmptyString(raw, "updated_at") {
 		return httpapi.LocalDshExtensionsView{}, false
 	}
+	if !validateExtensionEntryArray(raw["builtin_extensions"]) ||
+		!validateExtensionEntryArray(raw["connector_extensions"]) ||
+		!validateExtensionEntryArray(raw["installed_extensions"]) ||
+		!validateMCPServerArray(raw["mcp_servers"]) ||
+		!validateSkillArray(raw["skills"]) {
+		return httpapi.LocalDshExtensionsView{}, false
+	}
+	if rawMarket, exists := raw["market_index"]; exists && rawMarket != nil {
+		if !validateMarketIndexMap(rawMarket) {
+			return httpapi.LocalDshExtensionsView{}, false
+		}
+	}
+
 	encoded, err := json.Marshal(raw)
 	if err != nil {
 		return httpapi.LocalDshExtensionsView{}, false
@@ -355,12 +476,25 @@ func projectLocalDshExtensionsView(computerID string, online bool, raw map[strin
 }
 
 func projectDshExtensionToggleResponse(computerID string, raw map[string]any) (httpapi.LocalDshExtensionToggleResponse, bool) {
-	if raw == nil {
+	if raw == nil ||
+		!hasNonEmptyString(raw, "package_name") ||
+		!hasRequiredBool(raw, "enabled") ||
+		!hasRequiredBool(raw, "rolled_back") ||
+		!hasNonEmptyString(raw, "probe_status") {
 		return httpapi.LocalDshExtensionToggleResponse{}, false
 	}
-	pkgName, ok := raw["package_name"].(string)
-	if !ok || strings.TrimSpace(pkgName) == "" {
-		return httpapi.LocalDshExtensionToggleResponse{}, false
+	snapRaw, hasSnap := raw["snapshot"]
+	var projectedSnap *httpapi.LocalDshExtensionsView
+	if hasSnap && snapRaw != nil {
+		snapMap, ok := snapRaw.(map[string]any)
+		if !ok {
+			return httpapi.LocalDshExtensionToggleResponse{}, false
+		}
+		snap, valid := projectLocalDshExtensionsView(computerID, true, snapMap)
+		if !valid {
+			return httpapi.LocalDshExtensionToggleResponse{}, false
+		}
+		projectedSnap = &snap
 	}
 	encoded, err := json.Marshal(raw)
 	if err != nil {
@@ -371,21 +505,31 @@ func projectDshExtensionToggleResponse(computerID string, raw map[string]any) (h
 		return httpapi.LocalDshExtensionToggleResponse{}, false
 	}
 	resp.ComputerId = computerID
-	if snapRaw, ok := raw["snapshot"].(map[string]any); ok {
-		if snap, valid := projectLocalDshExtensionsView(computerID, true, snapRaw); valid {
-			resp.Snapshot = &snap
-		}
-	}
+	resp.Snapshot = projectedSnap
 	return resp, true
 }
 
 func projectDshExtensionInstallResponse(computerID string, raw map[string]any) (httpapi.LocalDshExtensionInstallResponse, bool) {
-	if raw == nil {
+	if raw == nil ||
+		!hasNonEmptyString(raw, "package_name") ||
+		!hasRequiredBool(raw, "installed") ||
+		!hasRequiredBool(raw, "enabled") ||
+		!hasRequiredBool(raw, "rolled_back") ||
+		!hasNonEmptyString(raw, "probe_status") {
 		return httpapi.LocalDshExtensionInstallResponse{}, false
 	}
-	pkgName, ok := raw["package_name"].(string)
-	if !ok || strings.TrimSpace(pkgName) == "" {
-		return httpapi.LocalDshExtensionInstallResponse{}, false
+	snapRaw, hasSnap := raw["snapshot"]
+	var projectedSnap *httpapi.LocalDshExtensionsView
+	if hasSnap && snapRaw != nil {
+		snapMap, ok := snapRaw.(map[string]any)
+		if !ok {
+			return httpapi.LocalDshExtensionInstallResponse{}, false
+		}
+		snap, valid := projectLocalDshExtensionsView(computerID, true, snapMap)
+		if !valid {
+			return httpapi.LocalDshExtensionInstallResponse{}, false
+		}
+		projectedSnap = &snap
 	}
 	encoded, err := json.Marshal(raw)
 	if err != nil {
@@ -396,21 +540,28 @@ func projectDshExtensionInstallResponse(computerID string, raw map[string]any) (
 		return httpapi.LocalDshExtensionInstallResponse{}, false
 	}
 	resp.ComputerId = computerID
-	if snapRaw, ok := raw["snapshot"].(map[string]any); ok {
-		if snap, valid := projectLocalDshExtensionsView(computerID, true, snapRaw); valid {
-			resp.Snapshot = &snap
-		}
-	}
+	resp.Snapshot = projectedSnap
 	return resp, true
 }
 
 func projectDshExtensionUninstallResponse(computerID string, raw map[string]any) (httpapi.LocalDshExtensionUninstallResponse, bool) {
-	if raw == nil {
+	if raw == nil ||
+		!hasNonEmptyString(raw, "package_name") ||
+		!hasRequiredBool(raw, "uninstalled") {
 		return httpapi.LocalDshExtensionUninstallResponse{}, false
 	}
-	pkgName, ok := raw["package_name"].(string)
-	if !ok || strings.TrimSpace(pkgName) == "" {
-		return httpapi.LocalDshExtensionUninstallResponse{}, false
+	snapRaw, hasSnap := raw["snapshot"]
+	var projectedSnap *httpapi.LocalDshExtensionsView
+	if hasSnap && snapRaw != nil {
+		snapMap, ok := snapRaw.(map[string]any)
+		if !ok {
+			return httpapi.LocalDshExtensionUninstallResponse{}, false
+		}
+		snap, valid := projectLocalDshExtensionsView(computerID, true, snapMap)
+		if !valid {
+			return httpapi.LocalDshExtensionUninstallResponse{}, false
+		}
+		projectedSnap = &snap
 	}
 	encoded, err := json.Marshal(raw)
 	if err != nil {
@@ -421,20 +572,31 @@ func projectDshExtensionUninstallResponse(computerID string, raw map[string]any)
 		return httpapi.LocalDshExtensionUninstallResponse{}, false
 	}
 	resp.ComputerId = computerID
-	if snapRaw, ok := raw["snapshot"].(map[string]any); ok {
-		if snap, valid := projectLocalDshExtensionsView(computerID, true, snapRaw); valid {
-			resp.Snapshot = &snap
-		}
-	}
+	resp.Snapshot = projectedSnap
 	return resp, true
 }
 
 func projectDshExtensionProbeResponse(computerID string, raw map[string]any) (httpapi.LocalDshExtensionProbeResponse, bool) {
-	if raw == nil {
+	if raw == nil ||
+		!hasRequiredBool(raw, "passed") ||
+		!hasNonEmptyString(raw, "checked_at") {
 		return httpapi.LocalDshExtensionProbeResponse{}, false
 	}
-	if _, ok := raw["passed"].(bool); !ok {
+	if _, ok := raw["duration_ms"].(float64); !ok {
 		return httpapi.LocalDshExtensionProbeResponse{}, false
+	}
+	snapRaw, hasSnap := raw["snapshot"]
+	var projectedSnap *httpapi.LocalDshExtensionsView
+	if hasSnap && snapRaw != nil {
+		snapMap, ok := snapRaw.(map[string]any)
+		if !ok {
+			return httpapi.LocalDshExtensionProbeResponse{}, false
+		}
+		snap, valid := projectLocalDshExtensionsView(computerID, true, snapMap)
+		if !valid {
+			return httpapi.LocalDshExtensionProbeResponse{}, false
+		}
+		projectedSnap = &snap
 	}
 	encoded, err := json.Marshal(raw)
 	if err != nil {
@@ -445,16 +607,20 @@ func projectDshExtensionProbeResponse(computerID string, raw map[string]any) (ht
 		return httpapi.LocalDshExtensionProbeResponse{}, false
 	}
 	resp.ComputerId = computerID
-	if snapRaw, ok := raw["snapshot"].(map[string]any); ok {
-		if snap, valid := projectLocalDshExtensionsView(computerID, true, snapRaw); valid {
-			resp.Snapshot = &snap
-		}
-	}
+	resp.Snapshot = projectedSnap
 	return resp, true
 }
 
 func projectDshMarketRefreshResponse(computerID string, raw map[string]any) (httpapi.LocalDshMarketRefreshResponse, bool) {
-	if raw == nil {
+	if raw == nil || !validateMarketIndexMap(raw["market_index"]) {
+		return httpapi.LocalDshMarketRefreshResponse{}, false
+	}
+	snapMap, ok := raw["snapshot"].(map[string]any)
+	if !ok {
+		return httpapi.LocalDshMarketRefreshResponse{}, false
+	}
+	snap, valid := projectLocalDshExtensionsView(computerID, true, snapMap)
+	if !valid {
 		return httpapi.LocalDshMarketRefreshResponse{}, false
 	}
 	encoded, err := json.Marshal(raw)
@@ -466,10 +632,6 @@ func projectDshMarketRefreshResponse(computerID string, raw map[string]any) (htt
 		return httpapi.LocalDshMarketRefreshResponse{}, false
 	}
 	resp.ComputerId = computerID
-	if snapRaw, ok := raw["snapshot"].(map[string]any); ok {
-		if snap, valid := projectLocalDshExtensionsView(computerID, true, snapRaw); valid {
-			resp.Snapshot = &snap
-		}
-	}
+	resp.Snapshot = &snap
 	return resp, true
 }

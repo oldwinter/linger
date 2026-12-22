@@ -20,13 +20,27 @@ func (c *LocalAiController) SetDSHPluginsManager(mgr *dshplugins.Manager) {
 	c.mu.Unlock()
 }
 
+// SetDSHRuntimeLookup registers the runtime discovery resolver shared with chat
+// and probe flows so extension management always targets the exact configured
+// DeepSeek Harness binary and version.
+func (c *LocalAiController) SetDSHRuntimeLookup(fn dshplugins.DSHRuntimeLookup) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.dshRuntimeLookup = fn
+	c.dshPlugins = nil
+	c.mu.Unlock()
+}
+
 func (c *LocalAiController) getDSHPluginsManager() *dshplugins.Manager {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.dshPlugins == nil {
 		c.dshPlugins = dshplugins.NewManager(dshplugins.ManagerOptions{
-			StateDir: c.stateDir,
-			Now:      c.now,
+			StateDir:   c.stateDir,
+			ResolveDSH: c.dshRuntimeLookup,
+			Now:        c.now,
 		})
 	}
 	return c.dshPlugins

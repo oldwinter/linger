@@ -14,11 +14,17 @@ import (
 const (
 	// ManagedProfileName is the isolated dsh profile owned by LingerX.
 	ManagedProfileName = "linger-acp"
-	// StateFileName persists probe statuses, rollback diagnostics, and cached
-	// market index data inside `<stateDir>/dsh-managed/`.
+	// StateFileName persists probe statuses, rollback diagnostics, and live
+	// bridge verification inside `<stateDir>/dsh-managed/`.
 	StateFileName = "dsh-extensions-state.json"
 	// StateSchema versions dsh-extensions-state.json.
 	StateSchema = "linger.dsh-extensions-state/v1"
+	// MarketCacheFileName stores the discardable validated market catalog cache
+	// separately from core extension state so large or corrupt catalogs never
+	// wedge core state reads or operations.
+	MarketCacheFileName = "dsh-market-cache.json"
+	// MarketCacheSchema versions dsh-market-cache.json.
+	MarketCacheSchema = "linger.dsh-market-cache/v1"
 
 	// CoreProfileBaseBundle is the base runtime bundle required for ACP sessions
 	// and can never be disabled or uninstalled.
@@ -44,6 +50,20 @@ const (
 	ErrCodeNotInstalled           = "EXTENSION_NOT_INSTALLED"
 	ErrCodeBuildScriptsBlocked    = "BUILD_SCRIPTS_BLOCKED"
 	ErrCodeStateCorrupt           = "EXTENSION_STATE_CORRUPT"
+	ErrCodeCommitFailed           = "EXTENSION_COMMIT_FAILED"
+	ErrCodeUninstallFailed        = "EXTENSION_UNINSTALL_FAILED"
+)
+
+// Structured probe / rollback reason codes mapped to localized UI copy without
+// concatenating raw English diagnostics into localized strings.
+const (
+	RollbackReasonStdoutPolluted    = "stdout_polluted"
+	RollbackReasonProbeTimeout      = "probe_timeout"
+	RollbackReasonHandshakeFailed   = "handshake_failed"
+	RollbackReasonSessionFailed     = "session_failed"
+	RollbackReasonProcessExitFailed = "process_exit_failed"
+	RollbackReasonBridgeUnverified  = "bridge_unverified"
+	RollbackReasonStageFailed       = "stage_failed"
 )
 
 // Error is a structured dshplugins failure carrying a stable error code and a
@@ -109,11 +129,15 @@ type ExtensionEntry struct {
 	AvailableVersion   string            `json:"available_version,omitempty"`
 	ProbeStatus        string            `json:"probe_status,omitempty"` // unknown | passed | failed
 	LastProbeAt        string            `json:"last_probe_at,omitempty"`
+	RollbackReasonCode string            `json:"rollback_reason_code,omitempty"`
 	RollbackDiagnostic string            `json:"rollback_diagnostic,omitempty"`
 	OverlapHint        string            `json:"overlap_hint,omitempty"` // feishu | dingtalk | wecom | notion | linear
-	SourceType         string            `json:"source_type,omitempty"`  // official | npm | git
+	Official           bool              `json:"official,omitempty"`
+	SourceType         string            `json:"source_type,omitempty"` // official | npm | git
 	SourceCommit       string            `json:"source_commit,omitempty"`
 	SourceRegistry     string            `json:"source_registry,omitempty"`
+	SourceGitURL       string            `json:"source_git_url,omitempty"`
+	SourceGitPath      string            `json:"source_git_path,omitempty"`
 	CanUninstall       bool              `json:"can_uninstall,omitempty"`
 }
 
@@ -179,35 +203,40 @@ type ToggleRequest struct {
 // ToggleResult reports the outcome of Toggle, including auto-rollback details
 // if the mandatory isolation self-check detected startup corruption.
 type ToggleResult struct {
-	PackageName string    `json:"package_name"`
-	Enabled     bool      `json:"enabled"`
-	RolledBack  bool      `json:"rolled_back"`
-	ProbeStatus string    `json:"probe_status"` // passed | failed | skipped
-	Diagnostic  string    `json:"diagnostic,omitempty"`
-	Snapshot    *Snapshot `json:"snapshot"`
+	PackageName        string    `json:"package_name"`
+	Enabled            bool      `json:"enabled"`
+	RolledBack         bool      `json:"rolled_back"`
+	ProbeStatus        string    `json:"probe_status"` // passed | failed | skipped
+	RollbackReasonCode string    `json:"rollback_reason_code,omitempty"`
+	Diagnostic         string    `json:"diagnostic,omitempty"`
+	Snapshot           *Snapshot `json:"snapshot"`
 }
 
 // InstallRequest installs a connector, on-demand, market, or custom extension.
+// Lifecycle installation build scripts remain strictly disabled.
 type InstallRequest struct {
-	PackageName         string `json:"package_name,omitempty"`
-	Spec                string `json:"spec,omitempty"`
-	Version             string `json:"version,omitempty"`
-	SourceType          string `json:"source_type,omitempty"` // official | npm | git
-	Registry            string `json:"registry,omitempty"`
-	ConfirmRisks        bool   `json:"confirm_risks,omitempty"`
-	ApproveBuildScripts bool   `json:"approve_build_scripts,omitempty"`
+	PackageName  string `json:"package_name,omitempty"`
+	Spec         string `json:"spec,omitempty"`
+	Version      string `json:"version,omitempty"`
+	SourceType   string `json:"source_type,omitempty"` // official | npm | git | market
+	Registry     string `json:"registry,omitempty"`
+	GitURL       string `json:"git_url,omitempty"`
+	GitCommit    string `json:"git_commit,omitempty"`
+	GitPath      string `json:"git_path,omitempty"`
+	ConfirmRisks bool   `json:"confirm_risks,omitempty"`
 }
 
 // InstallResult reports the outcome of Install, including auto-rollback if the
 // mandatory isolation self-check failed.
 type InstallResult struct {
-	PackageName string    `json:"package_name"`
-	Installed   bool      `json:"installed"`
-	Enabled     bool      `json:"enabled"`
-	RolledBack  bool      `json:"rolled_back"`
-	ProbeStatus string    `json:"probe_status"`
-	Diagnostic  string    `json:"diagnostic,omitempty"`
-	Snapshot    *Snapshot `json:"snapshot"`
+	PackageName        string    `json:"package_name"`
+	Installed          bool      `json:"installed"`
+	Enabled            bool      `json:"enabled"`
+	RolledBack         bool      `json:"rolled_back"`
+	ProbeStatus        string    `json:"probe_status"`
+	RollbackReasonCode string    `json:"rollback_reason_code,omitempty"`
+	Diagnostic         string    `json:"diagnostic,omitempty"`
+	Snapshot           *Snapshot `json:"snapshot"`
 }
 
 // UninstallRequest removes a non-core installed extension from the managed profile.
@@ -229,12 +258,17 @@ type ProbeRequest struct {
 
 // ProbeResult reports the outcome of the one-shot isolated startup self-check.
 type ProbeResult struct {
-	Passed               bool      `json:"passed"`
-	DurationMS           int64     `json:"duration_ms"`
-	Diagnostic           string    `json:"diagnostic,omitempty"`
-	PollutedStdoutSample string    `json:"polluted_stdout_sample,omitempty"`
-	CheckedAt            string    `json:"checked_at"`
-	Snapshot             *Snapshot `json:"snapshot,omitempty"`
+	Passed                 bool      `json:"passed"`
+	DurationMS             int64     `json:"duration_ms"`
+	ReasonCode             string    `json:"reason_code,omitempty"`
+	Diagnostic             string    `json:"diagnostic,omitempty"`
+	PollutedStdoutSample   string    `json:"polluted_stdout_sample,omitempty"`
+	BridgeVerified         bool      `json:"bridge_verified,omitempty"`
+	ReadOnlyBridgeVerified bool      `json:"read_only_bridge_verified,omitempty"`
+	BridgeVersion          string    `json:"bridge_version,omitempty"`
+	BridgeFailureReason    string    `json:"bridge_failure_reason,omitempty"`
+	CheckedAt              string    `json:"checked_at"`
+	Snapshot               *Snapshot `json:"snapshot,omitempty"`
 }
 
 // MarketRefreshRequest fetches and strictly validates a format-1 catalog index.

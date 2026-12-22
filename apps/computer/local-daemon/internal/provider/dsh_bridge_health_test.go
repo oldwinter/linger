@@ -16,23 +16,59 @@ import (
 )
 
 func TestDSHFiveProbeRuntimeHealthGreenWithBridge(t *testing.T) {
-	t.Parallel()
+	// Reset live bridge verification state: embedded JS presence alone MUST NOT
+	// mark dsh as ReadOnlySweepHardEnforced=true or pass the permissions probe!
+	localworkspace.ResetDSHBridgeVerificationForTest()
+	t.Cleanup(localworkspace.ResetDSHBridgeVerificationForTest)
+
+	unverifiedCaps, ok := LookupRuntimeSecurityCapabilities("dsh")
+	if !ok {
+		t.Fatal("LookupRuntimeSecurityCapabilities(dsh) returned ok=false")
+	}
+	if unverifiedCaps.ReadOnlySweepHardEnforced || !unverifiedCaps.UnverifiedIsolation {
+		t.Fatalf("expected unverified dsh to fail closed before live bridge handshake, got %+v", unverifiedCaps)
+	}
+	if err := ValidateReadOnlySweepRuntime("dsh"); err == nil || !strings.Contains(err.Error(), ErrCodeReadOnlySweepRuntimeUnsupported) {
+		t.Fatalf("expected LOOK_AROUND_RUNTIME_UNSUPPORTED before live verification, got %v", err)
+	}
+	unverifiedHealth := OfflineRuntimeHealth(context.Background(), RuntimeDiagnostic{
+		Type:           "dsh",
+		Status:         "ready",
+		ExecutablePath: "/bin/dsh",
+		Models:         []RuntimeModel{{ID: "deepseek-official/deepseek-chat", Label: "DeepSeek Chat"}},
+	})
+	if unverifiedHealth.Permissions.State != HealthStateFailed {
+		t.Fatalf("expected permissions probe to fail before live bridge verification, got %+v", unverifiedHealth.Permissions)
+	}
+
+	// Record a live verified handshake for /bin/dsh -> 5-probe health goes GREEN!
+	localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
+		BinaryPath:           "/bin/dsh",
+		DSHVersion:           "0.3.0-rc.4",
+		BridgeVersion:        "1.0.0",
+		ProtocolVersion:      localworkspace.DSHBridgeProtocolVersion,
+		ReadOnlySweep:        true,
+		PreExecuteRegistered: true,
+		ToolsGuardRegistered: true,
+		Verified:             true,
+	})
 
 	caps, ok := LookupRuntimeSecurityCapabilities("dsh")
 	if !ok {
 		t.Fatal("LookupRuntimeSecurityCapabilities(dsh) returned ok=false")
 	}
 	if !caps.IsolatedHome || !caps.ForcedApprovalFlags || !caps.ReadOnlySweepHardEnforced || caps.UnverifiedIsolation {
-		t.Fatalf("expected dsh capabilities to enforce hard read-only sweep, got %+v", caps)
+		t.Fatalf("expected dsh capabilities to enforce hard read-only sweep after live verification, got %+v", caps)
 	}
 	if err := ValidateReadOnlySweepRuntime("dsh"); err != nil {
 		t.Fatalf("ValidateReadOnlySweepRuntime(dsh) = %v, want nil", err)
 	}
 
 	health := OfflineRuntimeHealth(context.Background(), RuntimeDiagnostic{
-		Type:   "dsh",
-		Status: "ready",
-		Models: []RuntimeModel{{ID: "deepseek-official/deepseek-chat", Label: "DeepSeek Chat"}},
+		Type:           "dsh",
+		Status:         "ready",
+		ExecutablePath: "/bin/dsh",
+		Models:         []RuntimeModel{{ID: "deepseek-official/deepseek-chat", Label: "DeepSeek Chat"}},
 	})
 	if health.Model.State != HealthStateHealthy {
 		t.Fatalf("dsh model probe = %+v, want healthy", health.Model)
@@ -65,10 +101,36 @@ func TestDSHFiveProbeRuntimeHealthGreenWithBridge(t *testing.T) {
 	if health.Overall != HealthStateHealthy {
 		t.Fatalf("expected 5-probe aggregate state healthy for dsh, got %+v", health)
 	}
+
+	// Revoking live bridge verification (e.g., runtime hook registration failure)
+	// immediately closes read-only readiness and fails the health probe.
+	localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
+		BinaryPath:           "/bin/dsh",
+		Verified:             false,
+		PreExecuteRegistered: false,
+		FailureReason:        "tools/pre-execute hook registration failed",
+	})
+	revokedHealth := OfflineRuntimeHealth(context.Background(), RuntimeDiagnostic{
+		Type:           "dsh",
+		Status:         "ready",
+		ExecutablePath: "/bin/dsh",
+		Models:         []RuntimeModel{{ID: "deepseek-official/deepseek-chat", Label: "DeepSeek Chat"}},
+	})
+	if revokedHealth.Permissions.State != HealthStateFailed {
+		t.Fatalf("expected permissions probe to fail after revocation, got %+v", revokedHealth.Permissions)
+	}
 }
 
 func TestDSHReadOnlySweepExecutorSealsBridgeAndSuppressesUserExtensions(t *testing.T) {
-	t.Parallel()
+	localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
+		BinaryPath:           "/bin/dsh",
+		BridgeVersion:        "1.0.0",
+		ProtocolVersion:      localworkspace.DSHBridgeProtocolVersion,
+		ReadOnlySweep:        true,
+		PreExecuteRegistered: true,
+		Verified:             true,
+	})
+	t.Cleanup(localworkspace.ResetDSHBridgeVerificationForTest)
 
 	root := t.TempDir()
 	hostHome := filepath.Join(root, "host-home")

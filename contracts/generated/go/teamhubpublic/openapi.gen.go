@@ -25906,6 +25906,7 @@ type LocalDshExtensionEntry struct {
 	InstalledVersion *string   `json:"installed_version,omitempty"`
 	LastProbeAt      *string   `json:"last_probe_at,omitempty"`
 	ManifestVersion  *int      `json:"manifest_version,omitempty"`
+	Official         *bool     `json:"official,omitempty"`
 	OverlapHint      *string   `json:"overlap_hint,omitempty"`
 	PackageName      string    `json:"package_name"`
 	Platforms        *[]string `json:"platforms,omitempty"`
@@ -25913,7 +25914,10 @@ type LocalDshExtensionEntry struct {
 	// ProbeStatus Self-check status: unknown | passed | failed.
 	ProbeStatus        *string `json:"probe_status,omitempty"`
 	RollbackDiagnostic *string `json:"rollback_diagnostic,omitempty"`
+	RollbackReasonCode *string `json:"rollback_reason_code,omitempty"`
 	SourceCommit       *string `json:"source_commit,omitempty"`
+	SourceGitPath      *string `json:"source_git_path,omitempty"`
+	SourceGitUrl       *string `json:"source_git_url,omitempty"`
 	SourceRegistry     *string `json:"source_registry,omitempty"`
 	SourceType         *string `json:"source_type,omitempty"`
 
@@ -25925,12 +25929,14 @@ type LocalDshExtensionEntry struct {
 
 // LocalDshExtensionInstallRequest Install an official connector, catalog extension, or custom extension into the isolated DeepSeek Harness environment.
 type LocalDshExtensionInstallRequest struct {
-	ApproveBuildScripts *bool   `json:"approve_build_scripts,omitempty"`
-	ConfirmRisks        *bool   `json:"confirm_risks,omitempty"`
-	PackageName         *string `json:"package_name,omitempty"`
-	Registry            *string `json:"registry,omitempty"`
+	ConfirmRisks *bool   `json:"confirm_risks,omitempty"`
+	GitCommit    *string `json:"git_commit,omitempty"`
+	GitPath      *string `json:"git_path,omitempty"`
+	GitUrl       *string `json:"git_url,omitempty"`
+	PackageName  *string `json:"package_name,omitempty"`
+	Registry     *string `json:"registry,omitempty"`
 
-	// SourceType Install source: official | npm | git.
+	// SourceType Install source: official | npm | git | market.
 	SourceType *string `json:"source_type,omitempty"`
 	Spec       *string `json:"spec,omitempty"`
 	Version    *string `json:"version,omitempty"`
@@ -25946,8 +25952,9 @@ type LocalDshExtensionInstallResponse struct {
 	PackageName string  `json:"package_name"`
 
 	// ProbeStatus Self-check outcome: passed | failed | skipped.
-	ProbeStatus string `json:"probe_status"`
-	RolledBack  bool   `json:"rolled_back"`
+	ProbeStatus        string  `json:"probe_status"`
+	RollbackReasonCode *string `json:"rollback_reason_code,omitempty"`
+	RolledBack         bool    `json:"rolled_back"`
 
 	// Snapshot Managed DeepSeek Harness extensions view for an owned Local Computer.
 	Snapshot *LocalDshExtensionsView `json:"snapshot,omitempty"`
@@ -25971,13 +25978,18 @@ type LocalDshExtensionProbeRequest struct {
 
 // LocalDshExtensionProbeResponse Result of an isolated DeepSeek Harness extension self-check.
 type LocalDshExtensionProbeResponse struct {
-	CheckedAt string `json:"checked_at"`
+	BridgeFailureReason *string `json:"bridge_failure_reason,omitempty"`
+	BridgeVerified      *bool   `json:"bridge_verified,omitempty"`
+	BridgeVersion       *string `json:"bridge_version,omitempty"`
+	CheckedAt           string  `json:"checked_at"`
 
 	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	ComputerId Id      `json:"computer_id"`
-	Diagnostic *string `json:"diagnostic,omitempty"`
-	DurationMs int     `json:"duration_ms"`
-	Passed     bool    `json:"passed"`
+	ComputerId             Id      `json:"computer_id"`
+	Diagnostic             *string `json:"diagnostic,omitempty"`
+	DurationMs             int     `json:"duration_ms"`
+	Passed                 bool    `json:"passed"`
+	ReadOnlyBridgeVerified *bool   `json:"read_only_bridge_verified,omitempty"`
+	ReasonCode             *string `json:"reason_code,omitempty"`
 
 	// Snapshot Managed DeepSeek Harness extensions view for an owned Local Computer.
 	Snapshot *LocalDshExtensionsView `json:"snapshot,omitempty"`
@@ -26007,8 +26019,9 @@ type LocalDshExtensionToggleResponse struct {
 	PackageName string  `json:"package_name"`
 
 	// ProbeStatus Self-check outcome: passed | failed | skipped.
-	ProbeStatus string `json:"probe_status"`
-	RolledBack  bool   `json:"rolled_back"`
+	ProbeStatus        string  `json:"probe_status"`
+	RollbackReasonCode *string `json:"rollback_reason_code,omitempty"`
+	RolledBack         bool    `json:"rolled_back"`
 
 	// Snapshot Managed DeepSeek Harness extensions view for an owned Local Computer.
 	Snapshot *LocalDshExtensionsView `json:"snapshot,omitempty"`

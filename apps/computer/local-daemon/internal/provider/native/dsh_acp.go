@@ -435,9 +435,23 @@ func PrepareDSHProbePatch(tempBase string, env map[string]string) (patchPath str
 		)
 	}
 
+	bridgeModuleRef := ""
+	bridgeNonce := ""
+	if localworkspace.DSHBridgeAvailable() {
+		if _, brErr := localworkspace.WriteDSHBridgeModule(tmpDir); brErr == nil {
+			bridgeModuleRef = "./" + localworkspace.DSHBridgeFileName
+			if nonce, nonceErr := localworkspace.NewDSHBridgeNonce(); nonceErr == nil {
+				bridgeNonce = nonce
+			}
+		}
+	}
+
 	patchBytes, err := localworkspace.BuildDSHOverlayPatch(localworkspace.DSHOverlayPatchOptions{
 		OuterOSSandboxActive: false,
 		ProbeSessionsRoot:    probeSessions,
+		BridgeModuleRef:      bridgeModuleRef,
+		BridgeNonce:          bridgeNonce,
+		ReadOnlySweep:        true,
 	})
 	if err != nil {
 		cleanup()
@@ -456,6 +470,9 @@ func PrepareDSHProbePatch(tempBase string, env map[string]string) (patchPath str
 		}
 	}
 	probeEnv["DSH_HOME"] = probeHome
+	if bridgeNonce != "" {
+		probeEnv[localworkspace.DSHBridgeNonceEnvKey] = bridgeNonce
+	}
 	return patchPath, probeEnv, cleanup, nil
 }
 
@@ -633,21 +650,74 @@ func dshHostPluginStdoutDiagnostic(err error, stdoutSample string) string {
 	)
 }
 
-// reconcileDSHCommittedChunk enforces Daemon-side idempotent deduplication
-// between token deltas emitted by @lingerx/dsh-bridge (`_meta.lingerxStream`)
-// and committed `assistant/message` chunks emitted by `dsh-acp`.
-func reconcileDSHCommittedChunk(streamed, committed string) (emitText, nextStreamed string, skip bool) {
-	if streamed == "" {
-		return committed, "", false
+type dshBridgeReadyParams struct {
+	Package              string `json:"package"`
+	BridgeVersion        string `json:"bridgeVersion"`
+	ProtocolVersion      int    `json:"protocolVersion"`
+	ReadOnlySweep        bool   `json:"readOnlySweep"`
+	PreExecuteRegistered bool   `json:"preExecuteRegistered"`
+	ToolsGuardRegistered bool   `json:"toolsGuardRegistered"`
+	BlockPluginManager   bool   `json:"blockPluginManager"`
+	StreamDeltas         bool   `json:"streamDeltas"`
+	Nonce                string `json:"nonce"`
+	Error                string `json:"error,omitempty"`
+}
+
+func parseDSHBridgeReadyParams(raw json.RawMessage) (dshBridgeReadyParams, bool) {
+	var parsed dshBridgeReadyParams
+	if len(raw) == 0 || json.Unmarshal(raw, &parsed) != nil {
+		return dshBridgeReadyParams{}, false
 	}
-	if committed == streamed {
-		return "", "", true
+	if strings.TrimSpace(parsed.Package) != localworkspace.DSHBridgePackageName {
+		return dshBridgeReadyParams{}, false
 	}
-	if strings.HasPrefix(streamed, committed) {
-		return "", streamed[len(committed):], true
+	return parsed, true
+}
+
+func evaluateDSHBridgeReadyParams(expectedNonce string, requireReadOnly bool, observed *dshBridgeReadyParams) (bool, string) {
+	if observed == nil {
+		return false, "DeepSeek Harness did not complete the @lingerx/dsh-bridge live handshake before session/prompt"
 	}
-	if strings.HasPrefix(committed, streamed) {
-		return committed[len(streamed):], "", false
+	if strings.TrimSpace(observed.Package) != localworkspace.DSHBridgePackageName {
+		return false, fmt.Sprintf("unexpected DeepSeek Harness bridge package %q", observed.Package)
 	}
-	return committed, "", false
+	if observed.ProtocolVersion != localworkspace.DSHBridgeProtocolVersion {
+		return false, fmt.Sprintf("incompatible @lingerx/dsh-bridge protocol version %d (want %d)", observed.ProtocolVersion, localworkspace.DSHBridgeProtocolVersion)
+	}
+	if strings.TrimSpace(observed.BridgeVersion) == "" {
+		return false, "@lingerx/dsh-bridge reported an empty bridge version"
+	}
+	if strings.TrimSpace(expectedNonce) == "" || observed.Nonce != expectedNonce {
+		return false, "@lingerx/dsh-bridge handshake nonce did not match this subprocess overlay"
+	}
+	if !observed.PreExecuteRegistered {
+		detail := strings.TrimSpace(observed.Error)
+		if detail == "" {
+			detail = "tools/pre-execute hook registration failed"
+		}
+		return false, fmt.Sprintf("@lingerx/dsh-bridge failed to register tools/pre-execute (%s)", detail)
+	}
+	if requireReadOnly && !observed.ReadOnlySweep {
+		return false, "@lingerx/dsh-bridge did not activate readOnlySweep hard enforcement"
+	}
+	return true, ""
+}
+
+func recordDSHBridgeLiveVerification(binaryPath, dshVersion, expectedNonce string, requireReadOnly bool, observed *dshBridgeReadyParams) (bool, string) {
+	ok, reason := evaluateDSHBridgeReadyParams(expectedNonce, requireReadOnly, observed)
+	record := localworkspace.DSHBridgeVerification{
+		BinaryPath:    binaryPath,
+		DSHVersion:    dshVersion,
+		Verified:      ok,
+		FailureReason: reason,
+	}
+	if observed != nil {
+		record.BridgeVersion = strings.TrimSpace(observed.BridgeVersion)
+		record.ProtocolVersion = observed.ProtocolVersion
+		record.ReadOnlySweep = observed.ReadOnlySweep
+		record.PreExecuteRegistered = observed.PreExecuteRegistered
+		record.ToolsGuardRegistered = observed.ToolsGuardRegistered
+	}
+	localworkspace.RecordDSHBridgeVerification(record)
+	return ok, reason
 }

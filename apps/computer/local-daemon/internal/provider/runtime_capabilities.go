@@ -89,17 +89,34 @@ var runtimeSecurityCapabilities = []RuntimeSecurityCapabilities{
 		RuntimeType:               "dsh",
 		IsolatedHome:              true,
 		ForcedApprovalFlags:       true,
-		ReadOnlySweepHardEnforced: localworkspace.DSHBridgeAvailable(),
-		UnverifiedIsolation:       !localworkspace.DSHBridgeAvailable(),
-		Reason:                    "",
+		ReadOnlySweepHardEnforced: false,
+		UnverifiedIsolation:       true,
+		Reason:                    "DeepSeek Harness read-only bridge handshake has not been verified for this runtime",
 	},
+}
+
+func resolveRuntimeSecurityCapabilities(entry RuntimeSecurityCapabilities) RuntimeSecurityCapabilities {
+	if entry.RuntimeType != "dsh" {
+		return entry
+	}
+	verified, reason := localworkspace.DSHBridgeReadOnlyVerified("")
+	entry.ReadOnlySweepHardEnforced = verified
+	entry.UnverifiedIsolation = !verified
+	if verified {
+		entry.Reason = ""
+	} else {
+		entry.Reason = reason
+	}
+	return entry
 }
 
 // AllRuntimeSecurityCapabilities returns a copy of the declared security
 // capabilities for all 9 supported Local Computer Runtimes in canonical order.
 func AllRuntimeSecurityCapabilities() []RuntimeSecurityCapabilities {
 	out := make([]RuntimeSecurityCapabilities, len(runtimeSecurityCapabilities))
-	copy(out, runtimeSecurityCapabilities)
+	for i, entry := range runtimeSecurityCapabilities {
+		out[i] = resolveRuntimeSecurityCapabilities(entry)
+	}
 	return out
 }
 
@@ -109,7 +126,7 @@ func LookupRuntimeSecurityCapabilities(runtimeType string) (RuntimeSecurityCapab
 	normalized := strings.ToLower(strings.TrimSpace(runtimeType))
 	for _, entry := range runtimeSecurityCapabilities {
 		if entry.RuntimeType == normalized {
-			return entry, true
+			return resolveRuntimeSecurityCapabilities(entry), true
 		}
 	}
 	return RuntimeSecurityCapabilities{}, false

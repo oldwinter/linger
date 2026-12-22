@@ -33,7 +33,6 @@ import {
   FIRST_DOWNLOAD_SOURCE_COMPUTER_VERSION,
   FIRST_EXTENDED_LOCAL_SKILLS_SCAN_COMPUTER_VERSION,
   FIRST_LOCAL_SKILL_IMPORT_COMPUTER_VERSION,
-  FIRST_DSH_EXTENSIONS_COMPUTER_VERSION,
   FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION,
   FIRST_LOCAL_HEALTH_TUNING_COMPUTER_VERSION,
   isDshExtensionsControlAction,
@@ -683,10 +682,7 @@ export class RunnerLocalCapabilities {
     }
     if (
       isDshExtensionsControlAction(command.action) &&
-      !isComputerVersionAtLeast(
-        connection.hello.daemon_version,
-        FIRST_DSH_EXTENSIONS_COMPUTER_VERSION,
-      )
+      !connection.dshExtensionsSupported
     ) {
       throw new LocalComputerCapabilityError(
         "Local Computer must be upgraded to support DeepSeek Harness extension management",

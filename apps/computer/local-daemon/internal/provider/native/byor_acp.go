@@ -319,12 +319,18 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 	}
 
 	var (
-		probeMu       sync.Mutex
-		probeSizeByID = map[string]int{}
-		probeAnySize  int
-		probeDone     bool
-		probeNotify   = make(chan struct{}, 1)
+		probeMu        sync.Mutex
+		probeSizeByID  = map[string]int{}
+		probeAnySize   int
+		probeDone      bool
+		probeNotify    = make(chan struct{}, 1)
+		bridgeObserved *dshBridgeReadyParams
 	)
+	expectedBridgeNonce := strings.TrimSpace(envMap[localworkspace.DSHBridgeNonceEnvKey])
+	if kind == "dsh" {
+		delete(envMap, localworkspace.DSHBridgeNonceEnvKey)
+		inv = inv.WithEnvironment(envMap)
+	}
 	signalProbe := func() {
 		select {
 		case probeNotify <- struct{}{}:
@@ -332,6 +338,15 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 		}
 	}
 	proc, err := startBYORACPProcess(inv, byor, dir, func(_ *acpConn, frame acpFrame) {
+		if kind == "dsh" && frame.Method == localworkspace.DSHBridgeReadyMethod {
+			if parsed, ok := parseDSHBridgeReadyParams(frame.Params); ok {
+				probeMu.Lock()
+				bridgeObserved = &parsed
+				probeMu.Unlock()
+				signalProbe()
+			}
+			return
+		}
 		if frame.Method != "session/update" {
 			return
 		}
@@ -359,6 +374,12 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 
 	if _, err := acpInitialize(ctx, proc.conn); err != nil {
 		return BYORProbeResult{}, err
+	}
+	if kind == "dsh" && expectedBridgeNonce != "" {
+		probeMu.Lock()
+		obs := bridgeObserved
+		probeMu.Unlock()
+		recordDSHBridgeLiveVerification(inv.Program, "", expectedBridgeNonce, true, obs)
 	}
 	raw, err := byorOpenSession(ctx, proc.conn, byor, envMap, func() (json.RawMessage, error) {
 		return proc.conn.call(ctx, "session/new", map[string]any{
@@ -810,6 +831,7 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 		}
 		if strings.TrimSpace(localworkspace.EnvLookup(r.profile.Env, localworkspace.DSHOverlayPatchEnvKey)) == "" ||
 			strings.TrimSpace(localworkspace.EnvLookup(r.profile.Env, localworkspace.DSHBridgeModuleEnvKey)) == "" ||
+			strings.TrimSpace(localworkspace.EnvLookup(r.profile.Env, localworkspace.DSHBridgeNonceEnvKey)) == "" ||
 			strings.TrimSpace(localworkspace.EnvLookup(r.profile.Env, localworkspace.DSHBridgeReadOnlyEnvKey)) != "1" {
 			return nil, fmt.Errorf("LOOK_AROUND_RUNTIME_UNSUPPORTED: DeepSeek Harness read_only_sweep requires @lingerx/dsh-bridge hard enforcement overlay")
 		}
@@ -831,6 +853,7 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 	dshHostPlugins := false
 	dshEffectiveHome := ""
 	dshOverlayPatchPath := ""
+	dshBridgeExpectedNonce := ""
 	if r.spec.Kind == "dsh" {
 		if !readOnlySweep && strings.TrimSpace(localworkspace.EnvLookup(childEnv, localworkspace.DSHProfileNameEnvKey)) == "linger-acp" {
 			for i := 0; i+1 < len(launchArgs); i++ {
@@ -844,6 +867,7 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 			launchArgs = append(launchArgs, "--patch", patchPath)
 			dshOverlayPatchPath = patchPath
 		}
+		dshBridgeExpectedNonce = strings.TrimSpace(localworkspace.EnvLookup(childEnv, localworkspace.DSHBridgeNonceEnvKey))
 		hostHome := localworkspace.EnvLookup(childEnv, "HOME")
 		if hostHome == "" {
 			hostHome = localworkspace.EnvLookup(childEnv, "USERPROFILE")
@@ -856,6 +880,7 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 				strings.EqualFold(k, localworkspace.DSHHostPluginsEnvKey) ||
 				strings.EqualFold(k, localworkspace.DSHBridgeModuleEnvKey) ||
 				strings.EqualFold(k, localworkspace.DSHBridgeReadOnlyEnvKey) ||
+				strings.EqualFold(k, localworkspace.DSHBridgeNonceEnvKey) ||
 				strings.EqualFold(k, localworkspace.DSHProfileNameEnvKey) {
 				delete(sanitized, k)
 			}
@@ -884,18 +909,21 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 	}
 
 	turn := &byorACPTurn{
-		spec:                r.spec,
-		profile:             r.profile,
-		runSpec:             spec,
-		events:              make(chan Event, antigravityEventBuffer),
-		outcome:             make(chan Outcome, 1),
-		tools:               map[byorToolCallKey]BackgroundTool{},
-		toolCalls:           map[byorToolCallKey]acpUpdate{},
-		requests:            newModelRequestClock(GranularityDelta),
-		releaseTemp:         releaseTemp,
-		dshHostPlugins:      dshHostPlugins,
-		dshEffectiveHome:    dshEffectiveHome,
-		dshOverlayPatchPath: dshOverlayPatchPath,
+		spec:                   r.spec,
+		profile:                r.profile,
+		runSpec:                spec,
+		events:                 make(chan Event, antigravityEventBuffer),
+		outcome:                make(chan Outcome, 1),
+		tools:                  map[byorToolCallKey]BackgroundTool{},
+		toolCalls:              map[byorToolCallKey]acpUpdate{},
+		requests:               newModelRequestClock(GranularityDelta),
+		releaseTemp:            releaseTemp,
+		dshProgram:             program,
+		dshHostPlugins:         dshHostPlugins,
+		dshEffectiveHome:       dshEffectiveHome,
+		dshOverlayPatchPath:    dshOverlayPatchPath,
+		dshReadOnlySweep:       readOnlySweep,
+		dshBridgeExpectedNonce: dshBridgeExpectedNonce,
 	}
 	runCtx, cancel := budgetContext(ctx, spec.Budget)
 	turn.runCtx = runCtx
@@ -951,18 +979,21 @@ func isNonNullJSON(raw json.RawMessage) bool {
 }
 
 type byorACPTurn struct {
-	spec                BYORSpec
-	profile             Profile
-	runSpec             RunSpec
-	runCtx              context.Context
-	cancel              context.CancelFunc
-	proc                *byorACPProcess
-	events              chan Event
-	outcome             chan Outcome
-	releaseTemp         func() error
-	dshHostPlugins      bool
-	dshEffectiveHome    string
-	dshOverlayPatchPath string
+	spec                   BYORSpec
+	profile                Profile
+	runSpec                RunSpec
+	runCtx                 context.Context
+	cancel                 context.CancelFunc
+	proc                   *byorACPProcess
+	events                 chan Event
+	outcome                chan Outcome
+	releaseTemp            func() error
+	dshProgram             string
+	dshHostPlugins         bool
+	dshEffectiveHome       string
+	dshOverlayPatchPath    string
+	dshReadOnlySweep       bool
+	dshBridgeExpectedNonce string
 
 	emitMu       sync.RWMutex
 	eventsClosed bool
@@ -984,9 +1015,7 @@ type byorACPTurn struct {
 	pendingContextWindowAnon  int
 	latestUsedTokens          *int64
 	toolCallCount             int
-	dshStreamAttemptID        string
-	dshStreamedText           string
-	dshStreamedReasoning      string
+	dshBridgeReady            *dshBridgeReadyParams
 }
 
 func (t *byorACPTurn) emit(event Event) {
@@ -1012,6 +1041,14 @@ func (t *byorACPTurn) closeEvents() {
 
 func (t *byorACPTurn) handleFrame(conn *acpConn, frame acpFrame) {
 	switch frame.Method {
+	case localworkspace.DSHBridgeReadyMethod:
+		if t.spec.Kind == "dsh" {
+			if parsed, ok := parseDSHBridgeReadyParams(frame.Params); ok {
+				t.mu.Lock()
+				t.dshBridgeReady = &parsed
+				t.mu.Unlock()
+			}
+		}
 	case "session/update":
 		t.handleSessionUpdate(frame.Params)
 	case "session/request_permission":
@@ -1222,23 +1259,6 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 			return
 		}
 		t.mu.Lock()
-		if t.spec.Kind == "dsh" {
-			if update.Meta != nil && update.Meta.LingerxStream {
-				if update.Meta.AttemptID != "" && update.Meta.AttemptID != t.dshStreamAttemptID {
-					t.dshStreamAttemptID = update.Meta.AttemptID
-					t.dshStreamedText = ""
-					t.dshStreamedReasoning = ""
-				}
-				t.dshStreamedText += text
-			} else if t.dshStreamedText != "" {
-				var skip bool
-				text, t.dshStreamedText, skip = reconcileDSHCommittedChunk(t.dshStreamedText, text)
-				if skip {
-					t.mu.Unlock()
-					return
-				}
-			}
-		}
 		if t.textID == "" {
 			t.textID = t.spec.Kind + "-text-" + piRandomHex(12)
 			t.output.Reset()
@@ -1255,23 +1275,6 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 	case "agent_thought_chunk":
 		if text := acpContentText(update.Content, ""); text != "" {
 			t.mu.Lock()
-			if t.spec.Kind == "dsh" {
-				if update.Meta != nil && update.Meta.LingerxStream {
-					if update.Meta.AttemptID != "" && update.Meta.AttemptID != t.dshStreamAttemptID {
-						t.dshStreamAttemptID = update.Meta.AttemptID
-						t.dshStreamedText = ""
-						t.dshStreamedReasoning = ""
-					}
-					t.dshStreamedReasoning += text
-				} else if t.dshStreamedReasoning != "" {
-					var skip bool
-					text, t.dshStreamedReasoning, skip = reconcileDSHCommittedChunk(t.dshStreamedReasoning, text)
-					if skip {
-						t.mu.Unlock()
-						return
-					}
-				}
-			}
 			t.sawActivity = true
 			t.mu.Unlock()
 			if t.requests != nil {
@@ -1291,9 +1294,6 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 		t.sawActivity = true
 		t.toolCallCount++
 		t.textID = ""
-		t.dshStreamAttemptID = ""
-		t.dshStreamedText = ""
-		t.dshStreamedReasoning = ""
 		if t.tools == nil {
 			t.tools = map[byorToolCallKey]BackgroundTool{}
 		}
@@ -1886,6 +1886,28 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 		t.activeModel = ""
 	}
 	t.mu.Unlock()
+
+	// Fail-closed live bridge handshake verification BEFORE session/prompt
+	// whenever DeepSeek Harness runs in PolicyModeReadOnlySweep: require the
+	// active child subprocess to have proven bridge version, active read-only
+	// policy, matching cryptographic nonce, and real tools/pre-execute hook
+	// registration. Never trust static embedded source availability alone.
+	if t.spec.Kind == "dsh" && t.dshReadOnlySweep {
+		t.mu.Lock()
+		observed := t.dshBridgeReady
+		t.mu.Unlock()
+		if ok, reason := recordDSHBridgeLiveVerification(t.dshProgram, "", t.dshBridgeExpectedNonce, true, observed); !ok {
+			msg := fmt.Sprintf("LOOK_AROUND_RUNTIME_UNSUPPORTED: %s; refusing to send session/prompt", reason)
+			return Outcome{
+				Status:       statusFailed,
+				SessionID:    session.SessionID,
+				FailureCode:  "LOOK_AROUND_RUNTIME_UNSUPPORTED",
+				Warnings:     warnings,
+				Error:        msg,
+				PublicDetail: "DeepSeek Harness read-only protection could not be verified in this runtime.",
+			}
+		}
+	}
 
 	turnID := t.spec.Kind + "-turn-" + piRandomHex(8)
 	t.emit(Event{Kind: EventStatus, SentAt: time.Now(), SessionID: session.SessionID, TurnID: turnID})

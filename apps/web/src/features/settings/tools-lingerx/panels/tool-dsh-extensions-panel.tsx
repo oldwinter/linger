@@ -42,6 +42,7 @@ import {
   allocateDshExtensionsGeneration,
   extractDshErrorCode,
   installLocalComputerDshExtension,
+  isValidOnlineDshExtensionsView,
   localDshExtensionsQueryKey,
   localDshExtensionsQueryOptions,
   pickLocalizedExtensionText,
@@ -57,6 +58,21 @@ import { ToolPanelShell } from "./tool-panel-shell";
 type IMChannelBinding = components["schemas"]["IMChannelBinding"];
 
 type ExtensionPillTone = "success" | "warning" | "danger" | "neutral" | "info";
+
+interface ScopedInstallModalState {
+  readonly computerId: string;
+  readonly connectionGen: number;
+  readonly marketEntry?: LocalDshExtensionEntry;
+  readonly mode: "custom" | "market";
+  readonly tenantId: string;
+}
+
+interface ScopedUninstallState {
+  readonly computerId: string;
+  readonly connectionGen: number;
+  readonly entry: LocalDshExtensionEntry;
+  readonly tenantId: string;
+}
 
 function ExtensionPill({
   children,
@@ -107,10 +123,50 @@ function formatDshError(error: unknown, t: Translate): string {
       return t(dm.errorInvalidMarketIndex);
     case "EXTENSION_NOT_INSTALLED":
       return t(dm.errorNotInstalled);
+    case "EXTENSION_COMMIT_FAILED":
+      return t(dm.errorCommitFailed);
+    case "EXTENSION_UNINSTALL_FAILED":
+      return t(dm.errorUninstallFailed);
+    case "LOCAL_AI_CONTROL_EXPIRED":
+    case "LOCAL_AI_CONTROL_TIMEOUT":
+    case "DAEMON_REQUEST_TIMEOUT":
+      return t(dm.errorExpired);
+    case "LOCAL_AI_CONTROL_UNSUPPORTED":
+    case "CAPABILITY_UNAVAILABLE":
+      return t(dm.errorUpgradeRequired);
     case "LOCAL_COMPUTER_OFFLINE":
+    case "COMPUTER_OFFLINE":
       return t(dm.errorOffline);
     default:
       return t(dm.errorGeneric);
+  }
+}
+
+/**
+ * Maps structured rollback reason codes to pure localized EN/zh-CN copy
+ * without ever concatenating raw English daemon diagnostics.
+ */
+function formatRollbackReason(
+  reasonCode: string | undefined,
+  t: Translate,
+): string {
+  switch (reasonCode) {
+    case "stdout_polluted":
+      return t(dm.rollbackReasonStdoutPolluted);
+    case "probe_timeout":
+      return t(dm.rollbackReasonProbeTimeout);
+    case "handshake_failed":
+      return t(dm.rollbackReasonHandshakeFailed);
+    case "session_failed":
+      return t(dm.rollbackReasonSessionFailed);
+    case "process_exit_failed":
+      return t(dm.rollbackReasonProcessExitFailed);
+    case "bridge_unverified":
+      return t(dm.rollbackReasonBridgeUnverified);
+    case "stage_failed":
+      return t(dm.rollbackReasonStageFailed);
+    default:
+      return t(dm.rollbackBannerFallback);
   }
 }
 
@@ -186,7 +242,7 @@ export function ToolDshExtensionsPanel() {
 
   // Globally unique cross-mount connection generation guard so switching
   // computers or disconnecting/reconnecting never allows a stale in-flight
-  // mutation callback to overwrite or roll back newer state.
+  // mutation callback or open dialog to leak across targets.
   const scopeKey = `${tenantId}\0${computerId}\0${isOnline ? "1" : "0"}`;
   const [scopeGen, setScopeGen] = useState(() => ({
     gen: allocateDshExtensionsGeneration(),
@@ -203,7 +259,7 @@ export function ToolDshExtensionsPanel() {
 
   const [actionError, setActionError] = useState<string | null>(null);
   const [rollbackNotice, setRollbackNotice] = useState<{
-    readonly diagnostic?: string;
+    readonly reasonCode?: string;
     readonly title: string;
   } | null>(null);
   const [probeBanner, setProbeBanner] = useState<{
@@ -211,13 +267,15 @@ export function ToolDshExtensionsPanel() {
     readonly passed: boolean;
   } | null>(null);
   const [pendingPackage, setPendingPackage] = useState<string | null>(null);
+  const [manualRefreshing, setManualRefreshing] = useState(false);
 
-  // Advanced install modal state
-  const [installModalOpen, setInstallModalOpen] = useState(false);
+  // Scoped install modal state (covers both custom install and non-official/git
+  // catalog confirmation). Bound strictly to (tenantId, computerId, connectionGen).
+  const [installModalScope, setInstallModalScope] =
+    useState<ScopedInstallModalState | null>(null);
   const [installSpec, setInstallSpec] = useState("");
   const [installSource, setInstallSource] = useState<"npm" | "git">("npm");
   const [confirmRisks, setConfirmRisks] = useState(false);
-  const [approveBuildScripts, setApproveBuildScripts] = useState(false);
   const [installModalError, setInstallModalError] = useState<string | null>(
     null,
   );
@@ -226,9 +284,9 @@ export function ToolDshExtensionsPanel() {
   const [catalogUrl, setCatalogUrl] = useState("");
   const [catalogNotice, setCatalogNotice] = useState<string | null>(null);
 
-  // Uninstall confirm dialog state
+  // Scoped uninstall confirm dialog state
   const [pendingUninstall, setPendingUninstall] =
-    useState<LocalDshExtensionEntry | null>(null);
+    useState<ScopedUninstallState | null>(null);
 
   const activeQueryKey = localDshExtensionsQueryKey(
     tenantId,
@@ -259,6 +317,14 @@ export function ToolDshExtensionsPanel() {
     staleTime: 30_000,
   });
 
+  const resetInstallModal = () => {
+    setInstallModalScope(null);
+    setInstallSpec("");
+    setInstallSource("npm");
+    setConfirmRisks(false);
+    setInstallModalError(null);
+  };
+
   useEffect(() => {
     activeGenRef.current = connectionGen;
     if (tenantId && computerId && !isOnline) {
@@ -269,7 +335,11 @@ export function ToolDshExtensionsPanel() {
     setRollbackNotice(null);
     setProbeBanner(null);
     setPendingPackage(null);
+    setManualRefreshing(false);
     setCatalogNotice(null);
+    setCatalogUrl("");
+    setPendingUninstall(null);
+    resetInstallModal();
     return () => {
       activeGenRef.current = null;
     };
@@ -307,32 +377,54 @@ export function ToolDshExtensionsPanel() {
 
   const applyUpdatedSnapshot = (
     gen: number,
-    key: readonly unknown[],
+    targetTenantId: string,
+    targetComputerId: string,
+    panelKey: readonly unknown[],
     snapshot?: LocalDshExtensionsView,
   ) => {
     if (activeGenRef.current !== gen) return;
-    if (snapshot) {
-      queryClient.setQueryData<LocalDshExtensionsView>(key, snapshot);
+    const sharedKey = localDshExtensionsQueryKey(
+      targetTenantId,
+      targetComputerId,
+    );
+    if (snapshot && isValidOnlineDshExtensionsView(snapshot)) {
+      queryClient.setQueryData<LocalDshExtensionsView>(panelKey, snapshot);
+      queryClient.setQueryData<LocalDshExtensionsView>(sharedKey, snapshot);
     }
     void queryClient.invalidateQueries({
-      queryKey: localDshExtensionsQueryKey(tenantId, computerId),
       exact: true,
+      queryKey: panelKey,
+    });
+    void queryClient.invalidateQueries({
+      exact: true,
+      queryKey: sharedKey,
     });
   };
 
   const toggleMutation = useMutation({
     mutationFn: (vars: {
+      readonly computerId: string;
       readonly enabled: boolean;
       readonly gen: number;
       readonly key: readonly unknown[];
       readonly packageName: string;
+      readonly tenantId: string;
       readonly title: string;
     }) =>
-      toggleLocalComputerDshExtension(client.api, tenantId, computerId, {
-        enabled: vars.enabled,
-        package_name: vars.packageName,
-      }),
-    onMutate: (vars) => {
+      toggleLocalComputerDshExtension(
+        client.api,
+        vars.tenantId,
+        vars.computerId,
+        {
+          enabled: vars.enabled,
+          package_name: vars.packageName,
+        },
+      ),
+    onMutate: async (vars) => {
+      if (activeGenRef.current !== vars.gen) return;
+      await queryClient.cancelQueries({
+        queryKey: localDshExtensionsQueryKey(vars.tenantId, vars.computerId),
+      });
       if (activeGenRef.current !== vars.gen) return;
       setActionError(null);
       setRollbackNotice(null);
@@ -340,10 +432,16 @@ export function ToolDshExtensionsPanel() {
     },
     onSuccess: (res, vars) => {
       if (activeGenRef.current !== vars.gen) return;
-      applyUpdatedSnapshot(vars.gen, vars.key, res.snapshot);
+      applyUpdatedSnapshot(
+        vars.gen,
+        vars.tenantId,
+        vars.computerId,
+        vars.key,
+        res.snapshot,
+      );
       if (res.rolled_back) {
         setRollbackNotice({
-          diagnostic: res.diagnostic,
+          reasonCode: res.rollback_reason_code,
           title: vars.title,
         });
       }
@@ -360,24 +458,43 @@ export function ToolDshExtensionsPanel() {
 
   const installMutation = useMutation({
     mutationFn: (vars: {
-      readonly approveBuildScripts?: boolean;
+      readonly computerId: string;
       readonly confirmRisks?: boolean;
       readonly fromModal: boolean;
       readonly gen: number;
+      readonly gitCommit?: string;
+      readonly gitPath?: string;
+      readonly gitUrl?: string;
       readonly key: readonly unknown[];
       readonly packageName?: string;
-      readonly sourceType: "official" | "npm" | "git";
+      readonly registry?: string;
+      readonly sourceType: "official" | "npm" | "git" | "market";
       readonly spec?: string;
+      readonly tenantId: string;
       readonly title: string;
+      readonly version?: string;
     }) =>
-      installLocalComputerDshExtension(client.api, tenantId, computerId, {
-        ...(vars.packageName ? { package_name: vars.packageName } : {}),
-        ...(vars.spec ? { spec: vars.spec } : {}),
-        source_type: vars.sourceType,
-        ...(vars.confirmRisks ? { confirm_risks: true } : {}),
-        ...(vars.approveBuildScripts ? { approve_build_scripts: true } : {}),
-      }),
-    onMutate: (vars) => {
+      installLocalComputerDshExtension(
+        client.api,
+        vars.tenantId,
+        vars.computerId,
+        {
+          ...(vars.packageName ? { package_name: vars.packageName } : {}),
+          ...(vars.spec ? { spec: vars.spec } : {}),
+          ...(vars.version ? { version: vars.version } : {}),
+          ...(vars.registry ? { registry: vars.registry } : {}),
+          ...(vars.gitUrl ? { git_url: vars.gitUrl } : {}),
+          ...(vars.gitCommit ? { git_commit: vars.gitCommit } : {}),
+          ...(vars.gitPath ? { git_path: vars.gitPath } : {}),
+          source_type: vars.sourceType,
+          ...(vars.confirmRisks ? { confirm_risks: true } : {}),
+        },
+      ),
+    onMutate: async (vars) => {
+      if (activeGenRef.current !== vars.gen) return;
+      await queryClient.cancelQueries({
+        queryKey: localDshExtensionsQueryKey(vars.tenantId, vars.computerId),
+      });
       if (activeGenRef.current !== vars.gen) return;
       setActionError(null);
       setInstallModalError(null);
@@ -386,16 +503,19 @@ export function ToolDshExtensionsPanel() {
     },
     onSuccess: (res, vars) => {
       if (activeGenRef.current !== vars.gen) return;
-      applyUpdatedSnapshot(vars.gen, vars.key, res.snapshot);
+      applyUpdatedSnapshot(
+        vars.gen,
+        vars.tenantId,
+        vars.computerId,
+        vars.key,
+        res.snapshot,
+      );
       if (vars.fromModal) {
-        setInstallModalOpen(false);
-        setInstallSpec("");
-        setConfirmRisks(false);
-        setApproveBuildScripts(false);
+        resetInstallModal();
       }
       if (res.rolled_back) {
         setRollbackNotice({
-          diagnostic: res.diagnostic,
+          reasonCode: res.rollback_reason_code,
           title: vars.title,
         });
       }
@@ -418,21 +538,38 @@ export function ToolDshExtensionsPanel() {
 
   const uninstallMutation = useMutation({
     mutationFn: (vars: {
+      readonly computerId: string;
       readonly gen: number;
       readonly key: readonly unknown[];
       readonly packageName: string;
+      readonly tenantId: string;
     }) =>
-      uninstallLocalComputerDshExtension(client.api, tenantId, computerId, {
-        package_name: vars.packageName,
-      }),
-    onMutate: (vars) => {
+      uninstallLocalComputerDshExtension(
+        client.api,
+        vars.tenantId,
+        vars.computerId,
+        {
+          package_name: vars.packageName,
+        },
+      ),
+    onMutate: async (vars) => {
+      if (activeGenRef.current !== vars.gen) return;
+      await queryClient.cancelQueries({
+        queryKey: localDshExtensionsQueryKey(vars.tenantId, vars.computerId),
+      });
       if (activeGenRef.current !== vars.gen) return;
       setActionError(null);
       setPendingPackage(vars.packageName);
     },
     onSuccess: (res, vars) => {
       if (activeGenRef.current !== vars.gen) return;
-      applyUpdatedSnapshot(vars.gen, vars.key, res.snapshot);
+      applyUpdatedSnapshot(
+        vars.gen,
+        vars.tenantId,
+        vars.computerId,
+        vars.key,
+        res.snapshot,
+      );
       setPendingUninstall(null);
     },
     onError: (err, vars) => {
@@ -446,18 +583,36 @@ export function ToolDshExtensionsPanel() {
   });
 
   const probeMutation = useMutation({
-    mutationFn: (_vars: {
+    mutationFn: (vars: {
+      readonly computerId: string;
       readonly gen: number;
       readonly key: readonly unknown[];
-    }) => probeLocalComputerDshExtensions(client.api, tenantId, computerId, {}),
-    onMutate: (vars) => {
+      readonly tenantId: string;
+    }) =>
+      probeLocalComputerDshExtensions(
+        client.api,
+        vars.tenantId,
+        vars.computerId,
+        {},
+      ),
+    onMutate: async (vars) => {
+      if (activeGenRef.current !== vars.gen) return;
+      await queryClient.cancelQueries({
+        queryKey: localDshExtensionsQueryKey(vars.tenantId, vars.computerId),
+      });
       if (activeGenRef.current !== vars.gen) return;
       setActionError(null);
       setProbeBanner(null);
     },
     onSuccess: (res, vars) => {
       if (activeGenRef.current !== vars.gen) return;
-      applyUpdatedSnapshot(vars.gen, vars.key, res.snapshot);
+      applyUpdatedSnapshot(
+        vars.gen,
+        vars.tenantId,
+        vars.computerId,
+        vars.key,
+        res.snapshot,
+      );
       setProbeBanner({
         durationMs: res.duration_ms,
         passed: res.passed,
@@ -471,21 +626,38 @@ export function ToolDshExtensionsPanel() {
 
   const marketRefreshMutation = useMutation({
     mutationFn: (vars: {
+      readonly computerId: string;
       readonly gen: number;
       readonly indexUrl: string;
       readonly key: readonly unknown[];
+      readonly tenantId: string;
     }) =>
-      refreshLocalComputerDshMarket(client.api, tenantId, computerId, {
-        index_url: vars.indexUrl,
-      }),
-    onMutate: (vars) => {
+      refreshLocalComputerDshMarket(
+        client.api,
+        vars.tenantId,
+        vars.computerId,
+        {
+          index_url: vars.indexUrl,
+        },
+      ),
+    onMutate: async (vars) => {
+      if (activeGenRef.current !== vars.gen) return;
+      await queryClient.cancelQueries({
+        queryKey: localDshExtensionsQueryKey(vars.tenantId, vars.computerId),
+      });
       if (activeGenRef.current !== vars.gen) return;
       setActionError(null);
       setCatalogNotice(null);
     },
     onSuccess: (res, vars) => {
       if (activeGenRef.current !== vars.gen) return;
-      applyUpdatedSnapshot(vars.gen, vars.key, res.snapshot);
+      applyUpdatedSnapshot(
+        vars.gen,
+        vars.tenantId,
+        vars.computerId,
+        vars.key,
+        res.snapshot,
+      );
       const count = res.market_index?.plugin_count ?? 0;
       setCatalogNotice(t(dm.advancedCatalogUpdated, { count }));
     },
@@ -500,7 +672,7 @@ export function ToolDshExtensionsPanel() {
     isOnline &&
     !extensionsQuery.isError &&
     !extensionsQuery.isRefetchError &&
-    view?.online === true;
+    isValidOnlineDshExtensionsView(view);
 
   const isOfflineView =
     Boolean(computer) &&
@@ -554,9 +726,42 @@ export function ToolDshExtensionsPanel() {
   }, [builtins, connectors, customInstalled]);
 
   const anyMutationBusy =
+    manualRefreshing ||
     pendingPackage !== null ||
+    toggleMutation.isPending ||
+    installMutation.isPending ||
+    uninstallMutation.isPending ||
     probeMutation.isPending ||
     marketRefreshMutation.isPending;
+
+  const activeInstallModal =
+    installModalScope &&
+    installModalScope.tenantId === tenantId &&
+    installModalScope.computerId === computerId &&
+    installModalScope.connectionGen === connectionGen
+      ? installModalScope
+      : null;
+
+  const activePendingUninstall =
+    pendingUninstall &&
+    pendingUninstall.tenantId === tenantId &&
+    pendingUninstall.computerId === computerId &&
+    pendingUninstall.connectionGen === connectionGen
+      ? pendingUninstall
+      : null;
+
+  const handleManualRefresh = async () => {
+    if (anyMutationBusy || extensionsQuery.isFetching) return;
+    const gen = connectionGen;
+    setManualRefreshing(true);
+    try {
+      await extensionsQuery.refetch();
+    } finally {
+      if (activeGenRef.current === gen) {
+        setManualRefreshing(false);
+      }
+    }
+  };
 
   function resolveOverlapWarning(entry: LocalDshExtensionEntry): string | null {
     const hint = entry.overlap_hint?.trim().toLowerCase();
@@ -574,10 +779,37 @@ export function ToolDshExtensionsPanel() {
     return null;
   }
 
+  function openCustomInstallModal() {
+    setInstallSpec("");
+    setInstallSource("npm");
+    setConfirmRisks(false);
+    setInstallModalError(null);
+    setInstallModalScope({
+      computerId,
+      connectionGen,
+      mode: "custom",
+      tenantId,
+    });
+  }
+
+  function openMarketConfirmModal(entry: LocalDshExtensionEntry) {
+    setInstallSpec("");
+    setConfirmRisks(false);
+    setInstallModalError(null);
+    setInstallModalScope({
+      computerId,
+      connectionGen,
+      marketEntry: entry,
+      mode: "market",
+      tenantId,
+    });
+  }
+
   function renderExtensionRow(
     entry: LocalDshExtensionEntry,
     options?: {
       readonly allowInstall?: boolean;
+      readonly fromMarket?: boolean;
       readonly showOverlap?: boolean;
     },
   ) {
@@ -623,8 +855,7 @@ export function ToolDshExtensionsPanel() {
                       {t(dm.rollbackBannerTitle, { title })}
                     </p>
                     <p className="break-words text-app-warning/90">
-                      {entry.rollback_diagnostic ||
-                        t(dm.rollbackBannerFallback)}
+                      {formatRollbackReason(entry.rollback_reason_code, t)}
                     </p>
                   </div>
                 </div>
@@ -667,6 +898,10 @@ export function ToolDshExtensionsPanel() {
               <span className="font-mono text-[11px] font-normal text-muted-foreground">
                 v{entry.installed_version}
               </span>
+            ) : entry.available_version ? (
+              <span className="font-mono text-[11px] font-normal text-muted-foreground">
+                v{entry.available_version}
+              </span>
             ) : null}
           </span>
         }
@@ -687,13 +922,37 @@ export function ToolDshExtensionsPanel() {
               }
               loading={isRowBusy}
               onClick={() => {
+                if (options.fromMarket) {
+                  const needsMarketRiskConfirm =
+                    entry.official !== true || entry.source_type === "git";
+                  if (needsMarketRiskConfirm) {
+                    openMarketConfirmModal(entry);
+                    return;
+                  }
+                  installMutation.mutate({
+                    computerId,
+                    fromModal: false,
+                    gen: connectionGen,
+                    key: activeQueryKey,
+                    packageName: entry.package_name,
+                    registry: entry.source_registry,
+                    sourceType: "market",
+                    tenantId,
+                    title,
+                    version: entry.available_version,
+                  });
+                  return;
+                }
                 installMutation.mutate({
+                  computerId,
                   fromModal: false,
                   gen: connectionGen,
                   key: activeQueryKey,
                   packageName: entry.package_name,
                   sourceType: "official",
+                  tenantId,
                   title,
+                  version: entry.available_version,
                 });
               }}
               size="compact"
@@ -716,10 +975,12 @@ export function ToolDshExtensionsPanel() {
                   disabled={anyMutationBusy || isIncompatible}
                   onChange={(event) => {
                     toggleMutation.mutate({
+                      computerId,
                       enabled: event.target.checked,
                       gen: connectionGen,
                       key: activeQueryKey,
                       packageName: entry.package_name,
+                      tenantId,
                       title,
                     });
                   }}
@@ -733,7 +994,14 @@ export function ToolDshExtensionsPanel() {
                   data-testid={`dsh-extension-uninstall-${entry.package_name}`}
                   data-voice-risk="never"
                   disabled={anyMutationBusy}
-                  onClick={() => setPendingUninstall(entry)}
+                  onClick={() =>
+                    setPendingUninstall({
+                      computerId,
+                      connectionGen,
+                      entry,
+                      tenantId,
+                    })
+                  }
                   size="compact"
                   tone="ghost"
                   type="button"
@@ -748,6 +1016,9 @@ export function ToolDshExtensionsPanel() {
       </SettingRow>
     );
   }
+
+  const readOnlyVerified =
+    view?.read_only_sweep_enforced === true && view?.bridge_ready === true;
 
   return (
     <ToolPanelShell
@@ -782,7 +1053,11 @@ export function ToolDshExtensionsPanel() {
         </SettingsCard>
       ) : isOfflineView ? (
         <SettingsCard divided={false}>
-          <div className="space-y-1.5 px-4 py-5" data-testid="dsh-ext-offline">
+          <div
+            className="flex flex-col items-start gap-2 px-4 py-5"
+            data-testid="dsh-ext-offline"
+            role="status"
+          >
             <p className="text-sm font-medium text-foreground">
               {t(dm.offlineTitle)}
             </p>
@@ -794,7 +1069,7 @@ export function ToolDshExtensionsPanel() {
       ) : isLoadingView ? (
         <SettingsCard divided={false}>
           <div
-            className="px-4 py-6 text-sm text-muted-foreground"
+            className="px-4 py-5 text-sm text-muted-foreground"
             data-testid="dsh-ext-loading"
             role="status"
           >
@@ -804,21 +1079,19 @@ export function ToolDshExtensionsPanel() {
       ) : isReadFailed ? (
         <SettingsCard divided={false}>
           <div
-            className="flex flex-wrap items-center justify-between gap-3 px-4 py-4"
+            className="flex flex-col items-start gap-3 px-4 py-5"
             data-testid="dsh-ext-error"
             role="alert"
           >
-            <div className="min-w-0 space-y-1">
-              <p className="text-sm font-medium text-app-danger">
-                {t(dm.loadFailedTitle)}
-              </p>
-              <p className="text-xs text-muted-foreground">
-                {t(dm.loadFailedDescription)}
-              </p>
-            </div>
+            <p className="text-sm font-medium text-app-danger">
+              {t(dm.loadFailedTitle)}
+            </p>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {t(dm.loadFailedDescription)}
+            </p>
             <Button
               data-testid="dsh-ext-retry"
-              onClick={() => void extensionsQuery.refetch()}
+              onClick={() => void handleManualRefresh()}
               size="compact"
               tone="secondary"
               type="button"
@@ -831,7 +1104,7 @@ export function ToolDshExtensionsPanel() {
       ) : view?.unsupported ? (
         <SettingsCard divided={false}>
           <div
-            className="space-y-2 px-4 py-5"
+            className="flex flex-col items-start gap-2 px-4 py-5"
             data-testid="dsh-ext-unsupported"
           >
             <p className="text-sm font-medium text-foreground">
@@ -877,12 +1150,17 @@ export function ToolDshExtensionsPanel() {
                   <ExtensionPill tone="success">
                     {t(dm.summaryEnvironmentLabel)}
                   </ExtensionPill>
-                  {view?.read_only_sweep_enforced ? (
+                  {readOnlyVerified ? (
                     <ExtensionPill tone="info">
                       <Icon icon={ShieldCheckIcon} size={11} />
                       {t(dm.summaryReadOnlyProtected)}
                     </ExtensionPill>
-                  ) : null}
+                  ) : (
+                    <SettingsStatusBadge tone="neutral">
+                      <Icon icon={ShieldAlertIcon} size={11} />
+                      {t(dm.summaryReadOnlyUnverified)}
+                    </SettingsStatusBadge>
+                  )}
                   {view?.dsh_version ? (
                     <SettingsStatusBadge tone="neutral">
                       {t(dm.summaryVersionLabel, {
@@ -903,8 +1181,10 @@ export function ToolDshExtensionsPanel() {
                   loading={probeMutation.isPending}
                   onClick={() =>
                     probeMutation.mutate({
+                      computerId,
                       gen: connectionGen,
                       key: activeQueryKey,
+                      tenantId,
                     })
                   }
                   size="compact"
@@ -917,8 +1197,8 @@ export function ToolDshExtensionsPanel() {
                     : t(dm.summaryRunSelfCheckAction)}
                 </Button>
                 <Button
-                  disabled={extensionsQuery.isFetching}
-                  onClick={() => void extensionsQuery.refetch()}
+                  disabled={anyMutationBusy || extensionsQuery.isFetching}
+                  onClick={() => void handleManualRefresh()}
                   size="compact"
                   tone="ghost"
                   type="button"
@@ -957,7 +1237,7 @@ export function ToolDshExtensionsPanel() {
                     {t(dm.rollbackBannerTitle, { title: rollbackNotice.title })}
                   </p>
                   <p className="break-words text-app-warning/90">
-                    {rollbackNotice.diagnostic || t(dm.rollbackBannerFallback)}
+                    {formatRollbackReason(rollbackNotice.reasonCode, t)}
                   </p>
                 </div>
               </div>
@@ -1030,10 +1310,7 @@ export function ToolDshExtensionsPanel() {
                 disabled={
                   anyMutationBusy || view?.package_manager_available === false
                 }
-                onClick={() => {
-                  setInstallModalError(null);
-                  setInstallModalOpen(true);
-                }}
+                onClick={openCustomInstallModal}
                 size="compact"
                 tone="secondary"
                 type="button"
@@ -1063,11 +1340,13 @@ export function ToolDshExtensionsPanel() {
                 onSubmit={(event) => {
                   event.preventDefault();
                   const trimmed = catalogUrl.trim();
-                  if (!trimmed || marketRefreshMutation.isPending) return;
+                  if (!trimmed || anyMutationBusy) return;
                   marketRefreshMutation.mutate({
+                    computerId,
                     gen: connectionGen,
                     indexUrl: trimmed,
                     key: activeQueryKey,
+                    tenantId,
                   });
                 }}
               >
@@ -1112,7 +1391,10 @@ export function ToolDshExtensionsPanel() {
             {marketPlugins.length > 0 ? (
               <SettingsCard>
                 {marketPlugins.map((entry) =>
-                  renderExtensionRow(entry, { allowInstall: true }),
+                  renderExtensionRow(entry, {
+                    allowInstall: true,
+                    fromMarket: true,
+                  }),
                 )}
               </SettingsCard>
             ) : null}
@@ -1120,16 +1402,20 @@ export function ToolDshExtensionsPanel() {
         </>
       )}
 
-      {/* Advanced Install Confirmation Dialog */}
-      {installModalOpen ? (
+      {/* Scoped Advanced / Catalog Install Confirmation Dialog */}
+      {activeInstallModal ? (
         <ModalDialog
           closeOnBackdrop={!installMutation.isPending}
-          description={t(dm.installDialogDescription)}
+          description={
+            activeInstallModal.mode === "market"
+              ? t(dm.installMarketDialogDescription)
+              : t(dm.installDialogDescription)
+          }
           footer={
             <>
               <Button
                 disabled={installMutation.isPending}
-                onClick={() => setInstallModalOpen(false)}
+                onClick={resetInstallModal}
                 size="compact"
                 tone="secondary"
                 type="button"
@@ -1139,20 +1425,58 @@ export function ToolDshExtensionsPanel() {
               <Button
                 data-testid="dsh-advanced-install-confirm"
                 disabled={
-                  !installSpec.trim() ||
                   !confirmRisks ||
-                  installMutation.isPending
+                  installMutation.isPending ||
+                  (activeInstallModal.mode === "custom" && !installSpec.trim())
                 }
                 loading={installMutation.isPending}
                 onClick={() => {
+                  if (
+                    activeInstallModal.tenantId !== tenantId ||
+                    activeInstallModal.computerId !== computerId ||
+                    activeInstallModal.connectionGen !== connectionGen ||
+                    activeGenRef.current !== connectionGen
+                  ) {
+                    resetInstallModal();
+                    return;
+                  }
+                  if (
+                    activeInstallModal.mode === "market" &&
+                    activeInstallModal.marketEntry
+                  ) {
+                    const entry = activeInstallModal.marketEntry;
+                    const entryTitle = pickLocalizedExtensionText(
+                      language,
+                      entry.title,
+                      entry.title_zh,
+                    );
+                    installMutation.mutate({
+                      computerId: activeInstallModal.computerId,
+                      confirmRisks: true,
+                      fromModal: true,
+                      gen: activeInstallModal.connectionGen,
+                      gitCommit: entry.source_commit,
+                      gitPath: entry.source_git_path,
+                      gitUrl: entry.source_git_url,
+                      key: activeQueryKey,
+                      packageName: entry.package_name,
+                      registry: entry.source_registry,
+                      sourceType: "market",
+                      tenantId: activeInstallModal.tenantId,
+                      title: entryTitle,
+                      version: entry.available_version,
+                    });
+                    return;
+                  }
                   installMutation.mutate({
-                    approveBuildScripts,
-                    confirmRisks,
+                    computerId: activeInstallModal.computerId,
+                    confirmRisks: true,
                     fromModal: true,
-                    gen: connectionGen,
+                    gen: activeInstallModal.connectionGen,
                     key: activeQueryKey,
                     sourceType: installSource,
                     spec: installSpec.trim(),
+                    tenantId: activeInstallModal.tenantId,
                     title: installSpec.trim(),
                   });
                 }}
@@ -1165,56 +1489,107 @@ export function ToolDshExtensionsPanel() {
             </>
           }
           onCancel={() => {
-            if (!installMutation.isPending) setInstallModalOpen(false);
+            if (!installMutation.isPending) resetInstallModal();
           }}
           onClose={() => {
-            if (!installMutation.isPending) setInstallModalOpen(false);
+            if (!installMutation.isPending) resetInstallModal();
           }}
           size="md"
-          title={t(dm.installDialogTitle)}
+          title={
+            activeInstallModal.mode === "market"
+              ? t(dm.installMarketDialogTitle)
+              : t(dm.installDialogTitle)
+          }
         >
           <div className="space-y-4 px-5 py-4">
-            <div className="space-y-1.5">
-              <label
-                className="block text-xs font-medium text-foreground"
-                htmlFor={`${dialogFormId}-spec`}
+            {activeInstallModal.mode === "market" &&
+            activeInstallModal.marketEntry ? (
+              <div
+                className="space-y-2 rounded-xl border border-border/70 bg-muted/30 p-3 text-xs"
+                data-testid="dsh-market-install-details"
               >
-                {t(dm.installSpecLabel)}
-              </label>
-              <input
-                className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus:border-ring focus:outline-none"
-                data-testid="dsh-advanced-install-spec"
-                id={`${dialogFormId}-spec`}
-                onChange={(event) => setInstallSpec(event.target.value)}
-                placeholder={t(dm.installSpecPlaceholder)}
-                type="text"
-                value={installSpec}
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <span className="block text-xs font-medium text-foreground">
-                {t(dm.installSourceLabel)}
-              </span>
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  onClick={() => setInstallSource("npm")}
-                  size="compact"
-                  tone={installSource === "npm" ? "primary" : "secondary"}
-                  type="button"
-                >
-                  {t(dm.installSourceRegistry)}
-                </Button>
-                <Button
-                  onClick={() => setInstallSource("git")}
-                  size="compact"
-                  tone={installSource === "git" ? "primary" : "secondary"}
-                  type="button"
-                >
-                  {t(dm.installSourceRepository)}
-                </Button>
+                <p className="font-medium text-foreground">
+                  {pickLocalizedExtensionText(
+                    language,
+                    activeInstallModal.marketEntry.title,
+                    activeInstallModal.marketEntry.title_zh,
+                  )}
+                </p>
+                <p className="font-mono text-[11px] text-muted-foreground">
+                  {activeInstallModal.marketEntry.package_name}
+                </p>
+                {activeInstallModal.marketEntry.available_version ? (
+                  <p className="text-muted-foreground">
+                    {t(dm.installMarketPinnedVersionLabel)}:{" "}
+                    <span className="font-mono text-foreground">
+                      v{activeInstallModal.marketEntry.available_version}
+                    </span>
+                  </p>
+                ) : null}
+                {activeInstallModal.marketEntry.source_git_url ||
+                activeInstallModal.marketEntry.source_registry ? (
+                  <p className="break-all text-muted-foreground">
+                    {t(dm.installMarketPinnedSourceLabel)}:{" "}
+                    <span className="font-mono text-foreground">
+                      {activeInstallModal.marketEntry.source_git_url ||
+                        activeInstallModal.marketEntry.source_registry}
+                    </span>
+                  </p>
+                ) : null}
+                {activeInstallModal.marketEntry.source_commit ? (
+                  <p className="break-all text-muted-foreground">
+                    {t(dm.installMarketPinnedRevisionLabel)}:{" "}
+                    <span className="font-mono text-foreground">
+                      {activeInstallModal.marketEntry.source_commit}
+                    </span>
+                  </p>
+                ) : null}
               </div>
-            </div>
+            ) : (
+              <>
+                <div className="space-y-1.5">
+                  <label
+                    className="block text-xs font-medium text-foreground"
+                    htmlFor={`${dialogFormId}-spec`}
+                  >
+                    {t(dm.installSpecLabel)}
+                  </label>
+                  <input
+                    className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus:border-ring focus:outline-none"
+                    data-testid="dsh-advanced-install-spec"
+                    id={`${dialogFormId}-spec`}
+                    onChange={(event) => setInstallSpec(event.target.value)}
+                    placeholder={t(dm.installSpecPlaceholder)}
+                    type="text"
+                    value={installSpec}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <span className="block text-xs font-medium text-foreground">
+                    {t(dm.installSourceLabel)}
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      onClick={() => setInstallSource("npm")}
+                      size="compact"
+                      tone={installSource === "npm" ? "primary" : "secondary"}
+                      type="button"
+                    >
+                      {t(dm.installSourceRegistry)}
+                    </Button>
+                    <Button
+                      onClick={() => setInstallSource("git")}
+                      size="compact"
+                      tone={installSource === "git" ? "primary" : "secondary"}
+                      type="button"
+                    >
+                      {t(dm.installSourceRepository)}
+                    </Button>
+                  </div>
+                </div>
+              </>
+            )}
 
             <div className="rounded-xl bg-(--app-status-warning-surface) p-3 text-xs text-app-warning">
               <p className="font-medium">{t(dm.installRiskHeading)}</p>
@@ -1234,18 +1609,6 @@ export function ToolDshExtensionsPanel() {
               <span>{t(dm.installConfirmCheckbox)}</span>
             </label>
 
-            <label className="flex items-start gap-2.5 text-xs leading-relaxed text-muted-foreground">
-              <input
-                checked={approveBuildScripts}
-                className="mt-0.5 shrink-0"
-                onChange={(event) =>
-                  setApproveBuildScripts(event.target.checked)
-                }
-                type="checkbox"
-              />
-              <span>{t(dm.installBuildScriptsCheckbox)}</span>
-            </label>
-
             {installModalError ? (
               <FormFeedback tone="danger">{installModalError}</FormFeedback>
             ) : null}
@@ -1253,8 +1616,8 @@ export function ToolDshExtensionsPanel() {
         </ModalDialog>
       ) : null}
 
-      {/* Uninstall Confirmation Dialog */}
-      {pendingUninstall ? (
+      {/* Scoped Uninstall Confirmation Dialog */}
+      {activePendingUninstall ? (
         <ConfirmDialog
           confirmLabel={t(dm.uninstallConfirmAction)}
           confirmTone="danger"
@@ -1264,18 +1627,29 @@ export function ToolDshExtensionsPanel() {
           }}
           onConfirm={() => {
             if (uninstallMutation.isPending) return;
+            if (
+              activePendingUninstall.tenantId !== tenantId ||
+              activePendingUninstall.computerId !== computerId ||
+              activePendingUninstall.connectionGen !== connectionGen ||
+              activeGenRef.current !== connectionGen
+            ) {
+              setPendingUninstall(null);
+              return;
+            }
             uninstallMutation.mutate({
-              gen: connectionGen,
+              computerId: activePendingUninstall.computerId,
+              gen: activePendingUninstall.connectionGen,
               key: activeQueryKey,
-              packageName: pendingUninstall.package_name,
+              packageName: activePendingUninstall.entry.package_name,
+              tenantId: activePendingUninstall.tenantId,
             });
           }}
           pending={uninstallMutation.isPending}
           title={t(dm.uninstallConfirmTitle, {
             title: pickLocalizedExtensionText(
               language,
-              pendingUninstall.title,
-              pendingUninstall.title_zh,
+              activePendingUninstall.entry.title,
+              activePendingUninstall.entry.title_zh,
             ),
           })}
         />

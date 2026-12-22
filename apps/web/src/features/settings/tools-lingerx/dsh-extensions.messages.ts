@@ -12,6 +12,7 @@ export const dshExtensionsMessages = defineMessages("deepseekExtensions", {
     "Manage official built-in extensions, connectors, and optional add-ons for DeepSeek Harness in an isolated environment with automatic safety self-checks.",
   summaryEnvironmentLabel: "Isolated environment",
   summaryReadOnlyProtected: "Read-only protection active",
+  summaryReadOnlyUnverified: "Read-only protection unverified",
   summaryVersionLabel: "DeepSeek Harness {version}",
   summaryEnabledCount: "{count} enabled",
   summaryRefreshAction: "Refresh",
@@ -100,23 +101,41 @@ export const dshExtensionsMessages = defineMessages("deepseekExtensions", {
     "{title} was automatically turned off after failing the startup safety check",
   rollbackBannerFallback:
     "This extension interfered with assistant startup, so LingerX turned it back off to keep your conversations working.",
+  rollbackReasonStdoutPolluted:
+    "This extension wrote unexpected output into the assistant communication channel during startup, so LingerX turned it back off.",
+  rollbackReasonProbeTimeout:
+    "This extension did not finish starting cleanly within the safety check time limit, so LingerX turned it back off.",
+  rollbackReasonHandshakeFailed:
+    "This extension prevented the assistant from completing its startup handshake, so LingerX turned it back off.",
+  rollbackReasonSessionFailed:
+    "This extension prevented a test conversation session from opening cleanly, so LingerX turned it back off.",
+  rollbackReasonProcessExitFailed:
+    "The assistant exited unexpectedly while verifying this extension, so LingerX turned it back off.",
+  rollbackReasonBridgeUnverified:
+    "Read-only safety protection could not be verified with this extension enabled, so LingerX turned it back off.",
+  rollbackReasonStageFailed:
+    "Could not prepare the isolated safety check for this extension, so no changes were applied.",
 
-  // Advanced Install Confirmation Modal
+  // Advanced & Catalog Install Confirmation Modal
   installDialogTitle: "Install an advanced DeepSeek extension",
   installDialogDescription:
-    "Only install extensions from sources you trust. LingerX checks startup health automatically after installation and rolls back if anything breaks.",
+    "Only install extensions from sources you trust. LingerX checks startup health automatically after installation and keeps your current setup untouched if anything breaks.",
+  installMarketDialogTitle: "Confirm catalog extension installation",
+  installMarketDialogDescription:
+    "Review the verified extension details below before installing it into LingerX\u2019s isolated DeepSeek environment.",
+  installMarketPinnedVersionLabel: "Pinned version",
+  installMarketPinnedSourceLabel: "Verified source",
+  installMarketPinnedRevisionLabel: "Pinned revision",
   installSpecLabel: "Extension identifier or repository link",
   installSpecPlaceholder: "e.g. @org/my-extension@1.2.0 or https://\u2026",
   installSourceLabel: "Source type",
   installSourceRegistry: "Extension registry",
-  installSourceRepository: "Git repository (pinned commit)",
+  installSourceRepository: "Git repository (pinned revision)",
   installRiskHeading: "Security notice",
   installRiskBody:
     "Extensions run in the same local environment as the assistant and are not isolated inside the workspace sandbox. They can read local environment settings and perform actions alongside the assistant.",
   installConfirmCheckbox:
     "I understand this extension runs directly alongside the assistant without workspace sandboxing and I trust its source.",
-  installBuildScriptsCheckbox:
-    "Allow this extension to run its own setup scripts during installation (only enable if required).",
   installDialogConfirmAction: "Install & verify",
   installDialogCancelAction: "Cancel",
   uninstallConfirmTitle: "Remove {title}?",
@@ -140,7 +159,15 @@ export const dshExtensionsMessages = defineMessages("deepseekExtensions", {
   errorManifestInvalid:
     "This extension\u2019s metadata format is not supported by this version of LingerX.",
   errorBuildScriptsBlocked:
-    "This extension includes custom setup scripts that were blocked for safety. Re-try with setup script approval only if you trust the source.",
+    "This extension requires running custom setup scripts during installation, which LingerX strictly blocks for your safety.",
+  errorCommitFailed:
+    "Could not safely switch to the updated extension environment. Your previous setup was kept unchanged.",
+  errorUninstallFailed:
+    "Could not finish removing this extension. Your previous setup was kept unchanged.",
+  errorExpired:
+    "This request expired before the computer could finish applying it. Refresh and try again.",
+  errorUpgradeRequired:
+    "Update the Local Computer app first to manage DeepSeek extensions on this computer.",
   errorProtectedBundle:
     "Core assistant components cannot be turned off or removed.",
   errorInvalidMarketIndex:

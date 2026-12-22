@@ -109,11 +109,11 @@ function createFakeCordisCtx() {
   };
 }
 
-// 1. Token-by-token streaming + strict idempotent commit deduplication.
+// 1. Token-by-token streaming + single-layer deduplication including repeated CJK suffix (\u54c8 + \u54c8\u54c8) tail preservation.
 {
   const sink = createFakeStream();
   const ctx = createFakeCordisCtx();
-  mod.apply(ctx, { streamDeltas: true, readOnlySweep: false, stdoutStream: sink.stream });
+  mod.apply(ctx, { streamDeltas: true, readOnlySweep: false, bridgeNonce: "nonce-stream-1", stdoutStream: sink.stream });
 
   const session = { id: "sess-1", header: { id: "sess-1" } };
   const agent = { id: "sess-1", session };
@@ -123,41 +123,33 @@ function createFakeCordisCtx() {
   });
   ctx.emit("agent/assistant-stream", {
     agent,
-    frame: { type: "chunk", attemptId: "sess-1:1", revision: 2, index: 0, chunk: { type: "reasoning-delta", index: 0, text: "Think " } },
+    frame: { type: "chunk", attemptId: "sess-1:1", revision: 2, index: 0, chunk: { type: "reasoning-delta", index: 0, text: "\u54c8" } },
   });
   ctx.emit("agent/assistant-stream", {
     agent,
-    frame: { type: "chunk", attemptId: "sess-1:1", revision: 3, index: 1, chunk: { type: "reasoning-delta", index: 0, text: "fast." } },
-  });
-  ctx.emit("agent/assistant-stream", {
-    agent,
-    frame: { type: "chunk", attemptId: "sess-1:1", revision: 4, index: 2, chunk: { type: "text-delta", index: 1, text: "Hel" } },
-  });
-  ctx.emit("agent/assistant-stream", {
-    agent,
-    frame: { type: "chunk", attemptId: "sess-1:1", revision: 5, index: 3, chunk: { type: "text-delta", index: 1, text: "lo!" } },
+    frame: { type: "chunk", attemptId: "sess-1:1", revision: 3, index: 1, chunk: { type: "text-delta", index: 1, text: "\u54c8" } },
   });
 
-  // dsh-agent-loop commits assistant/message before emitting end frame.
+  // dsh-agent-loop commits assistant/message with doubled characters (\u54c8\u54c8) on both channels.
   ctx.emit("session/event", session, {
     type: "assistant/message",
-    data: { turn: 1, step: 1, message: { id: "msg-1", content: [{ type: "reasoning", text: "Think fast." }, { type: "text", text: "Hello!" }] } },
+    data: { turn: 1, step: 1, message: { id: "msg-1", content: [{ type: "reasoning", text: "\u54c8\u54c8" }, { type: "text", text: "\u54c8\u54c8" }] } },
   });
   ctx.emit("agent/assistant-stream", {
     agent,
-    frame: { type: "end", attemptId: "sess-1:1", revision: 6, index: 4, outcome: { kind: "committed", eventType: "assistant/message", seq: 2 } },
+    frame: { type: "end", attemptId: "sess-1:1", revision: 4, index: 2, outcome: { kind: "committed", eventType: "assistant/message", seq: 2 } },
   });
 
   // dsh-acp subsequently writes committed updates + usage_update via stdout.
   sink.stream.write(JSON.stringify({
     jsonrpc: "2.0",
     method: "session/update",
-    params: { sessionId: "sess-1", update: { sessionUpdate: "agent_thought_chunk", messageId: "msg-1", content: { type: "text", text: "Think fast." } } },
+    params: { sessionId: "sess-1", update: { sessionUpdate: "agent_thought_chunk", messageId: "msg-1", content: { type: "text", text: "\u54c8\u54c8" } } },
   }) + "\n");
   sink.stream.write(JSON.stringify({
     jsonrpc: "2.0",
     method: "session/update",
-    params: { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", messageId: "msg-1", content: { type: "text", text: "Hello!" } } },
+    params: { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", messageId: "msg-1", content: { type: "text", text: "\u54c8\u54c8" } } },
   }) + "\n");
   sink.stream.write(JSON.stringify({
     jsonrpc: "2.0",
@@ -166,20 +158,51 @@ function createFakeCordisCtx() {
   }) + "\n");
 
   const frames = sink.lines();
-  const texts = frames
-    .filter((f) => f.params?.update?.sessionUpdate === "agent_message_chunk")
-    .map((f) => f.params.update.content.text);
-  const thoughts = frames
-    .filter((f) => f.params?.update?.sessionUpdate === "agent_thought_chunk")
-    .map((f) => f.params.update.content.text);
+  const readyFrames = frames.filter((f) => f.method === "lingerx/bridge_ready");
+  assert.ok(readyFrames.length >= 1, "expected live bridge_ready frame");
+  assert.equal(readyFrames[0].params.protocolVersion, 1);
+  assert.equal(readyFrames[0].params.preExecuteRegistered, true);
+  assert.equal(readyFrames[0].params.nonce, "nonce-stream-1");
+
+  const textFrames = frames.filter((f) => f.params?.update?.sessionUpdate === "agent_message_chunk");
+  const thoughtFrames = frames.filter((f) => f.params?.update?.sessionUpdate === "agent_thought_chunk");
+  const texts = textFrames.map((f) => f.params.update.content.text);
+  const thoughts = thoughtFrames.map((f) => f.params.update.content.text);
   const usages = frames.filter((f) => f.params?.update?.sessionUpdate === "usage_update");
 
-  assert.deepEqual(thoughts, ["Think ", "fast."]);
-  assert.deepEqual(texts, ["Hel", "lo!"]);
+  assert.deepEqual(thoughts, ["\u54c8", "\u54c8"]);
+  assert.equal(thoughts.join(""), "\u54c8\u54c8");
+  assert.deepEqual(texts, ["\u54c8", "\u54c8"]);
+  assert.equal(texts.join(""), "\u54c8\u54c8");
+  assert.equal(textFrames[0].params.update._meta?.lingerx?.stream, true);
+  assert.equal(textFrames[1].params.update._meta?.lingerx?.deduped, true);
   assert.equal(usages.length, 1);
   assert.equal(usages[0].params.update.used, 42);
-  // Every emitted stdout line must be valid JSON-RPC (no stray text).
   assert.equal(frames.every((f) => f.jsonrpc === "2.0"), true);
+
+  // Exact full-match dedup + cancellation cleanup: cancelled attempt must not suppress next message.
+  ctx.emit("agent/assistant-stream", {
+    agent,
+    frame: { type: "start", attemptId: "sess-1:2", turn: 2, step: 1 },
+  });
+  ctx.emit("agent/assistant-stream", {
+    agent,
+    frame: { type: "chunk", attemptId: "sess-1:2", chunk: { type: "text-delta", text: "CancelMe" } },
+  });
+  ctx.emit("agent/assistant-stream", {
+    agent,
+    frame: { type: "end", attemptId: "sess-1:2", outcome: { kind: "cancelled" } },
+  });
+  ctx.emit("session/event", session, { type: "turn/cancelled" });
+  sink.stream.write(JSON.stringify({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: { sessionId: "sess-1", update: { sessionUpdate: "agent_message_chunk", messageId: "msg-after-cancel", content: { type: "text", text: "CancelMe" } } },
+  }) + "\n");
+  const afterCancelTexts = sink.lines()
+    .filter((f) => f.params?.update?.messageId === "msg-after-cancel")
+    .map((f) => f.params.update.content.text);
+  assert.deepEqual(afterCancelTexts, ["CancelMe"]);
 }
 
 // 2. Tail delta preservation when committed text extends streamed prefix.
@@ -301,8 +324,37 @@ function createFakeCordisCtx() {
   assert.equal((await ctxNormal.preExecute({ name: "write" })).kind, "allow");
   assert.equal((await ctxNormal.preExecute({ name: "bash" })).kind, "allow");
 
-  // Bridge must never write anything directly to stdout during policy checks.
-  assert.equal(sink.raw(), "");
+  // Only valid JSON-RPC bridge_ready handshake frame may appear on stdout (zero stray text).
+  const policyFrames = sink.lines();
+  assert.equal(policyFrames.length, 1);
+  assert.equal(policyFrames[0].method, "lingerx/bridge_ready");
+  assert.equal(policyFrames[0].params.readOnlySweep, true);
+  assert.equal(policyFrames[0].params.preExecuteRegistered, true);
+}
+
+// 5. Failed tools/pre-execute registration explicitly reports preExecuteRegistered=false.
+{
+  const sink = createFakeStream();
+  const brokenCtx = {
+    on(event) {
+      if (event === "tools/pre-execute") {
+        throw new Error("hook API removed in future dsh");
+      }
+      return () => {};
+    },
+  };
+  mod.apply(brokenCtx, {
+    streamDeltas: false,
+    readOnlySweep: true,
+    bridgeNonce: "nonce-broken",
+    stdoutStream: sink.stream,
+  });
+  const frames = sink.lines();
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].method, "lingerx/bridge_ready");
+  assert.equal(frames[0].params.preExecuteRegistered, false);
+  assert.equal(frames[0].params.nonce, "nonce-broken");
+  assert.ok(String(frames[0].params.error).includes("hook API removed"));
 }
 
 process.stderr.write("ALL_DSH_BRIDGE_NODE_ASSERTIONS_PASSED\n");

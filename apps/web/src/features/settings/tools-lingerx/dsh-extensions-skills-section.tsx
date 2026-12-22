@@ -21,6 +21,7 @@ import { useTranslation } from "@/i18n/use-translation";
 
 import { dshExtensionsMessages as dm } from "./dsh-extensions.messages";
 import {
+  isValidOnlineDshExtensionsView,
   localDshExtensionsQueryOptions,
   pickLocalizedExtensionText,
   type LocalDshExtensionSkill,
@@ -64,6 +65,13 @@ export function DshExtensionsSkillsSection({
     return set;
   }, [existingSkillNames]);
 
+  const isInvalidOnlineSnapshot =
+    !query.isPending &&
+    !query.isError &&
+    query.data !== undefined &&
+    query.data.online !== false &&
+    !isValidOnlineDshExtensionsView(query.data);
+
   const dshSkills = useMemo<readonly LocalDshExtensionSkill[]>(() => {
     const list = query.data?.skills;
     return Array.isArray(list) ? list : [];
@@ -75,7 +83,12 @@ export function DshExtensionsSkillsSection({
   if (query.data?.unsupported || query.data?.dsh_installed === false) {
     return null;
   }
-  if (!query.isError && !query.isPending && dshSkills.length === 0) {
+  if (
+    !query.isError &&
+    !isInvalidOnlineSnapshot &&
+    !query.isPending &&
+    dshSkills.length === 0
+  ) {
     return null;
   }
 
@@ -107,7 +120,7 @@ export function DshExtensionsSkillsSection({
               {t(dm.loadingText)}
             </div>
           </SettingsCard>
-        ) : query.isError ? (
+        ) : query.isError || isInvalidOnlineSnapshot ? (
           <SettingsCard divided={false}>
             <div
               className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5"

@@ -20,6 +20,8 @@ import { StringDecoder } from "node:string_decoder";
 export const name = "lingerx-dsh-bridge";
 export const BRIDGE_PACKAGE_NAME = "@lingerx/dsh-bridge";
 export const BRIDGE_VERSION = "1.0.0";
+export const BRIDGE_PROTOCOL_VERSION = 1;
+export const BRIDGE_READY_METHOD = "lingerx/bridge_ready";
 
 const STDOUT_WRAPPED_SYMBOL = Symbol.for("lingerx.dshBridge.stdoutWrapped");
 const MAX_DEDUP_RECORDS = 256;
@@ -326,14 +328,27 @@ function stepKey(sessionId, turn, step) {
   return "";
 }
 
-function dedupRecordKey(sessionId, messageId) {
+function attemptRecordKey(sessionId, attemptId) {
+  if (
+    typeof sessionId === "string" &&
+    sessionId !== "" &&
+    typeof attemptId === "string" &&
+    attemptId !== ""
+  ) {
+    return `${sessionId}\0${attemptId}`;
+  }
+  return "";
+}
+
+function dedupChannelKey(sessionId, messageId, channel) {
   if (
     typeof sessionId === "string" &&
     sessionId !== "" &&
     typeof messageId === "string" &&
-    messageId !== ""
+    messageId !== "" &&
+    (channel === "text" || channel === "reasoning")
   ) {
-    return `${sessionId}\0${messageId}`;
+    return `${sessionId}\0${messageId}\0${channel}`;
   }
   return "";
 }
@@ -369,7 +384,8 @@ function consumePrefix(remaining, committed) {
 }
 
 /**
- * Create the streaming & idempotent commit-deduplication controller.
+ * Create the single-layer streaming & idempotent commit-deduplication
+ * controller keyed strictly by `(session, attempt, message, channel)`.
  *
  * @param {(notification: object) => void} emitNotification - Writes one ACP
  *   JSON-RPC `session/update` frame directly to the raw stdout sink.
@@ -377,18 +393,48 @@ function consumePrefix(remaining, committed) {
 export function createStreamDedupController(emitNotification) {
   /** Active attempt keyed by sessionId. */
   const activeBySession = new Map();
+  /** Active attempts keyed by `${sessionId}\0${attemptId}`. */
+  const attemptsByKey = new Map();
   /** Most recent attempt keyed by `${sessionId}\0${turn}\0${step}`. */
   const attemptsByStep = new Map();
-  /** Bound commit deduplication state keyed by `${sessionId}\0${messageId}`. */
-  const dedupByMessage = new Map();
+  /** Bound commit deduplication state keyed by `${sessionId}\0${messageId}\0${channel}`. */
+  const dedupByMessageChannel = new Map();
 
   function recordAttempt(sessionId, attempt) {
     activeBySession.set(sessionId, attempt);
     trimMapToMax(activeBySession, MAX_ACTIVE_SESSIONS);
-    const key = stepKey(sessionId, attempt.turn, attempt.step);
-    if (key !== "") {
-      attemptsByStep.set(key, attempt);
+    const aKey = attemptRecordKey(sessionId, attempt.attemptId);
+    if (aKey !== "") {
+      attemptsByKey.set(aKey, attempt);
+      trimMapToMax(attemptsByKey, MAX_DEDUP_RECORDS);
+    }
+    const sKey = stepKey(sessionId, attempt.turn, attempt.step);
+    if (sKey !== "") {
+      attemptsByStep.set(sKey, attempt);
       trimMapToMax(attemptsByStep, MAX_DEDUP_RECORDS);
+    }
+  }
+
+  function deleteAttempt(sessionId, attempt) {
+    if (!attempt) return;
+    if (activeBySession.get(sessionId) === attempt) {
+      activeBySession.delete(sessionId);
+    }
+    const aKey = attemptRecordKey(sessionId, attempt.attemptId);
+    if (aKey !== "" && attemptsByKey.get(aKey) === attempt) {
+      attemptsByKey.delete(aKey);
+    }
+    const sKey = stepKey(sessionId, attempt.turn, attempt.step);
+    if (sKey !== "" && attemptsByStep.get(sKey) === attempt) {
+      attemptsByStep.delete(sKey);
+    }
+    for (const [k, rec] of dedupByMessageChannel.entries()) {
+      if (
+        k.startsWith(`${sessionId}\0`) &&
+        rec.attemptId === attempt.attemptId
+      ) {
+        dedupByMessageChannel.delete(k);
+      }
     }
   }
 
@@ -396,12 +442,22 @@ export function createStreamDedupController(emitNotification) {
     if (!sessionId) return;
     activeBySession.delete(sessionId);
     const prefix = `${sessionId}\0`;
+    for (const key of attemptsByKey.keys()) {
+      if (key.startsWith(prefix)) attemptsByKey.delete(key);
+    }
     for (const key of attemptsByStep.keys()) {
       if (key.startsWith(prefix)) attemptsByStep.delete(key);
     }
-    for (const key of dedupByMessage.keys()) {
-      if (key.startsWith(prefix)) dedupByMessage.delete(key);
+    for (const key of dedupByMessageChannel.keys()) {
+      if (key.startsWith(prefix)) dedupByMessageChannel.delete(key);
     }
+  }
+
+  function clearAll() {
+    activeBySession.clear();
+    attemptsByKey.clear();
+    attemptsByStep.clear();
+    dedupByMessageChannel.clear();
   }
 
   function handleAssistantStream(payload) {
@@ -444,14 +500,13 @@ export function createStreamDedupController(emitNotification) {
         ) {
           return false;
         }
-        let attempt = activeBySession.get(sessionId);
-        if (
-          !attempt ||
-          (typeof frame.attemptId === "string" &&
-            frame.attemptId !== "" &&
-            attempt.attemptId !== frame.attemptId)
-        ) {
-          if (typeof frame.attemptId !== "string" || frame.attemptId === "") {
+        const hasAttemptId =
+          typeof frame.attemptId === "string" && frame.attemptId !== "";
+        let attempt = hasAttemptId
+          ? attemptsByKey.get(attemptRecordKey(sessionId, frame.attemptId))
+          : activeBySession.get(sessionId);
+        if (!attempt) {
+          if (!hasAttemptId) {
             return false;
           }
           attempt = {
@@ -474,13 +529,14 @@ export function createStreamDedupController(emitNotification) {
             return true;
           }
           attempt.streamedText += chunk.text;
-          const meta = {
-            lingerxStream: true,
+          const lingerxMeta = {
+            stream: true,
             attemptId: attempt.attemptId,
+            channel: "text",
             seq: attempt.textSeq++,
           };
-          if (Number.isFinite(attempt.turn)) meta.turn = attempt.turn;
-          if (Number.isFinite(attempt.step)) meta.step = attempt.step;
+          if (Number.isFinite(attempt.turn)) lingerxMeta.turn = attempt.turn;
+          if (Number.isFinite(attempt.step)) lingerxMeta.step = attempt.step;
           emitNotification({
             jsonrpc: "2.0",
             method: "session/update",
@@ -489,7 +545,7 @@ export function createStreamDedupController(emitNotification) {
               update: {
                 sessionUpdate: "agent_message_chunk",
                 content: { type: "text", text: chunk.text },
-                _meta: meta,
+                _meta: { lingerx: lingerxMeta },
               },
             },
           });
@@ -501,13 +557,14 @@ export function createStreamDedupController(emitNotification) {
             return true;
           }
           attempt.streamedReasoning += chunk.text;
-          const meta = {
-            lingerxStream: true,
+          const lingerxMeta = {
+            stream: true,
             attemptId: attempt.attemptId,
+            channel: "reasoning",
             seq: attempt.reasoningSeq++,
           };
-          if (Number.isFinite(attempt.turn)) meta.turn = attempt.turn;
-          if (Number.isFinite(attempt.step)) meta.step = attempt.step;
+          if (Number.isFinite(attempt.turn)) lingerxMeta.turn = attempt.turn;
+          if (Number.isFinite(attempt.step)) lingerxMeta.step = attempt.step;
           emitNotification({
             jsonrpc: "2.0",
             method: "session/update",
@@ -516,7 +573,7 @@ export function createStreamDedupController(emitNotification) {
               update: {
                 sessionUpdate: "agent_thought_chunk",
                 content: { type: "text", text: chunk.text },
-                _meta: meta,
+                _meta: { lingerx: lingerxMeta },
               },
             },
           });
@@ -529,22 +586,31 @@ export function createStreamDedupController(emitNotification) {
       }
 
       if (frame.type === "end") {
-        const attempt = activeBySession.get(sessionId);
-        if (
-          attempt &&
-          (typeof frame.attemptId !== "string" ||
-            frame.attemptId === "" ||
-            attempt.attemptId === frame.attemptId)
-        ) {
+        const hasAttemptId =
+          typeof frame.attemptId === "string" && frame.attemptId !== "";
+        const attempt = hasAttemptId
+          ? attemptsByKey.get(attemptRecordKey(sessionId, frame.attemptId))
+          : activeBySession.get(sessionId);
+        if (attempt) {
           attempt.ended = true;
           const outcomeKind = isPlainRecord(frame.outcome)
             ? frame.outcome.kind
             : undefined;
-          if (outcomeKind === "abandoned") {
-            activeBySession.delete(sessionId);
-            const key = stepKey(sessionId, attempt.turn, attempt.step);
-            if (key !== "" && attemptsByStep.get(key) === attempt) {
-              attemptsByStep.delete(key);
+          if (
+            outcomeKind === "abandoned" ||
+            outcomeKind === "cancelled" ||
+            outcomeKind === "canceled" ||
+            outcomeKind === "error" ||
+            outcomeKind === "aborted"
+          ) {
+            deleteAttempt(sessionId, attempt);
+          } else if (outcomeKind === "committed" && attempt.boundToCommit) {
+            if (activeBySession.get(sessionId) === attempt) {
+              activeBySession.delete(sessionId);
+            }
+            const aKey = attemptRecordKey(sessionId, attempt.attemptId);
+            if (aKey !== "" && attemptsByKey.get(aKey) === attempt) {
+              attemptsByKey.delete(aKey);
             }
           }
         }
@@ -560,21 +626,47 @@ export function createStreamDedupController(emitNotification) {
 
   function handleSessionEvent(session, event) {
     try {
-      if (!isPlainRecord(event) || event.type !== "assistant/message") {
+      if (!isPlainRecord(event) || typeof event.type !== "string") {
         return;
       }
       const sessionId = resolveSessionIdFromSession(session);
+      if (sessionId === "") {
+        return;
+      }
+      if (
+        event.type === "turn/cancelled" ||
+        event.type === "turn/canceled" ||
+        event.type === "turn/aborted" ||
+        event.type === "session/closed" ||
+        event.type === "session/disposed"
+      ) {
+        clearSession(sessionId);
+        return;
+      }
+      if (event.type !== "assistant/message") {
+        return;
+      }
       const data = isPlainRecord(event.data) ? event.data : undefined;
       const message = isPlainRecord(data?.message) ? data.message : undefined;
       const messageId = typeof message?.id === "string" ? message.id : "";
-      if (sessionId === "" || messageId === "") {
+      if (messageId === "") {
         return;
       }
 
       const turn = typeof data?.turn === "number" ? data.turn : NaN;
       const step = typeof data?.step === "number" ? data.step : NaN;
+      const explicitAttemptId =
+        typeof data?.attemptId === "string" && data.attemptId !== ""
+          ? data.attemptId
+          : "";
       const sKey = stepKey(sessionId, turn, step);
-      let attempt = sKey !== "" ? attemptsByStep.get(sKey) : undefined;
+      let attempt =
+        explicitAttemptId !== ""
+          ? attemptsByKey.get(attemptRecordKey(sessionId, explicitAttemptId))
+          : undefined;
+      if (!attempt && sKey !== "") {
+        attempt = attemptsByStep.get(sKey);
+      }
       if (!attempt) {
         const active = activeBySession.get(sessionId);
         if (active && !active.boundToCommit) {
@@ -599,63 +691,57 @@ export function createStreamDedupController(emitNotification) {
       if (sKey !== "" && attemptsByStep.get(sKey) === attempt) {
         attemptsByStep.delete(sKey);
       }
+      const aKey = attemptRecordKey(sessionId, attempt.attemptId);
+      if (aKey !== "" && attemptsByKey.get(aKey) === attempt) {
+        attemptsByKey.delete(aKey);
+      }
       if (activeBySession.get(sessionId) === attempt) {
         activeBySession.delete(sessionId);
       }
 
-      if (
-        attempt.streamedText.length === 0 &&
-        attempt.streamedReasoning.length === 0
-      ) {
-        return;
+      if (attempt.streamedText.length > 0) {
+        const textKey = dedupChannelKey(sessionId, messageId, "text");
+        dedupByMessageChannel.set(textKey, {
+          attemptId: attempt.attemptId,
+          remaining: attempt.streamedText,
+        });
+        trimMapToMax(dedupByMessageChannel, MAX_DEDUP_RECORDS);
       }
-
-      const key = dedupRecordKey(sessionId, messageId);
-      dedupByMessage.set(key, {
-        remainingText: attempt.streamedText,
-        remainingReasoning: attempt.streamedReasoning,
-      });
-      trimMapToMax(dedupByMessage, MAX_DEDUP_RECORDS);
+      if (attempt.streamedReasoning.length > 0) {
+        const reasonKey = dedupChannelKey(sessionId, messageId, "reasoning");
+        dedupByMessageChannel.set(reasonKey, {
+          attemptId: attempt.attemptId,
+          remaining: attempt.streamedReasoning,
+        });
+        trimMapToMax(dedupByMessageChannel, MAX_DEDUP_RECORDS);
+      }
     } catch (error) {
       writeStderr(`session-event dedup fallback: ${String(error)}`);
     }
   }
 
   function reconcileCommittedChunk(sessionId, messageId, updateType, text) {
-    const key = dedupRecordKey(sessionId, messageId);
+    const channel =
+      updateType === "agent_thought_chunk"
+        ? "reasoning"
+        : updateType === "agent_message_chunk"
+          ? "text"
+          : "";
+    const key = dedupChannelKey(sessionId, messageId, channel);
     if (key === "") {
       return { action: "pass" };
     }
-    const record = dedupByMessage.get(key);
+    const record = dedupByMessageChannel.get(key);
     if (!record) {
       return { action: "pass" };
     }
 
-    if (updateType === "agent_message_chunk") {
-      const outcome = consumePrefix(record.remainingText, text);
-      record.remainingText = outcome.nextRemaining;
-      if (
-        record.remainingText.length === 0 &&
-        record.remainingReasoning.length === 0
-      ) {
-        dedupByMessage.delete(key);
-      }
-      return outcome;
+    const outcome = consumePrefix(record.remaining, text);
+    record.remaining = outcome.nextRemaining;
+    if (record.remaining.length === 0) {
+      dedupByMessageChannel.delete(key);
     }
-
-    if (updateType === "agent_thought_chunk") {
-      const outcome = consumePrefix(record.remainingReasoning, text);
-      record.remainingReasoning = outcome.nextRemaining;
-      if (
-        record.remainingText.length === 0 &&
-        record.remainingReasoning.length === 0
-      ) {
-        dedupByMessage.delete(key);
-      }
-      return outcome;
-    }
-
-    return { action: "pass" };
+    return { ...outcome, attemptId: record.attemptId, channel };
   }
 
   return {
@@ -663,12 +749,13 @@ export function createStreamDedupController(emitNotification) {
     handleSessionEvent,
     reconcileCommittedChunk,
     clearSession,
+    clearAll,
   };
 }
 
 /**
  * Filter a single complete NDJSON line produced by dsh-acp through the
- * deduplication controller. Returns:
+ * single-layer deduplication controller. Returns:
  * - `null` when the line should be suppressed as an already-streamed duplicate;
  * - a replacement NDJSON line (without trailing `\n`) when only an unstreamed
  *   tail needs to be emitted;
@@ -701,7 +788,12 @@ export function filterAcpOutputLine(line, controller) {
   const sessionId =
     typeof parsed.params.sessionId === "string" ? parsed.params.sessionId : "";
   const update = parsed.params.update;
-  if (isPlainRecord(update._meta) && update._meta.lingerxStream === true) {
+  if (
+    isPlainRecord(update._meta) &&
+    (update._meta.lingerxStream === true ||
+      (isPlainRecord(update._meta.lingerx) &&
+        update._meta.lingerx.stream === true))
+  ) {
     return line;
   }
   if (
@@ -729,6 +821,7 @@ export function filterAcpOutputLine(line, controller) {
     return null;
   }
   if (decision.action === "replace") {
+    const existingMeta = isPlainRecord(update._meta) ? update._meta : {};
     const rewritten = {
       ...parsed,
       params: {
@@ -739,6 +832,14 @@ export function filterAcpOutputLine(line, controller) {
             ...update.content,
             text: decision.text,
           },
+          _meta: {
+            ...existingMeta,
+            lingerx: {
+              deduped: true,
+              attemptId: decision.attemptId,
+              channel: decision.channel,
+            },
+          },
         },
       },
     };
@@ -747,15 +848,51 @@ export function filterAcpOutputLine(line, controller) {
   return line;
 }
 
+function isInitializeSuccessResponseLine(line) {
+  if (
+    typeof line !== "string" ||
+    line.length === 0 ||
+    line[0] !== "{" ||
+    !line.includes('"result"')
+  ) {
+    return false;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return false;
+  }
+  return (
+    isPlainRecord(parsed) &&
+    parsed.jsonrpc === "2.0" &&
+    (parsed.id === 1 || parsed.id === "1") &&
+    Object.prototype.hasOwnProperty.call(parsed, "result") &&
+    !parsed.error
+  );
+}
+
 /**
  * Wrap a writable stream (production `process.stdout` or a test sink) so
- * `dsh-acp` NDJSON frames pass through `filterAcpOutputLine` while bridge-owned
- * streaming frames write directly to the underlying raw write function.
+ * `dsh-acp` NDJSON frames pass through `filterAcpOutputLine` (when dedup is
+ * enabled), emit the live `lingerx/bridge_ready` handshake frame immediately
+ * after `initialize` completes, and allow bridge-owned streaming frames to
+ * write directly to the underlying raw write function.
  */
-export function installStdoutDeduplicator(stream, controller) {
+export function installStdoutDeduplicator(
+  stream,
+  controller,
+  options = undefined,
+) {
   const rawWrite = stream.write.bind(stream);
   const decoder = new StringDecoder("utf8");
+  const getHandshakeFrame =
+    typeof options?.getHandshakeFrame === "function"
+      ? options.getHandshakeFrame
+      : undefined;
+  const dedupEnabled = options?.dedupEnabled !== false;
   let pending = "";
+  let emittedAfterInit = false;
 
   const emitRawFrame = (notification) => {
     try {
@@ -765,7 +902,7 @@ export function installStdoutDeduplicator(stream, controller) {
       }
       rawWrite(`${serialized}\n`);
     } catch (error) {
-      writeStderr(`emit streaming update failed: ${String(error)}`);
+      writeStderr(`emit bridge frame failed: ${String(error)}`);
     }
   };
 
@@ -815,9 +952,29 @@ export function installStdoutDeduplicator(stream, controller) {
       const lineWithoutCr = rawLine.endsWith("\r")
         ? rawLine.slice(0, -1)
         : rawLine;
-      const filtered = filterAcpOutputLine(lineWithoutCr, controller);
+      const filtered = dedupEnabled
+        ? filterAcpOutputLine(lineWithoutCr, controller)
+        : lineWithoutCr;
       if (filtered !== null) {
         out += `${filtered}\n`;
+      }
+      if (
+        !emittedAfterInit &&
+        getHandshakeFrame &&
+        isInitializeSuccessResponseLine(lineWithoutCr)
+      ) {
+        const hs = getHandshakeFrame();
+        if (hs) {
+          try {
+            const hsLine = JSON.stringify(hs);
+            if (typeof hsLine === "string" && !hsLine.includes("\n")) {
+              out += `${hsLine}\n`;
+              emittedAfterInit = true;
+            }
+          } catch (error) {
+            writeStderr(`serialize bridge handshake failed: ${String(error)}`);
+          }
+        }
       }
       newlineIndex = pending.indexOf("\n");
     }
@@ -859,17 +1016,19 @@ export function installStdoutDeduplicator(stream, controller) {
  *   - `blockPluginManager` (default `true`): block agent-invoked `plugin_manager`
  *   - `denyAllExternalMcp` (default `false`): deny all external MCP tools in read-only sweep
  *   - `allowedReadOnlyMcpTools` (default `[]`): explicit read-only MCP allowlist
+ *   - `bridgeNonce` (optional string): per-process cryptographic handshake nonce
  *   - `stdoutStream` (internal test override; defaults to `process.stdout`)
  */
 export function apply(ctx, config = {}) {
   const effectiveConfig = isPlainRecord(config) ? config : {};
   const streamDeltas = effectiveConfig.streamDeltas !== false;
+  const readOnlySweep = effectiveConfig.readOnlySweep === true;
+  const blockPluginManager = effectiveConfig.blockPluginManager !== false;
+  const bridgeNonce =
+    typeof effectiveConfig.bridgeNonce === "string"
+      ? effectiveConfig.bridgeNonce
+      : "";
   const targetStream = effectiveConfig.stdoutStream ?? process.stdout;
-
-  if (typeof ctx?.on !== "function") {
-    writeStderr("Cordis context missing ctx.on; bridge hooks skipped safely.");
-    return;
-  }
 
   let emitRawFrame = () => {};
   let restoreStdout = () => {};
@@ -877,28 +1036,70 @@ export function apply(ctx, config = {}) {
     emitRawFrame(notification);
   });
 
-  if (
-    streamDeltas &&
-    targetStream &&
-    typeof targetStream.write === "function"
-  ) {
-    const installed = installStdoutDeduplicator(targetStream, controller);
+  let preExecuteRegistered = false;
+  let toolsGuardRegistered = false;
+  let registrationError = "";
+
+  const buildHandshakeFrame = () => ({
+    jsonrpc: "2.0",
+    method: BRIDGE_READY_METHOD,
+    params: {
+      package: BRIDGE_PACKAGE_NAME,
+      bridgeVersion: BRIDGE_VERSION,
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      readOnlySweep,
+      preExecuteRegistered,
+      toolsGuardRegistered,
+      blockPluginManager,
+      streamDeltas,
+      nonce: bridgeNonce,
+      ...(registrationError ? { error: registrationError } : {}),
+    },
+  });
+
+  if (targetStream && typeof targetStream.write === "function") {
+    const installed = installStdoutDeduplicator(targetStream, controller, {
+      dedupEnabled: streamDeltas,
+      getHandshakeFrame: buildHandshakeFrame,
+    });
     emitRawFrame = installed.emitRawFrame;
     restoreStdout = installed.restore;
   }
 
-  const disposers = [restoreStdout];
+  const disposers = [
+    () => {
+      controller.clearAll();
+      restoreStdout();
+    },
+  ];
 
   const registerListener = (eventName, listener) => {
+    if (typeof ctx?.on !== "function") {
+      return { ok: false, error: "Cordis context missing ctx.on" };
+    }
     try {
       const dispose = ctx.on(eventName, listener);
       if (typeof dispose === "function") {
         disposers.push(dispose);
+        return { ok: true, error: "" };
       }
+      return {
+        ok: false,
+        error: `ctx.on(${eventName}) did not return a disposer`,
+      };
     } catch (error) {
-      writeStderr(`failed to subscribe to ${eventName}: ${String(error)}`);
+      const msg = String(error);
+      writeStderr(`failed to subscribe to ${eventName}: ${msg}`);
+      return { ok: false, error: msg };
     }
   };
+
+  if (typeof ctx?.on !== "function") {
+    registrationError = "Cordis context missing ctx.on";
+    writeStderr("Cordis context missing ctx.on; bridge hooks skipped safely.");
+    emitRawFrame(buildHandshakeFrame());
+    return;
+  }
 
   if (streamDeltas) {
     registerListener("agent/assistant-stream", (payload) => {
@@ -912,23 +1113,30 @@ export function apply(ctx, config = {}) {
     });
   }
 
-  registerListener("tools/pre-execute", async (exec, next) => {
-    try {
-      const denial = evaluateToolPolicy(exec, effectiveConfig);
-      if (denial !== undefined) {
-        return denial;
+  const preExecResult = registerListener(
+    "tools/pre-execute",
+    async (exec, next) => {
+      try {
+        const denial = evaluateToolPolicy(exec, effectiveConfig);
+        if (denial !== undefined) {
+          return denial;
+        }
+      } catch (error) {
+        if (readOnlySweep) {
+          return makeDenial(
+            "READ_ONLY_SWEEP_POLICY_ERROR",
+            `Read-only sweep failed closed after policy evaluation error: ${String(error)}`,
+          );
+        }
+        writeStderr(`pre-execute policy error: ${String(error)}`);
       }
-    } catch (error) {
-      if (effectiveConfig.readOnlySweep === true) {
-        return makeDenial(
-          "READ_ONLY_SWEEP_POLICY_ERROR",
-          `Read-only sweep failed closed after policy evaluation error: ${String(error)}`,
-        );
-      }
-      writeStderr(`pre-execute policy error: ${String(error)}`);
-    }
-    return typeof next === "function" ? next() : { kind: "allow" };
-  });
+      return typeof next === "function" ? next() : { kind: "allow" };
+    },
+  );
+  preExecuteRegistered = preExecResult.ok;
+  if (!preExecResult.ok) {
+    registrationError = preExecResult.error;
+  }
 
   // Defense-in-depth: also register a monotonic tool guard when the host
   // exposes ctx.tools.addGuard so listener ordering can never bypass denial.
@@ -943,6 +1151,7 @@ export function apply(ctx, config = {}) {
       });
       if (typeof removeGuard === "function") {
         disposers.push(removeGuard);
+        toolsGuardRegistered = true;
       }
     }
   } catch (error) {
@@ -950,6 +1159,11 @@ export function apply(ctx, config = {}) {
       `optional tools.addGuard registration skipped: ${String(error)}`,
     );
   }
+
+  // Emit live bridge readiness proof frame over ACP JSON-RPC stdout (and re-emit
+  // right after the initialize response via the stdout wrapper so the parent
+  // process deterministically observes it before session/prompt).
+  emitRawFrame(buildHandshakeFrame());
 
   const cleanup = () => {
     while (disposers.length > 0) {

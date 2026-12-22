@@ -309,7 +309,7 @@ func PrepareBYORRuntimeHomeWithOptions(
 		overrides["HERMES_YOLO_MODE"] = "false"
 
 	case "dsh":
-		patchPath, bridgePath, profileName, err := prepareDSHBYORHome(homeRoot, home.Path, sourceVars, hostHome, opts)
+		patchPath, bridgePath, bridgeNonce, profileName, err := prepareDSHBYORHome(homeRoot, home.Path, sourceVars, hostHome, opts)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -334,6 +334,9 @@ func PrepareBYORRuntimeHomeWithOptions(
 		overrides[DSHOverlayPatchEnvKey] = patchPath
 		if bridgePath != "" {
 			overrides[DSHBridgeModuleEnvKey] = bridgePath
+		}
+		if bridgeNonce != "" {
+			overrides[DSHBridgeNonceEnvKey] = bridgeNonce
 		}
 		if profileName != "" {
 			overrides[DSHProfileNameEnvKey] = profileName

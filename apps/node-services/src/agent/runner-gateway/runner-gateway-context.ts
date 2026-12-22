@@ -358,6 +358,8 @@ export interface ConnectedRunner {
   pendingDiagnosticsRefreshes?: number;
   /** Whether the Windows Computer reported a usable non-WSL Git Bash runtime post-welcome. */
   windowsGitBash: boolean;
+  /** Whether this Computer positively advertised dsh_extensions support post-welcome. */
+  dshExtensionsSupported: boolean;
   /**
    * Registration snapshots sent on this connection whose receipt has not
    * arrived. A diagnostics change can send a new snapshot before the Daemon

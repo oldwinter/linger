@@ -31,9 +31,25 @@ const (
 	// DSHCredentialsFileName is the file-backed credentials store read by
 	// @deepseek-ai/dsh-credentials-local inside $DSH_HOME.
 	DSHCredentialsFileName = ".credentials.yaml"
+	// DSHManagedActiveProfilePointerFileName atomically selects the active
+	// immutable generation under `<stateDir>/dsh-managed/generations/`.
+	DSHManagedActiveProfilePointerFileName = "active-profile.json"
+	// DSHManagedActiveProfilePointerSchema versions active-profile.json.
+	DSHManagedActiveProfilePointerSchema = "linger.dsh-managed-active-profile/v1"
+	// DSHManagedProfileLockFileName is the cross-process OS lock serializing
+	// managed DeepSeek extension mutations.
+	DSHManagedProfileLockFileName = ".profile.lock"
 
 	dshProfileCopyFileLimit = 1 << 20
 )
+
+// DSHManagedActiveProfilePointer identifies the current published immutable
+// generation directory for the managed `linger-acp` profile.
+type DSHManagedActiveProfilePointer struct {
+	Schema       string `json:"schema"`
+	GenerationID string `json:"generation_id"`
+	UpdatedAt    string `json:"updated_at,omitempty"`
+}
 
 // DSHSettings holds the Local Computer owner's persisted preference for
 // DeepSeek Harness host extension reuse. AllowHostPlugins defaults to false so
@@ -82,6 +98,10 @@ type DSHOverlayPatchOptions struct {
 	// BridgeModuleRef mounts @lingerx/dsh-bridge declaratively via `--patch`
 	// (relative "./lingerx-dsh-bridge.mjs" or absolute path).
 	BridgeModuleRef string
+	// BridgeNonce carries a fresh per-subprocess cryptographic handshake token
+	// echoed by @lingerx/dsh-bridge in `lingerx/bridge_ready` to prove live
+	// registration inside the active child process.
+	BridgeNonce string
 	// StreamDeltas controls token-by-token streaming in @lingerx/dsh-bridge
 	// (defaults to true when BridgeModuleRef is non-empty).
 	StreamDeltas *bool
@@ -111,7 +131,8 @@ func DSHManagedHomeDir(stateDir string) string {
 	return filepath.Join(filepath.Clean(trimmed), "dsh-managed")
 }
 
-// DSHManagedProfileDir returns `<stateDir>/dsh-managed/profiles/linger-acp`.
+// DSHManagedProfileDir returns the legacy/default path
+// `<stateDir>/dsh-managed/profiles/linger-acp`.
 func DSHManagedProfileDir(stateDir string) string {
 	home := DSHManagedHomeDir(stateDir)
 	if home == "" {
@@ -120,12 +141,77 @@ func DSHManagedProfileDir(stateDir string) string {
 	return filepath.Join(home, "profiles", "linger-acp")
 }
 
-// ActiveDSHManagedProfileDir returns the managed linger-acp profile directory
-// only when it exists and declares at least one user-enabled bundle beyond the
-// two core ACP template bundles (`@deepseek-ai/dsh-base`, `@deepseek-ai/dsh-acp-app`).
+// DSHManagedGenerationsDir returns `<stateDir>/dsh-managed/generations`.
+func DSHManagedGenerationsDir(stateDir string) string {
+	home := DSHManagedHomeDir(stateDir)
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, "generations")
+}
+
+// DSHManagedActiveProfilePointerPath returns `<stateDir>/dsh-managed/active-profile.json`.
+func DSHManagedActiveProfilePointerPath(stateDir string) string {
+	home := DSHManagedHomeDir(stateDir)
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, DSHManagedActiveProfilePointerFileName)
+}
+
+func isValidDSHGenerationID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return id[0] != '-' && id[0] != '_'
+}
+
+// ResolveDSHManagedProfileDir resolves the currently published managed
+// `linger-acp` profile directory. When `active-profile.json` exists, it returns
+// the immutable generation directory `<stateDir>/dsh-managed/generations/<id>/profiles/linger-acp`;
+// when `active-profile.json` does not exist, it falls back to the legacy
+// `<stateDir>/dsh-managed/profiles/linger-acp`. Real I/O, permission, or corrupt
+// pointer errors are returned honestly instead of silently coerced to empty.
+func ResolveDSHManagedProfileDir(stateDir string) (profileDir string, generationID string, err error) {
+	home := DSHManagedHomeDir(stateDir)
+	if home == "" {
+		return "", "", nil
+	}
+	ptrPath := DSHManagedActiveProfilePointerPath(stateDir)
+	raw, readErr := privatefs.ReadFile(ptrPath, 16*1024)
+	if readErr != nil {
+		if errors.Is(readErr, os.ErrNotExist) {
+			return DSHManagedProfileDir(stateDir), "", nil
+		}
+		return "", "", fmt.Errorf("read managed dsh active profile pointer: %w", readErr)
+	}
+	var ptr DSHManagedActiveProfilePointer
+	if err := json.Unmarshal(raw, &ptr); err != nil {
+		return "", "", fmt.Errorf("managed dsh active profile pointer is invalid: %w", err)
+	}
+	if ptr.Schema != "" && ptr.Schema != DSHManagedActiveProfilePointerSchema {
+		return "", "", fmt.Errorf("unsupported managed dsh active profile schema %q", ptr.Schema)
+	}
+	if !isValidDSHGenerationID(ptr.GenerationID) {
+		return "", "", fmt.Errorf("invalid managed dsh generation id %q", ptr.GenerationID)
+	}
+	genProfileDir := filepath.Join(DSHManagedGenerationsDir(stateDir), ptr.GenerationID, "profiles", "linger-acp")
+	return genProfileDir, ptr.GenerationID, nil
+}
+
+// ActiveDSHManagedProfileDir returns the published immutable managed linger-acp
+// profile directory only when it exists and declares at least one user-enabled
+// bundle beyond the two core ACP template bundles (`@deepseek-ai/dsh-base`,
+// `@deepseek-ai/dsh-acp-app`).
 func ActiveDSHManagedProfileDir(stateDir string) string {
-	dir := DSHManagedProfileDir(stateDir)
-	if dir == "" {
+	dir, _, err := ResolveDSHManagedProfileDir(stateDir)
+	if err != nil || dir == "" {
 		return ""
 	}
 	pkgPath := filepath.Join(dir, "package.json")
@@ -260,16 +346,20 @@ func BuildDSHOverlayPatch(opts DSHOverlayPatchOptions) ([]byte, error) {
 		if opts.StreamDeltas != nil {
 			streamDeltas = *opts.StreamDeltas
 		}
+		bridgeCfg := map[string]any{
+			"streamDeltas":       streamDeltas,
+			"readOnlySweep":      opts.ReadOnlySweep,
+			"blockPluginManager": true,
+		}
+		if nonce := strings.TrimSpace(opts.BridgeNonce); nonce != "" {
+			bridgeCfg["bridgeNonce"] = nonce
+		}
 		patches = append(patches, map[string]any{
 			"insert": []map[string]any{
 				{
-					"id":   "lingerx-dsh-bridge",
-					"name": bridgeRef,
-					"config": map[string]any{
-						"streamDeltas":       streamDeltas,
-						"readOnlySweep":      opts.ReadOnlySweep,
-						"blockPluginManager": true,
-					},
+					"id":     "lingerx-dsh-bridge",
+					"name":   bridgeRef,
+					"config": bridgeCfg,
 				},
 			},
 		})
@@ -400,7 +490,7 @@ func prepareDSHBYORHome(
 	sourceVars map[string]string,
 	hostHome string,
 	opts BYORHomeOptions,
-) (patchPath string, bridgePath string, profileName string, err error) {
+) (patchPath string, bridgePath string, bridgeNonce string, profileName string, err error) {
 	hostDSHHome := ResolveHostDSHHome(sourceVars, hostHome)
 	skipNativeAuth := opts.SkipNativeOAuth || opts.DSHGateway != nil
 
@@ -410,16 +500,16 @@ func prepareDSHBYORHome(
 		credRel := filepath.Join(targetRel, DSHCredentialsFileName)
 		dotenvRel := filepath.Join(targetRel, ".env")
 		if err := removeProjectionFile(homeRoot, dotenvRel); err != nil {
-			return "", "", "", fmt.Errorf("remove stale dsh .env: %w", err)
+			return "", "", "", "", fmt.Errorf("remove stale dsh .env: %w", err)
 		}
 		if skipNativeAuth {
 			if err := removeProjectionFile(homeRoot, credRel); err != nil {
-				return "", "", "", fmt.Errorf("remove stale dsh credentials: %w", err)
+				return "", "", "", "", fmt.Errorf("remove stale dsh credentials: %w", err)
 			}
 			continue
 		}
 		if err := seedOptionalBYORAuthFile(homeRoot, hostDSHHome, DSHCredentialsFileName, credRel); err != nil {
-			return "", "", "", err
+			return "", "", "", "", err
 		}
 	}
 
@@ -428,17 +518,17 @@ func prepareDSHBYORHome(
 	if hostDSHHome != "" {
 		hostDSHSkills := filepath.Join(hostDSHHome, "skills")
 		if err := syncOptionalDirectoryLink(hostDSHSkills, filepath.Join(homePath, "dsh", "skills")); err != nil {
-			return "", "", "", fmt.Errorf("link host dsh skills: %w", err)
+			return "", "", "", "", fmt.Errorf("link host dsh skills: %w", err)
 		}
 	}
 	if strings.TrimSpace(hostHome) != "" && filepath.IsAbs(hostHome) {
 		hostAgentsSkills := filepath.Join(filepath.Clean(hostHome), ".agents", "skills")
 		isolatedAgentsDir := filepath.Join(homePath, "home", ".agents")
 		if err := privatefs.EnsureDir(isolatedAgentsDir); err != nil {
-			return "", "", "", err
+			return "", "", "", "", err
 		}
 		if err := syncOptionalDirectoryLink(hostAgentsSkills, filepath.Join(isolatedAgentsDir, "skills")); err != nil {
-			return "", "", "", fmt.Errorf("link host agents skills: %w", err)
+			return "", "", "", "", fmt.Errorf("link host agents skills: %w", err)
 		}
 	}
 
@@ -452,11 +542,11 @@ func prepareDSHBYORHome(
 		managedProfileDir = strings.TrimSpace(opts.DSHManagedProfileDir)
 	}
 	if err := syncDSHHostPluginBridge(homeRoot, homePath, hostDSHHome, allowHostPlugins); err != nil {
-		return "", "", "", err
+		return "", "", "", "", err
 	}
 	managedActive, err := syncDSHManagedProfileBridge(homeRoot, homePath, managedProfileDir)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", "", err
 	}
 	if managedActive {
 		profileName = "linger-acp"
@@ -467,54 +557,60 @@ func prepareDSHBYORHome(
 	bridgeModuleRef := ""
 	if DSHBridgeAvailable() {
 		bridgeModuleRef = "./" + DSHBridgeFileName
+		nonce, nonceErr := NewDSHBridgeNonce()
+		if nonceErr != nil {
+			return "", "", "", "", fmt.Errorf("generate dsh bridge handshake nonce: %w", nonceErr)
+		}
+		bridgeNonce = nonce
 	} else if opts.DSHReadOnlySweep {
-		return "", "", "", errors.New("LOOK_AROUND_RUNTIME_UNSUPPORTED: @lingerx/dsh-bridge is unavailable for read_only_sweep")
+		return "", "", "", "", errors.New("LOOK_AROUND_RUNTIME_UNSUPPORTED: @lingerx/dsh-bridge is unavailable for read_only_sweep")
 	}
 
 	patchBytes, err := BuildDSHOverlayPatch(DSHOverlayPatchOptions{
 		OuterOSSandboxActive:  opts.DSHOuterOSSandbox,
 		Gateway:               opts.DSHGateway,
 		BridgeModuleRef:       bridgeModuleRef,
+		BridgeNonce:           bridgeNonce,
 		ReadOnlySweep:         opts.DSHReadOnlySweep,
 		WithoutNativeWebTools: opts.DSHWithoutNativeWebTools,
 	})
 	if err != nil {
-		return "", "", "", fmt.Errorf("build dsh overlay patch: %w", err)
+		return "", "", "", "", fmt.Errorf("build dsh overlay patch: %w", err)
 	}
 	patchRel := filepath.Join("dsh", DSHOverlayPatchFileName)
 	bridgeRel := filepath.Join("dsh", DSHBridgeFileName)
 	if ephemeralDir := strings.TrimSpace(opts.DSHOverlayPatchDir); ephemeralDir != "" {
 		if err := removeProjectionFile(homeRoot, patchRel); err != nil {
-			return "", "", "", fmt.Errorf("remove stale persistent dsh overlay patch: %w", err)
+			return "", "", "", "", fmt.Errorf("remove stale persistent dsh overlay patch: %w", err)
 		}
 		if err := removeProjectionFile(homeRoot, bridgeRel); err != nil {
-			return "", "", "", fmt.Errorf("remove stale persistent dsh bridge: %w", err)
+			return "", "", "", "", fmt.Errorf("remove stale persistent dsh bridge: %w", err)
 		}
 		if err := privatefs.EnsureDir(ephemeralDir); err != nil {
-			return "", "", "", fmt.Errorf("prepare dsh ephemeral patch dir: %w", err)
+			return "", "", "", "", fmt.Errorf("prepare dsh ephemeral patch dir: %w", err)
 		}
 		if bridgeModuleRef != "" {
 			bridgePath, err = WriteDSHBridgeModule(ephemeralDir)
 			if err != nil {
-				return "", "", "", fmt.Errorf("write ephemeral dsh bridge module: %w", err)
+				return "", "", "", "", fmt.Errorf("write ephemeral dsh bridge module: %w", err)
 			}
 		}
 		ephemeralPatchPath := filepath.Join(ephemeralDir, DSHOverlayPatchFileName)
 		if err := privatefs.WriteFile(ephemeralPatchPath, patchBytes, false); err != nil {
-			return "", "", "", fmt.Errorf("write ephemeral dsh overlay patch: %w", err)
+			return "", "", "", "", fmt.Errorf("write ephemeral dsh overlay patch: %w", err)
 		}
-		return ephemeralPatchPath, bridgePath, profileName, nil
+		return ephemeralPatchPath, bridgePath, bridgeNonce, profileName, nil
 	}
 	if bridgeModuleRef != "" {
 		if err := replaceProjectionFile(homeRoot, bridgeRel, DSHBridgeSource()); err != nil {
-			return "", "", "", fmt.Errorf("write dsh bridge module: %w", err)
+			return "", "", "", "", fmt.Errorf("write dsh bridge module: %w", err)
 		}
 		bridgePath = filepath.Join(homePath, bridgeRel)
 	}
 	if err := replaceProjectionFile(homeRoot, patchRel, patchBytes); err != nil {
-		return "", "", "", fmt.Errorf("write dsh overlay patch: %w", err)
+		return "", "", "", "", fmt.Errorf("write dsh overlay patch: %w", err)
 	}
-	return filepath.Join(homePath, patchRel), bridgePath, profileName, nil
+	return filepath.Join(homePath, patchRel), bridgePath, bridgeNonce, profileName, nil
 }
 
 func syncDSHManagedProfileBridge(homeRoot *os.Root, homePath, managedProfileDir string) (bool, error) {

@@ -310,12 +310,11 @@ export const FIRST_LOCAL_SKILL_IMPORT_COMPUTER_VERSION = "0.85.0";
 // for releases below this floor.
 export const FIRST_MODEL_INVOKE_SAMPLING_COMPUTER_VERSION = "0.86.0";
 
-// The first release that handles managed DeepSeek Harness extension control
-// actions (`dsh_extensions_*`) inside the isolated `linger-acp` profile. Older
-// Computers reject unknown actions, so Gateway refuses them fail-closed before
-// sending.
-export const FIRST_DSH_EXTENSIONS_COMPUTER_VERSION = "0.86.0";
-
+// Managed DeepSeek Harness extension control actions (`dsh_extensions_*`)
+// inside the isolated `linger-acp` profile. Gated by explicit post-welcome
+// Daemon capability advertisement (`dsh_extensions_supported`) rather than
+// daemon_version heuristics so older 0.86.0 Daemons never receive unknown
+// actions.
 const DSH_EXTENSIONS_CONTROL_ACTIONS: ReadonlySet<string> = new Set([
   "dsh_extensions_list",
   "dsh_extensions_set_enabled",

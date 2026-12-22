@@ -2,6 +2,8 @@ package dshplugins
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -35,7 +37,7 @@ func discoverExtensionSurface(
 	titles map[string][2]string,
 	hostDSHHome string,
 	allowHostPlugins bool,
-) ([]ExtensionMCPServer, []ExtensionSkill) {
+) ([]ExtensionMCPServer, []ExtensionSkill, error) {
 	mcpMap := map[string]ExtensionMCPServer{}
 	skillMap := map[string]ExtensionSkill{}
 
@@ -51,20 +53,31 @@ func discoverExtensionSurface(
 			titleEn = humanizeBundleName(pkgName)
 		}
 
-		pkgDir := resolveSafeBundleDirectory(managedProfileDir, install.PackageRoot, pkgName)
+		pkgDir, err := resolveSafeBundleDirectoryWithErr(managedProfileDir, install.PackageRoot, pkgName)
+		if err != nil {
+			return nil, nil, fmt.Errorf("inspect enabled extension %s: %w", pkgName, err)
+		}
 		if pkgDir == "" {
 			continue
 		}
-		inspectBundlePackageDir(pkgDir, pkgName, titleEn, titleZh, mcpMap, skillMap)
+		if err := inspectBundlePackageDir(pkgDir, pkgName, titleEn, titleZh, mcpMap, skillMap); err != nil {
+			return nil, nil, fmt.Errorf("inspect enabled extension %s surface: %w", pkgName, err)
+		}
 	}
 
 	// Inspect profile-level cordis.patch.yml for user-configured mcp-manager entries.
 	if managedProfileDir != "" {
-		inspectPatchFileInRoot(managedProfileDir, "cordis.patch.yml", "linger-acp", "DeepSeek Harness", "DeepSeek Harness", mcpMap)
+		if err := inspectPatchFileInRoot(managedProfileDir, "cordis.patch.yml", "linger-acp", "DeepSeek Harness", "DeepSeek Harness", mcpMap); err != nil {
+			return nil, nil, fmt.Errorf("inspect managed profile patch: %w", err)
+		}
 	}
 	if allowHostPlugins && hostDSHHome != "" {
-		inspectPatchFileInRoot(filepath.Join(hostDSHHome, "profiles", "acp"), "cordis.patch.yml", "host-acp", "Local DeepSeek Environment", "\u672c\u5730 DeepSeek \u73af\u5883", mcpMap)
-		inspectPatchFileInRoot(hostDSHHome, "cordis.patch.yml", "host-dsh", "Local DeepSeek Environment", "\u672c\u5730 DeepSeek \u73af\u5883", mcpMap)
+		if err := inspectPatchFileInRoot(filepath.Join(hostDSHHome, "profiles", "acp"), "cordis.patch.yml", "host-acp", "Local DeepSeek Environment", "\u672c\u5730 DeepSeek \u73af\u5883", mcpMap); err != nil {
+			return nil, nil, fmt.Errorf("inspect host acp patch: %w", err)
+		}
+		if err := inspectPatchFileInRoot(hostDSHHome, "cordis.patch.yml", "host-dsh", "Local DeepSeek Environment", "\u672c\u5730 DeepSeek \u73af\u5883", mcpMap); err != nil {
+			return nil, nil, fmt.Errorf("inspect host dsh patch: %w", err)
+		}
 	}
 
 	mcps := make([]ExtensionMCPServer, 0, len(mcpMap))
@@ -89,13 +102,13 @@ func discoverExtensionSurface(
 		return skills[i].SourceExtension < skills[j].SourceExtension
 	})
 
-	return mcps, skills
+	return mcps, skills, nil
 }
 
-func resolveSafeBundleDirectory(managedProfileDir, installPkgRoot, pkgName string) string {
+func resolveSafeBundleDirectoryWithErr(managedProfileDir, installPkgRoot, pkgName string) (string, error) {
 	rel := packageNodeModulesRelPath(pkgName)
 	if rel == "" {
-		return ""
+		return "", nil
 	}
 	candidates := []string{}
 	if managedProfileDir != "" {
@@ -105,24 +118,36 @@ func resolveSafeBundleDirectory(managedProfileDir, installPkgRoot, pkgName strin
 		candidates = append(candidates, filepath.Join(installPkgRoot, rel))
 	}
 	for _, candidate := range candidates {
-		// Resolve inside node_modules (pnpm symlinks into .pnpm store inside node_modules).
-		// Verify that package.json is readable and belongs to pkgName.
 		resolved, err := filepath.EvalSymlinks(candidate)
 		if err != nil {
-			continue
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return "", err
 		}
 		info, err := os.Stat(resolved)
-		if err != nil || !info.IsDir() {
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return "", err
+		}
+		if !info.IsDir() {
 			continue
 		}
-		if raw, err := readBoundedRegularFile(filepath.Join(resolved, "package.json"), maxManifestReadBytes); err == nil {
-			var manifest dshPackageManifestJSON
-			if json.Unmarshal(raw, &manifest) == nil && manifest.Name == pkgName {
-				return resolved
+		raw, err := readBoundedRegularFile(filepath.Join(resolved, "package.json"), maxManifestReadBytes)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
 			}
+			return "", err
+		}
+		var manifest dshPackageManifestJSON
+		if json.Unmarshal(raw, &manifest) == nil && manifest.Name == pkgName {
+			return resolved, nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func inspectBundlePackageDir(
@@ -132,27 +157,39 @@ func inspectBundlePackageDir(
 	titleZh string,
 	mcpMap map[string]ExtensionMCPServer,
 	skillMap map[string]ExtensionSkill,
-) {
+) error {
 	root, err := os.OpenRoot(pkgDir)
 	if err != nil {
-		return
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
 	}
 	defer root.Close()
 
 	// 1. Inspect bundle patch file(s) declared in package.json for MCP servers.
-	if manifestRaw, err := readBoundedFromRoot(root, "package.json", maxManifestReadBytes); err == nil {
+	manifestRaw, err := readBoundedFromRoot(root, "package.json", maxManifestReadBytes)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err == nil {
 		var manifest dshPackageManifestJSON
 		if json.Unmarshal(manifestRaw, &manifest) == nil && manifest.DSH != nil && manifest.DSH.Bundle != nil {
 			for _, relPatch := range extractBundlePatchPaths(manifest.DSH.Bundle.Patch) {
-				if rawPatch, err := readBoundedFromRoot(root, relPatch, maxPatchInspectBytes); err == nil {
-					collectMCPFromPatchBytes(rawPatch, pkgName, titleEn, titleZh, mcpMap)
+				rawPatch, pErr := readBoundedFromRoot(root, relPatch, maxPatchInspectBytes)
+				if pErr != nil {
+					if errors.Is(pErr, os.ErrNotExist) {
+						continue
+					}
+					return pErr
 				}
+				collectMCPFromPatchBytes(rawPatch, pkgName, titleEn, titleZh, mcpMap)
 			}
 		}
 	}
 
 	// 2. Inspect bundled skills/<skill-dir>/SKILL.md safely via OpenRoot (O_NOFOLLOW semantics).
-	collectSkillsFromRoot(root, "skills", pkgName, titleEn, titleZh, skillMap)
+	return collectSkillsFromRoot(root, "skills", pkgName, titleEn, titleZh, skillMap)
 }
 
 func inspectPatchFileInRoot(
@@ -162,20 +199,27 @@ func inspectPatchFileInRoot(
 	titleEn string,
 	titleZh string,
 	mcpMap map[string]ExtensionMCPServer,
-) {
+) error {
 	if strings.TrimSpace(dir) == "" {
-		return
+		return nil
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
 	}
 	defer root.Close()
 	raw, err := readBoundedFromRoot(root, fileName, maxPatchInspectBytes)
 	if err != nil {
-		return
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
 	}
 	collectMCPFromPatchBytes(raw, sourcePkg, titleEn, titleZh, mcpMap)
+	return nil
 }
 
 func extractBundlePatchPaths(patch any) []string {
@@ -305,8 +349,14 @@ func redactMCPEndpoint(transport string, cfg map[string]any) string {
 	if scheme != "http" && scheme != "https" {
 		return ""
 	}
+	host := strings.ToLower(parsed.Host)
+	if scheme == "http" {
+		host = strings.TrimSuffix(host, ":80")
+	} else if scheme == "https" {
+		host = strings.TrimSuffix(host, ":443")
+	}
 	path := strings.TrimRight(parsed.Path, "/")
-	return scheme + "://" + strings.ToLower(parsed.Host) + path
+	return scheme + "://" + host + path
 }
 
 func collectSkillsFromRoot(
@@ -316,19 +366,25 @@ func collectSkillsFromRoot(
 	titleEn string,
 	titleZh string,
 	skillMap map[string]ExtensionSkill,
-) {
+) error {
 	info, err := root.Lstat(skillsRelDir)
-	if err != nil || !info.IsDir() {
-		return
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !info.IsDir() {
+		return nil
 	}
 	dirFile, err := root.Open(skillsRelDir)
 	if err != nil {
-		return
+		return err
 	}
 	defer dirFile.Close()
 	entries, err := dirFile.ReadDir(128)
 	if err != nil {
-		return
+		return err
 	}
 	for _, entry := range entries {
 		name := entry.Name()
@@ -337,13 +393,22 @@ func collectSkillsFromRoot(
 		}
 		childRel := filepath.Join(skillsRelDir, name)
 		childInfo, err := root.Lstat(childRel)
-		if err != nil || !childInfo.IsDir() {
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if !childInfo.IsDir() {
 			continue
 		}
 		skillFileRel := filepath.Join(childRel, "SKILL.md")
 		raw, err := readBoundedFromRoot(root, skillFileRel, maxSkillInspectBytes)
 		if err != nil {
-			continue
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
 		}
 		skillName, skillDesc := parseSkillFrontmatter(string(raw), name)
 		if skillName == "" {
@@ -358,6 +423,7 @@ func collectSkillsFromRoot(
 			SourceExtensionTitleZh: titleZh,
 		}
 	}
+	return nil
 }
 
 func parseSkillFrontmatter(content, fallbackName string) (name, description string) {

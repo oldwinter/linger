@@ -2974,6 +2974,10 @@ export interface RunnerHeartbeat {
    */
   host_ram_available_bytes?: number;
   host_memory_pressure_policy?: HostMemoryPressurePolicy;
+  /**
+   * Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.
+   */
+  dsh_extensions_supported?: boolean;
 }
 /**
  * Effective host memory pressure staggering policy configured on the Computer. Sent only when runner.welcome service_features names host_memory_pressure_policy.
@@ -3035,6 +3039,10 @@ export interface RunnerRuntimeDiagnostics {
    * Retained Agent Runner snapshots withheld from runner.hello before runner.welcome negotiated dsh_runtime. Sent only when runner.welcome service_features advertises dsh_runtime.
    */
   agent_runners?: AgentRunnerSnapshot[];
+  /**
+   * Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.
+   */
+  dsh_extensions_supported?: boolean;
 }
 /**
  * One herdr agent pane that just became blocked, or finished work (working to idle or done), on this Computer. Sent once per pane state change while connected; nothing is resent after a reconnect.

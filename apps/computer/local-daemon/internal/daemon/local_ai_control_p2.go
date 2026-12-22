@@ -134,6 +134,9 @@ func classifyLocalAiControlError(err error) (code, message string, retryable boo
 	if errors.As(err, &dshErr) {
 		return dshErr.Code, dshErr.Message, false
 	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "LOCAL_AI_CONTROL_EXPIRED", "The local AI control request expired; try again.", true
+	}
 	return "LOCAL_AI_CONTROL_INVALID", err.Error(), false
 }
 

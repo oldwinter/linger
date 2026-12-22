@@ -93,9 +93,12 @@ type dshPackageManifestJSON struct {
 	} `json:"dsh"`
 }
 
-func resolveDSHInstallation(explicitBinary, explicitPkgRoot string, env map[string]string) dshInstallInfo {
+func resolveDSHInstallation(explicitBinary, explicitPkgRoot, explicitVersion string, env map[string]string) dshInstallInfo {
 	if trimmedRoot := strings.TrimSpace(explicitPkgRoot); trimmedRoot != "" {
-		ver := readPackageVersionFromDir(trimmedRoot)
+		ver := strings.TrimSpace(explicitVersion)
+		if ver == "" {
+			ver = readPackageVersionFromDir(trimmedRoot)
+		}
 		return dshInstallInfo{
 			Installed:   ver != "" || fileExists(filepath.Join(trimmedRoot, "package.json")),
 			BinaryPath:  strings.TrimSpace(explicitBinary),
@@ -113,8 +116,8 @@ func resolveDSHInstallation(explicitBinary, explicitPkgRoot string, env map[stri
 	}
 
 	pkgRoot := findDSHPackageRootFromBinary(binPath)
-	ver := ""
-	if pkgRoot != "" {
+	ver := strings.TrimSpace(explicitVersion)
+	if ver == "" && pkgRoot != "" {
 		ver = readPackageVersionFromDir(pkgRoot)
 	}
 	return dshInstallInfo{
@@ -126,6 +129,14 @@ func resolveDSHInstallation(explicitBinary, explicitPkgRoot string, env map[stri
 }
 
 func locateDSHBinary(env map[string]string) string {
+	// Honor LINGER_DSH_PATH identically to computerconfig.SelectedRuntimePath
+	// and provider/discovery.go before falling back to app bundles or PATH.
+	if selected := lookupEnvCaseInsensitive(env, "LINGER_DSH_PATH"); selected != "" {
+		if info, err := os.Stat(selected); err == nil && !info.IsDir() {
+			return filepath.Clean(selected)
+		}
+		return ""
+	}
 	home := lookupEnvCaseInsensitive(env, "HOME")
 	if home == "" {
 		home = lookupEnvCaseInsensitive(env, "USERPROFILE")
@@ -135,10 +146,30 @@ func locateDSHBinary(env map[string]string) string {
 			return candidate
 		}
 	}
+	if pathVal := lookupEnvCaseInsensitive(env, "PATH"); pathVal != "" {
+		for _, dir := range filepath.SplitList(pathVal) {
+			if strings.TrimSpace(dir) == "" {
+				continue
+			}
+			for _, name := range dshExecutableNames() {
+				candidate := filepath.Join(dir, name)
+				if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+					return candidate
+				}
+			}
+		}
+	}
 	if p, err := exec.LookPath("dsh"); err == nil && strings.TrimSpace(p) != "" {
 		return p
 	}
 	return ""
+}
+
+func dshExecutableNames() []string {
+	if runtime.GOOS == "windows" {
+		return []string{"dsh.exe", "dsh.cmd", "dsh"}
+	}
+	return []string{"dsh"}
 }
 
 func findDSHPackageRootFromBinary(binPath string) string {
@@ -185,13 +216,13 @@ func loadOfficialCatalogOffline(install dshInstallInfo, hostPlatform string) off
 		Hidden:     map[string]bool{},
 	}
 	if install.PackageRoot == "" {
-		cat.Connectors = fallbackOfficialConnectors()
+		cat.Connectors = fallbackOfficialConnectors(install.Version)
 		return cat
 	}
 
 	root, err := os.OpenRoot(install.PackageRoot)
 	if err != nil {
-		cat.Connectors = fallbackOfficialConnectors()
+		cat.Connectors = fallbackOfficialConnectors(install.Version)
 		return cat
 	}
 	defer root.Close()
@@ -199,7 +230,7 @@ func loadOfficialCatalogOffline(install dshInstallInfo, hostPlatform string) off
 	bundlesRel := filepath.Join("node_modules", "@deepseek-ai", "dsh-official-bundles", "lib", "index.js")
 	rawJS, err := readBoundedFromRoot(root, bundlesRel, maxBundleJSReadBytes)
 	if err != nil {
-		cat.Connectors = fallbackOfficialConnectors()
+		cat.Connectors = fallbackOfficialConnectors(install.Version)
 		return cat
 	}
 	jsText := string(rawJS)
@@ -230,7 +261,7 @@ func loadOfficialCatalogOffline(install dshInstallInfo, hostPlatform string) off
 	// Parse offline official connector catalog embedded in `dsh-official-bundles`.
 	connectors := extractOfficialCatalogEntries(jsText, "OFFICIAL_CONNECTOR_CATALOG", CategoryConnector, install.Version)
 	if len(connectors) == 0 {
-		connectors = fallbackOfficialConnectors()
+		connectors = fallbackOfficialConnectors(install.Version)
 	}
 	cat.Connectors = connectors
 
@@ -314,6 +345,7 @@ func readShippedOptionalBundleMeta(
 		InstalledVersion: strings.TrimSpace(manifest.Version),
 		AvailableVersion: strings.TrimSpace(manifest.Version),
 		ProbeStatus:      "unknown",
+		Official:         true,
 		SourceType:       "official",
 		CanUninstall:     false,
 	}
@@ -462,6 +494,7 @@ func extractOfficialCatalogEntries(jsText, constName string, category ExtensionC
 			AvailableVersion: dshVersion,
 			ProbeStatus:      "unknown",
 			OverlapHint:      connectorOverlapHints[pkgName],
+			Official:         true,
 			SourceType:       "official",
 			CanUninstall:     true,
 		})
@@ -502,89 +535,104 @@ func unescapeJSONStringLiteral(raw string) string {
 	return raw
 }
 
-func fallbackOfficialConnectors() []ExtensionEntry {
+func fallbackOfficialConnectors(dshVersion string) []ExtensionEntry {
+	ver := strings.TrimSpace(dshVersion)
 	return []ExtensionEntry{
 		{
-			PackageName:   "@deepseek-ai/dsh-feishu",
-			Category:      CategoryConnector,
-			Title:         "Feishu",
-			TitleZh:       "\u98de\u4e66",
-			Description:   "Use Feishu documents, messages, and other authorized features in conversations.",
-			DescriptionZh: "\u5728\u5bf9\u8bdd\u4e2d\u4f7f\u7528\u98de\u4e66\u6587\u6863\u3001\u6d88\u606f\u53ca\u5176\u4ed6\u5df2\u6388\u6743\u7684\u529f\u80fd\u3002",
-			Status:        "not_installed",
-			OverlapHint:   "feishu",
-			SourceType:    "official",
-			CanUninstall:  true,
+			PackageName:      "@deepseek-ai/dsh-feishu",
+			Category:         CategoryConnector,
+			Title:            "Feishu",
+			TitleZh:          "\u98de\u4e66",
+			Description:      "Use Feishu documents, messages, and other authorized features in conversations.",
+			DescriptionZh:    "\u5728\u5bf9\u8bdd\u4e2d\u4f7f\u7528\u98de\u4e66\u6587\u6863\u3001\u6d88\u606f\u53ca\u5176\u4ed6\u5df2\u6388\u6743\u7684\u529f\u80fd\u3002",
+			Status:           "not_installed",
+			AvailableVersion: ver,
+			OverlapHint:      "feishu",
+			Official:         true,
+			SourceType:       "official",
+			CanUninstall:     true,
 		},
 		{
-			PackageName:   "@deepseek-ai/dsh-wecom",
-			Category:      CategoryConnector,
-			Title:         "WeCom",
-			TitleZh:       "\u4f01\u4e1a\u5fae\u4fe1",
-			Description:   "Use WeCom docs, calendar, meetings, to-dos, and messages in conversations.",
-			DescriptionZh: "\u5728\u5bf9\u8bdd\u4e2d\u4f7f\u7528\u4f01\u4e1a\u5fae\u4fe1\u7684\u6587\u6863\u3001\u65e5\u7a0b\u3001\u4f1a\u8bae\u3001\u5f85\u529e\u548c\u6d88\u606f\u3002",
-			Status:        "not_installed",
-			OverlapHint:   "wecom",
-			SourceType:    "official",
-			CanUninstall:  true,
+			PackageName:      "@deepseek-ai/dsh-wecom",
+			Category:         CategoryConnector,
+			Title:            "WeCom",
+			TitleZh:          "\u4f01\u4e1a\u5fae\u4fe1",
+			Description:      "Use WeCom docs, calendar, meetings, to-dos, and messages in conversations.",
+			DescriptionZh:    "\u5728\u5bf9\u8bdd\u4e2d\u4f7f\u7528\u4f01\u4e1a\u5fae\u4fe1\u7684\u6587\u6863\u3001\u65e5\u7a0b\u3001\u4f1a\u8bae\u3001\u5f85\u529e\u548c\u6d88\u606f\u3002",
+			Status:           "not_installed",
+			AvailableVersion: ver,
+			OverlapHint:      "wecom",
+			Official:         true,
+			SourceType:       "official",
+			CanUninstall:     true,
 		},
 		{
-			PackageName:   "@deepseek-ai/dsh-dingtalk",
-			Category:      CategoryConnector,
-			Title:         "DingTalk",
-			TitleZh:       "\u9489\u9489",
-			Description:   "Use DingTalk calendar, to-dos, docs, AI tables, group chats, and contacts in conversations.",
-			DescriptionZh: "\u5728\u5bf9\u8bdd\u4e2d\u4f7f\u7528\u9489\u9489\u7684\u65e5\u7a0b\u3001\u5f85\u529e\u3001\u6587\u6863\u3001AI \u8868\u683c\u3001\u7fa4\u804a\u548c\u901a\u8baf\u5f55\u3002",
-			Status:        "not_installed",
-			OverlapHint:   "dingtalk",
-			SourceType:    "official",
-			CanUninstall:  true,
+			PackageName:      "@deepseek-ai/dsh-dingtalk",
+			Category:         CategoryConnector,
+			Title:            "DingTalk",
+			TitleZh:          "\u9489\u9489",
+			Description:      "Use DingTalk calendar, to-dos, docs, AI tables, group chats, and contacts in conversations.",
+			DescriptionZh:    "\u5728\u5bf9\u8bdd\u4e2d\u4f7f\u7528\u9489\u9489\u7684\u65e5\u7a0b\u3001\u5f85\u529e\u3001\u6587\u6863\u3001AI \u8868\u683c\u3001\u7fa4\u804a\u548c\u901a\u8baf\u5f55\u3002",
+			Status:           "not_installed",
+			AvailableVersion: ver,
+			OverlapHint:      "dingtalk",
+			Official:         true,
+			SourceType:       "official",
+			CanUninstall:     true,
 		},
 		{
-			PackageName:   "@deepseek-ai/dsh-tencent-meeting",
-			Category:      CategoryConnector,
-			Title:         "Tencent Meeting",
-			TitleZh:       "\u817e\u8baf\u4f1a\u8bae",
-			Description:   "Use Tencent Meeting meetings, recordings, minutes, and meeting reports in conversations.",
-			DescriptionZh: "\u5728\u5bf9\u8bdd\u4e2d\u4f7f\u7528\u817e\u8baf\u4f1a\u8bae\u7684\u4f1a\u8bae\u3001\u5f55\u5236\u3001\u7eaa\u8981\u548c\u4f1a\u8bae\u62a5\u544a\u3002",
-			Status:        "not_installed",
-			SourceType:    "official",
-			CanUninstall:  true,
+			PackageName:      "@deepseek-ai/dsh-tencent-meeting",
+			Category:         CategoryConnector,
+			Title:            "Tencent Meeting",
+			TitleZh:          "\u817e\u8baf\u4f1a\u8bae",
+			Description:      "Use Tencent Meeting meetings, recordings, minutes, and meeting reports in conversations.",
+			DescriptionZh:    "\u5728\u5bf9\u8bdd\u4e2d\u4f7f\u7528\u817e\u8baf\u4f1a\u8bae\u7684\u4f1a\u8bae\u3001\u5f55\u5236\u3001\u7eaa\u8981\u548c\u4f1a\u8bae\u62a5\u544a\u3002",
+			Status:           "not_installed",
+			AvailableVersion: ver,
+			Official:         true,
+			SourceType:       "official",
+			CanUninstall:     true,
 		},
 		{
-			PackageName:   "@deepseek-ai/dsh-notion",
-			Category:      CategoryConnector,
-			Title:         "Notion",
-			TitleZh:       "Notion",
-			Description:   "Use Notion pages, databases, and other authorized content in conversations.",
-			DescriptionZh: "\u5728\u5bf9\u8bdd\u4e2d\u4f7f\u7528 Notion \u9875\u9762\u3001\u6570\u636e\u5e93\u53ca\u5176\u4ed6\u5df2\u6388\u6743\u7684\u5185\u5bb9\u3002",
-			Status:        "not_installed",
-			OverlapHint:   "notion",
-			SourceType:    "official",
-			CanUninstall:  true,
+			PackageName:      "@deepseek-ai/dsh-notion",
+			Category:         CategoryConnector,
+			Title:            "Notion",
+			TitleZh:          "Notion",
+			Description:      "Use Notion pages, databases, and other authorized content in conversations.",
+			DescriptionZh:    "\u5728\u5bf9\u8bdd\u4e2d\u4f7f\u7528 Notion \u9875\u9762\u3001\u6570\u636e\u5e93\u53ca\u5176\u4ed6\u5df2\u6388\u6743\u7684\u5185\u5bb9\u3002",
+			Status:           "not_installed",
+			AvailableVersion: ver,
+			OverlapHint:      "notion",
+			Official:         true,
+			SourceType:       "official",
+			CanUninstall:     true,
 		},
 		{
-			PackageName:   "@deepseek-ai/dsh-tencent-docs",
-			Category:      CategoryConnector,
-			Title:         "Tencent Docs",
-			TitleZh:       "\u817e\u8baf\u6587\u6863",
-			Description:   "Use the Tencent Docs content you can access in conversations.",
-			DescriptionZh: "\u5728\u5bf9\u8bdd\u4e2d\u4f7f\u7528\u4f60\u6709\u6743\u9650\u7684\u817e\u8baf\u6587\u6863\u5185\u5bb9\u3002",
-			Status:        "not_installed",
-			SourceType:    "official",
-			CanUninstall:  true,
+			PackageName:      "@deepseek-ai/dsh-tencent-docs",
+			Category:         CategoryConnector,
+			Title:            "Tencent Docs",
+			TitleZh:          "\u817e\u8baf\u6587\u6863",
+			Description:      "Use the Tencent Docs content you can access in conversations.",
+			DescriptionZh:    "\u5728\u5bf9\u8bdd\u4e2d\u4f7f\u7528\u4f60\u6709\u6743\u9650\u7684\u817e\u8baf\u6587\u6863\u5185\u5bb9\u3002",
+			Status:           "not_installed",
+			AvailableVersion: ver,
+			Official:         true,
+			SourceType:       "official",
+			CanUninstall:     true,
 		},
 		{
-			PackageName:   "@deepseek-ai/dsh-linear",
-			Category:      CategoryConnector,
-			Title:         "Linear",
-			TitleZh:       "Linear",
-			Description:   "Use Linear issues, projects, and comments in conversations.",
-			DescriptionZh: "\u5728\u5bf9\u8bdd\u4e2d\u4f7f\u7528 Linear \u7684\u8bae\u9898\u3001\u9879\u76ee\u4e0e\u8bc4\u8bba\u3002",
-			Status:        "not_installed",
-			OverlapHint:   "linear",
-			SourceType:    "official",
-			CanUninstall:  true,
+			PackageName:      "@deepseek-ai/dsh-linear",
+			Category:         CategoryConnector,
+			Title:            "Linear",
+			TitleZh:          "Linear",
+			Description:      "Use Linear issues, projects, and comments in conversations.",
+			DescriptionZh:    "\u5728\u5bf9\u8bdd\u4e2d\u4f7f\u7528 Linear \u7684\u8bae\u9898\u3001\u9879\u76ee\u4e0e\u8bc4\u8bba\u3002",
+			Status:           "not_installed",
+			AvailableVersion: ver,
+			OverlapHint:      "linear",
+			Official:         true,
+			SourceType:       "official",
+			CanUninstall:     true,
 		},
 	}
 }
@@ -632,10 +680,17 @@ func validateManifestCompatibility(manifest *dshPackageManifestJSON, dshVersion,
 		}
 	}
 	if req := strings.TrimSpace(manifest.Engines.DSH); req != "" {
-		if strings.HasPrefix(req, "workspace:") {
+		if strings.HasPrefix(req, "workspace:") || !isValidSemverRange(req) {
 			return newCodedError(ErrCodeIncompatibleRuntime, "This extension declares an invalid runtime version requirement.", nil)
 		}
-		if dshVersion != "" && !SatisfiesSemverRange(dshVersion, req) {
+		if strings.TrimSpace(dshVersion) == "" {
+			return newCodedError(
+				ErrCodeIncompatibleRuntime,
+				"Could not confirm the installed DeepSeek Harness version required by this extension.",
+				nil,
+			)
+		}
+		if !SatisfiesSemverRange(dshVersion, req) {
 			return newCodedError(
 				ErrCodeIncompatibleRuntime,
 				"This extension is not compatible with the installed DeepSeek Harness version.",
@@ -727,9 +782,20 @@ func readBoundedFromRoot(root *os.Root, relPath string, maxBytes int64) ([]byte,
 	return data, nil
 }
 
-func fileExists(path string) bool {
+func fileExistsOrErr(path string) (bool, error) {
 	_, err := os.Stat(path)
-	return err == nil
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+func fileExists(path string) bool {
+	ok, _ := fileExistsOrErr(path)
+	return ok
 }
 
 func lookupEnvCaseInsensitive(env map[string]string, key string) string {
