@@ -12,6 +12,7 @@ import { type FormEvent, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { useAirgap } from "@/features/airgap/airgap-context";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -540,48 +541,52 @@ export function CustomModelsSection({
                 </label>
 
                 <div className="grid gap-2 sm:grid-cols-2">
-                  <label className="block space-y-1">
-                    <span className="text-[11px] font-medium text-foreground/85">
+                  <div className="block space-y-1">
+                    <span className="block text-[11px] font-medium text-foreground/85">
                       {t(m.remoteSourceLabel)}
                     </span>
-                    <select
+                    <Select
                       aria-label={t(m.remoteSourceLabel)}
-                      className="h-8 w-full rounded-lg border border-border bg-card px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="h-8 w-full text-xs"
                       disabled={remoteDisabled}
-                      onChange={(e) =>
-                        setSource(e.target.value as LocalCustomModelSource)
+                      onValueChange={(next) =>
+                        setSource(next as LocalCustomModelSource)
                       }
                       value={source}
                     >
-                      <option value="auto">{t(m.remoteSourceAuto)}</option>
-                      <option value="huggingface">{t(m.remoteSourceHf)}</option>
-                      <option value="modelscope">{t(m.remoteSourceMs)}</option>
-                    </select>
-                  </label>
+                      <SelectItem value="auto">
+                        {t(m.remoteSourceAuto)}
+                      </SelectItem>
+                      <SelectItem value="huggingface">
+                        {t(m.remoteSourceHf)}
+                      </SelectItem>
+                      <SelectItem value="modelscope">
+                        {t(m.remoteSourceMs)}
+                      </SelectItem>
+                    </Select>
+                  </div>
 
-                  <label className="block space-y-1">
-                    <span className="text-[11px] font-medium text-foreground/85">
+                  <div className="block space-y-1">
+                    <span className="block text-[11px] font-medium text-foreground/85">
                       {t(m.remoteCategoryLabel)}
                     </span>
-                    <select
+                    <Select
                       aria-label={t(m.remoteCategoryLabel)}
-                      className="h-8 w-full rounded-lg border border-border bg-card px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="h-8 w-full text-xs"
                       disabled={remoteDisabled}
-                      onChange={(e) => {
-                        setRemoteCategory(
-                          e.target.value as LocalCustomModelCategory,
-                        );
+                      onValueChange={(next) => {
+                        setRemoteCategory(next as LocalCustomModelCategory);
                         setRemoteCategoryDirty(true);
                       }}
                       value={remoteCategory}
                     >
                       {CATEGORIES.map((cat) => (
-                        <option key={cat} value={cat}>
+                        <SelectItem key={cat} value={cat}>
                           {categoryLabel(cat, t)}
-                        </option>
+                        </SelectItem>
                       ))}
-                    </select>
-                  </label>
+                    </Select>
+                  </div>
                 </div>
 
                 <label className="block space-y-1">
@@ -714,28 +719,26 @@ export function CustomModelsSection({
                 </label>
 
                 <div className="grid gap-2 sm:grid-cols-2">
-                  <label className="block space-y-1">
-                    <span className="text-[11px] font-medium text-foreground/85">
+                  <div className="block space-y-1">
+                    <span className="block text-[11px] font-medium text-foreground/85">
                       {t(m.localCategoryLabel)}
                     </span>
-                    <select
+                    <Select
                       aria-label={t(m.localCategoryLabel)}
-                      className="h-8 w-full rounded-lg border border-border bg-card px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="h-8 w-full text-xs"
                       disabled={!canMutate}
-                      onChange={(e) =>
-                        setLocalCategory(
-                          e.target.value as LocalCustomModelCategory,
-                        )
+                      onValueChange={(next) =>
+                        setLocalCategory(next as LocalCustomModelCategory)
                       }
                       value={localCategory}
                     >
                       {CATEGORIES.map((cat) => (
-                        <option key={cat} value={cat}>
+                        <SelectItem key={cat} value={cat}>
                           {categoryLabel(cat, t)}
-                        </option>
+                        </SelectItem>
                       ))}
-                    </select>
-                  </label>
+                    </Select>
+                  </div>
 
                   <label className="block space-y-1">
                     <span className="text-[11px] font-medium text-foreground/85">
