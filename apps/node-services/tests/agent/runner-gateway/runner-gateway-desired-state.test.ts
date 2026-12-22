@@ -1402,7 +1402,7 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
     conn2.disconnect();
   });
 
-  it("abandons deferred DSH operation as host_restart when post-welcome sync times out", async () => {
+  it("disconnects cleanly on post-welcome DSH sync timeout without abandoning or ACK-dropping a backlogged offline completion, and only classifies host_restart upon an explicit barrier frame (P1-D)", async () => {
     const gateway = createTestRunnerGateway({
       heartbeatIntervalMs: 1_000,
       operationCancelTimeoutMs: 60_000,
@@ -1462,9 +1462,53 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
         runtime: { type: "dsh", model: dshModel },
       }),
     );
-    const result = operation.result.catch((error: unknown) => error);
+    const started = peer1.sent.find(
+      (
+        frame,
+      ): frame is Extract<AgentToDaemonEnvelope, { type: "operation.start" }> =>
+        frame.type === "operation.start",
+    );
+    if (!started) throw new Error("Expected operation.start");
+    const opIdentity = {
+      protocol_version: started.protocol_version,
+      host_access: started.host_access,
+      tenant_id: started.tenant_id,
+      registration_id: started.registration_id,
+      assignment_revision: started.assignment_revision,
+      runner_id: started.runner_id,
+      execution_context_key: started.execution_context_key,
+      runtime_instance_id: started.runtime_instance_id,
+      context_view_ref: started.context_view_ref,
+      agent_id: started.agent_id,
+      operation_id: started.operation_id,
+      connection_epoch: started.connection_epoch,
+      runner_revision: started.runner_revision,
+      generation: started.generation,
+      execution_lease_id: started.execution_lease_id,
+      workspace_grant_id: started.workspace_grant_id,
+      runtime_type: started.runtime_type,
+    };
+    await conn1.receive({
+      ...opIdentity,
+      type: "operation.accepted",
+      command_id: started.command_id,
+      runner_pid: 100,
+      seq: 1,
+    });
+    let settled = false;
+    const outcome = operation.result.then(
+      (res) => {
+        settled = true;
+        return { ok: true as const, res };
+      },
+      (err: unknown) => {
+        settled = true;
+        return { ok: false as const, err };
+      },
+    );
 
-    // Reconnect without ever sending post-welcome DSH sync (e.g. DSH uninstalled).
+    // Reconnect while the serial queue is backed up past postWelcomeDshSyncTimeoutMs
+    // (simulating an 11s backlog exceeding the 10s barrier timeout).
     conn1.disconnect();
     const peer2 = new RecordingPeer();
     const conn2 = await gateway.acceptConnection(
@@ -1473,11 +1517,267 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
       peer2,
     );
 
-    await expect(result).resolves.toMatchObject({
-      code: "host_restart",
-      retryable: false,
+    await waitFor(() => peer2.closed.length > 0);
+    // Timeout MUST close & disconnect cleanly without retiring the pending DSH
+    // operation as host_restart and without sending operation.cancel.
+    expect(peer2.closed[0]?.code).toBe(1012);
+    expect(settled).toBe(false);
+    expect(
+      peer2.sent.some(
+        (frame) =>
+          frame.type === "cancel" &&
+          frame.target === "operation" &&
+          frame.operation_id === started.operation_id,
+      ),
+    ).toBe(false);
+
+    // Any late backlogged operation.completed arriving on timed-out conn2 MUST NOT
+    // be ACK-dropped; receive rejects because conn2 is already closed.
+    await expect(
+      conn2.receive({
+        ...opIdentity,
+        type: "operation.completed",
+        seq: 2,
+        result: {
+          type: "run",
+          final_response: "recovered after barrier timeout",
+          session: { threadId: "dsh-backlog-thread" },
+        },
+      } as unknown as DaemonToAgentEnvelope),
+    ).rejects.toThrow();
+    expect(peer2.sent.some((frame) => frame.type === "operation.ack")).toBe(
+      false,
+    );
+    expect(settled).toBe(false);
+
+    // Daemon reconnects cleanly on conn3 and replays the retained terminal before barrier.
+    const peer3 = new RecordingPeer();
+    const conn3 = await gateway.acceptConnection(
+      principal(),
+      makeLegacyHello(),
+      peer3,
+    );
+    await conn3.receive({
+      ...opIdentity,
+      type: "operation.completed",
+      seq: 2,
+      result: {
+        type: "run",
+        final_response: "recovered after barrier timeout",
+        session: { threadId: "dsh-backlog-thread" },
+      },
+    } as unknown as DaemonToAgentEnvelope);
+    await expect(outcome).resolves.toMatchObject({
+      ok: true,
+      res: { type: "run", final_response: "recovered after barrier timeout" },
     });
-    conn2.disconnect();
+    conn3.disconnect();
+  });
+
+  it("records post-welcome agent_runners revision floors before awaiting touch so concurrent cold-start ensure never emits stale rev 1 (P1-C)", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      operationCancelTimeoutMs: 60_000,
+    });
+    const dshModel = "deepseek-official/deepseek-chat";
+    const regId = testRegistrationId("dsh");
+    placeAgent(
+      gateway,
+      placement({
+        agentId: "agent-dsh-cold-adopt",
+        runtime: {
+          type: "dsh",
+          model: dshModel,
+          reasoning_effort: "low",
+        },
+      }),
+    );
+    placeAgent(
+      gateway,
+      placement({
+        agentId: "agent-dsh-cold-bump",
+        runtime: {
+          type: "dsh",
+          model: dshModel,
+          reasoning_effort: "high",
+        },
+      }),
+    );
+
+    const registry = testRegistryOf(gateway);
+    const originalTouch = registry.touch.bind(registry);
+    let touchStarted!: () => void;
+    const touchPaused = new Promise<void>((resolve) => {
+      touchStarted = resolve;
+    });
+    let releaseTouch!: () => void;
+    const touchGate = new Promise<void>((resolve) => {
+      releaseTouch = resolve;
+    });
+    let intercepted = false;
+    registry.touch = async (computerId, update) => {
+      if (
+        !intercepted &&
+        update.runtimeDiagnostics?.some((d) => d.type === "dsh")
+      ) {
+        intercepted = true;
+        touchStarted();
+        await touchGate;
+      }
+      return originalTouch(computerId, update);
+    };
+
+    const peer = new RecordingPeer();
+    const conn = await gateway.acceptConnection(
+      principal(),
+      {
+        ...hello(),
+        runtimes: ["codex"],
+        runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+      },
+      peer,
+    );
+
+    const dshDiagnostics = [
+      ...runtimeDiagnostics({ ready: ["codex"] }),
+      {
+        type: "dsh" as const,
+        status: "ready" as const,
+        protocol: "acp" as const,
+        version: "0.3.0-rc.4",
+        checked_at: "2026-07-30T00:00:05.000Z",
+        models: [
+          {
+            id: dshModel,
+            label: "DeepSeek Chat",
+            is_default: true,
+            allowed_reasoning_effort: ["low", "high"],
+          },
+        ],
+      },
+    ] as RunnerHello["runtime_diagnostics"];
+
+    // Start post-welcome diagnostics receive carrying DSH rev=7 runners; it
+    // pauses inside await computerRegistry.touch() BEFORE refreshComputerPlacements.
+    const receivePromise = conn.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      revision: 1,
+      sent_at: "2026-07-30T00:00:05.000Z",
+      runtime_diagnostics: dshDiagnostics,
+      agent_runners: [
+        {
+          runner_id: "computer-local",
+          tenant_id: "tenant-acme",
+          agent_id: "agent-dsh-cold-adopt",
+          runner_revision: 7,
+          registration_id: regId,
+          assignment_revision: 1,
+          workspace_grant_id: "grant-repo",
+          runtime: { type: "dsh", model: dshModel, reasoning_effort: "low" },
+          state: "ready",
+          runner_pid: 301,
+        },
+        {
+          runner_id: "computer-local",
+          tenant_id: "tenant-acme",
+          agent_id: "agent-dsh-cold-bump",
+          runner_revision: 7,
+          registration_id: regId,
+          assignment_revision: 1,
+          workspace_grant_id: "grant-repo",
+          runtime: { type: "dsh", model: dshModel, reasoning_effort: "low" },
+          state: "ready",
+          runner_pid: 302,
+        },
+      ],
+    });
+    await touchPaused;
+
+    // While touch() is still suspended, concurrent ensureReadyLocalAgentRunner
+    // calls MUST already see the rev=7 snapshot & floor (never emitting rev=1!).
+    const adoptedRev = await gateway.ensureReadyLocalAgentRunner({
+      agentId: "agent-dsh-cold-adopt",
+      modelId: dshModel,
+      reasoningEffort: "low",
+      placement: {
+        type: "local",
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+        computerId: "computer-local",
+        runtimeType: "dsh",
+        workspaceGrantId: "grant-repo",
+        assignmentRevision: 1,
+      },
+    });
+    expect(adoptedRev).toBe(7);
+    expect(
+      commands(peer, "agent_runner.ensure").filter(
+        (cmd) => cmd.agent_id === "agent-dsh-cold-adopt",
+      ),
+    ).toHaveLength(0);
+
+    const bumpReadyPromise = gateway.ensureReadyLocalAgentRunner({
+      agentId: "agent-dsh-cold-bump",
+      modelId: dshModel,
+      reasoningEffort: "high",
+      placement: {
+        type: "local",
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+        computerId: "computer-local",
+        runtimeType: "dsh",
+        workspaceGrantId: "grant-repo",
+        assignmentRevision: 1,
+      },
+    });
+    await waitFor(() =>
+      commands(peer, "agent_runner.ensure").some(
+        (cmd) => cmd.agent_id === "agent-dsh-cold-bump",
+      ),
+    );
+    const bumpCmd = commands(peer, "agent_runner.ensure").find(
+      (cmd) => cmd.agent_id === "agent-dsh-cold-bump",
+    )!;
+    expect(bumpCmd.runner_revision).toBe(8);
+
+    // Release touch() and confirm ready; no stale rev=1 or duplicate rev=9 ensure is sent.
+    releaseTouch();
+    await receivePromise;
+    await acknowledgeReady(conn, bumpCmd);
+    await expect(bumpReadyPromise).resolves.toBe(8);
+    expect(
+      commands(peer, "agent_runner.ensure").filter(
+        (cmd) => cmd.agent_id === "agent-dsh-cold-bump",
+      ),
+    ).toHaveLength(1);
+    conn.disconnect();
+
+    // Unit check: AgentRunnerDesiredState.adoptOrEnsure must never early-return
+    // an older rev=1 record when a higher rev=7 snapshot/floor arrives.
+    const desired = new AgentRunnerDesiredState();
+    const p = placement({
+      agentId: "agent-floor-guard",
+      runtime: { type: "dsh", model: dshModel },
+    });
+    const first = desired.ensure(p);
+    expect(first.record.runnerRevision).toBe(1);
+    const adopted = desired.adoptOrEnsure(p, {
+      runner_id: p.computerId,
+      tenant_id: p.tenantId,
+      agent_id: p.agentId,
+      runner_revision: 7,
+      registration_id: p.registrationId,
+      assignment_revision: p.assignmentRevision,
+      workspace_grant_id: p.workspaceGrantId,
+      runtime: p.runtime,
+      state: "ready",
+      runner_pid: 400,
+    });
+    expect(adopted.adopted).toBe(true);
+    expect(adopted.record.runnerRevision).toBe(7);
+    expect(adopted.record.observedMode).toBe("ready");
   });
 
   it("preserves reported runner_revision floor when initial catalog lacks the target model so later backfill adopts rev 7 or ensures rev 8 instead of stale rev 1 (P1-C)", async () => {

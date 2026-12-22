@@ -467,6 +467,31 @@ func TestDSHMixedReconnectReplaysOfflineCompletionBeforePostWelcomeSyncBarrier(t
 		t.Fatal(err)
 	}
 
+	// Third DSH operation completed on an earlier connection whose ACK was lost
+	// on the wire (NOT in this reconnect's reconcile_operation_ids): MUST NOT
+	// be replayed or falsely reported active in post-welcome ActiveOperations.
+	lostAckOldIdentity := OperationIdentity{
+		ProtocolVersion: protocol.Version,
+		TenantID:        "tenant-1",
+		RegistrationID:  "reg-dsh",
+		RunnerID:        "comp-mixed",
+		AgentID:         "agent-dsh",
+		OperationID:     "op-dsh-lost-ack-old",
+		RuntimeType:     "dsh",
+		OperationKind:   "run.start",
+	}
+	if _, err := ledger.Begin(t.Context(), lostAckOldIdentity); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.Complete(t.Context(), lostAckOldIdentity, protocol.Event{
+		Type:        protocol.EventOperationCompleted,
+		OperationID: "op-dsh-lost-ack-old",
+		RuntimeType: "dsh",
+		Payload:     json.RawMessage(`{"status":"completed"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	stream := &browserEventStream{}
 	d := &Daemon{
 		computerID:          "comp-mixed",
@@ -505,17 +530,28 @@ func TestDSHMixedReconnectReplaysOfflineCompletionBeforePostWelcomeSyncBarrier(t
 	if strings.Contains(string(syncEv.ActiveOperations), `"op-dsh-offline-done"`) {
 		t.Fatalf("already-replayed offline terminal op-dsh-offline-done must not be re-listed in ActiveOperations: %s", syncEv.ActiveOperations)
 	}
+	if strings.Contains(string(syncEv.ActiveOperations), `"op-dsh-lost-ack-old"`) {
+		t.Fatalf("unreconciled lost-ACK terminal op-dsh-lost-ack-old must not be falsely reported active: %s", syncEv.ActiveOperations)
+	}
 	if !strings.Contains(string(syncEv.AgentRunners), `"agent-dsh"`) {
 		t.Fatalf("post-welcome diagnostics missing agent_runners agent-dsh: %s", syncEv.AgentRunners)
 	}
 
-	// ActiveOrPendingReplay must STILL include a terminal op whose terminal
-	// sequence exceeds maxReplayedSeq (finished concurrently after replay read).
-	pendingJSON, err := ledger.ActiveOrPendingReplay(t.Context(), map[string]uint64{})
+	// ActiveOrPendingReplay includes a reconciled terminal op whose terminal
+	// sequence exceeds maxReplayedSeq (concurrent completion after replay read),
+	// while excluding unreconciled lost-ACK terminals not in reconciledIDs.
+	reconciledIDs := map[string]struct{}{
+		"op-dsh-offline-done": {},
+		"op-dsh-live":         {},
+	}
+	pendingJSON, err := ledger.ActiveOrPendingReplay(t.Context(), reconciledIDs, map[string]uint64{})
 	if err != nil {
 		t.Fatalf("ActiveOrPendingReplay: %v", err)
 	}
 	if !strings.Contains(string(pendingJSON), `"op-dsh-offline-done"`) {
-		t.Fatalf("expected un-replayed terminal op included by ActiveOrPendingReplay, got %s", pendingJSON)
+		t.Fatalf("expected reconciled un-replayed terminal op included by ActiveOrPendingReplay, got %s", pendingJSON)
+	}
+	if strings.Contains(string(pendingJSON), `"op-dsh-lost-ack-old"`) {
+		t.Fatalf("expected unreconciled lost-ACK terminal excluded by ActiveOrPendingReplay, got %s", pendingJSON)
 	}
 }

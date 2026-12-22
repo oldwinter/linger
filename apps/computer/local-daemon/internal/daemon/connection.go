@@ -1221,12 +1221,16 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	var hasDSHRunners bool
 	if allowDSHRuntime {
 		type retainedSyncLedger interface {
-			ActiveOrPendingReplay(context.Context, map[string]uint64) (json.RawMessage, error)
+			ActiveOrPendingReplay(context.Context, map[string]struct{}, map[string]uint64) (json.RawMessage, error)
+		}
+		reconciledIDs := make(map[string]struct{}, len(operationIDs))
+		for _, opID := range operationIDs {
+			reconciledIDs[opID] = struct{}{}
 		}
 		var activeOps json.RawMessage
 		var activeErr error
 		if syncLedger, ok := d.ledger.(retainedSyncLedger); ok {
-			activeOps, activeErr = syncLedger.ActiveOrPendingReplay(ctx, maxReplayedSeq)
+			activeOps, activeErr = syncLedger.ActiveOrPendingReplay(ctx, reconciledIDs, maxReplayedSeq)
 		} else {
 			activeOps, activeErr = d.ledger.Active(ctx)
 		}

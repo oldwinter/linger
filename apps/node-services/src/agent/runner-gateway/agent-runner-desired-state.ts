@@ -224,9 +224,22 @@ export class AgentRunnerDesiredState {
       this.#noteRevisionFloor(key, effectiveReported.runner_revision);
     }
     const current = this.#records.get(key);
+    const observedFloor = this.#observedRevisionFloor.get(key) ?? 0;
+    const hasHigherObservedRevision =
+      current !== undefined && observedFloor > current.runnerRevision;
+    const hasUnsyncedReportedSnapshot =
+      effectiveReported !== undefined &&
+      current !== undefined &&
+      effectiveReported.runner_revision >= current.runnerRevision &&
+      (current.observedMode !== "ready" ||
+        effectiveReported.runner_revision > current.runnerRevision ||
+        effectiveReported.state !== "ready" ||
+        !holdsPlacement(effectiveReported, placement));
     if (
       current?.desiredMode === "ready" &&
       current.observedMode !== "failed" &&
+      !hasHigherObservedRevision &&
+      !hasUnsyncedReportedSnapshot &&
       current.workspaceGrantId === placement.workspaceGrantId &&
       current.registrationId === placement.registrationId &&
       current.assignmentRevision === placement.assignmentRevision &&
@@ -237,7 +250,7 @@ export class AgentRunnerDesiredState {
     const known = Math.max(
       effectiveReported?.runner_revision ?? 0,
       current?.runnerRevision ?? 0,
-      this.#observedRevisionFloor.get(key) ?? 0,
+      observedFloor,
     );
     const held =
       effectiveReported?.state === "ready" &&

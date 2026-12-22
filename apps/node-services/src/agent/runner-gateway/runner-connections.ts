@@ -418,6 +418,9 @@ export class RunnerConnections {
           placements.some((placement) => placement.runtimeType === "dsh"));
       if (needsPostWelcomeDshSync) {
         connection.awaitingPostWelcomeDshSync = true;
+      }
+      await this.send(connection, welcome);
+      if (needsPostWelcomeDshSync) {
         const timer = setTimeout(() => {
           if (
             !connection.connected ||
@@ -428,24 +431,23 @@ export class RunnerConnections {
           }
           connection.awaitingPostWelcomeDshSync = false;
           delete connection.postWelcomeDshSyncTimer;
-          void this.owners
-            .operations()
-            .completeDeferredDshReconciliation(connection)
-            .catch((error) => {
-              logAgentEvent(
-                "warn",
-                "runner.connection.dsh_sync_timeout_reconcile_failed",
-                {
-                  computerId: connection.runnerId,
-                  error: error instanceof Error ? error.message : String(error),
-                },
-              );
-            });
+          logAgentEvent("warn", "runner.connection.dsh_sync_timeout", {
+            computerId: connection.runnerId,
+            connectionEpoch: connection.connectionEpoch,
+            deferredOperations:
+              connection.deferredDshReconcileOperations?.size ?? 0,
+          });
+          // Never retire pending DSH operations as host_restart on a barrier
+          // timeout: an offline-completed operation.completed frame may still
+          // be queued behind slow frames and must not be ACKed/dropped. Close
+          // and disconnect cleanly so the Daemon reconnects with its ledger
+          // intact and replays any retained terminals.
+          connection.peer.close(1012, "Post-welcome DSH sync timed out");
+          this.disconnect(connection);
         }, this.context.options.postWelcomeDshSyncTimeoutMs ?? POST_WELCOME_DSH_SYNC_TIMEOUT_MS);
         timer.unref?.();
         connection.postWelcomeDshSyncTimer = timer;
       }
-      await this.send(connection, welcome);
       const commandId = `registration-snapshot-${this.context.createId()}`;
       (connection.pendingRegistrationSnapshots ??= new Set()).add(commandId);
       await this.send(connection, {
@@ -828,6 +830,21 @@ export class RunnerConnections {
             },
             this.context.now(),
           );
+        }
+        if (
+          envelope.agent_runners !== undefined &&
+          envelope.agent_runners.length > 0
+        ) {
+          // Record reported Runner snapshots and revision floors synchronously
+          // BEFORE publishing the updated runtime_diagnostics catalog or
+          // awaiting computerRegistry.touch, so concurrent cold-start ensure
+          // calls cannot emit stale runner_revision=1 commands.
+          this.owners
+            .lifecycle()
+            .rememberReportedSnapshots(
+              connection.runnerId,
+              envelope.agent_runners,
+            );
         }
         connection.hello.runtime_diagnostics = envelope.runtime_diagnostics;
         const addedActiveOperations: RunnerHello["active_operations"] = [];

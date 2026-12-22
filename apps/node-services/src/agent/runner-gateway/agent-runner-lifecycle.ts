@@ -242,6 +242,21 @@ export class AgentRunnerLifecycle {
   }
 
   /**
+   * Synchronously records reported Runner snapshots and their runner_revision
+   * floors before a diagnostics frame publishes its updated model catalog or
+   * awaits registry I/O, preventing concurrent ensureReadyLocalAgentRunner
+   * calls from issuing stale runner_revision=1 commands.
+   */
+  rememberReportedSnapshots(
+    computerId: string,
+    reportedSnapshots: readonly AgentRunnerSnapshot[],
+  ): void {
+    for (const snapshot of reportedSnapshots) {
+      this.#agentRunners.rememberReportedSnapshot(computerId, snapshot);
+    }
+  }
+
+  /**
    * Re-resolves tracked unresolved placements against a Computer's updated
    * runtime model catalog and reconciles any Runner whose effective config
    * changed (for example restoring dynamic reasoning efforts or adopting DSH
