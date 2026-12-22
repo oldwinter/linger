@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 
@@ -75,14 +74,11 @@ func openSkillDir(path string, currentUID int) (*skillDir, error) {
 func (d *skillDir) Close() error { return d.file.Close() }
 
 func (d *skillDir) ReadDir() ([]os.DirEntry, error) {
-	entries, err := d.file.ReadDir(-1)
-	if err != nil {
-		return nil, err
-	}
-	slices.SortFunc(entries, func(a, b os.DirEntry) int {
-		return strings.Compare(a.Name(), b.Name())
-	})
-	return entries, nil
+	return d.readDirBounded(maxLocalSkillScanEntries)
+}
+
+func (d *skillDir) readDirBounded(maxEntries int) ([]os.DirEntry, error) {
+	return readSkillDirEntriesBounded(d.file, maxEntries)
 }
 
 func (d *skillDir) openChild(name string, currentUID int) (*os.File, *skillDir, fs.FileInfo, error) {

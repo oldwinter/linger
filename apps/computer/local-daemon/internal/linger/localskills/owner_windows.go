@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"unsafe"
 
@@ -151,14 +150,11 @@ func openSkillDir(path string, _ int) (*skillDir, error) {
 func (d *skillDir) Close() error { return d.file.Close() }
 
 func (d *skillDir) ReadDir() ([]os.DirEntry, error) {
-	entries, err := d.file.ReadDir(-1)
-	if err != nil {
-		return nil, err
-	}
-	slices.SortFunc(entries, func(a, b os.DirEntry) int {
-		return strings.Compare(a.Name(), b.Name())
-	})
-	return entries, nil
+	return d.readDirBounded(maxLocalSkillScanEntries)
+}
+
+func (d *skillDir) readDirBounded(maxEntries int) ([]os.DirEntry, error) {
+	return readSkillDirEntriesBounded(d.file, maxEntries)
 }
 
 func (d *skillDir) openChild(name string, _ int) (*os.File, *skillDir, fs.FileInfo, error) {

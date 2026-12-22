@@ -58,19 +58,35 @@ type CodexProjection struct {
 
 // PrepareCodexHome snapshots configuration, then publishes private files through
 // an opened directory handle. Session state is never read from the source home.
-func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (CodexProjection, error) {
+func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (projection CodexProjection, retErr error) {
 	if !filepath.IsAbs(home) || !filepath.IsAbs(opts.SharedHome) || filepath.Clean(home) == filepath.Clean(opts.SharedHome) {
 		return CodexProjection{}, errors.New("Codex projection requires distinct absolute source and Runtime homes")
 	}
-	config, err := readProjectionSource(filepath.Join(opts.SharedHome, "config.toml"))
-	if err != nil {
-		return CodexProjection{}, err
+	// Enforce the 4 MiB config.toml cap BEFORE TOML parsing so oversized files
+	// (whether 4 MiB+1 malformed TOML or 32 MiB+1 valid TOML) always classify
+	// as ErrCodexConfigLimitExceeded rather than unreadable or a generic error.
+	var (
+		config    []byte
+		configErr error
+	)
+	rawConfig, readConfigErr := readBoundedRegularFile(filepath.Join(opts.SharedHome, "config.toml"), maxCodexConfigBytes, ErrCodexConfigLimitExceeded)
+	if readConfigErr != nil {
+		if errors.Is(readConfigErr, ErrCodexConfigLimitExceeded) {
+			configErr = ErrCodexConfigLimitExceeded
+		} else {
+			configErr = ErrCodexConfigUnreadable
+		}
+	} else {
+		config = rawConfig
 	}
 	settings := make(map[string]any)
-	if len(config) != 0 {
+	if configErr == nil && len(config) != 0 {
 		if err := toml.Unmarshal(config, &settings); err != nil {
-			return CodexProjection{}, fmt.Errorf("parse Codex configuration: %w", err)
+			configErr = ErrCodexConfigUnreadable
 		}
+	}
+	if configErr != nil {
+		return CodexProjection{}, failClosedCodexHomeOnConfigError(home, opts, configErr, logger)
 	}
 	stripCodexUserKeys(settings)
 	if profiles, ok := settings["profiles"].(map[string]any); ok {
@@ -99,9 +115,12 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		files[name] = nil
 	}
 	// Parse and serialize the tree once. Desktop Skill entries are regenerated
-	// from discovered paths.
+	// from the same config snapshot and merged before config.toml is published.
 	if table, ok := settings["skills"].(map[string]any); ok {
 		delete(table, "config")
+		if len(table) == 0 {
+			delete(settings, "skills")
+		}
 	}
 	if err := collectConfigAssets(settings, home, opts, files, references, "root"); err != nil {
 		return CodexProjection{}, err
@@ -163,13 +182,86 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 			return CodexProjection{}, err
 		}
 	}
+	// Validate any existing projection record BEFORE mutating links or files
+	// so corrupt, empty, null, or incomplete state never leaves orphaned Skill
+	// links behind (P2-5, P2-6).
 	var previous projectionRecord
 	previousBytes, readErr := root.ReadFile(projectionState)
-	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-		return CodexProjection{}, readErr
+	if readErr != nil {
+		if !errors.Is(readErr, os.ErrNotExist) {
+			return CodexProjection{}, readErr
+		}
+	} else {
+		parsedPrevious, parseErr := parseCodexProjectionRecord(previousBytes)
+		if parseErr != nil {
+			return CodexProjection{}, parseErr
+		}
+		previous = parsedPrevious
 	}
-	if len(previousBytes) > 0 && json.Unmarshal(previousBytes, &previous) != nil {
-		return CodexProjection{}, errors.New("invalid Codex projection record")
+
+	var (
+		skillDigest       string
+		skillsRoot        *os.Root
+		createdSkillLinks []string
+		committed         bool
+	)
+	if !opts.probeOnly {
+		userHome := opts.UserHome
+		if userHome == "" {
+			userHome = filepath.Dir(opts.SharedHome)
+		}
+		if err := localProjectionDirectory(root, "skills"); err != nil {
+			return CodexProjection{}, err
+		}
+		// Pin the verified real skills directory handle once for sync,
+		// exclusive link creation, failure cleanup, and publish-failure
+		// rollback so a concurrent directory rename or symlink swap cannot
+		// split validation and mutation.
+		openedSkillsRoot, openErr := openExistingLocalProjectionDirectory(root, "skills")
+		if openErr != nil {
+			return CodexProjection{}, openErr
+		}
+		skillsRoot = openedSkillsRoot
+		defer skillsRoot.Close()
+		defer func() {
+			if committed || len(createdSkillLinks) == 0 {
+				return
+			}
+			if rbErr := rollbackCreatedCodexSkillLinks(skillsRoot, createdSkillLinks); rbErr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("rollback created Codex Skill links: %w", rbErr))
+			}
+		}()
+		// Compute skills and merged disable rules BEFORE publishing config.toml
+		// so no stripped intermediate config.toml is ever written to disk, and
+		// fail closed if scanning or stale-link cleanup fails.
+		syncResult, syncErr := syncCodexSkills(skillsRoot, home, opts.SharedHome, userHome, config, logger)
+		if syncErr != nil {
+			sanitizedErr := sanitizeCodexSkillSyncError(syncErr)
+			if logger != nil {
+				logger.Warn(
+					"Codex Skill projection unavailable",
+					"error", sanitizedErr,
+					"impact", "Codex home preparation failed closed so disable rules and stale skill projections cannot leak",
+					"remediation", "fix the Codex config.toml, skill directory size, or skills directory permissions and re-run",
+				)
+			}
+			return CodexProjection{}, fmt.Errorf("project Codex skills: %w", sanitizedErr)
+		}
+		skillDigest = syncResult.SkillDigest
+		createdSkillLinks = syncResult.CreatedLinks
+		if len(syncResult.DisableConfigs) > 0 {
+			skillsTable, _ := settings["skills"].(map[string]any)
+			if skillsTable == nil {
+				skillsTable = make(map[string]any, 1)
+				settings["skills"] = skillsTable
+			}
+			skillsTable["config"] = syncResult.DisableConfigs
+			merged, marshalErr := toml.Marshal(settings)
+			if marshalErr != nil {
+				return CodexProjection{}, marshalErr
+			}
+			files["config.toml"] = merged
+		}
 	}
 	if previous.Configuration != record.Configuration {
 		if err := removeProjectionFile(root, "models_cache.json"); err != nil {
@@ -181,9 +273,6 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		return CodexProjection{}, err
 	}
 	for _, name := range previous.Assets {
-		if !filepath.IsLocal(name) || filepath.Dir(name) != projectionAssets {
-			return CodexProjection{}, errors.New("invalid Codex projection asset")
-		}
 		if !slices.Contains(record.Assets, name) {
 			if err := removeProjectionFile(root, name); err != nil {
 				return CodexProjection{}, err
@@ -217,24 +306,7 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 			return CodexProjection{}, err
 		}
 	}
-	var skillDigest string
 	if !opts.probeOnly {
-		userHome := opts.UserHome
-		if userHome == "" {
-			userHome = filepath.Dir(opts.SharedHome)
-		}
-		if err := localProjectionDirectory(root, "skills"); err != nil {
-			return CodexProjection{}, err
-		}
-		skillDigest, err = syncCodexSkills(home, opts.SharedHome, userHome)
-		if err != nil {
-			if logger != nil {
-				logger.Warn("Codex Skill projection unavailable", "error", err)
-			}
-			// Skills that could not be projected stay unprojected the same way for
-			// every Operation until the source is fixed, so the identity does too.
-			skillDigest = "unavailable"
-		}
 		// Plugins reference installed files through their cache. Do not create or
 		// mutate anything in the user's source home when the cache is absent.
 		if err := localProjectionDirectory(root, "plugins"); err != nil {
@@ -251,6 +323,7 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 	if err := replaceProjectionFile(root, projectionState, encoded); err != nil {
 		return CodexProjection{}, err
 	}
+	committed = true
 	if opts.ModelsCache != nil {
 		seedCodexModelsCache(root, home, opts.SharedHome, opts.CodexVersion, *opts.ModelsCache, logger)
 	}
@@ -260,6 +333,143 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		SkillDigest:   skillDigest,
 		ModelProvider: codexProjectedModelProvider(settings),
 	}, nil
+}
+
+// parseCodexProjectionRecord strictly validates an existing
+// .linger-projection.json file, rejecting empty files, JSON null, missing
+// configuration digests ({}), unknown fields, trailing tokens, and invalid
+// asset paths.
+func parseCodexProjectionRecord(raw []byte) (projectionRecord, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return projectionRecord{}, errors.New("invalid Codex projection record")
+	}
+	var record projectionRecord
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&record); err != nil {
+		return projectionRecord{}, errors.New("invalid Codex projection record")
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return projectionRecord{}, errors.New("invalid Codex projection record")
+	}
+	if !isLowerHexSHA256(record.Configuration) {
+		return projectionRecord{}, errors.New("invalid Codex projection record")
+	}
+	for _, name := range record.Assets {
+		if !filepath.IsLocal(name) || filepath.Dir(name) != projectionAssets {
+			return projectionRecord{}, errors.New("invalid Codex projection asset")
+		}
+	}
+	return record, nil
+}
+
+func isLowerHexSHA256(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for i := range len(value) {
+		ch := value[i]
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// failClosedCodexHomeOnConfigError verifies real-directory identity (without
+// creating directories or following symlink aliases), validates any existing
+// projection record first (so corrupt state is never silently mutated), then
+// cleans pre-existing managed Skill links in the pinned real skills directory
+// before returning the path-free config error.
+func failClosedCodexHomeOnConfigError(home string, opts CodexHomeOptions, configErr error, logger *slog.Logger) error {
+	root, openErr := openExistingProjectionRoot(home)
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			return sanitizeCodexSkillSyncError(configErr)
+		}
+		sanitizedErr := sanitizeCodexSkillSyncError(errors.Join(configErr, stripPathError(openErr)))
+		if !opts.probeOnly && logger != nil {
+			logger.Warn(
+				"Codex Skill projection unavailable",
+				"error", sanitizedErr,
+				"impact", "Codex home preparation failed closed so disable rules and stale skill projections cannot leak",
+				"remediation", "fix the Codex config.toml, skill directory size, or skills directory permissions and re-run",
+			)
+		}
+		return fmt.Errorf("project Codex skills: %w", sanitizedErr)
+	}
+	defer root.Close()
+	if source, statErr := os.Stat(opts.SharedHome); statErr == nil {
+		target, targetErr := root.Stat(".")
+		if targetErr != nil {
+			return stripPathError(targetErr)
+		}
+		if os.SameFile(source, target) {
+			return errors.New("Codex source resolves to the Runtime home")
+		}
+	}
+	previousBytes, readErr := root.ReadFile(projectionState)
+	if readErr != nil {
+		if !errors.Is(readErr, os.ErrNotExist) {
+			return stripPathError(readErr)
+		}
+	} else if _, parseErr := parseCodexProjectionRecord(previousBytes); parseErr != nil {
+		return parseErr
+	}
+	if opts.probeOnly {
+		return sanitizeCodexSkillSyncError(configErr)
+	}
+	finalErr := configErr
+	skillsRoot, openSkillsErr := openExistingLocalProjectionDirectory(root, "skills")
+	if openSkillsErr == nil {
+		defer skillsRoot.Close()
+		if cleanErr := cleanupProjectedCodexSkills(skillsRoot, logger); cleanErr != nil {
+			finalErr = errors.Join(finalErr, fmt.Errorf("cleanup stale Codex Skill projections: %w", cleanErr))
+		}
+	} else if !errors.Is(openSkillsErr, os.ErrNotExist) {
+		finalErr = errors.Join(finalErr, fmt.Errorf("open Codex skills directory for cleanup: %w", stripPathError(openSkillsErr)))
+	}
+	sanitizedErr := sanitizeCodexSkillSyncError(finalErr)
+	if logger != nil {
+		logger.Warn(
+			"Codex Skill projection unavailable",
+			"error", sanitizedErr,
+			"impact", "Codex home preparation failed closed so disable rules and stale skill projections cannot leak",
+			"remediation", "fix the Codex config.toml, skill directory size, or skills directory permissions and re-run",
+		)
+	}
+	return fmt.Errorf("project Codex skills: %w", sanitizedErr)
+}
+
+// sanitizeCodexSkillSyncError removes raw host filesystem paths from known
+// unreadable-directory and unreadable-config errors while preserving errors.Is
+// chains (including errors.Join cleanup failures).
+func sanitizeCodexSkillSyncError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		parts := multi.Unwrap()
+		sanitized := make([]error, 0, len(parts))
+		for _, part := range parts {
+			if part != nil {
+				sanitized = append(sanitized, sanitizeCodexSkillSyncError(part))
+			}
+		}
+		return errors.Join(sanitized...)
+	}
+	switch {
+	case errors.Is(err, ErrSkillDirectoryUnreadable):
+		return ErrSkillDirectoryUnreadable
+	case errors.Is(err, ErrCodexConfigUnreadable):
+		return ErrCodexConfigUnreadable
+	case errors.Is(err, ErrCodexConfigLimitExceeded):
+		return ErrCodexConfigLimitExceeded
+	default:
+		return stripPathError(err)
+	}
 }
 
 // codexProjectedModelProvider resolves the active model_provider declared in
@@ -409,12 +619,12 @@ func readProjectionSource(path string) ([]byte, error) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read Codex projection source %s: %w", filepath.Base(path), err)
+		return nil, fmt.Errorf("read Codex projection source %s: %w", filepath.Base(path), stripPathError(err))
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, stripPathError(err)
 	}
 	const limit = 32 << 20
 	if !info.Mode().IsRegular() || info.Size() > limit {
@@ -422,7 +632,7 @@ func readProjectionSource(path string) ([]byte, error) {
 	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return nil, err
+		return nil, stripPathError(err)
 	}
 	if len(data) > limit {
 		return nil, errors.New("Codex projection source exceeds 32 MiB")
@@ -430,21 +640,53 @@ func readProjectionSource(path string) ([]byte, error) {
 	return data, nil
 }
 
-func openProjectionRoot(path string) (*os.Root, error) {
-	if err := privatefs.EnsureDir(path); err != nil {
+func openExistingProjectionRoot(path string) (*os.Root, error) {
+	named, err := os.Lstat(path)
+	if err != nil {
 		return nil, err
+	}
+	if named.Mode()&os.ModeSymlink != 0 || !named.IsDir() {
+		return nil, errors.New("Runtime home must remain a real directory")
 	}
 	root, err := os.OpenRoot(path)
 	if err != nil {
 		return nil, err
 	}
 	opened, e1 := root.Stat(".")
-	named, e2 := os.Lstat(path)
-	if e1 != nil || e2 != nil || !named.IsDir() || !os.SameFile(opened, named) {
+	rechecked, e2 := os.Lstat(path)
+	if e1 != nil || e2 != nil || rechecked.Mode()&os.ModeSymlink != 0 || !rechecked.IsDir() || !os.SameFile(opened, named) || !os.SameFile(opened, rechecked) {
 		_ = root.Close()
 		return nil, errors.New("Runtime home must remain the same real directory")
 	}
 	return root, nil
+}
+
+func openExistingLocalProjectionDirectory(root *os.Root, path string) (*os.Root, error) {
+	named, err := root.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if named.Mode()&os.ModeSymlink != 0 || !named.IsDir() {
+		return nil, fmt.Errorf("Runtime home %s must be a real directory", path)
+	}
+	subRoot, err := root.OpenRoot(path)
+	if err != nil {
+		return nil, err
+	}
+	opened, e1 := subRoot.Stat(".")
+	rechecked, e2 := root.Lstat(path)
+	if e1 != nil || e2 != nil || rechecked.Mode()&os.ModeSymlink != 0 || !rechecked.IsDir() || !os.SameFile(opened, named) || !os.SameFile(opened, rechecked) {
+		_ = subRoot.Close()
+		return nil, fmt.Errorf("Runtime home %s must remain the same real directory", path)
+	}
+	return subRoot, nil
+}
+
+func openProjectionRoot(path string) (*os.Root, error) {
+	if err := privatefs.EnsureDir(path); err != nil {
+		return nil, err
+	}
+	return openExistingProjectionRoot(path)
 }
 
 func localProjectionDirectory(root *os.Root, path string) error {
