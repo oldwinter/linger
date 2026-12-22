@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +43,37 @@ var (
 
 func contextInstanceConflict() error {
 	return fmt.Errorf("%w: %w", ErrContextConflict, ErrContextViewInstanceConflict)
+}
+
+type legacyUnownedInstanceConflictError struct {
+	err error
+}
+
+func (e legacyUnownedInstanceConflictError) Error() string { return e.err.Error() }
+func (e legacyUnownedInstanceConflictError) Unwrap() error { return e.err }
+
+// IsLegacyUnownedInstanceConflict reports whether err is an
+// ErrContextViewInstanceConflict caused specifically by an unowned
+// pre-instance-isolation row (empty instance_id) encountered by an instanced
+// ViewStore. Conflicts against rows owned by another non-empty instance (or
+// instanced rows seen by an uninstanced store) return false.
+func IsLegacyUnownedInstanceConflict(err error) bool {
+	var legacyErr legacyUnownedInstanceConflictError
+	return errors.As(err, &legacyErr)
+}
+
+func contextInstanceConflictFor(record ViewRecord, storeInstanceID, requestRunnerID, requestTenantID string) error {
+	err := contextInstanceConflict()
+	if strings.TrimSpace(storeInstanceID) == "" || strings.TrimSpace(record.InstanceID) != "" {
+		return err
+	}
+	if runnerID := strings.TrimSpace(requestRunnerID); runnerID != "" && strings.TrimSpace(record.View.RunnerID) != runnerID {
+		return err
+	}
+	if tenantID := strings.TrimSpace(requestTenantID); tenantID != "" && strings.TrimSpace(record.View.TenantID) != tenantID {
+		return err
+	}
+	return legacyUnownedInstanceConflictError{err: err}
 }
 
 // viewReadError keeps a storage failure distinct from a missing View. Reporting
@@ -195,6 +228,7 @@ type ViewStore struct {
 	adoptBusyMaxAttempts        int
 	adoptBusyInitialWait        time.Duration
 	adoptBusyMaxWait            time.Duration
+	adoptSQLiteBusyTimeout      time.Duration
 }
 
 // SetInstanceID binds this ViewStore to an active desktop/home instance ID.
@@ -215,17 +249,28 @@ type LegacyInstanceOwner struct {
 }
 
 const (
-	defaultAdoptBusyMaxAttempts = 3
-	defaultAdoptBusyInitialWait = 25 * time.Millisecond
-	defaultAdoptBusyMaxWait     = 100 * time.Millisecond
+	defaultAdoptBusyMaxAttempts   = 8
+	defaultAdoptBusyInitialWait   = 25 * time.Millisecond
+	defaultAdoptBusyMaxWait       = 250 * time.Millisecond
+	defaultAdoptSQLiteBusyTimeout = 25 * time.Millisecond
 )
 
+type adoptLegacyConfig struct {
+	instanceID        string
+	maxAttempts       int
+	initialWait       time.Duration
+	maxWait           time.Duration
+	sqliteBusyTimeout time.Duration
+}
+
 // AdoptLegacyInstanceViews atomically claims pre-instance-isolation Context
-// Views (instance_id == "") owned by owner.RunnerID and any tenant in
+// Views (empty instance_id) owned by owner.RunnerID and any tenant in
 // owner.TenantIDs into this ViewStore's active instance ID.
 //
 // Transient SQLite lock contention (SQLITE_BUSY / SQLITE_LOCKED) is retried
-// with bounded exponential backoff while respecting ctx cancellation. If lock
+// with bounded exponential backoff while respecting ctx cancellation and
+// capping each per-attempt SQLite busy_timeout without holding s.mu so
+// read-only queries such as AgentContextSnapshots are never stalled. If lock
 // contention persists past the retry budget, the returned error wraps
 // ErrContextStorage and ErrContextStorageBusy (never ErrContextConflict).
 //
@@ -238,29 +283,53 @@ const (
 //     different non-empty instance ID, unowned rows for that pair are left
 //     untouched so a foreign instance sharing StateDirectory cannot claim them.
 func (s *ViewStore) AdoptLegacyInstanceViews(ctx context.Context, owner LegacyInstanceOwner) (int64, error) {
-	maxAttempts, initialWait, maxWait := s.adoptBusyRetrySettings()
-	wait := initialWait
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		adopted, err := s.adoptLegacyInstanceViewsOnce(ctx, owner)
+	cfg, err := s.adoptLegacyConfig()
+	if err != nil {
+		return 0, err
+	}
+	runnerID := strings.TrimSpace(owner.RunnerID)
+	tenants := dedupeNonEmptyStrings(owner.TenantIDs)
+	if cfg.instanceID == "" || runnerID == "" || len(tenants) == 0 {
+		return 0, nil
+	}
+	wait := cfg.initialWait
+	for attempt := 1; attempt <= cfg.maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		adopted, err := s.adoptLegacyInstanceViewsOnce(ctx, cfg.instanceID, runnerID, tenants, cfg.sqliteBusyTimeout)
 		if err == nil {
 			return adopted, nil
 		}
-		if errors.Is(err, ErrContextClosed) {
+		if errors.Is(err, ErrContextClosed) || s.isClosed() {
+			return 0, ErrContextClosed
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			return 0, err
 		}
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
 		if isSQLiteLockError(err) {
-			if attempt < maxAttempts {
-				timer := time.NewTimer(wait)
+			if attempt < cfg.maxAttempts {
+				sleepFor := wait
+				if deadline, ok := ctx.Deadline(); ok {
+					remaining := time.Until(deadline)
+					if remaining <= 0 {
+						return 0, context.DeadlineExceeded
+					}
+					if remaining < sleepFor {
+						sleepFor = remaining
+					}
+				}
+				timer := time.NewTimer(sleepFor)
 				select {
 				case <-ctx.Done():
 					timer.Stop()
 					return 0, ctx.Err()
 				case <-timer.C:
 				}
-				wait = min(wait*2, maxWait)
+				wait = min(wait*2, cfg.maxWait)
 				continue
 			}
 			_ = s.observeStorage(ctx, "adopt_legacy_instance_views", err)
@@ -272,37 +341,101 @@ func (s *ViewStore) AdoptLegacyInstanceViews(ctx context.Context, owner LegacyIn
 	return 0, nil
 }
 
-func (s *ViewStore) adoptBusyRetrySettings() (maxAttempts int, initialWait, maxWait time.Duration) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	maxAttempts = s.adoptBusyMaxAttempts
-	if maxAttempts <= 0 {
-		maxAttempts = defaultAdoptBusyMaxAttempts
-	}
-	initialWait = s.adoptBusyInitialWait
-	if initialWait <= 0 {
-		initialWait = defaultAdoptBusyInitialWait
-	}
-	maxWait = s.adoptBusyMaxWait
-	if maxWait <= 0 {
-		maxWait = defaultAdoptBusyMaxWait
-	}
-	return maxAttempts, initialWait, maxWait
-}
-
-func (s *ViewStore) adoptLegacyInstanceViewsOnce(ctx context.Context, owner LegacyInstanceOwner) (int64, error) {
+func (s *ViewStore) adoptLegacyConfig() (adoptLegacyConfig, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
+		return adoptLegacyConfig{}, ErrContextClosed
+	}
+	cfg := adoptLegacyConfig{
+		instanceID:        strings.TrimSpace(s.instanceID),
+		maxAttempts:       s.adoptBusyMaxAttempts,
+		initialWait:       s.adoptBusyInitialWait,
+		maxWait:           s.adoptBusyMaxWait,
+		sqliteBusyTimeout: s.adoptSQLiteBusyTimeout,
+	}
+	if cfg.maxAttempts <= 0 {
+		cfg.maxAttempts = defaultAdoptBusyMaxAttempts
+	}
+	if cfg.initialWait <= 0 {
+		cfg.initialWait = defaultAdoptBusyInitialWait
+	}
+	if cfg.maxWait <= 0 {
+		cfg.maxWait = defaultAdoptBusyMaxWait
+	}
+	if cfg.sqliteBusyTimeout <= 0 {
+		cfg.sqliteBusyTimeout = defaultAdoptSQLiteBusyTimeout
+	}
+	return cfg, nil
+}
+
+func (s *ViewStore) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *ViewStore) adoptLegacyInstanceViewsOnce(
+	ctx context.Context,
+	inst string,
+	runnerID string,
+	tenants []string,
+	maxBusyTimeout time.Duration,
+) (int64, error) {
+	if s.isClosed() {
 		return 0, ErrContextClosed
 	}
-	inst := strings.TrimSpace(s.instanceID)
-	runnerID := strings.TrimSpace(owner.RunnerID)
-	tenants := dedupeNonEmptyStrings(owner.TenantIDs)
-	if inst == "" || runnerID == "" || len(tenants) == 0 {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		if s.isClosed() || errors.Is(err, sql.ErrConnDone) {
+			return 0, ErrContextClosed
+		}
+		return 0, err
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Fast WAL read pre-check avoids taking a SQLite write lock when there are
+	// no adoptable unowned rows for this authenticated owner.
+	hasAdoptable, err := hasAdoptableLegacyViews(ctx, conn, inst, runnerID, tenants)
+	if err != nil {
+		return 0, err
+	}
+	if !hasAdoptable {
 		return 0, nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+
+	busyTimeoutMs, err := boundedAdoptBusyTimeoutMs(ctx, maxBusyTimeout)
+	if err != nil {
+		return 0, err
+	}
+	pragmaCtx := context.WithoutCancel(ctx)
+	prevTimeoutMs, err := readConnectionBusyTimeout(pragmaCtx, conn)
+	if err != nil {
+		return 0, err
+	}
+	effectiveMs := busyTimeoutMs
+	if prevTimeoutMs >= 0 && prevTimeoutMs < effectiveMs {
+		effectiveMs = prevTimeoutMs
+	}
+	if effectiveMs != prevTimeoutMs {
+		if err := setConnectionBusyTimeout(pragmaCtx, conn, effectiveMs); err != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			return 0, err
+		}
+		defer func() {
+			// Restore the pooled connection's original busy_timeout before
+			// returning it to the pool; if restoration fails, discard the
+			// connection so mutated pragma state never leaks.
+			if restoreErr := setConnectionBusyTimeout(pragmaCtx, conn, prevTimeoutMs); restoreErr != nil {
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			}
+		}()
+	}
+
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -337,6 +470,70 @@ func (s *ViewStore) adoptLegacyInstanceViewsOnce(ctx context.Context, owner Lega
 		return 0, err
 	}
 	return adopted, nil
+}
+
+func hasAdoptableLegacyViews(ctx context.Context, conn *sql.Conn, inst, runnerID string, tenants []string) (bool, error) {
+	const checkQuery = `SELECT 1
+		FROM context_views_v3
+		WHERE instance_id = ''
+			AND CASE WHEN json_valid(view_json) THEN json_extract(view_json, '$.runner_id') END = ?
+			AND CASE WHEN json_valid(view_json) THEN json_extract(view_json, '$.tenant_id') END = ?
+			AND NOT EXISTS (
+				SELECT 1
+				FROM context_views_v3 existing
+				WHERE existing.instance_id <> ''
+					AND existing.instance_id <> ?
+					AND CASE WHEN json_valid(existing.view_json) THEN json_extract(existing.view_json, '$.runner_id') END = ?
+					AND CASE WHEN json_valid(existing.view_json) THEN json_extract(existing.view_json, '$.tenant_id') END = ?
+			)
+		LIMIT 1`
+	for _, tenantID := range tenants {
+		var marker int
+		err := conn.QueryRowContext(ctx, checkQuery, runnerID, tenantID, inst, runnerID, tenantID).Scan(&marker)
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+func boundedAdoptBusyTimeoutMs(ctx context.Context, maxBusyTimeout time.Duration) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	budget := maxBusyTimeout
+	if budget <= 0 {
+		budget = defaultAdoptSQLiteBusyTimeout
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return 0, context.DeadlineExceeded
+		}
+		if remaining < budget {
+			budget = remaining
+		}
+	}
+	return budget.Milliseconds(), nil
+}
+
+func readConnectionBusyTimeout(ctx context.Context, conn *sql.Conn) (int64, error) {
+	var timeoutMs int64
+	if err := conn.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&timeoutMs); err != nil {
+		return 0, err
+	}
+	return timeoutMs, nil
+}
+
+func setConnectionBusyTimeout(ctx context.Context, conn *sql.Conn, timeoutMs int64) error {
+	if timeoutMs < 0 {
+		timeoutMs = 0
+	}
+	_, err := conn.ExecContext(ctx, "PRAGMA busy_timeout = "+strconv.FormatInt(timeoutMs, 10))
+	return err
 }
 
 func dedupeNonEmptyStrings(values []string) []string {
@@ -384,17 +581,21 @@ func (s *ViewStore) SetAssistantWorkspaceValidator(validator func(dir string) er
 // instances or between uninstanced and instanced stores (P1-01).
 func (s *ViewStore) AgentContextSnapshots(ctx context.Context) ([]AgentContextSnapshot, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil, ErrContextClosed
 	}
 	inst := strings.TrimSpace(s.instanceID)
+	s.mu.Unlock()
 	rows, err := s.db.QueryContext(ctx, `SELECT cv.execution_context_key, cv.view_json, cv.workspace_path,
 		CASE WHEN av.status = 'bound' THEN av.visible_workspace_path ELSE '' END
 		FROM context_views_v3 cv
 		LEFT JOIN assistant_visible_workspaces av ON av.execution_context_key = cv.execution_context_key
 		WHERE cv.instance_id = ?`, inst)
 	if err != nil {
+		if s.isClosed() || errors.Is(err, sql.ErrConnDone) {
+			return nil, ErrContextClosed
+		}
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
@@ -641,8 +842,9 @@ func (s *ViewStore) Ensure(ctx context.Context, request ViewRequest, source Cont
 	current, readErr := s.read(ctx, request.ExecutionContextKey)
 	if readErr == nil {
 		if strings.TrimSpace(current.InstanceID) != strings.TrimSpace(s.instanceID) {
+			storeInst := s.instanceID
 			s.mu.Unlock()
-			return ViewRecord{}, contextInstanceConflict()
+			return ViewRecord{}, contextInstanceConflictFor(current, storeInst, request.RunnerID, request.TenantID)
 		}
 		adopted, moved, err := s.adoptMovedWorkspace(current)
 		if err != nil {
@@ -900,7 +1102,7 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 		return ViewRecord{}, readErr
 	}
 	if readErr == nil && strings.TrimSpace(current.InstanceID) != strings.TrimSpace(s.instanceID) {
-		return ViewRecord{}, contextInstanceConflict()
+		return ViewRecord{}, contextInstanceConflictFor(current, s.instanceID, view.RunnerID, view.TenantID)
 	}
 	if readErr == nil && !sameContextOwner(current.View, view) {
 		return ViewRecord{}, contextConflict("the retained View belongs to another owner")
@@ -1151,7 +1353,7 @@ func (s *ViewStore) CurrentView(ctx context.Context, executionContextKey, viewDi
 		return ViewRecord{}, viewReadError(err)
 	}
 	if strings.TrimSpace(record.InstanceID) != strings.TrimSpace(s.instanceID) {
-		return ViewRecord{}, contextInstanceConflict()
+		return ViewRecord{}, contextInstanceConflictFor(record, s.instanceID, "", "")
 	}
 	if record.Unready {
 		return ViewRecord{}, contextConflict("the View is still being published")

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1639,6 +1640,227 @@ func TestForeignInstanceContextViewRemainsFailClosedE2E(t *testing.T) {
 	}
 }
 
+func TestForeignInstanceConflictUnderSQLiteWriteLockFailsImmediatelyE2E(t *testing.T) {
+	t.Cleanup(func() { _, _ = native.StopAllParkedResidents() })
+
+	const (
+		localRunner = "runner-lock-conflict"
+		localTenant = "tenant-lock-conflict"
+		localInst   = "default-local2222222"
+		foreignInst = "default-foreign88888"
+		agentID     = "agent-lock-conflict"
+		memV1       = "foreign memory under sqlite write lock\n"
+	)
+
+	ctxKeyBytes, _ := json.Marshal([]string{"meta", agentID, "room", "room-lock-conflict"})
+	ctxKey := string(ctxKeyBytes)
+
+	cases := []struct {
+		name               string
+		daemonInstanceID   string
+		expectLegacyMarker bool
+		seedRows           func(viewsRoot, digest string) []seededLegacyContext
+	}{
+		{
+			name:               "explicit_foreign_instance_same_runner_and_tenant",
+			daemonInstanceID:   localInst,
+			expectLegacyMarker: false,
+			seedRows: func(viewsRoot, digest string) []seededLegacyContext {
+				return []seededLegacyContext{{
+					TenantID:            localTenant,
+					RunnerID:            localRunner,
+					AgentID:             agentID,
+					WorkspaceGrantID:    "grant-1",
+					ExecutionContextKey: ctxKey,
+					RuntimeInstanceID:   "rt-1",
+					ViewDigest:          digest,
+					WorkspacePath:       legacyContextWorkspacePath(viewsRoot, ctxKey),
+					MemoryBody:          memV1,
+					InstanceID:          foreignInst,
+				}}
+			},
+		},
+		{
+			name:               "unowned_row_belonging_to_foreign_tenant",
+			daemonInstanceID:   localInst,
+			expectLegacyMarker: false,
+			seedRows: func(viewsRoot, digest string) []seededLegacyContext {
+				return []seededLegacyContext{{
+					TenantID:            "tenant-other-home",
+					RunnerID:            localRunner,
+					AgentID:             agentID,
+					WorkspaceGrantID:    "grant-1",
+					ExecutionContextKey: ctxKey,
+					RuntimeInstanceID:   "rt-1",
+					ViewDigest:          digest,
+					WorkspacePath:       legacyContextWorkspacePath(viewsRoot, ctxKey),
+					MemoryBody:          memV1,
+					InstanceID:          "",
+				}}
+			},
+		},
+		{
+			name:               "unowned_row_blocked_when_other_instance_already_claims_runner_tenant",
+			daemonInstanceID:   localInst,
+			expectLegacyMarker: true,
+			seedRows: func(viewsRoot, digest string) []seededLegacyContext {
+				siblingKeyBytes, _ := json.Marshal([]string{"meta", agentID, "room", "room-foreign-sibling"})
+				siblingKey := string(siblingKeyBytes)
+				return []seededLegacyContext{
+					{
+						TenantID:            localTenant,
+						RunnerID:            localRunner,
+						AgentID:             agentID,
+						WorkspaceGrantID:    "grant-1",
+						ExecutionContextKey: ctxKey,
+						RuntimeInstanceID:   "rt-1",
+						ViewDigest:          digest,
+						WorkspacePath:       legacyContextWorkspacePath(viewsRoot, ctxKey),
+						MemoryBody:          memV1,
+						InstanceID:          "",
+					},
+					{
+						TenantID:            localTenant,
+						RunnerID:            localRunner,
+						AgentID:             agentID,
+						WorkspaceGrantID:    "grant-1",
+						ExecutionContextKey: siblingKey,
+						RuntimeInstanceID:   "rt-2",
+						ViewDigest:          digest,
+						WorkspacePath:       legacyContextWorkspacePath(viewsRoot, siblingKey),
+						MemoryBody:          memV1,
+						InstanceID:          foreignInst,
+					},
+				}
+			},
+		},
+		{
+			name:               "uninstanced_daemon_cannot_access_instanced_row",
+			daemonInstanceID:   "",
+			expectLegacyMarker: false,
+			seedRows: func(viewsRoot, digest string) []seededLegacyContext {
+				return []seededLegacyContext{{
+					TenantID:            localTenant,
+					RunnerID:            localRunner,
+					AgentID:             agentID,
+					WorkspaceGrantID:    "grant-1",
+					ExecutionContextKey: ctxKey,
+					RuntimeInstanceID:   "rt-1",
+					ViewDigest:          digest,
+					WorkspacePath:       legacyContextWorkspacePath(viewsRoot, ctxKey),
+					MemoryBody:          memV1,
+					InstanceID:          foreignInst,
+				}}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			makeCleanupWritable(t, root)
+			stateDir := filepath.Join(root, "state")
+			homeDir := filepath.Join(root, "home")
+			grantDir := filepath.Join(root, "grant")
+			if err := os.MkdirAll(homeDir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(grantDir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			viewsRoot := filepath.Join(stateDir, "context-views")
+			dbPath := filepath.Join(stateDir, "context-views.sqlite")
+
+			content := newTestViewContent(t)
+			ref := content.publish(t, protocol.Command{
+				ExecutionContextKey: ctxKey,
+				RuntimeInstanceID:   "rt-1",
+			}, content.mapping("MEMORY.md", memV1))
+			var viewRef lingercontext.ViewRef
+			_ = json.Unmarshal(ref, &viewRef)
+
+			seedV0110ContextViewDB(t, dbPath, viewsRoot, true, tc.seedRows(viewsRoot, viewRef.ViewDigest))
+
+			h := bootUpgradedDaemon(
+				t, stateDir, homeDir, grantDir, tc.daemonInstanceID, localRunner, localTenant,
+				content, true, "", nil,
+			)
+			defer h.shutdown()
+
+			// Hold an active SQLite BEGIN IMMEDIATE write lock on context-views.sqlite.
+			blockerDB, err := sqlitedb.Open(dbPath)
+			if err != nil {
+				t.Fatalf("open blocker db: %v", err)
+			}
+			defer func() { _ = blockerDB.Close() }()
+			blockerTx, err := blockerDB.Begin()
+			if err != nil {
+				t.Fatalf("acquire blocker write lock: %v", err)
+			}
+			defer func() { _ = blockerTx.Rollback() }()
+
+			cmd := buildRealOperationStartCommand(
+				"op-foreign-locked", localTenant, localRunner, agentID, "reg-agy", "antigravity",
+				ctxKey, "rt-1", ref,
+				map[string]any{
+					"kind":    "run.start",
+					"runtime": map[string]any{"type": "antigravity", "model": "gemini-pro"},
+					"session": map[string]any{"sessionId": "agy-foreign-locked", "lingerMaterialized": true},
+					"input":   map[string]any{"text": "must immediately refuse as context_conflict"},
+				},
+			)
+
+			// 1. Direct ensureContextView must fail immediately (< 500ms) with
+			// ErrContextViewInstanceConflict and never stall on SQLITE_BUSY.
+			ensureStart := time.Now()
+			ensureErr := h.daemon.ensureContextView(t.Context(), cmd, cmd.ContextViewRef)
+			ensureElapsed := time.Since(ensureStart)
+			if ensureElapsed >= 500*time.Millisecond {
+				t.Fatalf("ensureContextView under write lock took %v, want immediate < 500ms", ensureElapsed)
+			}
+			if !errors.Is(ensureErr, lingercontext.ErrContextViewInstanceConflict) {
+				t.Fatalf("ensureContextView err = %v, want ErrContextViewInstanceConflict", ensureErr)
+			}
+			if errors.Is(ensureErr, lingercontext.ErrContextStorageBusy) {
+				t.Fatalf("ensureContextView MUST NOT misclassify foreign conflict as ErrContextStorageBusy: %v", ensureErr)
+			}
+			if gotLegacy := lingercontext.IsLegacyUnownedInstanceConflict(ensureErr); gotLegacy != tc.expectLegacyMarker {
+				t.Fatalf("IsLegacyUnownedInstanceConflict(err) = %v, want %v (err=%v)", gotLegacy, tc.expectLegacyMarker, ensureErr)
+			}
+
+			// 2. Real handleOperationStart must fail promptly (< 1s) with
+			// non-retryable CONTEXT_VIEW_FAILED / reason=context_conflict.
+			opStart := time.Now()
+			if err := h.daemon.handleOperationStart(t.Context(), h.stream, cmd); err != nil {
+				t.Fatalf("handleOperationStart returned connection error: %v", err)
+			}
+			ev := waitTerminalOperationEvent(t, h.stream, cmd.OperationID)
+			opElapsed := time.Since(opStart)
+			if opElapsed >= time.Second {
+				t.Fatalf("handleOperationStart under write lock took %v, want < 1s", opElapsed)
+			}
+			if ev.Type != protocol.EventOperationFailed {
+				t.Fatalf("expected operation.failed, got %s payload=%s", ev.Type, string(ev.Payload))
+			}
+			var payload struct {
+				Code      string                            `json:"code"`
+				Retryable bool                              `json:"retryable"`
+				Failure   *provider.RuntimeExecutionFailure `json:"failure"`
+			}
+			if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+				t.Fatalf("unmarshal failure payload: %v", err)
+			}
+			if payload.Code != "CONTEXT_VIEW_FAILED" || payload.Retryable {
+				t.Fatalf("unexpected failure payload: %+v raw=%s", payload, string(ev.Payload))
+			}
+			wantDetail := "stage=context_view; code=CONTEXT_VIEW_FAILED; reason=context_conflict"
+			if payload.Failure == nil || payload.Failure.Detail != wantDetail {
+				t.Fatalf("failure=%+v, want detail=%q", payload.Failure, wantDetail)
+			}
+		})
+	}
+}
+
 func TestV0110UpgradeConcurrentOperationStartAdoptionE2E(t *testing.T) {
 	t.Cleanup(func() { _, _ = native.StopAllParkedResidents() })
 
@@ -1864,10 +2086,35 @@ func TestV0110UpgradeAdoptionSQLiteBusyE2E(t *testing.T) {
 		shortCtx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
 		defer cancel()
 		cmd1 := makeCmd("op-busy-deadline", ref, "deadline while locked")
+		snapDone := make(chan struct {
+			elapsed time.Duration
+			err     error
+		}, 1)
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			snapStart := time.Now()
+			_, snapErr := h.views.AgentContextSnapshots(t.Context())
+			snapDone <- struct {
+				elapsed time.Duration
+				err     error
+			}{elapsed: time.Since(snapStart), err: snapErr}
+		}()
+		opStart := time.Now()
 		if err := h.daemon.handleOperationStart(shortCtx, h.stream, cmd1); err != nil {
 			t.Fatalf("handleOperationStart(shortCtx): %v", err)
 		}
 		ev1 := waitTerminalOperationEvent(t, h.stream, cmd1.OperationID)
+		opElapsed := time.Since(opStart)
+		if opElapsed >= time.Second {
+			t.Fatalf("handleOperationStart(120ms deadline) under write lock took %v, want < 1s", opElapsed)
+		}
+		snapRes := <-snapDone
+		if snapRes.err != nil {
+			t.Fatalf("concurrent AgentContextSnapshots failed: %v", snapRes.err)
+		}
+		if snapRes.elapsed >= 500*time.Millisecond {
+			t.Fatalf("concurrent AgentContextSnapshots blocked for %v, want < 500ms", snapRes.elapsed)
+		}
 		if ev1.Type != protocol.EventOperationFailed {
 			t.Fatalf("expected operation.failed on lock deadline, got %s payload=%s", ev1.Type, string(ev1.Payload))
 		}

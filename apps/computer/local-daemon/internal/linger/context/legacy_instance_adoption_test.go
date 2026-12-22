@@ -530,3 +530,248 @@ func TestAdoptLegacyInstanceViewsSQLiteBusyExhaustedAndCancel(t *testing.T) {
 		t.Fatalf("AdoptLegacyInstanceViews after unlock = (%d, %v), want (1, nil)", adopted, err)
 	}
 }
+
+func TestIsLegacyUnownedInstanceConflictDistinguishesLegacyFromForeign(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "context-views.sqlite")
+	viewsRoot := filepath.Join(root, "context-views")
+
+	encode := func(tenantID, runnerID, agentID, key, digest string) string {
+		raw, _ := json.Marshal(View{
+			TenantID: tenantID, RunnerID: runnerID, AgentID: agentID,
+			WorkspaceGrantID: "grant-1", ExecutionContextKey: key,
+			RuntimeInstanceID: "rt-1", ViewDigest: digest,
+		})
+		return string(raw)
+	}
+
+	_, dOwnLegacy := makeEmptyViewManifest("ctx-own-legacy", "rt-1")
+	_, dForeignInst := makeEmptyViewManifest("ctx-foreign-inst", "rt-1")
+	_, dForeignTenant := makeEmptyViewManifest("ctx-foreign-tenant", "rt-1")
+	_, dForeignRunner := makeEmptyViewManifest("ctx-foreign-runner", "rt-1")
+
+	for _, key := range []string{"ctx-own-legacy", "ctx-foreign-inst", "ctx-foreign-tenant", "ctx-foreign-runner"} {
+		if err := os.MkdirAll(contextWorkspace(viewsRoot, key), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	seedRawV0110Store(t, dbPath, viewsRoot, true, func(exec func(string, ...any)) {
+		exec(`INSERT INTO context_views_v3 VALUES(?, ?, ?, 1, NULL, '')`,
+			"ctx-own-legacy", encode("ten-1", "run-1", "agent-1", "ctx-own-legacy", dOwnLegacy), contextWorkspace(viewsRoot, "ctx-own-legacy"))
+		exec(`INSERT INTO context_views_v3 VALUES(?, ?, ?, 1, NULL, 'inst-foreign')`,
+			"ctx-foreign-inst", encode("ten-1", "run-1", "agent-2", "ctx-foreign-inst", dForeignInst), contextWorkspace(viewsRoot, "ctx-foreign-inst"))
+		exec(`INSERT INTO context_views_v3 VALUES(?, ?, ?, 1, NULL, '')`,
+			"ctx-foreign-tenant", encode("ten-other", "run-1", "agent-3", "ctx-foreign-tenant", dForeignTenant), contextWorkspace(viewsRoot, "ctx-foreign-tenant"))
+		exec(`INSERT INTO context_views_v3 VALUES(?, ?, ?, 1, NULL, '')`,
+			"ctx-foreign-runner", encode("ten-1", "run-other", "agent-4", "ctx-foreign-runner", dForeignRunner), contextWorkspace(viewsRoot, "ctx-foreign-runner"))
+	})
+
+	store, err := OpenViewStore(dbPath, viewsRoot, nil)
+	if err != nil {
+		t.Fatalf("OpenViewStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	// Instanced store checks.
+	store.SetInstanceID("inst-local")
+
+	_, err = store.Ensure(context.Background(), ViewRequest{
+		TenantID: "ten-1", RunnerID: "run-1", AgentID: "agent-1",
+		WorkspaceGrantID: "grant-1", ExecutionContextKey: "ctx-own-legacy",
+		RuntimeInstanceID: "rt-1", ViewDigest: dOwnLegacy,
+	}, ContentSource{})
+	if !errors.Is(err, ErrContextConflict) || !errors.Is(err, ErrContextViewInstanceConflict) || !IsLegacyUnownedInstanceConflict(err) {
+		t.Fatalf("own legacy row err = %v, want ErrContextViewInstanceConflict with IsLegacyUnownedInstanceConflict=true", err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		key     string
+		agentID string
+		digest  string
+	}{
+		{name: "explicit_foreign_instance", key: "ctx-foreign-inst", agentID: "agent-2", digest: dForeignInst},
+		{name: "unowned_foreign_tenant", key: "ctx-foreign-tenant", agentID: "agent-3", digest: dForeignTenant},
+		{name: "unowned_foreign_runner", key: "ctx-foreign-runner", agentID: "agent-4", digest: dForeignRunner},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ensureErr := store.Ensure(context.Background(), ViewRequest{
+				TenantID: "ten-1", RunnerID: "run-1", AgentID: tc.agentID,
+				WorkspaceGrantID: "grant-1", ExecutionContextKey: tc.key,
+				RuntimeInstanceID: "rt-1", ViewDigest: tc.digest,
+			}, ContentSource{})
+			if !errors.Is(ensureErr, ErrContextConflict) || !errors.Is(ensureErr, ErrContextViewInstanceConflict) {
+				t.Fatalf("Ensure(%s) err = %v, want ErrContextViewInstanceConflict", tc.name, ensureErr)
+			}
+			if IsLegacyUnownedInstanceConflict(ensureErr) {
+				t.Fatalf("Ensure(%s) MUST NOT set IsLegacyUnownedInstanceConflict: %v", tc.name, ensureErr)
+			}
+		})
+	}
+
+	// Uninstanced store encountering an instanced row MUST NOT be marked as adoptable legacy conflict.
+	store.SetInstanceID("")
+	_, err = store.Ensure(context.Background(), ViewRequest{
+		TenantID: "ten-1", RunnerID: "run-1", AgentID: "agent-2",
+		WorkspaceGrantID: "grant-1", ExecutionContextKey: "ctx-foreign-inst",
+		RuntimeInstanceID: "rt-1", ViewDigest: dForeignInst,
+	}, ContentSource{})
+	if !errors.Is(err, ErrContextViewInstanceConflict) || IsLegacyUnownedInstanceConflict(err) {
+		t.Fatalf("uninstanced store seeing instanced row err = %v, want non-legacy ErrContextViewInstanceConflict", err)
+	}
+}
+
+func TestAdoptLegacyInstanceViewsBoundsWaitAndDoesNotBlockSnapshots(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "context-views.sqlite")
+	viewsRoot := filepath.Join(root, "context-views")
+
+	_, dOwned := makeEmptyViewManifest("ctx-already-owned", "rt-1")
+	_, dLegacy := makeEmptyViewManifest("ctx-unowned-locked", "rt-2")
+	for _, key := range []string{"ctx-already-owned", "ctx-unowned-locked"} {
+		if err := os.MkdirAll(contextWorkspace(viewsRoot, key), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	encode := func(agentID, key, rt, digest string) string {
+		raw, _ := json.Marshal(View{
+			TenantID: "ten-bound", RunnerID: "run-bound", AgentID: agentID,
+			WorkspaceGrantID: "grant-1", ExecutionContextKey: key,
+			RuntimeInstanceID: rt, ViewDigest: digest,
+		})
+		return string(raw)
+	}
+	seedRawV0110Store(t, dbPath, viewsRoot, true, func(exec func(string, ...any)) {
+		exec(`INSERT INTO context_views_v3 VALUES(?, ?, ?, 1, NULL, 'inst-bound')`,
+			"ctx-already-owned", encode("agent-owned", "ctx-already-owned", "rt-1", dOwned), contextWorkspace(viewsRoot, "ctx-already-owned"))
+		exec(`INSERT INTO context_views_v3 VALUES(?, ?, ?, 1, NULL, '')`,
+			"ctx-unowned-locked", encode("agent-legacy", "ctx-unowned-locked", "rt-2", dLegacy), contextWorkspace(viewsRoot, "ctx-unowned-locked"))
+	})
+
+	// Deliberately use production defaults (default 5000ms SQLite busy_timeout,
+	// no test overrides on adopt retry/busy settings).
+	store, err := OpenViewStore(dbPath, viewsRoot, nil)
+	if err != nil {
+		t.Fatalf("OpenViewStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	store.SetInstanceID("inst-bound")
+
+	var initialBusyTimeout int64
+	if err := store.db.QueryRow(`PRAGMA busy_timeout`).Scan(&initialBusyTimeout); err != nil {
+		t.Fatalf("read initial busy_timeout: %v", err)
+	}
+	if initialBusyTimeout != 5000 {
+		t.Fatalf("initial busy_timeout = %d, want 5000", initialBusyTimeout)
+	}
+
+	blockerDB, err := sqlitedb.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open blocker db: %v", err)
+	}
+	defer func() { _ = blockerDB.Close() }()
+	blockerTx, err := blockerDB.Begin()
+	if err != nil {
+		t.Fatalf("acquire blocker write lock: %v", err)
+	}
+	defer func() { _ = blockerTx.Rollback() }()
+
+	owner := LegacyInstanceOwner{RunnerID: "run-bound", TenantIDs: []string{"ten-bound"}}
+
+	// 1. Short 120ms deadline under active SQLite write lock MUST return
+	// promptly (< 500ms, never dragging to 5s) while concurrent
+	// AgentContextSnapshots calls also complete promptly (< 500ms).
+	shortCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+
+	type adoptResult struct {
+		elapsed time.Duration
+		err     error
+	}
+	adoptCh := make(chan adoptResult, 1)
+	go func() {
+		started := time.Now()
+		_, adoptErr := store.AdoptLegacyInstanceViews(shortCtx, owner)
+		adoptCh <- adoptResult{elapsed: time.Since(started), err: adoptErr}
+	}()
+
+	// Stagger slightly so AdoptLegacyInstanceViews is actively inside its
+	// SQLite busy wait, then verify AgentContextSnapshots is not stalled.
+	time.Sleep(10 * time.Millisecond)
+	for i := range 3 {
+		snapStart := time.Now()
+		snaps, snapErr := store.AgentContextSnapshots(context.Background())
+		snapElapsed := time.Since(snapStart)
+		if snapErr != nil {
+			t.Fatalf("concurrent AgentContextSnapshots[%d]: %v", i, snapErr)
+		}
+		if len(snaps) != 1 || snaps[0].ExecutionContextKey != "ctx-already-owned" {
+			t.Fatalf("concurrent AgentContextSnapshots[%d] = %+v, want [ctx-already-owned]", i, snaps)
+		}
+		if snapElapsed >= 500*time.Millisecond {
+			t.Fatalf("concurrent AgentContextSnapshots[%d] blocked for %v, want < 500ms", i, snapElapsed)
+		}
+	}
+
+	res := <-adoptCh
+	if res.elapsed >= 500*time.Millisecond {
+		t.Fatalf("AdoptLegacyInstanceViews(120ms deadline) took %v, want < 500ms", res.elapsed)
+	}
+	if !errors.Is(res.err, context.DeadlineExceeded) && !errors.Is(res.err, ErrContextStorageBusy) {
+		t.Fatalf("AdoptLegacyInstanceViews(120ms deadline) err = %v, want DeadlineExceeded or ErrContextStorageBusy", res.err)
+	}
+	if errors.Is(res.err, ErrContextConflict) {
+		t.Fatalf("AdoptLegacyInstanceViews(120ms deadline) MUST NOT return ErrContextConflict: %v", res.err)
+	}
+
+	// 2. Even without a short deadline, an exhausting AdoptLegacyInstanceViews
+	// retry loop must never stall concurrent AgentContextSnapshots and must
+	// cleanly restore the pooled connection's PRAGMA busy_timeout.
+	noDeadlineCh := make(chan adoptResult, 1)
+	go func() {
+		started := time.Now()
+		_, adoptErr := store.AdoptLegacyInstanceViews(context.Background(), owner)
+		noDeadlineCh <- adoptResult{elapsed: time.Since(started), err: adoptErr}
+	}()
+	time.Sleep(15 * time.Millisecond)
+	snapStart := time.Now()
+	snaps, snapErr := store.AgentContextSnapshots(context.Background())
+	snapElapsed := time.Since(snapStart)
+	if snapErr != nil || len(snaps) != 1 || snaps[0].ExecutionContextKey != "ctx-already-owned" {
+		t.Fatalf("concurrent AgentContextSnapshots during no-deadline adopt = (%+v, %v)", snaps, snapErr)
+	}
+	if snapElapsed >= 500*time.Millisecond {
+		t.Fatalf("concurrent AgentContextSnapshots during no-deadline adopt blocked for %v, want < 500ms", snapElapsed)
+	}
+	noDeadlineRes := <-noDeadlineCh
+	if !errors.Is(noDeadlineRes.err, ErrContextStorage) || !errors.Is(noDeadlineRes.err, ErrContextStorageBusy) {
+		t.Fatalf("no-deadline adopt err = %v, want ErrContextStorage + ErrContextStorageBusy", noDeadlineRes.err)
+	}
+	if errors.Is(noDeadlineRes.err, ErrContextConflict) {
+		t.Fatalf("no-deadline adopt MUST NOT return ErrContextConflict: %v", noDeadlineRes.err)
+	}
+
+	// 3. Pooled connection's original PRAGMA busy_timeout must be cleanly
+	// restored with zero pragma pollution.
+	var afterBusyTimeout int64
+	if err := store.db.QueryRow(`PRAGMA busy_timeout`).Scan(&afterBusyTimeout); err != nil {
+		t.Fatalf("read busy_timeout after adopt: %v", err)
+	}
+	if afterBusyTimeout != initialBusyTimeout {
+		t.Fatalf("busy_timeout after adopt = %d, want restored %d", afterBusyTimeout, initialBusyTimeout)
+	}
+
+	// 4. Releasing the lock allows immediate adoption and snapshot visibility.
+	if err := blockerTx.Rollback(); err != nil {
+		t.Fatalf("release blocker write lock: %v", err)
+	}
+	adopted, err := store.AdoptLegacyInstanceViews(context.Background(), owner)
+	if err != nil || adopted != 1 {
+		t.Fatalf("AdoptLegacyInstanceViews after unlock = (%d, %v), want (1, nil)", adopted, err)
+	}
+	snapsAfter, err := store.AgentContextSnapshots(context.Background())
+	if err != nil || len(snapsAfter) != 2 {
+		t.Fatalf("AgentContextSnapshots after adopt = (%d, %v), want (2, nil)", len(snapsAfter), err)
+	}
+}

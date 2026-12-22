@@ -61,7 +61,7 @@ func (d *Daemon) ensureContextView(ctx context.Context, command protocol.Command
 		FetchSkillPackage: d.skillPackageFetcher(command.TenantID, command.AgentID),
 	}
 	_, err := d.contextViews.Ensure(ctx, req, source)
-	if errors.Is(err, lingercontext.ErrContextViewInstanceConflict) {
+	if lingercontext.IsLegacyUnownedInstanceConflict(err) {
 		if owner, ok := d.legacyContextViewOwnerFor(command); ok {
 			adopted, adoptErr := d.contextViews.AdoptLegacyInstanceViews(ctx, owner)
 			if adoptErr != nil {
