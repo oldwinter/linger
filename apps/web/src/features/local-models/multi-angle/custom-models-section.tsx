@@ -250,9 +250,9 @@ export function CustomModelsSection({
   const remoteCategoryDirtyRef = useRef(remoteCategoryDirty);
   const remoteNameDirtyRef = useRef(remoteNameDirty);
 
-  currentSelectionKeyRef.current = currentSelectionKey;
-  remoteCategoryDirtyRef.current = remoteCategoryDirty;
-  remoteNameDirtyRef.current = remoteNameDirty;
+  useEffect(() => {
+    currentSelectionKeyRef.current = currentSelectionKey;
+  }, [currentSelectionKey]);
 
   function cancelPendingProbe(clearAutoFilled = true) {
     probeSeqRef.current += 1;
@@ -404,6 +404,14 @@ export function CustomModelsSection({
     },
     onSuccess: async (resp) => {
       const label = resp.model?.name || repoId.trim();
+      currentSelectionKeyRef.current = buildRemoteSelectionKey(
+        tenantId,
+        computerId,
+        source,
+        "",
+      );
+      remoteNameDirtyRef.current = false;
+      remoteCategoryDirtyRef.current = false;
       cancelPendingProbe(false);
       setRemoteNotice(t(m.remoteInstallSuccess, { name: label }));
       setRepoId("");
@@ -617,8 +625,16 @@ export function CustomModelsSection({
                       disabled={remoteDisabled}
                       maxLength={256}
                       onChange={(e) => {
+                        const nextRepo = e.target.value;
+                        currentSelectionKeyRef.current =
+                          buildRemoteSelectionKey(
+                            tenantId,
+                            computerId,
+                            source,
+                            nextRepo,
+                          );
                         cancelPendingProbe();
-                        setRepoId(e.target.value);
+                        setRepoId(nextRepo);
                         setRemoteError(null);
                       }}
                       placeholder={t(m.remoteRepoPlaceholder)}
@@ -651,8 +667,16 @@ export function CustomModelsSection({
                       className="h-8 w-full text-xs"
                       disabled={remoteDisabled}
                       onValueChange={(next) => {
+                        const nextSource = next as LocalCustomModelSource;
+                        currentSelectionKeyRef.current =
+                          buildRemoteSelectionKey(
+                            tenantId,
+                            computerId,
+                            nextSource,
+                            repoId,
+                          );
                         cancelPendingProbe();
-                        setSource(next as LocalCustomModelSource);
+                        setSource(nextSource);
                         setRemoteError(null);
                       }}
                       value={source}
@@ -679,6 +703,7 @@ export function CustomModelsSection({
                       disabled={remoteDisabled}
                       onValueChange={(next) => {
                         setRemoteCategory(next as LocalCustomModelCategory);
+                        remoteCategoryDirtyRef.current = true;
                         setRemoteCategoryDirty(true);
                       }}
                       value={remoteCategory}
@@ -703,8 +728,10 @@ export function CustomModelsSection({
                     maxLength={128}
                     onChange={(e) => {
                       const next = e.target.value;
+                      const dirty = next.trim().length > 0;
                       setRemoteName(next);
-                      setRemoteNameDirty(next.trim().length > 0);
+                      remoteNameDirtyRef.current = dirty;
+                      setRemoteNameDirty(dirty);
                     }}
                     placeholder={t(m.remoteNamePlaceholder)}
                     type="text"
