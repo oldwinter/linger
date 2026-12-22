@@ -3,6 +3,7 @@ package workspace
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -36,19 +37,22 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 	}
 	var result []ClaudeSkill
 	seen := map[string]bool{}
+	scannedEntries := 0
 	scan := func(root, source string) error {
-		entries, err := os.ReadDir(root)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
+		entries, exceeded, err := readBoundedDirEntries(root, MaxCodexSkillScanEntries-scannedEntries)
 		if err != nil {
 			return err
 		}
+		if exceeded {
+			return fmt.Errorf("%w (%d entries)", ErrSkillScanLimitExceeded, MaxCodexSkillScanEntries)
+		}
+		scannedEntries += len(entries)
 		for _, entry := range entries {
-			if len(result) >= 256 {
-				return errors.New("Claude Skill catalog exceeds 256 entries")
-			}
 			if strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
+			entryType := entry.Type()
+			if entryType.IsRegular() || entryType&os.ModeIrregular != 0 {
 				continue
 			}
 			path := filepath.Join(root, entry.Name(), "SKILL.md")
@@ -76,6 +80,9 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 			}
 			if seen[canonical] {
 				continue
+			}
+			if len(result) >= 256 {
+				return errors.New("Claude Skill catalog exceeds 256 entries")
 			}
 			seen[canonical] = true
 			result = append(result, ClaudeSkill{

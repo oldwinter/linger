@@ -58,7 +58,7 @@ type CodexProjection struct {
 
 // PrepareCodexHome snapshots configuration, then publishes private files through
 // an opened directory handle. Session state is never read from the source home.
-func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (CodexProjection, error) {
+func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (projection CodexProjection, retErr error) {
 	if !filepath.IsAbs(home) || !filepath.IsAbs(opts.SharedHome) || filepath.Clean(home) == filepath.Clean(opts.SharedHome) {
 		return CodexProjection{}, errors.New("Codex projection requires distinct absolute source and Runtime homes")
 	}
@@ -166,7 +166,35 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 			return CodexProjection{}, err
 		}
 	}
-	var skillDigest string
+	// Validate any existing projection record BEFORE mutating links or files
+	// so corrupt state never leaves orphaned Skill links behind (P2-6).
+	var previous projectionRecord
+	previousBytes, readErr := root.ReadFile(projectionState)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return CodexProjection{}, readErr
+	}
+	if len(previousBytes) > 0 && json.Unmarshal(previousBytes, &previous) != nil {
+		return CodexProjection{}, errors.New("invalid Codex projection record")
+	}
+	for _, name := range previous.Assets {
+		if !filepath.IsLocal(name) || filepath.Dir(name) != projectionAssets {
+			return CodexProjection{}, errors.New("invalid Codex projection asset")
+		}
+	}
+
+	var (
+		skillDigest       string
+		createdSkillLinks []string
+		committed         bool
+	)
+	defer func() {
+		if committed || len(createdSkillLinks) == 0 {
+			return
+		}
+		if rbErr := rollbackCreatedCodexSkillLinks(root, createdSkillLinks); rbErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("rollback created Codex Skill links: %w", rbErr))
+		}
+	}()
 	if !opts.probeOnly {
 		userHome := opts.UserHome
 		if userHome == "" {
@@ -191,6 +219,7 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 			return CodexProjection{}, fmt.Errorf("project Codex skills: %w", syncErr)
 		}
 		skillDigest = syncResult.SkillDigest
+		createdSkillLinks = syncResult.CreatedLinks
 		if len(syncResult.DisableConfigs) > 0 {
 			skillsTable, _ := settings["skills"].(map[string]any)
 			if skillsTable == nil {
@@ -205,14 +234,6 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 			files["config.toml"] = merged
 		}
 	}
-	var previous projectionRecord
-	previousBytes, readErr := root.ReadFile(projectionState)
-	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-		return CodexProjection{}, readErr
-	}
-	if len(previousBytes) > 0 && json.Unmarshal(previousBytes, &previous) != nil {
-		return CodexProjection{}, errors.New("invalid Codex projection record")
-	}
 	if previous.Configuration != record.Configuration {
 		if err := removeProjectionFile(root, "models_cache.json"); err != nil {
 			return CodexProjection{}, err
@@ -223,9 +244,6 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		return CodexProjection{}, err
 	}
 	for _, name := range previous.Assets {
-		if !filepath.IsLocal(name) || filepath.Dir(name) != projectionAssets {
-			return CodexProjection{}, errors.New("invalid Codex projection asset")
-		}
 		if !slices.Contains(record.Assets, name) {
 			if err := removeProjectionFile(root, name); err != nil {
 				return CodexProjection{}, err
@@ -276,6 +294,7 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 	if err := replaceProjectionFile(root, projectionState, encoded); err != nil {
 		return CodexProjection{}, err
 	}
+	committed = true
 	if opts.ModelsCache != nil {
 		seedCodexModelsCache(root, home, opts.SharedHome, opts.CodexVersion, *opts.ModelsCache, logger)
 	}

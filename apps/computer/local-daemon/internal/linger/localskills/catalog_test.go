@@ -1,11 +1,16 @@
 package localskills
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -454,5 +459,199 @@ func TestCatalogScanExceeding4096ReportsLimitErrorAndRecoversWithDisabledMetadat
 	on, ok := byName["on-skill"]
 	if !ok || on.NativeEnabled == nil || !*on.NativeEnabled {
 		t.Fatalf("recovered scan lost native_enabled=true on on-skill: %+v", on)
+	}
+}
+
+func TestCatalogPackageMatchesExpectedDigestAcrossSameNameRoots(t *testing.T) {
+	home := t.TempDir()
+	agentsRoot := filepath.Join(home, ".agents", "skills")
+	codexRoot := filepath.Join(home, ".codex", "skills")
+
+	// 255 distinct user skills + same-name user/report (USER template) and
+	// explicitly enabled codex/report (CODEX template). Scan reports codex/report
+	// as ready with its package digest; packaging with that expected digest must
+	// continue past user/report and package codex/report rather than failing with
+	// LOCAL_SKILL_CHANGED (P2-2).
+	for i := 1; i <= 255; i++ {
+		name := fmt.Sprintf("skill-%03d", i)
+		writeSkillFile(t, filepath.Join(agentsRoot, name, "SKILL.md"),
+			fmt.Sprintf("---\nname: %s\ndescription: Skill %03d\n---\n", name, i), 0o600)
+	}
+	writeSkillFile(t, filepath.Join(agentsRoot, "report", "SKILL.md"),
+		"---\nname: report\ndescription: Shared report skill\n---\n", 0o600)
+	writeSkillFile(t, filepath.Join(agentsRoot, "report", "references", "template.md"),
+		"USER_TEMPLATE\n", 0o600)
+
+	writeSkillFile(t, filepath.Join(codexRoot, "report", "SKILL.md"),
+		"---\nname: report\ndescription: Shared report skill\n---\n", 0o600)
+	writeSkillFile(t, filepath.Join(codexRoot, "report", "references", "template.md"),
+		"CODEX_TEMPLATE\n", 0o600)
+	writeSkillFile(t, filepath.Join(home, ".codex", "config.toml"),
+		"[[skills.config]]\npath = \"skills/report/SKILL.md\"\nenabled = true\n", 0o600)
+
+	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	catalog := openTestCatalog(t, home, now)
+
+	scan := testCommand(now)
+	scan.RuntimeType = "codex"
+	scanned := handleOutcome[scannedOutcome](t, catalog, scan)
+	if scanned.Outcome != wire.OutcomeSucceeded || len(scanned.Items) != 256 {
+		t.Fatalf("scan outcome=%q len=%d, want succeeded/256", scanned.Outcome, len(scanned.Items))
+	}
+	var reportCand Candidate
+	found := false
+	for _, item := range scanned.Items {
+		if item.Name == "report" {
+			reportCand = item
+			found = true
+			break
+		}
+	}
+	if !found || reportCand.Importability != "ready" || reportCand.NativeSource != "codex" {
+		t.Fatalf("expected ready codex report candidate, got found=%v %+v", found, reportCand)
+	}
+
+	pkgCmd := Command{
+		Type: wire.TypeExecute, Kind: wire.KindSkillsPackage, ProtocolVersion: wire.ProtocolVersion,
+		CommandID: "command-package", RunnerID: "computer-local", TenantID: "tenant-acme",
+		OwnerActorID: "actor-alice", ConnectionEpoch: 1, ExpiresAt: now.Add(time.Hour),
+		RuntimeType: "codex", SkillName: "report", ExpectedPackageSHA256: reportCand.PackageSHA256,
+	}
+	packaged := handleOutcome[packagedOutcome](t, catalog, pkgCmd)
+	if packaged.Outcome != wire.OutcomeSucceeded || packaged.PackageSHA256 != reportCand.PackageSHA256 {
+		t.Fatalf("package failed or digest mismatch: %+v", packaged)
+	}
+	zipBytes, err := base64.StdEncoding.DecodeString(packaged.ArchiveZIPBase64)
+	if err != nil {
+		t.Fatalf("decode archive zip: %v", err)
+	}
+	reader, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		t.Fatalf("open archive zip: %v", err)
+	}
+	var templateContent string
+	for _, f := range reader.File {
+		if f.Name == "report/references/template.md" {
+			rc, openErr := f.Open()
+			if openErr != nil {
+				t.Fatal(openErr)
+			}
+			raw, readErr := io.ReadAll(rc)
+			_ = rc.Close()
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			templateContent = string(raw)
+		}
+	}
+	if templateContent != "CODEX_TEMPLATE\n" {
+		t.Fatalf("packaged template.md = %q, want CODEX_TEMPLATE\\n", templateContent)
+	}
+
+	// A bogus expected digest that matches neither root still fails with LOCAL_SKILL_CHANGED.
+	pkgCmd.CommandID = "command-package-stale"
+	pkgCmd.ExpectedPackageSHA256 = strings.Repeat("a", 64)
+	staleOutcome := handleOutcome[failedOutcome](t, catalog, pkgCmd)
+	if staleOutcome.Outcome != wire.OutcomeFailed || staleOutcome.Error.Code != "LOCAL_SKILL_CHANGED" {
+		t.Fatalf("expected LOCAL_SKILL_CHANGED for stale digest, got %+v", staleOutcome)
+	}
+}
+
+func TestCatalogScanBoundsAllOtherRuntimesWith4100HiddenEntries(t *testing.T) {
+	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		runtime string
+		relRoot string
+	}{
+		{runtime: "claude", relRoot: filepath.Join(".claude", "skills")},
+		{runtime: "cursor", relRoot: filepath.Join(".cursor", "skills")},
+		{runtime: "pi", relRoot: filepath.Join(".pi", "agent", "skills")},
+		{runtime: "dsh", relRoot: filepath.Join(".dsh", "skills")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.runtime, func(t *testing.T) {
+			home := t.TempDir()
+			root := filepath.Join(home, tc.relRoot)
+			if err := os.MkdirAll(root, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 4100; i++ {
+				if err := os.WriteFile(filepath.Join(root, fmt.Sprintf(".hidden-%04d", i)), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			catalog := openTestCatalog(t, home, now)
+			scan := testCommand(now)
+			scan.RuntimeType = tc.runtime
+			out := handleOutcome[failedOutcome](t, catalog, scan)
+			if out.Outcome != wire.OutcomeFailed || out.Error.Code != "LOCAL_SKILL_LIMIT_EXCEEDED" {
+				t.Fatalf("runtime %s with 4100 hidden entries: got %+v, want LOCAL_SKILL_LIMIT_EXCEEDED", tc.runtime, out)
+			}
+		})
+	}
+}
+
+func TestCatalogCodexScanFailsOnUnreadableConfigWithoutWashingDisabledState(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX chmod 000 does not block owner reads on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses POSIX 000 file permissions")
+	}
+
+	home := t.TempDir()
+	agentsRoot := filepath.Join(home, ".agents", "skills")
+	writeSkillFile(t, filepath.Join(agentsRoot, "off-skill", "SKILL.md"),
+		"---\nname: off-skill\ndescription: Disabled skill\n---\n", 0o600)
+	writeSkillFile(t, filepath.Join(agentsRoot, "on-skill", "SKILL.md"),
+		"---\nname: on-skill\ndescription: Enabled skill\n---\n", 0o600)
+	cfgPath := filepath.Join(home, ".codex", "config.toml")
+	writeSkillFile(t, cfgPath, "[[skills.config]]\nname = \"off-skill\"\nenabled = false\n", 0o600)
+
+	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	catalog := openTestCatalog(t, home, now)
+	scan := testCommand(now)
+	scan.RuntimeType = "codex"
+
+	// Baseline: off-skill is reported with native_enabled=false.
+	baseline := handleOutcome[scannedOutcome](t, catalog, scan)
+	if baseline.Outcome != wire.OutcomeSucceeded || len(baseline.Items) != 2 {
+		t.Fatalf("baseline scan outcome=%q len=%d", baseline.Outcome, len(baseline.Items))
+	}
+	var baselineOff Candidate
+	for _, item := range baseline.Items {
+		if item.Name == "off-skill" {
+			baselineOff = item
+		}
+	}
+	if baselineOff.NativeEnabled == nil || *baselineOff.NativeEnabled {
+		t.Fatalf("baseline off-skill missing native_enabled=false: %+v", baselineOff)
+	}
+
+	// Make config.toml unreadable (chmod 000): scan MUST fail explicitly instead
+	// of succeeding and washing native_enabled=false into unmarked ready (P2-5).
+	if err := os.Chmod(cfgPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(cfgPath, 0o600)
+	})
+	failed := handleOutcome[failedOutcome](t, catalog, scan)
+	if failed.Outcome != wire.OutcomeFailed || failed.Error.Code != "LOCAL_SKILL_CONFIG_UNREADABLE" {
+		t.Fatalf("unreadable config.toml scan = %+v, want failed LOCAL_SKILL_CONFIG_UNREADABLE", failed)
+	}
+
+	// Restore readable permissions: scan recovers cleanly with native_enabled=false.
+	if err := os.Chmod(cfgPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recovered := handleOutcome[scannedOutcome](t, catalog, scan)
+	if recovered.Outcome != wire.OutcomeSucceeded || len(recovered.Items) != 2 {
+		t.Fatalf("recovered scan outcome=%q len=%d", recovered.Outcome, len(recovered.Items))
+	}
+	for _, item := range recovered.Items {
+		if item.Name == "off-skill" && (item.NativeEnabled == nil || *item.NativeEnabled) {
+			t.Fatalf("recovered off-skill lost native_enabled=false: %+v", item)
+		}
 	}
 }

@@ -86,9 +86,12 @@ func immediateDirectoriesBounded(root string, maxEntries int) ([]string, int, bo
 	if maxEntries < 0 {
 		return nil, 0, true, nil
 	}
+	const readBatchSize = 256
 	var entries []os.DirEntry
 	for len(entries) <= maxEntries {
-		chunk, readErr := f.ReadDir(maxEntries + 1 - len(entries))
+		remaining := maxEntries + 1 - len(entries)
+		batch := min(remaining, readBatchSize)
+		chunk, readErr := f.ReadDir(batch)
 		entries = append(entries, chunk...)
 		if errors.Is(readErr, io.EOF) {
 			break

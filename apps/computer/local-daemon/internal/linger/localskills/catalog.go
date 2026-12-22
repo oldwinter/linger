@@ -202,6 +202,19 @@ func (c *Catalog) packageSkill(_ context.Context, command Command) (packagedOutc
 	if command.ExpectedPackageSHA256 != "" && !isLowerHexSHA256(command.ExpectedPackageSHA256) {
 		return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_COMMAND_INVALID", Message: "Expected Skill package digest is invalid"}
 	}
+	var (
+		matchedMismatch bool
+		firstErr        error
+	)
+	recordErr := func(err error) bool {
+		if command.ExpectedPackageSHA256 == "" {
+			return true
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		return false
+	}
 	roots := c.skillRootsForRuntime(command.RuntimeType)
 	for _, root := range roots {
 		source := filepath.Join(root, command.SkillName)
@@ -210,7 +223,11 @@ func (c *Catalog) packageSkill(_ context.Context, command Command) (packagedOutc
 			continue
 		}
 		if sourceInfoErr != nil || sourceInfo.Mode()&os.ModeIrregular != 0 {
-			return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
+			unsafeErr := &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
+			if recordErr(unsafeErr) {
+				return packagedOutcome{}, unsafeErr
+			}
+			continue
 		}
 		if !sourceInfo.IsDir() && sourceInfo.Mode()&os.ModeSymlink == 0 {
 			continue
@@ -218,25 +235,45 @@ func (c *Catalog) packageSkill(_ context.Context, command Command) (packagedOutc
 		canonicalRoot, rootErr := filepath.EvalSymlinks(root)
 		canonicalSource, sourceErr := filepath.EvalSymlinks(source)
 		if rootErr != nil || sourceErr != nil || !isPathInside(canonicalRoot, canonicalSource) {
-			return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
+			unsafeErr := &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
+			if recordErr(unsafeErr) {
+				return packagedOutcome{}, unsafeErr
+			}
+			continue
 		}
 		dir, err := openOwnedAndPrivateSkillDir(canonicalRoot, canonicalSource, c.currentUID)
 		if err != nil {
-			return packagedOutcome{}, err
+			if recordErr(err) {
+				return packagedOutcome{}, err
+			}
+			continue
 		}
 		inspected, inspectErr := inspectSkillDir(dir, c.currentUID)
 		closeErr := dir.Close()
 		if inspectErr != nil {
-			return packagedOutcome{}, inspectErr
+			if recordErr(inspectErr) {
+				return packagedOutcome{}, inspectErr
+			}
+			continue
 		}
 		if closeErr != nil {
-			return packagedOutcome{}, closeErr
+			if recordErr(closeErr) {
+				return packagedOutcome{}, closeErr
+			}
+			continue
 		}
 		if inspected.Name != command.SkillName {
-			return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_NAME_MISMATCH", Message: "Local Skill name does not match its directory"}
+			mismatchErr := &catalogError{Code: "LOCAL_SKILL_NAME_MISMATCH", Message: "Local Skill name does not match its directory"}
+			if recordErr(mismatchErr) {
+				return packagedOutcome{}, mismatchErr
+			}
+			continue
 		}
+		// When packaging with an expected digest, continue checking remaining
+		// roots for a validated same-name candidate matching that digest (P2-2).
 		if command.ExpectedPackageSHA256 != "" && inspected.PackageSHA256 != command.ExpectedPackageSHA256 {
-			return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_CHANGED", Message: "Local Skill changed since it was scanned; rescan and try again"}
+			matchedMismatch = true
+			continue
 		}
 		archive, err := archiveInspectedSkillZIP(inspected.Name, inspected.Files)
 		if err != nil {
@@ -261,6 +298,12 @@ func (c *Catalog) packageSkill(_ context.Context, command Command) (packagedOutc
 			RiskFlags:        riskFlags,
 			ArchiveZIPBase64: base64.StdEncoding.EncodeToString(archive),
 		}, nil
+	}
+	if matchedMismatch {
+		return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_CHANGED", Message: "Local Skill changed since it was scanned; rescan and try again"}
+	}
+	if firstErr != nil {
+		return packagedOutcome{}, firstErr
 	}
 	return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_NOT_FOUND", Message: "Local Skill was not found in allowed runtime directories"}
 }
@@ -323,7 +366,34 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 		}
 		native, nativeErr := workspace.DiscoverCodexSkills(source, c.home)
 		if nativeErr != nil {
-			if errors.Is(nativeErr, workspace.ErrCodexSkillScanLimitExceeded) || errors.Is(nativeErr, workspace.ErrCodexConfigLimitExceeded) {
+			if errors.Is(nativeErr, workspace.ErrSkillScanLimitExceeded) || errors.Is(nativeErr, workspace.ErrCodexConfigLimitExceeded) {
+				return scannedOutcome{}, &catalogError{
+					Code:    "LOCAL_SKILL_LIMIT_EXCEEDED",
+					Message: nativeErr.Error(),
+				}
+			}
+			// Never silently succeed on unreadable/corrupt config.toml (e.g.
+			// chmod 000) and wash native_enabled=false skills into unmarked
+			// ready candidates (P2-5).
+			return scannedOutcome{}, &catalogError{
+				Code:    "LOCAL_SKILL_CONFIG_UNREADABLE",
+				Message: fmt.Sprintf("Codex Skill configuration could not be read: %v", nativeErr),
+			}
+		}
+		for idx, skill := range native {
+			nativeByPath[filepath.Dir(skill.Path)] = nativeSkill{
+				Name: skill.Name, Description: skill.Description,
+				Path: skill.Path, Source: skill.Source, Enabled: skill.Enabled,
+				Order: idx,
+			}
+			if skill.Enabled {
+				nativeEnabledCount++
+			}
+		}
+	case "claude":
+		native, nativeErr := workspace.DiscoverClaudeSkills(filepath.Join(c.home, ".claude"))
+		if nativeErr != nil {
+			if errors.Is(nativeErr, workspace.ErrSkillScanLimitExceeded) {
 				return scannedOutcome{}, &catalogError{
 					Code:    "LOCAL_SKILL_LIMIT_EXCEEDED",
 					Message: nativeErr.Error(),
@@ -341,21 +411,16 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 				}
 			}
 		}
-	case "claude":
-		if native, err := workspace.DiscoverClaudeSkills(filepath.Join(c.home, ".claude")); err == nil {
-			for idx, skill := range native {
-				nativeByPath[filepath.Dir(skill.Path)] = nativeSkill{
-					Name: skill.Name, Description: skill.Description,
-					Path: skill.Path, Source: skill.Source, Enabled: skill.Enabled,
-					Order: idx,
-				}
-				if skill.Enabled {
-					nativeEnabledCount++
+	default:
+		native, nativeErr := workspace.DiscoverHarnessSkills(command.RuntimeType, c.home, c.piAgentDir)
+		if nativeErr != nil {
+			if errors.Is(nativeErr, workspace.ErrSkillScanLimitExceeded) {
+				return scannedOutcome{}, &catalogError{
+					Code:    "LOCAL_SKILL_LIMIT_EXCEEDED",
+					Message: nativeErr.Error(),
 				}
 			}
-		}
-	default:
-		if native, err := workspace.DiscoverHarnessSkills(command.RuntimeType, c.home, c.piAgentDir); err == nil {
+		} else {
 			for idx, skill := range native {
 				nativeByPath[filepath.Dir(skill.Path)] = nativeSkill{
 					Name: skill.Name, Description: skill.Description,

@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -109,18 +110,17 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 	}
 	var result []HarnessSkill
 	seen := map[string]bool{}
+	scannedEntries := 0
 	scan := func(root, source string) error {
-		entries, err := os.ReadDir(root)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
+		entries, exceeded, err := readBoundedDirEntries(root, MaxCodexSkillScanEntries-scannedEntries)
 		if err != nil {
 			return err
 		}
+		if exceeded {
+			return fmt.Errorf("%w (%d entries)", ErrSkillScanLimitExceeded, MaxCodexSkillScanEntries)
+		}
+		scannedEntries += len(entries)
 		for _, entry := range entries {
-			if len(result) >= 256 {
-				return errors.New("Harness Skill catalog exceeds 256 entries")
-			}
 			if strings.HasPrefix(entry.Name(), ".") {
 				continue
 			}
@@ -152,6 +152,9 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 			canonicalManifest := filepath.Join(canonicalDir, "SKILL.md")
 			if seen[canonicalManifest] {
 				continue
+			}
+			if len(result) >= 256 {
+				return errors.New("Harness Skill catalog exceeds 256 entries")
 			}
 			seen[canonicalManifest] = true
 			result = append(result, HarnessSkill{
