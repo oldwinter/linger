@@ -103,9 +103,12 @@ func TestBYORACPUsageParsingSizeDiscoveryAndUnavailableFallback(t *testing.T) {
 		for range turn.events {
 		}
 		outcome := <-turn.outcome
-		want := TokenCount{Input: 8400}
-		if outcome.Usage["model-fast"] != want || outcome.LastUsage["model-fast"] != want {
-			t.Fatalf("usage=%+v last=%+v want %+v", outcome.Usage, outcome.LastUsage, want)
+		wantLast := TokenCount{Input: 8400}
+		if outcome.Usage != nil {
+			t.Fatalf("expected nil Usage for pure usage_update.used occupancy reading, got %+v", outcome.Usage)
+		}
+		if outcome.LastUsage["model-fast"] != wantLast {
+			t.Fatalf("last=%+v want %+v", outcome.LastUsage, wantLast)
 		}
 	})
 

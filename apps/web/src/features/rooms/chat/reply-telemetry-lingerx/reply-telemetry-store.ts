@@ -207,14 +207,54 @@ export function hasRenderableReplyTelemetry(
   );
 }
 
+function effectiveTotalTokens(telemetry: TeamHubMessageReplyTelemetry): number {
+  if (
+    telemetry.total_tokens !== undefined &&
+    Number.isFinite(telemetry.total_tokens) &&
+    telemetry.total_tokens > 0
+  ) {
+    return telemetry.total_tokens;
+  }
+  const sum =
+    (telemetry.input_tokens ?? 0) +
+    (telemetry.cache_read_tokens ?? 0) +
+    (telemetry.cache_write_tokens ?? 0) +
+    (telemetry.output_tokens ?? 0);
+  return sum > 0 ? sum : 0;
+}
+
+/**
+ * Compares two same-Run telemetry snapshots primarily by effective total token
+ * volume so a persisted baseline that legally omits `step_count` (Go fallback)
+ * or carries fewer steps (`1 vs 2`) is never downgraded to a smaller token
+ * total. `step_count` and `duration_ms` act only as tiebreakers.
+ */
+function compareTelemetryVolume(
+  a: TeamHubMessageReplyTelemetry,
+  b: TeamHubMessageReplyTelemetry,
+): number {
+  const aTokens = effectiveTotalTokens(a);
+  const bTokens = effectiveTotalTokens(b);
+  if (aTokens !== bTokens) {
+    return aTokens - bTokens;
+  }
+  const aSteps = a.step_count ?? 0;
+  const bSteps = b.step_count ?? 0;
+  if (aSteps !== bSteps) {
+    return aSteps - bSteps;
+  }
+  return (a.duration_ms ?? 0) - (b.duration_ms ?? 0);
+}
+
 /**
  * Selects the single authoritative snapshot between persisted
  * `message.reply_telemetry` and a volatile live snapshot.
  *
  * Cross-Run snapshots are never merged: if both carry distinct `run_id`s, the
  * persisted snapshot owned by the message wins unconditionally. Within the
- * same Run, snapshots are selected whole (never field-merged) so an omitted
- * metric in a newer snapshot can never inherit stale fields from an older one.
+ * same Run, snapshots are compared by effective total token volume first with
+ * `final` monotonically elevated as an independent flag so elevating `final`
+ * can never downgrade a higher token baseline (e.g. 210 -> 100).
  */
 export function mergeReplyTelemetry(
   persisted: TeamHubMessageReplyTelemetry | undefined,
@@ -230,37 +270,23 @@ export function mergeReplyTelemetry(
     return persisted;
   }
 
-  const liveSteps = live.step_count ?? 0;
-  const persistedSteps = persisted.step_count ?? 0;
-  const liveTokens = live.total_tokens ?? 0;
-  const persistedTokens = persisted.total_tokens ?? 0;
-  const liveIsSmaller =
-    liveSteps < persistedSteps ||
-    (liveSteps === persistedSteps && liveTokens < persistedTokens);
-  const persistedIsSmaller =
-    persistedSteps < liveSteps ||
-    (persistedSteps === liveSteps && persistedTokens < liveTokens);
+  const volumeCmp = compareTelemetryVolume(live, persisted);
+  const anyFinal = Boolean(persisted.final || live.final);
+
+  if (volumeCmp < 0) {
+    return anyFinal && !persisted.final
+      ? { ...persisted, final: true }
+      : persisted;
+  }
+  if (volumeCmp > 0) {
+    return anyFinal && !live.final ? { ...live, final: true } : live;
+  }
 
   if (live.final && !persisted.final) {
-    // Never let a smaller live snapshot (e.g. stale 100 tok promoted to final
-    // when Run transitions to completed) downgrade a larger persisted baseline.
-    if (liveIsSmaller) {
-      return { ...persisted, final: true };
-    }
     return live;
   }
   if (persisted.final && !live.final) {
-    if (persistedIsSmaller) {
-      return { ...live, final: true };
-    }
     return persisted;
-  }
-
-  if (
-    liveSteps > persistedSteps ||
-    (liveSteps === persistedSteps && liveTokens > persistedTokens)
-  ) {
-    return live;
   }
   return persisted;
 }
@@ -669,20 +695,6 @@ interface ResolvedRunUsage {
   readonly usageOrdinal?: bigint;
 }
 
-function isTelemetrySmallerThan(
-  candidate: TeamHubMessageReplyTelemetry,
-  floor: TeamHubMessageReplyTelemetry,
-): boolean {
-  const floorSteps = floor.step_count ?? 0;
-  const candidateSteps = candidate.step_count ?? 0;
-  if (candidateSteps !== floorSteps) {
-    return candidateSteps < floorSteps;
-  }
-  const floorTokens = floor.total_tokens ?? 0;
-  const candidateTokens = candidate.total_tokens ?? 0;
-  return candidateTokens < floorTokens;
-}
-
 function applyPersistedUsageFloor(
   floor: TeamHubMessageReplyTelemetry | undefined,
   live: TeamHubMessageReplyTelemetry | undefined,
@@ -693,11 +705,14 @@ function applyPersistedUsageFloor(
   if (!hasFloor) return live;
   if (!hasLive) return floor;
 
-  if (isTelemetrySmallerThan(live, floor)) {
-    return live.final && !floor.final ? { ...floor, final: true } : floor;
+  const volumeCmp = compareTelemetryVolume(live, floor);
+  const anyFinal = Boolean(floor.final || live.final);
+
+  if (volumeCmp < 0) {
+    return anyFinal && !floor.final ? { ...floor, final: true } : floor;
   }
-  if (isTelemetrySmallerThan(floor, live)) {
-    return floor.final && !live.final ? { ...live, final: true } : live;
+  if (volumeCmp > 0) {
+    return anyFinal && !live.final ? { ...live, final: true } : live;
   }
   if (floor.final && !live.final) {
     return floor;
@@ -708,12 +723,15 @@ function applyPersistedUsageFloor(
 /**
  * Resolves the Run's usage across two strictly separated axes:
  * 1. `persistedBaselineTelemetry`: monotonic persisted floor (even when a
- *    persisted 210 tok snapshot arrives late after live 100 tok events).
- * 2. `liveUsageTelemetry` + `usageOrdinal`: monotonic live SSE event stream.
+ *    persisted 210 tok snapshot arrives late after live 100 tok events, or
+ *    legally omits `step_count` / carries fewer steps).
+ * 2. `liveUsageTelemetry` + `usageOrdinal`: monotonic live SSE event stream
+ *    tracked strictly by raw event ordinal, never polluted by persisted floors.
  *
  * The effective `latestTelemetry` is always the envelope of both axes so
  * promoting a stale live snapshot (100 tok) to `final` on `completed` can
- * never downgrade a higher persisted baseline (210 tok).
+ * never downgrade a higher persisted baseline (210 tok), and older out-of-order
+ * live events (e.g. #1=300 after #3=100) are rejected by `usageOrdinal`.
  */
 function resolveRunUsage(
   existing: RunTelemetryBinding | undefined,
@@ -736,52 +754,57 @@ function resolveRunUsage(
     incomingPersistedBaseline,
   );
 
-  const existingLive = hasRenderableReplyTelemetry(existing?.liveUsageTelemetry)
-    ? existing?.liveUsageTelemetry
-    : existing?.usageOrdinal !== undefined &&
-        hasRenderableReplyTelemetry(existing?.latestTelemetry)
-      ? existing.latestTelemetry
-      : undefined;
-  const existingLiveOrdinal = existing?.usageOrdinal;
+  let nextLiveUsage = hasRenderableReplyTelemetry(existing?.liveUsageTelemetry)
+    ? existing.liveUsageTelemetry
+    : undefined;
+  let nextUsageOrdinal = existing?.usageOrdinal;
 
-  let nextLiveUsage = existingLive;
-  let nextUsageOrdinal = existingLiveOrdinal;
-
-  if (hasRenderableReplyTelemetry(incomingTelemetry)) {
-    if (!existingLive) {
+  if (
+    nextUsageOrdinal !== undefined &&
+    incomingUsageOrdinal !== undefined &&
+    incomingUsageOrdinal < nextUsageOrdinal
+  ) {
+    // Strictly older live event ordinal — ignore completely on the live axis.
+  } else if (hasRenderableReplyTelemetry(incomingTelemetry)) {
+    if (!nextLiveUsage) {
       nextLiveUsage = incomingTelemetry;
-      nextUsageOrdinal = incomingUsageOrdinal ?? existingLiveOrdinal;
+      nextUsageOrdinal = incomingUsageOrdinal ?? nextUsageOrdinal;
     } else if (
-      existingLiveOrdinal !== undefined &&
+      nextUsageOrdinal !== undefined &&
       incomingUsageOrdinal !== undefined
     ) {
-      if (incomingUsageOrdinal > existingLiveOrdinal) {
+      if (incomingUsageOrdinal > nextUsageOrdinal) {
         nextLiveUsage = incomingTelemetry;
         nextUsageOrdinal = incomingUsageOrdinal;
-      } else if (incomingUsageOrdinal === existingLiveOrdinal) {
+      } else {
         nextLiveUsage =
-          mergeReplyTelemetry(existingLive, incomingTelemetry) ?? existingLive;
-        nextUsageOrdinal = existingLiveOrdinal;
+          mergeReplyTelemetry(nextLiveUsage, incomingTelemetry) ??
+          nextLiveUsage;
       }
     } else if (
-      existingLiveOrdinal === undefined &&
+      nextUsageOrdinal === undefined &&
       incomingUsageOrdinal !== undefined
     ) {
       nextLiveUsage = incomingTelemetry;
       nextUsageOrdinal = incomingUsageOrdinal;
     } else if (
-      existingLiveOrdinal !== undefined &&
+      nextUsageOrdinal !== undefined &&
       incomingUsageOrdinal === undefined
     ) {
-      if (incomingTelemetry.final && !existingLive.final) {
+      if (incomingTelemetry.final && !nextLiveUsage.final) {
         nextLiveUsage =
-          mergeReplyTelemetry(existingLive, incomingTelemetry) ?? existingLive;
+          mergeReplyTelemetry(nextLiveUsage, incomingTelemetry) ??
+          nextLiveUsage;
       }
-      nextUsageOrdinal = existingLiveOrdinal;
     } else {
       nextLiveUsage =
-        mergeReplyTelemetry(existingLive, incomingTelemetry) ?? existingLive;
+        mergeReplyTelemetry(nextLiveUsage, incomingTelemetry) ?? nextLiveUsage;
     }
+  } else if (
+    incomingUsageOrdinal !== undefined &&
+    (nextUsageOrdinal === undefined || incomingUsageOrdinal > nextUsageOrdinal)
+  ) {
+    nextUsageOrdinal = incomingUsageOrdinal;
   }
 
   const latestTelemetry = applyPersistedUsageFloor(

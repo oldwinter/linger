@@ -425,6 +425,25 @@ func TestBYORRunUsageProviderNegotiationAndDowngrade(t *testing.T) {
 			}
 		})
 	}
+
+	// Pure context_used occupancy (Usage=nil, LastUsage={Input: 8400}) must emit
+	// zero consumption counters while preserving last for context occupancy.
+	occSpec := provider.OperationSpec{Provider: "cursor", OperationKind: "run.start"}
+	occResult := provider.Result{
+		Status:    "completed",
+		LastUsage: map[string]native.TokenCount{"model-fast": {Input: 8400}},
+	}
+	occUsage := reportedRunUsage(occSpec, occResult, usageProviderFeatures{byor: true})
+	if len(occUsage) != 1 {
+		t.Fatalf("expected 1 last-only entry, got %+v", occUsage)
+	}
+	if occUsage[0]["input"] != int64(0) || occUsage[0]["output"] != int64(0) {
+		t.Fatalf("pure context_used occupancy polluted consumption counters: %+v", occUsage[0])
+	}
+	lastMap, ok := occUsage[0]["last"].(map[string]any)
+	if !ok || lastMap["input"] != int64(8400) {
+		t.Fatalf("expected last.input=8400 preserved for context occupancy, got %+v", occUsage[0]["last"])
+	}
 }
 
 func TestCompactionTokenDetailsFeatureGateAndReplayDowngrade(t *testing.T) {

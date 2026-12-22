@@ -844,9 +844,11 @@ export class RunTimeline {
       this.#cumulativeOutput > 0 ||
       this.#cumulativeCacheRead > 0 ||
       this.#cumulativeCacheWrite > 0;
+    const hasTruncatedSteps = this.#requestCount > this.#steps.length;
     const needsExplicitCumulativeSource =
       this.#hasContextUsedOnlyStep ||
       this.#hasRealUsedOnlyStep ||
+      hasTruncatedSteps ||
       lastUsageSource === "context_used";
     const cumulativeUsageSource: RuntimeCumulativeUsageSource | undefined =
       needsExplicitCumulativeSource

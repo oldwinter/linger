@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -364,6 +365,64 @@ func TestProjectMessageReplyTelemetryHonestSpeedAndCacheRules(t *testing.T) {
 		t.Fatalf("legacy Agent Service reverse mixed steps leaked 8342: %+v", gotLegacyMixedRev)
 	}
 
+	// 3. Legacy Agent Service (5c2e46337) 33-step truncated ACP run where step 1
+	//    (8192 occupancy) was shifted out of the 32-step ring buffer: must NOT
+	//    leak polluted 8342 when cumulative_usage_source is absent.
+	var retained32Steps []string
+	for seq := 2; seq <= 33; seq++ {
+		retained32Steps = append(retained32Steps, `{"sequence":`+strconv.Itoa(seq)+`,"granularity":"item","started_at_unix_ms":1000,"responded_at_unix_ms":1100,"usage":{"input":60,"cache_read":0,"cache_write":0,"output":40}}`)
+	}
+	retained32JSON := strings.Join(retained32Steps, ",")
+	legacyTruncated33Row := store.ListMessageReplyTelemetryRow{
+		MessageID: "msg_legacy_5c2_trunc33",
+		RunID:     "run_legacy_5c2_trunc33",
+		RunStatus: "succeeded",
+		UsageEventPayload: []byte(`{
+			"type":"usage.updated",
+			"model":"gemini-2.5-pro",
+			"granularity":"item",
+			"started_at_unix_ms":1000,
+			"responded_at_unix_ms":5000,
+			"last_usage":{"input":60,"cache_read":0,"cache_write":0,"output":40},
+			"cumulative_usage":{"input":8292,"cache_read":0,"cache_write":0,"output":50},
+			"request_count":33,
+			"tool_count":4,
+			"steps":[` + retained32JSON + `],
+			"final":true
+		}`),
+	}
+	gotLegacyTrunc33 := projectMessageReplyTelemetry(legacyTruncated33Row)
+	if gotLegacyTrunc33 == nil || gotLegacyTrunc33.TotalTokens != nil || gotLegacyTrunc33.InputTokens != nil {
+		t.Fatalf("legacy 33-step truncated ACP run leaked 8342: %+v", gotLegacyTrunc33)
+	}
+
+	// 4. New Agent Service 33-step truncated ACP run WITH explicit
+	//    cumulative_usage_source="usage" projects real cumulative totals normally.
+	modernTruncated33Row := store.ListMessageReplyTelemetryRow{
+		MessageID: "msg_modern_trunc33",
+		RunID:     "run_modern_trunc33",
+		RunStatus: "succeeded",
+		UsageEventPayload: []byte(`{
+			"type":"usage.updated",
+			"model":"gemini-2.5-pro",
+			"engine":"gemini",
+			"granularity":"item",
+			"started_at_unix_ms":1000,
+			"responded_at_unix_ms":5000,
+			"last_usage":{"input":60,"cache_read":0,"cache_write":0,"output":40},
+			"cumulative_usage":{"input":1980,"cache_read":0,"cache_write":0,"output":1320},
+			"cumulative_usage_source":"usage",
+			"request_count":33,
+			"tool_count":4,
+			"steps":[` + retained32JSON + `],
+			"final":true
+		}`),
+	}
+	gotModernTrunc33 := projectMessageReplyTelemetry(modernTruncated33Row)
+	if gotModernTrunc33 == nil || gotModernTrunc33.TotalTokens == nil || *gotModernTrunc33.TotalTokens != 3300 {
+		t.Fatalf("modern 33-step truncated ACP run with cumulative_usage_source=usage failed to project 3300: %+v", gotModernTrunc33)
+	}
+
 	// Single-request historical delta event with tool_count > 0 must NOT derive fake tok/s.
 	acpToolDeltaRow := store.ListMessageReplyTelemetryRow{
 		MessageID: "msg_acp_tool",
@@ -456,6 +515,64 @@ func TestProjectMessageReplyTelemetryLegacyRunFallbackAndEmptySuppression(t *tes
 	}
 	if got.TokensPerSecond != nil || got.TtftMs != nil {
 		t.Fatalf("legacy fallback must not fabricate speed/ttft: tps=%v ttft=%v", got.TokensPerSecond, got.TtftMs)
+	}
+
+	// Historical no-usage.updated fallback: pure ACP context_used occupancy
+	// (8192 in / 0 out) must NOT leak 8192.
+	legacyACPPureFallback := store.ListMessageReplyTelemetryRow{
+		MessageID:     "msg_legacy_acp_8192",
+		RunID:         "run_legacy_acp_8192",
+		RunStatus:     "succeeded",
+		RunStartedAt:  pgtype.Timestamptz{Time: started, Valid: true},
+		RunFinishedAt: pgtype.Timestamptz{Time: finished, Valid: true},
+		RunUsage: []byte(`{
+			"op-1":[{"provider":"gemini","model":"gemini-2.5-pro","input":8192,"cache_read":0,"cache_write":0,"output":0,"last":{"input":8192,"cache_read":0,"cache_write":0,"output":0}}]
+		}`),
+	}
+	gotLegacyACPPure := projectMessageReplyTelemetry(legacyACPPureFallback)
+	if gotLegacyACPPure == nil || gotLegacyACPPure.TotalTokens != nil || gotLegacyACPPure.InputTokens != nil {
+		t.Fatalf("legacy fallback pure ACP occupancy leaked 8192: %+v", gotLegacyACPPure)
+	}
+	if gotLegacyACPPure.DurationMs == nil || *gotLegacyACPPure.DurationMs != 4500 {
+		t.Fatalf("duration_ms = %v, want 4500", gotLegacyACPPure.DurationMs)
+	}
+
+	// Historical no-usage.updated fallback across operations: op-1 pure ACP
+	// occupancy (8192) + op-2 real consumption (100 in / 50 out) must yield 150
+	// (NEVER 8342).
+	legacyACPMixedOpsFallback := store.ListMessageReplyTelemetryRow{
+		MessageID:     "msg_legacy_acp_mixed_ops",
+		RunID:         "run_legacy_acp_mixed_ops",
+		RunStatus:     "succeeded",
+		RunStartedAt:  pgtype.Timestamptz{Time: started, Valid: true},
+		RunFinishedAt: pgtype.Timestamptz{Time: finished, Valid: true},
+		RunUsage: []byte(`{
+			"op-1":[{"provider":"gemini","model":"gemini-2.5-pro","input":8192,"cache_read":0,"cache_write":0,"output":0,"last":{"input":8192,"cache_read":0,"cache_write":0,"output":0}}],
+			"op-2":[{"provider":"gemini","model":"gemini-2.5-pro","input":100,"cache_read":0,"cache_write":0,"output":50,"last":{"input":100,"cache_read":0,"cache_write":0,"output":50}}]
+		}`),
+	}
+	gotLegacyACPMixedOps := projectMessageReplyTelemetry(legacyACPMixedOpsFallback)
+	if gotLegacyACPMixedOps == nil || gotLegacyACPMixedOps.TotalTokens == nil || *gotLegacyACPMixedOps.TotalTokens != 150 ||
+		gotLegacyACPMixedOps.InputTokens == nil || *gotLegacyACPMixedOps.InputTokens != 100 ||
+		gotLegacyACPMixedOps.OutputTokens == nil || *gotLegacyACPMixedOps.OutputTokens != 50 {
+		t.Fatalf("legacy fallback cross-op ACP mixed usage leaked 8342 or wrong total: %+v", gotLegacyACPMixedOps)
+	}
+
+	// New daemon Last-only occupancy entry (zero consumption + last=8192) must
+	// also omit token counts on the fallback path.
+	modernLastOnlyFallback := store.ListMessageReplyTelemetryRow{
+		MessageID:     "msg_modern_last_only",
+		RunID:         "run_modern_last_only",
+		RunStatus:     "succeeded",
+		RunStartedAt:  pgtype.Timestamptz{Time: started, Valid: true},
+		RunFinishedAt: pgtype.Timestamptz{Time: finished, Valid: true},
+		RunUsage: []byte(`{
+			"op-1":[{"provider":"cursor","model":"model-fast","input":0,"cache_read":0,"cache_write":0,"output":0,"last":{"input":8192,"cache_read":0,"cache_write":0,"output":0}}]
+		}`),
+	}
+	gotModernLastOnly := projectMessageReplyTelemetry(modernLastOnlyFallback)
+	if gotModernLastOnly == nil || gotModernLastOnly.TotalTokens != nil || gotModernLastOnly.InputTokens != nil {
+		t.Fatalf("new daemon last-only occupancy entry leaked tokens: %+v", gotModernLastOnly)
 	}
 
 	// Empty shell with zero usage, no usage.updated, and no timestamps returns nil.

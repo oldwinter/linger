@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"sort"
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
@@ -115,6 +116,11 @@ func projectReplyTelemetryFromUsageEvent(
 		payload.CumulativeUsage.CacheWrite > 0
 	isLastContextUsed := payload.LastUsageSource != nil && *payload.LastUsageSource == "context_used"
 	isLastNativeStep := payload.LastUsageSource != nil && *payload.LastUsageSource == "native_step"
+	rawEngine := ""
+	if payload.Engine != nil {
+		rawEngine = trimBounded(*payload.Engine, 64)
+	}
+	isKnownNative := isLastNativeStep || isKnownNativeReplyTelemetryEngine(rawEngine)
 	isUsedOnlyCounts := func(c storedUsageUpdatedTokenCounts) bool {
 		return c.Input > 0 && c.Output <= 0 && c.CacheRead <= 0 && c.CacheWrite <= 0
 	}
@@ -130,15 +136,16 @@ func projectReplyTelemetryFromUsageEvent(
 	// occupancy (`last_usage_source`) and conservatively suppress ambiguous
 	// legacy Agent Service payloads (which omit `cumulative_usage_source` and
 	// previously wrote ACP context_used occupancy directly into `steps` and
-	// `cumulative_usage`, producing false 8192 or 8342 totals):
+	// `cumulative_usage`, producing false 8192 or 8342 totals — including when
+	// step 1 was shifted out after 32 retained steps):
 	// 1. Explicit `cumulative_usage_source == "usage"` (new Agent Service):
-	//    trust `cumulative_usage` (preserving `usage-verified-step-1` 150/0
-	//    and mixed real 150 + later context_used 8192).
+	//    trust `cumulative_usage` (preserving `usage-verified-step-1` 150/0,
+	//    mixed real 150 + later context_used 8192, and 33+ truncated steps).
 	// 2. Explicit `cumulative_usage_source == "context_used"`: suppress tokens.
 	// 3. Legacy payload (`cumulative_usage_source == nil`): suppress tokens if
 	//    it is pure context_used, has a used-only context_used last_usage, or
-	//    is a non-native_step payload whose `steps` contain any suspect
-	//    input-only (0 output / 0 cache) occupancy reading.
+	//    is a non-native payload whose `steps` contain any suspect input-only
+	//    occupancy reading OR were truncated (`request_count > len(steps)`).
 	var isContextUsedOnly bool
 	if payload.CumulativeUsageSource != nil {
 		isContextUsedOnly = *payload.CumulativeUsageSource == "context_used"
@@ -149,11 +156,15 @@ func projectReplyTelemetryFromUsageEvent(
 			payload.CumulativeUsage.CacheRead <= 0 &&
 			payload.CumulativeUsage.CacheWrite <= 0
 		isLegacyLastUsedOnlyContext := isLastContextUsed && isUsedOnlyCounts(payload.LastUsage)
-		isLegacyNonNativeWithSuspectStep := !isLastNativeStep && hasSuspectUsedOnlyStep
+		isLegacyNonNativeWithSuspectStep := !isKnownNative && hasSuspectUsedOnlyStep
+		isLegacyNonNativeTruncatedSteps := !isKnownNative &&
+			((len(payload.Steps) > 0 && payload.RequestCount > int32(len(payload.Steps))) ||
+				(len(payload.Steps) == 0 && payload.RequestCount > 1))
 		isContextUsedOnly = isPureContextUsedNew ||
 			isLegacyPureContextUsed ||
 			isLegacyLastUsedOnlyContext ||
-			isLegacyNonNativeWithSuspectStep
+			isLegacyNonNativeWithSuspectStep ||
+			isLegacyNonNativeTruncatedSteps
 	}
 
 	counts := payload.CumulativeUsage
@@ -301,7 +312,7 @@ func projectReplyTelemetryFromRunFallback(
 	runTerminal bool,
 	row store.ListMessageReplyTelemetryRow,
 ) *httpapi.MessageReplyTelemetry {
-	summary := agentruntimestate.SummarizeRunUsageJSON(row.RunUsage)
+	summary := summarizeRunUsageForReplyTelemetry(row.RunUsage)
 	durationVal, hasDuration := runTimestampsDurationMs(row)
 	if summary == nil && !hasDuration {
 		return nil
@@ -310,12 +321,8 @@ func projectReplyTelemetryFromRunFallback(
 	model := ""
 	provider := ""
 	if summary != nil {
-		if summary.Model != nil {
-			model = trimBounded(*summary.Model, 200)
-		}
-		if summary.Provider != nil {
-			provider = trimBounded(*summary.Provider, 64)
-		}
+		model = trimBounded(summary.model, 200)
+		provider = trimBounded(summary.provider, 64)
 	}
 	engine := inferReplyTelemetryEngine(model)
 	if engine == "" && provider != "" {
@@ -333,12 +340,12 @@ func projectReplyTelemetryFromRunFallback(
 		cacheHitRatio    *float64
 	)
 	if summary != nil {
-		inputTokens = max(summary.Input, 0)
-		outputTokens = max(summary.Output, 0)
-		cacheReadTokens = max(summary.CacheRead, 0)
-		cacheWriteTokens = max(summary.CacheWrite, 0)
-		if summary.Reasoning != nil && *summary.Reasoning > 0 {
-			reasoningTokens = *summary.Reasoning
+		inputTokens = max(summary.input, 0)
+		outputTokens = max(summary.output, 0)
+		cacheReadTokens = max(summary.cacheRead, 0)
+		cacheWriteTokens = max(summary.cacheWrite, 0)
+		if summary.reasoning > 0 {
+			reasoningTokens = summary.reasoning
 		}
 		promptTotal := saturatingAddInt64(saturatingAddInt64(inputTokens, cacheReadTokens), cacheWriteTokens)
 		totalTokens = saturatingAddInt64(promptTotal, outputTokens)
@@ -517,6 +524,92 @@ func runTimestampsDurationMs(row store.ListMessageReplyTelemetryRow) (int64, boo
 		return 0, false
 	}
 	return diff, true
+}
+
+func isKnownNativeReplyTelemetryEngine(engine string) bool {
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case "llama.cpp", "polystrata", "omlx", "mlx", "pi", "claude", "codex", "anthropic", "openai", "byok":
+		return true
+	default:
+		return false
+	}
+}
+
+type replyTelemetryRunUsageSummary struct {
+	input      int64
+	cacheRead  int64
+	cacheWrite int64
+	output     int64
+	reasoning  int64
+	model      string
+	provider   string
+}
+
+func isAmbiguousACPFallbackProvider(provider, model string) bool {
+	if inferReplyTelemetryEngine(model) != "" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "openai", "anthropic", "pi":
+		return false
+	default:
+		return true
+	}
+}
+
+// summarizeRunUsageForReplyTelemetry aggregates historical agent_local_runs.usage
+// JSONB per operation, conservatively excluding ambiguous ACP pure-occupancy
+// entries (input > 0 with zero output/cache on ACP or unknown providers) so the
+// no-usage.updated fallback never projects window occupancy as 8192 or sums it
+// across operations into 8342.
+func summarizeRunUsageForReplyTelemetry(raw []byte) *replyTelemetryRunUsageSummary {
+	if len(raw) == 0 {
+		return nil
+	}
+	var byOp map[string][]agentruntimestate.RunUsage
+	if json.Unmarshal(raw, &byOp) != nil || len(byOp) == 0 {
+		return nil
+	}
+	opIDs := make([]string, 0, len(byOp))
+	for opID := range byOp {
+		opIDs = append(opIDs, opID)
+	}
+	sort.Strings(opIDs)
+
+	var (
+		out   replyTelemetryRunUsageSummary
+		found bool
+	)
+	for _, opID := range opIDs {
+		for _, entry := range byOp[opID] {
+			found = true
+			if trimmed := strings.TrimSpace(entry.Model); trimmed != "" {
+				out.model = trimmed
+			}
+			if trimmed := strings.TrimSpace(entry.Provider); trimmed != "" {
+				out.provider = trimmed
+			}
+			inTok := max(entry.Input, 0)
+			cacheRead := max(entry.CacheRead, 0)
+			cacheWrite := max(entry.CacheWrite, 0)
+			outTok := max(entry.Output, 0)
+			isUsedOnly := inTok > 0 && outTok == 0 && cacheRead == 0 && cacheWrite == 0
+			if isUsedOnly && isAmbiguousACPFallbackProvider(entry.Provider, entry.Model) {
+				continue
+			}
+			out.input = saturatingAddInt64(out.input, inTok)
+			out.cacheRead = saturatingAddInt64(out.cacheRead, cacheRead)
+			out.cacheWrite = saturatingAddInt64(out.cacheWrite, cacheWrite)
+			out.output = saturatingAddInt64(out.output, outTok)
+			if entry.Reasoning != nil && *entry.Reasoning > 0 {
+				out.reasoning = saturatingAddInt64(out.reasoning, *entry.Reasoning)
+			}
+		}
+	}
+	if !found {
+		return nil
+	}
+	return &out
 }
 
 func inferReplyTelemetryEngine(model string) string {

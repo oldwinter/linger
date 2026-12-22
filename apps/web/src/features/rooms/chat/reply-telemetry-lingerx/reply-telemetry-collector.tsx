@@ -26,6 +26,18 @@ const MAX_TELEMETRY_TPS = 1e7;
 const MAX_TELEMETRY_DURATION_MS = 31_536_000_000;
 
 const LOCAL_ENGINES = new Set(["llama.cpp", "polystrata", "omlx", "mlx"]);
+const KNOWN_NATIVE_ENGINES = new Set([
+  "llama.cpp",
+  "polystrata",
+  "omlx",
+  "mlx",
+  "pi",
+  "claude",
+  "codex",
+  "anthropic",
+  "openai",
+  "byok",
+]);
 
 function parseEventOrdinal(raw: string | undefined): bigint | undefined {
   if (!raw) return undefined;
@@ -283,12 +295,17 @@ export function buildReplyTelemetryFromUsageEvent(
   );
   const isLastContextUsed = usageEvent.last_usage_source === "context_used";
   const isLastNativeStep = usageEvent.last_usage_source === "native_step";
+  const normalizedEngine = usageEvent.engine?.trim().toLowerCase() ?? "";
+  const isKnownNative =
+    isLastNativeStep ||
+    (normalizedEngine !== "" && KNOWN_NATIVE_ENGINES.has(normalizedEngine));
 
   // Separate explicit cumulative consumption provenance from last-step
   // occupancy (`last_usage_source`) and conservatively suppress ambiguous
   // legacy Agent Service payloads (which omit `cumulative_usage_source` and
   // wrote ACP context_used occupancy directly into `steps` and
-  // `cumulative_usage`, producing false 8192 or 8342 totals).
+  // `cumulative_usage`, producing false 8192 or 8342 totals — including when
+  // step 1 was shifted out after 32 retained steps).
   let isContextUsedOnly: boolean;
   if (usageEvent.cumulative_usage_source !== undefined) {
     isContextUsedOnly = usageEvent.cumulative_usage_source === "context_used";
@@ -302,12 +319,17 @@ export function buildReplyTelemetryFromUsageEvent(
     const isLegacyLastUsedOnlyContext =
       isLastContextUsed && isUsedOnlyCounts(usageEvent.last_usage);
     const isLegacyNonNativeWithSuspectStep =
-      !isLastNativeStep && hasSuspectUsedOnlyStep;
+      !isKnownNative && hasSuspectUsedOnlyStep;
+    const isLegacyNonNativeTruncatedSteps =
+      !isKnownNative &&
+      ((steps.length > 0 && usageEvent.request_count > steps.length) ||
+        (steps.length === 0 && usageEvent.request_count > 1));
     isContextUsedOnly =
       isPureContextUsedNew ||
       isLegacyPureContextUsed ||
       isLegacyLastUsedOnlyContext ||
-      isLegacyNonNativeWithSuspectStep;
+      isLegacyNonNativeWithSuspectStep ||
+      isLegacyNonNativeTruncatedSteps;
   }
 
   const counts =
@@ -659,25 +681,11 @@ export function deriveRoomReplyTelemetryObservations(
       latestUsageRecord && latestUsageRecord.event.type === "usage.updated"
         ? buildReplyTelemetryFromUsageEvent(latestUsageRecord.event, runStatus)
         : undefined;
-    // Never downgrade a newer persisted target (e.g. 210 tok) with usage from
-    // an older stale batch (e.g. 100 tok), even if the stale batch is promoted
-    // to `final: true` when the Run reaches `completed`.
-    let usageTelemetry = rawUsageTelemetry;
-    if (
-      overriddenByNewerPersistedTarget &&
-      persistedTarget &&
-      rawUsageTelemetry
-    ) {
-      const merged = mergeReplyTelemetry(
-        persistedTarget.telemetry,
-        rawUsageTelemetry,
-      );
-      if (merged === persistedTarget.telemetry) {
-        usageTelemetry = undefined;
-      } else if (merged !== rawUsageTelemetry) {
-        usageTelemetry = merged;
-      }
-    }
+
+    // Always forward raw live usage telemetry and its exact event_ordinal
+    // unmodified to the store so the store's live ordinal track never drops a
+    // higher ordinal (e.g. #3=100) or mistakes persisted 210 for live #3.
+    const usageTelemetry = rawUsageTelemetry;
 
     const effectiveOutputOrdinal =
       targetOutputOrdinal ??
@@ -687,16 +695,27 @@ export function deriveRoomReplyTelemetryObservations(
 
     let entry: LiveReplyTelemetryEntry | undefined;
     if (targetMessageId && targetVisibleInMessages && usageTelemetry) {
-      entry = {
-        messageId: targetMessageId,
-        roomId,
-        telemetry: usageTelemetry,
-        ...(usageOrdinal !== undefined ? { eventOrdinal: usageOrdinal } : {}),
-        ...(effectiveOutputOrdinal !== undefined
-          ? { outputOrdinal: effectiveOutputOrdinal }
-          : {}),
-        ...(targetRoomSeq !== undefined ? { targetRoomSeq } : {}),
-      };
+      const entryTelemetry =
+        overriddenByNewerPersistedTarget && persistedTarget
+          ? mergeReplyTelemetry(persistedTarget.telemetry, usageTelemetry)
+          : usageTelemetry;
+      if (
+        entryTelemetry &&
+        (!overriddenByNewerPersistedTarget ||
+          !persistedTarget ||
+          entryTelemetry !== persistedTarget.telemetry)
+      ) {
+        entry = {
+          messageId: targetMessageId,
+          roomId,
+          telemetry: entryTelemetry,
+          ...(usageOrdinal !== undefined ? { eventOrdinal: usageOrdinal } : {}),
+          ...(effectiveOutputOrdinal !== undefined
+            ? { outputOrdinal: effectiveOutputOrdinal }
+            : {}),
+          ...(targetRoomSeq !== undefined ? { targetRoomSeq } : {}),
+        };
+      }
     }
 
     const persistedBaselineOnly =

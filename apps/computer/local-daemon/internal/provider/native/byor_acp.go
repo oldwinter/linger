@@ -1924,8 +1924,11 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 			}
 		}
 	} else if observedUsed > 0 {
+		// Pure context-window occupancy (`usage_update.used`) is NOT turn token
+		// consumption: keep `usageMap` nil so billing/fallback run usage never
+		// records or sums window occupancy (e.g. 8192 / 8342), while preserving
+		// `lastUsageMap` and `context-used-step-1` for context occupancy telemetry.
 		count := TokenCount{Input: observedUsed}
-		usageMap = map[string]TokenCount{usageModel: count}
 		if !tokenCountExceedsContextWindow(count, contextWindow) {
 			lastUsageMap = map[string]TokenCount{usageModel: count}
 			if t.requests != nil {

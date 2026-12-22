@@ -1101,6 +1101,41 @@ describe("RunTimeline turn metrics and Pi KV diagnostics", () => {
       output: 0,
     });
 
+    // 10e. New Agent Service 33-step truncated ACP run (>32 steps) must still
+    //      explicitly stamp cumulativeUsageSource="usage" so downstream readers
+    //      distinguish it from legacy 5c2e46337 truncated runs.
+    const truncated33Acp = new RunTimeline(
+      logger,
+      "run-acp-33-steps-truncated",
+      1,
+      {
+        midTurnThrottleMs: 0,
+        runtimeType: "gemini",
+      },
+    );
+    for (let i = 1; i <= 33; i += 1) {
+      truncated33Acp.observe({
+        type: "model.responded",
+        startedAtUnixMs: 1_000 + i * 100,
+        respondedAtUnixMs: 1_050 + i * 100,
+        granularity: "item",
+        model: "gemini-2.5-pro",
+        engine: "gemini",
+        messageId: `usage-step-${i}`,
+        usage: { input: 60, cacheRead: 0, cacheWrite: 0, output: 40 },
+      });
+    }
+    const truncated33Final = truncated33Acp.takeFinalUsageUpdate();
+    expect(truncated33Final?.requestCount).toBe(33);
+    expect(truncated33Final?.steps).toHaveLength(32);
+    expect(truncated33Final?.cumulativeUsageSource).toBe("usage");
+    expect(truncated33Final?.cumulativeUsage).toEqual({
+      input: 33 * 60,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 33 * 40,
+    });
+
     // 11. Empty-turn recovery defers final:true via takePendingUsageUpdate and
     //     recomputes run-wide cache hit ratio (900 / 1000 = 0.9, NOT 0%).
     const recoveryTimeline = new RunTimeline(logger, "run-empty-recovery", 1, {

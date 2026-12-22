@@ -1068,6 +1068,71 @@ describe("reply-telemetry-lingerx", () => {
     );
     expect(legacyAgentMixedSteps?.total_tokens).toBeUndefined();
     expect(legacyAgentMixedSteps?.input_tokens).toBeUndefined();
+
+    // 8. Legacy Agent Service (5c2e46337) 33-step truncated ACP run (step 1
+    //    occupancy shifted out of 32 retained steps) must hide polluted 8342,
+    //    while new Agent Service 33-step truncated run WITH explicit
+    //    cumulative_usage_source="usage" renders 3300 tokens normally.
+    const retained32Steps = Array.from({ length: 32 }, (_, idx) => ({
+      granularity: "item" as const,
+      responded_at_unix_ms: 1100 + idx * 100,
+      sequence: idx + 2,
+      started_at_unix_ms: 1000 + idx * 100,
+      usage: { cache_read: 0, cache_write: 0, input: 60, output: 40 },
+    }));
+    const legacyTruncated33 = buildReplyTelemetryFromUsageEvent(
+      {
+        cumulative_usage: {
+          cache_read: 0,
+          cache_write: 0,
+          input: 8292,
+          output: 50,
+        },
+        final: true,
+        granularity: "item",
+        last_usage: { cache_read: 0, cache_write: 0, input: 60, output: 40 },
+        model: "gemini-2.5-pro",
+        request_count: 33,
+        responded_at_unix_ms: 5000,
+        started_at_unix_ms: 1000,
+        steps: retained32Steps,
+        tool_count: 4,
+        tool_error_count: 0,
+        tool_total_ms: 0,
+        type: "usage.updated",
+      },
+      runStatus,
+    );
+    expect(legacyTruncated33?.total_tokens).toBeUndefined();
+    expect(legacyTruncated33?.input_tokens).toBeUndefined();
+
+    const modernTruncated33 = buildReplyTelemetryFromUsageEvent(
+      {
+        cumulative_usage: {
+          cache_read: 0,
+          cache_write: 0,
+          input: 1980,
+          output: 1320,
+        },
+        cumulative_usage_source: "usage",
+        engine: "gemini",
+        final: true,
+        granularity: "item",
+        last_usage: { cache_read: 0, cache_write: 0, input: 60, output: 40 },
+        model: "gemini-2.5-pro",
+        request_count: 33,
+        responded_at_unix_ms: 5000,
+        started_at_unix_ms: 1000,
+        steps: retained32Steps,
+        tool_count: 4,
+        tool_error_count: 0,
+        tool_total_ms: 0,
+        type: "usage.updated",
+      },
+      runStatus,
+    );
+    expect(modernTruncated33?.total_tokens).toBe(3300);
+    expect(modernTruncated33?.input_tokens).toBe(1980);
   });
 
   it("supports interactive Settings select switching across visibility modes and purges both localStorage and volatile store on logout", async () => {
@@ -2636,6 +2701,428 @@ describe("reply-telemetry-lingerx", () => {
       const footers = screen.getAllByTestId("reply-telemetry-footer");
       expect(footers).toHaveLength(1);
       expect(footers[0]?.textContent).toContain("260 tok");
+    });
+  });
+
+  it("protects persisted 210 tok baseline regardless of omitted step_count or 1 vs 2 step_count across off-page switch and late completion", async () => {
+    // Subcase A: Persisted A=210 legally omits step_count (Go fallback) while
+    // live B carries step_count=2 with only 100 tok — B must stay at 210 tok.
+    const persistedFallbackA = makeMessage({
+      created_at: "2026-12-21T10:00:02.000Z",
+      id: "msg-r6-fallback-a",
+      raw_message: "Persisted fallback reply A (no step_count).",
+      reply_telemetry: {
+        duration_ms: 2400,
+        engine: "llama.cpp",
+        final: true,
+        input_tokens: 150,
+        is_local: true,
+        model: "Qwen3-14B",
+        output_tokens: 60,
+        run_id: "run-r6-no-step-count",
+        total_tokens: 210,
+      },
+      room_seq: 10,
+    });
+    const liveSwitchB = makeMessage({
+      created_at: "2026-12-21T10:00:06.000Z",
+      id: "msg-r6-fallback-b",
+      raw_message: "Live B after fallback A left page.",
+      room_seq: 11,
+    });
+    const completedRunA = makeRunStatus({
+      id: "run-status-r6-no-step",
+      run_id: "run-r6-no-step-count",
+      status: "completed",
+    });
+
+    const viewA = render(
+      <>
+        <ReplyTelemetryPersistedBaselineSync
+          messages={[persistedFallbackA]}
+          roomId="room-1"
+        />
+        <MessageReplyTelemetrySlot message={persistedFallbackA} />
+      </>,
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("reply-telemetry-footer").textContent,
+      ).toContain("210 tok");
+    });
+
+    viewA.rerender(
+      <>
+        <ReplyTelemetryPersistedBaselineSync
+          messages={[liveSwitchB]}
+          roomId="room-1"
+        />
+        <ReplyTelemetryCollector
+          messages={[liveSwitchB]}
+          roomId="room-1"
+          runStatuses={[completedRunA]}
+          runtimePresentationEventsByRunStatusId={{
+            [completedRunA.id]: [
+              {
+                event: {
+                  output_id: "out-r6-b",
+                  output_kind: "message",
+                  surface: "room_timeline",
+                  type: "presentation.output_created",
+                },
+                event_ordinal: "4",
+                message_id: liveSwitchB.id,
+                message_room_id: "room-1",
+                segment_id: "seg-2",
+              },
+              {
+                event: {
+                  cumulative_usage: {
+                    cache_read: 0,
+                    cache_write: 0,
+                    input: 70,
+                    output: 30,
+                  },
+                  cumulative_usage_source: "usage",
+                  engine: "llama.cpp",
+                  final: true,
+                  granularity: "delta",
+                  is_local: true,
+                  last_usage: {
+                    cache_read: 0,
+                    cache_write: 0,
+                    input: 70,
+                    output: 30,
+                  },
+                  model: "Qwen3-14B",
+                  request_count: 2,
+                  responded_at_unix_ms: 1900,
+                  started_at_unix_ms: 1000,
+                  tool_count: 0,
+                  tool_error_count: 0,
+                  tool_total_ms: 0,
+                  type: "usage.updated",
+                },
+                event_ordinal: "3",
+                segment_id: "seg-1",
+              },
+            ],
+          }}
+        />
+        <MessageReplyTelemetrySlot message={liveSwitchB} />
+      </>,
+    );
+    await waitFor(() => {
+      const text = screen.getByTestId("reply-telemetry-footer").textContent;
+      expect(text).toContain("210 tok");
+      expect(text).not.toContain("100 tok");
+    });
+    viewA.unmount();
+    purgeMessageReplyTelemetry();
+
+    // Subcase B: Late non-final persisted B (step_count=1, 210 tok) vs live
+    // usage#3 (step_count=2, 100 tok) promoted on completed — B must stay 210 tok.
+    const persistedStep1B = makeMessage({
+      created_at: "2026-12-21T10:00:05.000Z",
+      id: "msg-r6-step1-b",
+      raw_message: "Late non-final persisted B with step_count=1.",
+      reply_telemetry: {
+        duration_ms: 2200,
+        engine: "llama.cpp",
+        final: false,
+        granularity: "delta",
+        input_tokens: 150,
+        is_local: true,
+        model: "Qwen3-14B",
+        output_tokens: 60,
+        run_id: "run-r6-step-1-vs-2",
+        step_count: 1,
+        total_tokens: 210,
+      },
+      room_seq: 11,
+    });
+    const activeRunB = makeRunStatus({
+      finished_at: undefined,
+      id: "run-status-r6-step12",
+      run_id: "run-r6-step-1-vs-2",
+      status: "active",
+    });
+    const completedRunB = makeRunStatus({
+      id: "run-status-r6-step12",
+      run_id: "run-r6-step-1-vs-2",
+      status: "completed",
+    });
+    const step2LiveEvents: readonly TeamHubRuntimePresentationEventRecord[] = [
+      {
+        event: {
+          output_id: "out-r6-step12-a",
+          output_kind: "message",
+          surface: "room_timeline",
+          type: "presentation.output_created",
+        },
+        event_ordinal: "2",
+        message_id: "msg-r6-missing-a",
+        message_room_id: "room-1",
+        segment_id: "seg-1",
+      },
+      {
+        event: {
+          cumulative_usage: {
+            cache_read: 0,
+            cache_write: 0,
+            input: 70,
+            output: 30,
+          },
+          cumulative_usage_source: "usage",
+          engine: "llama.cpp",
+          final: false,
+          granularity: "delta",
+          is_local: true,
+          last_usage: {
+            cache_read: 0,
+            cache_write: 0,
+            input: 70,
+            output: 30,
+          },
+          model: "Qwen3-14B",
+          request_count: 2,
+          responded_at_unix_ms: 1800,
+          started_at_unix_ms: 1000,
+          tool_count: 0,
+          tool_error_count: 0,
+          tool_total_ms: 0,
+          type: "usage.updated",
+        },
+        event_ordinal: "3",
+        segment_id: "seg-1",
+      },
+    ];
+
+    const viewB = render(
+      <>
+        <ReplyTelemetryPersistedBaselineSync messages={[]} roomId="room-1" />
+        <ReplyTelemetryCollector
+          messages={[]}
+          roomId="room-1"
+          runStatuses={[activeRunB]}
+          runtimePresentationEventsByRunStatusId={{
+            [activeRunB.id]: step2LiveEvents,
+          }}
+        />
+      </>,
+    );
+
+    viewB.rerender(
+      <>
+        <ReplyTelemetryPersistedBaselineSync
+          messages={[persistedStep1B]}
+          roomId="room-1"
+        />
+        <ReplyTelemetryCollector
+          messages={[persistedStep1B]}
+          roomId="room-1"
+          runStatuses={[completedRunB]}
+          runtimePresentationEventsByRunStatusId={{
+            [completedRunB.id]: step2LiveEvents,
+          }}
+        />
+        <MessageReplyTelemetrySlot message={persistedStep1B} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const text = screen.getByTestId("reply-telemetry-footer").textContent;
+      expect(text).toContain("210 tok");
+      expect(text).not.toContain("100 tok");
+      expect(screen.queryByTestId("reply-telemetry-updating")).toBeNull();
+    });
+  });
+
+  it("preserves raw live #3=100 ordinal when A and newer persisted B=210 share the page so older #1=300 cannot overwrite 210", async () => {
+    const msgA = makeMessage({
+      created_at: "2026-12-21T10:00:02.000Z",
+      id: "msg-r6-samepage-a",
+      raw_message: "Earlier reply A on same page.",
+      room_seq: 10,
+    });
+    const persistedMsgB = makeMessage({
+      created_at: "2026-12-21T10:00:05.000Z",
+      id: "msg-r6-samepage-b",
+      raw_message: "Newer persisted reply B on same page.",
+      reply_telemetry: {
+        duration_ms: 2100,
+        engine: "llama.cpp",
+        final: false,
+        granularity: "delta",
+        input_tokens: 150,
+        is_local: true,
+        model: "Qwen3-14B",
+        output_tokens: 60,
+        run_id: "run-r6-samepage-ordinal",
+        step_count: 2,
+        total_tokens: 210,
+      },
+      room_seq: 11,
+    });
+    const activeRun = makeRunStatus({
+      finished_at: undefined,
+      id: "run-status-r6-samepage",
+      run_id: "run-r6-samepage-ordinal",
+      status: "active",
+    });
+    const completedRun = makeRunStatus({
+      id: "run-status-r6-samepage",
+      run_id: "run-r6-samepage-ordinal",
+      status: "completed",
+    });
+
+    const batchWithLive3: readonly TeamHubRuntimePresentationEventRecord[] = [
+      {
+        event: {
+          output_id: "out-r6-sp-a",
+          output_kind: "message",
+          surface: "room_timeline",
+          type: "presentation.output_created",
+        },
+        event_ordinal: "2",
+        message_id: msgA.id,
+        message_room_id: "room-1",
+        segment_id: "seg-1",
+      },
+      {
+        event: {
+          cumulative_usage: {
+            cache_read: 0,
+            cache_write: 0,
+            input: 70,
+            output: 30,
+          },
+          cumulative_usage_source: "usage",
+          engine: "llama.cpp",
+          final: false,
+          granularity: "delta",
+          is_local: true,
+          last_usage: {
+            cache_read: 0,
+            cache_write: 0,
+            input: 70,
+            output: 30,
+          },
+          model: "Qwen3-14B",
+          request_count: 1,
+          responded_at_unix_ms: 1800,
+          started_at_unix_ms: 1000,
+          tool_count: 0,
+          tool_error_count: 0,
+          tool_total_ms: 0,
+          type: "usage.updated",
+        },
+        event_ordinal: "3",
+        segment_id: "seg-1",
+      },
+    ];
+
+    // Step 1: A and newer persisted B (seq 11, 210 tok) are both on-page while
+    // live stream holds output A#2 + usage#3=100. Collector must forward raw
+    // live #3=100 & ordinal 3n intact to the store while B displays 210 tok.
+    const view = render(
+      <>
+        <ReplyTelemetryPersistedBaselineSync
+          messages={[msgA, persistedMsgB]}
+          roomId="room-1"
+        />
+        <ReplyTelemetryCollector
+          messages={[msgA, persistedMsgB]}
+          roomId="room-1"
+          runStatuses={[activeRun]}
+          runtimePresentationEventsByRunStatusId={{
+            [activeRun.id]: batchWithLive3,
+          }}
+        />
+        <MessageReplyTelemetrySlot message={msgA} />
+        <MessageReplyTelemetrySlot message={persistedMsgB} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers).toHaveLength(1);
+      expect(footers[0]?.textContent).toContain("210 tok");
+      expect(footers[0]?.textContent).not.toContain("100 tok");
+    });
+
+    // Step 2: Run completes (keeping live #3=100 at ordinal 3n, never recording
+    // persisted 210 as live #3), AND a stale out-of-order replay arrives with
+    // older usage#1=300 tok. Ordinal 1n < 3n MUST be rejected so B stays 210 tok.
+    view.rerender(
+      <>
+        <ReplyTelemetryPersistedBaselineSync
+          messages={[msgA, persistedMsgB]}
+          roomId="room-1"
+        />
+        <ReplyTelemetryCollector
+          messages={[msgA, persistedMsgB]}
+          roomId="room-1"
+          runStatuses={[completedRun]}
+          runtimePresentationEventsByRunStatusId={{
+            [completedRun.id]: [
+              {
+                event: {
+                  output_id: "out-r6-sp-a",
+                  output_kind: "message",
+                  surface: "room_timeline",
+                  type: "presentation.output_created",
+                },
+                event_ordinal: "2",
+                message_id: msgA.id,
+                message_room_id: "room-1",
+                segment_id: "seg-1",
+              },
+              {
+                event: {
+                  cumulative_usage: {
+                    cache_read: 0,
+                    cache_write: 0,
+                    input: 200,
+                    output: 100,
+                  },
+                  cumulative_usage_source: "usage",
+                  engine: "llama.cpp",
+                  final: true,
+                  granularity: "delta",
+                  is_local: true,
+                  last_usage: {
+                    cache_read: 0,
+                    cache_write: 0,
+                    input: 200,
+                    output: 100,
+                  },
+                  model: "Qwen3-14B",
+                  request_count: 1,
+                  responded_at_unix_ms: 1600,
+                  started_at_unix_ms: 1000,
+                  tool_count: 0,
+                  tool_error_count: 0,
+                  tool_total_ms: 0,
+                  type: "usage.updated",
+                },
+                event_ordinal: "1",
+                segment_id: "seg-1",
+              },
+            ],
+          }}
+        />
+        <MessageReplyTelemetrySlot message={msgA} />
+        <MessageReplyTelemetrySlot message={persistedMsgB} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers).toHaveLength(1);
+      expect(footers[0]?.textContent).toContain("210 tok");
+      expect(footers[0]?.textContent).not.toContain("300 tok");
+      expect(footers[0]?.textContent).not.toContain("100 tok");
     });
   });
 });

@@ -179,6 +179,28 @@ func TestReplyTelemetryPostgreSQLHydrationAndInvariants(t *testing.T) {
 		VALUES($1,$2,$3,$4,'Legacy reply','[{"type":"text","content":"Legacy reply"}]'::jsonb,'conversation',$5,false,$6)`,
 		msgLegacy, tenantID, parentRoomID, agentActorID, run2, baseTime.Add(14*time.Second))
 
+	// Run 3: no-usage.updated ACP fallback with pure context_used occupancy (8192) must omit tokens.
+	run3 := "run_acp_occ_only_" + suffix
+	mustExec(`INSERT INTO agent_local_runs(run_id,context_key,status,terminal,created_at,updated_at,started_at,finished_at,status_room_id,usage)
+		VALUES($1,$2,'succeeded','{"outcome":"completed"}'::jsonb,$3,$4,$3,$4,$5,$6::jsonb)`,
+		run3, ctxKey, baseTime.Add(20*time.Second), baseTime.Add(22*time.Second), parentRoomID,
+		`{"op-1":[{"provider":"gemini","model":"gemini-2.5-pro","input":8192,"cache_read":0,"cache_write":0,"output":0,"last":{"input":8192,"cache_read":0,"cache_write":0,"output":0}}]}`)
+	msgACPOcc := "msg_acp_occ_" + suffix
+	mustExec(`INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments,message_kind,local_run_id,continues,created_at)
+		VALUES($1,$2,$3,$4,'ACP occupancy reply','[{"type":"text","content":"ACP occupancy reply"}]'::jsonb,'conversation',$5,false,$6)`,
+		msgACPOcc, tenantID, parentRoomID, agentActorID, run3, baseTime.Add(21*time.Second))
+
+	// Run 4: no-usage.updated cross-op ACP fallback (op-1 occupancy 8192 + op-2 real 100/50) must yield 150, never 8342.
+	run4 := "run_acp_mixed_ops_" + suffix
+	mustExec(`INSERT INTO agent_local_runs(run_id,context_key,status,terminal,created_at,updated_at,started_at,finished_at,status_room_id,usage)
+		VALUES($1,$2,'succeeded','{"outcome":"completed"}'::jsonb,$3,$4,$3,$4,$5,$6::jsonb)`,
+		run4, ctxKey, baseTime.Add(30*time.Second), baseTime.Add(33*time.Second), parentRoomID,
+		`{"op-1":[{"provider":"gemini","model":"gemini-2.5-pro","input":8192,"cache_read":0,"cache_write":0,"output":0,"last":{"input":8192,"cache_read":0,"cache_write":0,"output":0}}],"op-2":[{"provider":"gemini","model":"gemini-2.5-pro","input":100,"cache_read":0,"cache_write":0,"output":50,"last":{"input":100,"cache_read":0,"cache_write":0,"output":50}}]}`)
+	msgACPMixed := "msg_acp_mixed_" + suffix
+	mustExec(`INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments,message_kind,local_run_id,continues,created_at)
+		VALUES($1,$2,$3,$4,'ACP mixed ops reply','[{"type":"text","content":"ACP mixed ops reply"}]'::jsonb,'conversation',$5,false,$6)`,
+		msgACPMixed, tenantID, parentRoomID, agentActorID, run4, baseTime.Add(32*time.Second))
+
 	// Mutate live agent_registrations AFTER both runs completed: historical messages
 	// must NOT be re-labeled with the new registration model or runtime type.
 	mustExec(`UPDATE agent_registrations SET runtime_model='claude-opus-4-6', local_runtime_type='claude' WHERE actor_id=$1`, agentActorID)
@@ -211,6 +233,14 @@ func TestReplyTelemetryPostgreSQLHydrationAndInvariants(t *testing.T) {
 	}
 	if legacyLoaded.Model == nil || *legacyLoaded.Model != "localmodels-lib-omlx-qwen/Qwen3-8B" || legacyLoaded.IsLocal == nil || !*legacyLoaded.IsLocal {
 		t.Fatalf("legacy telemetry mutated by later agent_registrations update: %+v", legacyLoaded)
+	}
+	acpOccLoaded := byID[msgACPOcc].ReplyTelemetry
+	if acpOccLoaded == nil || acpOccLoaded.TotalTokens != nil || acpOccLoaded.InputTokens != nil {
+		t.Fatalf("PostgreSQL ACP occupancy fallback leaked 8192: %+v", acpOccLoaded)
+	}
+	acpMixedLoaded := byID[msgACPMixed].ReplyTelemetry
+	if acpMixedLoaded == nil || acpMixedLoaded.TotalTokens == nil || *acpMixedLoaded.TotalTokens != 150 {
+		t.Fatalf("PostgreSQL cross-op ACP fallback = %+v, want total_tokens=150 (never 8342)", acpMixedLoaded)
 	}
 
 	// GetMessage must also preserve continues=true on reload.
