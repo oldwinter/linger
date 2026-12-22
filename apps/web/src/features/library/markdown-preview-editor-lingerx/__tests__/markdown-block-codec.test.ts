@@ -609,4 +609,101 @@ describe("markdown-block-codec surgical lossless fidelity", () => {
     );
     expect(step4b.split("\n")[2]).toBe("| Gamma | `Beta` |");
   });
+
+  it("Round 7 global DP solver: solves all 6 matrix invariants, nested/multi-span rows, and wide-row linear fallback cleanly", () => {
+    // 1. Compact multi-span row: |`foo|`bar|(`c|d`)| -> ["`foo|`bar", "(`c|d`)"]
+    expect(splitMarkdownTableRow("|`foo|`bar|(`c|d`)|", 2)).toEqual([
+      "`foo|`bar",
+      "(`c|d`)",
+    ]);
+    expect(splitMarkdownTableRow("|`foo|`bar|(`c|d`)|")).toEqual([
+      "`foo|`bar",
+      "(`c|d`)",
+    ]);
+    const compactBody = "| Col1 | Col2 |\n| --- | --- |\n|`foo|`bar|(`c|d`)|";
+    const compactUpdated = replaceTableRowCells(
+      compactBody,
+      2,
+      splitMarkdownTableRowRaw("|`foo|`bar|(`c|d`)|", 2),
+      1,
+      "Gamma",
+      true,
+      true,
+      { trim: true },
+    );
+    expect(compactUpdated.split("\n")[2]).toBe("| `foo|`bar | Gamma |");
+
+    // 2. Leading unclosed backtick next to piped code span: | `Alpha | `B|eta` |
+    expect(splitMarkdownTableRow("| `Alpha | `B|eta` |", 2)).toEqual([
+      "`Alpha",
+      "`B|eta`",
+    ]);
+    expect(splitMarkdownTableRow("| `Alpha | `B|eta` |")).toEqual([
+      "`Alpha",
+      "`B|eta`",
+    ]);
+
+    // 3. Closed piped code span followed by punctuation: | `foo|`. | Beta |
+    expect(splitMarkdownTableRow("| `foo|`. | Beta |", 2)).toEqual([
+      "`foo|`.",
+      "Beta",
+    ]);
+
+    // 4. Escaped pipe inside sibling code span: | Alpha | `B\|eta` |
+    expect(splitMarkdownTableRowRaw("| Alpha` | `B\\|eta` |", 2)).toEqual([
+      "Alpha`",
+      "`B\\|eta`",
+    ]);
+
+    // 5. Balanced sibling code span: | Alpha` | `Beta` |
+    expect(splitMarkdownTableRow("| Alpha` | `Beta` |", 2)).toEqual([
+      "Alpha`",
+      "`Beta`",
+    ]);
+    expect(splitMarkdownTableRow("| Alpha` | `Beta` | Extra |", 2)).toEqual([
+      "Alpha`",
+      "`Beta`",
+      "Extra",
+    ]);
+
+    // 6. Multi-backtick code spans (including nested single backticks)
+    expect(splitMarkdownTableRow("| ``a|b`` | c |", 2)).toEqual([
+      "``a|b``",
+      "c",
+    ]);
+    expect(splitMarkdownTableRow("| ``a|b`` | c |")).toEqual(["``a|b``", "c"]);
+    expect(splitMarkdownTableRow("| ``a`|`b`` | c |", 2)).toEqual([
+      "``a`|`b``",
+      "c",
+    ]);
+    expect(splitMarkdownTableRow("| `Alpha | ``B|eta`` |", 2)).toEqual([
+      "`Alpha",
+      "``B|eta``",
+    ]);
+
+    // Multiple piped code spans inside one cell and odd-backtick tie-breaks
+    expect(splitMarkdownTableRow("| `a|b` and `c|d` | Beta |", 2)).toEqual([
+      "`a|b` and `c|d`",
+      "Beta",
+    ]);
+    expect(splitMarkdownTableRow("| `foo|`. | Gamma` |", 2)).toEqual([
+      "`foo|`.",
+      "Gamma`",
+    ]);
+    expect(splitMarkdownTableRow("| `Alpha | (`B|eta`) |", 2)).toEqual([
+      "`Alpha",
+      "(`B|eta`)",
+    ]);
+
+    // Pathological >128-segment row triggers strict O(n) linear fallback safely
+    const wideCells = Array.from({ length: 135 }, (_, idx) =>
+      idx === 10 ? "`x|y`" : `c${idx}`,
+    );
+    const wideLine = `| ${wideCells.join(" | ")} |`;
+    const parsedWide = splitMarkdownTableRow(wideLine, 135);
+    expect(parsedWide).toHaveLength(135);
+    expect(parsedWide[10]).toBe("`x|y`");
+    expect(parsedWide[0]).toBe("c0");
+    expect(parsedWide[134]).toBe("c134");
+  });
 });

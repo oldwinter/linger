@@ -3433,5 +3433,58 @@ describe("Codex Round 6 regression (final 5-line P1 table code-span boundary mat
       expectedRightCellText: "Beta",
       expectedFinalRow: "| Gamma | `Beta` |",
     });
+
+    // Round 7 Invariant 5: compact `|`foo|`bar|(`c|d`)|` -> edit right cell to Gamma preserves left cell suffix `bar` verbatim.
+    const compactSnapshots: string[] = [];
+    const compactView = render(
+      <MarkdownPreviewEditor
+        ariaLabel="r7-compact-multispan.md"
+        initialMarkdown={"| Col1 | Col2 |\n| --- | --- |\n|`foo|`bar|(`c|d`)|"}
+        onSave={async (next) => {
+          compactSnapshots.push(next);
+        }}
+        resetKey="r7-compact-multispan"
+      />,
+    );
+    expect(screen.getByTestId("md-table-cell-0-0")).toHaveTextContent(
+      "foo|bar",
+    );
+    expect(screen.getByTestId("md-table-cell-0-1")).toHaveTextContent("(c|d)");
+    fireEvent.click(screen.getByTestId("md-table-cell-0-1"));
+    const compactRightInput = screen.getByTestId("md-inline-block-input");
+    expect(compactRightInput).toHaveValue("(`c|d`)");
+    fireEvent.change(compactRightInput, { target: { value: "Gamma" } });
+    fireEvent.blur(compactRightInput);
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+    await waitFor(() => expect(compactSnapshots).toHaveLength(1));
+    expect(compactSnapshots[0]).toBe(
+      "| Col1 | Col2 |\n| --- | --- |\n| `foo|`bar | Gamma |",
+    );
+    compactView.unmount();
+
+    // Round 7 Invariant 6: multi-backtick span `| ``a|b`` | c |` -> edit right cell preserves ``a|b`` verbatim.
+    const multiTickSnapshots: string[] = [];
+    const multiTickView = render(
+      <MarkdownPreviewEditor
+        ariaLabel="r7-multitick.md"
+        initialMarkdown={"| Col1 | Col2 |\n| --- | --- |\n| ``a|b`` | c |"}
+        onSave={async (next) => {
+          multiTickSnapshots.push(next);
+        }}
+        resetKey="r7-multitick"
+      />,
+    );
+    expect(screen.getByTestId("md-table-cell-0-0")).toHaveTextContent("a|b");
+    expect(screen.getByTestId("md-table-cell-0-1")).toHaveTextContent("c");
+    fireEvent.click(screen.getByTestId("md-table-cell-0-1"));
+    const multiTickRightInput = screen.getByTestId("md-inline-block-input");
+    fireEvent.change(multiTickRightInput, { target: { value: "updated" } });
+    fireEvent.blur(multiTickRightInput);
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+    await waitFor(() => expect(multiTickSnapshots).toHaveLength(1));
+    expect(multiTickSnapshots[0]).toBe(
+      "| Col1 | Col2 |\n| --- | --- |\n| ``a|b`` | updated |",
+    );
+    multiTickView.unmount();
   });
 });

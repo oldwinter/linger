@@ -220,77 +220,191 @@ function findMatchingBacktickSpanEnd(
   return -1;
 }
 
-interface UnclosedBacktickInfo {
-  readonly tickLen: number;
-  readonly startIndex: number;
-  readonly endIndex: number;
+const MAX_TABLE_DP_SEGMENTS = 128;
+const MAX_TABLE_DP_BACKTICK_SEGMENTS = 64;
+
+function isWordLikeChar(ch: string): boolean {
+  return ch.length > 0 && /[\p{L}\p{N}_]/u.test(ch);
+}
+
+function isWhitespaceChar(ch: string): boolean {
+  return ch.length > 0 && /\s/u.test(ch);
+}
+
+function isOpeningPunctChar(ch: string): boolean {
+  return (
+    ch.length > 0 && /[([{"'<\u2018\u201c\uff08\u300a\u300c\u3010]/u.test(ch)
+  );
+}
+
+function isClosingPunctChar(ch: string): boolean {
+  return (
+    ch.length > 0 &&
+    /[.,;:!?)\]}"'>\u2019\u201d\uff09\u300b\u300d\u3011\u3001\u3002\uff0c\uff1b\uff1a\uff01\uff1f]/u.test(
+      ch,
+    )
+  );
+}
+
+function scoreCrossPipeCodeSpan(
+  cell: string,
+  openStart: number,
+  openEnd: number,
+  closeStart: number,
+  closeEnd: number,
+  pipeOffsets: readonly number[],
+): number {
+  let penalty = 0;
+  const charBeforeOpen = openStart > 0 ? cell[openStart - 1]! : "";
+  const charAfterOpen = openEnd < closeStart ? cell[openEnd]! : "";
+  const charBeforeClose = closeStart > openEnd ? cell[closeStart - 1]! : "";
+  const charAfterClose = closeEnd < cell.length ? cell[closeEnd]! : "";
+
+  // Natural code-span opener: not attached to a preceding word, and followed by
+  // code content rather than whitespace or closing punctuation before space.
+  if (isWordLikeChar(charBeforeOpen)) {
+    penalty += 3;
+  }
+  if (charAfterOpen === "" || isWhitespaceChar(charAfterOpen)) {
+    penalty += 2;
+  } else if (
+    isClosingPunctChar(charAfterOpen) &&
+    (openEnd + 1 >= closeStart || isWhitespaceChar(cell[openEnd + 1]!))
+  ) {
+    penalty += 2;
+  }
+
+  // Natural code-span closer: preceded by code content (not space or opening
+  // bracket) and not immediately followed by word characters.
+  if (isWordLikeChar(charAfterClose)) {
+    penalty += 3;
+  }
+  if (
+    charBeforeClose === "" ||
+    isWhitespaceChar(charBeforeClose) ||
+    isOpeningPunctChar(charBeforeClose)
+  ) {
+    penalty += 2;
+  }
+  // `|` directly before a backtick followed by a word (e.g. `` `Alpha|`B ``)
+  // resembles a column pipe before an opening code span rather than a closer.
+  if (charBeforeClose === "|" && isWordLikeChar(charAfterClose)) {
+    penalty += 2;
+  }
+
+  // Soft tie-breaker: a column separator pipe typically has padding whitespace
+  // on both sides (` | `), whereas code-span pipes usually do not.
+  for (const pipePos of pipeOffsets) {
+    if (pipePos >= openEnd && pipePos < closeStart) {
+      const beforePipe = pipePos > 0 ? cell[pipePos - 1]! : "";
+      const afterPipe = pipePos + 1 < cell.length ? cell[pipePos + 1]! : "";
+      if (isWhitespaceChar(beforePipe) && isWhitespaceChar(afterPipe)) {
+        penalty += 1;
+      }
+    }
+  }
+
+  return penalty;
+}
+
+interface CandidateCellEvaluation {
+  readonly valid: boolean;
+  readonly unclosedCount: number;
+  readonly boundaryPenalty: number;
 }
 
 /**
- * Finds the first unclosed backtick run inside a single cell segment, or
- * `null` if every backtick run in the segment is paired (balanced).
+ * Evaluates a candidate merged cell `segments[start..end].join("|")` using
+ * CommonMark exact-length backtick code-span matching. A multi-segment merge
+ * (`end > start`) is valid only when every internal `|` lies inside a matched
+ * code span and does not gratuitously steal from an already-balanced cell
+ * without reducing unclosed backticks.
  */
-function findTrailingUnclosedBacktick(
-  segment: string,
-): UnclosedBacktickInfo | null {
+function evaluateCandidateTableCell(
+  segments: readonly string[],
+  singleUnclosed: readonly number[],
+  start: number,
+  end: number,
+): CandidateCellEvaluation {
+  let cell = segments[start]!;
+  const pipeOffsets: number[] = [];
+  for (let idx = start + 1; idx <= end; idx += 1) {
+    pipeOffsets.push(cell.length);
+    cell += `|${segments[idx]!}`;
+  }
+
+  let coveredPipeCount = 0;
+  let nextPipeIdx = 0;
+  let unclosedCount = 0;
+  let boundaryPenalty = 0;
+
   let i = 0;
-  while (i < segment.length) {
-    if (segment[i] === "`") {
+  while (i < cell.length) {
+    if (cell[i] === "`") {
       let runEnd = i;
-      while (runEnd < segment.length && segment[runEnd] === "`") {
+      while (runEnd < cell.length && cell[runEnd] === "`") {
         runEnd += 1;
       }
       const tickLen = runEnd - i;
-      const spanEnd = findMatchingBacktickSpanEnd(segment, i, tickLen);
+      const spanEnd = findMatchingBacktickSpanEnd(cell, i, tickLen);
       if (spanEnd !== -1) {
+        const closeStart = spanEnd - tickLen;
+        let crossesPipe = false;
+        while (
+          nextPipeIdx < pipeOffsets.length &&
+          pipeOffsets[nextPipeIdx]! < runEnd
+        ) {
+          nextPipeIdx += 1;
+        }
+        while (
+          nextPipeIdx < pipeOffsets.length &&
+          pipeOffsets[nextPipeIdx]! < closeStart
+        ) {
+          coveredPipeCount += 1;
+          crossesPipe = true;
+          nextPipeIdx += 1;
+        }
+        if (crossesPipe) {
+          boundaryPenalty += scoreCrossPipeCodeSpan(
+            cell,
+            i,
+            runEnd,
+            closeStart,
+            spanEnd,
+            pipeOffsets,
+          );
+        }
         i = spanEnd;
         continue;
       }
-      return { tickLen, startIndex: i, endIndex: runEnd };
+      unclosedCount += 1;
+      i = runEnd;
+      continue;
     }
     i += 1;
   }
-  return null;
+
+  if (end > start) {
+    if (coveredPipeCount !== pipeOffsets.length) {
+      return { valid: false, unclosedCount, boundaryPenalty };
+    }
+    let sumSingleUnclosed = 0;
+    for (let idx = start; idx <= end; idx += 1) {
+      sumSingleUnclosed += singleUnclosed[idx]!;
+    }
+    if (
+      singleUnclosed[end]! === 0 &&
+      unclosedCount >= sumSingleUnclosed &&
+      boundaryPenalty > 0
+    ) {
+      return { valid: false, unclosedCount, boundaryPenalty };
+    }
+  }
+
+  return { valid: true, unclosedCount, boundaryPenalty };
 }
 
-/**
- * Returns the length of an unclosed backtick run inside a single cell segment,
- * or `0` if every backtick run in the segment is paired (balanced).
- */
-function findTrailingUnclosedBacktickLen(segment: string): number {
-  return findTrailingUnclosedBacktick(segment)?.tickLen ?? 0;
-}
-
-/**
- * Returns whether `segment`'s unclosed backtick run of length `tickLen` is
- * shaped like the opening half of a split inline code span (e.g. `` `foo``,
- * `` `B``, or ``text `B``) rather than a closing half (e.g. `` `. ``,
- * `` `.``, ``eta` ``) or a stray trailing backtick (e.g. ``Alpha` ``).
- */
-function isOpeningBacktickFragment(segment: string, tickLen: number): boolean {
-  const info = findTrailingUnclosedBacktick(segment);
-  if (!info || info.tickLen !== tickLen) return false;
-  const before = segment.slice(0, info.startIndex);
-  const after = segment.slice(info.endIndex);
-  if (before !== "" && !/\s$/u.test(before)) {
-    return false;
-  }
-  if (after.length === 0 || /^\s/u.test(after)) {
-    return false;
-  }
-  if (before === "" && (/\s$/u.test(after) || /^[.,;:!?)\]}]+$/u.test(after))) {
-    return false;
-  }
-  return true;
-}
-
-/**
- * Checks whether `segment` contains a closing backtick run of length `tickLen`
- * whose remainder after that closing run is itself completely backtick-balanced
- * (so merging with a preceding open backtick fragment never steals a backtick
- * from an already-balanced inline code span like `` `Beta` ``).
- */
-function closesBacktickRunCleanly(segment: string, tickLen: number): boolean {
+function containsExactBacktickRun(segment: string, tickLen: number): boolean {
   let i = 0;
   while (i < segment.length) {
     if (segment[i] === "`") {
@@ -298,9 +412,7 @@ function closesBacktickRunCleanly(segment: string, tickLen: number): boolean {
       while (runEnd < segment.length && segment[runEnd] === "`") {
         runEnd += 1;
       }
-      if (runEnd - i === tickLen) {
-        return findTrailingUnclosedBacktickLen(segment.slice(runEnd)) === 0;
-      }
+      if (runEnd - i === tickLen) return true;
       i = runEnd;
       continue;
     }
@@ -310,37 +422,69 @@ function closesBacktickRunCleanly(segment: string, tickLen: number): boolean {
 }
 
 /**
- * Checks whether `merged[candidateIdx]` is actually an opening backtick
- * fragment of a sibling cell's code span that cleanly pairs forward with a
- * later closing segment (e.g. ``| Alpha` | `B|eta` |`` or
- * ``| `Alpha | `B|eta` |``), in which case any unclosed backtick in
- * `merged[idx]` must defer instead of stealing `merged[candidateIdx]`.
+ * Strict O(n) linear fallback used only for pathologically wide table rows
+ * exceeding the DP segment budget (`> 128` raw segments or `> 64` backtick
+ * segments).
  */
-function hasDownstreamCodeSpanCloser(
-  merged: readonly string[],
-  candidateIdx: number,
-  tickLen: number,
+function splitTableSegmentsLinearFallback(
+  rawSegments: readonly string[],
   expectedColumns: number | undefined,
-): boolean {
-  for (let k = candidateIdx + 1; k < merged.length; k += 1) {
+): string[] {
+  const k = rawSegments.length;
+  const minCols =
+    expectedColumns !== undefined
+      ? Math.min(k, Math.max(1, expectedColumns))
+      : 1;
+  const merged: string[] = [];
+  let idx = 0;
+  while (idx < k) {
+    const remainingAfter = k - idx - 1;
+    let combined = rawSegments[idx]!;
     if (
-      expectedColumns !== undefined &&
-      merged.length - (k - candidateIdx) < expectedColumns
+      combined.includes("`") &&
+      merged.length + 1 + remainingAfter > minCols
     ) {
-      break;
-    }
-    if (findTrailingUnclosedBacktickLen(merged[k]!) === 0) {
-      if (merged[k]!.includes("`")) {
-        break;
+      let openTickLen = 0;
+      let scan = 0;
+      while (scan < combined.length) {
+        if (combined[scan] === "`") {
+          let runEnd = scan;
+          while (runEnd < combined.length && combined[runEnd] === "`") {
+            runEnd += 1;
+          }
+          const len = runEnd - scan;
+          const matchEnd = findMatchingBacktickSpanEnd(combined, scan, len);
+          if (matchEnd !== -1) {
+            scan = matchEnd;
+            continue;
+          }
+          openTickLen = len;
+          break;
+        }
+        scan += 1;
       }
-      continue;
+      if (openTickLen > 0) {
+        let matchedEnd = -1;
+        for (
+          let end = idx + 1;
+          end < k && merged.length + 1 + (k - end - 1) >= minCols;
+          end += 1
+        ) {
+          if (containsExactBacktickRun(rawSegments[end]!, openTickLen)) {
+            matchedEnd = end;
+            break;
+          }
+        }
+        if (matchedEnd !== -1) {
+          combined = rawSegments.slice(idx, matchedEnd + 1).join("|");
+          idx = matchedEnd;
+        }
+      }
     }
-    return (
-      closesBacktickRunCleanly(merged[k]!, tickLen) &&
-      !isOpeningBacktickFragment(merged[k]!, tickLen)
-    );
+    merged.push(combined);
+    idx += 1;
   }
-  return false;
+  return merged.map((segment) => segment.trim());
 }
 
 function unescapeTableCellPipes(rawCell: string): string {
@@ -351,8 +495,10 @@ function unescapeTableCellPipes(rawCell: string): string {
  * Splits a Markdown table row into trimmed RAW cell slices while keeping
  * escaped pipes `\|` intact (including inside inline code spans such as
  * `` `B\|eta` ``) so untouched sibling cells can be re-emitted byte-for-byte.
- * Unclosed backticks are bounded by column boundaries so a lone backtick in
- * one cell never steals a sibling cell across an unescaped `|`.
+ * Uses whole-line global optimal DP over unescaped `|` segments to minimize:
+ * 1. Total unclosed/orphaned backticks across the entire row,
+ * 2. Distance to `expectedColumns` (or merge count when unknown), and
+ * 3. Code-span open/close boundary fit penalty for odd-backtick tie-breaks.
  */
 export function splitMarkdownTableRowRaw(
   line: string,
@@ -386,57 +532,205 @@ export function splitMarkdownTableRowRaw(
   }
   rawSegments.push(current);
 
-  // Step 2: Re-join ONLY fragments genuinely split inside a paired inline code
-  // span (e.g. ``| Code | `a|b` | Preserved |`` or ``| `foo|`. | Beta |``)
-  // without ever crossing into an already-balanced sibling cell (e.g.
-  // ``| Alpha` | `Beta` |``), stealing a sibling cell's opening code span
-  // (e.g. ``| Alpha` | `B|eta` |``), or collapsing below `expectedColumns`.
-  const merged = [...rawSegments];
-  let idx = 0;
-  while (idx < merged.length) {
-    if (expectedColumns !== undefined && merged.length <= expectedColumns) {
-      break;
-    }
-    const openTickLen = findTrailingUnclosedBacktickLen(merged[idx]!);
-    if (openTickLen === 0) {
-      idx += 1;
-      continue;
-    }
-    let closeIdx = -1;
-    for (let j = idx + 1; j < merged.length; j += 1) {
-      if (
-        expectedColumns !== undefined &&
-        merged.length - (j - idx) < expectedColumns
-      ) {
-        break;
-      }
-      // Never cross into or steal from a cell that is already balanced.
-      if (findTrailingUnclosedBacktickLen(merged[j]!) === 0) {
-        if (merged[j]!.includes("`")) {
-          break;
-        }
-        continue;
-      }
-      if (closesBacktickRunCleanly(merged[j]!, openTickLen)) {
-        if (
-          isOpeningBacktickFragment(merged[j]!, openTickLen) &&
-          hasDownstreamCodeSpanCloser(merged, j, openTickLen, expectedColumns)
-        ) {
-          break;
-        }
-        closeIdx = j;
-        break;
-      }
-      break;
-    }
-    if (closeIdx !== -1) {
-      const combined = merged.slice(idx, closeIdx + 1).join("|");
-      merged.splice(idx, closeIdx - idx + 1, combined);
-    }
-    idx += 1;
+  const k = rawSegments.length;
+  const minCols =
+    expectedColumns !== undefined
+      ? Math.min(k, Math.max(1, expectedColumns))
+      : 1;
+  if (k <= 1 || (expectedColumns !== undefined && k <= minCols)) {
+    return rawSegments.map((segment) => segment.trim());
   }
 
-  return merged.map((segment) => segment.trim());
+  let backtickSegmentCount = 0;
+  const hasBacktick: boolean[] = new Array<boolean>(k);
+  for (let i = 0; i < k; i += 1) {
+    const present = rawSegments[i]!.includes("`");
+    hasBacktick[i] = present;
+    if (present) backtickSegmentCount += 1;
+  }
+  if (backtickSegmentCount < 2) {
+    return rawSegments.map((segment) => segment.trim());
+  }
+  if (
+    k > MAX_TABLE_DP_SEGMENTS ||
+    backtickSegmentCount > MAX_TABLE_DP_BACKTICK_SEGMENTS
+  ) {
+    return splitTableSegmentsLinearFallback(rawSegments, expectedColumns);
+  }
+
+  // Precompute single-segment unclosed backtick counts.
+  const singleUnclosed = new Array<number>(k);
+  for (let i = 0; i < k; i += 1) {
+    singleUnclosed[i] = hasBacktick[i]
+      ? evaluateCandidateTableCell(rawSegments, singleUnclosed, i, i)
+          .unclosedCount
+      : 0;
+  }
+
+  // Precompute valid edges starting at each segment index.
+  interface Edge {
+    readonly end: number;
+    readonly unclosed: number;
+    readonly boundaryPenalty: number;
+  }
+  const edgesFrom: Edge[][] = Array.from({ length: k }, () => []);
+  for (let start = 0; start < k; start += 1) {
+    edgesFrom[start]!.push({
+      end: start,
+      unclosed: singleUnclosed[start]!,
+      boundaryPenalty: 0,
+    });
+    if (!hasBacktick[start]) continue;
+    for (let end = start + 1; end < k; end += 1) {
+      if (!hasBacktick[end]) continue;
+      if (k - (end - start) < minCols) break;
+      const evalResult = evaluateCandidateTableCell(
+        rawSegments,
+        singleUnclosed,
+        start,
+        end,
+      );
+      if (evalResult.valid) {
+        edgesFrom[start]!.push({
+          end,
+          unclosed: evalResult.unclosedCount,
+          boundaryPenalty: evalResult.boundaryPenalty,
+        });
+      }
+    }
+  }
+
+  // Step 2: Whole-line global optimal DP partition.
+  if (expectedColumns === undefined) {
+    interface State1D {
+      readonly unclosed: number;
+      readonly merges: number;
+      readonly boundaryPenalty: number;
+      readonly prevStart: number;
+    }
+    const dp: (State1D | null)[] = new Array<State1D | null>(k + 1).fill(null);
+    dp[0] = { unclosed: 0, merges: 0, boundaryPenalty: 0, prevStart: -1 };
+    for (let start = 0; start < k; start += 1) {
+      const base = dp[start];
+      if (!base) continue;
+      for (const edge of edgesFrom[start]!) {
+        const nextPos = edge.end + 1;
+        const candUnclosed = base.unclosed + edge.unclosed;
+        const candMerges = base.merges + (edge.end - start);
+        const candPenalty = base.boundaryPenalty + edge.boundaryPenalty;
+        const existing = dp[nextPos];
+        if (
+          !existing ||
+          candUnclosed < existing.unclosed ||
+          (candUnclosed === existing.unclosed &&
+            (candMerges < existing.merges ||
+              (candMerges === existing.merges &&
+                candPenalty < existing.boundaryPenalty)))
+        ) {
+          dp[nextPos] = {
+            unclosed: candUnclosed,
+            merges: candMerges,
+            boundaryPenalty: candPenalty,
+            prevStart: start,
+          };
+        }
+      }
+    }
+    const cells: string[] = [];
+    let pos = k;
+    while (pos > 0) {
+      const prevStart = dp[pos]!.prevStart;
+      cells.push(rawSegments.slice(prevStart, pos).join("|").trim());
+      pos = prevStart;
+    }
+    cells.reverse();
+    return cells;
+  }
+
+  // Known `expectedColumns`: 2D DP indexed by (pos, cellCount) so every
+  // candidate column count >= minCols is solved to exact global optimality.
+  interface State2D {
+    readonly unclosed: number;
+    readonly boundaryPenalty: number;
+    readonly prevStart: number;
+  }
+  const dp: (State2D | null)[][] = Array.from({ length: k + 1 }, () =>
+    new Array<State2D | null>(k + 1).fill(null),
+  );
+  dp[0]![0] = { unclosed: 0, boundaryPenalty: 0, prevStart: -1 };
+
+  for (let start = 0; start < k; start += 1) {
+    const row = dp[start]!;
+    for (let cols = 0; cols <= start; cols += 1) {
+      const base = row[cols];
+      if (!base) continue;
+      for (const edge of edgesFrom[start]!) {
+        const nextPos = edge.end + 1;
+        const nextCols = cols + 1;
+        // Prune unreachable states that can no longer satisfy `minCols`.
+        if (nextCols + (k - nextPos) < minCols) continue;
+        const candUnclosed = base.unclosed + edge.unclosed;
+        const candPenalty = base.boundaryPenalty + edge.boundaryPenalty;
+        const existing = dp[nextPos]![nextCols];
+        if (
+          !existing ||
+          candUnclosed < existing.unclosed ||
+          (candUnclosed === existing.unclosed &&
+            candPenalty < existing.boundaryPenalty)
+        ) {
+          dp[nextPos]![nextCols] = {
+            unclosed: candUnclosed,
+            boundaryPenalty: candPenalty,
+            prevStart: start,
+          };
+        }
+      }
+    }
+  }
+
+  let bestCols = -1;
+  let bestState: State2D | null = null;
+  for (let cols = minCols; cols <= k; cols += 1) {
+    const state = dp[k]![cols];
+    if (!state) continue;
+    if (!bestState) {
+      bestCols = cols;
+      bestState = state;
+      continue;
+    }
+    const candColDiff = Math.abs(cols - expectedColumns);
+    const bestColDiff = Math.abs(bestCols - expectedColumns);
+    const candMerges = k - cols;
+    const bestMerges = k - bestCols;
+    if (
+      state.unclosed < bestState.unclosed ||
+      (state.unclosed === bestState.unclosed &&
+        (candColDiff < bestColDiff ||
+          (candColDiff === bestColDiff &&
+            (candMerges < bestMerges ||
+              (candMerges === bestMerges &&
+                state.boundaryPenalty < bestState.boundaryPenalty)))))
+    ) {
+      bestCols = cols;
+      bestState = state;
+    }
+  }
+
+  if (bestCols === -1) {
+    return rawSegments.map((segment) => segment.trim());
+  }
+
+  const cells: string[] = [];
+  let pos = k;
+  let cols = bestCols;
+  while (pos > 0) {
+    const prevStart = dp[pos]![cols]!.prevStart;
+    cells.push(rawSegments.slice(prevStart, pos).join("|").trim());
+    pos = prevStart;
+    cols -= 1;
+  }
+  cells.reverse();
+  return cells;
 }
 
 /**
