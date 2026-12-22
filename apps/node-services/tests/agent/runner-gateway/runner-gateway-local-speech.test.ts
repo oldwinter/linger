@@ -200,6 +200,128 @@ const identityOf = (
 const inSeconds = (seconds: number) =>
   new Date(Date.now() + seconds * 1_000).toISOString();
 
+const sendLocalSpeech = (
+  connection: RunnerGatewayConnection,
+  revision: number,
+  snapshot: LocalSpeechSnapshot,
+) =>
+  connection.receive({
+    type: "runner.local_speech",
+    protocol_version: "2",
+    runner_id: target.computerId,
+    sent_at: new Date().toISOString(),
+    revision,
+    local_speech: snapshot,
+  });
+const acceptExtraConnection = async (
+  gateway: ReturnType<typeof createTestRunnerGateway>,
+  nonce: string,
+  sent: AgentToDaemonEnvelope[],
+) => {
+  const connection = await gateway.acceptConnection(
+    {
+      runnerId: target.computerId,
+      credentialGeneration: 0,
+      tenantOwners: [
+        { tenantId: target.tenantId, ownerActorId: target.ownerActorId },
+      ],
+    },
+    {
+      type: "runner.hello",
+      platform: "linux",
+      protocol_version: "2",
+      daemon_version: "0.68.0",
+      ...currentRunnerIdentity(),
+      capabilities: [...CURRENT_RUNNER_CAPABILITIES],
+      runner_id: target.computerId,
+      display_name: "Studio",
+      connection_nonce: nonce,
+      sent_at: new Date().toISOString(),
+      runtimes: ["codex"],
+      runtime_diagnostics: runtimeDiagnostics(),
+      workspace_grants: [],
+      agent_runners: [],
+      active_operations: [],
+    },
+    {
+      send: vi.fn(async (envelope: AgentToDaemonEnvelope) => {
+        sent.push(envelope);
+      }),
+      close: vi.fn(),
+    },
+  );
+  connections.push(connection);
+  return connection;
+};
+/** Registry whose TeamHub writes stay pending until released, tracking write concurrency and commit order. */
+const deferredWriteRegistry = () => {
+  const writes: { detector: string | undefined; release: () => void }[] = [];
+  const delivered: (string | undefined)[] = [];
+  let inFlight = 0;
+  let peak = 0;
+  const registry = createTestLocalComputerRegistry();
+  registry.recordLocalSpeech = vi.fn(
+    (_id: string, snapshot: LocalSpeechSnapshot) => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      return new Promise<void>((resolve) => {
+        writes.push({
+          detector: snapshot.runtime?.vad_detector,
+          release: () => {
+            inFlight -= 1;
+            delivered.push(snapshot.runtime?.vad_detector);
+            resolve();
+          },
+        });
+      });
+    },
+  );
+  return { registry, writes, delivered, peak: () => peak };
+};
+
+const settle = async (ms = 0) => {
+  await vi.advanceTimersByTimeAsync(ms);
+  for (let i = 0; i < 10; i += 1) await Promise.resolve();
+};
+/** Reports unknown, then leaves a voice-runtime silero write in flight. */
+const primeSileroWrite = async (
+  gateway: ReturnType<typeof createTestRunnerGateway>,
+  connection: RunnerGatewayConnection,
+  sent: AgentToDaemonEnvelope[],
+  writes: { detector: string | undefined; release: () => void }[],
+) => {
+  const base = speechSnapshot("v1");
+  base.runtime!.vad_detector = "unknown";
+  await sendLocalSpeech(connection, 1, base);
+  await settle();
+  expect(writes).toHaveLength(1);
+  expect(writes[0]!.detector).toBe("unknown");
+  writes[0]!.release();
+  await settle();
+  const pending = gateway.transcribeLocalAsr({
+    ...target,
+    audioWavBase64: "UklGRg==",
+    vadDetector: "silero",
+  });
+  await settle();
+  expect(writes).toHaveLength(2);
+  expect(writes[1]!.detector).toBe("silero");
+  const req = [...sent].reverse().find(isLocalAsrTranscribeCommand);
+  if (!req) throw new Error("Missing local_asr_transcribe command");
+  sent.splice(sent.indexOf(req), 1);
+  await connection.receive({
+    type: "executed",
+    kind: "local_asr_transcribe",
+    outcome: "succeeded",
+    ...identityOf(req),
+    text: "ok",
+    model: "sensevoice-small",
+    requested_device: "cpu",
+  });
+  await pending;
+  await settle();
+};
+
 describe("Runner Gateway local speech", () => {
   it("records runner.local_speech snapshots in TeamHub and drops stale revisions", async () => {
     const { computerRegistry, report } = await connect();
@@ -1568,6 +1690,128 @@ describe("Runner Gateway local speech", () => {
         expect(delivered).toEqual(["unknown", "silero", "rms_fallback"]);
         gw.gateway.close();
       }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("waits for the in-flight write of a disconnected connection before writing the reconnected snapshot", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-22T06:00:00.000Z"));
+      const { registry, writes, delivered, peak } = deferredWriteRegistry();
+      const { gateway, connection, sent } = await connect(registry);
+      await primeSileroWrite(gateway, connection, sent, writes);
+
+      connection.disconnect();
+      const sent2: AgentToDaemonEnvelope[] = [];
+      const connection2 = await acceptExtraConnection(
+        gateway,
+        "nonce-r6-disconnect",
+        sent2,
+      );
+      const snap = speechSnapshot("v1-reconnected");
+      snap.runtime!.vad_detector = "rms_fallback";
+      await sendLocalSpeech(connection2, 1, snap);
+      // The old silero write is still in flight 150ms later: no second write starts.
+      await settle(150);
+      expect(writes).toHaveLength(2);
+      expect(peak()).toBe(1);
+
+      writes[1]!.release();
+      await settle();
+      expect(writes).toHaveLength(3);
+      expect(writes[2]!.detector).toBe("rms_fallback");
+      expect(peak()).toBe(1);
+      writes[2]!.release();
+      await settle();
+      expect(delivered).toEqual(["unknown", "silero", "rms_fallback"]);
+      expect(peak()).toBe(1);
+
+      gateway.close();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(delivered).toEqual(["unknown", "silero", "rms_fallback"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("waits for the in-flight write of a replaced online connection before writing the new snapshot", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-22T07:00:00.000Z"));
+      const { registry, writes, delivered, peak } = deferredWriteRegistry();
+      const { gateway, connection, sent } = await connect(registry);
+      await primeSileroWrite(gateway, connection, sent, writes);
+
+      const sent2: AgentToDaemonEnvelope[] = [];
+      const connection2 = await acceptExtraConnection(
+        gateway,
+        "nonce-r6-replace",
+        sent2,
+      );
+      const snap = speechSnapshot("v1-replaced");
+      snap.runtime!.vad_detector = "rms_fallback";
+      await sendLocalSpeech(connection2, 1, snap);
+      await settle(150);
+      expect(writes).toHaveLength(2);
+      expect(peak()).toBe(1);
+
+      writes[1]!.release();
+      await settle();
+      expect(writes).toHaveLength(3);
+      expect(writes[2]!.detector).toBe("rms_fallback");
+      writes[2]!.release();
+      await settle();
+      expect(delivered).toEqual(["unknown", "silero", "rms_fallback"]);
+      expect(peak()).toBe(1);
+
+      gateway.close();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("keeps one write in flight across rapid reconnects and dispatches nothing after close() while waiting", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-22T08:00:00.000Z"));
+      const { registry, writes, delivered, peak } = deferredWriteRegistry();
+      const { gateway, connection } = await connect(registry);
+
+      const snap1 = speechSnapshot("v1");
+      snap1.runtime!.vad_detector = "silero";
+      await sendLocalSpeech(connection, 1, snap1);
+      await settle();
+      expect(writes).toHaveLength(1);
+      expect(writes[0]!.detector).toBe("silero");
+
+      connection.disconnect();
+      const conn2 = await acceptExtraConnection(gateway, "nonce-r6-c2", []);
+      const snap2 = speechSnapshot("v2");
+      snap2.runtime!.vad_detector = "rms_fallback";
+      await sendLocalSpeech(conn2, 1, snap2);
+      await settle();
+      expect(writes).toHaveLength(1);
+
+      conn2.disconnect();
+      const conn3 = await acceptExtraConnection(gateway, "nonce-r6-c3", []);
+      const snap3 = speechSnapshot("v3");
+      snap3.runtime!.vad_detector = "rms_fallback";
+      await sendLocalSpeech(conn3, 1, snap3);
+      await settle();
+      expect(writes).toHaveLength(1);
+      expect(peak()).toBe(1);
+
+      gateway.close();
+      expect(vi.getTimerCount()).toBe(0);
+
+      // The in-flight write settles after close: nothing further is dispatched.
+      writes[0]!.release();
+      await settle(5_000);
+      expect(writes).toHaveLength(1);
+      expect(delivered).toEqual(["silero"]);
+      expect(peak()).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
     }

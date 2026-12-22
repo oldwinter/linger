@@ -21,6 +21,14 @@ const MAX_RECORD_RETRY_MS = 60_000;
 export class RunnerSnapshotRelay<TSnapshot> {
   readonly #queues = new Map<string, SnapshotQueue<TSnapshot>>();
 
+  /**
+   * Settles when the actual write currently in flight for a Computer finishes.
+   * Never rejects. `cancel`/`close` never remove an entry: a queue that
+   * replaces another one waits for the prior write to settle before writing,
+   * so one Computer's writes never overlap within this relay.
+   */
+  readonly #inFlightWrites = new Map<string, Promise<void>>();
+
   #closed = false;
 
   #nextGeneration = 0;
@@ -92,9 +100,27 @@ export class RunnerSnapshotRelay<TSnapshot> {
     let retryMs = FIRST_RECORD_RETRY_MS;
     try {
       while (this.#isQueueActive(computerId, queue)) {
+        // A queue this one replaced may still have a write in flight; wait
+        // for it to settle so this Computer's writes never overlap.
+        while (true) {
+          if (this.#closed || this.#queues.get(computerId) !== queue) {
+            return;
+          }
+          const prior = this.#inFlightWrites.get(computerId);
+          if (!prior) {
+            break;
+          }
+          await prior;
+        }
+        if (!this.#isQueueActive(computerId, queue)) break;
         const snapshot = queue.next;
         if (snapshot === undefined) break;
         queue.next = undefined;
+        let resolveCompletion!: () => void;
+        const completion = new Promise<void>((resolve) => {
+          resolveCompletion = resolve;
+        });
+        this.#inFlightWrites.set(computerId, completion);
         try {
           await this.record(computerId, snapshot);
           if (!this.#isQueueActive(computerId, queue)) break;
@@ -128,6 +154,11 @@ export class RunnerSnapshotRelay<TSnapshot> {
           });
           if (!this.#isQueueActive(computerId, queue)) break;
           retryMs = Math.min(2 * retryMs, MAX_RECORD_RETRY_MS);
+        } finally {
+          resolveCompletion();
+          if (this.#inFlightWrites.get(computerId) === completion) {
+            this.#inFlightWrites.delete(computerId);
+          }
         }
       }
     } finally {
