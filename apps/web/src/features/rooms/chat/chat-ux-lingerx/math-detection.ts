@@ -115,8 +115,8 @@ function createBaseParser(authorKind: MarkdownAuthorKind) {
 
 const activeProtectedRangesRef: ProtectedCodeRangesRef = {
   authorKind: "agent",
-  confirmListItemWidths: (source, authorKind) =>
-    extractListItemWidthsInBlockContext(source, authorKind),
+  confirmListItemWidth: (lineSource, baseColumn, authorKind) =>
+    confirmListItemWidthInBlockContext(lineSource, baseColumn, authorKind),
   current: EMPTY_RANGES,
   listItemWidths: EMPTY_LIST_ITEM_WIDTHS,
   rejectedFenceOffsets: new Set<number>(),
@@ -176,32 +176,30 @@ export interface MathScanContextRanges {
  * marker width + CommonMark padding), so container tracking never guesses
  * list markers from text alone.
  */
-export function extractListItemWidthsInBlockContext(
-  source: string,
+export function confirmListItemWidthInBlockContext(
+  lineSource: string,
+  baseColumn: number,
   authorKind: MarkdownAuthorKind = "agent",
-): ReadonlyMap<number, number> {
-  const tree = plainParsers[authorKind].parse(source) as unknown as MdastNode;
-  const widths = new Map<number, number>();
+): number | null {
+  const tree = plainParsers[authorKind].parse(
+    lineSource,
+  ) as unknown as MdastNode;
+  let found: number | null = null;
   const visit = (node: MdastNode): void => {
-    if (node.type === "listItem") {
-      const start = node.position?.start?.offset;
-      if (typeof start === "number") {
-        const width = computeListItemMarkerAndPadding(
-          source,
-          start,
-          node.position?.start?.column,
-        );
-        if (width !== null) widths.set(start, width);
-      }
+    if (found !== null) return;
+    if (node.type === "listItem" && node.position?.start?.offset === 0) {
+      found = computeListItemMarkerAndPadding(lineSource, 0, baseColumn + 1);
+      return;
     }
     if (Array.isArray(node.children)) {
       for (const child of node.children) {
         visit(child);
+        if (found !== null) return;
       }
     }
   };
   visit(tree);
-  return widths;
+  return found;
 }
 
 export function extractMathScanContext(

@@ -1916,6 +1916,10 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
       body: "$$a$$\n2. $$\n   x\n   $$\n\n",
       name: "math-first-list-repeat",
     },
+    {
+      body: "$$\na\n$$\n2. $$\n   x\n   $$\n\n",
+      name: "multiline-first-list-repeat",
+    },
   ])("scales linearly for $name (Round-19 perf)", ({ body }) => {
     expect(containsMathSyntax(body.repeat(10))).toBe(true);
     const measure = (n: number): number => {
@@ -2051,4 +2055,93 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
     expect(code?.textContent?.trim()).toBe('echo "$x$"');
     unmount();
   });
+
+  it.each(["agent", "human"] as const)(
+    "confirms a nested post-display ordered list in parent-relative context cold and streaming (%s, Round-24)",
+    async (authorKind) => {
+      const nest = (s: string) => "10. " + s.replaceAll("\n", "\n    ");
+      const first = nest("$$\na\n$$\n2. $$\n   x\n   $$");
+      const full = nest("$$\na\n$$\n2. $$\n   x\n   $$\n   $$\n   y\n   $$");
+      expect(containsMathSyntax(full, authorKind)).toBe(true);
+
+      const cold = render(
+        <MessageMarkdown authorKind={authorKind} body={full} />,
+      );
+      await waitFor(() =>
+        expect(cold.container.querySelectorAll(".katex-display")).toHaveLength(
+          3,
+        ),
+      );
+      expect(cold.container.querySelector(".katex-error")).toBeNull();
+      expect(
+        Array.from(
+          cold.container.querySelectorAll(
+            '.katex-display annotation[encoding="application/x-tex"]',
+          ),
+        ).map((el) => el.textContent),
+      ).toEqual(["a", "x", "y"]);
+      expect(cold.container.querySelectorAll("li")).toHaveLength(2);
+      expect(cold.container.querySelectorAll("ol")).toHaveLength(2);
+      cold.unmount();
+
+      const view = render(
+        <MessageMarkdown authorKind={authorKind} body={first} />,
+      );
+      await waitFor(() =>
+        expect(view.container.querySelectorAll(".katex-display")).toHaveLength(
+          2,
+        ),
+      );
+      view.rerender(<MessageMarkdown authorKind={authorKind} body={full} />);
+      await waitFor(() =>
+        expect(view.container.querySelectorAll(".katex-display")).toHaveLength(
+          3,
+        ),
+      );
+      expect(view.container.querySelector(".katex-error")).toBeNull();
+      expect(
+        Array.from(
+          view.container.querySelectorAll(
+            '.katex-display annotation[encoding="application/x-tex"]',
+          ),
+        ).map((el) => el.textContent),
+      ).toEqual(["a", "x", "y"]);
+      expect(view.container.querySelectorAll("li")).toHaveLength(2);
+      view.unmount();
+    },
+  );
+
+  it.each([
+    {
+      body: "10. $$\n    a\n    $$\n    2.\t$$\n        x\n        $$\n        $$\n        y\n        $$",
+      liCount: 2,
+      name: "nested-tab-ordered",
+    },
+    {
+      body: ">\t$$\n>\ta\n>\t$$\n>\t2.\t$$\n>\t    x\n>\t    $$\n>\t    $$\n>\t    y\n>\t    $$",
+      liCount: 1,
+      name: "quote-tab-ordered",
+    },
+  ])(
+    "preserves original visual tab columns for $name after display math (Round-24)",
+    async ({ body, liCount }) => {
+      expect(containsMathSyntax(body)).toBe(true);
+      const { container, unmount } = render(
+        <MessageMarkdown authorKind="agent" body={body} />,
+      );
+      await waitFor(() =>
+        expect(container.querySelectorAll(".katex-display")).toHaveLength(3),
+      );
+      expect(container.querySelector(".katex-error")).toBeNull();
+      expect(
+        Array.from(
+          container.querySelectorAll(
+            '.katex-display annotation[encoding="application/x-tex"]',
+          ),
+        ).map((el) => el.textContent),
+      ).toEqual(["a", "x", "y"]);
+      expect(container.querySelectorAll("li")).toHaveLength(liCount);
+      unmount();
+    },
+  );
 });

@@ -2,7 +2,7 @@ import type { Extension } from "micromark-util-types";
 import remarkMath from "remark-math";
 import type { Plugin } from "unified";
 
-import { extractListItemWidthsInBlockContext } from "./math-detection";
+import { confirmListItemWidthInBlockContext } from "./math-detection";
 import type { MarkdownAuthorKind } from "./math-markdown-parse-plugins";
 import {
   safeMathMicromarkExtension,
@@ -56,8 +56,8 @@ export const remarkSafeMath: Plugin<[RemarkSafeMathOptions?]> =
 
     const safeExt = safeMathMicromarkExtension({
       authorKind: options?.authorKind ?? "agent",
-      confirmListItemWidths: (source, authorKind) =>
-        extractListItemWidthsInBlockContext(source, authorKind),
+      confirmListItemWidth: (lineSource, baseColumn, authorKind) =>
+        confirmListItemWidthInBlockContext(lineSource, baseColumn, authorKind),
       current: options?.protectedCodeRanges ?? EMPTY_RANGES,
       listItemWidths: options?.listItemWidths ?? EMPTY_LIST_ITEM_WIDTHS,
       rejectedFenceOffsets: new Set<number>(),

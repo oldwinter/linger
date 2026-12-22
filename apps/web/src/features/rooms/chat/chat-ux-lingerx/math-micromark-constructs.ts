@@ -21,10 +21,11 @@ export interface SourceRange {
 
 export interface ProtectedCodeRangesRef {
   authorKind?: MarkdownAuthorKind;
-  confirmListItemWidths?: (
-    source: string,
+  confirmListItemWidth?: (
+    lineSource: string,
+    baseColumn: number,
     authorKind: MarkdownAuthorKind,
-  ) => ReadonlyMap<number, number>;
+  ) => number | null;
   current: readonly SourceRange[];
   listItemWidths: ReadonlyMap<number, number>;
   readonly rejectedFenceOffsets: Set<number>;
@@ -608,10 +609,11 @@ interface LiveListItemState {
 interface MathPlanContext {
   readonly authorKind: MarkdownAuthorKind;
   readonly blockRanges: readonly SourceRange[];
-  readonly confirmListItemWidths?: (
-    source: string,
+  readonly confirmListItemWidth?: (
+    lineSource: string,
+    baseColumn: number,
     authorKind: MarkdownAuthorKind,
-  ) => ReadonlyMap<number, number>;
+  ) => number | null;
   readonly listItemWidths: ReadonlyMap<number, number>;
   readonly liveListItemState: LiveListItemState;
   confirmedMathLines: Set<number>;
@@ -658,15 +660,16 @@ function createMathPlanContext(
   listItemWidths: ReadonlyMap<number, number>,
   liveListItemState: LiveListItemState,
   authorKind: MarkdownAuthorKind,
-  confirmListItemWidths?: (
-    source: string,
+  confirmListItemWidth?: (
+    lineSource: string,
+    baseColumn: number,
     authorKind: MarkdownAuthorKind,
-  ) => ReadonlyMap<number, number>,
+  ) => number | null,
 ): MathPlanContext {
   return {
     authorKind,
     blockRanges: ranges.filter((range) => range.kind === "code"),
-    confirmListItemWidths,
+    confirmListItemWidth,
     listItemWidths,
     liveListItemState,
     confirmedMathLines: new Set<number>(),
@@ -917,9 +920,10 @@ function computeSegmentMatchPlan(
   };
 
   const fences: FenceLineEntry[] = resume ? resume.fences : [];
-  const previousFences: FenceLineEntry[] = resume ? resume.fences.slice() : [];
-  let cachedTail: FenceLineEntry[] = [];
-  let truncIndex = 0;
+  const oldFenceCount = fences.length;
+  let writeIndex = 0;
+  const staleFenceOffsets: number[] = [];
+  let sequenceChanged = false;
   if (resume !== undefined) {
     let lo = 0;
     let hi = fences.length;
@@ -931,9 +935,7 @@ function computeSegmentMatchPlan(
         hi = mid;
       }
     }
-    truncIndex = lo;
-    cachedTail = previousFences.slice(lo);
-    fences.length = lo;
+    writeIndex = lo;
   }
   const checkpoints: Map<number, SegmentCollectionCheckpoint> = resume
     ? (resume.checkpoints as Map<number, SegmentCollectionCheckpoint>)
@@ -941,24 +943,6 @@ function computeSegmentMatchPlan(
   const previousFinalAfter = resume?.checkpoints.get(
     segment.endLineIndex,
   )?.after;
-  const previousFenceAtLine = (
-    targetLineIndex: number,
-  ): FenceLineEntry | null => {
-    let lo = 0;
-    let hi = cachedTail.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (cachedTail[mid]!.lineIndex < targetLineIndex) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
-    }
-    const found = cachedTail[lo];
-    return found !== undefined && found.lineIndex === targetLineIndex
-      ? found
-      : null;
-  };
   let nonSpaceCount = resume?.state.nonSpaceCount ?? 0;
   let nonCodeBlankCount = resume?.state.nonCodeBlankCount ?? 0;
   let blockBreakCount = resume?.state.blockBreakCount ?? 0;
@@ -997,6 +981,25 @@ function computeSegmentMatchPlan(
   ) {
     const beforeState = snapshotState();
     const previousAfter = resume?.checkpoints.get(lineIndex)?.after;
+    let previousFenceAtThisLine: FenceLineEntry | null = null;
+    if (resume !== undefined) {
+      let lo = writeIndex;
+      let hi = oldFenceCount;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (fences[mid]!.lineIndex < lineIndex) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      const found = fences[lo];
+      previousFenceAtThisLine =
+        found !== undefined && found.lineIndex === lineIndex ? found : null;
+      if (previousFenceAtThisLine !== null) {
+        staleFenceOffsets.push(previousFenceAtThisLine.startOffset);
+      }
+    }
     const checkpoint: SegmentCollectionCheckpoint = {
       after: beforeState,
       before: beforeState,
@@ -1054,30 +1057,30 @@ function computeSegmentMatchPlan(
       blockRanges,
     );
 
-    // Round-23: a display block that just closed on the previous line
+    // Round-23/24: a display block that just closed on the previous line
     // puts the parser back in fresh block context, so a candidate list
     // marker starting this line at the same container indentation is
-    // confirmed by a fresh-context parse and cached live BEFORE this
-    // line's child discovery (and before collecting remaining fences).
+    // confirmed by parsing ONLY this single line in parent-relative
+    // context (original visual column, so tabs expand correctly) and
+    // cached live BEFORE this line's child discovery.
     if (closedDisplayOnPreviousLine) {
       closedDisplayOnPreviousLine = false;
       if (
         !parentBlank &&
         !insideBlockCode &&
-        context.confirmListItemWidths !== undefined &&
+        parentFenceIndent <= 3 &&
+        context.confirmListItemWidth !== undefined &&
         /^([-*+]|\d{1,9}[.)])(?:[ \t]|$)/u.test(line.slice(parentContentStart))
       ) {
         const markerOffset = sourceLine.start + parentContentStart;
         if (!context.liveListItemState.widths.has(markerOffset)) {
-          const confirmed = context.confirmListItemWidths(
-            source.slice(sourceLine.start),
+          const width = context.confirmListItemWidth(
+            line.slice(parentContentStart),
+            parentFenceCursor.col,
             context.authorKind,
           );
-          for (const [relativeOffset, width] of confirmed) {
-            context.liveListItemState.recordConfirmedWidth(
-              sourceLine.start + relativeOffset,
-              width,
-            );
+          if (width !== null) {
+            context.liveListItemState.recordConfirmedWidth(markerOffset, width);
           }
         }
       }
@@ -1178,7 +1181,7 @@ function computeSegmentMatchPlan(
           : isOffsetInRanges(effectiveContentOffset, protectedRanges);
         if (validMeta && !fenceRangeProtected) {
           isFenceLine = true;
-          fences.push({
+          const fenceEntry: FenceLineEntry = {
             blockBreakAfter: blockBreakBefore,
             blockBreakBefore,
             dollarCount,
@@ -1192,8 +1195,9 @@ function computeSegmentMatchPlan(
             nonSpaceAfter: nonSpaceBefore + 1,
             nonSpaceBefore,
             startOffset: effectiveContentOffset,
-          });
-          const fenceEntry = fences[fences.length - 1]!;
+          };
+          fences[writeIndex] = fenceEntry;
+          writeIndex += 1;
           producedFence = fenceEntry;
           if (pendingParentFence === null) {
             pendingParentFence = fenceEntry;
@@ -1320,46 +1324,54 @@ function computeSegmentMatchPlan(
 
     checkpoint.after = snapshotState();
     if (resume !== undefined) {
+      const fenceUnchanged = fenceEntriesEqual(
+        producedFence,
+        previousFenceAtThisLine,
+      );
+      if (!fenceUnchanged) sequenceChanged = true;
       if (
         previousAfter !== undefined &&
         segmentCollectionStatesEqual(checkpoint.after, previousAfter) &&
-        fenceEntriesEqual(producedFence, previousFenceAtLine(lineIndex))
+        fenceUnchanged
       ) {
         resynced = true;
-        let lo = 0;
-        let hi = cachedTail.length;
+        let lo = writeIndex;
+        let hi = oldFenceCount;
         while (lo < hi) {
           const mid = (lo + hi) >> 1;
-          if (cachedTail[mid]!.lineIndex <= lineIndex) {
+          if (fences[mid]!.lineIndex <= lineIndex) {
             lo = mid + 1;
           } else {
             hi = mid;
           }
         }
-        if (lo < cachedTail.length) {
-          oldSuffixStartIndex = truncIndex + lo;
-          suffixStartNewIndex = fences.length;
-          for (
-            let tailIndex = lo;
-            tailIndex < cachedTail.length;
-            tailIndex += 1
-          ) {
-            fences.push(cachedTail[tailIndex]!);
-          }
+        if (lo < oldFenceCount) {
+          oldSuffixStartIndex = lo;
+          suffixStartNewIndex = writeIndex;
+          fences.copyWithin(writeIndex, lo, oldFenceCount);
+          fences.length = writeIndex + (oldFenceCount - lo);
+        } else {
+          fences.length = writeIndex;
         }
         break;
       }
     }
   }
 
+  if (resume !== undefined && !resynced) {
+    for (
+      let fenceIndex = writeIndex;
+      fenceIndex < oldFenceCount;
+      fenceIndex += 1
+    ) {
+      staleFenceOffsets.push(fences[fenceIndex]!.startOffset);
+    }
+    fences.length = writeIndex;
+  }
+
   if (resume !== undefined) {
     const sequenceUnchanged =
-      fences.length === previousFences.length &&
-      fences.every(
-        (fence, index) =>
-          fence === previousFences[index] ||
-          fenceEntriesEqual(fence, previousFences[index]!),
-      );
+      !sequenceChanged && fences.length === oldFenceCount;
     const finalStateUnchanged =
       resynced ||
       (previousFinalAfter !== undefined &&
@@ -1605,18 +1617,9 @@ function computeSegmentMatchPlan(
   const rejectedOpenOffsets =
     resume?.plan.rejectedOpenOffsets ?? new Set<number>();
   if (resume !== undefined) {
-    const deleteEndIndex =
-      suffixStartNewIndex >= 0 && oldSuffixStartIndex >= 0
-        ? oldSuffixStartIndex
-        : previousFences.length;
-    for (
-      let fenceIndex = truncIndex;
-      fenceIndex < deleteEndIndex;
-      fenceIndex += 1
-    ) {
-      const staleFence = previousFences[fenceIndex]!;
-      matchedOpenToClose.delete(staleFence.startOffset);
-      rejectedOpenOffsets.delete(staleFence.startOffset);
+    for (const staleOffset of staleFenceOffsets) {
+      matchedOpenToClose.delete(staleOffset);
+      rejectedOpenOffsets.delete(staleOffset);
     }
   }
   let idx = 0;
@@ -2495,7 +2498,7 @@ export function multilineMathFlow(
           protectedRangesRef.listItemWidths,
           liveListItemState,
           protectedRangesRef.authorKind ?? "agent",
-          protectedRangesRef.confirmListItemWidths,
+          protectedRangesRef.confirmListItemWidth,
         );
         cachedSource = protectedRangesRef.source;
         cachedRanges = protectedRangesRef.current;
