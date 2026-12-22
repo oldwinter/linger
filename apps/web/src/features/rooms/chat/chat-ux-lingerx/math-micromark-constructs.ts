@@ -474,7 +474,10 @@ interface FramesSegments {
 
 interface MathPlanContext {
   readonly blockRanges: readonly SourceRange[];
-  forwardLineFrames: ReadonlyMap<number, readonly ContainerFrame[]> | null;
+  confirmedMathLines: Set<number>;
+  forwardActiveFrames: ContainerFrame[];
+  forwardFramesByLineStart: Map<number, readonly ContainerFrame[]>;
+  forwardScanLineCount: number;
   readonly lines: readonly SourceLineRange[];
   mergedPlans: Set<ContainerMatchPlan>;
   mergedRejectedOffsets: Set<number>;
@@ -514,7 +517,10 @@ function createMathPlanContext(
 ): MathPlanContext {
   return {
     blockRanges: ranges.filter((range) => range.kind === "code"),
-    forwardLineFrames: null,
+    confirmedMathLines: new Set<number>(),
+    forwardActiveFrames: [],
+    forwardFramesByLineStart: new Map<number, readonly ContainerFrame[]>(),
+    forwardScanLineCount: 0,
     lines: buildSourceLines(source),
     mergedPlans: new Set<ContainerMatchPlan>(),
     mergedRejectedOffsets: new Set<number>(),
@@ -1176,38 +1182,73 @@ function computeSegmentMatchPlan(
   return { matchedOpenToClose, rejectedOpenOffsets };
 }
 
-function buildForwardLineFrames(
+function advanceForwardLineFrames(
   context: MathPlanContext,
-): ReadonlyMap<number, readonly ContainerFrame[]> {
-  const framesByLineStart = new Map<number, readonly ContainerFrame[]>();
-  let activeFrames: ContainerFrame[] = [];
-  for (const sourceLine of context.lines) {
+  targetLineIndex: number,
+  isLazyLine: (lineIndex: number) => boolean,
+): readonly ContainerFrame[] | undefined {
+  while (
+    context.forwardScanLineCount <= targetLineIndex &&
+    context.forwardScanLineCount < context.lines.length
+  ) {
+    const lineIndex = context.forwardScanLineCount;
+    const sourceLine = context.lines[lineIndex]!;
     const line = context.source.slice(sourceLine.start, sourceLine.end);
-    const partial = matchContainerFramesPartial(line, activeFrames);
-    const effectiveFrames = activeFrames.slice(0, partial.matchedFrameCount);
-    const effectiveCursor = snapshotCursor(partial.cursor);
-    if (!isRemainingBlank(line, effectiveCursor)) {
-      openChildContainers(
-        line,
-        effectiveCursor,
-        effectiveFrames,
-        sourceLine.start,
-        context.ranges,
-      );
+    if (isLazyLine(lineIndex)) {
+      context.forwardFramesByLineStart.set(sourceLine.start, [
+        ...context.forwardActiveFrames,
+      ]);
+      context.forwardScanLineCount += 1;
+      continue;
     }
-    activeFrames = effectiveFrames;
-    framesByLineStart.set(sourceLine.start, [...effectiveFrames]);
+    const partial = matchContainerFramesPartial(
+      line,
+      context.forwardActiveFrames,
+    );
+    const effectiveFrames = context.forwardActiveFrames.slice(
+      0,
+      partial.matchedFrameCount,
+    );
+    if (!context.confirmedMathLines.has(lineIndex)) {
+      const effectiveCursor = snapshotCursor(partial.cursor);
+      if (!isRemainingBlank(line, effectiveCursor)) {
+        openChildContainers(
+          line,
+          effectiveCursor,
+          effectiveFrames,
+          sourceLine.start,
+          context.ranges,
+        );
+      }
+    }
+    context.forwardActiveFrames = effectiveFrames;
+    context.forwardFramesByLineStart.set(sourceLine.start, [
+      ...effectiveFrames,
+    ]);
+    context.forwardScanLineCount += 1;
   }
-  return framesByLineStart;
+  const targetLine = context.lines[targetLineIndex];
+  return targetLine === undefined
+    ? undefined
+    : context.forwardFramesByLineStart.get(targetLine.start);
 }
 
-function getForwardLineFrames(
+function recordConfirmedMathSpan(
   context: MathPlanContext,
-): ReadonlyMap<number, readonly ContainerFrame[]> {
-  if (context.forwardLineFrames === null) {
-    context.forwardLineFrames = buildForwardLineFrames(context);
+  openStartOffset: number,
+  closeStartOffset: number,
+): void {
+  const startLineIndex = findLineIndexForOffset(context.lines, openStartOffset);
+  const endLineIndex = findLineIndexForOffset(context.lines, closeStartOffset);
+  // Skip child discovery on content/closer lines only: the opener line's
+  // own container markers must still establish the active frames.
+  for (
+    let lineIndex = startLineIndex + 1;
+    lineIndex <= endLineIndex;
+    lineIndex += 1
+  ) {
+    context.confirmedMathLines.add(lineIndex);
   }
-  return context.forwardLineFrames;
 }
 
 /**
@@ -1223,6 +1264,7 @@ function resolveMatchedClosingMathFence(
   protectedRanges: readonly SourceRange[],
   rejectedFenceOffsets: Set<number>,
   context: MathPlanContext,
+  isLazyLine: (lineIndex: number) => boolean,
 ): number | null {
   if (!source) return -1;
   void protectedRanges;
@@ -1242,7 +1284,11 @@ function resolveMatchedClosingMathFence(
   // containers opened by earlier lines), so the canonical frames for
   // this line are a single O(1) map lookup with zero lookback.
   if (parsedPrefix.blockquoteSpaces.some((record) => record.spaces >= 1)) {
-    const candidate = getForwardLineFrames(context).get(openLineStart);
+    const candidate = advanceForwardLineFrames(
+      context,
+      findLineIndexForOffset(context.lines, openStartOffset),
+      isLazyLine,
+    );
     if (
       candidate !== undefined &&
       serializeContainerFrames(candidate) !== serializeContainerFrames(frames)
@@ -1891,6 +1937,7 @@ export function multilineMathFlow(
         protectedRangesRef.current,
         protectedRangesRef.rejectedFenceOffsets,
         planContext,
+        (lineIndex) => self.parser.lazy[lineIndex + 1] === true,
       );
       if (matchedCloseOffset === null) {
         return nok(code);
@@ -1963,6 +2010,17 @@ export function multilineMathFlow(
         )
       ) {
         return nok(code);
+      }
+      if (
+        planContext !== null &&
+        matchedCloseOffset !== null &&
+        matchedCloseOffset >= 0
+      ) {
+        recordConfirmedMathSpan(
+          planContext,
+          openStartOffset,
+          matchedCloseOffset,
+        );
       }
       effects.exit("mathFlow" as Token["type"]);
       return ok(code);
