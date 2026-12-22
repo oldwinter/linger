@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/credentialvault"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 )
 
@@ -2780,5 +2781,363 @@ func TestRoundSevenLateBlockerFrameAfterHandbackDoesNotRepause(t *testing.T) {
 	}
 	if got := hub.Snapshot(true, 0).Sessions[0].State; got != OpenKitchenStateBrowsing {
 		t.Fatalf("expected browsing state after handback completion, got %s", got)
+	}
+}
+
+func TestRoundEightSameRecordTakeoverSafety(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                     string
+		blockAt                  int32
+		navigate, secondTakeover bool
+	}{
+		{"control", 2, false, false},
+		{"resultFrame", 1, false, false},
+		{"resultThenNewPage", 1, true, false},
+		{"blockerThenNewPage", 2, true, false},
+		{"blockerThenNewOwner", 2, true, true},
+		{"blockerSameStepSecondTakeover", 2, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakePW := filepath.Join(t.TempDir(), "cli.js")
+			if writeErr := os.WriteFile(fakePW, []byte("// mock"), 0o600); writeErr != nil {
+				t.Fatal(writeErr)
+			}
+			m := laneManager(t, t.TempDir())
+			m.options = Options{NodePath: executable, PlaywrightEntry: fakePW, StateDirectory: t.TempDir()}
+			hub := newOpenKitchenHub(m)
+			m.openKitchen = hub
+			defer hub.Close()
+			h := uiruntime.NewHumanTakeoverController(uiruntime.HumanTakeoverOptions{
+				Monitor:               noopTestMonitor{},
+				CountdownTickInterval: -1,
+				OnStopControlTarget:   m.handleHumanTakeoverStopTarget,
+			})
+			defer h.Close()
+			m.humanTakeover = h
+
+			op := agentBrowserOp(t, m, "demo")
+			op.identity.OperationID = "same"
+			op.spec.ScopeID = "A"
+			op.openKitchenGate = newPauseGate(10 * time.Second)
+			defer op.openKitchenGate.Close()
+			defer op.releaseHumanTakeover()
+			op.nativeBrowser.endpoint = "mock-local"
+			m.operations[op] = true
+			hub.SetAutoPause(true)
+
+			entered, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			var calls atomic.Int32
+			hub.bringFrontFn = func(context.Context, string, string) error { return nil }
+			hub.captureFrameFn = func(ctx context.Context, _ string) (*openKitchenCapturedFrame, error) {
+				if calls.Add(1) == tc.blockAt {
+					close(entered)
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return &openKitchenCapturedFrame{Title: "synthetic", Width: 200, Height: 100}, nil
+			}
+
+			ctx, cancel := context.WithTimeout(op.ctx, 5*time.Second)
+			defer cancel()
+			call := op.wrap(op.browserCall)
+			go func() {
+				_, callErr := call(ctx, "browser_navigate", json.RawMessage(`{"url":"https://old.invalid/2fa"}`))
+				done <- callErr
+			}()
+
+			select {
+			case <-entered:
+			case callErr := <-done:
+				t.Fatalf("early return: %v", callErr)
+			case <-ctx.Done():
+				t.Fatal("missing capture")
+			}
+
+			view := func() OpenKitchenSessionView { return hub.Snapshot(true, 0).Sessions[0] }
+			record := func() *openKitchenSessionRecord {
+				hub.mu.Lock()
+				defer hub.mu.Unlock()
+				return hub.sessions["same"]
+			}
+
+			orig := record()
+			want := OpenKitchenStateBrowsing
+			if tc.blockAt == 2 {
+				want = OpenKitchenStateNeedsTakeover
+			}
+			if view().State != want || op.openKitchenGate.IsPaused() != (tc.blockAt == 2) {
+				t.Fatalf("unexpected initial state=%s gate=%v", view().State, op.openKitchenGate.IsPaused())
+			}
+			if _, takeErr := hub.StartTakeover(ctx, "same"); takeErr != nil || !op.openKitchenGate.IsPaused() {
+				t.Fatalf("first takeover failed: %v", takeErr)
+			}
+			if _, resErr := hub.ResumeTakeover(ctx, "same"); resErr != nil || op.openKitchenGate.IsPaused() {
+				t.Fatalf("first handback failed: %v", resErr)
+			}
+			if tc.navigate {
+				if _, navErr := call(ctx, "browser_navigate", json.RawMessage(`{"url":"https://fresh.invalid/page"}`)); navErr != nil {
+					t.Fatalf("new page navigate failed: %v", navErr)
+				}
+				if v := view(); v.Domain != "fresh.invalid" || v.State != OpenKitchenStateBrowsing {
+					t.Fatalf("unexpected new page state: %s/%s", v.State, v.Domain)
+				}
+			}
+			if tc.secondTakeover {
+				if _, takeErr := hub.StartTakeover(ctx, "same"); takeErr != nil || !op.openKitchenGate.IsPaused() {
+					t.Fatalf("second takeover failed: %v", takeErr)
+				}
+			}
+
+			before := view()
+			if record() != orig {
+				t.Fatal("unexpected record replacement")
+			}
+
+			close(release)
+			returned := false
+			for !returned && op.openKitchenGate.waiters.Load() == 0 {
+				select {
+				case callErr := <-done:
+					if callErr != nil {
+						t.Fatal(callErr)
+					}
+					returned = true
+				case <-ctx.Done():
+					t.Fatal("unexpected timeout waiting for old call")
+				case <-time.After(time.Millisecond):
+				}
+			}
+
+			after := view()
+			paused, waiters := op.openKitchenGate.IsPaused(), op.openKitchenGate.waiters.Load()
+			var secondErr error
+			if tc.secondTakeover {
+				_, secondErr = hub.ResumeTakeover(ctx, "same")
+			}
+			if !returned {
+				select {
+				case callErr := <-done:
+					if callErr != nil {
+						t.Fatalf("waiting old call returned error after second resume: %v", callErr)
+					}
+					returned = true
+				case <-ctx.Done():
+					t.Fatal("waiting old call did not finish after second resume")
+				}
+			}
+			if tc.secondTakeover {
+				if before.State != OpenKitchenStateUserTakingOver || after.State != before.State || !paused || secondErr != nil || op.openKitchenGate.IsPaused() {
+					t.Fatalf("%s: second takeover corrupted before=%s after=%s pausedBeforeResume=%v secondErr=%v pausedAfterResume=%v",
+						tc.name, before.State, after.State, paused, secondErr, op.openKitchenGate.IsPaused())
+				}
+				if !tc.navigate && waiters == 0 {
+					t.Fatalf("%s: expected same-step second takeover to hold old call at gate", tc.name)
+				}
+			} else if paused || waiters != 0 || !returned {
+				t.Fatalf("%s: unexpectedly paused after completed handback: paused=%v waiters=%d returned=%v", tc.name, paused, waiters, returned)
+			}
+			if tc.navigate && after.Domain != before.Domain {
+				t.Fatalf("%s: new page domain lost: before=%s after=%s", tc.name, before.Domain, after.Domain)
+			}
+		})
+	}
+}
+
+func TestRoundEightHTTPSameRecordTakeoverSafety(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                     string
+		blockAt                  int32
+		navigate, secondTakeover bool
+	}{
+		{"control", 2, false, false},
+		{"resultFrame", 1, false, false},
+		{"resultThenNewPage", 1, true, false},
+		{"blockerThenNewPage", 2, true, false},
+		{"blockerThenNewOwner", 2, true, true},
+		{"blockerSameStepSecondTakeover", 2, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakePW := filepath.Join(t.TempDir(), "cli.js")
+			if writeErr := os.WriteFile(fakePW, []byte("// mock"), 0o600); writeErr != nil {
+				t.Fatal(writeErr)
+			}
+			m := laneManager(t, t.TempDir())
+			m.options = Options{NodePath: executable, PlaywrightEntry: fakePW, StateDirectory: t.TempDir()}
+			hub := newOpenKitchenHub(m)
+			m.openKitchen = hub
+			defer hub.Close()
+			h := uiruntime.NewHumanTakeoverController(uiruntime.HumanTakeoverOptions{
+				Monitor:               noopTestMonitor{},
+				CountdownTickInterval: -1,
+				OnStopControlTarget:   m.handleHumanTakeoverStopTarget,
+			})
+			defer h.Close()
+			m.humanTakeover = h
+
+			op := agentBrowserOp(t, m, "demo")
+			op.identity.OperationID = "same"
+			op.spec.ScopeID = "A"
+			op.openKitchenGate = newPauseGate(10 * time.Second)
+			defer op.openKitchenGate.Close()
+			defer op.releaseHumanTakeover()
+			op.nativeBrowser.endpoint = "mock-local"
+			m.operations[op] = true
+			hub.SetAutoPause(true)
+
+			entered, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			var calls atomic.Int32
+			hub.bringFrontFn = func(context.Context, string, string) error { return nil }
+			hub.captureFrameFn = func(ctx context.Context, _ string) (*openKitchenCapturedFrame, error) {
+				if calls.Add(1) == tc.blockAt {
+					close(entered)
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return &openKitchenCapturedFrame{Title: "synthetic", Width: 200, Height: 100}, nil
+			}
+
+			ctx, cancel := context.WithTimeout(op.ctx, 15*time.Second)
+			defer cancel()
+			srv, srvErr := openToolServerWithOptions(ctx, op.identity, []tool{{Name: "browser_navigate"}}, op.wrap(op.browserCall), mcpproxy.LocalToolTimeout, op.openKitchenGate, nil)
+			if srvErr != nil {
+				t.Fatal(srvErr)
+			}
+			defer srv.server.Close()
+
+			var seq atomic.Uint64
+			call := func(c context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+				client := &uiExecution{sequence: seq.Add(1)}
+				raw, rpcErr := client.rpc(c, mcpproxy.ToolEndpoint{Name: "browser", URL: srv.url}, "tools/call", map[string]any{"name": name, "arguments": args})
+				if rpcErr == nil {
+					var reply struct {
+						IsError bool `json:"isError"`
+					}
+					if json.Unmarshal(raw, &reply) != nil || reply.IsError {
+						return raw, fmt.Errorf("bad driver result: %s", raw)
+					}
+				}
+				return raw, rpcErr
+			}
+			owner := func(action string) (int, error) {
+				w := httptest.NewRecorder()
+				m.OpenKitchenHTTPHandler().ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodPost, "/open-kitchen/sessions/same/takeover/"+action, nil))
+				if w.Code != http.StatusOK {
+					return w.Code, fmt.Errorf("HTTP %d %s", w.Code, w.Body.String())
+				}
+				return w.Code, nil
+			}
+
+			go func() {
+				_, callErr := call(ctx, "browser_navigate", json.RawMessage(`{"url":"https://old.invalid/2fa"}`))
+				done <- callErr
+			}()
+
+			select {
+			case <-entered:
+			case callErr := <-done:
+				t.Fatalf("early return: %v", callErr)
+			case <-ctx.Done():
+				t.Fatal("missing capture")
+			}
+
+			view := func() OpenKitchenSessionView { return hub.Snapshot(true, 0).Sessions[0] }
+			record := func() *openKitchenSessionRecord {
+				hub.mu.Lock()
+				defer hub.mu.Unlock()
+				return hub.sessions["same"]
+			}
+
+			orig := record()
+			want := OpenKitchenStateBrowsing
+			if tc.blockAt == 2 {
+				want = OpenKitchenStateNeedsTakeover
+			}
+			if view().State != want || op.openKitchenGate.IsPaused() != (tc.blockAt == 2) {
+				t.Fatalf("unexpected initial state=%s gate=%v", view().State, op.openKitchenGate.IsPaused())
+			}
+			if _, takeErr := owner("start"); takeErr != nil || !op.openKitchenGate.IsPaused() {
+				t.Fatalf("first HTTP takeover start failed: %v", takeErr)
+			}
+			if _, resErr := owner("resume"); resErr != nil || op.openKitchenGate.IsPaused() {
+				t.Fatalf("first HTTP takeover resume failed: %v", resErr)
+			}
+			if tc.navigate {
+				if _, navErr := call(ctx, "browser_navigate", json.RawMessage(`{"url":"https://fresh.invalid/page"}`)); navErr != nil {
+					t.Fatalf("new page navigate failed: %v", navErr)
+				}
+				if v := view(); v.Domain != "fresh.invalid" || v.State != OpenKitchenStateBrowsing {
+					t.Fatalf("unexpected new page state: %s/%s", v.State, v.Domain)
+				}
+			}
+			if tc.secondTakeover {
+				if _, takeErr := owner("start"); takeErr != nil || !op.openKitchenGate.IsPaused() {
+					t.Fatalf("second HTTP takeover start failed: %v", takeErr)
+				}
+			}
+
+			before := view()
+			if record() != orig {
+				t.Fatal("unexpected record replacement")
+			}
+
+			close(release)
+			returned := false
+			for !returned && op.openKitchenGate.waiters.Load() == 0 {
+				select {
+				case callErr := <-done:
+					if callErr != nil {
+						t.Fatal(callErr)
+					}
+					returned = true
+				case <-ctx.Done():
+					t.Fatal("unexpected timeout waiting for old HTTP call")
+				case <-time.After(time.Millisecond):
+				}
+			}
+
+			after := view()
+			paused, waiters := op.openKitchenGate.IsPaused(), op.openKitchenGate.waiters.Load()
+			var secondCode int
+			var secondErr error
+			if tc.secondTakeover {
+				secondCode, secondErr = owner("resume")
+			}
+			if !returned {
+				select {
+				case callErr := <-done:
+					if callErr != nil {
+						t.Fatalf("waiting old HTTP call returned error after second resume: %v", callErr)
+					}
+					returned = true
+				case <-ctx.Done():
+					t.Fatal("waiting old HTTP call did not finish after second resume")
+				}
+			}
+			if tc.secondTakeover {
+				if before.State != OpenKitchenStateUserTakingOver || after.State != before.State || !paused || secondCode != http.StatusOK || secondErr != nil || op.openKitchenGate.IsPaused() {
+					t.Fatalf("%s: second HTTP takeover failed before=%s after=%s pausedBefore=%v code=%d err=%v pausedAfter=%v",
+						tc.name, before.State, after.State, paused, secondCode, secondErr, op.openKitchenGate.IsPaused())
+				}
+			} else if paused || waiters != 0 || !returned {
+				t.Fatalf("%s: unexpectedly paused after completed handback: paused=%v waiters=%d returned=%v", tc.name, paused, waiters, returned)
+			}
+			if tc.navigate && after.Domain != before.Domain {
+				t.Fatalf("%s: new page domain lost: before=%s after=%s", tc.name, before.Domain, after.Domain)
+			}
+		})
 	}
 }

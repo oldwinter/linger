@@ -108,6 +108,8 @@ type openKitchenSessionRecord struct {
 	op              *operation
 	leaseToken      uint64
 	ownerRegSeq     uint64
+	stepSeq         uint64
+	takeoverSeq     uint64
 	agentID         string
 	roomID          string
 	runRef          string
@@ -418,10 +420,12 @@ func (h *openKitchenHub) isOperationLiveLocked(op *operation) bool {
 }
 
 type openKitchenStepHandle struct {
-	sessionID  string
-	rec        *openKitchenSessionRecord
-	op         *operation
-	leaseToken uint64
+	sessionID          string
+	rec                *openKitchenSessionRecord
+	op                 *operation
+	leaseToken         uint64
+	stepSeq            uint64
+	initialTakeoverSeq uint64
 }
 
 func (h *openKitchenHub) regSeqForOpLocked(op *operation) uint64 {
@@ -447,10 +451,10 @@ func (h *openKitchenHub) hasDistinctLiveOwnerLocked(sessionID string, op *operat
 }
 
 // verifyStepHandleLocked verifies that handle still refers to the EXACT active
-// session record registered at step start, owned by the same live operation
-// and unchanged human-takeover lease generation.
+// session record AND step sequence registered at step start, owned by the same
+// live operation and unchanged human-takeover lease generation.
 func (h *openKitchenHub) verifyStepHandleLocked(handle openKitchenStepHandle) bool {
-	if h.closed || handle.rec == nil || handle.op == nil {
+	if h.closed || handle.rec == nil || handle.op == nil || handle.stepSeq == 0 {
 		return false
 	}
 	if !h.isOperationLiveLocked(handle.op) {
@@ -460,6 +464,9 @@ func (h *openKitchenHub) verifyStepHandleLocked(handle openKitchenStepHandle) bo
 		return false
 	}
 	if handle.rec.op != handle.op || handle.rec.stoppedByUser || !isActiveOpenKitchenState(handle.rec.state) {
+		return false
+	}
+	if handle.rec.stepSeq != handle.stepSeq {
 		return false
 	}
 	if handle.rec.leaseToken != handle.leaseToken || handle.op.humanTakeoverLeaseToken() != handle.leaseToken {
@@ -802,13 +809,16 @@ func (h *openKitchenHub) RecordStepStart(op *operation, toolName string, args js
 		rec.cursor = cursor
 	}
 	rec.errorMessage = ""
+	rec.stepSeq++
 	rec.updatedAt = h.now()
 	rec.endedAt = time.Time{}
 	handle := openKitchenStepHandle{
-		sessionID:  rec.sessionID,
-		rec:        rec,
-		op:         op,
-		leaseToken: rec.leaseToken,
+		sessionID:          rec.sessionID,
+		rec:                rec,
+		op:                 op,
+		leaseToken:         rec.leaseToken,
+		stepSeq:            rec.stepSeq,
+		initialTakeoverSeq: rec.takeoverSeq,
 	}
 	snap := h.snapshotLocked(true, 0)
 	h.broadcastLocked(snap)
@@ -984,6 +994,7 @@ func (h *openKitchenHub) RecordStepResultForHandle(ctx context.Context, handle o
 			rec:        handle.rec,
 			op:         handle.op,
 			leaseToken: origLeaseToken,
+			stepSeq:    handle.stepSeq,
 		})
 	}
 }
@@ -992,6 +1003,7 @@ type openKitchenFrameOwner struct {
 	rec        *openKitchenSessionRecord
 	op         *operation
 	leaseToken uint64
+	stepSeq    uint64
 }
 
 func (h *openKitchenHub) isFrameRecordStillOwnedLocked(sessionID string, owner openKitchenFrameOwner) bool {
@@ -1005,6 +1017,9 @@ func (h *openKitchenHub) isFrameRecordStillOwnedLocked(sessionID string, owner o
 		return false
 	}
 	if owner.rec.op != owner.op || owner.rec.leaseToken != owner.leaseToken {
+		return false
+	}
+	if owner.stepSeq != 0 && owner.rec.stepSeq != owner.stepSeq {
 		return false
 	}
 	if owner.op != nil {
@@ -1153,12 +1168,13 @@ func (h *openKitchenHub) EnterNeedsTakeover(ctx context.Context, op *operation, 
 	}
 }
 
-// EnterNeedsTakeoverForHandle transitions ONLY the exact active record bound
-// to handle (and never a record already in user_taking_over, evicted,
-// inactive, or superseded) into needs_takeover. When autoPause is enabled, it
-// arms op.openKitchenGate BEFORE broadcasting needs_takeover or capturing the
-// blocker frame so a user who completes StartTakeover+ResumeTakeover while the
-// frame capture is still in flight can never be re-paused afterward.
+// EnterNeedsTakeoverForHandle transitions ONLY the exact active record and
+// step bound to handle (and never after a newer step, a user takeover/resume
+// on this step, eviction, inactivity, or replacement) into needs_takeover.
+// When autoPause is enabled, it arms op.openKitchenGate under h.mu BEFORE
+// broadcasting needs_takeover or capturing the blocker frame so a user who
+// completes StartTakeover+ResumeTakeover while the frame capture is in flight
+// can never be re-paused afterward.
 func (h *openKitchenHub) EnterNeedsTakeoverForHandle(
 	ctx context.Context,
 	handle openKitchenStepHandle,
@@ -1170,7 +1186,9 @@ func (h *openKitchenHub) EnterNeedsTakeoverForHandle(
 	}
 	var endpoint string
 	h.mu.Lock()
-	if !h.verifyStepHandleLocked(handle) || handle.rec.state == OpenKitchenStateUserTakingOver {
+	if !h.verifyStepHandleLocked(handle) ||
+		handle.rec.takeoverSeq != handle.initialTakeoverSeq ||
+		handle.rec.state == OpenKitchenStateUserTakingOver {
 		h.mu.Unlock()
 		return false, false, 0, 0
 	}
@@ -1202,21 +1220,36 @@ func (h *openKitchenHub) EnterNeedsTakeoverForHandle(
 			rec:        handle.rec,
 			op:         handle.op,
 			leaseToken: handle.leaseToken,
+			stepSeq:    handle.stepSeq,
 		})
 	}
 	return true, autoPaused, gateRevBefore, takeoverCountBefore
 }
 
-func (h *openKitchenHub) wasTakeoverCompletedForHandle(handle openKitchenStepHandle, takeoverCountBefore int) bool {
+type openKitchenBlockerPostState struct {
+	stepValid         bool
+	takeoverCompleted bool
+	gatePaused        bool
+	state             OpenKitchenState
+}
+
+func (h *openKitchenHub) inspectBlockerPostState(handle openKitchenStepHandle, takeoverCountBefore int, gateRevBefore uint64) openKitchenBlockerPostState {
 	if h == nil || handle.rec == nil || handle.op == nil {
-		return false
+		return openKitchenBlockerPostState{}
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.closed || h.sessions[handle.sessionID] != handle.rec || handle.rec.op != handle.op {
-		return false
+	if !h.verifyStepHandleLocked(handle) {
+		return openKitchenBlockerPostState{}
 	}
-	return handle.rec.takeoverCount > takeoverCountBefore
+	gatePaused := handle.op.openKitchenGate != nil && handle.op.openKitchenGate.IsPaused()
+	gateRevAdvanced := handle.op.openKitchenGate != nil && handle.op.openKitchenGate.Revision() > gateRevBefore
+	return openKitchenBlockerPostState{
+		stepValid:         true,
+		takeoverCompleted: handle.rec.takeoverCount > takeoverCountBefore || gateRevAdvanced,
+		gatePaused:        gatePaused,
+		state:             handle.rec.state,
+	}
 }
 
 func takeoverPromptSummary(kind OpenKitchenBlockerKind, domain string) string {
@@ -1357,7 +1390,7 @@ func (h *openKitchenHub) StartTakeover(ctx context.Context, sessionID string) (O
 		h.mu.Unlock()
 		return h.Snapshot(true, 0), errors.New("takeover is only supported for isolated browser sessions")
 	}
-	if rec.state != OpenKitchenStateBrowsing && rec.state != OpenKitchenStateNeedsTakeover && rec.state != OpenKitchenStateUserTakingOver {
+	if !isActiveOpenKitchenState(rec.state) {
 		h.mu.Unlock()
 		return h.Snapshot(true, 0), errors.New("session is not active")
 	}
@@ -1368,19 +1401,20 @@ func (h *openKitchenHub) StartTakeover(ctx context.Context, sessionID string) (O
 	endpoint = rec.browserEndpoint
 	profileDir = rec.browserProfile
 	rec.state = OpenKitchenStateUserTakingOver
+	rec.takeoverSeq++
 	rec.stepKind = "takeover"
 	rec.stepSummary = "You are in control — hand back when ready"
 	rec.watching = true
 	rec.watchUntil = h.now().Add(openKitchenWatchTTL)
 	rec.updatedAt = h.now()
+	if op != nil && op.openKitchenGate != nil {
+		op.openKitchenGate.SetPaused(true)
+	}
 	h.ensureWatcherLocked()
 	snap := h.snapshotLocked(true, 0)
 	h.broadcastLocked(snap)
 	h.mu.Unlock()
 
-	if op != nil && op.openKitchenGate != nil {
-		op.openKitchenGate.SetPaused(true)
-	}
 	if endpoint != "" {
 		bringFn := bringOpenKitchenTargetToFront
 		if h.bringFrontFn != nil {
@@ -1405,11 +1439,12 @@ func (h *openKitchenHub) ResumeTakeover(ctx context.Context, sessionID string) (
 		return OpenKitchenSnapshot{Available: false, Sessions: []OpenKitchenSessionView{}}, errors.New("open kitchen unavailable")
 	}
 	var (
-		op             *operation
-		origRec        *openKitchenSessionRecord
-		origLeaseToken uint64
-		endpoint       string
-		resolvedID     string
+		op                *operation
+		origRec           *openKitchenSessionRecord
+		origLeaseToken    uint64
+		resumeTakeoverSeq uint64
+		endpoint          string
+		resolvedID        string
 	)
 	h.mu.Lock()
 	if h.closed {
@@ -1443,6 +1478,8 @@ func (h *openKitchenHub) ResumeTakeover(ctx context.Context, sessionID string) (
 	rec.stepKind = "inspect"
 	rec.stepSummary = "Handing back to assistant and checking page state"
 	rec.takeoverCount++
+	rec.takeoverSeq++
+	resumeTakeoverSeq = rec.takeoverSeq
 	rec.updatedAt = h.now()
 	snap := h.snapshotLocked(true, 0)
 	h.broadcastLocked(snap)
@@ -1456,7 +1493,15 @@ func (h *openKitchenHub) ResumeTakeover(ctx context.Context, sessionID string) (
 		})
 	}
 	if op != nil && op.openKitchenGate != nil {
-		op.openKitchenGate.SetPaused(false)
+		h.mu.Lock()
+		if !h.closed &&
+			h.sessions[resolvedID] == origRec &&
+			origRec.op == op &&
+			origRec.takeoverSeq == resumeTakeoverSeq &&
+			origRec.state == OpenKitchenStateResuming {
+			op.openKitchenGate.SetPaused(false)
+		}
+		h.mu.Unlock()
 	}
 	return h.Snapshot(true, 0), nil
 }
@@ -2156,7 +2201,16 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 				result = attachOpenKitchenBlockerMeta(result, blocker, false)
 			}
 			if entered && autoPaused && op.openKitchenGate != nil {
-				resumed := op.openKitchenGate.Revision() > gateRevBefore || hub.wasTakeoverCompletedForHandle(stepHandle, takeoverCountBefore)
+				post := hub.inspectBlockerPostState(stepHandle, takeoverCountBefore, gateRevBefore)
+				if !post.stepValid {
+					// A newer step (or replacement/stop) superseded this step while
+					// the blocker frame was capturing; exit without touching the
+					// current session state or pause gate.
+					return result, nil
+				}
+				// Only skip waiting when this blocker's hand-back completed AND
+				// the gate is not currently re-paused by a subsequent takeover.
+				resumed := post.takeoverCompleted && !post.gatePaused && post.state != OpenKitchenStateUserTakingOver
 				if !resumed {
 					_, waitedResumed, waitErr := op.openKitchenGate.Wait(ctx)
 					if waitErr != nil {
@@ -2169,6 +2223,10 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 				}
 				if op.openKitchenStopped.Load() {
 					return nil, ErrOpenKitchenStopped
+				}
+				post = hub.inspectBlockerPostState(stepHandle, takeoverCountBefore, gateRevBefore)
+				if !post.stepValid || post.gatePaused || post.state == OpenKitchenStateUserTakingOver {
+					return result, nil
 				}
 				if resumed {
 					// Capture fresh post-takeover page snapshot so the assistant
@@ -2214,7 +2272,9 @@ func (h *openKitchenHub) markBrowsingAfterResumeForHandle(handle openKitchenStep
 		return
 	}
 	h.mu.Lock()
-	if h.verifyStepHandleLocked(handle) {
+	if h.verifyStepHandleLocked(handle) &&
+		handle.rec.state == OpenKitchenStateResuming &&
+		(handle.op.openKitchenGate == nil || !handle.op.openKitchenGate.IsPaused()) {
 		rec := handle.rec
 		rec.state = OpenKitchenStateBrowsing
 		rec.blocker = nil
