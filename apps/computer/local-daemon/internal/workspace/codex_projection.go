@@ -213,10 +213,11 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		if err := localProjectionDirectory(root, "skills"); err != nil {
 			return CodexProjection{}, err
 		}
-		// Pin the skills directory handle once for sync, exclusive link
-		// creation, failure cleanup, and publish-failure rollback so a
-		// concurrent directory rename cannot split validation and mutation.
-		openedSkillsRoot, openErr := root.OpenRoot("skills")
+		// Pin the verified real skills directory handle once for sync,
+		// exclusive link creation, failure cleanup, and publish-failure
+		// rollback so a concurrent directory rename or symlink swap cannot
+		// split validation and mutation.
+		openedSkillsRoot, openErr := openExistingLocalProjectionDirectory(root, "skills")
 		if openErr != nil {
 			return CodexProjection{}, openErr
 		}
@@ -377,17 +378,27 @@ func isLowerHexSHA256(value string) bool {
 	return true
 }
 
-// failClosedCodexHomeOnConfigError validates any existing projection record
-// first (so corrupt state is never silently mutated), then cleans pre-existing
-// managed Skill links in the pinned skills directory before returning the
-// path-free config error.
+// failClosedCodexHomeOnConfigError verifies real-directory identity (without
+// creating directories or following symlink aliases), validates any existing
+// projection record first (so corrupt state is never silently mutated), then
+// cleans pre-existing managed Skill links in the pinned real skills directory
+// before returning the path-free config error.
 func failClosedCodexHomeOnConfigError(home string, opts CodexHomeOptions, configErr error, logger *slog.Logger) error {
-	root, openErr := os.OpenRoot(home)
+	root, openErr := openExistingProjectionRoot(home)
 	if openErr != nil {
 		if errors.Is(openErr, os.ErrNotExist) {
 			return sanitizeCodexSkillSyncError(configErr)
 		}
-		return sanitizeCodexSkillSyncError(errors.Join(configErr, stripPathError(openErr)))
+		sanitizedErr := sanitizeCodexSkillSyncError(errors.Join(configErr, stripPathError(openErr)))
+		if !opts.probeOnly && logger != nil {
+			logger.Warn(
+				"Codex Skill projection unavailable",
+				"error", sanitizedErr,
+				"impact", "Codex home preparation failed closed so disable rules and stale skill projections cannot leak",
+				"remediation", "fix the Codex config.toml, skill directory size, or skills directory permissions and re-run",
+			)
+		}
+		return fmt.Errorf("project Codex skills: %w", sanitizedErr)
 	}
 	defer root.Close()
 	if source, statErr := os.Stat(opts.SharedHome); statErr == nil {
@@ -411,7 +422,7 @@ func failClosedCodexHomeOnConfigError(home string, opts CodexHomeOptions, config
 		return sanitizeCodexSkillSyncError(configErr)
 	}
 	finalErr := configErr
-	skillsRoot, openSkillsErr := root.OpenRoot("skills")
+	skillsRoot, openSkillsErr := openExistingLocalProjectionDirectory(root, "skills")
 	if openSkillsErr == nil {
 		defer skillsRoot.Close()
 		if cleanErr := cleanupProjectedCodexSkills(skillsRoot, logger); cleanErr != nil {
@@ -629,21 +640,53 @@ func readProjectionSource(path string) ([]byte, error) {
 	return data, nil
 }
 
-func openProjectionRoot(path string) (*os.Root, error) {
-	if err := privatefs.EnsureDir(path); err != nil {
+func openExistingProjectionRoot(path string) (*os.Root, error) {
+	named, err := os.Lstat(path)
+	if err != nil {
 		return nil, err
+	}
+	if named.Mode()&os.ModeSymlink != 0 || !named.IsDir() {
+		return nil, errors.New("Runtime home must remain a real directory")
 	}
 	root, err := os.OpenRoot(path)
 	if err != nil {
 		return nil, err
 	}
 	opened, e1 := root.Stat(".")
-	named, e2 := os.Lstat(path)
-	if e1 != nil || e2 != nil || !named.IsDir() || !os.SameFile(opened, named) {
+	rechecked, e2 := os.Lstat(path)
+	if e1 != nil || e2 != nil || rechecked.Mode()&os.ModeSymlink != 0 || !rechecked.IsDir() || !os.SameFile(opened, named) || !os.SameFile(opened, rechecked) {
 		_ = root.Close()
 		return nil, errors.New("Runtime home must remain the same real directory")
 	}
 	return root, nil
+}
+
+func openExistingLocalProjectionDirectory(root *os.Root, path string) (*os.Root, error) {
+	named, err := root.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if named.Mode()&os.ModeSymlink != 0 || !named.IsDir() {
+		return nil, fmt.Errorf("Runtime home %s must be a real directory", path)
+	}
+	subRoot, err := root.OpenRoot(path)
+	if err != nil {
+		return nil, err
+	}
+	opened, e1 := subRoot.Stat(".")
+	rechecked, e2 := root.Lstat(path)
+	if e1 != nil || e2 != nil || rechecked.Mode()&os.ModeSymlink != 0 || !rechecked.IsDir() || !os.SameFile(opened, named) || !os.SameFile(opened, rechecked) {
+		_ = subRoot.Close()
+		return nil, fmt.Errorf("Runtime home %s must remain the same real directory", path)
+	}
+	return subRoot, nil
+}
+
+func openProjectionRoot(path string) (*os.Root, error) {
+	if err := privatefs.EnsureDir(path); err != nil {
+		return nil, err
+	}
+	return openExistingProjectionRoot(path)
 }
 
 func localProjectionDirectory(root *os.Root, path string) error {
