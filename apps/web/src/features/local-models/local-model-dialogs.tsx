@@ -7,6 +7,7 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { showToast } from "@/components/ui/toast-store";
+import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -265,6 +266,7 @@ export function RemoveModelDialog({
   assignableAgents = [],
   disabled,
   entry,
+  isLocalDesktop,
   onClose,
   onConfirm,
   storageApi,
@@ -274,6 +276,12 @@ export function RemoveModelDialog({
   /** The action no longer applies, or its Computer takes no actions. */
   disabled: boolean;
   entry: ModelEntry;
+  /**
+   * Whether the viewed computer is this Desktop. Undefined derives it from
+   * the Desktop bridge identity so a remote computer never falls through to
+   * this machine's local Trash bridge.
+   */
+  isLocalDesktop?: boolean;
   onClose: () => void;
   onConfirm: (permanent: boolean) => void;
   /** Test override; undefined detects the Desktop bridge on window. */
@@ -282,18 +290,30 @@ export function RemoveModelDialog({
 }) {
   const t = useT();
   const queryClient = useContext(QueryClientContext);
+  const desktop = useDesktopComputer();
   const [permanent, setPermanent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorNotice, setErrorNotice] = useState<string | null>(null);
   const api =
     storageApi === undefined ? getDesktopModelStorageApi() : storageApi;
-  const canTrash = hasDesktopModelStorageApi(api ?? undefined);
+  const verifiedLocalDesktop =
+    isLocalDesktop ??
+    Boolean(
+      desktop?.status?.computerId &&
+      desktop.status.computerId === view.computer.computer_id,
+    );
+  const canTrash =
+    verifiedLocalDesktop && hasDesktopModelStorageApi(api ?? undefined);
   const names = usedByAgentNames(
     entry,
     assignableAgents,
     view.computer.computer_id,
   );
-  const size = formatGigabytes(entry.model.download_bytes, t);
+  const physicalBytes =
+    entry.model.storage && entry.model.storage.disk_bytes > 0
+      ? entry.model.storage.disk_bytes
+      : entry.model.download_bytes;
+  const size = formatGigabytes(physicalBytes, t);
 
   const confirm = async () => {
     if (!canTrash || !api?.trashDeleteModel) {
@@ -308,12 +328,23 @@ export function RemoveModelDialog({
         permanent,
       });
       if (res.ok) {
-        showToast({
-          message: permanent
-            ? t(ux.removePermanentlyDeletedToast, { size })
-            : t(ux.removeMovedToTrashToast),
-          tone: "success",
-        });
+        if (res.data.warning) {
+          showToast({
+            message: t(ux.removeCleanupPendingToast),
+            tone: "neutral",
+          });
+        } else {
+          showToast({
+            message: permanent
+              ? res.data.freedBytes > 0
+                ? t(ux.removePermanentlyDeletedToast, {
+                    size: formatGigabytes(res.data.freedBytes, t),
+                  })
+                : t(ux.removePermanentlyDeletedToastPlain)
+              : t(ux.removeMovedToTrashToast),
+            tone: "success",
+          });
+        }
         const computerId = view.computer.computer_id;
         void queryClient?.invalidateQueries({
           predicate: (query) => query.queryKey.includes(computerId),

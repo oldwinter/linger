@@ -82,6 +82,8 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
   quantTierUltraLight: "Ultra-light",
   removeBusyNotice:
     "This model is running or downloading. Stop it first, then remove it.",
+  removeCleanupPendingToast:
+    "Moved to Trash, but the model list could not be updated yet. The files are safe in Trash; reopen Models to refresh.",
   removeDeletePermanently: "Delete permanently",
   removeFailedGeneric: "Could not remove this model. Please try again.",
   removeMovedToTrashToast:
@@ -92,6 +94,7 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
   removePermanentDescription:
     "Permanently deletes its files and frees {size} of disk right away. This cannot be undone.",
   removePermanentlyDeletedToast: "Deleted permanently. Freed {size}.",
+  removePermanentlyDeletedToastPlain: "Deleted permanently.",
   removeTrashDescription:
     "Moves its {size} of files to your system Trash. You can restore them from Trash later.",
   removeTrashUnavailableNotice:
@@ -148,6 +151,8 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
   storageModelsPreviewSameDrive: "Same drive — moves almost instantly.",
   storageModelsPreviewSize: "{size} in {count} files",
   storageModelsProgress: "Moving models… {percent}%",
+  storageModelsRemoteHint:
+    "Move models folder is available on that computer in the LingerX Desktop app.",
   storageModelsShortcut: "Move models to another drive",
   storageModelsSizeFree: "{size} of models · {free} free on that drive",
   storageModelsStartMove: "Start move",

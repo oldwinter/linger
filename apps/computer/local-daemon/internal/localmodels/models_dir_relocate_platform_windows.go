@@ -4,7 +4,6 @@ package localmodels
 
 import (
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -20,12 +19,4 @@ func isCrossDeviceError(err error) bool {
 	}
 	text := err.Error()
 	return strings.Contains(text, "not same device") || strings.Contains(text, "different device")
-}
-
-func removeTreeWithRetry(path string) error {
-	err := os.RemoveAll(path)
-	if err == nil {
-		return nil
-	}
-	return os.RemoveAll(path)
 }

@@ -8,7 +8,13 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
+import { getToastsSnapshot } from "@/components/ui/toast-store";
 import { translate } from "@/i18n/language";
+
+vi.mock("@/features/local-computer/desktop-computer", () => ({
+  useDesktopComputer: vi.fn(),
+}));
 
 import { FORBIDDEN_SIMPLE_JARGON_RE } from "../health-checkup/checkup-rules";
 import { RemoveModelDialog } from "../local-model-dialogs";
@@ -34,10 +40,16 @@ import {
   type ModelStorageSnapshot,
   type ModelTrashDeleteData,
 } from "./model-storage-client";
-import { ModelStorageRelocateCard } from "./model-storage-relocate-panel";
+import {
+  ModelStorageRelocateCard,
+  ModelStorageRelocateShortcut,
+} from "./model-storage-relocate-panel";
 import { resolveActiveVariantResolution } from "./model-library-filters";
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  vi.mocked(useDesktopComputer).mockReturnValue(undefined);
+});
 
 function idleEntry(): { entry: ModelEntry; view: ReturnType<typeof labView> } {
   const model = localModel({
@@ -81,6 +93,7 @@ describe("RemoveModelDialog safe delete (Phase 2C)", () => {
         entry={entry}
         onClose={onClose}
         onConfirm={onConfirm}
+        isLocalDesktop
         storageApi={api}
         view={view}
       />,
@@ -123,6 +136,7 @@ describe("RemoveModelDialog safe delete (Phase 2C)", () => {
         entry={entry}
         onClose={vi.fn()}
         onConfirm={vi.fn()}
+        isLocalDesktop
         storageApi={api}
         view={view}
       />,
@@ -154,6 +168,7 @@ describe("RemoveModelDialog safe delete (Phase 2C)", () => {
         entry={entry}
         onClose={onClose}
         onConfirm={vi.fn()}
+        isLocalDesktop
         storageApi={api}
         view={view}
       />,
@@ -166,6 +181,141 @@ describe("RemoveModelDialog safe delete (Phase 2C)", () => {
       modelId: entry.model.id,
       permanent: false,
     });
+  });
+
+  it("uses the remote remove callback and never the local bridge for a remote computer", async () => {
+    const { entry, view } = idleEntry();
+    const api = fakeStorageApi({
+      ok: true,
+      data: {
+        modelId: entry.model.id,
+        permanent: false,
+        trashed: true,
+        freedBytes: gb(4),
+      },
+    });
+    const onConfirm = vi.fn();
+    render(
+      <RemoveModelDialog
+        disabled={false}
+        entry={entry}
+        isLocalDesktop={false}
+        onClose={vi.fn()}
+        onConfirm={onConfirm}
+        storageApi={api}
+        view={view}
+      />,
+    );
+    expect(screen.queryByTestId("remove-model-permanent")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    expect(onConfirm).toHaveBeenCalledWith(false);
+    expect(api.trashDeleteModel).not.toHaveBeenCalled();
+  });
+
+  it("derives verified local identity from the Desktop bridge when no prop is given", async () => {
+    const { entry, view } = idleEntry();
+    const api = fakeStorageApi({
+      ok: true,
+      data: {
+        modelId: entry.model.id,
+        permanent: false,
+        trashed: true,
+        freedBytes: gb(4),
+      },
+    });
+    // Desktop A is this machine; the view shows computer-lab (A): Trash UI.
+    vi.mocked(useDesktopComputer).mockReturnValue({
+      status: { computerId: "computer-lab" },
+    } as never);
+    const first = render(
+      <RemoveModelDialog
+        disabled={false}
+        entry={entry}
+        onClose={vi.fn()}
+        onConfirm={vi.fn()}
+        storageApi={api}
+        view={view}
+      />,
+    );
+    expect(screen.getByTestId("remove-model-permanent")).toBeTruthy();
+    first.unmount();
+
+    // Desktop A viewing remote computer B: legacy remote path only.
+    vi.mocked(useDesktopComputer).mockReturnValue({
+      status: { computerId: "computer-other" },
+    } as never);
+    render(
+      <RemoveModelDialog
+        disabled={false}
+        entry={entry}
+        onClose={vi.fn()}
+        onConfirm={vi.fn()}
+        storageApi={api}
+        view={view}
+      />,
+    );
+    expect(screen.queryByTestId("remove-model-permanent")).toBeNull();
+    expect(api.trashDeleteModel).not.toHaveBeenCalled();
+  });
+
+  it("surfaces pending catalog cleanup instead of a clean success toast", async () => {
+    const { entry, view } = idleEntry();
+    const api = fakeStorageApi({
+      ok: true,
+      data: {
+        modelId: entry.model.id,
+        permanent: false,
+        trashed: true,
+        freedBytes: 0,
+        warning: "files_moved_record_cleanup_pending",
+      },
+    });
+    const onClose = vi.fn();
+    render(
+      <RemoveModelDialog
+        disabled={false}
+        entry={entry}
+        isLocalDesktop
+        onClose={onClose}
+        onConfirm={vi.fn()}
+        storageApi={api}
+        view={view}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Move to Trash" }));
+    await waitFor(() =>
+      expect(
+        getToastsSnapshot().some((toast) =>
+          toast.message.includes("could not be updated yet"),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+  });
+});
+
+describe("ModelStorageRelocateShortcut local identity gate", () => {
+  it("disables the shortcut with a hint for a remote computer", () => {
+    vi.mocked(useDesktopComputer).mockReturnValue({
+      status: { computerId: "computer-a" },
+    } as never);
+    render(<ModelStorageRelocateShortcut computerId="computer-b" />);
+    const button = screen.getByRole("button", {
+      name: "Move models to another drive",
+    });
+    expect(button).toHaveProperty("disabled", true);
+    expect(screen.getByText(/in the LingerX Desktop app/)).toBeTruthy();
+  });
+
+  it("enables the shortcut when the viewed computer is this Desktop", () => {
+    vi.mocked(useDesktopComputer).mockReturnValue({
+      status: { computerId: "computer-a" },
+    } as never);
+    render(<ModelStorageRelocateShortcut computerId="computer-a" />);
+    const button = screen.getByRole("button", {
+      name: "Move models to another drive",
+    });
+    expect(button).toHaveProperty("disabled", false);
   });
 });
 

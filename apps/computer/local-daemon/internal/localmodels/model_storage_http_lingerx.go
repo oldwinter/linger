@@ -162,6 +162,14 @@ func (l *Library) BusyForStorageChange() (bool, string) {
 	return false, ""
 }
 
+// existingRelocator returns the lazily created relocator, or nil when it has
+// not been created yet. It never creates one and is safe for concurrent use.
+func (h *modelStorageHandler) existingRelocator() *DirRelocator {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.relocator
+}
+
 func (h *modelStorageHandler) getRelocator() *DirRelocator {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -268,13 +276,7 @@ func (h *modelStorageHandler) storageSnapshot(ctx context.Context) modelStorageS
 		baseDir = lib.BaseDir()
 		busy, busyDetail = lib.BusyForStorageChange()
 		if snap := lib.Snapshot(); snap != nil {
-			for _, row := range snap.Models {
-				if row.Storage != nil && row.Storage.DiskBytes > 0 {
-					total += row.Storage.DiskBytes
-				} else {
-					total += row.DownloadBytes
-				}
-			}
+			total = physicalStorageTotal(snap.Models)
 		}
 	}
 	freeBytes := uint64(0)
@@ -284,14 +286,48 @@ func (h *modelStorageHandler) storageSnapshot(ctx context.Context) modelStorageS
 		}
 	}
 	relocatorStatus := RelocationStatus{Phase: RelocationPhasePreflight, SourceDir: modelsDir}
-	if h.relocator != nil {
-		relocatorStatus = h.relocator.Status()
+	if existing := h.existingRelocator(); existing != nil {
+		relocatorStatus = existing.Status()
 	}
 	_ = ctx
 	return modelStorageSnapshot{
 		ModelsDir: modelsDir, BaseDir: baseDir, TotalBytes: total, FreeBytes: freeBytes,
 		Busy: busy, BusyDetail: busyDetail, Relocation: relocatorStatus,
 	}
+}
+
+// physicalStorageTotal sums only files that are present on disk right now,
+// deduplicated by path. Absent models and download estimates contribute 0.
+func physicalStorageTotal(models []wire.LocalModel) uint64 {
+	seen := map[string]bool{}
+	var total uint64
+	for _, row := range models {
+		total += physicalFileBytes(row.Storage, seen)
+	}
+	return total
+}
+
+func physicalFileBytes(storage *wire.LocalModelStorage, seen map[string]bool) uint64 {
+	if storage == nil {
+		return 0
+	}
+	var total uint64
+	for _, file := range storage.Files {
+		if !file.Present {
+			continue
+		}
+		cleaned := filepath.Clean(strings.TrimSpace(file.Path))
+		if cleaned == "" || seen[cleaned] {
+			continue
+		}
+		info, err := os.Lstat(cleaned)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		seen[cleaned] = true
+		total += uint64(info.Size())
+	}
+	return total
 }
 
 func (h *modelStorageHandler) handleGetStorage(ctx context.Context, w http.ResponseWriter) {
@@ -378,12 +414,12 @@ func (h *modelStorageHandler) handleRelocate(w http.ResponseWriter, r *http.Requ
 
 func (h *modelStorageHandler) handleCancelRelocate(w http.ResponseWriter) {
 	cancelled := false
-	if h.relocator != nil {
-		cancelled = h.relocator.Cancel()
+	if existing := h.existingRelocator(); existing != nil {
+		cancelled = existing.Cancel()
 	}
 	relocatorStatus := RelocationStatus{Phase: RelocationPhasePreflight}
-	if h.relocator != nil {
-		relocatorStatus = h.relocator.Status()
+	if existing := h.existingRelocator(); existing != nil {
+		relocatorStatus = existing.Status()
 	}
 	writeModelStorageOK(w, map[string]any{"cancelled": cancelled, "relocation": relocatorStatus})
 }
@@ -481,13 +517,12 @@ func (l *Library) TrashDeleteModel(ctx context.Context, modelID string, permanen
 	if l.ActiveInferenceLeaseCount() > 0 && l.modelLeaseActive(modelID) {
 		return result, ErrModelStorageBusy
 	}
-	result.FreedBytes = row.DownloadBytes
-	if row.Storage != nil && row.Storage.DiskBytes > 0 {
-		result.FreedBytes = row.Storage.DiskBytes
-	}
-
 	if permanent {
-		refusal, _ := l.Act(ctx, Action{Name: ActionRemove, Model: modelID}, time.Now().Add(3*time.Minute))
+		result.FreedBytes = physicalFileBytes(row.Storage, map[string]bool{})
+		refusal, answered := l.Act(ctx, Action{Name: ActionRemove, Model: modelID}, time.Now().Add(3*time.Minute))
+		if !answered {
+			return result, fmt.Errorf("permanent delete did not answer in time; check the model state before retrying")
+		}
 		if refusal != nil {
 			if refusal.Code == CodeModelBusy {
 				return result, ErrModelStorageBusy
@@ -497,6 +532,8 @@ func (l *Library) TrashDeleteModel(ctx context.Context, modelID string, permanen
 		result.Trashed = false
 		return result, nil
 	}
+	// Trash frees no disk until the user empties Trash; report 0 reclaimed.
+	result.FreedBytes = 0
 
 	targets, err := l.resolveModelTrashTargets(ctx, modelID, *row)
 	if err != nil {
@@ -521,20 +558,17 @@ func (l *Library) TrashDeleteModel(ctx context.Context, modelID string, permanen
 		done = append(done, moved{dest: dest, src: target})
 	}
 	result.Trashed = true
-	// Reconcile the library record through the authoritative remove. The
-	// multi-GB files are already recoverable in Trash; the remove can only
-	// prune records/caches now. A refusal here is a warning, not data loss.
-	refusal, _ := l.Act(ctx, Action{Name: ActionRemove, Model: modelID}, time.Now().Add(3*time.Minute))
-	l.Refresh(ctx)
-	if refusal != nil {
+	// Metadata-only reconciliation: prune the catalog records without ever
+	// invoking the permanent-delete command (the weights are recoverable in
+	// Trash). Any failure is surfaced as a pending-cleanup warning, never
+	// hidden behind a clean success.
+	if err := l.pruneModelDiskRecords(modelID); err != nil {
+		_ = err
 		result.Warning = "files_moved_record_cleanup_pending"
-		if after := l.Snapshot(); after != nil {
-			for _, still := range after.Models {
-				if still.ID == modelID && still.State == "idle" && still.Storage != nil && still.Storage.FilesPresent {
-					result.Warning = "files_moved_record_cleanup_pending"
-				}
-			}
-		}
+	}
+	l.Refresh(ctx)
+	if l.modelStillPresentWithFiles(modelID) {
+		result.Warning = "files_moved_record_cleanup_pending"
 	}
 	return result, nil
 }
@@ -564,27 +598,38 @@ func (l *Library) modelLeaseActive(modelID string) bool {
 	return ok && act != nil && act.activeLeases > 0
 }
 
+// maxTrashInventoryFiles mirrors the sanitizeStorage cap: an inventory at
+// the cap may be truncated and can never prove complete ownership.
+const maxTrashInventoryFiles = 256
+
 // resolveModelTrashTargets computes the exact on-disk paths to trash for a
-// model from its authoritative storage inventory, validating canonical
-// containment under the managed base directory. Shared files are never
-// included. Unknown inventories fail closed.
+// model, requiring a complete authoritative inventory of exclusive weight
+// files inside the canonical models directory. Missing, truncated, shared,
+// or unverifiable inventories fail closed; a deployment directory alone is
+// never sufficient proof of weight ownership.
 func (l *Library) resolveModelTrashTargets(ctx context.Context, modelID string, row wire.LocalModel) ([]string, error) {
 	tool := l.currentTool()
 	if tool == nil || strings.TrimSpace(tool.BaseDirectory) == "" {
 		return nil, ErrModelStorageUnknown
 	}
-	baseDir := filepath.Clean(tool.BaseDirectory)
-	modelsDir := filepath.Join(baseDir, "models")
-	canonBase := canonicalExistingPath(baseDir)
+	modelsDir := l.ModelsDir()
+	if modelsDir == "" {
+		return nil, ErrModelStorageUnknown
+	}
+	canonModels := canonicalExistingPath(modelsDir)
+	if info, err := os.Lstat(canonModels); err != nil || !info.IsDir() {
+		return nil, ErrModelStorageUnknown
+	}
+	canonBase := canonicalExistingPath(filepath.Clean(tool.BaseDirectory))
 
-	validate := func(p string) (string, error) {
+	validateInModels := func(p string) (string, error) {
 		cleaned := filepath.Clean(strings.TrimSpace(p))
 		if cleaned == "" || !filepath.IsAbs(cleaned) {
 			return "", ErrModelTrashPathRejected
 		}
 		info, err := os.Lstat(cleaned)
 		if err != nil {
-			return "", ErrModelTrashPathRejected
+			return "", fmt.Errorf("%w: model file is missing on disk", ErrModelStorageUnknown)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			return "", ErrModelTrashPathRejected
@@ -594,22 +639,24 @@ func (l *Library) resolveModelTrashTargets(ctx context.Context, modelID string, 
 			return "", ErrModelTrashPathRejected
 		}
 		resolved = filepath.Clean(resolved)
-		if resolved == canonBase || resolved == filepath.Clean(modelsDir) || resolved == canonicalExistingPath(modelsDir) {
+		if resolved == canonModels || !pathWithinRoot(resolved, canonModels) {
 			return "", ErrModelTrashPathRejected
 		}
-		if !pathWithinRoot(resolved, canonBase) {
-			return "", ErrModelTrashPathRejected
-		}
-		// Return the cleaned (non-resolved) path for the move itself: the
-		// lexical path is what the user sees in Trash restore flows, and we
-		// have proven its canonical form stays inside the managed root.
 		return cleaned, nil
+	}
+
+	storage := row.Storage
+	if storage == nil {
+		return nil, ErrModelStorageUnknown
+	}
+	if len(storage.Files) >= maxTrashInventoryFiles {
+		return nil, fmt.Errorf("%w: model file inventory is incomplete; refusing Trash delete", ErrModelStorageUnknown)
 	}
 
 	var targets []string
 	seen := map[string]bool{}
 	add := func(p string) error {
-		v, err := validate(p)
+		v, err := validateInModels(p)
 		if err != nil {
 			return err
 		}
@@ -620,40 +667,235 @@ func (l *Library) resolveModelTrashTargets(ctx context.Context, modelID string, 
 		return nil
 	}
 
-	storage := row.Storage
-	if storage != nil && storage.DedicatedDir && strings.TrimSpace(storage.Dir) != "" {
-		if err := add(storage.Dir); err != nil {
+	if storage.DedicatedDir {
+		if strings.TrimSpace(storage.Dir) == "" {
+			return nil, ErrModelStorageUnknown
+		}
+		dir := filepath.Clean(strings.TrimSpace(storage.Dir))
+		info, err := os.Lstat(dir)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return nil, ErrModelStorageUnknown
+		}
+		if err := add(dir); err != nil {
 			return nil, err
 		}
-	} else if storage != nil {
-		for _, f := range storage.Files {
-			if f.Shared || !f.Present {
+		// A dedicated directory is exclusive by definition, but prove it
+		// contains only regular files and directories before trashing it.
+		if err := verifyPlainTree(ctx, dir); err != nil {
+			return nil, err
+		}
+	} else {
+		if !storage.FilesPresent || len(storage.Files) == 0 {
+			return nil, ErrModelStorageUnknown
+		}
+		exclusive := 0
+		for _, file := range storage.Files {
+			if !file.Present {
 				continue
 			}
-			if err := add(f.Path); err != nil {
+			if file.Shared {
+				return nil, fmt.Errorf("%w: model files are shared with other models; refusing Trash delete", ErrModelStorageUnknown)
+			}
+			cleaned := filepath.Clean(strings.TrimSpace(file.Path))
+			info, err := os.Lstat(cleaned)
+			if err != nil {
+				return nil, fmt.Errorf("%w: listed model file is missing on disk", ErrModelStorageUnknown)
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				return nil, ErrModelTrashPathRejected
+			}
+			if err := add(cleaned); err != nil {
 				return nil, err
 			}
+			exclusive++
+		}
+		if exclusive == 0 {
+			return nil, ErrModelStorageUnknown
 		}
 	}
-	// Per-model deployment directory (when the disk record describes one and
-	// it stays inside the managed base) is always safe to trash with the
-	// model files: it holds this model's deployment state only.
+
+	// Per-model deployment directory is additional per-model state, safe to
+	// trash alongside proven weight files when it stays inside the managed
+	// base. It never substitutes for weight ownership above.
 	if _, rec, found := findDiskModelByID(tool.StateDirectory, modelID); found {
 		deploy := strings.TrimSpace(rec.DeployDir)
 		if deploy != "" {
-			if err := add(deploy); err != nil && len(targets) == 0 {
-				return nil, err
+			if v, err := validateInBase(deploy, canonBase); err == nil && !seen[v] {
+				seen[v] = true
+				targets = append(targets, v)
 			}
 		}
 	}
 	if len(targets) == 0 {
-		if storage == nil {
-			return nil, ErrModelStorageUnknown
-		}
-		return nil, ErrModelTrashUnavailable
+		return nil, ErrModelStorageUnknown
 	}
-	_ = ctx
 	return targets, nil
+}
+
+func validateInBase(p, canonBase string) (string, error) {
+	cleaned := filepath.Clean(strings.TrimSpace(p))
+	if cleaned == "" || !filepath.IsAbs(cleaned) {
+		return "", ErrModelTrashPathRejected
+	}
+	info, err := os.Lstat(cleaned)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", ErrModelTrashPathRejected
+	}
+	resolved, err := filepath.EvalSymlinks(cleaned)
+	if err != nil {
+		return "", ErrModelTrashPathRejected
+	}
+	resolved = filepath.Clean(resolved)
+	if resolved == canonBase || !pathWithinRoot(resolved, canonBase) {
+		return "", ErrModelTrashPathRejected
+	}
+	return cleaned, nil
+}
+
+func verifyPlainTree(ctx context.Context, root string) error {
+	return filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return fmt.Errorf("%w: cannot inspect model files", ErrModelStorageUnknown)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return ErrModelTrashPathRejected
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return ErrModelTrashPathRejected
+		}
+		return nil
+	})
+}
+
+// modelStillPresentWithFiles reports whether the refreshed snapshot still
+// lists the model with its files present after Trash reconciliation.
+func (l *Library) modelStillPresentWithFiles(modelID string) bool {
+	snap := l.Snapshot()
+	if snap == nil {
+		return false
+	}
+	for _, row := range snap.Models {
+		if row.ID == modelID && row.Storage != nil && row.Storage.FilesPresent {
+			return true
+		}
+	}
+	return false
+}
+
+// pruneModelDiskRecords removes the model's catalog records from the
+// on-disk mirrors (runtime-index.json and library/models/*.json) without
+// touching model files. It reports an error when no record could be pruned
+// so the caller can surface a pending-cleanup warning.
+func (l *Library) pruneModelDiskRecords(modelID string) error {
+	tool := l.currentTool()
+	if tool == nil || strings.TrimSpace(tool.StateDirectory) == "" {
+		return errors.New("localmodels state directory is unavailable")
+	}
+	stateDir := filepath.Clean(tool.StateDirectory)
+	pruned := false
+
+	modelsDir := filepath.Join(stateDir, "library", "models")
+	if entries, err := os.ReadDir(modelsDir); err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() || !isSafeJSONEntryName(entry.Name()) {
+				continue
+			}
+			path := filepath.Join(modelsDir, entry.Name())
+			info, err := os.Lstat(path)
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			raw, err := readBounded(path, maxDeployRecordBytes)
+			if err != nil {
+				continue
+			}
+			var doc struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(raw, &doc) != nil || strings.TrimSpace(doc.ID) != modelID {
+				continue
+			}
+			if err := os.Remove(path); err == nil {
+				pruned = true
+			}
+		}
+	}
+
+	indexPath := filepath.Join(stateDir, runtimeIndexFilename)
+	if info, err := os.Lstat(indexPath); err == nil && info.Mode().IsRegular() {
+		raw, err := readBounded(indexPath, maxRuntimeIndexBytes+1)
+		if err == nil && len(raw) <= maxRuntimeIndexBytes {
+			var fields map[string]json.RawMessage
+			if json.Unmarshal(raw, &fields) == nil {
+				var schema string
+				_ = json.Unmarshal(fields["schema"], &schema)
+				if schema == runtimeIndexSchemaV1 {
+					var models []map[string]json.RawMessage
+					if json.Unmarshal(fields["models"], &models) == nil {
+						kept := make([]map[string]json.RawMessage, 0, len(models))
+						for _, entry := range models {
+							var id string
+							_ = json.Unmarshal(entry["id"], &id)
+							if strings.TrimSpace(id) == modelID {
+								continue
+							}
+							kept = append(kept, entry)
+						}
+						if len(kept) != len(models) {
+							encodedModels, err := json.Marshal(kept)
+							if err == nil {
+								fields["models"] = encodedModels
+								encoded, err := json.MarshalIndent(fields, "", "  ")
+								if err == nil {
+									encoded = append(encoded, '\n')
+									if err := writeFileAtomically(indexPath, encoded); err == nil {
+										pruned = true
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if !pruned {
+		return errors.New("no on-disk catalog record found to prune")
+	}
+	return nil
+}
+
+func writeFileAtomically(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".linger-record-prune-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func canonicalExistingPath(p string) string {

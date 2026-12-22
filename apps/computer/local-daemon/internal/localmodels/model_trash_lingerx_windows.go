@@ -6,47 +6,68 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
-	"strings"
+	"syscall"
+	"unsafe"
 
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
+	"golang.org/x/sys/windows"
 )
 
-// moveToTrashPlatform sends path to the Windows Recycle Bin via
-// Microsoft.VisualBasic.FileIO.FileSystem. The path travels via environment
-// (never interpolated into the script text), so no quoting escapes are
-// possible. Without PowerShell the move fails closed.
+var (
+	shell32                          = windows.NewLazySystemDLL("shell32.dll")
+	procSHFileOperationW             = shell32.NewProc("SHFileOperationW")
+	errTrashRecycleBinUnavailableWin = fmt.Errorf("%w: Recycle Bin is unavailable", ErrTrashUnavailable)
+)
+
+const (
+	foDelete          = 0x0003
+	fofSilent         = 0x0004
+	fofNoConfirmation = 0x0010
+	fofAllowUndo      = 0x0040
+	fofNoErrorUI      = 0x0400
+)
+
+type shFileOpStructW struct {
+	HWND                  windows.Handle
+	WFunc                 uint32
+	PFrom                 *uint16
+	PTo                   *uint16
+	FFlags                uint16
+	FAnyOperationsAborted int32
+	HNameMappings         unsafe.Pointer
+	LpszProgressTitle     *uint16
+}
+
+func (s *shFileOpStructW) aborted() bool { return s.FAnyOperationsAborted != 0 }
+
+// moveToTrashPlatform sends path to the Windows Recycle Bin via SHFileOperationW
+// with FOF_ALLOWUNDO. Recycling is all-or-nothing: when the Recycle Bin cannot
+// accept the path (for example in a non-interactive session) the call fails
+// with ErrTrashUnavailable and nothing is deleted. It never falls back to a
+// permanent delete.
 func moveToTrashPlatform(ctx context.Context, path string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	powershell, err := exec.LookPath("powershell.exe")
+	from, err := windows.UTF16FromString(path)
 	if err != nil {
-		if powershell, err = exec.LookPath("pwsh.exe"); err != nil {
-			return "", fmt.Errorf("%w: no PowerShell available for Recycle Bin", ErrTrashUnavailable)
+		return "", fmt.Errorf("%w: %w", errTrashRecycleBinUnavailableWin, err)
+	}
+	// SHFileOperationW expects a double-null-terminated list of paths.
+	from = append(from, 0)
+	op := shFileOpStructW{
+		WFunc:  foDelete,
+		PFrom:  &from[0],
+		FFlags: fofSilent | fofNoConfirmation | fofAllowUndo | fofNoErrorUI,
+	}
+	ret, _, callErr := procSHFileOperationW.Call(uintptr(unsafe.Pointer(&op)))
+	if ret != 0 || op.aborted() {
+		if errno, ok := callErr.(syscall.Errno); ok && errno != 0 {
+			return "", fmt.Errorf("%w: Recycle Bin move failed: %w", errTrashRecycleBinUnavailableWin, callErr)
 		}
-	}
-	isDir := false
-	if info, serr := os.Stat(path); serr == nil && info.IsDir() {
-		isDir = true
-	}
-	script := "Add-Type -AssemblyName Microsoft.VisualBasic; " +
-		"if ($env:LINGER_TRASH_IS_DIR -eq '1') { " +
-		"[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($env:LINGER_TRASH_PATH, 'OnlyErrorDialogs', 'SendToRecycleBin') " +
-		"} else { " +
-		"[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:LINGER_TRASH_PATH, 'OnlyErrorDialogs', 'SendToRecycleBin') }"
-	cmd := exec.CommandContext(ctx, powershell, "-NoProfile", "-NonInteractive", "-Command", script)
-	process.Prepare(cmd)
-	cmd.Env = append(os.Environ(),
-		"LINGER_TRASH_PATH="+path,
-		"LINGER_TRASH_IS_DIR="+map[bool]string{true: "1", false: "0"}[isDir],
-	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("%w: Recycle Bin move failed: %w (%s)", ErrTrashUnavailable, err, strings.TrimSpace(string(out)))
+		return "", errTrashRecycleBinUnavailableWin
 	}
 	if _, serr := os.Stat(path); serr == nil {
-		return "", fmt.Errorf("%w: Recycle Bin move left the source in place", ErrTrashUnavailable)
+		return "", fmt.Errorf("%w: Recycle Bin move left the source in place", errTrashRecycleBinUnavailableWin)
 	}
 	return "", nil
 }

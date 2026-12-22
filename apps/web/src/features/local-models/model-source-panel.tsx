@@ -574,6 +574,8 @@ export type ModelsPageTab = ModelSourceMode;
 export function ModelSourceTabs({
   active,
   activeSummary,
+  computerId,
+  isLocalDesktop,
   magpieActive = false,
   onChange,
   showByokTab = true,
@@ -582,6 +584,9 @@ export function ModelSourceTabs({
   /** The source Agents on this Computer use now, marked on its tab. */
   active?: ModelSourceMode;
   activeSummary?: string;
+  /** The computer being viewed; gates the local-only relocate shortcut. */
+  computerId?: string;
+  isLocalDesktop?: boolean;
   magpieActive?: boolean;
   onChange: (mode: ModelsPageTab) => void;
   showByokTab?: boolean;
@@ -633,7 +638,10 @@ export function ModelSourceTabs({
           {t(m.activeSourceSummary, { source: activeSummary })}
         </span>
       ) : null}
-      <ModelStorageRelocateShortcut />
+      <ModelStorageRelocateShortcut
+        computerId={computerId}
+        isLocalDesktop={isLocalDesktop}
+      />
     </div>
   );
 }

@@ -7,6 +7,8 @@ import { showToast } from "@/components/ui/toast-store";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
+import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
+
 import { useCheckupInterfaceMode } from "../health-checkup/checkup-command-copy";
 import { formatGigabytes } from "../local-models-rules";
 import {
@@ -60,15 +62,36 @@ type FlowStep =
  */
 export function ModelStorageRelocateCard({
   apiOverride,
+  computerId,
+  isLocalDesktop,
 }: {
   /** Test override; undefined detects the Desktop bridge on window. */
   readonly apiOverride?: DesktopModelStorageApi | null;
+  /** The computer being viewed; undefined in local-desktop surfaces. */
+  readonly computerId?: string;
+  /** Explicit local-desktop verdict; undefined derives it (see below). */
+  readonly isLocalDesktop?: boolean;
 }) {
   const t = useT();
   const isSimple = useCheckupInterfaceMode()?.simple === true;
+  const desktop = useDesktopComputer();
   const api =
     apiOverride === undefined ? getDesktopModelStorageApi() : apiOverride;
-  const canUse = hasDesktopModelStorageApi(api ?? undefined);
+  // The local bridge only ever acts on this Desktop's daemon. When a viewed
+  // computer is named, require a verified identity match; the standalone
+  // storage surface (no computer named) requires an enrolled local Desktop.
+  const verifiedLocal =
+    isLocalDesktop ??
+    (computerId !== undefined
+      ? Boolean(
+          desktop?.status?.computerId &&
+          desktop.status.computerId === computerId,
+        )
+      : apiOverride !== undefined
+        ? apiOverride !== null
+        : Boolean(desktop?.status?.computerId));
+  const bridgePresent = hasDesktopModelStorageApi(api ?? undefined);
+  const canUse = verifiedLocal && bridgePresent;
   const [snapshot, setSnapshot] = useState<ModelStorageSnapshot | null>(null);
   const [step, setStep] = useState<FlowStep>({ kind: "idle" });
   const [manualPath, setManualPath] = useState("");
@@ -210,7 +233,11 @@ export function ModelStorageRelocateCard({
       </p>
       {!canUse ? (
         <p className="mt-3 text-xs text-muted-foreground">
-          {t(ux.storageModelsDesktopOnly)}
+          {t(
+            bridgePresent && !verifiedLocal
+              ? ux.storageModelsRemoteHint
+              : ux.storageModelsDesktopOnly,
+          )}
         </p>
       ) : (
         <>
@@ -385,11 +412,41 @@ export function ModelStorageRelocateCard({
 /** Concise Local Models shortcut opening the same relocation flow. */
 export function ModelStorageRelocateShortcut({
   apiOverride,
+  computerId,
+  isLocalDesktop,
 }: {
   readonly apiOverride?: DesktopModelStorageApi | null;
+  /** The computer being viewed; required to verify local identity. */
+  readonly computerId?: string;
+  readonly isLocalDesktop?: boolean;
 }) {
   const t = useT();
+  const desktop = useDesktopComputer();
   const [open, setOpen] = useState(false);
+  // This shortcut sits in the selected-computer context: without a verified
+  // match between the viewed computer and this Desktop, stay disabled
+  // instead of opening this machine's local relocation flow.
+  const verifiedLocal =
+    isLocalDesktop ??
+    (apiOverride !== undefined
+      ? apiOverride !== null
+      : Boolean(
+          computerId &&
+          desktop?.status?.computerId &&
+          desktop.status.computerId === computerId,
+        ));
+  if (!verifiedLocal) {
+    return (
+      <span className="inline-flex flex-col gap-1">
+        <Button disabled size="compact" tone="secondary">
+          {t(ux.storageModelsShortcut)}
+        </Button>
+        <span className="text-xs text-muted-foreground">
+          {t(ux.storageModelsRemoteHint)}
+        </span>
+      </span>
+    );
+  }
   return (
     <>
       <Button onClick={() => setOpen(true)} size="compact" tone="secondary">
@@ -406,7 +463,10 @@ export function ModelStorageRelocateShortcut({
           size="md"
           title={t(ux.storageModelsTitle)}
         >
-          <ModelStorageRelocateCard apiOverride={apiOverride} />
+          <ModelStorageRelocateCard
+            apiOverride={apiOverride}
+            isLocalDesktop={verifiedLocal}
+          />
         </ModalDialog>
       ) : null}
     </>

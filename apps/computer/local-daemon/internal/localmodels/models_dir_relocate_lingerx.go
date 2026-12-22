@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -103,8 +104,13 @@ type DirRelocator struct {
 }
 
 type relocationJob struct {
+	ctx    context.Context
 	cancel context.CancelFunc
 	status RelocationStatus
+	// committing is set atomically with the cancel check when the job enters
+	// the uncancellable commit phase (rename + config persist). Guarded by
+	// DirRelocator.mu.
+	committing bool
 }
 
 // NewDirRelocator builds a relocator for sourceDir.
@@ -194,15 +200,27 @@ func relocationPathWithin(child, parent string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// currentSourceDir reads SourceDir under mu so polling, preflight, and
+// SetSourceDir never race.
+func (r *DirRelocator) currentSourceDir() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return filepath.Clean(r.SourceDir)
+}
+
 // Preflight validates a relocation to targetDir (already resolved to the
-// final directory by the caller) without mutating anything.
+// final directory by the caller) without mutating anything beyond ensuring
+// the target parent exists.
 func (r *DirRelocator) Preflight(ctx context.Context, targetDir string) (RelocationPreflight, error) {
+	if err := ctx.Err(); err != nil {
+		return RelocationPreflight{}, err
+	}
 	if r.IsBusy != nil {
 		if busy, _ := r.IsBusy(); busy {
 			return RelocationPreflight{}, ErrRelocationBusyModels
 		}
 	}
-	source := filepath.Clean(r.SourceDir)
+	source := r.currentSourceDir()
 	info, err := os.Lstat(source)
 	if err != nil {
 		return RelocationPreflight{}, fmt.Errorf("%w: current models folder is unavailable", ErrRelocationInvalidPath)
@@ -231,6 +249,14 @@ func (r *DirRelocator) Preflight(ctx context.Context, targetDir string) (Relocat
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return RelocationPreflight{}, fmt.Errorf("%w: cannot prepare target parent: %w", ErrRelocationInvalidPath, err)
 	}
+	// Probe writability now so a read-only parent fails preflight instead of
+	// surfacing mid-move after copying has begun.
+	if err := probeDirWritable(parent); err != nil {
+		return RelocationPreflight{}, fmt.Errorf("%w: target parent is not writable: %w", ErrRelocationInvalidPath, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return RelocationPreflight{}, err
+	}
 	sameFS := sameFilesystemForRelocate(source, parent)
 	if r.forceSameFilesystem != nil {
 		sameFS = *r.forceSameFilesystem
@@ -247,6 +273,17 @@ func (r *DirRelocator) Preflight(ctx context.Context, targetDir string) (Relocat
 		FilesTotal: files, BytesTotal: bytesTotal, FreeBytes: freeBytes,
 		SameFilesystem: sameFS, RequiresCopy: !sameFS,
 	}, nil
+}
+
+// probeDirWritable creates and removes a probe file in dir.
+func probeDirWritable(dir string) error {
+	f, err := os.CreateTemp(dir, ".linger-relocate-probe-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	_ = f.Close()
+	return os.Remove(name)
 }
 
 // SetSourceDir updates the managed source directory after a successful
@@ -272,50 +309,103 @@ func (r *DirRelocator) Status() RelocationStatus {
 	return r.job.status
 }
 
-// Start begins relocation asynchronously. It fails fast with
-// ErrRelocationInProgress when a job is already running.
+// Start begins relocation asynchronously. It reserves the single job slot
+// atomically before preflight so status polling, a concurrent Start, and
+// Cancel during preflight are all race-free and single-flight. It fails fast
+// with ErrRelocationInProgress when a job is already running.
 func (r *DirRelocator) Start(ctx context.Context, targetDir string) (RelocationStatus, error) {
-	// Single-flight check first: a running job may already have renamed the
-	// source away, so preflight could otherwise mask the in-progress error.
-	r.mu.Lock()
-	if r.job != nil && isActivePhase(r.job.status.Phase) {
-		r.mu.Unlock()
-		return RelocationStatus{}, ErrRelocationInProgress
-	}
-	r.mu.Unlock()
-	preflight, err := r.Preflight(ctx, targetDir)
-	if err != nil {
-		return RelocationStatus{}, err
-	}
-	r.mu.Lock()
-	if r.job != nil && isActivePhase(r.job.status.Phase) {
-		r.mu.Unlock()
-		return RelocationStatus{}, ErrRelocationInProgress
-	}
 	jobCtx, cancel := context.WithCancel(context.Background())
 	now := r.now().UTC().Format(time.RFC3339Nano)
+	r.mu.Lock()
+	if r.job != nil && isActivePhase(r.job.status.Phase) {
+		r.mu.Unlock()
+		cancel()
+		return RelocationStatus{}, ErrRelocationInProgress
+	}
 	r.job = &relocationJob{
+		ctx:    jobCtx,
 		cancel: cancel,
 		status: RelocationStatus{
-			Phase: RelocationPhasePreflight, SourceDir: preflight.SourceDir, TargetDir: preflight.TargetDir,
-			FilesTotal: preflight.FilesTotal, BytesTotal: preflight.BytesTotal,
-			SameFilesystem: preflight.SameFilesystem, StartedAt: now, UpdatedAt: now,
+			Phase: RelocationPhasePreflight, SourceDir: filepath.Clean(r.SourceDir), TargetDir: targetDir,
+			StartedAt: now, UpdatedAt: now,
 		},
 	}
+	r.mu.Unlock()
+
+	preflight, err := r.Preflight(jobCtx, targetDir)
+	if err != nil {
+		if jobCtx.Err() != nil {
+			r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCancelled })
+			return r.Status(), nil
+		}
+		r.clearJob(jobCtx)
+		cancel()
+		return RelocationStatus{}, err
+	}
+	if jobCtx.Err() != nil {
+		r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCancelled })
+		return r.Status(), nil
+	}
+	r.mu.Lock()
+	if r.job == nil || r.job.ctx != jobCtx {
+		r.mu.Unlock()
+		cancel()
+		return RelocationStatus{}, ErrRelocationInProgress
+	}
+	r.job.status.SourceDir = preflight.SourceDir
+	r.job.status.TargetDir = preflight.TargetDir
+	r.job.status.FilesTotal = preflight.FilesTotal
+	r.job.status.BytesTotal = preflight.BytesTotal
+	r.job.status.SameFilesystem = preflight.SameFilesystem
 	r.mu.Unlock()
 	go r.run(jobCtx, preflight)
 	return r.Status(), nil
 }
 
-// Cancel cancels the running relocation, if any.
+func (r *DirRelocator) clearJob(ctx context.Context) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.job != nil && r.job.ctx == ctx {
+		r.job = nil
+	}
+}
+
+// Cancel cancels the running relocation, if any. Once the job is committing
+// (atomic rename + config persist) it returns false and the move finishes.
 func (r *DirRelocator) Cancel() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.job == nil || !isActivePhase(r.job.status.Phase) {
+	if r.job == nil || !isActivePhase(r.job.status.Phase) || r.job.committing {
 		return false
 	}
 	r.job.cancel()
 	return true
+}
+
+// tryBeginCommit atomically transitions the job into the uncancellable commit
+// phase when it has not been cancelled. It returns false when cancellation
+// already won, in which case the caller must abort without persisting.
+func (r *DirRelocator) tryBeginCommit() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.job == nil || r.job.committing {
+		return false
+	}
+	if r.job.ctx != nil && r.job.ctx.Err() != nil {
+		return false
+	}
+	r.job.committing = true
+	r.job.status.Phase = RelocationPhaseSwitching
+	r.job.status.UpdatedAt = r.now().UTC().Format(time.RFC3339Nano)
+	return true
+}
+
+func (r *DirRelocator) busyNow() bool {
+	if r.IsBusy == nil {
+		return false
+	}
+	busy, _ := r.IsBusy()
+	return busy
 }
 
 func isActivePhase(phase string) bool {
@@ -360,19 +450,58 @@ func (r *DirRelocator) run(ctx context.Context, preflight RelocationPreflight) {
 // when the rename proves impossible (cross-device) and the caller should
 // fall back to copy+verify.
 func (r *DirRelocator) runSameFilesystem(ctx context.Context, source, target string) bool {
-	r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseSwitching })
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		r.fail("TARGET_PREPARE_FAILED", err)
 		return true
 	}
+	if r.busyNow() {
+		r.fail("MODELS_BUSY", ErrRelocationBusyModels)
+		return true
+	}
+	if !r.tryBeginCommit() {
+		r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCancelled })
+		return true
+	}
+	// An existing empty target directory (allowed by preflight) would make
+	// os.Rename fail with EEXIST on macOS; remove only a verified-empty,
+	// owned placeholder immediately before the atomic rename.
+	if info, err := os.Lstat(target); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			r.fail("TARGET_CONFLICT", fmt.Errorf("target exists and is not a directory"))
+			return true
+		}
+		entries, rerr := os.ReadDir(target)
+		if rerr != nil {
+			r.fail("TARGET_READ_FAILED", rerr)
+			return true
+		}
+		if len(entries) > 0 {
+			r.fail("TARGET_NOT_EMPTY", fmt.Errorf("target folder filled during relocation"))
+			return true
+		}
+		if err := os.Remove(target); err != nil {
+			r.fail("TARGET_PREPARE_FAILED", err)
+			return true
+		}
+	} else if !os.IsNotExist(err) {
+		r.fail("TARGET_READ_FAILED", err)
+		return true
+	}
 	if err := os.Rename(source, target); err != nil {
 		if isCrossDeviceError(err) {
+			// The commit gate already fired; fall back to the copy path with
+			// a fresh job context state by clearing the committing flag.
+			r.mu.Lock()
+			if r.job != nil {
+				r.job.committing = false
+			}
+			r.mu.Unlock()
 			return false
 		}
 		r.fail("RENAME_FAILED", err)
 		return true
 	}
-	if err := r.persist(ctx, target); err != nil {
+	if err := r.persist(context.Background(), target); err != nil {
 		// Roll the directory back so config and data stay consistent.
 		if rerr := os.Rename(target, source); rerr != nil {
 			r.fail("CONFIG_SWITCH_FAILED_ROLLBACK_FAILED", fmt.Errorf("persist failed (%w) and rollback failed: %w", err, rerr))
@@ -381,7 +510,7 @@ func (r *DirRelocator) runSameFilesystem(ctx context.Context, source, target str
 		r.fail("CONFIG_SWITCH_FAILED", err)
 		return true
 	}
-	r.afterSwitch(ctx, target)
+	r.afterSwitch(context.Background(), target)
 	r.setStatus(func(s *RelocationStatus) {
 		s.Phase = RelocationPhaseDone
 		s.FilesCopied = s.FilesTotal
@@ -400,7 +529,7 @@ func (r *DirRelocator) runCrossFilesystem(ctx context.Context, source, target st
 		}
 	}()
 	r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCopying })
-	doneBytes, err := r.copyTree(ctx, source, staging, &preflight)
+	manifest, err := r.copyTree(ctx, source, staging, &preflight)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCancelled })
@@ -409,42 +538,162 @@ func (r *DirRelocator) runCrossFilesystem(ctx context.Context, source, target st
 		r.fail("COPY_FAILED", err)
 		return
 	}
-	_ = doneBytes
 	r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseVerifying })
 	if err := verifyTreesIdentical(ctx, source, staging); err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCancelled })
+			return
+		}
 		r.fail("VERIFY_FAILED", err)
 		return
 	}
-	r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseSwitching })
-	if _, terr := os.Lstat(target); terr == nil {
-		entries, _ := os.ReadDir(target)
-		if len(entries) > 0 {
-			r.fail("TARGET_NOT_EMPTY", fmt.Errorf("target folder filled during relocation"))
-			return
-		}
-		_ = os.Remove(target)
+	if r.busyNow() {
+		r.fail("MODELS_BUSY", ErrRelocationBusyModels)
+		return
 	}
-	if err := os.Rename(staging, target); err != nil {
-		r.fail("SWITCH_RENAME_FAILED", err)
+	if !r.tryBeginCommit() {
+		r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCancelled })
+		return
+	}
+	if err := publishStagingDir(staging, target); err != nil {
+		code := "SWITCH_RENAME_FAILED"
+		if errors.Is(err, errTargetConflict) {
+			code = "TARGET_NOT_EMPTY"
+		}
+		r.fail(code, err)
 		return
 	}
 	cleaned = true // staging path no longer exists; target owns the data now.
-	if err := r.persist(ctx, target); err != nil {
+	if err := r.persist(context.Background(), target); err != nil {
 		// Roll back: remove the verified copy, keep the source untouched.
 		_ = os.RemoveAll(target)
 		r.fail("CONFIG_SWITCH_FAILED", err)
 		return
 	}
-	r.afterSwitch(ctx, target)
+	r.afterSwitch(context.Background(), target)
 	r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCleaning })
-	if err := removeTreeWithRetry(source); err != nil {
+	kept, cerr := cleanupVerifiedSourceTree(source, manifest)
+	if len(kept) > 0 {
 		r.setStatus(func(s *RelocationStatus) {
 			s.Phase = RelocationPhaseDone
-			s.Warning = fmt.Sprintf("The old models folder could not be fully removed yet: %s (%v). It can be deleted manually later; nothing was lost.", source, err)
+			s.Warning = fmt.Sprintf("Some files appeared in the old models folder during the move and were left untouched: %s. Nothing was lost; delete them manually when ready.", strings.Join(kept, ", "))
+		})
+		return
+	}
+	if cerr != nil {
+		r.setStatus(func(s *RelocationStatus) {
+			s.Phase = RelocationPhaseDone
+			s.Warning = fmt.Sprintf("The old models folder could not be fully removed yet: %s (%v). It can be deleted manually later; nothing was lost.", source, cerr)
 		})
 		return
 	}
 	r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseDone })
+}
+
+var errTargetConflict = errors.New("target appeared during relocation")
+
+// publishStagingDir atomically publishes the verified staging tree at target.
+// It never removes or replaces an unowned entry: an existing target must be a
+// verified-empty directory (the preflight placeholder), and every inspection
+// error fails closed.
+func publishStagingDir(staging, target string) error {
+	switch info, err := os.Lstat(target); {
+	case err == nil:
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("%w: target exists and is not a directory", errTargetConflict)
+		}
+		entries, rerr := os.ReadDir(target)
+		if rerr != nil {
+			return fmt.Errorf("%w: cannot inspect target: %w", errTargetConflict, rerr)
+		}
+		if len(entries) > 0 {
+			return fmt.Errorf("%w: target folder filled during relocation", errTargetConflict)
+		}
+		if err := os.Remove(target); err != nil {
+			return fmt.Errorf("%w: cannot clear empty target placeholder: %w", errTargetConflict, err)
+		}
+	case os.IsNotExist(err):
+	default:
+		return fmt.Errorf("%w: cannot inspect target: %w", errTargetConflict, err)
+	}
+	if err := os.Rename(staging, target); err != nil {
+		return err
+	}
+	return nil
+}
+
+// copiedFileRecord identifies one verified copied file for manifest-only
+// cleanup of the source tree.
+type copiedFileRecord struct {
+	Size            int64
+	ModTimeUnixNano int64
+}
+
+// cleanupVerifiedSourceTree deletes only files whose size and mtime still
+// match the verified copy manifest. New, changed, or unverifiable entries
+// are kept untouched and returned so the caller can warn without data loss.
+func cleanupVerifiedSourceTree(source string, manifest map[string]copiedFileRecord) ([]string, error) {
+	var kept []string
+	var dirs []string
+	walkErr := filepath.WalkDir(source, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			rel, rerr := filepath.Rel(source, path)
+			if rerr == nil {
+				kept = append(kept, rel)
+			}
+			return nil
+		}
+		if path == source {
+			return nil
+		}
+		rel, rerr := filepath.Rel(source, path)
+		if rerr != nil {
+			kept = append(kept, path)
+			return nil
+		}
+		if d.IsDir() {
+			dirs = append(dirs, path)
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() {
+			kept = append(kept, rel)
+			return nil
+		}
+		rec, ok := manifest[rel]
+		if !ok {
+			kept = append(kept, rel)
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil || info.Size() != rec.Size || info.ModTime().UnixNano() != rec.ModTimeUnixNano {
+			kept = append(kept, rel)
+			return nil
+		}
+		if rerr := os.Remove(path); rerr != nil {
+			kept = append(kept, rel)
+		}
+		return nil
+	})
+	if walkErr != nil {
+		return kept, walkErr
+	}
+	// Remove now-empty directories deepest-first; the root goes last and
+	// only when nothing was kept inside it.
+	for i := len(dirs) - 1; i >= 0; i-- {
+		entries, rerr := os.ReadDir(dirs[i])
+		if rerr == nil && len(entries) == 0 {
+			_ = os.Remove(dirs[i])
+		}
+	}
+	if len(kept) == 0 {
+		if entries, rerr := os.ReadDir(source); rerr == nil && len(entries) == 0 {
+			if err := os.Remove(source); err != nil {
+				return kept, err
+			}
+		}
+	}
+	sort.Strings(kept)
+	return kept, nil
 }
 
 // persist and afterSwitch run the optional hooks.
@@ -464,7 +713,8 @@ func (r *DirRelocator) afterSwitch(ctx context.Context, target string) {
 	}
 }
 
-func (r *DirRelocator) copyTree(ctx context.Context, source, staging string, preflight *RelocationPreflight) (int64, error) {
+func (r *DirRelocator) copyTree(ctx context.Context, source, staging string, preflight *RelocationPreflight) (map[string]copiedFileRecord, error) {
+	manifest := map[string]copiedFileRecord{}
 	bufSize := r.CopyBufferBytes
 	if bufSize <= 0 {
 		bufSize = 128 * 1024
@@ -503,6 +753,7 @@ func (r *DirRelocator) copyTree(ctx context.Context, source, staging string, pre
 		if cerr := copyFileStreaming(ctx, path, dest, info.Mode().Perm(), buf); cerr != nil {
 			return cerr
 		}
+		manifest[rel] = copiedFileRecord{Size: info.Size(), ModTimeUnixNano: info.ModTime().UnixNano()}
 		copiedFiles++
 		copiedBytes += info.Size()
 		now := r.now()
@@ -522,14 +773,14 @@ func (r *DirRelocator) copyTree(ctx context.Context, source, staging string, pre
 		return nil
 	})
 	if err != nil {
-		return copiedBytes, err
+		return manifest, err
 	}
 	r.setStatus(func(s *RelocationStatus) {
 		s.FilesCopied = copiedFiles
 		s.BytesCopied = copiedBytes
 		s.CurrentFile = ""
 	})
-	return copiedBytes, nil
+	return manifest, nil
 }
 
 func copyFileStreaming(ctx context.Context, src, dest string, perm os.FileMode, buf []byte) error {
@@ -545,7 +796,35 @@ func copyFileStreaming(ctx context.Context, src, dest string, perm os.FileMode, 
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.CopyBuffer(out, in, buf)
+	var copyErr error
+	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			copyErr = ctxErr
+			break
+		}
+		n, rerr := in.Read(buf)
+		if n > 0 {
+			written := 0
+			for written < n {
+				m, werr := out.Write(buf[written:n])
+				written += m
+				if werr != nil {
+					copyErr = werr
+					break
+				}
+			}
+			if copyErr != nil {
+				break
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			copyErr = rerr
+			break
+		}
+	}
 	syncErr := out.Sync()
 	closeErr := out.Close()
 	if copyErr != nil {
