@@ -1603,13 +1603,14 @@ func (t *byorACPTurn) drive(prompt string, mcpServers []any) {
 		if t.dshProfileLeaseRelease != nil {
 			_ = t.dshProfileLeaseRelease()
 		}
-	} else if t.dshProfileLeaseRelease != nil || t.releaseTemp != nil {
-		// Hand off the active managed DSH generation lease (and retained temp)
-		// to the asynchronous exit reaper so GC cannot reclaim the generation
-		// while a lingering subprocess tree may still be executing.
+	} else if t.dshProfileLeaseRelease != nil {
+		// Hand off ONLY the active managed DSH generation lease to the
+		// asynchronous exit reaper so GC cannot reclaim the generation while a
+		// lingering subprocess tree may still be executing (preserving the
+		// existing invariant that retained process temp directories stay sealed
+		// whenever shutdown is unconfirmed).
 		proc := t.proc
 		releaseLease := t.dshProfileLeaseRelease
-		releaseTemp := t.releaseTemp
 		go func() {
 			if proc != nil {
 				<-proc.exited
@@ -1619,12 +1620,7 @@ func (t *byorACPTurn) drive(prompt string, mcpServers []any) {
 				proc.cancel()
 				process.Release(proc.cmd)
 			}
-			if releaseTemp != nil {
-				_ = releaseTemp()
-			}
-			if releaseLease != nil {
-				_ = releaseLease()
-			}
+			_ = releaseLease()
 		}()
 	}
 	t.closeEvents()
