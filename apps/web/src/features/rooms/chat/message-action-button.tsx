@@ -100,14 +100,12 @@ export function MessageActionButton({
   "aria-label": ariaLabel,
   "aria-pressed": ariaPressed,
   children,
-  "data-testid": testId,
   onClick,
   tooltip,
 }: {
   "aria-label": string;
   "aria-pressed"?: boolean;
   children: React.ReactNode;
-  "data-testid"?: string;
   onClick: () => void;
   tooltip: string;
 }) {
@@ -117,7 +115,6 @@ export function MessageActionButton({
         aria-label={ariaLabel}
         aria-pressed={ariaPressed}
         className="message-inline-action-button !border-0 rounded-lg p-0.5 text-muted-foreground shadow-none hover:text-accent-foreground [&_svg]:!size-4 [&_svg]:shrink-0"
-        data-testid={testId}
         onClick={onClick}
         size="compactIcon"
         tone="ghost"

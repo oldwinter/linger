@@ -1001,7 +1001,7 @@ describe("MessageRow integration, ReadAloudBar UI, and zero-jargon guard", () =>
     workspaceAgentIds: new Set<string>(),
   };
 
-  it("shows Read aloud only on non-empty Assistant conversation messages and syncs inline, More menu, and right-click menu state", async () => {
+  it("shows Read aloud only on non-empty Assistant conversation messages and syncs More menu and right-click context menu state", async () => {
     installFakeAudio();
     const { client } = makeMockClient({});
     const runtime = { client } as unknown as TeamHubRuntime;
@@ -1056,21 +1056,25 @@ describe("MessageRow integration, ReadAloudBar UI, and zero-jargon guard", () =>
       </MemoryRouter>,
     );
 
-    // Idle state: zero control bar rendered, only assistant row has Read aloud button.
+    // Idle state: zero control bar rendered; human message menu omits Read aloud.
     expect(screen.queryByTestId("read-aloud-bar")).toBeNull();
-    const readButtons = screen.getAllByTestId("message-read-aloud-button");
-    expect(readButtons).toHaveLength(1);
-    expect(readButtons[0]).toHaveAttribute("aria-label", "Read aloud");
-
-    // 1. Trigger via More actions menu
-    const assistantArticle = screen
-      .getByText("Assistant reply ready to be read aloud.")
-      .closest("article")!;
+    const humanArticle = screen.getByText("Human prompt").closest("article")!;
     fireEvent.click(
-      within(assistantArticle).getByRole("button", {
+      within(humanArticle).getByRole("button", {
         name: "More message actions",
       }),
     );
+    expect(screen.queryByRole("menuitem", { name: "Read aloud" })).toBeNull();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    // 1. Trigger via More message actions menu
+    const assistantArticle = screen
+      .getByText("Assistant reply ready to be read aloud.")
+      .closest("article")!;
+    const assistantMoreButton = within(assistantArticle).getByRole("button", {
+      name: "More message actions",
+    });
+    fireEvent.click(assistantMoreButton);
     const readMenuItem = await screen.findByRole("menuitem", {
       name: "Read aloud",
     });
@@ -1080,10 +1084,15 @@ describe("MessageRow integration, ReadAloudBar UI, and zero-jargon guard", () =>
     const bar = await screen.findByTestId("read-aloud-bar");
     expect(bar).toBeVisible();
     expect(
-      within(assistantArticle).getByTestId("reply-telemetry-footer"),
+      await within(assistantArticle).findByTestId("reply-telemetry-footer"),
     ).toBeVisible();
-    expect(readButtons[0]).toHaveAttribute("aria-label", "Stop reading");
-    expect(readButtons[0]).toHaveAttribute("aria-pressed", "true");
+
+    // More message actions menu synchronously switches to "Stop reading".
+    fireEvent.click(assistantMoreButton);
+    expect(
+      await screen.findByRole("menuitem", { name: "Stop reading" }),
+    ).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
 
     // Speed cycle persists and updates bar label.
     const speedBtn = within(bar).getByTestId("read-aloud-speed-button");
@@ -1104,7 +1113,12 @@ describe("MessageRow integration, ReadAloudBar UI, and zero-jargon guard", () =>
     await waitFor(() =>
       expect(screen.queryByTestId("read-aloud-bar")).toBeNull(),
     );
-    expect(readButtons[0]).toHaveAttribute("aria-label", "Read aloud");
+
+    // Re-opening More menu shows "Read aloud" again once stopped.
+    fireEvent.click(assistantMoreButton);
+    expect(
+      await screen.findByRole("menuitem", { name: "Read aloud" }),
+    ).toBeVisible();
   });
 
   it("renders system fallback voice settings hint, composer dock when scrolled out of view, and strictly zero engineering jargon", async () => {

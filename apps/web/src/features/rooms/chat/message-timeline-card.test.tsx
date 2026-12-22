@@ -4890,6 +4890,7 @@ describe("Room Message timeline cards", () => {
     expect(
       screen.getAllByRole("menuitem").map((item) => item.textContent),
     ).toEqual([
+      "Read aloud",
       "Reply to thread",
       translate(chatMessages.copyMoreFormats),
       "Forward message",

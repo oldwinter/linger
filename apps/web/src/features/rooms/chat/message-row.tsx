@@ -923,7 +923,6 @@ function ConversationMessageRow({
       data-author-kind={message.author.kind}
       data-current-actor={isOwn}
       data-group-start={showAuthor}
-      data-has-read-aloud={readAloudEligible ? "true" : undefined}
       data-has-reply={onReply ? "true" : undefined}
       {...focusPulseAttributes(focused, focusNonce)}
       data-message-author={authorName}
@@ -1675,28 +1674,6 @@ function ConversationMessageActions({
           <Icon icon={Copy01Icon} size={16} />
         )}
       </MessageActionButton>
-      {readAloudEligible ? (
-        <MessageActionButton
-          aria-label={t(
-            isReadingAloud
-              ? readAloudMessages.stopReadingAction
-              : readAloudMessages.readAloudAction,
-          )}
-          aria-pressed={isReadingAloud}
-          data-testid="message-read-aloud-button"
-          onClick={handleToggleReadAloud}
-          tooltip={t(
-            isReadingAloud
-              ? readAloudMessages.stopReadingAction
-              : readAloudMessages.readAloudAction,
-          )}
-        >
-          <Icon
-            icon={isReadingAloud ? StopCircleIcon : VolumeHighIcon}
-            size={16}
-          />
-        </MessageActionButton>
-      ) : null}
       {menuSections.length ? (
         <ActionMenu
           anchorPoint={anchorPoint}

@@ -747,11 +747,6 @@ button.question-choice:focus-visible {
   transition: background-color var(--app-micro-duration) ease;
 }
 
-.room-message-card[data-has-read-aloud="true"] {
-  /* Five 32px targets, four 2px gaps, 4px padding and a 4px bubble gap. */
-  --message-actions-room: 176px;
-}
-
 .room-message-card:hover,
 .room-message-card:focus-within {
   background: transparent;
@@ -1938,7 +1933,6 @@ button.question-choice:focus-visible {
   }
 
   .room-message-card,
-  .room-message-card[data-has-read-aloud="true"],
   .room-message-card[data-has-reply="true"] {
     --message-actions-room: 0px;
   }
@@ -2020,8 +2014,7 @@ button.question-choice:focus-visible {
 }
 
 @media (pointer: coarse), (max-width: 48rem) {
-  .room-message-card,
-  .room-message-card[data-has-read-aloud="true"] {
+  .room-message-card {
     --message-actions-room: 0px;
   }
 
