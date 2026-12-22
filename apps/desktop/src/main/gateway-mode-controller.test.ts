@@ -1,0 +1,1956 @@
+import { EventEmitter } from "node:events";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import net, { createServer, type Socket } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import type * as childProcess from "node:child_process";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  composeProject,
+  instanceRoot,
+} from "@linger/local-installation/instance";
+
+import { CredentialStore } from "./computer-credential.js";
+import { ComputerDaemonModule, spawnDaemon } from "./computer-daemon.js";
+import { desktopBridgeTokenPath } from "./computer-daemon-bridge.js";
+import { ConfigStore } from "./config.js";
+import { CoreModulesController } from "./core-modules-controller.js";
+import { registerResourceManagerIpcHandlers } from "./desktop-ipc-resource-manager.js";
+import {
+  GATEWAY_STOPPED_SERVICES,
+  GatewayModeController,
+  type GatewayModeTargets,
+} from "./gateway-mode-controller.js";
+import { HerdrCoreBridgeModule } from "./herdr-core/module.js";
+import { EventBus, type ModuleContext } from "./modules.js";
+import { ResourceManagerBridge } from "./resource-manager.js";
+import { UnifiedGatewayBridge } from "./unified-gateway.js";
+import { IPC } from "../shared/api.js";
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function createTestContext(initialAppMode: "full" | "gateway" = "full") {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "linger-gw-mode-test-"));
+  tempDirs.push(dir);
+  const config = new ConfigStore(path.join(dir, "config.json"), {
+    appMode: initialAppMode,
+  });
+  const bus = new EventBus();
+  const log = {
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    flushSync: vi.fn(),
+  };
+  const ctx: ModuleContext = {
+    config,
+    bus,
+    log,
+    get: () => {
+      throw new Error("unexpected ctx.get");
+    },
+  };
+  return { config, bus, log, ctx };
+}
+
+function createFakeTargets() {
+  const events: string[] = [];
+  let runningOps = 0;
+  let modelInvokes = 0;
+  let voiceActive = false;
+  let updateTransitioning = false;
+  let daemonModeResult: { ok: boolean; error?: string } = { ok: true };
+  let actualDaemonMode: "full" | "gateway_only" | undefined = "full";
+  let stopServicesErr: Error | null = null;
+  let resumeServicesErr: Error | null = null;
+  let resumeServicesReturn = true;
+  let recoveryHeld = 0;
+
+  const targets: GatewayModeTargets = {
+    daemon: {
+      running: () => runningOps,
+      modelInvokes: () => modelInvokes,
+      setDaemonMode: vi.fn(async (mode) => {
+        events.push(`daemon:${mode}`);
+        if (daemonModeResult.ok) actualDaemonMode = mode;
+        return daemonModeResult;
+      }),
+      getDaemonMode: vi.fn(async () => {
+        events.push("daemon:readback");
+        return actualDaemonMode;
+      }),
+    },
+    localServer: {
+      suspendRecovery: vi.fn(async (reason) => {
+        events.push(`suspend:${reason ?? ""}`);
+        recoveryHeld += 1;
+        return () => {
+          recoveryHeld -= 1;
+          events.push("release-recovery");
+        };
+      }),
+      stopLocalServicesForGatewayMode: vi.fn(async () => {
+        events.push("stop-services");
+        if (stopServicesErr) throw stopServicesErr;
+      }),
+      reconcileGatewayModeStrayServices: vi.fn(async () => {
+        events.push("reconcile-stray");
+      }),
+      resumeLocalServicesFromGatewayMode: vi.fn(async () => {
+        events.push("resume-services");
+        if (resumeServicesErr) throw resumeServicesErr;
+        return resumeServicesReturn;
+      }),
+    },
+    coreModules: {
+      setGatewayModeSuspended: vi.fn(async (suspended) => {
+        events.push(`modules:${suspended ? "suspend" : "restore"}`);
+      }),
+    },
+    windows: {
+      hasVoiceWindow: () => voiceActive,
+      showGatewayConsole: vi.fn(() => {
+        events.push("win:gateway");
+      }),
+      exitGatewayConsole: vi.fn((opts) => {
+        events.push(`win:full:${opts?.preferredInterfaceMode ?? "keep"}`);
+      }),
+      show: vi.fn(),
+    },
+    releaseOrchestrator: {
+      isTransitioning: () => updateTransitioning,
+    },
+    pinnedCards: {
+      closeAll: vi.fn(() => events.push("pinned:closeAll")),
+    },
+    piPrewarmer: {
+      stop: vi.fn(() => {
+        events.push("prewarmer:stop");
+      }),
+    },
+  };
+
+  return {
+    targets,
+    events,
+    getRecoveryHeld: () => recoveryHeld,
+    setBusy: (opts: {
+      runningOps?: number;
+      modelInvokes?: number;
+      voiceActive?: boolean;
+      updateTransitioning?: boolean;
+    }) => {
+      if (opts.runningOps !== undefined) runningOps = opts.runningOps;
+      if (opts.modelInvokes !== undefined) modelInvokes = opts.modelInvokes;
+      if (opts.voiceActive !== undefined) voiceActive = opts.voiceActive;
+      if (opts.updateTransitioning !== undefined)
+        updateTransitioning = opts.updateTransitioning;
+    },
+    setDaemonModeResult: (res: { ok: boolean; error?: string }) => {
+      daemonModeResult = res;
+    },
+    setActualDaemonMode: (mode: "full" | "gateway_only" | undefined) => {
+      actualDaemonMode = mode;
+    },
+    setStopServicesErr: (err: Error | null) => {
+      stopServicesErr = err;
+    },
+    setResumeServicesErr: (err: Error | null) => {
+      resumeServicesErr = err;
+    },
+    setResumeServicesReturn: (value: boolean) => {
+      resumeServicesReturn = value;
+    },
+  };
+}
+
+describe("GatewayModeController", () => {
+  it("blocks entering Gateway Mode when tasks, voice, or updates are active unless forced", async () => {
+    const { ctx, config } = createTestContext("full");
+    const fake = createFakeTargets();
+    fake.setBusy({ runningOps: 2, modelInvokes: 1, voiceActive: true });
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => fake.targets,
+      now: () => "2026-12-21T00:00:00.000Z",
+    });
+    await ctrl.start(ctx);
+
+    const blocked = await ctrl.enter();
+    expect(blocked.ok).toBe(false);
+    if (!blocked.ok) {
+      expect(blocked.code).toBe("BUSY_TASKS");
+      expect(blocked.busyDetails).toEqual({
+        busy: true,
+        activeOperations: 2,
+        activeModelInvokes: 1,
+        voiceActive: true,
+        updateTransitioning: false,
+      });
+    }
+    expect(config.get().appMode).toBe("full");
+    expect(fake.events).toEqual([]);
+
+    // Forced enter proceeds cleanly.
+    const forced = await ctrl.enter({ force: true });
+    expect(forced.ok).toBe(true);
+    expect(config.get().appMode).toBe("gateway");
+    expect(ctrl.getState().phase).toBe("gateway");
+    expect(ctrl.getState().stoppedServices).toEqual([
+      ...GATEWAY_STOPPED_SERVICES,
+    ]);
+  });
+
+  it("hot-enters Gateway Mode in exact order, tolerates gateway port conflict, and hot-exits restoring preferredInterfaceMode", async () => {
+    const { ctx, config, bus } = createTestContext("full");
+    const fake = createFakeTargets();
+    const phases: string[] = [];
+    const gwStart = vi.fn(async () => ({
+      ok: false as const,
+      code: "GATEWAY_PORT_IN_USE",
+      message: "Port 23333 is already in use",
+    }));
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => fake.targets,
+      unifiedGateway: {
+        getStatus: vi.fn(async () => ({
+          daemonReachable: true,
+          running: false,
+          enabled: false,
+          port: 23333,
+          baseUrl: "http://127.0.0.1:23333/v1",
+          endpoints: {
+            base: "http://127.0.0.1:23333/v1",
+            openaiChat: "http://127.0.0.1:23333/v1/chat/completions",
+            openaiResponses: "http://127.0.0.1:23333/v1/responses",
+            anthropicMessages: "http://127.0.0.1:23333/v1/messages",
+            openaiEmbeddings: "http://127.0.0.1:23333/v1/embeddings",
+            audioTranscriptions:
+              "http://127.0.0.1:23333/v1/audio/transcriptions",
+            audioSpeech: "http://127.0.0.1:23333/v1/audio/speech",
+            models: "http://127.0.0.1:23333/v1/models",
+          },
+          lanEnabled: false,
+          lanEffective: false,
+          lanAddresses: [],
+          lanBaseUrls: [],
+          airgapEnabled: false,
+          airgapLanSuspended: false,
+          allowUnauthenticatedLocalhost: false,
+          authRequiredEffective: true,
+          autoLoadIdle: true,
+          idleUnloadTtlSec: 0,
+          activeRequests: 0,
+          hasApiKey: true,
+          maskedApiKey: "sk-lx-****1234",
+          modelCount: 1,
+          exposedModelCount: 1,
+          loadedModelCount: 1,
+          modelExposure: {},
+        })),
+        start: gwStart,
+      },
+      now: () => "2026-12-21T00:00:00.000Z",
+    });
+
+    bus.on("gateway-mode.changed", () => {
+      phases.push(`${ctrl.getState().phase}:${ctrl.getState().step ?? ""}`);
+    });
+
+    await ctrl.start(ctx);
+    const enterRes = await ctrl.enter();
+    expect(enterRes.ok).toBe(true);
+    expect(ctrl.getState().gatewayAutoStartError).toBe(
+      "Port 23333 is already in use",
+    );
+    expect(fake.getRecoveryHeld()).toBe(1);
+    expect(fake.events).toEqual([
+      "win:gateway",
+      "modules:suspend",
+      "pinned:closeAll",
+      "prewarmer:stop",
+      "daemon:gateway_only",
+      "suspend:gateway_mode",
+      "stop-services",
+    ]);
+
+    fake.events.length = 0;
+    const exitRes = await ctrl.exit({ preferredInterfaceMode: "simple" });
+    expect(exitRes.ok).toBe(true);
+    expect(config.get().appMode).toBe("full");
+    expect(ctrl.getState().phase).toBe("full");
+    expect(fake.getRecoveryHeld()).toBe(0);
+    expect(fake.events).toEqual([
+      "release-recovery",
+      "resume-services",
+      "daemon:full",
+      "modules:restore",
+      "win:full:simple",
+    ]);
+    expect(phases).toContain("entering_gateway:stopping_services");
+    expect(phases).toContain("exiting_gateway:starting_services");
+  });
+
+  it("rolls back cleanly when stopping services fails mid-enter", async () => {
+    const { ctx, config } = createTestContext("full");
+    const fake = createFakeTargets();
+    fake.setStopServicesErr(new Error("installer stop crashed"));
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => fake.targets,
+    });
+    await ctrl.start(ctx);
+
+    const res = await ctrl.enter();
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("TRANSITION_FAILED");
+      expect(res.message).toContain("installer stop crashed");
+    }
+    expect(config.get().appMode).toBe("full");
+    expect(ctrl.getState().phase).toBe("full");
+    expect(fake.getRecoveryHeld()).toBe(0);
+    expect(fake.events).toContain("resume-services");
+    expect(fake.events).toContain("daemon:full");
+    expect(fake.events).toContain("modules:restore");
+    expect(fake.events).toContain("win:full:keep");
+  });
+
+  it("cold-boots directly into Gateway Mode without launching local backend services", async () => {
+    const { ctx } = createTestContext("gateway");
+    const fake = createFakeTargets();
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => fake.targets,
+    });
+    await ctrl.start(ctx);
+
+    expect(ctrl.getState().phase).toBe("gateway");
+    expect(ctrl.getState().appMode).toBe("gateway");
+    expect(fake.getRecoveryHeld()).toBe(1);
+    expect(fake.events).toEqual([
+      "suspend:gateway_mode",
+      "win:gateway",
+      "modules:suspend",
+      "reconcile-stray",
+      "daemon:gateway_only",
+    ]);
+    expect(fake.targets.windows?.showGatewayConsole).toHaveBeenCalledWith({
+      respectBackground: true,
+    });
+  });
+
+  it("serializes concurrent enter and exit calls without racing", async () => {
+    const { ctx } = createTestContext("full");
+    const fake = createFakeTargets();
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => fake.targets,
+    });
+    await ctrl.start(ctx);
+
+    const [r1, r2] = await Promise.all([ctrl.enter(), ctrl.exit()]);
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    expect(ctrl.getState().phase).toBe("full");
+  });
+
+  it("re-checks busy guard AFTER baseline sampling and aborts before any destructive action", async () => {
+    const { ctx, config } = createTestContext("full");
+    const fake = createFakeTargets();
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => fake.targets,
+      resourceManager: {
+        getSnapshot: vi.fn(async () => {
+          // Simulate a new Agent task starting while baseline RSS is sampled.
+          fake.setBusy({ runningOps: 1 });
+          return {
+            summary: { totalLingerXMemoryBytes: 1_500_000_000 },
+            coreServices: [],
+          };
+        }),
+      },
+    });
+    await ctrl.start(ctx);
+
+    const res = await ctrl.enter();
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("BUSY_TASKS");
+      expect(res.busyDetails?.activeOperations).toBe(1);
+    }
+    expect(config.get().appMode).toBe("full");
+    expect(fake.events).toEqual([]);
+  });
+
+  it("fails closed on exit when resumeLocalServicesFromGatewayMode returns false", async () => {
+    const { ctx, config } = createTestContext("gateway");
+    const fake = createFakeTargets();
+    fake.setResumeServicesReturn(false);
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => fake.targets,
+    });
+    await ctrl.start(ctx);
+    fake.events.length = 0;
+
+    const res = await ctrl.exit();
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("TRANSITION_FAILED");
+    }
+    expect(config.get().appMode).toBe("gateway");
+    expect(ctrl.getState().phase).toBe("gateway");
+    expect(fake.getRecoveryHeld()).toBe(1);
+    expect(fake.events).toContain("stop-services");
+    expect(fake.events).not.toContain("daemon:full");
+    expect(fake.events).not.toContain("win:full:keep");
+  });
+
+  it("reconciles lost daemon ACK via readback on enter and exit, and reverse-compensates on true failure", async () => {
+    const { ctx, config } = createTestContext("full");
+    const fake = createFakeTargets();
+    // Simulate ACK lost on enter, but daemon actually switched to gateway_only.
+    fake.setDaemonModeResult({ ok: false, error: "ACK timeout" });
+    fake.setActualDaemonMode("gateway_only");
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => fake.targets,
+    });
+    await ctrl.start(ctx);
+
+    const enterRecovered = await ctrl.enter();
+    expect(enterRecovered.ok).toBe(true);
+    expect(config.get().appMode).toBe("gateway");
+    expect(fake.events).toContain("daemon:readback");
+
+    // Simulate ACK lost on exit AND daemon stayed in gateway_only -> must reverse-compensate services!
+    fake.events.length = 0;
+    fake.setDaemonModeResult({ ok: false, error: "ACK timeout" });
+    fake.setActualDaemonMode("gateway_only");
+    const exitFailed = await ctrl.exit();
+    expect(exitFailed.ok).toBe(false);
+    expect(config.get().appMode).toBe("gateway");
+    expect(ctrl.getState().phase).toBe("gateway");
+    expect(fake.getRecoveryHeld()).toBe(1);
+    expect(fake.events).toEqual([
+      "release-recovery",
+      "resume-services",
+      "daemon:full",
+      "daemon:readback",
+      "suspend:gateway_mode",
+      "stop-services",
+    ]);
+
+    // Simulate ACK lost on exit where daemon actually DID switch to full -> recovers cleanly!
+    fake.events.length = 0;
+    fake.setActualDaemonMode("full");
+    const exitRecovered = await ctrl.exit();
+    expect(exitRecovered.ok).toBe(true);
+    expect(config.get().appMode).toBe("full");
+    expect(ctrl.getState().phase).toBe("full");
+    expect(fake.events).toContain("daemon:readback");
+  });
+
+  it("serializes stop() behind in-flight enter() without throwing on cleared ctx and rejects new transitions", async () => {
+    const { ctx } = createTestContext("full");
+    const fake = createFakeTargets();
+    let releaseStopServices!: () => void;
+    const stopGate = new Promise<void>((resolve) => {
+      releaseStopServices = resolve;
+    });
+    let markInStopServices!: () => void;
+    const inStopServices = new Promise<void>((resolve) => {
+      markInStopServices = resolve;
+    });
+    vi.mocked(
+      fake.targets.localServer!.stopLocalServicesForGatewayMode,
+    ).mockImplementation(async () => {
+      fake.events.push("stop-services");
+      markInStopServices();
+      await stopGate;
+    });
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => fake.targets,
+    });
+    await ctrl.start(ctx);
+
+    const enterPromise = ctrl.enter();
+    await inStopServices;
+
+    // stop() arrives mid-enter: must wait for enter() to finish before clearing ctx.
+    const stopPromise = ctrl.stop();
+    const rejectedAfterStop = await ctrl.exit();
+    expect(rejectedAfterStop.ok).toBe(false);
+    if (!rejectedAfterStop.ok) {
+      expect(rejectedAfterStop.code).toBe("UNAVAILABLE");
+    }
+
+    releaseStopServices();
+    const enterRes = await enterPromise;
+    await stopPromise;
+    expect(enterRes.ok).toBe(true);
+    expect(fake.getRecoveryHeld()).toBe(0);
+  });
+
+  it("invokes real UnifiedGatewayBridge.getDaemonMode() with bound this and surfaces compensation failures honestly (P1-6)", async () => {
+    const { ctx, config } = createTestContext("full");
+    let daemonMode: "full" | "gateway_only" = "full";
+    let getDaemonModeCalls = 0;
+    const bridge = new UnifiedGatewayBridge({
+      requestDaemon: async (method, reqPath) => {
+        if (method === "GET" && reqPath === "/v1/daemon-mode") {
+          getDaemonModeCalls += 1;
+          return {
+            status: 200,
+            body: { ok: true, data: { mode: daemonMode } },
+          };
+        }
+        return {
+          status: 200,
+          body: { ok: true, data: { running: true } },
+        };
+      },
+    });
+
+    const fake = createFakeTargets();
+    // Remove targets.daemon.getDaemonMode so GatewayModeController MUST invoke
+    // options.unifiedGateway.getDaemonMode() on the real class instance (with #requestDaemon).
+    const daemonWithoutReader: NonNullable<GatewayModeTargets["daemon"]> = {
+      running: fake.targets.daemon!.running,
+      modelInvokes: fake.targets.daemon!.modelInvokes,
+      setDaemonMode: vi.fn(async (mode) => {
+        fake.events.push(`daemon:${mode}`);
+        return { ok: false, error: "bridge ACK lost" };
+      }),
+    };
+    const targets: GatewayModeTargets = {
+      ...fake.targets,
+      daemon: daemonWithoutReader,
+    };
+
+    const ctrl = new GatewayModeController({
+      unifiedGateway: bridge,
+      resolveTargets: () => targets,
+    });
+    await ctrl.start(ctx);
+
+    // 1. Enter ACK lost, but daemon actually switched to gateway_only -> real GET readback recovers!
+    daemonMode = "gateway_only";
+    const enterRes = await ctrl.enter();
+    expect(enterRes.ok).toBe(true);
+    expect(getDaemonModeCalls).toBe(1);
+    expect(config.get().appMode).toBe("gateway");
+
+    // 2. Exit ACK lost while daemon stayed gateway_only -> real GET readback sees gateway_only and compensates!
+    fake.events.length = 0;
+    const exitRes = await ctrl.exit();
+    expect(exitRes.ok).toBe(false);
+    expect(getDaemonModeCalls).toBe(2);
+    expect(config.get().appMode).toBe("gateway");
+    expect(ctrl.getState().phase).toBe("gateway");
+    expect(fake.events).toContain("stop-services");
+
+    // 3. Enter rollback where daemon stays gateway_only and refuses rollback to full ->
+    // MUST surface rollback error AND keep config/state aligned with gateway_only (never write "full").
+    const { ctx: ctx2, config: config2 } = createTestContext("full");
+    let daemon2Mode: "full" | "gateway_only" = "full";
+    const bridge2 = new UnifiedGatewayBridge({
+      requestDaemon: async (method, reqPath) => {
+        if (method === "GET" && reqPath === "/v1/daemon-mode") {
+          return {
+            status: 200,
+            body: { ok: true, data: { mode: daemon2Mode } },
+          };
+        }
+        return { status: 200, body: { ok: true, data: { running: true } } };
+      },
+    });
+    const fake2 = createFakeTargets();
+    fake2.setStopServicesErr(new Error("stop-services failed"));
+    const targets2: GatewayModeTargets = {
+      ...fake2.targets,
+      daemon: {
+        running: () => 0,
+        modelInvokes: () => 0,
+        setDaemonMode: vi.fn(async (mode) => {
+          fake2.events.push(`daemon:${mode}`);
+          if (mode === "gateway_only") {
+            daemon2Mode = "gateway_only";
+            return { ok: true, mode };
+          }
+          // Rollback to "full" fails while daemon remains in gateway_only!
+          return { ok: false, error: "daemon stuck in gateway_only" };
+        }),
+      },
+    };
+    const ctrl2 = new GatewayModeController({
+      unifiedGateway: bridge2,
+      resolveTargets: () => targets2,
+    });
+    await ctrl2.start(ctx2);
+
+    const enterRollbackFailed = await ctrl2.enter();
+    expect(enterRollbackFailed.ok).toBe(false);
+    if (!enterRollbackFailed.ok) {
+      expect(enterRollbackFailed.message).toContain("Rollback incomplete");
+      expect(enterRollbackFailed.message).toContain(
+        "daemon stuck in gateway_only",
+      );
+    }
+    expect(ctrl2.getState().lastError).toContain("Rollback incomplete");
+    expect(ctrl2.getState().phase).toBe("gateway");
+    expect(ctrl2.getState().appMode).toBe("gateway");
+    expect(config2.get().appMode).toBe("gateway");
+    expect(fake2.events).not.toContain("win:full:keep");
+
+    // 4. Exit rollback where daemon switches to "full", coreModules throws, and
+    // rollback back to "gateway_only" fails while GET /v1/daemon-mode confirms
+    // daemon is STILL "full" and services are running -> MUST NOT re-stop
+    // services or split-brain UI/config away from the confirmed "full" daemon!
+    const { ctx: ctx3, config: config3 } = createTestContext("gateway");
+    let daemon3Mode: "full" | "gateway_only" = "gateway_only";
+    const bridge3 = new UnifiedGatewayBridge({
+      requestDaemon: async (method, reqPath) => {
+        if (method === "GET" && reqPath === "/v1/daemon-mode") {
+          return {
+            status: 200,
+            body: { ok: true, data: { mode: daemon3Mode } },
+          };
+        }
+        return { status: 200, body: { ok: true, data: { running: true } } };
+      },
+    });
+    const fake3 = createFakeTargets();
+    vi.mocked(
+      fake3.targets.coreModules!.setGatewayModeSuspended,
+    ).mockImplementation(async (suspended) => {
+      if (!suspended) throw new Error("core module bind failed");
+    });
+    const targets3: GatewayModeTargets = {
+      ...fake3.targets,
+      daemon: {
+        running: () => 0,
+        modelInvokes: () => 0,
+        setDaemonMode: vi.fn(async (mode) => {
+          fake3.events.push(`daemon:${mode}`);
+          if (mode === "full") {
+            daemon3Mode = "full";
+            return { ok: true, mode };
+          }
+          if (daemon3Mode === "gateway_only") {
+            return { ok: true, mode };
+          }
+          return {
+            ok: false,
+            errorCode: "ACK_TIMEOUT" as const,
+            error: "daemon stuck in full",
+          };
+        }),
+      },
+    };
+    const ctrl3 = new GatewayModeController({
+      unifiedGateway: bridge3,
+      resolveTargets: () => targets3,
+    });
+    await ctrl3.start(ctx3);
+    fake3.events.length = 0;
+
+    const exitRollbackFailed = await ctrl3.exit();
+    expect(exitRollbackFailed.ok).toBe(false);
+    if (!exitRollbackFailed.ok) {
+      expect(exitRollbackFailed.message).toContain("core module bind failed");
+      expect(exitRollbackFailed.message).toContain("Rollback incomplete");
+      expect(exitRollbackFailed.message).toContain("daemon stuck in full");
+    }
+    // Zero split-brain: services stay running, recovery hold stays released,
+    // full window & config align with confirmed "full" daemon!
+    expect(fake3.events).not.toContain("stop-services");
+    expect(fake3.events).not.toContain("suspend:gateway_mode");
+    expect(fake3.getRecoveryHeld()).toBe(0);
+    expect(fake3.events).toContain("win:full:keep");
+    expect(config3.get().appMode).toBe("full");
+    expect(ctrl3.getState().phase).toBe("full");
+    expect(ctrl3.getState().appMode).toBe("full");
+    expect(ctrl3.getState().lastError).toContain("Rollback incomplete");
+    expect(ctrl3.getState().lastError).toContain("daemon stuck in full");
+  });
+
+  it("refuses to treat DAEMON_NOT_RUNNING as lost ACK even if an external socket returns gateway_only (P1-6a)", async () => {
+    const { ctx, config } = createTestContext("full");
+    const daemonDir = mkdtempSync(
+      path.join(os.tmpdir(), "linger-gw-nochild-test-"),
+    );
+    tempDirs.push(daemonDir);
+    const realDaemonNoChild = new ComputerDaemonModule({
+      spawn: () => {
+        throw new Error("should not spawn");
+      },
+      credentials: new CredentialStore(path.join(daemonDir, "cred.json")),
+      directory: daemonDir,
+      platform: process.platform,
+    });
+
+    let externalSocketReads = 0;
+    const bridge = new UnifiedGatewayBridge({
+      requestDaemon: async (method, reqPath) => {
+        if (method === "GET" && reqPath === "/v1/daemon-mode") {
+          externalSocketReads += 1;
+          return {
+            status: 200,
+            body: { ok: true, data: { mode: "gateway_only" } },
+          };
+        }
+        return { status: 200, body: { ok: true, data: { running: true } } };
+      },
+    });
+    const fake = createFakeTargets();
+    const ctrl = new GatewayModeController({
+      unifiedGateway: bridge,
+      resolveTargets: () => ({
+        ...fake.targets,
+        daemon: realDaemonNoChild,
+      }),
+    });
+    await ctrl.start(ctx);
+
+    const res = await ctrl.enter();
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("TRANSITION_FAILED");
+      expect(res.message).toContain("not running");
+    }
+    // Must NEVER probe external socket when daemon_mode.set was not sent!
+    expect(externalSocketReads).toBe(0);
+    expect(config.get().appMode).toBe("full");
+    expect(ctrl.getState().phase).toBe("full");
+    expect(fake.events).toContain("modules:restore");
+    expect(fake.events).toContain("win:full:keep");
+  });
+
+  it("never overwrites config.json to gateway on enter() rollback when daemon readback is unknown while services resume (P1-6b)", async () => {
+    const { ctx, config } = createTestContext("full");
+    const bridge = new UnifiedGatewayBridge({
+      requestDaemon: async (method, reqPath) => {
+        if (method === "GET" && reqPath === "/v1/daemon-mode") {
+          throw new Error("control.sock timeout during rollback");
+        }
+        return { status: 200, body: { ok: true, data: { running: true } } };
+      },
+    });
+    const fake = createFakeTargets();
+    fake.setStopServicesErr(new Error("installer exited non-zero"));
+
+    const ctrl = new GatewayModeController({
+      unifiedGateway: bridge,
+      resolveTargets: () => ({
+        ...fake.targets,
+        daemon: {
+          running: () => 0,
+          modelInvokes: () => 0,
+          setDaemonMode: vi.fn(async (mode) => {
+            fake.events.push(`daemon:${mode}`);
+            if (mode === "gateway_only") return { ok: true, mode };
+            // Daemon switched back to full, ACK was lost, AND GET readback fails -> unknown!
+            return {
+              ok: false,
+              errorCode: "ACK_TIMEOUT" as const,
+              error: "rollback ACK timed out",
+            };
+          }),
+        },
+      }),
+    });
+    await ctrl.start(ctx);
+
+    const res = await ctrl.enter();
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.message).toContain("Rollback incomplete");
+      expect(res.message).toContain("rollback ACK timed out");
+    }
+    // Config MUST remain "full", services resumed, recovery hold released, full UI restored!
+    expect(config.get().appMode).toBe("full");
+    expect(ctrl.getState().appMode).toBe("full");
+    expect(ctrl.getState().phase).toBe("full");
+    expect(ctrl.getState().lastError).toContain("Rollback incomplete");
+    expect(fake.getRecoveryHeld()).toBe(0);
+    expect(fake.events).toContain("resume-services");
+    expect(fake.events).toContain("modules:restore");
+    expect(fake.events).toContain("win:full:keep");
+  });
+
+  it("re-suspends partially restored modules on HerdrCore listen failure and retries cleanly on next exit (P1-B)", async () => {
+    const { ctx, config } = createTestContext("full");
+    const fake = createFakeTargets();
+
+    // Reserve a free loopback port, release it for initial Full Mode boot, then
+    // occupy it while in Gateway Mode so the first exit genuinely fails EADDRINUSE.
+    const probe = net.createServer();
+    await new Promise<void>((resolve, reject) => {
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", () => resolve());
+    });
+    const addr = probe.address();
+    if (!addr || typeof addr === "string") {
+      probe.close();
+      throw new Error("Expected numeric TCP address");
+    }
+    const contestedPort = addr.port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+    let blocker: net.Server | undefined;
+    let shortcutsSuspended = false;
+    let mobileSuspended = false;
+    const herdr = new HerdrCoreBridgeModule({
+      port: contestedPort,
+    });
+    await herdr.start(ctx);
+    expect(herdr.isRunning()).toBe(true);
+
+    const coreModules = new CoreModulesController({
+      resolveTargets: () => ({
+        globalShortcut: {
+          setModuleSuspended(s) {
+            shortcutsSuspended = s;
+          },
+          isModuleSuspended: () => shortcutsSuspended,
+        },
+        herdrCore: herdr,
+        mobileCompanion: {
+          async setModuleSuspended(s) {
+            mobileSuspended = s;
+          },
+          isRunning: () => !mobileSuspended,
+        },
+      }),
+    });
+    await coreModules.start(ctx);
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => ({
+        ...fake.targets,
+        coreModules,
+      }),
+    });
+    await ctrl.start(ctx);
+
+    try {
+      // Enter Gateway Mode: shortcuts, herdr, mobileCompanion all suspended.
+      const enterRes = await ctrl.enter();
+      expect(enterRes.ok).toBe(true);
+      expect(shortcutsSuspended).toBe(true);
+      expect(mobileSuspended).toBe(true);
+      expect(herdr.isRunning()).toBe(false);
+      expect(coreModules.isGatewayModeSuspended()).toBe(true);
+
+      // Occupy contestedPort while in Gateway Mode so first exit fails EADDRINUSE.
+      blocker = net.createServer();
+      await new Promise<void>((resolve, reject) => {
+        blocker!.once("error", reject);
+        blocker!.listen(contestedPort, "127.0.0.1", () => resolve());
+      });
+
+      // First exit: shortcuts re-enable, then herdr.setModuleSuspended(false)
+      // fails with EADDRINUSE on contestedPort before mobileCompanion is reached!
+      const failedExit = await ctrl.exit();
+      expect(failedExit.ok).toBe(false);
+      expect(ctrl.getState().phase).toBe("gateway");
+      expect(config.get().appMode).toBe("gateway");
+      // Rollback MUST re-suspend shortcuts so they aren't left active in Gateway Mode.
+      expect(shortcutsSuspended).toBe(true);
+      expect(mobileSuspended).toBe(true);
+      expect(herdr.isRunning()).toBe(false);
+      expect(coreModules.isGatewayModeSuspended()).toBe(true);
+
+      // Release contested port so retry can bind HerdrCoreBridge.
+      const activeBlocker = blocker;
+      blocker = undefined;
+      await new Promise<void>((resolve) =>
+        activeBlocker.close(() => resolve()),
+      );
+
+      // Second exit MUST genuinely retry herdr AND restore mobileCompanion!
+      const retryExit = await ctrl.exit();
+      expect(retryExit.ok).toBe(true);
+      expect(ctrl.getState().phase).toBe("full");
+      expect(config.get().appMode).toBe("full");
+      expect(shortcutsSuspended).toBe(false);
+      expect(herdr.isRunning()).toBe(true);
+      expect(mobileSuspended).toBe(false);
+      expect(coreModules.isGatewayModeSuspended()).toBe(false);
+    } finally {
+      if (blocker) {
+        const b = blocker;
+        await new Promise<void>((resolve) => b.close(() => resolve()));
+      }
+      await herdr.stop();
+    }
+  });
+
+  it("surfaces cold-boot reconcile and daemon-mode errors honestly instead of claiming 6 services stopped (P1-4)", async () => {
+    const { ctx } = createTestContext("gateway");
+    const fake = createFakeTargets();
+    vi.mocked(
+      fake.targets.localServer!.reconcileGatewayModeStrayServices!,
+    ).mockRejectedValue(new Error("missing installation record"));
+    fake.setDaemonModeResult({ ok: false, error: "daemon bridge offline" });
+    fake.setActualDaemonMode("full");
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => fake.targets,
+    });
+    await ctrl.start(ctx);
+
+    const state = ctrl.getState();
+    expect(state.phase).toBe("gateway");
+    expect(state.stoppedServicesCount).toBe(0);
+    expect(state.stoppedServices).toEqual([]);
+    expect(state.estimatedSavedBytes).toBe(0);
+    expect(state.lastError).toContain("missing installation record");
+    expect(state.lastError).toContain("daemon bridge offline");
+  });
+
+  it("re-stops partially started services when resumeLocalServicesFromGatewayMode throws mid-exit (P1-5)", async () => {
+    const { ctx, config } = createTestContext("gateway");
+    const fake = createFakeTargets();
+    fake.setResumeServicesErr(
+      new Error("node-services failed after postgres started"),
+    );
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => fake.targets,
+    });
+    await ctrl.start(ctx);
+    fake.events.length = 0;
+
+    const res = await ctrl.exit();
+    expect(res.ok).toBe(false);
+    expect(config.get().appMode).toBe("gateway");
+    expect(ctrl.getState().phase).toBe("gateway");
+    expect(fake.getRecoveryHeld()).toBe(1);
+    expect(fake.events).toEqual([
+      "release-recovery",
+      "resume-services",
+      "suspend:gateway_mode",
+      "stop-services",
+    ]);
+  });
+
+  it("never triggers GET /v1/daemon-mode readback or spurious rollback on REJECTED without a mode field (P1-6a)", async () => {
+    const { ctx, config } = createTestContext("full");
+    let readbackCalls = 0;
+    const bridge = new UnifiedGatewayBridge({
+      requestDaemon: async (method, reqPath) => {
+        if (method === "GET" && reqPath === "/v1/daemon-mode") {
+          readbackCalls += 1;
+          return {
+            status: 200,
+            body: { ok: true, data: { mode: "gateway_only" } },
+          };
+        }
+        return { status: 200, body: { ok: true, data: { running: true } } };
+      },
+    });
+    const fake = createFakeTargets();
+    const setDaemonMode = vi.fn(async () => ({
+      ok: false,
+      errorCode: "REJECTED" as const,
+      error: "daemon rejected mode switch due to active work",
+    }));
+    const ctrl = new GatewayModeController({
+      unifiedGateway: bridge,
+      resolveTargets: () => ({
+        ...fake.targets,
+        daemon: {
+          running: () => 0,
+          modelInvokes: () => 0,
+          setDaemonMode,
+        },
+      }),
+    });
+    await ctrl.start(ctx);
+
+    const res = await ctrl.enter();
+    expect(res.ok).toBe(false);
+    expect(readbackCalls).toBe(0);
+    expect(setDaemonMode).toHaveBeenCalledTimes(1);
+    expect(config.get().appMode).toBe("full");
+    expect(ctrl.getState().phase).toBe("full");
+  });
+
+  it("preserves confirmed full daemon mode across NOT_SENT rollback and recovers suspended CoreModules on retry exit() (P1-6b)", async () => {
+    const { ctx, config } = createTestContext("gateway");
+    const fake = createFakeTargets();
+
+    let herdrFailFirst = true;
+    let herdrRunning = false;
+    let mobileSuspended = false;
+    let shortcutsSuspended = false;
+
+    const coreModules = new CoreModulesController({
+      resolveTargets: () => ({
+        globalShortcut: {
+          setModuleSuspended(s) {
+            shortcutsSuspended = s;
+          },
+          isModuleSuspended: () => shortcutsSuspended,
+        },
+        herdrCore: {
+          async setModuleSuspended(s) {
+            if (!s && herdrFailFirst) {
+              throw new Error("herdr bridge port busy");
+            }
+            herdrRunning = !s;
+          },
+          isRunning: () => herdrRunning,
+        },
+        mobileCompanion: {
+          async setModuleSuspended(s) {
+            mobileSuspended = s;
+          },
+          isRunning: () => !mobileSuspended,
+        },
+      }),
+    });
+    await coreModules.start(ctx);
+
+    const setDaemonMode = vi.fn(async (mode: "full" | "gateway_only") => {
+      fake.events.push(`daemon:${mode}`);
+      if (mode === "full") {
+        return { ok: true, mode: "full" };
+      }
+      // On rollback back to gateway_only, bridge disconnected before send -> NOT_SENT!
+      return {
+        ok: false,
+        errorCode: "NOT_SENT" as const,
+        error: "bridge disconnected before rollback write",
+      };
+    });
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => ({
+        ...fake.targets,
+        coreModules,
+        daemon: {
+          running: () => 0,
+          modelInvokes: () => 0,
+          setDaemonMode,
+        },
+      }),
+    });
+    await ctrl.start(ctx);
+    expect(coreModules.isGatewayModeSuspended()).toBe(true);
+    expect(mobileSuspended).toBe(true);
+    fake.events.length = 0;
+
+    // 1. First exit: daemon confirms "full", coreModules fails, rollback gets NOT_SENT.
+    // MUST preserve confirmed "full" mode: do NOT re-stop running services or split-brain!
+    const degradedExit = await ctrl.exit();
+    expect(degradedExit.ok).toBe(false);
+    if (!degradedExit.ok) {
+      expect(degradedExit.message).toContain("herdr bridge port busy");
+      expect(degradedExit.message).toContain("Rollback incomplete");
+    }
+    expect(fake.events).not.toContain("stop-services");
+    expect(fake.events).not.toContain("suspend:gateway_mode");
+    expect(fake.getRecoveryHeld()).toBe(0);
+    expect(config.get().appMode).toBe("full");
+    expect(ctrl.getState().phase).toBe("full");
+    expect(coreModules.isGatewayModeSuspended()).toBe(true);
+    expect(mobileSuspended).toBe(true);
+    expect(herdrRunning).toBe(false);
+
+    // 2. Fix herdr port issue and retry exit(): MUST NOT early-return no-op!
+    // MUST genuinely recover HerdrCore and MobileCompanion and clear degraded state!
+    herdrFailFirst = false;
+    const recoveredExit = await ctrl.exit({
+      preferredInterfaceMode: "expert",
+    });
+    expect(recoveredExit.ok).toBe(true);
+    expect(ctrl.getState().phase).toBe("full");
+    expect(ctrl.getState().lastError).toBeUndefined();
+    expect(coreModules.isGatewayModeSuspended()).toBe(false);
+    expect(herdrRunning).toBe(true);
+    expect(mobileSuspended).toBe(false);
+    expect(shortcutsSuspended).toBe(false);
+    expect(fake.events).toContain("win:full:expert");
+  });
+
+  it("preserves confirmed gateway_only over real Unix socket when enter() rollback hits NOT_SENT and restores full on exit() after reconnect (P1-1)", async () => {
+    if (process.platform === "win32") return;
+    const sockRoot = mkdtempSync(path.join("/tmp", "lx-gw-p1-1-"));
+    tempDirs.push(sockRoot);
+    const sockPath = path.join(sockRoot, "desktop-bridge.sock");
+    const tokenPath = desktopBridgeTokenPath(sockPath);
+    const validToken = "d".repeat(64);
+    const daemonDir = path.join(sockRoot, "daemon");
+    mkdirSync(daemonDir, { recursive: true, mode: 0o700 });
+
+    const { config, bus, log } = createTestContext("full");
+    config.update({
+      serverUrl: "http://127.0.0.1:3000",
+      computerId: "computer-1",
+      tenantId: "tenant-1",
+      displayName: "Studio Mac",
+      workspaceGrants: [],
+    });
+    const credentials = new CredentialStore(
+      path.join(daemonDir, "credential.json"),
+    );
+    credentials.write({
+      computerId: "computer-1",
+      token: "secret-token-never-exposed-0123456789abcdef",
+      gatewayUrl: "wss://linger.example/v1/runner-gateway",
+    });
+
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log,
+      get: (name) => {
+        if (name === "WorkspaceGrants") {
+          return { list: () => [], onChanged: () => () => {} } as never;
+        }
+        throw new Error(`unexpected ctx.get(${name})`);
+      },
+    };
+
+    let daemonMode: "full" | "gateway_only" = "full";
+    let connectionCount = 0;
+    let activeConn: Socket | undefined;
+    const modeSwitchRequests: Array<{ conn: number; mode: string }> = [];
+
+    const server = createServer((conn) => {
+      connectionCount += 1;
+      const myConn = connectionCount;
+      activeConn = conn;
+      const rl = createInterface({ input: conn });
+      rl.on("line", (line) => {
+        const msg = JSON.parse(line) as {
+          type?: string;
+          id?: string;
+          mode?: string;
+        };
+        if (msg.type === "hello") {
+          conn.write(
+            `${JSON.stringify({
+              type: "status",
+              gateway_state: "connected",
+              active_operations: 0,
+              active_model_invokes: 0,
+              computer_id: "computer-1",
+              bridge_protocol_version: 1,
+            })}\n`,
+          );
+        } else if (
+          msg.type === "daemon_mode.set" &&
+          typeof msg.id === "string" &&
+          (msg.mode === "full" || msg.mode === "gateway_only")
+        ) {
+          daemonMode = msg.mode;
+          modeSwitchRequests.push({ conn: myConn, mode: msg.mode });
+          conn.write(
+            `${JSON.stringify({
+              type: "daemon_mode.ack",
+              id: msg.id,
+              ok: true,
+              mode: daemonMode,
+              active_operations: 0,
+              active_model_invokes: 0,
+            })}\n`,
+          );
+        } else if (msg.type === "shutdown") {
+          conn.destroy();
+          stubProc.kill();
+        }
+      });
+    });
+
+    class StubDaemonProcess extends EventEmitter {
+      exitCode: number | null = null;
+      signalCode: NodeJS.Signals | null = null;
+      readonly pid = 999_998;
+      readonly kill = vi.fn(() => {
+        this.exitCode = 0;
+        this.emit("exit", 0);
+        return true;
+      });
+      readonly unref = vi.fn();
+    }
+    const stubProc = new StubDaemonProcess();
+
+    try {
+      await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+      chmodSync(sockPath, 0o600);
+      writeFileSync(tokenPath, `${validToken}\n`, { mode: 0o600 });
+      chmodSync(tokenPath, 0o600);
+
+      const daemon = new ComputerDaemonModule({
+        spawn: spawnDaemon(
+          "/opt/fake-daemon",
+          path.join(sockRoot, "daemon.log"),
+          {
+            spawnProcess: (() =>
+              stubProc) as unknown as typeof childProcess.spawn,
+            maxReconnectAttempts: 5,
+            reconnectBaseDelayMs: 180,
+          },
+        ),
+        credentials,
+        directory: daemonDir,
+        detachedSocket: true,
+        desktopSocketPath: sockPath,
+        platform: process.platform,
+        attachSocket: async () => undefined,
+      });
+
+      const fake = createFakeTargets();
+      vi.mocked(
+        fake.targets.localServer!.stopLocalServicesForGatewayMode,
+      ).mockImplementation(async () => {
+        fake.events.push("stop-services");
+        // Drop the real Unix socket connection right before stop fails so
+        // enter()'s rollback write encounters a genuine NOT_SENT.
+        const connToDrop = activeConn;
+        if (connToDrop && !connToDrop.destroyed) {
+          await new Promise<void>((resolve) => {
+            connToDrop.once("close", () => resolve());
+            connToDrop.destroy();
+          });
+        }
+        await new Promise((r) => setTimeout(r, 25));
+        throw new Error("installer stop failed while bridge disconnected");
+      });
+
+      const ctrl = new GatewayModeController({
+        resolveTargets: () => ({
+          ...fake.targets,
+          daemon,
+        }),
+      });
+
+      await daemon.start(ctx);
+      await ctrl.start(ctx);
+      try {
+        await vi.waitFor(
+          () => {
+            expect(connectionCount).toBe(1);
+            expect(daemon.state()).toBe("ready");
+          },
+          { timeout: 3_000 },
+        );
+
+        // 1. enter() ACKs gateway_only -> stopLocalServices throws & drops bridge
+        // -> rollback daemon_mode.set("full") returns NOT_SENT!
+        const enterRes = await ctrl.enter();
+        expect(enterRes.ok).toBe(false);
+        if (!enterRes.ok) {
+          expect(enterRes.message).toContain(
+            "installer stop failed while bridge disconnected",
+          );
+          expect(enterRes.message).toContain("Rollback incomplete");
+        }
+        expect(daemonMode).toBe("gateway_only");
+        expect(modeSwitchRequests).toEqual([{ conn: 1, mode: "gateway_only" }]);
+        // Must preserve confirmed gateway_only state rather than falsely resetting
+        // phase/config to "full" and stranding the daemon in gateway_only!
+        expect(ctrl.getState().phase).toBe("gateway");
+        expect(ctrl.getState().appMode).toBe("gateway");
+        expect(ctrl.getState().serviceReconcileVerified).toBe(false);
+        expect(ctrl.getState().stoppedServicesCount).toBe(0);
+        expect(ctrl.getState().estimatedSavedBytes).toBe(0);
+        expect(config.get().appMode).toBe("gateway");
+        expect(fake.getRecoveryHeld()).toBe(1);
+        expect(fake.events).not.toContain("win:full:keep");
+
+        // 2. Wait for real Unix socket bridge automatic reconnect.
+        await vi.waitFor(() => expect(connectionCount).toBe(2), {
+          timeout: 3_000,
+        });
+        await new Promise((r) => setTimeout(r, 30));
+        // No stale queued daemon_mode.set was replayed automatically on reconnect.
+        expect(daemonMode).toBe("gateway_only");
+
+        // 3. Call exit() after reconnect: MUST genuinely send and confirm "full"!
+        const exitRes = await ctrl.exit();
+        expect(exitRes.ok).toBe(true);
+        expect(daemonMode).toBe("full");
+        expect(modeSwitchRequests).toEqual([
+          { conn: 1, mode: "gateway_only" },
+          { conn: 2, mode: "full" },
+        ]);
+        expect(ctrl.getState().phase).toBe("full");
+        expect(ctrl.getState().appMode).toBe("full");
+        expect(ctrl.getState().lastError).toBeUndefined();
+        expect(config.get().appMode).toBe("full");
+        expect(fake.getRecoveryHeld()).toBe(0);
+      } finally {
+        await ctrl.stop();
+        await daemon.stop("quit");
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("never early-returns in exit() when enter() rollback left unconfirmed daemon mode in phase='full' (P1-1)", async () => {
+    const { ctx, config } = createTestContext("full");
+    const fake = createFakeTargets();
+    fake.setStopServicesErr(new Error("stop-services failed"));
+
+    let daemonMode: "full" | "gateway_only" = "full";
+    let failRollbackFull = true;
+    const sentModes: Array<"full" | "gateway_only"> = [];
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => ({
+        ...fake.targets,
+        daemon: {
+          running: () => 0,
+          modelInvokes: () => 0,
+          setDaemonMode: vi.fn(async (mode) => {
+            sentModes.push(mode);
+            if (mode === "gateway_only") {
+              daemonMode = "gateway_only";
+              return { ok: true, mode };
+            }
+            if (failRollbackFull) {
+              return {
+                ok: false,
+                errorCode: "ACK_TIMEOUT" as const,
+                error: "rollback ACK timed out",
+              };
+            }
+            daemonMode = "full";
+            return { ok: true, mode };
+          }),
+          getDaemonMode: vi.fn(async () => {
+            throw new Error("control socket unreachable");
+          }),
+        },
+      }),
+    });
+    await ctrl.start(ctx);
+
+    // Rollback gets ACK_TIMEOUT + failed readback -> phase returns to "full",
+    // but degradedDaemonModePendingFull stays armed!
+    const failedEnter = await ctrl.enter();
+    expect(failedEnter.ok).toBe(false);
+    expect(ctrl.getState().phase).toBe("full");
+    expect(config.get().appMode).toBe("full");
+    expect(daemonMode).toBe("gateway_only");
+
+    // Calling exit() while bridge is still broken MUST NOT early-return ok:true!
+    const retryWhileDown = await ctrl.exit();
+    expect(retryWhileDown.ok).toBe(false);
+    expect(daemonMode).toBe("gateway_only");
+
+    // Once bridge recovers, calling exit() genuinely sends and confirms "full"!
+    failRollbackFull = false;
+    const recovered = await ctrl.exit();
+    expect(recovered.ok).toBe(true);
+    expect(daemonMode).toBe("full");
+    expect(sentModes).toEqual(["gateway_only", "full", "full", "full"]);
+    expect(ctrl.getState().phase).toBe("full");
+    expect(ctrl.getState().lastError).toBeUndefined();
+  });
+
+  it("dynamically recomputes stoppedServicesCount and estimatedSavedBytes when teamhub.json becomes 0-byte unknown after healthy cold boot (P1-2)", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "linger-gw-p1-2-"));
+    tempDirs.push(root);
+    const home = path.join(root, "home");
+    const instRoot = instanceRoot({ name: "desktop", home });
+    mkdirSync(path.join(instRoot, "native", "processes"), {
+      recursive: true,
+      mode: 0o700,
+    });
+    writeFileSync(
+      path.join(instRoot, "instance.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        name: "desktop",
+        mode: "source-native",
+        root: instRoot,
+        project: composeProject(instRoot, "desktop"),
+        origin: "http://localhost:3000",
+        port: 3000,
+        releaseDir: "/source",
+        computerConfig: path.join(instRoot, "computer", "config.json"),
+        computerExecutable: "linger-computer",
+      }),
+      { mode: 0o600 },
+    );
+    writeFileSync(path.join(instRoot, "native.env"), "", { mode: 0o600 });
+
+    const resourceManager = new ResourceManagerBridge({
+      requestDaemon: async () => ({ status: 200, body: {} }),
+      getAppMetrics: () => [],
+      resolveLocalServerHome: () => home,
+      homeDir: home,
+    });
+
+    const { ctx, bus } = createTestContext("gateway");
+    const fake = createFakeTargets();
+    const ctrl = new GatewayModeController({
+      resourceManager,
+      resolveTargets: () => fake.targets,
+      now: () => "2026-12-22T00:00:00.000Z",
+    });
+
+    await ctrl.start(ctx);
+    // Healthy cold boot: all 6 services verified stopped -> 720 MiB saved.
+    expect(ctrl.getState().stoppedServicesCount).toBe(6);
+    expect(ctrl.getState().stoppedServices).toEqual([
+      ...GATEWAY_STOPPED_SERVICES,
+    ]);
+    expect(ctrl.getState().estimatedSavedBytes).toBe(720 * 1024 * 1024);
+
+    // Dynamically truncate teamhub.json to 0 bytes -> ResourceManagerBridge marks
+    // teamhub as status="unknown". Controller MUST drop teamhub from stopped count
+    // and recompute estimatedSavedBytes below 720 MiB (5 * 120 MiB = 600 MiB)!
+    let changedEvents = 0;
+    bus.on("gateway-mode.changed", () => {
+      changedEvents += 1;
+    });
+    writeFileSync(
+      path.join(instRoot, "native", "processes", "teamhub.json"),
+      "",
+      { mode: 0o600 },
+    );
+
+    const refreshed = await ctrl.refreshResourceState();
+    expect(changedEvents).toBe(1);
+    expect(refreshed.stoppedServicesCount).toBe(5);
+    expect(refreshed.stoppedServices).not.toContain("teamhub");
+    expect(refreshed.estimatedSavedBytes).toBe(600 * 1024 * 1024);
+    expect(refreshed.estimatedSavedBytes).toBeLessThan(720 * 1024 * 1024);
+
+    // Also verify hot-enter per-service RSS baseline excludes a service that later
+    // becomes unknown instead of crediting its measured memory!
+    const { ctx: hotCtx } = createTestContext("full");
+    const hotFake = createFakeTargets();
+    const hotCtrl = new GatewayModeController({
+      resourceManager: {
+        getSnapshot: vi.fn(async () => ({
+          summary: { totalLingerXMemoryBytes: 1_200 * 1024 * 1024 },
+          coreServices: [
+            { id: "postgres", running: true, memoryBytes: 100 * 1024 * 1024 },
+            { id: "teamhub", running: true, memoryBytes: 240 * 1024 * 1024 },
+            {
+              id: "node-services",
+              running: true,
+              memoryBytes: 160 * 1024 * 1024,
+            },
+            { id: "web", running: true, memoryBytes: 60 * 1024 * 1024 },
+            { id: "livekit", running: true, memoryBytes: 80 * 1024 * 1024 },
+            { id: "rustxng", running: true, memoryBytes: 40 * 1024 * 1024 },
+          ],
+        })),
+      },
+      resolveTargets: () => hotFake.targets,
+    });
+    await hotCtrl.start(hotCtx);
+    const hotEntered = await hotCtrl.enter();
+    expect(hotEntered.ok).toBe(true);
+    // 680 MiB services + 180 MiB SPA = 860 MiB.
+    expect(hotCtrl.getState().estimatedSavedBytes).toBe(860 * 1024 * 1024);
+
+    const afterUnknown = hotCtrl.syncResourceSnapshot({
+      coreServices: [
+        { id: "postgres", running: false, status: "stopped", memoryBytes: 0 },
+        {
+          id: "teamhub",
+          running: false,
+          status: "unknown",
+          inspectionError: "Invalid native process identity record",
+          memoryBytes: null,
+        },
+        {
+          id: "node-services",
+          running: false,
+          status: "stopped",
+          memoryBytes: 0,
+        },
+        { id: "web", running: false, status: "stopped", memoryBytes: 0 },
+        { id: "livekit", running: false, status: "stopped", memoryBytes: 0 },
+        { id: "rustxng", running: false, status: "stopped", memoryBytes: 0 },
+      ],
+    });
+    // Excludes teamhub's 240 MiB + 1/6 of 180 MiB SPA (30 MiB) => 590 MiB.
+    expect(afterUnknown.stoppedServicesCount).toBe(5);
+    expect(afterUnknown.stoppedServices).not.toContain("teamhub");
+    expect(afterUnknown.estimatedSavedBytes).toBe(590 * 1024 * 1024);
+  });
+
+  it("drops stale out-of-order IPC and cross-channel resource snapshots via monotonic seq and never lets failed requests advance seq (Round-6 P1)", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "linger-gw-r6-seq-"));
+    tempDirs.push(root);
+    const home = path.join(root, "home");
+    const instRoot = instanceRoot({ name: "desktop", home });
+    mkdirSync(path.join(instRoot, "native", "processes"), {
+      recursive: true,
+      mode: 0o700,
+    });
+    writeFileSync(
+      path.join(instRoot, "instance.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        name: "desktop",
+        mode: "source-native",
+        root: instRoot,
+        project: composeProject(instRoot, "desktop"),
+        origin: "http://localhost:3000",
+        port: 3000,
+        releaseDir: "/source",
+        computerConfig: path.join(instRoot, "computer", "config.json"),
+        computerExecutable: "linger-computer",
+      }),
+      { mode: 0o600 },
+    );
+    writeFileSync(path.join(instRoot, "native.env"), "", { mode: 0o600 });
+
+    const realBridge = new ResourceManagerBridge({
+      requestDaemon: async () => ({ status: 200, body: {} }),
+      getAppMetrics: () => [],
+      resolveLocalServerHome: () => home,
+      homeDir: home,
+    });
+
+    const { ctx, bus } = createTestContext("gateway");
+    const fake = createFakeTargets();
+    const ctrl = new GatewayModeController({
+      resourceManager: realBridge,
+      resolveTargets: () => fake.targets,
+      now: () => "2026-12-22T02:00:00.000Z",
+    });
+    await ctrl.start(ctx);
+    expect(ctrl.getState().stoppedServicesCount).toBe(6);
+    expect(ctrl.getState().estimatedSavedBytes).toBe(720 * 1024 * 1024);
+
+    // 1. Concurrent IPC snapshots: delayed healthy A starts first, teamhub.json
+    // is truncated to 0 bytes, fresher B resolves first (5/6, 600 MiB), then A
+    // resolves later and MUST be dropped without overwriting controller state!
+    let releaseDelayedA!: () => void;
+    const delayedAGate = new Promise<void>((resolve) => {
+      releaseDelayedA = resolve;
+    });
+    let callIdx = 0;
+    let shouldFailNext = false;
+    const controllableBridge = {
+      getHealth: () => realBridge.getHealth(),
+      getSnapshot: async () => {
+        callIdx += 1;
+        if (shouldFailNext) {
+          shouldFailNext = false;
+          throw new Error("transient snapshot IPC error");
+        }
+        const snap = await realBridge.getSnapshot();
+        if (callIdx === 1) {
+          // Hold healthy 6/6 snapshot A until after B completes.
+          await delayedAGate;
+        }
+        return snap;
+      },
+      runAction: realBridge.runAction.bind(realBridge),
+      getPolicy: realBridge.getPolicy.bind(realBridge),
+      setPolicy: realBridge.setPolicy.bind(realBridge),
+      exportSnapshot: realBridge.exportSnapshot.bind(realBridge),
+    } as unknown as ResourceManagerBridge;
+
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    registerResourceManagerIpcHandlers(
+      (channel, handler) => {
+        handlers.set(channel, handler);
+      },
+      (v) => v,
+      controllableBridge,
+      {
+        begin: () => ctrl.beginResourceSnapshotSync(),
+        apply: (snapshot, seq) => {
+          ctrl.syncResourceSnapshot(snapshot, seq);
+        },
+      },
+    );
+    const invokeGetSnapshot = handlers.get(IPC.resourcesGetSnapshot)!;
+
+    let changedCount = 0;
+    bus.on("gateway-mode.changed", () => {
+      changedCount += 1;
+    });
+
+    // Fire delayed A while teamhub.json is still healthy (6/6).
+    const reqA = invokeGetSnapshot() as Promise<unknown>;
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Truncate teamhub.json to 0 bytes -> fire fresher B which completes first.
+    writeFileSync(
+      path.join(instRoot, "native", "processes", "teamhub.json"),
+      "",
+      { mode: 0o600 },
+    );
+    await invokeGetSnapshot();
+
+    expect(ctrl.getState().stoppedServicesCount).toBe(5);
+    expect(ctrl.getState().stoppedServices).not.toContain("teamhub");
+    expect(ctrl.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+    expect(changedCount).toBe(1);
+
+    // Release delayed stale A (6/6) -> MUST NOT revert controller to 6/6 or 720 MiB!
+    releaseDelayedA();
+    await reqA;
+
+    expect(ctrl.getState().stoppedServicesCount).toBe(5);
+    expect(ctrl.getState().stoppedServices).not.toContain("teamhub");
+    expect(ctrl.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+    expect(changedCount).toBe(1);
+
+    // 2. Failed newer request MUST NOT advance latestAppliedSeq so a valid
+    // in-flight request still updates the controller when it resolves!
+    rmSync(path.join(instRoot, "native", "processes", "teamhub.json"), {
+      force: true,
+    });
+    let releaseValidC!: () => void;
+    const validCGate = new Promise<void>((resolve) => {
+      releaseValidC = resolve;
+    });
+    const origGetSnapshot = controllableBridge.getSnapshot;
+    let cStarted = false;
+    controllableBridge.getSnapshot = async () => {
+      if (!cStarted) {
+        cStarted = true;
+        const snap = await realBridge.getSnapshot();
+        await validCGate;
+        return snap;
+      }
+      return origGetSnapshot();
+    };
+
+    const reqC = invokeGetSnapshot() as Promise<unknown>;
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Fire failing newer request D while C is still in flight.
+    shouldFailNext = true;
+    await expect(invokeGetSnapshot()).rejects.toThrow(
+      "transient snapshot IPC error",
+    );
+
+    // Release valid C (repaired 6/6) -> MUST still apply because failed D did
+    // not advance latestAppliedSeq!
+    releaseValidC();
+    await reqC;
+    expect(ctrl.getState().stoppedServicesCount).toBe(6);
+    expect(ctrl.getState().estimatedSavedBytes).toBe(720 * 1024 * 1024);
+
+    // 3. Cross-channel race: IPC starts stale seq, direct refreshResourceState()
+    // starts newer seq and finishes first after truncating teamhub.json again ->
+    // stale IPC snapshot MUST be rejected by controller!
+    const staleSeq = ctrl.beginResourceSnapshotSync();
+    const staleSnap = await realBridge.getSnapshot();
+    writeFileSync(
+      path.join(instRoot, "native", "processes", "teamhub.json"),
+      "",
+      { mode: 0o600 },
+    );
+    const freshState = await ctrl.refreshResourceState();
+    expect(freshState.stoppedServicesCount).toBe(5);
+    expect(freshState.estimatedSavedBytes).toBe(600 * 1024 * 1024);
+
+    ctrl.syncResourceSnapshot(staleSnap, staleSeq);
+    expect(ctrl.getState().stoppedServicesCount).toBe(5);
+    expect(ctrl.getState().stoppedServices).not.toContain("teamhub");
+    expect(ctrl.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+  });
+
+  it("never lets a timed-out cold-boot probe block an earlier valid IPC snapshot, adopts newer snapshots arriving mid-cold-boot, and preserves stats on failed/timed-out refreshResourceState (Round-7 P1)", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "linger-gw-r7-seq-"));
+    tempDirs.push(root);
+    const home = path.join(root, "home");
+    const instRoot = instanceRoot({ name: "desktop", home });
+    mkdirSync(path.join(instRoot, "native", "processes"), {
+      recursive: true,
+      mode: 0o700,
+    });
+    writeFileSync(
+      path.join(instRoot, "instance.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        name: "desktop",
+        mode: "source-native",
+        root: instRoot,
+        project: composeProject(instRoot, "desktop"),
+        origin: "http://localhost:3000",
+        port: 3000,
+        releaseDir: "/source",
+        computerConfig: path.join(instRoot, "computer", "config.json"),
+        computerExecutable: "linger-computer",
+      }),
+      { mode: 0o600 },
+    );
+    writeFileSync(path.join(instRoot, "native.env"), "", { mode: 0o600 });
+
+    const realBridge = new ResourceManagerBridge({
+      requestDaemon: async () => ({ status: 200, body: {} }),
+      getAppMetrics: () => [],
+      resolveLocalServerHome: () => home,
+      homeDir: home,
+    });
+
+    // Scenario 1: Cold-boot probe times out (1500ms) while an earlier valid IPC
+    // snapshot (5/6, 600 MiB) was already in flight -> timed-out cold-boot probe
+    // MUST NOT advance latestAppliedResourceSnapshotSeq and block the earlier IPC!
+    writeFileSync(
+      path.join(instRoot, "native", "processes", "teamhub.json"),
+      "",
+      { mode: 0o600 },
+    );
+    const { ctx: ctx1 } = createTestContext("gateway");
+    const fake1 = createFakeTargets();
+    let releaseHungColdBoot!: () => void;
+    const hungColdBoot = new Promise<never>(() => {
+      releaseHungColdBoot = () => undefined;
+    });
+    const ctrl1 = new GatewayModeController({
+      resourceManager: {
+        getSnapshot: () => hungColdBoot,
+      },
+      resolveTargets: () => fake1.targets,
+      now: () => "2026-12-22T02:10:00.000Z",
+    });
+
+    // Earlier IPC allocates seq=1 before cold-boot probe allocates seq=2 and times out.
+    const earlierIpcSeq = ctrl1.beginResourceSnapshotSync();
+    const earlierIpcSnap = await realBridge.getSnapshot();
+    await ctrl1.start(ctx1);
+    releaseHungColdBoot();
+
+    // Cold boot timed out -> fallback 6/6, 720 MiB without advancing seq.
+    expect(ctrl1.getState().phase).toBe("gateway");
+    expect(ctrl1.getState().resourceSnapshotSeq).toBeUndefined();
+
+    // Earlier valid IPC snapshot (seq=1, 5/6 + 1 unknown, 600 MiB) now resolves ->
+    // MUST apply cleanly instead of being dropped by the timed-out cold-boot seq!
+    ctrl1.syncResourceSnapshot(earlierIpcSnap, earlierIpcSeq);
+    expect(ctrl1.getState().stoppedServicesCount).toBe(5);
+    expect(ctrl1.getState().stoppedServices).not.toContain("teamhub");
+    expect(ctrl1.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+    expect(ctrl1.getState().resourceSnapshotSeq).toBe(earlierIpcSeq);
+
+    // Scenario 2: During cold boot (phase still "full"), cold-boot probe A (seq=1)
+    // captures stale healthy 6/6 and pauses, then teamhub.json is truncated and
+    // newer IPC B (seq=2) completes with 5/6, 600 MiB BEFORE cold boot finishes ->
+    // cold boot MUST adopt B instead of reverting to stale A!
+    rmSync(path.join(instRoot, "native", "processes", "teamhub.json"), {
+      force: true,
+    });
+    const { ctx: ctx2 } = createTestContext("gateway");
+    const fake2 = createFakeTargets();
+    let releaseColdBootProbeA!: () => void;
+    const coldBootProbeAGate = new Promise<void>((resolve) => {
+      releaseColdBootProbeA = resolve;
+    });
+    let markColdBootProbeStarted!: () => void;
+    const coldBootProbeStarted = new Promise<void>((resolve) => {
+      markColdBootProbeStarted = resolve;
+    });
+
+    const ctrl2 = new GatewayModeController({
+      resourceManager: {
+        getSnapshot: async () => {
+          const snap = await realBridge.getSnapshot();
+          markColdBootProbeStarted();
+          await coldBootProbeAGate;
+          return snap;
+        },
+      },
+      resolveTargets: () => fake2.targets,
+      now: () => "2026-12-22T02:11:00.000Z",
+    });
+
+    const startPromise2 = ctrl2.start(ctx2);
+    await coldBootProbeStarted;
+    // Cold boot is mid-flight (phase still "full"). Truncate teamhub.json and
+    // deliver newer IPC snapshot B (seq=2) before cold-boot probe A (seq=1) finishes.
+    expect(ctrl2.getState().phase).toBe("full");
+    writeFileSync(
+      path.join(instRoot, "native", "processes", "teamhub.json"),
+      "",
+      { mode: 0o600 },
+    );
+    const newerIpcSeq = ctrl2.beginResourceSnapshotSync();
+    const newerIpcSnap = await realBridge.getSnapshot();
+    ctrl2.syncResourceSnapshot(newerIpcSnap, newerIpcSeq);
+
+    // Now let stale cold-boot probe A finish and converge cold boot.
+    releaseColdBootProbeA();
+    await startPromise2;
+
+    expect(ctrl2.getState().phase).toBe("gateway");
+    expect(ctrl2.getState().stoppedServicesCount).toBe(5);
+    expect(ctrl2.getState().stoppedServices).not.toContain("teamhub");
+    expect(ctrl2.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+    expect(ctrl2.getState().resourceSnapshotSeq).toBe(newerIpcSeq);
+
+    // Scenario 3: refreshResourceState() rejection or timeout MUST NOT clear
+    // existing valid stats and MUST NOT advance latestAppliedResourceSnapshotSeq
+    // to block an earlier in-flight IPC snapshot.
+    rmSync(path.join(instRoot, "native", "processes", "teamhub.json"), {
+      force: true,
+    });
+    const { ctx: ctx3 } = createTestContext("gateway");
+    const fake3 = createFakeTargets();
+    let probeMode: "ok" | "reject" | "timeout" = "ok";
+    const ctrl3 = new GatewayModeController({
+      resourceManager: {
+        getSnapshot: () => {
+          if (probeMode === "reject") {
+            return Promise.reject(new Error("daemon snapshot error"));
+          }
+          if (probeMode === "timeout") {
+            return new Promise<never>(() => {});
+          }
+          return realBridge.getSnapshot();
+        },
+      },
+      resolveTargets: () => fake3.targets,
+      now: () => "2026-12-22T02:12:00.000Z",
+    });
+    await ctrl3.start(ctx3);
+    expect(ctrl3.getState().stoppedServicesCount).toBe(6);
+    expect(ctrl3.getState().estimatedSavedBytes).toBe(720 * 1024 * 1024);
+    const initialSeq3 = ctrl3.getState().resourceSnapshotSeq!;
+
+    // Earlier IPC starts while teamhub.json becomes 0-byte.
+    writeFileSync(
+      path.join(instRoot, "native", "processes", "teamhub.json"),
+      "",
+      { mode: 0o600 },
+    );
+    const inflightIpcSeq = ctrl3.beginResourceSnapshotSync();
+    const inflightIpcSnap = await realBridge.getSnapshot();
+
+    // Direct refreshResourceState() rejects -> MUST preserve 6/6, 720 MiB and initialSeq3.
+    probeMode = "reject";
+    await ctrl3.refreshResourceState();
+    expect(ctrl3.getState().stoppedServicesCount).toBe(6);
+    expect(ctrl3.getState().estimatedSavedBytes).toBe(720 * 1024 * 1024);
+    expect(ctrl3.getState().resourceSnapshotSeq).toBe(initialSeq3);
+
+    // Direct refreshResourceState() times out -> MUST still preserve 6/6, 720 MiB and initialSeq3.
+    probeMode = "timeout";
+    await ctrl3.refreshResourceState();
+    expect(ctrl3.getState().stoppedServicesCount).toBe(6);
+    expect(ctrl3.getState().estimatedSavedBytes).toBe(720 * 1024 * 1024);
+    expect(ctrl3.getState().resourceSnapshotSeq).toBe(initialSeq3);
+
+    // Earlier in-flight IPC (inflightIpcSeq < failed/timed-out refreshResourceState seqs)
+    // now resolves -> MUST STILL APPLY because neither failure advanced latestApplied!
+    ctrl3.syncResourceSnapshot(inflightIpcSnap, inflightIpcSeq);
+    expect(ctrl3.getState().stoppedServicesCount).toBe(5);
+    expect(ctrl3.getState().stoppedServices).not.toContain("teamhub");
+    expect(ctrl3.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+    expect(ctrl3.getState().resourceSnapshotSeq).toBe(inflightIpcSeq);
+  });
+
+  it("retains valid IPC seq=1 completed BEFORE start() and adopts it when cold-boot probe rejects or times out (Round-8 P1)", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "linger-gw-r8-prestart-"));
+    tempDirs.push(root);
+    const home = path.join(root, "home");
+    const instRoot = instanceRoot({ name: "desktop", home });
+    mkdirSync(path.join(instRoot, "native", "processes"), {
+      recursive: true,
+      mode: 0o700,
+    });
+    writeFileSync(
+      path.join(instRoot, "instance.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        name: "desktop",
+        mode: "source-native",
+        root: instRoot,
+        project: composeProject(instRoot, "desktop"),
+        origin: "http://localhost:3000",
+        port: 3000,
+        releaseDir: "/source",
+        computerConfig: path.join(instRoot, "computer", "config.json"),
+        computerExecutable: "linger-computer",
+      }),
+      { mode: 0o600 },
+    );
+    writeFileSync(path.join(instRoot, "native.env"), "", { mode: 0o600 });
+    writeFileSync(
+      path.join(instRoot, "native", "processes", "teamhub.json"),
+      "",
+      { mode: 0o600 },
+    );
+
+    const realBridge = new ResourceManagerBridge({
+      requestDaemon: async () => ({ status: 200, body: {} }),
+      getAppMetrics: () => [],
+      resolveLocalServerHome: () => home,
+      homeDir: home,
+    });
+    const preStartSnap = await realBridge.getSnapshot();
+
+    // Case A: IPC seq=1 completes BEFORE start() is called, then cold-boot probe rejects.
+    const { ctx: ctxReject } = createTestContext("gateway");
+    const fakeReject = createFakeTargets();
+    const ctrlReject = new GatewayModeController({
+      resourceManager: {
+        getSnapshot: () => Promise.reject(new Error("cold boot probe failed")),
+      },
+      resolveTargets: () => fakeReject.targets,
+      now: () => "2026-12-22T02:25:00.000Z",
+    });
+
+    const seqBeforeStartA = ctrlReject.beginResourceSnapshotSync();
+    expect(seqBeforeStartA).toBe(1);
+    ctrlReject.syncResourceSnapshot(preStartSnap, seqBeforeStartA);
+
+    await ctrlReject.start(ctxReject);
+    expect(ctrlReject.getState().phase).toBe("gateway");
+    expect(ctrlReject.getState().stoppedServicesCount).toBe(5);
+    expect(ctrlReject.getState().stoppedServices).not.toContain("teamhub");
+    expect(ctrlReject.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+    expect(ctrlReject.getState().resourceSnapshotSeq).toBe(1);
+
+    // Case B: IPC seq=1 completes BEFORE start() is called, then cold-boot probe times out (1500ms).
+    const { ctx: ctxTimeout } = createTestContext("gateway");
+    const fakeTimeout = createFakeTargets();
+    const ctrlTimeout = new GatewayModeController({
+      resourceManager: {
+        getSnapshot: () => new Promise<never>(() => {}),
+      },
+      resolveTargets: () => fakeTimeout.targets,
+      now: () => "2026-12-22T02:26:00.000Z",
+    });
+
+    const seqBeforeStartB = ctrlTimeout.beginResourceSnapshotSync();
+    expect(seqBeforeStartB).toBe(1);
+    ctrlTimeout.syncResourceSnapshot(preStartSnap, seqBeforeStartB);
+
+    await ctrlTimeout.start(ctxTimeout);
+    expect(ctrlTimeout.getState().phase).toBe("gateway");
+    expect(ctrlTimeout.getState().stoppedServicesCount).toBe(5);
+    expect(ctrlTimeout.getState().stoppedServices).not.toContain("teamhub");
+    expect(ctrlTimeout.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+    expect(ctrlTimeout.getState().resourceSnapshotSeq).toBe(1);
+  });
+});

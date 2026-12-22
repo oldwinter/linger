@@ -157,6 +157,7 @@ var runtimeDefinitions = []runtimeDefinition{
 	{Type: "cursor", Command: "cursor-agent", Protocol: "acp"},
 	{Type: "opencode", Command: "opencode", Protocol: "acp"},
 	{Type: "hermes", Command: "hermes", Protocol: "acp"},
+	{Type: "dsh", Command: "dsh", Protocol: "acp"},
 }
 
 // AllRuntimeTypes returns every supported Runtime type in canonical discovery order.
@@ -800,6 +801,9 @@ func discoverRuntimeModels(ctx context.Context, kind, executable string, environ
 		}
 		return catalogModels(catalog, err)
 	}
+	if kind == "dsh" {
+		return catalogModels(native.DiscoverDSHModels(ctx, inv, tempBase))
+	}
 	return catalogModels(native.DiscoverModels(ctx, kind, inv))
 }
 
@@ -1071,7 +1075,27 @@ func resolveExecutableCandidates(_ context.Context, kind, name string, options D
 	case "darwin":
 		appBundleCandidates = resolveMacApplicationBundleCandidates(kind, env["HOME"])
 	case "windows":
-		appBundleCandidates = resolveWindowsDesktopCLICandidates(kind, env["APPDATA"])
+		appBundleCandidates = resolveWindowsDesktopCLICandidatesWithEnv(kind, env)
+	}
+	if kind == "dsh" {
+		// Align with Orca's multi-path precedence on macOS/Windows: check
+		// DeepSeek Harness Desktop bundled CLI before generic PATH entries.
+		if selected := options.ConfiguredPaths[kind]; selected != "" {
+			source := configuredCandidateSource(selected, pathCandidates, appBundleCandidates)
+			add(selected, source)
+			if source == "configured" && options.ManagedPaths[kind] == "" && options.BundledPaths[kind] == "" {
+				return candidates
+			}
+		}
+		for _, candidate := range appBundleCandidates {
+			add(candidate, "app_bundle")
+		}
+		for _, candidate := range pathCandidates {
+			add(candidate, "path")
+		}
+		add(options.ManagedPaths[kind], "managed")
+		add(options.BundledPaths[kind], "bundled")
+		return candidates
 	}
 	if selected := options.ConfiguredPaths[kind]; selected != "" {
 		source := configuredCandidateSource(selected, pathCandidates, appBundleCandidates)
@@ -1122,11 +1146,26 @@ func configuredCandidateSource(selected string, pathCandidates, appBundleCandida
 
 // Windows Claude Desktop stores versioned Claude Code binaries under
 // %APPDATA%\Claude\claude-code\<version>\claude.exe (or nested under a hash dir).
+// DeepSeek Harness Desktop ships its CLI under %LOCALAPPDATA%\Programs\DeepSeek Harness\resources\runtime\cli\bin
+// and %ProgramFiles%\DeepSeek Harness\resources\runtime\cli\bin.
 func resolveWindowsDesktopCLICandidates(kind, appData string) []string {
 	if kind != "claude" || strings.TrimSpace(appData) == "" {
 		return nil
 	}
 	return resolveClaudeDesktopManagedCLICandidatesAt(filepath.Join(appData, "Claude", "claude-code"), "claude.exe")
+}
+
+func resolveWindowsDesktopCLICandidatesWithEnv(kind string, env map[string]string) []string {
+	if kind == "dsh" {
+		var found []string
+		for _, candidate := range native.DSHAppBundleCandidates("windows", "", env["HOME"], env) {
+			if _, err := canonicalExecutable(candidate); err == nil {
+				found = append(found, candidate)
+			}
+		}
+		return found
+	}
+	return resolveWindowsDesktopCLICandidates(kind, env["APPDATA"])
 }
 
 // macOS desktop apps ship their CLI inside the app bundle or Application Support,
@@ -1139,6 +1178,9 @@ var macApplicationRelativePaths = map[string][][]string{
 	},
 	"claude": {
 		{"Applications", "Claude.app", "Contents", "Resources", "claude"},
+	},
+	"dsh": {
+		{"Applications", "DeepSeek Harness.app", "Contents", "Resources", "runtime", "cli", "bin", "dsh"},
 	},
 }
 
@@ -1169,6 +1211,13 @@ func resolveMacApplicationBundleCandidatesIn(kind, systemRoot, home string) []st
 			filepath.Join(home, "Library", "Application Support", "Claude", "claude-code"),
 			"claude",
 		)...)
+	}
+	if kind == "dsh" {
+		for _, candidate := range native.DSHAppBundleCandidates("darwin", systemRoot, home, nil) {
+			if _, err := canonicalExecutable(candidate); err == nil && !slices.Contains(found, candidate) {
+				found = append(found, candidate)
+			}
+		}
 	}
 	return found
 }

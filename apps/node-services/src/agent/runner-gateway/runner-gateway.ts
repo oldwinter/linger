@@ -298,7 +298,7 @@ export class RunnerGateway
         const connection = this.#connections.getConnection(endpoint.computerId);
         return endpointConcurrency(
           this.runtimeModels(endpoint.computerId, endpoint.runtimeType),
-          endpoint.runtimeType === "pi" &&
+          (endpoint.runtimeType === "pi" || endpoint.runtimeType === "dsh") &&
             connection?.connected &&
             this.#connections.supportsLocalModelsConcurrencyProbe(
               endpoint.computerId,
@@ -334,10 +334,12 @@ export class RunnerGateway
         const connection = this.#connections.getConnection(computerId);
         return endpointLocality(
           this.runtimeModels(computerId, runtimeType),
-          runtimeType === "pi" && connection?.connected
+          (runtimeType === "pi" || runtimeType === "dsh") &&
+            connection?.connected
             ? connection.localModelsSnapshot
             : undefined,
           model,
+          runtimeType,
         );
       },
       this.#hostAdmission,
@@ -848,7 +850,8 @@ export class RunnerGateway
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes",
+      | "hermes"
+      | "dsh",
   ): boolean {
     return this.#debug.canReadDetachedHistory(computerId, runtimeType);
   }
@@ -1091,7 +1094,8 @@ export class RunnerGateway
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes",
+      | "hermes"
+      | "dsh",
   ): boolean {
     return this.#connections.supportsSessionCompaction(computerId, runtimeType);
   }
@@ -1227,7 +1231,8 @@ export class RunnerGateway
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes",
+      | "hermes"
+      | "dsh",
   ): boolean {
     return this.#connections.supportsModelInvoke(computerId, runtimeType);
   }

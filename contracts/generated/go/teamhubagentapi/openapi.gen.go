@@ -412,14 +412,17 @@ func (e AgentApiErrorDetailsOrigin) Valid() bool {
 
 // Defines values for AgentApiErrorDetailsReason.
 const (
-	AgentApiErrorDetailsReasonFreeLimit AgentApiErrorDetailsReason = "free_limit"
-	AgentApiErrorDetailsReasonMissing   AgentApiErrorDetailsReason = "missing"
-	AgentApiErrorDetailsReasonRejected  AgentApiErrorDetailsReason = "rejected"
+	AgentApiErrorDetailsReasonAirgapBlocked AgentApiErrorDetailsReason = "AIRGAP_BLOCKED"
+	AgentApiErrorDetailsReasonFreeLimit     AgentApiErrorDetailsReason = "free_limit"
+	AgentApiErrorDetailsReasonMissing       AgentApiErrorDetailsReason = "missing"
+	AgentApiErrorDetailsReasonRejected      AgentApiErrorDetailsReason = "rejected"
 )
 
 // Valid indicates whether the value is a known member of the AgentApiErrorDetailsReason enum.
 func (e AgentApiErrorDetailsReason) Valid() bool {
 	switch e {
+	case AgentApiErrorDetailsReasonAirgapBlocked:
+		return true
 	case AgentApiErrorDetailsReasonFreeLimit:
 		return true
 	case AgentApiErrorDetailsReasonMissing:
@@ -1301,6 +1304,7 @@ const (
 	AgentModelsRuntimeClaude      AgentModelsRuntime = "claude"
 	AgentModelsRuntimeCodex       AgentModelsRuntime = "codex"
 	AgentModelsRuntimeCursor      AgentModelsRuntime = "cursor"
+	AgentModelsRuntimeDsh         AgentModelsRuntime = "dsh"
 	AgentModelsRuntimeGemini      AgentModelsRuntime = "gemini"
 	AgentModelsRuntimeHermes      AgentModelsRuntime = "hermes"
 	AgentModelsRuntimeOpencode    AgentModelsRuntime = "opencode"
@@ -1317,6 +1321,8 @@ func (e AgentModelsRuntime) Valid() bool {
 	case AgentModelsRuntimeCodex:
 		return true
 	case AgentModelsRuntimeCursor:
+		return true
+	case AgentModelsRuntimeDsh:
 		return true
 	case AgentModelsRuntimeGemini:
 		return true
@@ -4430,6 +4436,7 @@ const (
 	LocalRuntimeTypeClaude      LocalRuntimeType = "claude"
 	LocalRuntimeTypeCodex       LocalRuntimeType = "codex"
 	LocalRuntimeTypeCursor      LocalRuntimeType = "cursor"
+	LocalRuntimeTypeDsh         LocalRuntimeType = "dsh"
 	LocalRuntimeTypeGemini      LocalRuntimeType = "gemini"
 	LocalRuntimeTypeHermes      LocalRuntimeType = "hermes"
 	LocalRuntimeTypeOpencode    LocalRuntimeType = "opencode"
@@ -4446,6 +4453,8 @@ func (e LocalRuntimeType) Valid() bool {
 	case LocalRuntimeTypeCodex:
 		return true
 	case LocalRuntimeTypeCursor:
+		return true
+	case LocalRuntimeTypeDsh:
 		return true
 	case LocalRuntimeTypeGemini:
 		return true
@@ -14429,6 +14438,21 @@ type AskAgentHerdrPaneJSONBody struct {
 // AskAgentHerdrPane200JSONResponseBodyStatus defines parameters for AskAgentHerdrPane.
 type AskAgentHerdrPane200JSONResponseBodyStatus string
 
+// RunAgentLocalOcrJSONBody defines parameters for RunAgentLocalOcr.
+type RunAgentLocalOcrJSONBody struct {
+	ImageBase64 string  `json:"image_base64"`
+	MimeType    *string `json:"mime_type,omitempty"`
+	Model       *string `json:"model,omitempty"`
+}
+
+// RunAgentLocalOcrMultipartBody defines parameters for RunAgentLocalOcr.
+type RunAgentLocalOcrMultipartBody struct {
+	// Image Raw image bytes (PNG, JPEG, WebP, BMP, or TIFF, up to 12 MiB).
+	Image    openapi_types.File `json:"image"`
+	MimeType *string            `json:"mime_type,omitempty"`
+	Model    *string            `json:"model,omitempty"`
+}
+
 // RequestAgentComputerPermissionsJSONBody defines parameters for RequestAgentComputerPermissions.
 type RequestAgentComputerPermissionsJSONBody struct {
 	Permissions []ComputerPermissionId `json:"permissions"`
@@ -14725,6 +14749,12 @@ type CallAgentHerdrCoreJSONRequestBody = AgentHerdrCoreCallRequest
 
 // AskAgentHerdrPaneJSONRequestBody defines body for AskAgentHerdrPane for application/json ContentType.
 type AskAgentHerdrPaneJSONRequestBody AskAgentHerdrPaneJSONBody
+
+// RunAgentLocalOcrJSONRequestBody defines body for RunAgentLocalOcr for application/json ContentType.
+type RunAgentLocalOcrJSONRequestBody RunAgentLocalOcrJSONBody
+
+// RunAgentLocalOcrMultipartRequestBody defines body for RunAgentLocalOcr for multipart/form-data ContentType.
+type RunAgentLocalOcrMultipartRequestBody RunAgentLocalOcrMultipartBody
 
 // RequestAgentComputerPermissionsJSONRequestBody defines body for RequestAgentComputerPermissions for application/json ContentType.
 type RequestAgentComputerPermissionsJSONRequestBody RequestAgentComputerPermissionsJSONBody

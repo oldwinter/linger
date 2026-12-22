@@ -2,91 +2,39 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Dict, Tuple
 
-GIB = 1 << 30
-MIB = 1 << 20
-
-APPLE_SILICON_PLATFORMS: Tuple[str, ...] = ("darwin/arm64",)
-CROSS_PLATFORM_TARGETS: Tuple[str, ...] = (
-    "darwin/arm64",
-    "darwin/x86_64",
-    "linux/x86_64",
-    "linux/arm64",
-    "windows/x86_64",
-    "windows/arm64",
+from .catalog_audio import build_audio_catalog
+from .catalog_onnx import ONNX_ENGINES, ONNX_MODELS
+from .catalog_types import (
+    APPLE_SILICON_PLATFORMS,
+    CROSS_PLATFORM_TARGETS,
+    GIB,
+    MIB,
+    ArtifactSpec,
+    EngineSpec,
+    ModelSpec,
 )
 
+__all__ = [
+    "APPLE_SILICON_PLATFORMS",
+    "CROSS_PLATFORM_TARGETS",
+    "GIB",
+    "MIB",
+    "ArtifactSpec",
+    "EngineSpec",
+    "ModelSpec",
+    "ONNX_ENGINES",
+    "ONNX_MODELS",
+    "AUDIO_ENGINES",
+    "AUDIO_MODELS",
+    "ENGINES",
+    "MODELS",
+    "ENGINES_BY_ID",
+    "MODELS_BY_ID",
+]
 
-@dataclass(frozen=True)
-class ArtifactSpec:
-    """One downloadable repository component of a single- or multi-repo model."""
-
-    repo_id: str
-    subdir: str = ""
-    files: Tuple[str, ...] = ()
-    revision: str = "main"
-    modelscope_repo_id: str = ""
-
-
-@dataclass(frozen=True)
-class EngineSpec:
-    id: str
-    name: str
-    modality: str
-    package_spec: str
-    executables: Tuple[str, ...]
-    external_paths: Tuple[str, ...]
-    install_hint: str
-    supports_service_control: bool = False
-    description: str = ""
-    supported_platforms: Tuple[str, ...] = APPLE_SILICON_PLATFORMS
-
-
-@dataclass(frozen=True)
-class ModelSpec:
-    id: str
-    name: str
-    engine: str
-    modality: str
-    role: str
-    license: str
-    quantization: str
-    repo_id: str
-    dir_name: str
-    estimated_disk_bytes: int
-    estimated_peak_bytes: int
-    resident: bool = False
-    supports_edit: bool = False
-    requires_exclusive_lease: bool = False
-    external_patterns: Tuple[str, ...] = ()
-    hf_cache_repos: Tuple[str, ...] = ()
-    description: str = ""
-    supported_platforms: Tuple[str, ...] = APPLE_SILICON_PLATFORMS
-    upstream_repo_id: str = ""
-    artifact_repo_id: str = ""
-    modelscope_repo_id: str = ""
-    artifacts: Tuple[ArtifactSpec, ...] = ()
-
-    def effective_upstream_repo_id(self) -> str:
-        return self.upstream_repo_id or self.repo_id
-
-    def effective_artifact_repo_id(self) -> str:
-        return self.artifact_repo_id or self.repo_id
-
-    def effective_artifacts(self) -> Tuple[ArtifactSpec, ...]:
-        if self.artifacts:
-            return self.artifacts
-        return (
-            ArtifactSpec(
-                repo_id=self.effective_artifact_repo_id(),
-                modelscope_repo_id=self.modelscope_repo_id,
-            ),
-        )
-
-
-ENGINES: Tuple[EngineSpec, ...] = (
+_BASE_ENGINES: Tuple[EngineSpec, ...] = (
     EngineSpec(
         id="omlx",
         name="oMLX",
@@ -132,7 +80,7 @@ ENGINES: Tuple[EngineSpec, ...] = (
     ),
 )
 
-MODELS: Tuple[ModelSpec, ...] = (
+_BASE_MODELS: Tuple[ModelSpec, ...] = (
     ModelSpec(
         id="qwen3-embedding-0.6b",
         name="Qwen3-Embedding-0.6B",
@@ -243,6 +191,16 @@ MODELS: Tuple[ModelSpec, ...] = (
         supported_platforms=APPLE_SILICON_PLATFORMS,
     ),
 )
+
+AUDIO_ENGINES, AUDIO_MODELS = build_audio_catalog(
+    EngineSpec,
+    ModelSpec,
+    ArtifactSpec,
+    APPLE_SILICON_PLATFORMS,
+)
+
+ENGINES: Tuple[EngineSpec, ...] = _BASE_ENGINES + ONNX_ENGINES + AUDIO_ENGINES
+MODELS: Tuple[ModelSpec, ...] = _BASE_MODELS + ONNX_MODELS + AUDIO_MODELS
 
 ENGINES_BY_ID: Dict[str, EngineSpec] = {spec.id: spec for spec in ENGINES}
 MODELS_BY_ID: Dict[str, ModelSpec] = {spec.id: spec for spec in MODELS}

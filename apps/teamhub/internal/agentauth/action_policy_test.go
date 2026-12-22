@@ -16,8 +16,11 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 217 {
-		t.Fatalf("expected 217 actions in policy table, got %d", len(all))
+	if len(all) != 218 {
+		t.Fatalf("expected 218 actions in policy table, got %d", len(all))
+	}
+	if policy, ok := LookupActionPolicy("run_local_ocr"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || policy.Stage1SensitiveWrite {
+		t.Fatalf("unexpected run_local_ocr policy: ok=%v policy=%+v", ok, policy)
 	}
 	for _, tc := range []struct {
 		action      string

@@ -93,6 +93,7 @@ import { StorageFootprintBar } from "./viz";
 import { hasUnifiedMultimodalHost } from "./multimodal-budget";
 import { MultimodalBudgetSection } from "./multimodal-budget-section";
 import { HardwareAccelCard } from "./multi-angle/hardware-accel-card";
+import { localHardwareAccelQueryOptions } from "./multi-angle/hardware-accel-queries";
 import {
   type LocalModelAngle,
   type LocalModelAngleCounts,
@@ -104,7 +105,7 @@ import {
   CustomModelsAnglePanel,
   isVisionModelGroup,
   MultiAngleMultimodalPanel,
-  OcrComingNextCard,
+  OcrAnglePanel,
   useVoiceModelCounts,
   VoiceModelsOverviewCard,
   VoiceModelsUnifiedSection,
@@ -1456,6 +1457,10 @@ function Library({
     ...localMultimodalStatusQueryOptions(client, tenantId, computerId),
     enabled: view.available && view.viewer_is_owner,
   });
+  const hardwareAccelQuery = useQuery({
+    ...localHardwareAccelQueryOptions(client, tenantId, computerId),
+    enabled: view.available && view.viewer_is_owner,
+  });
   const voiceCounts = useVoiceModelCounts({
     computerId,
     enabled: view.available && view.viewer_is_owner,
@@ -2088,16 +2093,25 @@ function Library({
       : isUnifiedHost
         ? 3
         : 0;
+  const ocrCount =
+    liveMultimodalModels.length > 0
+      ? liveMultimodalModels.filter((item) => item.modality === "ocr").length
+      : 1;
   const asrCount = voiceCounts.asrTotal ?? 0;
   const ttsCount = voiceCounts.ttsTotal ?? 0;
   const angleCounts: LocalModelAngleCounts = {
     all:
-      allChatGroups.length + asrCount + ttsCount + retrievalCount + mediaCount,
+      allChatGroups.length +
+      asrCount +
+      ttsCount +
+      retrievalCount +
+      ocrCount +
+      mediaCount,
     asr: voiceCounts.asrTotal,
     chat_vision: allChatGroups.length,
     custom: null,
     media: mediaCount,
-    ocr: 0,
+    ocr: ocrCount,
     retrieval: retrievalCount,
     tts: voiceCounts.ttsTotal,
   };
@@ -2375,6 +2389,7 @@ function Library({
                 <MultiAngleMultimodalPanel
                   actionError={multimodalError}
                   focus="all"
+                  hardwareAccel={hardwareAccelQuery.data}
                   liveStatus={multimodalStatusQuery.data}
                   offline={offline}
                   onManageAction={(request) => multimodalAction.mutate(request)}
@@ -2436,6 +2451,7 @@ function Library({
             <MultiAngleMultimodalPanel
               actionError={multimodalError}
               focus="retrieval"
+              hardwareAccel={hardwareAccelQuery.data}
               liveStatus={multimodalStatusQuery.data}
               offline={offline}
               onManageAction={(request) => multimodalAction.mutate(request)}
@@ -2444,17 +2460,27 @@ function Library({
             />
           ) : null}
           {selectedAngle === "ocr" ? (
-            <OcrComingNextCard
+            <OcrAnglePanel
+              actionError={multimodalError}
+              computerId={computerId}
+              hardwareAccel={hardwareAccelQuery.data}
+              liveStatus={multimodalStatusQuery.data}
+              offline={offline}
+              onManageAction={(request) => multimodalAction.mutate(request)}
               onOpenVisionModels={() => {
                 setSelectedAngle("chat_vision");
                 setVisionOnly(true);
               }}
+              pendingTargetKey={multimodalPendingKey}
+              readOnly={readOnly}
+              tenantId={tenantId}
             />
           ) : null}
           {selectedAngle === "media" ? (
             <MultiAngleMultimodalPanel
               actionError={multimodalError}
               focus="media"
+              hardwareAccel={hardwareAccelQuery.data}
               liveStatus={multimodalStatusQuery.data}
               offline={offline}
               onManageAction={(request) => multimodalAction.mutate(request)}

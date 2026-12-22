@@ -922,7 +922,7 @@ func runEffectiveTime(run RoomContextRunUsageRow) (time.Time, bool) {
 
 func isBYORRuntimeType(runtimeType string) bool {
 	switch runtimeType {
-	case "gemini", "cursor", "opencode", "hermes":
+	case "gemini", "cursor", "opencode", "hermes", "dsh":
 		return true
 	default:
 		return false

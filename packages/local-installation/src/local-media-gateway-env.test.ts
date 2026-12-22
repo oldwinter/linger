@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -23,5 +24,18 @@ describe("resolveTeamhubLocalMediaGatewayFile", () => {
   it("returns undefined when daemonStateDirectory is empty or omitted", () => {
     expect(resolveTeamhubLocalMediaGatewayFile(undefined, {})).toBeUndefined();
     expect(resolveTeamhubLocalMediaGatewayFile("   ", {})).toBeUndefined();
+  });
+
+  it("wires TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE into every native node-services start/restart/restore env alongside MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE", () => {
+    const source = readFileSync(
+      path.resolve(import.meta.dirname, "native-source.ts"),
+      "utf8",
+    );
+    const omlxEnvMatches = source.match(/MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE:/g);
+    const mediaGatewayInNodeServices = source.match(
+      /MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE:[\s\S]{0,300}?TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE:/g,
+    );
+    expect(omlxEnvMatches?.length ?? 0).toBeGreaterThanOrEqual(3);
+    expect(mediaGatewayInNodeServices?.length).toBe(omlxEnvMatches?.length);
   });
 });

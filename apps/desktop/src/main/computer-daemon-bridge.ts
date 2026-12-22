@@ -26,6 +26,9 @@ export interface DaemonChild {
   // Writes one line to the daemon's stdin or desktop control socket; a daemon
   // that already exited drops it.
   write(line: string): void;
+  // Writes one line immediately ONLY when the transport is already connected
+  // and writable, returning false without queuing otherwise.
+  writeImmediate?(line: string): boolean;
   // Requests graceful shutdown (closes stdin in stdio mode, or sends shutdown
   // over the desktop control socket in socket mode).
   stop(): void;
@@ -299,7 +302,10 @@ export interface ParsedDaemonStatus {
   readonly type: "status";
   readonly gateway_state?: string;
   readonly active_operations?: number;
+  readonly executing_operations?: number;
   readonly active_model_invokes?: number;
+  readonly active_gateway_requests?: number;
+  readonly local_model_busy_ids?: readonly string[];
   readonly computer_use_apps?: unknown;
   readonly pid?: number;
   readonly executable_path?: string;
@@ -323,8 +329,22 @@ export function parseStatusFrame(line: string): ParsedDaemonStatus | undefined {
       ...(typeof parsed.active_operations === "number"
         ? { active_operations: parsed.active_operations }
         : {}),
+      ...(typeof parsed.executing_operations === "number"
+        ? { executing_operations: parsed.executing_operations }
+        : {}),
       ...(typeof parsed.active_model_invokes === "number"
         ? { active_model_invokes: parsed.active_model_invokes }
+        : {}),
+      ...(typeof parsed.active_gateway_requests === "number"
+        ? { active_gateway_requests: parsed.active_gateway_requests }
+        : {}),
+      ...(Array.isArray(parsed.local_model_busy_ids)
+        ? {
+            local_model_busy_ids: parsed.local_model_busy_ids.filter(
+              (id): id is string =>
+                typeof id === "string" && id.trim().length > 0,
+            ),
+          }
         : {}),
       ...(parsed.computer_use_apps !== undefined
         ? { computer_use_apps: parsed.computer_use_apps }
@@ -811,6 +831,13 @@ export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
         // Non-JSON line forwarded as-is.
       }
       socket.write(`${line}\n`);
+    },
+    writeImmediate: (line) => {
+      if (detached || exited || socket.destroyed || !socket.writable) {
+        return false;
+      }
+      socket.write(`${line}\n`);
+      return true;
     },
     stop: () => {
       if (detached || stopping) return;

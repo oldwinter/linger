@@ -41,29 +41,38 @@ const (
 
 // Options configures a Unified Gateway Service instance.
 type Options struct {
-	StateDirectory      string
-	Catalog             ModelCatalog
-	HTTPClient          *http.Client
-	DiscoverLANIPs      func() []string
-	AirgapEnabled       func() bool
-	RecordActivity      func(kind, modelTarget, boundary, state string, sentBytes, receivedBytes int64)
-	Listen              func(network, addr string) (net.Listener, error)
-	MaxWaiters          int
-	QueueTimeout        time.Duration
-	UpstreamIdleTimeout time.Duration
-	ClientReadTimeout   time.Duration
-	ClientWriteTimeout  time.Duration
-	LANRefreshInterval  time.Duration
-	Now                 func() time.Time
+	StateDirectory         string
+	Catalog                ModelCatalog
+	Speech                 SpeechProvider
+	TTS                    TTSProvider
+	Lifecycle              ModelLifecycleController
+	OnIdleUnloadTTLChanged func(ttlSec int)
+	NetworkActivitySnap    func() []networkactivity.Event
+	NetworkActivityClear   func()
+	HTTPClient             *http.Client
+	DiscoverLANIPs         func() []string
+	AirgapEnabled          func() bool
+	RecordActivity         func(kind, modelTarget, boundary, state string, sentBytes, receivedBytes int64)
+	Listen                 func(network, addr string) (net.Listener, error)
+	MaxWaiters             int
+	QueueTimeout           time.Duration
+	UpstreamIdleTimeout    time.Duration
+	ClientReadTimeout      time.Duration
+	ClientWriteTimeout     time.Duration
+	LANRefreshInterval     time.Duration
+	Now                    func() time.Time
 }
 
 // EndpointURLs describes all client-facing protocol URLs served by the gateway.
 type EndpointURLs struct {
-	Base             string `json:"base"`
-	OpenAIChat       string `json:"openai_chat"`
-	OpenAIResponses  string `json:"openai_responses"`
-	AnthropicMessage string `json:"anthropic_messages"`
-	Models           string `json:"models"`
+	Base                string `json:"base"`
+	OpenAIChat          string `json:"openai_chat"`
+	OpenAIResponses     string `json:"openai_responses"`
+	AnthropicMessage    string `json:"anthropic_messages"`
+	OpenAIEmbeddings    string `json:"openai_embeddings"`
+	AudioTranscriptions string `json:"audio_transcriptions"`
+	AudioSpeech         string `json:"audio_speech"`
+	Models              string `json:"models"`
 }
 
 // StatusSnapshot is the secret-free runtime & configuration state exposed to UI/CLI.
@@ -103,13 +112,19 @@ type StatusSnapshot struct {
 type ModelEntry struct {
 	ID             string   `json:"id"`
 	Name           string   `json:"name"`
+	Kind           string   `json:"kind,omitempty"`
+	Capabilities   []string `json:"capabilities,omitempty"`
 	PiModel        string   `json:"pi_model"`
 	State          string   `json:"state"`
 	Engine         string   `json:"engine,omitempty"`
 	ContextTokens  uint64   `json:"context_tokens,omitempty"`
+	SizeBytes      uint64   `json:"size_bytes,omitempty"`
+	VRAMBytes      uint64   `json:"vram_bytes,omitempty"`
 	Vision         bool     `json:"vision"`
 	Reasoning      bool     `json:"reasoning"`
 	Efforts        []string `json:"efforts,omitempty"`
+	Voices         []string `json:"voices,omitempty"`
+	DefaultVoice   string   `json:"default_voice,omitempty"`
 	MaxConcurrency int      `json:"max_concurrency"`
 	Exposed        bool     `json:"exposed"`
 	ActiveRequests int      `json:"active_requests"`
@@ -162,21 +177,27 @@ type boundServer struct {
 // Close() cut all running and draining LAN sockets in sub-millisecond time even
 // under slow fsync or in-flight 5s drains.
 type Service struct {
-	stateDir            string
-	catalog             ModelCatalog
-	httpClient          *http.Client
-	discoverLANIPs      func() []string
-	airgapEnabled       func() bool
-	recordActivity      func(kind, modelTarget, boundary, state string, sentBytes, receivedBytes int64)
-	listen              func(network, addr string) (net.Listener, error)
-	saveConfigFn        func(stateDir string, cfg Config) error
-	saveSecretFn        func(stateDir string, sec Secret) error
-	limiter             *concurrencyManager
-	upstreamIdleTimeout time.Duration
-	clientReadTimeout   time.Duration
-	clientWriteTimeout  time.Duration
-	now                 func() time.Time
-	handler             http.Handler
+	stateDir               string
+	catalog                ModelCatalog
+	speech                 SpeechProvider
+	tts                    TTSProvider
+	lifecycle              ModelLifecycleController
+	onIdleUnloadTTLChanged func(ttlSec int)
+	networkActivitySnap    func() []networkactivity.Event
+	networkActivityClear   func()
+	httpClient             *http.Client
+	discoverLANIPs         func() []string
+	airgapEnabled          func() bool
+	recordActivity         func(kind, modelTarget, boundary, state string, sentBytes, receivedBytes int64)
+	listen                 func(network, addr string) (net.Listener, error)
+	saveConfigFn           func(stateDir string, cfg Config) error
+	saveSecretFn           func(stateDir string, sec Secret) error
+	limiter                *concurrencyManager
+	upstreamIdleTimeout    time.Duration
+	clientReadTimeout      time.Duration
+	clientWriteTimeout     time.Duration
+	now                    func() time.Time
+	handler                http.Handler
 
 	// lifecycleMu serializes state-mutating lifecycle transitions and all disk I/O.
 	lifecycleMu sync.Mutex
@@ -213,6 +234,7 @@ type Service struct {
 
 	refreshWG      sync.WaitGroup
 	activeRequests atomic.Int64
+	activityHook   atomic.Pointer[func()]
 
 	metricsMu       sync.Mutex
 	totalRequests   int64
@@ -277,26 +299,47 @@ func NewService(opts Options) (*Service, error) {
 		return nil, err
 	}
 
+	netSnapFn := opts.NetworkActivitySnap
+	if netSnapFn == nil {
+		netSnapFn = func() []networkactivity.Event { return networkactivity.Device.Snapshot("") }
+	}
+	netClearFn := opts.NetworkActivityClear
+	if netClearFn == nil {
+		netClearFn = func() { networkactivity.Device.Clear("") }
+	}
+	lifecycleCtrl := opts.Lifecycle
+	if lifecycleCtrl == nil && opts.Catalog != nil {
+		if lc, ok := opts.Catalog.(ModelLifecycleController); ok {
+			lifecycleCtrl = lc
+		}
+	}
+
 	s := &Service{
-		stateDir:            strings.TrimSpace(opts.StateDirectory),
-		catalog:             opts.Catalog,
-		httpClient:          client,
-		discoverLANIPs:      discoverLAN,
-		airgapEnabled:       airgapFn,
-		recordActivity:      recordFn,
-		listen:              listenFn,
-		saveConfigFn:        saveConfig,
-		saveSecretFn:        saveSecret,
-		limiter:             newConcurrencyManager(opts.MaxWaiters, opts.QueueTimeout),
-		upstreamIdleTimeout: idleTimeout,
-		clientReadTimeout:   readTimeout,
-		clientWriteTimeout:  writeTimeout,
-		now:                 nowFn,
-		cfg:                 cfg,
-		secret:              sec,
-		keyVersion:          1,
-		airgapActive:        airgapFn(),
-		retiredAirgapEpochs: make(map[string]struct{}),
+		stateDir:               strings.TrimSpace(opts.StateDirectory),
+		catalog:                opts.Catalog,
+		speech:                 opts.Speech,
+		tts:                    opts.TTS,
+		lifecycle:              lifecycleCtrl,
+		onIdleUnloadTTLChanged: opts.OnIdleUnloadTTLChanged,
+		networkActivitySnap:    netSnapFn,
+		networkActivityClear:   netClearFn,
+		httpClient:             client,
+		discoverLANIPs:         discoverLAN,
+		airgapEnabled:          airgapFn,
+		recordActivity:         recordFn,
+		listen:                 listenFn,
+		saveConfigFn:           saveConfig,
+		saveSecretFn:           saveSecret,
+		limiter:                newConcurrencyManager(opts.MaxWaiters, opts.QueueTimeout),
+		upstreamIdleTimeout:    idleTimeout,
+		clientReadTimeout:      readTimeout,
+		clientWriteTimeout:     writeTimeout,
+		now:                    nowFn,
+		cfg:                    cfg,
+		secret:                 sec,
+		keyVersion:             1,
+		airgapActive:           airgapFn(),
+		retiredAirgapEpochs:    make(map[string]struct{}),
 	}
 	s.handler = s.buildGatewayHandler()
 	if opts.AirgapEnabled == nil {
@@ -746,6 +789,74 @@ func (s *Service) Close(ctx context.Context) {
 	s.refreshWG.Wait()
 }
 
+// GracefulClose drains in-flight local inference requests up to ctx's deadline
+// (bounded by gracefulStopTimeout) before tearing down listeners, while still
+// immediately severing LAN sockets whenever Air-Gapped mode is active.
+func (s *Service) GracefulClose(ctx context.Context) {
+	s.airgapMu.Lock()
+	airgapActive := s.effectiveAirgapUnderAirgapLock()
+	var immediateLAN []*boundServer
+	if airgapActive {
+		immediateLAN = make([]*boundServer, 0, len(s.lanServers)+len(s.drainingLANServers))
+		immediateLAN = append(immediateLAN, s.lanServers...)
+		immediateLAN = append(immediateLAN, s.drainingLANServers...)
+		s.lanServers = nil
+		s.drainingLANServers = nil
+		s.lanBoundIPs = nil
+		s.lanEffective = false
+	}
+	s.airgapMu.Unlock()
+	closeBoundServersImmediately(immediateLAN)
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	s.desiredRunning = false
+	s.generation++
+	stopRefresh := s.stopRefreshCh
+	s.stopRefreshCh = nil
+	s.mu.Unlock()
+
+	if stopRefresh != nil {
+		close(stopRefresh)
+	}
+
+	s.lifecycleMu.Lock()
+	s.mu.Lock()
+	unsub := s.unsubAirgap
+	s.unsubAirgap = nil
+	detachedLoop, detachedLAN := s.detachAllServersLocked(false)
+	s.mu.Unlock()
+
+	s.airgapMu.Lock()
+	airgapActive = s.effectiveAirgapUnderAirgapLock()
+	remainingDraining := s.drainingLANServers
+	s.drainingLANServers = nil
+	s.airgapMu.Unlock()
+
+	if unsub != nil {
+		unsub()
+	}
+	lanAll := make([]*boundServer, 0, len(detachedLAN)+len(remainingDraining))
+	lanAll = append(lanAll, detachedLAN...)
+	lanAll = append(lanAll, remainingDraining...)
+	if airgapActive {
+		closeBoundServersImmediately(lanAll)
+		shutdownBoundServers(ctx, detachedLoop, false)
+	} else {
+		allDetached := make([]*boundServer, 0, len(detachedLoop)+len(lanAll))
+		allDetached = append(allDetached, detachedLoop...)
+		allDetached = append(allDetached, lanAll...)
+		shutdownBoundServers(ctx, allDetached, false)
+	}
+	s.lifecycleMu.Unlock()
+
+	s.refreshWG.Wait()
+}
+
 // UpdateConfig validates and applies partial config changes atomically:
 //   - Port changes while running drain old servers with Stop/Close preemption
 //     and generation validation before rebinding or rolling back.
@@ -753,9 +864,15 @@ func (s *Service) Close(ctx context.Context) {
 //     without interrupting active 127.0.0.1 loopback streams.
 //   - Disk persistence runs outside mu/airgapMu; secret integrity failures
 //     atomically revoke LAN listeners while preserving loopback.
-func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (StatusSnapshot, error) {
+func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (snap StatusSnapshot, retErr error) {
 	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
+	var notifyIdleTTL *int
+	defer func() {
+		s.lifecycleMu.Unlock()
+		if retErr == nil && notifyIdleTTL != nil && s.onIdleUnloadTTLChanged != nil {
+			s.onIdleUnloadTTLChanged(*notifyIdleTTL)
+		}
+	}()
 
 	s.mu.Lock()
 	if s.closed {
@@ -778,6 +895,10 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (StatusSn
 	}
 	if patch.IdleUnloadTTLSec != nil {
 		next.IdleUnloadTTLSec = *patch.IdleUnloadTTLSec
+		if *patch.IdleUnloadTTLSec != prevCfg.IdleUnloadTTLSec {
+			v := *patch.IdleUnloadTTLSec
+			notifyIdleTTL = &v
+		}
 	}
 	if patch.ModelExposure != nil {
 		if next.ModelExposure == nil {
@@ -1688,11 +1809,50 @@ func (s *Service) listCatalogModels(ctx context.Context) []ModelInfo {
 	return s.catalog.ListModels(ctx)
 }
 
+// listAllModels merges installed LLM/Embedding models from ModelCatalog with
+// installed ASR models from SpeechProvider and TTS models from TTSProvider.
+func (s *Service) listAllModels(ctx context.Context) []ModelInfo {
+	var out []ModelInfo
+	seen := make(map[string]struct{})
+	appendUnique := func(items []ModelInfo) {
+		for _, m := range items {
+			id := strings.TrimSpace(m.ID)
+			if id == "" {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, m)
+		}
+	}
+	if s.catalog != nil {
+		// Preserve duplicate-ID rows emitted by the primary catalog so
+		// FindCanonicalModel / ResolveUniqueModel still fail closed on
+		// catalog ambiguity in unit tests and production.
+		primary := s.catalog.ListModels(ctx)
+		out = append(out, primary...)
+		for _, m := range primary {
+			if id := strings.TrimSpace(m.ID); id != "" {
+				seen[id] = struct{}{}
+			}
+		}
+	}
+	if s.speech != nil {
+		appendUnique(s.speech.ListSpeechModels(ctx))
+	}
+	if s.tts != nil {
+		appendUnique(s.tts.ListTTSModels(ctx))
+	}
+	return out
+}
+
 // Models returns valid installed models (canonical ID <= 160 bytes) with
-// exposure status and live request counts.
+// exposure status, capabilities, and live request counts.
 func (s *Service) Models(ctx context.Context) []ModelEntry {
 	cfg := s.Config()
-	all := s.listCatalogModels(ctx)
+	all := s.listAllModels(ctx)
 	entries := make([]ModelEntry, 0, len(all))
 	for _, m := range all {
 		if !isValidCatalogModel(m) {
@@ -1701,19 +1861,149 @@ func (s *Service) Models(ctx context.Context) []ModelEntry {
 		entries = append(entries, ModelEntry{
 			ID:             m.ID,
 			Name:           m.Name,
+			Kind:           m.EffectiveKind(),
+			Capabilities:   m.EffectiveCapabilities(),
 			PiModel:        m.PiModel,
 			State:          m.State,
 			Engine:         m.Engine,
 			ContextTokens:  m.ContextTokens,
+			SizeBytes:      m.SizeBytes,
+			VRAMBytes:      m.VRAMBytes,
 			Vision:         m.Vision,
 			Reasoning:      m.Reasoning,
 			Efforts:        m.Efforts,
+			Voices:         m.Voices,
+			DefaultVoice:   m.DefaultVoice,
 			MaxConcurrency: m.EffectiveMaxConcurrency(),
 			Exposed:        cfg.IsModelExposed(m.ID),
 			ActiveRequests: s.limiter.ActiveFor(m.ID),
 		})
 	}
 	return entries
+}
+
+// SetActivityHook registers a non-blocking callback invoked whenever in-flight
+// Unified Gateway request activity changes (start/end) so callers such as the
+// Desktop power awake guard can react immediately without polling delay.
+func (s *Service) SetActivityHook(fn func()) {
+	if fn == nil {
+		s.activityHook.Store(nil)
+		return
+	}
+	s.activityHook.Store(&fn)
+}
+
+func (s *Service) notifyActivityChange() {
+	if fn := s.activityHook.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
+}
+
+// ActiveRequestCount returns the current number of in-flight Unified Gateway
+// inference/API requests.
+func (s *Service) ActiveRequestCount() int {
+	n := s.activeRequests.Load()
+	if n < 0 {
+		return 0
+	}
+	return int(n)
+}
+
+// ActiveModelIDs returns the model IDs currently executing requests through the
+// Unified Gateway limiter.
+func (s *Service) ActiveModelIDs() []string {
+	if s.limiter == nil {
+		return nil
+	}
+	return s.limiter.ActiveModelIDs()
+}
+
+// LoadModel loads an installed LLM, embedding, ASR, or TTS model directly via
+// the Daemon without requiring TeamHub (used by the standalone Gateway Console).
+func (s *Service) LoadModel(ctx context.Context, modelID string) error {
+	id := strings.TrimSpace(modelID)
+	if id == "" || len(id) > maxModelIDBytes {
+		return &GatewayError{Code: "INVALID_MODEL_ID", Message: "Invalid model ID.", Status: 400}
+	}
+	model, found, ambiguous := ResolveUniqueModel(s.listAllModels(ctx), id)
+	if ambiguous {
+		return &GatewayError{Code: "AMBIGUOUS_MODEL", Message: "Model ID matches multiple installed models.", Status: 400}
+	}
+	if !found || !model.Installed {
+		return &GatewayError{Code: "MODEL_NOT_FOUND", Message: fmt.Sprintf("Model %q is not installed.", id), Status: 404}
+	}
+	switch model.EffectiveKind() {
+	case ModelKindAudioTranscription:
+		if s.speech == nil {
+			return &GatewayError{Code: "SPEECH_UNAVAILABLE", Message: "Local speech engine is unavailable.", Status: 503}
+		}
+		return s.speech.LoadModel(ctx, model.ID)
+	case ModelKindAudioSpeech:
+		if s.tts == nil {
+			return &GatewayError{Code: "TTS_UNAVAILABLE", Message: "Local TTS engine is unavailable.", Status: 503}
+		}
+		return s.tts.LoadModel(ctx, model.ID)
+	default:
+		if s.lifecycle != nil {
+			return s.lifecycle.LoadModel(ctx, model.ID)
+		}
+		if s.catalog != nil {
+			return s.catalog.EnsureLoaded(ctx, model.ID)
+		}
+		return &GatewayError{Code: "LOCAL_MODELS_UNAVAILABLE", Message: "Local model library is unavailable.", Status: 503}
+	}
+}
+
+// UnloadModel unloads a loaded LLM, embedding, ASR, or TTS model directly via
+// the Daemon without requiring TeamHub (used by the standalone Gateway Console).
+func (s *Service) UnloadModel(ctx context.Context, modelID string) error {
+	id := strings.TrimSpace(modelID)
+	if id == "" || len(id) > maxModelIDBytes {
+		return &GatewayError{Code: "INVALID_MODEL_ID", Message: "Invalid model ID.", Status: 400}
+	}
+	model, found, ambiguous := ResolveUniqueModel(s.listAllModels(ctx), id)
+	if ambiguous {
+		return &GatewayError{Code: "AMBIGUOUS_MODEL", Message: "Model ID matches multiple installed models.", Status: 400}
+	}
+	if !found || !model.Installed {
+		return &GatewayError{Code: "MODEL_NOT_FOUND", Message: fmt.Sprintf("Model %q is not installed.", id), Status: 404}
+	}
+	switch model.EffectiveKind() {
+	case ModelKindAudioTranscription:
+		if s.speech == nil {
+			return &GatewayError{Code: "SPEECH_UNAVAILABLE", Message: "Local speech engine is unavailable.", Status: 503}
+		}
+		return s.speech.UnloadModel(ctx, model.ID)
+	case ModelKindAudioSpeech:
+		if s.tts == nil {
+			return &GatewayError{Code: "TTS_UNAVAILABLE", Message: "Local TTS engine is unavailable.", Status: 503}
+		}
+		return s.tts.UnloadModel(ctx, model.ID)
+	default:
+		if s.lifecycle != nil {
+			return s.lifecycle.UnloadModel(ctx, model.ID)
+		}
+		return &GatewayError{Code: "UNLOAD_UNSUPPORTED", Message: "Local model unload controller is unavailable.", Status: 503}
+	}
+}
+
+// NetworkActivitySnapshot returns sanitized process-local network activity events.
+func (s *Service) NetworkActivitySnapshot() []networkactivity.Event {
+	if s.networkActivitySnap == nil {
+		return []networkactivity.Event{}
+	}
+	events := s.networkActivitySnap()
+	if events == nil {
+		return []networkactivity.Event{}
+	}
+	return events
+}
+
+// ClearNetworkActivity clears the process-local device network activity ledger.
+func (s *Service) ClearNetworkActivity() {
+	if s.networkActivityClear != nil {
+		s.networkActivityClear()
+	}
 }
 
 // Status returns a complete, secret-free status snapshot for UI & CLI consumers.
@@ -1759,7 +2049,7 @@ func (s *Service) Status(ctx context.Context) StatusSnapshot {
 	}
 	bindAddr := formatBindAddress(running, displayPort, lanIPs)
 
-	models := s.listCatalogModels(ctx)
+	models := s.listAllModels(ctx)
 	modelCount := 0
 	exposedCount := 0
 	loadedCount := 0
@@ -1789,11 +2079,14 @@ func (s *Service) Status(ctx context.Context) StatusSnapshot {
 		BindAddress: bindAddr,
 		BaseURL:     baseURL,
 		Endpoints: EndpointURLs{
-			Base:             baseURL,
-			OpenAIChat:       baseURL + "/chat/completions",
-			OpenAIResponses:  baseURL + "/responses",
-			AnthropicMessage: baseURL + "/messages",
-			Models:           baseURL + "/models",
+			Base:                baseURL,
+			OpenAIChat:          baseURL + "/chat/completions",
+			OpenAIResponses:     baseURL + "/responses",
+			AnthropicMessage:    baseURL + "/messages",
+			OpenAIEmbeddings:    baseURL + "/embeddings",
+			AudioTranscriptions: baseURL + "/audio/transcriptions",
+			AudioSpeech:         baseURL + "/audio/speech",
+			Models:              baseURL + "/models",
 		},
 		LANEnabled:                    cfg.LANEnabled,
 		LANEffective:                  effectiveLAN,

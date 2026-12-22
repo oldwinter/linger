@@ -26,19 +26,23 @@ import (
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
-func (d *Daemon) runConnection(ctx context.Context, deviceIdentity transport.Identity) (err error) {
-	hello, helloRev, err := d.connectionHello(ctx, deviceIdentity)
+func (d *Daemon) runConnection(ctx context.Context, deviceIdentity transport.Identity) error {
+	return d.runConnectionWithCancel(ctx, ctx, deviceIdentity)
+}
+
+func (d *Daemon) runConnectionWithCancel(daemonCtx, connCtx context.Context, deviceIdentity transport.Identity) (err error) {
+	hello, helloRev, err := d.connectionHello(daemonCtx, deviceIdentity)
 	if err != nil {
 		return err
 	}
-	stream, err := d.controlPlane.Connect(ctx, hello)
+	stream, err := d.controlPlane.Connect(connCtx, hello)
 	if err != nil {
 		return fmt.Errorf("connect Linger control plane: %w", err)
 	}
 	// The dispatch shutdown below closes the stream before this runs, which
 	// releases a background delivery holding connectionMu on a socket write.
 	defer d.clearDiagnosticsStream(stream)
-	connectionCtx, cancelConnection := context.WithCancel(ctx)
+	connectionCtx, cancelConnection := context.WithCancel(connCtx)
 	defer d.cancelPreparedOperations("")
 	defer d.cancelRoomPrefixWarmup()
 	defer d.cancelProviderPrepares(providerPrepareAll, "connection_lost")
@@ -63,7 +67,7 @@ func (d *Daemon) runConnection(ctx context.Context, deviceIdentity transport.Ide
 			err = dispatchErr
 		}
 	}()
-	if err := stream.Send(ctx, protocol.Event{
+	if err := stream.Send(connCtx, protocol.Event{
 		Type:            protocol.EventDaemonHello,
 		ProtocolVersion: d.protocolVersion,
 		SentAt:          time.Now().UTC(),
@@ -74,14 +78,14 @@ func (d *Daemon) runConnection(ctx context.Context, deviceIdentity transport.Ide
 		return fmt.Errorf("send daemon hello: %w", err)
 	}
 	for {
-		command, err := stream.Receive(ctx)
+		command, err := stream.Receive(connCtx)
 		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if connCtx.Err() != nil {
+				return connCtx.Err()
 			}
 			return err
 		}
-		if err := d.handleConnectionCommand(ctx, connectionCtx, stream, dispatch, command, helloRev); err != nil {
+		if err := d.handleConnectionCommand(daemonCtx, connectionCtx, stream, dispatch, command, helloRev); err != nil {
 			return err
 		}
 	}
@@ -134,10 +138,6 @@ func (d *Daemon) connectionHello(ctx context.Context, deviceIdentity transport.I
 	if assignedRunners == nil {
 		assignedRunners = []assignment.Record{}
 	}
-	agentRunners, err := json.Marshal(filterLegacyAgentRunnerEfforts(assignedRunners))
-	if err != nil {
-		return transport.Hello{}, 0, fmt.Errorf("encode Agent Runner snapshots: %w", err)
-	}
 	activeOperations, err := d.ledger.Active(ctx)
 	if err != nil {
 		return transport.Hello{}, 0, fmt.Errorf("load active Operation snapshots: %w", err)
@@ -149,14 +149,26 @@ func (d *Daemon) connectionHello(ctx context.Context, deviceIdentity transport.I
 	runtimes, runtimeDiagnostics, runtimeObservations, snapshotRev := d.runtimeInventoryWithRevision()
 	// runner.hello is sent before runner.welcome reveals service_features, so
 	// welcome-gated fields (non-legacy reasoning efforts, available_version,
-	// explicit model concurrency, and runtime identity/override diagnostics)
-	// are stripped from both top-level diagnostics and nested registration
-	// observations here, and republished right after welcome when supported.
-	helloDiagnostics, _ := filterGatewayDiagnosticsJSON(runtimeDiagnostics, false, false, false, false, false)
+	// explicit model concurrency, runtime identity/override diagnostics,
+	// runtime_health, and newly added dsh runtime enum entries) are stripped
+	// from runner.hello and republished right after welcome when supported.
+	helloRuntimes := filterGatewayRuntimes(runtimes, false)
+	helloDiagnostics, _ := filterGatewayDiagnosticsJSON(runtimeDiagnostics, false, false, false, false, false, false)
+	if len(helloDiagnostics) == 0 && len(runtimeDiagnostics) > 0 {
+		// RuntimeDiagnostics has minItems: 1 on the wire; when a Computer only
+		// has dsh diagnostics, send a schema-valid legacy not_installed entry
+		// (matching helloRuntimes=[]) until runner.welcome negotiates dsh_runtime.
+		helloDiagnostics = dshOnlyLegacyHelloDiagnostic(firstRuntimeDiagnosticCheckedAt(runtimeDiagnostics))
+	}
 	registrations := filterGatewayRegistrationObservations(
 		d.enabledRegistrationObservations(mergeRegistrationObservations(runtimeObservations, registrationObservations(knownRegistrations))),
-		false, false, false, false, false,
+		false, false, false, false, false, false,
 	)
+	helloAgentRunners, err := json.Marshal(filterGatewayAgentRunners(filterLegacyAgentRunnerEfforts(assignedRunners), false))
+	if err != nil {
+		return transport.Hello{}, 0, fmt.Errorf("encode Agent Runner snapshots: %w", err)
+	}
+	helloActiveOperations := filterGatewayActiveOperations(activeOperations, false)
 	helloRev = d.advanceDiagnosticsRevisionAbove(registrations, snapshotRev)
 	hello = transport.Hello{
 		ProtocolVersion:    d.protocolVersion,
@@ -165,13 +177,13 @@ func (d *Daemon) connectionHello(ctx context.Context, deviceIdentity transport.I
 		Identity:           deviceIdentity,
 		SentAt:             time.Now().UTC(),
 		DisplayName:        d.displayName,
-		Runtimes:           runtimes,
+		Runtimes:           helloRuntimes,
 		RuntimeDiagnostics: helloDiagnostics,
 		WorkspaceGrants:    append(json.RawMessage(nil), d.workspaceGrants...),
 		Capabilities:       d.capabilities(),
 		Registrations:      registrations,
-		AgentRunners:       agentRunners,
-		ActiveOperations:   activeOperations,
+		AgentRunners:       helloAgentRunners,
+		ActiveOperations:   helloActiveOperations,
 	}
 	hello.Signature, err = deviceIdentity.Sign(transport.IdentityProofPayload(hello))
 	if err != nil {
@@ -574,6 +586,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.runtimeIdentityDiagnostics.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeIdentityDiagnostics))
 	runtimeHealth := slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeHealth)
 	d.runtimeHealth.Store(runtimeHealth)
+	d.dshRuntime.Store(slices.Contains(command.ServiceFeatures, serviceFeatureDSHRuntime))
 	d.antigravityHistory.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityHistory))
 	d.antigravityUsageProvider.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityUsageProvider))
 	d.piUsageProvider.Store(slices.Contains(command.ServiceFeatures, serviceFeaturePiUsageProvider))
@@ -754,7 +767,13 @@ func (d *Daemon) updateRuntimeInventory(
 	if d.diagnosticsStream == nil || revision <= d.sentDiagnosticsRevision {
 		return nil
 	}
-	payload, _ = filterGatewayDiagnosticsJSON(payload, d.dynamicReasoningEfforts.Load(), d.runtimeAvailableVersion.Load(), d.byokConcurrency.Load(), d.runtimeIdentityDiagnostics.Load(), d.runtimeHealth.Load())
+	payload, _ = filterGatewayDiagnosticsJSON(payload, d.dynamicReasoningEfforts.Load(), d.runtimeAvailableVersion.Load(), d.byokConcurrency.Load(), d.runtimeIdentityDiagnostics.Load(), d.runtimeHealth.Load(), d.dshRuntime.Load())
+	if len(payload) == 0 {
+		// RuntimeDiagnostics requires minItems: 1 on the wire; when only
+		// unsupported runtimes (such as dsh before dsh_runtime negotiation)
+		// exist, skip emitting an empty diagnostics frame.
+		return nil
+	}
 	if err := d.diagnosticsStream.Send(ctx, protocol.Event{
 		Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: d.protocolVersion,
 		RunnerID: d.computerID, Revision: revision, SentAt: time.Now().UTC(),
@@ -1105,26 +1124,42 @@ func (d *Daemon) negotiatedActivityProgress(event protocol.Event) protocol.Event
 }
 
 func (d *Daemon) replayRetainedEvents(ctx context.Context, stream transport.Stream, operationIDs []string) error {
+	_, err := d.replayRetainedEventsWithSeq(ctx, stream, operationIDs)
+	return err
+}
+
+func (d *Daemon) replayRetainedEventsWithSeq(ctx context.Context, stream transport.Stream, operationIDs []string) (map[string]uint64, error) {
 	events, err := d.ledger.Replay(ctx, operationIDs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	usageFeatures := d.usageProviderFeatures()
 	failureFeatures := d.failurePayloadFeatures()
+	allowDSHRuntime := d.dshRuntime.Load()
+	maxReplayedSeq := make(map[string]uint64, len(operationIDs))
 	for _, event := range events {
+		if !allowDSHRuntime && event.RuntimeType == "dsh" {
+			// Older Agent Services without dsh_runtime reject runtime_type="dsh"
+			// on operation frames; keep events retained in the ledger instead of
+			// breaking the connection.
+			continue
+		}
 		event, err = transport.BoundToolOutput(event)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		event = downgradeUnsupportedUsageProviders(event, usageFeatures)
 		event = downgradeUnsupportedFailurePayload(event, failureFeatures)
 		event = d.negotiatedPrestartStatus(event)
 		event = d.negotiatedActivityProgress(event)
 		if err := stream.Send(ctx, event); err != nil {
-			return err
+			return nil, err
+		}
+		if event.Sequence > maxReplayedSeq[event.OperationID] {
+			maxReplayedSeq[event.OperationID] = event.Sequence
 		}
 	}
-	return nil
+	return maxReplayedSeq, nil
 }
 
 // setLocalSpeechStream updates the live stream used to publish runner.local_speech snapshots.
@@ -1165,43 +1200,100 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	if localModels {
 		d.localModelsStream = stream
 	}
-	if err := d.replayRetainedEvents(ctx, stream, operationIDs); err != nil {
-		return err
-	}
 	allowDynamicEfforts := d.dynamicReasoningEfforts.Load()
 	allowAvailableVersion := d.runtimeAvailableVersion.Load()
 	allowRuntimeIdentity := d.runtimeIdentityDiagnostics.Load()
 	allowRuntimeHealth := d.runtimeHealth.Load()
+	allowDSHRuntime := d.dshRuntime.Load()
 	reportWindowsGitBash := d.WindowsGitBashReport()
 	allowByokConcurrency := d.byokConcurrency.Load()
+	// Always replay retained events BEFORE sending the post-welcome diagnostics
+	// sync frame so any DSH operation that completed while disconnected delivers
+	// its real terminal outcome before the Gateway runs deferred host_restart
+	// reconciliation on runner.runtime_diagnostics.
+	maxReplayedSeq, err := d.replayRetainedEventsWithSeq(ctx, stream, operationIDs)
+	if err != nil {
+		return err
+	}
+	var postWelcomeActiveOps json.RawMessage
+	var postWelcomeAgentRunners json.RawMessage
+	var hasDSHActiveOps bool
+	var hasDSHRunners bool
+	if allowDSHRuntime {
+		type retainedSyncLedger interface {
+			ActiveOrPendingReplay(context.Context, map[string]struct{}, map[string]uint64) (json.RawMessage, error)
+		}
+		reconciledIDs := make(map[string]struct{}, len(operationIDs))
+		for _, opID := range operationIDs {
+			reconciledIDs[opID] = struct{}{}
+		}
+		var activeOps json.RawMessage
+		var activeErr error
+		if syncLedger, ok := d.ledger.(retainedSyncLedger); ok {
+			activeOps, activeErr = syncLedger.ActiveOrPendingReplay(ctx, reconciledIDs, maxReplayedSeq)
+		} else {
+			activeOps, activeErr = d.ledger.Active(ctx)
+		}
+		if activeErr == nil && len(activeOps) > 0 {
+			if !bytes.Equal(filterGatewayActiveOperations(activeOps, false), activeOps) {
+				hasDSHActiveOps = true
+				postWelcomeActiveOps = activeOps
+			}
+		}
+		if assignedRunners, assignErr := d.assignments.List(ctx); assignErr == nil && len(assignedRunners) > 0 {
+			if len(filterGatewayAgentRunners(assignedRunners, false)) != len(assignedRunners) {
+				hasDSHRunners = true
+				runnersForWire := assignedRunners
+				if !allowDynamicEfforts {
+					runnersForWire = filterLegacyAgentRunnerEfforts(assignedRunners)
+				}
+				if encoded, encErr := json.Marshal(runnersForWire); encErr == nil {
+					postWelcomeAgentRunners = encoded
+				}
+			}
+		}
+	}
 	// Lock order is strictly connectionMu -> inventoryMu; never invert.
 	d.inventoryMu.Lock()
 	latestRev := d.diagnosticsRevision
-	latestDiag := append(json.RawMessage(nil), d.runtimeDiagnostics...)
-	helloFiltered, _ := filterGatewayDiagnosticsJSON(d.runtimeDiagnostics, false, false, false, false, false)
-	postWelcomeDiag, _ := filterGatewayDiagnosticsJSON(d.runtimeDiagnostics, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity, allowRuntimeHealth)
+	helloFiltered, _ := filterGatewayDiagnosticsJSON(d.runtimeDiagnostics, false, false, false, false, false, false)
+	if len(helloFiltered) == 0 && len(d.runtimeDiagnostics) > 0 {
+		helloFiltered = dshOnlyLegacyHelloDiagnostic(firstRuntimeDiagnosticCheckedAt(d.runtimeDiagnostics))
+	}
+	postWelcomeDiag, _ := filterGatewayDiagnosticsJSON(d.runtimeDiagnostics, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity, allowRuntimeHealth, allowDSHRuntime)
 	unlockedByWelcome := !bytes.Equal(helloFiltered, postWelcomeDiag)
-	needPublish := len(latestDiag) > 0 &&
+	dshDiagUnlocked := allowDSHRuntime && !bytes.Equal(
+		mustFilterDiagnosticsWithoutDSH(d.runtimeDiagnostics, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity, allowRuntimeHealth),
+		postWelcomeDiag,
+	)
+	dshSyncNeeded := allowDSHRuntime && (dshDiagUnlocked || hasDSHActiveOps || hasDSHRunners)
+	needPublish := len(postWelcomeDiag) > 0 &&
 		((helloRev != 0 && latestRev > d.sentDiagnosticsRevision) ||
 			unlockedByWelcome ||
+			dshSyncNeeded ||
 			reportWindowsGitBash != nil)
 	if needPublish && latestRev <= d.sentDiagnosticsRevision {
 		d.diagnosticsRevision = nextRevisionAbove(saturatingIncrement(d.diagnosticsRevision), d.runtimeObservations)
 		latestRev = d.diagnosticsRevision
 	}
 	d.inventoryMu.Unlock()
-	if needPublish {
-		latestDiag = postWelcomeDiag
-		if err := stream.Send(ctx, protocol.Event{
-			Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: d.protocolVersion,
-			RunnerID: d.computerID, Revision: latestRev, SentAt: time.Now().UTC(),
-			WindowsGitBash: reportWindowsGitBash,
-			Payload:        latestDiag,
-		}); err != nil {
-			return err
-		}
-		d.sentDiagnosticsRevision = max(d.sentDiagnosticsRevision, latestRev)
+	if !needPublish {
+		return nil
 	}
+	ev := protocol.Event{
+		Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: d.protocolVersion,
+		RunnerID: d.computerID, Revision: latestRev, SentAt: time.Now().UTC(),
+		WindowsGitBash: reportWindowsGitBash,
+		Payload:        postWelcomeDiag,
+	}
+	if allowDSHRuntime {
+		ev.ActiveOperations = postWelcomeActiveOps
+		ev.AgentRunners = postWelcomeAgentRunners
+	}
+	if err := stream.Send(ctx, ev); err != nil {
+		return err
+	}
+	d.sentDiagnosticsRevision = max(d.sentDiagnosticsRevision, latestRev)
 	return nil
 }
 
@@ -1238,9 +1330,119 @@ func filterLegacyAgentRunnerEfforts(records []assignment.Record) []assignment.Re
 	return result
 }
 
-func filterGatewayDiagnosticSlice(diagnostics []provider.RuntimeDiagnostic, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool, runtimeHealthGate ...bool) ([]provider.RuntimeDiagnostic, bool) {
-	allowRuntimeHealth := len(runtimeHealthGate) > 0 && runtimeHealthGate[0]
+func filterGatewayRuntimes(runtimes []string, allowDSHRuntime bool) []string {
+	if allowDSHRuntime || len(runtimes) == 0 {
+		return runtimes
+	}
+	out := make([]string, 0, len(runtimes))
+	for _, rt := range runtimes {
+		if rt == "dsh" {
+			continue
+		}
+		out = append(out, rt)
+	}
+	return out
+}
+
+func filterGatewayAgentRunners(records []assignment.Record, allowDSHRuntime bool) []assignment.Record {
+	if allowDSHRuntime || len(records) == 0 {
+		return records
+	}
+	out := make([]assignment.Record, 0, len(records))
+	for _, record := range records {
+		if len(record.Runtime) > 0 {
+			var rt struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(record.Runtime, &rt) == nil && rt.Type == "dsh" {
+				continue
+			}
+		}
+		out = append(out, record)
+	}
+	return out
+}
+
+func firstRuntimeDiagnosticCheckedAt(raw json.RawMessage) time.Time {
+	var diagnostics []provider.RuntimeDiagnostic
+	if json.Unmarshal(raw, &diagnostics) == nil && len(diagnostics) > 0 && !diagnostics[0].CheckedAt.IsZero() {
+		return diagnostics[0].CheckedAt.UTC()
+	}
+	return time.Time{}
+}
+
+func dshOnlyLegacyHelloDiagnostic(checkedAt time.Time) json.RawMessage {
+	if checkedAt.IsZero() {
+		checkedAt = time.Now().UTC()
+	}
+	fallback := []provider.RuntimeDiagnostic{{
+		Type:      "codex",
+		Status:    "not_installed",
+		Protocol:  "app-server",
+		CheckedAt: checkedAt.UTC(),
+		Models:    []provider.RuntimeModel{},
+		Error: &provider.DiagnosticError{
+			Code:    "RUNTIME_NOT_INSTALLED",
+			Message: "Not installed",
+		},
+	}}
+	encoded, err := json.Marshal(fallback)
+	if err != nil {
+		return nil
+	}
+	return encoded
+}
+
+func mustFilterDiagnosticsWithoutDSH(raw json.RawMessage, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity, allowRuntimeHealth bool) json.RawMessage {
+	filtered, _ := filterGatewayDiagnosticsJSON(raw, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity, allowRuntimeHealth, false)
+	return filtered
+}
+
+func filterGatewayActiveOperations(raw json.RawMessage, allowDSHRuntime bool) json.RawMessage {
+	if allowDSHRuntime || len(raw) == 0 {
+		return raw
+	}
+	var items []map[string]json.RawMessage
+	if json.Unmarshal(raw, &items) != nil || len(items) == 0 {
+		return raw
+	}
+	kept := make([]map[string]json.RawMessage, 0, len(items))
 	changed := false
+	for _, item := range items {
+		var rt string
+		if rawRT, ok := item["runtime_type"]; ok && json.Unmarshal(rawRT, &rt) == nil && rt == "dsh" {
+			changed = true
+			continue
+		}
+		kept = append(kept, item)
+	}
+	if !changed {
+		return raw
+	}
+	encoded, err := json.Marshal(kept)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+func filterGatewayDiagnosticSlice(diagnostics []provider.RuntimeDiagnostic, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool, extraGates ...bool) ([]provider.RuntimeDiagnostic, bool) {
+	allowRuntimeHealth := len(extraGates) > 0 && extraGates[0]
+	// Preserve existing callers that omit the 2nd extra gate by defaulting
+	// allowDSHRuntime to true unless explicitly gated (false).
+	allowDSHRuntime := len(extraGates) < 2 || extraGates[1]
+	changed := false
+	if !allowDSHRuntime && len(diagnostics) > 0 {
+		kept := make([]provider.RuntimeDiagnostic, 0, len(diagnostics))
+		for _, d := range diagnostics {
+			if d.Type == "dsh" {
+				changed = true
+				continue
+			}
+			kept = append(kept, d)
+		}
+		diagnostics = kept
+	}
 	if !allowDynamicEfforts {
 		var effortChanged bool
 		diagnostics, effortChanged = provider.FilterLegacyReasoningEfforts(diagnostics)
@@ -1269,18 +1471,22 @@ func filterGatewayDiagnosticSlice(diagnostics []provider.RuntimeDiagnostic, allo
 	return diagnostics, changed
 }
 
-func filterGatewayDiagnosticsJSON(raw json.RawMessage, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool, runtimeHealthGate ...bool) (json.RawMessage, bool) {
-	allowRuntimeHealth := len(runtimeHealthGate) > 0 && runtimeHealthGate[0]
-	if len(raw) == 0 || (allowDynamicEfforts && allowAvailableVersion && allowByokConcurrency && allowRuntimeIdentity && allowRuntimeHealth) {
+func filterGatewayDiagnosticsJSON(raw json.RawMessage, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool, extraGates ...bool) (json.RawMessage, bool) {
+	allowRuntimeHealth := len(extraGates) > 0 && extraGates[0]
+	allowDSHRuntime := len(extraGates) < 2 || extraGates[1]
+	if len(raw) == 0 || (allowDynamicEfforts && allowAvailableVersion && allowByokConcurrency && allowRuntimeIdentity && allowRuntimeHealth && allowDSHRuntime) {
 		return raw, false
 	}
 	var diagnostics []provider.RuntimeDiagnostic
 	if json.Unmarshal(raw, &diagnostics) != nil {
 		return raw, false
 	}
-	diagnostics, changed := filterGatewayDiagnosticSlice(diagnostics, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity, allowRuntimeHealth)
+	diagnostics, changed := filterGatewayDiagnosticSlice(diagnostics, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity, allowRuntimeHealth, allowDSHRuntime)
 	if !changed {
 		return raw, false
+	}
+	if len(diagnostics) == 0 {
+		return nil, true
 	}
 	encoded, err := json.Marshal(diagnostics)
 	if err != nil {
@@ -1289,8 +1495,8 @@ func filterGatewayDiagnosticsJSON(raw json.RawMessage, allowDynamicEfforts, allo
 	return encoded, true
 }
 
-func filterGatewayDiagnosticObjectJSON(raw json.RawMessage, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool, runtimeHealthGate ...bool) (json.RawMessage, bool) {
-	allowRuntimeHealth := len(runtimeHealthGate) > 0 && runtimeHealthGate[0]
+func filterGatewayDiagnosticObjectJSON(raw json.RawMessage, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool, extraGates ...bool) (json.RawMessage, bool) {
+	allowRuntimeHealth := len(extraGates) > 0 && extraGates[0]
 	if len(raw) == 0 || (allowDynamicEfforts && allowAvailableVersion && allowByokConcurrency && allowRuntimeIdentity && allowRuntimeHealth) {
 		return raw, false
 	}
@@ -1300,7 +1506,7 @@ func filterGatewayDiagnosticObjectJSON(raw json.RawMessage, allowDynamicEfforts,
 	}
 	var diagnostic provider.RuntimeDiagnostic
 	if json.Unmarshal(raw, &diagnostic) == nil && diagnostic.Type != "" {
-		filtered, changed := filterGatewayDiagnosticSlice([]provider.RuntimeDiagnostic{diagnostic}, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity, allowRuntimeHealth)
+		filtered, changed := filterGatewayDiagnosticSlice([]provider.RuntimeDiagnostic{diagnostic}, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity, allowRuntimeHealth, true)
 		if !changed {
 			return raw, false
 		}
@@ -1341,15 +1547,18 @@ func filterGatewayDiagnosticObjectJSON(raw json.RawMessage, allowDynamicEfforts,
 	return encoded, true
 }
 
-func filterGatewayRegistrationObservations(observations []transport.RegistrationObservation, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool, runtimeHealthGate ...bool) []transport.RegistrationObservation {
-	allowRuntimeHealth := len(runtimeHealthGate) > 0 && runtimeHealthGate[0]
+func filterGatewayRegistrationObservations(observations []transport.RegistrationObservation, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool, extraGates ...bool) []transport.RegistrationObservation {
+	allowRuntimeHealth := len(extraGates) > 0 && extraGates[0]
+	allowDSHRuntime := len(extraGates) < 2 || extraGates[1]
 	if len(observations) == 0 {
 		return observations
 	}
-	filtered := make([]transport.RegistrationObservation, len(observations))
-	for i, observation := range observations {
-		filtered[i] = observation
-		filtered[i].RuntimeDiagnostics, _ = filterGatewayDiagnosticObjectJSON(
+	filtered := make([]transport.RegistrationObservation, 0, len(observations))
+	for _, observation := range observations {
+		if !allowDSHRuntime && observation.ProviderType == "dsh" {
+			continue
+		}
+		observation.RuntimeDiagnostics, _ = filterGatewayDiagnosticObjectJSON(
 			observation.RuntimeDiagnostics,
 			allowDynamicEfforts,
 			allowAvailableVersion,
@@ -1357,6 +1566,7 @@ func filterGatewayRegistrationObservations(observations []transport.Registration
 			allowRuntimeIdentity,
 			allowRuntimeHealth,
 		)
+		filtered = append(filtered, observation)
 	}
 	return filtered
 }
@@ -1369,6 +1579,11 @@ func (d *Daemon) deliverRecordedOperationEvent(ctx context.Context, event protoc
 	defer d.connectionMu.Unlock()
 	connectionLockWait = time.Since(lockStartedAt)
 	if d.operationStream == nil {
+		return connectionLockWait, 0
+	}
+	if !d.dshRuntime.Load() && event.RuntimeType == "dsh" {
+		// Older Agent Services without dsh_runtime reject runtime_type="dsh"
+		// on operation frames; leave the event retained in the ledger.
 		return connectionLockWait, 0
 	}
 	event = downgradeUnsupportedUsageProviders(event, d.usageProviderFeatures())
@@ -1394,6 +1609,10 @@ const serviceFeatureHostMemoryPressurePolicy = "host_memory_pressure_policy"
 
 // serviceFeatureRuntimeHealth says the Agent Service accepts the optional health field on runtime diagnostics.
 const serviceFeatureRuntimeHealth = "runtime_health"
+
+// serviceFeatureDSHRuntime says the Agent Service recognizes the "dsh" runtime
+// type in diagnostics, registrations, and usage payloads.
+const serviceFeatureDSHRuntime = "dsh_runtime"
 
 func (d *Daemon) applyHostMemoryPressure(effectivePressure string) {
 	d.lastHostMemoryPressure.Store(effectivePressure)

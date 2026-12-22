@@ -522,6 +522,13 @@ var actionPolicyTable = map[string]ActionPolicy{
 		GeneralAgentAllowed:     true,
 		Stage1SensitiveWrite:    true,
 	},
+	"run_local_ocr": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
 
 	// Proactive mandates and subscriptions (pre-Wave-0 legacy, AnotherMe-only).
 	"record_shadow_divergence": {

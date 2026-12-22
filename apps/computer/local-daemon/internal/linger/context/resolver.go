@@ -356,6 +356,14 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 	if resumeSessionID == "" {
 		resumeSessionID = request.Session.SessionID
 	}
+	// Self-named ACP/thread runtimes (codex, antigravity, gemini, cursor,
+	// opencode, hermes, dsh) create their own native session on first turn.
+	// Never pass an unmaterialized synthetic sessionId (lingerMaterialized=false)
+	// as a ResumeSessionID to session/resume.
+	if command.RuntimeType != "claude" && command.RuntimeType != "pi" && !request.Session.materialized() &&
+		request.Session.ThreadID == "" && (request.Session.ThreadIDCamel == nil || *request.Session.ThreadIDCamel == "") {
+		resumeSessionID = ""
+	}
 	if request.RunContext.ResumeAfterYield && resumeSessionID == "" {
 		return provider.OperationSpec{}, errors.New("a yielded Run requires its native session identity")
 	}
@@ -721,7 +729,9 @@ func (s semanticSession) threadID() string {
 	if s.ThreadIDCamel != nil {
 		threadID = *s.ThreadIDCamel
 	}
-	return firstNonEmpty(s.ThreadID, threadID, s.SessionID, s.SessionIDCamel)
+	// Prefer canonical camelCase threadId, while remaining backward compatible
+	// with historical snake_case thread_id checkpoints.
+	return firstNonEmpty(threadID, s.ThreadID, s.SessionID, s.SessionIDCamel)
 }
 func (s semanticSession) materialized() bool {
 	return s.LingerMaterialized == nil || *s.LingerMaterialized

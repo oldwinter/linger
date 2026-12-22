@@ -512,7 +512,7 @@ func pickBestRuntimeFromList(runtimes []httpapi.LocalComputerRuntime, desiredEff
 		return "", "", "", false
 	}
 	// Deterministic harness preference order for new devices.
-	priority := []string{"claude", "codex", "pi", "gemini", "antigravity", "cursor", "opencode", "hermes"}
+	priority := []string{"claude", "codex", "pi", "gemini", "antigravity", "cursor", "opencode", "hermes", "dsh"}
 	for _, p := range priority {
 		for _, rt := range runtimes {
 			if strings.EqualFold(string(rt.Type), p) {

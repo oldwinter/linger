@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -82,17 +83,29 @@ func harnessSkillRootSpecs(runtimeType, userHome, piAgentDir string) []harnessSk
 			add(filepath.Join(userHome, ".hermes", "skills"), "hermes")
 		}
 		add(sharedAgents, "user")
+	case "dsh":
+		if userHome != "" {
+			add(filepath.Join(userHome, ".dsh", "skills"), "dsh")
+		}
+		add(sharedAgents, "user")
 	}
 	return specs
 }
 
 // DiscoverHarnessSkills reads user-owned Skill trees for a Runtime harness
-// without importing their files. Hidden directories are skipped, and symlinks
-// are deduplicated by canonical SKILL.md path.
+// without importing their files. Hidden directories are skipped, symlink
+// escapes outside the allowed Skill roots or non-regular SKILL.md targets are
+// rejected, and valid cross-root links are deduplicated by canonical path.
 func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessSkill, error) {
 	specs := harnessSkillRootSpecs(runtimeType, userHome, piAgentDir)
 	if len(specs) == 0 {
 		return nil, nil
+	}
+	allowedCanonicalRoots := make([]string, 0, len(specs))
+	for _, spec := range specs {
+		if resolved, err := filepath.EvalSymlinks(spec.dir); err == nil {
+			allowedCanonicalRoots = append(allowedCanonicalRoots, filepath.Clean(resolved))
+		}
 	}
 	var result []HarnessSkill
 	seen := map[string]bool{}
@@ -111,37 +124,40 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 			if strings.HasPrefix(entry.Name(), ".") {
 				continue
 			}
-			path := filepath.Join(root, entry.Name(), "SKILL.md")
-			info, err := os.Stat(path)
-			if errors.Is(err, os.ErrNotExist) {
+			entryPath := filepath.Join(root, entry.Name())
+			entryInfo, lstatErr := os.Lstat(entryPath)
+			if lstatErr != nil || entryInfo.Mode()&os.ModeIrregular != 0 {
 				continue
 			}
+			canonicalDir, err := filepath.EvalSymlinks(entryPath)
 			if err != nil {
-				return err
-			}
-			if !info.Mode().IsRegular() || info.Size() > 64*1024 {
 				continue
 			}
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				return err
+			canonicalDir = filepath.Clean(canonicalDir)
+			if !isWithinAnyCanonicalRoot(allowedCanonicalRoots, canonicalDir) {
+				continue
+			}
+			dirInfo, err := os.Stat(canonicalDir)
+			if err != nil || !dirInfo.IsDir() {
+				continue
+			}
+			raw, ok := readConfinedSkillManifest(canonicalDir)
+			if !ok {
+				continue
 			}
 			meta, ok := parseSkillFrontmatter(raw)
 			if !ok {
 				continue
 			}
-			canonical, err := filepath.EvalSymlinks(path)
-			if err != nil {
-				return err
-			}
-			if seen[canonical] {
+			canonicalManifest := filepath.Join(canonicalDir, "SKILL.md")
+			if seen[canonicalManifest] {
 				continue
 			}
-			seen[canonical] = true
+			seen[canonicalManifest] = true
 			result = append(result, HarnessSkill{
 				Name:        meta.Name,
 				Description: meta.Description,
-				Path:        canonical,
+				Path:        canonicalManifest,
 				Source:      source,
 				Enabled:     true,
 			})
@@ -155,4 +171,43 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
 	return result, nil
+}
+
+func isWithinAnyCanonicalRoot(roots []string, target string) bool {
+	for _, root := range roots {
+		rel, err := filepath.Rel(root, target)
+		if err != nil {
+			continue
+		}
+		if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+			return true
+		}
+	}
+	return false
+}
+
+func readConfinedSkillManifest(canonicalDir string) ([]byte, bool) {
+	dirRoot, err := os.OpenRoot(canonicalDir)
+	if err != nil {
+		return nil, false
+	}
+	defer dirRoot.Close()
+	info, err := dirRoot.Lstat("SKILL.md")
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 64*1024 {
+		return nil, false
+	}
+	file, err := dirRoot.Open("SKILL.md")
+	if err != nil {
+		return nil, false
+	}
+	defer file.Close()
+	statInfo, err := file.Stat()
+	if err != nil || !statInfo.Mode().IsRegular() || statInfo.Size() > 64*1024 {
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, 64*1024+1))
+	if err != nil || len(raw) > 64*1024 {
+		return nil, false
+	}
+	return raw, true
 }

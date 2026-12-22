@@ -40,11 +40,14 @@ import {
   UNIFIED_GATEWAY_IPC,
   type DesktopUnifiedGatewayApi,
 } from "./unified-gateway-api.js";
+import { type DesktopGatewayModeApi } from "./gateway-mode-api.js";
 export type * from "./local-vaults-api.js";
 export type * from "./open-kitchen-api.js";
 export type * from "./resource-manager-api.js";
 export type * from "./storage-manager-api.js";
 export type * from "./unified-gateway-api.js";
+export type * from "./gateway-mode-api.js";
+export { GATEWAY_MODE_IPC } from "./gateway-mode-api.js";
 export { ALLOWED_RESTART_CORE_SERVICES } from "./resource-manager-api.js";
 export {
   ALLOWED_STORAGE_FOLDER_TARGETS,
@@ -122,6 +125,11 @@ import {
   type DesktopDeveloperModeApi,
 } from "./developer-mode-api.js";
 export * from "./developer-mode-api.js";
+import {
+  POWER_AWAKE_IPC,
+  type DesktopPowerAwakeApi,
+} from "./power-awake-api.js";
+export * from "./power-awake-api.js";
 import { WORLD_RADIO_IPC, type WorldRadioDesktopApi } from "./world-radio.js";
 export type * from "./world-radio.js";
 
@@ -954,6 +962,9 @@ export interface LingerDesktopApi {
   readonly interfaceMode?: {
     report(mode: DesktopInterfaceMode | null): Promise<void>;
     onSet(callback: (mode: DesktopInterfaceMode) => void): () => void;
+    peekPending?(): Promise<DesktopInterfaceMode | null>;
+    ackPending?(mode: DesktopInterfaceMode): Promise<void>;
+    consumePending?(): Promise<DesktopInterfaceMode | null>;
   };
   // Local LAN/Tailscale Mobile Companion pairing and device management bridge.
   readonly mobileCompanion?: DesktopMobileCompanionApi;
@@ -1082,9 +1093,11 @@ export interface LingerDesktopApi {
   readonly resources?: DesktopResourcesApi;
   readonly storageManager?: DesktopStorageManagerApi;
   readonly unifiedGateway?: DesktopUnifiedGatewayApi;
+  readonly gatewayMode?: DesktopGatewayModeApi;
   readonly teachTask?: import("./teach-task.js").DesktopTeachTaskApi;
   readonly wrapped?: import("./wrapped.js").DesktopWrappedApi;
   readonly developerMode?: DesktopDeveloperModeApi;
+  readonly powerAwake?: DesktopPowerAwakeApi;
 }
 
 export interface DesktopLocalGatewayDisclosure {
@@ -1449,6 +1462,9 @@ export const IPC = {
   themeSet: "theme.set",
   interfaceModeReport: "interface-mode.report",
   interfaceModeSetEvent: "interface-mode.set.event",
+  interfaceModePeekPending: "interface-mode.peek-pending",
+  interfaceModeAckPending: "interface-mode.ack-pending",
+  interfaceModeConsumePending: "interface-mode.consume-pending",
   mobileCompanionState: "desktop.mobile-companion.state",
   mobileCompanionStateEvent: "desktop.mobile-companion.state.event",
   mobileCompanionRun: "desktop.mobile-companion.run",
@@ -1524,4 +1540,5 @@ export const IPC = {
   ...STORAGE_MANAGER_IPC,
   ...UNIFIED_GATEWAY_IPC,
   ...DEVELOPER_MODE_IPC,
+  ...POWER_AWAKE_IPC,
 } as const;

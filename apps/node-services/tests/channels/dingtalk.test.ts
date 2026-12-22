@@ -20,7 +20,10 @@ import {
   sendDingTalkOutboundMedia,
   testDingTalkConnection,
 } from "../../src/channels/providers/dingtalk/rest.js";
-import { DingTalkStreamClient } from "../../src/channels/providers/dingtalk/stream-client.js";
+import {
+  DingTalkStreamClient,
+  type DingTalkWebSocketLike,
+} from "../../src/channels/providers/dingtalk/stream-client.js";
 import { DingTalkAdapter } from "../../src/channels/providers/dingtalk/adapter.js";
 import {
   buildDingTalkInteractiveCard,
@@ -202,6 +205,78 @@ describe("DingTalk Stream provider", () => {
       JSON.stringify({ code: 200, messageId: "callback-1" }),
     ]);
     expect(frames).toHaveLength(1);
+  });
+
+  it("resets reconnect backoff after an established stream disconnects", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("accessToken")) {
+        return new Response(
+          JSON.stringify({ accessToken: "token", expireIn: 7200 }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          endpoint: "wss://wss-open-connection.dingtalk.com/stream",
+          ticket: "ticket",
+        }),
+        { status: 200 },
+      );
+    });
+    const sockets: DingTalkWebSocketLike[] = [];
+    const delays: number[] = [];
+    const abort = new AbortController();
+    const client = new DingTalkStreamClient({
+      bindingId: "binding_backoff",
+      clientId: "client-id",
+      clientSecret: "client-secret",
+      logger: { log: vi.fn() } as never,
+      fetchImpl,
+      randomImpl: () => 0.5,
+      sleepImpl: async (ms) => {
+        delays.push(ms);
+        if (delays.length >= 3) {
+          abort.abort();
+        }
+      },
+      webSocketFactory: () => {
+        const socket: DingTalkWebSocketLike = {
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+          readyState: 1,
+          send: vi.fn(),
+          close: vi.fn(),
+        };
+        sockets.push(socket);
+        queueMicrotask(() => {
+          if (sockets.length <= 2) {
+            // Pre-open failure: escalates backoff (failures = 1, then 2).
+            socket.onclose?.({ code: 1006, reason: "network drop" });
+          } else {
+            // Established connection disconnects later: resets backoff to base.
+            socket.onopen?.({});
+            socket.onclose?.({ code: 1001, reason: "going away" });
+          }
+        });
+        return socket;
+      },
+      connectTimeoutMs: 1000,
+      onFrame: vi.fn(),
+      onFatalError: vi.fn(async () => undefined),
+    });
+
+    await client.start(abort.signal);
+    expect(delays).toHaveLength(3);
+    expect(delays[1]).toBeGreaterThan(delays[0]!);
+    expect(delays[2]).toBeLessThan(delays[0]!);
   });
 
   it("rejects oversized outbound media before any physical fetch", async () => {

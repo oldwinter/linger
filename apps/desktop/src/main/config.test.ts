@@ -53,6 +53,8 @@ describe("ConfigStore", () => {
     expect(store.unreadable()).toBeUndefined();
     expect(store.get()).toEqual({
       workspaceGrants: [],
+      appMode: "full",
+      gatewayConsole: { autoStartGateway: true },
       preventSleep: false,
       permissionsAsked: [],
       updateChannel: "stable",
@@ -63,6 +65,10 @@ describe("ConfigStore", () => {
       imessage: { enabled: false, handles: [], automationAsked: false },
       airgap: { enabled: false },
       coreModules: { disabledIds: [] },
+      powerAwake: {
+        mode: "prevent-app-suspension",
+        pauseOnLowBattery: true,
+      },
     });
     expect(fs.existsSync(file)).toBe(false);
 
@@ -106,6 +112,8 @@ describe("ConfigStore", () => {
       expect(store.get()).toEqual({
         serverUrl: "http://127.0.0.1:3000",
         workspaceGrants: [],
+        appMode: "full",
+        gatewayConsole: { autoStartGateway: true },
         preventSleep: false,
         permissionsAsked: [],
         updateChannel: "stable",
@@ -116,6 +124,10 @@ describe("ConfigStore", () => {
         imessage: { enabled: false, handles: [], automationAsked: false },
         airgap: { enabled: false },
         coreModules: { disabledIds: [] },
+        powerAwake: {
+          mode: "prevent-app-suspension",
+          pauseOnLowBattery: true,
+        },
       });
       expect(fs.readFileSync(file, "utf8")).toBe(damaged);
     },
@@ -424,6 +436,51 @@ describe("ConfigStore iMessage settings", () => {
       worldRadioNextAccelerator: undefined,
       worldRadioToggleEnabled: undefined,
       worldRadioToggleAccelerator: "CommandOrControl+Alt+Shift+P",
+    });
+  });
+
+  it("persists powerAwake preferences, defaults legacy configs, and sanitizes corrupt powerAwake fields", () => {
+    const legacyFile = configFile(JSON.stringify(SAVED));
+    const legacyStore = new ConfigStore(legacyFile);
+    expect(legacyStore.unreadable()).toBeUndefined();
+    expect(legacyStore.get().powerAwake).toEqual({
+      mode: "prevent-app-suspension",
+      pauseOnLowBattery: true,
+    });
+
+    legacyStore.update({
+      powerAwake: {
+        mode: "prevent-display-sleep",
+        pauseOnLowBattery: false,
+      },
+    });
+    expect(new ConfigStore(legacyFile).get().powerAwake).toEqual({
+      mode: "prevent-display-sleep",
+      pauseOnLowBattery: false,
+    });
+
+    const corruptFile = configFile(
+      JSON.stringify({
+        ...SAVED,
+        powerAwake: { mode: "always-invalid", pauseOnLowBattery: "yes" },
+      }),
+    );
+    const corruptStore = new ConfigStore(corruptFile);
+    expect(corruptStore.unreadable()).toBeUndefined();
+    expect(corruptStore.get().powerAwake).toEqual({
+      mode: "prevent-app-suspension",
+      pauseOnLowBattery: true,
+    });
+
+    const partialCorruptFile = configFile(
+      JSON.stringify({
+        ...SAVED,
+        powerAwake: { mode: "off", pauseOnLowBattery: 123 },
+      }),
+    );
+    expect(new ConfigStore(partialCorruptFile).get().powerAwake).toEqual({
+      mode: "off",
+      pauseOnLowBattery: true,
     });
   });
 });

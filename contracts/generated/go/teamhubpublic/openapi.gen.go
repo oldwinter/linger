@@ -8431,9 +8431,10 @@ func (e LocalMultimodalActionRequestTargetType) Valid() bool {
 
 // Defines values for LocalMultimodalEngineViewId.
 const (
-	LocalMultimodalEngineViewIdMflux    LocalMultimodalEngineViewId = "mflux"
-	LocalMultimodalEngineViewIdMlxVideo LocalMultimodalEngineViewId = "mlx-video"
-	LocalMultimodalEngineViewIdOmlx     LocalMultimodalEngineViewId = "omlx"
+	LocalMultimodalEngineViewIdMflux       LocalMultimodalEngineViewId = "mflux"
+	LocalMultimodalEngineViewIdMlxVideo    LocalMultimodalEngineViewId = "mlx-video"
+	LocalMultimodalEngineViewIdOmlx        LocalMultimodalEngineViewId = "omlx"
+	LocalMultimodalEngineViewIdOnnxRuntime LocalMultimodalEngineViewId = "onnx-runtime"
 )
 
 // Valid indicates whether the value is a known member of the LocalMultimodalEngineViewId enum.
@@ -8445,6 +8446,8 @@ func (e LocalMultimodalEngineViewId) Valid() bool {
 		return true
 	case LocalMultimodalEngineViewIdOmlx:
 		return true
+	case LocalMultimodalEngineViewIdOnnxRuntime:
+		return true
 	default:
 		return false
 	}
@@ -8453,6 +8456,8 @@ func (e LocalMultimodalEngineViewId) Valid() bool {
 // Defines values for LocalMultimodalEngineViewModality.
 const (
 	LocalMultimodalEngineViewModalityImage     LocalMultimodalEngineViewModality = "image"
+	LocalMultimodalEngineViewModalityOcr       LocalMultimodalEngineViewModality = "ocr"
+	LocalMultimodalEngineViewModalityOnnx      LocalMultimodalEngineViewModality = "onnx"
 	LocalMultimodalEngineViewModalityRetrieval LocalMultimodalEngineViewModality = "retrieval"
 	LocalMultimodalEngineViewModalityVideo     LocalMultimodalEngineViewModality = "video"
 )
@@ -8461,6 +8466,10 @@ const (
 func (e LocalMultimodalEngineViewModality) Valid() bool {
 	switch e {
 	case LocalMultimodalEngineViewModalityImage:
+		return true
+	case LocalMultimodalEngineViewModalityOcr:
+		return true
+	case LocalMultimodalEngineViewModalityOnnx:
 		return true
 	case LocalMultimodalEngineViewModalityRetrieval:
 		return true
@@ -8542,9 +8551,10 @@ func (e LocalMultimodalJobStatusStatus) Valid() bool {
 
 // Defines values for LocalMultimodalModelViewEngine.
 const (
-	LocalMultimodalModelViewEngineMflux    LocalMultimodalModelViewEngine = "mflux"
-	LocalMultimodalModelViewEngineMlxVideo LocalMultimodalModelViewEngine = "mlx-video"
-	LocalMultimodalModelViewEngineOmlx     LocalMultimodalModelViewEngine = "omlx"
+	LocalMultimodalModelViewEngineMflux       LocalMultimodalModelViewEngine = "mflux"
+	LocalMultimodalModelViewEngineMlxVideo    LocalMultimodalModelViewEngine = "mlx-video"
+	LocalMultimodalModelViewEngineOmlx        LocalMultimodalModelViewEngine = "omlx"
+	LocalMultimodalModelViewEngineOnnxRuntime LocalMultimodalModelViewEngine = "onnx-runtime"
 )
 
 // Valid indicates whether the value is a known member of the LocalMultimodalModelViewEngine enum.
@@ -8556,6 +8566,8 @@ func (e LocalMultimodalModelViewEngine) Valid() bool {
 		return true
 	case LocalMultimodalModelViewEngineOmlx:
 		return true
+	case LocalMultimodalModelViewEngineOnnxRuntime:
+		return true
 	default:
 		return false
 	}
@@ -8564,6 +8576,7 @@ func (e LocalMultimodalModelViewEngine) Valid() bool {
 // Defines values for LocalMultimodalModelViewModality.
 const (
 	LocalMultimodalModelViewModalityImage     LocalMultimodalModelViewModality = "image"
+	LocalMultimodalModelViewModalityOcr       LocalMultimodalModelViewModality = "ocr"
 	LocalMultimodalModelViewModalityRetrieval LocalMultimodalModelViewModality = "retrieval"
 	LocalMultimodalModelViewModalityVideo     LocalMultimodalModelViewModality = "video"
 )
@@ -8572,6 +8585,8 @@ const (
 func (e LocalMultimodalModelViewModality) Valid() bool {
 	switch e {
 	case LocalMultimodalModelViewModalityImage:
+		return true
+	case LocalMultimodalModelViewModalityOcr:
 		return true
 	case LocalMultimodalModelViewModalityRetrieval:
 		return true
@@ -8942,6 +8957,7 @@ const (
 	LocalRuntimeTypeClaude      LocalRuntimeType = "claude"
 	LocalRuntimeTypeCodex       LocalRuntimeType = "codex"
 	LocalRuntimeTypeCursor      LocalRuntimeType = "cursor"
+	LocalRuntimeTypeDsh         LocalRuntimeType = "dsh"
 	LocalRuntimeTypeGemini      LocalRuntimeType = "gemini"
 	LocalRuntimeTypeHermes      LocalRuntimeType = "hermes"
 	LocalRuntimeTypeOpencode    LocalRuntimeType = "opencode"
@@ -8958,6 +8974,8 @@ func (e LocalRuntimeType) Valid() bool {
 	case LocalRuntimeTypeCodex:
 		return true
 	case LocalRuntimeTypeCursor:
+		return true
+	case LocalRuntimeTypeDsh:
 		return true
 	case LocalRuntimeTypeGemini:
 		return true
@@ -9014,6 +9032,7 @@ const (
 	LocalSkillImportRequestRuntimeClaude      LocalSkillImportRequestRuntimeType = "claude"
 	LocalSkillImportRequestRuntimeCodex       LocalSkillImportRequestRuntimeType = "codex"
 	LocalSkillImportRequestRuntimeCursor      LocalSkillImportRequestRuntimeType = "cursor"
+	LocalSkillImportRequestRuntimeDsh         LocalSkillImportRequestRuntimeType = "dsh"
 	LocalSkillImportRequestRuntimeGemini      LocalSkillImportRequestRuntimeType = "gemini"
 	LocalSkillImportRequestRuntimeHermes      LocalSkillImportRequestRuntimeType = "hermes"
 	LocalSkillImportRequestRuntimeOpencode    LocalSkillImportRequestRuntimeType = "opencode"
@@ -9030,6 +9049,8 @@ func (e LocalSkillImportRequestRuntimeType) Valid() bool {
 	case LocalSkillImportRequestRuntimeCodex:
 		return true
 	case LocalSkillImportRequestRuntimeCursor:
+		return true
+	case LocalSkillImportRequestRuntimeDsh:
 		return true
 	case LocalSkillImportRequestRuntimeGemini:
 		return true
@@ -9050,6 +9071,7 @@ const (
 	LocalSkillScanRuntimeClaude      LocalSkillScanRuntimeType = "claude"
 	LocalSkillScanRuntimeCodex       LocalSkillScanRuntimeType = "codex"
 	LocalSkillScanRuntimeCursor      LocalSkillScanRuntimeType = "cursor"
+	LocalSkillScanRuntimeDsh         LocalSkillScanRuntimeType = "dsh"
 	LocalSkillScanRuntimeGemini      LocalSkillScanRuntimeType = "gemini"
 	LocalSkillScanRuntimeHermes      LocalSkillScanRuntimeType = "hermes"
 	LocalSkillScanRuntimeOpencode    LocalSkillScanRuntimeType = "opencode"
@@ -9066,6 +9088,8 @@ func (e LocalSkillScanRuntimeType) Valid() bool {
 	case LocalSkillScanRuntimeCodex:
 		return true
 	case LocalSkillScanRuntimeCursor:
+		return true
+	case LocalSkillScanRuntimeDsh:
 		return true
 	case LocalSkillScanRuntimeGemini:
 		return true
@@ -9086,6 +9110,7 @@ const (
 	LocalSkillScanRequestRuntimeClaude      LocalSkillScanRequestRuntimeType = "claude"
 	LocalSkillScanRequestRuntimeCodex       LocalSkillScanRequestRuntimeType = "codex"
 	LocalSkillScanRequestRuntimeCursor      LocalSkillScanRequestRuntimeType = "cursor"
+	LocalSkillScanRequestRuntimeDsh         LocalSkillScanRequestRuntimeType = "dsh"
 	LocalSkillScanRequestRuntimeGemini      LocalSkillScanRequestRuntimeType = "gemini"
 	LocalSkillScanRequestRuntimeHermes      LocalSkillScanRequestRuntimeType = "hermes"
 	LocalSkillScanRequestRuntimeOpencode    LocalSkillScanRequestRuntimeType = "opencode"
@@ -9102,6 +9127,8 @@ func (e LocalSkillScanRequestRuntimeType) Valid() bool {
 	case LocalSkillScanRequestRuntimeCodex:
 		return true
 	case LocalSkillScanRequestRuntimeCursor:
+		return true
+	case LocalSkillScanRequestRuntimeDsh:
 		return true
 	case LocalSkillScanRequestRuntimeGemini:
 		return true
@@ -10256,6 +10283,7 @@ const (
 	ModelSourceRuntimeClaude      ModelSourceRuntime = "claude"
 	ModelSourceRuntimeCodex       ModelSourceRuntime = "codex"
 	ModelSourceRuntimeCursor      ModelSourceRuntime = "cursor"
+	ModelSourceRuntimeDsh         ModelSourceRuntime = "dsh"
 	ModelSourceRuntimeGemini      ModelSourceRuntime = "gemini"
 	ModelSourceRuntimeHermes      ModelSourceRuntime = "hermes"
 	ModelSourceRuntimeOpencode    ModelSourceRuntime = "opencode"
@@ -10272,6 +10300,8 @@ func (e ModelSourceRuntime) Valid() bool {
 	case ModelSourceRuntimeCodex:
 		return true
 	case ModelSourceRuntimeCursor:
+		return true
+	case ModelSourceRuntimeDsh:
 		return true
 	case ModelSourceRuntimeGemini:
 		return true
@@ -25805,6 +25835,24 @@ type LocalComputerWorkspaceGrant struct {
 // LocalComputerWorkspaceGrantMode defines model for LocalComputerWorkspaceGrant.Mode.
 type LocalComputerWorkspaceGrantMode string
 
+// LocalDshSettingsUpdateRequest Request body to toggle host DeepSeek Harness extension reuse on a Local Computer.
+type LocalDshSettingsUpdateRequest struct {
+	AllowHostPlugins bool `json:"allow_host_plugins"`
+}
+
+// LocalDshSettingsView DeepSeek Harness extension isolation preference for a Local Computer.
+type LocalDshSettingsView struct {
+	// AllowHostPlugins Whether LingerX reuses local DeepSeek Harness extensions directly alongside the assistant (off by default). Omitted when the Computer is offline and the live value cannot be confirmed.
+	AllowHostPlugins *bool `json:"allow_host_plugins,omitempty"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId Id   `json:"computer_id"`
+	Online     bool `json:"online"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
 // LocalGatewayFallbackPolicy Offline fallback behavior when the local Magpie gateway is unreachable. When Privacy Airlock is active, silent fallback to direct unproxied cloud endpoints is always blocked fail-closed.
 type LocalGatewayFallbackPolicy string
 
@@ -27403,6 +27451,16 @@ type LocalMultimodalModelViewOrigin string
 // LocalMultimodalModelViewState defines model for LocalMultimodalModelView.State.
 type LocalMultimodalModelViewState string
 
+// LocalMultimodalOcrStatus Live local ONNX Runtime and PP-OCRv6 OCR status.
+type LocalMultimodalOcrStatus struct {
+	ActiveProvider *string `json:"active_provider,omitempty"`
+	EngineReady    bool    `json:"engine_ready"`
+	Installed      bool    `json:"installed"`
+	Model          *string `json:"model,omitempty"`
+	ModelInstalled bool    `json:"model_installed"`
+	Running        bool    `json:"running"`
+}
+
 // LocalMultimodalStatusView Live local multimodal runtime and 24 GiB unified-memory MemoryArbiter status queried from an online owned Local Computer.
 type LocalMultimodalStatusView struct {
 	// Arbiter Live unified-memory MemoryArbiter status reported by an online Local Computer.
@@ -27417,8 +27475,11 @@ type LocalMultimodalStatusView struct {
 	Image               *LocalMultimodalImageStatus `json:"image,omitempty"`
 	ManagementAvailable *bool                       `json:"management_available,omitempty"`
 	Models              *[]LocalMultimodalModelView `json:"models,omitempty"`
-	Online              bool                        `json:"online"`
-	PlatformSupported   *bool                       `json:"platform_supported,omitempty"`
+
+	// Ocr Live local ONNX Runtime and PP-OCRv6 OCR status.
+	Ocr               *LocalMultimodalOcrStatus `json:"ocr,omitempty"`
+	Online            bool                      `json:"online"`
+	PlatformSupported *bool                     `json:"platform_supported,omitempty"`
 
 	// Video Live local Wan2.1 exclusive video generation engine status.
 	Video *LocalMultimodalVideoStatus `json:"video,omitempty"`
@@ -27430,6 +27491,31 @@ type LocalMultimodalVideoStatus struct {
 	Attached    bool    `json:"attached"`
 	Installed   bool    `json:"installed"`
 	Running     bool    `json:"running"`
+}
+
+// LocalOcrLine One recognized text line from on-device PP-OCRv6 inference.
+type LocalOcrLine struct {
+	// Box Four corner [x, y] pixel coordinates ordered clockwise around the text region.
+	Box        [][]float32 `json:"box"`
+	Confidence float32     `json:"confidence"`
+	Text       string      `json:"text"`
+}
+
+// LocalOcrRequest Base64-encoded image submitted for on-device local OCR recognition.
+type LocalOcrRequest struct {
+	// ImageBase64 Base64-encoded PNG, JPEG, WebP, BMP, or TIFF image bytes (up to 2.5 MiB raw).
+	ImageBase64 string  `json:"image_base64"`
+	MimeType    *string `json:"mime_type,omitempty"`
+	Model       *string `json:"model,omitempty"`
+}
+
+// LocalOcrResponse Local PP-OCRv6 text recognition result produced on an owned Local Computer.
+type LocalOcrResponse struct {
+	LatencyMs float32        `json:"latency_ms"`
+	Lines     []LocalOcrLine `json:"lines"`
+	Model     string         `json:"model"`
+	Provider  string         `json:"provider"`
+	Text      string         `json:"text"`
 }
 
 // LocalPerfRollupResponse Read-only 7d or 30d per-model local inference rollup for one owned Local Computer.
@@ -38898,6 +38984,9 @@ type PutLocalComputerBrowserConnectionJSONRequestBody = BrowserConnectionConfigu
 // PostLocalComputerBrowserPairingJSONRequestBody defines body for PostLocalComputerBrowserPairing for application/json ContentType.
 type PostLocalComputerBrowserPairingJSONRequestBody = BrowserPairingStartRequest
 
+// SetLocalComputerDshSettingsJSONRequestBody defines body for SetLocalComputerDshSettings for application/json ContentType.
+type SetLocalComputerDshSettingsJSONRequestBody = LocalDshSettingsUpdateRequest
+
 // StartLocalComputerBenchmarkRunJSONRequestBody defines body for StartLocalComputerBenchmarkRun for application/json ContentType.
 type StartLocalComputerBenchmarkRunJSONRequestBody = LocalBenchmarkStartRequest
 
@@ -38933,6 +39022,9 @@ type ActOnLocalComputerModelsKitUpdateJSONRequestBody = LocalModelsKitUpdateActi
 
 // ActOnLocalComputerMultimodalJSONRequestBody defines body for ActOnLocalComputerMultimodal for application/json ContentType.
 type ActOnLocalComputerMultimodalJSONRequestBody = LocalMultimodalActionRequest
+
+// RunLocalComputerOcrJSONRequestBody defines body for RunLocalComputerOcr for application/json ContentType.
+type RunLocalComputerOcrJSONRequestBody = LocalOcrRequest
 
 // ActOnLocalComputerModelJSONRequestBody defines body for ActOnLocalComputerModel for application/json ContentType.
 type ActOnLocalComputerModelJSONRequestBody = LocalModelActionRequest

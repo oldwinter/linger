@@ -5,6 +5,7 @@ import antigravityLogo from "./runtime-logos/antigravity.svg";
 import claudeLogo from "./runtime-logos/claude.svg";
 import codexLogo from "./runtime-logos/codex.svg";
 import cursorLogo from "./runtime-logos/cursor.svg";
+import dshLogo from "./runtime-logos/dsh.svg";
 import geminiLogo from "./runtime-logos/gemini.svg";
 import hermesLogo from "./runtime-logos/hermes.svg";
 import opencodeLogo from "./runtime-logos/opencode.svg";
@@ -15,6 +16,7 @@ const logos: Record<TeamHubLocalRuntimeType, string> = {
   claude: claudeLogo,
   codex: codexLogo,
   cursor: cursorLogo,
+  dsh: dshLogo,
   gemini: geminiLogo,
   hermes: hermesLogo,
   opencode: opencodeLogo,

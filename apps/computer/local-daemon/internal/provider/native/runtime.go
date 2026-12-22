@@ -24,7 +24,7 @@ var ErrSessionNotFound = errors.New("native session not found")
 var ErrProviderPrepareNotEligible = errors.New("provider prepare is not eligible")
 
 // Kinds lists the Runtime kinds this package can open.
-var Kinds = []string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"}
+var Kinds = []string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh"}
 
 func Supports(kind string) bool {
 	for _, known := range Kinds {
@@ -49,7 +49,7 @@ func Open(kind string, profile Profile) (Runtime, error) {
 		return newPiRuntime(profile), nil
 	case "antigravity":
 		return newAntigravityRuntime(profile), nil
-	case "gemini", "cursor", "opencode", "hermes":
+	case "gemini", "cursor", "opencode", "hermes", "dsh":
 		return newBYORACPRuntime(kind, profile)
 	}
 	return nil, fmt.Errorf("native runtime %q is unsupported", kind)
@@ -139,6 +139,11 @@ type RunSpec struct {
 	SkillsDir    string
 	Model        string
 	DefaultModel string
+	// ExpectedProviderID, when non-empty (such as during ExternalGateway
+	// takeover on DeepSeek Harness), enforces fail-closed pre-prompt
+	// verification that the live ACP session's active model belongs to this
+	// provider and never silently falls back to deepseek-official.
+	ExpectedProviderID string
 	// OfferedModels lists the model IDs last discovered for this Runtime; empty
 	// when discovery has no catalog. Used for diagnostics and user-facing
 	// guidance when a requested model is rejected.
@@ -240,10 +245,13 @@ type Outcome struct {
 	// PublicDetail carries redacted-eligible, public-safe failure text set
 	// only from structured provider/runtime notices (never CLI stderr).
 	PublicDetail string
-	SessionID    string
-	TurnID       string
-	ElapsedMs    int64
-	Diagnostics  RuntimeFailureDiagnostics
+	// Warnings carries redacted non-fatal runtime warnings (for example when
+	// a provider rejects or ignores an explicit reasoning_effort option write).
+	Warnings    []string
+	SessionID   string
+	TurnID      string
+	ElapsedMs   int64
+	Diagnostics RuntimeFailureDiagnostics
 	// FailureCode is a public failure code set only from a runtime-specific
 	// structured signal; empty leaves classification to Diagnostics.
 	FailureCode string

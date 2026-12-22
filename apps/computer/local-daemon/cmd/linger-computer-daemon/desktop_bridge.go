@@ -274,8 +274,7 @@ func (c *desktopBridgeClient) sendStatus(current desktopStatus) (time.Duration, 
 	if err != nil {
 		return 0, 0, err
 	}
-	snapshot := current
-	snapshot.ComputerUseApps = cloneComputerUseApps(current.ComputerUseApps)
+	snapshot := cloneDesktopStatus(current)
 	c.lastSent = &snapshot
 	return recoveredFor, recoveredTimeouts, nil
 }
@@ -325,6 +324,7 @@ type desktopBridge struct {
 	onInterruptForUpdate     func(reason string)
 	onAirgapSet              func(enabled bool, source string) error
 	onModuleSet              func(module string, enabled bool) error
+	onDaemonModeSet          func(mode string) (string, int, int, error)
 	onSetWorldRadioAirGapped func(enabled bool)
 	statusSource             desktopStatusSource
 	shutdown                 func(reason string)
@@ -973,6 +973,9 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 	case "module.set":
 		b.handleModuleSetLine(client, line)
 		return false
+	case "daemon_mode.set":
+		b.handleDaemonModeSetLine(client, line)
+		return false
 	default:
 		b.mu.Unlock()
 		return false
@@ -987,11 +990,16 @@ func (b *desktopBridge) runStatusAndOrphanLoop(ctx context.Context, source deskt
 	var idleDetachedSince time.Time
 	var lastOrphanDeferredLog time.Time
 	var lastObservedEpoch uint64
+	var notifyCh <-chan struct{}
+	if n, ok := source.(statusChangeNotifier); ok {
+		notifyCh = n.StatusNotify()
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-notifyCh:
 		case <-ticker.C:
 		}
 		if source == nil {

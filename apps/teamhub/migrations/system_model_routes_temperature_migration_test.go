@@ -7,9 +7,9 @@ import (
 )
 
 func TestSystemModelRoutesTemperatureMigration(t *testing.T) {
-	raw, err := os.ReadFile("01034_system_model_routes_temperature.sql")
+	raw, err := os.ReadFile("01035_system_model_routes_temperature.sql")
 	if err != nil {
-		t.Fatalf("read 01034_system_model_routes_temperature.sql: %v", err)
+		t.Fatalf("read 01035_system_model_routes_temperature.sql: %v", err)
 	}
 	sql := string(raw)
 	upPart, downPart, ok := strings.Cut(sql, "-- +goose Down")

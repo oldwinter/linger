@@ -562,9 +562,17 @@ export class ModelQueue {
       : locality;
   }
 
+  #endpointModelIdentity(endpoint: ModelEndpoint): string | undefined {
+    if (endpoint.runtimeType === "dsh") {
+      const normalized = normalizeDshModelId(endpoint.model);
+      return normalized || undefined;
+    }
+    return normalizeLocalPiModel(endpoint.model);
+  }
+
   #waiterLocality(endpoint: ModelEndpoint, enqueuedAt: number) {
     return {
-      model: normalizeLocalPiModel(endpoint.model),
+      model: this.#endpointModelIdentity(endpoint),
       enqueuedAt,
     };
   }
@@ -589,7 +597,7 @@ export class ModelQueue {
         get active() {
           return this.places.activeLeases.size;
         },
-        model: normalizeLocalPiModel(endpoint.model),
+        model: this.#endpointModelIdentity(endpoint),
         locality: this.#locality(endpoint),
         suspended: 0,
         activeNonBackground: 0,
@@ -1683,4 +1691,7 @@ export class ModelQueue {
     }
   }
 }
-import { normalizeLocalPiModel } from "@linger/service-kit/local-pi-model";
+import {
+  normalizeDshModelId,
+  normalizeLocalPiModel,
+} from "@linger/service-kit/local-pi-model";

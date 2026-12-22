@@ -1339,6 +1339,56 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/ocr": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Run on-device local OCR (PP-OCRv6) against an uploaded image on an owned Local Computer.
+     * @description Only the Computer owner may invoke live local OCR testing on their online Local Computer. Accepts a base64-encoded PNG, JPEG, WebP, BMP, or TIFF image (up to 2.5 MiB raw) and runs offline ONNX Runtime inference on the Local Computer with zero outbound model traffic.
+     */
+    post: operations["runLocalComputerOcr"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-settings": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read DeepSeek Harness extension isolation settings for an owned Local Computer.
+     * @description Only the Computer owner may read DeepSeek Harness settings. When the Computer is offline, returns the safe default isolated setting (allow_host_plugins=false).
+     */
+    get: operations["getLocalComputerDshSettings"];
+    /**
+     * Update DeepSeek Harness extension isolation settings on an owned Local Computer.
+     * @description Persists whether LingerX may reuse host DeepSeek Harness extensions directly alongside the assistant outside the workspace sandbox on the Local Computer. Default is false (isolated managed home).
+     */
+    put: operations["setLocalComputerDshSettings"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel": {
     parameters: {
       query?: never;
@@ -12178,7 +12228,8 @@ export interface components {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes";
+      | "hermes"
+      | "dsh";
     /** @description Agents run on one of the Sponsor's Local Computers. Placement requires computer_id, runtime_type, and workspace_grant_id; TeamHub validates that invariant before persistence. */
     AgentRuntimePlacement: {
       /** @enum {string} */
@@ -13688,7 +13739,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
     };
     LocalSkillCandidate: {
       native_source?: string;
@@ -13720,7 +13772,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
       expires_at: components["schemas"]["Timestamp"];
       items: components["schemas"]["LocalSkillCandidate"][];
     };
@@ -13734,7 +13787,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
       skill_name: string;
       expected_package_sha256?: string;
       /** @description Must be true to import a local Skill whose package includes runnable scripts. */
@@ -14044,6 +14098,15 @@ export interface components {
       attached: boolean;
       active_model?: string;
     };
+    /** @description Live local ONNX Runtime and PP-OCRv6 OCR status. */
+    LocalMultimodalOcrStatus: {
+      installed: boolean;
+      engine_ready: boolean;
+      model_installed: boolean;
+      running: boolean;
+      active_provider?: string;
+      model?: string;
+    };
     /** @description Live unified-memory MemoryArbiter status reported by an online Local Computer. */
     LocalMultimodalArbiterStatus: {
       /** Format: int64 */
@@ -14087,10 +14150,10 @@ export interface components {
     /** @description Managed or externally detected non-LLM local inference engine (oMLX, mflux, mlx-video). */
     LocalMultimodalEngineView: {
       /** @enum {string} */
-      id: "omlx" | "mflux" | "mlx-video";
+      id: "omlx" | "mflux" | "mlx-video" | "onnx-runtime";
       name: string;
       /** @enum {string} */
-      modality: "retrieval" | "image" | "video";
+      modality: "retrieval" | "image" | "video" | "ocr" | "onnx";
       /** @enum {string} */
       state: "absent" | "installing" | "installed" | "uninstalling" | "failed";
       /** @enum {string} */
@@ -14114,9 +14177,9 @@ export interface components {
       id: string;
       name: string;
       /** @enum {string} */
-      engine: "omlx" | "mflux" | "mlx-video";
+      engine: "omlx" | "mflux" | "mlx-video" | "onnx-runtime";
       /** @enum {string} */
-      modality: "retrieval" | "image" | "video";
+      modality: "retrieval" | "image" | "video" | "ocr";
       role: string;
       license: string;
       quantization: string;
@@ -14156,6 +14219,7 @@ export interface components {
       platform_supported?: boolean;
       image?: components["schemas"]["LocalMultimodalImageStatus"];
       video?: components["schemas"]["LocalMultimodalVideoStatus"];
+      ocr?: components["schemas"]["LocalMultimodalOcrStatus"];
       arbiter?: components["schemas"]["LocalMultimodalArbiterStatus"];
       engines?: components["schemas"]["LocalMultimodalEngineView"][];
       models?: components["schemas"]["LocalMultimodalModelView"][];
@@ -14179,6 +14243,40 @@ export interface components {
     LocalMultimodalActionResponse: {
       accepted: boolean;
       status: components["schemas"]["LocalMultimodalStatusView"];
+    };
+    /** @description Base64-encoded image submitted for on-device local OCR recognition. */
+    LocalOcrRequest: {
+      /** @description Base64-encoded PNG, JPEG, WebP, BMP, or TIFF image bytes (up to 2.5 MiB raw). */
+      image_base64: string;
+      mime_type?: string;
+      model?: string;
+    };
+    /** @description One recognized text line from on-device PP-OCRv6 inference. */
+    LocalOcrLine: {
+      text: string;
+      confidence: number;
+      /** @description Four corner [x, y] pixel coordinates ordered clockwise around the text region. */
+      box: number[][];
+    };
+    /** @description Local PP-OCRv6 text recognition result produced on an owned Local Computer. */
+    LocalOcrResponse: {
+      text: string;
+      lines: components["schemas"]["LocalOcrLine"][];
+      latency_ms: number;
+      provider: string;
+      model: string;
+    };
+    /** @description DeepSeek Harness extension isolation preference for a Local Computer. */
+    LocalDshSettingsView: {
+      computer_id: components["schemas"]["Id"];
+      online: boolean;
+      /** @description Whether LingerX reuses local DeepSeek Harness extensions directly alongside the assistant (off by default). Omitted when the Computer is offline and the live value cannot be confirmed. */
+      allow_host_plugins?: boolean;
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    /** @description Request body to toggle host DeepSeek Harness extension reuse on a Local Computer. */
+    LocalDshSettingsUpdateRequest: {
+      allow_host_plugins: boolean;
     };
     /** @description Local hardware acceleration preference and detected backend for a Local Computer. */
     LocalHardwareAccelView: {
@@ -15294,7 +15392,8 @@ export interface components {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes";
+      | "hermes"
+      | "dsh";
     /**
      * @description Wire format of a BYOK upstream endpoint. The owner's client derives it from the end of the request address, else from the Runtime's own format; the Computer does not probe for it.
      * @enum {string}
@@ -31240,6 +31339,102 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["LocalMultimodalActionResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  runLocalComputerOcr: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalOcrRequest"];
+      };
+    };
+    responses: {
+      /** @description Recognized text lines, confidence scores, bounding polygons, latency, and active ONNX provider. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalOcrResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getLocalComputerDshSettings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current DeepSeek Harness settings for this Computer. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalDshSettingsView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  setLocalComputerDshSettings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalDshSettingsUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated DeepSeek Harness settings for this Computer. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalDshSettingsView"];
         };
       };
       400: components["responses"]["BadRequest"];

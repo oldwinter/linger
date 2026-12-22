@@ -470,6 +470,70 @@ components:
           type: string
         message_id:
           $ref: "./common.yaml#/components/schemas/Id"
+    InternalIMChannelRunCommandRequest:
+      type: object
+      additionalProperties: false
+      required: [command, sender_external_id]
+      properties:
+        command:
+          type: string
+          enum: [status, stop]
+          x-enum-varnames: [IMRunStatus, IMRunStop]
+        sender_external_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        expected_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        sent_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    InternalIMChannelRunCommandResponse:
+      type: object
+      additionalProperties: false
+      required: [runs]
+      properties:
+        runs:
+          type: array
+          items:
+            $ref: "#/components/schemas/InternalIMChannelRunSummary"
+    InternalIMChannelRunSummary:
+      type: object
+      additionalProperties: false
+      required: [agent_name, phase, created_at, event_ordinal]
+      properties:
+        agent_name:
+          type: string
+        phase:
+          type: string
+          enum: [queued, starting, running, background]
+          x-enum-varnames:
+            [IMRunQueued, IMRunStarting, IMRunRunning, IMRunBackground]
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        event_ordinal:
+          type: integer
+          format: int64
+        total_tokens:
+          type: integer
+          format: int64
+        stop_status:
+          type: string
+          enum:
+            [
+              cancel_requested,
+              canceled,
+              already_terminal,
+              unavailable,
+              unconfirmed,
+            ]
+          x-enum-varnames:
+            [
+              IMStopRequested,
+              IMStopCanceled,
+              IMStopTerminal,
+              IMStopUnavailable,
+              IMStopUnconfirmed,
+            ]
     InternalIMChannelDecisionRequest:
       type: object
       additionalProperties: false

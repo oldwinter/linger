@@ -2046,3 +2046,63 @@ func TestLocalAiControllerHardwareAccelRoundtrip(t *testing.T) {
 		t.Fatalf("persisted state must remain enabled=true after stale seq, got %+v", afterStale)
 	}
 }
+
+func TestLocalAiControllerDSHSettingsRoundtrip(t *testing.T) {
+	t.Parallel()
+
+	ctrl := NewLocalAiController("comp-dsh-settings")
+	ctrl.SetStateDir(t.TempDir())
+
+	initial, err := ctrl.Execute("dsh_settings_get", nil)
+	if err != nil {
+		t.Fatalf("dsh_settings_get: %v", err)
+	}
+	if allow, _ := initial["allow_host_plugins"].(bool); allow {
+		t.Fatalf("expected allow_host_plugins=false by default, got %+v", initial)
+	}
+
+	enabled, err := ctrl.Execute("dsh_settings_set", mustJSON(map[string]any{"allow_host_plugins": true}))
+	if err != nil {
+		t.Fatalf("dsh_settings_set(true): %v", err)
+	}
+	if allow, _ := enabled["allow_host_plugins"].(bool); !allow {
+		t.Fatalf("expected allow_host_plugins=true after set, got %+v", enabled)
+	}
+
+	reloaded, err := ctrl.Execute("dsh_settings_get", nil)
+	if err != nil {
+		t.Fatalf("dsh_settings_get after enable: %v", err)
+	}
+	if allow, _ := reloaded["allow_host_plugins"].(bool); !allow {
+		t.Fatalf("expected persisted allow_host_plugins=true, got %+v", reloaded)
+	}
+
+	disabled, err := ctrl.Execute("dsh_settings_set", mustJSON(map[string]any{"allow_host_plugins": false}))
+	if err != nil {
+		t.Fatalf("dsh_settings_set(false): %v", err)
+	}
+	if allow, _ := disabled["allow_host_plugins"].(bool); allow {
+		t.Fatalf("expected allow_host_plugins=false after disable, got %+v", disabled)
+	}
+
+	if _, err := ctrl.Execute("dsh_settings_set", mustJSON(map[string]any{})); err == nil {
+		t.Fatal("expected error when allow_host_plugins field is missing")
+	}
+}
+
+func TestLocalAiControllerDSHSettingsGetPropagatesReadError(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	// Write corrupt JSON so ReadDSHSettings fails; dsh_settings_get MUST return
+	// an error instead of silently reporting allow_host_plugins=false.
+	if err := os.WriteFile(filepath.Join(stateDir, "dsh-settings.json"), []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctrl := NewLocalAiController("comp-dsh-corrupt")
+	ctrl.SetStateDir(stateDir)
+
+	if res, err := ctrl.Execute("dsh_settings_get", nil); err == nil {
+		t.Fatalf("expected dsh_settings_get to propagate read error on corrupt file, got res=%+v", res)
+	}
+}

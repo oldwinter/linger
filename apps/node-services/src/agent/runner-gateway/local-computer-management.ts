@@ -415,6 +415,13 @@ export const DEFAULT_LOCAL_RUNTIME_MODELS: LocalRuntimeModelCatalog = {
       allowedReasoningEffort: [],
     },
   ],
+  dsh: [
+    {
+      id: "dsh-default",
+      label: "DeepSeek Harness default",
+      allowedReasoningEffort: [],
+    },
+  ],
 };
 
 export interface LocalPlacementRequirement {
@@ -1178,6 +1185,7 @@ export const runtimeModelCatalogForComputer = (
     "cursor",
     "opencode",
     "hermes",
+    "dsh",
   ] as const) {
     const diagnostic = hello.runtime_diagnostics.find(
       ({ type }) => type === runtimeType,
@@ -1265,6 +1273,7 @@ export const validateRuntimeModelCatalog = (
     "cursor",
     "opencode",
     "hermes",
+    "dsh",
   ] as const) {
     const models = catalog[runtimeType];
     const ids = new Set<string>();

@@ -563,6 +563,7 @@ const (
 	AgentRuntimeLocalComputerRuntimesClaude      AgentRuntimeLocalComputerRuntimes = "claude"
 	AgentRuntimeLocalComputerRuntimesCodex       AgentRuntimeLocalComputerRuntimes = "codex"
 	AgentRuntimeLocalComputerRuntimesCursor      AgentRuntimeLocalComputerRuntimes = "cursor"
+	AgentRuntimeLocalComputerRuntimesDsh         AgentRuntimeLocalComputerRuntimes = "dsh"
 	AgentRuntimeLocalComputerRuntimesGemini      AgentRuntimeLocalComputerRuntimes = "gemini"
 	AgentRuntimeLocalComputerRuntimesHermes      AgentRuntimeLocalComputerRuntimes = "hermes"
 	AgentRuntimeLocalComputerRuntimesOpencode    AgentRuntimeLocalComputerRuntimes = "opencode"
@@ -579,6 +580,8 @@ func (e AgentRuntimeLocalComputerRuntimes) Valid() bool {
 	case AgentRuntimeLocalComputerRuntimesCodex:
 		return true
 	case AgentRuntimeLocalComputerRuntimesCursor:
+		return true
+	case AgentRuntimeLocalComputerRuntimesDsh:
 		return true
 	case AgentRuntimeLocalComputerRuntimesGemini:
 		return true
@@ -902,6 +905,7 @@ const (
 	ConnectAgentRuntimeLocalComputerRequestRuntimesClaude      ConnectAgentRuntimeLocalComputerRequestRuntimes = "claude"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesCodex       ConnectAgentRuntimeLocalComputerRequestRuntimes = "codex"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesCursor      ConnectAgentRuntimeLocalComputerRequestRuntimes = "cursor"
+	ConnectAgentRuntimeLocalComputerRequestRuntimesDsh         ConnectAgentRuntimeLocalComputerRequestRuntimes = "dsh"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesGemini      ConnectAgentRuntimeLocalComputerRequestRuntimes = "gemini"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesHermes      ConnectAgentRuntimeLocalComputerRequestRuntimes = "hermes"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesOpencode    ConnectAgentRuntimeLocalComputerRequestRuntimes = "opencode"
@@ -918,6 +922,8 @@ func (e ConnectAgentRuntimeLocalComputerRequestRuntimes) Valid() bool {
 	case ConnectAgentRuntimeLocalComputerRequestRuntimesCodex:
 		return true
 	case ConnectAgentRuntimeLocalComputerRequestRuntimesCursor:
+		return true
+	case ConnectAgentRuntimeLocalComputerRequestRuntimesDsh:
 		return true
 	case ConnectAgentRuntimeLocalComputerRequestRuntimesGemini:
 		return true
@@ -1442,6 +1448,75 @@ func (e InternalIMChannelOutboundEventEventType) Valid() bool {
 	case CardChanged:
 		return true
 	case MessageCreated:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for InternalIMChannelRunCommandRequestCommand.
+const (
+	IMRunStatus InternalIMChannelRunCommandRequestCommand = "status"
+	IMRunStop   InternalIMChannelRunCommandRequestCommand = "stop"
+)
+
+// Valid indicates whether the value is a known member of the InternalIMChannelRunCommandRequestCommand enum.
+func (e InternalIMChannelRunCommandRequestCommand) Valid() bool {
+	switch e {
+	case IMRunStatus:
+		return true
+	case IMRunStop:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for InternalIMChannelRunSummaryPhase.
+const (
+	IMRunBackground InternalIMChannelRunSummaryPhase = "background"
+	IMRunQueued     InternalIMChannelRunSummaryPhase = "queued"
+	IMRunRunning    InternalIMChannelRunSummaryPhase = "running"
+	IMRunStarting   InternalIMChannelRunSummaryPhase = "starting"
+)
+
+// Valid indicates whether the value is a known member of the InternalIMChannelRunSummaryPhase enum.
+func (e InternalIMChannelRunSummaryPhase) Valid() bool {
+	switch e {
+	case IMRunBackground:
+		return true
+	case IMRunQueued:
+		return true
+	case IMRunRunning:
+		return true
+	case IMRunStarting:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for InternalIMChannelRunSummaryStopStatus.
+const (
+	IMStopCanceled    InternalIMChannelRunSummaryStopStatus = "canceled"
+	IMStopRequested   InternalIMChannelRunSummaryStopStatus = "cancel_requested"
+	IMStopTerminal    InternalIMChannelRunSummaryStopStatus = "already_terminal"
+	IMStopUnavailable InternalIMChannelRunSummaryStopStatus = "unavailable"
+	IMStopUnconfirmed InternalIMChannelRunSummaryStopStatus = "unconfirmed"
+)
+
+// Valid indicates whether the value is a known member of the InternalIMChannelRunSummaryStopStatus enum.
+func (e InternalIMChannelRunSummaryStopStatus) Valid() bool {
+	switch e {
+	case IMStopCanceled:
+		return true
+	case IMStopRequested:
+		return true
+	case IMStopTerminal:
+		return true
+	case IMStopUnavailable:
+		return true
+	case IMStopUnconfirmed:
 		return true
 	default:
 		return false
@@ -2309,6 +2384,7 @@ const (
 	LocalRuntimeTypeClaude      LocalRuntimeType = "claude"
 	LocalRuntimeTypeCodex       LocalRuntimeType = "codex"
 	LocalRuntimeTypeCursor      LocalRuntimeType = "cursor"
+	LocalRuntimeTypeDsh         LocalRuntimeType = "dsh"
 	LocalRuntimeTypeGemini      LocalRuntimeType = "gemini"
 	LocalRuntimeTypeHermes      LocalRuntimeType = "hermes"
 	LocalRuntimeTypeOpencode    LocalRuntimeType = "opencode"
@@ -2325,6 +2401,8 @@ func (e LocalRuntimeType) Valid() bool {
 	case LocalRuntimeTypeCodex:
 		return true
 	case LocalRuntimeTypeCursor:
+		return true
+	case LocalRuntimeTypeDsh:
 		return true
 	case LocalRuntimeTypeGemini:
 		return true
@@ -2972,6 +3050,7 @@ const (
 	RuntimePermissionActionRuntimeClaude      RuntimePermissionActionRuntime = "claude"
 	RuntimePermissionActionRuntimeCodex       RuntimePermissionActionRuntime = "codex"
 	RuntimePermissionActionRuntimeCursor      RuntimePermissionActionRuntime = "cursor"
+	RuntimePermissionActionRuntimeDsh         RuntimePermissionActionRuntime = "dsh"
 	RuntimePermissionActionRuntimeGemini      RuntimePermissionActionRuntime = "gemini"
 	RuntimePermissionActionRuntimeHermes      RuntimePermissionActionRuntime = "hermes"
 	RuntimePermissionActionRuntimeOpencode    RuntimePermissionActionRuntime = "opencode"
@@ -2988,6 +3067,8 @@ func (e RuntimePermissionActionRuntime) Valid() bool {
 	case RuntimePermissionActionRuntimeCodex:
 		return true
 	case RuntimePermissionActionRuntimeCursor:
+		return true
+	case RuntimePermissionActionRuntimeDsh:
 		return true
 	case RuntimePermissionActionRuntimeGemini:
 		return true
@@ -3482,6 +3563,7 @@ const (
 	TouchAgentRuntimeLocalComputerRequestRuntimesClaude      TouchAgentRuntimeLocalComputerRequestRuntimes = "claude"
 	TouchAgentRuntimeLocalComputerRequestRuntimesCodex       TouchAgentRuntimeLocalComputerRequestRuntimes = "codex"
 	TouchAgentRuntimeLocalComputerRequestRuntimesCursor      TouchAgentRuntimeLocalComputerRequestRuntimes = "cursor"
+	TouchAgentRuntimeLocalComputerRequestRuntimesDsh         TouchAgentRuntimeLocalComputerRequestRuntimes = "dsh"
 	TouchAgentRuntimeLocalComputerRequestRuntimesGemini      TouchAgentRuntimeLocalComputerRequestRuntimes = "gemini"
 	TouchAgentRuntimeLocalComputerRequestRuntimesHermes      TouchAgentRuntimeLocalComputerRequestRuntimes = "hermes"
 	TouchAgentRuntimeLocalComputerRequestRuntimesOpencode    TouchAgentRuntimeLocalComputerRequestRuntimes = "opencode"
@@ -3498,6 +3580,8 @@ func (e TouchAgentRuntimeLocalComputerRequestRuntimes) Valid() bool {
 	case TouchAgentRuntimeLocalComputerRequestRuntimesCodex:
 		return true
 	case TouchAgentRuntimeLocalComputerRequestRuntimesCursor:
+		return true
+	case TouchAgentRuntimeLocalComputerRequestRuntimesDsh:
 		return true
 	case TouchAgentRuntimeLocalComputerRequestRuntimesGemini:
 		return true
@@ -5873,6 +5957,44 @@ type InternalIMChannelRecentMessage struct {
 type InternalIMChannelRecentMessages struct {
 	Items []InternalIMChannelRecentMessage `json:"items"`
 }
+
+// InternalIMChannelRunCommandRequest defines model for InternalIMChannelRunCommandRequest.
+type InternalIMChannelRunCommandRequest struct {
+	Command InternalIMChannelRunCommandRequestCommand `json:"command"`
+
+	// ExpectedRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ExpectedRoomId   *Id    `json:"expected_room_id,omitempty"`
+	SenderExternalId string `json:"sender_external_id"`
+
+	// SentAt UTC timestamp in RFC 3339 format with an explicit offset.
+	SentAt *Timestamp `json:"sent_at,omitempty"`
+}
+
+// InternalIMChannelRunCommandRequestCommand defines model for InternalIMChannelRunCommandRequest.Command.
+type InternalIMChannelRunCommandRequestCommand string
+
+// InternalIMChannelRunCommandResponse defines model for InternalIMChannelRunCommandResponse.
+type InternalIMChannelRunCommandResponse struct {
+	Runs []InternalIMChannelRunSummary `json:"runs"`
+}
+
+// InternalIMChannelRunSummary defines model for InternalIMChannelRunSummary.
+type InternalIMChannelRunSummary struct {
+	AgentName string `json:"agent_name"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt    Timestamp                              `json:"created_at"`
+	EventOrdinal int64                                  `json:"event_ordinal"`
+	Phase        InternalIMChannelRunSummaryPhase       `json:"phase"`
+	StopStatus   *InternalIMChannelRunSummaryStopStatus `json:"stop_status,omitempty"`
+	TotalTokens  *int64                                 `json:"total_tokens,omitempty"`
+}
+
+// InternalIMChannelRunSummaryPhase defines model for InternalIMChannelRunSummary.Phase.
+type InternalIMChannelRunSummaryPhase string
+
+// InternalIMChannelRunSummaryStopStatus defines model for InternalIMChannelRunSummary.StopStatus.
+type InternalIMChannelRunSummaryStopStatus string
 
 // InternalIMChannelStatusReport defines model for InternalIMChannelStatusReport.
 type InternalIMChannelStatusReport struct {
@@ -8555,6 +8677,9 @@ type DecideInternalIMChannelDecisionJSONRequestBody = InternalIMChannelDecisionR
 
 // IngestInternalIMChannelInboundJSONRequestBody defines body for IngestInternalIMChannelInbound for application/json ContentType.
 type IngestInternalIMChannelInboundJSONRequestBody = InternalIMChannelInboundRequest
+
+// ExecuteInternalIMChannelRunCommandJSONRequestBody defines body for ExecuteInternalIMChannelRunCommand for application/json ContentType.
+type ExecuteInternalIMChannelRunCommandJSONRequestBody = InternalIMChannelRunCommandRequest
 
 // ReportInternalIMChannelStatusJSONRequestBody defines body for ReportInternalIMChannelStatus for application/json ContentType.
 type ReportInternalIMChannelStatusJSONRequestBody = InternalIMChannelStatusReport

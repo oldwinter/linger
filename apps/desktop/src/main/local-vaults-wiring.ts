@@ -173,12 +173,15 @@ export interface DesktopLocalVaultsDeps {
       readonly launchedPid?: number;
     } | void>;
   };
-  readonly localServer?: RestartCoreServiceHost;
+  readonly localServer?: RestartCoreServiceHost & {
+    readonly isGatewayManagedRecordMissing?: () => boolean;
+  };
   readonly bundleStore?: {
     readCurrent: () => Promise<{ readonly appVersion?: string } | undefined>;
   };
   readonly tray?: {
     setResourceManager?: (bridge: ResourceManagerBridge) => void;
+    setUnifiedGateway?: (bridge: UnifiedGatewayBridge) => void;
     refreshResourceHealth?: () => void;
   };
   readonly optionalPacks?: {
@@ -315,6 +318,10 @@ export function createDesktopLocalVaultsHost(options: {
     requestDaemon,
     getAppMetrics: () => electronApp.getAppMetrics?.() ?? [],
     resolveLocalServerHome: () => resourceDeps.localServer?.home,
+    resolveLocalServerInspectionError: () =>
+      resourceDeps.localServer?.isGatewayManagedRecordMissing?.()
+        ? "Managed local server installation record is missing."
+        : undefined,
     resolveDiagnosticHomes: () =>
       [options.home, resourceDeps.localServer?.home].filter(
         (entry): entry is string => Boolean(entry),
@@ -413,6 +420,7 @@ export function createDesktopLocalVaultsHost(options: {
   const unifiedGateway = new UnifiedGatewayBridge({
     requestDaemon,
   });
+  resourceDeps.tray?.setUnifiedGateway?.(unifiedGateway);
 
   return {
     fileOrganizer,

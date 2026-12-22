@@ -1489,6 +1489,108 @@ paths:
           $ref: '../components/common.yaml#/components/responses/BadGateway'
         '503':
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/ocr:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    post:
+      tags: [Local Computers]
+      operationId: runLocalComputerOcr
+      summary: Run on-device local OCR (PP-OCRv6) against an uploaded image on an owned Local Computer.
+      description: >-
+        Only the Computer owner may invoke live local OCR testing on their online Local Computer.
+        Accepts a base64-encoded PNG, JPEG, WebP, BMP, or TIFF image (up to 2.5 MiB raw) and runs
+        offline ONNX Runtime inference on the Local Computer with zero outbound model traffic.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-models.yaml#/components/schemas/LocalOcrRequest'
+      responses:
+        '200':
+          description: Recognized text lines, confidence scores, bounding polygons, latency, and active ONNX provider.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-models.yaml#/components/schemas/LocalOcrResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '413':
+          $ref: '../components/common.yaml#/components/responses/PayloadTooLarge'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-settings:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    get:
+      tags: [Local Computers]
+      operationId: getLocalComputerDshSettings
+      summary: Read DeepSeek Harness extension isolation settings for an owned Local Computer.
+      description: >-
+        Only the Computer owner may read DeepSeek Harness settings. When the Computer is offline,
+        returns the safe default isolated setting (allow_host_plugins=false).
+      responses:
+        '200':
+          description: Current DeepSeek Harness settings for this Computer.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-ai-lab.yaml#/components/schemas/LocalDshSettingsView'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+    put:
+      tags: [Local Computers]
+      operationId: setLocalComputerDshSettings
+      summary: Update DeepSeek Harness extension isolation settings on an owned Local Computer.
+      description: >-
+        Persists whether LingerX may reuse host DeepSeek Harness extensions directly alongside the
+        assistant outside the workspace sandbox on the Local Computer. Default is false (isolated
+        managed home).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-ai-lab.yaml#/components/schemas/LocalDshSettingsUpdateRequest'
+      responses:
+        '200':
+          description: Updated DeepSeek Harness settings for this Computer.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-ai-lab.yaml#/components/schemas/LocalDshSettingsView'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel:
     parameters:
       - $ref: '#/components/parameters/TenantId'

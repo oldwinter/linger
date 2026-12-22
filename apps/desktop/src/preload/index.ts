@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from "electron";
 
 import {
+  GATEWAY_MODE_IPC,
   IPC,
   framelessVoiceIslandInset,
   supportsFramelessVoiceIsland,
@@ -11,6 +12,7 @@ import {
   type DesktopDeepLinkEvent,
   type DesktopDeveloperModeState,
   type DesktopDriverInstallState,
+  type DesktopGatewayModeState,
   type DesktopInterfaceMode,
   type DesktopPocketNoteUpdateEvent,
   type DesktopQuickNoteShortcutState,
@@ -21,6 +23,7 @@ import {
   type IMessageStatus,
   type LingerDesktopApi,
   type OpenKitchenSnapshot,
+  type PowerAwakeStateSnapshot,
   type PreviewViewState,
 } from "../shared/api.js";
 import type { MobileCompanionState } from "../shared/mobile-companion.js";
@@ -264,6 +267,9 @@ const api: LingerDesktopApi = {
   },
   interfaceMode: {
     report: (mode) => ipcRenderer.invoke(IPC.interfaceModeReport, mode),
+    peekPending: () => ipcRenderer.invoke(IPC.interfaceModePeekPending),
+    ackPending: (mode) => ipcRenderer.invoke(IPC.interfaceModeAckPending, mode),
+    consumePending: () => ipcRenderer.invoke(IPC.interfaceModeConsumePending),
     onSet: (callback) => {
       const listener = (_event: unknown, mode: DesktopInterfaceMode): void =>
         callback(mode);
@@ -627,7 +633,27 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.unifiedGatewayUpdateConfig, patch),
     rotateKey: () => ipcRenderer.invoke(IPC.unifiedGatewayRotateKey),
     listModels: () => ipcRenderer.invoke(IPC.unifiedGatewayModels),
+    loadModel: (modelId) =>
+      ipcRenderer.invoke(IPC.unifiedGatewayLoadModel, modelId),
+    unloadModel: (modelId) =>
+      ipcRenderer.invoke(IPC.unifiedGatewayUnloadModel, modelId),
     getMetrics: () => ipcRenderer.invoke(IPC.unifiedGatewayMetrics),
+  },
+  gatewayMode: {
+    getState: () => ipcRenderer.invoke(GATEWAY_MODE_IPC.getState),
+    checkBusy: () => ipcRenderer.invoke(GATEWAY_MODE_IPC.checkBusy),
+    enter: (options) => ipcRenderer.invoke(GATEWAY_MODE_IPC.enter, options),
+    exit: (options) => ipcRenderer.invoke(GATEWAY_MODE_IPC.exit, options),
+    onState: (callback) => {
+      const listener = (
+        _event: unknown,
+        state: DesktopGatewayModeState,
+      ): void => callback(state);
+      ipcRenderer.on(GATEWAY_MODE_IPC.changedEvent, listener);
+      return () => {
+        ipcRenderer.off(GATEWAY_MODE_IPC.changedEvent, listener);
+      };
+    },
   },
   teachTask: {
     getState: () => ipcRenderer.invoke(TEACH_TASK_IPC.getState),
@@ -672,6 +698,24 @@ const api: LingerDesktopApi = {
       };
     },
     openDevTools: () => ipcRenderer.invoke(IPC.developerModeOpenDevTools),
+  },
+  powerAwake: {
+    getState: () => ipcRenderer.invoke(IPC.powerAwakeGetState),
+    update: (patch) => ipcRenderer.invoke(IPC.powerAwakeUpdate, patch),
+    setTemporaryPause: (paused) =>
+      ipcRenderer.invoke(IPC.powerAwakeSetTemporaryPause, paused),
+    syncActiveRuns: (runIds) =>
+      ipcRenderer.invoke(IPC.powerAwakeSyncActiveRuns, runIds),
+    onState: (callback) => {
+      const listener = (
+        _event: unknown,
+        state: PowerAwakeStateSnapshot,
+      ): void => callback(state);
+      ipcRenderer.on(IPC.powerAwakeStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.powerAwakeStateEvent, listener);
+      };
+    },
   },
 };
 

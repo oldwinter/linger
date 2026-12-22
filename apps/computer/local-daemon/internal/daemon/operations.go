@@ -648,12 +648,12 @@ func terminalPayloadForWithQuotaAndWorktree(spec provider.OperationSpec, result 
 	}
 	var session map[string]any
 	switch spec.Provider {
-	case "codex", "antigravity":
+	case "codex", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh":
 		session = map[string]any{"threadId": sessionID}
 	case "claude", "pi":
 		session = map[string]any{"provider": spec.Provider, "sessionId": sessionID, "lingerMaterialized": true}
 	default:
-		session = map[string]any{"thread_id": sessionID}
+		session = map[string]any{"threadId": sessionID}
 	}
 	runPayload := map[string]any{"type": "run", "final_response": result.Output, "session": session}
 	if worktreeSummary != nil {

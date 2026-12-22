@@ -2,6 +2,7 @@ import {
   advancePendingCard,
   channelChunks,
   isReachableExternalUrl,
+  parseChannelRunCommand,
 } from "@linger/service-kit/channel-bridge";
 
 import type { Translate } from "../i18n/language.js";
@@ -13,10 +14,13 @@ import {
   type InboundAttachment,
 } from "./imessage-attachments.js";
 import {
+  handleIMessageRunCommand,
+  type IMessageCommandContext,
+} from "./imessage-commands-lingerx.js";
+import {
   IMESSAGE_CHUNK_MAX,
   sendIMessageOne,
   sendPairedGreeting,
-  type IMessageOutboundContext,
 } from "./imessage-outbound.js";
 import {
   admitInbound,
@@ -45,22 +49,18 @@ type UploadResult =
   | { readonly ok: true; readonly uploadIds: readonly string[] }
   | { readonly ok: false; readonly step: InboundStep };
 
-export interface IMessageInboundContext {
+export interface IMessageInboundContext extends IMessageCommandContext {
   readonly store: ChannelStore;
   readonly teamhub: IMessageTeamHub;
   readonly log: Logger;
   readonly t: Translate;
   readonly handles: readonly string[];
   readonly pairing?: IMessagePairingHooks;
-  readonly outboundCtx: IMessageOutboundContext;
   readonly readAttachment: (
     filePath: string,
     maxBytes: number,
   ) => Promise<Uint8Array | undefined>;
   readonly getRoomId: () => string | undefined;
-  readonly roomId?: string;
-  readonly isAccountCurrent?: () => boolean;
-  readonly isRoomCurrent?: () => boolean;
   readonly recordSelfHandle: (raw: string | undefined) => void;
   readonly ensureLocalHandlesLoaded: () => Promise<void>;
   readonly knownSelfHandles: () => Set<string>;
@@ -428,6 +428,22 @@ export async function processIMessageInbound(
     });
     return "done";
   };
+
+  const command =
+    !message.attachments?.length &&
+    !admission.replyToGuid &&
+    !message.reply_to_text
+      ? parseChannelRunCommand(admission.text)
+      : undefined;
+  if (command) {
+    // Persist the row before dispatch so a lost response cannot replay a
+    // cancellation against the next Run. Do not change the ordinary reply target.
+    done(false);
+    if (admission.chatId !== undefined && (!chatPeer || chatPeer === sender)) {
+      await handleIMessageRunCommand(ctx, command, admission.chatId);
+    }
+    return "done";
+  }
 
   const pending = ctx.store.get().pendingCard;
   if (pending) {

@@ -39,6 +39,7 @@ type usageProviderFeatures struct {
 	antigravity            bool
 	pi                     bool
 	byor                   bool
+	dsh                    bool
 	compactionTokenDetails bool
 }
 
@@ -48,6 +49,7 @@ var canonicalUsageProviderFeatures = usageProviderFeatures{
 	antigravity:            true,
 	pi:                     true,
 	byor:                   true,
+	dsh:                    true,
 	compactionTokenDetails: true,
 }
 
@@ -56,6 +58,7 @@ func (d *Daemon) usageProviderFeatures() usageProviderFeatures {
 		antigravity:            d.antigravityUsageProvider.Load(),
 		pi:                     d.piUsageProvider.Load(),
 		byor:                   d.byorUsageProvider.Load(),
+		dsh:                    d.dshRuntime.Load(),
 		compactionTokenDetails: d.compactionTokenDetails.Load(),
 	}
 }
@@ -142,13 +145,13 @@ func reportedRunUsage(spec provider.OperationSpec, result provider.Result, featu
 		if features.pi {
 			providerName = "pi"
 		}
-	case "gemini", "cursor", "opencode", "hermes":
+	case "gemini", "cursor", "opencode", "hermes", "dsh":
 		if features.byor {
 			providerName = spec.Provider
 		}
 	}
 	includeReasoning := spec.Provider == "codex" || spec.Provider == "antigravity" || spec.Provider == "pi" || spec.Provider == "claude" ||
-		spec.Provider == "gemini" || spec.Provider == "cursor" || spec.Provider == "opencode" || spec.Provider == "hermes"
+		spec.Provider == "gemini" || spec.Provider == "cursor" || spec.Provider == "opencode" || spec.Provider == "hermes" || spec.Provider == "dsh"
 	models := make([]string, 0, len(result.Usage))
 	for model := range result.Usage {
 		models = append(models, model)
@@ -219,6 +222,10 @@ func downgradeUnsupportedUsageProviders(event protocol.Event, features usageProv
 	case "gemini", "cursor", "opencode", "hermes":
 		if !features.byor {
 			targetProvider = event.RuntimeType
+		}
+	case "dsh":
+		if !features.dsh {
+			targetProvider = "dsh"
 		}
 	}
 	stripCompactionDetails := !features.compactionTokenDetails

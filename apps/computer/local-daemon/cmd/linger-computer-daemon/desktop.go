@@ -55,8 +55,12 @@ type desktopIdentity struct {
 type desktopStatus struct {
 	Type                  string                      `json:"type"`
 	GatewayState          string                      `json:"gateway_state"`
+	DaemonMode            string                      `json:"daemon_mode,omitempty"`
 	ActiveOperations      int                         `json:"active_operations"`
+	ExecutingOperations   *int                        `json:"executing_operations,omitempty"`
 	ActiveModelInvokes    int                         `json:"active_model_invokes"`
+	ActiveGatewayRequests *int                        `json:"active_gateway_requests,omitempty"`
+	LocalModelBusyIDs     []string                    `json:"local_model_busy_ids,omitempty"`
 	ComputerUseApps       []localtools.ComputerUseApp `json:"computer_use_apps,omitempty"`
 	PID                   int                         `json:"pid,omitempty"`
 	ExecutablePath        string                      `json:"executable_path,omitempty"`
@@ -72,6 +76,23 @@ type desktopStatusSource interface {
 	ActiveOperationCount() int
 	ActiveModelInvokeCount() int
 	ActiveComputerUseApps() []localtools.ComputerUseApp
+}
+
+type daemonModeStatusSource interface {
+	DaemonMode() string
+}
+
+type executingOperationsStatusSource interface {
+	ActiveExecutingOperationCount() int
+}
+
+type gatewayActivityStatusSource interface {
+	ActiveGatewayRequestCount() int
+	LocalModelBusyIDs() []string
+}
+
+type statusChangeNotifier interface {
+	StatusNotify() <-chan struct{}
 }
 
 // desktopDrainAck acknowledges a `drain_enter` command with the atomic live
@@ -108,6 +129,7 @@ type desktopLine struct {
 	PID                   int                           `json:"pid"`
 	Enabled               *bool                         `json:"enabled,omitempty"`
 	Module                string                        `json:"module,omitempty"`
+	Mode                  string                        `json:"mode,omitempty"`
 	Source                string                        `json:"source,omitempty"`
 }
 
@@ -134,6 +156,7 @@ type desktopChannel struct {
 	onInterruptForUpdate     func(reason string)
 	onAirgapSet              func(enabled bool, source string) error
 	onModuleSet              func(module string, enabled bool) error
+	onDaemonModeSet          func(mode string) (string, int, int, error)
 	onSetWorldRadioAirGapped func(enabled bool)
 }
 
@@ -281,6 +304,10 @@ func (c *desktopChannel) receive(line desktopLine) {
 		cb := c.onModuleSet
 		c.mu.Unlock()
 		_ = c.encode(handleModuleLine(line, cb))
+	case "daemon_mode.set":
+		cb := c.onDaemonModeSet
+		c.mu.Unlock()
+		_ = c.encode(handleDaemonModeLine(line, cb))
 	default:
 		c.mu.Unlock()
 	}
@@ -401,11 +428,36 @@ func hashFileSHA256(path string) string {
 }
 
 func buildDesktopStatus(source desktopStatusSource, identity desktopIdentity) desktopStatus {
+	var mode string
+	if ms, ok := source.(daemonModeStatusSource); ok {
+		mode = ms.DaemonMode()
+	}
+	var executingOps *int
+	if es, ok := source.(executingOperationsStatusSource); ok {
+		n := max(0, es.ActiveExecutingOperationCount())
+		executingOps = &n
+	}
+	var activeGatewayReqs *int
+	var localModelBusyIDs []string
+	if gs, ok := source.(gatewayActivityStatusSource); ok {
+		n := max(0, gs.ActiveGatewayRequestCount())
+		activeGatewayReqs = &n
+		raw := gs.LocalModelBusyIDs()
+		if len(raw) > 0 {
+			copied := slices.Clone(raw)
+			slices.Sort(copied)
+			localModelBusyIDs = slices.Compact(copied)
+		}
+	}
 	return desktopStatus{
 		Type:                  "status",
 		GatewayState:          source.GatewayState(),
+		DaemonMode:            mode,
 		ActiveOperations:      source.ActiveOperationCount(),
+		ExecutingOperations:   executingOps,
 		ActiveModelInvokes:    source.ActiveModelInvokeCount(),
+		ActiveGatewayRequests: activeGatewayReqs,
+		LocalModelBusyIDs:     localModelBusyIDs,
 		ComputerUseApps:       source.ActiveComputerUseApps(),
 		PID:                   identity.PID,
 		ExecutablePath:        identity.ExecutablePath,
@@ -417,6 +469,30 @@ func buildDesktopStatus(source desktopStatusSource, identity desktopIdentity) de
 	}
 }
 
+func cloneOptionalInt(v *int) *int {
+	if v == nil {
+		return nil
+	}
+	copied := *v
+	return &copied
+}
+
+func cloneDesktopStatus(current desktopStatus) desktopStatus {
+	snapshot := current
+	snapshot.ExecutingOperations = cloneOptionalInt(current.ExecutingOperations)
+	snapshot.ActiveGatewayRequests = cloneOptionalInt(current.ActiveGatewayRequests)
+	snapshot.LocalModelBusyIDs = slices.Clone(current.LocalModelBusyIDs)
+	snapshot.ComputerUseApps = cloneComputerUseApps(current.ComputerUseApps)
+	return snapshot
+}
+
+func optionalIntEqual(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 // reportDesktopStatus writes the Daemon state when it changes until ctx ends.
 // Logs go to stderr, so stdout carries only Desktop channel lines.
 func reportDesktopStatus(ctx context.Context, encode func(any) error, source desktopStatusSource, interval time.Duration) {
@@ -425,6 +501,10 @@ func reportDesktopStatus(ctx context.Context, encode func(any) error, source des
 
 func reportDesktopStatusWithIdentity(ctx context.Context, encode func(any) error, source desktopStatusSource, identity desktopIdentity, interval time.Duration) {
 	var last *desktopStatus
+	var notifyCh <-chan struct{}
+	if n, ok := source.(statusChangeNotifier); ok {
+		notifyCh = n.StatusNotify()
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -433,13 +513,13 @@ func reportDesktopStatusWithIdentity(ctx context.Context, encode func(any) error
 			if encode(current) != nil {
 				return
 			}
-			snapshot := current
-			snapshot.ComputerUseApps = cloneComputerUseApps(current.ComputerUseApps)
+			snapshot := cloneDesktopStatus(current)
 			last = &snapshot
 		}
 		select {
 		case <-ctx.Done():
 			return
+		case <-notifyCh:
 		case <-ticker.C:
 		}
 	}
@@ -464,8 +544,12 @@ func cloneComputerUseApps(apps []localtools.ComputerUseApp) []localtools.Compute
 func desktopStatusEqual(a, b desktopStatus) bool {
 	if a.Type != b.Type ||
 		a.GatewayState != b.GatewayState ||
+		a.DaemonMode != b.DaemonMode ||
 		a.ActiveOperations != b.ActiveOperations ||
+		!optionalIntEqual(a.ExecutingOperations, b.ExecutingOperations) ||
 		a.ActiveModelInvokes != b.ActiveModelInvokes ||
+		!optionalIntEqual(a.ActiveGatewayRequests, b.ActiveGatewayRequests) ||
+		!slices.Equal(a.LocalModelBusyIDs, b.LocalModelBusyIDs) ||
 		a.PID != b.PID ||
 		a.ExecutablePath != b.ExecutablePath ||
 		a.BinarySHA256 != b.BinarySHA256 ||
@@ -577,6 +661,41 @@ func handleAirgapLine(line desktopLine, cb func(enabled bool, source string) err
 		OK:           err == nil,
 		Enabled:      state.Enabled,
 		BlockedCount: state.BlockedCount,
+		Error:        errText,
+	}
+}
+
+func handleDaemonModeLine(line desktopLine, cb func(mode string) (string, int, int, error)) any {
+	var (
+		mode         string
+		running      int
+		modelInvokes int
+		err          error
+	)
+	if cb != nil {
+		mode, running, modelInvokes, err = cb(line.Mode)
+	} else {
+		err = errors.New("daemon mode switching unavailable")
+	}
+	errText := ""
+	if err != nil {
+		errText = err.Error()
+	}
+	return struct {
+		Type         string `json:"type"`
+		ID           string `json:"id"`
+		OK           bool   `json:"ok"`
+		Mode         string `json:"mode,omitempty"`
+		Running      int    `json:"running"`
+		ModelInvokes int    `json:"model_invokes"`
+		Error        string `json:"error,omitempty"`
+	}{
+		Type:         "daemon_mode.ack",
+		ID:           line.ID,
+		OK:           err == nil,
+		Mode:         mode,
+		Running:      running,
+		ModelInvokes: modelInvokes,
 		Error:        errText,
 	}
 }

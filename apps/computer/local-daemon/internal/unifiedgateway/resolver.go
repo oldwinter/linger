@@ -64,6 +64,18 @@ func (m *concurrencyManager) ActiveFor(modelID string) int {
 	return 0
 }
 
+func (m *concurrencyManager) ActiveModelIDs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var ids []string
+	for id, g := range m.gates {
+		if g != nil && g.active > 0 {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
 func (m *concurrencyManager) Acquire(ctx context.Context, modelID string, limit int) (func(), error) {
 	if limit <= 0 {
 		limit = 1
@@ -172,11 +184,28 @@ type preparedModel struct {
 	Release func()
 }
 
-// prepareModel resolves requestedModelID unambiguously, enforces exposure rules
-// both before and after waiting/loading/leasing, acquires a per-model
-// concurrency slot, lazily loads idle models with optional SSE keepalives, and
-// verifies a fresh loopback endpoint + exact ServedModel identity before use.
+// prepareModel resolves requestedModelID unambiguously for chat/responses/messages
+// inference, enforces exposure rules both before and after waiting/loading/leasing,
+// acquires a per-model concurrency slot, lazily loads idle models with optional
+// SSE keepalives, and verifies a fresh loopback endpoint + exact ServedModel
+// identity before use.
 func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onKeepalive func()) (*preparedModel, error) {
+	return s.prepareModelForEndpoint(ctx, requestedModelID, CapabilityChat, normalizeComparableBaseURL, onKeepalive)
+}
+
+// prepareEmbeddingModel applies the identical fail-closed resolution, exposure,
+// concurrency, cold-load, lease, and endpoint-drift protection to /v1/embeddings.
+func (s *Service) prepareEmbeddingModel(ctx context.Context, requestedModelID string) (*preparedModel, error) {
+	return s.prepareModelForEndpoint(ctx, requestedModelID, CapabilityEmbedding, normalizeComparableEmbeddingsURL, nil)
+}
+
+func (s *Service) prepareModelForEndpoint(
+	ctx context.Context,
+	requestedModelID string,
+	requiredCapability string,
+	normalizeEndpoint func(string) string,
+	onKeepalive func(),
+) (*preparedModel, error) {
 	if s.catalog == nil {
 		return nil, &resolutionError{
 			Status:       503,
@@ -206,7 +235,7 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 		}
 	}
 
-	model, found, ambiguous := ResolveUniqueModel(s.listCatalogModels(ctx), reqID)
+	model, found, ambiguous := ResolveUniqueModel(s.listAllModels(ctx), reqID)
 	if ambiguous {
 		return nil, &resolutionError{
 			Status:       400,
@@ -226,10 +255,6 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 		}
 	}
 	canonicalID := model.ID
-	expectedPiModel := strings.TrimSpace(model.PiModel)
-	expectedBaseURL := normalizeComparableBaseURL(model.BaseURL)
-	expectedServedModel := strings.TrimSpace(model.ServedModel)
-
 	if !s.Config().IsModelExposed(canonicalID) {
 		return nil, &resolutionError{
 			Status:       404,
@@ -239,6 +264,18 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 			MetricTarget: "unexposed",
 		}
 	}
+	if requiredCapability != "" && !model.HasCapability(requiredCapability) {
+		return nil, &resolutionError{
+			Status:       400,
+			ErrType:      "invalid_request_error",
+			Code:         "model_capability_unsupported",
+			Message:      fmt.Sprintf("Local model %q does not support capability %q.", canonicalID, requiredCapability),
+			MetricTarget: canonicalID,
+		}
+	}
+	expectedPiModel := strings.TrimSpace(model.PiModel)
+	expectedBaseURL := normalizeEndpoint(model.BaseURL)
+	expectedServedModel := strings.TrimSpace(model.ServedModel)
 
 	// Enforce endpoint completeness immediately for already-loaded catalog rows
 	// so a loaded row missing BaseURL or ServedModel can never be silently
@@ -270,10 +307,10 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 	}
 
 	// lookupCanonical re-fetches ONLY by locked case-sensitive canonicalID (zero
-	// alias fallback) and enforces exposure plus strict stability of PiModel,
-	// path-case-sensitive BaseURL, and ServedModel once locked.
+	// alias fallback) and enforces exposure, capability, and strict stability of
+	// PiModel, path-case-sensitive BaseURL, and ServedModel once locked.
 	lookupCanonical := func(cfg Config) (ModelInfo, *resolutionError) {
-		refreshed, ok, amb := FindCanonicalModel(s.listCatalogModels(ctx), canonicalID)
+		refreshed, ok, amb := FindCanonicalModel(s.listAllModels(ctx), canonicalID)
 		if amb {
 			return ModelInfo{}, &resolutionError{
 				Status:       400,
@@ -301,6 +338,15 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 				MetricTarget: "unexposed",
 			}
 		}
+		if requiredCapability != "" && !refreshed.HasCapability(requiredCapability) {
+			return ModelInfo{}, &resolutionError{
+				Status:       400,
+				ErrType:      "invalid_request_error",
+				Code:         "model_capability_unsupported",
+				Message:      fmt.Sprintf("Local model %q no longer supports capability %q.", canonicalID, requiredCapability),
+				MetricTarget: canonicalID,
+			}
+		}
 		if expectedPiModel != "" && strings.TrimSpace(refreshed.PiModel) != expectedPiModel {
 			return ModelInfo{}, &resolutionError{
 				Status:       404,
@@ -310,7 +356,7 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 				MetricTarget: "unknown",
 			}
 		}
-		if expectedBaseURL != "" && normalizeComparableBaseURL(refreshed.BaseURL) != expectedBaseURL {
+		if expectedBaseURL != "" && normalizeEndpoint(refreshed.BaseURL) != expectedBaseURL {
 			return ModelInfo{}, &resolutionError{
 				Status:       503,
 				ErrType:      "api_error",
@@ -353,7 +399,7 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 				MetricTarget: canonicalID,
 			}
 		}
-		normURL := normalizeComparableBaseURL(m.BaseURL)
+		normURL := normalizeEndpoint(m.BaseURL)
 		if expectedBaseURL != "" && normURL != expectedBaseURL {
 			return &resolutionError{
 				Status:       503,
@@ -551,6 +597,138 @@ func normalizeComparableBaseURL(raw string) string {
 		return endpoint
 	}
 	return trimmed
+}
+
+// normalizeComparableEmbeddingsURL delegates directly to embeddingsURL so
+// endpoint-drift locking matches the exact /v1/embeddings request URI.
+func normalizeComparableEmbeddingsURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if endpoint, err := embeddingsURL(trimmed); err == nil {
+		return endpoint
+	}
+	return trimmed
+}
+
+// prepareAuxiliaryModel resolves a local ASR or TTS model unambiguously,
+// verifies capability and exposure both before and after acquiring its
+// per-model concurrency slot, and returns a release guard.
+func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, requiredCapability string) (*preparedModel, error) {
+	reqID := strings.TrimSpace(requestedModelID)
+	if reqID == "" {
+		return nil, &resolutionError{
+			Status:       400,
+			ErrType:      "invalid_request_error",
+			Code:         "missing_model",
+			Message:      "Field 'model' is required.",
+			MetricTarget: "invalid_request",
+		}
+	}
+	if len(reqID) > maxModelIDBytes {
+		return nil, &resolutionError{
+			Status:       400,
+			ErrType:      "invalid_request_error",
+			Code:         "invalid_model",
+			Message:      "Field 'model' exceeds maximum allowed length.",
+			MetricTarget: "invalid_request",
+		}
+	}
+
+	model, found, ambiguous := ResolveUniqueModel(s.listAllModels(ctx), reqID)
+	if ambiguous {
+		return nil, &resolutionError{
+			Status:       400,
+			ErrType:      "invalid_request_error",
+			Code:         "ambiguous_model",
+			Message:      "Model identifier matches multiple installed models; specify the canonical model ID.",
+			MetricTarget: "invalid_request",
+		}
+	}
+	if !found || !model.Installed {
+		return nil, &resolutionError{
+			Status:       404,
+			ErrType:      "invalid_request_error",
+			Code:         "model_not_found",
+			Message:      "Requested local model is not installed.",
+			MetricTarget: "unknown",
+		}
+	}
+	canonicalID := model.ID
+	if !s.Config().IsModelExposed(canonicalID) {
+		return nil, &resolutionError{
+			Status:       404,
+			ErrType:      "invalid_request_error",
+			Code:         "model_not_exposed",
+			Message:      fmt.Sprintf("Local model %q is not exposed via the Unified Gateway.", canonicalID),
+			MetricTarget: "unexposed",
+		}
+	}
+	if !model.HasCapability(requiredCapability) {
+		return nil, &resolutionError{
+			Status:       400,
+			ErrType:      "invalid_request_error",
+			Code:         "model_capability_unsupported",
+			Message:      fmt.Sprintf("Local model %q does not support capability %q.", canonicalID, requiredCapability),
+			MetricTarget: canonicalID,
+		}
+	}
+
+	releaseSlot, err := s.limiter.Acquire(ctx, canonicalID, model.EffectiveMaxConcurrency())
+	if err != nil {
+		return nil, err
+	}
+
+	refreshed, ok, amb := FindCanonicalModel(s.listAllModels(ctx), canonicalID)
+	if amb {
+		releaseSlot()
+		return nil, &resolutionError{
+			Status:       400,
+			ErrType:      "invalid_request_error",
+			Code:         "ambiguous_model",
+			Message:      "Canonical model identifier is ambiguous across installed models.",
+			MetricTarget: "invalid_request",
+		}
+	}
+	if !ok || !refreshed.Installed {
+		releaseSlot()
+		return nil, &resolutionError{
+			Status:       404,
+			ErrType:      "invalid_request_error",
+			Code:         "model_not_found",
+			Message:      fmt.Sprintf("Local model %q is no longer installed.", canonicalID),
+			MetricTarget: "unknown",
+		}
+	}
+	if !s.Config().IsModelExposed(canonicalID) {
+		releaseSlot()
+		return nil, &resolutionError{
+			Status:       404,
+			ErrType:      "invalid_request_error",
+			Code:         "model_not_exposed",
+			Message:      fmt.Sprintf("Local model %q is no longer exposed via the Unified Gateway.", canonicalID),
+			MetricTarget: "unexposed",
+		}
+	}
+	if !refreshed.HasCapability(requiredCapability) {
+		releaseSlot()
+		return nil, &resolutionError{
+			Status:       400,
+			ErrType:      "invalid_request_error",
+			Code:         "model_capability_unsupported",
+			Message:      fmt.Sprintf("Local model %q no longer supports capability %q.", canonicalID, requiredCapability),
+			MetricTarget: canonicalID,
+		}
+	}
+
+	var releaseOnce sync.Once
+	return &preparedModel{
+		Model: refreshed,
+		Release: func() {
+			releaseOnce.Do(releaseSlot)
+		},
+	}, nil
 }
 
 func (s *Service) ensureModelLoadedWithKeepalive(ctx context.Context, modelID string, onKeepalive func()) error {

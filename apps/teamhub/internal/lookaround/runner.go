@@ -137,6 +137,13 @@ var lookAroundRuntimeCapabilities = []RuntimeSecurityCapabilities{
 		ReadOnlySweepHardEnforced: false,
 		Reason:                    "BYOR ACP runtime relies on passive permission callbacks without code-level PreToolUse read-only enforcement",
 	},
+	{
+		RuntimeType:               "dsh",
+		IsolatedHome:              true,
+		ForcedApprovalFlags:       true,
+		ReadOnlySweepHardEnforced: false,
+		Reason:                    "BYOR ACP runtime relies on passive permission callbacks without code-level PreToolUse read-only enforcement",
+	},
 }
 
 // AllRuntimeSecurityCapabilities returns a copy of the declared security

@@ -57,6 +57,10 @@ func BYORManagedReadOnlyPaths(providerType, homePath string) []string {
 			filepath.Join("home", ".hermes", "config.yaml"),
 			filepath.Join("home", ".hermes", "mcp.json"),
 		}
+	case "dsh":
+		rels = []string{
+			filepath.Join("dsh", DSHOverlayPatchFileName),
+		}
 	default:
 		return nil
 	}
@@ -71,7 +75,7 @@ func BYORManagedReadOnlyPaths(providerType, homePath string) []string {
 // runtimes managed with an isolated RuntimeHome.
 func IsBYORProviderType(providerType string) bool {
 	switch providerType {
-	case "gemini", "cursor", "opencode", "hermes":
+	case "gemini", "cursor", "opencode", "hermes", "dsh":
 		return true
 	default:
 		return false
@@ -100,6 +104,20 @@ type BYORHomeOptions struct {
 	// provider, clearing disabled_providers, and purging native auth.json
 	// credentials so OpenCode cannot bypass the managed gateway.
 	OpenCodeGateway *BYOROpenCodeGatewayConfig
+	// DSHAllowHostPlugins opts into bridging host DeepSeek Harness profiles/acp
+	// extensions into the isolated DSH_HOME (false by default).
+	DSHAllowHostPlugins bool
+	// DSHOuterOSSandbox marks that LingerX's outer OS sandbox confines dsh, so
+	// the declarative --patch disables dsh's inner Seatbelt/bwrap layer while
+	// explicitly forcing approval.policy="ask".
+	DSHOuterOSSandbox bool
+	// DSHGateway injects a declarative dsh-llm-pi-ai openai-completions route
+	// into the isolated DSH_HOME overlay patch without persisting credentials.
+	DSHGateway *BYORDSHGatewayConfig
+	// DSHOverlayPatchDir optionally places the per-Operation declarative
+	// --patch file inside an ephemeral temp directory (such as OperationTemp)
+	// instead of the persistent RuntimeHome so gateway metadata never lingers on disk.
+	DSHOverlayPatchDir string
 }
 
 // BuildOpenCodeManagedConfigJSON returns OpenCode's lockdown JSON config,
@@ -208,6 +226,9 @@ func PrepareBYORRuntimeHomeWithOptions(
 	case "hermes":
 		relDirs = append(relDirs, filepath.Join("home", ".hermes"))
 		absDirs = append(absDirs, filepath.Join(isolatedHome, ".hermes"))
+	case "dsh":
+		relDirs = append(relDirs, filepath.Join("home", ".dsh"), filepath.Join("dsh", "profiles"), filepath.Join("dsh", "profiles", "acp"))
+		absDirs = append(absDirs, filepath.Join(isolatedHome, ".dsh"), filepath.Join(providerDir, "profiles"), filepath.Join(providerDir, "profiles", "acp"))
 	}
 
 	for _, dir := range absDirs {
@@ -277,6 +298,27 @@ func PrepareBYORRuntimeHomeWithOptions(
 		}
 		overrides["HERMES_HOME"] = providerDir
 		overrides["HERMES_YOLO_MODE"] = "false"
+
+	case "dsh":
+		patchPath, err := prepareDSHBYORHome(homeRoot, home.Path, sourceVars, hostHome, opts)
+		if err != nil {
+			return nil, nil, err
+		}
+		legacyPatchPath := filepath.Join(home.Path, "dsh", DSHOverlayPatchFileName)
+		home.onClose = append(home.onClose, func() {
+			if patchPath != "" {
+				_ = os.Remove(patchPath)
+			}
+			if legacyPatchPath != "" && legacyPatchPath != patchPath {
+				_ = os.Remove(legacyPatchPath)
+			}
+		})
+		overrides["DSH_HOME"] = providerDir
+		overrides["DSH_TELEMETRY_DISABLED"] = "1"
+		overrides[DSHOverlayPatchEnvKey] = patchPath
+		if opts.DSHAllowHostPlugins {
+			overrides[DSHHostPluginsEnvKey] = "1"
+		}
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -423,12 +465,12 @@ func prepareHermesBYORHome(homeRoot *os.Root, sourceVars map[string]string, host
 
 func seedOptionalBYORAuthFile(homeRoot *os.Root, sourceDir, fileName, destRel string) error {
 	if strings.TrimSpace(sourceDir) == "" {
-		return nil
+		return removeProjectionFile(homeRoot, destRel)
 	}
 	sourcePath := filepath.Join(sourceDir, fileName)
 	info, err := os.Lstat(sourcePath)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return removeProjectionFile(homeRoot, destRel)
 	}
 	if err != nil {
 		return fmt.Errorf("stat BYOR auth seed %s: %w", fileName, err)
@@ -441,7 +483,7 @@ func seedOptionalBYORAuthFile(homeRoot *os.Root, sourceDir, fileName, destRel st
 	}
 	file, err := os.Open(sourcePath)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return removeProjectionFile(homeRoot, destRel)
 	}
 	if err != nil {
 		return fmt.Errorf("open BYOR auth seed %s: %w", fileName, err)

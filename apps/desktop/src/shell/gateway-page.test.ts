@@ -1,0 +1,2113 @@
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import vm from "node:vm";
+
+import {
+  composeProject,
+  instanceRoot,
+} from "@linger/local-installation/instance";
+import { describe, expect, it, vi } from "vitest";
+
+import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
+import { localizePage } from "../i18n/page.js";
+import { ConfigStore } from "../main/config.js";
+import { registerResourceManagerIpcHandlers } from "../main/desktop-ipc-resource-manager.js";
+import { GatewayModeController } from "../main/gateway-mode-controller.js";
+import { EventBus, type ModuleContext } from "../main/modules.js";
+import { ResourceManagerBridge } from "../main/resource-manager.js";
+import { IPC } from "../shared/api.js";
+import { gatewayMessages } from "./gateway.messages.js";
+
+const shellDir = import.meta.dirname;
+const gatewayHtml = readFileSync(path.join(shellDir, "gateway.html"), "utf8");
+const messagesHtml = readFileSync(path.join(shellDir, "messages.html"), "utf8");
+
+interface FakeElement {
+  id: string;
+  tagName: string;
+  className: string;
+  textContent: string;
+  value: string;
+  disabled: boolean;
+  role: string;
+  dataset: Record<string, string>;
+  style: Record<string, string>;
+  children: FakeElement[];
+  attrs: Map<string, string>;
+  listeners: Map<string, Array<(e?: unknown) => unknown>>;
+  classList: {
+    add: (...names: string[]) => void;
+    remove: (...names: string[]) => void;
+    toggle: (name: string, force?: boolean) => boolean;
+    contains: (name: string) => boolean;
+  };
+  setAttribute: (name: string, value: string) => void;
+  getAttribute: (name: string) => string | null;
+  appendChild: (child: FakeElement) => FakeElement;
+  append: (...nodes: Array<FakeElement | string>) => void;
+  replaceChildren: (...nodes: FakeElement[]) => void;
+  addEventListener: (event: string, fn: (e?: unknown) => unknown) => void;
+  dispatch: (event: string, payload?: unknown) => Promise<void>;
+}
+
+function createFakeElement(tagName: string, id = ""): FakeElement {
+  const classes = new Set<string>();
+  const attrs = new Map<string, string>();
+  const listeners = new Map<string, Array<(e?: unknown) => unknown>>();
+  const el: FakeElement = {
+    id,
+    tagName: tagName.toUpperCase(),
+    get className() {
+      return [...classes].join(" ");
+    },
+    set className(val: string) {
+      classes.clear();
+      for (const part of String(val).split(/\s+/).filter(Boolean)) {
+        classes.add(part);
+      }
+    },
+    textContent: "",
+    value: "",
+    disabled: false,
+    role: "",
+    dataset: {},
+    style: {},
+    children: [],
+    attrs,
+    listeners,
+    classList: {
+      add: (...names) => {
+        for (const n of names) classes.add(n);
+      },
+      remove: (...names) => {
+        for (const n of names) classes.delete(n);
+      },
+      toggle: (name, force) => {
+        const next = force !== undefined ? force : !classes.has(name);
+        if (next) classes.add(name);
+        else classes.delete(name);
+        return next;
+      },
+      contains: (name) => classes.has(name),
+    },
+    setAttribute(name, value) {
+      attrs.set(name, String(value));
+    },
+    getAttribute(name) {
+      return attrs.get(name) ?? null;
+    },
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    },
+    append(...nodes) {
+      for (const n of nodes) {
+        if (typeof n === "string") {
+          this.textContent += n;
+        } else {
+          this.children.push(n);
+        }
+      }
+    },
+    replaceChildren(...nodes) {
+      this.children.length = 0;
+      for (const n of nodes) this.children.push(n);
+    },
+    addEventListener(event, fn) {
+      const list = listeners.get(event) ?? [];
+      list.push(fn);
+      listeners.set(event, list);
+    },
+    async dispatch(event, payload) {
+      for (const fn of listeners.get(event) ?? []) {
+        await fn(payload);
+      }
+    },
+  };
+  return el;
+}
+
+function collectText(el: FakeElement): string {
+  return [el.textContent, ...el.children.map(collectText)]
+    .filter(Boolean)
+    .join(" ");
+}
+
+async function mountGatewayConsoleScript(options: {
+  language?: "en" | "zh-CN";
+  gatewayModeState?: Record<string, unknown>;
+  networkSnapshot?: () => Promise<unknown[]>;
+  resourcesSnapshot?: () => Promise<unknown>;
+  exitGateway?: () => Promise<unknown>;
+  powerAwakeState?: Record<string, unknown>;
+}) {
+  const lang = options.language ?? "en";
+  const localizedHtml = localizePage(
+    gatewayHtml,
+    messagesHtml,
+    gatewayMessages,
+    lang,
+  );
+  const scriptMatches = [
+    ...localizedHtml.matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/g),
+  ];
+  const byId = new Map<string, FakeElement>();
+  const getOrCreate = (id: string): FakeElement => {
+    let el = byId.get(id);
+    if (!el) {
+      el = createFakeElement("div", id);
+      byId.set(id, el);
+    }
+    return el;
+  };
+  for (const m of localizedHtml.matchAll(/\bid="([^"]+)"/g)) {
+    if (m[1]) getOrCreate(m[1]);
+  }
+  const executableScripts: string[] = [];
+  for (const match of scriptMatches) {
+    const attrs = match[1] ?? "";
+    const body = match[2] ?? "";
+    if (/type\s*=\s*["']application\/json["']/i.test(attrs)) {
+      const idMatch = attrs.match(/\bid\s*=\s*["']([^"']+)["']/i);
+      if (idMatch?.[1]) {
+        getOrCreate(idMatch[1]).textContent = body;
+      }
+      continue;
+    }
+    if (body.trim()) executableScripts.push(body);
+  }
+  const navItems: FakeElement[] = [
+    "gateway",
+    "models",
+    "network",
+    "resources",
+    "settings",
+  ].map((tab) => {
+    const btn = createFakeElement("button", `nav-${tab}`);
+    btn.classList.add("nav-item");
+    btn.setAttribute("data-tab", tab);
+    return btn;
+  });
+  const sectionPanels: FakeElement[] = [
+    "gateway",
+    "models",
+    "network",
+    "resources",
+    "settings",
+  ].map((tab) => {
+    const panel = getOrCreate(`panel-${tab}`);
+    panel.classList.add("section-panel");
+    return panel;
+  });
+  const powerAwakeModeButtons: FakeElement[] = [
+    "prevent-app-suspension",
+    "prevent-display-sleep",
+    "off",
+  ].map((mode) => {
+    const btn = createFakeElement("button", `power-awake-mode-${mode}`);
+    btn.classList.add("seg-btn");
+    btn.setAttribute("role", "radio");
+    btn.setAttribute("data-power-awake-mode", mode);
+    return btn;
+  });
+  const documentElement = createFakeElement("html");
+  const document = {
+    documentElement,
+    getElementById: (id: string) => getOrCreate(id),
+    querySelector: (selector: string) => {
+      if (selector === '[data-power-awake-mode][aria-checked="true"]') {
+        return (
+          powerAwakeModeButtons.find(
+            (b) => b.getAttribute("aria-checked") === "true",
+          ) ?? null
+        );
+      }
+      if (selector === "[data-power-awake-mode]") {
+        return powerAwakeModeButtons[0] ?? null;
+      }
+      return null;
+    },
+    querySelectorAll: (selector: string) => {
+      if (selector === ".nav-item") return navItems;
+      if (selector === ".section-panel") return sectionPanels;
+      if (selector === "[data-power-awake-mode]") return powerAwakeModeButtons;
+      return [];
+    },
+    createElement: (tag: string) => createFakeElement(tag),
+  };
+
+  let onGatewayModeStateListener:
+    | ((next: Record<string, unknown>) => void)
+    | undefined;
+  const api = {
+    gatewayMode: {
+      getState: vi.fn(async () => ({
+        appMode: "gateway",
+        phase: "gateway",
+        stoppedServicesCount: 6,
+        stoppedServices: [
+          "postgres",
+          "teamhub",
+          "node-services",
+          "web",
+          "livekit",
+          "rustxng",
+        ],
+        estimatedSavedBytes: 720 * 1024 * 1024,
+        updatedAt: "2026-12-21T00:00:00Z",
+        ...options.gatewayModeState,
+      })),
+      exit: vi.fn(
+        options.exitGateway ??
+          (async () => ({
+            ok: true,
+            state: { appMode: "full", phase: "full" },
+          })),
+      ),
+      onState: vi.fn((cb: (next: Record<string, unknown>) => void) => {
+        onGatewayModeStateListener = cb;
+        return () => {};
+      }),
+    },
+    unifiedGateway: {
+      getStatus: vi.fn(async () => ({
+        daemonReachable: true,
+        running: true,
+        enabled: true,
+        port: 23333,
+        boundPort: 23333,
+        baseUrl: "http://127.0.0.1:23333/v1",
+        endpoints: {
+          base: "http://127.0.0.1:23333/v1",
+          openaiChat: "http://127.0.0.1:23333/v1/chat/completions",
+          openaiResponses: "http://127.0.0.1:23333/v1/responses",
+          anthropicMessages: "http://127.0.0.1:23333/v1/messages",
+          openaiEmbeddings: "http://127.0.0.1:23333/v1/embeddings",
+          audioTranscriptions: "http://127.0.0.1:23333/v1/audio/transcriptions",
+          audioSpeech: "http://127.0.0.1:23333/v1/audio/speech",
+          models: "http://127.0.0.1:23333/v1/models",
+        },
+        lanEnabled: false,
+        lanEffective: false,
+        lanAddresses: [],
+        lanBaseUrls: [],
+        airgapEnabled: false,
+        airgapLanSuspended: false,
+        allowUnauthenticatedLocalhost: false,
+        authRequiredEffective: true,
+        autoLoadIdle: true,
+        idleUnloadTtlSec: 0,
+        activeRequests: 0,
+        hasApiKey: true,
+        maskedApiKey: "sk-lx-****1234",
+        modelCount: 0,
+        exposedModelCount: 0,
+        loadedModelCount: 0,
+        modelExposure: {},
+      })),
+      listModels: vi.fn(async () => []),
+      getMetrics: vi.fn(async () => ({
+        totalRequests: 0,
+        errorRequests: 0,
+        blockedRequests: 0,
+        activeRequests: 0,
+        totalPromptTokens: 0,
+        totalCompletionTokens: 0,
+        recent: [],
+      })),
+      start: vi.fn(),
+      stop: vi.fn(),
+      updateConfig: vi.fn(),
+      getSecret: vi.fn(),
+      rotateKey: vi.fn(),
+      loadModel: vi.fn(),
+      unloadModel: vi.fn(),
+    },
+    networkActivity: {
+      getSnapshot: vi.fn(options.networkSnapshot ?? (async () => [])),
+      clear: vi.fn(async () => undefined),
+    },
+    resources: {
+      getSnapshot: vi.fn(
+        options.resourcesSnapshot ??
+          (async () => ({
+            host: {
+              ramUsedBytes: 8 * 1024 ** 3,
+              ramTotalBytes: 32 * 1024 ** 3,
+              loadAvg: [1.25],
+              cpuCores: 10,
+              memoryPressure: "normal",
+            },
+            summary: {
+              totalLingerXMemoryBytes: 350 * 1024 ** 2,
+              totalProcessCount: 5,
+            },
+            coreServices: [
+              { id: "postgres", running: false, memoryBytes: 0 },
+              { id: "teamhub", running: false, memoryBytes: 0 },
+              { id: "node-services", running: false, memoryBytes: 0 },
+              { id: "web", running: false, memoryBytes: 0 },
+              { id: "livekit", running: false, memoryBytes: 0 },
+              { id: "rustxng", running: false, memoryBytes: 0 },
+            ],
+            processes: [],
+          })),
+      ),
+      exportDiagnostics: vi.fn(async () => ({ ok: true })),
+    },
+    airgap: {
+      getState: vi.fn(async () => ({ enabled: false, blockedCount: 0 })),
+      setEnabled: vi.fn(async (enabled: boolean) => ({
+        enabled,
+        blockedCount: 0,
+      })),
+      onState: vi.fn(() => () => {}),
+    },
+    settings: {
+      get: vi.fn(async () => ({
+        theme: "system",
+        language: lang,
+        autoStartGateway: true,
+        idleUnloadTtlSec: 0,
+        airgapEnabled: false,
+        airgapBlockedCount: 0,
+        appVersion: "1.0.0",
+        platform: "darwin",
+      })),
+      update: vi.fn(),
+      saveDiagnostics: vi.fn(),
+    },
+    clipboard: {
+      writeText: vi.fn(async () => true),
+    },
+    ...(options.powerAwakeState
+      ? (() => {
+          let navListener:
+            | ((target: { tab: string; focusSection?: string }) => void)
+            | undefined;
+          let stateListener: ((s: Record<string, unknown>) => void) | undefined;
+          let current = { ...options.powerAwakeState };
+          return {
+            powerAwake: {
+              getState: vi.fn(async () => current),
+              update: vi.fn(async (patch: Record<string, unknown>) => {
+                current = { ...current, ...patch };
+                return current;
+              }),
+              setTemporaryPause: vi.fn(async (paused: boolean) => {
+                current = {
+                  ...current,
+                  temporarilyPaused: paused,
+                  effectiveState: paused ? "paused_manual" : "blocking",
+                  blocking: !paused,
+                };
+                return current;
+              }),
+              onState: vi.fn((cb: (s: Record<string, unknown>) => void) => {
+                stateListener = cb;
+                return () => {
+                  stateListener = undefined;
+                };
+              }),
+              onNavigate: vi.fn(
+                (
+                  cb: (target: { tab: string; focusSection?: string }) => void,
+                ) => {
+                  navListener = cb;
+                  return () => {
+                    navListener = undefined;
+                  };
+                },
+              ),
+              __triggerNavigate: (target: {
+                tab: string;
+                focusSection?: string;
+              }) => navListener?.(target),
+              __pushState: (next: Record<string, unknown>) => {
+                current = next;
+                stateListener?.(next);
+              },
+            },
+          };
+        })()
+      : {}),
+  };
+
+  const sandboxWindow: Record<string, unknown> = {
+    lingerGatewayConsole: api,
+  };
+  const context = vm.createContext({
+    window: sandboxWindow,
+    document,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => undefined,
+    Map,
+    Set,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Promise,
+    Date,
+    Error,
+  });
+  for (const script of executableScripts) {
+    vm.runInContext(script, context);
+  }
+  // Allow async bootstrap() promises to settle.
+  await new Promise((r) => setTimeout(r, 20));
+  return {
+    byId,
+    navItems: new Map(navItems.map((el) => [el.getAttribute("data-tab")!, el])),
+    powerAwakeModeButtons,
+    api,
+    emitGatewayModeState: (next: Record<string, unknown>) =>
+      onGatewayModeStateListener?.(next),
+  };
+}
+
+describe("Gateway Console shell page (app://shell/gateway.html)", () => {
+  it("localizes cleanly in English and zh-CN without leaving unresolved data-t keys", () => {
+    const enDoc = localizePage(
+      gatewayHtml,
+      messagesHtml,
+      gatewayMessages,
+      "en",
+    );
+    const zhDoc = localizePage(
+      gatewayHtml,
+      messagesHtml,
+      gatewayMessages,
+      "zh-CN",
+    );
+    expect(enDoc).toContain("Gateway Mode");
+    expect(enDoc).toContain("Return to Full LingerX");
+    expect(zhDoc).toContain(zhCN.gatewayConsole.brandBadge);
+    expect(zhDoc).toContain(zhCN.gatewayConsole.returnToFull);
+    expect(zhDoc).toContain(zhCN.gatewayConsole.gatewayHeroTitle);
+    expect(zhDoc).toContain(zhCN.gatewayConsole.resourcesStoppedServicesTitle);
+  });
+
+  it("enforces strict Content-Security-Policy and avoids unsafe innerHTML sinks", () => {
+    expect(gatewayHtml).toContain("Content-Security-Policy");
+    expect(gatewayHtml).toContain("default-src 'none'");
+    expect(gatewayHtml).not.toMatch(/\.innerHTML\s*=/);
+    expect(gatewayHtml).not.toMatch(/\beval\s*\(/);
+    expect(gatewayHtml).not.toMatch(/new Function\s*\(/);
+  });
+
+  it("wires all 5 focused sections, Light/Dark/Pure Black themes, and zero external web assets", () => {
+    for (const tab of [
+      "gateway",
+      "models",
+      "network",
+      "resources",
+      "settings",
+    ]) {
+      expect(gatewayHtml).toContain(`data-tab="${tab}"`);
+      expect(gatewayHtml).toContain(`id="panel-${tab}"`);
+    }
+    for (const theme of ["dark", "black"]) {
+      expect(gatewayHtml).toContain(`html[data-theme="${theme}"]`);
+    }
+    expect(gatewayHtml).toContain(`data-theme-val="light"`);
+    expect(gatewayHtml).toContain(`data-theme-val="dark"`);
+    expect(gatewayHtml).toContain(`data-theme-val="black"`);
+    expect(gatewayHtml).toContain("app://shell/geist.woff2");
+    expect(gatewayHtml).toContain("app://shell/logo.png");
+    expect(gatewayHtml).toContain("window.lingerGatewayConsole");
+    expect(gatewayHtml).not.toMatch(/https?:\/\/cdn\./i);
+  });
+
+  it("exposes all 7 multimodal & LLM gateway endpoints and client presets", () => {
+    for (const key of [
+      "endpointBase",
+      "endpointChat",
+      "endpointResponses",
+      "endpointAnthropic",
+      "endpointEmbeddings",
+      "endpointTranscriptions",
+      "endpointSpeech",
+      "endpointModels",
+    ]) {
+      expect(gatewayHtml).toContain(`"${key}"`);
+    }
+    for (const preset of ["claude-code", "codex", "cursor", "sdk", "curl"]) {
+      expect(gatewayHtml).toContain(`data-preset="${preset}"`);
+    }
+  });
+
+  it("accurately classifies internet (sent only), proxy, unknown, and fetch-failure network activity states", async () => {
+    // 1. Real internet egress: sent=4096, received=1024 -> MUST show 4.0 KB (sent only), NEVER green 0 B or 5.0 KB.
+    const internetCase = await mountGatewayConsoleScript({
+      networkSnapshot: async () => [
+        {
+          id: "ev-1",
+          at: 1700000000000,
+          source: "daemon",
+          kind: "http",
+          target: "api.example.com",
+          boundary: "internet",
+          sent: 4096,
+          received: 1024,
+          state: "complete",
+        },
+      ],
+    });
+    const internetBadge = internetCase.byId.get("network-cloud-badge")!;
+    expect(internetBadge.className).toBe("chip danger");
+    expect(internetBadge.textContent).toBe("4.0 KB internet egress");
+
+    // 2. Proxy traffic -> MUST warn and flag proxy, NEVER green 0 B.
+    const proxyCase = await mountGatewayConsoleScript({
+      networkSnapshot: async () => [
+        {
+          id: "ev-2",
+          at: 1700000000000,
+          source: "daemon",
+          kind: "http",
+          target: "127.0.0.1:7890",
+          boundary: "proxy",
+          sent: 512,
+          received: 256,
+          state: "complete",
+        },
+      ],
+    });
+    const proxyBadge = proxyCase.byId.get("network-cloud-badge")!;
+    expect(proxyBadge.className).toBe("chip warn");
+    expect(proxyBadge.textContent).toContain("1 proxy");
+
+    // 3. Fetch failure -> MUST show unavailable danger badge & error row, NEVER green 0 B!
+    const failedCase = await mountGatewayConsoleScript({
+      networkSnapshot: async () => {
+        throw new Error("daemon socket offline");
+      },
+    });
+    const failedBadge = failedCase.byId.get("network-cloud-badge")!;
+    expect(failedBadge.className).toBe("chip danger");
+    expect(failedBadge.textContent).toBe("Traffic unavailable");
+    expect(collectText(failedCase.byId.get("network-tbody")!)).toContain(
+      "daemon socket offline",
+    );
+  });
+
+  it("never hardcodes 6 stopped services when resources snapshot is unavailable or services are still running", async () => {
+    // 1. Unavailable resource snapshot
+    const unavailable = await mountGatewayConsoleScript({
+      resourcesSnapshot: async () => {
+        throw new Error("snapshot unavailable");
+      },
+    });
+    expect(unavailable.byId.get("res-stopped-sub")!.textContent).toBe(
+      "Service status unavailable",
+    );
+    expect(
+      collectText(unavailable.byId.get("stopped-services-grid")!),
+    ).toContain("Status unknown");
+    expect(
+      collectText(unavailable.byId.get("stopped-services-grid")!),
+    ).not.toContain("Stopped · 0 MB");
+
+    // 2. Partial running (2 still running, 4 stopped)
+    const partial = await mountGatewayConsoleScript({
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 8 * 1024 ** 3,
+          ramTotalBytes: 32 * 1024 ** 3,
+          loadAvg: [1.0],
+          cpuCores: 8,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 500 * 1024 ** 2,
+          totalProcessCount: 7,
+        },
+        coreServices: [
+          { id: "postgres", running: true, memoryBytes: 80 * 1024 ** 2 },
+          { id: "teamhub", running: true, memoryBytes: 90 * 1024 ** 2 },
+          { id: "node-services", running: false, memoryBytes: 0 },
+          { id: "web", running: false, memoryBytes: 0 },
+          { id: "livekit", running: false, memoryBytes: 0 },
+          { id: "rustxng", running: false, memoryBytes: 0 },
+        ],
+        processes: [],
+      }),
+    });
+    expect(partial.byId.get("res-stopped-sub")!.textContent).toBe(
+      "4 / 6 services stopped (2 running)",
+    );
+
+    // 3. Missing rows in coreServices (e.g. livekit & rustxng omitted) MUST show
+    // "Status unknown" on those tiles and NEVER falsely claim "6 services stopped"!
+    const missingRows = await mountGatewayConsoleScript({
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 8 * 1024 ** 3,
+          ramTotalBytes: 32 * 1024 ** 3,
+          loadAvg: [1.0],
+          cpuCores: 8,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 320 * 1024 ** 2,
+          totalProcessCount: 4,
+        },
+        coreServices: [
+          { id: "postgres", running: false, memoryBytes: 0 },
+          { id: "teamhub", running: false, memoryBytes: 0 },
+          { id: "node-services", running: false, memoryBytes: 0 },
+          { id: "web", running: false, memoryBytes: 0 },
+        ],
+        processes: [],
+      }),
+    });
+    expect(missingRows.byId.get("res-stopped-sub")!.textContent).toBe(
+      "4 / 6 services stopped (2 unknown)",
+    );
+    expect(missingRows.byId.get("memory-capsule-text")!.textContent).toContain(
+      "4/6",
+    );
+    const tiles = missingRows.byId.get("stopped-services-grid")!.children;
+    const livekitTile = tiles.find((el) =>
+      collectText(el).includes("LiveKit Voice"),
+    );
+    const rustxngTile = tiles.find((el) =>
+      collectText(el).includes("RustXNG Search"),
+    );
+    expect(collectText(livekitTile!)).toContain("Status unknown");
+    expect(collectText(livekitTile!)).not.toContain("Stopped · 0 MB");
+    expect(collectText(rustxngTile!)).toContain("Status unknown");
+    expect(collectText(rustxngTile!)).not.toContain("Stopped · 0 MB");
+
+    // 4. Cold-boot reconcile failure with no verified service rows surfaces banner
+    // and never displays bogus "6 services stopped".
+    const coldBootFailed = await mountGatewayConsoleScript({
+      gatewayModeState: {
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+        lastError: "Service reconciliation failed: missing record",
+      },
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 8 * 1024 ** 3,
+          ramTotalBytes: 32 * 1024 ** 3,
+          loadAvg: [0.5],
+          cpuCores: 8,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 240 * 1024 ** 2,
+          totalProcessCount: 3,
+        },
+        coreServices: [],
+        processes: [],
+      }),
+    });
+    expect(coldBootFailed.byId.get("global-banner")!.className).toBe(
+      "banner danger",
+    );
+    expect(coldBootFailed.byId.get("global-banner")!.textContent).toContain(
+      "Service reconciliation failed: missing record",
+    );
+    expect(coldBootFailed.byId.get("res-stopped-sub")!.textContent).toBe(
+      "Service status unavailable",
+    );
+    expect(
+      collectText(coldBootFailed.byId.get("stopped-services-grid")!),
+    ).not.toContain("Stopped · 0 MB");
+
+    // 5. Corrupt native process inspection (e.g. invalid teamhub.json -> status="unknown"
+    // with inspectionError) MUST NOT be counted as stopped or render "6 services stopped".
+    const corruptSingle = await mountGatewayConsoleScript({
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 8 * 1024 ** 3,
+          ramTotalBytes: 32 * 1024 ** 3,
+          loadAvg: [0.6],
+          cpuCores: 8,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 300 * 1024 ** 2,
+          totalProcessCount: 4,
+        },
+        coreServices: [
+          { id: "postgres", running: false, status: "stopped", memoryBytes: 0 },
+          {
+            id: "teamhub",
+            running: false,
+            status: "unknown",
+            inspectionError: "Unexpected token in teamhub.json",
+            memoryBytes: null,
+          },
+          {
+            id: "node-services",
+            running: false,
+            status: "stopped",
+            memoryBytes: 0,
+          },
+          { id: "web", running: false, status: "stopped", memoryBytes: 0 },
+          { id: "livekit", running: false, status: "stopped", memoryBytes: 0 },
+          { id: "rustxng", running: false, status: "stopped", memoryBytes: 0 },
+        ],
+        processes: [],
+      }),
+    });
+    expect(corruptSingle.byId.get("res-stopped-sub")!.textContent).toBe(
+      "5 / 6 services stopped (1 unknown)",
+    );
+    expect(corruptSingle.byId.get("res-stopped-sub")!.textContent).not.toBe(
+      "6 services stopped",
+    );
+    const corruptTeamhubTile = corruptSingle.byId
+      .get("stopped-services-grid")!
+      .children.find((el) => collectText(el).includes("TeamHub API"));
+    expect(collectText(corruptTeamhubTile!)).toContain("Status unknown");
+    expect(collectText(corruptTeamhubTile!)).not.toContain("Stopped · 0 MB");
+
+    // 6. All-6 unknown inspection failure -> "Service status unavailable" & zero stopped tiles.
+    const allUnknown = await mountGatewayConsoleScript({
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 8 * 1024 ** 3,
+          ramTotalBytes: 32 * 1024 ** 3,
+          loadAvg: [0.6],
+          cpuCores: 8,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 300 * 1024 ** 2,
+          totalProcessCount: 4,
+        },
+        coreServices: [
+          "postgres",
+          "teamhub",
+          "node-services",
+          "web",
+          "livekit",
+          "rustxng",
+        ].map((id) => ({
+          id,
+          running: false,
+          status: "unknown",
+          inspectionError: "corrupt instance",
+          memoryBytes: null,
+        })),
+        processes: [],
+      }),
+    });
+    expect(allUnknown.byId.get("res-stopped-sub")!.textContent).toBe(
+      "Service status unavailable",
+    );
+    expect(
+      collectText(allUnknown.byId.get("stopped-services-grid")!),
+    ).not.toContain("Stopped · 0 MB");
+
+    // 7. Cold-boot missing-record reconcile failure (serviceReconcileVerified=false)
+    // EVEN IF a fallback snapshot returned 6 running=false rows MUST NEVER
+    // display "6 services stopped" (localized) in top bar OR resources panel!
+    const unverifiedZh = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      gatewayModeState: {
+        serviceReconcileVerified: false,
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+        lastError: "Service reconciliation failed: missing installation record",
+      },
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 8 * 1024 ** 3,
+          ramTotalBytes: 32 * 1024 ** 3,
+          loadAvg: [0.6],
+          cpuCores: 8,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 300 * 1024 ** 2,
+          totalProcessCount: 4,
+        },
+        coreServices: [
+          "postgres",
+          "teamhub",
+          "node-services",
+          "web",
+          "livekit",
+          "rustxng",
+        ].map((id) => ({
+          id,
+          running: false,
+          status: "stopped",
+          memoryBytes: 0,
+        })),
+        processes: [],
+      }),
+    });
+    expect(unverifiedZh.byId.get("memory-capsule-text")!.textContent).toBe(
+      zhCN.gatewayConsole.memoryCapsuleUnknown.replace("{used}", "300 MB"),
+    );
+    expect(unverifiedZh.byId.get("res-stopped-sub")!.textContent).toBe(
+      zhCN.gatewayConsole.resourcesStoppedUnknown,
+    );
+    expect(
+      collectText(unverifiedZh.byId.get("stopped-services-grid")!),
+    ).not.toContain(zhCN.gatewayConsole.resourcesStoppedBadge);
+    expect(
+      collectText(unverifiedZh.byId.get("stopped-services-grid")!),
+    ).toContain(zhCN.gatewayConsole.resourcesUnknownBadge);
+  });
+
+  it("re-enables the Return to Full LingerX button and shows a danger toast when exit() throws", async () => {
+    const mounted = await mountGatewayConsoleScript({
+      exitGateway: async () => {
+        throw new Error("IPC bridge disconnected");
+      },
+    });
+    const exitBtn = mounted.byId.get("btn-return-full")!;
+    const exitLabel = mounted.byId.get("btn-return-full-label")!;
+    const toast = mounted.byId.get("toast")!;
+
+    await exitBtn.dispatch("click");
+    expect(exitBtn.disabled).toBe(false);
+    expect(exitLabel.textContent).toBe("Return to Full LingerX");
+    expect(toast.textContent).toContain("IPC bridge disconnected");
+    expect(toast.classList.contains("danger")).toBe(true);
+  });
+
+  it("renders zh-CN dynamic resource, network, service, preset, and sidebar strings with zero residual English fragments (P2-8)", async () => {
+    const zhDoc = localizePage(
+      gatewayHtml,
+      messagesHtml,
+      gatewayMessages,
+      "zh-CN",
+    );
+    expect(zhDoc).toContain('data-t="docsPresetCurlAll"');
+    expect(zhDoc).toContain(zhCN.gatewayConsole.docsPresetCurlAll);
+
+    const zhMounted = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      networkSnapshot: async () => [
+        {
+          id: "ev-zh-1",
+          at: 1700000000000,
+          source: "daemon",
+          kind: "http",
+          target: "api.example.com",
+          boundary: "internet",
+          sent: 2048,
+          received: 1024,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-2",
+          at: 1700000001000,
+          source: "unified_gateway",
+          kind: "prompt",
+          target: "qwen3-8b:q4",
+          boundary: "local",
+          sent: 512,
+          received: 1024,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-3",
+          at: 1700000002000,
+          source: "unified_gateway",
+          kind: "metadata",
+          target: "models",
+          boundary: "lan",
+          sent: 256,
+          received: 64,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-4",
+          at: 1700000003000,
+          source: "unified_gateway",
+          kind: "audio_transcription",
+          target: "sensevoice-small",
+          boundary: "local",
+          sent: 128,
+          received: 4096,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-5",
+          at: 1700000004000,
+          source: "unified_gateway",
+          kind: "audio_speech",
+          target: "kokoro-v1.0",
+          boundary: "blocked",
+          sent: 0,
+          received: 0,
+          state: "blocked",
+        },
+        {
+          id: "ev-zh-6",
+          at: 1700000005000,
+          source: "model",
+          kind: "count_tokens",
+          target: "qwen3-8b:q4",
+          boundary: "local",
+          sent: 64,
+          received: 64,
+          state: "receiving",
+        },
+        {
+          id: "ev-zh-7",
+          at: 1700000006000,
+          source: "media",
+          kind: "probe",
+          target: "127.0.0.1",
+          boundary: "local",
+          sent: 32,
+          received: 32,
+          state: "sent",
+        },
+        {
+          id: "ev-zh-8",
+          at: 1700000007000,
+          source: "browser",
+          kind: "url",
+          target: "example.com",
+          boundary: "local",
+          sent: 16,
+          received: 16,
+          state: "unknown",
+        },
+        {
+          id: "ev-zh-9",
+          at: 1700000008000,
+          source: "search",
+          kind: "query",
+          target: "local-search",
+          boundary: "local",
+          sent: 16,
+          received: 16,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-10",
+          at: 1700000009000,
+          source: "daemon",
+          kind: "download",
+          target: "model-file",
+          boundary: "local",
+          sent: 0,
+          received: 1024,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-11",
+          at: 1700000010000,
+          source: "daemon",
+          kind: "update",
+          target: "release",
+          boundary: "local",
+          sent: 0,
+          received: 128,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-12",
+          at: 1700000011000,
+          source: "daemon",
+          kind: "catalog",
+          target: "registry-item",
+          boundary: "local",
+          sent: 0,
+          received: 128,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-13",
+          at: 1700000012000,
+          source: "atlas_video",
+          kind: "video",
+          target: "clip-1",
+          boundary: "local",
+          sent: 0,
+          received: 512,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-14",
+          at: 1700000013000,
+          source: "media",
+          kind: "image",
+          target: "frame-1",
+          boundary: "local",
+          sent: 0,
+          received: 512,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-15",
+          at: 1700000014000,
+          source: "media",
+          kind: "unknown",
+          target: "opaque-target",
+          boundary: "local",
+          sent: 0,
+          received: 64,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-16",
+          at: 1700000015000,
+          source: "custom_future_source",
+          kind: "custom_future_kind",
+          target: "future-target",
+          boundary: "local",
+          sent: 0,
+          received: 64,
+          state: "custom_future_state",
+        },
+      ],
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 8 * 1024 ** 3,
+          ramTotalBytes: 32 * 1024 ** 3,
+          loadAvg: [1.25],
+          cpuCores: 10,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 350 * 1024 ** 2,
+          totalProcessCount: 5,
+        },
+        coreServices: [
+          { id: "postgres", running: false, memoryBytes: 0 },
+          { id: "teamhub", running: false, memoryBytes: 0 },
+          { id: "node-services", running: false, memoryBytes: 0 },
+          { id: "web", running: false, memoryBytes: 0 },
+          { id: "livekit", running: false, memoryBytes: 0 },
+          { id: "rustxng", running: false, memoryBytes: 0 },
+        ],
+        processes: [
+          {
+            name: "linger-computer-daemon",
+            role: "core",
+            pid: 1234,
+            memoryBytes: 64 * 1024 ** 2,
+            cpuPct: 0.4,
+          },
+        ],
+      }),
+    });
+    expect(zhMounted.byId.get("res-stopped-sub")!.textContent).toBe(
+      zhCN.gatewayConsole.resourcesStoppedSummary.replace("{count}", "6"),
+    );
+    expect(zhMounted.byId.get("res-proc-count")!.textContent).toBe(
+      zhCN.gatewayConsole.resourcesProcessCount.replace("{count}", "5"),
+    );
+    expect(zhMounted.byId.get("sidebar-version")!.textContent).toBe(
+      zhCN.gatewayConsole.sidebarVersion.replace("{version}", "1.0.0"),
+    );
+    expect(zhMounted.byId.get("res-host-cpu")!.textContent).toBe(
+      zhCN.gatewayConsole.resourcesHostCpu
+        .replace("{load}", "1.25")
+        .replace("{cores}", "10")
+        .replace("{pressure}", zhCN.gatewayConsole.pressureNormal),
+    );
+    const servicesText = collectText(
+      zhMounted.byId.get("stopped-services-grid")!,
+    );
+    expect(servicesText).toContain(zhCN.gatewayConsole.serviceWebStaticHost);
+    expect(servicesText).toContain(zhCN.gatewayConsole.serviceLivekit);
+    expect(servicesText).toContain(zhCN.gatewayConsole.serviceRustxng);
+    expect(servicesText).not.toContain("Web Static Host");
+
+    const networkText = collectText(zhMounted.byId.get("network-tbody")!);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkBoundaryInternet);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkBoundaryBlocked);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkStateComplete);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkStateBlocked);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkStateReceiving);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkSourceDaemon);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkSourceGateway);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkSourceModel);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindHttp);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindPrompt);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindMetadata);
+    expect(networkText).toContain(
+      zhCN.gatewayConsole.networkKindTranscriptions,
+    );
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindSpeech);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindCountTokens);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkSourceMedia);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkSourceOther);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindProbe);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindDownload);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindUpdate);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindCatalog);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindQuery);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindUrl);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindImage);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindVideo);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindUnknown);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindOther);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkStateUnknown);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkStateOther);
+    expect(networkText).not.toMatch(
+      /\b(internet|complete|prompt|metadata|audio_transcription|audio_speech|count_tokens|blocked|receiving|media|probe|download|update|catalog|query|unknown|url|image|video|custom_future_source|custom_future_kind|custom_future_state)\b/i,
+    );
+
+    const procText = collectText(zhMounted.byId.get("resources-tbody")!);
+    expect(procText).toContain(zhCN.gatewayConsole.processRoleCore);
+  });
+
+  it("recomputes saved bytes and unconditionally updates topbar capsule (even at rss=0) when teamhub.json is dynamically truncated to 0 bytes (P1-2)", async () => {
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "linger-gw-page-p1-2-"));
+    try {
+      const home = path.join(tmpRoot, "home");
+      const instRoot = instanceRoot({ name: "desktop", home });
+      mkdirSync(path.join(instRoot, "native", "processes"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      writeFileSync(
+        path.join(instRoot, "instance.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          name: "desktop",
+          mode: "source-native",
+          root: instRoot,
+          project: composeProject(instRoot, "desktop"),
+          origin: "http://localhost:3000",
+          port: 3000,
+          releaseDir: "/source",
+          computerConfig: path.join(instRoot, "computer", "config.json"),
+          computerExecutable: "linger-computer",
+        }),
+        { mode: 0o600 },
+      );
+      writeFileSync(path.join(instRoot, "native.env"), "", { mode: 0o600 });
+
+      let reportedRssKb = 350 * 1024;
+      const resourceManager = new ResourceManagerBridge({
+        requestDaemon: async () => ({ status: 200, body: {} }),
+        getAppMetrics: () =>
+          reportedRssKb > 0
+            ? [
+                {
+                  pid: 4242,
+                  type: "Browser",
+                  cpu: { percentCPUUsage: 0.5 },
+                  memory: { workingSetSize: reportedRssKb },
+                },
+              ]
+            : [],
+        resolveLocalServerHome: () => home,
+        homeDir: home,
+      });
+
+      const mounted = await mountGatewayConsoleScript({
+        language: "zh-CN",
+        gatewayModeState: {
+          stoppedServicesCount: 6,
+          stoppedServices: [
+            "postgres",
+            "teamhub",
+            "node-services",
+            "web",
+            "livekit",
+            "rustxng",
+          ],
+          serviceReconcileVerified: true,
+          estimatedSavedBytes: 720 * 1024 * 1024,
+        },
+        resourcesSnapshot: () => resourceManager.getSnapshot(),
+      });
+
+      // 1. Healthy startup: 6/6 stopped, 720 MB saved in both resources page & topbar pill.
+      expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("720 MB");
+      expect(mounted.byId.get("res-stopped-sub")!.textContent).toBe(
+        zhCN.gatewayConsole.resourcesStoppedSummary.replace("{count}", "6"),
+      );
+      expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+        zhCN.gatewayConsole.memoryCapsule
+          .replace("{used}", "350 MB")
+          .replace("{saved}", "720 MB")
+          .replace("{count}", "6"),
+      );
+
+      // 2. Dynamically truncate teamhub.json to 0 bytes AND drop RSS to 0, then click Refresh.
+      // Even while cached gatewayMode still holds cold-boot 6 / 720 MiB and rss === 0,
+      // both resources panel and topbar capsule MUST recompute to 5 stopped + 1 unknown (600 MB)!
+      writeFileSync(
+        path.join(instRoot, "native", "processes", "teamhub.json"),
+        "",
+        { mode: 0o600 },
+      );
+      reportedRssKb = 0;
+
+      await mounted.byId.get("btn-refresh-resources")!.dispatch("click");
+      await vi.waitFor(() => {
+        expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("600 MB");
+      });
+
+      const savedText = mounted.byId.get("res-saved-mem")!.textContent;
+      const stoppedSubText = mounted.byId.get("res-stopped-sub")!.textContent;
+      const capsuleText = mounted.byId.get("memory-capsule-text")!.textContent;
+
+      expect(savedText).toBe("600 MB");
+      expect(savedText).not.toContain("720 MB");
+      expect(stoppedSubText).toBe(
+        zhCN.gatewayConsole.resourcesStoppedWithUnknown
+          .replace("{stopped}", "5")
+          .replace("{total}", "6")
+          .replace("{unknown}", "1"),
+      );
+      expect(capsuleText).toBe(
+        zhCN.gatewayConsole.memoryCapsulePartial
+          .replace("{used}", "0 B")
+          .replace("{saved}", "600 MB")
+          .replace("{stopped}", "5")
+          .replace("{total}", "6"),
+      );
+      expect(capsuleText).not.toContain("720 MB");
+      expect(capsuleText).not.toContain(
+        zhCN.gatewayConsole.resourcesStoppedSummary.replace("{count}", "6"),
+      );
+
+      // 3. When controller also pushes the reconciled 5-service / 600 MiB state
+      // via onState, saved bytes MUST stay 600 MB with zero double-scaling!
+      mounted.emitGatewayModeState({
+        appMode: "gateway",
+        phase: "gateway",
+        stoppedServicesCount: 5,
+        stoppedServices: [
+          "postgres",
+          "node-services",
+          "web",
+          "livekit",
+          "rustxng",
+        ],
+        serviceReconcileVerified: true,
+        estimatedSavedBytes: 600 * 1024 * 1024,
+        updatedAt: "2026-12-22T00:01:00Z",
+      });
+      expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("600 MB");
+      expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+        zhCN.gatewayConsole.memoryCapsulePartial
+          .replace("{used}", "0 B")
+          .replace("{saved}", "600 MB")
+          .replace("{stopped}", "5")
+          .replace("{total}", "6"),
+      );
+
+      const teamhubTile = mounted.byId
+        .get("stopped-services-grid")!
+        .children.find((el) =>
+          collectText(el).includes(zhCN.gatewayConsole.serviceTeamhub),
+        );
+      expect(collectText(teamhubTile!)).toContain(
+        zhCN.gatewayConsole.resourcesUnknownBadge,
+      );
+      expect(collectText(teamhubTile!)).not.toContain(
+        zhCN.gatewayConsole.resourcesStoppedBadge,
+      );
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("localizes all process roles and unknown role fallback in zh-CN with zero raw English role tags (P2-1)", async () => {
+    const roles = [
+      "core",
+      "agent",
+      "harness",
+      "shell",
+      "build",
+      "browser",
+      "model",
+      "helper",
+      "resident",
+      "orphan",
+      "electron_main",
+      "electron_gpu",
+      "electron_renderer",
+      "electron_utility",
+      "local_model",
+      "active_task",
+      "custom_unknown_role",
+    ];
+    const zhMounted = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 8 * 1024 ** 3,
+          ramTotalBytes: 32 * 1024 ** 3,
+          loadAvg: [1.0],
+          cpuCores: 8,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 320 * 1024 ** 2,
+          totalProcessCount: roles.length,
+        },
+        coreServices: [
+          { id: "postgres", running: false, status: "stopped", memoryBytes: 0 },
+          { id: "teamhub", running: false, status: "stopped", memoryBytes: 0 },
+          {
+            id: "node-services",
+            running: false,
+            status: "stopped",
+            memoryBytes: 0,
+          },
+          { id: "web", running: false, status: "stopped", memoryBytes: 0 },
+          { id: "livekit", running: false, status: "stopped", memoryBytes: 0 },
+          { id: "rustxng", running: false, status: "stopped", memoryBytes: 0 },
+        ],
+        processes: roles.map((role, idx) => ({
+          name: `proc-${idx + 1}`,
+          role,
+          pid: 2000 + idx,
+          memoryBytes: (roles.length - idx) * 1024 * 1024,
+          cpuPct: 0.2,
+        })),
+      }),
+    });
+
+    const rows = zhMounted.byId.get("resources-tbody")!.children;
+    expect(rows).toHaveLength(roles.length);
+    const renderedRoleCells = rows.map((tr) => tr.children[1]!.textContent);
+
+    expect(renderedRoleCells).toEqual([
+      zhCN.gatewayConsole.processRoleCore,
+      zhCN.gatewayConsole.processRoleAgent,
+      zhCN.gatewayConsole.processRoleHarness,
+      zhCN.gatewayConsole.processRoleShell,
+      zhCN.gatewayConsole.processRoleBuild,
+      zhCN.gatewayConsole.processRoleBrowser,
+      zhCN.gatewayConsole.processRoleModel,
+      zhCN.gatewayConsole.processRoleHelper,
+      zhCN.gatewayConsole.processRoleResident,
+      zhCN.gatewayConsole.processRoleOrphan,
+      zhCN.gatewayConsole.processRoleElectronMain,
+      zhCN.gatewayConsole.processRoleElectronGpu,
+      zhCN.gatewayConsole.processRoleElectronRenderer,
+      zhCN.gatewayConsole.processRoleElectronUtility,
+      zhCN.gatewayConsole.processRoleLocalModel,
+      zhCN.gatewayConsole.processRoleActiveTask,
+      zhCN.gatewayConsole.processRoleOther,
+    ]);
+    const joinedRoles = renderedRoleCells.join(" ");
+    expect(joinedRoles).not.toMatch(
+      /\b(agent|harness|shell|build|browser|model|helper|resident|orphan|core|local_model|active_task|custom_unknown_role)\b/i,
+    );
+  });
+
+  it("never reverts controller, topbar capsule, or resources panel when delayed healthy snapshot A resolves after 0-byte refresh B and tab switch back to gateway (Round-6 P1)", async () => {
+    const tmpRoot = mkdtempSync(
+      path.join(os.tmpdir(), "linger-gw-page-r6-race-"),
+    );
+    try {
+      const home = path.join(tmpRoot, "home");
+      const instRoot = instanceRoot({ name: "desktop", home });
+      mkdirSync(path.join(instRoot, "native", "processes"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      writeFileSync(
+        path.join(instRoot, "instance.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          name: "desktop",
+          mode: "source-native",
+          root: instRoot,
+          project: composeProject(instRoot, "desktop"),
+          origin: "http://localhost:3000",
+          port: 3000,
+          releaseDir: "/source",
+          computerConfig: path.join(instRoot, "computer", "config.json"),
+          computerExecutable: "linger-computer",
+        }),
+        { mode: 0o600 },
+      );
+      writeFileSync(path.join(instRoot, "native.env"), "", { mode: 0o600 });
+
+      let reportedRssKb = 350 * 1024;
+      const realBridge = new ResourceManagerBridge({
+        requestDaemon: async () => ({ status: 200, body: {} }),
+        getAppMetrics: () =>
+          reportedRssKb > 0
+            ? [
+                {
+                  pid: 5151,
+                  type: "Browser",
+                  cpu: { percentCPUUsage: 0.4 },
+                  memory: { workingSetSize: reportedRssKb },
+                },
+              ]
+            : [],
+        resolveLocalServerHome: () => home,
+        homeDir: home,
+      });
+
+      const config = new ConfigStore(path.join(tmpRoot, "config.json"), {
+        appMode: "gateway",
+      });
+      const bus = new EventBus();
+      const ctx: ModuleContext = {
+        config,
+        bus,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("unused");
+        },
+      };
+      const ctrl = new GatewayModeController({
+        resourceManager: realBridge,
+        resolveTargets: () => ({}),
+        now: () => "2026-12-22T02:00:00.000Z",
+      });
+      await ctrl.start(ctx);
+      expect(ctrl.getState().stoppedServicesCount).toBe(6);
+      expect(ctrl.getState().estimatedSavedBytes).toBe(720 * 1024 * 1024);
+
+      // Gate request #2 (delayed healthy snapshot A, triggered by opening Resources tab).
+      let callCount = 0;
+      let releaseDelayedA!: () => void;
+      const delayedAGate = new Promise<void>((resolve) => {
+        releaseDelayedA = resolve;
+      });
+      const gatedBridge = {
+        getHealth: () => realBridge.getHealth(),
+        getSnapshot: async () => {
+          callCount += 1;
+          const myCall = callCount;
+          const snap = await realBridge.getSnapshot();
+          if (myCall === 2) {
+            await delayedAGate;
+          }
+          return snap;
+        },
+        runAction: realBridge.runAction.bind(realBridge),
+        getPolicy: realBridge.getPolicy.bind(realBridge),
+        setPolicy: realBridge.setPolicy.bind(realBridge),
+        exportSnapshot: realBridge.exportSnapshot.bind(realBridge),
+      } as unknown as ResourceManagerBridge;
+
+      const ipcHandlers = new Map<string, (...args: unknown[]) => unknown>();
+      registerResourceManagerIpcHandlers(
+        (channel, handler) => {
+          ipcHandlers.set(channel, handler);
+        },
+        (v) => v,
+        gatedBridge,
+        {
+          begin: () => ctrl.beginResourceSnapshotSync(),
+          apply: (snapshot, seq) => {
+            ctrl.syncResourceSnapshot(snapshot, seq);
+          },
+        },
+      );
+      const invokeGetSnapshot = ipcHandlers.get(IPC.resourcesGetSnapshot)!;
+
+      const mounted = await mountGatewayConsoleScript({
+        language: "zh-CN",
+        gatewayModeState: ctrl.getState() as unknown as Record<string, unknown>,
+        resourcesSnapshot: async () => invokeGetSnapshot(),
+      });
+      bus.on("gateway-mode.changed", () => {
+        mounted.emitGatewayModeState(
+          ctrl.getState() as unknown as Record<string, unknown>,
+        );
+      });
+
+      // 1. Initial healthy mount: 6/6, 720 MB, 350 MB RSS.
+      expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("720 MB");
+      expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+        zhCN.gatewayConsole.memoryCapsule
+          .replace("{used}", "350 MB")
+          .replace("{saved}", "720 MB")
+          .replace("{count}", "6"),
+      );
+
+      // 2. Click Resources tab -> fires delayed healthy snapshot A (call #2).
+      await mounted.navItems.get("resources")!.dispatch("click");
+      await vi.waitFor(() => expect(callCount).toBe(2));
+      await new Promise((r) => setTimeout(r, 20));
+
+      // 3. Truncate teamhub.json to 0 bytes & drop RSS to 0 -> click Refresh (snapshot B, call #3).
+      writeFileSync(
+        path.join(instRoot, "native", "processes", "teamhub.json"),
+        "",
+        { mode: 0o600 },
+      );
+      reportedRssKb = 0;
+      await mounted.byId.get("btn-refresh-resources")!.dispatch("click");
+
+      const expectedPartialCapsule = zhCN.gatewayConsole.memoryCapsulePartial
+        .replace("{used}", "0 B")
+        .replace("{saved}", "600 MB")
+        .replace("{stopped}", "5")
+        .replace("{total}", "6");
+      const expectedStoppedSub = zhCN.gatewayConsole.resourcesStoppedWithUnknown
+        .replace("{stopped}", "5")
+        .replace("{total}", "6")
+        .replace("{unknown}", "1");
+
+      await vi.waitFor(() => {
+        expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("600 MB");
+        expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+          expectedPartialCapsule,
+        );
+      });
+      expect(ctrl.getState().stoppedServicesCount).toBe(5);
+      expect(ctrl.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+
+      // 4. Switch back to Gateway tab, THEN release delayed healthy snapshot A!
+      await mounted.navItems.get("gateway")!.dispatch("click");
+      releaseDelayedA();
+      await new Promise((r) => setTimeout(r, 40));
+
+      // 5. Controller, topbar capsule, AND resources panel MUST all remain locked
+      // on B (5/6 + 1 unknown, 600 MB, 0 B RSS) — NEVER reverting to A (6/6, 720 MB, 350 MB)!
+      expect(ctrl.getState().stoppedServicesCount).toBe(5);
+      expect(ctrl.getState().stoppedServices).not.toContain("teamhub");
+      expect(ctrl.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+
+      expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+        expectedPartialCapsule,
+      );
+      expect(
+        mounted.byId.get("memory-capsule-text")!.textContent,
+      ).not.toContain("720 MB");
+      expect(
+        mounted.byId.get("memory-capsule-text")!.textContent,
+      ).not.toContain("350 MB");
+      expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("600 MB");
+      expect(mounted.byId.get("res-stopped-sub")!.textContent).toBe(
+        expectedStoppedSub,
+      );
+      const teamhubTile = mounted.byId
+        .get("stopped-services-grid")!
+        .children.find((el) =>
+          collectText(el).includes(zhCN.gatewayConsole.serviceTeamhub),
+        );
+      expect(collectText(teamhubTile!)).toContain(
+        zhCN.gatewayConsole.resourcesUnknownBadge,
+      );
+      expect(collectText(teamhubTile!)).not.toContain(
+        zhCN.gatewayConsole.resourcesStoppedBadge,
+      );
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates controller resourceSnapshotSeq from direct refreshResourceState() so stale in-flight IPC A cannot revert topbar or resources page (Round-7 P1)", async () => {
+    const tmpRoot = mkdtempSync(
+      path.join(os.tmpdir(), "linger-gw-page-r7-seq-"),
+    );
+    try {
+      const home = path.join(tmpRoot, "home");
+      const instRoot = instanceRoot({ name: "desktop", home });
+      mkdirSync(path.join(instRoot, "native", "processes"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      writeFileSync(
+        path.join(instRoot, "instance.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          name: "desktop",
+          mode: "source-native",
+          root: instRoot,
+          project: composeProject(instRoot, "desktop"),
+          origin: "http://localhost:3000",
+          port: 3000,
+          releaseDir: "/source",
+          computerConfig: path.join(instRoot, "computer", "config.json"),
+          computerExecutable: "linger-computer",
+        }),
+        { mode: 0o600 },
+      );
+      writeFileSync(path.join(instRoot, "native.env"), "", { mode: 0o600 });
+
+      const realBridge = new ResourceManagerBridge({
+        requestDaemon: async () => ({ status: 200, body: {} }),
+        getAppMetrics: () => [
+          {
+            pid: 6161,
+            type: "Browser",
+            cpu: { percentCPUUsage: 0.4 },
+            memory: { workingSetSize: 350 * 1024 },
+          },
+        ],
+        resolveLocalServerHome: () => home,
+        homeDir: home,
+      });
+
+      const config = new ConfigStore(path.join(tmpRoot, "config.json"), {
+        appMode: "gateway",
+      });
+      const bus = new EventBus();
+      const ctx: ModuleContext = {
+        config,
+        bus,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("unused");
+        },
+      };
+      const ctrl = new GatewayModeController({
+        resourceManager: realBridge,
+        resolveTargets: () => ({}),
+        now: () => "2026-12-22T02:15:00.000Z",
+      });
+      await ctrl.start(ctx);
+
+      let ipcCallCount = 0;
+      let releaseDelayedIpcA!: () => void;
+      const delayedIpcAGate = new Promise<void>((resolve) => {
+        releaseDelayedIpcA = resolve;
+      });
+      const gatedBridge = {
+        getHealth: () => realBridge.getHealth(),
+        getSnapshot: async () => {
+          ipcCallCount += 1;
+          const myCall = ipcCallCount;
+          const snap = await realBridge.getSnapshot();
+          if (myCall === 2) {
+            await delayedIpcAGate;
+          }
+          return snap;
+        },
+        runAction: realBridge.runAction.bind(realBridge),
+        getPolicy: realBridge.getPolicy.bind(realBridge),
+        setPolicy: realBridge.setPolicy.bind(realBridge),
+        exportSnapshot: realBridge.exportSnapshot.bind(realBridge),
+      } as unknown as ResourceManagerBridge;
+
+      const ipcHandlers = new Map<string, (...args: unknown[]) => unknown>();
+      registerResourceManagerIpcHandlers(
+        (channel, handler) => {
+          ipcHandlers.set(channel, handler);
+        },
+        (v) => v,
+        gatedBridge,
+        {
+          begin: () => ctrl.beginResourceSnapshotSync(),
+          apply: (snapshot, seq) => {
+            ctrl.syncResourceSnapshot(snapshot, seq);
+          },
+        },
+      );
+      const invokeGetSnapshot = ipcHandlers.get(IPC.resourcesGetSnapshot)!;
+
+      const mounted = await mountGatewayConsoleScript({
+        language: "zh-CN",
+        gatewayModeState: ctrl.getState() as unknown as Record<string, unknown>,
+        resourcesSnapshot: async () => invokeGetSnapshot(),
+      });
+      bus.on("gateway-mode.changed", () => {
+        mounted.emitGatewayModeState(
+          ctrl.getState() as unknown as Record<string, unknown>,
+        );
+      });
+
+      // 1. Healthy startup: 6/6, 720 MB.
+      expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("720 MB");
+
+      // 2. Renderer initiates IPC snapshot A (healthy 6/6) which delays.
+      await mounted.navItems.get("resources")!.dispatch("click");
+      await vi.waitFor(() => expect(ipcCallCount).toBe(2));
+      await new Promise((r) => setTimeout(r, 20));
+
+      // 3. Truncate teamhub.json to 0 bytes and run DIRECT controller refreshResourceState()
+      // (bypassing IPC!) -> controller advances resourceSnapshotSeq and broadcasts state!
+      writeFileSync(
+        path.join(instRoot, "native", "processes", "teamhub.json"),
+        "",
+        { mode: 0o600 },
+      );
+      const refreshedState = await ctrl.refreshResourceState();
+      expect(refreshedState.stoppedServicesCount).toBe(5);
+      expect(refreshedState.estimatedSavedBytes).toBe(600 * 1024 * 1024);
+      expect(refreshedState.resourceSnapshotSeq).toBeGreaterThan(0);
+
+      // Page immediately reflects controller's newer 5/6 + 1 unknown (600 MB).
+      expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("600 MB");
+      expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+        zhCN.gatewayConsole.memoryCapsulePartial
+          .replace("{used}", "350 MB")
+          .replace("{saved}", "600 MB")
+          .replace("{stopped}", "5")
+          .replace("{total}", "6"),
+      );
+
+      // 4. Release stale delayed IPC A (lower snapshotSeq < controller's resourceSnapshotSeq) ->
+      // MUST be dropped by BOTH controller AND gateway.html!
+      releaseDelayedIpcA();
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(ctrl.getState().stoppedServicesCount).toBe(5);
+      expect(ctrl.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+      expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("600 MB");
+      expect(mounted.byId.get("res-saved-mem")!.textContent).not.toContain(
+        "720 MB",
+      );
+      expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+        zhCN.gatewayConsole.memoryCapsulePartial
+          .replace("{used}", "350 MB")
+          .replace("{saved}", "600 MB")
+          .replace("{stopped}", "5")
+          .replace("{total}", "6"),
+      );
+      expect(
+        mounted.byId.get("memory-capsule-text")!.textContent,
+      ).not.toContain("720 MB");
+      const teamhubTile = mounted.byId
+        .get("stopped-services-grid")!
+        .children.find((el) =>
+          collectText(el).includes(zhCN.gatewayConsole.serviceTeamhub),
+        );
+      expect(collectText(teamhubTile!)).toContain(
+        zhCN.gatewayConsole.resourcesUnknownBadge,
+      );
+      expect(collectText(teamhubTile!)).not.toContain(
+        zhCN.gatewayConsole.resourcesStoppedBadge,
+      );
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("uses verified broadcast stats immediately before first IPC resolves and triggers single-shot backfill when stale initial IPC A is dropped while state.resources is empty (Round-8 P2)", async () => {
+    let callCount = 0;
+    let releaseFirstIpcA!: () => void;
+    const firstIpcAGate = new Promise<void>((resolve) => {
+      releaseFirstIpcA = resolve;
+    });
+
+    const mounted = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      gatewayModeState: {
+        appMode: "gateway",
+        phase: "gateway",
+        stoppedServicesCount: 6,
+        stoppedServices: [
+          "postgres",
+          "teamhub",
+          "node-services",
+          "web",
+          "livekit",
+          "rustxng",
+        ],
+        serviceReconcileVerified: true,
+        estimatedSavedBytes: 720 * 1024 * 1024,
+      },
+      resourcesSnapshot: async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          // Hold initial IPC A (seq=1, stale healthy 6/6) until after broadcast B (seq=2).
+          await firstIpcAGate;
+          return {
+            snapshotSeq: 1,
+            host: {
+              ramUsedBytes: 8 * 1024 ** 3,
+              ramTotalBytes: 32 * 1024 ** 3,
+              loadAvg: [1.0],
+              cpuCores: 8,
+              memoryPressure: "normal",
+            },
+            summary: {
+              totalLingerXMemoryBytes: 350 * 1024 ** 2,
+              totalProcessCount: 6,
+            },
+            coreServices: [
+              {
+                id: "postgres",
+                running: false,
+                status: "stopped",
+                memoryBytes: 0,
+              },
+              {
+                id: "teamhub",
+                running: false,
+                status: "stopped",
+                memoryBytes: 0,
+              },
+              {
+                id: "node-services",
+                running: false,
+                status: "stopped",
+                memoryBytes: 0,
+              },
+              { id: "web", running: false, status: "stopped", memoryBytes: 0 },
+              {
+                id: "livekit",
+                running: false,
+                status: "stopped",
+                memoryBytes: 0,
+              },
+              {
+                id: "rustxng",
+                running: false,
+                status: "stopped",
+                memoryBytes: 0,
+              },
+            ],
+            processes: [],
+          };
+        }
+        // Single-shot backfill snapshot (seq=3) returns live 5/6 + 1 unknown & non-zero RSS/RAM.
+        return {
+          snapshotSeq: 3,
+          host: {
+            ramUsedBytes: 9 * 1024 ** 3,
+            ramTotalBytes: 32 * 1024 ** 3,
+            loadAvg: [0.8],
+            cpuCores: 8,
+            memoryPressure: "normal",
+          },
+          summary: {
+            totalLingerXMemoryBytes: 280 * 1024 ** 2,
+            totalProcessCount: 4,
+          },
+          coreServices: [
+            {
+              id: "postgres",
+              running: false,
+              status: "stopped",
+              memoryBytes: 0,
+            },
+            {
+              id: "teamhub",
+              running: false,
+              status: "unknown",
+              inspectionError: "Invalid native process identity record",
+              memoryBytes: null,
+            },
+            {
+              id: "node-services",
+              running: false,
+              status: "stopped",
+              memoryBytes: 0,
+            },
+            { id: "web", running: false, status: "stopped", memoryBytes: 0 },
+            {
+              id: "livekit",
+              running: false,
+              status: "stopped",
+              memoryBytes: 0,
+            },
+            {
+              id: "rustxng",
+              running: false,
+              status: "stopped",
+              memoryBytes: 0,
+            },
+          ],
+          processes: [],
+        };
+      },
+    });
+
+    // 1. Initial IPC A is still pending (state.resources === null), so topbar is still loading.
+    expect(callCount).toBe(1);
+    expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+      zhCN.gatewayConsole.memoryCapsuleLoading,
+    );
+
+    // 2. Controller pushes newer verified state broadcast B (seq=2, 5/6, 600 MB) BEFORE IPC A returns.
+    // Topbar capsule MUST immediately stop showing "loading" and display verified 5/6 + 600 MB!
+    mounted.emitGatewayModeState({
+      appMode: "gateway",
+      phase: "gateway",
+      stoppedServicesCount: 5,
+      stoppedServices: [
+        "postgres",
+        "node-services",
+        "web",
+        "livekit",
+        "rustxng",
+      ],
+      serviceReconcileVerified: true,
+      resourceSnapshotSeq: 2,
+      estimatedSavedBytes: 600 * 1024 * 1024,
+      updatedAt: "2026-12-22T02:25:00Z",
+    });
+
+    expect(mounted.byId.get("memory-capsule-text")!.textContent).not.toBe(
+      zhCN.gatewayConsole.memoryCapsuleLoading,
+    );
+    expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+      zhCN.gatewayConsole.memoryCapsulePartial
+        .replace("{used}", "0 B")
+        .replace("{saved}", "600 MB")
+        .replace("{stopped}", "5")
+        .replace("{total}", "6"),
+    );
+    expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("600 MB");
+
+    // 3. Release stale IPC A (seq=1 < 2): A is dropped, AND because state.resources
+    // was still empty, a single-shot backfill (call #2, seq=3) fires and fills live
+    // non-0 B RSS / Host RAM while keeping 5/6 + 600 MB!
+    releaseFirstIpcA();
+    await vi.waitFor(() => {
+      expect(callCount).toBe(2);
+      expect(mounted.byId.get("res-app-rss")!.textContent).toBe("280 MB");
+    });
+
+    expect(mounted.byId.get("res-host-ram")!.textContent).toBe(
+      "9.0 GB / 32.0 GB",
+    );
+    expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("600 MB");
+    expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+      zhCN.gatewayConsole.memoryCapsulePartial
+        .replace("{used}", "280 MB")
+        .replace("{saved}", "600 MB")
+        .replace("{stopped}", "5")
+        .replace("{total}", "6"),
+    );
+    expect(mounted.byId.get("memory-capsule-text")!.textContent).not.toContain(
+      "720 MB",
+    );
+  });
+
+  it("renders quiet awake guard pill in Gateway Console topbar, hides it on pause while offering Quick Settings resume, navigates on tray deep-link, and exposes full ARIA semantics (P2-2, P2-6, P2-7, P2-9)", async () => {
+    // P2-9: Verify static HTML accessibility markup in gateway.html directly.
+    expect(gatewayHtml).toMatch(
+      /id="power-awake-segmented"[\s\S]*?role="radiogroup"[\s\S]*?aria-labelledby="label-power-awake-mode"/,
+    );
+    expect(gatewayHtml).toMatch(
+      /role="radio"[\s\S]*?aria-checked="true"[\s\S]*?data-power-awake-mode="prevent-app-suspension"/,
+    );
+    expect(gatewayHtml).toMatch(
+      /role="switch"[\s\S]*?aria-labelledby="label-power-awake-low-battery"[\s\S]*?aria-describedby="desc-power-awake-low-battery"[\s\S]*?id="switch-power-awake-low-battery"/,
+    );
+
+    const mounted = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      powerAwakeState: {
+        mode: "prevent-app-suspension",
+        pauseOnLowBattery: true,
+        lowBatteryThresholdPercent: 20,
+        effectiveState: "blocking",
+        blocking: true,
+        blockingMode: "prevent-app-suspension",
+        activeRunCount: 1,
+        temporarilyPaused: false,
+        battery: {
+          supported: true,
+          onBattery: false,
+          percent: 80,
+          isLow: false,
+        },
+        debouncingRelease: false,
+        keepOnlineActive: false,
+      },
+    });
+
+    const topBtn = mounted.byId.get("btn-power-awake-top")!;
+    expect(topBtn.classList.contains("hidden")).toBe(false);
+    expect(mounted.byId.get("power-awake-top-label")!.textContent).toBe(
+      zhCN.gatewayConsole.powerAwakePillActive,
+    );
+
+    // P2-9: Verify live radio aria-checked syncing on click & keyboard ArrowRight.
+    const [sleepRadio, displayRadio] = mounted.powerAwakeModeButtons;
+    expect(sleepRadio!.getAttribute("aria-checked")).toBe("true");
+    expect(displayRadio!.getAttribute("aria-checked")).toBe("false");
+    await sleepRadio!.dispatch("keydown", {
+      key: "ArrowRight",
+      preventDefault: () => {},
+    });
+    expect(sleepRadio!.getAttribute("aria-checked")).toBe("false");
+    expect(displayRadio!.getAttribute("aria-checked")).toBe("true");
+
+    const lowBatt = mounted.byId.get("switch-power-awake-low-battery")!;
+    expect(lowBatt.getAttribute("aria-checked")).toBe("true");
+    await lowBatt.dispatch("click");
+    expect(lowBatt.getAttribute("aria-checked")).toBe("false");
+
+    // P2-7: Clicking topbar pill pauses stay-awake AND immediately hides topbar pill;
+    // Quick Settings status row remains visible with one-click Resume button.
+    await topBtn.dispatch("click");
+    expect(topBtn.classList.contains("hidden")).toBe(true);
+    const statusRow = mounted.byId.get("row-power-awake-status")!;
+    expect(statusRow.classList.contains("hidden")).toBe(false);
+    const resumeBtn = mounted.byId.get("btn-power-awake-settings-pause")!;
+    expect(resumeBtn.classList.contains("hidden")).toBe(false);
+    expect(resumeBtn.textContent).toBe(
+      zhCN.gatewayConsole.powerAwakeActionResume,
+    );
+
+    // Clicking Resume in Quick Settings restores active topbar pill.
+    await resumeBtn.dispatch("click");
+    expect(topBtn.classList.contains("hidden")).toBe(false);
+
+    // P2-2: Keep Online active while paused shows honest Keep Online note in Quick Settings.
+    const gwPowerAwake = mounted.api.powerAwake as unknown as {
+      __pushState: (next: Record<string, unknown>) => void;
+      __triggerNavigate: (target: {
+        tab: string;
+        focusSection?: string;
+      }) => void;
+    };
+    gwPowerAwake.__pushState({
+      mode: "prevent-app-suspension",
+      pauseOnLowBattery: true,
+      lowBatteryThresholdPercent: 20,
+      effectiveState: "paused_manual",
+      blocking: false,
+      blockingMode: null,
+      activeRunCount: 1,
+      temporarilyPaused: true,
+      battery: { supported: true, onBattery: false, percent: 80, isLow: false },
+      debouncingRelease: false,
+      keepOnlineActive: true,
+    });
+    expect(topBtn.classList.contains("hidden")).toBe(true);
+    expect(mounted.byId.get("power-awake-status-detail")!.textContent).toBe(
+      zhCN.gatewayConsole.powerAwakeStatusPausedKeepOnline,
+    );
+
+    // P2-D: Off mode while Keep Online is still enabled shows honest Keep Online note in Quick Settings.
+    gwPowerAwake.__pushState({
+      mode: "off",
+      pauseOnLowBattery: true,
+      lowBatteryThresholdPercent: 20,
+      effectiveState: "off",
+      blocking: false,
+      blockingMode: null,
+      activeRunCount: 0,
+      temporarilyPaused: false,
+      battery: { supported: true, onBattery: false, percent: 80, isLow: false },
+      debouncingRelease: false,
+      keepOnlineActive: true,
+    });
+    expect(topBtn.classList.contains("hidden")).toBe(true);
+    expect(statusRow.classList.contains("hidden")).toBe(false);
+    expect(resumeBtn.classList.contains("hidden")).toBe(true);
+    expect(mounted.byId.get("power-awake-status-detail")!.textContent).toBe(
+      zhCN.gatewayConsole.powerAwakeStatusOffKeepOnlineDetail,
+    );
+
+    // P2-6: Tray navigate event switches console directly to Quick Settings panel.
+    gwPowerAwake.__triggerNavigate({
+      tab: "settings",
+      focusSection: "power-awake",
+    });
+    expect(
+      mounted.byId.get("panel-settings")!.classList.contains("active"),
+    ).toBe(true);
+  });
+});

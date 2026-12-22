@@ -52,6 +52,11 @@ export const LOCAL_SKILL_RUNTIMES: readonly LocalSkillRuntimeMeta[] = [
     label: "Hermes",
     pathsHint: "~/.hermes/skills, ~/.agents/skills",
   },
+  {
+    id: "dsh",
+    label: "DeepSeek Harness",
+    pathsHint: "~/.dsh/skills, ~/.agents/skills",
+  },
 ];
 
 const runtimeLabelMap = new Map<string, string>(

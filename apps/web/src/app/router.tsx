@@ -1043,6 +1043,21 @@ function createSettingsRoute(): RouteObject {
     );
   }
 
+  function RedirectToGeneral() {
+    const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+    const location = useLocation();
+    return (
+      <Navigate
+        replace
+        to={{
+          pathname: `/t/${encodeURIComponent(tenantId)}/settings/general`,
+          search: location.search,
+          hash: location.hash,
+        }}
+      />
+    );
+  }
+
   function openBriefing({
     params,
     request,
@@ -1122,7 +1137,7 @@ function createSettingsRoute(): RouteObject {
 
   return {
     children: [
-      { index: true, loader: openGeneral },
+      { Component: RedirectToGeneral, index: true },
       { lazy: lazySettingsRoute("general"), path: "general" },
       { lazy: lazySettingsRoute("data"), path: "data" },
       { lazy: lazySettingsRoute("companion"), path: "companion" },

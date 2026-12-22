@@ -171,11 +171,14 @@ export const ALL_RUNTIMES: readonly TeamHubLocalRuntimeType[] = [
   "codex",
   "antigravity",
   "pi",
-  "gemini",
-  "cursor",
-  "opencode",
-  "hermes",
 ];
+
+/** Local runtimes that support direct `model_invoke` for background system workloads. */
+export function supportsSystemModelInvoke(
+  runtimeType: TeamHubLocalRuntimeType,
+): boolean {
+  return ALL_RUNTIMES.includes(runtimeType);
+}
 
 export const WORKLOAD_COPY: Record<
   TeamHubSystemWorkloadKind,
@@ -234,7 +237,9 @@ export function resolveRuntimeSelectOptions(
   t: Translate,
 ): readonly RuntimeSelectOption[] {
   const computerRuntimes = Array.isArray(computer?.runtimes)
-    ? computer.runtimes
+    ? computer.runtimes.filter((runtime) =>
+        supportsSystemModelInvoke(runtime.type),
+      )
     : [];
   const baseOptions: RuntimeSelectOption[] =
     computerRuntimes.length > 0
@@ -252,7 +257,10 @@ export function resolveRuntimeSelectOptions(
           label: runtimeLabels[type],
           type,
         }));
-  if (baseOptions.some((option) => option.type === selectedRuntime)) {
+  if (
+    !supportsSystemModelInvoke(selectedRuntime) ||
+    baseOptions.some((option) => option.type === selectedRuntime)
+  ) {
     return baseOptions;
   }
   return [

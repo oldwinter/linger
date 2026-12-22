@@ -1093,6 +1093,8 @@ const (
 	AutoreviewStatus            LocalAiControlRequestAction = "autoreview_status"
 	AutoreviewUpdateConfig      LocalAiControlRequestAction = "autoreview_update_config"
 	AutoreviewUpsertRule        LocalAiControlRequestAction = "autoreview_upsert_rule"
+	DshSettingsGet              LocalAiControlRequestAction = "dsh_settings_get"
+	DshSettingsSet              LocalAiControlRequestAction = "dsh_settings_set"
 	FlushEnterpriseAudit        LocalAiControlRequestAction = "flush_enterprise_audit"
 	HardwareAccelGet            LocalAiControlRequestAction = "hardware_accel_get"
 	HardwareAccelSet            LocalAiControlRequestAction = "hardware_accel_set"
@@ -1116,6 +1118,7 @@ const (
 	LocalMediaModels            LocalAiControlRequestAction = "local_media_models"
 	LocalMediaStatus            LocalAiControlRequestAction = "local_media_status"
 	LocalModelsHubSearch        LocalAiControlRequestAction = "local_models_hub_search"
+	LocalOcr                    LocalAiControlRequestAction = "local_ocr"
 	LocalPerfRollup             LocalAiControlRequestAction = "local_perf_rollup"
 	LocalVaultList              LocalAiControlRequestAction = "local_vault_list"
 	LocalVaultReindex           LocalAiControlRequestAction = "local_vault_reindex"
@@ -1153,6 +1156,10 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case AutoreviewUpdateConfig:
 		return true
 	case AutoreviewUpsertRule:
+		return true
+	case DshSettingsGet:
+		return true
+	case DshSettingsSet:
 		return true
 	case FlushEnterpriseAudit:
 		return true
@@ -1199,6 +1206,8 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case LocalMediaStatus:
 		return true
 	case LocalModelsHubSearch:
+		return true
+	case LocalOcr:
 		return true
 	case LocalPerfRollup:
 		return true
@@ -1598,6 +1607,7 @@ const (
 	LocalSkillPackageArchiveRuntimeClaude      LocalSkillPackageArchiveRuntimeType = "claude"
 	LocalSkillPackageArchiveRuntimeCodex       LocalSkillPackageArchiveRuntimeType = "codex"
 	LocalSkillPackageArchiveRuntimeCursor      LocalSkillPackageArchiveRuntimeType = "cursor"
+	LocalSkillPackageArchiveRuntimeDsh         LocalSkillPackageArchiveRuntimeType = "dsh"
 	LocalSkillPackageArchiveRuntimeGemini      LocalSkillPackageArchiveRuntimeType = "gemini"
 	LocalSkillPackageArchiveRuntimeHermes      LocalSkillPackageArchiveRuntimeType = "hermes"
 	LocalSkillPackageArchiveRuntimeOpencode    LocalSkillPackageArchiveRuntimeType = "opencode"
@@ -1614,6 +1624,8 @@ func (e LocalSkillPackageArchiveRuntimeType) Valid() bool {
 	case LocalSkillPackageArchiveRuntimeCodex:
 		return true
 	case LocalSkillPackageArchiveRuntimeCursor:
+		return true
+	case LocalSkillPackageArchiveRuntimeDsh:
 		return true
 	case LocalSkillPackageArchiveRuntimeGemini:
 		return true
@@ -1634,6 +1646,7 @@ const (
 	LocalSkillPackageCommandRuntimeClaude      LocalSkillPackageCommandRequestRuntimeType = "claude"
 	LocalSkillPackageCommandRuntimeCodex       LocalSkillPackageCommandRequestRuntimeType = "codex"
 	LocalSkillPackageCommandRuntimeCursor      LocalSkillPackageCommandRequestRuntimeType = "cursor"
+	LocalSkillPackageCommandRuntimeDsh         LocalSkillPackageCommandRequestRuntimeType = "dsh"
 	LocalSkillPackageCommandRuntimeGemini      LocalSkillPackageCommandRequestRuntimeType = "gemini"
 	LocalSkillPackageCommandRuntimeHermes      LocalSkillPackageCommandRequestRuntimeType = "hermes"
 	LocalSkillPackageCommandRuntimeOpencode    LocalSkillPackageCommandRequestRuntimeType = "opencode"
@@ -1650,6 +1663,8 @@ func (e LocalSkillPackageCommandRequestRuntimeType) Valid() bool {
 	case LocalSkillPackageCommandRuntimeCodex:
 		return true
 	case LocalSkillPackageCommandRuntimeCursor:
+		return true
+	case LocalSkillPackageCommandRuntimeDsh:
 		return true
 	case LocalSkillPackageCommandRuntimeGemini:
 		return true
@@ -1670,6 +1685,7 @@ const (
 	LocalSkillScanRuntimeClaude      LocalSkillScanRuntimeType = "claude"
 	LocalSkillScanRuntimeCodex       LocalSkillScanRuntimeType = "codex"
 	LocalSkillScanRuntimeCursor      LocalSkillScanRuntimeType = "cursor"
+	LocalSkillScanRuntimeDsh         LocalSkillScanRuntimeType = "dsh"
 	LocalSkillScanRuntimeGemini      LocalSkillScanRuntimeType = "gemini"
 	LocalSkillScanRuntimeHermes      LocalSkillScanRuntimeType = "hermes"
 	LocalSkillScanRuntimeOpencode    LocalSkillScanRuntimeType = "opencode"
@@ -1686,6 +1702,8 @@ func (e LocalSkillScanRuntimeType) Valid() bool {
 	case LocalSkillScanRuntimeCodex:
 		return true
 	case LocalSkillScanRuntimeCursor:
+		return true
+	case LocalSkillScanRuntimeDsh:
 		return true
 	case LocalSkillScanRuntimeGemini:
 		return true
@@ -1706,6 +1724,7 @@ const (
 	LocalSkillScanCommandRuntimeClaude      LocalSkillScanCommandRequestRuntimeType = "claude"
 	LocalSkillScanCommandRuntimeCodex       LocalSkillScanCommandRequestRuntimeType = "codex"
 	LocalSkillScanCommandRuntimeCursor      LocalSkillScanCommandRequestRuntimeType = "cursor"
+	LocalSkillScanCommandRuntimeDsh         LocalSkillScanCommandRequestRuntimeType = "dsh"
 	LocalSkillScanCommandRuntimeGemini      LocalSkillScanCommandRequestRuntimeType = "gemini"
 	LocalSkillScanCommandRuntimeHermes      LocalSkillScanCommandRequestRuntimeType = "hermes"
 	LocalSkillScanCommandRuntimeOpencode    LocalSkillScanCommandRequestRuntimeType = "opencode"
@@ -1722,6 +1741,8 @@ func (e LocalSkillScanCommandRequestRuntimeType) Valid() bool {
 	case LocalSkillScanCommandRuntimeCodex:
 		return true
 	case LocalSkillScanCommandRuntimeCursor:
+		return true
+	case LocalSkillScanCommandRuntimeDsh:
 		return true
 	case LocalSkillScanCommandRuntimeGemini:
 		return true
@@ -2324,6 +2345,7 @@ const (
 	ModelSourceRuntimeClaude      ModelSourceRuntime = "claude"
 	ModelSourceRuntimeCodex       ModelSourceRuntime = "codex"
 	ModelSourceRuntimeCursor      ModelSourceRuntime = "cursor"
+	ModelSourceRuntimeDsh         ModelSourceRuntime = "dsh"
 	ModelSourceRuntimeGemini      ModelSourceRuntime = "gemini"
 	ModelSourceRuntimeHermes      ModelSourceRuntime = "hermes"
 	ModelSourceRuntimeOpencode    ModelSourceRuntime = "opencode"
@@ -2340,6 +2362,8 @@ func (e ModelSourceRuntime) Valid() bool {
 	case ModelSourceRuntimeCodex:
 		return true
 	case ModelSourceRuntimeCursor:
+		return true
+	case ModelSourceRuntimeDsh:
 		return true
 	case ModelSourceRuntimeGemini:
 		return true

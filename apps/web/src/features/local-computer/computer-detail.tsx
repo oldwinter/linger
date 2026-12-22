@@ -66,6 +66,7 @@ import { isUpgradeRecommended } from "./computer-version";
 import { computersMessages } from "./computers.messages";
 import { desktopComputerMessages } from "./desktop-computer.messages";
 import { type DesktopComputer, useDesktopComputer } from "./desktop-computer";
+import { DshExtensionSettingsCard } from "./dsh-extension-settings-card";
 import { localRuntimeMessage } from "./local-runtime-message";
 
 type LocalComputer = TeamHubLocalComputerPage["items"][number];
@@ -252,6 +253,18 @@ export function ComputerDetail({
             online={online}
           />
         </div>
+        {teamHubApi &&
+        appSupported(computer, "dsh") &&
+        appStatus(computer, "dsh") !== "not_installed" ? (
+          <div className="mt-3">
+            <DshExtensionSettingsCard
+              computerId={computer.computer_id}
+              online={online}
+              teamHubApi={teamHubApi}
+              tenantId={tenantId}
+            />
+          </div>
+        ) : null}
       </SettingsSection>
 
       <SettingsSection title={t(computersMessages.systemSection)}>

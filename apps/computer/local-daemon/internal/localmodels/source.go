@@ -100,11 +100,11 @@ var stripManagedOverlayEnvKeys = []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "PI
 
 var managedProfileHomes = []string{"pi-home", "byok-home", "gateway-home"}
 
-var supportedModelSourceRuntimes = []string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"}
+var supportedModelSourceRuntimes = []string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh"}
 
 // SupportedSubscriptionRuntimes lists subscription-capable Runtimes in default
 // selection priority order.
-var SupportedSubscriptionRuntimes = []string{"claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes"}
+var SupportedSubscriptionRuntimes = []string{"claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh"}
 
 func isSupportedModelSourceRuntime(runtimeName string) bool {
 	return slices.Contains(supportedModelSourceRuntimes, runtimeName)

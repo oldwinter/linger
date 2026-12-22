@@ -112,6 +112,9 @@ export function ApiDocsDrawer({
           curlChatComment: t(m.presetCurlChatComment),
           curlResponsesComment: t(m.presetCurlResponsesComment),
           curlAnthropicComment: t(m.presetCurlAnthropicComment),
+          curlEmbeddingsComment: t(m.presetCurlEmbeddingsComment),
+          curlTranscriptionsComment: t(m.presetCurlTranscriptionsComment),
+          curlSpeechComment: t(m.presetCurlSpeechComment),
         },
       }),
     [effectivePort, defaultModelId, revealedKey, t],
@@ -161,6 +164,7 @@ export function ApiDocsDrawer({
     }
   }
 
+  const baseV1 = status.endpoints.base;
   const endpointRows = [
     { id: "models", method: "GET", url: status.endpoints.models },
     { id: "chat", method: "POST", url: status.endpoints.openaiChat },
@@ -169,6 +173,23 @@ export function ApiDocsDrawer({
       id: "anthropic",
       method: "POST",
       url: status.endpoints.anthropicMessages,
+    },
+    {
+      id: "embeddings",
+      method: "POST",
+      url: status.endpoints.openaiEmbeddings ?? `${baseV1}/embeddings`,
+    },
+    {
+      id: "transcriptions",
+      method: "POST",
+      url:
+        status.endpoints.audioTranscriptions ??
+        `${baseV1}/audio/transcriptions`,
+    },
+    {
+      id: "speech",
+      method: "POST",
+      url: status.endpoints.audioSpeech ?? `${baseV1}/audio/speech`,
     },
   ];
 

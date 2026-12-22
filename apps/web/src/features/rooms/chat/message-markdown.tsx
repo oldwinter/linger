@@ -1,7 +1,9 @@
 import {
+  Alert02Icon,
   ArrowDown01Icon,
   ArrowUp01Icon,
   Copy01Icon,
+  Download01Icon,
   File01Icon,
   FileCodeIcon,
   Tick02Icon,
@@ -55,6 +57,11 @@ import {
   resolveChatExternalUrl,
 } from "./chat-external-link";
 import { ChatLinkContextMenu } from "./chat-link-context-menu";
+import {
+  codeBlockFilename,
+  downloadCodeBlock,
+} from "./code-block-download-lingerx";
+import { codeDownloadMessages } from "./code-block-download-lingerx.messages";
 import type { CodeToken } from "./code-block-highlight";
 import { remarkAutolinkCjkBoundary } from "./remark-autolink-cjk-boundary";
 
@@ -970,6 +977,65 @@ function inspectCodeBlockChildren(children: ReactNode): {
   return { rawCode: extractCodeText(children) };
 }
 
+function CodeDownloadButton({
+  code,
+  language,
+}: {
+  code: string;
+  language?: string;
+}) {
+  const t = useT();
+  const [state, setState] =
+    useState<keyof typeof codeDownloadMessages>("download");
+  useEffect(() => {
+    if (state === "download") return;
+    const timer = setTimeout(
+      () => setState("download"),
+      state === "failed" ? 3000 : 1500,
+    );
+    return () => clearTimeout(timer);
+  }, [state]);
+  const label = t(codeDownloadMessages[state], {
+    filename: codeBlockFilename(language),
+  });
+  return (
+    <>
+      {state === "failed" && (
+        <span className="sr-only" role="alert">
+          {label}
+        </span>
+      )}
+      <button
+        aria-label={label}
+        className="message-code-action-btn"
+        data-copied={state === "downloaded" ? "true" : undefined}
+        onClick={() => {
+          try {
+            downloadCodeBlock(code, language);
+            setState("downloaded");
+          } catch {
+            setState("failed");
+          }
+        }}
+        title={label}
+        type="button"
+      >
+        <Icon
+          className={state === "failed" ? "text-app-danger" : undefined}
+          icon={
+            state === "downloaded"
+              ? Tick02Icon
+              : state === "failed"
+                ? Alert02Icon
+                : Download01Icon
+          }
+          size={14}
+        />
+      </button>
+    </>
+  );
+}
+
 /**
  * A fenced code block with language badge, line count, dynamic syntax
  * highlighting, long-block collapse (> 24 lines), and lazy inline Mermaid.
@@ -1094,6 +1160,9 @@ function MarkdownCodeBlock({ children }: { children: ReactNode }) {
               </span>
             </button>
           ) : null}
+          {!isMermaid && (
+            <CodeDownloadButton code={normalizedCode} language={language} />
+          )}
           {copyFailed ? (
             <span className="text-2xs text-app-danger" role="alert">
               {t(commonMessages.copyFailed)}

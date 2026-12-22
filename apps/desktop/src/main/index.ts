@@ -87,6 +87,7 @@ import {
   verifyWindowsAuthenticode,
 } from "./windows-driver-platform.js";
 import { EnrollmentModule } from "./enrollment.js";
+import { GatewayModeController } from "./gateway-mode-controller.js";
 import { GlobalShortcutModule } from "./global-shortcut.js";
 import { HealthWatchdogModule } from "./health-watchdog.js";
 import { headlessDisplay } from "./headless.js";
@@ -136,6 +137,11 @@ import {
   PowerGuardModule,
   type PowerApi,
 } from "./power-guard.js";
+import {
+  createPlatformBatteryReader,
+  PowerAwakeLingerxModule,
+  type PowerAwakeHostApi,
+} from "./power-awake-lingerx.js";
 import { QuickNoteModule } from "./quick-note.js";
 import { createQuitGuard } from "./quit-guard.js";
 import { ReleaseOrchestratorModule } from "./release-orchestrator.js";
@@ -376,6 +382,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     daemonDirectory,
     daemonExecutable: activeDaemonExecutable,
     effectiveAppVersion: activeAppVersion,
+    skipAutoResume: () => config.get().appMode === "gateway",
     beforeResume: async () => {
       await releaseOrchestratorRef.current?.recoverInterruptedPending();
     },
@@ -427,6 +434,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   const windows = new WindowManagerModule({
     preload: path.join(here, "../preload/index.cjs"),
     shellPreload: path.join(here, "../preload/shell.cjs"),
+    gatewayPreload: path.join(here, "../preload/gateway.cjs"),
+    initialGatewayMode: () => config.get().appMode === "gateway",
     background: background || needsSetup,
     localServerManaged: (url) => localServer.ownsWindow(url),
     localServerResumable: async (url) =>
@@ -690,7 +699,29 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     bundleStoreRef,
     log,
   });
+  const unifiedGatewayDrainRef: {
+    current?: {
+      getStatus(): Promise<{
+        readonly running: boolean;
+        readonly activeRequests: number;
+      }>;
+    };
+  } = {};
   const daemon = new ComputerDaemonModule({
+    initialGatewayOnly: () => config.get().appMode === "gateway",
+    waitForGatewayDrain: async (timeoutMs) => {
+      const gw = unifiedGatewayDrainRef.current;
+      if (!gw) return;
+      const deadline = Date.now() + Math.max(0, timeoutMs);
+      while (Date.now() < deadline) {
+        const st = await gw.getStatus().catch(() => undefined);
+        if (!st || !st.running || st.activeRequests <= 0) return;
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 150);
+          timer.unref?.();
+        });
+      }
+    },
     // On macOS packaged builds, the detached Go daemon hosts the signed
     // embedded `cua-driver` process directly from staged `computer-tools`
     // so Computer Use stays attributed to Linger AND survives Shell restarts.
@@ -726,7 +757,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     ...desktopPermissions,
   });
   daemonRef.current = daemon;
-  const power = new PowerGuardModule(electronPower());
+  const power = new PowerGuardModule(electronPower(), {
+    delegateActivityBlocking: true,
+  });
   const herdrCoreBridge = new HerdrCoreBridgeModule({
     daemonStateDirectory: path.join(daemonDirectory, "state"),
     stateDir: path.join(userData, "worktrees"),
@@ -1258,6 +1291,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     },
     log,
   });
+  unifiedGatewayDrainRef.current = localVaultsHost.unifiedGateway;
   const { airgapController, coreModulesController } =
     createDesktopAirgapControllers({
       homeDir: home,
@@ -1268,6 +1302,29 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       onStopHostDriver: () => void daemon.stopHostDriver(),
       resolveUnifiedGateway: () => localVaultsHost.unifiedGateway,
     });
+  const gatewayModeController = new GatewayModeController({
+    ...(localVaultsHost.unifiedGateway
+      ? { unifiedGateway: localVaultsHost.unifiedGateway }
+      : {}),
+    ...(localVaultsHost.resourceManager
+      ? { resourceManager: localVaultsHost.resourceManager }
+      : {}),
+    isUpdaterBusy: () => {
+      const kind = updater.state().kind;
+      return kind === "downloading" || kind === "installing";
+    },
+  });
+  const powerAwake = new PowerAwakeLingerxModule({
+    host: electronPowerAwake(),
+    ...(localVaultsHost.unifiedGateway
+      ? { unifiedGateway: localVaultsHost.unifiedGateway }
+      : {}),
+    optionalPacks: optionalPacks.manager,
+    driverUpdater,
+  });
+  process.once("exit", () => {
+    powerAwake.forceRelease("process_exit");
+  });
   const modules: Module[] = [
     {
       name: "Config",
@@ -1299,12 +1356,14 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     deferredUpgrade,
     status,
     power,
+    powerAwake,
     windows,
     localServer,
     mobileCompanion,
     tailscaleMesh,
     airgapController,
     coreModulesController,
+    gatewayModeController,
     bundleUpdater,
     releaseOrchestrator,
     diagnostics,
@@ -1470,6 +1529,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       language,
     }),
     prepareQuit: () => {
+      // Only release PowerAwakeGuard once quit is confirmed (never before
+      // busy-quit confirmation, so cancelling quit preserves sleep blocking).
+      powerAwake.forceRelease("prepare_quit");
       const stopReason = lifecycle.beginQuit();
       host.abortStart();
       windows.prepareQuit();
@@ -1546,7 +1608,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     },
   });
   requestQuit = () => quitGuard.requestQuit();
-  app.on("before-quit", (event) => quitGuard.handleBeforeQuit(event));
+  app.on("before-quit", (event) => {
+    quitGuard.handleBeforeQuit(event);
+  });
 
   try {
     await host.start();
@@ -1685,6 +1749,34 @@ function electronPower(): PowerApi {
         powerMonitor.off("unlock-screen", unlock);
         powerMonitor.off("resume", resume);
       };
+    },
+  };
+}
+
+function electronPowerAwake(): PowerAwakeHostApi {
+  const readBatteryStatus = createPlatformBatteryReader({
+    platform: process.platform,
+    isOnBatteryPower: () => powerMonitor.isOnBatteryPower(),
+  });
+  return {
+    blocker: {
+      start: (mode) => powerSaveBlocker.start(mode),
+      stop: (id) => powerSaveBlocker.stop(id),
+      isStarted: (id) => powerSaveBlocker.isStarted(id),
+    },
+    battery: {
+      isOnBatteryPower: () => powerMonitor.isOnBatteryPower(),
+      readBatteryStatus,
+      onBatterySourceChange: (listener) => {
+        const onAc = (): void => listener(false);
+        const onBattery = (): void => listener(true);
+        powerMonitor.on("on-ac", onAc);
+        powerMonitor.on("on-battery", onBattery);
+        return () => {
+          powerMonitor.off("on-ac", onAc);
+          powerMonitor.off("on-battery", onBattery);
+        };
+      },
     },
   };
 }

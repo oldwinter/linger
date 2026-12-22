@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 
+import type { GatewayConsoleNetworkEvent } from "../shared/gateway-mode-api.js";
 import type {
   DesktopUnifiedGatewayApi,
   DesktopUnifiedGatewayConfigPatch,
@@ -37,6 +38,9 @@ interface RawStatus {
     readonly openai_chat?: unknown;
     readonly openai_responses?: unknown;
     readonly anthropic_messages?: unknown;
+    readonly openai_embeddings?: unknown;
+    readonly audio_transcriptions?: unknown;
+    readonly audio_speech?: unknown;
     readonly models?: unknown;
   };
   readonly lan_enabled?: unknown;
@@ -66,13 +70,19 @@ interface RawStatus {
 interface RawModelEntry {
   readonly id?: unknown;
   readonly name?: unknown;
+  readonly kind?: unknown;
+  readonly capabilities?: unknown;
   readonly pi_model?: unknown;
   readonly state?: unknown;
   readonly engine?: unknown;
   readonly context_tokens?: unknown;
+  readonly size_bytes?: unknown;
+  readonly vram_bytes?: unknown;
   readonly vision?: unknown;
   readonly reasoning?: unknown;
   readonly efforts?: unknown;
+  readonly voices?: unknown;
+  readonly default_voice?: unknown;
   readonly max_concurrency?: unknown;
   readonly exposed?: unknown;
   readonly active_requests?: unknown;
@@ -149,6 +159,9 @@ function defaultOfflineStatus(): DesktopUnifiedGatewayStatus {
       openaiChat: `${base}/chat/completions`,
       openaiResponses: `${base}/responses`,
       anthropicMessages: `${base}/messages`,
+      openaiEmbeddings: `${base}/embeddings`,
+      audioTranscriptions: `${base}/audio/transcriptions`,
+      audioSpeech: `${base}/audio/speech`,
       models: `${base}/models`,
     },
     lanEnabled: false,
@@ -221,6 +234,18 @@ function mapStatus(
         raw.endpoints?.anthropic_messages,
         `${base}/messages`,
       ),
+      openaiEmbeddings: asString(
+        raw.endpoints?.openai_embeddings,
+        `${base}/embeddings`,
+      ),
+      audioTranscriptions: asString(
+        raw.endpoints?.audio_transcriptions,
+        `${base}/audio/transcriptions`,
+      ),
+      audioSpeech: asString(
+        raw.endpoints?.audio_speech,
+        `${base}/audio/speech`,
+      ),
       models: asString(raw.endpoints?.models, `${base}/models`),
     },
     lanEnabled: asBool(raw.lan_enabled),
@@ -265,19 +290,31 @@ function mapSecret(raw: RawSecret | undefined): DesktopUnifiedGatewaySecret {
 }
 
 function mapModel(raw: RawModelEntry): DesktopUnifiedGatewayModelEntry {
+  const kind = asString(raw.kind);
+  const capabilities = asStringArray(raw.capabilities);
   const engine = asString(raw.engine);
   const contextTokens = asNumber(raw.context_tokens, 0);
+  const sizeBytes = asNumber(raw.size_bytes, 0);
+  const vramBytes = asNumber(raw.vram_bytes, 0);
   const efforts = asStringArray(raw.efforts);
+  const voices = asStringArray(raw.voices);
+  const defaultVoice = asString(raw.default_voice);
   return {
     id: asString(raw.id),
     name: asString(raw.name, asString(raw.id)),
+    ...(kind ? { kind } : {}),
+    ...(capabilities.length > 0 ? { capabilities } : {}),
     piModel: asString(raw.pi_model),
     state: asString(raw.state, "idle"),
     ...(engine ? { engine } : {}),
     ...(contextTokens > 0 ? { contextTokens } : {}),
+    ...(sizeBytes > 0 ? { sizeBytes } : {}),
+    ...(vramBytes > 0 ? { vramBytes } : {}),
     vision: asBool(raw.vision),
     reasoning: asBool(raw.reasoning),
     ...(efforts.length > 0 ? { efforts } : {}),
+    ...(voices.length > 0 ? { voices } : {}),
+    ...(defaultVoice ? { defaultVoice } : {}),
     maxConcurrency: Math.max(1, asNumber(raw.max_concurrency, 1)),
     exposed: asBool(raw.exposed, true),
     activeRequests: asNumber(raw.active_requests, 0),
@@ -341,13 +378,33 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
   #lastDesiredAirgap: boolean | undefined;
   #pendingAirgapAbort: AbortController | null = null;
   #reconcileTimer: ReturnType<typeof setTimeout> | null = null;
+  readonly #activityListeners = new Set<() => void>();
 
   constructor(options: UnifiedGatewayBridgeOptions) {
     this.#requestDaemon = options.requestDaemon;
   }
 
+  onActivityChange(listener: () => void): () => void {
+    this.#activityListeners.add(listener);
+    return () => {
+      this.#activityListeners.delete(listener);
+    };
+  }
+
+  #emitActivityChange(): void {
+    if (this.#disposed) return;
+    for (const listener of this.#activityListeners) {
+      try {
+        listener();
+      } catch {
+        // Ignore listener errors.
+      }
+    }
+  }
+
   dispose(): void {
     this.#disposed = true;
+    this.#activityListeners.clear();
     this.#airgapSeq += 1;
     this.#lastDesiredAirgap = undefined;
     if (this.#reconcileTimer) {
@@ -358,7 +415,14 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
     this.#pendingAirgapAbort = null;
   }
 
-  async getStatus(): Promise<DesktopUnifiedGatewayStatus> {
+  /**
+   * Probes Unified Gateway status while explicitly distinguishing transport or
+   * daemon failures (`{ ok: false }`) from a confirmed idle status snapshot.
+   */
+  async probeStatus(): Promise<
+    | { readonly ok: true; readonly status: DesktopUnifiedGatewayStatus }
+    | { readonly ok: false }
+  > {
     try {
       const res = await this.#requestDaemon(
         "GET",
@@ -366,12 +430,17 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
       );
       const env = res.body as ControlEnvelope<RawStatus> | null;
       if (res.status >= 200 && res.status < 300 && env?.ok === true) {
-        return mapStatus(env.data, true);
+        return { ok: true, status: mapStatus(env.data, true) };
       }
-      return defaultOfflineStatus();
+      return { ok: false };
     } catch {
-      return defaultOfflineStatus();
+      return { ok: false };
     }
+  }
+
+  async getStatus(): Promise<DesktopUnifiedGatewayStatus> {
+    const probed = await this.probeStatus();
+    return probed.ok ? probed.status : defaultOfflineStatus();
   }
 
   async getSecret(): Promise<
@@ -403,13 +472,20 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
   async start(): Promise<
     DesktopUnifiedGatewayResult<DesktopUnifiedGatewayStatus>
   > {
-    return this.#runStatusAction("POST", "/v1/unified-gateway/start");
+    const res = await this.#runStatusAction(
+      "POST",
+      "/v1/unified-gateway/start",
+    );
+    this.#emitActivityChange();
+    return res;
   }
 
   async stop(): Promise<
     DesktopUnifiedGatewayResult<DesktopUnifiedGatewayStatus>
   > {
-    return this.#runStatusAction("POST", "/v1/unified-gateway/stop");
+    const res = await this.#runStatusAction("POST", "/v1/unified-gateway/stop");
+    this.#emitActivityChange();
+    return res;
   }
 
   async updateConfig(
@@ -468,7 +544,17 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
     }
   }
 
-  async listModels(): Promise<readonly DesktopUnifiedGatewayModelEntry[]> {
+  /**
+   * Probes local/gateway models while distinguishing transport failures from an
+   * empty model catalog.
+   */
+  async probeModels(): Promise<
+    | {
+        readonly ok: true;
+        readonly models: readonly DesktopUnifiedGatewayModelEntry[];
+      }
+    | { readonly ok: false }
+  > {
     try {
       const res = await this.#requestDaemon(
         "GET",
@@ -483,12 +569,17 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
         env?.ok === true &&
         Array.isArray(env.data?.models)
       ) {
-        return env.data.models.map(mapModel);
+        return { ok: true, models: env.data.models.map(mapModel) };
       }
-      return [];
+      return { ok: false };
     } catch {
-      return [];
+      return { ok: false };
     }
+  }
+
+  async listModels(): Promise<readonly DesktopUnifiedGatewayModelEntry[]> {
+    const probed = await this.probeModels();
+    return probed.ok ? probed.models : [];
   }
 
   async getMetrics(): Promise<DesktopUnifiedGatewayMetrics> {
@@ -504,6 +595,155 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
       return mapMetrics(undefined);
     } catch {
       return mapMetrics(undefined);
+    }
+  }
+
+  async loadModel(modelId: string): Promise<
+    DesktopUnifiedGatewayResult<{
+      readonly models: readonly DesktopUnifiedGatewayModelEntry[];
+      readonly status: DesktopUnifiedGatewayStatus;
+    }>
+  > {
+    const res = await this.#runModelLifecycleAction(
+      "/v1/unified-gateway/models/load",
+      modelId,
+      "Failed to load local model.",
+    );
+    this.#emitActivityChange();
+    return res;
+  }
+
+  async unloadModel(modelId: string): Promise<
+    DesktopUnifiedGatewayResult<{
+      readonly models: readonly DesktopUnifiedGatewayModelEntry[];
+      readonly status: DesktopUnifiedGatewayStatus;
+    }>
+  > {
+    const res = await this.#runModelLifecycleAction(
+      "/v1/unified-gateway/models/unload",
+      modelId,
+      "Failed to unload local model.",
+    );
+    this.#emitActivityChange();
+    return res;
+  }
+
+  async getDaemonMode(): Promise<"full" | "gateway_only" | undefined> {
+    const res = await this.#requestDaemon("GET", "/v1/daemon-mode", undefined, {
+      timeoutMs: 3_000,
+    });
+    const env = res.body as ControlEnvelope<{
+      readonly mode?: unknown;
+    }> | null;
+    if (res.status >= 200 && res.status < 300 && env?.ok === true) {
+      const mode = asString(env.data?.mode);
+      if (mode === "full" || mode === "gateway_only") {
+        return mode;
+      }
+    }
+    const errMsg = asString(env?.error?.message);
+    throw new Error(
+      errMsg ?? `Failed to read daemon mode (HTTP ${String(res.status)}).`,
+    );
+  }
+
+  async getNetworkActivity(): Promise<readonly GatewayConsoleNetworkEvent[]> {
+    const res = await this.#requestDaemon(
+      "GET",
+      "/v1/unified-gateway/network-activity",
+      undefined,
+      { timeoutMs: 5_000 },
+    );
+    const env = res.body as ControlEnvelope<{
+      readonly events?: unknown;
+    }> | null;
+    if (
+      res.status >= 200 &&
+      res.status < 300 &&
+      env?.ok === true &&
+      Array.isArray(env.data?.events)
+    ) {
+      return env.data.events
+        .filter((item): item is Record<string, unknown> =>
+          Boolean(item && typeof item === "object"),
+        )
+        .map((item) => {
+          const reason = asString(item.reason);
+          return {
+            id: asString(item.id),
+            at: asNumber(item.at, 0),
+            source: asString(item.source),
+            kind: asString(item.kind),
+            target: asString(item.target),
+            boundary: asString(item.boundary, "unknown"),
+            sent: asNumber(item.sent, 0),
+            received: asNumber(item.received, 0),
+            state: asString(item.state, "complete"),
+            ...(reason ? { reason } : {}),
+          };
+        });
+    }
+    const { message } = extractError(
+      env,
+      `Failed to load network activity (HTTP ${res.status}).`,
+    );
+    throw new Error(message);
+  }
+
+  async clearNetworkActivity(): Promise<void> {
+    try {
+      await this.#requestDaemon(
+        "POST",
+        "/v1/unified-gateway/network-activity/clear",
+      );
+    } catch {
+      // Best-effort clear when daemon is unavailable.
+    }
+  }
+
+  async #runModelLifecycleAction(
+    path: string,
+    modelId: string,
+    fallbackMessage: string,
+  ): Promise<
+    DesktopUnifiedGatewayResult<{
+      readonly models: readonly DesktopUnifiedGatewayModelEntry[];
+      readonly status: DesktopUnifiedGatewayStatus;
+    }>
+  > {
+    try {
+      const res = await this.#requestDaemon(
+        "POST",
+        path,
+        { model_id: modelId },
+        { timeoutMs: 60_000 },
+      );
+      const env = res.body as ControlEnvelope<{
+        readonly models?: RawModelEntry[];
+        readonly status?: RawStatus;
+      }> | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok === true) {
+        return {
+          ok: true,
+          data: {
+            models: Array.isArray(env.data?.models)
+              ? env.data.models.map(mapModel)
+              : [],
+            status: mapStatus(env.data?.status, true),
+          },
+        };
+      }
+      const err = extractError(env, fallbackMessage);
+      return { ok: false, ...err };
+    } catch (error) {
+      return {
+        ok: false,
+        code: "DAEMON_UNAVAILABLE",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Local Computer Daemon is unavailable.",
+      };
     }
   }
 

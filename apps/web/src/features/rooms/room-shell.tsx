@@ -174,6 +174,9 @@ const AnotherMeArrivedBanner = lazy(async () => ({
   default: (await import("./another-me-arrived-banner")).AnotherMeArrivedBanner,
 }));
 const LazyCrewHost = lazy(() => import("@/features/crew/crew-shell-host"));
+const LazyDesktopPowerAwakeSync = lazy(
+  () => import("@/features/local-computer/desktop-power-awake-sync"),
+);
 
 const EMPTY_ROOMS: TeamHubRoomListItem[] = [];
 
@@ -455,6 +458,11 @@ function RoomShellReady({
           tenantId={tenantId}
         >
           <TeamHubEventSync />
+          {isDesktopShell() ? (
+            <Suspense fallback={null}>
+              <LazyDesktopPowerAwakeSync tenantId={tenantId} />
+            </Suspense>
+          ) : null}
           {/* Voice Mode lives above the Room routes so it survives navigation. */}
           <VoiceModeSessionProvider key={`${identity.account.id}:${tenantId}`}>
             {gateBlocking ? (
@@ -610,10 +618,37 @@ function RoomShellContent({
   useEffect(() => {
     const api = desktopInterfaceMode();
     if (!api) return;
+    let cancelled = false;
     const unsubscribe = api.onSet((mode) => {
       chooseInterfaceMode(mode);
+      if (typeof api.ackPending === "function") {
+        void Promise.resolve(api.ackPending(mode)).catch(() => undefined);
+      }
     });
+    if (
+      typeof api.peekPending === "function" &&
+      typeof api.ackPending === "function"
+    ) {
+      const ackPending = api.ackPending;
+      void Promise.resolve(api.peekPending())
+        .then((pending) => {
+          if (!cancelled && (pending === "simple" || pending === "expert")) {
+            chooseInterfaceMode(pending);
+            void Promise.resolve(ackPending(pending)).catch(() => undefined);
+          }
+        })
+        .catch(() => undefined);
+    } else if (typeof api.consumePending === "function") {
+      void Promise.resolve(api.consumePending())
+        .then((pending) => {
+          if (!cancelled && (pending === "simple" || pending === "expert")) {
+            chooseInterfaceMode(pending);
+          }
+        })
+        .catch(() => undefined);
+    }
     return () => {
+      cancelled = true;
       unsubscribe();
       void Promise.resolve(api.report(null)).catch(() => undefined);
     };
@@ -807,6 +842,19 @@ function RoomShellContent({
       subscribeDesktopWindowNavigate((path) => {
         if (path === "/settings") {
           void navigate(`/t/${encodeURIComponent(tenantId)}/settings/general`);
+          return;
+        }
+        if (
+          path === "/settings#power-awake" ||
+          path === "/settings/general#power-awake"
+        ) {
+          requestPocketNoteClose();
+          closeGlobalSearch();
+          setAccountMenuOpen(false);
+          setMobileNavigationOpen(false);
+          void navigate(
+            `/t/${encodeURIComponent(tenantId)}/settings/general#power-awake`,
+          );
           return;
         }
         if (path === "/settings/about") {

@@ -8,10 +8,13 @@ func TestRecordUnifiedGatewayEvent(t *testing.T) {
 	ledger.RecordUnifiedGatewayEvent("chat", "qwen3.5-9b", "lan", "complete", 128, 1024)
 	ledger.RecordUnifiedGatewayEvent("chat", "bad target with spaces?key=sk-lx-secret", "local", "blocked", 999, 999)
 	ledger.RecordUnifiedGatewayEvent("chat", "sk-lx-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcde", "local", "failed", 0, 128)
+	ledger.RecordUnifiedGatewayEvent("embeddings", "qwen3-embedding-0.6b", "local", "complete", 256, 4096)
+	ledger.RecordUnifiedGatewayEvent("audio_transcription", "sensevoice-small", "local", "complete", 128, 32768)
+	ledger.RecordUnifiedGatewayEvent("audio_speech", "kokoro-v1.0-int8", "lan", "complete", 65536, 96)
 
 	events := ledger.Snapshot("")
-	if len(events) != 4 {
-		t.Fatalf("expected 4 events, got %d", len(events))
+	if len(events) != 7 {
+		t.Fatalf("expected 7 events, got %d", len(events))
 	}
 	if events[0].Source != SourceUnifiedGateway || events[0].Kind != "prompt" || events[0].Boundary != "local" || events[0].Target != "inkling-2-mini" || events[0].Sent != 512 || events[0].Received != 2048 || events[0].State != "complete" {
 		t.Fatalf("unexpected first event: %+v", events[0])
@@ -24,5 +27,14 @@ func TestRecordUnifiedGatewayEvent(t *testing.T) {
 	}
 	if events[3].Target != unifiedGatewayFallbackTarget {
 		t.Fatalf("expected secret-like target to be sanitized, got %+v", events[3])
+	}
+	if events[4].Kind != "embeddings" || events[4].Target != "qwen3-embedding-0.6b" || events[4].Boundary != "local" {
+		t.Fatalf("unexpected embeddings event: %+v", events[4])
+	}
+	if events[5].Kind != "audio_transcription" || events[5].Target != "sensevoice-small" || events[5].Boundary != "local" {
+		t.Fatalf("unexpected audio_transcription event: %+v", events[5])
+	}
+	if events[6].Kind != "audio_speech" || events[6].Target != "kokoro-v1.0-int8" || events[6].Boundary != "lan" {
+		t.Fatalf("unexpected audio_speech event: %+v", events[6])
 	}
 }

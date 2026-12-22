@@ -224,7 +224,7 @@ info:
     antigravity_usage_provider, Pi RunUsage entries report provider "pi"
     (instead of "unknown") only after a runner.welcome whose service_features
     names pi_usage_provider, and BYOR ACP RunUsage entries report their runtime
-    provider ("gemini", "cursor", "opencode", or "hermes") only after a
+    provider ("gemini", "cursor", "opencode", "hermes", or "dsh") only after a
     runner.welcome whose service_features names byor_usage_provider, so older
     Agent Services that do not accept those provider values never close the
     connection.

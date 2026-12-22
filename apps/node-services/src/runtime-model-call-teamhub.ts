@@ -21,7 +21,8 @@ export type LocalRuntimeType =
   | "gemini"
   | "cursor"
   | "opencode"
-  | "hermes";
+  | "hermes"
+  | "dsh";
 
 export interface ModelOwner {
   readonly tenantId: string;
@@ -257,7 +258,8 @@ function isLocalRuntimeType(value: unknown): value is LocalRuntimeType {
     value === "gemini" ||
     value === "cursor" ||
     value === "opencode" ||
-    value === "hermes"
+    value === "hermes" ||
+    value === "dsh"
   );
 }
 
