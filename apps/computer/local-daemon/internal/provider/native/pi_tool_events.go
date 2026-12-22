@@ -118,6 +118,12 @@ func (t *piTurn) reconcileCompositions(blocks []piToolBlock, observed time.Time)
 	}
 }
 
+func (t *piTurn) hasOpenCompositions() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.compositions) > 0
+}
+
 func (t *piTurn) abandonCompositions(outcome string) {
 	t.mu.Lock()
 	slots := t.compositions

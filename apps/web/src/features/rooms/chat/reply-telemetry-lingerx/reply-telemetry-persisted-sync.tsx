@@ -17,6 +17,7 @@ export interface PersistedRunReplyTarget {
   readonly roomSeq?: number;
   readonly createdAtMs: number;
   readonly telemetry: TeamHubMessageReplyTelemetry;
+  readonly truncatedMessageId?: string;
 }
 
 export function isEligibleReplyTelemetryMessage(
@@ -46,6 +47,8 @@ export function collectPersistedRunReplyTargets(
     const createdAtMs = Date.parse(message.created_at);
     const normalizedCreatedAt = Number.isFinite(createdAtMs) ? createdAtMs : 0;
     const existing = byRunId.get(runId);
+    const ownTruncatedMessageId =
+      telemetry.truncated_reason === "max_tokens" ? message.id : undefined;
     if (!existing) {
       byRunId.set(runId, {
         createdAtMs: normalizedCreatedAt,
@@ -54,6 +57,9 @@ export function collectPersistedRunReplyTargets(
           ? { roomSeq: message.room_seq }
           : {}),
         telemetry,
+        ...(ownTruncatedMessageId !== undefined
+          ? { truncatedMessageId: ownTruncatedMessageId }
+          : {}),
       });
       continue;
     }
@@ -77,6 +83,9 @@ export function collectPersistedRunReplyTargets(
           ? { roomSeq: message.room_seq }
           : {}),
         telemetry: combinedBaseline,
+        ...(ownTruncatedMessageId !== undefined
+          ? { truncatedMessageId: ownTruncatedMessageId }
+          : {}),
       });
     } else if (combinedBaseline !== existing.telemetry) {
       byRunId.set(runId, {
@@ -107,6 +116,9 @@ export function derivePersistedReplyTelemetryObservations(
         : {}),
       hasTargetUpdate: true,
       persistedBaselineTelemetry: persistedTarget.telemetry,
+      ...(persistedTarget.truncatedMessageId !== undefined
+        ? { persistedTruncatedMessageId: persistedTarget.truncatedMessageId }
+        : {}),
       persistedBaselineOnly: true,
     });
   }

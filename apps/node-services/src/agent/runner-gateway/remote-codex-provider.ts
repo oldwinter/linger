@@ -730,6 +730,9 @@ export class RemoteRuntimeProvider implements AgentProvider {
                 ...(request.can_draft_room_reply === true
                   ? { canDraftRoomReply: true as const }
                   : {}),
+                ...(request.truncated_partial_reply === true
+                  ? { truncatedPartialReply: true as const }
+                  : {}),
               },
               signal ?? this.#closed.signal,
             )
@@ -754,6 +757,12 @@ export class RemoteRuntimeProvider implements AgentProvider {
                         reason: decision.reason,
                         ...(decision.roomReply
                           ? { room_reply: decision.roomReply }
+                          : {}),
+                        ...(decision.truncatedReplyTarget
+                          ? {
+                              truncated_reply_target:
+                                decision.truncatedReplyTarget,
+                            }
                           : {}),
                       }
                     : { action: "allow" },
@@ -1593,6 +1602,9 @@ const toRunEvent = (event: RunnerOperationEvent): RunEvent | null => {
         ...(event.kv_degraded_reason === undefined
           ? {}
           : { kvDegradedReason: event.kv_degraded_reason }),
+        ...(event.truncated_reason === "max_tokens"
+          ? { truncatedReason: "max_tokens" as const }
+          : {}),
       };
     }
     case "file.created":

@@ -128,6 +128,7 @@ import {
   resolveReadableAssistantText,
 } from "../read-aloud-lingerx/read-aloud-slot";
 import { useIsMessageReadingAloud } from "../read-aloud-lingerx/read-aloud-store";
+import { MessageTruncationContinueSlot } from "./truncation-continue-lingerx/truncation-continue-slot";
 import { AdaptiveMessageBody } from "./adaptive-message-body";
 import { MessageMarkdown } from "./message-markdown";
 import { PointChatContextChip } from "./point-chat-context-chip";
@@ -1137,6 +1138,7 @@ function ConversationMessageRow({
               messageId={message.id}
               tenantId={tenantId}
             />
+            <MessageTruncationContinueSlot message={message} />
             <MessageReplyTelemetrySlot message={message} />
             {readAloudEligible ? (
               <MessageReadAloudSlot messageId={message.id} />

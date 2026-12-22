@@ -563,6 +563,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.prestartRuntimeStages.Store(slices.Contains(command.ServiceFeatures, serviceFeaturePrestartRuntimeStages))
 	d.activityProgress.Store(slices.Contains(command.ServiceFeatures, serviceFeatureActivityProgress))
 	d.modelResponseTelemetry.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelResponseTelemetry))
+	d.modelResponseTruncation.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelResponseTruncation))
 	d.localModelLoadingStatus.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelLoadingStatus))
 	d.modelInvokeOutcomes.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelInvokeOutcomes))
 	d.modelInvokeFailureCode.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelInvokeFailureCode))
@@ -954,6 +955,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.prestartRuntimeStages.Store(false)
 		d.activityProgress.Store(false)
 		d.modelResponseTelemetry.Store(false)
+		d.modelResponseTruncation.Store(false)
 		d.localModelLoadingStatus.Store(false)
 		d.browserPairing.Store(false)
 		d.localGatewayV1.Store(false)
@@ -1138,10 +1140,13 @@ func (d *Daemon) negotiatedActivityProgress(event protocol.Event) protocol.Event
 }
 
 // negotiatedModelResponseTelemetry strips optional model.responded telemetry
-// fields when replaying to an Agent Service without
-// serviceFeatureModelResponseTelemetry.
+// and truncation fields when replaying or delivering to an Agent Service
+// without serviceFeatureModelResponseTelemetry or
+// serviceFeatureModelResponseTruncation.
 func (d *Daemon) negotiatedModelResponseTelemetry(event protocol.Event) protocol.Event {
-	if d.modelResponseTelemetry.Load() || event.Type != protocol.EventOperationEvent || !bytes.Contains(event.Payload, []byte(`"model.responded"`)) {
+	allowTelemetry := d.modelResponseTelemetry.Load()
+	allowTruncation := d.modelResponseTruncation.Load()
+	if (allowTelemetry && allowTruncation) || event.Type != protocol.EventOperationEvent || !bytes.Contains(event.Payload, []byte(`"model.responded"`)) {
 		return event
 	}
 	var body map[string]any
@@ -1152,9 +1157,17 @@ func (d *Daemon) negotiatedModelResponseTelemetry(event protocol.Event) protocol
 		return event
 	}
 	changed := false
-	for _, key := range []string{"engine", "prompt_ms", "decode_ms", "tokens_per_second", "kv_hit_ratio", "cumulative_kv_hit_ratio", "kv_degraded_reason"} {
-		if _, exists := body[key]; exists {
-			delete(body, key)
+	if !allowTelemetry {
+		for _, key := range []string{"engine", "prompt_ms", "decode_ms", "tokens_per_second", "kv_hit_ratio", "cumulative_kv_hit_ratio", "kv_degraded_reason"} {
+			if _, exists := body[key]; exists {
+				delete(body, key)
+				changed = true
+			}
+		}
+	}
+	if !allowTruncation {
+		if _, exists := body["truncated_reason"]; exists {
+			delete(body, "truncated_reason")
 			changed = true
 		}
 	}

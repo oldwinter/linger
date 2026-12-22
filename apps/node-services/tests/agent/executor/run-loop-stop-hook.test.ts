@@ -16,6 +16,11 @@ import type {
   RuntimeSession,
 } from "../../../src/agent/executor/provider.js";
 import { RunLoop } from "../../../src/agent/executor/run-loop.js";
+import type {
+  RuntimeStatusPublisher,
+  RuntimeStatusUpdate,
+  RuntimeUsageUpdatedEvent,
+} from "../../../src/agent/executor/runtime-status.js";
 import type { Message } from "../../../src/agent/executor/types.js";
 import type { AgentLogger } from "../../../src/agent/observability/agent-log.js";
 import { TestContextRuntimeState } from "../test-support/context-runtime-state.js";
@@ -906,5 +911,291 @@ describe("RunLoop + room-reply-guard stop hook", () => {
       type: "failed",
       failure: { code: "reply_undelivered", runtime_type: "claude" },
     });
+  });
+
+  it("P1-1 & P1-2: delivers truncated Pi prose via truncatedReplyTarget without reply_not_sent and binds truncatedMessageId strictly to that partial message", async () => {
+    const publishedUpdates: RuntimeStatusUpdate[] = [];
+    const statusPublisher: RuntimeStatusPublisher = {
+      open: async () => ({
+        publish: async (updates) => {
+          publishedUpdates.push(...updates);
+        },
+        markReady: async () => undefined,
+      }),
+      close: async () => undefined,
+    };
+
+    const readReplyStatus = vi.fn(async () => ({
+      replied: false,
+      repliedInboxIds: [],
+    }));
+    const composed = composeContextFeatures({
+      context: makeMetaContext(),
+      features: [createRoomReplyGuardFeature({ readReplyStatus })],
+    });
+    const state = Object.assign(
+      new TestContextRuntimeState({
+        databasePath: ":memory:",
+        ref: ROOM_REF,
+      }),
+      { executionEpoch: () => "epoch-trunc-1" },
+    );
+    vi.spyOn(state, "hasLocalRunReplied").mockReturnValue(true);
+    const { logger } = createSilentLogger();
+
+    const humanMsg = {
+      messageId: "msg-human-1",
+      rawMessage: "@Helper write a long guide",
+      segments: [{ type: "text", content: "@Helper write a long guide" }],
+      acceptedNotification: {
+        inboxId: "room:room-1",
+        messages: [
+          {
+            id: "msg-human-1",
+            mentioned: true,
+            authorType: "user",
+            messageKind: "conversation",
+          },
+        ],
+      },
+    } as unknown as Message;
+
+    const makeStreamingProvider = (
+      runTurn: (
+        spec: ExecutionSpec,
+        emit: (event: RunEvent) => void,
+      ) => Promise<RunResult>,
+    ): AgentProvider => ({
+      createSession: async () => ({ threadId: "thread-1" }),
+      resumeSession: async (session) => session,
+      startRun: async (_session, _input, spec) => {
+        const eventsQueue: RunEvent[] = [];
+        let wake: (() => void) | undefined;
+        let done = false;
+        let result!: RunResult;
+        const push = (event: RunEvent) => {
+          eventsQueue.push(event);
+          wake?.();
+          wake = undefined;
+        };
+        let startedPromise: Promise<RunResult> | undefined;
+        const start = () => {
+          if (!startedPromise) {
+            startedPromise = runTurn(spec, push).then((res) => {
+              result = res;
+              done = true;
+              wake?.();
+              wake = undefined;
+              return res;
+            });
+          }
+          return startedPromise;
+        };
+        return {
+          steerTarget: { turnId: "turn-1" },
+          events: (async function* (): AsyncIterable<RunEvent> {
+            yield { type: "run.started" };
+            void start();
+            while (!done || eventsQueue.length > 0) {
+              if (eventsQueue.length === 0) {
+                await new Promise<void>((resolve) => {
+                  wake = resolve;
+                });
+                continue;
+              }
+              yield eventsQueue.shift()!;
+            }
+          })(),
+          wait: async () => (await start(), result),
+          cancel: () => undefined,
+        };
+      },
+      steer: async () => ({ turnId: "turn-1" }),
+      close: async () => undefined,
+    });
+
+    const provider = makeStreamingProvider(async (spec, emit) => {
+      emit({
+        type: "model.responded",
+        startedAtUnixMs: 1_000,
+        firstItemAtUnixMs: 1_200,
+        respondedAtUnixMs: 4_000,
+        granularity: "delta",
+        model: "localmodels-lib-qwen/Qwen3-14B",
+        engine: "llama.cpp",
+        truncatedReason: "max_tokens",
+        usage: { input: 200, cacheRead: 0, cacheWrite: 0, output: 2048 },
+      });
+      const decision = await spec.onStopHook!(
+        {
+          runtime: "pi",
+          attempt: 0,
+          stopHookActive: false,
+          truncatedPartialReply: true,
+        },
+        new AbortController().signal,
+      );
+      expect(decision).toEqual({
+        action: "block",
+        reason: ROOM_REPLY_REMINDER,
+        truncatedReplyTarget: { messageId: "msg-human-1" },
+      });
+      emit({
+        type: "tool.called",
+        callId: "truncated-reply-msg-human-1",
+        toolName: "send_message",
+        input: { command: "teamhub message send" },
+        observedAtUnixMs: 4_050,
+      });
+      emit({
+        type: "activity.started",
+        activityId: "act-trunc-1",
+        kind: "message",
+        title: "send_message",
+      });
+      emit({
+        type: "tool.returned",
+        callId: "truncated-reply-msg-human-1",
+        toolName: "send_message",
+        isError: false,
+        output: JSON.stringify({ truncated_message_id: "msg_partial_e2e" }),
+        observedAtUnixMs: 4_100,
+      });
+      emit({
+        type: "activity.finished",
+        activityId: "act-trunc-1",
+        outcome: "succeeded",
+      });
+      return { finalResponse: "Section 1: Overview..." };
+    });
+
+    const loop = new RunLoop({
+      logger,
+      executionContextRef: ROOM_REF,
+      provider,
+      runtimeName: "pi",
+      runtimeSession: { threadId: "session-trunc-1" },
+      runtimeStatusPublisher: statusPublisher,
+      state,
+      prepareInput: (m) => m,
+      onRunEvent: () => [],
+      onRunBeforeStop: (input, signal) =>
+        composed.evaluateRunBeforeStop(input, signal),
+    });
+
+    const runId = state.enqueueTrustedTurn([humanMsg]);
+    loop.start();
+    await loop.drain({ cancelActive: false });
+    state.close();
+
+    const finished = state.getLocalRun(runId);
+    expect(finished?.status).toBe("succeeded");
+    const finalUsage = publishedUpdates
+      .filter(
+        (u): u is RuntimeUsageUpdatedEvent =>
+          u.type === "usage.updated" && u.final === true,
+      )
+      .at(-1);
+    expect(finalUsage?.truncatedReason).toBe("max_tokens");
+    expect(finalUsage?.truncatedMessageId).toBe("msg_partial_e2e");
+
+    // 2. Post-reply private cutoff when an earlier complete Room reply already landed:
+    // guard returns allow, no partial send runs, and final usage.updated omits
+    // top-level truncatedReason & truncatedMessageId so the earlier reply stays clean.
+    const postReplyUpdates: RuntimeStatusUpdate[] = [];
+    const postReplyPublisher: RuntimeStatusPublisher = {
+      open: async () => ({
+        publish: async (updates) => {
+          postReplyUpdates.push(...updates);
+        },
+        markReady: async () => undefined,
+      }),
+      close: async () => undefined,
+    };
+    const alreadyAnswered = composeContextFeatures({
+      context: makeMetaContext(),
+      features: [
+        createRoomReplyGuardFeature({
+          readReplyStatus: async () => ({
+            replied: true,
+            repliedInboxIds: ["room:room-1"],
+          }),
+        }),
+      ],
+    });
+    const postReplyState = Object.assign(
+      new TestContextRuntimeState({
+        databasePath: ":memory:",
+        ref: ROOM_REF,
+      }),
+      { executionEpoch: () => "epoch-trunc-2" },
+    );
+    vi.spyOn(postReplyState, "hasLocalRunReplied").mockReturnValue(true);
+
+    const postReplyProvider = makeStreamingProvider(async (spec, emit) => {
+      emit({
+        type: "activity.started",
+        activityId: "act-earlier-complete",
+        kind: "message",
+        title: "send_message",
+      });
+      emit({
+        type: "activity.finished",
+        activityId: "act-earlier-complete",
+        outcome: "succeeded",
+      });
+      emit({
+        type: "model.responded",
+        startedAtUnixMs: 5_000,
+        firstItemAtUnixMs: 5_200,
+        respondedAtUnixMs: 7_000,
+        granularity: "delta",
+        model: "localmodels-lib-qwen/Qwen3-14B",
+        engine: "llama.cpp",
+        truncatedReason: "max_tokens",
+        usage: { input: 200, cacheRead: 0, cacheWrite: 0, output: 2048 },
+      });
+      const decision = await spec.onStopHook!(
+        {
+          runtime: "pi",
+          attempt: 0,
+          stopHookActive: false,
+          truncatedPartialReply: true,
+        },
+        new AbortController().signal,
+      );
+      expect(decision).toEqual({ action: "allow" });
+      return { finalResponse: "private post-reply commentary cut off" };
+    });
+
+    const postReplyLoop = new RunLoop({
+      logger,
+      executionContextRef: ROOM_REF,
+      provider: postReplyProvider,
+      runtimeName: "pi",
+      runtimeSession: { threadId: "session-trunc-2" },
+      runtimeStatusPublisher: postReplyPublisher,
+      state: postReplyState,
+      prepareInput: (m) => m,
+      onRunEvent: () => [],
+      onRunBeforeStop: (input, signal) =>
+        alreadyAnswered.evaluateRunBeforeStop(input, signal),
+    });
+    const postReplyRunId = postReplyState.enqueueTrustedTurn([humanMsg]);
+    postReplyLoop.start();
+    await postReplyLoop.drain({ cancelActive: false });
+    postReplyState.close();
+
+    expect(postReplyState.getLocalRun(postReplyRunId)?.status).toBe(
+      "succeeded",
+    );
+    const postReplyFinalUsage = postReplyUpdates
+      .filter(
+        (u): u is RuntimeUsageUpdatedEvent =>
+          u.type === "usage.updated" && u.final === true,
+      )
+      .at(-1);
+    expect(postReplyFinalUsage?.truncatedReason).toBeUndefined();
+    expect(postReplyFinalUsage?.truncatedMessageId).toBeUndefined();
   });
 });

@@ -7,7 +7,7 @@ import {
   useReplyTelemetryVisibility,
 } from "./reply-telemetry-preference";
 import {
-  hasRenderableReplyTelemetry,
+  hasTelemetryMetrics,
   mergeReplyTelemetry,
   useMessageReplyTelemetry,
   useRunTargetReplyTelemetry,
@@ -56,7 +56,7 @@ export const MessageReplyTelemetrySlot = memo(
     const effectiveLive = mergeReplyTelemetry(runBoundTelemetry, liveTelemetry);
     const telemetry = mergeReplyTelemetry(effectivePersisted, effectiveLive);
     if (
-      !hasRenderableReplyTelemetry(telemetry) ||
+      !hasTelemetryMetrics(telemetry) ||
       !shouldShowReplyTelemetry(telemetry, visibility)
     ) {
       return null;

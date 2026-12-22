@@ -187,6 +187,11 @@ const serviceFeatureActivityProgress = "activity_progress"
 // telemetry fields on model.responded events.
 const serviceFeatureModelResponseTelemetry = "model_response_telemetry"
 
+// serviceFeatureModelResponseTruncation in runner.welcome's service_features
+// says the Agent Service accepts optional truncated_reason on model.responded
+// events.
+const serviceFeatureModelResponseTruncation = "model_response_truncation"
+
 // serviceFeatureWindowsGitBash in runner.welcome's service_features says the
 // Agent Service accepts windows_git_bash on post-welcome
 // runner.runtime_diagnostics frames and serves POSIX-dialect prompts for

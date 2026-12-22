@@ -503,6 +503,7 @@ type antigravityTurn struct {
 	latestContextSize     int64
 	textID                string
 	output                strings.Builder
+	postToolOutput        strings.Builder
 	lastMessageChunk      string
 	tools                 map[string]BackgroundTool
 	// Last progress per started call. Keep the IDs through the turn so a repeated
@@ -1679,6 +1680,8 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 	t.mu.Lock()
 	// Untrimmed, as the reply Agent Service reads from the stream.
 	outcome.Output = t.output.String()
+	canPreserveMaxTokens := t.canPreserveMaxTokensLocked()
+	truncatedOutput := t.postToolOutput.String()
 	lastMessageChunk := t.lastMessageChunk
 	sawActivity := t.sawActivity
 	t.mu.Unlock()
@@ -1689,8 +1692,13 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		}
 	}
 	switch stopReason {
-	case "end_turn":
-		if !hasNonzeroUsage && !sawActivity {
+	case "end_turn", "max_tokens":
+		if stopReason == "max_tokens" && !canPreserveMaxTokens {
+			outcome.Status = statusFailed
+			outcome.Error = "Antigravity stopped the turn: " + stopReason
+			outcome.PublicDetail = outcome.Error
+			outcome.Output = ""
+		} else if !hasNonzeroUsage && !sawActivity {
 			outcome.Status = statusFailed
 			outcome.Error = strings.TrimSpace(outcome.Output)
 			if acpLogErr := readAntigravityACPLogExecutorError(acpLogPath, sessionID, acpLogOffset); acpLogErr != "" {
@@ -1727,6 +1735,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 				)
 			}
 		} else {
+			if stopReason == "max_tokens" {
+				outcome.Output = truncatedOutput
+			}
 			outcome.Status = statusCompleted
 		}
 	case "cancelled":
@@ -1744,6 +1755,7 @@ func (t *antigravityTurn) launchPrompt(sessionID, text string, gen uint64, queue
 	t.promptUsedTokens = nil
 	t.promptUsedObservedAt = time.Time{}
 	t.promptFirstItemAt = time.Time{}
+	t.postToolOutput.Reset()
 	t.mu.Unlock()
 	release, err := t.proc.conn.sendRequestCallback("session/prompt", map[string]any{
 		"sessionId": sessionID,
@@ -2027,9 +2039,13 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 			// stream, so a new message replaces the output.
 			t.textID = "antigravity-text-" + piRandomHex(12)
 			t.output.Reset()
+			t.postToolOutput.Reset()
 		}
 		id := t.textID
 		t.output.WriteString(text)
+		if len(t.tools) == 0 {
+			t.postToolOutput.WriteString(text)
+		}
 		t.lastMessageChunk = text
 		t.transcript.appendAssistantChunk(text)
 		t.mu.Unlock()
@@ -2062,6 +2078,7 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 		t.promptToolCalls++
 		t.sawActivity = true
 		t.textID = ""
+		t.postToolOutput.Reset()
 		t.lastMessageChunk = ""
 		t.tools[update.ToolCallID] = BackgroundTool{CallID: callID, ToolName: toolName, StartedAt: observed}
 		t.transcript.appendToolCall(toolName, update.RawInput)
@@ -2149,6 +2166,7 @@ func (t *antigravityTurn) toolResult(update acpUpdate, observed time.Time) {
 	if open {
 		delete(t.tools, update.ToolCallID)
 		t.publishedTools[update.ToolCallID] = ""
+		t.postToolOutput.Reset()
 	}
 	t.mu.Unlock()
 	if !open {

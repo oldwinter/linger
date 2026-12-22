@@ -250,6 +250,7 @@ describe("Runner Gateway local models", () => {
     "dsh_runtime",
     "model_response_telemetry",
     "dsh_extensions",
+    "model_response_truncation",
     "system_telemetry_pinned_source",
   ] as const;
 

@@ -90,6 +90,7 @@ type piTurnState struct {
 	prefillPending            bool
 	prefillActive             bool
 	lengthTruncated           bool
+	truncatedReason           string
 	invalidToolCall           bool
 	assistantStopReason       string
 	requestMaxTokens          int
@@ -270,6 +271,7 @@ func (t *piTurn) resetForContinuation() {
 	t.sawAssistant = false
 	t.assistantStopReason = ""
 	t.lengthTruncated = false
+	t.truncatedReason = ""
 	t.invalidToolCall = false
 	t.requestMaxTokens = 0
 	t.turnIndex = 0
@@ -507,8 +509,9 @@ func (t *piTurn) admitIncompleteResponseRetry(payload string) piIncompleteRespon
 	active := t.active && !t.stopping && (t.runCtx == nil || t.runCtx.Err() == nil)
 	if !active || t.incompleteResponseRetries >= maxRun {
 		count := t.incompleteResponseRetries
+		exhausted := active && count >= maxRun
 		t.mu.Unlock()
-		return piIncompleteResponseRetryVerdict{Allow: false, RunAttempt: count}
+		return piIncompleteResponseRetryVerdict{Allow: false, RunAttempt: count, Exhausted: exhausted}
 	}
 	t.incompleteResponseRetries++
 	runAttempt := t.incompleteResponseRetries

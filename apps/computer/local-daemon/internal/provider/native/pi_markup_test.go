@@ -12,7 +12,9 @@ var piMarkupExamples = map[string]string{
 	`response:tool{q:<|"|>}|{x}}done`:     "done",
 	`call:tool{"split": "<|"|>{value}"}!`: "!",
 
-	`Début <|analysis|>hidden call:tool{"path":"{value}","nested":{"x":1}} Fin`:        "Début   Fin",
+	// Round-3 P1-2: a direct <|analysis|> token now opens a private channel
+	// payload suppressed until an explicit public/final boundary (none here).
+	`Début <|analysis|>hidden call:tool{"path":"{value}","nested":{"x":1}} Fin`:        "Début ",
 	`a response:tool{value:<|"|>{literal}<|"|>} b`:                                     "a  b",
 	`<plain> & call: prose <|incomplete`:                                               `<plain> & call: prose <|incomplete`,
 	`visible <assistant|> tail`:                                                        "visible  tail",
@@ -26,6 +28,185 @@ var piMarkupExamples = map[string]string{
 	`X <tool_response>{"ok":true}</tool_response> Y`:                                                        "X  Y",
 	`keep <tool_call>unterminated json`:                                                                     `keep <tool_call>unterminated json`,
 	`<tool_c|>visible <tool_call>{"name":"ls"}</tool_call> done`:                                            "visible  done",
+
+	// Round-2 P1-2: private reasoning tags and non-final channels suppress
+	// their payloads (including split across chunks via invariance below);
+	// unclosed private content is dropped at flush, never released literal.
+	`<think>secret</think>visible`:                                           "visible",
+	`<thinking>secret</thinking>visible`:                                     "visible",
+	`<scratchpad>secret</scratchpad>visible`:                                 "visible",
+	`<thought>secret</thought>visible`:                                       "visible",
+	`<reasoning>secret</reasoning>visible`:                                   "visible",
+	`<analysis>secret</analysis>visible`:                                     "visible",
+	`<think>private-note`:                                                    "",
+	`<think mode="x">secret</think>visible`:                                  "visible",
+	`<scratchpad data-y="1">secret</scratchpad>visible`:                      "visible",
+	`<think/>visible`:                                                        "visible",
+	`<scratchpad>private-note`:                                               "",
+	`<|channel|>analysis<|message|>secret<|end|>visible`:                     "visible",
+	`<|channel|>commentary<|message|>secret<|return|>visible`:                "visible",
+	`<|channel|>final<|message|>visible<|return|>`:                           "visible",
+	`<|channel|>analysis<|message|>private-note`:                             "",
+	`<|channel|>analysis<|message|>secret<|channel|>final<|message|>visible`: "visible",
+	`Partial answer <tool_cal`:                                               `Partial answer <tool_cal`,
+
+	// Round-2 P1-1 / Round-4 P1-1: a leading candidate JSON object is held
+	// in full until it closes (dropped when any decoded top-level key is a
+	// control key, released intact when verified non-control) and unresolved
+	// JSON bytes are NEVER flushed at EOF.
+	`{"action":"NO_REPLY","content":"private-note`:               "",
+	`{"tool_call":{"name":"read","args":"private-note`:           "",
+	`{"action":"send_message","content":"hi"}visible`:            "visible",
+	`{"key":"value"} rest`:                                       `{"key":"value"} rest`,
+	`{"summary":"ok"} rest`:                                      `{"summary":"ok"} rest`,
+	`{"\u0061ction":"NO_REPLY","reason":"private-note`:           "",
+	`{"meta":0,"\u0061ction":"NO_REPLY","content":"private-note`: "",
+
+	// Round-3 P1-1: JSON key escapes are decoded before control-key checks,
+	// and candidate JSON is buffered at the first visible token even when a
+	// closed private block precedes it.
+	`{"\u0061ction":"NO_REPLY","content":"private-note`:               "",
+	`{"act\u0069on":"NO_REPLY","content":"private-note`:               "",
+	`<think>plan</think>{"action":"NO_REPLY","content":"private-note`: "",
+
+	// Round-3 P1-2: direct private special tokens and attributed tool-call
+	// headers suppress until an explicit boundary/close.
+	`<|analysis|>private-note`:                            "",
+	`<|analysis|>plan<|end|>visible`:                      "visible",
+	`<|thought|>plan<|channel|>final<|message|>visible`:   "visible",
+	`<|commentary|>plan<|return|>visible`:                 "visible",
+	`<tool_call id="1">private-note`:                      `<tool_call id="1">private-note`,
+	`<tool_call id="1">secret</tool_call>visible`:         "visible",
+	`<function_call id="1">secret</function_call>visible`: "visible",
+	`<invoke id="1">secret</invoke>visible`:               "visible",
+
+	// Round-3 P2: closed private blocks preserve the public prose cleanly.
+	`<think>plan</think>Visible answer`:                                           "Visible answer",
+	`<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer`: "Visible answer",
+
+	// Round-4 P1-2: leading invisible Cf/whitespace runes are held across
+	// chunks and dropped when a control envelope follows.
+	"\u200B{\"action\":\"NO_REPLY\",\"content\":\"private-note":                    "",
+	"<think>plan</think>\u200B{\"action\":\"NO_REPLY\",\"content\":\"private-note": "",
+
+	// Round-4 P1-4: nested private tags need matching closes for every level.
+	`<think><think>plan</think>private-note`:              "",
+	`<think><think>plan</think></think>Visible`:           "Visible",
+	`<think><scratchpad>plan</scratchpad></think>Visible`: "Visible",
+
+	// Round-4 P2-1: JSON inside a closed private span is not a public envelope.
+	`<think>{"action":"plan"}</think>Visible answer`: "Visible answer",
+
+	// Round-5 P1-1: mismatched nesting stays suppressed through EOF; balanced
+	// mixed nesting releases public prose only after the outermost close.
+	`<think><analysis>plan</think>private-note`:              "",
+	`<think><analysis>plan</analysis></think>Visible answer`: "Visible answer",
+
+	// Round-5 P1-2: vertical-tab/form-feed leading whitespace is invisible.
+	"\v{\"action\":\"NO_REPLY\",\"content\":\"private-note": "",
+	"\f{\"action\":\"NO_REPLY\",\"content\":\"private-note": "",
+	"\vVisible": "\vVisible",
+	"\fVisible": "\fVisible",
+
+	// Round-5 P2-1: "id" alone is not a sticky control key.
+	`{"summary":"ok","id":1}`: `{"summary":"ok","id":1}`,
+	`{"id":1,"summary":"ok"}`: `{"id":1,"summary":"ok"}`,
+
+	// Round-6 P1-1: whitespace-skipping, case-insensitive channel markers;
+	// delimiters consume cleanly without eating following public prose.
+	`<|channel|> analysis<|message|>private-note<|end|> OK`: " OK",
+	`<|CHANNEL|>ANALYSIS<|MESSAGE|>private-note<|END|>OK`:   "OK",
+	`<|channel|>final<|message|>Visible<|end|>tail`:         "Visibletail",
+
+	// Round-6 P1-2: case-insensitive XML tool tags, open and close.
+	`<TOOL_CALL>private-note</TOOL_CALL>OK`:        "OK",
+	`<Tool_Call Id="1">private-note</TOOL_CALL>OK`: "OK",
+	`<think><analysis>x</think>y</analysis>`:       "",
+
+	// Round-7 P1-1: multi-byte whitespace/Cf runes before the channel name
+	// are skipped across chunks (invariance splits cover every byte split).
+	"<|channel|>\u0085analysis<|message|>private-note<|end|> OK": " OK",
+	"<|channel|>\u200banalysis<|message|>private-note<|end|> OK": " OK",
+	"<|channel|>\u00a0analysis<|message|>private-note<|end|> OK": " OK",
+
+	// Round-7 P1-2: one unified stack for private + tool tags.
+	`<TOOL_CALL><tool_call>x</tool_call>private-note</TOOL_CALL>OK`: "OK",
+	`<TOOL_CALL><think>x</TOOL_CALL>y</think>`:                      "",
+
+	// Round-8 P1: quoted attribute values never self-close or end headers.
+	`<think><think arg="a/>b">x</think>private-note`:    "",
+	`<think><think arg='a>b'>x</think>private-note`:     "",
+	`<think><think arg="a/>b">x</think></think>Visible`: "Visible",
+	`<TOOL_CALL/>OK`: "OK",
+}
+
+func TestPiMarkupToolBlockOverflowNeverReplays(t *testing.T) {
+	input := `<tool_call id="1">private-note` + strings.Repeat("x", 16354)
+	if got := piFilterMarkup(input); got != "" {
+		t.Fatalf("unclosed overflow tool block flushed %d bytes, want bounded suppression to EOF", len(got))
+	}
+	var f piMarkupFilter
+	var out strings.Builder
+	for i := 0; i < len(input); i += 1024 {
+		end := i + 1024
+		if end > len(input) {
+			end = len(input)
+		}
+		out.WriteString(f.push(input[i:end]))
+	}
+	if out.Len() != 0 {
+		t.Fatalf("overflow tool block streamed %d bytes before close", out.Len())
+	}
+	if got := f.push("</tool_call>Visible"); got != "Visible" {
+		t.Fatalf("after overflow close pushed = %q, want Visible", got)
+	}
+	if got := f.flush(); got != "" {
+		t.Fatalf("flush after close = %q, want empty", got)
+	}
+}
+
+func TestPiMarkupOverflowBoundsBuffers(t *testing.T) {
+	// P2-2: an over-cap leading JSON key string must not retain key bytes
+	// after held overflows; capture is disabled until the object ends.
+	keyInput := `{"` + strings.Repeat("k", 131072)
+	var kf piMarkupFilter
+	if got := kf.push(keyInput); got != "" {
+		t.Fatalf("overflow key stream emitted %d bytes", len(got))
+	}
+	if len(kf.leadKeyBuf) != 0 || len(kf.held) != 0 || kf.leadKey != "" {
+		t.Fatalf("key overflow retained leadKeyBuf=%d held=%d leadKey=%q bytes", len(kf.leadKeyBuf), len(kf.held), kf.leadKey)
+	}
+	if got := kf.flush(); got != "" {
+		t.Fatalf("unresolved overflow JSON flushed %q", got)
+	}
+
+	// P2-3: attributed tool headers enforce the same 16 KiB cap in
+	// piTagAttrs, retaining overflow suppression into piXMLToolBlock.
+	attrInput := `<tool_call id="` + strings.Repeat("a", 131072)
+	var af piMarkupFilter
+	if got := af.push(attrInput); got != "" {
+		t.Fatalf("overflow attr stream emitted %d bytes", len(got))
+	}
+	if af.state != piTagAttrs || !af.toolOverflow || len(af.held) >= piToolBlockLimit {
+		t.Fatalf("attr overflow state=%v toolOverflow=%v held=%d bytes", af.state, af.toolOverflow, len(af.held))
+	}
+	if got := af.push(`">secret</tool_call>Visible`); got != "Visible" {
+		t.Fatalf("after attr overflow close pushed = %q, want Visible", got)
+	}
+
+	// P2-1: cap enforcement reaches the pending-attribute early return in
+	// piXMLToolBlock (quoted 131072-char attribute value stays bounded).
+	xmlInput := `<TOOL_CALL><think id="` + strings.Repeat("a", 131072)
+	var xf piMarkupFilter
+	if got := xf.push(xmlInput); got != "" {
+		t.Fatalf("overflow xml pending stream emitted %d bytes", len(got))
+	}
+	if xf.state != piXMLToolBlock || !xf.toolOverflow || len(xf.held) >= piToolBlockLimit {
+		t.Fatalf("xml pending overflow state=%v toolOverflow=%v held=%d bytes", xf.state, xf.toolOverflow, len(xf.held))
+	}
+	if got := xf.push(`">x</think></TOOL_CALL>Visible`); got != "Visible" {
+		t.Fatalf("after xml pending overflow close pushed = %q, want Visible", got)
+	}
 }
 
 func piStreamChunks(chunks []string) string {
@@ -66,7 +247,9 @@ func TestPiMarkupFilterStreamsVisibleTextEarly(t *testing.T) {
 	if got := filter.push("hello <|ana"); got != "hello " {
 		t.Fatalf("pushed = %q", got)
 	}
-	if got := filter.push("lysis|>secret more."); got != " more." {
+	// The completed <|analysis|> token opens a private payload suppressed
+	// until the explicit <|end|> boundary; only public text streams early.
+	if got := filter.push("lysis|>secret<|end|> more."); got != " more." {
 		t.Fatalf("pushed = %q", got)
 	}
 	if got := filter.push(" ca"); got != " " {

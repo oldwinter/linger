@@ -8637,7 +8637,11 @@ it("self-heals max_output_tokens truncated write calls, resets consecutive retri
       // Run 8 (M4): Daemon budget dialog denial prevents retry across continuation prompts,
       // and once daemon budget support has latched, a timeout/undefined verdict fails closed.
       const budgetCalls = [];
-      let budgetResponse = JSON.stringify({ allow: false, runAttempt: 6 });
+      let budgetResponse = JSON.stringify({
+        allow: false,
+        exhausted: true,
+        runAttempt: 6,
+      });
       await session.bindExtensions({
         uiContext: {
           setStatus() {},
@@ -11924,3 +11928,521 @@ it("parses and forwards opt-in PolyStrata prefill progress without breaking Open
     await rm(tmpRoot, { recursive: true, force: true });
   }
 }, 30_000);
+
+it("preserves visible plain-text stopReason=length once incomplete-response retries exhaust while keeping truncated tool calls failing closed", async () => {
+  type MessageEndResult =
+    | {
+        message?: {
+          stopReason?: string;
+          errorMessage?: string;
+        };
+      }
+    | undefined;
+  const { registerIncompleteResponseGuard, INCOMPLETE_RESPONSE_ERROR } =
+    (await import(
+      new URL("../tools/pi-incomplete-response.mjs", import.meta.url).href
+    )) as {
+      registerIncompleteResponseGuard: (
+        pi: {
+          on: (event: string, fn: (...args: unknown[]) => unknown) => void;
+        },
+        options: { maxConsecutiveRetries: number; maxRetriesPerRun: number },
+        deps: {
+          extractRequestMaxTokens: (
+            payload: Record<string, unknown>,
+          ) => number | undefined;
+          lengthIndicatesContextOverflow: () => boolean;
+        },
+      ) => void;
+      INCOMPLETE_RESPONSE_ERROR: string;
+    };
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const pi = {
+    on(event: string, fn: (...args: unknown[]) => unknown) {
+      handlers.set(event, fn);
+    },
+  };
+  const deps = {
+    extractRequestMaxTokens: (payload: Record<string, unknown>) =>
+      typeof payload?.max_tokens === "number" ? payload.max_tokens : undefined,
+    lengthIndicatesContextOverflow: () => false,
+  };
+  registerIncompleteResponseGuard(
+    pi,
+    { maxConsecutiveRetries: 0, maxRetriesPerRun: 0 },
+    deps,
+  );
+  const ctx = { model: { maxTokens: 4096, contextWindow: 32768 } };
+
+  // 1. Plain visible text when retries are exhausted stays stopReason="length" (not rewritten to error).
+  handlers.get("before_provider_request")?.(
+    { payload: { max_tokens: 4096 } },
+    ctx,
+  );
+  const plainTextMsg = {
+    role: "assistant",
+    stopReason: "length",
+    content: [{ type: "text", text: "Chapter 1: Distributed Consensus..." }],
+    usage: { input: 200, output: 4096 },
+  };
+  const plainResult = (await handlers.get("message_end")?.(
+    { message: plainTextMsg },
+    ctx,
+  )) as MessageEndResult;
+  expect(plainResult).toBeUndefined();
+
+  // 1b. Round-3 P2: closed private blocks followed by public prose preserve
+  // cleanly at stopReason="length" (zero unclosed private/control state).
+  for (const closedBlockText of [
+    "<think>plan</think>Visible answer",
+    "<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer",
+    '<think>{"action":"plan"}</think>Visible answer',
+    "<think><analysis>plan</analysis></think>Visible answer",
+    '{"summary":"ok","id":1}',
+    '{"summary":"ok"}',
+    "<|channel|> analysis<|message|>private-note<|end|> OK",
+    "<|channel|>\u0085analysis<|message|>private-note<|end|> OK",
+    '<think><think arg="a/>b">x</think></think>Visible answer',
+  ]) {
+    handlers.get("before_provider_request")?.(
+      { payload: { max_tokens: 4096 } },
+      ctx,
+    );
+    const closedBlockResult = (await handlers.get("message_end")?.(
+      {
+        message: {
+          role: "assistant",
+          stopReason: "length",
+          content: [{ type: "text", text: closedBlockText }],
+          usage: { input: 200, output: 4096 },
+        },
+      },
+      ctx,
+    )) as MessageEndResult;
+    expect(closedBlockResult).toBeUndefined();
+  }
+
+  // 2. Truncated tool call with retries exhausted STILL rewrites to stopReason="error" and omits via context_edit.
+  handlers.get("before_provider_request")?.(
+    { payload: { max_tokens: 4096 } },
+    ctx,
+  );
+  const toolCallMsg = {
+    role: "assistant",
+    stopReason: "length",
+    content: [
+      { type: "text", text: "Calling write..." },
+      { type: "toolCall", id: "call_trunc", name: "write", arguments: {} },
+    ],
+    usage: { input: 200, output: 4096 },
+  };
+  const toolResult = (await handlers.get("message_end")?.(
+    { message: toolCallMsg },
+    ctx,
+  )) as MessageEndResult;
+  expect(toolResult?.message?.stopReason).toBe("error");
+  expect(toolResult?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
+
+  // 3. Thinking-only empty visible text STILL rewrites to stopReason="error".
+  handlers.get("before_provider_request")?.(
+    { payload: { max_tokens: 4096 } },
+    ctx,
+  );
+  const thinkingOnlyMsg = {
+    role: "assistant",
+    stopReason: "length",
+    content: [{ type: "thinking", thinking: "pondering deeply..." }],
+    usage: { input: 200, output: 4096 },
+  };
+  const thinkingResult = (await handlers.get("message_end")?.(
+    { message: thinkingOnlyMsg },
+    ctx,
+  )) as MessageEndResult;
+  expect(thinkingResult?.message?.stopReason).toBe("error");
+  expect(thinkingResult?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
+
+  // 4. P1-3: Unclosed <tool_call> JSON, unclosed <think> blocks, inline call: JSON,
+  // partial control tags at EOF, and trailing thinking blocks ALWAYS fail closed.
+  for (const unsafeContent of [
+    [{ type: "text", text: 'Running <tool_call>{"name":"bash","args":' }],
+    [{ type: "text", text: "<think>private chain of thought cut off" }],
+    [{ type: "text", text: 'Calling call:bash{"command":"ls' }],
+    [{ type: "text", text: "Partial prose <tool_cal" }],
+    // Round-2 P1-1/P1-2 mirrors: truncated JSON control envelopes, a
+    // private harmony channel, and scratchpad reasoning fail closed.
+    [{ type: "text", text: '{"action":"NO_REPLY","content":"private-note' }],
+    [
+      {
+        type: "text",
+        text: '{"tool_call":{"name":"read","args":"private-note',
+      },
+    ],
+    [{ type: "text", text: "<|channel|>analysis<|message|> private-note" }],
+    [{ type: "text", text: "<scratchpad>private-note" }],
+    [{ type: "text", text: "<thought>private-note" }],
+    [{ type: "text", text: '<tool_call>{"name":"bash"' }],
+    // Round-3 mirrors: escape-decoded keys, envelope after a closed private
+    // block, direct private special token, attributed tool-call header.
+    [
+      {
+        type: "text",
+        text: '{"\\u0061ction":"NO_REPLY","content":"private-note',
+      },
+    ],
+    [
+      {
+        type: "text",
+        text: '<think>plan</think>{"action":"NO_REPLY","content":"private-note',
+      },
+    ],
+    [{ type: "text", text: "<|analysis|> private-note" }],
+    [{ type: "text", text: '<tool_call id="1">private-note' }],
+    // Round-4 mirrors: sticky lead-JSON control keys, Cf prefix, overflow
+    // tool block, nested think, private-only output, unclosed attributed
+    // header without ">".
+    [
+      {
+        type: "text",
+        text: '{"\\u0061ction":"NO_REPLY","reason":"private-note',
+      },
+    ],
+    [
+      {
+        type: "text",
+        text: '{"meta":0,"\\u0061ction":"NO_REPLY","content":"private-note',
+      },
+    ],
+    [
+      {
+        type: "text",
+        text: '<think>plan</think>\u200B{"action":"NO_REPLY","content":"private-note',
+      },
+    ],
+    [
+      {
+        type: "text",
+        text: '<tool_call id="1">private-note' + "x".repeat(16354),
+      },
+    ],
+    [{ type: "text", text: "<think><think>plan</think>private-note" }],
+    [{ type: "text", text: "<think>plan</think>" }],
+    [{ type: "text", text: '<tool_call id="1' }],
+    // Round-5 mirrors: mismatched nesting, \v/\f prefixes, closed channel
+    // markers with empty public payload, case-insensitive close tags, and
+    // unfinished leading JSON at EOF.
+    [{ type: "text", text: "<think><analysis>plan</think>private-note" }],
+    [
+      {
+        type: "text",
+        text: '\v{"action":"NO_REPLY","content":"private-note',
+      },
+    ],
+    [
+      {
+        type: "text",
+        text: '\f{"action":"NO_REPLY","content":"private-note',
+      },
+    ],
+    [{ type: "text", text: "<|analysis|>plan<|end|>" }],
+    [
+      {
+        type: "text",
+        text: "<|channel|>analysis<|message|>plan<|end|>",
+      },
+    ],
+    [{ type: "text", text: "<THINK>plan</THINK>" }],
+    [{ type: "text", text: '{"summary":"ok' }],
+    // Round-6 mirrors: crossed nesting, depth-33 overflow, NEL prefix,
+    // uppercase unclosed tool tag.
+    [{ type: "text", text: "<think><analysis>x</think>y</analysis>" }],
+    [
+      {
+        type: "text",
+        text: "<think>".repeat(33) + "plan" + "</think>".repeat(33),
+      },
+    ],
+    [{ type: "text", text: '\u0085{"summary":"ok' }],
+    [{ type: "text", text: "<TOOL_CALL>private-note" }],
+    // Round-7 mirrors: nested tool tags fail closed, crossed tool/think
+    // tags and mixed depth-34 nesting stick fail-closed.
+    [
+      {
+        type: "text",
+        text: "<TOOL_CALL><tool_call>x</tool_call>private-note</TOOL_CALL>OK",
+      },
+    ],
+    [{ type: "text", text: "<TOOL_CALL><think>x</TOOL_CALL>y</think>" }],
+    [
+      {
+        type: "text",
+        text: "<think><tool_call>".repeat(17) + "private-note",
+      },
+    ],
+    // Round-8 mirrors: quoted attribute markers and self-closing tool tag.
+    [
+      {
+        type: "text",
+        text: '<think><think arg="a/>b">x</think>private-note',
+      },
+    ],
+    [
+      {
+        type: "text",
+        text: "<think><think arg='a>b'>x</think>private-note",
+      },
+    ],
+    [{ type: "text", text: "<TOOL_CALL/>OK" }],
+    // Round-9: unclosed quoted headers at EOF (quoted ">" does not close).
+    [{ type: "text", text: '<think arg="a>private-note' }],
+    [{ type: "text", text: "<think arg='a>private-note" }],
+    [{ type: "text", text: '<tool_call id="1>private-note' }],
+    [
+      { type: "text", text: "Pre-thought text" },
+      { type: "thinking", thinking: "Cut off mid-thinking" },
+    ],
+  ]) {
+    handlers.get("before_provider_request")?.(
+      { payload: { max_tokens: 4096 } },
+      ctx,
+    );
+    const unsafeResult = (await handlers.get("message_end")?.(
+      {
+        message: {
+          role: "assistant",
+          stopReason: "length",
+          content: unsafeContent,
+          usage: { input: 200, output: 4096 },
+        },
+      },
+      ctx,
+    )) as MessageEndResult;
+    expect(unsafeResult?.message?.stopReason).toBe("error");
+    expect(unsafeResult?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
+  }
+
+  // 4b. Round-9: an unclosed quoted header is rewritten to error AND omitted
+  // from context via turn_end context_edit (not retained as length).
+  handlers.get("before_provider_request")?.(
+    { payload: { max_tokens: 4096 } },
+    ctx,
+  );
+  const quotedHeaderMsg = {
+    role: "assistant",
+    stopReason: "length",
+    content: [{ type: "text", text: '<think arg="a>private-note' }],
+    usage: { input: 200, output: 4096 },
+  };
+  const quotedHeaderResult = (await handlers.get("message_end")?.(
+    { message: quotedHeaderMsg },
+    ctx,
+  )) as MessageEndResult;
+  expect(quotedHeaderResult?.message?.stopReason).toBe("error");
+  const quotedTurnEnd = handlers.get("turn_end")?.(
+    {
+      message: quotedHeaderMsg,
+      messageEntryId: "entry-quoted-header",
+      entries: [],
+    },
+    ctx,
+  ) as { entries?: Array<{ type?: string }> } | undefined;
+  expect(
+    quotedTurnEnd?.entries?.some((entry) => entry.type === "context_edit"),
+  ).toBe(true);
+
+  // 4c. Round-10: a non-control "<n" prefix must not swallow the following
+  // control header as its attributes; both quote styles fail closed with
+  // error + target-specific context_edit null replacement omission.
+  for (const [index, prefixText] of [
+    'i<n <think arg="a>private-note',
+    "i<n <think arg='a>private-note",
+  ].entries()) {
+    handlers.get("before_provider_request")?.(
+      { payload: { max_tokens: 4096 } },
+      ctx,
+    );
+    const prefixMsg = {
+      role: "assistant",
+      stopReason: "length",
+      content: [{ type: "text", text: prefixText }],
+      usage: { input: 200, output: 4096 },
+    };
+    const prefixResult = (await handlers.get("message_end")?.(
+      { message: prefixMsg },
+      ctx,
+    )) as MessageEndResult;
+    expect(prefixResult?.message?.stopReason).toBe("error");
+    expect(prefixResult?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
+    const targetId = `entry-prefix-${index}`;
+    const prefixTurnEnd = handlers.get("turn_end")?.(
+      { message: prefixMsg, messageEntryId: targetId, entries: [] },
+      ctx,
+    ) as
+      | {
+          entries?: Array<{
+            type?: string;
+            targetId?: string;
+            replacement?: unknown;
+          }>;
+        }
+      | undefined;
+    expect(
+      prefixTurnEnd?.entries?.some(
+        (entry) =>
+          entry.type === "context_edit" &&
+          entry.targetId === targetId &&
+          entry.replacement === null,
+      ),
+    ).toBe(true);
+  }
+
+  // 5. P2-1: Negotiates Daemon retry budget in message_end BEFORE discarding safe prose:
+  // explicit 6/6 exhaustion preserves safe prose; pre-approved retries do not double-charge
+  // in agent_before_settle; timeout / inactive denial / abort still fail closed.
+  const budgetHandlers = new Map<string, (...args: unknown[]) => unknown>();
+  registerIncompleteResponseGuard(
+    {
+      on(event: string, fn: (...args: unknown[]) => unknown) {
+        budgetHandlers.set(event, fn);
+      },
+    },
+    { maxConsecutiveRetries: 2, maxRetriesPerRun: 6 },
+    deps,
+  );
+  let nextBudgetVerdict: string | undefined = JSON.stringify({
+    allow: false,
+    exhausted: true,
+    runAttempt: 6,
+  });
+  let budgetDialogCalls = 0;
+  const abortController = new AbortController();
+  const budgetCtx = {
+    hasUI: true,
+    signal: abortController.signal,
+    model: { maxTokens: 4096, contextWindow: 32768 },
+    ui: {
+      setStatus() {},
+      async input() {
+        budgetDialogCalls += 1;
+        return nextBudgetVerdict;
+      },
+    },
+  };
+
+  // Explicit Daemon exhaustion (6/6 across continuation prompts) preserves safe prose.
+  budgetHandlers.get("before_provider_request")?.(
+    { payload: { max_tokens: 4096 } },
+    budgetCtx,
+  );
+  const exhaustedProse = (await budgetHandlers.get("message_end")?.(
+    {
+      message: {
+        role: "assistant",
+        stopReason: "length",
+        content: [{ type: "text", text: "Preserved prose at 6/6 exhaustion." }],
+        usage: { input: 200, output: 4096 },
+      },
+    },
+    budgetCtx,
+  )) as MessageEndResult;
+  expect(exhaustedProse).toBeUndefined();
+  expect(budgetDialogCalls).toBe(1);
+
+  // Reset local run counter for a fresh prompt where Daemon allows retry 1:
+  // message_end pre-approves it once and agent_before_settle consumes it without re-querying.
+  budgetHandlers.get("session_start")?.({}, budgetCtx);
+  nextBudgetVerdict = JSON.stringify({ allow: true, runAttempt: 1 });
+  const allowedMsg = {
+    role: "assistant",
+    stopReason: "length",
+    content: [{ type: "text", text: "Retryable prose attempt 1" }],
+    usage: { input: 200, output: 4096 },
+  };
+  const allowedRewrite = (await budgetHandlers.get("message_end")?.(
+    { message: allowedMsg },
+    budgetCtx,
+  )) as MessageEndResult;
+  expect(allowedRewrite?.message?.stopReason).toBe("error");
+  expect(budgetDialogCalls).toBe(2);
+  budgetHandlers.get("turn_end")?.(
+    { message: allowedMsg, messageEntryId: "entry-1", entries: [] },
+    budgetCtx,
+  );
+  const settleDecision = (await budgetHandlers.get("agent_before_settle")?.(
+    { outcome: "error", entries: [], context: { contextEntries: [] } },
+    budgetCtx,
+  )) as { entries?: Array<{ type?: string }> } | undefined;
+  expect(budgetDialogCalls).toBe(2);
+  expect(
+    settleDecision?.entries?.some((entry) => entry.type === "custom_message"),
+  ).toBe(true);
+
+  // Timeout (undefined after Daemon support latched) and inactive denial
+  // (exhausted omitted or false, even at runAttempt 6) MUST fail closed
+  // rather than preserving prose: exhaustion is never inferred from
+  // runAttempt alone.
+  for (const failClosedVerdict of [
+    undefined,
+    JSON.stringify({ allow: false, exhausted: false, runAttempt: 1 }),
+    JSON.stringify({ allow: false, runAttempt: 6 }),
+    JSON.stringify({ allow: false, exhausted: false, runAttempt: 6 }),
+  ]) {
+    budgetHandlers.get("session_start")?.({}, budgetCtx);
+    nextBudgetVerdict = failClosedVerdict;
+    const failClosed = (await budgetHandlers.get("message_end")?.(
+      {
+        message: {
+          role: "assistant",
+          stopReason: "length",
+          content: [
+            { type: "text", text: "Must not preserve on timeout/cancel" },
+          ],
+          usage: { input: 200, output: 4096 },
+        },
+      },
+      budgetCtx,
+    )) as MessageEndResult;
+    expect(failClosed?.message?.stopReason).toBe("error");
+    expect(failClosed?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
+  }
+
+  // Round-2 P2-1(a): abort checked BEFORE local exhaustion. With retries
+  // locally exhausted (0/0) an aborted signal must fail closed (error /
+  // omitted) instead of preserving prose as stopReason="length".
+  const abortHandlers = new Map<string, (...args: unknown[]) => unknown>();
+  registerIncompleteResponseGuard(
+    {
+      on(event: string, fn: (...args: unknown[]) => unknown) {
+        abortHandlers.set(event, fn);
+      },
+    },
+    { maxConsecutiveRetries: 0, maxRetriesPerRun: 0 },
+    deps,
+  );
+  const abortController2 = new AbortController();
+  const abortCtx = {
+    signal: abortController2.signal,
+    model: { maxTokens: 4096, contextWindow: 32768 },
+  };
+  abortHandlers.get("before_provider_request")?.(
+    { payload: { max_tokens: 4096 } },
+    abortCtx,
+  );
+  abortController2.abort();
+  const abortedExhausted = (await abortHandlers.get("message_end")?.(
+    {
+      message: {
+        role: "assistant",
+        stopReason: "length",
+        content: [
+          { type: "text", text: "Must omit when aborted at exhaustion" },
+        ],
+        usage: { input: 200, output: 4096 },
+      },
+    },
+    abortCtx,
+  )) as MessageEndResult;
+  expect(abortedExhausted?.message?.stopReason).toBe("error");
+  expect(abortedExhausted?.message?.errorMessage).toBe(
+    INCOMPLETE_RESPONSE_ERROR,
+  );
+});

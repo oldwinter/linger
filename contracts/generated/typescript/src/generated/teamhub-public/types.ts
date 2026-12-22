@@ -18722,6 +18722,11 @@ export interface components {
       step_count?: number;
       /** Format: int32 */
       tool_count?: number;
+      /**
+       * @description Present when the Agent's final reply hit the single-response output token limit (stopReason=length / max_tokens) while preserving visible text. Human-only projection; never exposed to Agent reads.
+       * @enum {string}
+       */
+      truncated_reason?: "max_tokens";
       final?: boolean;
       run_id?: string;
     };
@@ -20524,6 +20529,8 @@ export interface components {
      * @enum {string}
      */
     AgentRuntimeCumulativeUsageSource: "usage" | "context_used";
+    /** @enum {string} */
+    AgentRuntimeTruncatedReason: "max_tokens";
     AgentRuntimeTurnMetricsStep: {
       /** Format: int32 */
       sequence: number;
@@ -20548,6 +20555,7 @@ export interface components {
       decode_ms?: number;
       /** Format: double */
       tokens_per_second?: number;
+      truncated_reason?: components["schemas"]["AgentRuntimeTruncatedReason"];
     };
     AgentRuntimeEstimatedContextBreakdown: {
       /** Format: int64 */
@@ -20602,6 +20610,9 @@ export interface components {
       decode_ms?: number;
       /** Format: double */
       tokens_per_second?: number;
+      truncated_reason?: components["schemas"]["AgentRuntimeTruncatedReason"];
+      /** @description Confirmed Room or Thread Message ID of the partial reply that was actually truncated by truncated_reason. Omitted unless the truncated prose was delivered as a specific Message so earlier complete replies in the same Run are never mis-labeled. */
+      truncated_message_id?: string;
       final?: boolean;
       steps?: components["schemas"]["AgentRuntimeTurnMetricsStep"][];
       estimated_context_breakdown?: components["schemas"]["AgentRuntimeEstimatedContextBreakdown"];

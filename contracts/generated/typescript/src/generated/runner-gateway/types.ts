@@ -115,6 +115,7 @@ export type ServiceFeature =
   | "dsh_runtime"
   | "model_response_telemetry"
   | "dsh_extensions"
+  | "model_response_truncation"
   | "system_telemetry_pinned_source";
 export type JsonValue =
   | null
@@ -2133,6 +2134,7 @@ export type RunEvent =
       kv_hit_ratio?: number;
       cumulative_kv_hit_ratio?: number;
       kv_degraded_reason?: string;
+      truncated_reason?: "max_tokens";
     }
   | {
       type: "file.created" | "file.updated" | "file.deleted";
