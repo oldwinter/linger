@@ -316,6 +316,10 @@ type Library struct {
 	// crashRestart coordinates bounded crash auto-restart with epoch fencing
 	// and circuit breaking for previously loaded local models. Guarded by mu.
 	crashRestart *crashAutoRestartManager
+	// loadReservations serializes manual/ensure/automatic loads per model
+	// from admission through settled completion. Guarded by mu.
+	loadReservations      map[string]*loadReservation
+	nextLoadReservationID uint64
 }
 
 type cachedHealthEndpoint struct {
@@ -329,8 +333,10 @@ type modelActivity struct {
 }
 
 type job struct {
-	action      Action
-	autoRestart bool
+	action       Action
+	autoRestart  bool
+	ensureOrigin bool
+	autoHandle   *crashAutoRestartJobHandle
 }
 
 // New returns a Library. Close stops its supervision; jobs keep running.
@@ -397,6 +403,15 @@ func New(options Options) *Library {
 		launchCtx:             launchCtx,
 		launchCancel:          launchCancel,
 		crashRestart:          newCrashAutoRestartManager(),
+		loadReservations:      make(map[string]*loadReservation),
+	}
+	// Managed oMLX runtime restarts (tuning, rollback, reset-to-defaults)
+	// fence and drain crash auto-restart through this Library for the
+	// whole restart, regardless of which daemon caller drives them.
+	for _, backend := range library.backends {
+		if omlxBackend, ok := backend.(*OMLXBackend); ok {
+			omlxBackend.setRestartFenceHook(library.FenceCrashAutoRestartsForTuning)
+		}
 	}
 	probeCacheDir := options.ProbeCacheDirectory
 	if probeCacheDir == "" && options.JobDirectory != "" {
@@ -1517,10 +1532,11 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 	}
 	startStopGen := l.stopGen
 	startedJobs := l.jobsAtReadStartLocked()
+	readCrashGen := l.crashRestartGenerationLocked()
 	l.mu.Unlock()
 	readAfterSettle := l.settled()
 	snapshot, parsedSpecs := l.read(ctx)
-	return l.finishRefreshLocked(ctx, l.currentTool(), snapshot, parsedSpecs, startStopGen, readAfterSettle, startedJobs)
+	return l.finishRefreshLocked(ctx, l.currentTool(), snapshot, parsedSpecs, startStopGen, readAfterSettle, startedJobs, readCrashGen, true)
 }
 
 // refreshForKitSwap runs a single live `library status` against candidate
@@ -1550,6 +1566,7 @@ func (l *Library) refreshForKitSwap(
 	}
 	l.mu.Lock()
 	startedJobs := l.jobsAtReadStartLocked()
+	readCrashGen := l.crashRestartGenerationLocked()
 	l.mu.Unlock()
 	readAfterSettle := l.settled()
 	stdout, exitCode, runErr := l.runOnceWithTool(verifyCtx, newTool, Action{Name: ActionRefresh})
@@ -1583,7 +1600,7 @@ func (l *Library) refreshForKitSwap(
 		onVerified()
 	}
 	newTool.CacheVersion(snapshot.ToolVersion)
-	l.finishRefreshLocked(verifyCtx, newTool, snapshot, parsedSpecs, stopGenBefore, readAfterSettle, startedJobs)
+	l.finishRefreshLocked(verifyCtx, newTool, snapshot, parsedSpecs, stopGenBefore, readAfterSettle, startedJobs, readCrashGen, true)
 	if stoppingAfter, stopGenAfter := l.stopState(); stoppingAfter || stopGenAfter != stopGenBefore {
 		return &liveVerifyAbortError{code: "library_stopping", err: errors.New("local models library is stopping")}
 	}
@@ -1596,6 +1613,13 @@ func (l *Library) refreshForKitSwap(
 	return nil
 }
 
+func (l *Library) crashRestartGenerationLocked() uint64 {
+	if l.crashRestart == nil {
+		return 0
+	}
+	return l.crashRestart.generation
+}
+
 func (l *Library) finishRefreshLocked(
 	ctx context.Context,
 	tool *Tool,
@@ -1604,6 +1628,8 @@ func (l *Library) finishRefreshLocked(
 	startStopGen uint64,
 	readAfterSettle bool,
 	startedJobs map[string]*job,
+	readCrashGen uint64,
+	hasReadCrashGen bool,
 ) wire.LocalModelsSnapshot {
 	if ctx.Err() != nil {
 		// A read cut short by its caller says nothing about the library.
@@ -1742,7 +1768,7 @@ func (l *Library) finishRefreshLocked(
 		l.catalogChanged()
 	}
 	l.reconcile(committed)
-	l.observeCrashAutoRestartSnapshot(committed)
+	l.observeCrashAutoRestartSnapshotGen(committed, readCrashGen, hasReadCrashGen)
 	return committed
 }
 
@@ -1837,6 +1863,26 @@ func (l *Library) syncPiCompactionSettings(snapshot wire.LocalModelsSnapshot) {
 func (l *Library) UnloadAllLoaded(ctx context.Context) {
 	tool := l.currentTool()
 	hasLegacyTool := tool != nil && tool.installed()
+	// Invalidate every pending/in-flight automatic restart BEFORE any
+	// loaded-only filtering or early return: a crashed (failed) model with
+	// a pending timer is invisible to loaded-only selection, and switching
+	// to subscription must never let its timer reload it afterwards.
+	{
+		var unloadAllLogs []crashLogEntry
+		var settleChans []chan struct{}
+		l.mu.Lock()
+		if l.crashRestart != nil {
+			for id, st := range l.crashRestart.models {
+				if st.pending != nil || st.desiredLoaded {
+					settleChans = append(settleChans, l.crashSettleChansLocked(id)...)
+					unloadAllLogs = append(unloadAllLogs, l.crashAutoRestartDisarmModelLocked(id, "unload_all")...)
+				}
+			}
+		}
+		l.mu.Unlock()
+		emitCrashLogEntries(unloadAllLogs)
+		waitCrashSettleChans(settleChans, crashTeardownSettleTimeout)
+	}
 	if !hasLegacyTool && !l.hasIdleUnloadableBackend() {
 		return
 	}
@@ -1871,11 +1917,21 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 		l.mu.Unlock()
 		emitCrashLogEntries(unloadAllLogs)
 
+		turnTimer := time.NewTimer(crashTeardownSettleTimeout)
 		select {
 		case ensure.turn <- struct{}{}:
+			turnTimer.Stop()
+		case <-turnTimer.C:
+			// Automatic load did not settle after cancellation/kill; its
+			// intent is already disarmed and the fence path reconciles any
+			// stale backend side effect. Do not block teardown forever.
+			slog.Info("local_models.unload_all_skipped_busy", "model", modelID)
+			continue
 		case <-ctx.Done():
+			turnTimer.Stop()
 			return
 		case <-l.ctx.Done():
+			turnTimer.Stop()
 			return
 		}
 		l.mu.Lock()
@@ -2381,9 +2437,18 @@ func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool, sta
 // outcome reaches the owner through the snapshots published once the tool
 // decides.
 func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (refusal *wire.LocalModelActionRefusal, answered bool) {
+	return l.actWithOrigin(ctx, action, deadline, false)
+}
+
+// actWithOrigin is Act with explicit load origin. EnsureLoaded JIT loads
+// pass ensureOrigin=true: they fence/reserve like manual loads (so they can
+// never overlap an automatic restart) but a settled success does not reset
+// the crash circuit breaker; only an explicit manual success (or verified
+// stability) does.
+func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline time.Time, ensureOrigin bool) (refusal *wire.LocalModelActionRefusal, answered bool) {
 	if action.Name == ActionLoad {
 		if backend, engine := l.backendForModelLoad(action.Model); backend != nil {
-			return l.runBackendLoadAction(ctx, action.Model, backend, engine, deadline)
+			return l.runBackendLoadActionWithOptions(ctx, action.Model, backend, engine, deadline, backendLoadOptions{ensureOrigin: ensureOrigin})
 		}
 		l.mu.Lock()
 		known := l.current != nil
@@ -2391,18 +2456,43 @@ func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (r
 		if !known && l.hasLoadableBackend() {
 			l.Refresh(ctx)
 			if backend, engine := l.backendForModelLoad(action.Model); backend != nil {
-				return l.runBackendLoadAction(ctx, action.Model, backend, engine, deadline)
+				return l.runBackendLoadActionWithOptions(ctx, action.Model, backend, engine, deadline, backendLoadOptions{ensureOrigin: ensureOrigin})
 			}
 		}
 	}
 	if action.Name == ActionUnload {
 		if backend, engine := l.backendForModelUnload(action.Model); backend != nil {
-			l.SuppressCrashAutoRestart(action.Model, "explicit_unload")
-			return l.runBackendUnloadAction(ctx, action, backend, engine, deadline)
+			l.mu.Lock()
+			disarmLogs, settleChans := l.crashAutoRestartDisarmAndCaptureLocked(action.Model, "explicit_unload")
+			l.mu.Unlock()
+			emitCrashLogEntries(disarmLogs)
+			return l.runBackendUnloadAction(ctx, action, backend, engine, deadline, settleChans)
 		}
 	}
 	tool := l.currentTool()
 	if tool == nil || !tool.installed() {
+		// Backend-only libraries have no legacy tool: Cancel/Remove/Unload
+		// must still disarm pending automatic restarts before returning.
+		if action.Name == ActionCancel || action.Name == ActionUnload || action.Name == ActionRemove {
+			reason := "explicit_unload"
+			if action.Name == ActionCancel {
+				reason = "explicit_cancel"
+			} else if action.Name == ActionRemove {
+				reason = "explicit_remove"
+			}
+			l.mu.Lock()
+			disarmLogs, settleChans := l.crashAutoRestartDisarmAndCaptureLocked(action.Model, reason)
+			l.mu.Unlock()
+			emitCrashLogEntries(disarmLogs)
+			if action.Name != ActionCancel {
+				if backend, engine := l.backendForModelUnload(action.Model); backend != nil {
+					return l.runBackendUnloadAction(ctx, action, backend, engine, deadline, settleChans)
+				}
+			} else {
+				waitCrashSettleChans(settleChans, crashTeardownSettleTimeout)
+				return nil, true
+			}
+		}
 		if action.Name == ActionRefresh {
 			snapshot := l.Refresh(ctx)
 			if len(l.backends) > 0 {
@@ -2444,6 +2534,9 @@ func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (r
 		return l.startJob(ctx, action, deadline)
 	case ActionLoad:
 		defer l.beginUserPrefetchPreemption()()
+		if ensureOrigin {
+			return l.startLoadWithOptions(ctx, action, deadline, startLoadOptions{ensureOrigin: true})
+		}
 		return l.startLoad(ctx, action, deadline, false)
 	case ActionUpgradeEngine:
 		defer l.beginUserPrefetchPreemption()()
@@ -2451,11 +2544,14 @@ func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (r
 		return l.startEngineUpgrade(ctx, action, deadline)
 	case ActionCancel:
 		defer l.beginUserPrefetchPreemption()()
-		l.SuppressCrashAutoRestart(action.Model, "explicit_cancel")
+		l.mu.Lock()
+		disarmLogs, settleChans := l.crashAutoRestartDisarmAndCaptureLocked(action.Model, "explicit_cancel")
+		l.mu.Unlock()
+		emitCrashLogEntries(disarmLogs)
 		if l.cancelDeferredEngineUpgrade(action.Model) {
 			return nil, true
 		}
-		return l.runAction(ctx, action, deadline)
+		return l.runAction(ctx, action, deadline, settleChans)
 	case ActionUnload, ActionRemove:
 		defer l.beginUserPrefetchPreemption()()
 		reason := "explicit_unload"
@@ -2465,10 +2561,10 @@ func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (r
 		l.mu.Lock()
 		delete(l.pendingEngineUpgrades, action.Model)
 		delete(l.engineUpgradeNotices, action.Model)
-		disarmLogs := l.crashAutoRestartDisarmModelLocked(action.Model, reason)
+		disarmLogs, settleChans := l.crashAutoRestartDisarmAndCaptureLocked(action.Model, reason)
 		l.mu.Unlock()
 		emitCrashLogEntries(disarmLogs)
-		return l.runAction(ctx, action, deadline)
+		return l.runAction(ctx, action, deadline, settleChans)
 	}
 	return &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "unknown local model action"}, true
 }
@@ -2507,7 +2603,7 @@ func readBounded(path string, limit int64) ([]byte, error) {
 }
 
 // runAction answers unload, remove and cancel once the tool finishes.
-func (l *Library) runAction(ctx context.Context, action Action, deadline time.Time) (*wire.LocalModelActionRefusal, bool) {
+func (l *Library) runAction(ctx context.Context, action Action, deadline time.Time, settleChans []chan struct{}) (*wire.LocalModelActionRefusal, bool) {
 	if !l.track(1) {
 		refusal := closedRefusal
 		return &refusal, true
@@ -2515,6 +2611,14 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 	answer := newPendingAnswer()
 	go func() {
 		defer l.wg.Done()
+		// Serialize teardown against an automatic load it just invalidated:
+		// wait (bounded) for the cancelled/killed attempt and its supervised
+		// child to settle before running the unload/remove tool, so nothing
+		// can write "loaded" after this action is acknowledged. Manual jobs
+		// are not in settleChans and keep their survival semantics.
+		if len(settleChans) > 0 {
+			waitCrashSettleChans(settleChans, crashTeardownSettleTimeout)
+		}
 		cancelledProbe := false
 		marksUnloading := action.Name == ActionUnload || action.Name == ActionRemove
 		releaseUnload := func() {}
@@ -2618,19 +2722,40 @@ func (l *Library) runBackendLoadActionWithOptions(
 	deadline time.Time,
 	opts backendLoadOptions,
 ) (*wire.LocalModelActionRefusal, bool) {
+	// Manual/ensure admission reserves the model synchronously (and fences
+	// any pending automatic restart) so a refresh observing the old failed
+	// row can never schedule an overlapping automatic load while this
+	// backend call is in flight.
+	var reservation *loadReservation
+	reservationWait := false
 	if !opts.autoRestart {
 		l.mu.Lock()
 		logs := l.crashAutoRestartOnManualLoadStartLocked(modelID)
+		if res, ok := l.tryAcquireLoadReservationLocked(modelID, "manual"); ok {
+			reservation = res
+		} else {
+			reservationWait = true
+		}
 		l.mu.Unlock()
 		emitCrashLogEntries(logs)
 	}
 	if !l.track(1) {
+		l.releaseLoadReservation(reservation)
 		refusal := closedRefusal
 		return &refusal, true
 	}
 	answer := newPendingAnswer()
 	go func() {
 		defer l.wg.Done()
+		defer l.releaseLoadReservation(reservation)
+		if reservationWait {
+			if !l.waitForLoadReservation(ctx, modelID, "manual", &reservation) {
+				refusal := &wire.LocalModelActionRefusal{Code: CodeLoadTimeout, Detail: "timed out waiting for the model load reservation"}
+				answer.give(refusal)
+				return
+			}
+			defer l.releaseLoadReservation(reservation)
+		}
 		if opts.fenceLocked != nil {
 			l.mu.Lock()
 			allowed := opts.fenceLocked()
@@ -2649,6 +2774,37 @@ func (l *Library) runBackendLoadActionWithOptions(
 		err := backend.LoadModel(runCtx, modelID)
 		cancel()
 
+		// Automatic restarts are fenced through completion: if teardown
+		// invalidated this attempt while the backend load ran (or the
+		// backend completed its load server-side despite client
+		// cancellation), reconcile the stale side effect with a corrective
+		// unload before answering, so an acknowledged unload is never
+		// undone. Manual loads keep their ordinary survival semantics.
+		if opts.fenceLocked != nil {
+			l.mu.Lock()
+			allowed := opts.fenceLocked()
+			l.mu.Unlock()
+			if !allowed {
+				if unloadable, ok := backend.(IdleUnloadableBackend); ok {
+					correctCtx, correctCancel := context.WithTimeout(context.Background(), 10*time.Second)
+					_ = unloadable.UnloadModel(correctCtx, modelID)
+					correctCancel()
+				}
+				if l.ctx.Err() == nil {
+					refreshTimeout := l.actionTimeout
+					if refreshTimeout <= 0 {
+						refreshTimeout = 15 * time.Second
+					}
+					refreshCtx, refreshCancel := context.WithTimeout(context.Background(), refreshTimeout)
+					l.Refresh(refreshCtx)
+					refreshCancel()
+				}
+				fenced := crashRestartFencedRefusal
+				answer.give(&fenced)
+				return
+			}
+		}
+
 		var refusal *wire.LocalModelActionRefusal
 		if err != nil {
 			refusal = &wire.LocalModelActionRefusal{
@@ -2659,23 +2815,16 @@ func (l *Library) runBackendLoadActionWithOptions(
 		slog.Info("local_models.action_finished", "action", ActionLoad, "model", modelID,
 			"engine", engine, "refused", refusal != nil)
 		if refusal == nil {
-			if opts.fenceLocked != nil {
-				l.mu.Lock()
-				allowed := opts.fenceLocked()
-				l.mu.Unlock()
-				if !allowed {
-					fenced := crashRestartFencedRefusal
-					answer.give(&fenced)
-					return
-				}
-			}
-			if !opts.autoRestart {
+			l.Refresh(parentCtx)
+			// Reset the crash breaker only for an explicit manual load whose
+			// settled refresh confirms "loaded"; an ensure-origin success
+			// leaves the budget to the verified stability window.
+			if !opts.autoRestart && !opts.ensureOrigin {
 				l.mu.Lock()
 				resetLogs := l.crashAutoRestartOnManualLoadSuccessLocked(modelID)
 				l.mu.Unlock()
 				emitCrashLogEntries(resetLogs)
 			}
-			l.Refresh(parentCtx)
 			answer.give(nil)
 			l.runtimeChanged()
 			return
@@ -2719,6 +2868,7 @@ func (l *Library) runBackendUnloadAction(
 	backend IdleUnloadableBackend,
 	engine string,
 	deadline time.Time,
+	settleChans []chan struct{},
 ) (*wire.LocalModelActionRefusal, bool) {
 	modelID := action.Model
 	if !l.track(1) {
@@ -2728,6 +2878,12 @@ func (l *Library) runBackendUnloadAction(
 	answer := newPendingAnswer()
 	go func() {
 		defer l.wg.Done()
+		// Wait (bounded) for the invalidated automatic load to settle and
+		// reconcile via its fence path before unloading, so the unload is
+		// never acknowledged and then undone by a completing backend load.
+		if len(settleChans) > 0 {
+			waitCrashSettleChans(settleChans, crashTeardownSettleTimeout)
+		}
 		l.mu.Lock()
 		releaseUnload, reserveErr := l.tryReserveUnloadLocked([]string{modelID}, action.Force || action.ForceTerminate)
 		if reserveErr != nil {
@@ -2841,9 +2997,20 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 
 func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadline time.Time, opts startLoadOptions) (*wire.LocalModelActionRefusal, bool) {
 	var startLogs []crashLogEntry
+	// Manual/ensure admission reserves the model synchronously through
+	// settled completion (released by the supervising goroutine once the
+	// job settles), so no automatic load can overlap this load even before
+	// the tool child prints its first line.
+	var reservation *loadReservation
+	reservationWait := false
 	l.mu.Lock()
 	if !opts.autoRestart {
 		startLogs = append(startLogs, l.crashAutoRestartOnManualLoadStartLocked(action.Model)...)
+		if res, ok := l.tryAcquireLoadReservationLocked(action.Model, "manual"); ok {
+			reservation = res
+		} else {
+			reservationWait = true
+		}
 	}
 	for _, unloadID := range action.UnloadFirst {
 		startLogs = append(startLogs, l.crashAutoRestartDisarmModelLocked(unloadID, "lru_eviction")...)
@@ -2853,12 +3020,30 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 
 	launchCtx, gen, refusal := l.enterPreLaunch()
 	if refusal != nil {
+		l.releaseLoadReservation(reservation)
 		return refusal, true
 	}
 	answer := newPendingAnswer()
 	go func() {
 		defer l.wg.Done()
 		defer l.leavePreLaunch()
+		reservationTransferred := false
+		defer func() {
+			if !reservationTransferred {
+				l.releaseLoadReservation(reservation)
+			}
+		}()
+		if reservationWait {
+			if !l.waitForLoadReservation(launchCtx, action.Model, "manual", &reservation) {
+				if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+					answer.give(fenced)
+				} else {
+					timeoutRefusal := wire.LocalModelActionRefusal{Code: CodeLoadTimeout, Detail: "timed out waiting for the model load reservation"}
+					answer.give(&timeoutRefusal)
+				}
+				return
+			}
+		}
 		checkFenced := func() *wire.LocalModelActionRefusal {
 			l.mu.Lock()
 			defer l.mu.Unlock()
@@ -3055,7 +3240,15 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 			return
 		}
 		unloadFirstTransferred = true
-		l.launchJobWithOptions(launchCtx, action, answer, refreshOnRefusal, gen, releaseUnloadFirst, opts.autoRestart, opts.fenceLocked)
+		reservationTransferred = l.launchJobWithOptions(launchCtx, action, answer, gen, jobLaunchOptions{
+			refreshOnRefusal:   refreshOnRefusal,
+			releaseUnloadFirst: releaseUnloadFirst,
+			autoRestart:        opts.autoRestart,
+			ensureOrigin:       opts.ensureOrigin,
+			fenceLocked:        opts.fenceLocked,
+			autoHandle:         opts.autoHandle,
+			reservation:        reservation,
+		})
 	}()
 	return answer.await(ctx, deadline)
 }
@@ -3070,25 +3263,37 @@ func (l *Library) startJob(ctx context.Context, action Action, deadline time.Tim
 	go func() {
 		defer l.wg.Done()
 		defer l.leavePreLaunch()
-		l.launchJobWithOptions(launchCtx, action, answer, false, gen, nil, false, nil)
+		l.launchJobWithOptions(launchCtx, action, answer, gen, jobLaunchOptions{})
 	}()
 	return answer.await(ctx, deadline)
+}
+
+type jobLaunchOptions struct {
+	refreshOnRefusal   bool
+	releaseUnloadFirst func()
+	autoRestart        bool
+	ensureOrigin       bool
+	fenceLocked        func() bool
+	autoHandle         *crashAutoRestartJobHandle
+	reservation        *loadReservation
 }
 
 // launchJobWithOptions spawns a download or load child process and supervises it,
 // giving the first refusal or acceptance to answer. When refreshOnRefusal is
 // true (a reset-unload already changed state on disk), any refusal refreshes
-// the snapshot and signals runtimeChanged so the idle state is published.
+// the snapshot and signals runtimeChanged so the idle state is published. It
+// reports whether supervision was spawned (reservation ownership transferred
+// to the supervising goroutine).
 func (l *Library) launchJobWithOptions(
 	launchCtx context.Context,
 	action Action,
 	answer *pendingAnswer,
-	refreshOnRefusal bool,
 	gen uint64,
-	releaseUnloadFirst func(),
-	autoRestart bool,
-	fenceLocked func() bool,
-) {
+	opts jobLaunchOptions,
+) bool {
+	refreshOnRefusal := opts.refreshOnRefusal
+	fenceLocked := opts.fenceLocked
+	releaseUnloadFirst := opts.releaseUnloadFirst
 	unloadFirstTransferred := false
 	defer func() {
 		if !unloadFirstTransferred && releaseUnloadFirst != nil {
@@ -3109,7 +3314,7 @@ func (l *Library) launchJobWithOptions(
 	}
 	if fenced := checkFenced(); fenced != nil {
 		answer.give(fenced)
-		return
+		return false
 	}
 	output, err := l.jobOutput()
 	if err != nil {
@@ -3121,7 +3326,7 @@ func (l *Library) launchJobWithOptions(
 				l.runtimeChanged()
 			}
 		}
-		return
+		return false
 	}
 	// tail and superviseJob are reserved before the job starts, so no job
 	// starts unsupervised after Close or after StopAll begins.
@@ -3140,7 +3345,7 @@ func (l *Library) launchJobWithOptions(
 		_ = output.Close()
 		_ = os.Remove(output.Name())
 		answer.give(reserveRefusal)
-		return
+		return false
 	}
 	tool := l.currentTool()
 	if tool == nil {
@@ -3148,7 +3353,7 @@ func (l *Library) launchJobWithOptions(
 		_ = output.Close()
 		_ = os.Remove(output.Name())
 		answer.give(&wire.LocalModelActionRefusal{Code: CodeToolNotInstalled})
-		return
+		return false
 	}
 	cmd := tool.command(l.environment, action)
 	cmd.Stdout, cmd.Stderr = output, output
@@ -3167,7 +3372,7 @@ func (l *Library) launchJobWithOptions(
 				l.runtimeChanged()
 			}
 		}
-		return
+		return false
 	}
 	_ = output.Close()
 	// If StopAll began or the crash-restart epoch changed during cmd.Start,
@@ -3178,18 +3383,27 @@ func (l *Library) launchJobWithOptions(
 	l.mu.Lock()
 	fencedByStop := l.stoppingCount > 0 || l.stopGen != gen
 	fencedByEpoch := !fencedByStop && fenceLocked != nil && !fenceLocked()
+	if !fencedByStop && !fencedByEpoch && opts.autoHandle != nil {
+		// Register the kill hook atomically with the fence pass: an
+		// invalidation after this point cancels and reaps this child.
+		jobCmd := cmd
+		opts.autoHandle.setKillChild(func() { _ = jobCmd.Process.Kill() })
+	}
 	l.mu.Unlock()
 	if fencedByStop || fencedByEpoch {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		_ = os.Remove(output.Name())
+		if opts.autoHandle != nil {
+			opts.autoHandle.closeDone()
+		}
 		l.wg.Add(-2)
 		refusal := stoppingRefusal
 		if fencedByEpoch {
 			refusal = crashRestartFencedRefusal
 		}
 		answer.give(&refusal)
-		return
+		return false
 	}
 	slog.Info("local_models.job_started", "action", action.Name, "model", action.Model, "pid", cmd.Process.Pid)
 	exited := make(chan int, 1)
@@ -3209,8 +3423,14 @@ func (l *Library) launchJobWithOptions(
 		if releaseUnloadFirst != nil {
 			defer releaseUnloadFirst()
 		}
-		l.superviseJobWithMode(action, events, ended, answer, refreshOnRefusal, autoRestart)
+		l.superviseJobWithMode(action, events, ended, answer, refreshOnRefusal, jobSuperviseOptions{
+			autoRestart:  opts.autoRestart,
+			ensureOrigin: opts.ensureOrigin,
+			handle:       opts.autoHandle,
+			reservation:  opts.reservation,
+		})
 	}()
+	return true
 }
 
 func (l *Library) jobOutput() (*os.File, error) {
@@ -3317,10 +3537,24 @@ func (l *Library) tail(action Action, path string, exited <-chan int, events cha
 // superviseJob answers the action from its first event, then follows the
 // job to its end.
 func (l *Library) superviseJob(action Action, events <-chan libraryEvent, ended <-chan jobTailResult, answer *pendingAnswer, refreshOnRefusal bool) {
-	l.superviseJobWithMode(action, events, ended, answer, refreshOnRefusal, false)
+	l.superviseJobWithMode(action, events, ended, answer, refreshOnRefusal, jobSuperviseOptions{})
 }
 
-func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent, ended <-chan jobTailResult, answer *pendingAnswer, refreshOnRefusal, autoRestart bool) {
+type jobSuperviseOptions struct {
+	autoRestart  bool
+	ensureOrigin bool
+	handle       *crashAutoRestartJobHandle
+	reservation  *loadReservation
+}
+
+func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent, ended <-chan jobTailResult, answer *pendingAnswer, refreshOnRefusal bool, opts jobSuperviseOptions) {
+	autoRestart := opts.autoRestart
+	defer func() {
+		if opts.handle != nil {
+			opts.handle.closeDone()
+		}
+		l.releaseLoadReservation(opts.reservation)
+	}()
 	answered := false
 	accepted := false
 	reply := func(refusal *wire.LocalModelActionRefusal) {
@@ -3338,7 +3572,7 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 						l.cancelPrefixWarmupLocked(unloadModel)
 					}
 				}
-				l.jobs[action.Model] = &job{action: action, autoRestart: autoRestart}
+				l.jobs[action.Model] = &job{action: action, autoRestart: autoRestart, ensureOrigin: opts.ensureOrigin, autoHandle: opts.handle}
 				delete(l.causes, action.Model)
 				l.mu.Unlock()
 			}
@@ -3418,7 +3652,6 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 		}
 		return
 	}
-	var manualResetLogs []crashLogEntry
 	l.mu.Lock()
 	delete(l.jobs, action.Model)
 	l.downloadTracker.clear(action.Model)
@@ -3428,18 +3661,22 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 		if final != nil && final.Event == "result" {
 			delete(l.piInstances, action.Model)
 			l.touchActivityLocked(action.Model)
-			if !autoRestart {
-				manualResetLogs = l.crashAutoRestartOnManualLoadSuccessLocked(action.Model)
-			}
 		}
 	}
 	if final != nil && final.Event == "error" {
 		if cause := final.cause(); cause != nil {
 			l.causes[action.Model] = cause
 		}
+		if opts.handle != nil {
+			refusal := final.refusal()
+			opts.handle.hasTerminal = true
+			opts.handle.terminalCode = refusal.Code
+			opts.handle.terminalDet = refusal.Detail
+			opts.handle.terminalShort = refusal.ShortfallBytes
+			opts.handle.terminalCause = final.Cause
+		}
 	}
 	l.mu.Unlock()
-	emitCrashLogEntries(manualResetLogs)
 	if action.Name == ActionLoad && final != nil && final.Event == "result" {
 		if tool := l.currentTool(); tool != nil {
 			if models, exists := ReadResumeLocalModels(tool.StateDirectory); exists && len(models) == 0 {
@@ -3450,6 +3687,15 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 		}
 	}
 	l.Refresh(l.ctx)
+	// Reset the crash breaker only now: an explicit manual (never ensure,
+	// never automatic) load whose settled refresh confirms "loaded". The
+	// reset helper itself re-checks the settled row under mu.
+	if action.Name == ActionLoad && final != nil && final.Event == "result" && !autoRestart && !opts.ensureOrigin {
+		l.mu.Lock()
+		manualResetLogs := l.crashAutoRestartOnManualLoadSuccessLocked(action.Model)
+		l.mu.Unlock()
+		emitCrashLogEntries(manualResetLogs)
+	}
 	if action.Name == ActionLoad {
 		l.runtimeChanged()
 	}
@@ -4256,10 +4502,13 @@ func (l *Library) loadWithMode(ctx context.Context, id, state string, skipPreloa
 	case "idle", "failed":
 		var refusal *wire.LocalModelActionRefusal
 		var answered bool
+		// Ensure loads are automatic-origin for crash-breaker purposes and
+		// use real elapsed deadlines for I/O waits (the injected clock is
+		// policy time only and must never feed time.Until).
 		if skipPreloadRefresh {
-			refusal, answered = l.startLoad(budget, Action{Name: ActionLoad, Model: id}, l.now().Add(l.actionTimeout), true)
+			refusal, answered = l.startLoadWithOptions(budget, Action{Name: ActionLoad, Model: id}, time.Now().Add(l.actionTimeout), startLoadOptions{skipPreloadRefresh: true, ensureOrigin: true})
 		} else {
-			refusal, answered = l.Act(budget, Action{Name: ActionLoad, Model: id}, l.now().Add(l.actionTimeout))
+			refusal, answered = l.actWithOrigin(budget, Action{Name: ActionLoad, Model: id}, time.Now().Add(l.actionTimeout), true)
 		}
 		if !answered {
 			if err := ctx.Err(); err != nil {

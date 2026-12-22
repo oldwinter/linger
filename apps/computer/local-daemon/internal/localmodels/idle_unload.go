@@ -653,6 +653,31 @@ func (l *Library) UnloadIdleModels(ctx context.Context, targetModelID string) Id
 		return report
 	}
 	targetModelID = strings.TrimSpace(targetModelID)
+	// Invalidate pending/in-flight automatic restarts BEFORE loaded-only
+	// candidate selection (and before any early return): a crashed (failed)
+	// row evades loaded filtering, and idle reclamation must never let its
+	// pending timer reload it afterwards.
+	{
+		var disarmLogs []crashLogEntry
+		var settleChans []chan struct{}
+		l.mu.Lock()
+		if l.crashRestart != nil {
+			if targetModelID != "" {
+				settleChans = append(settleChans, l.crashSettleChansLocked(targetModelID)...)
+				disarmLogs = append(disarmLogs, l.crashAutoRestartDisarmModelLocked(targetModelID, "idle_unload")...)
+			} else {
+				for id, st := range l.crashRestart.models {
+					if st.pending != nil {
+						settleChans = append(settleChans, l.crashSettleChansLocked(id)...)
+						disarmLogs = append(disarmLogs, l.crashAutoRestartDisarmModelLocked(id, "idle_unload")...)
+					}
+				}
+			}
+		}
+		l.mu.Unlock()
+		emitCrashLogEntries(disarmLogs)
+		waitCrashSettleChans(settleChans, crashTeardownSettleTimeout)
+	}
 	tool := l.currentTool()
 	hasLegacyTool := tool != nil && tool.installed()
 	if !hasLegacyTool && !l.hasIdleUnloadableBackend() {

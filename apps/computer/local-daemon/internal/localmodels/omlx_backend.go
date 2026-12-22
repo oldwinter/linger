@@ -525,6 +525,18 @@ type OMLXBackend struct {
 	embeddingModels       []OMLXEmbeddingModel
 	lastWrittenDescriptor OMLXRuntimeDescriptor
 	hasWrittenDescriptor  bool
+	// Managed-process exit tracking: deliberateStop is set by Stop (tuning,
+	// rollback, shutdown); unexpectedExit is set by the wait goroutine when
+	// the supervised process exits on its own. Only the latter may produce
+	// a crash row / process recovery. lastLoaded caches the last healthy
+	// snapshot's loaded models so an unexpected exit can report them failed.
+	deliberateStop bool
+	unexpectedExit bool
+	startEnv       map[string]string
+	lastLoaded     []wire.LocalModel
+	lastHost       *wire.LocalModelHost
+	lastPools      []wire.LocalModelPool
+	restartFence   func(reason string) func()
 }
 
 // NewOMLXBackend constructs an OMLXBackend validated for direct loopback use.
@@ -589,7 +601,27 @@ func (b *OMLXBackend) Config() OMLXConfig {
 	if b == nil {
 		return OMLXConfig{}
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	return b.cfg
+}
+
+func (b *OMLXBackend) setRestartFenceHook(hook func(reason string) func()) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.restartFence = hook
+	b.mu.Unlock()
+}
+
+func (b *OMLXBackend) restartFenceHook() func(reason string) func() {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.restartFence
 }
 
 // Telemetry returns the secondary telemetry and stall-detection client.
@@ -642,6 +674,15 @@ func (b *OMLXBackend) Start(ctx context.Context, baseEnv map[string]string) erro
 	b.cmd = cmd
 	b.exited = exited
 	b.running = true
+	b.deliberateStop = false
+	b.unexpectedExit = false
+	if baseEnv != nil {
+		envClone := make(map[string]string, len(baseEnv))
+		for k, v := range baseEnv {
+			envClone[k] = v
+		}
+		b.startEnv = envClone
+	}
 	b.mu.Unlock()
 
 	go func() {
@@ -656,6 +697,9 @@ func (b *OMLXBackend) Start(ctx context.Context, baseEnv map[string]string) erro
 		if b.cmd == cmd {
 			b.running = false
 			b.cmd = nil
+			if !b.deliberateStop {
+				b.unexpectedExit = true
+			}
 		}
 		b.mu.Unlock()
 		close(exited)
@@ -696,12 +740,16 @@ func (b *OMLXBackend) Stop(ctx context.Context) error {
 	cmd := b.cmd
 	exited := b.exited
 	running := b.running
+	if running {
+		b.deliberateStop = true
+	}
+	gracefulTimeout := b.cfg.EffectiveGracefulShutdownTimeout()
 	b.mu.Unlock()
 	if !running || cmd == nil || cmd.Process == nil {
 		return nil
 	}
 	_ = signalOMLXGracefulStop(cmd)
-	timer := time.NewTimer(b.cfg.EffectiveGracefulShutdownTimeout())
+	timer := time.NewTimer(gracefulTimeout)
 	defer timer.Stop()
 	select {
 	case <-exited:
@@ -724,8 +772,8 @@ func (b *OMLXBackend) revokeRuntimeDescriptorOnStop() {
 	if b == nil {
 		return
 	}
-	descriptorPath := strings.TrimSpace(b.cfg.RuntimeDescriptorPath)
 	b.mu.Lock()
+	descriptorPath := strings.TrimSpace(b.cfg.RuntimeDescriptorPath)
 	b.hasWrittenDescriptor = false
 	b.hasDescriptor = false
 	b.mu.Unlock()
@@ -838,7 +886,7 @@ func (b *OMLXBackend) LookupProbeAuthWithBinding(model wire.LocalModel, baseURL 
 	if !found {
 		return "", "", "", false
 	}
-	if p := strings.TrimSpace(b.cfg.APIKeyFile); p != "" {
+	if p := strings.TrimSpace(b.Config().APIKeyFile); p != "" {
 		keyPath = filepath.Clean(p)
 	}
 	return reqModel, key, keyPath, true
@@ -902,15 +950,25 @@ func (b *OMLXBackend) EmbeddingModels() []OMLXEmbeddingModel {
 }
 
 func (b *OMLXBackend) unloadPollInterval() time.Duration {
-	if b != nil && b.cfg.UnloadPollInterval > 0 {
-		return b.cfg.UnloadPollInterval
+	if b != nil {
+		b.mu.Lock()
+		interval := b.cfg.UnloadPollInterval
+		b.mu.Unlock()
+		if interval > 0 {
+			return interval
+		}
 	}
 	return defaultOMLXUnloadPollInterval
 }
 
 func (b *OMLXBackend) unloadDrainTimeout() time.Duration {
-	if b != nil && b.cfg.UnloadDrainTimeout > 0 {
-		return b.cfg.UnloadDrainTimeout
+	if b != nil {
+		b.mu.Lock()
+		timeout := b.cfg.UnloadDrainTimeout
+		b.mu.Unlock()
+		if timeout > 0 {
+			return timeout
+		}
 	}
 	return defaultOMLXUnloadDrainTimeout
 }
@@ -919,9 +977,64 @@ func (b *OMLXBackend) unloadDrainTimeout() time.Duration {
 // POST /admin/api/models/{id}/load, falling back to POST /v1/models/{id}/load
 // when the admin endpoint returns HTTP 401 or 404. On darwin/arm64, Qwen3.5
 // models receive a best-effort a8_prefill_enabled=true setting beforehand.
+// ensureManagedProcessForLoad restarts a managed oMLX process that exited
+// unexpectedly (never an attached external server, never a deliberate
+// stop) and waits boundedly for readiness. Bounded process recovery is
+// charged against the caller's crash auto-restart attempts: each
+// LoadModel call restarts at most once.
+func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	managed := strings.TrimSpace(b.cfg.BinaryPath) != ""
+	unexpected := b.unexpectedExit
+	deliberate := b.deliberateStop
+	running := b.running
+	env := b.startEnv
+	b.mu.Unlock()
+	if !managed || running || deliberate || !unexpected {
+		return nil
+	}
+	if err := b.Start(ctx, env); err != nil {
+		return fmt.Errorf("restart omlx after unexpected exit: %w", err)
+	}
+	deadline := time.NewTimer(30 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if b.Healthy(ctx) {
+			return nil
+		}
+		if !b.Running() {
+			b.mu.Lock()
+			b.unexpectedExit = true
+			b.mu.Unlock()
+			return errors.New("omlx process exited again during restart")
+		}
+		select {
+		case <-ctx.Done():
+			b.mu.Lock()
+			b.unexpectedExit = true
+			b.mu.Unlock()
+			return ctx.Err()
+		case <-deadline.C:
+			b.mu.Lock()
+			b.unexpectedExit = true
+			b.mu.Unlock()
+			return errors.New("omlx did not become healthy after restart")
+		case <-ticker.C:
+		}
+	}
+}
+
 func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	if b == nil {
 		return errors.New("omlx backend is nil")
+	}
+	if err := b.ensureManagedProcessForLoad(ctx); err != nil {
+		return err
 	}
 	served := b.resolveServedModelID(modelID)
 	if served == "" {
@@ -1707,6 +1820,90 @@ func clampOMLXContextTokens(nativeTokens, totalMemoryBytes, modelBytes uint64, m
 	return omlx24GiBHeavyClampedContext
 }
 
+// cacheLoadedSnapshot remembers the loaded rows (and host/pools) of a
+// healthy snapshot for unexpected-exit crash reporting. A healthy snapshot
+// also clears the unexpected-exit flag: the server demonstrably answered.
+func (b *OMLXBackend) cacheLoadedSnapshot(snapshot wire.LocalModelsSnapshot) {
+	if b == nil {
+		return
+	}
+	var loaded []wire.LocalModel
+	for _, m := range snapshot.Models {
+		if m.State != "loaded" {
+			continue
+		}
+		row := m
+		if m.Endpoint != nil {
+			endpoint := *m.Endpoint
+			row.Endpoint = &endpoint
+		}
+		row.Error = nil
+		loaded = append(loaded, row)
+	}
+	b.mu.Lock()
+	b.lastLoaded = loaded
+	if snapshot.Host != nil {
+		host := *snapshot.Host
+		b.lastHost = &host
+	}
+	b.lastPools = nil
+	for _, pool := range snapshot.Pools {
+		poolCopy := pool
+		poolCopy.Holders = append([]wire.LocalModelPoolHolder(nil), pool.Holders...)
+		b.lastPools = append(b.lastPools, poolCopy)
+	}
+	b.unexpectedExit = false
+	b.mu.Unlock()
+}
+
+// unexpectedExitSnapshot builds a structured transient-crash snapshot for
+// the cached loaded models when the managed process exited unexpectedly.
+// It reports false for attached servers, deliberate stops, a still-running
+// process (isolated probe miss), or when nothing was loaded.
+func (b *OMLXBackend) unexpectedExitSnapshot(now time.Time) (wire.LocalModelsSnapshot, bool) {
+	if b == nil {
+		return wire.LocalModelsSnapshot{}, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if strings.TrimSpace(b.cfg.BinaryPath) == "" || b.deliberateStop || !b.unexpectedExit || b.running || len(b.lastLoaded) == 0 {
+		return wire.LocalModelsSnapshot{}, false
+	}
+	models := make([]wire.LocalModel, 0, len(b.lastLoaded))
+	for _, cached := range b.lastLoaded {
+		row := cached
+		row.State = "failed"
+		row.Endpoint = nil
+		row.ConcurrencyProbing = nil
+		row.Download = nil
+		row.Error = &wire.LocalModelError{
+			Code:   "HEALTH_CHECK_FAILED",
+			Detail: "managed omlx process exited unexpectedly",
+		}
+		models = append(models, row)
+	}
+	var host *wire.LocalModelHost
+	if b.lastHost != nil {
+		hostCopy := *b.lastHost
+		host = &hostCopy
+	}
+	pools := make([]wire.LocalModelPool, 0, len(b.lastPools))
+	for _, pool := range b.lastPools {
+		poolCopy := pool
+		poolCopy.UsedBytes = 0
+		poolCopy.Holders = []wire.LocalModelPoolHolder{}
+		pools = append(pools, poolCopy)
+	}
+	return wire.LocalModelsSnapshot{
+		Available:   true,
+		ObservedAt:  now.UTC().Format(time.RFC3339Nano),
+		ToolVersion: "omlx-adapter/v1",
+		Host:        host,
+		Pools:       pools,
+		Models:      models,
+	}, true
+}
+
 // Snapshot queries oMLX's loopback /v1/models/status (falling back to
 // /admin/api/models, then /v1/models) and telemetry endpoints, filters out
 // non-LLM auxiliary models from Pi chat exposure, applies 24 GiB context
@@ -1720,8 +1917,21 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	if now.IsZero() {
 		now = b.now().UTC()
 	}
+	// Snapshot a consistent configuration under b.mu before any I/O: a
+	// concurrent ApplyRuntimeRestartTuning replaces b.cfg under the same
+	// mutex, and unlocked reads here would race it.
+	cfg := b.Config()
 	health := b.AssessHealth(ctx)
 	if !health.Healthy {
+		// A confirmed unexpected exit of the managed process (not an
+		// attached server, not a deliberate stop, not a single probe blip
+		// while the process still runs) reports the previously loaded
+		// models as a structured transient crash row so bounded crash
+		// auto-restart can restore them once LoadModel restarts the
+		// process and readiness returns.
+		if crashSnap, crashed := b.unexpectedExitSnapshot(now); crashed {
+			return crashSnap, nil, nil
+		}
 		return wire.LocalModelsSnapshot{}, nil, fmt.Errorf("omlx backend unhealthy: %s", health.Reason)
 	}
 
@@ -1734,10 +1944,10 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		stats = &fetched
 	}
 
-	guard := b.cfg.EffectiveMemoryGuard()
+	guard := cfg.EffectiveMemoryGuard()
 	baseConcurrency := uint64(guard.MaxConcurrentRequests)
-	memBudget := ComputeUnifiedMemoryBudget(b.cfg.TotalMemoryBytes, 0)
-	safeRedline := computeUnifiedMemorySafeRedlineBytes(b.cfg.TotalMemoryBytes, 0)
+	memBudget := ComputeUnifiedMemoryBudget(cfg.TotalMemoryBytes, 0)
+	safeRedline := computeUnifiedMemorySafeRedlineBytes(cfg.TotalMemoryBytes, 0)
 	v1URL := b.baseURL + "/v1"
 
 	models := make([]wire.LocalModel, 0, len(entries))
@@ -1886,7 +2096,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		}
 		contextTokens := clampOMLXContextTokens(
 			entry.effectiveContextTokens(),
-			b.cfg.TotalMemoryBytes,
+			cfg.TotalMemoryBytes,
 			memBytes,
 			servedID,
 			entry.Parameters,
@@ -1939,7 +2149,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		}
 		var fitsNow *bool
 		var pressureWarning *wire.LocalModelPressureWarning
-		if b.cfg.TotalMemoryBytes > 0 && b.cfg.TotalMemoryBytes <= UnifiedMemory24GiBThresholdBytes && safeRedline > 0 && memBytes > 0 {
+		if cfg.TotalMemoryBytes > 0 && cfg.TotalMemoryBytes <= UnifiedMemory24GiBThresholdBytes && safeRedline > 0 && memBytes > 0 {
 			redlineCopy := min(safeRedline, maxWireInteger)
 			if memBytes > safeRedline {
 				fits := false
@@ -2019,7 +2229,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 				Vision:        vision,
 				Efforts:       slices.Clone(profile.Efforts),
 				DefaultEffort: profile.DefaultEffort,
-				APIKeyFile:    strings.TrimSpace(b.cfg.APIKeyFile),
+				APIKeyFile:    strings.TrimSpace(cfg.APIKeyFile),
 				APIKey:        b.apiKey,
 				Engine:        EngineOMLX,
 				Family:        family,
@@ -2078,7 +2288,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		Version:        1,
 		BaseURL:        b.baseURL,
 		APIKey:         b.apiKey,
-		APIKeyFile:     strings.TrimSpace(b.cfg.APIKeyFile),
+		APIKeyFile:     strings.TrimSpace(cfg.APIKeyFile),
 		ChatModel:      chatModel,
 		EmbeddingModel: embeddingModel,
 		RerankModel:    rerankModel,
@@ -2087,7 +2297,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	}
 
 	var contentChanged bool
-	descriptorPath := strings.TrimSpace(b.cfg.RuntimeDescriptorPath)
+	descriptorPath := strings.TrimSpace(cfg.RuntimeDescriptorPath)
 	b.mu.Lock()
 	b.servedModels = servedByWireID
 	b.configModelTypes = configTypes
@@ -2113,7 +2323,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	}
 
 	var pools []wire.LocalModelPool
-	if b.cfg.TotalMemoryBytes > 0 {
+	if cfg.TotalMemoryBytes > 0 {
 		poolID := "unified"
 		poolKindVal := "unified"
 		if runtime.GOOS != "darwin" {
@@ -2135,7 +2345,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			{
 				ID:         poolID,
 				Kind:       poolKindVal,
-				TotalBytes: min(b.cfg.TotalMemoryBytes, maxWireInteger),
+				TotalBytes: min(cfg.TotalMemoryBytes, maxWireInteger),
 				UsedBytes:  min(usedPoolBytes, maxWireInteger),
 				Holders:    holders,
 			},
@@ -2144,9 +2354,9 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		pools = []wire.LocalModelPool{}
 	}
 
-	host := omlxHostInfo(b.cfg.ModelDir)
-	if b.cfg.TotalMemoryBytes > 0 {
-		host.RamTotalBytes = min(b.cfg.TotalMemoryBytes, maxWireInteger)
+	host := omlxHostInfo(cfg.ModelDir)
+	if cfg.TotalMemoryBytes > 0 {
+		host.RamTotalBytes = min(cfg.TotalMemoryBytes, maxWireInteger)
 	}
 	snapshot := wire.LocalModelsSnapshot{
 		Available:   true,
@@ -2156,6 +2366,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		Pools:       pools,
 		Models:      models,
 	}
+	b.cacheLoadedSnapshot(snapshot)
 	return snapshot, specs, nil
 }
 

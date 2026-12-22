@@ -1,0 +1,309 @@
+package localmodels
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// runFakeOMLXServer is the test binary re-exec mode for a managed oMLX
+// process (LINGER_FAKE_OMLX_SERVER=1): it serves just enough of the oMLX
+// loopback API on --port for backend snapshot/load/unload/health flows.
+func runFakeOMLXServer(args []string) int {
+	port := 0
+	for i, arg := range args {
+		if arg == "--port" && i+1 < len(args) {
+			port, _ = strconv.Atoi(args[i+1])
+		}
+	}
+	if port <= 0 {
+		return 2
+	}
+	var mu sync.Mutex
+	loaded := true
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	mux.HandleFunc("/admin/api/activity", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"waiting":0,"prefilling":0,"generating":0,"active_requests":0,"completed_requests":0,"total_generated_tokens":0}`))
+	})
+	mux.HandleFunc("/v1/models/status", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		isLoaded := loaded
+		mu.Unlock()
+		_, _ = fmt.Fprintf(w, `{"models":[{"id":"fake/Model-Q4","loaded":%t,"memory_bytes":1048576,"context_length":32768}]}`, isLoaded)
+	})
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"fake/Model-Q4"}]}`))
+	})
+	mux.HandleFunc("/admin/api/models/", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		if strings.HasSuffix(r.URL.Path, "/load") {
+			loaded = true
+		}
+		if strings.HasSuffix(r.URL.Path, "/unload") {
+			loaded = false
+		}
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{}`))
+	})
+	server := &http.Server{Addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), Handler: mux}
+	if err := server.ListenAndServe(); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func freeLoopbackPort(t *testing.T) int {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen free port: %v", err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	_ = listener.Close()
+	return port
+}
+
+func startFakeManagedOMLXBackend(t *testing.T) *OMLXBackend {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BinaryPath:       exe,
+		BasePath:         t.TempDir(),
+		ModelDir:         t.TempDir(),
+		Host:             "127.0.0.1",
+		Port:             freeLoopbackPort(t),
+		NoHFCache:        true,
+		TotalMemoryBytes: 24 << 30,
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	env := map[string]string{"LINGER_FAKE_OMLX_SERVER": "1", "PATH": os.Getenv("PATH")}
+	if err := backend.Start(context.Background(), env); err != nil {
+		t.Fatalf("backend.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = backend.Stop(context.Background()) })
+	waitFor(t, "fake managed omlx healthy", func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		return backend.Healthy(ctx)
+	})
+	return backend
+}
+
+// P2-2: duration + jitter saturates instead of wrapping negative.
+func TestCrashAutoRestartBackoffSaturatesAtMaxInt64(t *testing.T) {
+	mgr := newCrashAutoRestartManager()
+	mgr.policy.BaseBackoff = time.Duration(math.MaxInt64)
+	mgr.policy.MaxBackoff = time.Duration(math.MaxInt64)
+	mgr.policy.MaxJitter = time.Second
+	mgr.policy.JitterFunc = func(time.Duration) time.Duration { return time.Second }
+	got := mgr.computeBackoff(1)
+	if got != time.Duration(math.MaxInt64) {
+		t.Fatalf("saturated backoff = %v, want MaxInt64", got)
+	}
+	if got < 0 {
+		t.Fatalf("backoff wrapped negative: %v", got)
+	}
+}
+
+// P1-3: fatal/ambiguous triggers never schedule; a positively transient
+// crash still does.
+func TestCrashAutoRestartFatalAndAmbiguousTriggersNeverSchedule(t *testing.T) {
+	cases := []struct {
+		name   string
+		detail string
+	}{
+		{name: "oom_killer", detail: "killed by OOM killer"},
+		{name: "insufficient_vram", detail: "insufficient VRAM"},
+		{name: "model_file_missing", detail: "model file missing"},
+		{name: "invalid_startup_config", detail: "invalid startup config"},
+		{name: "ambiguous_prose", detail: "something went wrong"},
+		{name: "empty_detail", detail: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
+			timers := newFakeCrashTimerFactory()
+			backend := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))
+			lib := newBackendCrashLibrary(t, backend, clock, timers)
+			lib.Refresh(context.Background())
+			backend.SetModel(backendModelRow(testModel, "failed", "HEALTH_CHECK_FAILED", tc.detail))
+			lib.Refresh(context.Background())
+			if timers.count() != 0 {
+				t.Fatalf("trigger %q scheduled %d restarts, want 0 (fail-closed)", tc.detail, timers.count())
+			}
+			if st := lib.CrashAutoRestartStatus(testModel); st.PendingRestart || st.DesiredLoaded {
+				t.Fatalf("fatal/ambiguous trigger %q left model armed: %+v", tc.detail, st)
+			}
+		})
+	}
+	t.Run("positive_transient_still_schedules", func(t *testing.T) {
+		clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
+		timers := newFakeCrashTimerFactory()
+		backend := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))
+		lib := newBackendCrashLibrary(t, backend, clock, timers)
+		lib.Refresh(context.Background())
+		backend.SetModel(backendModelRow(testModel, "failed", "HEALTH_CHECK_FAILED", "engine process exited unexpectedly"))
+		lib.Refresh(context.Background())
+		tm := timers.waitNext(t)
+		if tm.duration != 2*time.Second {
+			t.Fatalf("backoff = %v, want 2s", tm.duration)
+		}
+	})
+}
+
+// P1-3 through the legacy status parser boundary.
+func TestCrashAutoRestartFatalDetailViaLegacyStatusNeverSchedules(t *testing.T) {
+	fake := newFakeTool(t)
+	fake.write("status.json", status(model(testModel, "loaded")))
+	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
+	timers := newFakeCrashTimerFactory()
+	lib, _ := newCrashTestLibrary(t, fake, clock, timers)
+	lib.Refresh(context.Background())
+	fake.write("status.json", status(failedRow(testModel, "HEALTH_CHECK_FAILED", "killed by OOM killer")))
+	lib.Refresh(context.Background())
+	if timers.count() != 0 {
+		t.Fatalf("legacy OOM-killer trigger scheduled %d restarts, want 0", timers.count())
+	}
+}
+
+// P1-2: UnloadAllLoaded and UnloadIdleModels disarm a crashed model's
+// pending restart before loaded-only filtering.
+func TestCrashAutoRestartBulkAndIdleUnloadDisarmCrashedPending(t *testing.T) {
+	setup := func(t *testing.T) (*Library, *fakeCrashBackend, *fakeCrashTimerFactory) {
+		t.Helper()
+		clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
+		timers := newFakeCrashTimerFactory()
+		backend := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))
+		lib := newBackendCrashLibrary(t, backend, clock, timers)
+		lib.Refresh(context.Background())
+		backend.SetModel(backendModelRow(testModel, "failed", "HEALTH_CHECK_FAILED", "engine crashed"))
+		lib.Refresh(context.Background())
+		if !lib.CrashAutoRestartStatus(testModel).PendingRestart {
+			t.Fatal("precondition: crash restart not pending")
+		}
+		return lib, backend, timers
+	}
+	assertDisarmed := func(t *testing.T, lib *Library, backend *fakeCrashBackend, timers *fakeCrashTimerFactory) {
+		t.Helper()
+		st := lib.CrashAutoRestartStatus(testModel)
+		if st.PendingRestart || st.DesiredLoaded {
+			t.Fatalf("model still armed after bulk/idle unload: %+v", st)
+		}
+		// Fire every created timer; nothing may load afterwards.
+		for _, tm := range timers.timers {
+			tm.Fire(time.Now())
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := backend.LoadCallCount(); got != 0 {
+			t.Fatalf("ghost load after bulk/idle unload: loads=%d", got)
+		}
+	}
+
+	t.Run("UnloadAllLoaded", func(t *testing.T) {
+		lib, backend, timers := setup(t)
+		lib.UnloadAllLoaded(context.Background())
+		assertDisarmed(t, lib, backend, timers)
+	})
+	t.Run("UnloadIdleModels_target", func(t *testing.T) {
+		lib, backend, timers := setup(t)
+		lib.UnloadIdleModels(context.Background(), testModel)
+		assertDisarmed(t, lib, backend, timers)
+	})
+	t.Run("UnloadIdleModels_bulk", func(t *testing.T) {
+		lib, backend, timers := setup(t)
+		lib.UnloadIdleModels(context.Background(), "")
+		assertDisarmed(t, lib, backend, timers)
+	})
+}
+
+// P1-2: backend-only Cancel/Remove disarm even with no legacy tool.
+func TestCrashAutoRestartBackendOnlyCancelRemoveDisarm(t *testing.T) {
+	for _, actionName := range []string{ActionCancel, ActionRemove} {
+		t.Run(actionName, func(t *testing.T) {
+			clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
+			timers := newFakeCrashTimerFactory()
+			backend := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))
+			lib := newBackendCrashLibrary(t, backend, clock, timers)
+			lib.Refresh(context.Background())
+			backend.SetModel(backendModelRow(testModel, "failed", "HEALTH_CHECK_FAILED", "engine crashed"))
+			lib.Refresh(context.Background())
+			tm := timers.waitNext(t)
+
+			refusal, answered := lib.Act(context.Background(), Action{Name: actionName, Model: testModel}, soon())
+			if !answered {
+				t.Fatalf("%s unanswered", actionName)
+			}
+			if actionName == ActionCancel && refusal != nil {
+				t.Fatalf("backend-only cancel refusal = %+v, want nil (accepted)", refusal)
+			}
+			if st := lib.CrashAutoRestartStatus(testModel); st.PendingRestart || st.DesiredLoaded {
+				t.Fatalf("backend-only %s left model armed: %+v", actionName, st)
+			}
+			if !tm.Stopped() {
+				t.Fatalf("backend-only %s did not stop pending timer", actionName)
+			}
+			clock.Advance(10 * time.Second)
+			tm.Fire(clock.Now())
+			time.Sleep(30 * time.Millisecond)
+			if got := backend.LoadCallCount(); got != 0 {
+				t.Fatalf("ghost load after backend-only %s: loads=%d", actionName, got)
+			}
+		})
+	}
+}
+
+// P1-2 read epoch: a Refresh paused mid-read across a suppression cannot
+// rearm recovery from its stale loaded snapshot.
+func TestCrashAutoRestartStaleLoadedRefreshCannotRearmAfterSuppress(t *testing.T) {
+	fake := newFakeTool(t)
+	fake.write("status.json", status(model(testModel, "loaded")))
+	gate := filepath.Join(fake.state, "status-wait")
+	if err := os.WriteFile(gate, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(gate) })
+	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
+	timers := newFakeCrashTimerFactory()
+	lib, _ := newCrashTestLibrary(t, fake, clock, timers)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		lib.Refresh(context.Background())
+	}()
+	entered := filepath.Join(fake.state, "status-entered")
+	waitFor(t, "status read entered gate", func() bool {
+		_, err := os.Stat(entered)
+		return err == nil
+	})
+	lib.SuppressCrashAutoRestart(testModel, "explicit_unload")
+	if err := os.Remove(gate); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+
+	st := lib.CrashAutoRestartStatus(testModel)
+	if st.DesiredLoaded {
+		t.Fatalf("stale pre-suppression loaded observation rearmed recovery: %+v", st)
+	}
+	if timers.count() != 0 {
+		t.Fatalf("stale observation scheduled %d restarts", timers.count())
+	}
+}

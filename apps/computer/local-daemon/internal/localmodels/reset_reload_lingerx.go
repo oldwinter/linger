@@ -44,7 +44,10 @@ func (l *Library) ReloadAndWaitLoaded(ctx context.Context, modelID string, timeo
 	}
 	since := l.commits
 	known := l.current != nil
+	// Explicit reload fences any pending automatic restart at admission.
+	startLogs := l.crashAutoRestartOnManualLoadStartLocked(id)
 	l.mu.Unlock()
+	emitCrashLogEntries(startLogs)
 
 	budget, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -77,7 +80,7 @@ func (l *Library) reloadViaManagedBackend(
 	since uint64,
 	timeout time.Duration,
 ) error {
-	refusal, answered := l.runBackendLoadAction(budget, id, backend, engine, l.now().Add(timeout))
+	refusal, answered := l.runBackendLoadAction(budget, id, backend, engine, time.Now().Add(timeout))
 	if !answered {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -110,6 +113,10 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 	}
 
 	action := Action{Name: ActionLoad, Model: id}
+	l.mu.Lock()
+	reservation, reservationOK := l.tryAcquireLoadReservationLocked(id, "manual")
+	l.mu.Unlock()
+	reservationWait := !reservationOK
 	outcomeCh := make(chan error, 1)
 	var finishOnce sync.Once
 	finish := func(err error) {
@@ -121,6 +128,18 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 	go func() {
 		defer l.wg.Done()
 		defer l.leavePreLaunch()
+		reservationTransferred := false
+		defer func() {
+			if !reservationTransferred {
+				l.releaseLoadReservation(reservation)
+			}
+		}()
+		if reservationWait {
+			if !l.waitForLoadReservation(launchCtx, id, "manual", &reservation) {
+				finish(&LocalModelLoadError{Code: CodeLoadTimeout, ModelID: id})
+				return
+			}
+		}
 
 		if !l.settled() {
 			if err := l.awaitSettled(launchCtx); err != nil {
@@ -267,9 +286,10 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 			defer l.wg.Done()
 			ended <- l.tail(action, output.Name(), exited, events)
 		}()
+		reservationTransferred = true
 		go func() {
 			defer l.wg.Done()
-			l.superviseReloadJob(action, events, ended, refreshOnRefusal, finish)
+			l.superviseReloadJob(action, events, ended, refreshOnRefusal, finish, reservation)
 		}()
 	}()
 
@@ -333,7 +353,9 @@ func (l *Library) superviseReloadJob(
 	ended <-chan jobTailResult,
 	refreshOnRefusal bool,
 	finish func(error),
+	reservation *loadReservation,
 ) {
+	defer l.releaseLoadReservation(reservation)
 	answered := false
 	accepted := false
 	var initialRefusal *wire.LocalModelActionRefusal
@@ -490,6 +512,14 @@ func (l *Library) superviseReloadJob(
 		}
 	}
 	l.Refresh(l.ctx)
+	// Explicit reload success resets the crash breaker only after the
+	// settled refresh confirms "loaded" (the helper re-checks under mu).
+	if succeeded {
+		l.mu.Lock()
+		resetLogs := l.crashAutoRestartOnManualLoadSuccessLocked(action.Model)
+		l.mu.Unlock()
+		emitCrashLogEntries(resetLogs)
+	}
 	l.runtimeChanged()
 	finish(jobErr)
 }
