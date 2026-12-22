@@ -9,19 +9,27 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
   filterAllModels: "All models ({count})",
   filterFitsComputer: "Fits my computer ({count})",
   filterFitsEmptyBody:
-    "No models match the current hardware memory filter. Clear the filter to browse all catalog models or choose a lighter quantization.",
+    "No models match the current hardware memory filter. Clear the filter to browse all catalog models or choose a lighter version.",
   filterFitsEmptyReset: "Show all models",
   filterFitsEmptyTitle: "No models currently fit available memory",
+  filterFitsVisionEmptyBody:
+    "No vision models match the current hardware memory filter. Clear the filter to browse all vision models or choose a lighter version.",
+  filterFitsVisionEmptyTitle: "No vision models currently fit available memory",
   fluencyEstimatedHint:
     "Static reference ~{value} tok/s. Actual speed is shown once measured on this machine.",
+  fluencyEstimatedHintSimple:
+    "Estimated from this computer's specs. Updates after your first run.",
   fluencyMeasured: "Measured {value} tok/s",
+  fluencyMeasuredHintSimple: "Measured from real replies on this computer.",
+  fluencyMeasuredSimple: "{tier} · Measured",
   fluencyTierSmooth: "Smooth",
   fluencyTierStrained: "Strained",
   fluencyTierTooLarge: "Too large",
   fluencyTierUsable: "Usable",
   inlineQuantAria: "Select quantization variant for {name}",
-  inlineQuantLoadedTag: "Loaded",
+  inlineQuantAriaSimple: "Choose version for {name}",
   inlineQuantInstalledTag: "Installed",
+  inlineQuantLoadedTag: "Loaded",
   inlineQuantRecommendedTag: "Rec",
   logsAutoFollowActive: "Following live",
   logsAutoFollowPaused: "Scroll locked",
@@ -47,11 +55,20 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
     "Read-only sanitized tail from local inference engines on this computer.",
   logsTitle: "Local engine logs",
   logsTruncatedNotice: "Showing latest tail",
+  quantTierBalanced: "Balanced",
+  quantTierHighQuality: "High quality",
+  quantTierLight: "Light",
+  quantTierNearLossless: "Near-lossless",
+  quantTierUltraLight: "Ultra-light",
   resetDefaultsAdvancedDescription:
     "Restore controllable local model tuning overrides to factory defaults and restart the local runtime cleanly.",
   resetDefaultsAdvancedTitle: "Parameter recovery",
   resetDefaultsButton: "Reset defaults & restart",
+  resetDefaultsDesktopOnlyToast:
+    "One-click parameter reset and engine restart is only available in LingerX Desktop on this computer.",
   resetDefaultsFailedToast: "Could not reset default parameters: {reason}",
+  resetDefaultsNoopToast:
+    "Local model parameters are already at factory defaults. No reset needed.",
   resetDefaultsRunning: "Resetting…",
   resetDefaultsSuccessRestartedToast:
     "Restored {count} default parameters and restarted local engine.",

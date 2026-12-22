@@ -47,6 +47,7 @@ type ResetDefaultsResponse struct {
 	RestoredKeys    []string `json:"restored_keys"`
 	RestartedOMLX   bool     `json:"restarted_omlx"`
 	ReloadedModelID string   `json:"reloaded_model_id,omitempty"`
+	Noop            bool     `json:"noop"`
 	Summary         string   `json:"summary"`
 }
 

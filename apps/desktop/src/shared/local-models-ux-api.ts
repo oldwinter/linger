@@ -40,6 +40,7 @@ export interface LocalModelResetDefaultsData {
   readonly restoredKeys: readonly string[];
   readonly restartedOmlx: boolean;
   readonly reloadedModelId?: string;
+  readonly noop: boolean;
   readonly summary: string;
 }
 

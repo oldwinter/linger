@@ -10,12 +10,16 @@ import { Suspense } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import { translate } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
+import zhShard from "@/i18n/locales/lingerx/local-models-ux-lingerx.zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
+import { FORBIDDEN_SIMPLE_JARGON_RE } from "../health-checkup/checkup-rules";
 import { ModelsPage } from "../local-models-page";
 import type { LocalModelsView } from "../local-models-queries";
 import { buildModelGroups, modelEntries } from "../local-models-rules";
@@ -34,8 +38,12 @@ import {
 import { EngineLogsPanel } from "./engine-logs-panel";
 import { classifyModelFluency } from "./fluency-rating";
 import { FluencyRatingBadge } from "./fluency-rating-badge";
+import { InlineQuantSelector, resolveQuantTier } from "./inline-quant-selector";
+import { localModelsUxMessages as ux } from "./local-models-ux.messages";
 import {
+  filterGroupVariantsForFit,
   isGroupFitsComputer,
+  pruneSelectedVariantsByGroup,
   resolveActiveVariantEntry,
 } from "./model-library-filters";
 import {
@@ -221,11 +229,13 @@ async function renderModelsPage({
 describe("Phase 2B-1 LocModel UX enhancements", () => {
   afterEach(() => {
     setDesktopLocalModelsUx(undefined);
+    clearToasts();
+    resetLanguageForTest();
     vi.restoreAllMocks();
   });
 
-  describe("Fluency rating & measured speed highlight", () => {
-    it("highlights measured tok/s and hides misleading static speed headlines for unmeasured models", () => {
+  describe("Fluency rating & measured speed highlight (P2-2 + Simple Mode)", () => {
+    it("highlights measured tok/s, keeps static estimates subtle, returns null when speed is missing, and distinguishes disk shortage from too_large", () => {
       const view = labView({
         models: [
           modelView(
@@ -248,6 +258,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
           ),
           modelView(
             localModel({
+              estimated_tokens_per_second: 11.2,
               fit: "system",
               fits_now: true,
               id: "llama-70b:Q4_K_M",
@@ -256,45 +267,253 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
               state: "absent",
             }),
           ),
+          modelView(
+            localModel({
+              fit: "gpu",
+              fits_now: true,
+              id: "no-speed-data:Q4_K_M",
+              name: "No Speed Data",
+              state: "absent",
+            }),
+          ),
+          modelView(
+            localModel({
+              availability: {
+                downloadable: false,
+                reason: { code: "DISK_INSUFFICIENT" },
+              },
+              estimated_tokens_per_second: 42,
+              fit: "gpu",
+              fits_now: true,
+              id: "disk-blocked-with-est:Q4_K_M",
+              name: "Disk Blocked With Estimate",
+              state: "absent",
+            }),
+          ),
+          modelView(
+            localModel({
+              availability: {
+                downloadable: false,
+                reason: { code: "DISK_INSUFFICIENT" },
+              },
+              fit: "gpu",
+              fits_now: true,
+              id: "disk-blocked-no-est:Q4_K_M",
+              name: "Disk Blocked No Estimate",
+              state: "absent",
+            }),
+          ),
+          modelView(
+            localModel({
+              availability: {
+                downloadable: false,
+                reason: { code: "MEMORY_INSUFFICIENT" },
+              },
+              fit: "none",
+              fits_now: false,
+              id: "mem-too-large:Q4_K_M",
+              name: "Memory Too Large",
+              state: "absent",
+            }),
+          ),
         ],
       });
       const entries = modelEntries(view);
+      const byId = (id: string) =>
+        entries.find((entry) => entry.model.id === id)!;
 
-      const measured = classifyModelFluency(entries[0]!, view);
-      expect(measured.kind).toBe("measured");
-      expect(measured.tier).toBe("smooth");
-      expect(measured.bars).toBe(3);
+      const measured = classifyModelFluency(
+        byId("qwen3-measured:Q4_K_M"),
+        view,
+      );
+      expect(measured).toMatchObject({
+        bars: 3,
+        kind: "measured",
+        tier: "smooth",
+      });
 
-      const unmeasured = classifyModelFluency(entries[1]!, view);
-      expect(unmeasured.kind).toBe("estimated");
-      expect(unmeasured.tier).toBe("smooth");
+      const unmeasured = classifyModelFluency(
+        byId("qwen3-unmeasured:Q4_K_M"),
+        view,
+      );
+      expect(unmeasured).toMatchObject({
+        bars: 3,
+        kind: "estimated",
+        tier: "smooth",
+      });
 
-      const strained = classifyModelFluency(entries[2]!, view);
-      expect(strained.kind).toBe("estimated");
-      expect(strained.tier).toBe("strained");
-      expect(strained.bars).toBe(1);
+      const strained = classifyModelFluency(byId("llama-70b:Q4_K_M"), view);
+      expect(strained).toMatchObject({
+        bars: 1,
+        kind: "estimated",
+        tier: "strained",
+      });
 
-      const { rerender } = render(
-        <FluencyRatingBadge entry={entries[0]!} view={view} />,
+      // P2-2: No measured and no estimated speed -> null (never fabricate Smooth!).
+      expect(
+        classifyModelFluency(byId("no-speed-data:Q4_K_M"), view),
+      ).toBeNull();
+
+      // P2-2: Disk shortage is NOT mislabeled as memory "too_large".
+      const diskWithEst = classifyModelFluency(
+        byId("disk-blocked-with-est:Q4_K_M"),
+        view,
+      );
+      expect(diskWithEst?.tier).not.toBe("too_large");
+      expect(diskWithEst).toMatchObject({ kind: "estimated", tier: "smooth" });
+      expect(
+        classifyModelFluency(byId("disk-blocked-no-est:Q4_K_M"), view),
+      ).toBeNull();
+
+      // Genuine memory shortfall still classifies as "too_large".
+      expect(
+        classifyModelFluency(byId("mem-too-large:Q4_K_M"), view),
+      ).toMatchObject({
+        bars: 0,
+        kind: "unfit",
+        tier: "too_large",
+      });
+
+      const { container, rerender } = render(
+        <FluencyRatingBadge
+          entry={byId("qwen3-measured:Q4_K_M")}
+          view={view}
+        />,
       );
       expect(screen.getByText(/Measured 86\.4 tok\/s/u)).toBeVisible();
       expect(screen.getByText("Smooth")).toBeVisible();
 
-      rerender(<FluencyRatingBadge entry={entries[1]!} view={view} />);
+      rerender(
+        <FluencyRatingBadge
+          entry={byId("qwen3-unmeasured:Q4_K_M")}
+          view={view}
+        />,
+      );
       const badge = document.querySelector("[data-fluency-rating]")!;
       expect(badge).toHaveTextContent("Smooth");
       expect(badge).not.toHaveTextContent(/61\.5 tok\/s/u);
       expect(screen.getByRole("tooltip")).toHaveTextContent(
         /Static reference ~61\.5 tok\/s/u,
       );
+
+      // Missing speed renders nothing.
+      rerender(
+        <FluencyRatingBadge entry={byId("no-speed-data:Q4_K_M")} view={view} />,
+      );
+      expect(container.querySelector("[data-fluency-rating]")).toBeNull();
+    });
+
+    it("enforces zero technical jargon in Simple Mode for FluencyRatingBadge, InlineQuantSelector, and zh-CN copy", async () => {
+      const view = labView({
+        models: [
+          modelView(
+            localModel({
+              bits_per_weight: 4.5,
+              download_bytes: gb(8.5),
+              fit: "unified",
+              fits_now: true,
+              group_id: "qwen3-14b",
+              id: "qwen3-14b:Q4_K_M",
+              name: "Qwen3 14B",
+              quant: "Q4_K_M",
+              quant_fidelity: "balanced",
+              recommended: true,
+              state: "loaded",
+              tokens_per_second: 74.2,
+            }),
+          ),
+          modelView(
+            localModel({
+              bits_per_weight: 3.3,
+              download_bytes: gb(6.2),
+              estimated_tokens_per_second: 52.0,
+              fit: "unified",
+              fits_now: true,
+              group_id: "qwen3-14b",
+              id: "qwen3-14b:IQ3_S",
+              name: "Qwen3 14B",
+              quant: "IQ3_S",
+              quant_fidelity: "compact",
+              state: "absent",
+            }),
+          ),
+        ],
+      });
+      const entries = modelEntries(view);
+
+      expect(resolveQuantTier({ quant: "Q8_0" })).toBe("near_lossless");
+      expect(resolveQuantTier({ bits_per_weight: 2.4, quant: "custom" })).toBe(
+        "ultra_light",
+      );
+
+      const { container } = render(
+        <InterfaceContext value={{ simple: true } as never}>
+          <div>
+            <FluencyRatingBadge entry={entries[0]!} view={view} />
+            <FluencyRatingBadge entry={entries[1]!} view={view} />
+            <InlineQuantSelector
+              modelName="Qwen3 14B"
+              onSelectVariant={() => {}}
+              selectedId={entries[0]!.model.id}
+              variants={entries}
+            />
+          </div>
+        </InterfaceContext>,
+      );
+
+      expect(container.textContent ?? "").not.toMatch(
+        FORBIDDEN_SIMPLE_JARGON_RE,
+      );
+      const select = screen.getByLabelText("Choose version for Qwen3 14B");
+      expect(select.textContent ?? "").toContain("Balanced");
+      expect(select.textContent ?? "").toContain("Light");
+      expect(select.textContent ?? "").not.toMatch(FORBIDDEN_SIMPLE_JARGON_RE);
+
+      // Verify Simple Mode messages in both en and zh-CN against FORBIDDEN_SIMPLE_JARGON_RE.
+      const simpleKeys = [
+        "filterFitsEmptyBody",
+        "filterFitsEmptyTitle",
+        "filterFitsVisionEmptyBody",
+        "filterFitsVisionEmptyTitle",
+        "fluencyEstimatedHintSimple",
+        "fluencyMeasuredHintSimple",
+        "fluencyMeasuredSimple",
+        "fluencyTierSmooth",
+        "fluencyTierStrained",
+        "fluencyTierTooLarge",
+        "fluencyTierUsable",
+        "inlineQuantAriaSimple",
+        "quantTierBalanced",
+        "quantTierHighQuality",
+        "quantTierLight",
+        "quantTierNearLossless",
+        "quantTierUltraLight",
+      ] as const;
+      for (const key of simpleKeys) {
+        expect(ux[key].source).not.toMatch(FORBIDDEN_SIMPLE_JARGON_RE);
+        expect(zhShard.localModelsUx[key]).not.toMatch(
+          FORBIDDEN_SIMPLE_JARGON_RE,
+        );
+      }
+
+      await setLanguage("zh-CN");
+      const zhSimple = render(
+        <InterfaceContext value={{ simple: true } as never}>
+          <FluencyRatingBadge entry={entries[0]!} view={view} />
+        </InterfaceContext>,
+      );
+      expect(zhSimple.container.textContent ?? "").not.toMatch(
+        FORBIDDEN_SIMPLE_JARGON_RE,
+      );
     });
   });
 
-  describe("Fits my computer filter & inline quantization selector", () => {
-    it("filters by fits_now and dispatches download for the inline-selected quantization variant", async () => {
+  describe("Fits my computer filter & inline quantization selector (P1-6)", () => {
+    it("blocks unfit Q8 variants under fits_now filter, auto-prunes stale selections, and computes accurate Vision x Fits counts", async () => {
       const actions: unknown[] = [];
       const view = labView({
         models: [
+          // Multi-variant text model: Q4_K_M and IQ3_S fit; Q8_0 does NOT fit!
           modelView(
             localModel({
               download_bytes: gb(8.5),
@@ -308,13 +527,29 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
               quant: "Q4_K_M",
               recommended: true,
               state: "absent",
+              vision: false,
+            }),
+          ),
+          modelView(
+            localModel({
+              download_bytes: gb(6.2),
+              fit: "gpu",
+              fits_now: true,
+              group_id: "qwen3-14b",
+              id: "qwen3-14b:IQ3_S",
+              memory_bytes: gb(7.5),
+              name: "Qwen3 14B",
+              pool: "gpu:1",
+              quant: "IQ3_S",
+              state: "absent",
+              vision: false,
             }),
           ),
           modelView(
             localModel({
               download_bytes: gb(15.2),
               fit: "gpu",
-              fits_now: true,
+              fits_now: false,
               group_id: "qwen3-14b",
               id: "qwen3-14b:Q8_0",
               memory_bytes: gb(17.5),
@@ -322,19 +557,23 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
               pool: "gpu:1",
               quant: "Q8_0",
               state: "absent",
+              vision: false,
             }),
           ),
+          // Vision model that does NOT fit
           modelView(
             localModel({
+              capabilities: ["vision"],
               download_bytes: gb(48),
               fit: "gpu",
               fits_now: false,
-              id: "huge-model:Q4_K_M",
+              id: "huge-vision:Q4_K_M",
               memory_bytes: gb(54),
-              name: "Huge Model 72B",
+              name: "Huge Vision 72B",
               pool: "gpu:1",
               quant: "Q4_K_M",
               state: "absent",
+              vision: true,
             }),
           ),
         ],
@@ -345,10 +584,27 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         (g) => g.key === "group:qwen3-14b",
       )!;
       expect(isGroupFitsComputer(multiGroup, view)).toBe(true);
+      // With fitsOnly=false, Q8_0 is selectable; with fitsOnly=true, Q8_0 is excluded!
+      expect(filterGroupVariantsForFit(multiGroup, true, view)).toHaveLength(2);
       expect(
         resolveActiveVariantEntry(multiGroup, "qwen3-14b:Q8_0", false, view)
           .model.id,
       ).toBe("qwen3-14b:Q8_0");
+      expect(
+        resolveActiveVariantEntry(multiGroup, "qwen3-14b:Q8_0", true, view)
+          .model.id,
+      ).toBe("qwen3-14b:Q4_K_M");
+      expect(
+        pruneSelectedVariantsByGroup(
+          {
+            "group:qwen3-14b": "qwen3-14b:Q8_0",
+            "group:deleted": "deleted:Q4_K_M",
+          },
+          [multiGroup],
+          true,
+          view,
+        ),
+      ).toEqual({});
 
       await renderModelsPage({
         onAction: (body) => actions.push(body),
@@ -368,43 +624,90 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       expect(select).toHaveValue("qwen3-14b:Q4_K_M");
       expect(
         screen.queryByLabelText(
-          "Select quantization variant for Huge Model 72B",
+          "Select quantization variant for Huge Vision 72B",
         ),
       ).toBeNull();
 
-      // Click Fits my computer chip: Huge Model 72B is filtered out.
+      // User selects unfit Q8_0 BEFORE enabling Fits my computer.
+      fireEvent.change(select, { target: { value: "qwen3-14b:Q8_0" } });
+      expect(select).toHaveValue("qwen3-14b:Q8_0");
+
+      // Turn ON Fits my computer: Q8_0 is immediately pruned from options and active selection falls back to fitting Q4_K_M!
       const fitsChip = screen.getByRole("button", {
         name: /Fits my computer \(1\)/u,
       });
       fireEvent.click(fitsChip);
       expect(fitsChip).toHaveAttribute("aria-pressed", "true");
-      expect(screen.queryByText("Huge Model 72B")).toBeNull();
-      expect(screen.getByText("Qwen3 14B")).toBeVisible();
+      expect(screen.queryByText("Huge Vision 72B")).toBeNull();
+      expect(select).toHaveValue("qwen3-14b:Q4_K_M");
+      const optionValues = Array.from(
+        select.querySelectorAll("option"),
+        (option) => option.value,
+      );
+      expect(optionValues).toEqual(["qwen3-14b:Q4_K_M", "qwen3-14b:IQ3_S"]);
+      expect(optionValues).not.toContain("qwen3-14b:Q8_0");
 
-      // Switch inline quantization to Q8_0 and click Download.
-      fireEvent.change(select, { target: { value: "qwen3-14b:Q8_0" } });
-      expect(select).toHaveValue("qwen3-14b:Q8_0");
-
+      // Switch to fitting IQ3_S and download -> must dispatch IQ3_S, never Q8_0.
+      fireEvent.change(select, { target: { value: "qwen3-14b:IQ3_S" } });
       const row = select.closest("article")!;
-      const downloadBtn = within(row).getByRole("button", {
-        name: /Download/u,
-      });
-      fireEvent.click(downloadBtn);
+      fireEvent.click(within(row).getByRole("button", { name: /Download/u }));
 
       await waitFor(() => {
         expect(actions).toContainEqual(
           expect.objectContaining({
             action: "download",
-            model_id: "qwen3-14b:Q8_0",
+            model_id: "qwen3-14b:IQ3_S",
           }),
         );
       });
+
+      // Switch to Chat & Vision angle tab and enable Vision only:
+      // intersection of Vision (Huge Vision 72B, unfit) x Fits (Qwen3 14B, non-vision) = 0!
+      fireEvent.click(
+        document.querySelector('[data-angle-tab="chat_vision"]')!,
+      );
+      const visionBtn = document.querySelector("[data-vision-only-filter]")!;
+      expect(visionBtn).toHaveTextContent(/0/u);
+      fireEvent.click(visionBtn);
+
+      const scopedFitsChip = document.querySelector(
+        "[data-fits-computer-filter]",
+      )!;
+      expect(scopedFitsChip).toHaveTextContent("Fits my computer (0)");
+      expect(
+        screen.getByText("No vision models currently fit available memory"),
+      ).toBeVisible();
+    });
+
+    it("hides quick filter bar honestly when the model catalog is empty", async () => {
+      await renderModelsPage({
+        source: {
+          byok: { configured: false, key_saved: false },
+          mode: "local",
+          runtime: "pi",
+          runtime_model: "",
+        },
+        view: labView({ models: [] }),
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText(/No local models/i)).toBeVisible();
+      });
+      expect(
+        document.querySelector("[data-local-models-quick-filter]"),
+      ).toBeNull();
     });
   });
 
-  describe("Engine logs panel: source switch, copy, smart scroll lock, reset defaults", () => {
-    it("switches sources, copies redacted logs, unlocks auto-scroll on scroll up, and invokes reset defaults", async () => {
-      const writeText = vi.fn().mockResolvedValue(undefined);
+  describe("Engine logs panel: scroll threshold, source-switch copy cancel, reset defaults (P0-1, P1-1, P2-1)", () => {
+    it("unlocks auto-scroll on a 1-line upward scroll, cancels stale copy promises across source switches, and handles reset defaults", async () => {
+      const pendingCopyResolvers: (() => void)[] = [];
+      const writeText = vi.fn().mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            pendingCopyResolvers.push(resolve);
+          }),
+      );
       Object.defineProperty(navigator, "clipboard", {
         configurable: true,
         value: { writeText },
@@ -450,6 +753,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         );
       const resetDefaults = vi.fn().mockResolvedValue({
         data: {
+          noop: false,
           restartedOmlx: true,
           restoredKeys: ["kv_quant", "max_concurrency"],
           summary: "Restored 2 keys",
@@ -479,14 +783,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
 
       expect(await screen.findByText(/omlx info line 40/u)).toBeVisible();
 
-      // Copy logs button writes joined lines to clipboard.
-      fireEvent.click(screen.getByRole("button", { name: "Copy logs" }));
-      await waitFor(() => {
-        expect(writeText).toHaveBeenCalledTimes(1);
-        expect(writeText.mock.calls[0]?.[0]).toContain("omlx info line 40");
-      });
-
-      // Scroll up unlocks auto-follow and surfaces floating Jump to bottom button.
+      // P2-1: Scrolling up just 1 line (~12px < old 24px threshold) must immediately unlock auto-follow!
       const scroller = document.querySelector(
         "[data-engine-logs-scroller]",
       ) as HTMLDivElement;
@@ -501,7 +798,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       });
       Object.defineProperty(scroller, "scrollTop", {
         configurable: true,
-        value: 100,
+        value: 888, // distanceFromBottom = 1200 - 888 - 300 = 12px
         writable: true,
       });
       fireEvent.scroll(scroller);
@@ -517,9 +814,20 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         screen.queryByRole("button", { name: "Jump to bottom" }),
       ).toBeNull();
 
-      // Switch to llama-server tab.
+      // P2-1: Start copying oMLX logs, then switch to llama-server before clipboard promise resolves.
+      fireEvent.click(screen.getByRole("button", { name: "Copy logs" }));
+      expect(writeText).toHaveBeenCalledTimes(1);
+
       fireEvent.click(screen.getByRole("tab", { name: "llama-server" }));
       expect(await screen.findByText(/llama line 2/u)).toBeVisible();
+
+      // Resolve the stale oMLX copy promise -> must NOT flip llama-server button to "Copied" or fire stale toast.
+      for (const resolveCopy of pendingCopyResolvers) resolveCopy();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(screen.getByRole("button", { name: "Copy logs" })).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Copied" })).toBeNull();
+      expect(getToastsSnapshot()).toHaveLength(0);
 
       // Reset defaults & restart invokes Desktop IPC bridge with failedModelId.
       fireEvent.click(
@@ -532,11 +840,11 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       });
     });
 
-    it("falls back cleanly when desktop bridge is absent on ResetDefaultsActionButton", async () => {
+    it("never rolls back TeamHub health snapshots in browser mode when Desktop bridge is absent (P0-1)", async () => {
       const runtime = createTestTeamHubRuntime();
-      let refreshed = false;
+      let anyRequestMade = false;
       runtime.server.on("POST", viewPath, ({ params }) => {
-        refreshed = true;
+        anyRequestMade = true;
         return Response.json(
           { action: "refresh", computer_id: params.computerId },
           { status: 202 },
@@ -546,6 +854,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         defaultOptions: { queries: { retry: false } },
       });
       const onRetryModel = vi.fn();
+      const onResetComplete = vi.fn();
 
       render(
         <QueryClientProvider client={queryClient}>
@@ -553,6 +862,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
             client={runtime.client}
             computerId="computer-lab"
             isLocalDesktop={false}
+            onResetComplete={onResetComplete}
             onRetryModel={onRetryModel}
             tenantId={tenantId}
           />
@@ -563,9 +873,59 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         screen.getByRole("button", { name: "Reset defaults & restart" }),
       );
       await waitFor(() => {
-        expect(refreshed).toBe(true);
-        expect(onRetryModel).toHaveBeenCalledTimes(1);
+        expect(getToastsSnapshot()).toContainEqual(
+          expect.objectContaining({
+            message: ux.resetDefaultsDesktopOnlyToast.source,
+            tone: "neutral",
+          }),
+        );
       });
+      expect(anyRequestMade).toBe(false);
+      expect(onRetryModel).not.toHaveBeenCalled();
+      expect(onResetComplete).not.toHaveBeenCalled();
+    });
+
+    it("surfaces a neutral noop notice when parameters are already at factory defaults (P1-1)", async () => {
+      const resetDefaults = vi.fn().mockResolvedValue({
+        data: {
+          noop: true,
+          restartedOmlx: false,
+          restoredKeys: [],
+          summary: "Already at factory defaults",
+        },
+        ok: true,
+      });
+      setDesktopLocalModelsUx({ resetDefaults }, "computer-lab");
+      const runtime = createTestTeamHubRuntime();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const onResetComplete = vi.fn();
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <ResetDefaultsActionButton
+            client={runtime.client}
+            computerId="computer-lab"
+            isLocalDesktop
+            onResetComplete={onResetComplete}
+            tenantId={tenantId}
+          />
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Reset defaults & restart" }),
+      );
+      await waitFor(() => {
+        expect(getToastsSnapshot()).toContainEqual(
+          expect.objectContaining({
+            message: ux.resetDefaultsNoopToast.source,
+            tone: "neutral",
+          }),
+        );
+      });
+      expect(onResetComplete).not.toHaveBeenCalled();
     });
   });
 

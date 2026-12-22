@@ -19,6 +19,17 @@ const ALLOWED_LOG_SOURCES: readonly LocalModelLogSourceId[] = [
   "local-daemon",
 ];
 
+const CANONICAL_SOURCE_LABELS: Readonly<Record<LocalModelLogSourceId, string>> =
+  {
+    omlx: "oMLX",
+    "llama-server": "llama-server",
+    polystrata: "PolyStrata",
+    "local-daemon": "Local Daemon",
+  };
+
+/** Covers 35s oMLX restart + 15s model reload + daemon handshake headroom. */
+export const RESET_DEFAULTS_CONTROL_TIMEOUT_MS = 60_000;
+
 interface ControlEnvelope<T = unknown> {
   readonly ok?: boolean;
   readonly data?: T;
@@ -48,6 +59,7 @@ interface RawResetDefaultsData {
   readonly restored_keys?: readonly unknown[];
   readonly restarted_omlx?: unknown;
   readonly reloaded_model_id?: unknown;
+  readonly noop?: unknown;
   readonly summary?: unknown;
 }
 
@@ -59,38 +71,45 @@ function isAllowedSource(value: unknown): value is LocalModelLogSourceId {
 }
 
 function defaultSources(): LocalModelLogSourceInfo[] {
-  return [
-    { id: "omlx", label: "oMLX", available: false },
-    { id: "llama-server", label: "llama-server", available: false },
-    { id: "polystrata", label: "PolyStrata", available: false },
-    { id: "local-daemon", label: "Local Daemon", available: false },
-  ];
+  return ALLOWED_LOG_SOURCES.map((id) => ({
+    id,
+    label: CANONICAL_SOURCE_LABELS[id],
+    available: false,
+  }));
 }
 
 function mapLogSources(
   raw: readonly RawLogSource[] | undefined,
 ): LocalModelLogSourceInfo[] {
   if (!Array.isArray(raw) || raw.length === 0) return defaultSources();
-  const out: LocalModelLogSourceInfo[] = [];
+  const byId = new Map<LocalModelLogSourceId, LocalModelLogSourceInfo>();
   for (const item of raw) {
-    if (!isAllowedSource(item?.id)) continue;
+    const sourceId = item?.id;
+    if (!isAllowedSource(sourceId)) continue;
     const sizeBytes =
       typeof item.size_bytes === "number" &&
       Number.isFinite(item.size_bytes) &&
       item.size_bytes >= 0
         ? item.size_bytes
         : undefined;
-    out.push({
-      id: item.id,
-      label:
-        typeof item.label === "string" && item.label.trim()
-          ? item.label.trim()
-          : item.id,
+    byId.set(sourceId, {
+      id: sourceId,
+      // Always use canonical source labels keyed by allowlisted ID so a
+      // backend/file mismatch can never mislabel one engine as another.
+      label: CANONICAL_SOURCE_LABELS[sourceId],
       available: item.available === true,
       ...(sizeBytes !== undefined ? { sizeBytes } : {}),
     });
   }
-  return out.length > 0 ? out : defaultSources();
+  if (byId.size === 0) return defaultSources();
+  return ALLOWED_LOG_SOURCES.map(
+    (id) =>
+      byId.get(id) ?? {
+        id,
+        label: CANONICAL_SOURCE_LABELS[id],
+        available: false,
+      },
+  );
 }
 
 export interface LocalModelsUxBridgeOptions {
@@ -119,14 +138,17 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
   async getEngineLogs(
     request: LocalModelEngineLogsRequest = {},
   ): Promise<LocalModelEngineLogsResponse> {
-    const source: LocalModelLogSourceId = isAllowedSource(request.source)
+    const explicitSource = isAllowedSource(request.source)
       ? request.source
-      : "omlx";
+      : undefined;
     const lines = Math.max(
       20,
       Math.min(1000, Math.trunc(request.lines ?? 250)),
     );
-    const query = `/v1/local-models/logs?source=${encodeURIComponent(source)}&lines=${lines}`;
+    const query = explicitSource
+      ? `/v1/local-models/logs?source=${encodeURIComponent(explicitSource)}&lines=${lines}`
+      : `/v1/local-models/logs?lines=${lines}`;
+
     try {
       const res = await this.#requestDaemon("GET", query);
       const env = res.body as ControlEnvelope<RawLogsData> | null;
@@ -137,9 +159,11 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
         env.data
       ) {
         const data = env.data;
-        const resolvedSource = isAllowedSource(data.source)
+        const resolvedSource: LocalModelLogSourceId = isAllowedSource(
+          data.source,
+        )
           ? data.source
-          : source;
+          : (explicitSource ?? "omlx");
         let mappedSources = mapLogSources(data.sources);
         let mappedLines = Array.isArray(data.lines)
           ? data.lines.filter(
@@ -148,20 +172,26 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
           : [];
         let available = data.available === true;
 
-        // If local-daemon log wasn't visible from daemon's state dir, safely
-        // fall back to the allowlisted Desktop computer-daemon.log file.
-        if (resolvedSource === "local-daemon" && mappedLines.length === 0) {
+        // Only attach Desktop's allowlisted computer-daemon.log to the
+        // `local-daemon` source — NEVER substitute daemon logs under an
+        // inference engine tab (omlx / llama-server / polystrata).
+        const daemonInfo = mappedSources.find(
+          (item) => item.id === "local-daemon",
+        );
+        if (!daemonInfo?.available) {
           const fallbackTail = await readSanitizedLogTail(this.#daemonLogPath, {
             maxBytes: 128 * 1024,
             maxLines: lines,
             maxChars: 128 * 1024,
           });
           if (fallbackTail) {
-            mappedLines = fallbackTail.split("\n");
-            available = true;
             mappedSources = mappedSources.map((item) =>
               item.id === "local-daemon" ? { ...item, available: true } : item,
             );
+            if (resolvedSource === "local-daemon" && mappedLines.length === 0) {
+              mappedLines = fallbackTail.split("\n");
+              available = true;
+            }
           }
         }
         return {
@@ -187,16 +217,37 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
       maxChars: 128 * 1024,
     });
     const fallbackLines = fallbackTail ? fallbackTail.split("\n") : [];
+    const daemonAvailable = fallbackLines.length > 0;
     const sources = defaultSources().map((item) =>
-      item.id === "local-daemon" && fallbackLines.length > 0
+      item.id === "local-daemon" && daemonAvailable
         ? { ...item, available: true }
         : item,
     );
+
+    // If caller explicitly requested a specific inference engine while the
+    // daemon socket is unreachable, never return local-daemon lines under that
+    // engine's label.
+    if (explicitSource && explicitSource !== "local-daemon") {
+      return {
+        available: false,
+        source: explicitSource,
+        sources,
+        lines: [],
+        truncated: false,
+        redacted: true,
+        updatedAt: new Date().toISOString(),
+        error: "daemon_unavailable",
+      };
+    }
+
     return {
-      available: fallbackLines.length > 0,
-      source: fallbackLines.length > 0 ? "local-daemon" : source,
+      available: daemonAvailable,
+      source:
+        explicitSource === "local-daemon" || daemonAvailable
+          ? "local-daemon"
+          : "omlx",
       sources,
-      lines: fallbackLines,
+      lines: daemonAvailable ? fallbackLines : [],
       truncated: false,
       redacted: true,
       updatedAt: new Date().toISOString(),
@@ -213,6 +264,7 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
         "POST",
         "/v1/local-models/reset-defaults",
         modelId ? { model_id: modelId } : {},
+        { timeoutMs: RESET_DEFAULTS_CONTROL_TIMEOUT_MS },
       );
       const env = res.body as ControlEnvelope<RawResetDefaultsData> | null;
       if (
@@ -231,16 +283,23 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
           env.data.reloaded_model_id
             ? env.data.reloaded_model_id
             : undefined;
+        const restartedOmlx = env.data.restarted_omlx === true;
+        const noop =
+          env.data.noop === true ||
+          (restoredKeys.length === 0 && !restartedOmlx && !reloadedModelId);
         return {
           ok: true,
           data: {
             restoredKeys,
-            restartedOmlx: env.data.restarted_omlx === true,
+            restartedOmlx,
             ...(reloadedModelId ? { reloadedModelId } : {}),
+            noop,
             summary:
               typeof env.data.summary === "string" && env.data.summary
                 ? env.data.summary
-                : "Restored local model parameters to defaults.",
+                : noop
+                  ? "Already at default parameters; no reset needed."
+                  : "Restored local model parameters to defaults.",
           },
         };
       }

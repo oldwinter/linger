@@ -1,11 +1,17 @@
 package localmodels
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
 func TestSanitizeByokDisplayName(t *testing.T) {
@@ -82,5 +88,91 @@ func TestSaveLoadAndAttachByokAliasIsolationAndCompat(t *testing.T) {
 	}
 	if got := LoadByokAlias(stateDir, &creds); got != "" {
 		t.Fatalf("cleared alias = %q, want empty", got)
+	}
+}
+
+func TestApplyByokAliasOnlySkipsUpstreamProbeAndPreservesManualConcurrency(t *testing.T) {
+	var upstreamHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	ms := NewModelSource(ModelSourceOptions{
+		StateDirectory: stateDir,
+		HTTPClient:     srv.Client(),
+		OneShot:        true,
+	})
+	defer ms.Close()
+
+	manualConc := uint64(4)
+	reuseKey := true
+	initialInput := &wire.ByokConfigInput{
+		Protocol:    "openai-chat",
+		BaseURL:     srv.URL,
+		Path:        "/v1",
+		Endpoint:    "/chat/completions",
+		APIKey:      "sk-test-key",
+		ModelID:     "vendor/very-long-model-id",
+		DisplayName: "Initial Alias",
+		Concurrency: &manualConc,
+	}
+
+	// First save probes upstream and stores manual concurrency=4 and initial alias.
+	status1, err := ms.Apply(context.Background(), ModelSourceApply{
+		Mode:    "byok",
+		Runtime: "pi",
+		Byok:    initialInput,
+	})
+	if err != nil {
+		t.Fatalf("initial Apply: %v", err)
+	}
+	if status1.Byok.DisplayName != "Initial Alias" {
+		t.Fatalf("initial status.Byok = %+v", status1.Byok)
+	}
+	if status1.Byok.Concurrency == nil || *status1.Byok.Concurrency != 4 {
+		t.Fatalf("initial concurrency = %v, want 4", status1.Byok.Concurrency)
+	}
+	hitsAfterInitial := upstreamHits.Load()
+	if hitsAfterInitial == 0 {
+		t.Fatal("expected initial BYOK save to probe upstream")
+	}
+
+	// Alias-only edit (same endpoint/model/saved key, concurrency omitted) MUST NOT
+	// hit upstream again AND MUST preserve manual concurrency=4!
+	status2, err := ms.Apply(context.Background(), ModelSourceApply{
+		Mode:    "byok",
+		Runtime: "pi",
+		Byok: &wire.ByokConfigInput{
+			Protocol:      "openai-chat",
+			BaseURL:       srv.URL,
+			Path:          "/v1",
+			Endpoint:      "/chat/completions",
+			ReuseSavedKey: &reuseKey,
+			ModelID:       "vendor/very-long-model-id",
+			DisplayName:   "Renamed Alias",
+		},
+	})
+	if err != nil {
+		t.Fatalf("alias-only Apply: %v", err)
+	}
+	if upstreamHits.Load() != hitsAfterInitial {
+		t.Fatalf("alias-only edit probed upstream! hits=%d, want %d", upstreamHits.Load(), hitsAfterInitial)
+	}
+	if status2.Byok.DisplayName != "Renamed Alias" {
+		t.Fatalf("renamed status.Byok = %+v, want DisplayName=Renamed Alias", status2.Byok)
+	}
+	if status2.Byok.ModelID != "vendor/very-long-model-id" {
+		t.Fatalf("ModelID mutated to %q", status2.Byok.ModelID)
+	}
+	if status2.Byok.Concurrency == nil || *status2.Byok.Concurrency != 4 {
+		t.Fatalf("manual concurrency was reset! got %v, want 4", status2.Byok.Concurrency)
+	}
+	loaded, err := LoadByokCredentials(stateDir)
+	if err != nil || loaded == nil || loaded.Concurrency != 4 {
+		t.Fatalf("persisted byok.json concurrency = %+v (err=%v), want 4", loaded, err)
 	}
 }

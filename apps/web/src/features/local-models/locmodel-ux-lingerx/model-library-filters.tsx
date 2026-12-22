@@ -41,9 +41,26 @@ export function isGroupFitsComputer(
 }
 
 /**
- * Picks the displayed variant for a group: honors the user's explicit inline
- * dropdown selection first; otherwise when the "Fits my computer" filter is
- * active and the default variant doesn't fit, promotes the first fitting variant.
+ * Returns the selectable variants for a model group under the current fit filter.
+ * When "Fits my computer" is active, unfit variants (e.g. oversized Q8_0) are
+ * strictly excluded so inline pickers and row actions can never target them.
+ */
+export function filterGroupVariantsForFit(
+  group: ModelCardGroup,
+  fitsOnly: boolean,
+  view: LocalModelsView,
+): readonly ModelEntry[] {
+  if (!fitsOnly) return group.variants;
+  return group.variants.filter((variant) => isEntryFitsComputer(variant, view));
+}
+
+/**
+ * Picks the displayed variant for a group:
+ * - Honors the user's explicit inline dropdown selection ONLY if that variant
+ *   is still eligible under the current filter (never returns an unfit variant
+ *   when `fitsOnly` is active).
+ * - Otherwise when `fitsOnly` is active and the default variant doesn't fit,
+ *   promotes the first fitting variant.
  */
 export function resolveActiveVariantEntry(
   group: ModelCardGroup,
@@ -51,19 +68,49 @@ export function resolveActiveVariantEntry(
   fitsOnly: boolean,
   view: LocalModelsView,
 ): ModelEntry {
+  const eligibleVariants = filterGroupVariantsForFit(group, fitsOnly, view);
   if (selectedVariantId) {
-    const matched = group.variants.find(
+    const matched = eligibleVariants.find(
       (variant) => variant.model.id === selectedVariantId,
     );
     if (matched) return matched;
   }
-  if (fitsOnly && !isEntryFitsComputer(group.defaultEntry, view)) {
-    const fitting = group.variants.find((variant) =>
-      isEntryFitsComputer(variant, view),
-    );
-    if (fitting) return fitting;
+  if (fitsOnly) {
+    if (isEntryFitsComputer(group.defaultEntry, view)) {
+      return group.defaultEntry;
+    }
+    if (eligibleVariants[0]) {
+      return eligibleVariants[0];
+    }
   }
   return group.defaultEntry;
+}
+
+/**
+ * Drops stale or ineligible selected variant overrides (e.g. when toggling
+ * `fitsOnly` ON after selecting an unfit Q8_0 variant, or after a snapshot
+ * removes a variant).
+ */
+export function pruneSelectedVariantsByGroup(
+  selected: Readonly<Record<string, string>>,
+  groups: readonly ModelCardGroup[],
+  fitsOnly: boolean,
+  view: LocalModelsView,
+): Record<string, string> {
+  const byKey = new Map<string, ModelCardGroup>();
+  for (const group of groups) {
+    byKey.set(group.key, group);
+  }
+  const next: Record<string, string> = {};
+  for (const [groupKey, modelId] of Object.entries(selected)) {
+    const group = byKey.get(groupKey);
+    if (!group) continue;
+    const eligible = filterGroupVariantsForFit(group, fitsOnly, view);
+    if (eligible.some((variant) => variant.model.id === modelId)) {
+      next[groupKey] = modelId;
+    }
+  }
+  return next;
 }
 
 export function FitsComputerFilterChip({
@@ -136,8 +183,10 @@ export function AllModelsQuickFilterBar({
 }
 
 export function FitsComputerEmptyState({
+  combinedWithVision = false,
   onReset,
 }: {
+  readonly combinedWithVision?: boolean;
   readonly onReset: () => void;
 }) {
   const t = useT();
@@ -147,10 +196,18 @@ export function FitsComputerEmptyState({
       data-fits-empty-state=""
     >
       <p className="text-sm font-medium text-foreground">
-        {t(ux.filterFitsEmptyTitle)}
+        {t(
+          combinedWithVision
+            ? ux.filterFitsVisionEmptyTitle
+            : ux.filterFitsEmptyTitle,
+        )}
       </p>
       <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-muted-foreground">
-        {t(ux.filterFitsEmptyBody)}
+        {t(
+          combinedWithVision
+            ? ux.filterFitsVisionEmptyBody
+            : ux.filterFitsEmptyBody,
+        )}
       </p>
       <div className="mt-4">
         <Button onClick={onReset} size="compact" tone="secondary">

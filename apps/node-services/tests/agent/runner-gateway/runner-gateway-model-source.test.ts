@@ -249,4 +249,109 @@ describe("Runner Gateway model source", () => {
       });
     }
   });
+
+  it("strips byok.display_name for older Daemons below 0.86.0 and forwards it at 0.86.0+", async () => {
+    const legacy = await connect("0.85.0");
+    const legacyPending = legacy.gateway.modelSource({
+      ...target,
+      action: "apply",
+      mode: "byok",
+      runtime: "pi",
+      byok: {
+        base_url: "https://api.example.com",
+        path: "/v1",
+        endpoint: "/chat/completions",
+        protocol: "openai-chat",
+        model_id: "vendor/long-model-id",
+        display_name: "Friendly Alias",
+        reuse_saved_key: true,
+      },
+    });
+    await vi.waitFor(() =>
+      expect(legacy.sent.some(isModelSourceCommand)).toBe(true),
+    );
+    const legacyReq = legacy.sent.find(isModelSourceCommand);
+    if (!legacyReq) throw new Error("Missing legacy model source command");
+    expect(legacyReq.byok?.model_id).toBe("vendor/long-model-id");
+    expect(legacyReq.byok).not.toHaveProperty("display_name");
+    await legacy.connection.receive({
+      type: "executed",
+      kind: "model_source",
+      outcome: "succeeded",
+      protocol_version: legacyReq.protocol_version,
+      command_id: legacyReq.command_id,
+      runner_id: legacyReq.runner_id,
+      tenant_id: legacyReq.tenant_id,
+      owner_actor_id: legacyReq.owner_actor_id,
+      connection_epoch: legacyReq.connection_epoch,
+      expires_at: legacyReq.expires_at,
+      action: "apply",
+      status: {
+        mode: "byok",
+        runtime: "pi",
+        runtime_model: "localmodels-byok/vendor/long-model-id",
+        byok: {
+          configured: true,
+          key_saved: true,
+          model_id: "vendor/long-model-id",
+        },
+      },
+    });
+    await expect(legacyPending).resolves.toMatchObject({
+      status: { mode: "byok" },
+    });
+
+    for (const version of ["0.86.0", "dev"]) {
+      const current = await connect(version);
+      const pending = current.gateway.modelSource({
+        ...target,
+        action: "apply",
+        mode: "byok",
+        runtime: "pi",
+        byok: {
+          base_url: "https://api.example.com",
+          path: "/v1",
+          endpoint: "/chat/completions",
+          protocol: "openai-chat",
+          model_id: "vendor/long-model-id",
+          display_name: "Friendly Alias",
+          reuse_saved_key: true,
+        },
+      });
+      await vi.waitFor(() =>
+        expect(current.sent.some(isModelSourceCommand)).toBe(true),
+      );
+      const req = current.sent.find(isModelSourceCommand);
+      if (!req) throw new Error("Missing current model source command");
+      expect(req.byok?.display_name).toBe("Friendly Alias");
+      expect(req.byok?.model_id).toBe("vendor/long-model-id");
+      await current.connection.receive({
+        type: "executed",
+        kind: "model_source",
+        outcome: "succeeded",
+        protocol_version: req.protocol_version,
+        command_id: req.command_id,
+        runner_id: req.runner_id,
+        tenant_id: req.tenant_id,
+        owner_actor_id: req.owner_actor_id,
+        connection_epoch: req.connection_epoch,
+        expires_at: req.expires_at,
+        action: "apply",
+        status: {
+          mode: "byok",
+          runtime: "pi",
+          runtime_model: "localmodels-byok/vendor/long-model-id",
+          byok: {
+            configured: true,
+            key_saved: true,
+            model_id: "vendor/long-model-id",
+            display_name: "Friendly Alias",
+          },
+        },
+      });
+      await expect(pending).resolves.toMatchObject({
+        status: { byok: { display_name: "Friendly Alias" } },
+      });
+    }
+  });
 });

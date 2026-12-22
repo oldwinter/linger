@@ -2,6 +2,7 @@ import { Hint } from "@/features/local-computer/computer-hint";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { useCheckupInterfaceMode } from "../health-checkup/checkup-command-copy";
 import type { LocalModelsView } from "../local-models-queries";
 import type { ModelEntry } from "../local-models-rules";
 import {
@@ -48,7 +49,10 @@ export function FluencyRatingBadge({
   readonly view: LocalModelsView;
 }) {
   const t = useT();
+  const isSimpleMode = useCheckupInterfaceMode()?.simple === true;
   const assessment = classifyModelFluency(entry, view);
+  if (!assessment) return null;
+
   const tone = TIER_STYLES[assessment.tier];
 
   const tierLabel =
@@ -84,22 +88,39 @@ export function FluencyRatingBadge({
       </span>
       {assessment.kind === "measured" &&
       assessment.measuredTokS !== undefined ? (
-        <span className="inline-flex items-center gap-1 font-mono">
-          <span>
-            {t(ux.fluencyMeasured, {
-              value: formatCompactMeasuredSpeed(assessment.measuredTokS),
-            })}
+        isSimpleMode ? (
+          <span>{t(ux.fluencyMeasuredSimple, { tier: tierLabel })}</span>
+        ) : (
+          <span className="inline-flex items-center gap-1 font-mono">
+            <span>
+              {t(ux.fluencyMeasured, {
+                value: formatCompactMeasuredSpeed(assessment.measuredTokS),
+              })}
+            </span>
+            <span aria-hidden="true" className="opacity-50">
+              ·
+            </span>
+            <span className="font-sans">{tierLabel}</span>
           </span>
-          <span aria-hidden="true" className="opacity-50">
-            ·
-          </span>
-          <span className="font-sans">{tierLabel}</span>
-        </span>
+        )
       ) : (
         <span>{tierLabel}</span>
       )}
     </span>
   );
+
+  if (assessment.kind === "measured" && isSimpleMode) {
+    return (
+      <Hint
+        align="start"
+        floating
+        placement="top"
+        text={t(ux.fluencyMeasuredHintSimple)}
+      >
+        {badgeNode}
+      </Hint>
+    );
+  }
 
   if (
     assessment.kind !== "measured" &&
@@ -110,9 +131,13 @@ export function FluencyRatingBadge({
         align="start"
         floating
         placement="top"
-        text={t(ux.fluencyEstimatedHint, {
-          value: formatCompactMeasuredSpeed(assessment.estimatedTokS),
-        })}
+        text={
+          isSimpleMode
+            ? t(ux.fluencyEstimatedHintSimple)
+            : t(ux.fluencyEstimatedHint, {
+                value: formatCompactMeasuredSpeed(assessment.estimatedTokS),
+              })
+        }
       >
         {badgeNode}
       </Hint>

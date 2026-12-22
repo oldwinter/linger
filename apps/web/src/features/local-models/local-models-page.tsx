@@ -208,9 +208,11 @@ import { EngineLogsPanel } from "./locmodel-ux-lingerx/engine-logs-panel";
 import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
 import {
   AllModelsQuickFilterBar,
+  filterGroupVariantsForFit,
   FitsComputerEmptyState,
   FitsComputerFilterChip,
   isGroupFitsComputer,
+  pruneSelectedVariantsByGroup,
   resolveActiveVariantEntry,
 } from "./locmodel-ux-lingerx/model-library-filters";
 import { ResetDefaultsActionButton } from "./locmodel-ux-lingerx/reset-defaults-action";
@@ -2006,6 +2008,7 @@ function Library({
   );
 
   const renderModelGroup = (group: ModelCardGroup, inSpotlight = false) => {
+    const rowVariants = filterGroupVariantsForFit(group, fitsOnly, view);
     const entry = resolveActiveVariantEntry(
       group,
       selectedVariantByGroup[group.key],
@@ -2036,12 +2039,17 @@ function Library({
         onDownload={() => act({ action: "download", modelId })}
         onLoad={() => load(entry)}
         onRemove={() => setDialog({ kind: "remove", modelId })}
-        onSelectVariant={(nextModelId) =>
+        onSelectVariant={(nextModelId) => {
+          if (
+            !rowVariants.some((variant) => variant.model.id === nextModelId)
+          ) {
+            return;
+          }
           setSelectedVariantByGroup((prev) => ({
             ...prev,
             [group.key]: nextModelId,
-          }))
-        }
+          }));
+        }}
         onToggle={() =>
           setExpandedKeys((current) => {
             const next = new Set(current);
@@ -2069,7 +2077,7 @@ function Library({
         switchingForAgents={switchingModelId === modelId}
         useReplacesStart={status?.direct_pi !== true}
         variantControls={variantControls}
-        variants={group.variants}
+        variants={rowVariants}
         view={view}
       />
     );
@@ -2108,10 +2116,31 @@ function Library({
     ...(spotlightNode && sections.spotlight ? [sections.spotlight] : []),
     ...marketGroups,
   ];
-  const visionGroupCount = allChatGroups.filter(isVisionModelGroup).length;
-  const fitsGroupCount = allChatGroups.filter((group) =>
+  const allSelectableGroups = [...allChatGroups, ...blockedGroups];
+  const applyVisionFilter = selectedAngle === "chat_vision" && visionOnly;
+  const visionScopedChatGroups = applyVisionFilter
+    ? allChatGroups.filter(isVisionModelGroup)
+    : allChatGroups;
+  const fitsScopedChatGroups = allChatGroups.filter((group) =>
+    isGroupFitsComputer(group, view),
+  );
+  const chatFilterTotalCount = fitsOnly
+    ? fitsScopedChatGroups.length
+    : allChatGroups.length;
+  const chatFilterVisionCount = (
+    fitsOnly ? fitsScopedChatGroups : allChatGroups
+  ).filter(isVisionModelGroup).length;
+  const fitsGroupCount = visionScopedChatGroups.filter((group) =>
     isGroupFitsComputer(group, view),
   ).length;
+  function handleChangeFitsOnly(next: boolean) {
+    setFitsOnly(next);
+    if (next) {
+      setSelectedVariantByGroup((prev) =>
+        pruneSelectedVariantsByGroup(prev, allSelectableGroups, true, view),
+      );
+    }
+  }
   const liveMultimodalModels = multimodalStatusQuery.data?.available
     ? (multimodalStatusQuery.data.models ?? [])
     : [];
@@ -2833,28 +2862,30 @@ function Library({
           ) : null}
           {showChatList ? (
             <>
-              {selectedAngle === "chat_vision" ? (
-                <div className="mt-4 flex flex-wrap items-center gap-1.5 [&>[data-chat-vision-filter]]:mt-0">
-                  <ChatVisionFilterBar
-                    onChangeVisionOnly={setVisionOnly}
+              {entries.length > 0 ? (
+                selectedAngle === "chat_vision" ? (
+                  <div className="mt-4 flex flex-wrap items-center gap-1.5 [&>[data-chat-vision-filter]]:mt-0">
+                    <ChatVisionFilterBar
+                      onChangeVisionOnly={setVisionOnly}
+                      totalCount={chatFilterTotalCount}
+                      visionCount={chatFilterVisionCount}
+                      visionOnly={visionOnly}
+                    />
+                    <FitsComputerFilterChip
+                      active={fitsOnly}
+                      count={fitsGroupCount}
+                      onToggle={() => handleChangeFitsOnly(!fitsOnly)}
+                    />
+                  </div>
+                ) : (
+                  <AllModelsQuickFilterBar
+                    fitsCount={fitsGroupCount}
+                    fitsOnly={fitsOnly}
+                    onChangeFitsOnly={handleChangeFitsOnly}
                     totalCount={allChatGroups.length}
-                    visionCount={visionGroupCount}
-                    visionOnly={visionOnly}
                   />
-                  <FitsComputerFilterChip
-                    active={fitsOnly}
-                    count={fitsGroupCount}
-                    onToggle={() => setFitsOnly((prev) => !prev)}
-                  />
-                </div>
-              ) : (
-                <AllModelsQuickFilterBar
-                  fitsCount={fitsGroupCount}
-                  fitsOnly={fitsOnly}
-                  onChangeFitsOnly={setFitsOnly}
-                  totalCount={allChatGroups.length}
-                />
-              )}
+                )
+              ) : null}
               {entries.length === 0 ? (
                 <EmptyState title={t(m.noModelsTitle)}>
                   {t(m.noModelsBody, { name })}
@@ -2865,8 +2896,9 @@ function Library({
                 filteredMarketGroups.length === 0 &&
                 filteredBlockedGroups.length === 0 ? (
                 <FitsComputerEmptyState
+                  combinedWithVision={applyVisionFilter}
                   onReset={() => {
-                    setFitsOnly(false);
+                    handleChangeFitsOnly(false);
                     setVisionOnly(false);
                   }}
                 />

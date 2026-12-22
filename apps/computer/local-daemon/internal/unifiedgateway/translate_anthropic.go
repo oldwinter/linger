@@ -766,13 +766,8 @@ func buildNonStreamAnthropicMessage(raw []byte, modelID string) (map[string]any,
 		promptTok = parsed.Usage.PromptTokens
 		compTok = parsed.Usage.CompletionTokens
 	}
-	usageObj := map[string]any{
-		"input_tokens":  promptTok,
-		"output_tokens": compTok,
-	}
-	if cachedTok, hasCached := extractCachedTokensFromStructs(parsed.Usage, parsed.Timings); hasCached {
-		usageObj["cache_read_input_tokens"] = cachedTok
-	}
+	cachedTok, hasCached := extractCachedTokensFromStructs(parsed.Usage, parsed.Timings)
+	usageObj := buildAnthropicUsage(promptTok, compTok, cachedTok, hasCached)
 	return map[string]any{
 		"id":            randomID("msg_"),
 		"type":          "message",
@@ -1191,13 +1186,7 @@ func (s *Service) streamAnthropicFromChatSSE(
 		}
 	}
 
-	deltaUsage := map[string]any{
-		"input_tokens":  promptTok,
-		"output_tokens": compTok,
-	}
-	if hasCached {
-		deltaUsage["cache_read_input_tokens"] = cachedTok
-	}
+	deltaUsage := buildAnthropicUsage(promptTok, compTok, cachedTok, hasCached)
 	_ = emit("message_delta", map[string]any{
 		"delta": map[string]any{
 			"stop_reason":   mapFinishReasonToAnthropic(finishReason, len(toolIndices) > 0),

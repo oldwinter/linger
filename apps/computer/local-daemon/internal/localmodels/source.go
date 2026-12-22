@@ -1560,6 +1560,36 @@ func (m *ModelSource) applyByokLocked(ctx context.Context, input *wire.ByokConfi
 	if err != nil {
 		return wire.ModelSourceStatus{}, err
 	}
+	requestedDisplayName := ""
+	if input != nil {
+		requestedDisplayName = input.DisplayName
+	}
+	previous, prevErr := LoadByokCredentials(m.stateDir)
+	// Display-alias-only fast path: when BYOK is already active on the exact
+	// same endpoint (URL, path, endpoint, protocol, key, model_id) and only the
+	// display alias changed (without explicit context_window or concurrency
+	// edits), update ONLY the local alias sidecar and Pi catalog label — never
+	// re-probing upstream or resetting manual concurrency back to auto.
+	if prevErr == nil && previous != nil && endpoint.matches(previous) {
+		overlay := ReadOverlay(m.stateDir)
+		alreadyActiveByok := overlay != nil && overlay.Mode == "byok"
+		contextUnchanged := input == nil || input.ContextWindow == nil ||
+			(previous.ExplicitContextWindow && *input.ContextWindow == previous.ContextWindow)
+		concurrencyUnchanged := input == nil || input.Concurrency == nil ||
+			*input.Concurrency == previous.Concurrency
+		aliasChanged := SanitizeByokDisplayName(requestedDisplayName) != LoadByokAlias(m.stateDir, previous)
+		if alreadyActiveByok && contextUnchanged && concurrencyUnchanged && aliasChanged {
+			return m.withSettingsSyncWriteLocked(func() (wire.ModelSourceStatus, error) {
+				if err := SaveByokAlias(m.stateDir, *previous, requestedDisplayName); err != nil {
+					return wire.ModelSourceStatus{}, &ModelSourceError{
+						Code:    CodeToolFailed,
+						Message: "Could not save BYOK model alias on this Computer.",
+					}
+				}
+				return m.materializeByokLocked(*previous, previousPaths)
+			})
+		}
+	}
 	// Run the remote network probe before locking settingsSyncMu so concurrent
 	// local-model library loads/unloads are not blocked from syncing models.json.
 	creds, err := ProbeByokUpstream(ctx, m.httpClient, endpoint)
@@ -1576,15 +1606,10 @@ func (m *ModelSource) applyByokLocked(ctx context.Context, input *wire.ByokConfi
 	// A timeout during the optional budget check should not erase a working
 	// stream when saving the same endpoint. Leave the probe pending.
 	if endpoint.Private && creds.Protocol == "openai-chat" && creds.NativeJSONSchema == "" {
-		previous, _ := LoadByokCredentials(m.stateDir)
-		if endpoint.matches(previous) && previous.NativeJSONSchema == piNativeJSONSchemaSupportedStreaming &&
+		if prevErr == nil && endpoint.matches(previous) && previous.NativeJSONSchema == piNativeJSONSchemaSupportedStreaming &&
 			previous.schemaThinking() == creds.schemaThinking() {
 			creds.NativeJSONSchema = previous.NativeJSONSchema
 		}
-	}
-	requestedDisplayName := ""
-	if input != nil {
-		requestedDisplayName = input.DisplayName
 	}
 	return m.withSettingsSyncWriteLocked(func() (wire.ModelSourceStatus, error) {
 		m.resetByokProbeStateLocked()

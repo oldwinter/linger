@@ -120,6 +120,10 @@ type Options struct {
 	// LocalModelsStateDir is the shared directory holding model-source.json,
 	// byok.json, and managed pi-home/.pi/agent.
 	LocalModelsStateDir string
+	// DefaultIdleUnloadTTL records the host's startup factory-default idle
+	// unload TTL (e.g. 10m on <=24 GiB Apple Silicon macOS) so one-click
+	// parameter resets restore the true default instead of disabling unload.
+	DefaultIdleUnloadTTL time.Duration
 	// BasePiAgentDir is an optional non-managed PI_CODING_AGENT_DIR from the
 	// user's base environment restored when a Pi call targets a personal model.
 	BasePiAgentDir string
@@ -503,6 +507,8 @@ type Daemon struct {
 	modelInvokeMu            sync.Mutex
 	modelInvokes             map[string]*modelInvoke
 	localModels              LocalModelLibrary
+	defaultIdleUnloadTTL     time.Duration
+	resetDefaultsMu          sync.Mutex
 	piSessionCache           piSessionCache
 	localModelsStateDir      string
 	basePiAgentDir           string
@@ -754,6 +760,7 @@ func New(options Options) (*Daemon, error) {
 		modelInvoker:                   options.ModelInvoker,
 		modelInvokes:                   make(map[string]*modelInvoke),
 		localModels:                    options.LocalModels,
+		defaultIdleUnloadTTL:           options.DefaultIdleUnloadTTL,
 		localModelsStateDir:            options.LocalModelsStateDir,
 		basePiAgentDir:                 options.BasePiAgentDir,
 		localSpeech:                    options.LocalSpeech,

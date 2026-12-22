@@ -6,10 +6,13 @@ import { describe, expect, it, vi } from "vitest";
 
 import { LOCAL_MODELS_UX_IPC } from "../shared/local-models-ux-api.js";
 import { registerLocalModelsUxIpcHandlers } from "./desktop-ipc-local-models-ux.js";
-import { LocalModelsUxBridge } from "./local-models-ux-bridge.js";
+import {
+  LocalModelsUxBridge,
+  RESET_DEFAULTS_CONTROL_TIMEOUT_MS,
+} from "./local-models-ux-bridge.js";
 
 describe("LocalModelsUxBridge & IPC registration", () => {
-  it("fetches sanitized daemon logs and clamps line counts", async () => {
+  it("fetches sanitized daemon logs, normalizes canonical labels, and clamps line counts", async () => {
     const requestDaemon = vi.fn().mockResolvedValue({
       status: 200,
       body: {
@@ -18,8 +21,13 @@ describe("LocalModelsUxBridge & IPC registration", () => {
           available: true,
           source: "omlx",
           sources: [
-            { id: "omlx", label: "oMLX", available: true, size_bytes: 2048 },
-            { id: "llama-server", label: "llama-server", available: false },
+            {
+              id: "omlx",
+              label: "wrong-label",
+              available: true,
+              size_bytes: 2048,
+            },
+            { id: "llama-server", label: "wrong-llama", available: false },
           ],
           lines: ["2026-12-22 omlx ready"],
           truncated: true,
@@ -42,12 +50,18 @@ describe("LocalModelsUxBridge & IPC registration", () => {
       expect(res.redacted).toBe(true);
       expect(res.truncated).toBe(true);
       expect(res.lines).toEqual(["2026-12-22 omlx ready"]);
+      expect(res.sources.map((s) => [s.id, s.label])).toEqual([
+        ["omlx", "oMLX"],
+        ["llama-server", "llama-server"],
+        ["polystrata", "PolyStrata"],
+        ["local-daemon", "Local Daemon"],
+      ]);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
 
-  it("falls back to redacted local computer-daemon.log when daemon socket is unavailable", async () => {
+  it("never mislabels computer-daemon.log as omlx when daemon socket is unavailable", async () => {
     const requestDaemon = vi.fn().mockRejectedValue(new Error("ECONNREFUSED"));
     const tmpDir = await fs.mkdtemp(
       path.join(os.tmpdir(), "ux-logs-fallback-"),
@@ -64,11 +78,23 @@ describe("LocalModelsUxBridge & IPC registration", () => {
         requestDaemon,
         userDataDir: tmpDir,
       });
-      const res = await bridge.getEngineLogs({ source: "local-daemon" });
-      expect(res.available).toBe(true);
-      expect(res.source).toBe("local-daemon");
-      expect(res.redacted).toBe(true);
-      const joined = res.lines.join("\n");
+
+      // Explicitly asking for omlx must NOT return daemon log lines under omlx.
+      const omlxRes = await bridge.getEngineLogs({ source: "omlx" });
+      expect(omlxRes.source).toBe("omlx");
+      expect(omlxRes.available).toBe(false);
+      expect(omlxRes.lines).toEqual([]);
+      expect(omlxRes.error).toBe("daemon_unavailable");
+      expect(
+        omlxRes.sources.find((s) => s.id === "local-daemon")?.available,
+      ).toBe(true);
+
+      // Explicitly asking for local-daemon returns redacted computer-daemon.log.
+      const daemonRes = await bridge.getEngineLogs({ source: "local-daemon" });
+      expect(daemonRes.available).toBe(true);
+      expect(daemonRes.source).toBe("local-daemon");
+      expect(daemonRes.redacted).toBe(true);
+      const joined = daemonRes.lines.join("\n");
       expect(joined).toContain("daemon boot ok");
       expect(joined).not.toContain("sk-secret-token-1234567890");
     } finally {
@@ -76,19 +102,34 @@ describe("LocalModelsUxBridge & IPC registration", () => {
     }
   });
 
-  it("forwards reset-defaults and rejects invalid IPC payloads via Zod", async () => {
-    const requestDaemon = vi.fn().mockResolvedValue({
-      status: 200,
-      body: {
-        ok: true,
-        data: {
-          restored_keys: ["kv_quant"],
-          restarted_omlx: true,
-          reloaded_model_id: "qwen3-14b:Q4_K_M",
-          summary: "Restored 1 key",
+  it("forwards reset-defaults with >=45s timeout, maps noop, and rejects invalid IPC payloads via Zod", async () => {
+    const requestDaemon = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            restored_keys: ["kv_quant"],
+            restarted_omlx: true,
+            reloaded_model_id: "qwen3-14b:Q4_K_M",
+            noop: false,
+            summary: "Restored 1 key",
+          },
         },
-      },
-    });
+      })
+      .mockResolvedValueOnce({
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            restored_keys: [],
+            restarted_omlx: false,
+            noop: true,
+            summary: "Already at default parameters; no reset needed.",
+          },
+        },
+      });
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ux-reset-"));
     try {
       const bridge = new LocalModelsUxBridge({
@@ -107,13 +148,32 @@ describe("LocalModelsUxBridge & IPC registration", () => {
       );
       expect(resetHandler).toBeDefined();
       const result = await resetHandler!({ modelId: "qwen3-14b:Q4_K_M" });
+      expect(RESET_DEFAULTS_CONTROL_TIMEOUT_MS).toBeGreaterThanOrEqual(45_000);
+      expect(requestDaemon).toHaveBeenCalledWith(
+        "POST",
+        "/v1/local-models/reset-defaults",
+        { model_id: "qwen3-14b:Q4_K_M" },
+        { timeoutMs: RESET_DEFAULTS_CONTROL_TIMEOUT_MS },
+      );
       expect(result).toEqual({
         ok: true,
         data: {
           restoredKeys: ["kv_quant"],
           restartedOmlx: true,
           reloadedModelId: "qwen3-14b:Q4_K_M",
+          noop: false,
           summary: "Restored 1 key",
+        },
+      });
+
+      const noopResult = await resetHandler!({});
+      expect(noopResult).toEqual({
+        ok: true,
+        data: {
+          restoredKeys: [],
+          restartedOmlx: false,
+          noop: true,
+          summary: "Already at default parameters; no reset needed.",
         },
       });
 

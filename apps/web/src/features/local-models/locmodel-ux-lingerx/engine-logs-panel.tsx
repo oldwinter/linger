@@ -30,8 +30,10 @@ export type EngineLogSourceId =
   | "polystrata"
   | "local-daemon";
 
-const AUTO_SCROLL_UNLOCK_THRESHOLD_PX = 24;
-const AUTO_SCROLL_RELOCK_THRESHOLD_PX = 12;
+// Tighten bottom-pin thresholds so scrolling up even one line immediately
+// freezes the reader's scroll position instead of snapping back on the next poll.
+const AUTO_SCROLL_UNLOCK_THRESHOLD_PX = 4;
+const AUTO_SCROLL_RELOCK_THRESHOLD_PX = 2;
 const POLL_INTERVAL_MS = 3_000;
 
 async function copyTextWithFallback(text: string): Promise<boolean> {
@@ -95,6 +97,7 @@ export function EngineLogsPanel({
   const [copied, setCopied] = useState(false);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const copyRequestSeqRef = useRef(0);
 
   const logsQuery = useQuery({
     enabled: open && hasDesktopLogs,
@@ -127,7 +130,9 @@ export function EngineLogsPanel({
     { available: false, id: "polystrata" as const, label: "PolyStrata" },
     { available: false, id: "local-daemon" as const, label: "Local Daemon" },
   ];
-  const lines = data?.lines ?? [];
+  const sourceMatches =
+    !selectedSource || !data || data.source === selectedSource;
+  const lines = sourceMatches ? (data?.lines ?? []) : [];
   const lineCount = lines.length;
   const latestLineKey =
     lineCount > 0 ? `${activeSource}:${lineCount}:${lines[lineCount - 1]}` : "";
@@ -142,13 +147,24 @@ export function EngineLogsPanel({
 
   useEffect(() => {
     return () => {
+      copyRequestSeqRef.current += 1;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
       }
     };
   }, []);
 
   if (!open) return null;
+
+  function resetCopyFeedback() {
+    copyRequestSeqRef.current += 1;
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopied(false);
+  }
 
   function handleScroll() {
     const el = scrollerRef.current;
@@ -171,7 +187,9 @@ export function EngineLogsPanel({
 
   async function handleCopyLogs() {
     if (lines.length === 0) return;
+    const seq = ++copyRequestSeqRef.current;
     const ok = await copyTextWithFallback(lines.join("\n"));
+    if (seq !== copyRequestSeqRef.current) return;
     if (ok) {
       setCopied(true);
       showToast({ message: t(ux.logsCopySuccessToast), tone: "success" });
@@ -179,6 +197,8 @@ export function EngineLogsPanel({
         window.clearTimeout(copyTimerRef.current);
       }
       copyTimerRef.current = window.setTimeout(() => {
+        if (seq !== copyRequestSeqRef.current) return;
+        copyTimerRef.current = null;
         setCopied(false);
       }, 2000);
     } else {
@@ -273,6 +293,7 @@ export function EngineLogsPanel({
                     data-engine-log-source={src.id}
                     key={src.id}
                     onClick={() => {
+                      resetCopyFeedback();
                       setSelectedSource(src.id);
                       setAutoFollow(true);
                     }}
@@ -372,7 +393,7 @@ export function EngineLogsPanel({
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums text-muted-foreground">
             <div className="flex flex-wrap items-center gap-2">
               <span>{t(ux.logsLineCount, { count: lineCount })}</span>
-              {data?.truncated ? (
+              {sourceMatches && data?.truncated ? (
                 <>
                   <span aria-hidden="true">·</span>
                   <span>{t(ux.logsTruncatedNotice)}</span>

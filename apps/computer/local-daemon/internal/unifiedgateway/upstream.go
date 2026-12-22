@@ -679,12 +679,10 @@ func validateCanonicalUsageMap(doc map[string]any) error {
 		return err
 	}
 	if rawPromptDetails, hasPromptDetails := usageMap["prompt_tokens_details"]; hasPromptDetails && rawPromptDetails != nil {
-		detailsMap, ok := rawPromptDetails.(map[string]any)
-		if !ok {
-			return errUpstreamMalformedJSON
-		}
-		if err := rejectNonCanonicalReservedKeys(detailsMap, "cached_tokens", "audio_tokens"); err != nil {
-			return err
+		if detailsMap, ok := rawPromptDetails.(map[string]any); ok {
+			if err := rejectNonCanonicalReservedKeys(detailsMap, "cached_tokens", "audio_tokens"); err != nil {
+				return err
+			}
 		}
 	}
 	if rawCompDetails, hasCompDetails := usageMap["completion_tokens_details"]; hasCompDetails && rawCompDetails != nil {
@@ -946,13 +944,10 @@ func validateNonStreamChoices(raw []byte) error {
 }
 
 type openAIUsage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
-	PromptDetails    *struct {
-		CachedTokens *int `json:"cached_tokens,omitempty"`
-		AudioTokens  *int `json:"audio_tokens,omitempty"`
-	} `json:"prompt_tokens_details,omitempty"`
+	PromptTokens      int                        `json:"prompt_tokens"`
+	CompletionTokens  int                        `json:"completion_tokens"`
+	TotalTokens       int                        `json:"total_tokens"`
+	PromptDetails     *openAIPromptTokensDetails `json:"prompt_tokens_details,omitempty"`
 	CompletionDetails *struct {
 		ReasoningTokens int `json:"reasoning_tokens,omitempty"`
 	} `json:"completion_tokens_details,omitempty"`

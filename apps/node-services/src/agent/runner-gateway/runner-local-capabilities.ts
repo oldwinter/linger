@@ -29,6 +29,7 @@ import {
 import {
   FIRST_BROWSER_PAIRING_COMPUTER_VERSION,
   FIRST_BYOK_CONCURRENCY_COMPUTER_VERSION,
+  FIRST_BYOK_DISPLAY_NAME_COMPUTER_VERSION,
   FIRST_BYOK_ENDPOINT_COMPUTER_VERSION,
   FIRST_DOWNLOAD_SOURCE_COMPUTER_VERSION,
   FIRST_EXTENDED_LOCAL_SKILLS_SCAN_COMPUTER_VERSION,
@@ -485,6 +486,18 @@ export class RunnerLocalCapabilities {
         ? MODEL_SOURCE_APPLY_TIMEOUT_MS
         : MODEL_SOURCE_STATUS_TIMEOUT_MS;
     const commandId = this.context.createId();
+    const wireByok =
+      command.byok &&
+      command.byok.display_name !== undefined &&
+      !isComputerVersionAtLeast(
+        connection.hello.daemon_version,
+        FIRST_BYOK_DISPLAY_NAME_COMPUTER_VERSION,
+      )
+        ? (() => {
+            const { display_name: _omitted, ...compat } = command.byok;
+            return compat;
+          })()
+        : command.byok;
     const envelope = parseAgentToDaemonEnvelope({
       type: "execute",
       kind: "model_source",
@@ -499,7 +512,7 @@ export class RunnerLocalCapabilities {
       ...(command.mode ? { mode: command.mode } : {}),
       ...(command.runtime ? { runtime: command.runtime } : {}),
       ...(command.localModelId ? { local_model_id: command.localModelId } : {}),
-      ...(command.byok ? { byok: command.byok } : {}),
+      ...(wireByok ? { byok: wireByok } : {}),
     });
     const signal = command.signal;
     let onAbort: (() => void) | undefined;

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -244,11 +245,14 @@ func TestAnthropicAndResponsesCacheStatsMapping(t *testing.T) {
 		t.Fatalf("decode anthropic non-stream: %v", err)
 	}
 	anthUsage := anthDoc["usage"].(map[string]any)
+	if anthUsage["input_tokens"] != float64(60) {
+		t.Fatalf("anthropic non-stream input_tokens = %#v, want 60 (300 - 240 uncached)", anthUsage["input_tokens"])
+	}
 	if anthUsage["cache_read_input_tokens"] != float64(240) {
 		t.Fatalf("anthropic non-stream cache_read_input_tokens = %#v, want 240", anthUsage["cache_read_input_tokens"])
 	}
 
-	// 2. Anthropic stream (timings.cache_n fallback)
+	// 2. Anthropic stream (timings.cache_n fallback: 300 total - 210 cached = 90 uncached input_tokens)
 	sResp, sRaw := postGatewayJSON(t, baseURL, apiKey, "/v1/messages", map[string]any{
 		"model":      "qwen3-14b",
 		"max_tokens": 128,
@@ -258,8 +262,8 @@ func TestAnthropicAndResponsesCacheStatsMapping(t *testing.T) {
 	if sResp.StatusCode != http.StatusOK {
 		t.Fatalf("anthropic stream status=%d body=%s", sResp.StatusCode, string(sRaw))
 	}
-	if !strings.Contains(string(sRaw), `"cache_read_input_tokens":210`) {
-		t.Fatalf("anthropic stream missing cache_read_input_tokens:210:\n%s", string(sRaw))
+	if !strings.Contains(string(sRaw), `"cache_read_input_tokens":210`) || !strings.Contains(string(sRaw), `"input_tokens":90`) {
+		t.Fatalf("anthropic stream expected input_tokens:90 and cache_read_input_tokens:210:\n%s", string(sRaw))
 	}
 
 	// 3. Responses non-stream
@@ -342,5 +346,155 @@ func TestTelemetryPassthroughBackwardCompatWhenAbsent(t *testing.T) {
 	_ = json.Unmarshal(respRaw, &respDoc)
 	if u := respDoc["usage"].(map[string]any); u["input_tokens_details"] != nil {
 		t.Fatalf("legacy responses should not fabricate input_tokens_details: %s", string(respRaw))
+	}
+}
+
+func TestTelemetrySanitizerDropsAbnormalOptionalValuesWithoutBreakingSerialization(t *testing.T) {
+	// Unit-level NaN / Inf / negative / huge / wrong-type checks.
+	clean := sanitizeTimingsMap(map[string]any{
+		"predicted_n":          42,
+		"predicted_ms":         math.NaN(),
+		"predicted_per_second": math.Inf(1),
+		"prompt_n":             -10,
+		"prompt_ms":            -1.5,
+		"prompt_per_second":    1e12, // above maxTelemetryTokensPerSec
+		"cache_n":              "not-a-number",
+	})
+	if len(clean) != 1 || clean["predicted_n"] != 42 {
+		t.Fatalf("sanitizeTimingsMap = %#v, want only predicted_n=42", clean)
+	}
+	if _, err := json.Marshal(clean); err != nil {
+		t.Fatalf("sanitized timings failed json.Marshal: %v", err)
+	}
+
+	// applyChatTelemetryPassthrough removes invalid negative cached_tokens cleanly.
+	doc := map[string]any{
+		"timings": map[string]any{
+			"predicted_n":  16,
+			"predicted_ms": math.Inf(-1),
+		},
+		"usage": map[string]any{
+			"prompt_tokens": 100,
+			"prompt_tokens_details": map[string]any{
+				"cached_tokens": -25,
+				"audio_tokens":  "bad",
+			},
+		},
+	}
+	applyChatTelemetryPassthrough(doc, nil)
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("json.Marshal after sanitize failed: %v", err)
+	}
+	if strings.Contains(string(encoded), "-25") || strings.Contains(string(encoded), "prompt_tokens_details") {
+		t.Fatalf("abnormal prompt_tokens_details leaked into output: %s", string(encoded))
+	}
+
+	// End-to-end HTTP check across Chat, Anthropic, and Responses with malformed optional telemetry.
+	_, baseURL, apiKey := startTelemetryTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		stream, _ := req["stream"].(bool)
+		if !stream {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id":"chatcmpl-bad-tel",
+				"object":"chat.completion",
+				"created":1700000000,
+				"model":"qwen3-14b",
+				"choices":[{"index":0,"message":{"role":"assistant","content":"still works"},"finish_reason":"stop"}],
+				"usage":{
+					"prompt_tokens":300,
+					"completion_tokens":10,
+					"total_tokens":310,
+					"prompt_tokens_details":{"cached_tokens":-50}
+				},
+				"timings":{
+					"predicted_n":10,
+					"predicted_ms":-4.2,
+					"predicted_per_second":999999999999,
+					"prompt_n":"oops",
+					"cache_n":240
+				}
+			}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		chunks := []string{
+			`data: {"id":"chatcmpl-bad-s","object":"chat.completion.chunk","created":1700000000,"model":"qwen3-14b","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}`,
+			`data: {"id":"chatcmpl-bad-s","object":"chat.completion.chunk","created":1700000000,"model":"qwen3-14b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":300,"completion_tokens":10,"total_tokens":310,"prompt_tokens_details":"corrupt"},"timings":"not-an-object"}`,
+			`data: [DONE]`,
+		}
+		for _, line := range chunks {
+			_, _ = w.Write([]byte(line + "\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	})
+
+	// Chat non-stream drops negative cached_tokens & out-of-range timings while preserving valid predicted_n & cache_n backfill.
+	chatResp, chatRaw := postGatewayJSON(t, baseURL, apiKey, "/v1/chat/completions", map[string]any{
+		"model":    "qwen3-14b",
+		"messages": []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if chatResp.StatusCode != http.StatusOK {
+		t.Fatalf("chat status=%d body=%s", chatResp.StatusCode, string(chatRaw))
+	}
+	var chatDoc map[string]any
+	if err := json.Unmarshal(chatRaw, &chatDoc); err != nil {
+		t.Fatalf("chat invalid JSON: %v", err)
+	}
+	tm := chatDoc["timings"].(map[string]any)
+	if tm["predicted_n"] != float64(10) || tm["cache_n"] != float64(240) {
+		t.Fatalf("unexpected valid timings fields: %#v", tm)
+	}
+	if _, hasBad := tm["predicted_ms"]; hasBad {
+		t.Fatalf("negative predicted_ms leaked: %#v", tm)
+	}
+	if _, hasHuge := tm["predicted_per_second"]; hasHuge {
+		t.Fatalf("out-of-range predicted_per_second leaked: %#v", tm)
+	}
+	if _, hasStr := tm["prompt_n"]; hasStr {
+		t.Fatalf("string prompt_n leaked: %#v", tm)
+	}
+	pd := chatDoc["usage"].(map[string]any)["prompt_tokens_details"].(map[string]any)
+	if pd["cached_tokens"] != float64(240) {
+		t.Fatalf("expected valid cache_n backfill after dropping negative cached_tokens, got %#v", pd)
+	}
+
+	// Anthropic non-stream survives malformed optional fields and computes 300 - 240 = 60.
+	anthResp, anthRaw := postGatewayJSON(t, baseURL, apiKey, "/v1/messages", map[string]any{
+		"model":      "qwen3-14b",
+		"max_tokens": 32,
+		"messages":   []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if anthResp.StatusCode != http.StatusOK {
+		t.Fatalf("anthropic status=%d body=%s", anthResp.StatusCode, string(anthRaw))
+	}
+	var anthDoc map[string]any
+	_ = json.Unmarshal(anthRaw, &anthDoc)
+	au := anthDoc["usage"].(map[string]any)
+	if au["input_tokens"] != float64(60) || au["cache_read_input_tokens"] != float64(240) {
+		t.Fatalf("anthropic usage = %#v, want input_tokens=60 cache_read_input_tokens=240", au)
+	}
+
+	// Streaming Chat, Anthropic, and Responses survive non-object timings / prompt_tokens_details cleanly.
+	for _, tc := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/v1/chat/completions", map[string]any{"model": "qwen3-14b", "stream": true, "messages": []map[string]any{{"role": "user", "content": "hi"}}}},
+		{"/v1/messages", map[string]any{"model": "qwen3-14b", "max_tokens": 32, "stream": true, "messages": []map[string]any{{"role": "user", "content": "hi"}}}},
+		{"/v1/responses", map[string]any{"model": "qwen3-14b", "stream": true, "input": "hi"}},
+	} {
+		sResp, sRaw := postGatewayJSON(t, baseURL, apiKey, tc.path, tc.body)
+		if sResp.StatusCode != http.StatusOK {
+			t.Fatalf("%s stream status=%d body=%s", tc.path, sResp.StatusCode, string(sRaw))
+		}
+		if strings.Contains(string(sRaw), `"not-an-object"`) || strings.Contains(string(sRaw), `"corrupt"`) {
+			t.Fatalf("%s stream leaked malformed optional telemetry:\n%s", tc.path, string(sRaw))
+		}
 	}
 }

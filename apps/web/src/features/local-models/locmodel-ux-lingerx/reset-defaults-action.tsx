@@ -7,17 +7,8 @@ import { showToast } from "@/components/ui/toast-store";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useT } from "@/i18n/use-translation";
 
-import {
-  createLocalHealthIdempotencyKey,
-  invalidateLocalHealthQueries,
-  localHealthOverviewQueryOptions,
-  rollbackLocalHealthTuning,
-} from "../health-checkup/checkup-queries";
-import { findRollbackableSnapshot } from "../health-checkup/checkup-rules";
-import {
-  localModelsQueryKey,
-  refreshLocalComputerModels,
-} from "../local-models-queries";
+import { invalidateLocalHealthQueries } from "../health-checkup/checkup-queries";
+import { localModelsQueryKey } from "../local-models-queries";
 import { localModelsUxMessages as ux } from "./local-models-ux.messages";
 
 export interface DesktopResetDefaultsResponse {
@@ -26,6 +17,7 @@ export interface DesktopResetDefaultsResponse {
     readonly restoredKeys: readonly string[];
     readonly restartedOmlx: boolean;
     readonly reloadedModelId?: string;
+    readonly noop?: boolean;
     readonly summary: string;
   };
   readonly code?: string;
@@ -69,13 +61,13 @@ export function getDesktopLocalModelsUxBridge():
 
 export function ResetDefaultsActionButton({
   className,
-  client,
+  client: _client,
   computerId,
   disabled = false,
   isLocalDesktop = false,
   modelId,
   onResetComplete,
-  onRetryModel,
+  onRetryModel: _onRetryModel,
   tenantId,
   tone = "secondary",
 }: {
@@ -98,55 +90,31 @@ export function ResetDefaultsActionButton({
       const bridge = isLocalDesktop
         ? getDesktopLocalModelsUxBridge()
         : undefined;
-      if (bridge?.resetDefaults) {
-        const result = await bridge.resetDefaults(
-          modelId ? { modelId } : undefined,
-        );
-        if (!result.ok) {
-          throw new Error(result.message || "Reset defaults failed");
-        }
+      if (!bridge?.resetDefaults) {
         return {
-          restarted: Boolean(result.data?.restartedOmlx),
-          restoredCount: result.data?.restoredKeys.length ?? 0,
-          usedDesktopBridge: true,
+          desktopOnly: true as const,
+          noop: false,
+          restarted: false,
+          restoredCount: 0,
         };
       }
-
-      // Remote browser / fallback path: roll back latest active localhealth
-      // tuning snapshot if one exists, then refresh local models and retry load.
-      let restoredCount = 0;
-      const overview = await queryClient
-        .fetchQuery(
-          localHealthOverviewQueryOptions(client, tenantId, computerId),
-        )
-        .catch(() => null);
-      const snapshot = overview
-        ? findRollbackableSnapshot(
-            overview.snapshots,
-            overview.active_verification?.snapshot_id,
-          )
-        : null;
-      if (snapshot) {
-        const rb = await rollbackLocalHealthTuning(
-          client,
-          tenantId,
-          computerId,
-          {
-            force: true,
-            idempotency_key:
-              createLocalHealthIdempotencyKey("ux-reset-defaults"),
-            snapshot_id: snapshot.snapshot_id,
-          },
-        );
-        restoredCount = rb.restored_keys.length;
-      }
-      await refreshLocalComputerModels(client, tenantId, computerId).catch(
-        () => undefined,
+      const result = await bridge.resetDefaults(
+        modelId ? { modelId } : undefined,
       );
+      if (!result.ok) {
+        throw new Error(result.message || "Reset defaults failed");
+      }
+      const restoredCount = result.data?.restoredKeys.length ?? 0;
+      const restarted = Boolean(result.data?.restartedOmlx);
+      const reloaded = Boolean(result.data?.reloadedModelId);
+      const noop =
+        result.data?.noop === true ||
+        (restoredCount === 0 && !restarted && !reloaded);
       return {
-        restarted: false,
+        desktopOnly: false as const,
+        noop,
+        restarted,
         restoredCount,
-        usedDesktopBridge: false,
       };
     },
     onError: (error) => {
@@ -160,6 +128,20 @@ export function ResetDefaultsActionButton({
       });
     },
     onSuccess: (result) => {
+      if (result.desktopOnly) {
+        showToast({
+          message: t(ux.resetDefaultsDesktopOnlyToast),
+          tone: "neutral",
+        });
+        return;
+      }
+      if (result.noop) {
+        showToast({
+          message: t(ux.resetDefaultsNoopToast),
+          tone: "neutral",
+        });
+        return;
+      }
       showToast({
         message:
           result.restarted || result.restoredCount > 0
@@ -175,12 +157,13 @@ export function ResetDefaultsActionButton({
       void invalidateLocalHealthQueries(queryClient, tenantId, computerId, {
         includeLocalModels: true,
       });
-      if (!result.usedDesktopBridge) {
-        onRetryModel?.();
-      }
       onResetComplete?.();
     },
   });
+
+  const canUseDesktopBridge = Boolean(
+    isLocalDesktop && getDesktopLocalModelsUxBridge()?.resetDefaults,
+  );
 
   return (
     <Button
@@ -191,6 +174,9 @@ export function ResetDefaultsActionButton({
       loading={mutation.isPending}
       onClick={() => mutation.mutate()}
       size="compact"
+      title={
+        canUseDesktopBridge ? undefined : t(ux.resetDefaultsDesktopOnlyToast)
+      }
       tone={tone}
     >
       {mutation.isPending ? null : <Icon icon={RotateLeft01Icon} size={13} />}
