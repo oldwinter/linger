@@ -176,6 +176,8 @@ export class RunnerLocalSpeech {
 
   readonly #voiceVadObservations = new Map<string, VoiceVadObservation>();
 
+  readonly #relayOwners = new Map<string, ConnectedRunner>();
+
   #nextVadGeneration = 0;
 
   readonly #snapshotRelay: RunnerSnapshotRelay<LocalSpeechSnapshot>;
@@ -224,7 +226,7 @@ export class RunnerLocalSpeech {
     );
     connection.localSpeechRevision = frame.revision;
     connection.localSpeechSnapshot = derived;
-    this.#snapshotRelay.enqueue(connection.runnerId, derived);
+    this.#enqueueSnapshot(connection, derived);
   }
 
   async act(command: LocalSpeechActionCommand): Promise<LocalSpeechActionAck> {
@@ -324,7 +326,7 @@ export class RunnerLocalSpeech {
           connection.localSpeechSnapshot?.runtime?.vad_detector
         ) {
           connection.localSpeechSnapshot = derived;
-          this.#snapshotRelay.enqueue(connection.runnerId, derived);
+          this.#enqueueSnapshot(connection, derived);
         }
       }
     }
@@ -477,6 +479,10 @@ export class RunnerLocalSpeech {
       this.#rawDaemonSnapshots.delete(connection.runnerId);
     }
     this.#clearVoiceVadObservation(connection.runnerId, connection);
+    if (this.#relayOwners.get(connection.runnerId) === connection) {
+      this.#relayOwners.delete(connection.runnerId);
+      this.#snapshotRelay.cancel(connection.runnerId);
+    }
     for (const [commandId, waiter] of this.#actionWaiters) {
       if (waiter.connection !== connection) continue;
       this.#actionWaiters.delete(commandId);
@@ -495,6 +501,20 @@ export class RunnerLocalSpeech {
     }
     this.#voiceVadObservations.clear();
     this.#rawDaemonSnapshots.clear();
+    this.#relayOwners.clear();
+    this.#snapshotRelay.close();
+  }
+
+  #enqueueSnapshot(
+    connection: ConnectedRunner,
+    snapshot: LocalSpeechSnapshot,
+  ): void {
+    const previousOwner = this.#relayOwners.get(connection.runnerId);
+    if (previousOwner && previousOwner !== connection) {
+      this.#snapshotRelay.cancel(connection.runnerId);
+    }
+    this.#relayOwners.set(connection.runnerId, connection);
+    this.#snapshotRelay.enqueue(connection.runnerId, snapshot);
   }
 
   #setVoiceVadObservation(
@@ -576,7 +596,7 @@ export class RunnerLocalSpeech {
         connection.localSpeechSnapshot?.runtime?.vad_detector
       ) {
         connection.localSpeechSnapshot = derived;
-        this.#snapshotRelay.enqueue(computerId, derived);
+        this.#enqueueSnapshot(connection, derived);
       }
     } catch (error) {
       logAgentEvent("warn", "runner.local_speech.vad_expiry_failed", {

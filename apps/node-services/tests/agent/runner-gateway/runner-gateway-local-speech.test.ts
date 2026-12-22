@@ -5,6 +5,7 @@ import type {
   LocalSpeechSnapshot,
 } from "@linger/wire-contracts/runner-gateway/types";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { TeamHubRuntimeStateError } from "../../../src/agent/executor/teamhub-runtime-state-client.js";
 import {
   LocalComputerCapabilityError,
   LocalComputerNotFoundError,
@@ -1071,6 +1072,502 @@ describe("Runner Gateway local speech", () => {
         });
       }
       expect(recorded).toHaveLength(countBeforeAdvance);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels active 503 backoff retry immediately on gateway.close() with 0 lingering timers and 0 extra writes over 72s", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-22T03:00:00.000Z"));
+      let attempts = 0;
+      const delivered: (string | undefined)[] = [];
+      const registry = createTestLocalComputerRegistry();
+      registry.recordLocalSpeech = vi.fn(async (_id, snap) => {
+        attempts += 1;
+        if (attempts >= 3) {
+          throw new TeamHubRuntimeStateError(503, "TeamHub unavailable");
+        }
+        delivered.push(snap.runtime?.vad_detector);
+      });
+      const { gateway, connection, sent } = await connect(registry);
+
+      const completeTranscribe = async (
+        vadDetector: "silero" | "rms_fallback" | "unknown",
+      ) => {
+        const pending = gateway.transcribeLocalAsr({
+          ...target,
+          audioWavBase64: "UklGRg==",
+          vadDetector,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        const req = [...sent].reverse().find(isLocalAsrTranscribeCommand);
+        if (!req) throw new Error("Missing local_asr_transcribe command");
+        sent.splice(sent.indexOf(req), 1);
+        await connection.receive({
+          type: "executed",
+          kind: "local_asr_transcribe",
+          outcome: "succeeded",
+          ...identityOf(req),
+          text: "ok",
+          model: "sensevoice-small",
+          requested_device: "cpu",
+        });
+        await pending;
+      };
+
+      const baseSnap = speechSnapshot("v1");
+      baseSnap.runtime!.vad_detector = "unknown";
+      await connection.receive({
+        type: "runner.local_speech",
+        protocol_version: "2",
+        runner_id: target.computerId,
+        sent_at: new Date().toISOString(),
+        revision: 1,
+        local_speech: baseSnap,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      await completeTranscribe("silero");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(delivered).toEqual(["unknown", "silero"]);
+      expect(attempts).toBe(2);
+
+      // Advance 300s with 10x 30s heartbeats so expiry withdrawal triggers attempt #3 and fails with 503.
+      for (let i = 0; i < 10; i += 1) {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await connection.receive({
+          type: "runner.heartbeat",
+          protocol_version: "2",
+          runner_id: target.computerId,
+          sent_at: new Date().toISOString(),
+          active_operation_ids: [],
+        });
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(attempts).toBe(3);
+
+      // Close gateway while retry backoff timer is pending -> immediately 0 timers left.
+      gateway.close();
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Advance 72s while TeamHub keeps returning 503 -> attempts must stay at 3 (never 9) and 0 timers remain.
+      await vi.advanceTimersByTimeAsync(72_000);
+      expect(attempts).toBe(3);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not schedule retries or emit unhandledRejections when an in-flight write fails with 503 after gateway.close()", async () => {
+    vi.useFakeTimers();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      vi.setSystemTime(new Date("2026-12-22T04:00:00.000Z"));
+
+      for (const trigger of ["voice_write", "expiry_withdrawal"] as const) {
+        let attempts = 0;
+        let rejectInFlight: ((error: Error) => void) | undefined;
+        const targetAttempt = trigger === "voice_write" ? 2 : 3;
+        const registry = createTestLocalComputerRegistry();
+        registry.recordLocalSpeech = vi.fn(async () => {
+          attempts += 1;
+          if (attempts === targetAttempt) {
+            await new Promise<void>((_resolve, reject) => {
+              rejectInFlight = reject;
+            });
+          }
+          if (attempts > targetAttempt) {
+            throw new TeamHubRuntimeStateError(503, "Unexpected retry");
+          }
+        });
+        const { gateway, connection, sent } = await connect(registry);
+
+        const completeTranscribe = async (
+          vadDetector: "silero" | "rms_fallback" | "unknown",
+        ) => {
+          const pending = gateway.transcribeLocalAsr({
+            ...target,
+            audioWavBase64: "UklGRg==",
+            vadDetector,
+          });
+          await Promise.resolve();
+          await Promise.resolve();
+          const req = [...sent].reverse().find(isLocalAsrTranscribeCommand);
+          if (!req) throw new Error("Missing local_asr_transcribe command");
+          sent.splice(sent.indexOf(req), 1);
+          await connection.receive({
+            type: "executed",
+            kind: "local_asr_transcribe",
+            outcome: "succeeded",
+            ...identityOf(req),
+            text: "ok",
+            model: "sensevoice-small",
+            requested_device: "cpu",
+          });
+          await pending;
+        };
+
+        const baseSnap = speechSnapshot("v1");
+        baseSnap.runtime!.vad_detector = "unknown";
+        await connection.receive({
+          type: "runner.local_speech",
+          protocol_version: "2",
+          runner_id: target.computerId,
+          sent_at: new Date().toISOString(),
+          revision: 1,
+          local_speech: baseSnap,
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await completeTranscribe("silero");
+        await Promise.resolve();
+        await Promise.resolve();
+
+        if (trigger === "expiry_withdrawal") {
+          for (let i = 0; i < 10; i += 1) {
+            await vi.advanceTimersByTimeAsync(30_000);
+            await connection.receive({
+              type: "runner.heartbeat",
+              protocol_version: "2",
+              runner_id: target.computerId,
+              sent_at: new Date().toISOString(),
+              active_operation_ids: [],
+            });
+          }
+          await Promise.resolve();
+          await Promise.resolve();
+        }
+
+        expect(attempts).toBe(targetAttempt);
+        expect(rejectInFlight).toBeDefined();
+
+        // Close gateway BEFORE the in-flight request resolves/rejects.
+        gateway.close();
+        expect(vi.getTimerCount()).toBe(0);
+
+        // Now fail the in-flight request with retryable 503.
+        rejectInFlight!(
+          new TeamHubRuntimeStateError(503, "TeamHub unavailable"),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Must NOT create any new retry timer or perform any additional write.
+        expect(vi.getTimerCount()).toBe(0);
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(attempts).toBe(targetAttempt);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      vi.useRealTimers();
+    }
+  });
+
+  it("prevents a closed old gateway from overwriting a newer gateway's rms_fallback after 503 while preserving normal unclosed 503 retries and same-gateway disconnect cleanup", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-22T05:00:00.000Z"));
+
+      // Case A: Withdrawal write 503 -> old gateway closes -> new gateway reports rms_fallback at +150ms.
+      {
+        const delivered: (string | undefined)[] = [];
+        let failOnce = true;
+        const sharedRegistry = createTestLocalComputerRegistry();
+        sharedRegistry.recordLocalSpeech = vi.fn(async (_id, snap) => {
+          if (delivered.length === 2 && failOnce) {
+            failOnce = false;
+            throw new TeamHubRuntimeStateError(503, "Transient withdrawal 503");
+          }
+          delivered.push(snap.runtime?.vad_detector);
+        });
+
+        const oldGw = await connect(sharedRegistry);
+        const snap1 = speechSnapshot("v1");
+        snap1.runtime!.vad_detector = "unknown";
+        await oldGw.connection.receive({
+          type: "runner.local_speech",
+          protocol_version: "2",
+          runner_id: target.computerId,
+          sent_at: new Date().toISOString(),
+          revision: 1,
+          local_speech: snap1,
+        });
+        await vi.advanceTimersByTimeAsync(0);
+
+        const p = oldGw.gateway.transcribeLocalAsr({
+          ...target,
+          audioWavBase64: "UklGRg==",
+          vadDetector: "silero",
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        const req = [...oldGw.sent].reverse().find(isLocalAsrTranscribeCommand);
+        if (!req) throw new Error("Missing transcribe command");
+        await oldGw.connection.receive({
+          type: "executed",
+          kind: "local_asr_transcribe",
+          outcome: "succeeded",
+          ...identityOf(req),
+          text: "ok",
+          model: "sensevoice-small",
+          requested_device: "cpu",
+        });
+        await p;
+        await vi.advanceTimersByTimeAsync(0);
+        expect(delivered).toEqual(["unknown", "silero"]);
+
+        for (let i = 0; i < 10; i += 1) {
+          await vi.advanceTimersByTimeAsync(30_000);
+          await oldGw.connection.receive({
+            type: "runner.heartbeat",
+            protocol_version: "2",
+            runner_id: target.computerId,
+            sent_at: new Date().toISOString(),
+            active_operation_ids: [],
+          });
+        }
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Close old gateway immediately after the withdrawal 503.
+        oldGw.gateway.close();
+
+        // 150ms later, new gateway reports rms_fallback for the same Computer.
+        await vi.advanceTimersByTimeAsync(150);
+        const newGw = await connect(sharedRegistry);
+        const newSnap = speechSnapshot("v1-new");
+        newSnap.runtime!.vad_detector = "rms_fallback";
+        await newGw.connection.receive({
+          type: "runner.local_speech",
+          protocol_version: "2",
+          runner_id: target.computerId,
+          sent_at: new Date().toISOString(),
+          revision: 1,
+          local_speech: newSnap,
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(delivered).toEqual(["unknown", "silero", "rms_fallback"]);
+
+        // Advance past the old gateway's 1s backoff -> old unknown MUST NOT overwrite rms_fallback!
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(delivered).toEqual(["unknown", "silero", "rms_fallback"]);
+        newGw.gateway.close();
+      }
+
+      // Case B: Voice write 503 -> old gateway closes -> new gateway reports rms_fallback at +150ms.
+      {
+        const delivered: (string | undefined)[] = [];
+        let failOnce = true;
+        const sharedRegistry = createTestLocalComputerRegistry();
+        sharedRegistry.recordLocalSpeech = vi.fn(async (_id, snap) => {
+          if (delivered.length === 1 && failOnce) {
+            failOnce = false;
+            throw new TeamHubRuntimeStateError(503, "Transient voice 503");
+          }
+          delivered.push(snap.runtime?.vad_detector);
+        });
+
+        const oldGw = await connect(sharedRegistry);
+        const snap1 = speechSnapshot("v1");
+        snap1.runtime!.vad_detector = "unknown";
+        await oldGw.connection.receive({
+          type: "runner.local_speech",
+          protocol_version: "2",
+          runner_id: target.computerId,
+          sent_at: new Date().toISOString(),
+          revision: 1,
+          local_speech: snap1,
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(delivered).toEqual(["unknown"]);
+
+        const p = oldGw.gateway.transcribeLocalAsr({
+          ...target,
+          audioWavBase64: "UklGRg==",
+          vadDetector: "silero",
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        const req = [...oldGw.sent].reverse().find(isLocalAsrTranscribeCommand);
+        if (!req) throw new Error("Missing transcribe command");
+        await oldGw.connection.receive({
+          type: "executed",
+          kind: "local_asr_transcribe",
+          outcome: "succeeded",
+          ...identityOf(req),
+          text: "ok",
+          model: "sensevoice-small",
+          requested_device: "cpu",
+        });
+        await p;
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Voice write hit 503; close old gateway now.
+        oldGw.gateway.close();
+
+        // 150ms later, new gateway reports rms_fallback for the same Computer.
+        await vi.advanceTimersByTimeAsync(150);
+        const newGw = await connect(sharedRegistry);
+        const newSnap = speechSnapshot("v1-new");
+        newSnap.runtime!.vad_detector = "rms_fallback";
+        await newGw.connection.receive({
+          type: "runner.local_speech",
+          protocol_version: "2",
+          runner_id: target.computerId,
+          sent_at: new Date().toISOString(),
+          revision: 1,
+          local_speech: newSnap,
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(delivered).toEqual(["unknown", "rms_fallback"]);
+
+        // Advance past the old gateway's 1s backoff -> stale silero MUST NOT overwrite rms_fallback!
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(delivered).toEqual(["unknown", "rms_fallback"]);
+        newGw.gateway.close();
+      }
+
+      // Case C: Normal unclosed gateway still retries a transient 503 and succeeds, and disconnect cancels stale backoff on same gateway.
+      {
+        const delivered: (string | undefined)[] = [];
+        let attempts = 0;
+        let failOnce = true;
+        const registry = createTestLocalComputerRegistry();
+        registry.recordLocalSpeech = vi.fn(async (_id, snap) => {
+          attempts += 1;
+          if (delivered.length === 1 && failOnce) {
+            failOnce = false;
+            throw new TeamHubRuntimeStateError(503, "Transient 503");
+          }
+          delivered.push(snap.runtime?.vad_detector);
+        });
+
+        const gw = await connect(registry);
+        const snap1 = speechSnapshot("v1");
+        snap1.runtime!.vad_detector = "unknown";
+        await gw.connection.receive({
+          type: "runner.local_speech",
+          protocol_version: "2",
+          runner_id: target.computerId,
+          sent_at: new Date().toISOString(),
+          revision: 1,
+          local_speech: snap1,
+        });
+        await vi.advanceTimersByTimeAsync(0);
+
+        const p = gw.gateway.transcribeLocalAsr({
+          ...target,
+          audioWavBase64: "UklGRg==",
+          vadDetector: "silero",
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        const req = [...gw.sent].reverse().find(isLocalAsrTranscribeCommand);
+        if (!req) throw new Error("Missing transcribe command");
+        await gw.connection.receive({
+          type: "executed",
+          kind: "local_asr_transcribe",
+          outcome: "succeeded",
+          ...identityOf(req),
+          text: "ok",
+          model: "sensevoice-small",
+          requested_device: "cpu",
+        });
+        await p;
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(delivered).toEqual(["unknown"]);
+        expect(attempts).toBe(2);
+
+        // After 1s retry delay, unclosed gateway retries and delivers silero.
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(delivered).toEqual(["unknown", "silero"]);
+        expect(attempts).toBe(3);
+
+        // Now fail next write and disconnect -> backoff cancelled immediately without blocking reconnect.
+        failOnce = true;
+        const failOnNext = vi.fn(
+          async (_id: string, snap: LocalSpeechSnapshot) => {
+            attempts += 1;
+            if (failOnce) {
+              failOnce = false;
+              throw new TeamHubRuntimeStateError(503, "Pre-disconnect 503");
+            }
+            delivered.push(snap.runtime?.vad_detector);
+          },
+        );
+        registry.recordLocalSpeech = failOnNext;
+        const snap2 = speechSnapshot("v2");
+        snap2.runtime!.vad_detector = "unknown";
+        await gw.connection.receive({
+          type: "runner.local_speech",
+          protocol_version: "2",
+          runner_id: target.computerId,
+          sent_at: new Date().toISOString(),
+          revision: 2,
+          local_speech: snap2,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        gw.connection.disconnect();
+        expect(vi.getTimerCount()).toBe(0);
+
+        // Reconnect on the SAME gateway and report rms_fallback -> succeeds cleanly, old backoff never fires.
+        const conn2 = await gw.gateway.acceptConnection(
+          {
+            runnerId: target.computerId,
+            credentialGeneration: 0,
+            tenantOwners: [
+              { tenantId: target.tenantId, ownerActorId: target.ownerActorId },
+            ],
+          },
+          {
+            type: "runner.hello",
+            platform: "linux",
+            protocol_version: "2",
+            daemon_version: "0.68.0",
+            ...currentRunnerIdentity(),
+            capabilities: [...CURRENT_RUNNER_CAPABILITIES],
+            runner_id: target.computerId,
+            display_name: "Studio",
+            connection_nonce: "nonce-speech-reconnect-retry",
+            sent_at: new Date().toISOString(),
+            runtimes: ["codex"],
+            runtime_diagnostics: runtimeDiagnostics(),
+            workspace_grants: [],
+            agent_runners: [],
+            active_operations: [],
+          },
+          { send: vi.fn(async () => {}), close: vi.fn() },
+        );
+        connections.push(conn2);
+        const snapReconnected = speechSnapshot("v1-reconnected");
+        snapReconnected.runtime!.vad_detector = "rms_fallback";
+        await conn2.receive({
+          type: "runner.local_speech",
+          protocol_version: "2",
+          runner_id: target.computerId,
+          sent_at: new Date().toISOString(),
+          revision: 1,
+          local_speech: snapReconnected,
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(delivered).toEqual(["unknown", "silero", "rms_fallback"]);
+        gw.gateway.close();
+      }
     } finally {
       vi.useRealTimers();
     }
