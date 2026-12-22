@@ -2112,4 +2112,296 @@ describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => 
       (window as { lingerDesktop?: unknown }).lingerDesktop = prevDesktop;
     }
   });
+
+  it("pauses Open folder during cold load / initial error in AssistantFileLocationRow and prevents stale in-flight getSummary from overwriting openFolder CONFIG_CONFLICT in both views (Round 10 R10-2)", async () => {
+    await setLanguage("en");
+    const prevDesktop = (window as { lingerDesktop?: unknown }).lingerDesktop;
+    try {
+      const onlineSummary = makeAssistantWorkspacesSummary({
+        daemonStatus: "online",
+      });
+      const offlineSummary = makeAssistantWorkspacesSummary({
+        daemonStatus: "offline",
+        syncErrorCode: "DAEMON_OFFLINE",
+      });
+
+      // Case A1: Cold cache pending in AssistantFileLocationRow -> Open disabled,
+      // no fabricated path rendered, loading skeleton visible -> once loaded,
+      // path renders and Open becomes enabled!
+      let resolveCold!: (s: DesktopAssistantWorkspacesSummary) => void;
+      const coldPendingPromise = new Promise<DesktopAssistantWorkspacesSummary>(
+        (resolve) => {
+          resolveCold = resolve;
+        },
+      );
+      const coldClient = makeAssistantWorkspacesClient(onlineSummary);
+      (coldClient.getSummary as ReturnType<typeof vi.fn>).mockReturnValueOnce(
+        coldPendingPromise,
+      );
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        assistantWorkspaces: coldClient,
+      };
+      const qcCold = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const renderedCold = render(
+        <QueryClientProvider client={qcCold}>
+          <AssistantFileLocationRow
+            agentId="actor-codex"
+            displayName="Codex"
+            tenantId={TENANT_ID}
+          />
+        </QueryClientProvider>,
+      );
+      fireEvent.click(
+        await screen.findByTestId("assistant-dialog-file-location-toggle"),
+      );
+      const coldPanel = await screen.findByTestId(
+        "assistant-dialog-file-location-panel",
+      );
+      expect(
+        within(coldPanel).getByTestId("assistant-dialog-file-location-loading"),
+      ).toBeVisible();
+      expect(coldPanel).not.toHaveTextContent("~/LingerX/Assistants/Codex");
+      const coldOpenBtn = within(coldPanel).getByRole("button", {
+        name: "Open folder",
+      });
+      expect(coldOpenBtn).toBeDisabled();
+      fireEvent.click(coldOpenBtn);
+      expect(coldClient.openFolder).not.toHaveBeenCalled();
+
+      resolveCold(onlineSummary);
+      await waitFor(() =>
+        expect(
+          within(coldPanel).getByRole("button", { name: "Open folder" }),
+        ).not.toBeDisabled(),
+      );
+      expect(coldPanel).toHaveTextContent("~/LingerX/Assistants/Codex");
+      renderedCold.unmount();
+
+      // Case A2: Cold cache initial load error in AssistantFileLocationRow ->
+      // Open disabled, no fabricated path, localized error hint + clickable
+      // Retry, Change location enabled -> Retry succeeds and recovers!
+      const errClient = makeAssistantWorkspacesClient(onlineSummary);
+      (errClient.getSummary as ReturnType<typeof vi.fn>)
+        .mockRejectedValueOnce(new Error("ipc timeout"))
+        .mockResolvedValue(onlineSummary);
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        assistantWorkspaces: errClient,
+      };
+      const qcErr = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const renderedErr = render(
+        <QueryClientProvider client={qcErr}>
+          <AssistantFileLocationRow
+            agentId="actor-codex"
+            displayName="Codex"
+            tenantId={TENANT_ID}
+          />
+        </QueryClientProvider>,
+      );
+      fireEvent.click(
+        await screen.findByTestId("assistant-dialog-file-location-toggle"),
+      );
+      const errPanel = await screen.findByTestId(
+        "assistant-dialog-file-location-panel",
+      );
+      const errHint = await within(errPanel).findByTestId(
+        "assistant-dialog-location-unavailable-hint",
+      );
+      expect(errPanel).not.toHaveTextContent("~/LingerX/Assistants/Codex");
+      expect(
+        within(errPanel).getByRole("button", { name: "Open folder" }),
+      ).toBeDisabled();
+      expect(
+        within(errPanel).getByRole("button", { name: "Change location" }),
+      ).not.toBeDisabled();
+      fireEvent.click(within(errHint).getByRole("button", { name: "Retry" }));
+      await waitFor(() =>
+        expect(
+          within(errPanel).getByRole("button", { name: "Open folder" }),
+        ).not.toBeDisabled(),
+      );
+      expect(errPanel).toHaveTextContent("~/LingerX/Assistants/Codex");
+      renderedErr.unmount();
+
+      // Case B1: StorageManagerTab — an earlier in-flight getSummary() is
+      // pending when openFolder returns CONFIG_CONFLICT, then the stale
+      // earlier getSummary() resolves late with a non-blocking snapshot.
+      // Blocking state MUST stay active until user clicks Retry!
+      let resolveStaleStorage!: (s: DesktopAssistantWorkspacesSummary) => void;
+      const staleStoragePromise =
+        new Promise<DesktopAssistantWorkspacesSummary>((resolve) => {
+          resolveStaleStorage = resolve;
+        });
+      const raceStorageClient = makeAssistantWorkspacesClient(offlineSummary);
+      (raceStorageClient.getSummary as ReturnType<typeof vi.fn>)
+        .mockResolvedValueOnce(offlineSummary)
+        .mockReturnValueOnce(staleStoragePromise)
+        .mockResolvedValue(onlineSummary);
+      (
+        raceStorageClient.openFolder as ReturnType<typeof vi.fn>
+      ).mockResolvedValueOnce({
+        ok: false,
+        code: "CONFIG_CONFLICT",
+        message: "Folder settings changed elsewhere",
+      });
+      const renderedRaceStorage = renderStorageTab({
+        assistantClient: raceStorageClient,
+        desktopClient: makeStorageClient(),
+        initialView: "expert",
+      });
+      fireEvent.click(
+        await screen.findByTestId("storage-subtab-assistant-folders"),
+      );
+      const raceStorageRow = await screen.findByTestId(
+        "assistant-folder-row-actor-codex",
+      );
+      expect(raceStorageRow).toHaveTextContent(
+        "/Users/alice/LingerX/Assistants/Codex",
+      );
+
+      // Start an earlier in-flight refresh via header Refresh button.
+      fireEvent.click(screen.getByTestId("storage-refresh-button"));
+      await waitFor(() =>
+        expect(raceStorageClient.getSummary).toHaveBeenCalledTimes(2),
+      );
+
+      // While that refresh is still in-flight, click Open folder -> CONFIG_CONFLICT!
+      fireEvent.click(
+        within(raceStorageRow).getByRole("button", { name: "Open folder" }),
+      );
+      const raceBanner = await screen.findByTestId(
+        "assistant-folders-sync-error-banner",
+      );
+      expect(raceBanner).toHaveTextContent(/changed elsewhere/i);
+
+      // Now let the STALE earlier getSummary() resolve with a clean snapshot!
+      resolveStaleStorage(onlineSummary);
+      await new Promise((r) => setTimeout(r, 25));
+
+      // Blocking state MUST persist: path still hidden, Open still disabled,
+      // Custom location enabled, Retry clickable!
+      expect(
+        screen.getByTestId("assistant-folders-sync-error-banner"),
+      ).toBeVisible();
+      expect(raceStorageRow).not.toHaveTextContent(
+        "/Users/alice/LingerX/Assistants/Codex",
+      );
+      expect(
+        within(raceStorageRow).getByRole("button", { name: "Open folder" }),
+      ).toBeDisabled();
+      expect(
+        within(raceStorageRow).getByRole("button", { name: "Custom location" }),
+      ).not.toBeDisabled();
+
+      // Clicking Retry triggers a brand-new getSummary() (#3) and recovers!
+      fireEvent.click(
+        within(raceBanner).getByRole("button", { name: "Retry" }),
+      );
+      await waitFor(() =>
+        expect(
+          within(raceStorageRow).getByRole("button", { name: "Open folder" }),
+        ).not.toBeDisabled(),
+      );
+      expect(raceStorageRow).toHaveTextContent(
+        "/Users/alice/LingerX/Assistants/Codex",
+      );
+      renderedRaceStorage.unmount();
+
+      // Case B2: AssistantFileLocationRow — same late stale in-flight
+      // getSummary() race: blocking state MUST survive stale resolution and
+      // recover cleanly only when user clicks Retry!
+      let resolveStaleDialog!: (s: DesktopAssistantWorkspacesSummary) => void;
+      const staleDialogPromise = new Promise<DesktopAssistantWorkspacesSummary>(
+        (resolve) => {
+          resolveStaleDialog = resolve;
+        },
+      );
+      const raceDialogClient = makeAssistantWorkspacesClient(offlineSummary);
+      (raceDialogClient.getSummary as ReturnType<typeof vi.fn>)
+        .mockResolvedValueOnce(offlineSummary)
+        .mockReturnValueOnce(staleDialogPromise)
+        .mockResolvedValue(onlineSummary);
+      (
+        raceDialogClient.openFolder as ReturnType<typeof vi.fn>
+      ).mockResolvedValueOnce({
+        ok: false,
+        code: "CONFIG_CONFLICT",
+        message: "Folder settings changed elsewhere",
+      });
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        assistantWorkspaces: raceDialogClient,
+      };
+      const qcRace = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const renderedRaceDialog = render(
+        <QueryClientProvider client={qcRace}>
+          <AssistantFileLocationRow
+            agentId="actor-codex"
+            displayName="Codex"
+            tenantId={TENANT_ID}
+          />
+        </QueryClientProvider>,
+      );
+      fireEvent.click(
+        await screen.findByTestId("assistant-dialog-file-location-toggle"),
+      );
+      const racePanel = await screen.findByTestId(
+        "assistant-dialog-file-location-panel",
+      );
+      await waitFor(() =>
+        expect(racePanel).toHaveTextContent("~/LingerX/Assistants/Codex"),
+      );
+
+      // Kick off an earlier in-flight refetch on the shared query key.
+      void qcRace.refetchQueries({
+        queryKey: assistantWorkspacesQueryKey(TENANT_ID),
+      });
+      await waitFor(() =>
+        expect(raceDialogClient.getSummary).toHaveBeenCalledTimes(2),
+      );
+
+      // Click Open folder while refetch #2 is still in-flight -> CONFIG_CONFLICT!
+      fireEvent.click(
+        within(racePanel).getByRole("button", { name: "Open folder" }),
+      );
+      const raceHint = await within(racePanel).findByTestId(
+        "assistant-dialog-location-unavailable-hint",
+      );
+      expect(raceHint).toHaveTextContent(/changed elsewhere/i);
+
+      // Let stale refetch #2 resolve late with non-blocking onlineSummary!
+      resolveStaleDialog(onlineSummary);
+      await new Promise((r) => setTimeout(r, 25));
+
+      // Blocking state MUST survive stale resolution!
+      expect(
+        within(racePanel).getByTestId(
+          "assistant-dialog-location-unavailable-hint",
+        ),
+      ).toBeVisible();
+      expect(racePanel).not.toHaveTextContent("~/LingerX/Assistants/Codex");
+      expect(
+        within(racePanel).getByRole("button", { name: "Open folder" }),
+      ).toBeDisabled();
+      expect(
+        within(racePanel).getByRole("button", { name: "Change location" }),
+      ).not.toBeDisabled();
+
+      // Clicking Retry fetches #3 and recovers!
+      fireEvent.click(within(raceHint).getByRole("button", { name: "Retry" }));
+      await waitFor(() =>
+        expect(
+          within(racePanel).getByRole("button", { name: "Open folder" }),
+        ).not.toBeDisabled(),
+      );
+      expect(racePanel).toHaveTextContent("~/LingerX/Assistants/Codex");
+      renderedRaceDialog.unmount();
+    } finally {
+      (window as { lingerDesktop?: unknown }).lingerDesktop = prevDesktop;
+    }
+  });
 });

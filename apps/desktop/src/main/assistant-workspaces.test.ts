@@ -7692,4 +7692,391 @@ describe("AssistantWorkspacesBridge", () => {
       await env.cleanup();
     }
   });
+
+  it("persists hasConfirmedConflict immediately on first 409 even when refresh returns INSTANCE_MISMATCH or FOLDER_ALLOCATION_EXHAUSTED, and rejects regressed lower-revision refresh without reusing stale cache (Round 10 R10-1)", async () => {
+    const env = await makeTempEnv();
+    try {
+      const builtIn = path.join(env.homeDir, "LingerX", "Assistants");
+      const instId = computeAssistantWorkspacesInstanceId({
+        activeHome: env.lingerHomeDir,
+        daemonStateDir: env.daemonStateDir,
+      });
+
+      // Case A: First 409 -> refresh GET returns INSTANCE_MISMATCH (and then
+      // FOLDER_ALLOCATION_EXHAUSTED) -> rebuild bridge + disconnect ->
+      // openFolder MUST return CONFIG_CONFLICT, NOT create/open OldCustom,
+      // and recover only after an authoritative online sync!
+      for (const refreshErr of [
+        {
+          status: 409,
+          code: "INSTANCE_MISMATCH",
+          expectedCode: "INSTANCE_MISMATCH",
+        },
+        {
+          status: 409,
+          code: "folder_allocation_exhausted",
+          expectedCode: "FOLDER_ALLOCATION_EXHAUSTED",
+        },
+      ] as const) {
+        const oldCustom = path.join(
+          env.homeDir,
+          `R10OldCustom_${refreshErr.expectedCode}`,
+        );
+        env.config.update({
+          assistantWorkspaces: {
+            scoped: {
+              [instId]: {
+                overrides: {
+                  "mgmt-r10-a": {
+                    folderName: "OldA",
+                    customPath: oldCustom,
+                  },
+                },
+                hasConfirmedBaseline: true,
+                baseRevision: 1,
+              },
+            },
+          },
+        });
+        const openCallsA: string[] = [];
+        const bridgeA1 = new AssistantWorkspacesBridge({
+          requestDaemon: async (method) => {
+            if (method === "PUT") {
+              return {
+                status: 409,
+                body: {
+                  error: {
+                    code: "CONFIG_CONFLICT",
+                    message: "revision conflict",
+                  },
+                },
+              };
+            }
+            return {
+              status: refreshErr.status,
+              body: {
+                error: {
+                  code: refreshErr.code,
+                  message: `refresh ${refreshErr.code}`,
+                },
+              },
+            };
+          },
+          config: env.config,
+          pickDirectory: async () => undefined,
+          openPath: async (p) => {
+            openCallsA.push(p);
+            return "";
+          },
+          userDataDir: env.userDataDir,
+          homeDir: env.homeDir,
+          lingerHomeDir: env.lingerHomeDir,
+          resolveDaemonStateDir: () => env.daemonStateDir,
+        });
+
+        const firstRes = await bridgeA1.openFolder({
+          target: "assistant_current",
+          agentId: "mgmt-r10-a",
+          displayName: "OldA",
+        });
+        expect(firstRes.ok).toBe(false);
+        expect(firstRes.code).toBe(refreshErr.expectedCode);
+        expect(openCallsA).toEqual([]);
+        expect(
+          resolveScopedAssistantWorkspacesConfig(
+            env.config.get().assistantWorkspaces,
+            instId,
+          ).hasConfirmedConflict,
+        ).toBe(true);
+
+        // Rebuild bridge + disconnect: MUST return CONFIG_CONFLICT, 0 mkdir, 0 openPath!
+        const bridgeA2Offline = new AssistantWorkspacesBridge({
+          requestDaemon: async () => {
+            throw new DaemonControlRequestError(
+              "daemon_offline",
+              "connect ECONNREFUSED",
+            );
+          },
+          config: env.config,
+          pickDirectory: async () => undefined,
+          openPath: async (p) => {
+            openCallsA.push(p);
+            return "";
+          },
+          userDataDir: env.userDataDir,
+          homeDir: env.homeDir,
+          lingerHomeDir: env.lingerHomeDir,
+          resolveDaemonStateDir: () => env.daemonStateDir,
+        });
+        const offlineRes = await bridgeA2Offline.openFolder({
+          target: "assistant_current",
+          agentId: "mgmt-r10-a",
+          displayName: "OldA",
+        });
+        expect(offlineRes.ok).toBe(false);
+        expect(offlineRes.code).toBe("CONFIG_CONFLICT");
+        expect(openCallsA).toEqual([]);
+        expect(
+          await fs
+            .stat(oldCustom)
+            .then(() => true)
+            .catch(() => false),
+        ).toBe(false);
+
+        // Authoritative online sync clears conflict & opens fresh path!
+        const newAuthoritative = path.join(
+          builtIn,
+          `Auth_${refreshErr.expectedCode}`,
+        );
+        const bridgeA3Online = new AssistantWorkspacesBridge({
+          requestDaemon: async () => ({
+            status: 200,
+            body: {
+              scanned_at_ms: 1700000000010,
+              instance_id: instId,
+              config_revision: 2,
+              default_root: builtIn,
+              effective_default_root: builtIn,
+              is_custom_default_root: false,
+              incomplete: false,
+              assistants: [
+                {
+                  agent_id: "mgmt-r10-a",
+                  folder_name: `Auth_${refreshErr.expectedCode}`,
+                  registered: true,
+                  effective_path: newAuthoritative,
+                  is_custom_override: false,
+                  exists: false,
+                  bytes: 0,
+                  entry_count: 0,
+                  incomplete: false,
+                  active_task: false,
+                  legacy: {
+                    has_legacy_outputs: false,
+                    bytes: 0,
+                    file_count: 0,
+                    incomplete: false,
+                  },
+                },
+              ],
+            },
+          }),
+          config: env.config,
+          pickDirectory: async () => undefined,
+          openPath: async (p) => {
+            openCallsA.push(p);
+            return "";
+          },
+          userDataDir: env.userDataDir,
+          homeDir: env.homeDir,
+          lingerHomeDir: env.lingerHomeDir,
+          resolveDaemonStateDir: () => env.daemonStateDir,
+        });
+        const recoveredRes = await bridgeA3Online.openFolder({
+          target: "assistant_current",
+          agentId: "mgmt-r10-a",
+          displayName: "OldA",
+        });
+        expect(recoveredRes.ok).toBe(true);
+        expect(path.basename(recoveredRes.path!)).toBe(
+          `Auth_${refreshErr.expectedCode}`,
+        );
+        expect(openCallsA).toEqual([recoveredRes.path!]);
+        expect(
+          resolveScopedAssistantWorkspacesConfig(
+            env.config.get().assistantWorkspaces,
+            instId,
+          ).hasConfirmedConflict,
+        ).toBeUndefined();
+      }
+
+      // Case B: Bridge already cached rev 4 with registered path OldPath ->
+      // first PUT at rev 4 gets 409 -> refresh GET returns same-instance
+      // LOWER revision 3 with NewPath (rejected by rev guard!) -> MUST NOT
+      // treat cached rev 4 summary as accepted, MUST NOT open OldPath, MUST NOT
+      // retry PUT with rev 4, MUST persist hasConfirmedConflict === true, and
+      // recovers once authoritative rev 5 summary is accepted!
+      env.config.update({ assistantWorkspaces: { scoped: {} } });
+      const oldPathB = path.join(builtIn, "CachedOldB");
+      const newPathRegressed = path.join(builtIn, "RegressedNewB");
+      const authPathRev5 = path.join(builtIn, "AuthoritativeRev5B");
+      let phaseB: "warm_rev4" | "conflict_then_rev3" | "authoritative_rev5" =
+        "warm_rev4";
+      let putCountB = 0;
+      const openCallsB: string[] = [];
+      const bridgeB = new AssistantWorkspacesBridge({
+        requestDaemon: async (method) => {
+          if (phaseB === "warm_rev4") {
+            return {
+              status: 200,
+              body: {
+                scanned_at_ms: 1700000000100,
+                instance_id: instId,
+                config_revision: 4,
+                default_root: builtIn,
+                effective_default_root: builtIn,
+                is_custom_default_root: false,
+                incomplete: false,
+                assistants: [
+                  {
+                    agent_id: "mgmt-r10-b",
+                    folder_name: "CachedOldB",
+                    registered: true,
+                    effective_path: oldPathB,
+                    is_custom_override: false,
+                    exists: false,
+                    bytes: 0,
+                    entry_count: 0,
+                    incomplete: false,
+                    active_task: false,
+                    legacy: {
+                      has_legacy_outputs: false,
+                      bytes: 0,
+                      file_count: 0,
+                      incomplete: false,
+                    },
+                  },
+                ],
+              },
+            };
+          }
+          if (phaseB === "conflict_then_rev3") {
+            if (method === "PUT") {
+              putCountB += 1;
+              return {
+                status: 409,
+                body: {
+                  error: {
+                    code: "CONFIG_CONFLICT",
+                    message: "expected 4, got 3",
+                  },
+                },
+              };
+            }
+            // Refresh GET returns same-instance LOWER revision 3!
+            return {
+              status: 200,
+              body: {
+                scanned_at_ms: 1700000000101,
+                instance_id: instId,
+                config_revision: 3,
+                default_root: builtIn,
+                effective_default_root: builtIn,
+                is_custom_default_root: false,
+                incomplete: false,
+                assistants: [
+                  {
+                    agent_id: "mgmt-r10-b",
+                    folder_name: "RegressedNewB",
+                    registered: true,
+                    effective_path: newPathRegressed,
+                    is_custom_override: false,
+                    exists: false,
+                    bytes: 0,
+                    entry_count: 0,
+                    incomplete: false,
+                    active_task: false,
+                    legacy: {
+                      has_legacy_outputs: false,
+                      bytes: 0,
+                      file_count: 0,
+                      incomplete: false,
+                    },
+                  },
+                ],
+              },
+            };
+          }
+          // Authoritative rev 5 summary!
+          return {
+            status: 200,
+            body: {
+              scanned_at_ms: 1700000000102,
+              instance_id: instId,
+              config_revision: 5,
+              default_root: builtIn,
+              effective_default_root: builtIn,
+              is_custom_default_root: false,
+              incomplete: false,
+              assistants: [
+                {
+                  agent_id: "mgmt-r10-b",
+                  folder_name: "AuthoritativeRev5B",
+                  registered: true,
+                  effective_path: authPathRev5,
+                  is_custom_override: false,
+                  exists: false,
+                  bytes: 0,
+                  entry_count: 0,
+                  incomplete: false,
+                  active_task: false,
+                  legacy: {
+                    has_legacy_outputs: false,
+                    bytes: 0,
+                    file_count: 0,
+                    incomplete: false,
+                  },
+                },
+              ],
+            },
+          };
+        },
+        config: env.config,
+        pickDirectory: async () => undefined,
+        openPath: async (p) => {
+          openCallsB.push(p);
+          return "";
+        },
+        userDataDir: env.userDataDir,
+        homeDir: env.homeDir,
+        lingerHomeDir: env.lingerHomeDir,
+        resolveDaemonStateDir: () => env.daemonStateDir,
+      });
+
+      const warmSum = await bridgeB.getSummary();
+      expect(warmSum.configRevision).toBe(4);
+
+      phaseB = "conflict_then_rev3";
+      const regressedRes = await bridgeB.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-r10-b",
+        displayName: "CachedOldB",
+      });
+      expect(regressedRes.ok).toBe(false);
+      expect(regressedRes.code).toBe("CONFIG_CONFLICT");
+      expect(putCountB).toBe(1);
+      expect(openCallsB).toEqual([]);
+      expect(
+        await fs
+          .stat(oldPathB)
+          .then(() => true)
+          .catch(() => false),
+      ).toBe(false);
+      expect(
+        resolveScopedAssistantWorkspacesConfig(
+          env.config.get().assistantWorkspaces,
+          instId,
+        ).hasConfirmedConflict,
+      ).toBe(true);
+
+      // Authoritative rev 5 clears conflict and opens AuthoritativeRev5B!
+      phaseB = "authoritative_rev5";
+      const recoveredB = await bridgeB.openFolder({
+        target: "assistant_current",
+        agentId: "mgmt-r10-b",
+        displayName: "CachedOldB",
+      });
+      expect(recoveredB.ok).toBe(true);
+      expect(path.basename(recoveredB.path!)).toBe("AuthoritativeRev5B");
+      expect(openCallsB).toEqual([recoveredB.path!]);
+      expect(
+        resolveScopedAssistantWorkspacesConfig(
+          env.config.get().assistantWorkspaces,
+          instId,
+        ).hasConfirmedConflict,
+      ).toBeUndefined();
+    } finally {
+      await env.cleanup();
+    }
+  });
 });

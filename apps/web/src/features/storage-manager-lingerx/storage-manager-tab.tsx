@@ -35,8 +35,10 @@ import { StorageLargeFilesPanel } from "./storage-large-files-panel";
 import { StorageLocalDetailsPanel } from "./storage-local-details-panel";
 import {
   assistantWorkspacesQueryKey,
+  bumpAssistantWorkspacesReadEpoch,
   computeStorageOverviewMetrics,
   formatSafeStorageError,
+  getAssistantWorkspacesReadEpoch,
   getDesktopAssistantWorkspacesApi,
   getDesktopStorageManagerApi,
   isBlockingSyncErrorCode,
@@ -47,6 +49,7 @@ import {
   unwrapTrashPurgeCall,
   type AllowedAssistantWorkspaceOpenTarget,
   type AllowedStorageFolderTarget,
+  type AssistantWorkspaceSyncErrorCode,
   type DesktopAssistantWorkspacesSummary,
   type DesktopCleanupGenerationFloor,
   type DesktopStorageSummary,
@@ -164,6 +167,10 @@ export function StorageManagerTab({
   );
   const [migrationReceipt, setMigrationReceipt] =
     useState<AssistantMigrationReceipt | null>(null);
+  const [assistantBlockingError, setAssistantBlockingError] = useState<{
+    readonly tenantId: string;
+    readonly code: AssistantWorkspaceSyncErrorCode;
+  } | null>(null);
 
   // P2-1 & P2-5: Stable query key + monotonic request epoch, (instanceId,
   // scanGeneration) watermark, and cleanup generation floor so late responses
@@ -184,6 +191,7 @@ export function StorageManagerTab({
     setTrackedTenantId(tenantId);
     setReceipt(null);
     setMigrationReceipt(null);
+    setAssistantBlockingError(null);
     setSelectedSegmentId(null);
     setActiveSection("overview");
   }
@@ -329,10 +337,57 @@ export function StorageManagerTab({
 
   const assistantWorkspacesQuery = useQuery({
     enabled: isAssistantWorkspacesAvailable,
-    queryFn: () => resolvedAssistantWorkspacesApi!.getSummary(),
+    queryFn: async () => {
+      const reqTenant = tenantId;
+      const reqEpoch = bumpAssistantWorkspacesReadEpoch(queryClient, reqTenant);
+      const fetched = await resolvedAssistantWorkspacesApi!.getSummary();
+      if (
+        getAssistantWorkspacesReadEpoch(queryClient, reqTenant) !== reqEpoch
+      ) {
+        const current =
+          queryClient.getQueryData<DesktopAssistantWorkspacesSummary>(
+            assistantWorkspacesQueryKey(reqTenant),
+          );
+        if (current) {
+          return current;
+        }
+        return fetched;
+      }
+      if (activeTenantIdRef.current === reqTenant) {
+        setAssistantBlockingError(null);
+      }
+      return fetched;
+    },
     queryKey: assistantWorkspacesQueryKey(tenantId),
     staleTime: 30_000,
   });
+
+  const handleRetryAssistantWorkspaces = useCallback(() => {
+    if (!isAssistantWorkspacesAvailable) return;
+    const queryKey = assistantWorkspacesQueryKey(tenantId);
+    void queryClient
+      .cancelQueries({ queryKey })
+      .then(() => assistantWorkspacesQuery.refetch());
+  }, [
+    assistantWorkspacesQuery,
+    isAssistantWorkspacesAvailable,
+    queryClient,
+    tenantId,
+  ]);
+
+  const applyMutatedAssistantSummary = useCallback(
+    (reqTenantId: string, summary: DesktopAssistantWorkspacesSummary) => {
+      bumpAssistantWorkspacesReadEpoch(queryClient, reqTenantId);
+      queryClient.setQueryData(
+        assistantWorkspacesQueryKey(reqTenantId),
+        summary,
+      );
+      if (activeTenantIdRef.current === reqTenantId) {
+        setAssistantBlockingError(null);
+      }
+    },
+    [queryClient],
+  );
 
   const desktopQuery = useQuery({
     enabled: isDesktopAvailable,
@@ -380,12 +435,12 @@ export function StorageManagerTab({
         .then(() => desktopQuery.refetch());
     }
     if (isAssistantWorkspacesAvailable) {
-      void assistantWorkspacesQuery.refetch();
+      handleRetryAssistantWorkspaces();
     }
     void tenantQuery.refetch();
   }, [
-    assistantWorkspacesQuery,
     desktopQuery,
+    handleRetryAssistantWorkspaces,
     isAssistantWorkspacesAvailable,
     isDesktopAvailable,
     queryClient,
@@ -844,9 +899,12 @@ export function StorageManagerTab({
       if (res.canceled || res.code === "CANCELLED") return;
       if (!res.ok) {
         if (res.summary) {
-          queryClient.setQueryData(
-            assistantWorkspacesQueryKey(reqTenantId),
-            res.summary,
+          applyMutatedAssistantSummary(
+            reqTenantId,
+            isBlockingSyncErrorCode(res.code) &&
+              !isBlockingSyncErrorCode(res.summary.syncErrorCode)
+              ? { ...res.summary, syncErrorCode: res.code }
+              : res.summary,
           );
         }
         showToast({
@@ -858,10 +916,7 @@ export function StorageManagerTab({
         return;
       }
       if (res.summary) {
-        queryClient.setQueryData(
-          assistantWorkspacesQueryKey(reqTenantId),
-          res.summary,
-        );
+        applyMutatedAssistantSummary(reqTenantId, res.summary);
       } else {
         await assistantWorkspacesQuery.refetch();
       }
@@ -893,8 +948,8 @@ export function StorageManagerTab({
       setAssistantBusyAction(null);
     }
   }, [
+    applyMutatedAssistantSummary,
     assistantWorkspacesQuery,
-    queryClient,
     resolvedAssistantWorkspacesApi,
     t,
     tenantId,
@@ -915,9 +970,12 @@ export function StorageManagerTab({
       }
       if (!res.ok) {
         if (res.summary) {
-          queryClient.setQueryData(
-            assistantWorkspacesQueryKey(reqTenantId),
-            res.summary,
+          applyMutatedAssistantSummary(
+            reqTenantId,
+            isBlockingSyncErrorCode(res.code) &&
+              !isBlockingSyncErrorCode(res.summary.syncErrorCode)
+              ? { ...res.summary, syncErrorCode: res.code }
+              : res.summary,
           );
         }
         showToast({
@@ -929,10 +987,7 @@ export function StorageManagerTab({
         return;
       }
       if (res.summary) {
-        queryClient.setQueryData(
-          assistantWorkspacesQueryKey(reqTenantId),
-          res.summary,
-        );
+        applyMutatedAssistantSummary(reqTenantId, res.summary);
       } else {
         await assistantWorkspacesQuery.refetch();
       }
@@ -964,8 +1019,8 @@ export function StorageManagerTab({
       setAssistantBusyAction(null);
     }
   }, [
+    applyMutatedAssistantSummary,
     assistantWorkspacesQuery,
-    queryClient,
     resolvedAssistantWorkspacesApi,
     t,
     tenantId,
@@ -992,9 +1047,12 @@ export function StorageManagerTab({
         if (res.canceled || res.code === "CANCELLED") return;
         if (!res.ok) {
           if (res.summary) {
-            queryClient.setQueryData(
-              assistantWorkspacesQueryKey(reqTenantId),
-              res.summary,
+            applyMutatedAssistantSummary(
+              reqTenantId,
+              isBlockingSyncErrorCode(res.code) &&
+                !isBlockingSyncErrorCode(res.summary.syncErrorCode)
+                ? { ...res.summary, syncErrorCode: res.code }
+                : res.summary,
             );
           }
           showToast({
@@ -1006,10 +1064,7 @@ export function StorageManagerTab({
           return;
         }
         if (res.summary) {
-          queryClient.setQueryData(
-            assistantWorkspacesQueryKey(reqTenantId),
-            res.summary,
-          );
+          applyMutatedAssistantSummary(reqTenantId, res.summary);
         } else {
           await assistantWorkspacesQuery.refetch();
         }
@@ -1043,8 +1098,8 @@ export function StorageManagerTab({
       }
     },
     [
+      applyMutatedAssistantSummary,
       assistantWorkspacesQuery,
-      queryClient,
       resolvedAssistantWorkspacesApi,
       t,
       tenantId,
@@ -1069,9 +1124,12 @@ export function StorageManagerTab({
         }
         if (!res.ok) {
           if (res.summary) {
-            queryClient.setQueryData(
-              assistantWorkspacesQueryKey(reqTenantId),
-              res.summary,
+            applyMutatedAssistantSummary(
+              reqTenantId,
+              isBlockingSyncErrorCode(res.code) &&
+                !isBlockingSyncErrorCode(res.summary.syncErrorCode)
+                ? { ...res.summary, syncErrorCode: res.code }
+                : res.summary,
             );
           }
           showToast({
@@ -1083,10 +1141,7 @@ export function StorageManagerTab({
           return;
         }
         if (res.summary) {
-          queryClient.setQueryData(
-            assistantWorkspacesQueryKey(reqTenantId),
-            res.summary,
-          );
+          applyMutatedAssistantSummary(reqTenantId, res.summary);
         } else {
           await assistantWorkspacesQuery.refetch();
         }
@@ -1120,8 +1175,8 @@ export function StorageManagerTab({
       }
     },
     [
+      applyMutatedAssistantSummary,
       assistantWorkspacesQuery,
-      queryClient,
       resolvedAssistantWorkspacesApi,
       t,
       tenantId,
@@ -1150,11 +1205,31 @@ export function StorageManagerTab({
         if (!res.ok) {
           if (isBlockingSyncErrorCode(res.code)) {
             const blockingCode = res.code;
+            const queryKey = assistantWorkspacesQueryKey(reqTenantId);
+            const blockingEpoch = bumpAssistantWorkspacesReadEpoch(
+              queryClient,
+              reqTenantId,
+            );
+            setAssistantBlockingError({
+              tenantId: reqTenantId,
+              code: blockingCode,
+            });
             queryClient.setQueryData<DesktopAssistantWorkspacesSummary>(
-              assistantWorkspacesQueryKey(reqTenantId),
+              queryKey,
               (prev) =>
                 prev ? { ...prev, syncErrorCode: blockingCode } : prev,
             );
+            await queryClient.cancelQueries({ queryKey });
+            if (
+              getAssistantWorkspacesReadEpoch(queryClient, reqTenantId) ===
+              blockingEpoch
+            ) {
+              queryClient.setQueryData<DesktopAssistantWorkspacesSummary>(
+                queryKey,
+                (prev) =>
+                  prev ? { ...prev, syncErrorCode: blockingCode } : prev,
+              );
+            }
           }
           showToast({
             message: t(m.localEntryOpenFailed, {
@@ -1460,8 +1535,16 @@ export function StorageManagerTab({
             void handlePickAssistantOverride(id, name)
           }
           onResetDefaultRoot={() => void handleResetDefaultAssistantRoot()}
-          onRetry={() => void assistantWorkspacesQuery.refetch()}
-          summary={assistantWorkspacesQuery.data}
+          onRetry={handleRetryAssistantWorkspaces}
+          summary={
+            assistantWorkspacesQuery.data &&
+            assistantBlockingError?.tenantId === tenantId
+              ? {
+                  ...assistantWorkspacesQuery.data,
+                  syncErrorCode: assistantBlockingError.code,
+                }
+              : assistantWorkspacesQuery.data
+          }
           tenantId={tenantId}
         />
       ) : activeSection === "large-files" ? (

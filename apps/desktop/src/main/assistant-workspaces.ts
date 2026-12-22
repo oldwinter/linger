@@ -3401,10 +3401,13 @@ export class AssistantWorkspacesBridge {
     return preserved;
   }
 
-  async #fetchLiveSummary(
+  async #fetchLiveSummaryWithStatus(
     reqInstanceId: string,
     options?: { readonly allowInsideMutation?: boolean },
-  ): Promise<DesktopAssistantWorkspacesSummary> {
+  ): Promise<{
+    readonly summary: DesktopAssistantWorkspacesSummary;
+    readonly acceptedFresh: boolean;
+  }> {
     const scope = this.#getScope(reqInstanceId);
     const reqGeneration = scope.generation;
     const allowInsideMutation = options?.allowInsideMutation === true;
@@ -3412,14 +3415,20 @@ export class AssistantWorkspacesBridge {
       if (!(await this.#isStillActiveInstance(reqInstanceId))) {
         const activeId = await this.#computeInstanceId();
         const activeScope = this.#getScope(activeId);
-        return activeScope.summary ?? this.#buildOfflineSummary(activeId);
+        return {
+          summary: activeScope.summary ?? this.#buildOfflineSummary(activeId),
+          acceptedFresh: false,
+        };
       }
-      return this.#buildOfflineSummary(
-        reqInstanceId,
-        "Local helper service is unavailable",
-        "offline",
-        "DAEMON_OFFLINE",
-      );
+      return {
+        summary: this.#buildOfflineSummary(
+          reqInstanceId,
+          "Local helper service is unavailable",
+          "offline",
+          "DAEMON_OFFLINE",
+        ),
+        acceptedFresh: false,
+      };
     }
     try {
       const res = await this.#options.requestDaemon(
@@ -3432,7 +3441,10 @@ export class AssistantWorkspacesBridge {
         // activeHome switched while GET was in flight; never cross-contaminate caches.
         const activeId = await this.#computeInstanceId();
         const activeScope = this.#getScope(activeId);
-        return activeScope.summary ?? this.#buildOfflineSummary(activeId);
+        return {
+          summary: activeScope.summary ?? this.#buildOfflineSummary(activeId),
+          acceptedFresh: false,
+        };
       }
       if (
         res.status >= 200 &&
@@ -3443,20 +3455,25 @@ export class AssistantWorkspacesBridge {
         if (!this.#responseMatchesInstance(res.body, reqInstanceId)) {
           // Daemon responded without a matching instance_id (P1-02); never
           // pollute this instance's cache or ConfigStore!
-          return this.#buildOfflineSummary(
-            reqInstanceId,
-            "Local helper service instance mismatch; restart required",
-            "offline",
-            "INSTANCE_MISMATCH",
-          );
+          return {
+            summary: this.#buildOfflineSummary(
+              reqInstanceId,
+              "Local helper service instance mismatch; restart required",
+              "offline",
+              "INSTANCE_MISMATCH",
+            ),
+            acceptedFresh: false,
+          };
         }
         const parsed = this.#parseDaemonSummary(res.body, reqInstanceId);
         const preSaved = this.#readScopedConfig(reqInstanceId);
         if (scope.pendingSync || (preSaved.pendingOps?.length ?? 0) > 0) {
-          return (
-            scope.summary ??
-            this.#buildOfflineSummary(reqInstanceId, undefined, "online")
-          );
+          return {
+            summary:
+              scope.summary ??
+              this.#buildOfflineSummary(reqInstanceId, undefined, "online"),
+            acceptedFresh: false,
+          };
         }
         if (
           (!allowInsideMutation &&
@@ -3465,7 +3482,10 @@ export class AssistantWorkspacesBridge {
           (scope.confirmedRevision !== undefined &&
             parsed.configRevision < scope.confirmedRevision)
         ) {
-          return scope.summary ?? parsed;
+          return {
+            summary: scope.summary ?? parsed,
+            acceptedFresh: false,
+          };
         }
         // Compute grant refs asynchronously BEFORE mutating scope or ConfigStore,
         // then re-check EVERY staleness/pending/instance guard synchronously
@@ -3474,14 +3494,19 @@ export class AssistantWorkspacesBridge {
         if (!(await this.#isStillActiveInstance(reqInstanceId))) {
           const activeId = await this.#computeInstanceId();
           const activeScope = this.#getScope(activeId);
-          return activeScope.summary ?? this.#buildOfflineSummary(activeId);
+          return {
+            summary: activeScope.summary ?? this.#buildOfflineSummary(activeId),
+            acceptedFresh: false,
+          };
         }
         const latestSaved = this.#readScopedConfig(reqInstanceId);
         if (scope.pendingSync || (latestSaved.pendingOps?.length ?? 0) > 0) {
-          return (
-            scope.summary ??
-            this.#buildOfflineSummary(reqInstanceId, undefined, "online")
-          );
+          return {
+            summary:
+              scope.summary ??
+              this.#buildOfflineSummary(reqInstanceId, undefined, "online"),
+            acceptedFresh: false,
+          };
         }
         if (
           (!allowInsideMutation &&
@@ -3490,7 +3515,10 @@ export class AssistantWorkspacesBridge {
           (scope.confirmedRevision !== undefined &&
             parsed.configRevision < scope.confirmedRevision)
         ) {
-          return scope.summary ?? parsed;
+          return {
+            summary: scope.summary ?? parsed,
+            acceptedFresh: false,
+          };
         }
         updateConfirmedRevision(scope, parsed.configRevision);
         scope.pendingSync = false;
@@ -3503,32 +3531,49 @@ export class AssistantWorkspacesBridge {
         if (lostGrantIds.length > 0) {
           await this.#revokeOrphanedAutoGrants(lostGrantIds);
         }
-        return parsed;
+        return { summary: parsed, acceptedFresh: true };
       }
       const errInfo = extractDaemonError(res.body, res.status);
       const syncCode = mapSyncErrorCode(errInfo.code, res.status);
-      return this.#buildOfflineSummary(
-        reqInstanceId,
-        errInfo.message,
-        syncCode === "INSTANCE_MISMATCH" ? "offline" : "online",
-        syncCode,
-      );
+      return {
+        summary: this.#buildOfflineSummary(
+          reqInstanceId,
+          errInfo.message,
+          syncCode === "INSTANCE_MISMATCH" ? "offline" : "online",
+          syncCode,
+        ),
+        acceptedFresh: false,
+      };
     } catch (err) {
       if (!(await this.#isStillActiveInstance(reqInstanceId))) {
         const activeId = await this.#computeInstanceId();
         const activeScope = this.#getScope(activeId);
-        return activeScope.summary ?? this.#buildOfflineSummary(activeId);
+        return {
+          summary: activeScope.summary ?? this.#buildOfflineSummary(activeId),
+          acceptedFresh: false,
+        };
       }
       const msg =
         err instanceof Error ? err.message : "Local helper service is offline";
       const isOffline = classifyDaemonError(err) === "offline";
-      return this.#buildOfflineSummary(
-        reqInstanceId,
-        msg,
-        isOffline ? "offline" : "online",
-        isOffline ? "DAEMON_OFFLINE" : "OUTCOME_UNKNOWN",
-      );
+      return {
+        summary: this.#buildOfflineSummary(
+          reqInstanceId,
+          msg,
+          isOffline ? "offline" : "online",
+          isOffline ? "DAEMON_OFFLINE" : "OUTCOME_UNKNOWN",
+        ),
+        acceptedFresh: false,
+      };
     }
+  }
+
+  async #fetchLiveSummary(
+    reqInstanceId: string,
+    options?: { readonly allowInsideMutation?: boolean },
+  ): Promise<DesktopAssistantWorkspacesSummary> {
+    return (await this.#fetchLiveSummaryWithStatus(reqInstanceId, options))
+      .summary;
   }
 
   async getSummary(
@@ -4782,16 +4827,26 @@ export class AssistantWorkspacesBridge {
               }
             };
 
+            const persistConfirmedConflict = () => {
+              const cur = this.#readScopedConfig(capturedInstanceId);
+              if (!cur.hasConfirmedConflict) {
+                this.#writeScopedConfig(capturedInstanceId, {
+                  ...cur,
+                  hasConfirmedConflict: true,
+                });
+              }
+            };
+
             const savedNow = this.#readScopedConfig(capturedInstanceId);
             let knownRev = savedNow.hasConfirmedConflict
               ? undefined
               : (scope.confirmedRevision ?? savedNow.baseRevision);
             if (knownRev === undefined) {
               // Obtain current baseline revision before first online ensure_agent (P1-02).
-              const preflight = await this.#fetchLiveSummary(
-                capturedInstanceId,
-                { allowInsideMutation: true },
-              );
+              const { summary: preflight, acceptedFresh: preflightAccepted } =
+                await this.#fetchLiveSummaryWithStatus(capturedInstanceId, {
+                  allowInsideMutation: true,
+                });
               if (!(await this.#isStillActiveInstance(capturedInstanceId))) {
                 return { kind: "instance_changed" };
               }
@@ -4820,6 +4875,7 @@ export class AssistantWorkspacesBridge {
                 };
               }
               if (
+                preflightAccepted &&
                 preflight.daemonStatus === "online" &&
                 !preflight.syncErrorCode &&
                 preflight.instanceId === capturedInstanceId
@@ -4856,10 +4912,17 @@ export class AssistantWorkspacesBridge {
                 return { kind: "ok", path: firstAttempt.path };
               }
               if (firstAttempt.status === "conflict") {
-                const refreshed = await this.#fetchLiveSummary(
-                  capturedInstanceId,
-                  { allowInsideMutation: true },
-                );
+                // Persist unresolved conflict IMMEDIATELY on first 409 before
+                // refreshing (Round 10 R10-1): even if refresh returns a
+                // dedicated error (INSTANCE_MISMATCH / FOLDER_ALLOCATION_EXHAUSTED)
+                // or rejects a regressed lower revision, offline protection is
+                // never lost; only a genuinely accepted authoritative summary
+                // (#commitConfirmedSummarySync) clears the flag.
+                persistConfirmedConflict();
+                const { summary: refreshed, acceptedFresh: refreshedAccepted } =
+                  await this.#fetchLiveSummaryWithStatus(capturedInstanceId, {
+                    allowInsideMutation: true,
+                  });
                 if (!(await this.#isStillActiveInstance(capturedInstanceId))) {
                   return { kind: "instance_changed" };
                 }
@@ -4879,11 +4942,12 @@ export class AssistantWorkspacesBridge {
                       "Local helper service instance mismatch; restart required",
                   };
                 }
-                // Only retry with refreshed revision when #fetchLiveSummary
-                // actually obtained an authoritative HTTP 200 summary for this
-                // instance (never on ECONNRESET / OUTCOME_UNKNOWN fallback
-                // summaries whose daemonStatus remained "online", Round 9 R9-2).
+                // Only treat refresh as authoritative when THIS fetch was
+                // genuinely accepted and committed (refreshedAccepted === true),
+                // never when a lower revision fell back to stale scope.summary
+                // or on ECONNRESET / OUTCOME_UNKNOWN (Round 9 R9-2, Round 10 R10-1).
                 if (
+                  refreshedAccepted &&
                   refreshed.daemonStatus === "online" &&
                   !refreshed.syncErrorCode &&
                   refreshed.instanceId === capturedInstanceId
@@ -4900,6 +4964,7 @@ export class AssistantWorkspacesBridge {
                     return { kind: "instance_changed" };
                   }
                   if (retry.status === "instance_mismatch") {
+                    persistConfirmedConflict();
                     return {
                       kind: "instance_mismatch",
                       message: retry.message,
@@ -4916,17 +4981,9 @@ export class AssistantWorkspacesBridge {
                   }
                 }
                 // Single unresolved-conflict persistence exit (Round 8 R8-2,
-                // Round 9 R9-2): covers refresh disconnect / ECONNRESET /
-                // CONFIG_CONFLICT as well as second-409 retry conflict or
-                // fallback. Always persist `hasConfirmedConflict: true` BEFORE
-                // returning so subsequent offline opens never create or open a
-                // stale directory!
-                const conflictSaved =
-                  this.#readScopedConfig(capturedInstanceId);
-                this.#writeScopedConfig(capturedInstanceId, {
-                  ...conflictSaved,
-                  hasConfirmedConflict: true,
-                });
+                // Round 9 R9-2, Round 10 R10-1): re-persists if refreshedAccepted
+                // had temporarily cleared the flag before retry conflicted/fell back.
+                persistConfirmedConflict();
                 return {
                   kind: "config_conflict",
                   message:

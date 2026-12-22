@@ -344,6 +344,37 @@ export function isBlockingSyncErrorCode(
   );
 }
 
+// Per-QueryClient monotonic read epoch keyed by tenantId so any in-flight
+// getSummary() started BEFORE an openFolder blocking error cannot overwrite the
+// newly recorded blocking state when it resolves late (Round 10 R10-2).
+const assistantWorkspacesReadEpochByClient = new WeakMap<
+  object,
+  Map<string, number>
+>();
+
+export function bumpAssistantWorkspacesReadEpoch(
+  queryClient: object,
+  tenantId: string,
+): number {
+  let byTenant = assistantWorkspacesReadEpochByClient.get(queryClient);
+  if (!byTenant) {
+    byTenant = new Map();
+    assistantWorkspacesReadEpochByClient.set(queryClient, byTenant);
+  }
+  const next = (byTenant.get(tenantId) ?? 0) + 1;
+  byTenant.set(tenantId, next);
+  return next;
+}
+
+export function getAssistantWorkspacesReadEpoch(
+  queryClient: object,
+  tenantId: string,
+): number {
+  return (
+    assistantWorkspacesReadEpochByClient.get(queryClient)?.get(tenantId) ?? 0
+  );
+}
+
 /**
  * Shared availability rule for both Storage Settings and Edit Assistant dialog
  * (Round 7 P2-06, Round 8 R8-3):
