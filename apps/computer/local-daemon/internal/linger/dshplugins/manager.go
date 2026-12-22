@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
@@ -1265,6 +1266,7 @@ func defaultCommandRunner(
 	dir string,
 ) (string, string, error) {
 	cmd := exec.CommandContext(ctx, binPath, args...)
+	process.Prepare(cmd)
 	cmd.Dir = dir
 	envSlice := make([]string, 0, len(env))
 	for k, v := range env {

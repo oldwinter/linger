@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
@@ -162,6 +163,7 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 	}
 
 	cmd := exec.CommandContext(probeCtx, binPath, "--profile", ManagedProfileName, "--patch", patchPath)
+	process.Prepare(cmd)
 	cmd.Dir = probeWorkspace
 	cmd.Env = envSlice
 
