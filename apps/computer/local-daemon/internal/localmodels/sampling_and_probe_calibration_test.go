@@ -3,6 +3,7 @@ package localmodels
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1153,5 +1154,349 @@ func TestConcurrencyProbeFirstLoadPiSpecOnlyWithoutPrepopulatedSpecs(t *testing.
 	})
 	if refreshedKey, _, _ := refreshEngineTargetAPIKey(initialTargets[0]); refreshedKey != "" {
 		t.Fatalf("refreshEngineTargetAPIKey must abort when empty nested pi_spec.api_key_file shifted A->B, got %q", refreshedKey)
+	}
+}
+
+func TestConcurrencyProbePrimaryEmptyWithPinnedKeyReadableDoesNotLoopRefresh(t *testing.T) {
+	t.Parallel()
+
+	// P1-1: Dual-slot llama.cpp model with NO runtime-index copy, published
+	// PiSpec pointing to deploy_dir/api-key (stably empty or missing), while
+	// deploy_dir/.pinned-api-key IS readable. Primary/pinned pair equivalence
+	// prevents drift misclassification & infinite Refresh loops — succeeding
+	// cleanly to concurrency 2 when pinned key is valid and settling cleanly
+	// into probeUnknown (0 loop refreshes) when pinned key gets 401.
+	for _, tc := range []struct {
+		name           string
+		createEmptyKey bool
+		serverAccepts  bool
+		wantConc       uint64
+	}{
+		{name: "primary_empty_pinned_valid_measures_2", createEmptyKey: true, serverAccepts: true, wantConc: 2},
+		{name: "primary_missing_pinned_401_settles_without_loop", createEmptyKey: false, serverAccepts: false, wantConc: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeTool(t)
+			deployDir := filepath.Join(fake.state, "deploy", "qwen")
+			modelsDir := filepath.Join(fake.state, "library", "models")
+			if err := os.MkdirAll(deployDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(modelsDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			primaryPath := filepath.Join(deployDir, "api-key")
+			pinnedPath := filepath.Join(deployDir, ".pinned-api-key")
+			if tc.createEmptyKey {
+				if err := os.WriteFile(primaryPath, []byte(""), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(pinnedPath, []byte("pinned-secret\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var serverHits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				serverHits.Add(1)
+				if !tc.serverAccepts || r.Header.Get("Authorization") != "Bearer pinned-secret" {
+					http.Error(w, "Invalid API Key", http.StatusUnauthorized)
+					return
+				}
+				if r.URL.Path == "/v1/models" {
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `{"data":[{"id":"Qwen3-4B"}]}`)
+					return
+				}
+				time.Sleep(15 * time.Millisecond)
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+			}))
+			defer srv.Close()
+
+			deployJSON := fmt.Sprintf(
+				`{"id":%q,"plan":{"endpoint":{"base_url":%q,"model":"Qwen3-4B"},"service":{"deploy_dir":%q}}}`,
+				testModel, srv.URL+"/v1", deployDir,
+			)
+			if err := os.WriteFile(filepath.Join(modelsDir, sanitizeModelFilename(testModel)+".json"), []byte(deployJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Metadata check must treat primary api-key and sibling .pinned-api-key as one deploy pair.
+			if !verifyProbeDiskBinding(fake.state, testModel, srv.URL+"/v1", primaryPath) {
+				t.Fatal("verifyProbeDiskBinding rejected sibling primary/pinned deploy key pair")
+			}
+
+			row := loadedModelWithConcurrency(srv.URL, "llama.cpp", 2)
+			row["pool"] = "unified"
+			fake.write("status.json", status(row))
+			record := &recorder{}
+			lib := newProbeTestLibrary(t, fake, t.TempDir(), record)
+			lib.progressInterval = time.Hour
+			lib.prober.cfg.readinessPollInterval = 1 * time.Millisecond
+			lib.prober.cfg.readinessTimeout = 50 * time.Millisecond
+			// Pre-populate published PiSpec pointing to deploy_dir/api-key.
+			lib.mu.Lock()
+			lib.specs = []DirectPiModelSpec{{
+				Provider:   "localmodels-lib-qwen3-4b-q4-k-m",
+				Model:      "Qwen3-4B",
+				PiModel:    "localmodels-lib-qwen3-4b-q4-k-m/Qwen3-4B",
+				BaseURL:    srv.URL + "/v1",
+				APIKeyFile: primaryPath,
+			}}
+			lib.mu.Unlock()
+
+			_ = lib.Refresh(context.Background())
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				snap := lib.Snapshot()
+				if len(snap.Models) == 1 && snap.Models[0].State == "loaded" && snap.Models[0].ConcurrencyProbing == nil {
+					if tc.wantConc == 0 || (snap.Models[0].Concurrency != nil && *snap.Models[0].Concurrency == tc.wantConc) {
+						break
+					}
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			settled := lib.Snapshot()
+			if len(settled.Models) != 1 || settled.Models[0].State != "loaded" {
+				t.Fatalf("settled snapshot = %+v, want loaded", settled.Models)
+			}
+			if tc.wantConc > 0 {
+				if settled.Models[0].Concurrency == nil || *settled.Models[0].Concurrency != tc.wantConc {
+					t.Fatalf("settled concurrency = %v, want %d", settled.Models[0].Concurrency, tc.wantConc)
+				}
+			} else {
+				if settled.Models[0].Concurrency != nil {
+					t.Fatalf("settled concurrency = %v, want nil", *settled.Models[0].Concurrency)
+				}
+				hitsAfterSettle := serverHits.Load()
+				time.Sleep(120 * time.Millisecond)
+				_ = lib.Refresh(context.Background())
+				if serverHits.Load() != hitsAfterSettle {
+					t.Fatalf("extra HTTP probes (%d) fired after settling — infinite Refresh loop regression", serverHits.Load()-hitsAfterSettle)
+				}
+			}
+		})
+	}
+}
+
+func TestAtomicSameLayerEndpointKeyBindingNeverCrossesEndpoints(t *testing.T) {
+	t.Parallel()
+
+	// P1-2: Top-level record declares endpointA + keyPathA while nested pi_spec
+	// declares a DIFFERENT endpointB with NO api_key_file. None of toDirectPiSpec,
+	// resolveEngineTelemetryTargets, or lookupRuntimeIndexAuthWithModelAndPath may
+	// inherit keyPathA onto endpointB, while endpointA still resolves keyPathA.
+	stateDir := t.TempDir()
+	keyPathA := filepath.Join(stateDir, "key-for-endpoint-A")
+	if err := os.WriteFile(keyPathA, []byte("secret-endpoint-A\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		endpointA = "http://127.0.0.1:18401/v1"
+		endpointB = "http://127.0.0.1:18402/v1"
+	)
+	writeRuntimeIndex(t, stateDir, map[string]any{
+		"schema": runtimeIndexSchemaV1,
+		"models": []any{
+			map[string]any{
+				"id":           "spark-cross-layer",
+				"state":        "loaded",
+				"pool":         "unified",
+				"engine":       "llama.cpp",
+				"base_url":     endpointA,
+				"api_key_file": keyPathA,
+				"pi_spec": map[string]any{
+					"provider": "localmodels-lib-spark",
+					"model":    "Spark-B",
+					"pi_model": "localmodels-lib-spark/Spark-B",
+					"base_url": endpointB,
+					// api_key_file intentionally omitted on endpointB!
+				},
+			},
+		},
+	})
+
+	scan := readDiskModelRecords(stateDir)
+	if len(scan.records) != 1 {
+		t.Fatalf("readDiskModelRecords = %d, want 1", len(scan.records))
+	}
+	spec, ok := scan.records[0].toDirectPiSpec()
+	if !ok {
+		t.Fatal("toDirectPiSpec failed")
+	}
+	if spec.BaseURL != endpointB {
+		t.Fatalf("spec.BaseURL = %q, want %q", spec.BaseURL, endpointB)
+	}
+	if spec.APIKeyFile != "" {
+		t.Fatalf("toDirectPiSpec inherited endpointA key %q onto different endpointB", spec.APIKeyFile)
+	}
+
+	targets := resolveEngineTelemetryTargets(stateDir)
+	if len(targets) != 1 {
+		t.Fatalf("resolveEngineTelemetryTargets = %d, want 1", len(targets))
+	}
+	if !sameEndpointRoot(targets[0].baseURL, endpointB) {
+		t.Fatalf("targets[0].baseURL = %q, want %q", targets[0].baseURL, endpointB)
+	}
+	if targets[0].apiKeyFile != "" || targets[0].apiKey != "" {
+		t.Fatalf("engine_telemetry inherited endpointA key onto endpointB: file=%q key=%q", targets[0].apiKeyFile, targets[0].apiKey)
+	}
+
+	if _, keyB, pathB := lookupRuntimeIndexAuthWithModelAndPath(stateDir, "spark-cross-layer", endpointB); keyB != "" || pathB != "" {
+		t.Fatalf("lookupRuntimeIndexAuthWithModelAndPath(endpointB) = (%q, %q), want empty (no cross-endpoint inheritance)", keyB, pathB)
+	}
+	if _, keyA, pathA := lookupRuntimeIndexAuthWithModelAndPath(stateDir, "spark-cross-layer", endpointA); keyA != "secret-endpoint-A" || pathA != filepath.Clean(keyPathA) {
+		t.Fatalf("lookupRuntimeIndexAuthWithModelAndPath(endpointA) = (%q, %q), want (secret-endpoint-A, %q)", keyA, pathA, filepath.Clean(keyPathA))
+	}
+}
+
+func TestConcurrencyProbeEmptyCallbackDoesNotShadowIndexAndInPlaceKeyWriteInvalidatesProbeUnknown(t *testing.T) {
+	t.Parallel()
+
+	// P2-1 Part A: Published PiSpec callback with empty key/keyPath must NOT
+	// shadow a valid same-endpoint runtime-index key.
+	stateDirA := t.TempDir()
+	keyPathA := filepath.Join(stateDirA, "index-valid-key")
+	if err := os.WriteFile(keyPathA, []byte("index-secret-ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer index-secret-ok" {
+			http.Error(w, "Invalid API Key", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/v1/models" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"data":[{"id":"Spark-Shadow"}]}`)
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer srvA.Close()
+
+	writeRuntimeIndex(t, stateDirA, map[string]any{
+		"schema": runtimeIndexSchemaV1,
+		"models": []any{
+			map[string]any{
+				"id":           "spark-shadow",
+				"state":        "loaded",
+				"pool":         "unified",
+				"engine":       "llama.cpp",
+				"base_url":     srvA.URL + "/v1",
+				"api_key_file": keyPathA,
+			},
+		},
+	})
+	libA := &Library{
+		stateDir: stateDirA,
+		specs: []DirectPiModelSpec{{
+			Provider: "localmodels-lib-spark",
+			Model:    "Spark-Shadow",
+			PiModel:  "localmodels-lib-spark/Spark-Shadow",
+			BaseURL:  srvA.URL + "/v1",
+			// APIKey & APIKeyFile intentionally empty!
+		}},
+	}
+	proberA := newConcurrencyProber(t.TempDir(), stateDirA)
+	proberA.authLookup = libA.lookupProbeAuth
+	proberA.authLookupWithBinding = libA.lookupProbeAuthWithBinding
+	proberA.cfg.readinessPollInterval = 1 * time.Millisecond
+	detectedA, measuredA, invalidatedA := proberA.probeModelWithStatus(
+		context.Background(),
+		wire.LocalModel{ID: "spark-shadow", PiModel: "localmodels-lib-spark/Spark-Shadow", Engine: "llama.cpp", State: "loaded", Pool: "unified"},
+		srvA.URL+"/v1",
+		2,
+		16,
+	)
+	if !measuredA || detectedA != 2 || invalidatedA {
+		t.Fatalf("empty PiSpec callback shadowed index key: got (%d, %v, %v), want (2, true, false)", detectedA, measuredA, invalidatedA)
+	}
+
+	// P2-1 Part B: Empty key file gets 401 and settles in probeUnknown; writing
+	// a valid key IN-PLACE to the exact same file path updates authKeyState,
+	// automatically evicts probeUnknown, and re-probes cleanly to concurrency 2.
+	fake := newFakeTool(t)
+	keyPathB := filepath.Join(fake.state, "in-place-key")
+	if err := os.WriteFile(keyPathB, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer written-in-place" {
+			http.Error(w, "Invalid API Key", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/v1/models" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"data":[{"id":"Qwen3-4B"}]}`)
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer srvB.Close()
+
+	writeRuntimeIndex(t, fake.state, map[string]any{
+		"schema": runtimeIndexSchemaV1,
+		"models": []any{
+			map[string]any{
+				"id":       testModel,
+				"state":    "loaded",
+				"pool":     "unified",
+				"engine":   "llama.cpp",
+				"base_url": srvB.URL + "/v1",
+				"pi_spec": map[string]any{
+					"provider":     "localmodels-lib-qwen3-4b-q4-k-m",
+					"model":        "Qwen3-4B",
+					"pi_model":     "localmodels-lib-qwen3-4b-q4-k-m/Qwen3-4B",
+					"base_url":     srvB.URL + "/v1",
+					"api_key_file": keyPathB,
+				},
+			},
+		},
+	})
+	row := loadedModelWithConcurrency(srvB.URL, "llama.cpp", 2)
+	row["pool"] = "unified"
+	fake.write("status.json", status(row))
+	record := &recorder{}
+	libB := newProbeTestLibrary(t, fake, t.TempDir(), record)
+	libB.progressInterval = time.Hour
+	libB.prober.cfg.readinessPollInterval = 1 * time.Millisecond
+	libB.prober.cfg.readinessTimeout = 50 * time.Millisecond
+
+	_ = libB.Refresh(context.Background())
+	deadline1 := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline1) {
+		snap := libB.Snapshot()
+		if len(snap.Models) == 1 && snap.Models[0].State == "loaded" && snap.Models[0].ConcurrencyProbing == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	libB.mu.Lock()
+	_, inUnknown := libB.probeUnknown[testModel]
+	libB.mu.Unlock()
+	if !inUnknown {
+		t.Fatal("expected initial empty key file to settle in probeUnknown")
+	}
+
+	// Now write valid key IN-PLACE to the exact same keyPathB and Refresh.
+	if err := os.WriteFile(keyPathB, []byte("written-in-place\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = libB.Refresh(context.Background())
+	deadline2 := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline2) {
+		snap := libB.Snapshot()
+		if len(snap.Models) == 1 && snap.Models[0].State == "loaded" && snap.Models[0].Concurrency != nil && *snap.Models[0].Concurrency == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	recovered := libB.Snapshot()
+	if len(recovered.Models) != 1 || recovered.Models[0].Concurrency == nil || *recovered.Models[0].Concurrency != 2 {
+		t.Fatalf("in-place key write failed to evict probeUnknown and re-probe to 2: %+v", recovered.Models)
 	}
 }

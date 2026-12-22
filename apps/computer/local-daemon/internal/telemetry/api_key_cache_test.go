@@ -542,14 +542,15 @@ func TestCollectorLlamaScrapeSupportsNestedPiSpecAPIKeyFileAndEmptyPathDrift(t *
 	var expectedAuth atomic.Value
 	expectedAuth.Store("Bearer nested-valid-A")
 	var sawShiftedBInDriftRound atomic.Bool
-	var triggerDrift atomic.Bool
+	var inDriftRound atomic.Bool
+	var shiftOnce atomic.Bool
 	var srvURL atomic.Value
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
-		if triggerDrift.Load() && auth == "Bearer nested-shifted-B" {
+		if inDriftRound.Load() && auth == "Bearer nested-shifted-B" {
 			sawShiftedBInDriftRound.Store(true)
 		}
-		if triggerDrift.CompareAndSwap(true, false) {
+		if shiftOnce.CompareAndSwap(true, false) {
 			u := srvURL.Load().(string)
 			shiftedIndex := fmt.Sprintf(
 				`{"schema":"linger.local-models-runtime-index/v1","models":[{"id":"spark-4b","base_url":%q,"pi_spec":{"model":"Spark-4B","pi_model":"localmodels-lib-spark/Spark-4B","base_url":%q,"api_key_file":%q}}]}`,
@@ -625,9 +626,11 @@ func TestCollectorLlamaScrapeSupportsNestedPiSpecAPIKeyFileAndEmptyPathDrift(t *
 		t.Fatal(err)
 	}
 	expectedAuth.Store("Bearer nested-shifted-B")
-	triggerDrift.Store(true)
+	inDriftRound.Store(true)
+	shiftOnce.Store(true)
 	now = now.Add(5 * time.Second)
 	_, _ = collector.Sample(context.Background())
+	inDriftRound.Store(false)
 	if sawShiftedBInDriftRound.Load() {
 		t.Fatal("collector retried 401 with shifted nested pi_spec.api_key_file B after empty path A")
 	}
@@ -640,5 +643,30 @@ func TestCollectorLlamaScrapeSupportsNestedPiSpecAPIKeyFileAndEmptyPathDrift(t *
 	}
 	if len(snap3.Inference.Slots) != 1 {
 		t.Fatalf("expected re-bound nested path B scrape to succeed, got %+v", snap3.Inference)
+	}
+
+	// 4. P1-2: Atomic same-layer binding in api_key_cache: top-level endpoint A
+	//    with keyPathA and nested pi_spec endpoint B with NO api_key_file must
+	//    NEVER inherit keyPathA onto endpoint B, while endpoint A still resolves it.
+	crossDir := t.TempDir()
+	keyPathA := filepath.Join(crossDir, "key-endpoint-A")
+	if err := os.WriteFile(keyPathA, []byte("secret-for-A\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	crossIndex := fmt.Sprintf(
+		`{"schema":"linger.local-models-runtime-index/v1","models":[{"id":"spark-cross","base_url":"http://127.0.0.1:18501/v1","api_key_file":%q,"pi_spec":{"model":"Spark-B","pi_model":"localmodels-lib-spark/Spark-B","base_url":"http://127.0.0.1:18502/v1"}}]}`,
+		keyPathA,
+	)
+	if err := os.WriteFile(filepath.Join(crossDir, "runtime-index.json"), []byte(crossIndex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	crossCache := newLoopbackAPIKeyCache()
+	srcB := crossCache.lookupSources(crossDir, "spark-cross", "localmodels-lib-spark/Spark-B", "http://127.0.0.1:18502/v1")
+	if srcB.indexKey != "" || srcB.indexKeyPath != "" {
+		t.Fatalf("api_key_cache inherited endpointA key onto endpointB: %+v", srcB)
+	}
+	srcA := crossCache.lookupSources(crossDir, "spark-cross", "", "http://127.0.0.1:18501/v1")
+	if srcA.indexKey != "secret-for-A" || srcA.indexKeyPath != filepath.Clean(keyPathA) {
+		t.Fatalf("api_key_cache(endpointA) = %+v, want secret-for-A at %q", srcA, filepath.Clean(keyPathA))
 	}
 }

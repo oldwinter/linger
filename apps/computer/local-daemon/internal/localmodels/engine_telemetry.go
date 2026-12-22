@@ -973,8 +973,7 @@ func resolveEngineTelemetryTargets(stateDir string) []engineTelemetryTarget {
 		if scan.fromRuntimeIndex {
 			basis = EngineTelemetryBasisRuntimeIndex
 		}
-		resolvedBaseURL := rec.resolveBaseURL()
-		resolvedKeyFile := rec.resolveAPIKeyFile()
+		resolvedBaseURL, resolvedKeyFile := rec.resolvePrimaryEndpointAuth()
 		target := buildEngineTelemetryTarget(
 			rec.ID,
 			rec.Engine,

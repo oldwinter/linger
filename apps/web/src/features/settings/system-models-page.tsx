@@ -1037,9 +1037,9 @@ function WorkloadRouteCard({
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
-              {draftCapabilities.isLocalModel ||
-              !draftCapabilities.supportsTemperature ||
-              effectiveCustomTemperature !== null ? (
+              {draftCapabilities.supportsTemperature &&
+              (draftCapabilities.isLocalModel ||
+                effectiveCustomTemperature !== null) ? (
                 <input
                   aria-label={t(m.temperatureSliderLabel, {
                     workload: workloadTitle,

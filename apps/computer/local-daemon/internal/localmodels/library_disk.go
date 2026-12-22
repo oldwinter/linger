@@ -686,30 +686,71 @@ func (rec diskModelRecord) healthURL() string {
 	return loopbackHealthURL(baseURL, true)
 }
 
-// resolveBaseURL returns the effective endpoint BaseURL for a disk model
-// record using the same precedence as toDirectPiSpec.
-func (rec diskModelRecord) resolveBaseURL() string {
-	if rec.PiSpec != nil {
-		if u := strings.TrimSpace(rec.PiSpec.BaseURL); u != "" {
-			return u
-		}
-	}
-	return strings.TrimSpace(rec.BaseURL)
+// endpointKeyBinding pairs one layer's endpoint URL with its cleaned API key
+// file path. Key paths are never inherited across different canonical endpoints.
+type endpointKeyBinding struct {
+	baseURL    string
+	apiKeyFile string
 }
 
-// resolveAPIKeyFile returns the cleaned API key file path for a disk model
-// record using the same precedence as toDirectPiSpec (preferring a valid
-// pi_spec.api_key_file and falling back to top-level api_key_file).
-func (rec diskModelRecord) resolveAPIKeyFile() string {
+// resolveEndpointKeyBindings returns the same-layer atomic (baseURL, apiKeyFile)
+// bindings declared by a disk model record. When top-level and nested pi_spec
+// declare different canonical endpoints, each layer keeps strictly its own key
+// path; inheritance between layers is permitted only when both layers share the
+// same canonical endpoint or one layer omits its endpoint.
+func (rec diskModelRecord) resolveEndpointKeyBindings() []endpointKeyBinding {
+	topURL := strings.TrimSpace(rec.BaseURL)
+	topKey := ""
+	if p := strings.TrimSpace(rec.APIKeyFile); isSafeAbsolutePath(p) {
+		topKey = filepath.Clean(p)
+	}
+	var specURL, specKey string
 	if rec.PiSpec != nil {
+		specURL = strings.TrimSpace(rec.PiSpec.BaseURL)
 		if p := strings.TrimSpace(rec.PiSpec.APIKeyFile); isSafeAbsolutePath(p) {
-			return filepath.Clean(p)
+			specKey = filepath.Clean(p)
 		}
 	}
-	if p := strings.TrimSpace(rec.APIKeyFile); isSafeAbsolutePath(p) {
-		return filepath.Clean(p)
+	if specURL != "" && topURL != "" && !sameEndpointRoot(specURL, topURL) {
+		return []endpointKeyBinding{
+			{baseURL: specURL, apiKeyFile: specKey},
+			{baseURL: topURL, apiKeyFile: topKey},
+		}
 	}
-	return ""
+	effectiveURL := specURL
+	if effectiveURL == "" {
+		effectiveURL = topURL
+	}
+	effectiveKey := specKey
+	if effectiveKey == "" {
+		effectiveKey = topKey
+	}
+	if effectiveURL == "" && effectiveKey == "" {
+		return nil
+	}
+	return []endpointKeyBinding{{baseURL: effectiveURL, apiKeyFile: effectiveKey}}
+}
+
+// resolvePrimaryEndpointAuth returns the primary atomic (baseURL, apiKeyFile)
+// binding for this record (matching toDirectPiSpec precedence, without ever
+// inheriting a key path across different endpoints).
+func (rec diskModelRecord) resolvePrimaryEndpointAuth() (baseURL, apiKeyFile string) {
+	bindings := rec.resolveEndpointKeyBindings()
+	if len(bindings) == 0 {
+		return "", ""
+	}
+	return bindings[0].baseURL, bindings[0].apiKeyFile
+}
+
+// resolveAPIKeyFileForEndpoint returns the cleaned API key file path strictly
+// bound to targetBaseURL on the same layer.
+func (rec diskModelRecord) resolveAPIKeyFileForEndpoint(targetBaseURL string) (keyPath string, matchedEndpoint bool) {
+	for _, binding := range rec.resolveEndpointKeyBindings() {
+		if sameEndpointRoot(binding.baseURL, targetBaseURL) {
+			return binding.apiKeyFile, true
+		}
+	}
+	return "", false
 }
 
 // toDirectPiSpec extracts a DirectPiModelSpec from a persisted pi_spec (when
@@ -759,7 +800,7 @@ func (rec diskModelRecord) toDirectPiSpec() (DirectPiModelSpec, bool) {
 		if strings.TrimSpace(spec.API) == "" {
 			spec.API = "openai-completions"
 		}
-		spec.APIKeyFile = rec.resolveAPIKeyFile()
+		_, spec.APIKeyFile = rec.resolvePrimaryEndpointAuth()
 		if strings.TrimSpace(spec.Engine) == "" && rec.Engine != "" {
 			spec.Engine = rec.Engine
 		}

@@ -279,23 +279,17 @@ func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, piMode
 		}
 		entries := make([]cachedRuntimeIndexEntry, 0, len(doc.Models))
 		for _, m := range doc.Models {
-			keyFile := ""
+			topURL := strings.TrimSpace(m.BaseURL)
+			topKey := ""
+			if top := strings.TrimSpace(m.APIKeyFile); top != "" && filepath.IsAbs(top) {
+				topKey = filepath.Clean(top)
+			}
+			var specURL, specKey string
 			if m.PiSpec != nil {
+				specURL = strings.TrimSpace(m.PiSpec.BaseURL)
 				if nested := strings.TrimSpace(m.PiSpec.APIKeyFile); nested != "" && filepath.IsAbs(nested) {
-					keyFile = nested
+					specKey = filepath.Clean(nested)
 				}
-			}
-			if keyFile == "" {
-				if top := strings.TrimSpace(m.APIKeyFile); top != "" && filepath.IsAbs(top) {
-					keyFile = top
-				}
-			}
-			if keyFile == "" {
-				continue
-			}
-			baseURL := strings.TrimSpace(m.BaseURL)
-			if m.PiSpec != nil && strings.TrimSpace(m.PiSpec.BaseURL) != "" {
-				baseURL = strings.TrimSpace(m.PiSpec.BaseURL)
 			}
 			piModelVal := strings.TrimSpace(m.PiModel)
 			if piModelVal == "" && m.PiSpec != nil {
@@ -305,14 +299,37 @@ func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, piMode
 			if endpointModelVal == "" && m.PiSpec != nil {
 				endpointModelVal = strings.TrimSpace(m.PiSpec.Model)
 			}
-			entries = append(entries, cachedRuntimeIndexEntry{
-				id:            strings.TrimSpace(m.ID),
-				piModel:       piModelVal,
-				gatewayModel:  strings.TrimSpace(m.GatewayModel),
-				endpointModel: endpointModelVal,
-				normalizedURL: normalizeLoopbackKeyURL(baseURL),
-				apiKeyFile:    filepath.Clean(keyFile),
-			})
+			normTop := normalizeLoopbackKeyURL(topURL)
+			normSpec := normalizeLoopbackKeyURL(specURL)
+			appendEntry := func(normURL, keyFile string) {
+				if normURL == "" || keyFile == "" {
+					return
+				}
+				entries = append(entries, cachedRuntimeIndexEntry{
+					id:            strings.TrimSpace(m.ID),
+					piModel:       piModelVal,
+					gatewayModel:  strings.TrimSpace(m.GatewayModel),
+					endpointModel: endpointModelVal,
+					normalizedURL: normURL,
+					apiKeyFile:    keyFile,
+				})
+			}
+			// Atomic same-layer binding: when top-level and nested pi_spec declare
+			// different canonical endpoints, NEVER inherit a key across layers.
+			if normSpec != "" && normTop != "" && normSpec != normTop {
+				appendEntry(normSpec, specKey)
+				appendEntry(normTop, topKey)
+				continue
+			}
+			effectiveNorm := normSpec
+			if effectiveNorm == "" {
+				effectiveNorm = normTop
+			}
+			effectiveKey := specKey
+			if effectiveKey == "" {
+				effectiveKey = topKey
+			}
+			appendEntry(effectiveNorm, effectiveKey)
 		}
 		k.runtimeIndexSize = info.Size()
 		k.runtimeIndexMod = modNano

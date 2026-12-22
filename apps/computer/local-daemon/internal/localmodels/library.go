@@ -196,12 +196,13 @@ type Library struct {
 	// status read (catalogKey); nil before the first one.
 	catalog *string
 	// unreadable is whether the last status read failed.
-	unreadable      bool
-	jobs            map[string]*job
-	downloadTracker *downloadProgressTracker
-	probes          map[string]*activeProbe
-	probeUnknown    map[string]probeTarget
-	polySlots       map[string]polySlotResult
+	unreadable         bool
+	jobs               map[string]*job
+	downloadTracker    *downloadProgressTracker
+	probes             map[string]*activeProbe
+	probeUnknown       map[string]probeTarget
+	probeDriftAttempts map[string]probeDriftState
+	polySlots          map[string]polySlotResult
 	// polySlotGenerations fences in-flight slot lookups against lifecycle changes.
 	polySlotGenerations          map[string]uint64
 	engineTelemetryAuthBackoff   map[string]engineAuthBackoffEntry
@@ -373,7 +374,7 @@ func New(options Options) *Library {
 		hostMetalWorkingSetBytes: options.HostMetalWorkingSetBytes,
 		managedPiRoots:           options.ManagedPiRoots,
 		withPiSettingsSync:       options.WithPiSettingsSync,
-		now:                      nowFunc, healthCheck: gatewayAnswers, ctx: ctx, stop: stop, jobs: make(map[string]*job), downloadTracker: newDownloadProgressTracker(defaultDownloadStallGrace), probes: make(map[string]*activeProbe), probeUnknown: make(map[string]probeTarget),
+		now:                      nowFunc, healthCheck: gatewayAnswers, ctx: ctx, stop: stop, jobs: make(map[string]*job), downloadTracker: newDownloadProgressTracker(defaultDownloadStallGrace), probes: make(map[string]*activeProbe), probeUnknown: make(map[string]probeTarget), probeDriftAttempts: make(map[string]probeDriftState),
 		polySlots:           make(map[string]polySlotResult),
 		polySlotGenerations: make(map[string]uint64),
 		prefixWarmups:       make(map[string]*activePrefixWarmup), prefixWarmed: make(map[string]prefixWarmupFingerprint),

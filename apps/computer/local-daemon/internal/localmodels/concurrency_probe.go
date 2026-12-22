@@ -3,6 +3,8 @@ package localmodels
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -471,6 +473,54 @@ func lookupEndpointBoundDeployAuth(toolStateDir, modelID, baseURL string) (reque
 	return requestModel, apiKey
 }
 
+// canonicalProbeAuthPath collapses a deploy directory's primary/pinned pair
+// (`api-key` and `.pinned-api-key`) to one canonical path (`deploy_dir/api-key`)
+// so probeTarget equality treats primary and pinned keys in the same deploy
+// directory identically across refreshes.
+func canonicalProbeAuthPath(keyPath string) string {
+	trimmed := strings.TrimSpace(keyPath)
+	if trimmed == "" {
+		return ""
+	}
+	clean := filepath.Clean(trimmed)
+	if filepath.Base(clean) == ".pinned-api-key" {
+		return filepath.Join(filepath.Dir(clean), "api-key")
+	}
+	return clean
+}
+
+// sameDeployAuthPair reports whether pathA and pathB either point to the exact
+// same cleaned path or are the primary/pinned key pair (`api-key` and
+// `.pinned-api-key`) inside the exact same deploy directory.
+func sameDeployAuthPair(pathA, pathB string) bool {
+	if strings.TrimSpace(pathA) == "" || strings.TrimSpace(pathB) == "" {
+		return false
+	}
+	return canonicalProbeAuthPath(pathA) == canonicalProbeAuthPath(pathB)
+}
+
+// probeAuthKeyState computes a lightweight secret-free version token for
+// keyPath (falling back to sibling `.pinned-api-key` when `api-key` is empty)
+// so writing a valid key in-place automatically invalidates stale probeUnknown
+// entries while stably empty/missing files keep a deterministic "empty" token.
+func probeAuthKeyState(keyPath string) string {
+	trimmed := strings.TrimSpace(keyPath)
+	if trimmed == "" {
+		return ""
+	}
+	clean := filepath.Clean(trimmed)
+	key := readTelemetryAPIKey(clean)
+	if key == "" && filepath.Base(clean) == "api-key" {
+		siblingPinned := filepath.Join(filepath.Dir(clean), ".pinned-api-key")
+		key = readTelemetryAPIKey(siblingPinned)
+	}
+	if key == "" {
+		return "empty"
+	}
+	sum := sha256.Sum256([]byte(key))
+	return "key:" + hex.EncodeToString(sum[:8])
+}
+
 func lookupRuntimeIndexAuthWithModelAndPath(toolStateDir, modelID, baseURL string) (requestModel, apiKey, keyPath string) {
 	requestModel = modelID
 	trimmedModel := strings.TrimSpace(modelID)
@@ -483,17 +533,16 @@ func lookupRuntimeIndexAuthWithModelAndPath(toolStateDir, modelID, baseURL strin
 	}
 	var fallbackModel, fallbackEmptyPath string
 	for _, record := range index.models {
-		if !sameEndpointRoot(record.resolveBaseURL(), baseURL) {
-			continue
-		}
 		matchesModel := record.ID == trimmedModel ||
 			(record.PiModel != "" && record.PiModel == trimmedModel) ||
 			(record.PiSpec != nil && (strings.TrimSpace(record.PiSpec.Model) == trimmedModel || NormalizeLocalPiModel(record.PiSpec.PiModel) == trimmedModel))
 		if !matchesModel {
 			continue
 		}
-		cleanPath := record.resolveAPIKeyFile()
-		if cleanPath == "" {
+		// Atomic same-layer endpoint+key lookup: never inherit a key path from
+		// a different endpoint layer.
+		cleanPath, matchedEndpoint := record.resolveAPIKeyFileForEndpoint(baseURL)
+		if !matchedEndpoint || cleanPath == "" {
 			continue
 		}
 		resolvedModel := modelID
@@ -522,19 +571,19 @@ func lookupRuntimeIndexAuthWithPath(toolStateDir, modelID, baseURL string) (apiK
 }
 
 // verifyProbeDiskBinding checks whether expectedKeyPath still matches the
-// configured metadata key path for (modelID, baseURL) in runtime-index.json or
-// library/models/*.json, independent of whether the key file is currently
-// readable or non-empty.
+// configured metadata key path (or its same-deploy primary/pinned pair) for
+// (modelID, baseURL) in runtime-index.json or library/models/*.json,
+// independent of whether the key file is currently readable or non-empty.
 func verifyProbeDiskBinding(toolStateDir, modelID, baseURL, expectedKeyPath string) bool {
 	if toolStateDir == "" || expectedKeyPath == "" {
 		return true
 	}
 	cleanExpected := filepath.Clean(expectedKeyPath)
-	if _, idxPath := lookupRuntimeIndexAuthWithPath(toolStateDir, modelID, baseURL); idxPath != "" && idxPath == cleanExpected {
+	if _, idxPath := lookupRuntimeIndexAuthWithPath(toolStateDir, modelID, baseURL); idxPath != "" && sameDeployAuthPair(idxPath, cleanExpected) {
 		return true
 	}
 	_, _, deployPath := lookupEndpointBoundDeployAuthWithPath(toolStateDir, modelID, baseURL)
-	return deployPath != "" && deployPath == cleanExpected
+	return deployPath != "" && sameDeployAuthPair(deployPath, cleanExpected)
 }
 
 func normalizeEndpointURL(raw string) string {
@@ -737,51 +786,71 @@ type probeAuthBinding struct {
 }
 
 func (p *concurrencyProber) resolveAuthWithBinding(model wire.LocalModel, baseURL string) probeAuthBinding {
+	var emptyCallback *probeAuthBinding
 	if p != nil && p.authLookupWithBinding != nil {
 		if reqModel, key, keyPath, ok := p.authLookupWithBinding(model, baseURL); ok {
 			if strings.TrimSpace(reqModel) == "" {
 				reqModel = model.ID
 			}
-			return probeAuthBinding{
+			b := probeAuthBinding{
 				requestModel: reqModel,
 				apiKey:       key,
 				keyPath:      keyPath,
 				fromCallback: true,
 			}
+			if key != "" {
+				return b
+			}
+			// Keep empty callback as fallback only; do NOT shadow valid
+			// same-endpoint index or deploy (.pinned-api-key) credentials.
+			emptyCallback = &b
 		}
-	}
-	if p != nil && p.authLookup != nil {
+	} else if p != nil && p.authLookup != nil {
 		if reqModel, key, ok := p.authLookup(model, baseURL); ok {
 			if strings.TrimSpace(reqModel) == "" {
 				reqModel = model.ID
 			}
-			return probeAuthBinding{
+			b := probeAuthBinding{
 				requestModel: reqModel,
 				apiKey:       key,
 				fromCallback: true,
 			}
+			if key != "" {
+				return b
+			}
+			emptyCallback = &b
 		}
 	}
-	// Check runtime-index.json (including nested pi_spec.api_key_file) before
-	// legacy deploy records so first-load probes launched before l.specs is
-	// published still resolve valid PiSpec credentials without a bogus 401.
+	// Check runtime-index.json (including atomic same-layer pi_spec.api_key_file)
+	// before legacy deploy records so first-load probes launched before l.specs is
+	// published — and empty PiSpec callbacks — resolve valid credentials cleanly.
 	idxModel, idxKey, idxPath := lookupRuntimeIndexAuthWithModelAndPath(p.toolStateDir, model.ID, baseURL)
-	if idxKey != "" {
+	if idxKey != "" && (emptyCallback == nil || emptyCallback.keyPath == "" || sameDeployAuthPair(emptyCallback.keyPath, idxPath)) {
+		reqModel := idxModel
+		if emptyCallback != nil && emptyCallback.requestModel != "" {
+			reqModel = emptyCallback.requestModel
+		}
 		return probeAuthBinding{
-			requestModel: idxModel,
+			requestModel: reqModel,
 			apiKey:       idxKey,
 			keyPath:      idxPath,
 			fromDisk:     idxPath != "",
 		}
 	}
 	reqModel, key, keyPath := lookupEndpointBoundDeployAuthWithPath(p.toolStateDir, model.ID, baseURL)
-	if key != "" {
+	if key != "" && (emptyCallback == nil || emptyCallback.keyPath == "" || sameDeployAuthPair(emptyCallback.keyPath, keyPath)) {
+		if emptyCallback != nil && emptyCallback.requestModel != "" {
+			reqModel = emptyCallback.requestModel
+		}
 		return probeAuthBinding{
 			requestModel: reqModel,
 			apiKey:       key,
 			keyPath:      keyPath,
 			fromDisk:     keyPath != "",
 		}
+	}
+	if emptyCallback != nil {
+		return *emptyCallback
 	}
 	if idxPath != "" {
 		return probeAuthBinding{
@@ -822,7 +891,7 @@ func (p *concurrencyProber) verifyAuthBinding(model wire.LocalModel, baseURL str
 			if strings.TrimSpace(reqModel) == "" {
 				reqModel = model.ID
 			}
-			if reqModel != binding.requestModel || keyPath != binding.keyPath {
+			if reqModel != binding.requestModel || (binding.keyPath != "" && !sameDeployAuthPair(keyPath, binding.keyPath)) || (binding.keyPath == "" && keyPath != "") {
 				return false
 			}
 			if keyPath == "" && key != binding.apiKey {
@@ -1097,10 +1166,18 @@ func (p *concurrencyProber) runChatCompletion(ctx context.Context, baseURL, mode
 	return elapsed, nil
 }
 
+const maxProbeBindingDriftRefreshes = 2
+
 type probeTarget struct {
-	fp          probeFingerprint
-	baseURL     string
-	authKeyPath string
+	fp           probeFingerprint
+	baseURL      string
+	authKeyPath  string
+	authKeyState string
+}
+
+type probeDriftState struct {
+	target probeTarget
+	count  int
 }
 
 type activeProbe struct {
@@ -1225,11 +1302,15 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 		lookup.slots, lookup.status = l.prober.readPolyStrataSlots(ctx, lookup.modelID, lookup.target.baseURL)
 	}
 
-	// Resolve disk auth key paths outside l.mu so refresh 1 (before l.specs is
-	// populated) and refresh 2 (after l.specs is populated) produce identical
-	// authKeyPath values when the binding has not changed.
+	// Resolve disk auth key paths and key-state tokens outside l.mu so
+	// refresh 1 (before l.specs is populated) and refresh 2 (after l.specs is
+	// populated) produce identical target keys when unchanged, while in-place
+	// key writes automatically invalidate stale probeUnknown entries.
 	diskAuthPaths := make(map[string]string)
-	if l.prober != nil && l.prober.toolStateDir != "" {
+	diskAuthStates := make(map[string]string)
+	if l.prober != nil {
+		l.mu.Lock()
+		specsSnapshot := make(map[string]string, len(snapshot.Models))
 		for _, model := range snapshot.Models {
 			if model.State != "loaded" || model.Endpoint == nil {
 				continue
@@ -1238,12 +1319,30 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 			if !ok {
 				continue
 			}
-			_, keyPath := lookupRuntimeIndexAuthWithPath(l.prober.toolStateDir, model.ID, baseURL)
-			if keyPath == "" {
-				_, _, keyPath = lookupEndpointBoundDeployAuthWithPath(l.prober.toolStateDir, model.ID, baseURL)
+			if specPath := l.lookupSpecAuthKeyPathLocked(model, baseURL); specPath != "" {
+				specsSnapshot[model.ID] = specPath
+			}
+		}
+		l.mu.Unlock()
+		for _, model := range snapshot.Models {
+			if model.State != "loaded" || model.Endpoint == nil {
+				continue
+			}
+			baseURL, ok := parseLoopbackBaseURL(model.Endpoint.BaseURL)
+			if !ok {
+				continue
+			}
+			keyPath := specsSnapshot[model.ID]
+			if keyPath == "" && l.prober.toolStateDir != "" {
+				_, keyPath = lookupRuntimeIndexAuthWithPath(l.prober.toolStateDir, model.ID, baseURL)
+				if keyPath == "" {
+					_, _, keyPath = lookupEndpointBoundDeployAuthWithPath(l.prober.toolStateDir, model.ID, baseURL)
+				}
 			}
 			if keyPath != "" {
-				diskAuthPaths[model.ID] = filepath.Clean(keyPath)
+				canonical := canonicalProbeAuthPath(keyPath)
+				diskAuthPaths[model.ID] = canonical
+				diskAuthStates[model.ID] = probeAuthKeyState(canonical)
 			}
 		}
 	}
@@ -1351,14 +1450,19 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 			model.Concurrency = nil
 			continue
 		}
-		authKeyPath := l.lookupSpecAuthKeyPathLocked(*model, baseURL)
+		authKeyPath := canonicalProbeAuthPath(l.lookupSpecAuthKeyPathLocked(*model, baseURL))
 		if authKeyPath == "" {
 			authKeyPath = diskAuthPaths[model.ID]
 		}
+		authKeyState := diskAuthStates[model.ID]
+		if authKeyPath != "" && authKeyPath != diskAuthPaths[model.ID] {
+			authKeyState = probeAuthKeyState(authKeyPath)
+		}
 		target := probeTarget{
-			baseURL:     baseURL,
-			fp:          fp,
-			authKeyPath: authKeyPath,
+			baseURL:      baseURL,
+			fp:           fp,
+			authKeyPath:  authKeyPath,
+			authKeyState: authKeyState,
 		}
 		loadedTargets[model.ID] = target
 		promptWords := l.prober.cfg.promptWords
@@ -1386,6 +1490,11 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 	for id, unknownTarget := range l.probeUnknown {
 		if currentTarget, ok := loadedTargets[id]; !ok || currentTarget != unknownTarget {
 			delete(l.probeUnknown, id)
+		}
+	}
+	for id, drift := range l.probeDriftAttempts {
+		if currentTarget, ok := loadedTargets[id]; !ok || currentTarget != drift.target {
+			delete(l.probeDriftAttempts, id)
 		}
 	}
 	for id, active := range l.probes {
@@ -1435,10 +1544,27 @@ func (l *Library) runConcurrencyProbe(ctx context.Context, probe *activeProbe, m
 	if measured {
 		l.prober.cache.put(target.fp, detected, l.now())
 		delete(l.probeUnknown, modelID)
+		delete(l.probeDriftAttempts, modelID)
 	} else if !bindingInvalidated {
 		l.probeUnknown[modelID] = target
+		delete(l.probeDriftAttempts, modelID)
 	} else {
-		delete(l.probeUnknown, modelID)
+		if l.probeDriftAttempts == nil {
+			l.probeDriftAttempts = make(map[string]probeDriftState)
+		}
+		drift := l.probeDriftAttempts[modelID]
+		if drift.target != target {
+			drift = probeDriftState{target: target}
+		}
+		drift.count++
+		l.probeDriftAttempts[modelID] = drift
+		if drift.count <= maxProbeBindingDriftRefreshes {
+			delete(l.probeUnknown, modelID)
+		} else {
+			// Hard-bounded drift guard: settle into probeUnknown after bounded
+			// retries so persistent mismatch can never trigger an infinite Refresh loop.
+			l.probeUnknown[modelID] = target
+		}
 	}
 	closed := l.closed
 	l.mu.Unlock()
@@ -1467,6 +1593,7 @@ func (l *Library) cancelProbeLocked(modelID string) bool {
 		return false
 	}
 	delete(l.probeUnknown, modelID)
+	delete(l.probeDriftAttempts, modelID)
 	delete(l.polySlots, modelID)
 	if generation, ok := l.polySlotGenerations[modelID]; ok {
 		l.polySlotGenerations[modelID] = generation + 1
@@ -1488,6 +1615,7 @@ func (l *Library) cancelAllProbes() {
 		delete(l.probes, id)
 	}
 	clear(l.probeUnknown)
+	clear(l.probeDriftAttempts)
 	clear(l.polySlots)
 	clear(l.polySlotGenerations)
 }

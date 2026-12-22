@@ -1685,6 +1685,7 @@ describe("SystemModelsPage", () => {
     expect(
       within(triageCard).getByTestId("workload-temperature-input"),
     ).toBeDisabled();
+    expect(within(triageCard).queryByRole("slider")).toBeNull();
     expect(
       within(triageCard).getByText(/fixed sampling temperature/u),
     ).toBeVisible();
@@ -1957,6 +1958,9 @@ describe("SystemModelsPage", () => {
       expect(
         within(card).getByTestId("workload-temperature-input"),
       ).toBeDisabled();
+      // P2-3: Unsupported cloud models (o3, Claude Opus 4.7, Sonnet 4.6, etc.)
+      // hide the range slider so no misleading 0.3/0.4 thumb is rendered.
+      expect(within(card).queryByRole("slider")).toBeNull();
     }
 
     // Saving gpt-5-mini omits stale runtime_temperature.
@@ -2243,6 +2247,9 @@ describe("SystemModelsPage", () => {
       expect(
         within(card).getByTestId("workload-temperature-input"),
       ).toBeDisabled();
+      // P2-3: Unsupported cloud models (o3, Claude Opus 4.7, Sonnet 4.6, etc.)
+      // hide the range slider so no misleading 0.3/0.4 thumb is rendered.
+      expect(within(card).queryByRole("slider")).toBeNull();
       fireEvent.click(within(card).getByRole("button", { name: "Save" }));
     }
 
