@@ -2,6 +2,7 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -120,11 +121,12 @@ describe("validatePrebuiltP0Artifact (P2-1)", () => {
       }),
     ).rejects.toThrow(/control characters/i);
 
+    const outsideRegularBin = realpathSync("/bin/sh");
     await expect(
       validatePrebuiltP0Artifact({
         envVar: "LINGER_P0_DAEMON_BINARY",
         label: "daemon",
-        rawPath: "/bin/sh",
+        rawPath: outsideRegularBin,
         kind: "executable",
         sourceRoots: [srcDir],
       }),
@@ -181,9 +183,10 @@ describe("validatePrebuiltP0Artifact (P2-1)", () => {
     const oldTime = new Date(Date.now() - 60_000);
     utimesSync(srcFile, oldTime, oldTime);
 
+    const outsideRegularBin = realpathSync("/bin/sh");
     symlinkSync(realBin, binLink);
-    symlinkSync("/bin/sh", escapeBinLink);
-    symlinkSync("/bin", escapeParentLink);
+    symlinkSync(outsideRegularBin, escapeBinLink);
+    symlinkSync(path.dirname(outsideRegularBin), escapeParentLink);
     symlinkSync(realTeamhubJs, path.join(cliDirWithSymlinkEntry, "teamhub.js"));
 
     await expect(
@@ -206,12 +209,12 @@ describe("validatePrebuiltP0Artifact (P2-1)", () => {
       }),
     ).rejects.toThrow(/symbolic link|outside trusted/i);
 
-    // Parent directory symlink pointing to /bin escapes trusted root even if leaf is regular.
+    // Parent directory symlink pointing to a system dir escapes trusted root even if leaf is regular.
     await expect(
       validatePrebuiltP0Artifact({
         envVar: "LINGER_P0_DAEMON_BINARY",
         label: "daemon",
-        rawPath: path.join(escapeParentLink, "sh"),
+        rawPath: path.join(escapeParentLink, path.basename(outsideRegularBin)),
         kind: "executable",
         sourceRoots: [srcDir],
       }),

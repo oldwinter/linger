@@ -2650,6 +2650,13 @@ describe.skipIf(!runGoLocalDaemonE2E)(
         expect(agyS2View?.instanceId).toBe(upgradedInstanceId);
         expect(codexS2View?.instanceId).toBe(upgradedInstanceId);
 
+        const agyS2Visible = readVisibleBindingsDb(stateDir, agyContextKey);
+        const codexS2Visible = readVisibleBindingsDb(stateDir, codexContextKey);
+        const agyS2EffectiveWorkspace =
+          agyS2Visible?.visibleFolder ?? agyS2View!.workspacePath;
+        const codexS2EffectiveWorkspace =
+          codexS2Visible?.visibleFolder ?? codexS2View!.workspacePath;
+
         const agyS2RuntimeHome = computeRuntimeHomeDir({
           stateDir,
           tenantId: stack.tenantId,
@@ -2666,8 +2673,28 @@ describe.skipIf(!runGoLocalDaemonE2E)(
           executionContextKey: codexContextKey,
           providerType: "codex",
         });
+        expect(
+          existsSync(
+            path.join(
+              agyS2EffectiveWorkspace,
+              "playground",
+              "e2e-runtime-records.jsonl",
+            ),
+          ),
+          `expected runtime records in effective workspace ${agyS2EffectiveWorkspace}`,
+        ).toBe(true);
+        expect(
+          existsSync(
+            path.join(
+              codexS2EffectiveWorkspace,
+              "playground",
+              "e2e-runtime-records.jsonl",
+            ),
+          ),
+          `expected runtime records in effective workspace ${codexS2EffectiveWorkspace}`,
+        ).toBe(true);
         const agyS2Records = readRuntimeRecords(
-          agyS2View!.workspacePath,
+          agyS2EffectiveWorkspace,
           path.join(
             agyS2RuntimeHome,
             "gemini",
@@ -2677,7 +2704,7 @@ describe.skipIf(!runGoLocalDaemonE2E)(
           ),
         );
         const codexS2Records = readRuntimeRecords(
-          codexS2View!.workspacePath,
+          codexS2EffectiveWorkspace,
           path.join(codexS2RuntimeHome, "e2e-runtime-records.jsonl"),
         );
         expect(
