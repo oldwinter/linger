@@ -655,6 +655,12 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.unifiedGatewayUnloadModel, modelId),
     getMetrics: () => ipcRenderer.invoke(IPC.unifiedGatewayMetrics),
   },
+  localModelsUx: {
+    getEngineLogs: (request) =>
+      ipcRenderer.invoke(IPC.localModelsUxGetEngineLogs, request),
+    resetDefaults: (request) =>
+      ipcRenderer.invoke(IPC.localModelsUxResetDefaults, request),
+  },
   gatewayMode: {
     getState: () => ipcRenderer.invoke(GATEWAY_MODE_IPC.getState),
     checkBusy: () => ipcRenderer.invoke(GATEWAY_MODE_IPC.checkBusy),

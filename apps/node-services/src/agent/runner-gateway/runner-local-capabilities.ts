@@ -421,7 +421,9 @@ export class RunnerLocalCapabilities {
    * stored, or echoed back.
    */
   async modelSource(command: LocalModelSourceCommand): Promise<{
-    readonly status?: ModelSourceStatus;
+    readonly status?: ModelSourceStatus & {
+      readonly byok_display_name_supported?: boolean;
+    };
     readonly testResult?: ByokTestResult;
     readonly modelList?: ByokModelList;
   }> {
@@ -480,11 +482,19 @@ export class RunnerLocalCapabilities {
         "Local Computer must be upgraded to use Antigravity as a model source",
       );
     }
+    const byokDisplayNameSupported =
+      connection.byokDisplayNameSupported === true;
+    if (command.byok?.display_name !== undefined && !byokDisplayNameSupported) {
+      throw new LocalComputerCapabilityError(
+        "Local Computer must be upgraded to configure BYOK model display aliases",
+      );
+    }
     const timeoutMs =
       command.action === "apply"
         ? MODEL_SOURCE_APPLY_TIMEOUT_MS
         : MODEL_SOURCE_STATUS_TIMEOUT_MS;
     const commandId = this.context.createId();
+    const wireByok = command.byok;
     const envelope = parseAgentToDaemonEnvelope({
       type: "execute",
       kind: "model_source",
@@ -499,7 +509,7 @@ export class RunnerLocalCapabilities {
       ...(command.mode ? { mode: command.mode } : {}),
       ...(command.runtime ? { runtime: command.runtime } : {}),
       ...(command.localModelId ? { local_model_id: command.localModelId } : {}),
-      ...(command.byok ? { byok: command.byok } : {}),
+      ...(wireByok ? { byok: wireByok } : {}),
     });
     const signal = command.signal;
     let onAbort: (() => void) | undefined;
@@ -547,7 +557,15 @@ export class RunnerLocalCapabilities {
       );
     }
     return {
-      ...(result.status ? { status: result.status } : {}),
+      ...(result.status
+        ? {
+            status: {
+              ...result.status,
+              byok_display_name_supported:
+                connection.byokDisplayNameSupported === true,
+            },
+          }
+        : {}),
       ...(result.test_result ? { testResult: result.test_result } : {}),
       ...(result.model_list ? { modelList: result.model_list } : {}),
     };

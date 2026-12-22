@@ -374,4 +374,56 @@ describe("Agent Management model-source routes", () => {
       );
     }
   });
+
+  it("preserves tri-state BYOK display_name semantics: omitted (keep), empty string (clear), and non-empty (set)", async () => {
+    const captured: LocalModelSourceCommand[] = [];
+    const fn = vi.fn(async (cmd: LocalModelSourceCommand) => {
+      captured.push(cmd);
+      return { status: sampleStatus };
+    });
+    const app = buildTestApp(fn);
+    const baseByok = {
+      base_url: "https://api.anthropic.com",
+      path: "/v1",
+      endpoint: "/messages",
+      protocol: "anthropic",
+      model_id: "claude-sonnet-4-6",
+      reuse_saved_key: true,
+    };
+
+    // 1. Omitted display_name -> key absent (preserve existing alias).
+    const omitRes = await app.request(basePath, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "byok", runtime: "pi", byok: baseByok }),
+    });
+    expect(omitRes.status).toBe(200);
+    expect(captured[0]?.byok).not.toHaveProperty("display_name");
+
+    // 2. Explicit empty/whitespace display_name -> forwarded as "" (explicit clear).
+    const clearRes = await app.request(basePath, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        mode: "byok",
+        runtime: "pi",
+        byok: { ...baseByok, display_name: "   " },
+      }),
+    });
+    expect(clearRes.status).toBe(200);
+    expect(captured[1]?.byok?.display_name).toBe("");
+
+    // 3. Explicit non-empty display_name -> trimmed and forwarded.
+    const setRes = await app.request(basePath, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        mode: "byok",
+        runtime: "pi",
+        byok: { ...baseByok, display_name: "  Fast Claude  " },
+      }),
+    });
+    expect(setRes.status).toBe(200);
+    expect(captured[2]?.byok?.display_name).toBe("Fast Claude");
+  });
 });

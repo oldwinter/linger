@@ -1,5 +1,6 @@
 import {
   ArrowUpRight01Icon,
+  ComputerTerminal01Icon,
   RefreshIcon,
   Search01Icon,
 } from "@hugeicons/core-free-icons";
@@ -23,6 +24,7 @@ import { cn } from "@/lib/cn";
 
 import { HardwareBudgetBar } from "./hardware-budget-bar";
 import { localModelsMessages as m } from "./local-models.messages";
+import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
 import {
   localModelsHubSearchQueryOptions,
   type HubSearchFitGrade,
@@ -501,16 +503,20 @@ export function LocalModelsHeaderUtilities({
   canRecheck,
   client,
   computerId,
+  logsOpen = false,
   onOpenDetails,
   onRecheck,
+  onToggleLogs,
   rechecking,
   tenantId,
 }: {
   readonly canRecheck: boolean;
   readonly client: TeamHubClient;
   readonly computerId: string;
+  readonly logsOpen?: boolean;
   readonly onOpenDetails: () => void;
   readonly onRecheck: () => void;
+  readonly onToggleLogs?: () => void;
   readonly rechecking: boolean;
   readonly tenantId: string;
 }) {
@@ -539,6 +545,18 @@ export function LocalModelsHeaderUtilities({
             {t(m.recheckMemory)}
           </Button>
         </>
+      ) : null}
+      {onToggleLogs ? (
+        <Button
+          aria-pressed={logsOpen}
+          data-open-engine-logs=""
+          onClick={onToggleLogs}
+          size="compact"
+          tone={logsOpen ? "secondary" : "subtle"}
+        >
+          <Icon icon={ComputerTerminal01Icon} size={14} />
+          {t(ux.logsOpenButton)}
+        </Button>
       ) : null}
       <Button onClick={onOpenDetails} size="compact" tone="subtle">
         {t(m.details)}

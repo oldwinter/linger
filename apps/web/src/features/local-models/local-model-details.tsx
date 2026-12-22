@@ -25,6 +25,7 @@ import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 
+import { useCheckupInterfaceMode } from "./health-checkup/checkup-command-copy";
 import { engineNameCopy } from "./local-model-engine";
 import { LocalModelEngineUpgradeSection } from "./local-model-engine-upgrade";
 import {
@@ -67,6 +68,17 @@ import {
   safeModelSourceUrl,
   type ModelEntry,
 } from "./local-models-rules";
+import { classifyModelFluency } from "./locmodel-ux-lingerx/fluency-rating";
+import { FluencyRatingBadge } from "./locmodel-ux-lingerx/fluency-rating-badge";
+import {
+  quantTierLabel,
+  resolveQuantTier,
+} from "./locmodel-ux-lingerx/inline-quant-selector";
+import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
+import {
+  containsSimpleModeJargon,
+  formatSimpleModelName,
+} from "./locmodel-ux-lingerx/simple-mode-copy";
 import {
   CapabilityMatrix,
   ComparisonBar,
@@ -437,14 +449,20 @@ function VariantComparisonTable({
   controls,
   defaultModelId,
   disabled,
+  isSimpleMode = false,
+  onSelectVariant,
   t,
   variants,
+  view,
 }: {
   readonly controls?: VariantRowControls;
   readonly defaultModelId: string;
   readonly disabled: boolean;
+  readonly isSimpleMode?: boolean;
+  readonly onSelectVariant?: (modelId: string) => void;
   readonly t: Translate;
   readonly variants: readonly ModelEntry[];
+  readonly view: LocalModelsView;
 }) {
   if (variants.length <= 1) return null;
 
@@ -455,27 +473,42 @@ function VariantComparisonTable({
     >
       <div className="flex items-center justify-between gap-2 border-b border-border/60 px-3.5 py-2">
         <span className="text-xs font-medium text-foreground">
-          {t(m.variantsHeading, { count: variants.length })}
+          {t(isSimpleMode ? ux.simpleVariantsHeading : m.variantsHeading, {
+            count: variants.length,
+          })}
         </span>
       </div>
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[560px] text-left text-xs">
+        <table
+          className={cn(
+            "w-full text-left text-xs",
+            isSimpleMode ? "min-w-[420px]" : "min-w-[560px]",
+          )}
+        >
           <thead className="bg-muted/40 text-[11px] text-muted-foreground">
             <tr>
               <th className="whitespace-nowrap px-3 py-2 font-medium">
                 {t(m.variantsColVariant)}
               </th>
-              <th className="whitespace-nowrap px-3 py-2 font-medium">
-                {t(m.variantsColEngine)}
-              </th>
+              {!isSimpleMode ? (
+                <th className="whitespace-nowrap px-3 py-2 font-medium">
+                  {t(m.variantsColEngine)}
+                </th>
+              ) : null}
               <th className="whitespace-nowrap px-3 py-2 text-right font-medium">
                 {t(m.variantsColMemoryDisk)}
               </th>
-              <th className="whitespace-nowrap px-3 py-2 font-medium">
-                {t(m.variantsColBaseline)}
-              </th>
+              {!isSimpleMode ? (
+                <th className="whitespace-nowrap px-3 py-2 font-medium">
+                  {t(m.variantsColBaseline)}
+                </th>
+              ) : null}
               <th className="whitespace-nowrap px-3 py-2 text-right font-medium">
-                {t(m.variantsColSpeedQuality)}
+                {t(
+                  isSimpleMode
+                    ? ux.simpleVariantsColSpeed
+                    : m.variantsColSpeedQuality,
+                )}
               </th>
               <th className="whitespace-nowrap px-3 py-2 text-right font-medium">
                 {t(m.variantsColAction)}
@@ -488,12 +521,23 @@ function VariantComparisonTable({
               const isDefault = vm.id === defaultModelId;
               const fidelity = quantFidelityMeta(vm.quant_fidelity, t);
               const engineName = engineNameCopy(vm);
-              const deltas = baselineDeltaChips(vm.baseline_comparison, t);
+              const deltas = isSimpleMode
+                ? []
+                : baselineDeltaChips(vm.baseline_comparison, t);
               const speedValue =
                 vm.tokens_per_second ?? vm.estimated_tokens_per_second;
               const speedEstimated =
                 vm.tokens_per_second === undefined &&
                 vm.estimated_tokens_per_second !== undefined;
+              const simpleFluency = isSimpleMode
+                ? classifyModelFluency(variant, view)
+                : null;
+              const variantLabel = isSimpleMode
+                ? quantTierLabel(resolveQuantTier(vm), t)
+                : vm.quant;
+              const accessibleVariantName = isSimpleMode
+                ? formatSimpleModelName(vm, t(ux.simpleFallbackModelName))
+                : vm.name;
               const isRecommendedPick =
                 vm.suitability_rank === 1 ||
                 Boolean(vm.best_for_host) ||
@@ -514,14 +558,20 @@ function VariantComparisonTable({
                     variant.status === "unavailable" && "opacity-60",
                   )}
                   data-variant-row={vm.id}
+                  data-variant-selected={isDefault ? "true" : "false"}
                   key={vm.id}
                 >
                   <td className="px-3 py-2.5 align-middle">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-mono font-medium text-foreground">
-                        {vm.quant}
+                      <span
+                        className={cn(
+                          "font-medium text-foreground",
+                          !isSimpleMode && "font-mono",
+                        )}
+                      >
+                        {variantLabel}
                       </span>
-                      {vm.bits_per_weight ? (
+                      {!isSimpleMode && vm.bits_per_weight ? (
                         <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
                           {t(m.quantBpw, {
                             bpw: vm.bits_per_weight.toFixed(2),
@@ -543,9 +593,11 @@ function VariantComparisonTable({
                       </div>
                     ) : null}
                   </td>
-                  <td className="whitespace-nowrap px-3 py-2.5 align-middle text-muted-foreground">
-                    {engineName ?? "—"}
-                  </td>
+                  {!isSimpleMode ? (
+                    <td className="whitespace-nowrap px-3 py-2.5 align-middle text-muted-foreground">
+                      {engineName ?? "—"}
+                    </td>
+                  ) : null}
                   <td className="whitespace-nowrap px-3 py-2.5 text-right align-middle font-mono tabular-nums text-foreground">
                     <div>
                       {formatGigabytes(
@@ -562,60 +614,100 @@ function VariantComparisonTable({
                       {formatGigabytes(vm.download_bytes, t)}
                     </div>
                   </td>
-                  <td className="px-3 py-2.5 align-middle">
-                    {deltas.length > 0 ? (
-                      <div className="flex flex-wrap gap-1">
-                        {deltas.map((delta) => (
-                          <span
-                            className="inline-flex rounded-sm bg-muted px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-foreground/85"
-                            key={delta}
-                          >
-                            {delta}
-                          </span>
-                        ))}
+                  {!isSimpleMode ? (
+                    <td className="px-3 py-2.5 align-middle">
+                      {deltas.length > 0 ? (
+                        <div className="flex flex-wrap gap-1">
+                          {deltas.map((delta) => (
+                            <span
+                              className="inline-flex rounded-sm bg-muted px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-foreground/85"
+                              key={delta}
+                            >
+                              {delta}
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="text-muted-foreground/60">—</span>
+                      )}
+                    </td>
+                  ) : null}
+                  <td
+                    className={cn(
+                      "whitespace-nowrap px-3 py-2.5 text-right align-middle tabular-nums",
+                      !isSimpleMode && "font-mono",
+                    )}
+                  >
+                    {isSimpleMode ? (
+                      <div className="inline-flex flex-col items-end gap-1">
+                        {simpleFluency ? (
+                          <FluencyRatingBadge entry={variant} view={view} />
+                        ) : null}
+                        {vm.quality_score !== undefined ? (
+                          <div className="text-[11px] text-muted-foreground">
+                            {t(m.qualityScoreShort, {
+                              score: Math.round(vm.quality_score),
+                            })}
+                          </div>
+                        ) : !simpleFluency ? (
+                          <span className="text-muted-foreground/60">—</span>
+                        ) : null}
                       </div>
                     ) : (
-                      <span className="text-muted-foreground/60">—</span>
-                    )}
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2.5 text-right align-middle font-mono tabular-nums">
-                    {speedValue !== undefined ? (
-                      <div
-                        className={
-                          speedEstimated
-                            ? "text-muted-foreground"
-                            : "text-foreground"
-                        }
-                      >
-                        {speedEstimated
-                          ? t(m.speedEstimatedShort, {
-                              value: formatTokensPerSec(speedValue),
-                            })
-                          : t(m.speedTokensPerSec, {
-                              value: formatTokensPerSec(speedValue),
+                      <>
+                        {speedValue !== undefined ? (
+                          <div
+                            className={
+                              speedEstimated
+                                ? "text-muted-foreground"
+                                : "text-foreground"
+                            }
+                          >
+                            {speedEstimated
+                              ? t(m.speedEstimatedShort, {
+                                  value: formatTokensPerSec(speedValue),
+                                })
+                              : t(m.speedTokensPerSec, {
+                                  value: formatTokensPerSec(speedValue),
+                                })}
+                          </div>
+                        ) : null}
+                        {vm.quality_score !== undefined ? (
+                          <div className="text-[11px] text-muted-foreground">
+                            {t(m.qualityScoreShort, {
+                              score: Math.round(vm.quality_score),
                             })}
-                      </div>
-                    ) : null}
-                    {vm.quality_score !== undefined ? (
-                      <div className="text-[11px] text-muted-foreground">
-                        {t(m.qualityScoreShort, {
-                          score: Math.round(vm.quality_score),
-                        })}
-                      </div>
-                    ) : speedValue === undefined ? (
-                      <span className="text-muted-foreground/60">—</span>
-                    ) : null}
+                          </div>
+                        ) : speedValue === undefined ? (
+                          <span className="text-muted-foreground/60">—</span>
+                        ) : null}
+                      </>
+                    )}
                   </td>
                   <td className="whitespace-nowrap px-3 py-2.5 text-right align-middle">
                     {isDefault ? (
                       <span className="text-[11px] font-medium text-muted-foreground">
                         {t(m.variantsCurrentBadge)}
                       </span>
-                    ) : controls ? (
+                    ) : controls || onSelectVariant ? (
                       <div className="inline-flex items-center justify-end gap-1.5">
-                        {canUse ? (
+                        {onSelectVariant ? (
                           <Button
-                            aria-label={t(m.useModelNamed, { name: vm.name })}
+                            aria-label={`${t(ux.variantSelectAction)} ${variantLabel}`}
+                            data-variant-select-button={vm.id}
+                            disabled={rowDisabled}
+                            onClick={() => onSelectVariant(vm.id)}
+                            size="compact"
+                            tone="subtle"
+                          >
+                            {t(ux.variantSelectAction)}
+                          </Button>
+                        ) : null}
+                        {controls && canUse ? (
+                          <Button
+                            aria-label={t(m.useModelNamed, {
+                              name: accessibleVariantName,
+                            })}
                             disabled={rowDisabled}
                             loading={switchingThis}
                             onClick={() => controls.onUseForAgents(variant)}
@@ -625,60 +717,70 @@ function VariantComparisonTable({
                             {t(m.useModel)}
                           </Button>
                         ) : null}
-                        {variant.status === "available" ? (
-                          <Button
-                            aria-label={t(m.downloadModel, { name: vm.name })}
-                            disabled={rowDisabled}
-                            loading={requested === "download"}
-                            onClick={() => controls.onDownload(vm.id)}
-                            size="compact"
-                            tone={isRecommendedPick ? "primary" : "subtle"}
-                          >
-                            <Icon icon={Download01Icon} size={12} />
-                            {t(m.actionDownload)}
-                          </Button>
-                        ) : variant.status === "downloading" ? (
-                          <Button
-                            aria-label={t(m.cancelModel, { name: vm.name })}
-                            disabled={rowDisabled}
-                            loading={requested === "cancel"}
-                            onClick={() => controls.onCancel(vm.id)}
-                            size="compact"
-                            tone="ghost"
-                          >
-                            {t(commonMessages.cancel)}
-                          </Button>
-                        ) : variant.status === "idle" ? (
-                          <Button
-                            aria-label={t(m.loadModel, { name: vm.name })}
-                            disabled={rowDisabled}
-                            loading={requested === "load"}
-                            onClick={() => controls.onLoad(variant)}
-                            size="compact"
-                            tone="subtle"
-                          >
-                            {t(m.actionLoad)}
-                          </Button>
-                        ) : variant.status === "loaded" ? (
-                          <Button
-                            aria-label={t(m.unloadModel, { name: vm.name })}
-                            disabled={rowDisabled}
-                            loading={requested === "unload"}
-                            onClick={() => controls.onUnload(variant)}
-                            size="compact"
-                            tone="subtle"
-                          >
-                            {t(m.actionUnload)}
-                          </Button>
-                        ) : variant.status === "loading" ? (
-                          <span className="text-[11px] text-app-info">
-                            {t(m.statusLoading)}
-                          </span>
-                        ) : (
-                          <span className="text-[11px] text-muted-foreground">
-                            {t(m.statusUnavailable)}
-                          </span>
-                        )}
+                        {controls ? (
+                          variant.status === "available" ? (
+                            <Button
+                              aria-label={t(m.downloadModel, {
+                                name: accessibleVariantName,
+                              })}
+                              disabled={rowDisabled}
+                              loading={requested === "download"}
+                              onClick={() => controls.onDownload(vm.id)}
+                              size="compact"
+                              tone={isRecommendedPick ? "primary" : "subtle"}
+                            >
+                              <Icon icon={Download01Icon} size={12} />
+                              {t(m.actionDownload)}
+                            </Button>
+                          ) : variant.status === "downloading" ? (
+                            <Button
+                              aria-label={t(m.cancelModel, {
+                                name: accessibleVariantName,
+                              })}
+                              disabled={rowDisabled}
+                              loading={requested === "cancel"}
+                              onClick={() => controls.onCancel(vm.id)}
+                              size="compact"
+                              tone="ghost"
+                            >
+                              {t(commonMessages.cancel)}
+                            </Button>
+                          ) : variant.status === "idle" ? (
+                            <Button
+                              aria-label={t(m.loadModel, {
+                                name: accessibleVariantName,
+                              })}
+                              disabled={rowDisabled}
+                              loading={requested === "load"}
+                              onClick={() => controls.onLoad(variant)}
+                              size="compact"
+                              tone="subtle"
+                            >
+                              {t(m.actionLoad)}
+                            </Button>
+                          ) : variant.status === "loaded" ? (
+                            <Button
+                              aria-label={t(m.unloadModel, {
+                                name: accessibleVariantName,
+                              })}
+                              disabled={rowDisabled}
+                              loading={requested === "unload"}
+                              onClick={() => controls.onUnload(variant)}
+                              size="compact"
+                              tone="subtle"
+                            >
+                              {t(m.actionUnload)}
+                            </Button>
+                          ) : variant.status === "loading" ? (
+                            <span className="text-[11px] text-app-info">
+                              {t(m.statusLoading)}
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-muted-foreground">
+                              {t(m.statusUnavailable)}
+                            </span>
+                          )
+                        ) : null}
                       </div>
                     ) : (
                       <span className="text-[11px] text-muted-foreground">
@@ -702,6 +804,7 @@ export function ModelFacts({
   entry,
   expanded = true,
   onCancelEngineUpgrade,
+  onSelectVariant,
   onUpdateDriver,
   onUpgradeEngine,
   variantControls,
@@ -713,6 +816,7 @@ export function ModelFacts({
   entry: ModelEntry;
   expanded?: boolean;
   onCancelEngineUpgrade?: () => void;
+  onSelectVariant?: (modelId: string) => void;
   onUpdateDriver?: () => void;
   onUpgradeEngine?: () => void;
   variantControls?: VariantRowControls;
@@ -720,6 +824,7 @@ export function ModelFacts({
   view: LocalModelsView;
 }) {
   const t = useT();
+  const isSimpleMode = useCheckupInterfaceMode()?.simple === true;
   const { model, status } = entry;
   // A stopped download holds only a partial file, so it reads like a model
   // not yet on the Computer.
@@ -820,15 +925,21 @@ export function ModelFacts({
         }
       : null;
 
-  const recReasons = (model.recommendation_reasons ?? [])
-    .map((reason) => recommendationReasonLabel(reason, t))
-    .filter((label): label is string => Boolean(label));
-  const deltas = baselineDeltaChips(model.baseline_comparison, t);
-  const showPerformanceSection =
-    speedItems.length > 0 ||
-    qualityItem !== null ||
-    recReasons.length > 0 ||
-    deltas.length > 0;
+  const simpleFluency = isSimpleMode ? classifyModelFluency(entry, view) : null;
+  const recReasons = isSimpleMode
+    ? []
+    : (model.recommendation_reasons ?? [])
+        .map((reason) => recommendationReasonLabel(reason, t))
+        .filter((label): label is string => Boolean(label));
+  const deltas = isSimpleMode
+    ? []
+    : baselineDeltaChips(model.baseline_comparison, t);
+  const showPerformanceSection = isSimpleMode
+    ? Boolean(simpleFluency || qualityItem !== null)
+    : speedItems.length > 0 ||
+      qualityItem !== null ||
+      recReasons.length > 0 ||
+      deltas.length > 0;
 
   // Execution engine, offload & concurrency.
   const engineDisplay = engineNameCopy(model);
@@ -837,14 +948,16 @@ export function ModelFacts({
     model.host_ram_bytes && model.host_ram_bytes > 0 ? model.host_ram_bytes : 0;
   const isHybridOffload =
     model.offload_mode === "hybrid_gpu_ram" || hostRamBytes > 0;
-  const showEngineSection = Boolean(
-    engineDisplay ||
-    model.engine_label ||
-    offloadText ||
-    hostRamBytes > 0 ||
-    model.concurrency !== undefined ||
-    model.concurrency_probing,
-  );
+  const showEngineSection =
+    !isSimpleMode &&
+    Boolean(
+      engineDisplay ||
+      model.engine_label ||
+      offloadText ||
+      hostRamBytes > 0 ||
+      model.concurrency !== undefined ||
+      model.concurrency_probing,
+    );
 
   // Posture diff & degradation.
   const effectivePosture = model.effective_posture;
@@ -860,28 +973,52 @@ export function ModelFacts({
     model.forced ||
     model.memory_pressure_warning,
   );
-  const degradationLabel = degradationReasonLabel(model.degradation_reason, t);
-  const pressureCopy = pressureWarningCopy(model.memory_pressure_warning, t);
-  const showPostureSection = Boolean(
-    effectivePosture || requestedPosture || hasDegradationAlert,
+  const rawDegradationLabel = degradationReasonLabel(
+    model.degradation_reason,
+    t,
   );
+  const degradationLabel =
+    isSimpleMode &&
+    (model.degradation_reason === "oom_retry" ||
+      containsSimpleModeJargon(rawDegradationLabel))
+      ? t(ux.simpleDegradationMemoryAdjusted)
+      : rawDegradationLabel;
+  const rawPressureCopy = pressureWarningCopy(model.memory_pressure_warning, t);
+  const pressureCopy =
+    isSimpleMode &&
+    rawPressureCopy &&
+    containsSimpleModeJargon(rawPressureCopy.detail)
+      ? {
+          detail: t(ux.simpleDegradationMemoryAdjusted),
+          label: rawPressureCopy.label,
+        }
+      : rawPressureCopy;
+  const showPostureSection = isSimpleMode
+    ? hasDegradationAlert
+    : Boolean(effectivePosture || requestedPosture || hasDegradationAlert);
 
   // Provenance.
   const safeSourceHref = safeModelSourceUrl(model.source_url);
-  const descriptionText = model.description?.trim();
+  const rawDescriptionText = model.description?.trim();
+  const descriptionText =
+    isSimpleMode && containsSimpleModeJargon(rawDescriptionText)
+      ? undefined
+      : rawDescriptionText;
   const showProvenance = Boolean(
     descriptionText || model.publisher || model.license || safeSourceHref,
   );
 
-  const showAnatomyMetaStrip = Boolean(
-    model.architecture ||
-    model.active_parameters ||
-    model.quant ||
-    model.bits_per_weight ||
-    fidelity ||
-    methodLabel ||
-    hasCapabilities,
-  );
+  const showAnatomyMetaStrip = isSimpleMode
+    ? Boolean(model.quant || fidelity || hasCapabilities)
+    : Boolean(
+        model.architecture ||
+        model.active_parameters ||
+        model.quant ||
+        model.bits_per_weight ||
+        fidelity ||
+        methodLabel ||
+        hasCapabilities,
+      );
 
   return (
     <div className="space-y-4">
@@ -934,15 +1071,24 @@ export function ModelFacts({
             {model.quant ? (
               <div>
                 <span className="block text-[11px] font-medium text-muted-foreground">
-                  {t(m.quantSpecHeading)}
+                  {t(
+                    isSimpleMode ? ux.simpleQualityHeading : m.quantSpecHeading,
+                  )}
                 </span>
                 <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs">
-                  <span className="rounded-md border border-border/80 bg-muted/65 px-2 py-0.5 font-mono text-[11px] font-medium text-foreground">
-                    {model.bits_per_weight
-                      ? `${model.quant} · ${t(m.quantBpw, { bpw: model.bits_per_weight.toFixed(2) })}`
-                      : model.quant}
+                  <span
+                    className={cn(
+                      "rounded-md border border-border/80 bg-muted/65 px-2 py-0.5 text-[11px] font-medium text-foreground",
+                      !isSimpleMode && "font-mono",
+                    )}
+                  >
+                    {isSimpleMode
+                      ? quantTierLabel(resolveQuantTier(model), t)
+                      : model.bits_per_weight
+                        ? `${model.quant} · ${t(m.quantBpw, { bpw: model.bits_per_weight.toFixed(2) })}`
+                        : model.quant}
                   </span>
-                  {methodLabel ? (
+                  {!isSimpleMode && methodLabel ? (
                     <span className="town-badge town-badge-neutral">
                       {methodLabel}
                     </span>
@@ -957,7 +1103,10 @@ export function ModelFacts({
               </div>
             ) : null}
 
-            {isMoe && model.active_parameters && model.parameters ? (
+            {!isSimpleMode &&
+            isMoe &&
+            model.active_parameters &&
+            model.parameters ? (
               <div data-moe-active-bar="">
                 <div className="flex items-baseline justify-between gap-2 text-[11px]">
                   <span className="font-medium text-foreground">
@@ -982,7 +1131,7 @@ export function ModelFacts({
                   </div>
                 ) : null}
               </div>
-            ) : model.architecture === "dense" ? (
+            ) : !isSimpleMode && model.architecture === "dense" ? (
               <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 <span className="town-badge town-badge-neutral">
                   {t(m.archDense)}
@@ -1024,7 +1173,13 @@ export function ModelFacts({
               <span className="block text-xs font-medium text-foreground">
                 {t(m.performanceHeading)}
               </span>
-              {speedItems.length > 0 ? (
+              {isSimpleMode ? (
+                simpleFluency ? (
+                  <div className="pt-0.5">
+                    <FluencyRatingBadge entry={entry} view={view} />
+                  </div>
+                ) : null
+              ) : speedItems.length > 0 ? (
                 <ComparisonBar compact items={speedItems} />
               ) : null}
               {qualityItem ? (
@@ -1160,7 +1315,9 @@ export function ModelFacts({
               ) : null}
               {model.oom_retries && model.oom_retries > 0 ? (
                 <StatusPill tone="warning">
-                  {t(m.postureOomRetriesBadge, { count: model.oom_retries })}
+                  {isSimpleMode
+                    ? t(ux.simpleMemoryAdjustedBadge)
+                    : t(m.postureOomRetriesBadge, { count: model.oom_retries })}
                 </StatusPill>
               ) : null}
               {model.forced ? (
@@ -1182,7 +1339,7 @@ export function ModelFacts({
             </div>
           </div>
 
-          {effectivePosture || requestedPosture ? (
+          {!isSimpleMode && (effectivePosture || requestedPosture) ? (
             <div className="mt-2 grid gap-2 sm:grid-cols-2">
               {effectivePosture ? (
                 <div className="rounded-lg bg-background/70 px-2.5 py-1.5">
@@ -1236,7 +1393,7 @@ export function ModelFacts({
         </div>
       ) : null}
 
-      {expanded && view.viewer_is_owner && model.storage ? (
+      {expanded && !isSimpleMode && view.viewer_is_owner && model.storage ? (
         <ModelStorageBreakdown
           ariaLabel={t(m.modelStorageHeading)}
           copiedLabel={t(m.modelStorageCopiedPath)}
@@ -1264,8 +1421,11 @@ export function ModelFacts({
           controls={variantControls}
           defaultModelId={model.id}
           disabled={disabled}
+          isSimpleMode={isSimpleMode}
+          onSelectVariant={onSelectVariant}
           t={t}
           variants={variants}
+          view={view}
         />
       ) : null}
 
@@ -1403,9 +1563,11 @@ function PoolBar({
 
 /** Memory and hardware of one Computer, for people who want the numbers. */
 export function AdvancedDialog({
+  footerSlot,
   onClose,
   view,
 }: {
+  footerSlot?: ReactNode;
   onClose: () => void;
   view: LocalModelsView;
 }) {
@@ -1521,6 +1683,7 @@ export function AdvancedDialog({
             </div>
           </section>
         ) : null}
+        {footerSlot}
       </div>
     </ModalDialog>
   );

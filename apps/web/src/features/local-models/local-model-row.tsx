@@ -62,6 +62,14 @@ import {
   type ModelStatus,
 } from "./local-models-rules";
 import { CapabilityMatrix } from "./viz";
+import { useCheckupInterfaceMode } from "./health-checkup/checkup-command-copy";
+import { FluencyRatingBadge } from "./locmodel-ux-lingerx/fluency-rating-badge";
+import { InlineQuantSelector } from "./locmodel-ux-lingerx/inline-quant-selector";
+import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
+import {
+  containsSimpleModeJargon,
+  formatSimpleModelName,
+} from "./locmodel-ux-lingerx/simple-mode-copy";
 
 function recommendationLabel(
   recommendation: ModelRecommendation,
@@ -137,10 +145,6 @@ function stopRowClick(event: MouseEvent) {
   event.stopPropagation();
 }
 
-function formatCompactSpeed(value: number): string {
-  return value >= 100 ? String(Math.round(value)) : value.toFixed(1);
-}
-
 // One short label for the row's state; a model that can simply be
 // downloaded, or sits in standby, needs none.
 function RowStatusLine({
@@ -186,12 +190,16 @@ function RowStatusLine({
 }
 
 function RowSpecStrip({
-  model,
+  entry,
   t,
+  view,
 }: {
-  readonly model: LocalModel;
+  readonly entry: ModelEntry;
   readonly t: Translate;
+  readonly view: LocalModelsView;
 }) {
+  const isSimpleMode = useCheckupInterfaceMode()?.simple === true;
+  const { model } = entry;
   const isMoe =
     model.architecture === "moe" && Boolean(model.active_parameters);
   const archText =
@@ -212,18 +220,6 @@ function RowSpecStrip({
         : null;
   const fidelity = quantFidelityMeta(model.quant_fidelity, t);
 
-  const speedText =
-    model.tokens_per_second !== undefined && model.tokens_per_second > 0
-      ? t(m.speedTokensPerSec, {
-          value: formatCompactSpeed(model.tokens_per_second),
-        })
-      : model.estimated_tokens_per_second !== undefined &&
-          model.estimated_tokens_per_second > 0
-        ? t(m.speedEstimatedShort, {
-            value: formatCompactSpeed(model.estimated_tokens_per_second),
-          })
-        : null;
-
   const qualityText =
     model.quality_score !== undefined && Number.isFinite(model.quality_score)
       ? t(m.qualityScoreShort, { score: Math.round(model.quality_score) })
@@ -234,19 +230,19 @@ function RowSpecStrip({
     model.vision;
 
   const parts: string[] = [];
-  if (archText) parts.push(archText);
-  if (quantText) parts.push(quantText);
+  if (!isSimpleMode) {
+    if (archText) parts.push(archText);
+    if (quantText) parts.push(quantText);
+  }
   if (fidelity) parts.push(fidelity.label);
-  if (speedText) parts.push(speedText);
   if (qualityText) parts.push(qualityText);
-
-  if (parts.length === 0 && !hasCapabilities) return null;
 
   return (
     <span
       className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] tabular-nums text-muted-foreground"
       data-row-spec-strip=""
     >
+      <FluencyRatingBadge entry={entry} view={view} />
       {parts.length > 0 ? (
         <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px]">
           {parts.map((part, idx) => (
@@ -301,9 +297,11 @@ function RowMetadataPills({
 
 function DownloadProgress({
   model,
+  modelName,
   progress,
 }: {
   model: LocalModel;
+  modelName?: string;
   progress: number;
 }) {
   const t = useT();
@@ -339,7 +337,7 @@ function DownloadProgress({
   return (
     <div className="space-y-1.5 px-4 pb-3" data-download-telemetry="">
       <span
-        aria-label={t(m.downloadProgress, { name: model.name })}
+        aria-label={t(m.downloadProgress, { name: modelName ?? model.name })}
         aria-valuemax={100}
         aria-valuemin={0}
         aria-valuenow={shownProgress}
@@ -383,12 +381,14 @@ function DownloadProgress({
  */
 export function ModelRow({
   assignableAgents = [],
+  autoSwitchedForFit = false,
   computer,
   disabled,
   entry,
   expanded,
   inSpotlight = false,
   onCancelEngineUpgrade,
+  onSelectVariant,
   onUpdateDriver,
   onUpgradeEngine,
   requested,
@@ -401,6 +401,8 @@ export function ModelRow({
   ...handlers
 }: Handlers & {
   assignableAgents?: readonly AssignableLocalModelAgent[];
+  /** The Fits filter automatically substituted this variant for the default pick (`#1992` parity). */
+  autoSwitchedForFit?: boolean;
   computer?: TeamHubLocalComputerPage["items"][number];
   /** Actions are off: the Computer is offline, the viewer only reads, or one is pending. */
   disabled: boolean;
@@ -409,6 +411,7 @@ export function ModelRow({
   /** Rendered inside `FeaturedModelSpotlight`, which already carries the partner header. */
   inSpotlight?: boolean;
   onCancelEngineUpgrade?: () => void;
+  onSelectVariant?: (modelId: string) => void;
   onUpdateDriver?: () => void;
   onUpgradeEngine?: () => void;
   /** An action asked for and not yet in a snapshot. */
@@ -426,13 +429,30 @@ export function ModelRow({
   view: LocalModelsView;
 }) {
   const t = useT();
+  const isSimpleMode = useCheckupInterfaceMode()?.simple === true;
   const panelId = useId();
   // What is wrong, if anything, shows on the info icon in its color.
-  const issue = modelIssue(entry, view, t, computer);
+  const rawIssue = modelIssue(entry, view, t, computer);
+  const issue =
+    isSimpleMode && rawIssue && containsSimpleModeJargon(rawIssue.text)
+      ? {
+          text:
+            entry.status === "failed"
+              ? t(ux.simpleIssueLoadFailed)
+              : entry.status === "unavailable"
+                ? t(ux.simpleIssueUnavailable)
+                : t(ux.simpleMemoryAdjustedBadge),
+          tone: rawIssue.tone,
+        }
+      : rawIssue;
   // The info icon shows the issue on hover; assistive technology reads it as
   // the row button's description.
   const issueId = useId();
   const { model } = entry;
+  const hintDescription =
+    isSimpleMode && containsSimpleModeJargon(model.description)
+      ? undefined
+      : model.description;
   const { download: steadyDownload } = useSteadyModelDownload(
     model.id,
     model.state,
@@ -508,7 +528,9 @@ export function ModelRow({
   const featured =
     isInkling2MiniModelId(model.id) || model.group_id === "inkling-2-mini";
   const showFeaturedPill = featured && !inSpotlight;
-  const displayName = modelBaseName(model);
+  const displayName = isSimpleMode
+    ? formatSimpleModelName(model, t(ux.simpleFallbackModelName))
+    : modelBaseName(model);
   // Short of disk space is temporary, so only models this computer can never
   // run are dimmed.
   const mutedRow = status === "unavailable" && blockedReason(model) !== "disk";
@@ -520,12 +542,15 @@ export function ModelRow({
       model.error?.code === "INVALID_STATE");
 
   const variantCount = variants ? variants.length : 0;
+  const accessibleModelName = isSimpleMode ? displayName : model.name;
   const showUsedByChip =
     isModelOnComputer(model, status) && boundAgentNames.length > 0;
   const rowPostureAlert =
     status === "loaded"
       ? model.oom_retries && model.oom_retries > 0
-        ? t(m.postureOomRetriesBadge, { count: model.oom_retries })
+        ? isSimpleMode
+          ? t(ux.simpleMemoryAdjustedBadge)
+          : t(m.postureOomRetriesBadge, { count: model.oom_retries })
         : model.forced
           ? t(m.postureForcedBadge)
           : model.degraded
@@ -636,12 +661,12 @@ export function ModelRow({
               <span className="truncate text-sm font-medium text-foreground">
                 {displayName}
               </span>
-              {issue || model.description ? (
+              {issue || hintDescription ? (
                 <Hint
                   align="start"
                   floating
                   placement="top"
-                  text={issue?.text ?? model.description}
+                  text={issue?.text ?? hintDescription}
                 >
                   <span
                     aria-hidden
@@ -688,6 +713,21 @@ export function ModelRow({
                   {rowPostureAlert}
                 </StatusPill>
               ) : null}
+              {autoSwitchedForFit ? (
+                <Hint
+                  align="start"
+                  floating
+                  placement="top"
+                  text={t(ux.fitAutoMatchedHint)}
+                >
+                  <span
+                    className="town-badge town-badge-success"
+                    data-auto-matched-badge=""
+                  >
+                    {t(ux.fitAutoMatchedBadge)}
+                  </span>
+                </Hint>
+              ) : null}
               {variantCount > 1 ? (
                 <span
                   className="town-badge town-badge-neutral tabular-nums"
@@ -727,7 +767,7 @@ export function ModelRow({
                 tag={tag}
               />
             )}
-            <RowSpecStrip model={model} t={t} />
+            <RowSpecStrip entry={entry} t={t} view={view} />
           </span>
         </button>
         {issue ? (
@@ -745,9 +785,17 @@ export function ModelRow({
             inlineMeta && "@2xl:col-start-3",
           )}
         >
+          <InlineQuantSelector
+            disabled={disabled}
+            modelName={displayName}
+            onSelectVariant={onSelectVariant}
+            selectedId={model.id}
+            variants={variants}
+            view={view}
+          />
           {showsSwitchButton ? (
             <Button
-              aria-label={t(m.useModelNamed, { name: model.name })}
+              aria-label={t(m.useModelNamed, { name: accessibleModelName })}
               className="px-2.5"
               data-voice-risk="never"
               disabled={disabled}
@@ -766,7 +814,7 @@ export function ModelRow({
               so; the button would only repeat it. */}
           {action && !(ending && requested === action[2]) ? (
             <Button
-              aria-label={t(action[3], { name: model.name })}
+              aria-label={t(action[3], { name: accessibleModelName })}
               className="px-2.5"
               data-voice-risk="never"
               disabled={disabled}
@@ -810,11 +858,15 @@ export function ModelRow({
         </div>
       </div>
       {entry.status === "downloading" ? (
-        <DownloadProgress model={steadyModel} progress={progress} />
+        <DownloadProgress
+          model={steadyModel}
+          modelName={accessibleModelName}
+          progress={progress}
+        />
       ) : null}
       <AutoHeight open={expanded}>
         <div
-          aria-label={t(m.detailsOf, { name: model.name })}
+          aria-label={t(m.detailsOf, { name: accessibleModelName })}
           // Same inset as the header, so the footer's ends line up with the
           // icon and the chevron, and the figures sit centered in the card.
           className="border-t border-border/40 bg-muted/20 px-4 py-4"
@@ -827,6 +879,7 @@ export function ModelRow({
             entry={entry}
             expanded={expanded}
             onCancelEngineUpgrade={onCancelEngineUpgrade}
+            onSelectVariant={onSelectVariant}
             onUpdateDriver={onUpdateDriver}
             onUpgradeEngine={onUpgradeEngine}
             variantControls={variantControls}
@@ -839,7 +892,7 @@ export function ModelRow({
               {model.endpoint ? (
                 <ApiAddress
                   endpoint={model.endpoint.base_url}
-                  name={model.name}
+                  name={accessibleModelName}
                 />
               ) : (
                 <span />

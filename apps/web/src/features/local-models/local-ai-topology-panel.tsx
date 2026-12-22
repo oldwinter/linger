@@ -40,6 +40,7 @@ import {
   type LocalGatewayView,
 } from "./local-gateway-queries";
 import { localAiTopologyMessages as m } from "./local-ai-topology.messages";
+import { resolveByokDisplayLabel } from "./locmodel-ux-lingerx/byok-alias-helpers";
 import type {
   LocalModelsView,
   LocalMultimodalStatusView,
@@ -538,7 +539,12 @@ export function LocalAiTopologyPanel({
                             ),
                           })
                         : status?.mode === "byok" && status.byok?.model_id
-                          ? t(m.chatByokTarget, { model: status.byok.model_id })
+                          ? t(m.chatByokTarget, {
+                              model: resolveByokDisplayLabel(
+                                status.byok,
+                                status.byok.model_id,
+                              ),
+                            })
                           : status?.mode === "subscription"
                             ? t(m.chatSubscriptionTarget, {
                                 runtime: status.runtime,

@@ -620,7 +620,21 @@ func (b *OMLXBackend) Start(ctx context.Context, baseEnv map[string]string) erro
 		b.mu.Unlock()
 		return ctx.Err()
 	}
+	var logWriter *boundedRotatingLogWriter
+	if logPath := b.managedLogFilePath(); logPath != "" {
+		if w, openErr := newBoundedRotatingLogWriter(logPath, omlxMaxLogFileBytes); openErr == nil {
+			logWriter = w
+			cmd.Stdout = w
+			cmd.Stderr = w
+			if cmd.WaitDelay == 0 {
+				cmd.WaitDelay = 2 * time.Second
+			}
+		}
+	}
 	if err := process.Start(cmd); err != nil {
+		if logWriter != nil {
+			_ = logWriter.Close()
+		}
 		b.mu.Unlock()
 		return fmt.Errorf("start headless omlx: %w", err)
 	}
@@ -635,6 +649,9 @@ func (b *OMLXBackend) Start(ctx context.Context, baseEnv map[string]string) erro
 		_ = process.Signal(cmd, syscall.SIGKILL)
 		_ = process.WaitEmpty(cmd, 2*time.Second)
 		process.Release(cmd)
+		if logWriter != nil {
+			_ = logWriter.Close()
+		}
 		b.mu.Lock()
 		if b.cmd == cmd {
 			b.running = false
@@ -654,6 +671,19 @@ func (b *OMLXBackend) Running() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.running
+}
+
+func (b *OMLXBackend) managedLogFilePath() string {
+	if b == nil {
+		return ""
+	}
+	if base := strings.TrimSpace(b.cfg.BasePath); base != "" && filepath.IsAbs(base) {
+		return filepath.Join(filepath.Clean(base), "logs", "omlx.log")
+	}
+	if desc := strings.TrimSpace(b.cfg.RuntimeDescriptorPath); desc != "" && filepath.IsAbs(desc) {
+		return filepath.Join(filepath.Dir(filepath.Clean(desc)), "omlx.log")
+	}
+	return ""
 }
 
 // Stop gracefully shuts down a supervised headless oMLX subprocess, waiting up
