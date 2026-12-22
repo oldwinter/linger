@@ -472,12 +472,235 @@ describe("ThinkingEffortPopover", () => {
     expect(popover).toHaveAttribute("data-placement", "below");
     expect(popover.style.top).toBe("82px");
     expect(Number.parseInt(popover.style.maxHeight, 10)).toBeGreaterThanOrEqual(
-      120,
+      80,
     );
     expect(Number.parseInt(popover.style.maxHeight, 10)).toBeLessThanOrEqual(
       260,
     );
     expect(popover.className).toContain("overflow-y-auto");
+  });
+
+  it("clamps top >= 8px and bounded maxHeight on ultra-short 180px viewports so the first item never clips off-screen", async () => {
+    defineGlobalProperty(window, "innerWidth", {
+      configurable: true,
+      value: 640,
+    });
+    defineGlobalProperty(window, "innerHeight", {
+      configurable: true,
+      value: 180,
+    });
+
+    const { unmount } = renderSwitcher();
+    const trigger = await screen.findByTestId("thinking-effort-trigger");
+    vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(80, 76, 72, 28),
+    );
+
+    fireEvent.click(trigger);
+    const popover = await screen.findByTestId("thinking-effort-popover");
+    expect(popover).toHaveAttribute("data-placement", "below");
+    expect(Number.parseInt(popover.style.top, 10)).toBeGreaterThanOrEqual(8);
+    expect(Number.parseInt(popover.style.maxHeight, 10)).toBe(164);
+    unmount();
+
+    // Also verify upward placement when trigger sits near bottom of a 180px viewport.
+    renderSwitcher();
+    const bottomTrigger = await screen.findByTestId("thinking-effort-trigger");
+    vi.spyOn(bottomTrigger, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(80, 112, 72, 28),
+    );
+
+    fireEvent.click(bottomTrigger);
+    const abovePopover = await screen.findByTestId("thinking-effort-popover");
+    const maxHeight = Number.parseInt(abovePopover.style.maxHeight, 10);
+    expect(maxHeight).toBeGreaterThanOrEqual(80);
+    expect(maxHeight).toBeLessThanOrEqual(164);
+    if (abovePopover.getAttribute("data-placement") === "above") {
+      const bottom = Number.parseInt(abovePopover.style.bottom, 10);
+      expect(180 - bottom - maxHeight).toBeGreaterThanOrEqual(8);
+    } else {
+      expect(
+        Number.parseInt(abovePopover.style.top, 10),
+      ).toBeGreaterThanOrEqual(8);
+    }
+  });
+
+  it("syncs an open full settings dialog to the latest quick-PATCH revision, reasoning_effort, and logical codex-default model", async () => {
+    let resolveQuickPatch!: (value: unknown) => void;
+    let callCount = 0;
+    const baseAgent: TeamHubTenantAgent = {
+      ...createAgent({
+        model: "codex-default",
+        placement: {
+          computer_id: "computer-1",
+          runtime_type: "codex",
+          type: "local",
+          workspace_grant_id: "grant-1",
+        },
+        reasoning_effort: "medium",
+      }),
+      configuration_revision: 5,
+    };
+
+    const updateTenantAgent = vi.fn(({ body }: { body: unknown }) => {
+      callCount += 1;
+      const payload = body as TeamHubTenantAgentUpdateInput;
+      if (callCount === 1) {
+        return new Promise((resolve) => {
+          resolveQuickPatch = () =>
+            resolve({
+              ...baseAgent,
+              configuration_revision: 6,
+              runtime: payload.runtime!,
+            });
+        });
+      }
+      return {
+        ...baseAgent,
+        configuration_revision: 7,
+        runtime: payload.runtime!,
+      };
+    });
+
+    renderSwitcher({
+      allowedEfforts: ["low", "medium", "high"],
+      inventoryModelId: "gpt-5.4",
+      inventoryModelIsDefault: true,
+      inventoryModelLabel: "GPT-5.4",
+      registration: baseAgent,
+      runtimeType: "codex",
+      updateTenantAgent,
+    });
+
+    // 1. Trigger quick effort switch medium -> high (PATCH #1 stays in flight).
+    const trigger = await screen.findByTestId("thinking-effort-trigger");
+    fireEvent.click(trigger);
+    const popover = await screen.findByTestId("thinking-effort-popover");
+    fireEvent.click(
+      within(popover).getByRole("menuitemradio", { name: "High" }),
+    );
+    await waitFor(() => expect(updateTenantAgent).toHaveBeenCalledTimes(1));
+
+    // 2. Open full Runtime Settings dialog while quick PATCH is still in flight.
+    fireEvent.click(screen.getByRole("button", { name: /GPT-5\.4/i }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Runtime settings",
+    });
+    expect(
+      within(dialog).getByRole("combobox", { name: /thinking/i }),
+    ).toHaveTextContent("Medium");
+
+    // 3. Quick PATCH succeeds (revision 5 -> 6, effort -> high, model -> codex-default).
+    await act(async () => {
+      resolveQuickPatch(undefined);
+      await Promise.resolve();
+    });
+
+    // The already-open dialog syncs untouched Thinking to High and re-enables Save.
+    await waitFor(() =>
+      expect(
+        within(dialog).getByRole("combobox", { name: /thinking/i }),
+      ).toHaveTextContent("High"),
+    );
+    const saveButton = within(dialog).getByRole("button", {
+      name: "Save Runtime",
+    });
+    await waitFor(() => expect(saveButton).toBeEnabled());
+
+    // 4. Saving from the dialog uses latest revision 6, preserves High and codex-default.
+    fireEvent.click(saveButton);
+    await waitFor(() => expect(updateTenantAgent).toHaveBeenCalledTimes(2));
+    expect(updateTenantAgent).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        body: expect.objectContaining({
+          expected_configuration_revision: 6,
+          runtime: expect.objectContaining({
+            model: "codex-default",
+            reasoning_effort: "high",
+          }),
+        }),
+      }),
+    );
+  });
+
+  it("keeps explicit user edits in the full dialog while adopting the latest confirmed revision on save", async () => {
+    const baseAgent: TeamHubTenantAgent = {
+      ...createAgent({
+        model: "codex-default",
+        placement: {
+          computer_id: "computer-1",
+          runtime_type: "codex",
+          type: "local",
+          workspace_grant_id: "grant-1",
+        },
+        reasoning_effort: "medium",
+      }),
+      configuration_revision: 5,
+    };
+
+    let revision = 5;
+    const updateTenantAgent = vi.fn(({ body }: { body: unknown }) => {
+      revision += 1;
+      return {
+        ...baseAgent,
+        configuration_revision: revision,
+        runtime: (body as TeamHubTenantAgentUpdateInput).runtime!,
+      };
+    });
+
+    renderSwitcher({
+      allowedEfforts: ["low", "medium", "high"],
+      inventoryModelId: "gpt-5.4",
+      inventoryModelIsDefault: true,
+      inventoryModelLabel: "GPT-5.4",
+      registration: baseAgent,
+      runtimeType: "codex",
+      updateTenantAgent,
+    });
+
+    // Quick switch succeeds first (revision 5 -> 6, effort -> high).
+    const trigger = await screen.findByTestId("thinking-effort-trigger");
+    fireEvent.click(trigger);
+    const popover = await screen.findByTestId("thinking-effort-popover");
+    fireEvent.click(
+      within(popover).getByRole("menuitemradio", { name: "High" }),
+    );
+    await waitFor(() => expect(updateTenantAgent).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(trigger).not.toHaveAttribute("aria-busy", "true"),
+    );
+
+    // Open full dialog (even if parent prop still passes revision 5) and explicitly choose Low.
+    fireEvent.click(screen.getByRole("button", { name: /GPT-5\.4/i }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Runtime settings",
+    });
+    const thinkingSelect = within(dialog).getByRole("combobox", {
+      name: /thinking/i,
+    });
+    await waitFor(() => expect(thinkingSelect).toHaveTextContent("High"));
+    fireEvent.click(thinkingSelect);
+    const listbox = await screen.findByRole("listbox");
+    fireEvent.click(within(listbox).getByRole("option", { name: "Low" }));
+    expect(thinkingSelect).toHaveTextContent("Low");
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Save Runtime" }),
+    );
+    await waitFor(() => expect(updateTenantAgent).toHaveBeenCalledTimes(2));
+    expect(updateTenantAgent).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        body: expect.objectContaining({
+          expected_configuration_revision: 6,
+          runtime: expect.objectContaining({
+            model: "codex-default",
+            reasoning_effort: "low",
+          }),
+        }),
+      }),
+    );
   });
 
   it("hides the quick switcher when the model has fewer than two allowed efforts", async () => {

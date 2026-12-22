@@ -165,7 +165,7 @@ describe("chat-ux-preferences and streaming scroll mode", () => {
       });
       return (
         <div>
-          <button onClick={scroll.scrollAfterSend} type="button">
+          <button onClick={() => scroll.scrollAfterSend()} type="button">
             Send
           </button>
           {scroll.awayFromLatest ? (
@@ -275,5 +275,154 @@ describe("chat-ux-preferences and streaming scroll mode", () => {
     );
     expect(timeline.scrollTop).toBe(3100);
     expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+  });
+
+  it("never lets a historical failed pending row hijack the stay_at_prompt anchor before or after commit", () => {
+    writeStreamingScrollMode("stay_at_prompt");
+
+    // Layout: old failed pending row sits at bottom (top=1240), while the new
+    // prompt commits ABOVE the failed row (top=1100), followed by streaming growth.
+    const layout = {
+      clientHeight: 400,
+      committedPromptTop: 1100,
+      failedPendingTop: 1240,
+      newPendingTop: 1320,
+      scrollHeight: 1600,
+    };
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(
+      () => layout.clientHeight,
+    );
+    vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(
+      () => layout.scrollHeight,
+    );
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: Element) {
+        if (this.getAttribute("data-testid") === "timeline") {
+          return new DOMRect(0, 0, 700, layout.clientHeight);
+        }
+        const timeline = this.closest('[data-testid="timeline"]');
+        const scrollTop = timeline?.scrollTop ?? 0;
+        const messageId = this.getAttribute("data-message-id");
+        if (messageId === "m-new-committed") {
+          return new DOMRect(0, layout.committedPromptTop - scrollTop, 600, 60);
+        }
+        const pendingClientId = this.parentElement?.getAttribute(
+          "data-pending-client-id",
+        );
+        if (pendingClientId === "failed-old-client") {
+          return new DOMRect(0, layout.failedPendingTop - scrollTop, 600, 60);
+        }
+        if (pendingClientId === "new-send-client") {
+          return new DOMRect(0, layout.newPendingTop - scrollTop, 600, 60);
+        }
+        return new DOMRect(0, 100 - scrollTop, 600, 60);
+      },
+    );
+
+    let anchorToken = 0;
+    let bindCommitted!: (token: number, messageId: string) => void;
+
+    function FailedRowHarness({
+      phase,
+      progressVersion = "",
+    }: {
+      phase: "before_send" | "pending_new" | "committed_new";
+      progressVersion?: string;
+    }) {
+      const scroll = useRoomTimelineScroll({
+        firstMessageId: "m-1",
+        linkedMessageId: null,
+        messageCount: phase === "committed_new" ? 2 : 1,
+        pendingMessageCount: phase === "pending_new" ? 2 : 1,
+        progressVersion,
+      });
+      bindCommitted = scroll.bindSentPromptMessageId;
+      return (
+        <div>
+          <button
+            onClick={() => {
+              anchorToken = scroll.scrollAfterSend({
+                clientId: "new-send-client",
+              });
+            }}
+            type="button"
+          >
+            Send with clientId
+          </button>
+          <div
+            data-testid="timeline"
+            onScroll={(event) =>
+              scroll.recordTimelineScroll(event.currentTarget)
+            }
+            ref={scroll.timelineRef}
+          >
+            <div data-current-actor="false" data-message-id="m-1">
+              Earlier reply
+            </div>
+            {phase === "committed_new" ? (
+              <div data-current-actor="true" data-message-id="m-new-committed">
+                New committed prompt
+              </div>
+            ) : null}
+            {progressVersion ? (
+              <div data-current-actor="false" data-message-id="m-stream">
+                {progressVersion}
+              </div>
+            ) : null}
+            {/* Historical failed pending row stays at the bottom of the timeline */}
+            <div
+              className="contents"
+              data-pending-client-id="failed-old-client"
+            >
+              <div data-current-actor="true">Failed historical message</div>
+            </div>
+            {phase === "pending_new" ? (
+              <div
+                className="contents"
+                data-pending-client-id="new-send-client"
+              >
+                <div data-current-actor="true">New pending prompt</div>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      );
+    }
+
+    const view = render(<FailedRowHarness phase="before_send" />);
+    const timeline = screen.getByTestId("timeline");
+    const initialScrollTop = timeline.scrollTop;
+
+    // 1. Trigger send with explicit clientId while failed-old-client is already at bottom.
+    fireEvent.click(screen.getByRole("button", { name: "Send with clientId" }));
+    expect(timeline.scrollTop).toBe(initialScrollTop);
+
+    // 2. New optimistic pending row mounts -> anchors strictly to new-send-client (1320 - 24 = 1296),
+    //    clamped to maxScrollTop = 1600 - 400 = 1200 (never failed-old-client at 1216!).
+    layout.scrollHeight = 1800;
+    view.rerender(<FailedRowHarness phase="pending_new" />);
+    expect(timeline.scrollTop).toBe(1296);
+
+    // 3. New prompt commits into m-new-committed ABOVE failed-old-client (top=1100).
+    //    onCommitted binds anchorToken -> m-new-committed, so viewport re-anchors to
+    //    m-new-committed at 24px (scrollTop = 1100 - 24 = 1076), NOT failed-old-client (1216)!
+    bindCommitted(anchorToken, "m-new-committed");
+    layout.scrollHeight = 2400;
+    view.rerender(
+      <FailedRowHarness phase="committed_new" progressVersion="chunk-1" />,
+    );
+    expect(timeline.scrollTop).toBe(1076);
+    const committedRow = timeline.querySelector(
+      '[data-message-id="m-new-committed"]',
+    )!;
+    expect(committedRow.getBoundingClientRect().top).toBe(24);
+
+    // 4. Further streaming tokens keep the committed prompt anchored at 24px.
+    layout.scrollHeight = 3200;
+    view.rerender(
+      <FailedRowHarness phase="committed_new" progressVersion="chunk-2" />,
+    );
+    expect(timeline.scrollTop).toBe(1076);
+    expect(committedRow.getBoundingClientRect().top).toBe(24);
   });
 });

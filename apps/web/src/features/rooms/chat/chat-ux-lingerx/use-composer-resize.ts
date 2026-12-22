@@ -96,8 +96,17 @@ export function useComposerResize({
   const [isDragging, setIsDragging] = useState(false);
 
   const canResize = enabled && !touchOrNarrow;
+  const [prevCanResize, setPrevCanResize] = useState(canResize);
+  if (canResize !== prevCanResize) {
+    setPrevCanResize(canResize);
+    if (!canResize) {
+      setIsDragging(false);
+      setDragHeight(null);
+    }
+  }
 
   const dragSessionRef = useRef<{
+    handleElement: HTMLDivElement | null;
     latestHeight: number;
     moved: boolean;
     pointerId: number;
@@ -105,11 +114,39 @@ export function useComposerResize({
     startY: number;
   } | null>(null);
 
+  const releaseActiveDragResources = useCallback(() => {
+    const session = dragSessionRef.current;
+    dragSessionRef.current = null;
+    if (session?.handleElement) {
+      try {
+        if (session.handleElement.hasPointerCapture?.(session.pointerId)) {
+          session.handleElement.releasePointerCapture(session.pointerId);
+        }
+      } catch {
+        // Ignore browsers or test environments without active pointer capture.
+      }
+    }
+    const textarea = textareaRef.current;
+    if (textarea) {
+      textarea.style.transition = "";
+    }
+  }, [textareaRef]);
+
+  const abortActiveDrag = useCallback(() => {
+    releaseActiveDragResources();
+    setIsDragging(false);
+    setDragHeight(null);
+  }, [releaseActiveDragResources]);
+
   useEffect(() => {
     if (!enabled || typeof window === "undefined") return;
     const syncViewport = () => {
-      setTouchOrNarrow(isTouchOrNarrowViewport());
+      const nextTouchOrNarrow = isTouchOrNarrowViewport();
+      setTouchOrNarrow(nextTouchOrNarrow);
       setViewportMaxHeight(computeMaxComposerHeight());
+      if (nextTouchOrNarrow && dragSessionRef.current) {
+        abortActiveDrag();
+      }
     };
     syncViewport();
     window.addEventListener("resize", syncViewport);
@@ -128,23 +165,16 @@ export function useComposerResize({
       coarseQuery?.removeEventListener?.("change", syncViewport);
       narrowQuery?.removeEventListener?.("change", syncViewport);
     };
-  }, [enabled]);
+  }, [abortActiveDrag, enabled]);
 
   useEffect(() => {
-    const textarea = textareaRef.current;
     if (!canResize) {
-      dragSessionRef.current = null;
-      if (textarea) {
-        textarea.style.transition = "";
-      }
+      releaseActiveDragResources();
     }
     return () => {
-      dragSessionRef.current = null;
-      if (textarea) {
-        textarea.style.transition = "";
-      }
+      releaseActiveDragResources();
     };
-  }, [canResize, textareaRef]);
+  }, [canResize, releaseActiveDragResources]);
 
   const activeDragging = canResize && isDragging;
   const effectiveCustomHeight = !canResize
@@ -209,6 +239,7 @@ export function useComposerResize({
         Math.round(measured),
       );
       dragSessionRef.current = {
+        handleElement: event.currentTarget,
         latestHeight: startHeight,
         moved: false,
         pointerId: event.pointerId,

@@ -46,14 +46,19 @@ export const QUIET_ROOM_MS = 15 * 60 * 1000;
 /** Top breathing room when anchoring a sent prompt in `stay_at_prompt` mode, clear of the 24px timeline fade mask. */
 const PROMPT_ANCHOR_TOP_MARGIN_PX = 24;
 
+interface ScrollAfterSendOptions {
+  readonly clientId?: string;
+}
+
 interface PendingPromptAnchor {
   aligned: boolean;
   readonly baselineLastMessageId: string | null;
-  readonly baselineLastOwnId: string | null;
   readonly baselineMessageCount: number;
-  readonly baselineOwnCount: number;
+  readonly baselineOwnElements: WeakSet<Element>;
+  readonly targetClientId: string | null;
   targetElement: HTMLElement | null;
   targetMessageId: string | null;
+  readonly token: number;
 }
 
 /** The first Message row in view, and where it sat when the lane was this wide. */
@@ -125,6 +130,7 @@ export function useRoomTimelineScroll({
   const hasConversationRef = useRef(hasConversation);
   const smoothAutoFollowRef = useRef(smoothAutoFollow);
   const streamingScrollModeRef = useRef(streamingScrollMode);
+  const promptAnchorTokenRef = useRef(0);
   const pendingPromptAnchorRef = useRef<PendingPromptAnchor | null>(null);
   const explicitBottomFollowRef = useRef(false);
   const previousProgressVersionRef = useRef(progressVersion);
@@ -721,53 +727,109 @@ export function useRoomTimelineScroll({
   /**
    * Positions the timeline after the user sends a message:
    * - In `follow_bottom` mode, jumps immediately to the bottom and keeps following.
-   * - In `stay_at_prompt` mode, snapshots the current timeline baseline so only
-   *   the newly mounted sent prompt is anchored near the top of the viewport,
-   *   never binding to an earlier message row.
+   * - In `stay_at_prompt` mode, binds the anchor strictly to this send's
+   *   `clientId` (and later committed `messageId` via `bindSentPromptMessageId`),
+   *   falling back to newly-mounted own elements excluding pre-existing rows so
+   *   historical failed pending rows can never hijack the prompt anchor.
    */
-  const scrollAfterSend = useCallback(() => {
-    const timeline = timelineElement;
-    pinnedJumpTargetRef.current = null;
-    programmaticScrollTopRef.current = null;
-    glidingRef.current = false;
-    lastGlideTargetRef.current = null;
+  const scrollAfterSend = useCallback(
+    (options?: ScrollAfterSendOptions): number => {
+      const token = promptAnchorTokenRef.current + 1;
+      promptAnchorTokenRef.current = token;
+      const timeline = timelineElement;
+      pinnedJumpTargetRef.current = null;
+      programmaticScrollTopRef.current = null;
+      glidingRef.current = false;
+      lastGlideTargetRef.current = null;
 
-    if (
-      streamingScrollModeRef.current === "stay_at_prompt" &&
-      !smoothAutoFollowRef.current
-    ) {
-      explicitBottomFollowRef.current = false;
-      shouldAutoFollowRef.current = false;
-      if (timeline) {
-        const ownRows = timeline.querySelectorAll(
-          '[data-current-actor="true"]',
-        );
-        const lastOwn = ownRows.item(ownRows.length - 1);
-        const allRows = timeline.querySelectorAll("[data-message-id]");
-        const lastMsg = allRows.item(allRows.length - 1);
-        pendingPromptAnchorRef.current = {
-          aligned: false,
-          baselineLastMessageId:
-            lastMsg?.getAttribute("data-message-id") ?? null,
-          baselineLastOwnId: lastOwn?.getAttribute("data-message-id") ?? null,
-          baselineMessageCount: allRows.length,
-          baselineOwnCount: ownRows.length,
-          targetElement: null,
-          targetMessageId: null,
-        };
+      if (
+        streamingScrollModeRef.current === "stay_at_prompt" &&
+        !smoothAutoFollowRef.current
+      ) {
+        explicitBottomFollowRef.current = false;
+        shouldAutoFollowRef.current = false;
+        const baselineOwnElements = new WeakSet<Element>();
+        let baselineLastMessageId: string | null = null;
+        let baselineMessageCount = 0;
+        if (timeline) {
+          const ownRows = timeline.querySelectorAll(
+            '[data-current-actor="true"]',
+          );
+          for (const row of ownRows) {
+            baselineOwnElements.add(row);
+          }
+          const allRows = timeline.querySelectorAll("[data-message-id]");
+          const lastMsg = allRows.item(allRows.length - 1);
+          baselineLastMessageId =
+            lastMsg?.getAttribute("data-message-id") ?? null;
+          baselineMessageCount = allRows.length;
+        }
+        if (timeline || options?.clientId) {
+          pendingPromptAnchorRef.current = {
+            aligned: false,
+            baselineLastMessageId,
+            baselineMessageCount,
+            baselineOwnElements,
+            targetClientId: options?.clientId ?? null,
+            targetElement: null,
+            targetMessageId: null,
+            token,
+          };
+        }
+        return token;
       }
-      return;
-    }
 
-    pendingPromptAnchorRef.current = null;
-    explicitBottomFollowRef.current = true;
-    shouldAutoFollowRef.current = true;
-    if (timeline) {
-      timeline.scrollTop = timeline.scrollHeight;
-      lastScrollTopRef.current = timeline.scrollTop;
-      setAwayFromLatest(false);
-    }
-  }, [timelineElement]);
+      pendingPromptAnchorRef.current = null;
+      explicitBottomFollowRef.current = true;
+      shouldAutoFollowRef.current = true;
+      if (timeline) {
+        timeline.scrollTop = timeline.scrollHeight;
+        lastScrollTopRef.current = timeline.scrollTop;
+        setAwayFromLatest(false);
+      }
+      return token;
+    },
+    [timelineElement],
+  );
+
+  /**
+   * Transitions an active `stay_at_prompt` anchor from its optimistic pending
+   * `clientId` row to its authoritative committed server `messageId` row.
+   */
+  const bindSentPromptMessageId = useCallback(
+    (token: number, messageId: string) => {
+      const anchor = pendingPromptAnchorRef.current;
+      if (!anchor || anchor.token !== token) return;
+      anchor.targetMessageId = messageId;
+      anchor.targetElement = null;
+      anchor.aligned = false;
+      const timeline = timelineElement;
+      if (
+        !timeline ||
+        streamingScrollModeRef.current !== "stay_at_prompt" ||
+        smoothAutoFollowRef.current
+      ) {
+        return;
+      }
+      const committedEl = findTimelineMessageElement(timeline, messageId);
+      if (!committedEl) return;
+      anchor.targetElement = committedEl;
+      const alignment = computePromptAnchorScrollTop(timeline, committedEl);
+      if (
+        alignment !== null &&
+        Math.abs(alignment.clampedTarget - timeline.scrollTop) > 0.5
+      ) {
+        timeline.scrollTop = alignment.clampedTarget;
+        lastScrollTopRef.current = timeline.scrollTop;
+        programmaticScrollTopRef.current = timeline.scrollTop;
+        correctedScrollTopRef.current = timeline.scrollTop;
+      }
+      if (alignment !== null && alignment.reachedTop) {
+        anchor.aligned = true;
+      }
+    },
+    [timelineElement],
+  );
 
   /** Returns to the "New messages" divider when it has scrolled out of view. */
   const jumpToUnreadDivider = useCallback(() => {
@@ -817,6 +879,7 @@ export function useRoomTimelineScroll({
 
   return {
     awayFromLatest,
+    bindSentPromptMessageId,
     cancelOlderMessagesIfUnchanged,
     initialScrollReady,
     isFollowingLatest,
@@ -833,31 +896,72 @@ export function useRoomTimelineScroll({
   };
 }
 
+function findPendingClientElement(
+  timeline: HTMLElement,
+  clientId: string,
+): HTMLElement | null {
+  const wrapper = timeline.querySelector(
+    `[data-pending-client-id="${CSS.escape(clientId)}"]`,
+  );
+  if (!(wrapper instanceof HTMLElement)) return null;
+  // The wrapper uses `display: contents`; return its rendered PendingMessageRow
+  // child so `getBoundingClientRect()` returns real row geometry.
+  if (wrapper.firstElementChild instanceof HTMLElement) {
+    return wrapper.firstElementChild;
+  }
+  return wrapper;
+}
+
 function resolvePendingPromptElement(
   timeline: HTMLElement,
   anchor: PendingPromptAnchor,
 ): HTMLElement | null {
-  if (anchor.targetElement && anchor.targetElement.isConnected) {
-    return anchor.targetElement;
-  }
   if (anchor.targetMessageId) {
+    if (
+      anchor.targetElement &&
+      anchor.targetElement.isConnected &&
+      anchor.targetElement.getAttribute("data-message-id") ===
+        anchor.targetMessageId
+    ) {
+      return anchor.targetElement;
+    }
     const byId = findTimelineMessageElement(timeline, anchor.targetMessageId);
     if (byId) {
       anchor.targetElement = byId;
       return byId;
     }
+    // Strict binding: once committed to a specific messageId, wait for that
+    // row rather than falling back to unrelated pending/failed rows.
+    return null;
+  }
+
+  if (anchor.targetClientId) {
+    if (anchor.targetElement && anchor.targetElement.isConnected) {
+      return anchor.targetElement;
+    }
+    const byClient = findPendingClientElement(timeline, anchor.targetClientId);
+    if (byClient) {
+      anchor.targetElement = byClient;
+      return byClient;
+    }
+    // Strict binding: never let an older failed pending row hijack a send with
+    // an explicit clientId.
+    return null;
+  }
+
+  if (anchor.targetElement && anchor.targetElement.isConnected) {
+    return anchor.targetElement;
   }
   const ownRows = timeline.querySelectorAll('[data-current-actor="true"]');
-  const lastOwn = ownRows.item(ownRows.length - 1);
-  if (lastOwn instanceof HTMLElement) {
-    const lastOwnId = lastOwn.getAttribute("data-message-id");
-    const isNewOwn =
-      ownRows.length > anchor.baselineOwnCount ||
-      (lastOwnId !== null && lastOwnId !== anchor.baselineLastOwnId);
-    if (isNewOwn) {
-      anchor.targetElement = lastOwn;
-      anchor.targetMessageId = lastOwnId;
-      return lastOwn;
+  for (let index = ownRows.length - 1; index >= 0; index -= 1) {
+    const candidate = ownRows.item(index);
+    if (
+      candidate instanceof HTMLElement &&
+      !anchor.baselineOwnElements.has(candidate)
+    ) {
+      anchor.targetElement = candidate;
+      anchor.targetMessageId = candidate.getAttribute("data-message-id");
+      return candidate;
     }
   }
   if (ownRows.length === 0) {

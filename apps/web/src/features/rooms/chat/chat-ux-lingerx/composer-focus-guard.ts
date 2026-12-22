@@ -76,16 +76,59 @@ const INTERACTIVE_ELEMENT_SELECTOR = [
   '[contenteditable=""]',
 ].join(", ");
 
+function isNativePopoverOpen(element: Element): boolean {
+  if (!element.hasAttribute("popover")) return true;
+  try {
+    return element.matches(":popover-open");
+  } catch {
+    // Fallback for test environments without CSS `:popover-open` support (e.g. jsdom).
+    if (
+      typeof window !== "undefined" &&
+      typeof window.getComputedStyle === "function"
+    ) {
+      const style = window.getComputedStyle(element);
+      if (style.display === "none" || style.visibility === "hidden") {
+        return false;
+      }
+    }
+    if (element.id && typeof document !== "undefined") {
+      const trigger = document.querySelector(
+        `[popovertarget="${CSS.escape(element.id)}"]`,
+      );
+      if (trigger) {
+        return trigger.getAttribute("aria-expanded") === "true";
+      }
+    }
+    return (
+      element.hasAttribute("open") ||
+      element.getAttribute("data-state") === "open"
+    );
+  }
+}
+
 function isVisiblyActiveElement(element: Element): boolean {
   if (!element.isConnected) return false;
   if (element.hasAttribute("hidden")) return false;
   if (element.getAttribute("aria-hidden") === "true") return false;
   if (element.closest('[hidden], [aria-hidden="true"]')) return false;
+  const popoverAncestor = element.closest("[popover]");
+  if (popoverAncestor && !isNativePopoverOpen(popoverAncestor)) {
+    return false;
+  }
   if (element instanceof HTMLElement) {
     if (
       element.style.display === "none" ||
       element.style.visibility === "hidden"
     ) {
+      return false;
+    }
+  }
+  if (
+    typeof window !== "undefined" &&
+    typeof window.getComputedStyle === "function"
+  ) {
+    const computed = window.getComputedStyle(element);
+    if (computed.display === "none" || computed.visibility === "hidden") {
       return false;
     }
   }

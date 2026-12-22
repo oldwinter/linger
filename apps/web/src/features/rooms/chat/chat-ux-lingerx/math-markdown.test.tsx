@@ -23,6 +23,14 @@ describe("math-detection currency and code safety", () => {
     ">     echo $$ && echo $$\n>     echo $HOME",
     "- Item\n\n  ```sh\n  echo $$ && echo $$\n  ```",
     "- ```sh\n  echo $$ && echo $$\n  ```",
+    "Shell \\\n=====\n    echo $HOME && echo $$ && echo $$",
+    "Shell heading\n-----\n    echo $HOME && echo $$",
+    "- > ```sh\n  > echo $HOME\n  > echo $$ && echo $$\n  > ```",
+    "> - ```sh\n>   echo $HOME\n>   echo $$ && echo $$\n>   ```",
+    "1. > - > ~~~bash\n   >   > echo $HOME && echo $$\n   >   > ~~~",
+    "`` foo `echo $HOME` bar",
+    "`` foo `echo $$ && echo $$` bar",
+    "```` prefix ``echo $$ && echo $$`` suffix",
     "Escaped \\$x\\$ stays literal",
     "Unclosed $$\\int_0^\\infty",
     "Empty $$$$ and $   $",
@@ -90,17 +98,25 @@ describe("math-detection currency and code safety", () => {
       "> $$\n> a^2 + b^2 = c^2\n> $$",
     );
 
+    const listStandalone = analyzeMathMarkdown("- $$a^2 + b^2 = c^2$$");
+    expect(listStandalone.preparedMarkdown).toBe(
+      "- $$\n  a^2 + b^2 = c^2\n  $$",
+    );
+
     const midSentence = analyzeMathMarkdown("Inline $$a + b$$ here.");
     expect(midSentence.preparedMarkdown).toBe("Inline $$a + b$$ here.");
   });
 });
 
 describe("MessageMarkdown offline lazy KaTeX rendering", () => {
-  it("does not mount the lazy KaTeX renderer for plain text, currency-only, indented code, or blockquote fenced code", () => {
+  it("does not mount the lazy KaTeX renderer for plain text, currency-only, or CommonMark code constructs", () => {
     const samples = [
       "Starter plan is $5 and Pro plan is $10 (USD $20).",
       "    echo $$ && echo $$\n    echo $HOME",
       "> ```sh\n> echo $$ && echo $$\n> echo $HOME\n> ```",
+      "Shell \\\n=====\n    echo $HOME && echo $$ && echo $$",
+      "- > ```sh\n  > echo $HOME\n  > echo $$ && echo $$\n  > ```",
+      "`` foo `echo $HOME` bar `echo $$ && echo $$`",
     ];
     for (const body of samples) {
       const { container, unmount } = render(
@@ -110,6 +126,54 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
       expect(container.querySelector(".katex")).toBeNull();
       unmount();
     }
+  });
+
+  it("never mutates $HOME or $$ inside Setext-adjacent indented code, list-nested blockquote fences, or inline code after unmatched backticks when mixed with real math", async () => {
+    const body = [
+      "Energy $E = mc^2$ and cost $5.",
+      "",
+      "Shell \\",
+      "=====",
+      "    echo $HOME && echo $$ && echo $$",
+      "",
+      "- > ```sh",
+      "  > echo $HOME",
+      "  > echo $$ && echo $$",
+      "  > ```",
+      "",
+      "`` foo `echo $HOME` and [link](https://example.com/?a=$1&b=$2)",
+    ].join("\n");
+
+    const { container } = render(
+      <MessageMarkdown authorKind="agent" body={body} />,
+    );
+
+    await waitFor(() =>
+      expect(container.querySelector(".katex")).not.toBeNull(),
+    );
+
+    const codeElements = Array.from(container.querySelectorAll("code"));
+    const codeTexts = codeElements.map((el) => el.textContent ?? "");
+    expect(
+      codeTexts.some((text) =>
+        text.includes("echo $HOME && echo $$ && echo $$"),
+      ),
+    ).toBe(true);
+    expect(
+      codeTexts.some(
+        (text) =>
+          text.includes("echo $HOME") && text.includes("echo $$ && echo $$"),
+      ),
+    ).toBe(true);
+    expect(codeTexts.some((text) => text === "echo $HOME")).toBe(true);
+    for (const text of codeTexts) {
+      expect(text).not.toContain("\\$HOME");
+      expect(text).not.toContain("\\$");
+    }
+
+    const link = container.querySelector("a");
+    expect(link?.getAttribute("href")).toBe("https://example.com/?a=$1&b=$2");
+    expect(container).toHaveTextContent("and cost $5.");
   });
 
   it("renders inline and block LaTeX equations with KaTeX while preserving nearby currency amounts and verbatim indented code", async () => {

@@ -144,6 +144,7 @@ import { ComposerResizeHandle } from "./chat-ux-lingerx/composer-resize-handle";
 import { useComposerResize } from "./chat-ux-lingerx/use-composer-resize";
 
 export interface MessageComposition {
+  clientId?: string;
   deliveryMode?: TeamHubMessageDeliveryMode;
   voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
   contextMessages?: TeamHubMessage[];
@@ -1989,16 +1990,16 @@ function ComposerToolbar({
   const hasLeftTools = showAttach || showTools;
   const leftToolbarFlexClass =
     showTools && modelSwitch && toolbarAddon
-      ? "min-w-0 flex-1 sm:min-w-[min(100%,14rem)]"
+      ? "min-w-0 flex-1 basis-[min(100%,14rem)] sm:basis-auto sm:min-w-[min(100%,14rem)]"
       : showTools && modelSwitch
-        ? "min-w-0 flex-1 sm:min-w-[min(100%,9.5rem)]"
+        ? "min-w-0 flex-1 basis-[min(100%,9.5rem)] sm:basis-auto sm:min-w-[min(100%,9.5rem)]"
         : "min-w-0 max-w-full";
   return (
-    <div className="message-composer-toolbar mt-1.5 flex min-h-7 flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+    <div className="message-composer-toolbar mt-1.5 flex min-h-7 flex-wrap items-center justify-between gap-x-2 gap-y-2">
       {hasLeftTools ? (
         <div
           className={cn(
-            "message-composer-toolbar-left flex items-center gap-1.5 sm:gap-2",
+            "message-composer-toolbar-left flex flex-wrap items-center gap-x-1.5 gap-y-2 sm:gap-x-2",
             leftToolbarFlexClass,
           )}
         >

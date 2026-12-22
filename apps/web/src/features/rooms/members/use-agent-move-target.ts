@@ -15,6 +15,20 @@ import {
   resolveModelOnRuntime,
 } from "./agent-move-target";
 
+interface DirtyMoveFields {
+  readonly computer: boolean;
+  readonly model: boolean;
+  readonly reasoningEffort: boolean;
+  readonly runtime: boolean;
+}
+
+const CLEAN_FIELDS: DirtyMoveFields = {
+  computer: false,
+  model: false,
+  reasoningEffort: false,
+  runtime: false,
+};
+
 /** The Computer, Runtime, model, and reasoning an Agent's Runtime settings
  * change to. Choosing another Computer applies the move defaults: the current
  * Runtime stays when it is ready there (model kept or first, reasoning kept
@@ -25,15 +39,56 @@ export function useAgentMoveTarget(
 ) {
   const current = registration.runtime.placement;
   const currentComputerId = current?.computer_id ?? "";
+  const registrationIdentity = `${registration.actor.id}:${registration.configuration_revision}`;
+  const [syncedIdentity, setSyncedIdentity] = useState(registrationIdentity);
+  const [dirtyFields, setDirtyFields] = useState<DirtyMoveFields>(CLEAN_FIELDS);
   const [computerId, setComputerId] = useState(currentComputerId);
   const [runtimeType, setRuntimeType] = useState<TeamHubLocalRuntimeType | "">(
     current?.runtime_type ?? "codex",
   );
-  const [requestedModel, setModel] = useState(registration.runtime.model);
+  const [requestedModel, setRequestedModel] = useState(
+    registration.runtime.model,
+  );
   const [requestedReasoningEffort, setRequestedReasoningEffort] =
     useState<TeamHubAgentReasoningEffort>(
       registration.runtime.reasoning_effort ?? "",
     );
+
+  // When an out-of-band update (such as the quick thinking-effort switcher)
+  // advances the agent's configuration revision while the dialog is open, sync
+  // every untouched field to the latest server state without clobbering edits
+  // the user explicitly made in this dialog.
+  if (registrationIdentity !== syncedIdentity) {
+    const sameAgent = syncedIdentity.startsWith(`${registration.actor.id}:`);
+    setSyncedIdentity(registrationIdentity);
+    if (!sameAgent) {
+      setDirtyFields(CLEAN_FIELDS);
+      setComputerId(currentComputerId);
+      setRuntimeType(current?.runtime_type ?? "codex");
+      setRequestedModel(registration.runtime.model);
+      setRequestedReasoningEffort(registration.runtime.reasoning_effort ?? "");
+    } else {
+      if (!dirtyFields.computer) {
+        setComputerId(currentComputerId);
+      }
+      if (!dirtyFields.computer && !dirtyFields.runtime) {
+        setRuntimeType(current?.runtime_type ?? "codex");
+      }
+      if (!dirtyFields.computer && !dirtyFields.runtime && !dirtyFields.model) {
+        setRequestedModel(registration.runtime.model);
+      }
+      if (
+        !dirtyFields.computer &&
+        !dirtyFields.runtime &&
+        !dirtyFields.model &&
+        !dirtyFields.reasoningEffort
+      ) {
+        setRequestedReasoningEffort(
+          registration.runtime.reasoning_effort ?? "",
+        );
+      }
+    }
+  }
 
   const computerList: readonly LocalComputer[] | undefined = Array.isArray(
     computers,
@@ -76,6 +131,18 @@ export function useAgentMoveTarget(
     ? findRuntimeModelMatch(modelOptions, runtimeType, rawModel)
     : undefined;
   const model = selectedModel?.id ?? rawModel;
+  // Preserve logical default model IDs (e.g. `codex-default`, `pi-default`)
+  // verbatim when the user has not explicitly picked a different model on the
+  // same Computer and Runtime.
+  const preserveSavedLogicalModel =
+    !moving &&
+    !dirtyFields.model &&
+    runtimeType === current?.runtime_type &&
+    selectedModel !== undefined &&
+    rawModel === registration.runtime.model;
+  const patchModel = preserveSavedLogicalModel
+    ? registration.runtime.model
+    : model;
   // The Runtime as the Computer last reported it; an offline Computer runs
   // the Agent once it connects.
   const localReady = runtime?.status === "ready" && !computer?.upgrade_required;
@@ -93,10 +160,13 @@ export function useAgentMoveTarget(
     const saved = registration.runtime.reasoning_effort;
     const savedMatchesSelected =
       registration.runtime.model === model ||
-      (runtimeType === "pi" &&
+      (runtimeType !== "" &&
         selectedModel !== undefined &&
-        findRuntimeModelMatch(modelOptions, "pi", registration.runtime.model)
-          ?.id === selectedModel.id);
+        findRuntimeModelMatch(
+          modelOptions,
+          runtimeType,
+          registration.runtime.model,
+        )?.id === selectedModel.id);
     if (
       current?.runtime_type === runtimeType &&
       savedMatchesSelected &&
@@ -112,10 +182,10 @@ export function useAgentMoveTarget(
     return allowed[0];
   })();
   const target: AgentMoveTarget | undefined =
-    computer && grant && runtimeType && model
+    computer && grant && runtimeType && patchModel
       ? {
           computerId: computer.computer_id,
-          model,
+          model: patchModel,
           reasoningEffort,
           runtimeType,
           workspaceGrantId: grant.grant_id,
@@ -124,10 +194,16 @@ export function useAgentMoveTarget(
 
   function selectComputer(nextComputerId: string) {
     if (nextComputerId === computerId) return;
+    setDirtyFields({
+      computer: nextComputerId !== currentComputerId,
+      model: false,
+      reasoningEffort: false,
+      runtime: false,
+    });
     setComputerId(nextComputerId);
     if (nextComputerId === currentComputerId) {
       setRuntimeType(current?.runtime_type ?? "codex");
-      setModel(registration.runtime.model);
+      setRequestedModel(registration.runtime.model);
       setRequestedReasoningEffort(registration.runtime.reasoning_effort ?? "");
       return;
     }
@@ -139,28 +215,52 @@ export function useAgentMoveTarget(
       : undefined;
     if (!ready) {
       setRuntimeType("");
-      setModel("");
+      setRequestedModel("");
       setRequestedReasoningEffort("");
       return;
     }
     const selection = resolveModelOnRuntime(registration, ready);
     setRuntimeType(ready.type);
-    setModel(selection.model);
+    setRequestedModel(selection.model);
     setRequestedReasoningEffort(selection.reasoningEffort ?? "");
   }
 
   function selectRuntime(next: TeamHubLocalRuntimeType) {
     if (next === runtimeType) return;
     const nextRuntime = runtimes.find((item) => item.type === next);
+    setDirtyFields((prev) => ({
+      ...prev,
+      model: false,
+      reasoningEffort: false,
+      runtime: true,
+    }));
     setRuntimeType(next);
     if (nextRuntime?.status === "ready") {
       const selection = resolveModelOnRuntime(registration, nextRuntime);
-      setModel(selection.model);
+      setRequestedModel(selection.model);
       setRequestedReasoningEffort(selection.reasoningEffort ?? "");
       return;
     }
-    setModel("");
+    setRequestedModel("");
     setRequestedReasoningEffort("");
+  }
+
+  function selectModel(nextModel: string) {
+    if (nextModel === model) return;
+    setDirtyFields((prev) => ({
+      ...prev,
+      model: true,
+    }));
+    setRequestedModel(nextModel);
+  }
+
+  function selectReasoningEffort(nextEffort: TeamHubAgentReasoningEffort) {
+    if (nextEffort === reasoningEffort) return;
+    setDirtyFields((prev) => ({
+      ...prev,
+      reasoningEffort: true,
+    }));
+    setRequestedReasoningEffort(nextEffort);
   }
 
   return {
@@ -176,8 +276,8 @@ export function useAgentMoveTarget(
     runtimeType,
     savedUnavailableEffort,
     selectComputer,
-    selectModel: setModel,
-    selectReasoningEffort: setRequestedReasoningEffort,
+    selectModel,
+    selectReasoningEffort,
     selectRuntime,
     selectedModel,
     target,

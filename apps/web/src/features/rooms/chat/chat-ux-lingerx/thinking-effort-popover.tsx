@@ -48,8 +48,9 @@ import { chatUxMessages as m } from "./chat-ux-lingerx.messages";
 const POPOVER_MAX_WIDTH_PX = 240;
 const POPOVER_ESTIMATED_HEIGHT_PX = 232;
 const VIEWPORT_MARGIN_PX = 12;
+const COMPACT_VIEWPORT_MARGIN_PX = 8;
 const POPOVER_GAP_PX = 6;
-const MIN_POPOVER_MAX_HEIGHT_PX = 120;
+const MIN_POPOVER_MAX_HEIGHT_PX = 80;
 
 export interface ThinkingEffortPopoverProps {
   readonly busy?: boolean;
@@ -57,6 +58,7 @@ export interface ThinkingEffortPopoverProps {
   readonly externalPending?: boolean;
   readonly onOpenFullSettings: () => void;
   readonly onPendingChange?: (pending: boolean) => void;
+  readonly onUpdated?: (updated: TeamHubTenantAgent) => void;
   readonly registration: TeamHubTenantAgent;
   readonly roomId?: string;
   readonly tenantId: string;
@@ -104,42 +106,76 @@ function computePopoverCoords(triggerRect: DOMRect): PopoverCoords {
     typeof window !== "undefined" && window.innerHeight > 0
       ? window.innerHeight
       : 768;
-  const width = Math.min(
-    POPOVER_MAX_WIDTH_PX,
-    Math.max(184, vw - VIEWPORT_MARGIN_PX * 2),
-  );
+  const margin = vh < 260 ? COMPACT_VIEWPORT_MARGIN_PX : VIEWPORT_MARGIN_PX;
+  const width = Math.min(POPOVER_MAX_WIDTH_PX, Math.max(184, vw - margin * 2));
   const left = Math.max(
-    VIEWPORT_MARGIN_PX,
-    Math.min(triggerRect.left, vw - width - VIEWPORT_MARGIN_PX),
+    margin,
+    Math.min(triggerRect.left, vw - width - margin),
   );
-  const spaceAbove = Math.max(0, triggerRect.top - VIEWPORT_MARGIN_PX);
-  const spaceBelow = Math.max(0, vh - triggerRect.bottom - VIEWPORT_MARGIN_PX);
+  const viewportBudget = Math.max(
+    MIN_POPOVER_MAX_HEIGHT_PX,
+    Math.floor(vh - COMPACT_VIEWPORT_MARGIN_PX * 2),
+  );
+  const spaceAbove = Math.max(
+    0,
+    Math.floor(triggerRect.top - margin - POPOVER_GAP_PX),
+  );
+  const spaceBelow = Math.max(
+    0,
+    Math.floor(vh - triggerRect.bottom - margin - POPOVER_GAP_PX),
+  );
+
+  // On ultra-short viewports where neither side fits the minimum usable menu
+  // height, clamp to top = 8px with full bounded viewport height so the first
+  // item can never clip above the top edge.
+  if (
+    spaceAbove < MIN_POPOVER_MAX_HEIGHT_PX &&
+    spaceBelow < MIN_POPOVER_MAX_HEIGHT_PX
+  ) {
+    return {
+      left,
+      maxHeight: viewportBudget,
+      placement: "below",
+      top: COMPACT_VIEWPORT_MARGIN_PX,
+    };
+  }
+
   const openAbove =
     spaceAbove >= POPOVER_ESTIMATED_HEIGHT_PX || spaceAbove >= spaceBelow;
 
   if (openAbove) {
-    return {
-      bottom: Math.max(
-        VIEWPORT_MARGIN_PX,
+    const maxHeight = Math.min(spaceAbove, viewportBudget);
+    const bottom = Math.max(
+      margin,
+      Math.min(
+        vh - COMPACT_VIEWPORT_MARGIN_PX - maxHeight,
         vh - triggerRect.top + POPOVER_GAP_PX,
       ),
+    );
+    return {
+      bottom,
       left,
-      maxHeight: Math.max(
-        MIN_POPOVER_MAX_HEIGHT_PX,
-        Math.floor(spaceAbove - POPOVER_GAP_PX),
-      ),
+      maxHeight,
       placement: "above",
     };
   }
 
+  const top = Math.max(
+    COMPACT_VIEWPORT_MARGIN_PX,
+    Math.min(
+      triggerRect.bottom + POPOVER_GAP_PX,
+      vh - COMPACT_VIEWPORT_MARGIN_PX - MIN_POPOVER_MAX_HEIGHT_PX,
+    ),
+  );
+  const maxHeight = Math.min(
+    viewportBudget,
+    Math.max(MIN_POPOVER_MAX_HEIGHT_PX, Math.floor(vh - top - margin)),
+  );
   return {
     left,
-    maxHeight: Math.max(
-      MIN_POPOVER_MAX_HEIGHT_PX,
-      Math.floor(spaceBelow - POPOVER_GAP_PX),
-    ),
+    maxHeight,
     placement: "below",
-    top: Math.max(VIEWPORT_MARGIN_PX, triggerRect.bottom + POPOVER_GAP_PX),
+    top,
   };
 }
 
@@ -552,6 +588,7 @@ export function ThinkingEffortPopover({
   externalPending = false,
   onOpenFullSettings,
   onPendingChange,
+  onUpdated,
   registration,
   roomId,
   tenantId,
@@ -729,6 +766,8 @@ export function ThinkingEffortPopover({
         runtimeType: resolved.runtimeType,
         workspaceGrantId: resolved.workspaceGrantId,
       });
+
+      onUpdated?.(updated);
 
       if (
         requestSeqRef.current === seq &&

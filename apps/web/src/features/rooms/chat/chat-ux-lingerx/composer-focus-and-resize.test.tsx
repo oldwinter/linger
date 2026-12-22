@@ -245,6 +245,212 @@ describe("composer non-intrusive focus retention and top drag resize", () => {
     expect(canSafelyRestoreComposerFocus(textarea)).toBe(false);
   });
 
+  it("ignores closed native [popover][role=dialog] elements (like ComposerNetwork) while blocking when open", async () => {
+    const onSend = vi.fn().mockResolvedValue(undefined);
+    const view = render(
+      <div>
+        <button
+          aria-expanded="false"
+          data-testid="network-popover-trigger"
+          popoverTarget="composer-network-popover"
+          type="button"
+        >
+          Network
+        </button>
+        <div
+          aria-label="Network activity"
+          data-testid="network-popover"
+          id="composer-network-popover"
+          popover="auto"
+          role="dialog"
+        >
+          Network details
+        </div>
+        <MessageComposer
+          agentWorking={false}
+          initialValue="Hello with network popover"
+          onSend={onSend}
+        />
+      </div>,
+    );
+
+    const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: "Message Room",
+    });
+    const sendBtn = screen.getByRole("button", { name: "Send message" });
+    const trigger = screen.getByTestId("network-popover-trigger");
+    const popover = screen.getByTestId("network-popover");
+
+    // 1. Closed native [popover] in jsdom fallback (`aria-expanded="false"`):
+    //    both post-send and reply-finished focus restoration MUST succeed!
+    sendBtn.focus();
+    fireEvent.click(sendBtn);
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(document.activeElement).toBe(textarea));
+
+    textarea.blur();
+    expect(document.activeElement).toBe(document.body);
+    view.rerender(
+      <div>
+        <button
+          aria-expanded="false"
+          data-testid="network-popover-trigger"
+          popoverTarget="composer-network-popover"
+          type="button"
+        >
+          Network
+        </button>
+        <div
+          aria-label="Network activity"
+          data-testid="network-popover"
+          id="composer-network-popover"
+          popover="auto"
+          role="dialog"
+        >
+          Network details
+        </div>
+        <MessageComposer agentWorking onSend={onSend} />
+      </div>,
+    );
+    view.rerender(
+      <div>
+        <button
+          aria-expanded="false"
+          data-testid="network-popover-trigger"
+          popoverTarget="composer-network-popover"
+          type="button"
+        >
+          Network
+        </button>
+        <div
+          aria-label="Network activity"
+          data-testid="network-popover"
+          id="composer-network-popover"
+          popover="auto"
+          role="dialog"
+        >
+          Network details
+        </div>
+        <MessageComposer agentWorking={false} onSend={onSend} />
+      </div>,
+    );
+    await waitFor(() => expect(document.activeElement).toBe(textarea));
+
+    // 2. Native `:popover-open` path: closed -> allowed, open & visible -> blocked.
+    textarea.blur();
+    const origMatches = popover.matches.bind(popover);
+    let popoverOpen = false;
+    const matchesSpy = vi
+      .spyOn(popover, "matches")
+      .mockImplementation((selector) => {
+        if (selector === ":popover-open") return popoverOpen;
+        return origMatches(selector);
+      });
+    expect(canSafelyRestoreComposerFocus(textarea)).toBe(true);
+    popoverOpen = true;
+    popover.style.display = "block";
+    expect(canSafelyRestoreComposerFocus(textarea)).toBe(false);
+
+    // 3. Fallback path when `:popover-open` selector throws SyntaxError:
+    //    closed (`aria-expanded="false"`) allows focus, open (`aria-expanded="true"`) blocks.
+    matchesSpy.mockImplementation((selector) => {
+      if (selector === ":popover-open") {
+        throw new DOMException("Unsupported selector", "SyntaxError");
+      }
+      return origMatches(selector);
+    });
+    trigger.setAttribute("aria-expanded", "false");
+    expect(canSafelyRestoreComposerFocus(textarea)).toBe(true);
+    trigger.setAttribute("aria-expanded", "true");
+    expect(canSafelyRestoreComposerFocus(textarea)).toBe(false);
+    popover.style.display = "";
+    matchesSpy.mockRestore();
+  });
+
+  it("resets active dragging state cleanly if the viewport narrows mid-drag and later widens back", () => {
+    let narrow = false;
+    const narrowListeners = new Set<() => void>();
+    defineGlobalProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn((query: string) => ({
+        addEventListener: (_type: string, cb: () => void) => {
+          if (query.includes("max-width: 767px")) narrowListeners.add(cb);
+        },
+        addListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+        matches: query.includes("max-width: 767px") ? narrow : false,
+        media: query,
+        onchange: null,
+        removeEventListener: (_type: string, cb: () => void) => {
+          narrowListeners.delete(cb);
+        },
+        removeListener: vi.fn(),
+      })),
+    });
+
+    render(<MessageComposer onSend={vi.fn()} />);
+    const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: "Message Room",
+    });
+    const handle = screen.getByTestId("composer-resize-handle");
+    const releasePointerCapture = vi.fn();
+    Object.defineProperty(handle, "hasPointerCapture", {
+      configurable: true,
+      value: () => true,
+    });
+    Object.defineProperty(handle, "releasePointerCapture", {
+      configurable: true,
+      value: releasePointerCapture,
+    });
+    vi.spyOn(textarea, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 500, 600, 80),
+    );
+
+    // Begin dragging on desktop without releasing the pointer.
+    act(() => {
+      fireEvent.pointerDown(handle, {
+        button: 0,
+        clientY: 500,
+        pointerId: 7,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handle, {
+        clientY: 410,
+        pointerId: 7,
+      });
+    });
+    expect(handle).toHaveAttribute("data-dragging", "true");
+    expect(textarea.style.transition).toBe("none");
+
+    // Narrow viewport below 768px mid-drag.
+    act(() => {
+      narrow = true;
+      defineGlobalProperty(window, "innerWidth", {
+        configurable: true,
+        value: 375,
+      });
+      window.dispatchEvent(new Event("resize"));
+      for (const listener of narrowListeners) listener();
+    });
+    expect(screen.queryByTestId("composer-resize-handle")).toBeNull();
+    expect(releasePointerCapture).toHaveBeenCalledWith(7);
+    expect(textarea.style.transition).toBe("");
+
+    // Widen back to desktop: handle remounts cleanly with NO stale dragging state.
+    act(() => {
+      narrow = false;
+      defineGlobalProperty(window, "innerWidth", {
+        configurable: true,
+        value: 1280,
+      });
+      window.dispatchEvent(new Event("resize"));
+      for (const listener of narrowListeners) listener();
+    });
+    const restoredHandle = screen.getByTestId("composer-resize-handle");
+    expect(restoredHandle).not.toHaveAttribute("data-dragging");
+    expect(readComposerCustomHeight()).toBeNull();
+  });
+
   it("supports top-edge pointer drag resize, lostpointercapture cleanup, persistence, keyboard adjustment, and double-click auto reset", () => {
     render(<MessageComposer onSend={vi.fn()} />);
 
