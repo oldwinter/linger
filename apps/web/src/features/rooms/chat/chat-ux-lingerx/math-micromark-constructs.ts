@@ -490,7 +490,6 @@ interface ContainerSegment {
 interface FramesSegments {
   readonly segmentIndexByLineStart: ReadonlyMap<number, number>;
   readonly segments: readonly ContainerSegment[];
-  readonly version: number;
 }
 
 interface LiveListItemState {
@@ -659,9 +658,7 @@ function buildSegmentsForFrames(
 ): FramesSegments {
   const framesKey = serializeContainerFrames(frames);
   const cached = context.segmentsByFrames.get(framesKey);
-  if (cached && cached.version === context.liveListItemState.version) {
-    return cached;
-  }
+  if (cached) return cached;
 
   const segments: ContainerSegment[] = [];
   const segmentIndexByLineStart = new Map<number, number>();
@@ -696,16 +693,7 @@ function buildSegmentsForFrames(
         segmentIndexByLineStart.set(sourceLine.start, currentIndex);
         return;
       }
-      if (
-        matchListOpenerLine(
-          line,
-          frames,
-          sourceLine.start,
-          (offset) =>
-            context.liveListItemState.widths.get(offset) ??
-            context.listItemWidths.get(offset),
-        ).matched
-      ) {
+      if (matchListOpenerLine(line, frames).matched) {
         segments.push({
           endLineIndex: lineIndex,
           startLineIndex: lineIndex,
@@ -719,11 +707,7 @@ function buildSegmentsForFrames(
     });
   }
 
-  const built: FramesSegments = {
-    segmentIndexByLineStart,
-    segments,
-    version: context.liveListItemState.version,
-  };
+  const built: FramesSegments = { segmentIndexByLineStart, segments };
   context.segmentsByFrames.set(framesKey, built);
   return built;
 }
@@ -1383,6 +1367,17 @@ function resolveMatchedClosingMathFence(
     plan = cachedPlan.plan;
   } else {
     plan = computeSegmentMatchPlan(context, frames, segment);
+    if (
+      cachedPlan !== undefined &&
+      context.mergedPlans.delete(cachedPlan.plan)
+    ) {
+      for (const rejectedOffset of cachedPlan.plan.rejectedOpenOffsets) {
+        if (!plan.rejectedOpenOffsets.has(rejectedOffset)) {
+          context.mergedRejectedOffsets.delete(rejectedOffset);
+          rejectedFenceOffsets.delete(rejectedOffset);
+        }
+      }
+    }
     context.plansBySegment.set(planKey, {
       plan,
       version: context.liveListItemState.version,
@@ -2536,7 +2531,6 @@ export function safeMathMicromarkExtension(
   let scannedDocumentEvents: readonly Event[] | null = null;
   let scannedDocumentIndex = 0;
   let livePendingListItemPrefix: {
-    column: number;
     offset: number;
     sawWhitespace: boolean;
   } | null = null;
@@ -2546,7 +2540,7 @@ export function safeMathMicromarkExtension(
       const events = scannedDocumentEvents;
       if (events === null) return;
       let index = Math.min(scannedDocumentIndex, events.length);
-      let added = false;
+      let effectiveChanged = false;
       while (index < events.length) {
         const event = events[index]!;
         index += 1;
@@ -2557,7 +2551,6 @@ export function safeMathMicromarkExtension(
             startPoint === undefined
               ? null
               : {
-                  column: startPoint.column,
                   offset: startPoint.offset,
                   sawWhitespace: false,
                 };
@@ -2573,22 +2566,21 @@ export function safeMathMicromarkExtension(
           livePendingListItemPrefix !== null
         ) {
           const pending = livePendingListItemPrefix;
-          const endPoint = token.end;
-          if (endPoint === undefined) {
-            livePendingListItemPrefix = null;
-            continue;
-          }
           const width =
-            endPoint.column - pending.column + (pending.sawWhitespace ? 0 : 1);
-          if (liveListItemState.widths.get(pending.offset) !== width) {
+            event[2].sliceSerialize(token, true).length +
+            (pending.sawWhitespace ? 0 : 1);
+          const priorLive = liveListItemState.widths.get(pending.offset);
+          const priorEffective =
+            priorLive ?? protectedRangesRef.listItemWidths.get(pending.offset);
+          if (priorLive !== width) {
             liveListItemState.widths.set(pending.offset, width);
-            added = true;
+            if (width !== priorEffective) effectiveChanged = true;
           }
           livePendingListItemPrefix = null;
         }
       }
       scannedDocumentIndex = index;
-      if (added) liveListItemState.version += 1;
+      if (effectiveChanged) liveListItemState.version += 1;
     },
     version: 0,
     widths: new Map<number, number>(),

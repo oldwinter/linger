@@ -1,8 +1,10 @@
+import type { RefObject } from "react";
+
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { chatUxMessages as m } from "./chat-ux-lingerx.messages";
-import type { ComposerResizeState } from "./use-composer-resize";
+import { useComposerResize } from "./use-composer-resize";
 
 /**
  * Unobtrusive top-edge drag grip mounted on the chat composer frame.
@@ -10,11 +12,21 @@ import type { ComposerResizeState } from "./use-composer-resize";
  * content height on double-click.
  */
 export function ComposerResizeHandle({
-  resize,
+  enabled,
+  onSyncHighlightScroll,
+  textareaRef,
 }: {
-  readonly resize: ComposerResizeState;
+  readonly enabled: boolean;
+  readonly onSyncHighlightScroll?: () => void;
+  readonly textareaRef: RefObject<HTMLTextAreaElement | null>;
 }) {
   const t = useT();
+  const resize = useComposerResize({
+    enabled,
+    onSyncHighlightScroll,
+    textareaRef,
+  });
+  if (!resize.canResize) return null;
   const hasCustomHeight = resize.customHeight !== null;
   const hint = hasCustomHeight
     ? t(m.resizeComposerResetHint)

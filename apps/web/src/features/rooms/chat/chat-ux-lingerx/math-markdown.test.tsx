@@ -1859,4 +1859,73 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
     expect(container.querySelector(".katex-error")).toBeNull();
     unmount();
   });
+
+  it.each([
+    {
+      body: '-\t$$\n    x\n    $$\n        echo "$x$"',
+      name: "tab-unordered",
+    },
+    {
+      body: '1.\t$$\n    x\n    $$\n        echo "$x$"',
+      name: "tab-ordered",
+    },
+    {
+      body: '>\t-\t$$\n>\t    x\n>\t    $$\n>\t        echo "$x$"',
+      name: "tab-nested",
+    },
+  ])(
+    "uses tab-expanded list widths rendering $name (Round-19)",
+    async ({ body }) => {
+      expect(containsMathSyntax(body)).toBe(true);
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText },
+      });
+      const { container, unmount } = render(
+        <MessageMarkdown authorKind="agent" body={body} />,
+      );
+      await waitFor(() =>
+        expect(container.querySelectorAll(".katex-display")).toHaveLength(1),
+      );
+      expect(container.querySelectorAll(".katex")).toHaveLength(1);
+      expect(container.querySelector(".katex-error")).toBeNull();
+      expect(
+        container.querySelector(
+          '.katex-display annotation[encoding="application/x-tex"]',
+        )?.textContent,
+      ).toBe("x");
+      const code = container.querySelector("pre code");
+      expect(code?.textContent?.trim()).toBe('echo "$x$"');
+      const copyBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Copy code"]',
+      );
+      expect(copyBtn).not.toBeNull();
+      fireEvent.click(copyBtn!);
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith('echo "$x$"'));
+      unmount();
+    },
+  );
+
+  it.each([
+    {
+      body: "- item\n\n$$\nx\n$$\n\n",
+      name: "plain-list-repeat",
+    },
+    {
+      body: "$$a$$\n2. $$\n   x\n   $$\n\n",
+      name: "math-first-list-repeat",
+    },
+  ])("scales linearly for $name (Round-19 perf)", ({ body }) => {
+    expect(containsMathSyntax(body.repeat(10))).toBe(true);
+    const measure = (n: number): number => {
+      const start = performance.now();
+      expect(containsMathSyntax(body.repeat(n))).toBe(true);
+      return performance.now() - start;
+    };
+    const t250 = measure(250);
+    const t1000 = measure(1000);
+    expect(t1000).toBeLessThan(2500);
+    expect(t1000).toBeLessThan(t250 * 10 + 500);
+  });
 });

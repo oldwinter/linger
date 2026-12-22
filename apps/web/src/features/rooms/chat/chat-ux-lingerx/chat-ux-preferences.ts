@@ -158,6 +158,19 @@ export function useStreamingScrollMode(): StreamingScrollMode {
   );
 }
 
+export function isCoarseOrNarrowViewport(): boolean {
+  if (typeof window === "undefined") return false;
+  if (typeof window.matchMedia === "function") {
+    if (window.matchMedia("(pointer: coarse)").matches) return true;
+    if (window.matchMedia("(max-width: 767px)").matches) return true;
+  }
+  return (
+    typeof window.innerWidth === "number" &&
+    window.innerWidth > 0 &&
+    window.innerWidth <= 767
+  );
+}
+
 export function useComposerCustomHeight(): number | null {
   return useSyncExternalStore(
     subscribeChatUxPreferences,

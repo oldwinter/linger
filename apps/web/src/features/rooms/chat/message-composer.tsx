@@ -86,8 +86,9 @@ import {
 import { useVoicePackAvailability } from "./voice-mode/use-voice-pack-availability";
 
 import { VoiceMaterialsPreview } from "./voice-mode/voice-materials-preview";
-import { ComposerSlashMenu } from "./composer-slash-menu";
 import {
+  LazyComposerResizeHandle as ComposerResizeHandle,
+  LazyComposerSlashMenu as ComposerSlashMenu,
   LazyImageAttachmentDialog,
   LazyVoiceModeControls as VoiceModeControls,
 } from "./message-composer-lazy";
@@ -139,8 +140,10 @@ import {
   useComposerVoiceState,
   useComposerVoiceTurn,
 } from "./use-composer-voice";
-import { ComposerResizeHandle } from "./chat-ux-lingerx/composer-resize-handle";
-import { useComposerResize } from "./chat-ux-lingerx/use-composer-resize";
+import {
+  isCoarseOrNarrowViewport,
+  useComposerCustomHeight,
+} from "./chat-ux-lingerx/chat-ux-preferences";
 
 export interface MessageComposition {
   clientId?: string;
@@ -653,14 +656,12 @@ function useMessageComposer(
       ),
     [draft.highlightContentRef, draft.textareaRef],
   );
-  const resize = useComposerResize({
-    enabled: resizeEnabled,
-    onSyncHighlightScroll: syncHighlightScroll,
-    textareaRef: draft.textareaRef,
-  });
+  const storedCustomHeight = useComposerCustomHeight();
+  const customHeight =
+    resizeEnabled && !isCoarseOrNarrowViewport() ? storedCustomHeight : null;
   useComposerTextarea({
     attachments,
-    customHeight: resize.customHeight,
+    customHeight,
     draft,
     insertion,
     picker,
@@ -691,8 +692,9 @@ function useMessageComposer(
     // Voice Mode finds the chat composer by this marker, not by its label,
     // which follows the language.
     chatComposer,
-    resize,
+    customHeight,
     resizeEnabled,
+    syncHighlightScroll,
     attachmentEnabled,
     attachmentError: attachments.attachmentError,
     directAgent,
@@ -871,9 +873,13 @@ function MessageComposerView({
         data-attachment-enabled={attachmentEnabled || undefined}
         data-compact={compact || undefined}
       >
-        {controller.resize.canResize ? (
-          <ComposerResizeHandle resize={controller.resize} />
-        ) : null}
+        <Suspense fallback={null}>
+          <ComposerResizeHandle
+            enabled={controller.resizeEnabled}
+            onSyncHighlightScroll={controller.syncHighlightScroll}
+            textareaRef={controller.textareaRef}
+          />
+        </Suspense>
         {voiceModeTarget && voiceMaterialRows ? (
           <VoiceMaterialsPreview />
         ) : null}
@@ -1044,28 +1050,30 @@ function ComposerPickerMenus({
         />
       ) : null}
       {slashPickerOpen ? (
-        <ComposerSlashMenu
-          activeIndex={activeMentionIndex}
-          availableSources={availableSkillSources}
-          items={slashPickerItems}
-          listId={mentionListId}
-          onManageSkills={
-            onManageSkills
-              ? (scopedAgent) => {
-                  closePicker();
-                  onManageSkills(scopedAgent);
-                }
-              : undefined
-          }
-          onSelectCommand={selectSlashCommand}
-          onSelectSkill={insertSkill}
-          onSelectionChange={setMentionSelection}
-          onSourceFilterChange={setSkillSourceFilter}
-          sectionLabel={slashSectionLabel}
-          skillQuery={skillQuery}
-          sourceFilter={effectiveSkillSourceFilter}
-          tokenMap={skillTokenMap}
-        />
+        <Suspense fallback={null}>
+          <ComposerSlashMenu
+            activeIndex={activeMentionIndex}
+            availableSources={availableSkillSources}
+            items={slashPickerItems}
+            listId={mentionListId}
+            onManageSkills={
+              onManageSkills
+                ? (scopedAgent) => {
+                    closePicker();
+                    onManageSkills(scopedAgent);
+                  }
+                : undefined
+            }
+            onSelectCommand={selectSlashCommand}
+            onSelectSkill={insertSkill}
+            onSelectionChange={setMentionSelection}
+            onSourceFilterChange={setSkillSourceFilter}
+            sectionLabel={slashSectionLabel}
+            skillQuery={skillQuery}
+            sourceFilter={effectiveSkillSourceFilter}
+            tokenMap={skillTokenMap}
+          />
+        </Suspense>
       ) : null}
     </>
   );

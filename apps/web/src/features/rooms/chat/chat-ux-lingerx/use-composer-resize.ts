@@ -11,6 +11,7 @@ import {
 import {
   clampComposerCustomHeight,
   computeMaxComposerHeight,
+  isCoarseOrNarrowViewport,
   MIN_COMPOSER_RESIZE_HEIGHT,
   useComposerCustomHeight,
   writeComposerCustomHeight,
@@ -18,28 +19,6 @@ import {
 
 const KEYBOARD_STEP_PX = 24;
 const DRAG_COMMIT_THRESHOLD_PX = 3;
-const NARROW_VIEWPORT_MAX_WIDTH_PX = 767;
-
-function isTouchOrNarrowViewport(): boolean {
-  if (typeof window === "undefined") return false;
-  if (typeof window.matchMedia === "function") {
-    if (
-      window.matchMedia("(pointer: coarse)").matches ||
-      window.matchMedia(`(max-width: ${NARROW_VIEWPORT_MAX_WIDTH_PX}px)`)
-        .matches
-    ) {
-      return true;
-    }
-  }
-  if (
-    typeof window.innerWidth === "number" &&
-    window.innerWidth > 0 &&
-    window.innerWidth <= NARROW_VIEWPORT_MAX_WIDTH_PX
-  ) {
-    return true;
-  }
-  return false;
-}
 
 export interface UseComposerResizeInput {
   readonly enabled: boolean;
@@ -88,7 +67,7 @@ export function useComposerResize({
   textareaRef,
 }: UseComposerResizeInput): ComposerResizeState {
   const storedHeight = useComposerCustomHeight();
-  const [touchOrNarrow, setTouchOrNarrow] = useState(isTouchOrNarrowViewport);
+  const [touchOrNarrow, setTouchOrNarrow] = useState(isCoarseOrNarrowViewport);
   const [viewportMaxHeight, setViewportMaxHeight] = useState(() =>
     computeMaxComposerHeight(),
   );
@@ -141,7 +120,7 @@ export function useComposerResize({
   useEffect(() => {
     if (!enabled || typeof window === "undefined") return;
     const syncViewport = () => {
-      const nextTouchOrNarrow = isTouchOrNarrowViewport();
+      const nextTouchOrNarrow = isCoarseOrNarrowViewport();
       setTouchOrNarrow(nextTouchOrNarrow);
       setViewportMaxHeight(computeMaxComposerHeight());
       if (nextTouchOrNarrow && dragSessionRef.current) {
@@ -156,7 +135,7 @@ export function useComposerResize({
         : null;
     const narrowQuery =
       typeof window.matchMedia === "function"
-        ? window.matchMedia(`(max-width: ${NARROW_VIEWPORT_MAX_WIDTH_PX}px)`)
+        ? window.matchMedia("(max-width: 767px)")
         : null;
     coarseQuery?.addEventListener?.("change", syncViewport);
     narrowQuery?.addEventListener?.("change", syncViewport);

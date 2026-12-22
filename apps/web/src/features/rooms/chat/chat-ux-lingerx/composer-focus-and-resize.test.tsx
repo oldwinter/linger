@@ -83,7 +83,7 @@ describe("composer non-intrusive focus retention and top drag resize", () => {
     await waitFor(() => expect(document.activeElement).toBe(textarea));
   });
 
-  it("never steals focus from the keyboard resize separator handle or composer buttons when a reply finishes", () => {
+  it("never steals focus from the keyboard resize separator handle or composer buttons when a reply finishes", async () => {
     const onSend = vi.fn().mockResolvedValue(undefined);
     const view = render(
       <MessageComposer
@@ -99,7 +99,7 @@ describe("composer non-intrusive focus retention and top drag resize", () => {
     const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
       name: "Message Room",
     });
-    const handle = screen.getByTestId("composer-resize-handle");
+    const handle = await screen.findByTestId("composer-resize-handle");
     const toolbarBtn = screen.getByTestId("toolbar-helper-btn");
 
     // 1. Keyboard focus on role="separator" resize handle stays untouched on reply_finished.
@@ -367,7 +367,7 @@ describe("composer non-intrusive focus retention and top drag resize", () => {
     matchesSpy.mockRestore();
   });
 
-  it("resets active dragging state cleanly if the viewport narrows mid-drag and later widens back", () => {
+  it("resets active dragging state cleanly if the viewport narrows mid-drag and later widens back", async () => {
     let narrow = false;
     const narrowListeners = new Set<() => void>();
     defineGlobalProperty(window, "matchMedia", {
@@ -392,7 +392,7 @@ describe("composer non-intrusive focus retention and top drag resize", () => {
     const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
       name: "Message Room",
     });
-    const handle = screen.getByTestId("composer-resize-handle");
+    const handle = await screen.findByTestId("composer-resize-handle");
     const releasePointerCapture = vi.fn();
     Object.defineProperty(handle, "hasPointerCapture", {
       configurable: true,
@@ -446,18 +446,18 @@ describe("composer non-intrusive focus retention and top drag resize", () => {
       window.dispatchEvent(new Event("resize"));
       for (const listener of narrowListeners) listener();
     });
-    const restoredHandle = screen.getByTestId("composer-resize-handle");
+    const restoredHandle = await screen.findByTestId("composer-resize-handle");
     expect(restoredHandle).not.toHaveAttribute("data-dragging");
     expect(readComposerCustomHeight()).toBeNull();
   });
 
-  it("supports top-edge pointer drag resize, lostpointercapture cleanup, persistence, keyboard adjustment, and double-click auto reset", () => {
+  it("supports top-edge pointer drag resize, lostpointercapture cleanup, persistence, keyboard adjustment, and double-click auto reset", async () => {
     render(<MessageComposer onSend={vi.fn()} />);
 
     const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
       name: "Message Room",
     });
-    const handle = screen.getByTestId("composer-resize-handle");
+    const handle = await screen.findByTestId("composer-resize-handle");
     expect(handle).toHaveAttribute("role", "separator");
 
     vi.spyOn(textarea, "getBoundingClientRect").mockReturnValue(
