@@ -11,6 +11,8 @@ import type {
   Tokenizer,
 } from "micromark-util-types";
 
+import type { MarkdownAuthorKind } from "./math-markdown-parse-plugins";
+
 export interface SourceRange {
   readonly end: number;
   readonly kind?: "code" | "inlineCode";
@@ -18,6 +20,11 @@ export interface SourceRange {
 }
 
 export interface ProtectedCodeRangesRef {
+  authorKind?: MarkdownAuthorKind;
+  confirmListItemWidths?: (
+    source: string,
+    authorKind: MarkdownAuthorKind,
+  ) => ReadonlyMap<number, number>;
   current: readonly SourceRange[];
   listItemWidths: ReadonlyMap<number, number>;
   readonly rejectedFenceOffsets: Set<number>;
@@ -594,11 +601,17 @@ interface FramesSegments {
 
 interface LiveListItemState {
   collect: () => readonly number[];
+  recordConfirmedWidth: (offset: number, width: number) => void;
   readonly widths: Map<number, number>;
 }
 
 interface MathPlanContext {
+  readonly authorKind: MarkdownAuthorKind;
   readonly blockRanges: readonly SourceRange[];
+  readonly confirmListItemWidths?: (
+    source: string,
+    authorKind: MarkdownAuthorKind,
+  ) => ReadonlyMap<number, number>;
   readonly listItemWidths: ReadonlyMap<number, number>;
   readonly liveListItemState: LiveListItemState;
   confirmedMathLines: Set<number>;
@@ -644,9 +657,16 @@ function createMathPlanContext(
   ranges: readonly SourceRange[],
   listItemWidths: ReadonlyMap<number, number>,
   liveListItemState: LiveListItemState,
+  authorKind: MarkdownAuthorKind,
+  confirmListItemWidths?: (
+    source: string,
+    authorKind: MarkdownAuthorKind,
+  ) => ReadonlyMap<number, number>,
 ): MathPlanContext {
   return {
+    authorKind,
     blockRanges: ranges.filter((range) => range.kind === "code"),
+    confirmListItemWidths,
     listItemWidths,
     liveListItemState,
     confirmedMathLines: new Set<number>(),
@@ -952,6 +972,7 @@ function computeSegmentMatchPlan(
     ? [...resume.state.extraFrames]
     : [];
   let pendingParentFence: FenceLineEntry | null = resume?.pendingFence ?? null;
+  let closedDisplayOnPreviousLine = false;
   let suffixStartNewIndex = -1;
   let oldSuffixStartIndex = -1;
   let resynced = false;
@@ -1032,6 +1053,35 @@ function computeSegmentMatchPlan(
       parentBlank,
       blockRanges,
     );
+
+    // Round-23: a display block that just closed on the previous line
+    // puts the parser back in fresh block context, so a candidate list
+    // marker starting this line at the same container indentation is
+    // confirmed by a fresh-context parse and cached live BEFORE this
+    // line's child discovery (and before collecting remaining fences).
+    if (closedDisplayOnPreviousLine) {
+      closedDisplayOnPreviousLine = false;
+      if (
+        !parentBlank &&
+        !insideBlockCode &&
+        context.confirmListItemWidths !== undefined &&
+        /^([-*+]|\d{1,9}[.)])(?:[ \t]|$)/u.test(line.slice(parentContentStart))
+      ) {
+        const markerOffset = sourceLine.start + parentContentStart;
+        if (!context.liveListItemState.widths.has(markerOffset)) {
+          const confirmed = context.confirmListItemWidths(
+            source.slice(sourceLine.start),
+            context.authorKind,
+          );
+          for (const [relativeOffset, width] of confirmed) {
+            context.liveListItemState.recordConfirmedWidth(
+              sourceLine.start + relativeOffset,
+              width,
+            );
+          }
+        }
+      }
+    }
 
     // Round-13 P1-1: release a pending parent opener at a hard Markdown
     // block boundary (heading, thematic break, setext underline, or a
@@ -1169,6 +1219,7 @@ function computeSegmentMatchPlan(
               !pairHasBlockBreak
             ) {
               pendingParentFence = null;
+              closedDisplayOnPreviousLine = true;
             } else {
               // Round-13 P1-1: a hard-rejected candidate pair (the exact
               // DP hard-taint conditions) clears pending instead of
@@ -1194,6 +1245,42 @@ function computeSegmentMatchPlan(
           } else {
             pendingParentFence = fenceEntry;
           }
+        }
+      }
+    }
+
+    if (
+      !isFenceLine &&
+      effectiveExtra.length === 0 &&
+      !insideEffectiveBlockCode &&
+      !effectiveBlank &&
+      effectiveFenceIndent <= 3 &&
+      line[effectiveContentStart] === "$"
+    ) {
+      let singleDollarCount = 0;
+      while (line[effectiveContentStart + singleDollarCount] === "$") {
+        singleDollarCount += 1;
+      }
+      if (singleDollarCount === 2) {
+        const afterOpen = effectiveContentStart + 2;
+        let singleCloseIndex = -1;
+        for (let scan = afterOpen; scan + 1 < line.length; scan += 1) {
+          if (line[scan] === "$" && line[scan + 1] === "$") {
+            singleCloseIndex = scan;
+            break;
+          }
+        }
+        if (
+          singleCloseIndex > afterOpen &&
+          line.slice(afterOpen, singleCloseIndex).trim().length > 0 &&
+          /^[ \t]*$/.test(line.slice(singleCloseIndex + 2)) &&
+          !rangeIntersectsRanges(
+            effectiveContentOffset,
+            sourceLine.end,
+            protectedRanges,
+          )
+        ) {
+          closedDisplayOnPreviousLine = true;
         }
       }
     }
@@ -2407,6 +2494,8 @@ export function multilineMathFlow(
           protectedRangesRef.current,
           protectedRangesRef.listItemWidths,
           liveListItemState,
+          protectedRangesRef.authorKind ?? "agent",
+          protectedRangesRef.confirmListItemWidths,
         );
         cachedSource = protectedRangesRef.source;
         cachedRanges = protectedRangesRef.current;
@@ -3003,6 +3092,16 @@ export function safeMathMicromarkExtension(
       }
       scannedDocumentIndex = index;
       return pendingChangedOffsets.splice(0);
+    },
+    recordConfirmedWidth(offset, width) {
+      const priorLive = liveListItemState.widths.get(offset);
+      if (priorLive === width) return;
+      const priorEffective =
+        priorLive ?? protectedRangesRef.listItemWidths.get(offset);
+      liveListItemState.widths.set(offset, width);
+      if (width !== priorEffective) {
+        pendingChangedOffsets.push(offset);
+      }
     },
     widths: new Map<number, number>(),
   };

@@ -114,6 +114,9 @@ function createBaseParser(authorKind: MarkdownAuthorKind) {
 }
 
 const activeProtectedRangesRef: ProtectedCodeRangesRef = {
+  authorKind: "agent",
+  confirmListItemWidths: (source, authorKind) =>
+    extractListItemWidthsInBlockContext(source, authorKind),
   current: EMPTY_RANGES,
   listItemWidths: EMPTY_LIST_ITEM_WIDTHS,
   rejectedFenceOffsets: new Set<number>(),
@@ -173,6 +176,34 @@ export interface MathScanContextRanges {
  * marker width + CommonMark padding), so container tracking never guesses
  * list markers from text alone.
  */
+export function extractListItemWidthsInBlockContext(
+  source: string,
+  authorKind: MarkdownAuthorKind = "agent",
+): ReadonlyMap<number, number> {
+  const tree = plainParsers[authorKind].parse(source) as unknown as MdastNode;
+  const widths = new Map<number, number>();
+  const visit = (node: MdastNode): void => {
+    if (node.type === "listItem") {
+      const start = node.position?.start?.offset;
+      if (typeof start === "number") {
+        const width = computeListItemMarkerAndPadding(
+          source,
+          start,
+          node.position?.start?.column,
+        );
+        if (width !== null) widths.set(start, width);
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        visit(child);
+      }
+    }
+  };
+  visit(tree);
+  return widths;
+}
+
 export function extractMathScanContext(
   markdown: string,
   authorKind: MarkdownAuthorKind = "agent",
@@ -266,6 +297,7 @@ export function containsMathSyntax(
     return false;
   }
   const scanContext = extractMathScanContext(markdown, authorKind);
+  activeProtectedRangesRef.authorKind = authorKind;
   activeProtectedRangesRef.current = scanContext.protectedRanges;
   activeProtectedRangesRef.listItemWidths = scanContext.listItemWidths;
   activeProtectedRangesRef.rejectedFenceOffsets.clear();

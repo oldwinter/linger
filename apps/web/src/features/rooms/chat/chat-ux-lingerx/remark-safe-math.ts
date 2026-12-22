@@ -2,6 +2,8 @@ import type { Extension } from "micromark-util-types";
 import remarkMath from "remark-math";
 import type { Plugin } from "unified";
 
+import { extractListItemWidthsInBlockContext } from "./math-detection";
+import type { MarkdownAuthorKind } from "./math-markdown-parse-plugins";
 import {
   safeMathMicromarkExtension,
   type SourceRange,
@@ -22,6 +24,7 @@ interface HastElementNode {
 }
 
 export interface RemarkSafeMathOptions {
+  readonly authorKind?: MarkdownAuthorKind;
   readonly listItemWidths?: ReadonlyMap<number, number>;
   readonly protectedCodeRanges?: readonly SourceRange[];
   readonly source?: string;
@@ -52,6 +55,9 @@ export const remarkSafeMath: Plugin<[RemarkSafeMathOptions?]> =
     if (!extensions) return;
 
     const safeExt = safeMathMicromarkExtension({
+      authorKind: options?.authorKind ?? "agent",
+      confirmListItemWidths: (source, authorKind) =>
+        extractListItemWidthsInBlockContext(source, authorKind),
       current: options?.protectedCodeRanges ?? EMPTY_RANGES,
       listItemWidths: options?.listItemWidths ?? EMPTY_LIST_ITEM_WIDTHS,
       rejectedFenceOffsets: new Set<number>(),

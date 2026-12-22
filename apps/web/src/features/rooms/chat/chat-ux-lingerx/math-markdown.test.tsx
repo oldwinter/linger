@@ -1977,4 +1977,78 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
     ).toEqual(["a", "b"]);
     view.unmount();
   });
+
+  it.each(["agent", "human"] as const)(
+    "confirms a post-display ordered list in fresh block context cold and streaming (%s, Round-23)",
+    async (authorKind) => {
+      const first = "$$\na\n$$\n2. $$\n   x\n   $$";
+      const full = first + "\n   $$\n   y\n   $$";
+      expect(containsMathSyntax(full, authorKind)).toBe(true);
+
+      const cold = render(
+        <MessageMarkdown authorKind={authorKind} body={full} />,
+      );
+      await waitFor(() =>
+        expect(cold.container.querySelectorAll(".katex-display")).toHaveLength(
+          3,
+        ),
+      );
+      expect(cold.container.querySelector(".katex-error")).toBeNull();
+      expect(
+        Array.from(
+          cold.container.querySelectorAll(
+            '.katex-display annotation[encoding="application/x-tex"]',
+          ),
+        ).map((el) => el.textContent),
+      ).toEqual(["a", "x", "y"]);
+      expect(cold.container.querySelectorAll("li")).toHaveLength(1);
+      cold.unmount();
+
+      const view = render(
+        <MessageMarkdown authorKind={authorKind} body={first} />,
+      );
+      await waitFor(() =>
+        expect(view.container.querySelectorAll(".katex-display")).toHaveLength(
+          2,
+        ),
+      );
+      view.rerender(<MessageMarkdown authorKind={authorKind} body={full} />);
+      await waitFor(() =>
+        expect(view.container.querySelectorAll(".katex-display")).toHaveLength(
+          3,
+        ),
+      );
+      expect(view.container.querySelector(".katex-error")).toBeNull();
+      expect(
+        Array.from(
+          view.container.querySelectorAll(
+            '.katex-display annotation[encoding="application/x-tex"]',
+          ),
+        ).map((el) => el.textContent),
+      ).toEqual(["a", "x", "y"]);
+      expect(view.container.querySelectorAll("li")).toHaveLength(1);
+      view.unmount();
+    },
+  );
+
+  it("does not open a bogus list for an ordered marker in paragraph continuation (Round-23 negative control)", async () => {
+    const body = 'a\n2. b\n   > $$\n> x\n> $$\n>     echo "$x$"';
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    const { container, unmount } = render(
+      <MessageMarkdown authorKind="agent" body={body} />,
+    );
+    await waitFor(() =>
+      expect(container.querySelectorAll(".katex-display")).toHaveLength(1),
+    );
+    expect(container.querySelector(".katex-error")).toBeNull();
+    expect(container.querySelectorAll("li")).toHaveLength(0);
+    expect(container.querySelectorAll("ol")).toHaveLength(0);
+    const code = container.querySelector("pre code");
+    expect(code?.textContent?.trim()).toBe('echo "$x$"');
+    unmount();
+  });
 });

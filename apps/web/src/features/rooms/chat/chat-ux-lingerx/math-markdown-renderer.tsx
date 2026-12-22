@@ -106,6 +106,7 @@ export function MathMarkdownRenderer({
       [
         remarkSafeMath,
         {
+          authorKind,
           listItemWidths: scanContext.listItemWidths,
           protectedCodeRanges: scanContext.protectedRanges,
           source: markdown,
