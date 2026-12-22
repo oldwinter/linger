@@ -467,9 +467,23 @@ describe(
         sidebarWidth: 518,
       });
       const createdMs = Date.now() - 60_000;
+      const splitTerminal = {
+        address: "shell-e2e-split-2",
+        cols: 120,
+        created_ms: createdMs + 1000,
+        cwd: "/workspace/linger-demo",
+        keep: true,
+        labels: { "linger.room": MOCK_PRIMARY_ROOM_ID },
+        name: "split-shell",
+        pid: 4244,
+        rows: 36,
+        state: "live",
+        status: { msg: "Ready", state: "idle" },
+      };
+      let splitLaunched = false;
       await browser.route("**/api/v1/computers/*/herdr-core/**", (route) => {
         const url = new URL(route.request.url);
-        if (url.pathname.endsWith("/status")) {
+        if (url.pathname.endsWith("/herdr-core/status")) {
           return route.fulfill({
             json: {
               available: true,
@@ -477,7 +491,7 @@ describe(
               core_id: "core-e2e-1",
               core_name: "verify-mac",
               finished_count: 0,
-              live_count: 1,
+              live_count: splitLaunched ? 2 : 1,
               machines: [{ name: "local", online: true }],
               pid: 4242,
               uptime_ms: 60_000,
@@ -488,24 +502,32 @@ describe(
           });
         }
         if (url.pathname.endsWith("/terminals")) {
+          if (route.request.method === "POST") {
+            splitLaunched = true;
+            return route.fulfill({
+              json: { terminal: splitTerminal },
+              status: 200,
+            });
+          }
+          const primaryTerminal = {
+            address: "shell-e2e-1",
+            cols: 120,
+            created_ms: createdMs,
+            cwd: "/workspace/linger-demo",
+            keep: true,
+            labels: { "linger.room": MOCK_PRIMARY_ROOM_ID },
+            name: "dev-shell",
+            pid: 4243,
+            rows: 36,
+            state: "live",
+            status: { msg: "Ready", state: "idle" },
+          };
           return route.fulfill({
             json: {
               machines: [{ name: "local", online: true }],
-              terminals: [
-                {
-                  address: "shell-e2e-1",
-                  cols: 120,
-                  created_ms: createdMs,
-                  cwd: "/workspace/linger-demo",
-                  keep: true,
-                  labels: { "linger.room": MOCK_PRIMARY_ROOM_ID },
-                  name: "dev-shell",
-                  pid: 4243,
-                  rows: 36,
-                  state: "live",
-                  status: { msg: "Ready", state: "idle" },
-                },
-              ],
+              terminals: splitLaunched
+                ? [primaryTerminal, splitTerminal]
+                : [primaryTerminal],
             },
             status: 200,
           });
@@ -513,7 +535,7 @@ describe(
         if (url.pathname.endsWith("/templates")) {
           return route.fulfill({ json: { templates: [] }, status: 200 });
         }
-        if (url.pathname.includes("/doc/")) {
+        if (url.pathname.includes("/docs/")) {
           return route.fulfill({
             json: { value: { spaces: [] }, version: 1 },
             status: 200,
@@ -523,6 +545,63 @@ describe(
           return route.fulfill({
             body: "event: ready\ndata: {}\n\n",
             contentType: "text/event-stream",
+            status: 200,
+          });
+        }
+        if (url.pathname.endsWith("/read")) {
+          return route.fulfill({
+            json: {
+              complete: true,
+              text: "verify@mac:/workspace/linger-demo$ echo ok\nok\n",
+            },
+            status: 200,
+          });
+        }
+        if (url.pathname.endsWith("/worktrees/status")) {
+          return route.fulfill({
+            json: {
+              ahead: 0,
+              behind: 0,
+              branch: "main",
+              diff: "",
+              diff_path: "",
+              diff_truncated: false,
+              dirty_count: 0,
+              files: [],
+              head_sha: "0000000",
+              head_subject: "init",
+              is_git: true,
+              staged: false,
+              worktree: {
+                branch: "main",
+                dirty_count: 0,
+                head_sha: "0000000",
+                id: "wt-e2e-1",
+                is_main: true,
+                managed: false,
+                path: "/workspace/linger-demo",
+                repo_path: "/workspace/linger-demo",
+              },
+            },
+            status: 200,
+          });
+        }
+        if (url.pathname.endsWith("/worktrees/tree")) {
+          return route.fulfill({
+            json: {
+              entries: [],
+              parent_path: "",
+              path: "",
+              total_entries: 0,
+              truncated: false,
+              worktree_path: "/workspace/linger-demo",
+            },
+            status: 200,
+          });
+        }
+        if (url.pathname.endsWith("/worktrees")) {
+          return route.fulfill({
+            json: { worktrees: [] },
             status: 200,
           });
         }
@@ -747,6 +826,52 @@ describe(
       await screen.getByRole("tab", "Terminals").tap();
       await expect(xtermView).toBeVisible();
 
+      // Compact fullscreen (540px): open Pane actions -> focus Terminal tools /
+      // Split pane submenu trigger -> Ctrl+Alt+ArrowRight must bubble to
+      // task-sidebar, switch to Collaboration, and dismiss menu + fullscreen
+      // while keeping wsCount === 1.
+      await browser.setViewport({ height: 800, width: 540 });
+      await toggleFullscreen.tap();
+      await expect(
+        browser.locator('[data-testid="herdr-fullscreen-dialog"]'),
+      ).toBeVisible();
+      await browser
+        .locator(
+          '[data-testid="herdr-fullscreen-dialog"] button[aria-label="Pane actions"]',
+        )
+        .tap();
+      await expect(browser.locator('[role="menu"]')).toBeVisible();
+      await browser.evaluate(() => {
+        const trigger = Array.from(
+          document.querySelectorAll<HTMLElement>(
+            '[role="menu"] [role="menuitem"][aria-haspopup="menu"]',
+          ),
+        )[0];
+        trigger?.focus();
+      });
+      await browser.keyboard.press("Control+Alt+ArrowRight");
+      await expect(
+        browser.locator('[data-testid="herdr-fullscreen-dialog"]'),
+      ).toBeHidden();
+      await expect(browser.locator('[role="menu"]')).toBeHidden();
+      const afterMenuChord = await browser.evaluate(() => ({
+        activeTab: document
+          .querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+          ?.textContent?.trim(),
+        menuCount: document.querySelectorAll('[role="menu"]').length,
+        wsCount: (window as unknown as { __herdrMockWsCount?: number })
+          .__herdrMockWsCount,
+      }));
+      expect(afterMenuChord).toEqual({
+        activeTab: "Collaboration",
+        menuCount: 0,
+        wsCount: 1,
+      });
+
+      await browser.setViewport({ height: 820, width: 1573 });
+      await screen.getByRole("tab", "Terminals").tap();
+      await expect(xtermView).toBeVisible();
+
       // Re-enter fullscreen, verify Shift+Tab stays inside dialog, and exit
       // cleanly with focus restored to the fullscreen toggle button.
       await toggleFullscreen.tap();
@@ -852,6 +977,73 @@ describe(
       expect(runningCtrlOverlay!.exitHitOk).toBe(true);
       await browser.locator("dialog[open] .app-dialog-close").tap();
       await expect(runningModal).toBeHidden();
+
+      // Verify inline 518px Transcript & Changes modes mount strictly ONE
+      // Pane actions menu so Split and Close clicks are never swallowed.
+      await browser.setViewport({ height: 820, width: 1573 });
+      await browser.evaluate(() => {
+        document.documentElement.setAttribute("data-desktop-chrome", "inset");
+      });
+      await browser
+        .locator(
+          '.panel-sidebar [data-testid="herdr-pane-view-switcher"] button',
+        )
+        .last()
+        .tap();
+      await browser
+        .locator('.panel-sidebar button[aria-label="Pane actions"]')
+        .tap();
+      const transcriptMenuCount = await browser.evaluate(
+        () => document.querySelectorAll('[role="menu"]').length,
+      );
+      expect(transcriptMenuCount).toBe(1);
+      await browser
+        .locator('[role="menu"] [role="menuitem"][aria-haspopup="menu"]')
+        .first()
+        .tap();
+      await browser
+        .locator('[role="menu"] [role="menuitem"]')
+        .filter({ hasText: "Split right" })
+        .first()
+        .tap();
+      await expect(
+        browser.locator('.panel-sidebar [data-pane="shell-e2e-split-2"]'),
+      ).toBeVisible();
+
+      // Expand to 540px fullscreen, switch the active split pane to Changes mode,
+      // and verify strictly ONE Pane actions menu mounts so Close pane executes cleanly.
+      await browser.setViewport({ height: 800, width: 540 });
+      await browser
+        .locator('.panel-sidebar [data-testid="herdr-toggle-fullscreen"]')
+        .tap();
+      await expect(
+        browser.locator('[data-testid="herdr-fullscreen-dialog"]'),
+      ).toBeVisible();
+      await browser
+        .locator(
+          '[data-testid="herdr-fullscreen-dialog"] [data-pane="shell-e2e-split-2"] [data-testid="herdr-mode-changes"]',
+        )
+        .first()
+        .tap();
+      await browser
+        .locator(
+          '[data-testid="herdr-fullscreen-dialog"] [data-pane="shell-e2e-split-2"] button[aria-label="Pane actions"]',
+        )
+        .tap();
+      const changesMenuCount = await browser.evaluate(
+        () => document.querySelectorAll('[role="menu"]').length,
+      );
+      expect(changesMenuCount).toBe(1);
+      await browser
+        .locator('[role="menu"] [role="menuitem"]')
+        .filter({ hasText: "Close pane" })
+        .first()
+        .tap();
+      await expect(
+        browser.locator(
+          '[data-testid="herdr-fullscreen-dialog"] [data-pane="shell-e2e-split-2"]',
+        ),
+      ).toBeHidden();
     });
   },
 );

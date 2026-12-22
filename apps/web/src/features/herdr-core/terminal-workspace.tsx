@@ -1257,7 +1257,9 @@ export function TerminalWorkspace({
                       onOpenChange={(nextOpen) =>
                         setOpenPaneMenuId(nextOpen ? pane.id : null)
                       }
-                      open={dialogOpen && openPaneMenuId === pane.id}
+                      open={
+                        dialogOpen && isActiveTab && openPaneMenuId === pane.id
+                      }
                       portalContainer={portalContainer}
                       sections={buildCompactPaneMenuSections(
                         writable,
@@ -1351,7 +1353,11 @@ export function TerminalWorkspace({
                                 setPaneWrite(pane.id, writable)
                               }
                               toolbar={toolbarLeading}
-                              toolbarTrailing={toolbarTrailing}
+                              toolbarTrailing={
+                                isActiveTab && paneMode === "terminal"
+                                  ? toolbarTrailing
+                                  : undefined
+                              }
                               focused={
                                 dialogOpen &&
                                 isActiveTab &&

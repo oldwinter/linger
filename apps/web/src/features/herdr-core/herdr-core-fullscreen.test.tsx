@@ -682,4 +682,155 @@ describe("HerdrCoreWorkbench fullscreen portal escape (#2032)", () => {
     expect(modal!.className).toContain("env(titlebar-area-height,44px)");
     expect(modal!.className).toContain("[&_.app-dialog-body]:!flex");
   });
+
+  it("mounts only one Pane actions menu in live Transcript and Changes modes so Split and Close clicks execute cleanly", async () => {
+    defineGlobalProperty(globalThis, "WebSocket", {
+      configurable: true,
+      value: FakeWebSocket,
+    });
+    const prevInnerWidth = window.innerWidth;
+    defineGlobalProperty(window, "innerWidth", {
+      configurable: true,
+      value: 518,
+    });
+
+    const liveTerm = sampleTerminal({
+      address: "shell-modes-1",
+      name: "dev-shell",
+      cwd: "/workspace/linger-demo",
+      keep: true,
+      pid: 4261,
+    });
+    const splitTerm = sampleTerminal({
+      address: "shell-modes-2",
+      name: "split-shell",
+      cwd: "/workspace/linger-demo",
+      keep: true,
+      pid: 4262,
+    });
+    const launchTerminal = vi.fn().mockResolvedValue({ terminal: splitTerm });
+    const client = createMockClient({
+      launchTerminal,
+      listTerminals: vi.fn().mockResolvedValue({
+        terminals: [liveTerm, splitTerm],
+        machines: [{ name: "local", online: true }],
+      }),
+    });
+
+    try {
+      renderWithQuery(
+        <HerdrCoreWorkbench
+          client={client}
+          computerId="comp-modes"
+          dialogOpen
+          directOpen
+          initialAddress="shell-modes-1"
+          projectKey="test.fullscreen.modes"
+        />,
+      );
+
+      await screen.findByTestId("terminal-workspace");
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+
+      // 1. Inline 518px in Transcript mode: strictly one Pane actions menu opens
+      // and real pointerDown + click on Split executes without being swallowed.
+      fireEvent.click(screen.getByRole("button", { name: /Transcript/i }));
+      fireEvent.click(screen.getByRole("button", { name: "Pane actions" }));
+      expect(document.querySelectorAll('[role="menu"]')).toHaveLength(1);
+
+      const splitTrigger = screen.getByRole("menuitem", { name: /Split/i });
+      fireEvent.pointerDown(splitTrigger, { button: 0 });
+      fireEvent.click(splitTrigger);
+      const splitRight = await screen.findByRole("menuitem", {
+        name: /Split right/i,
+      });
+      fireEvent.pointerDown(splitRight, { button: 0 });
+      fireEvent.click(splitRight);
+      await waitFor(() => expect(launchTerminal).toHaveBeenCalledTimes(1));
+
+      // 2. Fullscreen at 540px in Changes mode: strictly one Pane actions menu
+      // opens and real pointerDown + click on Close pane executes cleanly.
+      defineGlobalProperty(window, "innerWidth", {
+        configurable: true,
+        value: 540,
+      });
+      fireEvent.click(screen.getByTestId("herdr-toggle-fullscreen"));
+      const dialog = screen.getByTestId("herdr-fullscreen-dialog");
+      expect(dialog).toBeInTheDocument();
+
+      fireEvent.click(screen.getAllByTestId("herdr-mode-changes")[0]!);
+      fireEvent.click(
+        screen.getAllByRole("button", { name: "Pane actions" })[0]!,
+      );
+      expect(document.querySelectorAll('[role="menu"]')).toHaveLength(1);
+
+      const closePaneItem = screen.getByRole("menuitem", {
+        name: /Close pane/i,
+      });
+      fireEvent.pointerDown(closePaneItem, { button: 0 });
+      fireEvent.click(closePaneItem);
+      await waitFor(() =>
+        expect(dialog.querySelector('[data-pane="shell-modes-1"]')).toBeNull(),
+      );
+    } finally {
+      defineGlobalProperty(window, "innerWidth", {
+        configurable: true,
+        value: prevInnerWidth,
+      });
+    }
+  });
+
+  it("defers fullscreen Escape and closes an expanded Select trigger while its listbox is still loading", async () => {
+    defineGlobalProperty(globalThis, "WebSocket", {
+      configurable: true,
+      value: FakeWebSocket,
+    });
+    const liveTerm = sampleTerminal({
+      address: "shell-select-esc-1",
+      name: "dev-shell",
+      cwd: "/workspace/linger-demo",
+      keep: true,
+      pid: 4263,
+    });
+    const client = createMockClient({
+      listTerminals: vi.fn().mockResolvedValue({
+        terminals: [liveTerm],
+        machines: [{ name: "local", online: true }],
+      }),
+    });
+
+    renderWithQuery(
+      <HerdrCoreWorkbench
+        client={client}
+        computerId="comp-select-esc"
+        dialogOpen
+        directOpen
+        initialAddress="shell-select-esc-1"
+        projectKey="test.fullscreen.select.escape"
+      />,
+    );
+
+    await screen.findByTestId("terminal-workspace");
+    fireEvent.click(screen.getByTestId("herdr-toggle-fullscreen"));
+    expect(screen.getByTestId("herdr-fullscreen-dialog")).toBeInTheDocument();
+
+    const projectSelect = screen.getByRole("combobox", {
+      name: /Project|Folder/i,
+    });
+    projectSelect.focus();
+    fireEvent.click(projectSelect);
+    expect(projectSelect).toHaveAttribute("aria-expanded", "true");
+
+    // Synchronously press Escape on the expanded trigger before SelectPopup
+    // finishes resolving: Select closes, fullscreen stays open, and no late
+    // listbox leaks inline.
+    fireEvent.keyDown(projectSelect, { key: "Escape" });
+    expect(projectSelect).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByTestId("herdr-fullscreen-dialog")).toBeInTheDocument();
+
+    await Promise.resolve();
+    expect(
+      document.querySelector('[data-select-portal][role="listbox"]'),
+    ).toBeNull();
+  });
 });

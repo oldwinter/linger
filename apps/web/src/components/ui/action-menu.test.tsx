@@ -1084,4 +1084,62 @@ describe("ActionMenu", () => {
       host.remove();
     }
   });
+
+  it("lets modified Ctrl/Meta+Alt+ArrowLeft/ArrowRight chords bubble past submenu items and open submenus", () => {
+    const windowKeys: string[] = [];
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      windowKeys.push(
+        `${event.ctrlKey ? "Ctrl+" : ""}${event.altKey ? "Alt+" : ""}${event.key}`,
+      );
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    try {
+      render(
+        <ActionMenu
+          items={[
+            {
+              children: [{ label: "Split side by side", onSelect: vi.fn() }],
+              label: "Split pane",
+            },
+          ]}
+          label="Pane actions"
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Pane actions" }));
+      const splitTrigger = screen.getByRole("menuitem", { name: "Split pane" });
+      splitTrigger.focus();
+
+      // Modified chord must bubble cleanly without opening the submenu.
+      fireEvent.keyDown(splitTrigger, {
+        altKey: true,
+        ctrlKey: true,
+        key: "ArrowRight",
+      });
+      expect(
+        screen.queryByRole("menuitem", { name: "Split side by side" }),
+      ).toBeNull();
+      expect(windowKeys).toContain("Ctrl+Alt+ArrowRight");
+
+      // Unmodified ArrowRight still opens the submenu normally.
+      fireEvent.keyDown(splitTrigger, { key: "ArrowRight" });
+      const child = screen.getByRole("menuitem", {
+        name: "Split side by side",
+      });
+      child.focus();
+
+      // Modified Ctrl+Alt+ArrowLeft inside open submenu bubbles without closing submenu.
+      fireEvent.keyDown(child, {
+        altKey: true,
+        ctrlKey: true,
+        key: "ArrowLeft",
+      });
+      expect(
+        screen.getByRole("menuitem", { name: "Split side by side" }),
+      ).toBeVisible();
+      expect(windowKeys).toContain("Ctrl+Alt+ArrowLeft");
+    } finally {
+      window.removeEventListener("keydown", onWindowKeyDown);
+    }
+  });
 });

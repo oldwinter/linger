@@ -79,6 +79,18 @@ export function Select({
   }
 
   useEffect(() => {
+    if (!isOpen) return;
+    const handleEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      event.stopPropagation();
+      close(true);
+    };
+    document.addEventListener("keydown", handleEscape, true);
+    return () => document.removeEventListener("keydown", handleEscape, true);
+  }, [isOpen]);
+
+  useEffect(() => {
     if (isOpen) {
       wasOpenRef.current = true;
       restoreFocusOnCloseRef.current = false;
@@ -128,6 +140,12 @@ export function Select({
           setOpen((current) => !current);
         }}
         onKeyDown={(event) => {
+          if (isOpen && event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            close(true);
+            return;
+          }
           if (
             !isDisabled &&
             ["ArrowDown", "ArrowUp", "Enter", " "].includes(event.key)

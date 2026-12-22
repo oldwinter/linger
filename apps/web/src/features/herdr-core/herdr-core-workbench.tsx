@@ -194,6 +194,7 @@ function isOwnedDocumentBodyChild(
 function hasActiveOwnedFullscreenOverlay(
   portalHost: HTMLElement | null,
   ownerId: string,
+  options?: { readonly includeLoadingTriggers?: boolean },
 ): boolean {
   if (!portalHost) return false;
   const fullscreenDialog = portalHost.querySelector<HTMLElement>(
@@ -242,6 +243,14 @@ function hasActiveOwnedFullscreenOverlay(
       if (!targetId) continue;
       const target = document.getElementById(targetId);
       if (isVisibleNonInertElement(target)) {
+        return true;
+      }
+      const popupKind = trigger.getAttribute("aria-haspopup");
+      if (
+        options?.includeLoadingTriggers &&
+        target === null &&
+        (popupKind === "listbox" || popupKind === "menu")
+      ) {
         return true;
       }
     }
@@ -596,7 +605,9 @@ export function HerdrCoreWorkbench({
       if (event.key !== "Escape") return;
       if (
         isInsideXterm(event.target) ||
-        hasActiveOwnedFullscreenOverlay(portalHost, fullscreenOwnerId)
+        hasActiveOwnedFullscreenOverlay(portalHost, fullscreenOwnerId, {
+          includeLoadingTriggers: true,
+        })
       ) {
         return;
       }
