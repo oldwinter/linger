@@ -75,6 +75,37 @@ export function filterPlayableAtlasReleaseVideos(
   );
 }
 
+/**
+ * Finds the nearest playable release adjacent to `currentVersion` in canonical
+ * release order (`ATLAS_RELEASE_VIDEOS`), even when `currentVersion` itself is
+ * no longer playable (e.g. an older local-daemon catalog marks `v0.13.0` as
+ * upcoming while `v0.1.0`..`v0.12.0` remain playable).
+ */
+export function findAdjacentPlayableAtlasReleaseVideo(
+  currentVersion: string,
+  delta: -1 | 1,
+  daemonVersions?: Readonly<Record<string, AtlasDaemonVersionStatusLike>>,
+): AtlasReleaseVideoEntry | null {
+  const currentIndex = ATLAS_RELEASE_VIDEOS.findIndex(
+    (entry) => entry.version === currentVersion,
+  );
+  if (currentIndex < 0) return null;
+  for (
+    let index = currentIndex + delta;
+    index >= 0 && index < ATLAS_RELEASE_VIDEOS.length;
+    index += delta
+  ) {
+    const candidate = ATLAS_RELEASE_VIDEOS[index]!;
+    if (
+      resolveAtlasReleaseVideoAvailability(candidate, daemonVersions) ===
+      "ready"
+    ) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 export const ATLAS_RELEASE_VIDEO_BY_VERSION: Readonly<
   Record<string, AtlasReleaseVideoEntry>
 > = Object.fromEntries(

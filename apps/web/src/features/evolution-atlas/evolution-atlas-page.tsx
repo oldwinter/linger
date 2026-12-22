@@ -221,13 +221,23 @@ export function EvolutionAtlasPage() {
     markEvolutionAtlasSeen(runningVersion);
   }, [runningVersion]);
 
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const refreshAtlasVideoStatus = useCallback(
-    async (explicitBridge?: AtlasVideosBridgeConfig | null) => {
-      const targetBridge =
-        explicitBridge !== undefined ? explicitBridge : videoBridge;
-      if (!targetBridge) return;
-      const nextStatus = await fetchAtlasVideosStatus(targetBridge);
-      if (nextStatus) {
+    async (resolvedStatus?: AtlasVideosStatusResponse) => {
+      if (resolvedStatus) {
+        setVideoStatus(resolvedStatus);
+        return;
+      }
+      if (!videoBridge) return;
+      const nextStatus = await fetchAtlasVideosStatus(videoBridge);
+      if (mountedRef.current && nextStatus) {
         setVideoStatus(nextStatus);
       }
     },
@@ -236,6 +246,8 @@ export function EvolutionAtlasPage() {
 
   // Zero-egress local cache discovery on mount: queries ONLY loopback daemon
   // status (0 B outbound internet); pure Web mode makes zero requests on open.
+  // Mark the bridge ready as soon as loopback bridge discovery settles so a
+  // slow or hung `/status` request never blocks cached offline media playback.
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
@@ -247,15 +259,13 @@ export function EvolutionAtlasPage() {
           return;
         }
         setVideoBridge(bridge);
+        setVideoBridgeReady(true);
         const nextStatus = await fetchAtlasVideosStatus(
           bridge,
           controller.signal,
         );
         if (active && nextStatus) {
           setVideoStatus(nextStatus);
-        }
-        if (active) {
-          setVideoBridgeReady(true);
         }
       })
       .catch(() => {

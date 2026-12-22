@@ -32,6 +32,7 @@ import {
   ATLAS_RELEASE_VIDEO_BY_VERSION,
   READY_ATLAS_RELEASE_VIDEOS,
   filterPlayableAtlasReleaseVideos,
+  findAdjacentPlayableAtlasReleaseVideo,
   formatCacheBytes,
   formatReleaseDuration,
   resolveAtlasReleaseVideoAvailability,
@@ -65,7 +66,9 @@ export interface AtlasReleaseTheaterModalProps {
   readonly directBaseUrlOverride?: string;
   readonly onSelectVersion: (version: string) => void;
   readonly onLocateVersion: (version: string) => void;
-  readonly onRefreshStatus: () => void | Promise<void>;
+  readonly onRefreshStatus: (
+    resolvedStatus?: AtlasVideosStatusResponse,
+  ) => void | Promise<void>;
   readonly onClose: () => void;
 }
 
@@ -151,22 +154,20 @@ export function AtlasReleaseTheaterModal({
       : entry.baselineVersion;
   const durationLabel = formatReleaseDuration(entry.durationSec);
 
-  const readyIndex = useMemo(
-    () => playableVideos.findIndex((item) => item.version === entry.version),
-    [entry.version, playableVideos],
-  );
-
   const stepEpisode = useCallback(
     (delta: -1 | 1) => {
-      if (readyIndex < 0) return;
-      const next = playableVideos[readyIndex + delta];
+      const next = findAdjacentPlayableAtlasReleaseVideo(
+        entry.version,
+        delta,
+        status?.versions,
+      );
       if (next) {
         setConfirmClearCache(false);
         setClearedNotice(null);
         onSelectVersion(next.version);
       }
     },
-    [onSelectVersion, playableVideos, readyIndex],
+    [entry.version, onSelectVersion, status?.versions],
   );
 
   // Resolve playback source on demand whenever the active release or retry nonce changes.
@@ -220,15 +221,18 @@ export function AtlasReleaseTheaterModal({
               setStage({ kind: "integrity_error" });
               return;
             case "atlas_video_unavailable": {
-              // Loopback-only status check (0 B outbound) distinguishes an older
-              // local-daemon manifest from a missing upstream R2 object without
-              // bypassing the gateway or misreporting 404 as a retryable network error.
+              // Loopback-only status check (0 B outbound) with built-in 3s timeout
+              // + caller abort distinguishes an older local-daemon manifest from
+              // a missing upstream R2 object without blocking indefinitely or
+              // bypassing the gateway.
               const freshStatus = await fetchAtlasVideosStatus(
                 bridge,
                 controller.signal,
               );
               if (!active) return;
-              void onRefreshStatusRef.current();
+              if (freshStatus) {
+                void onRefreshStatusRef.current(freshStatus);
+              }
               const resolved = resolveAtlasReleaseVideoAvailability(
                 entry,
                 freshStatus?.versions ?? statusVersionsRef.current,

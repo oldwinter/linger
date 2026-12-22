@@ -256,6 +256,14 @@ describe(
     }) => {
       const daemonOrigin = "http://127.0.0.1:49763";
       let daemonV013Status: "ready" | "upcoming" = "upcoming";
+      let statusBehavior: "ok" | "fail_once_then_ok" | "hang" = "ok";
+      let statusCalls = 0;
+      const releaseHungStatuses: Array<() => void> = [];
+      const flushHungStatuses = () => {
+        while (releaseHungStatuses.length > 0) {
+          releaseHungStatuses.pop()?.();
+        }
+      };
       const externalR2Requests: string[] = [];
       const daemonV013MediaRequests: string[] = [];
 
@@ -340,6 +348,23 @@ describe(
         async (route) => {
           const url = route.request.url;
           if (url.endsWith("/v0/atlas-videos/status")) {
+            statusCalls += 1;
+            if (statusBehavior === "hang") {
+              // Hold the request open until flushed so only the client's 3s timeout bounds it.
+              await new Promise<void>((resolve) => {
+                releaseHungStatuses.push(resolve);
+              });
+              await route.abort().catch(() => undefined);
+              return;
+            }
+            if (statusBehavior === "fail_once_then_ok" && statusCalls === 1) {
+              await route.fulfill({
+                headers: { "access-control-allow-origin": "*" },
+                json: { ok: false },
+                status: 503,
+              });
+              return;
+            }
             await route.fulfill({
               headers: { "access-control-allow-origin": "*" },
               json: buildDaemonStatusPayload(daemonV013Status),
@@ -426,7 +451,75 @@ describe(
 
       await screen.getByTestId("theater-close-button").tap();
 
-      // 2. Normal updated daemon (v0.13.0 ready): spine badge unlocks and v0.13.0 plays cleanly at 1440x900
+      // 2. Initial /status failure -> click v0.13.0 -> 404 recheck marks v0.13.0 upcoming -> ArrowLeft steps back to playable v0.12.0
+      statusBehavior = "fail_once_then_ok";
+      statusCalls = 0;
+      await app.open(`/t/${MOCK_TENANT_ID}/evolution`);
+      await expect(
+        screen.getByTestId("evolution-spine-video-badge-v0.13.0"),
+      ).toBeVisible();
+      await browser.evaluate(() => {
+        const badge = document.querySelector<SVGElement>(
+          '[data-testid="evolution-spine-video-badge-v0.13.0"]',
+        );
+        badge?.dispatchEvent(
+          new MouseEvent("click", { bubbles: true, cancelable: true }),
+        );
+      });
+      await expect(screen.getByTestId("theater-fallback-card")).toBeVisible();
+      await expect(screen.getByTestId("theater-episode-v0.13.0")).toBeHidden();
+      await browser.evaluate(() => {
+        window.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "ArrowLeft" }),
+        );
+      });
+      await expect(screen.getByTestId("theater-video-element")).toBeVisible();
+      const steppedVersion = await browser.evaluate(() =>
+        document
+          .querySelector('[data-testid="atlas-release-theater"]')
+          ?.getAttribute("data-version"),
+      );
+      expect(steppedVersion).toBe("v0.12.0");
+      expect(externalR2Requests).toEqual([]);
+
+      // 3. Hung initial & 404-recheck /status: cached v0.12.0 still plays immediately (incl. close/reopen), and v0.13.0 404 recheck degrades boundedly after 3s timeout
+      statusBehavior = "hang";
+      statusCalls = 0;
+      await app.open(`/t/${MOCK_TENANT_ID}/evolution`);
+      await expect(
+        screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
+      ).toBeVisible();
+      await browser.evaluate(() => {
+        const badge = document.querySelector<SVGElement>(
+          '[data-testid="evolution-spine-video-badge-v0.12.0"]',
+        );
+        badge?.dispatchEvent(
+          new MouseEvent("click", { bubbles: true, cancelable: true }),
+        );
+      });
+      await expect(screen.getByTestId("theater-video-element")).toBeVisible();
+      await screen.getByTestId("theater-close-button").tap();
+      await browser.evaluate(() => {
+        const badge = document.querySelector<SVGElement>(
+          '[data-testid="evolution-spine-video-badge-v0.13.0"]',
+        );
+        badge?.dispatchEvent(
+          new MouseEvent("click", { bubbles: true, cancelable: true }),
+        );
+      });
+      // Built-in 3s timeout bounds the hung 404 status recheck to `unavailable`
+      await expect(screen.getByTestId("theater-fallback-card")).toBeVisible();
+      const boundedMode = await browser.evaluate(() =>
+        document
+          .querySelector('[data-testid="theater-fallback-card"]')
+          ?.getAttribute("data-fallback-mode"),
+      );
+      expect(boundedMode).toBe("unavailable");
+      expect(externalR2Requests).toEqual([]);
+
+      // 4. Normal updated daemon (v0.13.0 ready): spine badge unlocks and v0.13.0 plays cleanly at 1440x900
+      flushHungStatuses();
+      statusBehavior = "ok";
       daemonV013Status = "ready";
       await app.open(`/t/${MOCK_TENANT_ID}/evolution`);
       await expect(

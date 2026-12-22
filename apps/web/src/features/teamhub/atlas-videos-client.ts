@@ -145,6 +145,63 @@ function parseVersionsMap(
   return out;
 }
 
+export const ATLAS_STATUS_TIMEOUT_MS = 3_000;
+export const ATLAS_CLEAR_CACHE_TIMEOUT_MS = 5_000;
+export const ATLAS_PREFLIGHT_TIMEOUT_MS = 65_000;
+
+interface BoundedAbortSignal {
+  readonly signal: AbortSignal;
+  readonly didTimeout: () => boolean;
+  readonly cleanup: () => void;
+}
+
+/**
+ * Enforces both caller cancellation and an upper-bound timeout so passing an
+ * AbortSignal never disables built-in request timeouts, while cleaning up the
+ * timer and listener immediately once settled.
+ */
+function createBoundedAbortSignal(
+  callerSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): BoundedAbortSignal {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onCallerAbort = () => {
+    controller.abort(callerSignal?.reason);
+  };
+
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason);
+      return {
+        signal: controller.signal,
+        didTimeout: () => false,
+        cleanup: () => {},
+      };
+    }
+    callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  }
+
+  const timerId = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException("Request timed out", "TimeoutError"));
+  }, timeoutMs);
+
+  const cleanup = () => {
+    globalThis.clearTimeout(timerId);
+    if (callerSignal) {
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    }
+  };
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup,
+  };
+}
+
 /**
  * Queries ONLY local disk cache & Air-Gapped status from `local-daemon`.
  * Never initiates any outbound internet request (0 B egress).
@@ -152,8 +209,10 @@ function parseVersionsMap(
 export async function fetchAtlasVideosStatus(
   bridge: AtlasVideosBridgeConfig,
   signal?: AbortSignal,
+  timeoutMs: number = ATLAS_STATUS_TIMEOUT_MS,
 ): Promise<AtlasVideosStatusResponse | null> {
   const url = `${normalizeBase(bridge.baseUrl)}/v0/atlas-videos/status`;
+  const bounded = createBoundedAbortSignal(signal, timeoutMs);
   try {
     const response = await activeFetch()(url, {
       method: "GET",
@@ -161,7 +220,7 @@ export async function fetchAtlasVideosStatus(
         Accept: "application/json",
         Authorization: `Bearer ${bridge.token}`,
       },
-      signal: signal ?? AbortSignal.timeout(3_000),
+      signal: bounded.signal,
     });
     if (!response.ok) return null;
     const raw = (await response.json()) as Record<string, unknown>;
@@ -186,6 +245,8 @@ export async function fetchAtlasVideosStatus(
     };
   } catch {
     return null;
+  } finally {
+    bounded.cleanup();
   }
 }
 
@@ -193,9 +254,11 @@ export async function clearAtlasVideosCache(
   bridge: AtlasVideosBridgeConfig,
   version?: string,
   signal?: AbortSignal,
+  timeoutMs: number = ATLAS_CLEAR_CACHE_TIMEOUT_MS,
 ): Promise<AtlasVideosClearCacheResult | null> {
   const query = version ? `?version=${encodeURIComponent(version)}` : "";
   const url = `${normalizeBase(bridge.baseUrl)}/v0/atlas-videos/cache${query}`;
+  const bounded = createBoundedAbortSignal(signal, timeoutMs);
   try {
     const response = await activeFetch()(url, {
       method: "DELETE",
@@ -203,7 +266,7 @@ export async function clearAtlasVideosCache(
         Accept: "application/json",
         Authorization: `Bearer ${bridge.token}`,
       },
-      signal: signal ?? AbortSignal.timeout(5_000),
+      signal: bounded.signal,
     });
     if (!response.ok) return null;
     const raw = (await response.json()) as Record<string, unknown>;
@@ -217,6 +280,8 @@ export async function clearAtlasVideosCache(
     };
   } catch {
     return null;
+  } finally {
+    bounded.cleanup();
   }
 }
 
@@ -250,8 +315,10 @@ export async function preflightAtlasVideoDaemonMedia(
   version: string,
   kind: "video" | "poster",
   signal?: AbortSignal,
+  timeoutMs: number = ATLAS_PREFLIGHT_TIMEOUT_MS,
 ): Promise<AtlasVideoPreflightResult> {
   const url = `${normalizeBase(bridge.baseUrl)}/v0/atlas-videos/media/${encodeURIComponent(version)}/${kind}`;
+  const bounded = createBoundedAbortSignal(signal, timeoutMs);
   try {
     const response = await activeFetch()(url, {
       method: "GET",
@@ -259,7 +326,7 @@ export async function preflightAtlasVideoDaemonMedia(
         Authorization: `Bearer ${bridge.token}`,
         Range: "bytes=0-0",
       },
-      signal: signal ?? AbortSignal.timeout(65_000),
+      signal: bounded.signal,
     });
     if (response.ok || response.status === 206) {
       return { ok: true };
@@ -294,14 +361,20 @@ export async function preflightAtlasVideoDaemonMedia(
       };
     }
   } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") {
+    if (signal?.aborted && !bounded.didTimeout()) {
       throw error;
     }
     return {
       ok: false,
       code: "atlas_video_upstream_failed",
-      message: error instanceof Error ? error.message : "Network error",
+      message: bounded.didTimeout()
+        ? "Request timed out"
+        : error instanceof Error
+          ? error.message
+          : "Network error",
     };
+  } finally {
+    bounded.cleanup();
   }
 }
 
