@@ -1174,17 +1174,74 @@ function computeSegmentMatchPlan(
   return { matchedOpenToClose, rejectedOpenOffsets };
 }
 
-function segmentStartsWithListOpenerForFrames(
-  context: MathPlanContext,
-  frames: readonly ContainerFrame[],
-  openLineStart: number,
-): boolean {
-  const built = buildSegmentsForFrames(context, frames);
-  const segmentIndex = built.segmentIndexByLineStart.get(openLineStart);
-  return (
-    segmentIndex !== undefined &&
-    built.segments[segmentIndex]!.startsWithListOpener
-  );
+function explicitContainerFramesForLine(
+  line: string,
+): readonly ContainerFrame[] {
+  const frames: ContainerFrame[] = [];
+  const cursor: LineCursor = { col: 0, idx: 0, virtualSpaces: 0 };
+  while (cursor.idx < line.length || cursor.virtualSpaces > 0) {
+    const frameStartCol = cursor.col;
+    const spaces = consumeWhitespaceCols(line, cursor);
+    if (spaces > 3 || isRemainingBlank(line, cursor)) break;
+    if (line[cursor.idx] === ">") {
+      cursor.idx += 1;
+      cursor.col += 1;
+      if (line[cursor.idx] === " ") {
+        cursor.idx += 1;
+        cursor.col += 1;
+      } else if (line[cursor.idx] === "\t") {
+        const width = 4 - (cursor.col % 4);
+        cursor.idx += 1;
+        cursor.col += 1;
+        cursor.virtualSpaces = width - 1;
+      }
+      frames.push({ kind: "blockquote" });
+      continue;
+    }
+    if (THEMATIC_BREAK_RE.test(line.slice(cursor.idx))) break;
+    const listMatch = LIST_PREFIX_RE.exec(line.slice(cursor.idx));
+    if (!listMatch) break;
+    const matched = listMatch[0];
+    cursor.col = advanceVisualCols(matched, cursor.col);
+    cursor.idx += matched.length;
+    frames.push({ indent: cursor.col - frameStartCol, kind: "list" });
+  }
+  return frames;
+}
+
+function mergeContainerFrames(
+  primary: readonly ContainerFrame[],
+  secondary: readonly ContainerFrame[],
+): readonly ContainerFrame[] {
+  const result: ContainerFrame[] = [];
+  let primaryIndex = 0;
+  let secondaryIndex = 0;
+  while (primaryIndex < primary.length || secondaryIndex < secondary.length) {
+    const primaryFrame = primary[primaryIndex];
+    const secondaryFrame = secondary[secondaryIndex];
+    if (
+      primaryFrame !== undefined &&
+      secondaryFrame !== undefined &&
+      primaryFrame.kind === secondaryFrame.kind
+    ) {
+      result.push(primaryFrame);
+      primaryIndex += 1;
+      secondaryIndex += 1;
+    } else if (
+      primaryFrame !== undefined &&
+      (secondaryFrame === undefined || primaryFrame.kind === "list")
+    ) {
+      result.push(primaryFrame);
+      primaryIndex += 1;
+    } else if (secondaryFrame !== undefined) {
+      result.push(secondaryFrame);
+      secondaryIndex += 1;
+    } else if (primaryFrame !== undefined) {
+      result.push(primaryFrame);
+      primaryIndex += 1;
+    }
+  }
+  return result;
 }
 
 /**
@@ -1208,117 +1265,56 @@ function resolveMatchedClosingMathFence(
     openStartOffset,
     initialSize,
   );
-  const openLineStart = findLineBounds(source, openStartOffset).lineStart;
+  const openBounds = findLineBounds(source, openStartOffset);
+  const openLineStart = openBounds.lineStart;
   let frames: readonly ContainerFrame[] = parsedPrefix.frames;
 
-  // Round-12 P1-2: on continuation lines such as `  > $$` inside
-  // `- > $$`, the 2 leading spaces are the active list width before `>`,
-  // not optional blockquote indent. Reuse that width only when the
-  // augmented `[list, quote]` segment is established by a real list
-  // opener line in this document, so plain `  > $$` blockquotes at the
-  // root keep their `[quote]` identity.
-  if (parsedPrefix.blockquoteSpaces.length > 0) {
+  // Round-12/13: on continuation lines such as `  > $$` inside `- > $$`,
+  // leading spaces before `>` may be the active list width plus 0..3
+  // optional blockquote indent. Round-14: resolve this deterministically
+  // in O(depth) from the actual container opener line that starts the
+  // parsed segment's preceding run — never by guessing synthetic widths.
+  // With no active list (deeply nested plain quotes), the explicit frames
+  // are empty and the parsed `[quote, ...]` identity is kept unchanged.
+  if (parsedPrefix.blockquoteSpaces.some((record) => record.spaces >= 1)) {
     const parsedFrames = parsedPrefix.frames;
-    const insertRecords = parsedPrefix.blockquoteSpaces.filter(
-      (record) => record.spaces >= 1 && record.spaces <= 3,
-    );
-    const buildInsertCandidate = (
-      widthByQIndex: ReadonlyMap<number, number>,
-    ): ContainerFrame[] => {
-      const candidate: ContainerFrame[] = [];
-      parsedFrames.forEach((frame, frameIndex) => {
-        const width = widthByQIndex.get(frameIndex);
-        if (width !== undefined) {
-          candidate.push({ indent: width, kind: "list" });
-        }
-        candidate.push(frame);
-      });
-      return candidate;
-    };
-    let accepted: readonly ContainerFrame[] | null = null;
-    if (insertRecords.length > 0) {
-      // Round-13 P1-2: `spaces` before `>` may be list width plus 0..3
-      // optional blockquote indent (e.g. 3 spaces = width 2 + 1 optional
-      // in quote3). Test every width in [max(1, spaces-3), spaces]
-      // against the established list-plus-quote segments, preferring
-      // larger widths first to preserve the Round-12 behaviour.
-      const widthsForSpaces = (spaces: number): number[] => {
-        const widths: number[] = [];
-        for (let width = spaces; width >= Math.max(1, spaces - 3); width -= 1) {
-          widths.push(width);
-        }
-        return widths;
-      };
-      const searchWidthCombos = (
-        records: readonly BlockquoteSpaceRecord[],
-        position: number,
-        widthByQIndex: Map<number, number>,
-      ): readonly ContainerFrame[] | null => {
-        if (position >= records.length) {
-          const candidate = buildInsertCandidate(widthByQIndex);
-          return segmentStartsWithListOpenerForFrames(
-            context,
-            candidate,
-            openLineStart,
-          )
-            ? candidate
-            : null;
-        }
-        const record = records[position]!;
-        for (const width of widthsForSpaces(record.spaces)) {
-          widthByQIndex.set(record.qIndex, width);
-          const found = searchWidthCombos(records, position + 1, widthByQIndex);
-          if (found !== null) return found;
-        }
-        widthByQIndex.delete(record.qIndex);
-        return null;
-      };
-      accepted = searchWidthCombos(insertRecords, 0, new Map<number, number>());
-      if (accepted === null) {
-        for (const record of insertRecords) {
-          accepted = searchWidthCombos([record], 0, new Map<number, number>());
-          if (accepted !== null) break;
-        }
-      }
-    }
-    if (
-      accepted === null &&
-      !segmentStartsWithListOpenerForFrames(
-        context,
-        parsedFrames,
-        openLineStart,
-      )
-    ) {
-      for (const record of parsedPrefix.blockquoteSpaces) {
-        if (accepted !== null || record.spaces < 4) continue;
-        const listIndex = record.qIndex - 1;
-        const existing = parsedFrames[listIndex];
-        if (!existing || existing.kind !== "list") continue;
-        for (const width of [
-          record.spaces,
-          record.spaces - 1,
-          record.spaces - 2,
-        ]) {
-          if (width <= 0 || width === existing.indent) continue;
-          const candidate = parsedFrames.map((frame, frameIndex) =>
-            frameIndex === listIndex
-              ? { indent: width, kind: "list" as const }
-              : frame,
+    const parsedBuilt = buildSegmentsForFrames(context, parsedFrames);
+    const parsedSegmentIndex =
+      parsedBuilt.segmentIndexByLineStart.get(openLineStart);
+    if (parsedSegmentIndex !== undefined) {
+      const parsedSegment = parsedBuilt.segments[parsedSegmentIndex]!;
+      if (!parsedSegment.startsWithListOpener) {
+        const stopLineIndex = parsedSegment.startLineIndex - 1;
+        if (stopLineIndex >= 0) {
+          const stopLine = context.lines[stopLineIndex]!;
+          const explicitFrames = explicitContainerFramesForLine(
+            source.slice(stopLine.start, stopLine.end),
           );
-          if (
-            segmentStartsWithListOpenerForFrames(
-              context,
-              candidate,
-              openLineStart,
-            )
-          ) {
-            accepted = candidate;
-            break;
+          if (explicitFrames.length > 0) {
+            const candidate = mergeContainerFrames(
+              explicitFrames,
+              parsedFrames,
+            );
+            if (
+              serializeContainerFrames(candidate) !==
+              serializeContainerFrames(parsedFrames)
+            ) {
+              const openLine = source.slice(openLineStart, openBounds.lineEnd);
+              if (
+                (matchContainerFrames(openLine, candidate).matched ||
+                  matchListOpenerLine(openLine, candidate).matched) &&
+                buildSegmentsForFrames(
+                  context,
+                  candidate,
+                ).segmentIndexByLineStart.has(openLineStart)
+              ) {
+                frames = candidate;
+              }
+            }
           }
         }
       }
     }
-    if (accepted !== null) frames = accepted;
   }
 
   const built = buildSegmentsForFrames(context, frames);

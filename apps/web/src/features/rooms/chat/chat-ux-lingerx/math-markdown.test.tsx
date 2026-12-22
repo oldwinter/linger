@@ -1625,4 +1625,37 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
       ).toEqual(tex);
     },
   );
+
+  it.each([12, 20])(
+    "renders deeply nested quote display math in linear time at depth %s (Round-14)",
+    async (depth) => {
+      const body = ["$$", "x", "$$"]
+        .map((part) => "   > ".repeat(depth) + part)
+        .join("\n");
+      expect(
+        containsMathSyntax(
+          ["$$", "x", "$$"].map((part) => "   > ".repeat(2) + part).join("\n"),
+        ),
+      ).toBe(true);
+      const start = performance.now();
+      const detected = containsMathSyntax(body);
+      const elapsed = performance.now() - start;
+      expect(detected).toBe(true);
+      expect(elapsed).toBeLessThan(50);
+
+      const { container, unmount } = render(
+        <MessageMarkdown authorKind="agent" body={body} />,
+      );
+      await waitFor(() =>
+        expect(container.querySelectorAll(".katex-display")).toHaveLength(1),
+      );
+      expect(container.querySelector(".katex-error")).toBeNull();
+      expect(
+        container.querySelector(
+          '.katex-display annotation[encoding="application/x-tex"]',
+        )?.textContent,
+      ).toBe("x");
+      unmount();
+    },
+  );
 });
