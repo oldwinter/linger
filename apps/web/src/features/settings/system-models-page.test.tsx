@@ -2280,18 +2280,23 @@ describe("SystemModelsPage", () => {
     const tempInput = within(wikiLintCard).getByTestId(
       "workload-temperature-input",
     );
-    const tempSlider = within(wikiLintCard).getByRole("slider");
+    // P2-4: In cloud model-default state (no valid override), do NOT render a
+    // misleading slider showing 0.3/0.4 until the user sets a custom number.
+    expect(within(wikiLintCard).queryByRole("slider")).toBeNull();
     expect(tempInput).toBeEnabled();
     expect(tempInput).toHaveAttribute("max", "1");
     expect(tempInput).toHaveValue(null);
     expect(tempInput).toHaveAttribute("placeholder", "Model default");
-    expect(tempSlider).toHaveAttribute("max", "1");
     fireEvent.click(within(wikiLintCard).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(6));
     expect(putSpy.mock.calls[5]![1]).not.toHaveProperty("runtime_temperature");
 
     fireEvent.change(tempInput, { target: { value: "0.8" } });
     expect(within(wikiLintCard).getByText("Custom")).toBeVisible();
+    const customSlider = within(wikiLintCard).getByRole("slider");
+    expect(customSlider).toBeEnabled();
+    expect(customSlider).toHaveAttribute("max", "1");
+    expect(customSlider).toHaveValue("0.8");
     expect(
       within(wikiLintCard).getByTestId("workload-temperature-reset"),
     ).toHaveTextContent("Reset to model default");
@@ -2301,11 +2306,12 @@ describe("SystemModelsPage", () => {
       expect.objectContaining({ runtime_temperature: 0.8 }),
     );
 
-    // Resetting cloud override restores "Model default" & empty input (no 0.3 fallback).
+    // Resetting cloud override hides the slider again and restores "Model default" & empty input.
     fireEvent.click(
       within(wikiLintCard).getByTestId("workload-temperature-reset"),
     );
     expect(within(wikiLintCard).getByText("Model default")).toBeVisible();
+    expect(within(wikiLintCard).queryByRole("slider")).toBeNull();
     expect(tempInput).toHaveValue(null);
     expect(within(wikiLintCard).queryByText(/General default/u)).toBeNull();
   });

@@ -1638,6 +1638,7 @@ async function invokeAttempt(
     let lease: ModelLease | undefined;
     let stopBudget: (() => void) | undefined;
     let yielded = false;
+    let invokeDispatched = false;
     let caughtError: unknown;
     const localSnapshotBeforeInvoke =
       state.options.gateway.localModelsSnapshot?.(placement.computerId);
@@ -1736,6 +1737,7 @@ async function invokeAttempt(
         isLocalPiTarget && call.mode !== "workspace"
           ? resolveLocalBackgroundMaxTokens(call.kind)
           : undefined;
+      invokeDispatched = true;
       outcome = await state.options.gateway.invokeModel(placement.computerId, {
         tenantId: placement.tenantId,
         ownerActorId: placement.ownerActorId,
@@ -1788,10 +1790,20 @@ async function invokeAttempt(
       if (claimedProbe && outcome === undefined && caughtError === undefined)
         releaseBackgroundProbe(state.backgroundBreakers, breakerKey);
       stopBudget?.();
+      const notSent =
+        !invokeDispatched ||
+        (caughtError instanceof ModelCallError &&
+          caughtError.kind === "runtime_unavailable");
       lease?.release({
         outcome:
           outcome?.outcome ??
-          (signal.aborted ? "aborted" : yielded ? "yielded" : "failed"),
+          (signal.aborted
+            ? "aborted"
+            : yielded
+              ? "yielded"
+              : notSent
+                ? "not_sent"
+                : "failed"),
         ...(outcome?.usage === undefined ? {} : { usage: outcome.usage }),
       });
     }

@@ -1960,5 +1960,129 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
     } finally {
       liveCloudHarness.modelCall.close();
     }
+
+    // 10. Round 6 P2-2: 2-step localOnly=true chain where step 1 succeeds and
+    //     step 2 queues while Pi catalog switches to BYOK-only MUST reject step 2
+    //     without calling invokeModel AND release step 2's master lease as
+    //     "not_sent" (NOT "failed").
+    let step2Catalog: Array<{
+      id: string;
+      runtimeModel: string;
+      isDefault?: boolean;
+      link?: "api" | "subscription";
+    }> = [
+      {
+        id: "localmodels-lib-spark/Spark-X2.6-4B",
+        runtimeModel: "localmodels-lib-spark/Spark-X2.6-4B",
+        isDefault: true,
+        link: "api",
+      },
+    ];
+    let acquireCount = 0;
+    let releaseStep2Wait!: () => void;
+    let resolveStep2Waiting!: () => void;
+    const step2Waiting = new Promise<void>((resolve) => {
+      resolveStep2Waiting = resolve;
+    });
+    const stepLeaseReleases: Array<{ step: number; outcome: string }> = [];
+    const step2Invoke = vi
+      .fn<RuntimeModelGateway["invokeModel"]>()
+      .mockResolvedValueOnce({
+        outcome: "completed",
+        model: "localmodels-lib-spark/Spark-X2.6-4B",
+        text: "Step 1 ok",
+        duration_ms: 10,
+      });
+    const step2Gateway: RuntimeModelGateway = {
+      supportsModelInvoke: (_c, rt) => rt === "pi",
+      supportsModelInvokeModel: () => true,
+      runtimeModels: (_c, rt) => (rt === "pi" ? step2Catalog : undefined),
+      localModelsSnapshot: () =>
+        makeSnapshot({
+          models: [
+            makeLocalModelRow(
+              "Spark-X2.6-4B",
+              "localmodels-lib-spark/Spark-X2.6-4B",
+              "loaded",
+            ),
+          ],
+        }),
+      acquireModelCall: vi.fn<RuntimeModelGateway["acquireModelCall"]>(
+        async () => {
+          acquireCount += 1;
+          const stepNum = acquireCount;
+          if (stepNum === 2) {
+            resolveStep2Waiting();
+            await new Promise<void>((resolve) => {
+              releaseStep2Wait = resolve;
+            });
+          }
+          return {
+            borrow: () => ({ release: () => {} }),
+            suspend: () => {},
+            resume: async () => {},
+            release: (result) => {
+              stepLeaseReleases.push({
+                step: stepNum,
+                outcome: result.outcome,
+              });
+            },
+          };
+        },
+      ),
+      invokeModel: step2Invoke,
+    };
+    const step2Call = createRuntimeModelCall({
+      gateway: step2Gateway,
+      placements: async () => [
+        {
+          ...piPlacement,
+          model: "localmodels-lib-spark/Spark-X2.6-4B",
+        },
+      ],
+      logger: { log: vi.fn() },
+    });
+    try {
+      const chainPromise = step2Call.chain(
+        {
+          kind: "wiki",
+          workloadKind: "wiki_lint",
+          key: "wiki:lint:r6-two-step-chain-step2-not-sent",
+          placement: {
+            ...piPlacement,
+            model: "localmodels-lib-spark/Spark-X2.6-4B",
+          },
+          preferHeterogeneousFrom: { localOnly: true },
+        },
+        async (chain) => {
+          const r1 = await chain.text({ step: "s1", input: "Step 1" });
+          expect(r1.output).toBe("Step 1 ok");
+          return await chain.text({ step: "s2", input: "Step 2" });
+        },
+      );
+      await step2Waiting;
+      // Catalog switches to BYOK-only while step 2 is queued waiting on its lease.
+      step2Catalog = [
+        {
+          id: "localmodels-byok/o3",
+          runtimeModel: "localmodels-byok/o3",
+          isDefault: true,
+          link: "api",
+        },
+      ];
+      releaseStep2Wait();
+
+      await expect(chainPromise).rejects.toMatchObject({
+        kind: "runtime_unavailable",
+        runtimeOutcome: "runtime_unavailable",
+      });
+      expect(step2Invoke).toHaveBeenCalledTimes(1);
+      expect(stepLeaseReleases).toEqual([
+        { step: 1, outcome: "completed" },
+        { step: 2, outcome: "not_sent" },
+      ]);
+    } finally {
+      step2Call.close();
+    }
   });
 });

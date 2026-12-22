@@ -339,6 +339,14 @@ func engineTargetMatchesModel(cand, target engineTelemetryTarget) bool {
 		(targetPi != "" && candID == targetPi)
 }
 
+func cleanOptionalEnginePath(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	return filepath.Clean(trimmed)
+}
+
 // refreshEngineTargetAPIKey re-verifies against the latest on-disk index that
 // exact model/registered alias, normalized loopback endpoint, AND key file
 // paths all still match the current scrape target before selecting a refreshed
@@ -371,12 +379,13 @@ func refreshEngineTargetAPIKey(target engineTelemetryTarget) (refreshedKey strin
 		// Model no longer served at this endpoint (e.g. redeployed on a new port).
 		return "", "", ""
 	}
-	// Require key file path stability for every bound source; any path drift
-	// cancels this round's retry cleanly so the next poll re-resolves from scratch.
-	if target.apiKeyFile != "" && (matched.apiKeyFile == "" || filepath.Clean(matched.apiKeyFile) != filepath.Clean(target.apiKeyFile)) {
+	// Require key file path stability for every bound source (including nested
+	// pi_spec.api_key_file and temporarily empty files); any path drift cancels
+	// this round's retry cleanly so the next poll re-resolves from scratch.
+	if cleanOptionalEnginePath(target.apiKeyFile) != cleanOptionalEnginePath(matched.apiKeyFile) {
 		return "", "", ""
 	}
-	if target.deployKeyFile != "" && (matched.deployKeyFile == "" || filepath.Clean(matched.deployKeyFile) != filepath.Clean(target.deployKeyFile)) {
+	if cleanOptionalEnginePath(target.deployKeyFile) != cleanOptionalEnginePath(matched.deployKeyFile) {
 		return "", "", ""
 	}
 	// 1. Check whether the active source's key rotated in place at the exact same path.
@@ -964,32 +973,34 @@ func resolveEngineTelemetryTargets(stateDir string) []engineTelemetryTarget {
 		if scan.fromRuntimeIndex {
 			basis = EngineTelemetryBasisRuntimeIndex
 		}
+		resolvedBaseURL := rec.resolveBaseURL()
+		resolvedKeyFile := rec.resolveAPIKeyFile()
 		target := buildEngineTelemetryTarget(
 			rec.ID,
 			rec.Engine,
 			rec.Pool,
 			basis,
-			rec.BaseURL,
+			resolvedBaseURL,
 			rec.HealthURL,
 			rec.SlotsURL,
 			rec.MetricsURL,
-			rec.APIKeyFile,
+			resolvedKeyFile,
 		)
 		target.piModel = strings.TrimSpace(rec.PiModel)
 		target.stateDir = stateDir
-		target.apiKeyFile = strings.TrimSpace(rec.APIKeyFile)
-		if target.apiKeyFile != "" {
-			target.apiKeyFile = filepath.Clean(target.apiKeyFile)
-		}
+		target.apiKeyFile = resolvedKeyFile
 		target.indexKey = target.apiKey
 		if target.indexKey != "" {
 			target.activeSource = engineAuthSourceIndex
 			target.activeKeyPath = target.apiKeyFile
 		}
 		if target.skipReason == "" && target.baseURL != "" && stateDir != "" {
-			if _, fallbackKey, fallbackPath := lookupEndpointBoundDeployAuthWithPath(stateDir, rec.ID, target.baseURL); fallbackKey != "" {
-				target.deployKey = fallbackKey
+			_, fallbackKey, fallbackPath := lookupEndpointBoundDeployAuthWithPath(stateDir, rec.ID, target.baseURL)
+			if fallbackPath != "" {
 				target.deployKeyFile = fallbackPath
+			}
+			if fallbackKey != "" {
+				target.deployKey = fallbackKey
 				if target.apiKey == "" {
 					target.apiKey = fallbackKey
 					target.activeSource = engineAuthSourceDeploy

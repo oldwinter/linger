@@ -426,7 +426,15 @@ func readDeployRecordAPIKeyWithPath(rec *deployRecord) (keyPath, apiKey string) 
 	if key := readTelemetryAPIKey(pinnedPath); key != "" {
 		return pinnedPath, key
 	}
-	return "", ""
+	// Preserve the configured metadata key path even when the file is
+	// temporarily empty or missing so path-drift checks compare metadata paths
+	// rather than mistaking a stable empty file for a binding change.
+	if info, err := os.Lstat(pinnedPath); err == nil && info.Mode().IsRegular() {
+		if _, primaryErr := os.Lstat(primaryPath); primaryErr != nil {
+			return pinnedPath, ""
+		}
+	}
+	return primaryPath, ""
 }
 
 // lookupEndpointBoundDeployAuthWithPath resolves the deploy record's endpoint
@@ -463,15 +471,17 @@ func lookupEndpointBoundDeployAuth(toolStateDir, modelID, baseURL string) (reque
 	return requestModel, apiKey
 }
 
-func lookupRuntimeIndexAuthWithPath(toolStateDir, modelID, baseURL string) (apiKey, keyPath string) {
+func lookupRuntimeIndexAuthWithModelAndPath(toolStateDir, modelID, baseURL string) (requestModel, apiKey, keyPath string) {
+	requestModel = modelID
 	trimmedModel := strings.TrimSpace(modelID)
 	if toolStateDir == "" || trimmedModel == "" || strings.TrimSpace(baseURL) == "" {
-		return "", ""
+		return requestModel, "", ""
 	}
 	index, ok := readRuntimeIndex(toolStateDir)
 	if !ok {
-		return "", ""
+		return requestModel, "", ""
 	}
+	var fallbackModel, fallbackEmptyPath string
 	for _, record := range index.models {
 		if !sameEndpointRoot(record.resolveBaseURL(), baseURL) {
 			continue
@@ -486,13 +496,35 @@ func lookupRuntimeIndexAuthWithPath(toolStateDir, modelID, baseURL string) (apiK
 		if cleanPath == "" {
 			continue
 		}
+		resolvedModel := modelID
+		if record.PiSpec != nil {
+			if m := strings.TrimSpace(record.PiSpec.Model); m != "" {
+				resolvedModel = m
+			}
+		}
 		if key := readTelemetryAPIKey(cleanPath); key != "" {
-			return key, cleanPath
+			return resolvedModel, key, cleanPath
+		}
+		if fallbackEmptyPath == "" {
+			fallbackModel = resolvedModel
+			fallbackEmptyPath = cleanPath
 		}
 	}
-	return "", ""
+	if fallbackEmptyPath != "" {
+		return fallbackModel, "", fallbackEmptyPath
+	}
+	return requestModel, "", ""
 }
 
+func lookupRuntimeIndexAuthWithPath(toolStateDir, modelID, baseURL string) (apiKey, keyPath string) {
+	_, apiKey, keyPath = lookupRuntimeIndexAuthWithModelAndPath(toolStateDir, modelID, baseURL)
+	return apiKey, keyPath
+}
+
+// verifyProbeDiskBinding checks whether expectedKeyPath still matches the
+// configured metadata key path for (modelID, baseURL) in runtime-index.json or
+// library/models/*.json, independent of whether the key file is currently
+// readable or non-empty.
 func verifyProbeDiskBinding(toolStateDir, modelID, baseURL, expectedKeyPath string) bool {
 	if toolStateDir == "" || expectedKeyPath == "" {
 		return true
@@ -560,7 +592,12 @@ func (p *concurrencyProber) readPolyStrataSlots(ctx context.Context, modelID, ba
 	root := strings.TrimSuffix(baseURL, "/v1")
 	apiKey, keyPath := lookupRuntimeIndexAuthWithPath(p.toolStateDir, modelID, baseURL)
 	if apiKey == "" {
-		_, apiKey, keyPath = lookupEndpointBoundDeployAuthWithPath(p.toolStateDir, modelID, baseURL)
+		if _, deployKey, deployPath := lookupEndpointBoundDeployAuthWithPath(p.toolStateDir, modelID, baseURL); deployKey != "" {
+			apiKey = deployKey
+			keyPath = deployPath
+		} else if keyPath == "" {
+			keyPath = deployPath
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, fastPathHealthTimeout)
 	defer cancel()
@@ -725,10 +762,38 @@ func (p *concurrencyProber) resolveAuthWithBinding(model wire.LocalModel, baseUR
 			}
 		}
 	}
+	// Check runtime-index.json (including nested pi_spec.api_key_file) before
+	// legacy deploy records so first-load probes launched before l.specs is
+	// published still resolve valid PiSpec credentials without a bogus 401.
+	idxModel, idxKey, idxPath := lookupRuntimeIndexAuthWithModelAndPath(p.toolStateDir, model.ID, baseURL)
+	if idxKey != "" {
+		return probeAuthBinding{
+			requestModel: idxModel,
+			apiKey:       idxKey,
+			keyPath:      idxPath,
+			fromDisk:     idxPath != "",
+		}
+	}
 	reqModel, key, keyPath := lookupEndpointBoundDeployAuthWithPath(p.toolStateDir, model.ID, baseURL)
+	if key != "" {
+		return probeAuthBinding{
+			requestModel: reqModel,
+			apiKey:       key,
+			keyPath:      keyPath,
+			fromDisk:     keyPath != "",
+		}
+	}
+	if idxPath != "" {
+		return probeAuthBinding{
+			requestModel: idxModel,
+			apiKey:       "",
+			keyPath:      idxPath,
+			fromDisk:     true,
+		}
+	}
 	return probeAuthBinding{
 		requestModel: reqModel,
-		apiKey:       key,
+		apiKey:       "",
 		keyPath:      keyPath,
 		fromDisk:     keyPath != "",
 	}

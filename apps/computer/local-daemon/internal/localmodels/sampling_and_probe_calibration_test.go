@@ -901,3 +901,257 @@ func TestConcurrencyProbeReusesPiSpecAPIKeyFileAndReprobesAfterBindingChange(t *
 		t.Fatal("expected concurrency probe to re-start after authKeyPath changed")
 	}
 }
+
+func TestConcurrencyProbeStableEmptyOrMissingKeyFileDoesNotLoopRefresh(t *testing.T) {
+	t.Parallel()
+
+	// P1-1: Dual-slot llama.cpp model with bound PiSpec whose runtime-index key
+	// file is stably empty (or missing) and has no deploy-record copy must NOT
+	// misclassify the stable empty file as binding drift or enter an infinite
+	// probeUnknown -> Refresh loop.
+	for _, tc := range []struct {
+		name        string
+		createEmpty bool
+	}{
+		{name: "stable_empty_key_file", createEmpty: true},
+		{name: "stable_missing_key_file", createEmpty: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeTool(t)
+			keyPath := filepath.Join(fake.state, "empty-or-missing-key")
+			if tc.createEmpty {
+				if err := os.WriteFile(keyPath, []byte(""), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var serverHits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				serverHits.Add(1)
+				http.Error(w, "Invalid API Key", http.StatusUnauthorized)
+			}))
+			defer srv.Close()
+
+			writeRuntimeIndex(t, fake.state, map[string]any{
+				"schema": runtimeIndexSchemaV1,
+				"models": []any{
+					map[string]any{
+						"id":       testModel,
+						"state":    "loaded",
+						"pool":     "unified",
+						"engine":   "llama.cpp",
+						"base_url": srv.URL + "/v1",
+						"pi_spec": map[string]any{
+							"provider":     "localmodels-lib-qwen3-4b-q4-k-m",
+							"model":        "Qwen3-4B",
+							"pi_model":     "localmodels-lib-qwen3-4b-q4-k-m/Qwen3-4B",
+							"base_url":     srv.URL + "/v1",
+							"api_key_file": keyPath,
+						},
+					},
+				},
+			})
+
+			// Metadata path check must recognize the stable empty/missing path as valid.
+			if !verifyProbeDiskBinding(fake.state, testModel, srv.URL+"/v1", keyPath) {
+				t.Fatalf("verifyProbeDiskBinding(%s) = false, want true (path metadata unchanged)", tc.name)
+			}
+
+			row := loadedModelWithConcurrency(srv.URL, "llama.cpp", 2)
+			row["pool"] = "unified"
+			fake.write("status.json", status(row))
+			record := &recorder{}
+			lib := newProbeTestLibrary(t, fake, t.TempDir(), record)
+			lib.progressInterval = time.Hour
+			lib.prober.cfg.readinessPollInterval = 1 * time.Millisecond
+			lib.prober.cfg.readinessTimeout = 50 * time.Millisecond
+
+			// First Refresh starts one probe; once it sees 401 with unchanged metadata
+			// path, it records probeUnknown and runs one final Refresh that settles to
+			// State="loaded", Concurrency=nil (never looping Refresh).
+			_ = lib.Refresh(context.Background())
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				snap := lib.Snapshot()
+				if len(snap.Models) == 1 && snap.Models[0].State == "loaded" && snap.Models[0].ConcurrencyProbing == nil {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			settled := lib.Snapshot()
+			if len(settled.Models) != 1 || settled.Models[0].State != "loaded" || settled.Models[0].Concurrency != nil {
+				t.Fatalf("settled snapshot = %+v, want single loaded model with nil concurrency", settled.Models)
+			}
+			lib.mu.Lock()
+			_, markedUnknown := lib.probeUnknown[testModel]
+			activeCount := len(lib.probes)
+			lib.mu.Unlock()
+			if !markedUnknown {
+				t.Fatalf("expected %s to be recorded in probeUnknown instead of treated as binding drift", tc.name)
+			}
+			if activeCount != 0 {
+				t.Fatalf("active probes = %d, want 0 after settling", activeCount)
+			}
+
+			// Verify zero further HTTP probes or refreshes occur across 150ms + explicit Refresh calls.
+			hitsAfterSettle := serverHits.Load()
+			time.Sleep(150 * time.Millisecond)
+			for i := 0; i < 2; i++ {
+				snapNext := lib.Refresh(context.Background())
+				if len(snapNext.Models) != 1 || snapNext.Models[0].State != "loaded" || snapNext.Models[0].Concurrency != nil {
+					t.Fatalf("refresh %d snapshot = %+v, want stable loaded with nil concurrency", i, snapNext.Models)
+				}
+			}
+			if serverHits.Load() != hitsAfterSettle {
+				t.Fatalf("extra HTTP probes (%d) fired after settling for stable %s", serverHits.Load()-hitsAfterSettle, tc.name)
+			}
+		})
+	}
+}
+
+func TestConcurrencyProbeFirstLoadPiSpecOnlyWithoutPrepopulatedSpecs(t *testing.T) {
+	t.Parallel()
+
+	// P2-1: On first load, reconcileProbes runs BEFORE l.specs is populated.
+	// With runtime-index containing ONLY pi_spec.api_key_file (no deploy copy
+	// and fresh Library with l.specs == nil), the probe MUST resolve the valid
+	// key directly from runtime-index, measure detected=2, and leave probeUnknown empty.
+	fake := newFakeTool(t)
+	keyPath := filepath.Join(fake.state, "first-load-pispec-key")
+	if err := os.WriteFile(keyPath, []byte("first-load-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer first-load-secret" {
+			http.Error(w, "Invalid API Key", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/v1/models" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"data":[{"id":"Qwen3-4B"}]}`)
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer srv.Close()
+
+	writeRuntimeIndex(t, fake.state, map[string]any{
+		"schema": runtimeIndexSchemaV1,
+		"models": []any{
+			map[string]any{
+				"id":       testModel,
+				"state":    "loaded",
+				"pool":     "unified",
+				"engine":   "llama.cpp",
+				"base_url": srv.URL + "/v1",
+				"pi_spec": map[string]any{
+					"provider":     "localmodels-lib-qwen3-4b-q4-k-m",
+					"model":        "Qwen3-4B",
+					"pi_model":     "localmodels-lib-qwen3-4b-q4-k-m/Qwen3-4B",
+					"base_url":     srv.URL + "/v1",
+					"api_key_file": keyPath,
+				},
+			},
+		},
+	})
+
+	row := loadedModelWithConcurrency(srv.URL, "llama.cpp", 2)
+	row["pool"] = "unified"
+	fake.write("status.json", status(row))
+	record := &recorder{}
+	lib := newProbeTestLibrary(t, fake, t.TempDir(), record)
+	lib.progressInterval = time.Hour
+	lib.prober.cfg.readinessPollInterval = 1 * time.Millisecond
+
+	// Confirm lib.specs starts completely empty before first Refresh.
+	lib.mu.Lock()
+	initialSpecsLen := len(lib.specs)
+	lib.mu.Unlock()
+	if initialSpecsLen != 0 {
+		t.Fatalf("expected empty lib.specs before first load, got %d", initialSpecsLen)
+	}
+
+	_ = lib.Refresh(context.Background())
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := lib.Snapshot()
+		if len(snap.Models) == 1 && snap.Models[0].State == "loaded" && snap.Models[0].Concurrency != nil && *snap.Models[0].Concurrency == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	finalSnap := lib.Snapshot()
+	if len(finalSnap.Models) != 1 || finalSnap.Models[0].State != "loaded" || finalSnap.Models[0].Concurrency == nil || *finalSnap.Models[0].Concurrency != 2 {
+		t.Fatalf("first-load pi_spec-only snapshot = %+v, want loaded with concurrency=2", finalSnap.Models)
+	}
+	lib.mu.Lock()
+	_, markedUnknown := lib.probeUnknown[testModel]
+	lib.mu.Unlock()
+	if markedUnknown {
+		t.Fatal("first-load probe without pre-populated l.specs falsely failed into probeUnknown")
+	}
+
+	// P2-3: engine_telemetry resolves nested pi_spec.api_key_file and aborts
+	// refresh if a nested empty key path shifts to a different path mid-401.
+	targets := resolveEngineTelemetryTargets(fake.state)
+	if len(targets) != 1 || targets[0].apiKey != "first-load-secret" || targets[0].apiKeyFile != filepath.Clean(keyPath) {
+		t.Fatalf("resolveEngineTelemetryTargets(nested pi_spec) = %+v, want apiKey=first-load-secret and apiKeyFile=%q", targets, filepath.Clean(keyPath))
+	}
+
+	driftDir := t.TempDir()
+	emptyNestedA := filepath.Join(driftDir, "nested-empty-A")
+	nestedB := filepath.Join(driftDir, "nested-secret-B")
+	if err := os.WriteFile(emptyNestedA, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nestedB, []byte("nested-secret-B\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeRuntimeIndex(t, driftDir, map[string]any{
+		"schema": runtimeIndexSchemaV1,
+		"models": []any{
+			map[string]any{
+				"id":       "spark-nested-drift",
+				"state":    "loaded",
+				"pool":     "unified",
+				"engine":   "llama.cpp",
+				"base_url": srv.URL + "/v1",
+				"pi_spec": map[string]any{
+					"provider":     "localmodels-lib-spark",
+					"model":        "Spark-Drift",
+					"pi_model":     "localmodels-lib-spark/Spark-Drift",
+					"base_url":     srv.URL + "/v1",
+					"api_key_file": emptyNestedA,
+				},
+			},
+		},
+	})
+	initialTargets := resolveEngineTelemetryTargets(driftDir)
+	if len(initialTargets) != 1 || initialTargets[0].apiKeyFile != filepath.Clean(emptyNestedA) {
+		t.Fatalf("initial empty nested target = %+v, want apiKeyFile=%q", initialTargets, filepath.Clean(emptyNestedA))
+	}
+	writeRuntimeIndex(t, driftDir, map[string]any{
+		"schema": runtimeIndexSchemaV1,
+		"models": []any{
+			map[string]any{
+				"id":       "spark-nested-drift",
+				"state":    "loaded",
+				"pool":     "unified",
+				"engine":   "llama.cpp",
+				"base_url": srv.URL + "/v1",
+				"pi_spec": map[string]any{
+					"provider":     "localmodels-lib-spark",
+					"model":        "Spark-Drift",
+					"pi_model":     "localmodels-lib-spark/Spark-Drift",
+					"base_url":     srv.URL + "/v1",
+					"api_key_file": nestedB,
+				},
+			},
+		},
+	})
+	if refreshedKey, _, _ := refreshEngineTargetAPIKey(initialTargets[0]); refreshedKey != "" {
+		t.Fatalf("refreshEngineTargetAPIKey must abort when empty nested pi_spec.api_key_file shifted A->B, got %q", refreshedKey)
+	}
+}

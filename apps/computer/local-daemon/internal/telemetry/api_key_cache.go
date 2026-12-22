@@ -264,6 +264,12 @@ func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, piMode
 				Model        string `json:"model"`
 				BaseURL      string `json:"base_url"`
 				APIKeyFile   string `json:"api_key_file"`
+				PiSpec       *struct {
+					Model      string `json:"model"`
+					PiModel    string `json:"pi_model"`
+					BaseURL    string `json:"base_url"`
+					APIKeyFile string `json:"api_key_file"`
+				} `json:"pi_spec"`
 			} `json:"models"`
 		}
 		if json.Unmarshal(raw, &doc) != nil {
@@ -273,16 +279,38 @@ func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, piMode
 		}
 		entries := make([]cachedRuntimeIndexEntry, 0, len(doc.Models))
 		for _, m := range doc.Models {
-			keyFile := strings.TrimSpace(m.APIKeyFile)
-			if keyFile == "" || !filepath.IsAbs(keyFile) {
+			keyFile := ""
+			if m.PiSpec != nil {
+				if nested := strings.TrimSpace(m.PiSpec.APIKeyFile); nested != "" && filepath.IsAbs(nested) {
+					keyFile = nested
+				}
+			}
+			if keyFile == "" {
+				if top := strings.TrimSpace(m.APIKeyFile); top != "" && filepath.IsAbs(top) {
+					keyFile = top
+				}
+			}
+			if keyFile == "" {
 				continue
+			}
+			baseURL := strings.TrimSpace(m.BaseURL)
+			if m.PiSpec != nil && strings.TrimSpace(m.PiSpec.BaseURL) != "" {
+				baseURL = strings.TrimSpace(m.PiSpec.BaseURL)
+			}
+			piModelVal := strings.TrimSpace(m.PiModel)
+			if piModelVal == "" && m.PiSpec != nil {
+				piModelVal = strings.TrimSpace(m.PiSpec.PiModel)
+			}
+			endpointModelVal := strings.TrimSpace(m.Model)
+			if endpointModelVal == "" && m.PiSpec != nil {
+				endpointModelVal = strings.TrimSpace(m.PiSpec.Model)
 			}
 			entries = append(entries, cachedRuntimeIndexEntry{
 				id:            strings.TrimSpace(m.ID),
-				piModel:       strings.TrimSpace(m.PiModel),
+				piModel:       piModelVal,
 				gatewayModel:  strings.TrimSpace(m.GatewayModel),
-				endpointModel: strings.TrimSpace(m.Model),
-				normalizedURL: normalizeLoopbackKeyURL(m.BaseURL),
+				endpointModel: endpointModelVal,
+				normalizedURL: normalizeLoopbackKeyURL(baseURL),
 				apiKeyFile:    filepath.Clean(keyFile),
 			})
 		}

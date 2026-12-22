@@ -527,3 +527,118 @@ func TestCollectorLlamaScrapeAborts401RetryWhenEmptyKeyFilePathShifts(t *testing
 		t.Fatalf("round 2 expected re-bound scrape with keyPathB to succeed, got %+v", snap2.Inference)
 	}
 }
+
+func TestCollectorLlamaScrapeSupportsNestedPiSpecAPIKeyFileAndEmptyPathDrift(t *testing.T) {
+	stateDir := t.TempDir()
+	nestedKeyA := filepath.Join(stateDir, "pispec-key-A")
+	nestedKeyB := filepath.Join(stateDir, "pispec-key-B")
+	if err := os.WriteFile(nestedKeyA, []byte("nested-valid-A\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nestedKeyB, []byte("nested-shifted-B\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var expectedAuth atomic.Value
+	expectedAuth.Store("Bearer nested-valid-A")
+	var sawShiftedBInDriftRound atomic.Bool
+	var triggerDrift atomic.Bool
+	var srvURL atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if triggerDrift.Load() && auth == "Bearer nested-shifted-B" {
+			sawShiftedBInDriftRound.Store(true)
+		}
+		if triggerDrift.CompareAndSwap(true, false) {
+			u := srvURL.Load().(string)
+			shiftedIndex := fmt.Sprintf(
+				`{"schema":"linger.local-models-runtime-index/v1","models":[{"id":"spark-4b","base_url":%q,"pi_spec":{"model":"Spark-4B","pi_model":"localmodels-lib-spark/Spark-4B","base_url":%q,"api_key_file":%q}}]}`,
+				u+"/v1", u+"/v1", nestedKeyB,
+			)
+			_ = os.WriteFile(filepath.Join(stateDir, "runtime-index.json"), []byte(shiftedIndex), 0o600)
+			future := time.Now().Add(6 * time.Second)
+			_ = os.Chtimes(filepath.Join(stateDir, "runtime-index.json"), future, future)
+		}
+		if auth != expectedAuth.Load().(string) {
+			http.Error(w, "Invalid API Key", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/metrics" {
+			_, _ = w.Write([]byte("llamacpp:requests_processing 0\n"))
+			return
+		}
+		_, _ = w.Write([]byte(`[{"id":0,"is_processing":false,"n_ctx":4096}]`))
+	}))
+	defer server.Close()
+	srvURL.Store(server.URL)
+
+	// 1. Valid key registered ONLY under nested pi_spec.api_key_file (no top-level api_key_file, no deploy copy).
+	initialIndex := fmt.Sprintf(
+		`{"schema":"linger.local-models-runtime-index/v1","models":[{"id":"spark-4b","base_url":%q,"pi_spec":{"model":"Spark-4B","pi_model":"localmodels-lib-spark/Spark-4B","base_url":%q,"api_key_file":%q}}]}`,
+		server.URL+"/v1", server.URL+"/v1", nestedKeyA,
+	)
+	if err := os.WriteFile(filepath.Join(stateDir, "runtime-index.json"), []byte(initialIndex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 22, 11, 0, 0, 0, time.UTC)
+	collector := NewCollector(Options{
+		LocalModelsStateDir: stateDir,
+		Now:                 func() time.Time { return now },
+		SampleCacheTTL:      1 * time.Millisecond,
+		SnapshotLocalModels: func() *wire.LocalModelsSnapshot {
+			conc := uint64(2)
+			return &wire.LocalModelsSnapshot{
+				Available: true,
+				Models: []wire.LocalModel{
+					{
+						ID:            "spark-4b",
+						PiModel:       "localmodels-lib-spark/Spark-4B",
+						Name:          "Spark 4B",
+						Engine:        "llama.cpp",
+						State:         "loaded",
+						ContextTokens: 4096,
+						Concurrency:   &conc,
+						Endpoint:      &wire.LocalModelEndpoint{BaseURL: server.URL + "/v1"},
+					},
+				},
+			}
+		},
+	})
+	defer func() { _ = collector.Close() }()
+
+	snap1, err := collector.Sample(context.Background())
+	if err != nil {
+		t.Fatalf("nested pi_spec initial sample error: %v", err)
+	}
+	if len(snap1.Inference.Slots) != 1 {
+		t.Fatalf("expected nested pi_spec.api_key_file scrape to succeed, got %+v", snap1.Inference)
+	}
+
+	// 2. Empty nested pi_spec.api_key_file A shifting to nested path B mid-401
+	//    must preserve path A and abort the retry without sending B's secret.
+	if err := os.WriteFile(nestedKeyA, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	futureA := time.Now().Add(3 * time.Second)
+	if err := os.Chtimes(nestedKeyA, futureA, futureA); err != nil {
+		t.Fatal(err)
+	}
+	expectedAuth.Store("Bearer nested-shifted-B")
+	triggerDrift.Store(true)
+	now = now.Add(5 * time.Second)
+	_, _ = collector.Sample(context.Background())
+	if sawShiftedBInDriftRound.Load() {
+		t.Fatal("collector retried 401 with shifted nested pi_spec.api_key_file B after empty path A")
+	}
+
+	// 3. Next poll cleanly re-binds to nested path B and succeeds.
+	now = now.Add(5 * time.Second)
+	snap3, err := collector.Sample(context.Background())
+	if err != nil {
+		t.Fatalf("re-bound nested path B sample error: %v", err)
+	}
+	if len(snap3.Inference.Slots) != 1 {
+		t.Fatalf("expected re-bound nested path B scrape to succeed, got %+v", snap3.Inference)
+	}
+}

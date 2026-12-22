@@ -1037,39 +1037,35 @@ function WorkloadRouteCard({
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
-              <input
-                aria-label={t(m.temperatureSliderLabel, {
-                  workload: workloadTitle,
-                })}
-                className="h-2 min-w-36 flex-1 cursor-pointer accent-foreground disabled:cursor-not-allowed disabled:opacity-50"
-                disabled={busy || !draftCapabilities.supportsTemperature}
-                id={temperatureSliderId}
-                max={draftCapabilities.maxTemperature}
-                min={0}
-                onChange={(event) => {
-                  const parsed = Number.parseFloat(event.target.value);
-                  const normalized = normalizeTemperature(
-                    parsed,
-                    draftCapabilities.maxTemperature,
-                  );
-                  if (normalized === undefined) return;
-                  setDraft((previous) => ({
-                    ...previous,
-                    customTemperature: normalized,
-                  }));
-                }}
-                step={0.05}
-                type="range"
-                value={
-                  draftCapabilities.isLocalModel ||
-                  effectiveCustomTemperature !== null
-                    ? draftTemperatureResolution.temperature
-                    : Math.min(
-                        draftCapabilities.maxTemperature,
-                        draftTemperatureResolution.recommendedTemperature,
-                      )
-                }
-              />
+              {draftCapabilities.isLocalModel ||
+              !draftCapabilities.supportsTemperature ||
+              effectiveCustomTemperature !== null ? (
+                <input
+                  aria-label={t(m.temperatureSliderLabel, {
+                    workload: workloadTitle,
+                  })}
+                  className="h-2 min-w-36 flex-1 cursor-pointer accent-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                  disabled={busy || !draftCapabilities.supportsTemperature}
+                  id={temperatureSliderId}
+                  max={draftCapabilities.maxTemperature}
+                  min={0}
+                  onChange={(event) => {
+                    const parsed = Number.parseFloat(event.target.value);
+                    const normalized = normalizeTemperature(
+                      parsed,
+                      draftCapabilities.maxTemperature,
+                    );
+                    if (normalized === undefined) return;
+                    setDraft((previous) => ({
+                      ...previous,
+                      customTemperature: normalized,
+                    }));
+                  }}
+                  step={0.05}
+                  type="range"
+                  value={draftTemperatureResolution.temperature}
+                />
+              ) : null}
               <input
                 aria-label={t(m.temperatureInputLabel, {
                   workload: workloadTitle,
