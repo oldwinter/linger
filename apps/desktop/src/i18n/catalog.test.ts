@@ -13,6 +13,7 @@ import { offlineMessages } from "../shell/offline.messages.js";
 import { pointChatMessages } from "../shell/point-chat.messages.js";
 import { quickNoteMessages } from "../shell/quick-note.messages.js";
 import { setupMessages } from "../shell/setup.messages.js";
+import { startupRecoveryMessages } from "../shell/startup-recovery-lingerx.messages.js";
 import { titlebarMessages } from "../shell/titlebar.messages.js";
 import { LANGUAGES, SOURCE_LANGUAGE, catalogFor } from "./language.js";
 
@@ -242,6 +243,7 @@ describe.each([
   ["hud-island.html", hudIslandMessages],
   ["mobile-companion.html", mobileCompanionMessages],
   ["setup.html", setupMessages],
+  ["startup-recovery-lingerx.html", startupRecoveryMessages],
   ["offline.html", offlineMessages],
   ["point-chat-overlay.html", pointChatMessages],
   ["point-chat-card.html", pointChatMessages],

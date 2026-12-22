@@ -19,7 +19,8 @@ SELECT
     route.computer_id::text AS computer_id,
     route.local_runtime_type::text AS local_runtime_type,
     coalesce(route.runtime_model, '')::text AS runtime_model,
-    coalesce(route.runtime_reasoning_effort, '')::text AS runtime_reasoning_effort
+    coalesce(route.runtime_reasoning_effort, '')::text AS runtime_reasoning_effort,
+    route.runtime_temperature
 FROM system_model_routes route
 JOIN local_computers computer
   ON computer.computer_id = route.computer_id
@@ -40,13 +41,14 @@ type ListActiveSystemModelRouteOverridesParams struct {
 }
 
 type ListActiveSystemModelRouteOverridesRow struct {
-	TenantID               string `json:"tenant_id"`
-	OwnerActorID           string `json:"owner_actor_id"`
-	WorkloadKind           string `json:"workload_kind"`
-	ComputerID             string `json:"computer_id"`
-	LocalRuntimeType       string `json:"local_runtime_type"`
-	RuntimeModel           string `json:"runtime_model"`
-	RuntimeReasoningEffort string `json:"runtime_reasoning_effort"`
+	TenantID               string        `json:"tenant_id"`
+	OwnerActorID           string        `json:"owner_actor_id"`
+	WorkloadKind           string        `json:"workload_kind"`
+	ComputerID             string        `json:"computer_id"`
+	LocalRuntimeType       string        `json:"local_runtime_type"`
+	RuntimeModel           string        `json:"runtime_model"`
+	RuntimeReasoningEffort string        `json:"runtime_reasoning_effort"`
+	RuntimeTemperature     pgtype.Float8 `json:"runtime_temperature"`
 }
 
 // Active custom overrides paired with a live (non-removed) Local Computer owned
@@ -69,6 +71,7 @@ func (q *Queries) ListActiveSystemModelRouteOverrides(ctx context.Context, arg L
 			&i.LocalRuntimeType,
 			&i.RuntimeModel,
 			&i.RuntimeReasoningEffort,
+			&i.RuntimeTemperature,
 		); err != nil {
 			return nil, err
 		}
@@ -90,6 +93,7 @@ SELECT
     coalesce(route.local_runtime_type, '')::text AS local_runtime_type,
     coalesce(route.runtime_model, '')::text AS runtime_model,
     coalesce(route.runtime_reasoning_effort, '')::text AS runtime_reasoning_effort,
+    route.runtime_temperature,
     route.updated_at
 FROM system_model_routes route
 WHERE route.tenant_id = $1::text
@@ -111,6 +115,7 @@ type ListOwnerSystemModelRoutesRow struct {
 	LocalRuntimeType       string             `json:"local_runtime_type"`
 	RuntimeModel           string             `json:"runtime_model"`
 	RuntimeReasoningEffort string             `json:"runtime_reasoning_effort"`
+	RuntimeTemperature     pgtype.Float8      `json:"runtime_temperature"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
 }
 
@@ -132,6 +137,7 @@ func (q *Queries) ListOwnerSystemModelRoutes(ctx context.Context, arg ListOwnerS
 			&i.LocalRuntimeType,
 			&i.RuntimeModel,
 			&i.RuntimeReasoningEffort,
+			&i.RuntimeTemperature,
 			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -154,6 +160,7 @@ INSERT INTO system_model_routes (
     local_runtime_type,
     runtime_model,
     runtime_reasoning_effort,
+    runtime_temperature,
     updated_at
 )
 VALUES (
@@ -165,6 +172,7 @@ VALUES (
     $6::text,
     $7::text,
     $8::text,
+    $9::double precision,
     clock_timestamp()
 )
 ON CONFLICT (tenant_id, owner_actor_id, workload_kind) DO UPDATE
@@ -173,6 +181,7 @@ SET mode = EXCLUDED.mode,
     local_runtime_type = EXCLUDED.local_runtime_type,
     runtime_model = EXCLUDED.runtime_model,
     runtime_reasoning_effort = EXCLUDED.runtime_reasoning_effort,
+    runtime_temperature = EXCLUDED.runtime_temperature,
     updated_at = EXCLUDED.updated_at
 RETURNING
     tenant_id,
@@ -183,18 +192,20 @@ RETURNING
     coalesce(local_runtime_type, '')::text AS local_runtime_type,
     coalesce(runtime_model, '')::text AS runtime_model,
     coalesce(runtime_reasoning_effort, '')::text AS runtime_reasoning_effort,
+    runtime_temperature,
     updated_at
 `
 
 type UpsertSystemModelRouteParams struct {
-	TenantID               string      `json:"tenant_id"`
-	OwnerActorID           string      `json:"owner_actor_id"`
-	WorkloadKind           string      `json:"workload_kind"`
-	Mode                   string      `json:"mode"`
-	ComputerID             pgtype.Text `json:"computer_id"`
-	LocalRuntimeType       pgtype.Text `json:"local_runtime_type"`
-	RuntimeModel           pgtype.Text `json:"runtime_model"`
-	RuntimeReasoningEffort pgtype.Text `json:"runtime_reasoning_effort"`
+	TenantID               string        `json:"tenant_id"`
+	OwnerActorID           string        `json:"owner_actor_id"`
+	WorkloadKind           string        `json:"workload_kind"`
+	Mode                   string        `json:"mode"`
+	ComputerID             pgtype.Text   `json:"computer_id"`
+	LocalRuntimeType       pgtype.Text   `json:"local_runtime_type"`
+	RuntimeModel           pgtype.Text   `json:"runtime_model"`
+	RuntimeReasoningEffort pgtype.Text   `json:"runtime_reasoning_effort"`
+	RuntimeTemperature     pgtype.Float8 `json:"runtime_temperature"`
 }
 
 type UpsertSystemModelRouteRow struct {
@@ -206,6 +217,7 @@ type UpsertSystemModelRouteRow struct {
 	LocalRuntimeType       string             `json:"local_runtime_type"`
 	RuntimeModel           string             `json:"runtime_model"`
 	RuntimeReasoningEffort string             `json:"runtime_reasoning_effort"`
+	RuntimeTemperature     pgtype.Float8      `json:"runtime_temperature"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
 }
 
@@ -219,6 +231,7 @@ func (q *Queries) UpsertSystemModelRoute(ctx context.Context, arg UpsertSystemMo
 		arg.LocalRuntimeType,
 		arg.RuntimeModel,
 		arg.RuntimeReasoningEffort,
+		arg.RuntimeTemperature,
 	)
 	var i UpsertSystemModelRouteRow
 	err := row.Scan(
@@ -230,6 +243,7 @@ func (q *Queries) UpsertSystemModelRoute(ctx context.Context, arg UpsertSystemMo
 		&i.LocalRuntimeType,
 		&i.RuntimeModel,
 		&i.RuntimeReasoningEffort,
+		&i.RuntimeTemperature,
 		&i.UpdatedAt,
 	)
 	return i, err

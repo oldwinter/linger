@@ -565,7 +565,7 @@ describe("prepareNativeDatabase with an existing TeamHub schema", () => {
 describe("prepareNativeDatabase readiness wait", () => {
   it("retries cold psql exit 2, logs progress past 30s, and succeeds without leaking stderr", async () => {
     let now = 1_000_000;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
     const logs: string[] = [];
     let checks = 0;
     run.mockImplementation(async (command) => {
@@ -602,7 +602,7 @@ describe("prepareNativeDatabase readiness wait", () => {
 
   it("reports deadline seconds and psql exit code when cold readiness times out at 120s", async () => {
     let now = 2_000_000;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
     run.mockImplementation(async (command) => {
       if (path.basename(command) === "psql") {
         now += 30_000;
@@ -673,7 +673,7 @@ describe("prepareNativeDatabase readiness wait", () => {
 
   it("retries cold psql on COMMAND_STDIN_UNAVAILABLE and COMMAND_TIMEOUT and caps per-attempt timeout by remaining deadline", async () => {
     let now = 3_000_000;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
     const timeouts: (number | undefined)[] = [];
     let psqlAttempt = 0;
     run.mockImplementation(async (command, _args, callOptions) => {
@@ -702,8 +702,8 @@ describe("prepareNativeDatabase readiness wait", () => {
       nowSpy.mockRestore();
     }
     expect(psqlAttempt).toBe(3);
-    // Attempt 1: 120s left -> 60s cap; Attempt 2: 40s left -> 40s; Attempt 3: 2s left -> 5s floor.
-    expect(timeouts).toEqual([60_000, 40_000, 5_000]);
+    // Attempt 1: 120s left -> 60s cap; Attempt 2: 40s left -> 40s; Attempt 3: 2s left -> clamped strictly to 2s.
+    expect(timeouts).toEqual([60_000, 40_000, 2_000]);
   });
 
   it("fails immediately when postgres stops during a COMMAND_STDIN_UNAVAILABLE or COMMAND_TIMEOUT cold retry", async () => {
@@ -737,7 +737,7 @@ describe("prepareNativeDatabase readiness wait", () => {
     "reports %s cleanly when cold readiness hits the 120s deadline",
     async (code, expectedDetail) => {
       let now = 4_000_000;
-      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+      const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
       run.mockImplementation(async (command) => {
         if (path.basename(command) === "psql") {
           now += 65_000;
@@ -787,7 +787,7 @@ describe("prepareNativeDatabase readiness wait", () => {
         "",
       );
       let now = 2_000_000;
-      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+      const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
       const logs: string[] = [];
       run.mockImplementation(async (command, args) => {
         if (path.basename(command) === "psql" && args.includes("--no-psqlrc"))
@@ -817,6 +817,427 @@ describe("prepareNativeDatabase readiness wait", () => {
         ),
       ).toBe(true);
     } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("retries initialized pg_isready COMMAND_TIMEOUT across cold-boot I/O and uses 15s per-attempt cap (#1993)", async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "native-database-cold-isready-"),
+    );
+    try {
+      await mkdir(path.join(root, "native/postgres-data"), { recursive: true });
+      await writeFile(
+        path.join(root, "native/postgres-data/PG_VERSION"),
+        "17\n",
+      );
+      await writeFile(
+        path.join(root, "native/postgres-data/postmaster.opts"),
+        "",
+      );
+      // Simulate leftover postmaster.pid from an abnormal prior exit / reboot.
+      await writeFile(
+        path.join(root, "native/postgres-data/postmaster.pid"),
+        "99999\n",
+      );
+      let now = 5_000_000;
+      const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
+      const isReadyTimeouts: (number | undefined)[] = [];
+      const isReadySteps: (string | undefined)[] = [];
+      let isReadyAttempts = 0;
+      run.mockImplementation(async (command, args, callOptions) => {
+        if (path.basename(command) === "psql" && args.includes("--no-psqlrc")) {
+          // Warm single-subprocess probe times out during cold WAL replay.
+          now += 8_000;
+          throw Object.assign(
+            new Error("Command timed out during postgres_warm_probe"),
+            {
+              code: "COMMAND_TIMEOUT",
+              substep: "postgres_warm_probe",
+              elapsedMs: 8_000,
+              timeoutMs: 10_000,
+            },
+          );
+        }
+        if (path.basename(command) === "pg_isready") {
+          isReadyAttempts += 1;
+          isReadyTimeouts.push(callOptions?.timeoutMs);
+          isReadySteps.push(callOptions?.stepName);
+          if (isReadyAttempts === 1) {
+            now += 15_000;
+            throw Object.assign(
+              new Error("Command timed out during postgres_isready"),
+              {
+                code: "COMMAND_TIMEOUT",
+                substep: "postgres_isready",
+                commandName: "pg_isready",
+                elapsedMs: 15_000,
+                timeoutMs: 15_000,
+              },
+            );
+          }
+          if (isReadyAttempts === 2) {
+            // WAL crash recovery still rejecting connections.
+            now += 2_000;
+            return { code: 1, stdout: "", stderr: "rejecting connections" };
+          }
+          return ok();
+        }
+        if (args.some((arg) => arg.includes("pg_database"))) return ok("1\n");
+        if (args.some((arg) => arg.includes("to_regclass"))) return ok("t|t\n");
+        if (args.some((arg) => arg.includes("goose_db_version")))
+          return ok("t\n");
+        return ok();
+      });
+      try {
+        await expect(
+          prepareNativeDatabase({
+            ...options,
+            instance: { ...instance, root },
+          }),
+        ).resolves.toEqual({});
+      } finally {
+        nowSpy.mockRestore();
+      }
+      expect(isReadyAttempts).toBe(3);
+      expect(isReadyTimeouts).toEqual([15_000, 15_000, 15_000]);
+      expect(isReadySteps).toEqual([
+        "postgres_isready",
+        "postgres_isready",
+        "postgres_isready",
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("attaches structured postgres_isready timeout metadata when initialized cluster misses 120s deadline (#1993)", async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "native-database-isready-deadline-"),
+    );
+    try {
+      await mkdir(path.join(root, "native/postgres-data"), { recursive: true });
+      await writeFile(
+        path.join(root, "native/postgres-data/PG_VERSION"),
+        "17\n",
+      );
+      await writeFile(
+        path.join(root, "native/postgres-data/postmaster.opts"),
+        "",
+      );
+      let now = 6_000_000;
+      const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
+      run.mockImplementation(async (command, args) => {
+        if (path.basename(command) === "psql" && args.includes("--no-psqlrc")) {
+          return { code: 2, stdout: "", stderr: "starting up" };
+        }
+        if (path.basename(command) === "pg_isready") {
+          now += 65_000;
+          throw Object.assign(new Error("Command timed out"), {
+            code: "COMMAND_TIMEOUT",
+            substep: "postgres_isready",
+          });
+        }
+        return ok();
+      });
+      try {
+        await expect(
+          prepareNativeDatabase({
+            ...options,
+            instance: { ...instance, root },
+          }),
+        ).rejects.toMatchObject({
+          code: "COMMAND_TIMEOUT",
+          substep: "postgres_isready",
+          commandName: "pg_isready",
+          timeoutMs: 120_000,
+          message:
+            "Native PostgreSQL did not become ready within 120s (pg_isready timed out); inspect its instance log.",
+        });
+      } finally {
+        nowSpy.mockRestore();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails immediately if postgres stops while initialized pg_isready hits COMMAND_TIMEOUT (#1993)", async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "native-database-isready-stopped-"),
+    );
+    try {
+      await mkdir(path.join(root, "native/postgres-data"), { recursive: true });
+      await writeFile(
+        path.join(root, "native/postgres-data/PG_VERSION"),
+        "17\n",
+      );
+      await writeFile(
+        path.join(root, "native/postgres-data/postmaster.opts"),
+        "",
+      );
+      vi.mocked(inspectNativeProcess).mockResolvedValueOnce({ running: false });
+      run.mockImplementation(async (command, args) => {
+        if (path.basename(command) === "psql" && args.includes("--no-psqlrc")) {
+          return { code: 2, stdout: "", stderr: "starting up" };
+        }
+        if (path.basename(command) === "pg_isready") {
+          throw Object.assign(new Error("Command timed out"), {
+            code: "COMMAND_TIMEOUT",
+          });
+        }
+        return ok();
+      });
+      await expect(
+        prepareNativeDatabase({
+          ...options,
+          instance: { ...instance, root },
+        }),
+      ).rejects.toThrow("Native PostgreSQL stopped; inspect its instance log.");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces strict 120s monotonic readiness budget across warm probe and late-returning pg_isready (#1993)", async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "native-database-strict-budget-"),
+    );
+    let now = 0;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
+    const seenProbeTimeouts: number[] = [];
+    let isreadyCalls = 0;
+    try {
+      await mkdir(path.join(root, "native/postgres-data"), { recursive: true });
+      await writeFile(
+        path.join(root, "native/postgres-data/PG_VERSION"),
+        "17\n",
+      );
+      await writeFile(
+        path.join(root, "native/postgres-data/postmaster.opts"),
+        "",
+      );
+      run.mockImplementation(async (command, args, callOptions) => {
+        if (path.basename(command) === "psql" && args.includes("--no-psqlrc")) {
+          // Warm probe consumes 10_000ms out of the shared 120_000ms budget.
+          now += 10_000;
+          return { code: 2, stdout: "", stderr: "starting up" };
+        }
+        if (path.basename(command) === "pg_isready") {
+          isreadyCalls += 1;
+          seenProbeTimeouts.push(callOptions?.timeoutMs ?? -1);
+          if (isreadyCalls <= 7) {
+            // 10_000 + 7 * 15_000 = 115_000 -> leaves 5_000ms, then 4_000ms -> 1_000ms remaining.
+            now += 15_000;
+            return { code: 1, stdout: "", stderr: "not ready" };
+          }
+          if (isreadyCalls === 8) {
+            now += 4_000;
+            return { code: 1, stdout: "", stderr: "not ready" };
+          }
+          // Call 9 starts with exactly 1_000ms left (must clamp timeoutMs to 1_000, never 5_000 or <= 0),
+          // and finishes at 121_000ms (>= 120_000ms deadline) -> must fail with COMMAND_TIMEOUT even if code===0!
+          now += 2_000;
+          return ok();
+        }
+        return ok();
+      });
+      await expect(
+        prepareNativeDatabase({
+          ...options,
+          instance: { ...instance, root },
+        }),
+      ).rejects.toMatchObject({
+        code: "COMMAND_TIMEOUT",
+        substep: "postgres_isready",
+        commandName: "pg_isready",
+        elapsedMs: 121_000,
+        timeoutMs: 120_000,
+      });
+      // Every timeout must be strictly positive, and the final probe with 1_000ms left must be clamped to 1_000ms.
+      expect(seenProbeTimeouts.every((ms) => ms > 0)).toBe(true);
+      expect(seenProbeTimeouts.at(-1)).toBe(1_000);
+    } finally {
+      nowSpy.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("treats COMMAND_TIMEOUT from inspectNativeProcess during readiness wait as indeterminate instead of stopped (#1993)", async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "native-database-indeterminate-"),
+    );
+    try {
+      await mkdir(path.join(root, "native/postgres-data"), { recursive: true });
+      await writeFile(
+        path.join(root, "native/postgres-data/PG_VERSION"),
+        "17\n",
+      );
+      await writeFile(
+        path.join(root, "native/postgres-data/postmaster.opts"),
+        "",
+      );
+      vi.mocked(inspectNativeProcess)
+        .mockRejectedValueOnce(
+          Object.assign(new Error("identity timed out"), {
+            code: "COMMAND_TIMEOUT",
+            substep: "native_process_identity_birth",
+            timeoutMs: 15_000,
+            retryable: true,
+          }),
+        )
+        .mockResolvedValue({ running: true, pid: 42 });
+      let pgReadyAttempts = 0;
+      run.mockImplementation(async (command, args) => {
+        if (path.basename(command) === "psql" && args.includes("--no-psqlrc")) {
+          return { code: 2, stdout: "", stderr: "starting up" };
+        }
+        if (path.basename(command) === "pg_isready") {
+          pgReadyAttempts += 1;
+          if (pgReadyAttempts === 1) {
+            return { code: 1, stdout: "", stderr: "starting" };
+          }
+          return ok();
+        }
+        if (args.some((arg) => arg.includes("pg_database"))) return ok("1");
+        if (args.some((arg) => arg.includes("to_regclass"))) return ok("t|t");
+        return ok("t");
+      });
+      await expect(
+        prepareNativeDatabase({
+          ...options,
+          instance: { ...instance, root },
+        }),
+      ).resolves.toEqual({});
+      expect(pgReadyAttempts).toBe(2);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("stops immediately without an extra inspectNativeProcess call when fresh-cluster cold psql exhausts the 120s budget (#1993 R2)", async () => {
+    let now = 0;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
+    const seenInspectOpts: Array<{
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    }> = [];
+    vi.mocked(inspectNativeProcess).mockImplementation(
+      async (_root, _name, callOpts) => {
+        seenInspectOpts.push(callOpts ?? {});
+        return { running: true, pid: 42 };
+      },
+    );
+    let psqlCalls = 0;
+    run.mockImplementation(async (command) => {
+      if (path.basename(command) === "psql") {
+        psqlCalls += 1;
+        now += 60_000;
+        throw Object.assign(new Error("Command timed out"), {
+          code: "COMMAND_TIMEOUT",
+          substep: "postgres_cold_init_psql",
+        });
+      }
+      return ok();
+    });
+    try {
+      await expect(prepareNativeDatabase(options)).rejects.toMatchObject({
+        code: "COMMAND_TIMEOUT",
+        substep: "postgres_cold_init_psql",
+        commandName: "psql",
+        elapsedMs: 120_000,
+        timeoutMs: 120_000,
+      });
+    } finally {
+      nowSpy.mockRestore();
+    }
+    expect(psqlCalls).toBe(2);
+    // Attempt 1 inspects before & after (remaining 60s -> clamped 15s); attempt 2
+    // inspects before (remaining 60s -> clamped 15s), then psql reaches 120s so
+    // no extra post-error inspectNativeProcess runs after budget expiry.
+    expect(seenInspectOpts).toHaveLength(3);
+    for (const callOpt of seenInspectOpts) {
+      expect(callOpt.timeoutMs).toBeGreaterThan(0);
+      expect(callOpt.timeoutMs).toBeLessThanOrEqual(15_000);
+      expect(callOpt.signal).toBe(options.signal);
+    }
+  });
+
+  it("uses a monotonic readiness clock immune to wall-clock rollback and bounds inspectNativeProcess timeout by remaining budget (#1993 R2)", async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "native-database-monotonic-rollback-"),
+    );
+    let wallNow = 1_700_000_000_000;
+    let monoNow = 0;
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => wallNow);
+    const perfSpy = vi
+      .spyOn(performance, "now")
+      .mockImplementation(() => monoNow);
+    const seenInspectTimeouts: number[] = [];
+    vi.mocked(inspectNativeProcess).mockImplementation(
+      async (_root, _name, callOpts) => {
+        seenInspectTimeouts.push(callOpts?.timeoutMs ?? -1);
+        return { running: true, pid: 42 };
+      },
+    );
+    let isreadyCalls = 0;
+    try {
+      await mkdir(path.join(root, "native/postgres-data"), { recursive: true });
+      await writeFile(
+        path.join(root, "native/postgres-data/PG_VERSION"),
+        "17\n",
+      );
+      await writeFile(
+        path.join(root, "native/postgres-data/postmaster.opts"),
+        "",
+      );
+      run.mockImplementation(async (command, args) => {
+        if (path.basename(command) === "psql" && args.includes("--no-psqlrc")) {
+          wallNow += 10_000;
+          monoNow += 10_000;
+          return { code: 2, stdout: "", stderr: "starting up" };
+        }
+        if (path.basename(command) === "pg_isready") {
+          isreadyCalls += 1;
+          if (isreadyCalls <= 7) {
+            wallNow += 15_000;
+            monoNow += 15_000;
+            return { code: 1, stdout: "", stderr: "not ready" };
+          }
+          if (isreadyCalls === 8) {
+            // Leaves exactly 1_000ms of monotonic budget before inspectNativeProcess.
+            wallNow += 4_000;
+            monoNow += 4_000;
+            return { code: 1, stdout: "", stderr: "not ready" };
+          }
+          // Step wall-clock backwards by 4s (e.g. NTP adjustment) while monotonic
+          // time crosses 120s to 121s: readiness must still fail with COMMAND_TIMEOUT.
+          wallNow -= 4_000;
+          monoNow += 2_000;
+          return ok();
+        }
+        return ok();
+      });
+      await expect(
+        prepareNativeDatabase({
+          ...options,
+          instance: { ...instance, root },
+        }),
+      ).rejects.toMatchObject({
+        code: "COMMAND_TIMEOUT",
+        substep: "postgres_isready",
+        commandName: "pg_isready",
+        elapsedMs: 121_000,
+        timeoutMs: 120_000,
+      });
+      expect(seenInspectTimeouts.every((ms) => ms > 0 && ms <= 15_000)).toBe(
+        true,
+      );
+      // After call 8, only 1_000ms remains so inspectNativeProcess must be clamped to 1_000ms.
+      expect(seenInspectTimeouts.at(-1)).toBe(1_000);
+    } finally {
+      dateSpy.mockRestore();
+      perfSpy.mockRestore();
       await rm(root, { recursive: true, force: true });
     }
   });

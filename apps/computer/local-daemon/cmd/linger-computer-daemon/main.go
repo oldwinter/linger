@@ -491,6 +491,7 @@ func run(args []string) (resultErr error) {
 		return err
 	}
 	defer views.Close()
+	views.SetInstanceID(computer.AssistantWorkspacesInstanceID)
 	if err := views.UseSharedTaskStorage(lingercontext.LocalSharedTaskStorage(filepath.Join(computer.StateDirectory, "task-workspaces"))); err != nil {
 		return err
 	}
@@ -587,16 +588,31 @@ func run(args []string) (resultErr error) {
 		}
 	}
 	defer func() { resultErr = errors.Join(resultErr, stopWebAccessBridge()) }()
+	var toolManager *localtools.Manager
+	storageManager := newDaemonStorageManager(
+		computer,
+		absoluteConfig,
+		hostEnvironment["HOME"],
+		views,
+		func() *daemon.Daemon { return localDaemon },
+		func() *localtools.Manager { return toolManager },
+	)
+	views.SetAssistantWorkspaceResolver(storageManager.ResolveOrCreateAssistantWorkspaceForNewContext)
+	views.SetAssistantWorkspaceValidator(storageManager.EnsureSafeExistingVisibleWorkspace)
 	resolver := lingercontext.ExecutionResolver{
-		ServiceCommand:        serviceCommand,
-		TeamHubCLIBin:         teamhubBin,
-		TeamHubCLINodePath:    teamhubCLINodePath,
-		ToolsNodePath:         toolsNodePath,
-		WebAccessConfigPath:   webAccessConfigPath,
-		HostEnvironmentGuide:  hostEnvironmentGuide(runtime.GOOS),
-		WindowsGitBashEnabled: windowsGitBashEnabled,
-		ProviderLookup:        providerCatalog.Lookup, WorkspaceGrants: workspaceGrants, Views: views,
-		CLICredentials: cliCredentials, Worktrees: sharedWorktrees,
+		ServiceCommand:           serviceCommand,
+		TeamHubCLIBin:            teamhubBin,
+		TeamHubCLINodePath:       teamhubCLINodePath,
+		ToolsNodePath:            toolsNodePath,
+		WebAccessConfigPath:      webAccessConfigPath,
+		HostEnvironmentGuide:     hostEnvironmentGuide(runtime.GOOS),
+		WindowsGitBashEnabled:    windowsGitBashEnabled,
+		ProviderLookup:           providerCatalog.Lookup,
+		WorkspaceGrants:          workspaceGrants,
+		Views:                    views,
+		CLICredentials:           cliCredentials,
+		Worktrees:                sharedWorktrees,
+		ValidateVisibleWorkspace: storageManager.EnsureSafeExistingVisibleWorkspace,
 		RegistrationLookup: func(ctx context.Context, registrationID string) (lingercontext.RegistrationBinding, bool, error) {
 			items, err := registrationStore.List(ctx)
 			if err != nil {
@@ -614,7 +630,6 @@ func run(args []string) (resultErr error) {
 			return lingercontext.RegistrationBinding{}, false, nil
 		},
 	}
-	var toolManager *localtools.Manager
 	var toolBinder daemon.LocalToolBinder
 	var piExtension string
 	var browserConnections daemon.BrowserConnections
@@ -1014,6 +1029,7 @@ func run(args []string) (resultErr error) {
 		WindowsGitBash:                daemonWindowsGitBash,
 		LocalModels:                   localModels,
 		LocalModelsStateDir:           localModelsStateDir,
+		DefaultIdleUnloadTTL:          idleUnloadTTL,
 		BasePiAgentDir:                baseNonManagedPiDir(baseProviderEnvironment, localModelsStateDir),
 		DownloadSourceFile:            downloadSourceFile,
 		LegacyDownloadSourceFile:      legacyDownloadSourceFile,
@@ -1320,7 +1336,17 @@ func run(args []string) (resultErr error) {
 	modeChangeHook.Store(&onModeChange)
 	defer stopFullSubsystems()
 
-	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), newDaemonStorageManager(computer.StateDirectory, localDaemon, toolManager).HTTPHandler(), unifiedGatewayHandler)
+	omlxLogBasePath := ""
+	if localModels != nil && localModels.OMLXBackend() != nil {
+		omlxLogBasePath = localModels.OMLXBackend().Config().BasePath
+	}
+	localModelsControlHandler := localmodels.NewLocalModelsControlHTTPHandler(localmodels.EngineLogsOptions{
+		LocalModelsStateDir: localModelsStateDir,
+		DaemonStateDir:      computer.StateDirectory,
+		OMLXBasePath:        omlxLogBasePath,
+		OnResetDefaults:     localDaemon.ResetLocalModelDefaults,
+	})
+	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), storageManager.HTTPHandler(), unifiedGatewayHandler, localModelsControlHandler)
 	if err != nil {
 		return err
 	}
@@ -2735,7 +2761,10 @@ func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *local
 			if source != nil && source.RuntimeModel == model.ID && source.ModelLabel != "" {
 				updated.Label = source.ModelLabel
 			} else if suffix, ok := strings.CutPrefix(model.ID, "localmodels-byok/"); ok && suffix != "" {
-				updated.Label = suffix
+				label := strings.TrimSpace(model.Label)
+				if label == "" || label == model.ID || label == "localmodels-byok" {
+					updated.Label = suffix
+				}
 			}
 			updated.AllowedReasoningEffort, updated.DefaultReasoningEffort = byokReasoningEfforts(updated, byokCreds)
 			updated.Concurrency = byokConcurrency

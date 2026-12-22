@@ -897,6 +897,20 @@ func TestBYORACPHelperProcess(t *testing.T) {
 				})
 				continue
 			}
+			if mode == "prompt_input_only_usage" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"stopReason": "end_turn",
+						"usage": map[string]any{
+							"inputTokens":  150,
+							"outputTokens": 0,
+						},
+					},
+				})
+				continue
+			}
 			if mode == "usage_update_only" {
 				_ = encoder.Encode(map[string]any{
 					"jsonrpc": "2.0",

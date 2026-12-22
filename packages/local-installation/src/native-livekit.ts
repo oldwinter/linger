@@ -199,6 +199,7 @@ export async function startNativeLiveKit(options: {
   settings: LiveKitSettings;
   signal: AbortSignal;
   timeoutMs?: number;
+  onStarted?: () => void;
 }) {
   const { settings } = options;
   await startNativeProcess({
@@ -219,6 +220,7 @@ export async function startNativeLiveKit(options: {
     redactions: [settings.apiSecret],
     restartOnExit: SERVICE_RESTART_POLICY,
     restartOnConfigurationChange: true,
+    ...(options.onStarted ? { onStarted: options.onStarted } : {}),
   });
   const deadline = Date.now() + (options.timeoutMs ?? 60_000);
   for (;;) {

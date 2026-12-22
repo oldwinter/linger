@@ -9,16 +9,35 @@ import {
   File01Icon,
   FileNotFoundIcon,
   Folder01Icon,
+  InformationCircleIcon,
   LinkSquare02Icon,
   RefreshIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { Spinner } from "@/components/ui/spinner";
 import { Icon } from "@/components/ui/icon";
-import { useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 
 import { Button } from "@/components/ui/button";
+import {
+  MarkdownPreviewEditorLoader,
+  type MarkdownEditorLeaveGuard,
+  type MarkdownRemoteConflict,
+} from "@/features/library/markdown-preview-editor-lingerx/markdown-preview-editor-loader";
+import { markdownPreviewGuardMessages } from "@/features/library/markdown-preview-editor-lingerx/markdown-preview-guard.messages";
+import {
+  resolveMarkdownSaveFilename,
+  saveMarkdownDocumentVersion,
+} from "@/features/library/markdown-preview-editor-lingerx/markdown-version-save";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
@@ -37,7 +56,9 @@ import { ArtifactReadingViewport } from "./artifact-reading-viewport";
 import { ArtifactContentRendererLoader } from "./artifact-content-renderer-loader";
 import {
   downloadArtifactPreview,
+  formatSafePreviewLoadError,
   loadArtifactPreview,
+  refreshArtifactPreviewSession,
   type LoadedArtifactPreview,
 } from "./artifact-preview-loader";
 import {
@@ -59,48 +80,286 @@ export type DocumentPreviewTarget = Pick<
   "current_version" | "id" | "title"
 >;
 
+interface PendingRemoteArtifactPreview {
+  readonly documentId: string;
+  readonly latestFilename: string;
+  readonly observedPropTitle: string;
+  readonly preview: LoadedArtifactPreview;
+  readonly versionId: string;
+  readonly versionNumber?: number;
+}
+
+interface BackgroundArtifactPreviewError {
+  readonly message: string;
+  readonly source: "version-load" | "session-refresh";
+}
+
 export function ArtifactPreviewSurface({
+  document: fullDocument,
   documentActions,
   fullScreen,
   knownVersion,
   node,
   onClose,
+  onVersionSaved,
   openDocumentHref,
   onToggleFullScreen,
+  pinnedVersion,
   variant = "default",
   versionId: requestedVersionId,
 }: {
+  document?: TeamHubDocument;
   documentActions?: RoomDocumentMenuActions;
   fullScreen?: boolean;
   knownVersion?: TeamHubDocumentVersion;
   node: DocumentPreviewTarget;
   onClose?: () => void;
+  onVersionSaved?: (version: TeamHubDocumentVersion) => void;
   openDocumentHref?: string;
   onToggleFullScreen?: () => void;
+  pinnedVersion?: boolean;
   variant?: "default" | "sidebar";
   versionId?: string;
 }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const [preview, setPreview] = useState<LoadedArtifactPreview | null>(null);
+  const [remoteUpdate, setRemoteUpdate] =
+    useState<PendingRemoteArtifactPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [backgroundLoadError, setBackgroundLoadError] =
+    useState<BackgroundArtifactPreviewError | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
+  const [sessionRefreshCount, setSessionRefreshCount] = useState(0);
+  const mountedRef = useRef(true);
   const activeTransferRef = useRef<AbortController | null>(null);
+  const leaveGuardRef = useRef<MarkdownEditorLeaveGuard | null>(null);
+  const isDirtyRef = useRef(false);
+  const previewRef = useRef<LoadedArtifactPreview | null>(null);
+  const remoteUpdateRef = useRef<PendingRemoteArtifactPreview | null>(null);
+  const loadedScopeRef = useRef<{
+    readonly documentId: string;
+    readonly versionId?: string;
+  } | null>(null);
+  const highestKnownVersionRef = useRef<{
+    readonly documentId: string;
+    readonly versionId: string;
+    readonly versionNumber: number;
+  } | null>(null);
+  const probedVersionFilenameRef = useRef<{
+    readonly documentId: string;
+    readonly versionId: string;
+    readonly filename: string;
+    readonly observedPropTitle: string;
+  } | null>(null);
+  const scopeGenRef = useRef(0);
+  const loadGenRef = useRef(0);
+  const probeGenRef = useRef(0);
+  const sessionRefreshGenRef = useRef(0);
+  const lastSavedRef = useRef<{
+    readonly documentId: string;
+    readonly markdown: string;
+    readonly version: TeamHubDocumentVersion;
+  } | null>(null);
   const documentId = node.id;
+  const currentDocIdRef = useRef(documentId);
+  const currentFullDocumentRef = useRef(fullDocument);
+  const currentNodeRef = useRef(node);
   const versionId = requestedVersionId ?? node.current_version?.id;
+  const incomingVersionNumber =
+    versionId !== undefined && knownVersion && knownVersion.id === versionId
+      ? knownVersion.version_number
+      : versionId !== undefined &&
+          node.current_version &&
+          node.current_version.id === versionId
+        ? node.current_version.version_number
+        : versionId !== undefined &&
+            fullDocument?.current_version &&
+            fullDocument.current_version.id === versionId
+          ? fullDocument.current_version.version_number
+          : undefined;
   const displayName = preview?.version.filename ?? node.title;
 
+  const recordKnownVersion = useCallback(
+    (docId: string, verId: string | undefined, verNum: number | undefined) => {
+      if (!verId) return;
+      const numeric = verNum ?? 0;
+      const current = highestKnownVersionRef.current;
+      if (
+        !current ||
+        current.documentId !== docId ||
+        numeric >= current.versionNumber
+      ) {
+        highestKnownVersionRef.current = {
+          documentId: docId,
+          versionId: verId,
+          versionNumber: numeric,
+        };
+      }
+    },
+    [],
+  );
+
+  useLayoutEffect(() => {
+    currentDocIdRef.current = documentId;
+    currentFullDocumentRef.current = fullDocument;
+    currentNodeRef.current = node;
+    // Record incoming remote version metadata immediately (before body loads)
+    // so an in-flight older save response can never downgrade cached state or
+    // cancel the pending newer version load.
+    if (versionId && incomingVersionNumber !== undefined) {
+      recordKnownVersion(documentId, versionId, incomingVersionNumber);
+    }
+  }, [
+    documentId,
+    fullDocument,
+    incomingVersionNumber,
+    node,
+    recordKnownVersion,
+    versionId,
+  ]);
+
+  useLayoutEffect(() => {
+    previewRef.current = preview;
+  }, [preview]);
+
+  const isStaleVersion = useCallback(
+    (docId: string, verId: string | undefined, verNum: number | undefined) => {
+      if (!verId || verNum === undefined) return false;
+      const current = highestKnownVersionRef.current;
+      return Boolean(
+        current &&
+        current.documentId === docId &&
+        current.versionId !== verId &&
+        verNum < current.versionNumber,
+      );
+    },
+    [],
+  );
+
+  const replaceActivePreview = useCallback(
+    (next: LoadedArtifactPreview | null) => {
+      const previous = previewRef.current;
+      if (previous && previous !== next) {
+        previous.dispose();
+      }
+      previewRef.current = next;
+      setPreview(next);
+    },
+    [],
+  );
+
+  const replaceRemoteUpdate = useCallback(
+    (next: PendingRemoteArtifactPreview | null, adoptExisting = false) => {
+      const previous = remoteUpdateRef.current;
+      if (previous && previous !== next && !adoptExisting) {
+        previous.preview.dispose();
+      }
+      remoteUpdateRef.current = next;
+      setRemoteUpdate(next);
+    },
+    [],
+  );
+
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      previewRef.current?.dispose();
+      previewRef.current = null;
+      remoteUpdateRef.current?.preview.dispose();
+      remoteUpdateRef.current = null;
+    };
+  }, []);
+
+  const hasUnsavedDraft = useCallback(
+    () =>
+      Boolean(isDirtyRef.current || leaveGuardRef.current?.hasUnsavedChanges()),
+    [],
+  );
+
+  useEffect(() => {
+    const saved = lastSavedRef.current;
+    if (
+      saved &&
+      saved.documentId === documentId &&
+      saved.version.id === versionId &&
+      previewRef.current &&
+      loadedScopeRef.current?.documentId === documentId
+    ) {
+      loadedScopeRef.current = { documentId, versionId };
+      recordKnownVersion(
+        documentId,
+        saved.version.id,
+        saved.version.version_number,
+      );
+      setBackgroundLoadError(null);
+      const activeRemote = remoteUpdateRef.current;
+      if (
+        !activeRemote ||
+        activeRemote.documentId !== documentId ||
+        (activeRemote.versionNumber ?? 0) <= saved.version.version_number
+      ) {
+        replaceRemoteUpdate(null);
+      }
+      setPreview((current) =>
+        current
+          ? {
+              ...current,
+              textContent: saved.markdown,
+              version: saved.version,
+            }
+          : current,
+      );
+      return;
+    }
+
+    const sameLoadedDocument =
+      loadedScopeRef.current?.documentId === documentId &&
+      previewRef.current !== null;
+    const isExternalVersionUpdate =
+      sameLoadedDocument &&
+      Boolean(versionId) &&
+      loadedScopeRef.current?.versionId !== versionId;
+    const preserveDirtyEditor =
+      sameLoadedDocument &&
+      previewRef.current?.decision.kind === "markdown" &&
+      hasUnsavedDraft();
+
     let active = true;
-    let disposePreview: () => void = () => undefined;
+    const loadGen = ++loadGenRef.current;
     const controller = new AbortController();
     activeTransferRef.current = controller;
 
-    setError(null);
-    setPreview(null);
+    if (!preserveDirtyEditor) {
+      lastSavedRef.current = null;
+      setBackgroundLoadError(null);
+      setError(null);
+      if (!sameLoadedDocument) {
+        isDirtyRef.current = false;
+        if (highestKnownVersionRef.current?.documentId !== documentId) {
+          highestKnownVersionRef.current = null;
+        }
+        if (probedVersionFilenameRef.current?.documentId !== documentId) {
+          probedVersionFilenameRef.current = null;
+        }
+        probeGenRef.current += 1;
+        scopeGenRef.current += 1;
+        loadedScopeRef.current = null;
+        replaceRemoteUpdate(null);
+        replaceActivePreview(null);
+      } else if (!isExternalVersionUpdate) {
+        replaceRemoteUpdate(null);
+      }
+    }
 
     if (!versionId) {
-      setError(translate(m.noPublishedVersion));
+      if (!preserveDirtyEditor && !hasUnsavedDraft()) {
+        scopeGenRef.current += 1;
+        loadedScopeRef.current = null;
+        replaceActivePreview(null);
+        setError(translate(m.noPublishedVersion));
+      }
       activeTransferRef.current = null;
       return () => controller.abort();
     }
@@ -113,20 +372,114 @@ export function ArtifactPreviewSurface({
       versionId,
     })
       .then((loadedPreview) => {
-        if (!active) {
+        if (!active || !mountedRef.current || loadGen !== loadGenRef.current) {
           loadedPreview.dispose();
           return;
         }
-        disposePreview = loadedPreview.dispose;
-        setPreview(loadedPreview);
+        const loadedVerId = loadedPreview.version.id;
+        const loadedVerNum = loadedPreview.version.version_number;
+        if (isStaleVersion(documentId, loadedVerId, loadedVerNum)) {
+          loadedPreview.dispose();
+          return;
+        }
+
+        const currentDoc =
+          currentFullDocumentRef.current ?? currentNodeRef.current;
+        const currentPropVersionId =
+          currentDoc.current_version?.id ??
+          currentNodeRef.current.current_version?.id;
+        const existingProbed = probedVersionFilenameRef.current;
+        const probedMatchesLoadedVersion = Boolean(
+          existingProbed &&
+          existingProbed.documentId === documentId &&
+          existingProbed.versionId === loadedVerId,
+        );
+        const propHasFresherSameVersionTitle = Boolean(
+          probedMatchesLoadedVersion &&
+          existingProbed &&
+          currentPropVersionId === loadedVerId &&
+          currentDoc.title !== existingProbed.observedPropTitle,
+        );
+        const preserveProbedTitle =
+          probedMatchesLoadedVersion && !propHasFresherSameVersionTitle;
+        if (
+          existingProbed?.documentId === documentId &&
+          (!probedMatchesLoadedVersion || propHasFresherSameVersionTitle)
+        ) {
+          probedVersionFilenameRef.current = null;
+        }
+
+        // Re-check dirty state live right before applying so edits typed while
+        // the request was in flight are never discarded.
+        const stillDirtySameDoc =
+          loadedScopeRef.current?.documentId === documentId &&
+          previewRef.current?.decision.kind === "markdown" &&
+          hasUnsavedDraft();
+
+        if (stillDirtySameDoc) {
+          setBackgroundLoadError((current) =>
+            current?.source === "version-load" ? null : current,
+          );
+          if (loadedScopeRef.current?.versionId !== loadedVerId) {
+            recordKnownVersion(documentId, loadedVerId, loadedVerNum);
+            replaceRemoteUpdate({
+              documentId,
+              latestFilename:
+                preserveProbedTitle && existingProbed
+                  ? existingProbed.filename
+                  : resolveMarkdownSaveFilename(
+                      currentDoc,
+                      loadedPreview.version.filename,
+                    ),
+              observedPropTitle:
+                preserveProbedTitle && existingProbed
+                  ? existingProbed.observedPropTitle
+                  : currentDoc.title,
+              preview: loadedPreview,
+              versionId: loadedVerId,
+              versionNumber: loadedVerNum,
+            });
+          } else {
+            loadedPreview.dispose();
+          }
+          return;
+        }
+
+        probeGenRef.current += 1;
+        setBackgroundLoadError(null);
+        lastSavedRef.current = null;
+        replaceRemoteUpdate(null);
+        scopeGenRef.current += 1;
+        recordKnownVersion(documentId, loadedVerId, loadedVerNum);
+        loadedScopeRef.current = {
+          documentId,
+          versionId: loadedVerId,
+        };
+        replaceActivePreview(loadedPreview);
       })
       .catch((loadError: unknown) => {
         if (active && !controller.signal.aborted) {
-          setError(
-            loadError instanceof Error
-              ? loadError.message
-              : translate(m.previewLoadFailed),
-          );
+          // Always re-check live dirty state on failure so a background fetch
+          // started while clean never unmounts a draft typed in the meantime.
+          if (
+            loadedScopeRef.current?.documentId === documentId &&
+            previewRef.current !== null &&
+            hasUnsavedDraft()
+          ) {
+            setBackgroundLoadError({
+              message: translate(
+                markdownPreviewGuardMessages.backgroundRefreshFailed,
+              ),
+              source: "version-load",
+            });
+          } else {
+            setError(
+              formatSafePreviewLoadError(
+                loadError,
+                translate(m.previewLoadFailed),
+              ),
+            );
+          }
         }
       })
       .finally(() => {
@@ -140,10 +493,129 @@ export function ArtifactPreviewSurface({
       controller.abort();
       activeTransferRef.current?.abort();
       activeTransferRef.current = null;
-      disposePreview();
     };
-  }, [client, documentId, knownVersion, loadAttempt, versionId]);
+  }, [
+    client,
+    documentId,
+    hasUnsavedDraft,
+    isStaleVersion,
+    knownVersion,
+    loadAttempt,
+    recordKnownVersion,
+    replaceActivePreview,
+    replaceRemoteUpdate,
+    versionId,
+  ]);
 
+  const probeRemoteConflictVersion = useCallback(
+    async (targetDocId: string) => {
+      const probeGen = ++probeGenRef.current;
+      try {
+        const latestDoc = await teamHubData(
+          client.api.GET("/v0/documents/{documentId}", {
+            params: { path: { documentId: targetDocId } },
+          }),
+        );
+        const latestVersionId = latestDoc.current_version?.id;
+        const latestVersionNumber = latestDoc.current_version?.version_number;
+        if (
+          !mountedRef.current ||
+          probeGen !== probeGenRef.current ||
+          currentDocIdRef.current !== targetDocId ||
+          !latestVersionId ||
+          isStaleVersion(targetDocId, latestVersionId, latestVersionNumber)
+        ) {
+          return;
+        }
+        recordKnownVersion(targetDocId, latestVersionId, latestVersionNumber);
+        // Snapshot the current prop title when metadata arrives (before the
+        // async body download) so a same-version rename arriving while bytes
+        // are downloading is recognized as fresher than this probe.
+        const observedPropTitleAtProbe = (
+          currentFullDocumentRef.current ?? currentNodeRef.current
+        ).title;
+        const existingRemoteForVersion =
+          remoteUpdateRef.current &&
+          remoteUpdateRef.current.documentId === targetDocId &&
+          remoteUpdateRef.current.versionId === latestVersionId
+            ? remoteUpdateRef.current
+            : null;
+        const probedFilename = resolveMarkdownSaveFilename(
+          latestDoc,
+          existingRemoteForVersion?.preview.version.filename ??
+            previewRef.current?.version.filename,
+        );
+        probedVersionFilenameRef.current = {
+          documentId: targetDocId,
+          versionId: latestVersionId,
+          filename: probedFilename,
+          observedPropTitle: observedPropTitleAtProbe,
+        };
+        if (existingRemoteForVersion) {
+          const updatedRemote: PendingRemoteArtifactPreview = {
+            ...existingRemoteForVersion,
+            latestFilename: probedFilename,
+            observedPropTitle: observedPropTitleAtProbe,
+          };
+          remoteUpdateRef.current = updatedRemote;
+          setRemoteUpdate(updatedRemote);
+          return;
+        }
+        if (latestVersionId === loadedScopeRef.current?.versionId) {
+          return;
+        }
+        const controller = new AbortController();
+        const loaded = await loadArtifactPreview({
+          client,
+          documentId: targetDocId,
+          signal: controller.signal,
+          versionId: latestVersionId,
+        });
+        const resolvedVerNum =
+          loaded.version.version_number ?? latestVersionNumber;
+        if (
+          !mountedRef.current ||
+          probeGen !== probeGenRef.current ||
+          currentDocIdRef.current !== targetDocId ||
+          !hasUnsavedDraft() ||
+          isStaleVersion(targetDocId, latestVersionId, resolvedVerNum)
+        ) {
+          loaded.dispose();
+          return;
+        }
+        recordKnownVersion(targetDocId, latestVersionId, resolvedVerNum);
+        const resolvedFilename = resolveMarkdownSaveFilename(
+          latestDoc,
+          loaded.version.filename,
+        );
+        probedVersionFilenameRef.current = {
+          documentId: targetDocId,
+          versionId: latestVersionId,
+          filename: resolvedFilename,
+          observedPropTitle: observedPropTitleAtProbe,
+        };
+        replaceRemoteUpdate({
+          documentId: targetDocId,
+          latestFilename: resolvedFilename,
+          observedPropTitle: observedPropTitleAtProbe,
+          preview: loaded,
+          versionId: latestVersionId,
+          versionNumber: resolvedVerNum,
+        });
+      } catch {
+        // Best-effort probe; editor still shows the conflict message and retains the draft.
+      }
+    },
+    [
+      client,
+      hasUnsavedDraft,
+      isStaleVersion,
+      recordKnownVersion,
+      replaceRemoteUpdate,
+    ],
+  );
+
+  const isPinnedVersion = pinnedVersion ?? Boolean(requestedVersionId);
   const isHistoricalVersion = Boolean(
     requestedVersionId && requestedVersionId !== node.current_version?.id,
   );
@@ -191,11 +663,303 @@ export function ArtifactPreviewSurface({
       ? (effectiveDownloadState.errorMessage ?? t(m.downloadFailed))
       : null;
 
-  function close() {
+  function performClose() {
     activeTransferRef.current?.abort();
     effectiveOnCancel?.();
     onClose?.();
   }
+
+  function close() {
+    if (leaveGuardRef.current?.hasUnsavedChanges()) {
+      leaveGuardRef.current.requestLeave(performClose);
+      return;
+    }
+    performClose();
+  }
+
+  const isWikiPage =
+    Array.isArray(fullDocument?.from) &&
+    fullDocument.from.some((source) => source?.binding_kind === "wiki_page");
+  const isInvalidUtf8 = preview?.utf8Valid === false;
+  const canEditMarkdownPreview =
+    Boolean(preview) &&
+    preview?.decision.kind === "markdown" &&
+    !isInvalidUtf8 &&
+    !isPinnedVersion &&
+    !isHistoricalVersion &&
+    Boolean(fullDocument) &&
+    !isWikiPage &&
+    fullDocument?.status === "active" &&
+    Boolean(fullDocument?.capabilities?.write) &&
+    fullDocument?.format === "markdown" &&
+    Boolean(preview?.version.id ?? versionId);
+
+  const handleRefreshPreviewSession = () => {
+    const targetVersionId = preview?.version.id ?? versionId;
+    if (preview?.decision.kind === "markdown" && targetVersionId) {
+      const targetDocId = documentId;
+      const refreshGen = ++sessionRefreshGenRef.current;
+      void refreshArtifactPreviewSession(client, targetVersionId)
+        .then((session) => {
+          if (
+            !mountedRef.current ||
+            refreshGen !== sessionRefreshGenRef.current ||
+            loadedScopeRef.current?.documentId !== targetDocId ||
+            loadedScopeRef.current?.versionId !== targetVersionId
+          ) {
+            return;
+          }
+          setBackgroundLoadError((current) =>
+            current?.source === "session-refresh" ? null : current,
+          );
+          setPreview((current) => {
+            if (!current || current.version.id !== targetVersionId) {
+              return current;
+            }
+            return {
+              ...current,
+              expiresAt: session.expires_at,
+              previewUrl: session.preview_url,
+            };
+          });
+          setSessionRefreshCount((count) => count + 1);
+        })
+        .catch(() => {
+          if (
+            !mountedRef.current ||
+            refreshGen !== sessionRefreshGenRef.current
+          ) {
+            return;
+          }
+          if (hasUnsavedDraft()) {
+            setBackgroundLoadError((current) =>
+              current?.source === "version-load"
+                ? current
+                : {
+                    message: translate(
+                      markdownPreviewGuardMessages.backgroundRefreshFailed,
+                    ),
+                    source: "session-refresh",
+                  },
+            );
+          } else {
+            lastSavedRef.current = null;
+            setLoadAttempt((attempt) => attempt + 1);
+          }
+        });
+      return;
+    }
+    lastSavedRef.current = null;
+    setLoadAttempt((attempt) => attempt + 1);
+  };
+
+  const resolveEffectiveSaveFilename = (
+    targetDocId: string,
+    expectedVersionId: string,
+    activeDoc: TeamHubDocument,
+    fallbackVersionFilename: string | undefined,
+    conflictInfo?: {
+      readonly latestFilename: string;
+      readonly observedPropTitle: string;
+    },
+  ): string => {
+    const currentPropDoc = activeDoc;
+    const propMatchesVersion =
+      (currentPropDoc.current_version?.id ??
+        currentNodeRef.current.current_version?.id) === expectedVersionId;
+    const probed = probedVersionFilenameRef.current;
+    if (
+      probed &&
+      probed.documentId === targetDocId &&
+      probed.versionId === expectedVersionId
+    ) {
+      if (
+        propMatchesVersion &&
+        currentPropDoc.title !== probed.observedPropTitle
+      ) {
+        return resolveMarkdownSaveFilename(
+          currentPropDoc,
+          fallbackVersionFilename,
+        );
+      }
+      return probed.filename;
+    }
+    if (conflictInfo) {
+      if (
+        propMatchesVersion &&
+        currentPropDoc.title !== conflictInfo.observedPropTitle
+      ) {
+        return resolveMarkdownSaveFilename(
+          currentPropDoc,
+          fallbackVersionFilename,
+        );
+      }
+      return conflictInfo.latestFilename;
+    }
+    return resolveMarkdownSaveFilename(currentPropDoc, fallbackVersionFilename);
+  };
+
+  const performSaveMarkdown = async (
+    nextMarkdown: string,
+    options?: {
+      readonly expectedCurrentVersionId?: string;
+      readonly conflictFilenameInfo?: {
+        readonly latestFilename: string;
+        readonly observedPropTitle: string;
+      };
+    },
+  ) => {
+    const targetDocId = documentId;
+    const startScopeGen = scopeGenRef.current;
+    const activeDoc = currentFullDocumentRef.current;
+    const expectedCurrentVersionId =
+      options?.expectedCurrentVersionId ??
+      (loadedScopeRef.current?.documentId === targetDocId
+        ? loadedScopeRef.current.versionId
+        : undefined) ??
+      preview?.version.id ??
+      versionId;
+    if (!expectedCurrentVersionId || !activeDoc) {
+      throw new Error(translate(m.noPublishedVersion));
+    }
+    const saveFilename = resolveEffectiveSaveFilename(
+      targetDocId,
+      expectedCurrentVersionId,
+      activeDoc,
+      preview?.version.filename,
+      options?.conflictFilenameInfo,
+    );
+    let savedVersion: TeamHubDocumentVersion;
+    try {
+      savedVersion = await saveMarkdownDocumentVersion({
+        client,
+        documentId: targetDocId,
+        expectedCurrentVersionId,
+        filename: saveFilename,
+        markdown: nextMarkdown,
+        representationFormat: activeDoc.format,
+      });
+    } catch (saveError) {
+      if (
+        saveError instanceof TeamHubError &&
+        (saveError.status === 409 || saveError.code === "VERSION_CONFLICT")
+      ) {
+        void probeRemoteConflictVersion(targetDocId);
+      }
+      throw saveError;
+    }
+
+    if (!mountedRef.current || currentDocIdRef.current !== targetDocId) {
+      return;
+    }
+
+    if (scopeGenRef.current !== startScopeGen) {
+      throw new TeamHubError({
+        code: "VERSION_CONFLICT",
+        message: translate(m.previewLoadFailed),
+        status: 409,
+      });
+    }
+
+    // Never allow a late save response (e.g. v2) to clear an already-known
+    // newer remote conflict (e.g. v3) or downgrade cached metadata back to v2.
+    const existingRemote = remoteUpdateRef.current;
+    const highest = highestKnownVersionRef.current;
+    const remoteIsUnrelatedNewer = Boolean(
+      existingRemote &&
+      existingRemote.documentId === targetDocId &&
+      existingRemote.versionId !== savedVersion.id &&
+      existingRemote.versionId !== expectedCurrentVersionId &&
+      (existingRemote.versionNumber === undefined ||
+        existingRemote.versionNumber >= savedVersion.version_number),
+    );
+    const highestIsNewer = Boolean(
+      highest &&
+      highest.documentId === targetDocId &&
+      highest.versionId !== savedVersion.id &&
+      highest.versionNumber > savedVersion.version_number,
+    );
+
+    if (remoteIsUnrelatedNewer || highestIsNewer) {
+      throw new TeamHubError({
+        code: "VERSION_CONFLICT",
+        message: translate(m.previewLoadFailed),
+        status: 409,
+      });
+    }
+
+    probeGenRef.current += 1;
+    recordKnownVersion(
+      targetDocId,
+      savedVersion.id,
+      savedVersion.version_number,
+    );
+    probedVersionFilenameRef.current = null;
+    loadedScopeRef.current = {
+      documentId: targetDocId,
+      versionId: savedVersion.id,
+    };
+    lastSavedRef.current = {
+      documentId: targetDocId,
+      markdown: nextMarkdown,
+      version: savedVersion,
+    };
+    setBackgroundLoadError(null);
+    replaceRemoteUpdate(null);
+    setPreview((current) =>
+      current
+        ? {
+            ...current,
+            textContent: nextMarkdown,
+            version: savedVersion,
+          }
+        : current,
+    );
+    onVersionSaved?.(savedVersion);
+  };
+
+  const remoteConflict: MarkdownRemoteConflict | undefined =
+    remoteUpdate && remoteUpdate.documentId === documentId
+      ? {
+          latestMarkdown: remoteUpdate.preview.textContent ?? "",
+          latestVersionId: remoteUpdate.versionId,
+          latestVersionNumber: remoteUpdate.versionNumber,
+          onAdoptLatest: () => {
+            const adopted = remoteUpdateRef.current;
+            if (!adopted || adopted.documentId !== documentId) return;
+            replaceRemoteUpdate(null, true);
+            setBackgroundLoadError(null);
+            lastSavedRef.current = null;
+            isDirtyRef.current = false;
+            scopeGenRef.current += 1;
+            probeGenRef.current += 1;
+            recordKnownVersion(
+              documentId,
+              adopted.versionId,
+              adopted.versionNumber,
+            );
+            loadedScopeRef.current = {
+              documentId,
+              versionId: adopted.versionId,
+            };
+            probedVersionFilenameRef.current = {
+              documentId,
+              versionId: adopted.versionId,
+              filename: adopted.latestFilename,
+              observedPropTitle: adopted.observedPropTitle,
+            };
+            replaceActivePreview(adopted.preview);
+          },
+          onOverwriteSave: (nextMarkdown: string) =>
+            performSaveMarkdown(nextMarkdown, {
+              expectedCurrentVersionId: remoteUpdate.versionId,
+              conflictFilenameInfo: {
+                latestFilename: remoteUpdate.latestFilename,
+                observedPropTitle: remoteUpdate.observedPropTitle,
+              },
+            }),
+        }
+      : undefined;
 
   return (
     <section className="group/artifact relative flex h-full w-full flex-col overflow-hidden bg-app-surface">
@@ -257,8 +1021,46 @@ export function ArtifactPreviewSurface({
       {!error && preview ? (
         <PreviewSessionExpiryNotice
           expiresAt={preview.expiresAt}
-          onRefresh={() => setLoadAttempt((attempt) => attempt + 1)}
+          key={`${preview.previewUrl ?? ""}:${sessionRefreshCount}`}
+          onRefresh={handleRefreshPreviewSession}
         />
+      ) : null}
+      {!error && backgroundLoadError ? (
+        <div
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-1.5 text-xs text-destructive sm:px-4"
+          data-error-source={backgroundLoadError.source}
+          data-testid="md-preview-refresh-error"
+          role="alert"
+        >
+          <span>{backgroundLoadError.message}</span>
+          {versionId ? (
+            <Button
+              onClick={() => {
+                if (backgroundLoadError.source === "session-refresh") {
+                  handleRefreshPreviewSession();
+                  return;
+                }
+                setBackgroundLoadError(null);
+                setLoadAttempt((attempt) => attempt + 1);
+              }}
+              size="compact"
+              tone="ghost"
+            >
+              <Icon icon={RefreshIcon} size={14} />
+              {t(markdownPreviewGuardMessages.retryRefresh)}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      {!error && preview?.decision.kind === "markdown" && isInvalidUtf8 ? (
+        <div
+          className="flex shrink-0 items-center gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-3 py-2 text-xs text-app-warning sm:px-4"
+          data-testid="md-invalid-utf8-notice"
+          role="status"
+        >
+          <Icon className="shrink-0" icon={InformationCircleIcon} size={14} />
+          <span>{t(markdownPreviewGuardMessages.invalidEncodingReadOnly)}</span>
+        </div>
       ) : null}
       <div className="relative flex min-h-0 flex-1 flex-col">
         {variant === "sidebar" ? (
@@ -315,6 +1117,20 @@ export function ArtifactPreviewSurface({
               filename={preview.version.filename}
               onCancelDownload={effectiveOnCancel}
               onDownload={effectiveOnDownload}
+            />
+          ) : canEditMarkdownPreview ? (
+            <MarkdownPreviewEditorLoader
+              ariaLabel={preview.version.filename}
+              assetBaseUrl={preview.previewUrl}
+              documentId={documentId}
+              initialMarkdown={preview.textContent ?? ""}
+              leaveGuardRef={leaveGuardRef}
+              onDirtyChange={(dirty) => {
+                isDirtyRef.current = dirty;
+              }}
+              onSave={(nextMarkdown) => performSaveMarkdown(nextMarkdown)}
+              remoteConflict={remoteConflict}
+              resetKey={documentId}
             />
           ) : (
             <ArtifactContentRendererLoader

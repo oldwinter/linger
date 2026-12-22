@@ -104,19 +104,15 @@ describe("standby-policy pure classification and wake decisions (Issue #944)", (
     expect(isStandbyPolicy("unknown_policy")).toBe(false);
   });
 
-  it("gates standby fallback to background calls under fallback_route policy only", () => {
-    for (const kind of [
-      "approval",
-      "voice_live",
-      "voice_ask",
-      "meeting_notes",
-    ]) {
+  it("gates standby fallback to background and real-time approval calls under fallback_route policy only", () => {
+    for (const kind of ["voice_live", "voice_ask", "meeting_notes"]) {
       expect(shouldFallbackWhenStandby(kind, undefined)).toBe(false);
       expect(
         shouldFallbackWhenStandby(kind, { standby_policy: "fallback_route" }),
       ).toBe(false);
     }
     for (const kind of [
+      "approval",
       "memory",
       "agent_memory",
       "triage",
@@ -187,7 +183,7 @@ describe("standby-policy pure classification and wake decisions (Issue #944)", (
     );
   });
 
-  it("wakes interactive calls unconditionally and gates background calls on standby_policy", () => {
+  it("wakes interactive calls when dispatched directly to Pi while gating background calls on standby_policy", () => {
     for (const kind of [
       "approval",
       "voice_live",
@@ -200,6 +196,9 @@ describe("standby-policy pure classification and wake decisions (Issue #944)", (
       ).toBe(true);
       expect(
         shouldWakeLocalModel(kind, { standby_policy: "fallback_route" }),
+      ).toBe(true);
+      expect(
+        shouldWakeLocalModel(kind, { standby_policy: "wake_on_demand" }),
       ).toBe(true);
     }
     for (const kind of [

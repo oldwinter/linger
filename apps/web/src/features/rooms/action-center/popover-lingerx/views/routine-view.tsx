@@ -144,6 +144,7 @@ function routineRunStatusInfo(run: TeamHubRoutineRun): {
 }
 
 export interface RoutinePopoverViewProps {
+  readonly dictationRoomId?: string;
   readonly itemKey: string;
   readonly nowMs: number;
   readonly room?: TeamHubRoomListItem;
@@ -152,6 +153,7 @@ export interface RoutinePopoverViewProps {
 }
 
 export function RoutinePopoverView({
+  dictationRoomId,
   itemKey,
   nowMs,
   room,
@@ -609,6 +611,7 @@ export function RoutinePopoverView({
         <ActivityPopoverComposer
           attachmentRoomId={routine.room_id}
           canSendToRoom
+          dictationRoomId={dictationRoomId ?? routine.room_id}
           helperHint={t(pm.composerReplyToChatHint, {
             target: roomName || t(pm.assistantFallback),
           })}
@@ -616,6 +619,7 @@ export function RoutinePopoverView({
           onSubmit={handleRoomReply}
           placeholder={t(pm.composerPlaceholderChat)}
           targetRoomId={routine.room_id}
+          tenantId={tenantId}
         />
       ) : null}
 
@@ -650,6 +654,7 @@ export function RoutinePopoverView({
 }
 
 export interface SuggestionPopoverViewProps {
+  readonly dictationRoomId?: string;
   readonly itemKey: string;
   readonly onClose: () => void;
   readonly onPromoted: (workItemId: string) => void;
@@ -658,6 +663,7 @@ export interface SuggestionPopoverViewProps {
 }
 
 export function SuggestionPopoverView({
+  dictationRoomId,
   itemKey,
   onClose,
   onPromoted,
@@ -946,6 +952,7 @@ export function SuggestionPopoverView({
       {suggestion.canManage ? (
         <ActivityPopoverComposer
           canSendToRoom={false}
+          dictationRoomId={dictationRoomId}
           disabled={dismissing}
           itemKey={itemKey}
           lockDraftTarget={false}
@@ -959,6 +966,7 @@ export function SuggestionPopoverView({
           }}
           placeholder={t(pm.composerPlaceholderSuggestion)}
           submitLabel={startActionLabel}
+          tenantId={tenantId}
         />
       ) : null}
     </div>

@@ -543,6 +543,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.setGatewayState("connected")
 	d.byokEndpoint.Store(slices.Contains(command.ServiceFeatures, serviceFeatureByokEndpoint))
 	d.byokConcurrency.Store(slices.Contains(command.ServiceFeatures, serviceFeatureByokConcurrency))
+	d.byokDisplayName.Store(slices.Contains(command.ServiceFeatures, serviceFeatureByokDisplayName))
 	d.directPiModelSource.Store(slices.Contains(command.ServiceFeatures, serviceFeatureDirectPiModelSource))
 	d.localGatewayV1.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalGatewayV1))
 	d.antigravityModelSource.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityModelSource))
@@ -561,6 +562,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.localSpeechForwardCompat.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalSpeechForwardCompat))
 	d.prestartRuntimeStages.Store(slices.Contains(command.ServiceFeatures, serviceFeaturePrestartRuntimeStages))
 	d.activityProgress.Store(slices.Contains(command.ServiceFeatures, serviceFeatureActivityProgress))
+	d.modelResponseTelemetry.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelResponseTelemetry))
 	d.localModelLoadingStatus.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelLoadingStatus))
 	d.modelInvokeOutcomes.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelInvokeOutcomes))
 	d.modelInvokeFailureCode.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelInvokeFailureCode))
@@ -927,6 +929,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.herdrCoreViewer.Store(false)
 		d.windowsGitBashFeature.Store(false)
 		d.byokConcurrency.Store(false)
+		d.byokDisplayName.Store(false)
 		d.antigravityModelSource.Store(false)
 		d.runtimeAvailableVersion.Store(false)
 		d.runtimeIdentityDiagnostics.Store(false)
@@ -941,6 +944,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.compactionTokenDetails.Store(false)
 		d.prestartRuntimeStages.Store(false)
 		d.activityProgress.Store(false)
+		d.modelResponseTelemetry.Store(false)
 		d.localModelLoadingStatus.Store(false)
 		d.browserPairing.Store(false)
 		d.localGatewayV1.Store(false)
@@ -1123,6 +1127,36 @@ func (d *Daemon) negotiatedActivityProgress(event protocol.Event) protocol.Event
 	return event
 }
 
+// negotiatedModelResponseTelemetry strips optional model.responded telemetry
+// fields when replaying to an Agent Service without
+// serviceFeatureModelResponseTelemetry.
+func (d *Daemon) negotiatedModelResponseTelemetry(event protocol.Event) protocol.Event {
+	if d.modelResponseTelemetry.Load() || event.Type != protocol.EventOperationEvent || !bytes.Contains(event.Payload, []byte(`"model.responded"`)) {
+		return event
+	}
+	var body map[string]any
+	if json.Unmarshal(event.Payload, &body) != nil {
+		return event
+	}
+	if kind, _ := body["type"].(string); kind != "model.responded" {
+		return event
+	}
+	changed := false
+	for _, key := range []string{"engine", "prompt_ms", "decode_ms", "tokens_per_second", "kv_hit_ratio", "cumulative_kv_hit_ratio", "kv_degraded_reason"} {
+		if _, exists := body[key]; exists {
+			delete(body, key)
+			changed = true
+		}
+	}
+	if !changed {
+		return event
+	}
+	if rewritten, err := json.Marshal(body); err == nil {
+		event.Payload = rewritten
+	}
+	return event
+}
+
 func (d *Daemon) replayRetainedEvents(ctx context.Context, stream transport.Stream, operationIDs []string) error {
 	_, err := d.replayRetainedEventsWithSeq(ctx, stream, operationIDs)
 	return err
@@ -1152,6 +1186,7 @@ func (d *Daemon) replayRetainedEventsWithSeq(ctx context.Context, stream transpo
 		event = downgradeUnsupportedFailurePayload(event, failureFeatures)
 		event = d.negotiatedPrestartStatus(event)
 		event = d.negotiatedActivityProgress(event)
+		event = d.negotiatedModelResponseTelemetry(event)
 		if err := stream.Send(ctx, event); err != nil {
 			return nil, err
 		}
@@ -1206,6 +1241,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	allowRuntimeHealth := d.runtimeHealth.Load()
 	allowDSHRuntime := d.dshRuntime.Load()
 	reportWindowsGitBash := d.WindowsGitBashReport()
+	reportByokDisplayName := d.ByokDisplayNameReport()
 	allowByokConcurrency := d.byokConcurrency.Load()
 	// Always replay retained events BEFORE sending the post-welcome diagnostics
 	// sync frame so any DSH operation that completed while disconnected delivers
@@ -1267,11 +1303,12 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		postWelcomeDiag,
 	)
 	dshSyncNeeded := allowDSHRuntime && (dshDiagUnlocked || hasDSHActiveOps || hasDSHRunners)
-	needPublish := len(postWelcomeDiag) > 0 &&
+	needPublish := (len(postWelcomeDiag) > 0 &&
 		((helloRev != 0 && latestRev > d.sentDiagnosticsRevision) ||
 			unlockedByWelcome ||
 			dshSyncNeeded ||
-			reportWindowsGitBash != nil)
+			reportWindowsGitBash != nil)) ||
+		reportByokDisplayName != nil
 	if needPublish && latestRev <= d.sentDiagnosticsRevision {
 		d.diagnosticsRevision = nextRevisionAbove(saturatingIncrement(d.diagnosticsRevision), d.runtimeObservations)
 		latestRev = d.diagnosticsRevision
@@ -1280,11 +1317,16 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	if !needPublish {
 		return nil
 	}
+	payloadDiag := postWelcomeDiag
+	if len(payloadDiag) == 0 {
+		payloadDiag = json.RawMessage("[]")
+	}
 	ev := protocol.Event{
 		Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: d.protocolVersion,
 		RunnerID: d.computerID, Revision: latestRev, SentAt: time.Now().UTC(),
-		WindowsGitBash: reportWindowsGitBash,
-		Payload:        postWelcomeDiag,
+		WindowsGitBash:  reportWindowsGitBash,
+		ByokDisplayName: reportByokDisplayName,
+		Payload:         payloadDiag,
 	}
 	if allowDSHRuntime {
 		ev.ActiveOperations = postWelcomeActiveOps
@@ -1590,6 +1632,7 @@ func (d *Daemon) deliverRecordedOperationEvent(ctx context.Context, event protoc
 	event = downgradeUnsupportedFailurePayload(event, d.failurePayloadFeatures())
 	event = d.negotiatedPrestartStatus(event)
 	event = d.negotiatedActivityProgress(event)
+	event = d.negotiatedModelResponseTelemetry(event)
 	sendStartedAt := time.Now()
 	_ = d.operationStream.Send(ctx, event)
 	return connectionLockWait, time.Since(sendStartedAt)

@@ -12581,6 +12581,11 @@ export interface components {
       local_runtime_type: components["schemas"]["LocalRuntimeType"];
       runtime_model?: string;
       runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+      /**
+       * Format: double
+       * @description Optional explicit sampling temperature override in [0.0, 2.0]. Omitted/null follows the selected model family's recommended background temperature.
+       */
+      runtime_temperature?: number | null;
     };
     /**
      * @description Where the effective runtime target comes from: Another Me's placement, this workload's custom override, or an automatic fallback to Another Me when the custom target is unavailable.
@@ -12595,6 +12600,8 @@ export interface components {
       local_runtime_type: components["schemas"]["LocalRuntimeType"];
       runtime_model?: string;
       runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+      /** Format: double */
+      runtime_temperature?: number | null;
       source: components["schemas"]["SystemModelRouteSource"];
       fallback_reason?: components["schemas"]["SystemModelRouteFallbackReason"];
     };
@@ -12620,7 +12627,18 @@ export interface components {
       local_runtime_type?: components["schemas"]["LocalRuntimeType"];
       runtime_model?: string;
       runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+      /**
+       * Format: double
+       * @description Optional explicit sampling temperature applied across the preset's routed workloads. Omitted/null follows each model family's recommended background temperature.
+       */
+      runtime_temperature?: number | null;
       workloads?: components["schemas"]["SystemWorkloadKind"][];
+      /** @description Optional workloads reset back to follow_another_me in the same atomic preset transaction (for example when applying a smart tiered preset for small local models). */
+      reset_workloads?: components["schemas"]["SystemWorkloadKind"][];
+      /** @description Optional per-workload reasoning effort overrides applied alongside workloads in the same preset transaction. */
+      workload_efforts?: {
+        [key: string]: components["schemas"]["SystemModelReasoningEffort"];
+      };
     };
     ApplySystemModelRoutePresetResponse: {
       preset: components["schemas"]["SystemModelRoutePresetKind"];
@@ -12633,6 +12651,11 @@ export interface components {
       local_runtime_type?: components["schemas"]["LocalRuntimeType"];
       runtime_model?: string;
       runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+      /**
+       * Format: double
+       * @description Optional explicit sampling temperature override in [0.0, 2.0]. Omitted/null resets to the model family's recommended temperature.
+       */
+      runtime_temperature?: number | null;
     };
     /**
      * @description External messaging channel bridged to this Room.
@@ -15595,6 +15618,8 @@ export interface components {
       path?: components["schemas"]["ByokUrlPath"];
       endpoint?: components["schemas"]["ByokUrlPath"];
       model_id?: string;
+      /** @description Optional user-defined alias for UI display only; empty when unset. */
+      display_name?: string;
       context_window?: number;
       key_saved: boolean;
     };
@@ -15608,6 +15633,8 @@ export interface components {
       gateway_url?: string;
       /** @description True when the Computer connects BYOK and local models directly to built-in Pi without a separate gateway, keeping external subscription Runtimes isolated. */
       direct_pi?: boolean;
+      /** @description Whether the connected Computer explicitly advertises support for optional UI-only BYOK display_name aliases. When false, clients must not submit display_name or downgrade alias-only edits to a full upstream probe. */
+      byok_display_name_supported?: boolean;
       byok: components["schemas"]["ByokSummary"];
     };
     /** @description Deferred runtime, model, and optional thinking effort queued on a busy Agent to take effect automatically after its active turns finish. */
@@ -15692,6 +15719,8 @@ export interface components {
       protocol: components["schemas"]["ByokProtocol"];
       api_key?: string;
       model_id: string;
+      /** @description Optional user-defined alias for UI display only; upstream requests always send model_id. */
+      display_name?: string;
       context_window?: number;
       reuse_saved_key?: boolean;
     };
@@ -18350,6 +18379,42 @@ export interface components {
       /** @description Human and Agent Actors with this Reaction, in reaction order; the count is the array length. */
       actor_ids: components["schemas"]["Id"][];
     };
+    MessageReplyTelemetry: {
+      model?: string;
+      engine?: string;
+      runtime_type?: string;
+      is_local?: boolean;
+      /** @enum {string} */
+      granularity?: "delta" | "block" | "item";
+      /** Format: int64 */
+      input_tokens?: number;
+      /** Format: int64 */
+      output_tokens?: number;
+      /** Format: int64 */
+      cache_read_tokens?: number;
+      /** Format: int64 */
+      cache_write_tokens?: number;
+      /** Format: int64 */
+      reasoning_tokens?: number;
+      /** Format: int64 */
+      total_tokens?: number;
+      /** Format: double */
+      cache_hit_ratio?: number;
+      /** Format: int64 */
+      duration_ms?: number;
+      /** Format: int64 */
+      ttft_ms?: number;
+      /** Format: int64 */
+      decode_ms?: number;
+      /** Format: double */
+      tokens_per_second?: number;
+      /** Format: int32 */
+      step_count?: number;
+      /** Format: int32 */
+      tool_count?: number;
+      final?: boolean;
+      run_id?: string;
+    };
     Message: {
       id: components["schemas"]["Id"];
       tenant_id: components["schemas"]["Id"];
@@ -18394,6 +18459,8 @@ export interface components {
       thread?: components["schemas"]["MessageThreadSummary"];
       /** @description Public emoji Reactions grouped by Reaction ID in first-reacted order. Omitted when the Message has none or does not support Reactions. */
       reactions?: components["schemas"]["MessageReaction"][];
+      /** @description Human-only inference telemetry summary projected onto the final non-continuing conversation reply of an Agent Run. Omitted on historical messages without telemetry and never exposed to Agent message reads. */
+      reply_telemetry?: components["schemas"]["MessageReplyTelemetry"];
       created_at: components["schemas"]["Timestamp"];
     };
     MessageSearchRoom: {
@@ -18488,6 +18555,11 @@ export interface components {
       due_at: components["schemas"]["Timestamp"];
       due_text?: string;
       source_ref: string;
+      /**
+       * Format: int64
+       * @description Authoritative optimistic-concurrency revision for completing or rescheduling the Tracking Item directly from the Needs You inbox.
+       */
+      revision?: number;
       overdue: boolean;
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
@@ -20137,6 +20209,11 @@ export interface components {
       | "native_step"
       | "transcript_step"
       | "context_used";
+    /**
+     * @description Explicit provenance of cumulative_usage: usage (verified real token consumption aggregated across non-occupancy steps) or context_used (run only observed context-window occupancy readings with zero real consumption). Omitted on legacy payloads predating cumulative provenance.
+     * @enum {string}
+     */
+    AgentRuntimeCumulativeUsageSource: "usage" | "context_used";
     AgentRuntimeTurnMetricsStep: {
       /** Format: int32 */
       sequence: number;
@@ -20154,6 +20231,13 @@ export interface components {
       /** Format: double */
       cumulative_kv_hit_ratio?: number;
       kv_degraded_reason?: string;
+      engine?: string;
+      /** Format: int64 */
+      prompt_ms?: number;
+      /** Format: int64 */
+      decode_ms?: number;
+      /** Format: double */
+      tokens_per_second?: number;
     };
     AgentRuntimeEstimatedContextBreakdown: {
       /** Format: int64 */
@@ -20186,6 +20270,7 @@ export interface components {
       last_usage: components["schemas"]["AgentRuntimeUsageTokenCounts"];
       last_usage_source?: components["schemas"]["AgentRuntimeLastUsageSource"];
       cumulative_usage: components["schemas"]["AgentRuntimeUsageTokenCounts"];
+      cumulative_usage_source?: components["schemas"]["AgentRuntimeCumulativeUsageSource"];
       /** Format: int32 */
       request_count: number;
       /** Format: int32 */
@@ -20199,6 +20284,14 @@ export interface components {
       /** Format: double */
       cumulative_kv_hit_ratio?: number;
       kv_degraded_reason?: string;
+      engine?: string;
+      is_local?: boolean;
+      /** Format: int64 */
+      prompt_ms?: number;
+      /** Format: int64 */
+      decode_ms?: number;
+      /** Format: double */
+      tokens_per_second?: number;
       final?: boolean;
       steps?: components["schemas"]["AgentRuntimeTurnMetricsStep"][];
       estimated_context_breakdown?: components["schemas"]["AgentRuntimeEstimatedContextBreakdown"];

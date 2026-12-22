@@ -467,7 +467,7 @@ func (op *codexOperation) observeTokenUsage(thread string, raw json.RawMessage) 
 		}
 		op.mu.Unlock()
 	}
-	response := ModelResponse{Model: op.spec.Model, Usage: last.receipt()}
+	response := ModelResponse{Model: op.spec.Model, Usage: last.receipt(), Engine: "codex"}
 	if response.Model == "" {
 		op.proc.mu.Lock()
 		response.Model = op.proc.threadModel

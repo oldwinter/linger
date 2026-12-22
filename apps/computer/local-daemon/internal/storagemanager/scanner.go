@@ -159,6 +159,7 @@ type treeScanResult struct {
 	Exists     bool
 	Truncated  bool
 	Incomplete bool
+	Cancelled  bool
 	IsSymlink  bool
 	ModTime    time.Time
 }
@@ -178,15 +179,15 @@ func readRootDirBatched(
 	defer func() { _ = f.Close() }()
 
 	for {
-		if ctx.Err() != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
 			budget.markTruncated()
-			return true, nil
+			return true, ctxErr
 		}
 		batch, readErr := f.ReadDir(readDirBatchSize)
 		for _, entry := range batch {
-			if ctx.Err() != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
 				budget.markTruncated()
-				return true, nil
+				return true, ctxErr
 			}
 			if !budget.consume() {
 				return true, nil
@@ -243,6 +244,7 @@ func scanRootTreeDepth(
 	if ctx.Err() != nil {
 		budget.markTruncated()
 		res.Truncated = true
+		res.Cancelled = true
 		return
 	}
 	batchTruncated, readErr := readRootDirBatched(ctx, dirRoot, budget, func(entry os.DirEntry) bool {

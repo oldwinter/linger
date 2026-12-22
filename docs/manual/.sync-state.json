@@ -2,8 +2,8 @@
   "schema_version": 1,
   "repo": "oldwinter/linger",
   "base_branch": "main",
-  "last_synced_commit": "a614d6c5c5138966ef9683a587273194f8d4ccd0",
-  "last_synced_at": "2026-12-21T02:35:00+08:00",
+  "last_synced_commit": "b878927688b548d4a42c85185f922d70e99510ef",
+  "last_synced_at": "2026-12-22T02:27:00+08:00",
   "chapters": [
     {
       "file": "docs/manual/README.md",
@@ -11,12 +11,16 @@
         "manual-index",
         "quickstart-paths",
         "quick-lookup",
-        "routes-and-settings-overview"
+        "routes-and-settings-overview",
+        "settings-flat-groups-and-extensions",
+        "another-me-channel-tree-overview"
       ],
       "watch_paths": [
         "apps/web/src/app/router.tsx",
         "apps/web/src/features/settings/settings-page.tsx",
-        "apps/web/src/features/settings/settings.messages.ts"
+        "apps/web/src/features/settings/settings.messages.ts",
+        "apps/web/src/features/settings/tools-lingerx/settings-nav-schema.ts",
+        "apps/web/src/features/settings/tools-lingerx/tools-registry.ts"
       ]
     },
     {
@@ -28,7 +32,9 @@
         "ios-native-swift-source-build",
         "docker-compose-setup",
         "lingerx-isolation-paths",
-        "first-run-onboarding-and-simple-first-chat"
+        "first-run-onboarding-and-simple-first-chat",
+        "updater-resumable-retries",
+        "runtime-health-probes"
       ],
       "watch_paths": [
         "apps/web-installer/",
@@ -38,6 +44,8 @@
         "apps/desktop/src/main/setup-sources.ts",
         "apps/desktop/src/shell/setup.messages.ts",
         "apps/desktop/src/main/onboarding-lx/",
+        "apps/desktop/src/main/update-download.ts",
+        "apps/computer/local-daemon/internal/provider/runtime_health.go",
         "apps/web/src/features/onboarding-lx/",
         "packages/local-installation/src/",
         "scripts/install/",
@@ -62,7 +70,13 @@
         "search-jump-and-keyboard-shortcuts",
         "desktop-tray-hud-island-and-quick-panel",
         "live-atmosphere-citations-and-guardrails",
-        "point-chat-and-macos-floating-pip"
+        "point-chat-and-macos-floating-pip",
+        "settings-flat-groups-mcp-and-tools-submenu",
+        "another-me-side-chat-channels-tree",
+        "point-chat-dedicated-settings-and-privacy-shield",
+        "live-center-handoff-brief",
+        "unified-web-context-menus-and-jump-spotlight",
+        "developer-mode-trace-entry"
       ],
       "watch_paths": [
         "apps/web/src/features/rooms/interface-mode/",
@@ -70,9 +84,15 @@
         "apps/web/src/features/rooms/sidebar-organization/",
         "apps/web/src/features/rooms/task-sidebar/",
         "apps/web/src/features/rooms/action-center/",
+        "apps/web/src/features/rooms/side-chat/another-me-channels-lingerx/",
+        "apps/web/src/features/rooms/use-open-room-message.ts",
+        "apps/web/src/components/ui/action-menu.tsx",
         "apps/web/src/features/jump/",
         "apps/web/src/features/settings/keyboard-shortcuts.ts",
         "apps/web/src/features/settings/shortcuts-settings.messages.ts",
+        "apps/web/src/features/settings/tools-lingerx/",
+        "apps/web/src/features/settings/point-chat-settings-page.tsx",
+        "apps/web/src/features/settings/point-chat-settings.messages.ts",
         "apps/desktop/src/main/global-shortcut.ts",
         "apps/desktop/src/main/tray.ts",
         "apps/desktop/src/main/tray-menu.ts",
@@ -111,7 +131,14 @@
         "work-item-planning-budgets-and-acceptance",
         "skills-hub-and-local-import",
         "personal-pulse-commitments-and-batch-rows",
-        "group-side-chats-and-approval-boundaries"
+        "group-side-chats-and-approval-boundaries",
+        "workspace-shared-mcp-and-tools-hub",
+        "library-batch-management-recursive-delete-and-trash",
+        "selected-page-region-automation-preview",
+        "reusable-multi-agent-workflow-handoffs",
+        "local-profile-review-cards",
+        "local-evidence-decision-drafts",
+        "meeting-audio-transcript-editing"
       ],
       "watch_paths": [
         "apps/web/src/features/settings/my-rules.messages.ts",
@@ -132,6 +159,11 @@
         "apps/web/src/features/skills/rehearsal/",
         "apps/web/src/features/rooms/sharing/",
         "apps/web/src/features/library/document-table/",
+        "apps/web/src/features/library/library-trash-drawer.tsx",
+        "apps/web/src/features/library/use-library-bulk-actions.ts",
+        "apps/web/src/features/review-cards/",
+        "apps/web/src/features/rooms/task-sidebar/workflow-template-panel.tsx",
+        "apps/web/src/features/memory/meeting-transcript-editor-view.tsx",
         "apps/web/src/features/work-items/day-planner/",
         "apps/web/src/features/personal-pulse/",
         "apps/web/src/features/commitments/",
@@ -155,10 +187,19 @@
         "local-storage-and-privacy-boundaries",
         "model-queue-concurrency",
         "prefix-warmup-and-restart-recovery",
-        "citation-favicons-privacy"
+        "citation-favicons-privacy",
+        "local-models-multi-angle-hub-and-hardware-accel",
+        "unified-gateway-phase1",
+        "orca-style-resource-manager",
+        "unified-storage-and-files-manager",
+        "developer-mode-loopback-cdp"
       ],
       "watch_paths": [
         "apps/web/src/features/local-models/",
+        "apps/web/src/features/unified-gateway/",
+        "apps/web/src/features/resource-manager/",
+        "apps/web/src/features/storage-manager-lingerx/",
+        "apps/web/src/features/developer-mode/",
         "apps/web/src/features/settings/system-models.messages.ts",
         "apps/web/src/features/rooms/chat/composer-context-gauge.tsx",
         "apps/web/src/features/system-monitor/",
@@ -168,8 +209,14 @@
         "apps/desktop/src/main/airgap-guard.ts",
         "apps/desktop/src/main/network-activity.ts",
         "apps/desktop/src/main/diagnostics-redaction.ts",
+        "apps/desktop/src/main/unified-gateway.ts",
+        "apps/desktop/src/main/storage-manager.ts",
+        "apps/desktop/src/main/developer-mode.ts",
         "apps/computer/local-daemon/internal/localmodels/",
         "apps/computer/local-daemon/internal/localhealth/",
+        "apps/computer/local-daemon/internal/unifiedgateway/",
+        "apps/computer/local-daemon/internal/resourcemanager/",
+        "apps/computer/local-daemon/internal/storagemanager/",
         "apps/computer/local-daemon/internal/privacy/",
         "apps/computer/local-daemon/internal/telemetry/",
         "apps/teamhub/internal/localhealth/",
@@ -202,7 +249,8 @@
         "android-graphite-workspace",
         "android-ondevice-llm-and-phone-pi",
         "native-swift-ios-companion",
-        "external-channels-feishu-slack-telegram-discord",
+        "external-channels-nine-providers-another-me-tree",
+        "runtime-health-probes-and-relay-guidance",
         "evolution-atlas-release-video-theater",
         "local-file-organization-review"
       ],
@@ -221,6 +269,8 @@
         "apps/desktop/src/main/core-modules-controller.ts",
         "apps/desktop/src/main/world-radio/",
         "apps/web/src/features/settings/channels.messages.ts",
+        "apps/web/src/features/settings/phones-settings.messages.ts",
+        "apps/web/src/features/settings/relay-nodes-section.tsx",
         "apps/web/src/features/companion/",
         "apps/web/src/features/remote-relay/",
         "apps/web/src/features/vault-recovery/",
@@ -261,6 +311,11 @@
         "account-and-license-cli",
         "linger-local-cli",
         "logs-rotation-and-redacted-diagnostics",
+        "failure-diagnostics-export-package",
+        "waiting-background-idle-watchdog",
+        "developer-mode-debug-panel-and-traces",
+        "updater-resume-retries-and-changelog-dialog",
+        "unified-gateway-and-storage-troubleshooting",
         "troubleshooting-and-health-checks"
       ],
       "watch_paths": [
@@ -275,7 +330,27 @@
         "apps/desktop/src/main/diagnostics.ts",
         "apps/desktop/src/main/diagnostics-redaction.ts",
         "apps/desktop/src/main/log.ts",
-        "apps/web/src/features/settings/about-settings.messages.ts"
+        "apps/web/src/features/settings/about-settings.messages.ts",
+        "apps/web/src/features/settings/about-changelog-dialog.tsx",
+        "apps/web/src/features/rooms/runtime-status/failure-diagnostics-package.tsx",
+        "apps/node-services/src/agent/executor/waiting-background-watchdog.ts",
+        "apps/web/src/features/developer-mode/debug-panel/"
+      ]
+    },
+    {
+      "file": "docs/manual/07-messaging-channels.md",
+      "topics": [
+        "pure-outbound-personal-im-channels",
+        "six-char-pairing-and-owner-lock",
+        "dingtalk-stream-mode",
+        "matrix-and-mattermost-self-hosted-ssrf",
+        "airgap-and-network-activity-channels"
+      ],
+      "watch_paths": [
+        "apps/node-services/src/channels/providers/",
+        "apps/teamhub/internal/imchannel/",
+        "apps/web/src/features/settings/channels/",
+        "apps/web/src/features/settings/channels-settings-page.tsx"
       ]
     }
   ],

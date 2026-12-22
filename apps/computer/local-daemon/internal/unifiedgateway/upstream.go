@@ -502,6 +502,7 @@ type openAIStreamChunk struct {
 	Model   string                `json:"model"`
 	Choices []*openAIStreamChoice `json:"choices"`
 	Usage   *openAIUsage          `json:"usage,omitempty"`
+	Timings *openAITimings        `json:"timings,omitempty"`
 }
 
 // findJSONKeysFold collects every entry in m whose key matches target
@@ -565,6 +566,7 @@ func canonicalEqualFoldKey(s string) string {
 // trailing tokens.
 func validateStrictUpstreamJSONObject(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	firstTok, err := dec.Token()
 	if err != nil {
 		return errUpstreamMalformedJSON
@@ -678,12 +680,10 @@ func validateCanonicalUsageMap(doc map[string]any) error {
 		return err
 	}
 	if rawPromptDetails, hasPromptDetails := usageMap["prompt_tokens_details"]; hasPromptDetails && rawPromptDetails != nil {
-		detailsMap, ok := rawPromptDetails.(map[string]any)
-		if !ok {
-			return errUpstreamMalformedJSON
-		}
-		if err := rejectNonCanonicalReservedKeys(detailsMap, "cached_tokens", "audio_tokens"); err != nil {
-			return err
+		if detailsMap, ok := rawPromptDetails.(map[string]any); ok {
+			if err := rejectNonCanonicalReservedKeys(detailsMap, "cached_tokens", "audio_tokens"); err != nil {
+				return err
+			}
 		}
 	}
 	if rawCompDetails, hasCompDetails := usageMap["completion_tokens_details"]; hasCompDetails && rawCompDetails != nil {
@@ -788,19 +788,37 @@ type streamChunkValidation struct {
 //   - Tracks choices[0] delta progress separately from any-choice progress so
 //     single-choice translators (Responses, Anthropic) never let choices[1:]
 //     mask an empty choices[0].
+//
+// decodeJSONObjectUseNumber decodes a JSON object while preserving arbitrary
+// legal JSON number literals (such as 1e400) as json.Number so per-field
+// telemetry sanitizers can omit overflowing optional metrics instead of
+// failing the entire response decode.
+func decodeJSONObjectUseNumber(raw []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil || doc == nil {
+		return nil, errUpstreamMalformedJSON
+	}
+	return doc, nil
+}
+
 func validateStreamChunkChoicesRaw(raw []byte) (streamChunkValidation, error) {
 	var out streamChunkValidation
 	if err := validateStrictUpstreamJSONObject(raw); err != nil {
 		return out, err
 	}
-	var doc map[string]any
-	if jsonErr := json.Unmarshal(raw, &doc); jsonErr != nil || doc == nil {
+	doc, jsonErr := decodeJSONObjectUseNumber(raw)
+	if jsonErr != nil {
 		return out, errUpstreamMalformedJSON
 	}
-	if err := rejectNonCanonicalReservedKeys(doc, "id", "object", "created", "model", "choices", "usage", "error", "type"); err != nil {
+	if err := rejectNonCanonicalReservedKeys(doc, "id", "object", "created", "model", "choices", "usage", "timings", "error", "type"); err != nil {
 		return out, err
 	}
 	if err := validateCanonicalUsageMap(doc); err != nil {
+		return out, err
+	}
+	if err := validateCanonicalTimingsMap(doc); err != nil {
 		return out, err
 	}
 	rawChoices, hasChoices := doc["choices"]
@@ -895,15 +913,18 @@ func validateNonStreamChoices(raw []byte) error {
 	if err := validateStrictUpstreamJSONObject(raw); err != nil {
 		return errors.New("upstream returned malformed JSON or duplicate object keys")
 	}
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
+	doc, err := decodeJSONObjectUseNumber(raw)
+	if err != nil {
 		return errors.New("upstream returned invalid JSON")
 	}
-	if err := rejectNonCanonicalReservedKeys(doc, "id", "object", "created", "model", "choices", "usage", "error", "type"); err != nil {
+	if err := rejectNonCanonicalReservedKeys(doc, "id", "object", "created", "model", "choices", "usage", "timings", "error", "type"); err != nil {
 		return errors.New("upstream returned non-canonical protocol key casing")
 	}
 	if err := validateCanonicalUsageMap(doc); err != nil {
 		return errors.New("upstream returned malformed usage object")
+	}
+	if err := validateCanonicalTimingsMap(doc); err != nil {
+		return errors.New("upstream returned malformed timings object")
 	}
 	rawChoices, exists := doc["choices"]
 	if !exists || rawChoices == nil {
@@ -939,9 +960,10 @@ func validateNonStreamChoices(raw []byte) error {
 }
 
 type openAIUsage struct {
-	PromptTokens      int `json:"prompt_tokens"`
-	CompletionTokens  int `json:"completion_tokens"`
-	TotalTokens       int `json:"total_tokens"`
+	PromptTokens      int                        `json:"prompt_tokens"`
+	CompletionTokens  int                        `json:"completion_tokens"`
+	TotalTokens       int                        `json:"total_tokens"`
+	PromptDetails     *openAIPromptTokensDetails `json:"prompt_tokens_details,omitempty"`
 	CompletionDetails *struct {
 		ReasoningTokens int `json:"reasoning_tokens,omitempty"`
 	} `json:"completion_tokens_details,omitempty"`

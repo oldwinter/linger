@@ -235,6 +235,7 @@ describe("Runner Gateway local models", () => {
     "local_models_kit_auto_update",
     "local_models_engine_upgrade",
     "byok_concurrency",
+    "byok_display_name",
     "local_gateway_v1",
     "model_invoke_delta",
     "antigravity_model_source",
@@ -247,6 +248,7 @@ describe("Runner Gateway local models", () => {
     "host_memory_pressure_policy",
     "compaction_token_details",
     "dsh_runtime",
+    "model_response_telemetry",
   ] as const;
 
   // A Computer sends runner.local_models only when welcome names the family;

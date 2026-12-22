@@ -4,6 +4,8 @@ import {
 } from "@/features/teamhub/teamhub-error";
 import type { TeamHubTenantStorageSummary } from "@/features/teamhub/teamhub-types";
 
+import { storageManagerMessages as m } from "./storage-manager.messages";
+
 export type StorageCleanupCategory =
   | "preview_caches"
   | "old_logs_and_updates"
@@ -152,6 +154,402 @@ export interface WebDesktopStorageManagerApi {
   openFolder(request: {
     readonly target: AllowedStorageFolderTarget;
   }): Promise<DesktopStorageOpenFolderResult>;
+}
+
+export type AllowedAssistantWorkspaceOpenTarget =
+  | "default_root"
+  | "assistant_current"
+  | "assistant_legacy"
+  | "assistant_migrated";
+
+export type AssistantWorkspaceSyncState = "synced" | "pending_sync";
+
+export type AssistantWorkspaceMigrationStatus =
+  | "empty"
+  | "completed"
+  | "partial"
+  | "failed";
+
+export interface DesktopAssistantWorkspaceLegacyInfo {
+  readonly hasLegacyOutputs: boolean;
+  readonly bytes: number;
+  readonly fileCount: number;
+  readonly incomplete: boolean;
+  readonly legacyPath?: string;
+  readonly lastMigratedAtMs?: number;
+  readonly lastMigratedTo?: string;
+}
+
+export interface DesktopAssistantWorkspaceItem {
+  readonly agentId: string;
+  readonly displayName?: string;
+  readonly folderName: string;
+  readonly registered?: boolean;
+  readonly allocationUnavailable?: boolean;
+  readonly effectivePath: string;
+  readonly isCustomOverride: boolean;
+  readonly customPath?: string;
+  readonly exists: boolean;
+  readonly bytes: number;
+  readonly entryCount: number;
+  readonly incomplete: boolean;
+  readonly lastActiveAtMs?: number;
+  readonly activeTask: boolean;
+  readonly legacy: DesktopAssistantWorkspaceLegacyInfo;
+}
+
+export type AssistantWorkspaceSyncErrorCode =
+  | "PENDING_QUEUE_FULL"
+  | "FOLDER_ALLOCATION_EXHAUSTED"
+  | "CONFIG_CONFLICT"
+  | "INSTANCE_MISMATCH"
+  | "DAEMON_OFFLINE"
+  | "OUTCOME_UNKNOWN"
+  | "FAILED";
+
+export interface DesktopAssistantWorkspacesSummary {
+  readonly scannedAtMs: number;
+  readonly instanceId?: string;
+  readonly configRevision?: number;
+  readonly hasPendingSync?: boolean;
+  readonly syncErrorCode?: AssistantWorkspaceSyncErrorCode;
+  readonly daemonStatus: "online" | "offline";
+  readonly daemonError?: string;
+  readonly defaultRoot: string;
+  readonly effectiveDefaultRoot: string;
+  readonly isCustomDefaultRoot: boolean;
+  readonly incomplete: boolean;
+  readonly assistants: readonly DesktopAssistantWorkspaceItem[];
+}
+
+export interface DesktopAssistantWorkspaceActionResult {
+  readonly ok: boolean;
+  readonly canceled?: boolean;
+  readonly syncState?: AssistantWorkspaceSyncState;
+  readonly code?:
+    | "CANCELLED"
+    | "INVALID_AGENT_ID"
+    | "UNSAFE_PATH"
+    | "READ_ONLY_GRANT"
+    | "CONFIG_CONFLICT"
+    | "PENDING_QUEUE_FULL"
+    | "FOLDER_ALLOCATION_EXHAUSTED"
+    | "INSTANCE_MISMATCH"
+    | "DAEMON_OFFLINE"
+    | "OUTCOME_UNKNOWN"
+    | "FAILED";
+  readonly message?: string;
+  readonly summary?: DesktopAssistantWorkspacesSummary;
+}
+
+export interface DesktopAssistantWorkspaceOpenFolderResult {
+  readonly ok: boolean;
+  readonly code?:
+    | "INVALID_TARGET"
+    | "INVALID_AGENT_ID"
+    | "NOT_FOUND"
+    | "SYMLINK_BLOCKED"
+    | "CONFIG_CONFLICT"
+    | "PENDING_QUEUE_FULL"
+    | "FOLDER_ALLOCATION_EXHAUSTED"
+    | "INSTANCE_MISMATCH"
+    | "UNSAFE_PATH"
+    | "OPEN_FAILED";
+  readonly path?: string;
+  readonly message?: string;
+}
+
+export interface DesktopAssistantWorkspaceMigrateResult {
+  readonly ok: boolean;
+  readonly status?: AssistantWorkspaceMigrationStatus;
+  readonly migrationId?: string;
+  readonly code?:
+    | "INVALID_AGENT_ID"
+    | "ASSISTANT_ACTIVE"
+    | "CONFIG_CONFLICT"
+    | "FOLDER_ALLOCATION_EXHAUSTED"
+    | "INSTANCE_MISMATCH"
+    | "DAEMON_OFFLINE"
+    | "UNSAFE_PATH"
+    | "MIGRATION_LIMIT_EXCEEDED"
+    | "ATOMIC_PUBLISH_UNSUPPORTED"
+    | "METADATA_SAVE_FAILED"
+    | "CANCELLED"
+    | "PERMISSION_DENIED"
+    | "READ_ERROR"
+    | "OUTCOME_UNKNOWN"
+    | "FAILED";
+  readonly message?: string;
+  readonly destinationPath?: string;
+  readonly copiedFiles: number;
+  readonly copiedBytes: number;
+  readonly skippedItems: number;
+  readonly errorCodes?: readonly string[];
+  readonly errors: readonly string[];
+  readonly summary?: DesktopAssistantWorkspacesSummary;
+}
+
+export interface WebDesktopAssistantWorkspacesApi {
+  getSummary(request?: {
+    readonly forceRefresh?: boolean;
+  }): Promise<DesktopAssistantWorkspacesSummary>;
+  pickAndSetDefaultRoot(): Promise<DesktopAssistantWorkspaceActionResult>;
+  resetDefaultRoot(): Promise<DesktopAssistantWorkspaceActionResult>;
+  pickAndSetAssistantOverride(request: {
+    readonly agentId: string;
+    readonly displayName?: string;
+  }): Promise<DesktopAssistantWorkspaceActionResult>;
+  clearAssistantOverride(request: {
+    readonly agentId: string;
+  }): Promise<DesktopAssistantWorkspaceActionResult>;
+  openFolder(request: {
+    readonly target: AllowedAssistantWorkspaceOpenTarget;
+    readonly agentId?: string;
+    readonly displayName?: string;
+    readonly migrationId?: string;
+  }): Promise<DesktopAssistantWorkspaceOpenFolderResult>;
+  migrateLegacyOutputs(request: {
+    readonly agentId: string;
+    readonly displayName?: string;
+    readonly expectedConfigRevision?: number;
+    readonly expectedTargetPath?: string;
+  }): Promise<DesktopAssistantWorkspaceMigrateResult>;
+}
+
+export interface AssistantFolderAvailability {
+  /** True when opening the current folder is blocked and no path may be fabricated. */
+  readonly openUnavailable: boolean;
+  /** Structured error code explaining why the folder path is unavailable. */
+  readonly unavailableCode?: string;
+}
+
+const BLOCKING_SYNC_ERROR_CODES = new Set<AssistantWorkspaceSyncErrorCode>([
+  "FOLDER_ALLOCATION_EXHAUSTED",
+  "CONFIG_CONFLICT",
+  "INSTANCE_MISMATCH",
+  "PENDING_QUEUE_FULL",
+]);
+
+/**
+ * Type guard reporting whether a Desktop/Daemon error code is one of the
+ * explicit blocking sync error codes that must immediately disable opening
+ * cached/unconfirmed assistant paths across both UI views (Round 9 R9-3).
+ */
+export function isBlockingSyncErrorCode(
+  code: string | undefined,
+): code is AssistantWorkspaceSyncErrorCode {
+  return Boolean(
+    code &&
+    BLOCKING_SYNC_ERROR_CODES.has(code as AssistantWorkspaceSyncErrorCode),
+  );
+}
+
+// Per-QueryClient monotonic read epoch keyed by tenantId so any in-flight
+// getSummary() started BEFORE an openFolder blocking error cannot overwrite the
+// newly recorded blocking state when it resolves late (Round 10 R10-2).
+const assistantWorkspacesReadEpochByClient = new WeakMap<
+  object,
+  Map<string, number>
+>();
+
+export function bumpAssistantWorkspacesReadEpoch(
+  queryClient: object,
+  tenantId: string,
+): number {
+  let byTenant = assistantWorkspacesReadEpochByClient.get(queryClient);
+  if (!byTenant) {
+    byTenant = new Map();
+    assistantWorkspacesReadEpochByClient.set(queryClient, byTenant);
+  }
+  const next = (byTenant.get(tenantId) ?? 0) + 1;
+  byTenant.set(tenantId, next);
+  return next;
+}
+
+export function getAssistantWorkspacesReadEpoch(
+  queryClient: object,
+  tenantId: string,
+): number {
+  return (
+    assistantWorkspacesReadEpochByClient.get(queryClient)?.get(tenantId) ?? 0
+  );
+}
+
+/**
+ * Resolves any active blocking sync error code across component-local state
+ * and the shared React Query cache entry so background refetches and failed
+ * mutations never silently lift an unresolved blocking error (Round 11 R11-2).
+ */
+export function resolveActiveBlockingSyncErrorCode(
+  localCode: AssistantWorkspaceSyncErrorCode | undefined,
+  cached: DesktopAssistantWorkspacesSummary | undefined,
+): AssistantWorkspaceSyncErrorCode | undefined {
+  if (isBlockingSyncErrorCode(localCode)) {
+    return localCode;
+  }
+  if (isBlockingSyncErrorCode(cached?.syncErrorCode)) {
+    return cached.syncErrorCode;
+  }
+  return undefined;
+}
+
+/**
+ * Shared unblock predicate for both Storage Settings and Edit Assistant dialog
+ * (Round 12 R12-2): an explicit user retry (or mutation summary) may clear an
+ * active blocking error ONLY when the returned summary is confirmed online,
+ * carries no sync error code, and has no pending unsynced changes.
+ */
+export function isSummaryHealthyForUnblock(
+  summary: Pick<
+    DesktopAssistantWorkspacesSummary,
+    "daemonStatus" | "hasPendingSync" | "syncErrorCode"
+  >,
+): boolean {
+  return (
+    summary.daemonStatus === "online" &&
+    !summary.syncErrorCode &&
+    summary.hasPendingSync !== true
+  );
+}
+
+/**
+ * Shared availability rule for both Storage Settings and Edit Assistant dialog
+ * (Round 7 P2-06, Round 8 R8-3):
+ * - Explicit row `allocationUnavailable` or explicit blocking summary errors
+ *   (`FOLDER_ALLOCATION_EXHAUSTED`, `CONFIG_CONFLICT`, `INSTANCE_MISMATCH`,
+ *   `PENDING_QUEUE_FULL`) strictly take precedence over any unconfirmed cached
+ *   local `effectivePath`.
+ * - Plain offline (`DAEMON_OFFLINE` with no blocking error) remains openable.
+ */
+export function resolveAssistantFolderAvailability(params: {
+  readonly item?: Pick<
+    DesktopAssistantWorkspaceItem,
+    "allocationUnavailable" | "effectivePath"
+  >;
+  readonly summaryDaemonStatus?: "online" | "offline";
+  readonly summarySyncErrorCode?: AssistantWorkspaceSyncErrorCode;
+}): AssistantFolderAvailability {
+  if (params.item?.allocationUnavailable === true) {
+    return {
+      openUnavailable: true,
+      unavailableCode: "FOLDER_ALLOCATION_EXHAUSTED",
+    };
+  }
+  const summaryCode = params.summarySyncErrorCode;
+  if (summaryCode && BLOCKING_SYNC_ERROR_CODES.has(summaryCode)) {
+    return {
+      openUnavailable: true,
+      unavailableCode: summaryCode,
+    };
+  }
+  const hasConfirmedPath =
+    params.summaryDaemonStatus !== "offline" &&
+    Boolean(params.item?.effectivePath?.trim());
+  if (!hasConfirmedPath && summaryCode && summaryCode !== "DAEMON_OFFLINE") {
+    return {
+      openUnavailable: true,
+      unavailableCode: summaryCode,
+    };
+  }
+  return { openUnavailable: false };
+}
+
+/**
+ * Maps structured Desktop/Daemon assistant-workspace error codes to localized
+ * user-facing i18n copy without ever rendering raw backend English prose.
+ */
+export function resolveAssistantWorkspaceErrorMessage(
+  code: string | undefined,
+  t: (message: (typeof m)[keyof typeof m]) => string,
+): string {
+  switch (code) {
+    case "UNSAFE_PATH":
+      return t(m.assistantErrUnsafePath);
+    case "READ_ONLY_GRANT":
+      return t(m.assistantErrReadOnlyGrant);
+    case "SYMLINK_BLOCKED":
+      return t(m.assistantErrSymlinkBlocked);
+    case "INVALID_AGENT_ID":
+      return t(m.assistantErrInvalidAgent);
+    case "CONFIG_CONFLICT":
+      return t(m.assistantErrConfigConflict);
+    case "PENDING_QUEUE_FULL":
+      return t(m.assistantErrPendingQueueFull);
+    case "FOLDER_ALLOCATION_EXHAUSTED":
+      return t(m.assistantErrFolderAllocationExhausted);
+    case "INSTANCE_MISMATCH":
+      return t(m.assistantErrInstanceMismatch);
+    case "DAEMON_OFFLINE":
+      return t(m.assistantErrDaemonOffline);
+    case "OUTCOME_UNKNOWN":
+      return t(m.assistantErrOutcomeUnknown);
+    case "MIGRATION_LIMIT_EXCEEDED":
+      return t(m.assistantErrMigrationLimit);
+    case "ATOMIC_PUBLISH_UNSUPPORTED":
+      return t(m.assistantErrAtomicPublishUnsupported);
+    case "METADATA_SAVE_FAILED":
+      return t(m.assistantErrMetadataSaveFailed);
+    case "PERMISSION_DENIED":
+      return t(m.assistantErrPermissionDenied);
+    case "READ_ERROR":
+      return t(m.assistantErrReadError);
+    case "COPY_FAILED":
+      return t(m.assistantErrCopyFailed);
+    case "UNSAFE_LINK":
+      return t(m.assistantErrUnsafeLink);
+    case "CANCELLED":
+      return t(m.assistantErrCancelled);
+    case "NOT_FOUND":
+      return t(m.assistantErrNotFound);
+    case "OPEN_FAILED":
+      return t(m.assistantErrOpenFailed);
+    default:
+      return t(m.assistantErrGeneric);
+  }
+}
+
+export function assistantWorkspacesQueryKey(tenantId: string) {
+  return ["desktop-assistant-workspaces", tenantId] as const;
+}
+
+export function getDesktopAssistantWorkspacesApi():
+  | WebDesktopAssistantWorkspacesApi
+  | undefined {
+  if (typeof window === "undefined") return undefined;
+  const candidate = (
+    window as {
+      lingerDesktop?: {
+        assistantWorkspaces?: WebDesktopAssistantWorkspacesApi;
+      };
+    }
+  ).lingerDesktop?.assistantWorkspaces;
+  if (
+    candidate &&
+    typeof candidate.getSummary === "function" &&
+    typeof candidate.pickAndSetDefaultRoot === "function" &&
+    typeof candidate.resetDefaultRoot === "function" &&
+    typeof candidate.pickAndSetAssistantOverride === "function" &&
+    typeof candidate.clearAssistantOverride === "function" &&
+    typeof candidate.openFolder === "function" &&
+    typeof candidate.migrateLegacyOutputs === "function"
+  ) {
+    return candidate;
+  }
+  return undefined;
+}
+
+/**
+ * Formats an OS home directory prefix cleanly as `~` for scannable display
+ * while preserving the exact full path when needed.
+ */
+export function formatFriendlyHomePath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return "";
+  const macMatch = /^\/Users\/[^/]+(\/.*)?$/u.exec(trimmed);
+  if (macMatch) return `~${macMatch[1] ?? ""}`;
+  const linuxMatch = /^\/home\/[^/]+(\/.*)?$/u.exec(trimmed);
+  if (linuxMatch) return `~${linuxMatch[1] ?? ""}`;
+  return trimmed;
 }
 
 export type StorageSegmentId =

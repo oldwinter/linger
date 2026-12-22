@@ -185,12 +185,18 @@ func (s *Service) loadWorkspaceAccountSettings(
 	}); err == nil && len(routeRows) > 0 {
 		routes := make([]WorkspaceSystemModelRoute, 0, len(routeRows))
 		for _, r := range routeRows {
+			var temp *float64
+			if r.RuntimeTemperature.Valid {
+				v := r.RuntimeTemperature.Float64
+				temp = &v
+			}
 			routes = append(routes, WorkspaceSystemModelRoute{
 				WorkloadKind:           r.WorkloadKind,
 				Mode:                   r.Mode,
 				LocalRuntimeType:       r.LocalRuntimeType,
 				RuntimeModel:           r.RuntimeModel,
 				RuntimeReasoningEffort: r.RuntimeReasoningEffort,
+				RuntimeTemperature:     temp,
 			})
 		}
 		settings.SystemModelRoutes = routes
@@ -1181,6 +1187,9 @@ func (s *Service) importSystemModelRoutes(
 					}
 					if effort != "" {
 						params.RuntimeReasoningEffort = pgtype.Text{String: effort, Valid: true}
+					}
+					if r.RuntimeTemperature != nil && *r.RuntimeTemperature >= 0 && *r.RuntimeTemperature <= 2 {
+						params.RuntimeTemperature = pgtype.Float8{Float64: *r.RuntimeTemperature, Valid: true}
 					}
 					if matchKind != "exact" {
 						checklist = append(checklist, PostImportChecklistItem{

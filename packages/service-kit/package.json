@@ -67,6 +67,11 @@
       "linger-production": "./dist/local-model-id.js",
       "default": "./src/local-model-id.ts"
     },
+    "./local-model-sampling": {
+      "types": "./src/local-model-sampling.ts",
+      "linger-production": "./dist/local-model-sampling.js",
+      "default": "./src/local-model-sampling.ts"
+    },
     "./local-pi-model": {
       "types": "./src/local-pi-model.ts",
       "linger-production": "./dist/local-pi-model.js",

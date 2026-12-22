@@ -138,7 +138,7 @@ func (t *claudeTurn) flushResponse(agent string) {
 		return
 	}
 	delete(t.pending, agent)
-	response := ModelResponse{Model: pending.model, MessageID: pending.id}
+	response := ModelResponse{Model: pending.model, MessageID: pending.id, Engine: "claude"}
 	if pending.usage != nil {
 		response.Usage = *pending.usage
 		if pending.model != "" {

@@ -27,6 +27,8 @@ export type RuntimeLastUsageSource =
   | "transcript_step"
   | "context_used";
 
+export type RuntimeCumulativeUsageSource = "usage" | "context_used";
+
 export interface RuntimeTurnMetricsStep {
   readonly sequence: number;
   readonly model?: string;
@@ -38,6 +40,10 @@ export interface RuntimeTurnMetricsStep {
   readonly kvHitRatio?: number;
   readonly cumulativeKvHitRatio?: number;
   readonly kvDegradedReason?: string;
+  readonly engine?: string;
+  readonly promptMs?: number;
+  readonly decodeMs?: number;
+  readonly tokensPerSecond?: number;
 }
 
 export interface RuntimeUsageUpdatedEvent {
@@ -50,6 +56,7 @@ export interface RuntimeUsageUpdatedEvent {
   readonly lastUsage: RuntimeUsageTokenCounts;
   readonly lastUsageSource?: RuntimeLastUsageSource;
   readonly cumulativeUsage: RuntimeUsageTokenCounts;
+  readonly cumulativeUsageSource?: RuntimeCumulativeUsageSource;
   readonly requestCount: number;
   readonly toolCount: number;
   readonly toolErrorCount: number;
@@ -57,6 +64,11 @@ export interface RuntimeUsageUpdatedEvent {
   readonly kvHitRatio?: number;
   readonly cumulativeKvHitRatio?: number;
   readonly kvDegradedReason?: string;
+  readonly engine?: string;
+  readonly isLocal?: boolean;
+  readonly promptMs?: number;
+  readonly decodeMs?: number;
+  readonly tokensPerSecond?: number;
   readonly final?: boolean;
   readonly steps?: readonly RuntimeTurnMetricsStep[];
 }
@@ -266,6 +278,24 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
       const hasYieldedStage = events.some(
         ({ event }) => "stage" in event && event.stage === "yielded",
       );
+      const hasReplyTelemetryFields = events.some(
+        ({ event }) =>
+          event.type === "usage.updated" &&
+          ("cumulative_usage_source" in event ||
+            "engine" in event ||
+            "is_local" in event ||
+            "prompt_ms" in event ||
+            "decode_ms" in event ||
+            "tokens_per_second" in event ||
+            (Array.isArray(event.steps) &&
+              event.steps.some(
+                (step) =>
+                  "engine" in step ||
+                  "prompt_ms" in step ||
+                  "decode_ms" in step ||
+                  "tokens_per_second" in step,
+              ))),
+      );
       const hasLastUsageSource = events.some(
         ({ event }) =>
           event.type === "usage.updated" && "last_usage_source" in event,
@@ -276,6 +306,42 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
           if ("stage" in event && event.stage === "yielded") {
             const { stage: _, ...rest } = event;
             return [{ ...offered, event: rest }];
+          }
+          return [offered];
+        }
+        if (hasReplyTelemetryFields) {
+          if (event.type === "usage.updated") {
+            const {
+              cumulative_usage_source: _cumulativeUsageSource,
+              engine: _engine,
+              is_local: _isLocal,
+              prompt_ms: _promptMs,
+              decode_ms: _decodeMs,
+              tokens_per_second: _tps,
+              steps,
+              ...rest
+            } = event;
+            const strippedSteps = steps?.map((step) => {
+              const {
+                engine: _stepEngine,
+                prompt_ms: _stepPromptMs,
+                decode_ms: _stepDecodeMs,
+                tokens_per_second: _stepTps,
+                ...stepRest
+              } = step;
+              return stepRest;
+            });
+            return [
+              {
+                ...offered,
+                event: {
+                  ...rest,
+                  ...(strippedSteps === undefined
+                    ? {}
+                    : { steps: strippedSteps }),
+                },
+              },
+            ];
           }
           return [offered];
         }
@@ -545,6 +611,45 @@ const toContractUsageTokenCounts = (counts: RuntimeUsageTokenCounts) => {
   };
 };
 
+const MAX_CONTRACT_TOKENS_PER_SECOND = 1e7;
+const MAX_CONTRACT_TELEMETRY_MS = 31_536_000_000;
+
+const sanitizeOptionalContractTelemetryMs = (
+  value: number | undefined,
+): number | undefined => {
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 0 ||
+    value > MAX_CONTRACT_TELEMETRY_MS
+  ) {
+    return undefined;
+  }
+  return value;
+};
+
+const sanitizeOptionalContractTokensPerSecond = (
+  value: number | undefined,
+): number | undefined => {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    value > MAX_CONTRACT_TOKENS_PER_SECOND
+  ) {
+    return undefined;
+  }
+  const rounded = Math.round(value * 100) / 100;
+  if (
+    !Number.isFinite(rounded) ||
+    rounded < 0 ||
+    rounded > MAX_CONTRACT_TOKENS_PER_SECOND
+  ) {
+    return undefined;
+  }
+  return rounded;
+};
+
 const toContractUsageUpdatedEvent = (
   update: RuntimeUsageUpdatedEvent,
 ): Extract<OfferedEvent["event"], { type: "usage.updated" }> => {
@@ -563,12 +668,25 @@ const toContractUsageUpdatedEvent = (
     throw new TypeError("Runtime usage model is invalid");
   }
   if (
+    update.engine !== undefined &&
+    (update.engine.trim().length === 0 || [...update.engine].length > 64)
+  ) {
+    throw new TypeError("Runtime usage engine is invalid");
+  }
+  if (
     update.lastUsageSource !== undefined &&
     update.lastUsageSource !== "native_step" &&
     update.lastUsageSource !== "transcript_step" &&
     update.lastUsageSource !== "context_used"
   ) {
     throw new TypeError("Runtime usage last_usage_source is invalid");
+  }
+  if (
+    update.cumulativeUsageSource !== undefined &&
+    update.cumulativeUsageSource !== "usage" &&
+    update.cumulativeUsageSource !== "context_used"
+  ) {
+    throw new TypeError("Runtime usage cumulative_usage_source is invalid");
   }
   if (
     update.kvDegradedReason !== undefined &&
@@ -593,6 +711,12 @@ const toContractUsageUpdatedEvent = (
       (step.model.trim().length === 0 || [...step.model].length > 200)
     ) {
       throw new TypeError("Runtime usage step model is invalid");
+    }
+    if (
+      step.engine !== undefined &&
+      (step.engine.trim().length === 0 || [...step.engine].length > 64)
+    ) {
+      throw new TypeError("Runtime usage step engine is invalid");
     }
     if (
       step.kvDegradedReason !== undefined &&
@@ -643,6 +767,19 @@ const toContractUsageUpdatedEvent = (
       ...(step.kvDegradedReason === undefined
         ? {}
         : { kv_degraded_reason: step.kvDegradedReason.trim() }),
+      ...(step.engine === undefined ? {} : { engine: step.engine.trim() }),
+      ...(() => {
+        const prompt_ms = sanitizeOptionalContractTelemetryMs(step.promptMs);
+        const decode_ms = sanitizeOptionalContractTelemetryMs(step.decodeMs);
+        const tokens_per_second = sanitizeOptionalContractTokensPerSecond(
+          step.tokensPerSecond,
+        );
+        return {
+          ...(prompt_ms === undefined ? {} : { prompt_ms }),
+          ...(decode_ms === undefined ? {} : { decode_ms }),
+          ...(tokens_per_second === undefined ? {} : { tokens_per_second }),
+        };
+      })(),
     };
   });
   return {
@@ -680,6 +817,9 @@ const toContractUsageUpdatedEvent = (
       ? {}
       : { last_usage_source: update.lastUsageSource }),
     cumulative_usage: toContractUsageTokenCounts(update.cumulativeUsage),
+    ...(update.cumulativeUsageSource === undefined
+      ? {}
+      : { cumulative_usage_source: update.cumulativeUsageSource }),
     request_count: assertNonNegativeInt(update.requestCount, "request_count"),
     tool_count: assertNonNegativeInt(update.toolCount, "tool_count"),
     tool_error_count: assertNonNegativeInt(
@@ -701,6 +841,20 @@ const toContractUsageUpdatedEvent = (
     ...(update.kvDegradedReason === undefined
       ? {}
       : { kv_degraded_reason: update.kvDegradedReason.trim() }),
+    ...(update.engine === undefined ? {} : { engine: update.engine.trim() }),
+    ...(update.isLocal === undefined ? {} : { is_local: update.isLocal }),
+    ...(() => {
+      const prompt_ms = sanitizeOptionalContractTelemetryMs(update.promptMs);
+      const decode_ms = sanitizeOptionalContractTelemetryMs(update.decodeMs);
+      const tokens_per_second = sanitizeOptionalContractTokensPerSecond(
+        update.tokensPerSecond,
+      );
+      return {
+        ...(prompt_ms === undefined ? {} : { prompt_ms }),
+        ...(decode_ms === undefined ? {} : { decode_ms }),
+        ...(tokens_per_second === undefined ? {} : { tokens_per_second }),
+      };
+    })(),
     ...(update.final === undefined ? {} : { final: update.final }),
     ...(steps === undefined || steps.length === 0 ? {} : { steps }),
   };

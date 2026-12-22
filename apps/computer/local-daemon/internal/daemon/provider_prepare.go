@@ -384,6 +384,7 @@ func (d *Daemon) resolveProviderPrepareSpec(ctx context.Context, command protoco
 	}
 	d.applyLocalModelPiProfile(&spec)
 	spec.SupportsActivityProgress = d.activityProgress.Load()
+	spec.SupportsModelResponseTelemetry = d.modelResponseTelemetry.Load()
 	spec.ContextWindow = d.resolveLocalModelContextWindow(spec.Provider, spec.Model, spec.ContextWindow)
 	return spec, "", ""
 }

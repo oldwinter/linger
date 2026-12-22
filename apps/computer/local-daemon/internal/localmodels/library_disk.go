@@ -49,6 +49,8 @@ type diskModelRecord struct {
 	ID               string
 	State            string
 	PiModel          string
+	TopPiModel       string
+	GatewayModel     string
 	BaseURL          string
 	HealthURL        string
 	ServedModel      string
@@ -84,18 +86,20 @@ type rawRuntimeIndex struct {
 }
 
 type rawRuntimeIndexModel struct {
-	ID         string  `json:"id"`
-	State      string  `json:"state"`
-	Pool       string  `json:"pool"`
-	Engine     string  `json:"engine"`
-	PiModel    string  `json:"pi_model"`
-	BaseURL    string  `json:"base_url"`
-	HealthURL  string  `json:"health_url"`
-	SlotsURL   *string `json:"slots_url"`
-	MetricsURL *string `json:"metrics_url"`
-	APIKeyFile string  `json:"api_key_file"`
-	ErrorCode  string  `json:"error_code"`
-	Error      *struct {
+	ID           string  `json:"id"`
+	State        string  `json:"state"`
+	Pool         string  `json:"pool"`
+	Engine       string  `json:"engine"`
+	PiModel      string  `json:"pi_model"`
+	GatewayModel string  `json:"gateway_model"`
+	Model        string  `json:"model"`
+	BaseURL      string  `json:"base_url"`
+	HealthURL    string  `json:"health_url"`
+	SlotsURL     *string `json:"slots_url"`
+	MetricsURL   *string `json:"metrics_url"`
+	APIKeyFile   string  `json:"api_key_file"`
+	ErrorCode    string  `json:"error_code"`
+	Error        *struct {
 		Code string `json:"code"`
 	} `json:"error"`
 	PiSpec json.RawMessage `json:"pi_spec"`
@@ -352,15 +356,18 @@ func parseRuntimeIndexModel(doc rawRuntimeIndexModel) (diskModelRecord, bool) {
 		normalizedEngine = normalizeEngineName(rawEngine)
 	}
 	rec := diskModelRecord{
-		ID:         id,
-		State:      strings.TrimSpace(doc.State),
-		Pool:       strings.TrimSpace(doc.Pool),
-		Engine:     normalizedEngine,
-		BaseURL:    strings.TrimSpace(doc.BaseURL),
-		HealthURL:  strings.TrimSpace(doc.HealthURL),
-		SlotsURL:   derefString(doc.SlotsURL),
-		MetricsURL: derefString(doc.MetricsURL),
-		PiSpec:     piSpec,
+		ID:           id,
+		State:        strings.TrimSpace(doc.State),
+		Pool:         strings.TrimSpace(doc.Pool),
+		Engine:       normalizedEngine,
+		TopPiModel:   NormalizeLocalPiModel(strings.TrimSpace(doc.PiModel)),
+		GatewayModel: strings.TrimSpace(doc.GatewayModel),
+		ServedModel:  strings.TrimSpace(doc.Model),
+		BaseURL:      strings.TrimSpace(doc.BaseURL),
+		HealthURL:    strings.TrimSpace(doc.HealthURL),
+		SlotsURL:     derefString(doc.SlotsURL),
+		MetricsURL:   derefString(doc.MetricsURL),
+		PiSpec:       piSpec,
 	}
 	if apiKeyFile := strings.TrimSpace(doc.APIKeyFile); isSafeAbsolutePath(apiKeyFile) {
 		rec.APIKeyFile = filepath.Clean(apiKeyFile)
@@ -615,10 +622,12 @@ func parseDiskModelRecord(raw []byte) (diskModelRecord, bool) {
 		rec.Engine = normalizeEngineName(piSpec.Engine)
 	}
 
-	piModel := strings.TrimSpace(doc.PiModel)
-	if piModel == "" && doc.Registration != nil {
-		piModel = strings.TrimSpace(doc.Registration.PiModel)
+	topPiModel := strings.TrimSpace(doc.PiModel)
+	if topPiModel == "" && doc.Registration != nil {
+		topPiModel = strings.TrimSpace(doc.Registration.PiModel)
 	}
+	rec.TopPiModel = NormalizeLocalPiModel(topPiModel)
+	piModel := topPiModel
 	if piModel == "" && rec.PiSpec != nil {
 		piModel = strings.TrimSpace(rec.PiSpec.PiModel)
 	}
@@ -686,6 +695,144 @@ func (rec diskModelRecord) healthURL() string {
 	return loopbackHealthURL(baseURL, true)
 }
 
+// endpointKeyBinding pairs one layer's endpoint URL with its cleaned API key
+// file path, served request model name, and registered model aliases. Neither
+// key paths nor model names/aliases are ever inherited across different
+// canonical endpoints.
+type endpointKeyBinding struct {
+	baseURL      string
+	apiKeyFile   string
+	requestModel string
+	aliases      []string
+}
+
+func uniqueNonEmptyStrings(values ...string) []string {
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			continue
+		}
+		duplicate := false
+		for _, existing := range out {
+			if existing == trimmed {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+// resolveEndpointKeyBindings returns the same-layer atomic
+// (baseURL, apiKeyFile, requestModel, aliases) bindings declared by a disk
+// model record. When top-level and nested pi_spec declare different canonical
+// endpoints, each layer keeps strictly its own key path, served model name,
+// and registered aliases; cross-layer merging is permitted only when both
+// layers share the same canonical endpoint or one layer omits its endpoint.
+func (rec diskModelRecord) resolveEndpointKeyBindings() []endpointKeyBinding {
+	topURL := strings.TrimSpace(rec.BaseURL)
+	topKey := ""
+	if p := strings.TrimSpace(rec.APIKeyFile); isSafeAbsolutePath(p) {
+		topKey = filepath.Clean(p)
+	}
+	topModel := strings.TrimSpace(rec.ServedModel)
+	topGatewayModel := strings.TrimSpace(rec.GatewayModel)
+	topPiModel := NormalizeLocalPiModel(strings.TrimSpace(rec.TopPiModel))
+
+	var specURL, specKey, specModel, specPiModel string
+	if rec.PiSpec != nil {
+		specURL = strings.TrimSpace(rec.PiSpec.BaseURL)
+		if p := strings.TrimSpace(rec.PiSpec.APIKeyFile); isSafeAbsolutePath(p) {
+			specKey = filepath.Clean(p)
+		}
+		specModel = strings.TrimSpace(rec.PiSpec.Model)
+		specPiModel = NormalizeLocalPiModel(strings.TrimSpace(rec.PiSpec.PiModel))
+	}
+	if specURL != "" && topURL != "" && !sameEndpointRoot(specURL, topURL) {
+		specReqModel := specModel
+		if specReqModel == "" {
+			specReqModel = rec.ID
+		}
+		topReqModel := topModel
+		if topReqModel == "" {
+			topReqModel = rec.ID
+		}
+		return []endpointKeyBinding{
+			{
+				baseURL:      specURL,
+				apiKeyFile:   specKey,
+				requestModel: specReqModel,
+				aliases:      uniqueNonEmptyStrings(rec.ID, specModel, specPiModel),
+			},
+			{
+				baseURL:      topURL,
+				apiKeyFile:   topKey,
+				requestModel: topReqModel,
+				aliases:      uniqueNonEmptyStrings(rec.ID, topModel, topGatewayModel, topPiModel),
+			},
+		}
+	}
+	effectiveURL := specURL
+	if effectiveURL == "" {
+		effectiveURL = topURL
+	}
+	effectiveKey := specKey
+	if effectiveKey == "" {
+		effectiveKey = topKey
+	}
+	if effectiveURL == "" && effectiveKey == "" {
+		return nil
+	}
+	reqModel := specModel
+	if reqModel == "" {
+		reqModel = topModel
+	}
+	if reqModel == "" {
+		reqModel = rec.ID
+	}
+	return []endpointKeyBinding{{
+		baseURL:      effectiveURL,
+		apiKeyFile:   effectiveKey,
+		requestModel: reqModel,
+		aliases:      uniqueNonEmptyStrings(rec.ID, rec.PiModel, topPiModel, topModel, topGatewayModel, specModel, specPiModel),
+	}}
+}
+
+// resolvePrimaryEndpointAuth returns the primary atomic (baseURL, apiKeyFile)
+// binding for this record (matching toDirectPiSpec precedence, without ever
+// inheriting a key path across different endpoints).
+func (rec diskModelRecord) resolvePrimaryEndpointAuth() (baseURL, apiKeyFile string) {
+	bindings := rec.resolveEndpointKeyBindings()
+	if len(bindings) == 0 {
+		return "", ""
+	}
+	return bindings[0].baseURL, bindings[0].apiKeyFile
+}
+
+// resolveAuthBindingForEndpoint returns the same-layer atomic binding matching
+// BOTH targetBaseURL and exact model ID or registered alias on that layer.
+func (rec diskModelRecord) resolveAuthBindingForEndpoint(targetBaseURL, targetModel string) (endpointKeyBinding, bool) {
+	trimmedModel := strings.TrimSpace(targetModel)
+	if trimmedModel == "" {
+		return endpointKeyBinding{}, false
+	}
+	for _, binding := range rec.resolveEndpointKeyBindings() {
+		if !sameEndpointRoot(binding.baseURL, targetBaseURL) {
+			continue
+		}
+		for _, alias := range binding.aliases {
+			if alias == trimmedModel {
+				return binding, true
+			}
+		}
+	}
+	return endpointKeyBinding{}, false
+}
+
 // toDirectPiSpec extracts a DirectPiModelSpec from a persisted pi_spec (when
 // emitted by newer simplex-localmodels kits) or synthesizes one from the record
 // fields and deploy_dir/api-key for kits <= 0.1.0.dev103. Non-loopback
@@ -733,16 +880,7 @@ func (rec diskModelRecord) toDirectPiSpec() (DirectPiModelSpec, bool) {
 		if strings.TrimSpace(spec.API) == "" {
 			spec.API = "openai-completions"
 		}
-		if strings.TrimSpace(spec.APIKeyFile) != "" {
-			if isSafeAbsolutePath(spec.APIKeyFile) {
-				spec.APIKeyFile = filepath.Clean(strings.TrimSpace(spec.APIKeyFile))
-			} else {
-				spec.APIKeyFile = ""
-			}
-		}
-		if spec.APIKeyFile == "" {
-			spec.APIKeyFile = rec.APIKeyFile
-		}
+		_, spec.APIKeyFile = rec.resolvePrimaryEndpointAuth()
 		if strings.TrimSpace(spec.Engine) == "" && rec.Engine != "" {
 			spec.Engine = rec.Engine
 		}

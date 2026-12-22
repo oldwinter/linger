@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
@@ -951,9 +952,20 @@ func validByokAddress(baseURL, path, endpoint string, protocol httpapi.ByokProto
 		len(endpoint) <= 256 && byokURLPathPattern.MatchString(endpoint)
 }
 
+func validByokDisplayName(name *string) bool {
+	if name == nil {
+		return true
+	}
+	if strings.ContainsAny(*name, "\r\n\x00") {
+		return false
+	}
+	return utf8.RuneCountInString(strings.TrimSpace(*name)) <= 64
+}
+
 func validByokInput(input httpapi.ByokInput) bool {
 	return validByokAddress(input.BaseUrl, input.Path, input.Endpoint, input.Protocol) &&
 		strings.TrimSpace(input.ModelId) != "" && len(input.ModelId) <= 256 &&
+		validByokDisplayName(input.DisplayName) &&
 		(input.ApiKey == nil || len(*input.ApiKey) <= 4096) &&
 		(input.ContextWindow == nil || *input.ContextWindow >= 1)
 }

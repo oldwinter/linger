@@ -103,9 +103,12 @@ func TestBYORACPUsageParsingSizeDiscoveryAndUnavailableFallback(t *testing.T) {
 		for range turn.events {
 		}
 		outcome := <-turn.outcome
-		want := TokenCount{Input: 8400}
-		if outcome.Usage["model-fast"] != want || outcome.LastUsage["model-fast"] != want {
-			t.Fatalf("usage=%+v last=%+v want %+v", outcome.Usage, outcome.LastUsage, want)
+		wantLast := TokenCount{Input: 8400}
+		if outcome.Usage != nil {
+			t.Fatalf("expected nil Usage for pure usage_update.used occupancy reading, got %+v", outcome.Usage)
+		}
+		if outcome.LastUsage["model-fast"] != wantLast {
+			t.Fatalf("last=%+v want %+v", outcome.LastUsage, wantLast)
 		}
 	})
 
@@ -441,6 +444,56 @@ func TestBYORACPUsageParsingSizeDiscoveryAndUnavailableFallback(t *testing.T) {
 		}
 		if turn.discoveredContextWindow != 0 {
 			t.Fatalf("turn.discoveredContextWindow = %d, want 0", turn.discoveredContextWindow)
+		}
+	})
+
+	t.Run("real_input_only_prompt_usage_tags_explicit_usage_step_not_context_used", func(t *testing.T) {
+		inv := byorHelperInvocation(t, map[string]string{
+			"BYOR_ACP_MODE":       "prompt_input_only_usage",
+			"BYOR_ACP_EXPECT_ARG": "--acp",
+		})
+		byor, _ := LookupBYORSpec("gemini")
+		workDir := t.TempDir()
+		runCtx, runCancel := context.WithCancel(ctx)
+		turn := &byorACPTurn{
+			spec:     byor,
+			profile:  Profile{Env: invocationEnvMap(inv.Env)},
+			runSpec:  RunSpec{Dir: workDir, Model: "model-pro"},
+			runCtx:   runCtx,
+			cancel:   runCancel,
+			events:   make(chan Event, 32),
+			outcome:  make(chan Outcome, 1),
+			tools:    map[byorToolCallKey]BackgroundTool{},
+			requests: newModelRequestClock(GranularityDelta),
+		}
+		proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
+		if err != nil {
+			runCancel()
+			t.Fatalf("startBYORACPProcess: %v", err)
+		}
+		turn.proc = proc
+		go turn.drive("input-only prompt", []any{})
+
+		var modelResp *ModelResponse
+		for ev := range turn.events {
+			if ev.Kind == EventModelResponse && ev.Response != nil {
+				copied := *ev.Response
+				modelResp = &copied
+			}
+		}
+		outcome := <-turn.outcome
+		want := TokenCount{Input: 150, Output: 0}
+		if outcome.Status != statusCompleted {
+			t.Fatalf("status=%q want completed", outcome.Status)
+		}
+		if modelResp == nil {
+			t.Fatal("expected EventModelResponse for real input-only prompt usage")
+		}
+		if modelResp.Usage != want {
+			t.Fatalf("modelResp.Usage = %+v, want %+v", modelResp.Usage, want)
+		}
+		if modelResp.MessageID != "usage-step-1" {
+			t.Fatalf("modelResp.MessageID = %q, want %q (must explicitly distinguish real usage from context-used-step-1)", modelResp.MessageID, "usage-step-1")
 		}
 	})
 }

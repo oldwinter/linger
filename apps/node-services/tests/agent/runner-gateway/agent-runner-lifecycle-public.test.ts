@@ -115,7 +115,7 @@ describe("RunnerGateway", () => {
           gateway.readReadyLocalAgentRunnerRevision(options),
         ).toThrow();
         await acknowledgeEnsuredAgent(current, next);
-        await expect(retry).resolves.toBe(1);
+        await expect(retry).resolves.toBe(2);
       } finally {
         send.resolve();
         current.disconnect();
@@ -347,7 +347,7 @@ describe("RunnerGateway", () => {
       send.reject(new Error("old send failed late"));
       await nextTurn();
       await acknowledgeEnsuredAgent(current, next);
-      await expect(retry).resolves.toBe(1);
+      await expect(retry).resolves.toBe(2);
     } finally {
       send.resolve();
       gateway.close();

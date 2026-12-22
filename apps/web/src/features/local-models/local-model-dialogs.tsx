@@ -2,6 +2,7 @@ import { Alert02Icon } from "@hugeicons/core-free-icons";
 import type { ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
+import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { commonMessages } from "@/i18n/common.messages";
@@ -54,6 +55,7 @@ function withAgents(text: string, names: readonly string[], t: Translate) {
  */
 export function MakeRoomDialog({
   assignableAgents = [],
+  blockedReason,
   check,
   disabled,
   entry,
@@ -64,6 +66,8 @@ export function MakeRoomDialog({
   view,
 }: {
   assignableAgents?: readonly AssignableLocalModelAgent[];
+  /** Shown when the target variant is no longer eligible under active filters. */
+  blockedReason?: string;
   check: LoadCheck;
   /** The model can no longer be loaded, or its Computer took no actions. */
   disabled: boolean;
@@ -147,7 +151,7 @@ export function MakeRoomDialog({
           </Button>
           {enough ? (
             <Button
-              disabled={disabled}
+              disabled={disabled || Boolean(blockedReason)}
               onClick={() => onConfirm(unloadIds, switchAgentIds)}
               size="compact"
               tone="primary"
@@ -156,7 +160,7 @@ export function MakeRoomDialog({
             </Button>
           ) : allowForceLoad && onForceLoad ? (
             <Button
-              disabled={disabled}
+              disabled={disabled || Boolean(blockedReason)}
               onClick={() => onForceLoad([], switchAgentIds)}
               size="compact"
               // A risky way out, so it is not the dialog's main action.
@@ -173,7 +177,9 @@ export function MakeRoomDialog({
         enough ? t(m.makeRoomTitleNamed, { name }) : t(m.notEnoughMemoryTitle)
       }
     >
-      {null}
+      {blockedReason ? (
+        <FormFeedback tone="warning">{blockedReason}</FormFeedback>
+      ) : null}
     </ModalDialog>
   );
 }

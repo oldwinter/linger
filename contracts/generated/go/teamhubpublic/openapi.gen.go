@@ -941,6 +941,24 @@ func (e AgentRuntimeCreatePlacementType) Valid() bool {
 	}
 }
 
+// Defines values for AgentRuntimeCumulativeUsageSource.
+const (
+	AgentRuntimeCumulativeUsageSourceContextUsed AgentRuntimeCumulativeUsageSource = "context_used"
+	AgentRuntimeCumulativeUsageSourceUsage       AgentRuntimeCumulativeUsageSource = "usage"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeCumulativeUsageSource enum.
+func (e AgentRuntimeCumulativeUsageSource) Valid() bool {
+	switch e {
+	case AgentRuntimeCumulativeUsageSourceContextUsed:
+		return true
+	case AgentRuntimeCumulativeUsageSourceUsage:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimeEstimatedContextBreakdownMethod.
 const (
 	CharEstimateV1 AgentRuntimeEstimatedContextBreakdownMethod = "char_estimate_v1"
@@ -10316,6 +10334,27 @@ func (e MessageKind) Valid() bool {
 	}
 }
 
+// Defines values for MessageReplyTelemetryGranularity.
+const (
+	Block MessageReplyTelemetryGranularity = "block"
+	Delta MessageReplyTelemetryGranularity = "delta"
+	Item  MessageReplyTelemetryGranularity = "item"
+)
+
+// Valid indicates whether the value is a known member of the MessageReplyTelemetryGranularity enum.
+func (e MessageReplyTelemetryGranularity) Valid() bool {
+	switch e {
+	case Block:
+		return true
+	case Delta:
+		return true
+	case Item:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MobileRelayNodeKind.
 const (
 	MobileRelayNodeKindCustom   MobileRelayNodeKind = "custom"
@@ -18539,6 +18578,9 @@ type AgentRuntimeCreatePlacement struct {
 // AgentRuntimeCreatePlacementType defines model for AgentRuntimeCreatePlacement.Type.
 type AgentRuntimeCreatePlacementType string
 
+// AgentRuntimeCumulativeUsageSource Explicit provenance of cumulative_usage: usage (verified real token consumption aggregated across non-occupancy steps) or context_used (run only observed context-window occupancy readings with zero real consumption). Omitted on legacy payloads predating cumulative provenance.
+type AgentRuntimeCumulativeUsageSource string
+
 // AgentRuntimeEstimatedContextBreakdown defines model for AgentRuntimeEstimatedContextBreakdown.
 type AgentRuntimeEstimatedContextBreakdown struct {
 	Estimated                bool                                        `json:"estimated"`
@@ -18662,6 +18704,8 @@ type AgentRuntimeTurnMetricsGranularity string
 // AgentRuntimeTurnMetricsStep defines model for AgentRuntimeTurnMetricsStep.
 type AgentRuntimeTurnMetricsStep struct {
 	CumulativeKvHitRatio *float64 `json:"cumulative_kv_hit_ratio,omitempty"`
+	DecodeMs             *int64   `json:"decode_ms,omitempty"`
+	Engine               *string  `json:"engine,omitempty"`
 	FirstItemAtUnixMs    *int64   `json:"first_item_at_unix_ms,omitempty"`
 
 	// Granularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
@@ -18669,9 +18713,11 @@ type AgentRuntimeTurnMetricsStep struct {
 	KvDegradedReason  *string                            `json:"kv_degraded_reason,omitempty"`
 	KvHitRatio        *float64                           `json:"kv_hit_ratio,omitempty"`
 	Model             *string                            `json:"model,omitempty"`
+	PromptMs          *int64                             `json:"prompt_ms,omitempty"`
 	RespondedAtUnixMs int64                              `json:"responded_at_unix_ms"`
 	Sequence          int32                              `json:"sequence"`
 	StartedAtUnixMs   int64                              `json:"started_at_unix_ms"`
+	TokensPerSecond   *float64                           `json:"tokens_per_second,omitempty"`
 	Usage             AgentRuntimeUsageTokenCounts       `json:"usage"`
 }
 
@@ -18686,14 +18732,20 @@ type AgentRuntimeUsageTokenCounts struct {
 
 // AgentRuntimeUsageUpdatedEvent defines model for AgentRuntimeUsageUpdatedEvent.
 type AgentRuntimeUsageUpdatedEvent struct {
-	CumulativeKvHitRatio      *float64                               `json:"cumulative_kv_hit_ratio,omitempty"`
-	CumulativeUsage           AgentRuntimeUsageTokenCounts           `json:"cumulative_usage"`
+	CumulativeKvHitRatio *float64                     `json:"cumulative_kv_hit_ratio,omitempty"`
+	CumulativeUsage      AgentRuntimeUsageTokenCounts `json:"cumulative_usage"`
+
+	// CumulativeUsageSource Explicit provenance of cumulative_usage: usage (verified real token consumption aggregated across non-occupancy steps) or context_used (run only observed context-window occupancy readings with zero real consumption). Omitted on legacy payloads predating cumulative provenance.
+	CumulativeUsageSource     *AgentRuntimeCumulativeUsageSource     `json:"cumulative_usage_source,omitempty"`
+	DecodeMs                  *int64                                 `json:"decode_ms,omitempty"`
+	Engine                    *string                                `json:"engine,omitempty"`
 	EstimatedContextBreakdown *AgentRuntimeEstimatedContextBreakdown `json:"estimated_context_breakdown,omitempty"`
 	Final                     *bool                                  `json:"final,omitempty"`
 	FirstItemAtUnixMs         *int64                                 `json:"first_item_at_unix_ms,omitempty"`
 
 	// Granularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
 	Granularity      *AgentRuntimeTurnMetricsGranularity `json:"granularity,omitempty"`
+	IsLocal          *bool                               `json:"is_local,omitempty"`
 	KvDegradedReason *string                             `json:"kv_degraded_reason,omitempty"`
 	KvHitRatio       *float64                            `json:"kv_hit_ratio,omitempty"`
 	LastUsage        AgentRuntimeUsageTokenCounts        `json:"last_usage"`
@@ -18701,10 +18753,12 @@ type AgentRuntimeUsageUpdatedEvent struct {
 	// LastUsageSource Verified single-step provenance of last_usage: native_step (per-request response on non-ACP runtimes), transcript_step (per-step transcript record on ACP runtimes), or context_used (single-step usage_update.used context reading). Omitted when unverified or scrubbed.
 	LastUsageSource   *AgentRuntimeLastUsageSource   `json:"last_usage_source,omitempty"`
 	Model             *string                        `json:"model,omitempty"`
+	PromptMs          *int64                         `json:"prompt_ms,omitempty"`
 	RequestCount      int32                          `json:"request_count"`
 	RespondedAtUnixMs *int64                         `json:"responded_at_unix_ms,omitempty"`
 	StartedAtUnixMs   *int64                         `json:"started_at_unix_ms,omitempty"`
 	Steps             *[]AgentRuntimeTurnMetricsStep `json:"steps,omitempty"`
+	TokensPerSecond   *float64                       `json:"tokens_per_second,omitempty"`
 	ToolCount         int32                          `json:"tool_count"`
 	ToolErrorCount    int32                          `json:"tool_error_count"`
 	ToolTotalMs       int64                          `json:"tool_total_ms"`
@@ -19029,10 +19083,19 @@ type ApplySystemModelRoutePresetRequest struct {
 	LocalRuntimeType *LocalRuntimeType `json:"local_runtime_type,omitempty"`
 
 	// Preset Bulk preset applied across background system workloads. `token_saving` routes background workloads onto one lower-cost or local Runtime target; `follow_another_me` resets them to inherit Another Me.
-	Preset                 SystemModelRoutePresetKind  `json:"preset"`
+	Preset SystemModelRoutePresetKind `json:"preset"`
+
+	// ResetWorkloads Optional workloads reset back to follow_another_me in the same atomic preset transaction (for example when applying a smart tiered preset for small local models).
+	ResetWorkloads         *[]SystemWorkloadKind       `json:"reset_workloads,omitempty"`
 	RuntimeModel           *string                     `json:"runtime_model,omitempty"`
 	RuntimeReasoningEffort *SystemModelReasoningEffort `json:"runtime_reasoning_effort,omitempty"`
-	Workloads              *[]SystemWorkloadKind       `json:"workloads,omitempty"`
+
+	// RuntimeTemperature Optional explicit sampling temperature applied across the preset's routed workloads. Omitted/null follows each model family's recommended background temperature.
+	RuntimeTemperature *float64 `json:"runtime_temperature,omitempty"`
+
+	// WorkloadEfforts Optional per-workload reasoning effort overrides applied alongside workloads in the same preset transaction.
+	WorkloadEfforts *map[string]SystemModelReasoningEffort `json:"workload_efforts,omitempty"`
+	Workloads       *[]SystemWorkloadKind                  `json:"workloads,omitempty"`
 }
 
 // ApplySystemModelRoutePresetResponse defines model for ApplySystemModelRoutePresetResponse.
@@ -19698,6 +19761,9 @@ type ByokInput struct {
 	BaseUrl       string  `json:"base_url"`
 	ContextWindow *int    `json:"context_window,omitempty"`
 
+	// DisplayName Optional user-defined alias for UI display only; upstream requests always send model_id.
+	DisplayName *string `json:"display_name,omitempty"`
+
 	// Endpoint A path appended to a BYOK base URL: empty, or whole segments each led by one slash, so it can only extend the base URL's path.
 	Endpoint ByokUrlPath `json:"endpoint"`
 	ModelId  string      `json:"model_id"`
@@ -19758,6 +19824,9 @@ type ByokSummary struct {
 	BaseUrl       *string `json:"base_url,omitempty"`
 	Configured    bool    `json:"configured"`
 	ContextWindow *int    `json:"context_window,omitempty"`
+
+	// DisplayName Optional user-defined alias for UI display only; empty when unset.
+	DisplayName *string `json:"display_name,omitempty"`
 
 	// Endpoint A path appended to a BYOK base URL: empty, or whole segments each led by one slash, so it can only extend the base URL's path.
 	Endpoint *ByokUrlPath `json:"endpoint,omitempty"`
@@ -28713,7 +28782,8 @@ type Message struct {
 	RawMessage string `json:"raw_message"`
 
 	// Reactions Public emoji Reactions grouped by Reaction ID in first-reacted order. Omitted when the Message has none or does not support Reactions.
-	Reactions *[]MessageReaction `json:"reactions,omitempty"`
+	Reactions      *[]MessageReaction     `json:"reactions,omitempty"`
+	ReplyTelemetry *MessageReplyTelemetry `json:"reply_telemetry,omitempty"`
 
 	// ReplyToMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	ReplyToMessageId *Id `json:"reply_to_message_id,omitempty"`
@@ -29032,6 +29102,33 @@ type MessageReactionsChangedPayload struct {
 	Reactions []MessageReaction `json:"reactions"`
 }
 
+// MessageReplyTelemetry defines model for MessageReplyTelemetry.
+type MessageReplyTelemetry struct {
+	CacheHitRatio    *float64                          `json:"cache_hit_ratio,omitempty"`
+	CacheReadTokens  *int64                            `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens *int64                            `json:"cache_write_tokens,omitempty"`
+	DecodeMs         *int64                            `json:"decode_ms,omitempty"`
+	DurationMs       *int64                            `json:"duration_ms,omitempty"`
+	Engine           *string                           `json:"engine,omitempty"`
+	Final            *bool                             `json:"final,omitempty"`
+	Granularity      *MessageReplyTelemetryGranularity `json:"granularity,omitempty"`
+	InputTokens      *int64                            `json:"input_tokens,omitempty"`
+	IsLocal          *bool                             `json:"is_local,omitempty"`
+	Model            *string                           `json:"model,omitempty"`
+	OutputTokens     *int64                            `json:"output_tokens,omitempty"`
+	ReasoningTokens  *int64                            `json:"reasoning_tokens,omitempty"`
+	RunId            *string                           `json:"run_id,omitempty"`
+	RuntimeType      *string                           `json:"runtime_type,omitempty"`
+	StepCount        *int32                            `json:"step_count,omitempty"`
+	TokensPerSecond  *float64                          `json:"tokens_per_second,omitempty"`
+	ToolCount        *int32                            `json:"tool_count,omitempty"`
+	TotalTokens      *int64                            `json:"total_tokens,omitempty"`
+	TtftMs           *int64                            `json:"ttft_ms,omitempty"`
+}
+
+// MessageReplyTelemetryGranularity defines model for MessageReplyTelemetry.Granularity.
+type MessageReplyTelemetryGranularity string
+
 // MessageSearchHit defines model for MessageSearchHit.
 type MessageSearchHit struct {
 	Message Message           `json:"message"`
@@ -29220,6 +29317,9 @@ type ModelSourceRuntime string
 type ModelSourceStatus struct {
 	// Byok Redacted BYOK configuration metadata reported by the Computer. path and endpoint are omitted when empty: a configured summary without them appends nothing there.
 	Byok ByokSummary `json:"byok"`
+
+	// ByokDisplayNameSupported Whether the connected Computer explicitly advertises support for optional UI-only BYOK display_name aliases. When false, clients must not submit display_name or downgrade alias-only edits to a full upstream probe.
+	ByokDisplayNameSupported *bool `json:"byok_display_name_supported,omitempty"`
 
 	// DirectPi True when the Computer connects BYOK and local models directly to built-in Pi without a separate gateway, keeping external subscription Runtimes isolated.
 	DirectPi   *bool   `json:"direct_pi,omitempty"`
@@ -29425,7 +29525,10 @@ type NeedsYouInboxTrackingItem struct {
 	Id      Id                            `json:"id"`
 	Kind    NeedsYouInboxTrackingItemKind `json:"kind"`
 	Overdue bool                          `json:"overdue"`
-	Snoozed bool                          `json:"snoozed"`
+
+	// Revision Authoritative optimistic-concurrency revision for completing or rescheduling the Tracking Item directly from the Needs You inbox.
+	Revision *int64 `json:"revision,omitempty"`
+	Snoozed  bool   `json:"snoozed"`
 
 	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
 	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
@@ -33538,6 +33641,7 @@ type SystemModelRouteEffective struct {
 	LocalRuntimeType       LocalRuntimeType                `json:"local_runtime_type"`
 	RuntimeModel           *string                         `json:"runtime_model,omitempty"`
 	RuntimeReasoningEffort *SystemModelReasoningEffort     `json:"runtime_reasoning_effort,omitempty"`
+	RuntimeTemperature     *float64                        `json:"runtime_temperature,omitempty"`
 
 	// Source Where the effective runtime target comes from: Another Me's placement, this workload's custom override, or an automatic fallback to Another Me when the custom target is unavailable.
 	Source SystemModelRouteSource `json:"source"`
@@ -33575,6 +33679,9 @@ type SystemModelRouteOverride struct {
 	LocalRuntimeType       LocalRuntimeType            `json:"local_runtime_type"`
 	RuntimeModel           *string                     `json:"runtime_model,omitempty"`
 	RuntimeReasoningEffort *SystemModelReasoningEffort `json:"runtime_reasoning_effort,omitempty"`
+
+	// RuntimeTemperature Optional explicit sampling temperature override in [0.0, 2.0]. Omitted/null follows the selected model family's recommended background temperature.
+	RuntimeTemperature *float64 `json:"runtime_temperature,omitempty"`
 }
 
 // SystemModelRoutePresetKind Bulk preset applied across background system workloads. `token_saving` routes background workloads onto one lower-cost or local Runtime target; `follow_another_me` resets them to inherit Another Me.
@@ -35359,6 +35466,9 @@ type UpdateSystemModelRouteRequest struct {
 	Mode                   SystemModelRouteMode        `json:"mode"`
 	RuntimeModel           *string                     `json:"runtime_model,omitempty"`
 	RuntimeReasoningEffort *SystemModelReasoningEffort `json:"runtime_reasoning_effort,omitempty"`
+
+	// RuntimeTemperature Optional explicit sampling temperature override in [0.0, 2.0]. Omitted/null resets to the model family's recommended temperature.
+	RuntimeTemperature *float64 `json:"runtime_temperature,omitempty"`
 }
 
 // UpdateTeamBotRequest defines model for UpdateTeamBotRequest.

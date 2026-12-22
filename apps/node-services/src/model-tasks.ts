@@ -108,6 +108,31 @@ export const RECORDING_PRIORITY = 5;
 
 export const COMPACTION_PRIORITY = 20;
 
+/** Real-time lightweight background work (triage) gets a dedicated fast lane
+ * ahead of offline batch tasks (agent_memory, memory, profile, insight, wiki)
+ * and may take the last slot on multi-slot local endpoints while staying below
+ * human interactive chat, task, and document runs. */
+export const FAST_BACKGROUND_PRIORITY = 15;
+
+export function isFastBackgroundCall(kind: string): boolean {
+  return kind === "triage";
+}
+
+/** Real-time lightweight calls (`triage` and `approval`) that fall back
+ * immediately under `fallback_route` instead of waiting on a cold local load. */
+export function isRealtimeStandbyFallbackCall(kind: string): boolean {
+  return kind === "triage" || kind === "approval";
+}
+
+/** Calls governed by local-model standby routing (`fallback_route` / wake policy). */
+export function isStandbyManagedCall(kind: string): boolean {
+  return isBackgroundModelCall(kind) || kind === "approval";
+}
+
+export function isOfflineBatchModelCall(kind: string): boolean {
+  return isBackgroundModelCall(kind) && !isFastBackgroundCall(kind);
+}
+
 export function softLimit(hard: number): number {
   return Math.max(1, hard - 1);
 }
@@ -118,7 +143,9 @@ export function admissionLimit(
   kind?: string,
   pinnedLocal = false,
 ): number {
-  return priority <= INTERACTIVE_PRIORITY || (kind === "task" && pinnedLocal)
+  return priority <= INTERACTIVE_PRIORITY ||
+    isFastBackgroundCall(kind ?? "") ||
+    (kind === "task" && pinnedLocal)
     ? hard
     : softLimit(hard);
 }
@@ -171,7 +198,7 @@ export const modelCallPolicies: Readonly<
     timeoutMs: 10 * 60_000,
   },
   triage: {
-    priority: 35,
+    priority: FAST_BACKGROUND_PRIORITY,
     interactive: false,
     attempts: 2,
     timeoutMs: 30_000,

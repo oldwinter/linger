@@ -109,8 +109,100 @@ const workspaceGrant = z.object({
   label: z.string(),
   access: z.enum(["read_write", "read_only"]),
   createdAt: z.string(),
+  managedBy: z.literal("assistant_workspaces").optional(),
+  userAccess: z.enum(["read_only"]).optional(),
 });
 export type WorkspaceGrant = z.infer<typeof workspaceGrant>;
+
+export const ASSISTANT_WORKSPACES_MAX_PENDING_OPS = 256;
+export const ASSISTANT_WORKSPACES_MAX_RETAINED_GRANTS = 256;
+
+const assistantWorkspaceOverrideConfig = z.object({
+  customPath: z.string().min(1).max(4096).optional(),
+  folderName: z.string().min(1).max(255).optional(),
+});
+export type AssistantWorkspaceOverrideConfig = z.infer<
+  typeof assistantWorkspaceOverrideConfig
+>;
+
+const assistantWorkspacePendingOp = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("set_default_root"),
+    path: z.string().min(1).max(4096),
+  }),
+  z.object({
+    kind: z.literal("reset_default_root"),
+  }),
+  z.object({
+    kind: z.literal("set_custom_path"),
+    agentId: z.string().min(1).max(128),
+    displayName: z.string().max(160).optional(),
+    allocatedFolderName: z.string().min(1).max(255).optional(),
+    path: z.string().min(1).max(4096),
+  }),
+  z.object({
+    kind: z.literal("clear_custom_path"),
+    agentId: z.string().min(1).max(128),
+    displayName: z.string().max(160).optional(),
+    allocatedFolderName: z.string().min(1).max(255).optional(),
+  }),
+  z.object({
+    kind: z.literal("ensure_agent"),
+    agentId: z.string().min(1).max(128),
+    displayName: z.string().max(160).optional(),
+    allocatedFolderName: z.string().min(1).max(255).optional(),
+  }),
+]);
+export type AssistantWorkspacePendingOp = z.infer<
+  typeof assistantWorkspacePendingOp
+>;
+
+export const assistantWorkspacesScopedEntry = z.object({
+  defaultRoot: z.string().min(1).max(4096).optional(),
+  overrides: z
+    .record(z.string().min(1).max(128), assistantWorkspaceOverrideConfig)
+    .optional(),
+  hasConfirmedBaseline: z.boolean().optional(),
+  confirmedDefaultRoot: z.string().min(1).max(4096).optional(),
+  confirmedOverrides: z
+    .record(z.string().min(1).max(128), assistantWorkspaceOverrideConfig)
+    .optional(),
+  baseRevision: z.number().int().min(0).optional(),
+  hasConfirmedConflict: z.boolean().optional(),
+  pendingSync: z.boolean().optional(),
+  pendingOps: z
+    .array(assistantWorkspacePendingOp)
+    .max(ASSISTANT_WORKSPACES_MAX_PENDING_OPS)
+    .optional(),
+  pendingRetainedGrantIds: z
+    .array(z.string().min(1).max(128))
+    .max(ASSISTANT_WORKSPACES_MAX_RETAINED_GRANTS)
+    .optional(),
+  autoGrantRefs: z
+    .record(z.string().min(1).max(128), z.array(z.string().min(1).max(200)))
+    .optional(),
+});
+export type AssistantWorkspacesScopedConfig = z.infer<
+  typeof assistantWorkspacesScopedEntry
+>;
+
+const assistantWorkspacesConfig = z.object({
+  instanceId: z.string().min(1).max(128).optional(),
+  defaultRoot: z.string().min(1).max(4096).optional(),
+  overrides: z
+    .record(z.string().min(1).max(128), assistantWorkspaceOverrideConfig)
+    .optional(),
+  pendingSync: z.boolean().optional(),
+  autoGrantRefs: z
+    .record(z.string().min(1).max(128), z.array(z.string().min(1).max(200)))
+    .optional(),
+  scoped: z
+    .record(z.string().min(1).max(128), assistantWorkspacesScopedEntry)
+    .optional(),
+});
+export type AssistantWorkspacesConfig = z.infer<
+  typeof assistantWorkspacesConfig
+>;
 
 const savedEnrollment = z.object({
   computerId: z.string().min(1),
@@ -662,6 +754,7 @@ export const strictDesktopConfig = z.object({
   companionEndpoint: desktopCompanionEndpointField,
   companionAutoSync: desktopCompanionAutoSyncField,
   developerMode: developerModeConfigSchema.optional(),
+  assistantWorkspaces: assistantWorkspacesConfig.optional(),
   powerAwake: powerAwakeConfigStrictField,
 });
 
@@ -749,6 +842,8 @@ export const desktopConfig = z.object({
   companionAutoSync: desktopCompanionAutoSyncField.catch(undefined),
   // LingerX Developer Mode preferences and opt-in loopback CDP port.
   developerMode: developerModeConfigSchema.optional().catch(undefined),
+  // LingerX Assistant visible working folder root and per-assistant overrides.
+  assistantWorkspaces: assistantWorkspacesConfig.optional().catch(undefined),
   // Smart Power Awake Guard preferences (on-demand sleep prevention while
   // assistants or local models are active, with low-battery auto-pause).
   powerAwake: powerAwakeConfigTolerantField,

@@ -411,6 +411,7 @@ export const runnerGatewayEnvelopeSchema = {
         "local_models_kit_auto_update",
         "local_models_engine_upgrade",
         "byok_concurrency",
+        "byok_display_name",
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
@@ -427,6 +428,7 @@ export const runnerGatewayEnvelopeSchema = {
         "host_memory_pressure_policy",
         "compaction_token_details",
         "dsh_runtime",
+        "model_response_telemetry",
       ],
     },
     ReasoningEffort: {
@@ -2452,6 +2454,13 @@ export const runnerGatewayEnvelopeSchema = {
           minLength: 1,
           maxLength: 256,
         },
+        display_name: {
+          description:
+            "Optional tri-state UI-only display alias: omitted preserves existing alias, empty string clears it, non-empty sets it. Upstream API requests always send model_id.",
+          type: "string",
+          minLength: 0,
+          maxLength: 64,
+        },
         context_window: {
           type: "integer",
           minimum: 1,
@@ -2495,6 +2504,12 @@ export const runnerGatewayEnvelopeSchema = {
         model_id: {
           type: "string",
           maxLength: 256,
+        },
+        display_name: {
+          description:
+            "Optional user-defined display alias for UI only; sent only to an Agent Service that declares byok_display_name.",
+          type: "string",
+          maxLength: 64,
         },
         context_window: {
           type: "integer",
@@ -9013,6 +9028,11 @@ export const runnerGatewayEnvelopeSchema = {
             $ref: "#/$defs/AgentRunnerSnapshot",
           },
         },
+        byok_display_name: {
+          description:
+            "Whether this Computer supports optional UI-only display_name on BYOK model-source commands and summaries. Sent only when runner.welcome service_features advertises byok_display_name.",
+          type: "boolean",
+        },
       },
     },
     RunnerHerdrEvent: {
@@ -10922,6 +10942,20 @@ export const runnerGatewayEnvelopeSchema = {
             "Milliseconds the call waited in the Agent Service ModelQueue before dispatch to the Computer, recorded without an extra round trip for local health diagnostics. Sent only to a Computer release that decodes it.",
           $ref: "#/$defs/NonNegativeInteger",
         },
+        temperature: {
+          description:
+            "Optional explicit sampling temperature in [0.0, 2.0] for local and compatible Runtimes. Omitted preserves the provider default; sent only to Computer 0.86.0 and later.",
+          type: "number",
+          minimum: 0,
+          maximum: 2,
+        },
+        max_tokens: {
+          description:
+            "Optional maximum completion token ceiling for local and compatible Runtimes to prevent runaway generations on background workloads. Omitted preserves the provider default; sent only to Computer 0.86.0 and later.",
+          type: "integer",
+          minimum: 1,
+          maximum: 131072,
+        },
       },
     },
     ModelInvokeFile: {
@@ -11644,6 +11678,38 @@ export const runnerGatewayEnvelopeSchema = {
                   $ref: "#/$defs/Id",
                 },
               },
+            },
+            engine: {
+              type: "string",
+              minLength: 1,
+              maxLength: 64,
+            },
+            prompt_ms: {
+              type: "number",
+              minimum: 0,
+            },
+            decode_ms: {
+              type: "number",
+              minimum: 0,
+            },
+            tokens_per_second: {
+              type: "number",
+              minimum: 0,
+            },
+            kv_hit_ratio: {
+              type: "number",
+              minimum: 0,
+              maximum: 1,
+            },
+            cumulative_kv_hit_ratio: {
+              type: "number",
+              minimum: 0,
+              maximum: 1,
+            },
+            kv_degraded_reason: {
+              type: "string",
+              minLength: 1,
+              maxLength: 64,
             },
           },
         },

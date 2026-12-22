@@ -158,4 +158,32 @@ describe("normalizeNeedsYouInbox", () => {
     });
     expect(normalizeNeedsYouInbox(normalized)).toEqual(normalized);
   });
+
+  it("preserves positive integer revision on due_tracking_items and strips invalid values", () => {
+    const normalized = normalizeNeedsYouInbox({
+      counts: { needs_you: 4, snoozed: 0, waiting: 0 },
+      decisions: [],
+      due_tracking_items: [
+        { content: "Valid rev", id: "ti-valid", revision: 7, snoozed: false },
+        { content: "Zero rev", id: "ti-zero", revision: 0, snoozed: false },
+        { content: "Float rev", id: "ti-float", revision: 2.5, snoozed: false },
+        {
+          content: "String rev",
+          id: "ti-str",
+          revision: "3",
+          snoozed: false,
+        },
+        { content: "Legacy omitted", id: "ti-legacy", snoozed: false },
+      ],
+      generated_at: "2026-12-22T12:00:00Z",
+      herdr_terminals: [],
+      waiting_work_items: [],
+    });
+
+    expect(normalized.due_tracking_items![0]!.revision).toBe(7);
+    expect(normalized.due_tracking_items![1]!.revision).toBeUndefined();
+    expect(normalized.due_tracking_items![2]!.revision).toBeUndefined();
+    expect(normalized.due_tracking_items![3]!.revision).toBeUndefined();
+    expect(normalized.due_tracking_items![4]!.revision).toBeUndefined();
+  });
 });

@@ -33,6 +33,12 @@ const POSIX_BLOCKED_SYSTEM_ROOTS = [
   "/Applications",
   "/var/db",
   "/private/var/db",
+  "/var/lib",
+  "/private/var/lib",
+  "/var/log",
+  "/private/var/log",
+  "/var/run",
+  "/private/var/run",
   "/var/root",
   "/private/var/root",
 ] as const;
@@ -362,6 +368,88 @@ export interface DefaultWorkspaceGrantFailure {
   readonly error: string;
 }
 
+export class WorkspaceGrantReadOnlyConflictError extends Error {
+  readonly code = "READ_ONLY_GRANT" as const;
+  readonly directory: string;
+
+  constructor(directory: string) {
+    super(
+      "Folder is currently authorized as read-only and cannot be used as a writable assistant workspace",
+    );
+    this.name = "WorkspaceGrantReadOnlyConflictError";
+    this.directory = directory;
+  }
+}
+
+export interface EnsureAuthorizedPathResult {
+  readonly grant: WorkspaceGrant;
+  readonly created: boolean;
+}
+
+/**
+ * Checks whether an auto-managed `assistant_workspaces` grant is still
+ * referenced by ANY persisted instance (`scoped[*]` or legacy unscoped fields)
+ * either via `autoGrantRefs` or via an active `defaultRoot` / `customPath`.
+ */
+export function isAssistantAutoGrantReferencedAcrossConfig(
+  assistantWorkspaces:
+    | import("./config.js").AssistantWorkspacesConfig
+    | undefined,
+  grant: Pick<WorkspaceGrant, "grantId" | "path">,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!assistantWorkspaces) return false;
+  const entries: readonly import("./config.js").AssistantWorkspacesScopedConfig[] =
+    assistantWorkspaces.scoped &&
+    Object.keys(assistantWorkspaces.scoped).length > 0
+      ? Object.values(assistantWorkspaces.scoped)
+      : [
+          {
+            ...(assistantWorkspaces.defaultRoot
+              ? { defaultRoot: assistantWorkspaces.defaultRoot }
+              : {}),
+            ...(assistantWorkspaces.overrides
+              ? { overrides: assistantWorkspaces.overrides }
+              : {}),
+            ...(assistantWorkspaces.autoGrantRefs
+              ? { autoGrantRefs: assistantWorkspaces.autoGrantRefs }
+              : {}),
+          },
+        ];
+
+  const normalizedGrantPath = normalizeWorkspacePath(grant.path, platform);
+  for (const entry of entries) {
+    if ((entry.autoGrantRefs?.[grant.grantId]?.length ?? 0) > 0) {
+      return true;
+    }
+    if (entry.pendingRetainedGrantIds?.includes(grant.grantId)) {
+      return true;
+    }
+    if (entry.defaultRoot) {
+      const normDefault = normalizeWorkspacePath(entry.defaultRoot, platform);
+      if (
+        normDefault === normalizedGrantPath ||
+        isWithinWorkspaceGrant(normalizedGrantPath, normDefault, platform)
+      ) {
+        return true;
+      }
+    }
+    if (entry.overrides) {
+      for (const ov of Object.values(entry.overrides)) {
+        if (!ov?.customPath) continue;
+        const normCustom = normalizeWorkspacePath(ov.customPath, platform);
+        if (
+          normCustom === normalizedGrantPath ||
+          isWithinWorkspaceGrant(normalizedGrantPath, normCustom, platform)
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 export class WorkspaceGrantsModule implements Module {
   readonly name = "WorkspaceGrants";
   readonly dependsOn = ["Config"];
@@ -378,6 +466,7 @@ export class WorkspaceGrantsModule implements Module {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
+    await this.reconcileOrphanedAssistantAutoGrants();
     this.#offComputerChanged = ctx.bus.on("computer.changed", (computerId) => {
       if (computerId) void this.ensureDefault();
     });
@@ -409,7 +498,10 @@ export class WorkspaceGrantsModule implements Module {
 
   add(
     directory: string,
-    options?: { readonly access?: WorkspaceGrant["access"] },
+    options?: {
+      readonly access?: WorkspaceGrant["access"];
+      readonly managedBy?: WorkspaceGrant["managedBy"];
+    },
   ): Promise<WorkspaceGrant> {
     const run = this.#mutationChain.then(() =>
       this.#addSerialized(directory, options),
@@ -418,9 +510,180 @@ export class WorkspaceGrantsModule implements Module {
     return run;
   }
 
+  /**
+   * Ensures `directory` is covered by a writable (`read_write`) workspace grant
+   * so an assistant configured to save outputs there is never blocked by grant
+   * checks. Serialized on `#mutationChain`. Refuses to silently treat an
+   * existing exact-path `read_only` grant as writable (throws
+   * `WorkspaceGrantReadOnlyConflictError`). Returns `{ grant, created }` so
+   * callers can refcount and safely reclaim auto-created grants without ever
+   * revoking user-created grants.
+   */
+  ensureAuthorizedPath(
+    directory: string,
+    options?: { readonly managedBy?: WorkspaceGrant["managedBy"] },
+  ): Promise<EnsureAuthorizedPathResult> {
+    const run = this.#mutationChain.then(() =>
+      this.#ensureAuthorizedPathSerialized(directory, options),
+    );
+    this.#mutationChain = run.catch(() => undefined);
+    return run;
+  }
+
+  async #ensureAuthorizedPathSerialized(
+    directory: string,
+    options?: { readonly managedBy?: WorkspaceGrant["managedBy"] },
+  ): Promise<EnsureAuthorizedPathResult> {
+    const resolved = normalizeWorkspacePath(
+      await realpath(directory).catch(() => directory),
+      process.platform,
+    );
+    const exactExisting = this.list().find((grant) =>
+      sameWorkspaceGrantPath(grant.path, resolved),
+    );
+    if (exactExisting) {
+      if (exactExisting.access !== "read_write") {
+        throw new WorkspaceGrantReadOnlyConflictError(resolved);
+      }
+      return { grant: exactExisting, created: false };
+    }
+    const covering = this.list().find(
+      (grant) =>
+        grant.access === "read_write" &&
+        isWithinWorkspaceGrant(grant.path, resolved, process.platform),
+    );
+    if (covering) {
+      return { grant: covering, created: false };
+    }
+    const grant = await this.#addSerialized(directory, {
+      access: "read_write",
+      ...(options?.managedBy ? { managedBy: options.managedBy } : {}),
+    });
+    return { grant, created: true };
+  }
+
+  /**
+   * Startup and on-demand reconciliation: compares all `assistant_workspaces`
+   * auto-managed grants against EVERY persisted instance's `autoGrantRefs` and
+   * configured paths, reclaiming crash-orphaned auto-grants while never
+   * touching user-added grants or grants still used by any instance.
+   */
+  reconcileOrphanedAssistantAutoGrants(): Promise<readonly string[]> {
+    const run = this.#mutationChain.then(() => {
+      const ctx = this.#ctx;
+      if (!ctx) return [];
+      const cfg = ctx.config.get();
+      const current = cfg.workspaceGrants;
+      const removedIds: string[] = [];
+      const downgradedIds: string[] = [];
+      const remaining: WorkspaceGrant[] = [];
+      for (const grant of current) {
+        if (
+          grant.managedBy === "assistant_workspaces" &&
+          !isAssistantAutoGrantReferencedAcrossConfig(
+            cfg.assistantWorkspaces,
+            grant,
+            process.platform,
+          )
+        ) {
+          if (grant.userAccess === "read_only") {
+            // Preserve the user's explicit read-only grant while revoking the
+            // assistant-managed read_write elevation (P1-08).
+            remaining.push({
+              grantId: grant.grantId,
+              path: grant.path,
+              label: grant.label,
+              access: "read_only",
+              createdAt: grant.createdAt,
+            });
+            downgradedIds.push(grant.grantId);
+            continue;
+          }
+          removedIds.push(grant.grantId);
+          continue;
+        }
+        remaining.push(grant);
+      }
+      if (removedIds.length > 0 || downgradedIds.length > 0) {
+        ctx.config.update({ workspaceGrants: remaining });
+        ctx.bus.emit("grants.changed");
+        if (removedIds.length > 0) {
+          ctx.log.info("workspace_grant.auto_reconciled_orphans", {
+            count: removedIds.length,
+            grant_ids: removedIds,
+          });
+        }
+        if (downgradedIds.length > 0) {
+          ctx.log.info("workspace_grant.downgraded_to_user_read_only", {
+            count: downgradedIds.length,
+            grant_ids: downgradedIds,
+          });
+        }
+      }
+      return [...removedIds, ...downgradedIds];
+    });
+    this.#mutationChain = run.catch(() => undefined);
+    return run;
+  }
+
+  /**
+   * Revokes a grant ONLY if it was auto-created by `assistant_workspaces` and
+   * is no longer referenced by ANY persisted instance in `config.assistantWorkspaces`.
+   * User-added grants (`managedBy === undefined`) are never removed.
+   */
+  revokeAutoManaged(grantId: string): Promise<boolean> {
+    const run = this.#mutationChain.then(() => {
+      const ctx = this.#ctx!;
+      const cfg = ctx.config.get();
+      const current = cfg.workspaceGrants;
+      const target = current.find((g) => g.grantId === grantId);
+      if (!target || target.managedBy !== "assistant_workspaces") {
+        return false;
+      }
+      if (
+        isAssistantAutoGrantReferencedAcrossConfig(
+          cfg.assistantWorkspaces,
+          target,
+          process.platform,
+        )
+      ) {
+        return false;
+      }
+      if (target.userAccess === "read_only") {
+        const updated = current.map((g) =>
+          g.grantId === grantId
+            ? {
+                grantId: g.grantId,
+                path: g.path,
+                label: g.label,
+                access: "read_only" as const,
+                createdAt: g.createdAt,
+              }
+            : g,
+        );
+        ctx.config.update({ workspaceGrants: updated });
+        ctx.bus.emit("grants.changed");
+        ctx.log.info("workspace_grant.downgraded_to_user_read_only", {
+          grant_id: grantId,
+        });
+        return true;
+      }
+      const remaining = current.filter((g) => g.grantId !== grantId);
+      ctx.config.update({ workspaceGrants: remaining });
+      ctx.bus.emit("grants.changed");
+      ctx.log.info("workspace_grant.auto_revoked", { grant_id: grantId });
+      return true;
+    });
+    this.#mutationChain = run.catch(() => undefined);
+    return run;
+  }
+
   async #addSerialized(
     directory: string,
-    options?: { readonly access?: WorkspaceGrant["access"] },
+    options?: {
+      readonly access?: WorkspaceGrant["access"];
+      readonly managedBy?: WorkspaceGrant["managedBy"];
+    },
   ): Promise<WorkspaceGrant> {
     const ctx = this.#ctx!;
     if (
@@ -475,6 +738,67 @@ export class WorkspaceGrantsModule implements Module {
       sameWorkspaceGrantPath(g.path, resolved),
     );
     if (existing) {
+      const requestedAccess = options?.access ?? "read_write";
+      if (
+        requestedAccess === "read_write" &&
+        existing.access !== "read_write"
+      ) {
+        throw new WorkspaceGrantReadOnlyConflictError(resolved);
+      }
+      // When a user manually adds/picks a folder (`managedBy === undefined`)
+      // that currently exists only as an auto-managed assistant grant:
+      // - If the user requests `read_write` (or the existing grant is already
+      //   `read_only`), promote it to user-owned (strip `managedBy`/`userAccess`).
+      // - If the user requests `read_only` on an auto `read_write` grant (e.g.
+      //   onboarding read-only folder selection), record `userAccess: "read_only"`
+      //   without permanently escalating to manual `read_write`; once no assistant
+      //   references it, revocation/reconciliation downgrades it to manual
+      //   `read_only` (P1-08).
+      if (
+        !options?.managedBy &&
+        existing.managedBy === "assistant_workspaces"
+      ) {
+        if (
+          requestedAccess === "read_only" &&
+          existing.access === "read_write"
+        ) {
+          if (existing.userAccess === "read_only") {
+            this.#defaultFailure = undefined;
+            return existing;
+          }
+          const withUserIntent: WorkspaceGrant = {
+            ...existing,
+            userAccess: "read_only",
+          };
+          const updated = this.list().map((g) =>
+            g.grantId === existing.grantId ? withUserIntent : g,
+          );
+          ctx.config.update({ workspaceGrants: updated });
+          this.#defaultFailure = undefined;
+          ctx.bus.emit("grants.changed");
+          ctx.log.info("workspace_grant.recorded_user_read_only", {
+            grant_id: existing.grantId,
+          });
+          return withUserIntent;
+        }
+        const promoted: WorkspaceGrant = {
+          grantId: existing.grantId,
+          path: existing.path,
+          label: existing.label,
+          access: existing.access,
+          createdAt: existing.createdAt,
+        };
+        const updated = this.list().map((g) =>
+          g.grantId === existing.grantId ? promoted : g,
+        );
+        ctx.config.update({ workspaceGrants: updated });
+        this.#defaultFailure = undefined;
+        ctx.bus.emit("grants.changed");
+        ctx.log.info("workspace_grant.promoted_to_user_owned", {
+          grant_id: existing.grantId,
+        });
+        return promoted;
+      }
       this.#defaultFailure = undefined;
       return existing;
     }
@@ -484,6 +808,7 @@ export class WorkspaceGrantsModule implements Module {
       label: path.basename(resolved) || resolved,
       access: options?.access ?? "read_write",
       createdAt: new Date().toISOString(),
+      ...(options?.managedBy ? { managedBy: options.managedBy } : {}),
     };
     ctx.config.update({ workspaceGrants: [...this.list(), grant] });
     this.#defaultFailure = undefined;

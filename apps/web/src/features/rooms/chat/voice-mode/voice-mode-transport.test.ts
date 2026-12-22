@@ -963,4 +963,115 @@ describe("Voice Mode transport boundaries", () => {
     expect(f.release).toHaveBeenCalledOnce();
     expect(media.publish).not.toHaveBeenCalled();
   });
+
+  it("aborts the 15s drain poll immediately when cancelSignal aborts while still disconnecting, closing the session, and releasing the mic lease", async () => {
+    const f = fixture();
+    const cancel = new AbortController();
+    // Keep input_ended_offset_ms unset after open so close() would normally
+    // poll GET /v0/voice-sessions/{id} for 15 seconds.
+    f.routes.getVoiceSession.mockResolvedValue({
+      id: "chat-session",
+      purpose: "chat_dictation",
+      status: "active",
+      credential_generation: 2,
+      input_ready_generation: 2,
+      input_started_offset_ms: 0,
+      updated_at: "2026-12-22T10:00:00Z",
+    });
+
+    const connection = await openVoiceMode({
+      ...f.options,
+      cancelSignal: cancel.signal,
+    });
+    const pollsBeforeClose = f.routes.getVoiceSession.mock.calls.length;
+
+    // Cancel immediately before close (matching Cancel / Esc / item switch):
+    // zero drain polls should run and cleanup finishes without waiting 15s.
+    cancel.abort();
+    await connection.close();
+
+    expect(f.routes.getVoiceSession.mock.calls.length).toBe(pollsBeforeClose);
+    expect(media.disconnect).toHaveBeenCalledOnce();
+    expect(f.routes.closeVoiceSession).toHaveBeenCalledOnce();
+    expect(f.release).toHaveBeenCalledOnce();
+  });
+
+  it("cancels an in-flight drain mid-poll immediately when cancelSignal aborts", async () => {
+    const f = fixture();
+    const cancel = new AbortController();
+    f.routes.getVoiceSession.mockResolvedValue({
+      id: "chat-session",
+      purpose: "chat_dictation",
+      status: "active",
+      credential_generation: 2,
+      input_ready_generation: 2,
+      input_started_offset_ms: 0,
+      updated_at: "2026-12-22T10:00:00Z",
+    });
+
+    const connection = await openVoiceMode({
+      ...f.options,
+      cancelSignal: cancel.signal,
+    });
+    const pollsBeforeClose = f.routes.getVoiceSession.mock.calls.length;
+
+    // Start normal Done drain, let one poll tick, then cancel mid-drain.
+    const closing = connection.close();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(f.routes.getVoiceSession.mock.calls.length).toBeGreaterThan(
+      pollsBeforeClose,
+    );
+
+    cancel.abort();
+    await closing;
+
+    expect(media.disconnect).toHaveBeenCalledOnce();
+    expect(f.routes.closeVoiceSession).toHaveBeenCalledOnce();
+    expect(f.release).toHaveBeenCalledOnce();
+  });
+
+  it("synchronously cuts microphone capture, breaks out of pre-ready opening, drops post-stop transcripts, and cleans up session/lease when stopSignal fires before ready", async () => {
+    const f = fixture();
+    const stop = new AbortController();
+    // Session stays NOT ready (input_ready_generation: 0 !== credential generation 2)
+    f.routes.getVoiceSession.mockResolvedValue({
+      id: "chat-session",
+      purpose: "chat_dictation",
+      status: "active",
+      credential_generation: 2,
+      input_ready_generation: 0,
+      updated_at: "2026-12-22T10:00:00Z",
+    });
+
+    const opening = openVoiceMode({
+      ...f.options,
+      stopSignal: stop.signal,
+    });
+
+    // Advance until microphone is published and readiness polling has started
+    await vi.advanceTimersByTimeAsync(100);
+    expect(media.publish).toHaveBeenCalledOnce();
+    expect(media.stop).not.toHaveBeenCalled();
+
+    // User clicks Done while session is still pre-ready:
+    // capture track must stop and unpublish SYNCHRONOUSLY (0ms, NOT 12.8s).
+    stop.abort();
+    expect(media.stop).toHaveBeenCalledOnce();
+    expect(media.unpublish).toHaveBeenCalledOnce();
+
+    // Any transcript event arriving after pre-ready Done must be ignored
+    f.options.receive.mockClear();
+    f.feed.subscriptions[0]?.onTranscriptPage({
+      items: [dictationTurn("post-done-turn")],
+      partial_transcript: "spoken after clicking done",
+      partial_end_offset_ms: 400,
+    });
+    const connection = await opening;
+    await connection.close();
+
+    expect(f.options.receive).not.toHaveBeenCalled();
+    expect(media.disconnect).toHaveBeenCalledOnce();
+    expect(f.routes.closeVoiceSession).toHaveBeenCalledOnce();
+    expect(f.release).toHaveBeenCalledOnce();
+  });
 });

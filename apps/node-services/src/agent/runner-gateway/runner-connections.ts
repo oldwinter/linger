@@ -29,6 +29,7 @@ import {
   FIRST_MODEL_INVOKE_DELTA_COMPUTER_VERSION,
   FIRST_MODEL_INVOKE_MODEL_COMPUTER_VERSION,
   FIRST_MODEL_INVOKE_NONE_EFFORT_COMPUTER_VERSION,
+  FIRST_MODEL_INVOKE_SAMPLING_COMPUTER_VERSION,
   FIRST_MODEL_INVOKE_WAKE_LOCAL_MODEL_COMPUTER_VERSION,
   FIRST_PI_MODEL_INVOKE_COMPUTER_VERSION,
   FIRST_ANTIGRAVITY_MODEL_INVOKE_COMPUTER_VERSION,
@@ -578,6 +579,7 @@ export class RunnerConnections {
       operationReconciled: false,
       runtimeDiagnosticsRevision: 0,
       windowsGitBash,
+      byokDisplayNameSupported: false,
       localModelsRevision: 0,
       localModelsKitRevision: 0,
       localSpeechRevision: 0,
@@ -830,6 +832,10 @@ export class RunnerConnections {
             },
             this.context.now(),
           );
+        }
+        if (envelope.byok_display_name !== undefined) {
+          connection.byokDisplayNameSupported =
+            envelope.byok_display_name === true;
         }
         if (
           envelope.agent_runners !== undefined &&
@@ -1349,6 +1355,22 @@ export class RunnerConnections {
       isComputerVersionAtLeast(
         connection.hello.daemon_version,
         FIRST_MODEL_INVOKE_DELTA_COMPUTER_VERSION,
+      )
+    );
+  }
+
+  /** Whether the Computer on this connection decodes `temperature` and `max_tokens` on `model_invoke`. */
+  supportsModelInvokeSampling(
+    runnerId: string,
+    connectionEpoch: number,
+  ): boolean {
+    const connection = this.#connections.get(runnerId);
+    return (
+      isServingConnection(connection) &&
+      connection.connectionEpoch === connectionEpoch &&
+      isComputerVersionAtLeast(
+        connection.hello.daemon_version,
+        FIRST_MODEL_INVOKE_SAMPLING_COMPUTER_VERSION,
       )
     );
   }

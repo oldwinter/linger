@@ -2269,6 +2269,110 @@ function extractStreamEventRawUsage(data) {
   return undefined;
 }
 
+function finitePositiveNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : undefined;
+}
+
+function roundTelemetryFloat(value) {
+  return Math.round(value * 1e4) / 1e4;
+}
+
+const BYOK_PROXY_PATH_RE = /^\/p\/[0-9a-f]+(?:\/|$)/i;
+
+function isStreamingUsageExplicitlyDisabled(model) {
+  return (
+    isPlainRecord(model) &&
+    isPlainRecord(model.compat) &&
+    model.compat.supportsUsageInStreaming === false
+  );
+}
+
+function shouldInjectLoopbackStreamingUsage(model) {
+  if (!isPlainRecord(model)) {
+    return false;
+  }
+  const api =
+    typeof model.api === "string" ? model.api.trim().toLowerCase() : "";
+  if (api !== "openai-completions") {
+    return false;
+  }
+  if (isPlainRecord(model.compat)) {
+    if (model.compat.supportsUsageInStreaming === false) {
+      return false;
+    }
+    if (model.compat.supportsUsageInStreaming === true) {
+      return true;
+    }
+  }
+  const provider =
+    typeof model.provider === "string"
+      ? model.provider.trim().toLowerCase()
+      : "";
+  if (provider === "localmodels-byok" || provider === "magpie") {
+    return false;
+  }
+  const rawUrl = typeof model.baseUrl === "string" ? model.baseUrl.trim() : "";
+  if (!rawUrl) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return false;
+    }
+    if (BYOK_PROXY_PATH_RE.test(parsed.pathname)) {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return host === "localhost" || host === "::1" || isIPv4Loopback(host);
+  } catch {
+    return false;
+  }
+}
+
+export function extractStreamTimingsSummary(streamTimings) {
+  if (!isPlainRecord(streamTimings)) {
+    return undefined;
+  }
+  const promptMsRaw =
+    typeof streamTimings.prompt_ms === "number" &&
+    Number.isFinite(streamTimings.prompt_ms) &&
+    streamTimings.prompt_ms >= 0
+      ? roundTelemetryFloat(streamTimings.prompt_ms)
+      : undefined;
+  const decodeMsRaw = finitePositiveNumber(streamTimings.predicted_ms);
+  const decodeMs =
+    decodeMsRaw !== undefined ? roundTelemetryFloat(decodeMsRaw) : undefined;
+  const predictedN = Math.trunc(finiteNonNegative(streamTimings.predicted_n));
+  const explicitTps = finitePositiveNumber(streamTimings.predicted_per_second);
+  let tokensPerSecond;
+  if (explicitTps !== undefined) {
+    tokensPerSecond = roundTelemetryFloat(explicitTps);
+  } else if (predictedN > 0 && decodeMsRaw !== undefined && decodeMsRaw > 0) {
+    tokensPerSecond = roundTelemetryFloat(predictedN / (decodeMsRaw / 1000));
+  }
+  if (
+    promptMsRaw === undefined &&
+    decodeMs === undefined &&
+    tokensPerSecond === undefined &&
+    predictedN === 0
+  ) {
+    return undefined;
+  }
+  return {
+    ...(promptMsRaw !== undefined ? { promptMs: promptMsRaw } : {}),
+    ...(decodeMs !== undefined ? { decodeMs } : {}),
+    ...(tokensPerSecond !== undefined ? { tokensPerSecond } : {}),
+    ...(predictedN > 0 ? { predictedTokens: predictedN } : {}),
+  };
+}
+
 /**
  * Summarizes normalized Pi `usage` (`input` excludes `cacheRead` and
  * `cacheWrite`) into prompt token totals and `cacheRead / promptTokens` hit
@@ -2276,16 +2380,26 @@ function extractStreamEventRawUsage(data) {
  * `prompt_tokens_details.cached_tokens`, `cache_read_input_tokens`,
  * `cache_creation_input_tokens`, and `prompt_cache_hit_tokens`) and `llama.cpp`
  * SSE `timings.cache_n` / `timings.prompt_n` when Pi's parser omitted cache
- * counters. Returns `undefined` when `promptTokens <= 0` so pre-response errors
- * and aborted turns with zeroed `AssistantMessage.usage` never emit bogus 0% KV
- * telemetry.
+ * counters. Also preserves native engine timing metrics (`promptMs`,
+ * `decodeMs`, `tokensPerSecond`) from `llama.cpp` SSE `timings`. Returns
+ * `undefined` when `promptTokens <= 0` so pre-response errors and aborted
+ * turns with zeroed `AssistantMessage.usage` never emit bogus 0% KV telemetry.
  */
 export function summarizeTurnKvUsage(usage, streamTimings, rawStreamUsage) {
   const hasNormalizedUsage = isPlainRecord(usage);
   const rawFallback =
     extractRawKvUsage(rawStreamUsage) ??
     (hasNormalizedUsage ? extractRawKvUsage(usage) : undefined);
-  if (!hasNormalizedUsage && !rawFallback) {
+  const timingsSummary = extractStreamTimingsSummary(streamTimings);
+  const timingsCacheN = isPlainRecord(streamTimings)
+    ? Math.trunc(finiteNonNegative(streamTimings.cache_n))
+    : 0;
+  const timingsPromptN = isPlainRecord(streamTimings)
+    ? Math.trunc(finiteNonNegative(streamTimings.prompt_n))
+    : 0;
+  const hasTimings =
+    timingsSummary !== undefined || timingsCacheN > 0 || timingsPromptN > 0;
+  if (!hasNormalizedUsage && !rawFallback && !hasTimings) {
     return undefined;
   }
   let inputTokens = hasNormalizedUsage
@@ -2332,35 +2446,45 @@ export function summarizeTurnKvUsage(usage, streamTimings, rawStreamUsage) {
     }
   }
 
-  if (
-    cacheReadTokens === 0 &&
-    cacheWriteTokens === 0 &&
-    isPlainRecord(streamTimings)
-  ) {
-    const timingsCacheN = Math.trunc(finiteNonNegative(streamTimings.cache_n));
+  if (cacheReadTokens === 0 && cacheWriteTokens === 0) {
     if (timingsCacheN > 0) {
-      const timingsPromptN = Math.trunc(
-        finiteNonNegative(streamTimings.prompt_n),
-      );
       cacheReadTokens = timingsCacheN;
       promptTokens = Math.max(inputTokens, cacheReadTokens + timingsPromptN);
       inputTokens = Math.max(0, promptTokens - cacheReadTokens);
+    } else if (promptTokens === 0 && timingsPromptN > 0) {
+      inputTokens = timingsPromptN;
+      promptTokens = timingsPromptN;
     }
   }
-  if (promptTokens <= 0) {
+  if (outputTokens === 0 && timingsSummary?.predictedTokens) {
+    outputTokens = timingsSummary.predictedTokens;
+  }
+  if (promptTokens <= 0 && timingsSummary === undefined) {
     return undefined;
   }
-  const kvHitRatio = Math.min(
-    1,
-    Math.max(0, Math.round((cacheReadTokens / promptTokens) * 1e6) / 1e6),
-  );
+  const kvHitRatio =
+    promptTokens > 0
+      ? Math.min(
+          1,
+          Math.max(0, Math.round((cacheReadTokens / promptTokens) * 1e6) / 1e6),
+        )
+      : undefined;
   return {
     inputTokens,
     cacheReadTokens,
     cacheWriteTokens,
     promptTokens,
     outputTokens,
-    kvHitRatio,
+    ...(kvHitRatio !== undefined ? { kvHitRatio } : {}),
+    ...(timingsSummary?.promptMs !== undefined
+      ? { promptMs: timingsSummary.promptMs }
+      : {}),
+    ...(timingsSummary?.decodeMs !== undefined
+      ? { decodeMs: timingsSummary.decodeMs }
+      : {}),
+    ...(timingsSummary?.tokensPerSecond !== undefined
+      ? { tokensPerSecond: timingsSummary.tokensPerSecond }
+      : {}),
   };
 }
 
@@ -2425,11 +2549,42 @@ export function registerKvCacheTelemetry(pi, options = {}) {
     return undefined;
   });
 
-  pi.on("before_provider_request", (event, ctx) => {
-    // Ignore mid-stream background requests (such as CacheWarmer refreshes) so
-    // they cannot overwrite the active assistant turn's snapshot.
-    if (assistantStreaming) {
+  const stripDisabledStreamingUsageFromPayload = (payload, model) => {
+    if (
+      !isPlainRecord(payload) ||
+      !isStreamingUsageExplicitlyDisabled(model) ||
+      !isPlainRecord(payload.stream_options) ||
+      !Object.prototype.hasOwnProperty.call(
+        payload.stream_options,
+        "include_usage",
+      )
+    ) {
       return undefined;
+    }
+    const restStreamOptions = { ...payload.stream_options };
+    delete restStreamOptions.include_usage;
+    const nextPayload = { ...payload };
+    if (Object.keys(restStreamOptions).length > 0) {
+      nextPayload.stream_options = restStreamOptions;
+    } else {
+      delete nextPayload.stream_options;
+    }
+    return nextPayload;
+  };
+
+  pi.on("before_provider_request", (event, ctx) => {
+    // Strip pre-filled stream_options.include_usage before any early return so
+    // background or mid-stream provider requests on disabled upstreams never
+    // send stream_options upstream.
+    const strippedPayload = stripDisabledStreamingUsageFromPayload(
+      event?.payload,
+      ctx?.model,
+    );
+    // Ignore mid-stream background requests (such as CacheWarmer refreshes) for
+    // KV-cache snapshot tracking so they cannot overwrite the active assistant
+    // turn's snapshot.
+    if (assistantStreaming) {
+      return strippedPayload;
     }
     pendingStreamTimings = undefined;
     pendingStreamUsage = undefined;
@@ -2443,6 +2598,20 @@ export function registerKvCacheTelemetry(pi, options = {}) {
           : undefined,
       model: typeof ctx?.model?.id === "string" ? ctx.model.id : undefined,
     };
+    if (strippedPayload !== undefined) {
+      return strippedPayload;
+    }
+    if (
+      isPlainRecord(event?.payload) &&
+      shouldInjectLoopbackStreamingUsage(ctx?.model) &&
+      event.payload.stream === true &&
+      event.payload.stream_options === undefined
+    ) {
+      return {
+        ...event.payload,
+        stream_options: { include_usage: true },
+      };
+    }
     return undefined;
   });
 
@@ -2480,6 +2649,11 @@ export function registerKvCacheTelemetry(pi, options = {}) {
       pendingStreamTimings = {
         cache_n: timings.cache_n,
         prompt_n: timings.prompt_n,
+        prompt_ms: timings.prompt_ms,
+        prompt_per_second: timings.prompt_per_second,
+        predicted_n: timings.predicted_n,
+        predicted_ms: timings.predicted_ms,
+        predicted_per_second: timings.predicted_per_second,
       };
     }
     const rawUsage = extractStreamEventRawUsage(event?.data);
@@ -2548,8 +2722,19 @@ export function registerKvCacheTelemetry(pi, options = {}) {
         cacheWriteTokens: summary.cacheWriteTokens,
         promptTokens: summary.promptTokens,
         outputTokens: summary.outputTokens,
-        kvHitRatio: summary.kvHitRatio,
+        ...(summary.kvHitRatio !== undefined
+          ? { kvHitRatio: summary.kvHitRatio }
+          : {}),
         deferredToolsLoaded: Boolean(requestSnapshot?.deferredToolsLoaded),
+        ...(summary.promptMs !== undefined
+          ? { promptMs: summary.promptMs }
+          : {}),
+        ...(summary.decodeMs !== undefined
+          ? { decodeMs: summary.decodeMs }
+          : {}),
+        ...(summary.tokensPerSecond !== undefined
+          ? { tokensPerSecond: summary.tokensPerSecond }
+          : {}),
       }),
     );
     return undefined;

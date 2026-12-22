@@ -30,15 +30,18 @@ const (
 )
 
 type piKVCacheMeta struct {
-	TurnIndex           *int   `json:"turnIndex"`
-	Provider            string `json:"provider"`
-	Model               string `json:"model"`
-	StrataPinActive     bool   `json:"strataPinActive"`
-	InputTokens         *int64 `json:"inputTokens"`
-	CacheReadTokens     *int64 `json:"cacheReadTokens"`
-	CacheWriteTokens    *int64 `json:"cacheWriteTokens"`
-	OutputTokens        *int64 `json:"outputTokens"`
-	DeferredToolsLoaded *bool  `json:"deferredToolsLoaded"`
+	TurnIndex           *int     `json:"turnIndex"`
+	Provider            string   `json:"provider"`
+	Model               string   `json:"model"`
+	StrataPinActive     bool     `json:"strataPinActive"`
+	InputTokens         *int64   `json:"inputTokens"`
+	CacheReadTokens     *int64   `json:"cacheReadTokens"`
+	CacheWriteTokens    *int64   `json:"cacheWriteTokens"`
+	OutputTokens        *int64   `json:"outputTokens"`
+	DeferredToolsLoaded *bool    `json:"deferredToolsLoaded"`
+	PromptMs            *float64 `json:"promptMs,omitempty"`
+	DecodeMs            *float64 `json:"decodeMs,omitempty"`
+	TokensPerSecond     *float64 `json:"tokensPerSecond,omitempty"`
 }
 
 type piProviderEndpointMeta struct {
@@ -67,12 +70,16 @@ type piTurnKVCacheObservation struct {
 	cacheWriteTokens           int64
 	promptTokens               int64
 	outputTokens               int64
+	resolvedUsage              TokenCount
 	kvHitRatio                 float64
 	cumulativePromptTokens     int64
 	cumulativeCacheReadTokens  int64
 	cumulativeCacheWriteTokens int64
 	cumulativeKVHitRatio       float64
 	deferredToolsLoaded        bool
+	promptMs                   *float64
+	decodeMs                   *float64
+	tokensPerSecond            *float64
 	degraded                   *piTurnKVCacheDegradation
 }
 
@@ -407,6 +414,11 @@ func (t *piTurn) buildTurnKVCacheObservationLocked(message piWireMessage, fallba
 				if kvMeta.InputTokens != nil && *kvMeta.InputTokens >= 0 && *kvMeta.InputTokens < count.Input {
 					count.Input = *kvMeta.InputTokens
 				}
+			} else if count.Input == 0 && count.CacheRead == 0 && count.CacheWrite == 0 && kvMeta.InputTokens != nil && *kvMeta.InputTokens > 0 {
+				count.Input = *kvMeta.InputTokens
+			}
+			if count.Output == 0 && kvMeta.OutputTokens != nil && *kvMeta.OutputTokens > 0 {
+				count.Output = *kvMeta.OutputTokens
 			}
 		}
 	} else {
@@ -423,16 +435,31 @@ func (t *piTurn) buildTurnKVCacheObservationLocked(message piWireMessage, fallba
 			count.CacheWrite = max(*kvMeta.CacheWriteTokens, 0)
 		}
 	}
+	var promptMs, decodeMs, tokensPerSecond *float64
+	if kvMeta != nil {
+		if kvMeta.PromptMs != nil && !math.IsNaN(*kvMeta.PromptMs) && !math.IsInf(*kvMeta.PromptMs, 0) && *kvMeta.PromptMs >= 0 {
+			v := *kvMeta.PromptMs
+			promptMs = &v
+		}
+		if kvMeta.DecodeMs != nil && !math.IsNaN(*kvMeta.DecodeMs) && !math.IsInf(*kvMeta.DecodeMs, 0) && *kvMeta.DecodeMs > 0 {
+			v := *kvMeta.DecodeMs
+			decodeMs = &v
+		}
+		if kvMeta.TokensPerSecond != nil && !math.IsNaN(*kvMeta.TokensPerSecond) && !math.IsInf(*kvMeta.TokensPerSecond, 0) && *kvMeta.TokensPerSecond > 0 {
+			v := *kvMeta.TokensPerSecond
+			tokensPerSecond = &v
+		}
+	}
 	// Pi normalizes usage.input across OpenAI, Responses, and Anthropic by
 	// subtracting cacheRead and cacheWrite from total prompt tokens, so full
-	// prompt length is input + cacheRead + cacheWrite. Reject zeroed usage
-	// (such as pre-response errors or aborted turns) so bogus 0% entries are
-	// never emitted.
+	// prompt length is input + cacheRead + cacheWrite. Reject zeroed turns
+	// without timing or output telemetry so bogus 0% KV entries are never
+	// emitted.
 	promptTokens := piSaturatingAddInt64(piSaturatingAddInt64(count.Input, count.CacheRead), count.CacheWrite)
-	if promptTokens <= 0 {
+	hasTimings := promptMs != nil || decodeMs != nil || tokensPerSecond != nil
+	if promptTokens <= 0 && count.Output <= 0 && !hasTimings {
 		return piTurnKVCacheObservation{}, false
 	}
-	kvHitRatio := piKVCacheHitRatio(count.CacheRead, promptTokens)
 
 	turnIndex := currentTurnIndex
 	if kvMeta != nil && kvMeta.TurnIndex != nil && *kvMeta.TurnIndex >= 0 {
@@ -460,9 +487,25 @@ func (t *piTurn) buildTurnKVCacheObservationLocked(message piWireMessage, fallba
 	if endpoints != nil {
 		endpoint = endpoints[strings.ToLower(provider)]
 	}
+	engine := piClassifyEngine(provider, t.localEngine, endpoint.BaseURL, endpoint.API, strataPinActive)
+
+	if promptTokens <= 0 {
+		return piTurnKVCacheObservation{
+			operationID:     t.operationID,
+			turnIndex:       turnIndex,
+			provider:        provider,
+			model:           model,
+			engine:          engine,
+			outputTokens:    count.Output,
+			resolvedUsage:   count,
+			promptMs:        promptMs,
+			decodeMs:        decodeMs,
+			tokensPerSecond: tokensPerSecond,
+		}, true
+	}
+	kvHitRatio := piKVCacheHitRatio(count.CacheRead, promptTokens)
 	requestIndex := t.kvRequestIndex
 	t.kvRequestIndex++
-	engine := piClassifyEngine(provider, t.localEngine, endpoint.BaseURL, endpoint.API, strataPinActive)
 
 	hist := &t.kvHistory
 	hist.cumulativePromptTokens = piSaturatingAddInt64(hist.cumulativePromptTokens, promptTokens)
@@ -541,17 +584,24 @@ func (t *piTurn) buildTurnKVCacheObservationLocked(message piWireMessage, fallba
 		cacheWriteTokens:           count.CacheWrite,
 		promptTokens:               promptTokens,
 		outputTokens:               count.Output,
+		resolvedUsage:              count,
 		kvHitRatio:                 kvHitRatio,
 		cumulativePromptTokens:     hist.cumulativePromptTokens,
 		cumulativeCacheReadTokens:  hist.cumulativeCacheRead,
 		cumulativeCacheWriteTokens: hist.cumulativeCacheWrite,
 		cumulativeKVHitRatio:       cumulativeHitRatio,
 		deferredToolsLoaded:        deferredLoaded,
+		promptMs:                   promptMs,
+		decodeMs:                   decodeMs,
+		tokensPerSecond:            tokensPerSecond,
 		degraded:                   degraded,
 	}, true
 }
 
 func (t *piTurn) logTurnKVCache(obs piTurnKVCacheObservation) {
+	if obs.promptTokens <= 0 {
+		return
+	}
 	logger := t.logger
 	if logger == nil {
 		logger = slog.Default()
@@ -598,18 +648,36 @@ func (t *piTurn) logTurnKVCache(obs piTurnKVCacheObservation) {
 	}
 }
 
-// attachToModelResponse propagates structured KV prefix cache diagnostics onto
-// the turn's ModelResponse so downstream telemetry and UI surfaces can report
-// hit ratios and eviction warnings without scraping logs.
+// attachToModelResponse propagates structured KV prefix cache diagnostics and
+// native engine timing metrics onto the turn's ModelResponse so downstream
+// telemetry and UI surfaces can report hit ratios, speeds, and eviction
+// warnings without scraping logs.
 func (obs piTurnKVCacheObservation) attachToModelResponse(response *ModelResponse) {
-	if response == nil || obs.promptTokens <= 0 {
+	if response == nil {
 		return
 	}
-	hitRatio := obs.kvHitRatio
-	cumHitRatio := obs.cumulativeKVHitRatio
-	response.KVHitRatio = &hitRatio
-	response.CumulativeKVHitRatio = &cumHitRatio
-	if obs.degraded != nil {
-		response.KVDegradedReason = obs.degraded.reason
+	if obs.promptTokens > 0 {
+		hitRatio := obs.kvHitRatio
+		cumHitRatio := obs.cumulativeKVHitRatio
+		response.KVHitRatio = &hitRatio
+		response.CumulativeKVHitRatio = &cumHitRatio
+		if obs.degraded != nil {
+			response.KVDegradedReason = obs.degraded.reason
+		}
+	}
+	if engine := strings.TrimSpace(obs.engine); engine != "" {
+		response.Engine = engine
+	}
+	if obs.promptMs != nil {
+		v := *obs.promptMs
+		response.PromptMs = &v
+	}
+	if obs.decodeMs != nil {
+		v := *obs.decodeMs
+		response.DecodeMs = &v
+	}
+	if obs.tokensPerSecond != nil {
+		v := *obs.tokensPerSecond
+		response.TokensPerSecond = &v
 	}
 }

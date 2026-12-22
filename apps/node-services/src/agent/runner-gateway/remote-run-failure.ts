@@ -148,6 +148,7 @@ const ALLOWED_DETAIL_ERRORS: ReadonlySet<string> = new Set([
   "RunnerWorkspaceGrantReadOnlyError",
   "RunnerModelInvokeUnavailableError",
   "RunnerModelInvokeYieldedError",
+  "RunnerModelInvokeTimeoutError",
   "TeamHubRuntimeStateError",
   "TeamHubMcpContextResolverError",
   "LocalComputerHttpError",

@@ -95,7 +95,10 @@ import { prepareNativeDatabase } from "./native-database.js";
 import { prepareSourceComputer } from "./source-computer.js";
 import { connectComputer } from "./computer.js";
 import { loadInstance } from "./instance.js";
-vi.mock("./process.js", () => ({ runProcess: vi.fn() }));
+vi.mock("./process.js", async (original) => ({
+  ...(await original<typeof import("./process.js")>()),
+  runProcess: vi.fn(),
+}));
 vi.mock("./apple-developer-tools.js", () => ({
   needsAppleDeveloperTools: vi.fn(),
   installAppleDeveloperTools: vi.fn(),
@@ -291,16 +294,20 @@ async function fixture() {
     running: running.has(name),
   }));
   vi.mocked(startNativeProcess).mockImplementation(async (options) => {
+    const alreadyRunning = running.has(options.name);
     running.add(options.name);
-    return { running: true, pid: 100 };
+    if (!alreadyRunning) options.onStarted?.();
+    return { running: true, pid: 100, launched: !alreadyRunning };
   });
   vi.mocked(nativeConfigurationChanged).mockResolvedValue(false);
   vi.mocked(reclaimNativeOrphans).mockResolvedValue([]);
   vi.mocked(stopNativeProcess).mockImplementation(async (_root, name) => {
     running.delete(name);
   });
-  vi.mocked(prepareNativeDatabase).mockImplementation(async () => {
+  vi.mocked(prepareNativeDatabase).mockImplementation(async (options) => {
+    const alreadyRunning = running.has("postgres");
     running.add("postgres");
+    if (!alreadyRunning) options?.onPostgresStarted?.();
     return {};
   });
   vi.stubGlobal(
@@ -1538,11 +1545,12 @@ test("a failure after the restart settles concurrent starts and keeps the node-s
   expect(result.code).toBe(1);
   expect(entered).toEqual(new Set(["teamhub", "node-services", "web"]));
   expect(settled).toEqual(new Set(["teamhub", "node-services"]));
-  // The pre-stop hands in-flight Runs back; the rollback stops only what this
-  // run started, never the node-services or TeamHub that were already running.
+  // The pre-stop hands in-flight Runs back; web never acquired a new lease
+  // before failing, so rollback neither stops unstarted web nor touches the
+  // node-services or TeamHub that were already running.
   expect(
     vi.mocked(stopNativeProcess).mock.calls.map((call) => call[1]),
-  ).toEqual(["node-services", "web"]);
+  ).toEqual(["node-services"]);
   expect(f.running.has("teamhub")).toBe(true);
   expect(f.running.has("node-services")).toBe(true);
 });
@@ -2356,8 +2364,9 @@ test.each(["returned", "thrown"])(
     const postgresStarted = new Promise<void>((resolve) => {
       signalPostgresStarted = resolve;
     });
-    vi.mocked(prepareNativeDatabase).mockImplementation(async () => {
+    vi.mocked(prepareNativeDatabase).mockImplementation(async (options) => {
       f.running.add("postgres");
+      options?.onPostgresStarted?.();
       signalPostgresStarted();
       return {};
     });
@@ -2889,10 +2898,14 @@ test("LiveKit holds its port before the model controller chooses one", async () 
     bin: path.join(f.home, "voice"),
     livekit: path.join(f.home, "voice", "livekit-server"),
   });
-  vi.mocked(startNativeLiveKit).mockImplementation(async ({ settings }) => {
-    if (!livekit.listening) await listen(livekit, settings.httpPort);
-    f.running.add("livekit");
-  });
+  vi.mocked(startNativeLiveKit).mockImplementation(
+    async ({ settings, onStarted }) => {
+      const alreadyRunning = f.running.has("livekit");
+      if (!livekit.listening) await listen(livekit, settings.httpPort);
+      f.running.add("livekit");
+      if (!alreadyRunning) onStarted?.();
+    },
+  );
   vi.mocked(prepareFoundationServices).mockImplementation(async (instance) => {
     if (modelController.listening) return;
     const settings = (await actual.readLiveKitSettings(instance.root))!;
@@ -4591,9 +4604,12 @@ test("a service start that fails at once waits for the other starts before rollb
   expect(failed.code).not.toBe(0);
   expect(settled).toEqual(new Set(["web", "node-services"]));
   expect(stopsBeforeSettled).toEqual([]);
+  // Rollback stops only processes that actually acquired a new lease in this
+  // run, never an unverified TeamHub that refused to start.
   expect(stopped).toEqual(
-    expect.arrayContaining(["teamhub", "node-services", "web"]),
+    expect.arrayContaining(["node-services", "web", "postgres"]),
   );
+  expect(stopped).not.toContain("teamhub");
 });
 
 for (const variant of ["resume", "setup choice"] as const)
@@ -7245,9 +7261,10 @@ test("continues Native startup with RUSTXNG_URL cleared when optional RustXNG fa
     settingsPath: path.join(f.home, "search", "settings.toml"),
   });
   vi.mocked(readRustXNGSettings).mockResolvedValueOnce({ httpPort: 29483 });
-  vi.mocked(startNativeRustXNG).mockRejectedValueOnce(
-    new Error("rustxng blocked by endpoint security"),
-  );
+  vi.mocked(startNativeRustXNG).mockImplementationOnce(async (opts) => {
+    opts.onStarted?.();
+    throw new Error("rustxng blocked by endpoint security");
+  });
 
   const events: string[] = [];
   const outcome = await installNativeSource({
@@ -7273,4 +7290,199 @@ test("continues Native startup with RUSTXNG_URL cleared when optional RustXNG fa
     .mock.calls.map(([options]) => options)
     .find((options) => options.name === "teamhub");
   expect(teamhubCall?.env?.RUSTXNG_URL).toBe("");
+});
+
+test("does not stop pre-existing RustXNG when identity check times out or reused sidecar fails readiness (#1993 R2)", async () => {
+  for (const failure of [
+    Object.assign(new Error("Native process identity timed out"), {
+      code: "COMMAND_TIMEOUT",
+      substep: "native_process_identity_birth",
+      timeoutMs: 15_000,
+      retryable: true,
+    }),
+    new Error("reused rustxng health probe failed"),
+  ]) {
+    vi.mocked(stopNativeProcess).mockClear();
+    const f = await fixture();
+    vi.mocked(prepareRuntime).mockResolvedValue({
+      code: 0,
+      state: "ready",
+      message: "ready",
+    });
+    vi.mocked(hasNativeSearchToolsForHost).mockReturnValueOnce(true);
+    const searchBin = path.join(f.home, "search", "bin");
+    vi.mocked(prepareNativeSearchTools).mockResolvedValueOnce({
+      bin: searchBin,
+      rustxng: path.join(searchBin, "rustxng"),
+      settingsPath: path.join(f.home, "search", "settings.toml"),
+    });
+    vi.mocked(readRustXNGSettings).mockResolvedValueOnce({ httpPort: 29483 });
+    // Existing RustXNG was NOT newly launched this run (`onStarted` never fired).
+    vi.mocked(startNativeRustXNG).mockRejectedValueOnce(failure);
+
+    const outcome = await installNativeSource({
+      home: f.home,
+      repo: f.repo,
+      name: "native-rustxng-existing",
+      setupChoice: "pi",
+      externalComputer: true,
+      signal: new AbortController().signal,
+      onEvent: () => {},
+    });
+
+    expect(outcome.code).toBe(0);
+    expect(stopNativeProcess).not.toHaveBeenCalledWith(
+      expect.anything(),
+      "rustxng",
+    );
+  }
+});
+
+test("records structured substep timeout metadata in logs and outcome details when services time out (#1993)", async () => {
+  const f = await fixture();
+  vi.mocked(prepareRuntime).mockResolvedValue({
+    code: 0,
+    state: "ready",
+    message: "ready",
+  });
+  vi.mocked(prepareNativeDatabase).mockRejectedValueOnce(
+    Object.assign(
+      new Error(
+        "Native PostgreSQL did not become ready within 120s (pg_isready timed out); inspect its instance log.",
+      ),
+      {
+        code: "COMMAND_TIMEOUT",
+        substep: "postgres_isready",
+        commandName: "pg_isready",
+        elapsedMs: 120_005,
+        timeoutMs: 120_000,
+      },
+    ),
+  );
+
+  const events: InstallerEvent[] = [];
+  const outcome = await installNativeSource({
+    home: f.home,
+    repo: f.repo,
+    name: "native-services-timeout-meta",
+    setupChoice: "pi",
+    externalComputer: true,
+    signal: new AbortController().signal,
+    onEvent: (event) => events.push(event),
+  });
+
+  expect(outcome.code).toBe(1);
+  expect(outcome.state).toBe("failed");
+  expect(outcome.details).toMatchObject({
+    code: "NATIVE_SOURCE_INSTALLATION_FAILED",
+    causeCode: "COMMAND_TIMEOUT",
+    stage: "services",
+    substep: "postgres_isready",
+    commandName: "pg_isready",
+    elapsedMs: 120_005,
+    timeoutMs: 120_000,
+    retryable: true,
+  });
+  expect(
+    events.some(
+      (event) =>
+        event.kind === "log" &&
+        event.message.includes(
+          "[substep=postgres_isready elapsed_ms=120005 timeout_ms=120000]",
+        ),
+    ),
+  ).toBe(true);
+});
+
+test("never rolls back or stops an existing PostgreSQL when identity inspection times out or readiness fails (#1993)", async () => {
+  const f = await fixture();
+  f.running.add("postgres");
+  vi.mocked(prepareRuntime).mockResolvedValue({
+    code: 0,
+    state: "ready",
+    message: "ready",
+  });
+
+  // Case 1: Identity check for existing postgres times out -> abort run with
+  // retryable COMMAND_TIMEOUT metadata and never call stopNativeProcess.
+  let postgresInspectCalls = 0;
+  vi.mocked(inspectNativeProcess).mockImplementation(async (_root, name) => {
+    if (name !== "postgres") return { running: false };
+    postgresInspectCalls += 1;
+    if (postgresInspectCalls >= 2) {
+      throw Object.assign(
+        new Error(
+          "Native process identity inspection timed out (native_process_identity_birth, 15002ms / 15000ms).",
+        ),
+        {
+          code: "COMMAND_TIMEOUT",
+          substep: "native_process_identity_birth",
+          commandName: "ps",
+          elapsedMs: 15_002,
+          timeoutMs: 15_000,
+          retryable: true,
+        },
+      );
+    }
+    return { running: true, pid: 73285 };
+  });
+
+  const timedOutOutcome = await installNativeSource({
+    home: f.home,
+    repo: f.repo,
+    name: "pg-id-timeout",
+    setupChoice: "pi",
+    externalComputer: true,
+    resume: true,
+    signal: new AbortController().signal,
+    onEvent: () => {},
+  });
+  expect(timedOutOutcome.code).toBe(1);
+  expect(timedOutOutcome.details).toMatchObject({
+    causeCode: "COMMAND_TIMEOUT",
+    substep: "native_process_identity_birth",
+    retryable: true,
+  });
+  expect(stopNativeProcess).not.toHaveBeenCalledWith(
+    expect.anything(),
+    "postgres",
+  );
+  expect(f.running.has("postgres")).toBe(true);
+
+  // Case 2: Even if pre-check saw running=false, prepareNativeDatabase reuses
+  // existing postgres (does NOT invoke onPostgresStarted) and then fails
+  // readiness -> rollback must still never stop the pre-existing postgres.
+  vi.mocked(stopNativeProcess).mockClear();
+  vi.mocked(inspectNativeProcess).mockResolvedValue({ running: false });
+  vi.mocked(prepareNativeDatabase).mockImplementationOnce(async () => {
+    throw Object.assign(new Error("readiness timeout"), {
+      code: "COMMAND_TIMEOUT",
+      substep: "postgres_isready",
+      commandName: "pg_isready",
+      elapsedMs: 120_005,
+      timeoutMs: 120_000,
+    });
+  });
+
+  const reusedOutcome = await installNativeSource({
+    home: f.home,
+    repo: f.repo,
+    name: "pg-id-timeout",
+    setupChoice: "pi",
+    externalComputer: true,
+    resume: true,
+    signal: new AbortController().signal,
+    onEvent: () => {},
+  });
+  expect(reusedOutcome.code).toBe(1);
+  expect(reusedOutcome.details).toMatchObject({
+    causeCode: "COMMAND_TIMEOUT",
+    substep: "postgres_isready",
+    retryable: true,
+  });
+  expect(stopNativeProcess).not.toHaveBeenCalledWith(
+    expect.anything(),
+    "postgres",
+  );
+  expect(f.running.has("postgres")).toBe(true);
 });

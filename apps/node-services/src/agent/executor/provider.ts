@@ -249,12 +249,22 @@ export interface ModelRespondedEvent {
   model?: string;
   messageId?: string;
   usage: ModelRequestUsage;
+  /**
+   * Explicit provenance distinguishing real token consumption (`"usage"`)
+   * from context-window occupancy readings (`"context_used"`).
+   */
+  usageSource?: "usage" | "context_used";
   /** Present for a sub-agent's request. */
   agent?: { id: string; parentCallId?: string };
   /** Optional Pi local KV prefix cache diagnostics when reported. */
   kvHitRatio?: number;
   cumulativeKvHitRatio?: number;
   kvDegradedReason?: string;
+  /** Optional serving engine identifier and native timing telemetry. */
+  engine?: string;
+  promptMs?: number;
+  decodeMs?: number;
+  tokensPerSecond?: number;
 }
 
 export type RunActivityStatus = "working" | "thinking" | "waiting_background";

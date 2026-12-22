@@ -578,7 +578,8 @@ func buildNonStreamResponsesObject(raw []byte, modelID string, createdAt int64) 
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
-		Usage *openAIUsage `json:"usage"`
+		Usage   *openAIUsage   `json:"usage"`
+		Timings *openAITimings `json:"timings,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, 0, 0, errors.New("upstream returned invalid JSON")
@@ -663,6 +664,19 @@ func buildNonStreamResponsesObject(raw []byte, modelID string, createdAt int64) 
 	}
 
 	respStatus, incompleteDetails := responsesTerminalStatus(finishReason)
+	usageObj := map[string]any{
+		"input_tokens":  promptTok,
+		"output_tokens": compTok,
+		"total_tokens":  promptTok + compTok,
+		"output_tokens_details": map[string]any{
+			"reasoning_tokens": reasonTok,
+		},
+	}
+	if cachedTok, hasCached := extractCachedTokensFromStructs(parsed.Usage, parsed.Timings); hasCached {
+		usageObj["input_tokens_details"] = map[string]any{
+			"cached_tokens": cachedTok,
+		}
+	}
 	respObj := map[string]any{
 		"id":          randomID("resp_"),
 		"object":      "response",
@@ -671,14 +685,7 @@ func buildNonStreamResponsesObject(raw []byte, modelID string, createdAt int64) 
 		"model":       modelID,
 		"output":      output,
 		"output_text": outputText,
-		"usage": map[string]any{
-			"input_tokens":  promptTok,
-			"output_tokens": compTok,
-			"total_tokens":  promptTok + compTok,
-			"output_tokens_details": map[string]any{
-				"reasoning_tokens": reasonTok,
-			},
-		},
+		"usage":       usageObj,
 	}
 	if incompleteDetails != nil {
 		respObj["incomplete_details"] = incompleteDetails
@@ -778,6 +785,8 @@ func (s *Service) streamResponsesFromChatSSE(
 		promptTok    int
 		compTok      int
 		reasonTok    int
+		cachedTok    int
+		hasCached    bool
 		sawChoice    bool
 		finishReason string
 	)
@@ -1015,6 +1024,10 @@ func (s *Service) streamResponsesFromChatSSE(
 				reasonTok = chunk.Usage.CompletionDetails.ReasoningTokens
 			}
 		}
+		if c, ok := extractCachedTokensFromStructs(chunk.Usage, chunk.Timings); ok {
+			cachedTok = c
+			hasCached = true
+		}
 		if len(chunk.Choices) == 0 {
 			return nil
 		}
@@ -1123,6 +1136,11 @@ func (s *Service) streamResponsesFromChatSSE(
 		"output_tokens_details": map[string]any{
 			"reasoning_tokens": reasonTok,
 		},
+	}
+	if hasCached {
+		usageObj["input_tokens_details"] = map[string]any{
+			"cached_tokens": cachedTok,
+		}
 	}
 
 	termStatus, incompleteDetails := responsesTerminalStatus(finishReason)

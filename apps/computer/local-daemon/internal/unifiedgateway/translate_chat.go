@@ -232,6 +232,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		firstTokenAt time.Time
 		promptTok    int
 		compTok      int
+		streamCacheN = -1
 		sawChoice    bool
 		finishReason string
 		lastChunkID  string
@@ -326,14 +327,12 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		if chunkVal.anyChoiceDeltaProgress {
 			sawChoice = true
 		}
-		var chunk map[string]any
-		if jsonErr := json.Unmarshal(data, &chunk); jsonErr != nil || chunk == nil {
-			if jsonErr != nil {
-				return fmt.Errorf("%w: %w", errUpstreamMalformedJSON, jsonErr)
-			}
-			return errUpstreamMalformedJSON
+		chunk, jsonErr := decodeJSONObjectUseNumber(data)
+		if jsonErr != nil {
+			return fmt.Errorf("%w: %w", errUpstreamMalformedJSON, jsonErr)
 		}
 		chunk["model"] = model.ID
+		applyChatTelemetryPassthrough(chunk, &streamCacheN)
 		if idStr, _ := chunk["id"].(string); idStr != "" {
 			lastChunkID = idStr
 		}
@@ -662,8 +661,8 @@ func normalizeNonStreamChatResponse(raw []byte, exposedModelID string) ([]byte, 
 	if err := validateNonStreamChoices(raw); err != nil {
 		return nil, 0, 0, err
 	}
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
+	doc, err := decodeJSONObjectUseNumber(raw)
+	if err != nil {
 		return nil, 0, 0, errors.New("upstream returned invalid JSON")
 	}
 	choicesVal, ok := lookupJSONKeyFold(doc, "choices")
@@ -675,6 +674,7 @@ func normalizeNonStreamChatResponse(raw []byte, exposedModelID string) ([]byte, 
 		return nil, 0, 0, errors.New("upstream returned response with no choices")
 	}
 	doc["model"] = exposedModelID
+	applyChatTelemetryPassthrough(doc, nil)
 	var promptTok, compTok int
 	if usageVal, ok := lookupJSONKeyFold(doc, "usage"); ok {
 		if usage, ok := usageVal.(map[string]any); ok {

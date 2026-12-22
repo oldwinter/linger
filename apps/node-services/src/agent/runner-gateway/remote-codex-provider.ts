@@ -1533,7 +1533,17 @@ const toRunEvent = (event: RunnerOperationEvent): RunEvent | null => {
           ? {}
           : { observedAtUnixMs: event.observed_at_unix_ms }),
       };
-    case "model.responded":
+    case "model.responded": {
+      const explicitUsageSource: "usage" | "context_used" | undefined =
+        typeof event.message_id === "string"
+          ? event.message_id.startsWith("context-used-step-")
+            ? "context_used"
+            : event.message_id.startsWith("usage-step-") ||
+                event.message_id.startsWith("usage-verified-step-") ||
+                event.message_id.startsWith("transcript-step-")
+              ? "usage"
+              : undefined
+          : undefined;
       return {
         type: event.type,
         respondedAtUnixMs: event.responded_at_unix_ms,
@@ -1546,6 +1556,9 @@ const toRunEvent = (event: RunnerOperationEvent): RunEvent | null => {
         ...(event.message_id === undefined
           ? {}
           : { messageId: event.message_id }),
+        ...(explicitUsageSource === undefined
+          ? {}
+          : { usageSource: explicitUsageSource }),
         usage: {
           input: event.usage.input,
           cacheRead: event.usage.cache_read,
@@ -1565,7 +1578,23 @@ const toRunEvent = (event: RunnerOperationEvent): RunEvent | null => {
                   : { parentCallId: event.agent.parent_call_id }),
               },
             }),
+        ...(event.engine === undefined ? {} : { engine: event.engine }),
+        ...(event.prompt_ms === undefined ? {} : { promptMs: event.prompt_ms }),
+        ...(event.decode_ms === undefined ? {} : { decodeMs: event.decode_ms }),
+        ...(event.tokens_per_second === undefined
+          ? {}
+          : { tokensPerSecond: event.tokens_per_second }),
+        ...(event.kv_hit_ratio === undefined
+          ? {}
+          : { kvHitRatio: event.kv_hit_ratio }),
+        ...(event.cumulative_kv_hit_ratio === undefined
+          ? {}
+          : { cumulativeKvHitRatio: event.cumulative_kv_hit_ratio }),
+        ...(event.kv_degraded_reason === undefined
+          ? {}
+          : { kvDegradedReason: event.kv_degraded_reason }),
       };
+    }
     case "file.created":
     case "file.updated":
     case "file.deleted":

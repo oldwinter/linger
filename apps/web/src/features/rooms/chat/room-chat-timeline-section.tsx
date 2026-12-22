@@ -44,6 +44,7 @@ import type { RoomChatConversationState } from "./use-room-chat-conversation-sta
 import type { RoomChatTimelineActions } from "./use-room-chat-timeline-actions";
 import { useRoomVoiceCallSummaries } from "./voice-mode/voice-call-summary-store";
 import { useTenantMeetingCompanionRecaps } from "@/features/voice-companion/meeting-companion-recap-store";
+import { ReplyTelemetryPersistedBaselineSync } from "./reply-telemetry-lingerx/reply-telemetry-persisted-sync";
 
 const LazyVoiceCallSummaryCard = lazy(async () => ({
   default: (await import("./voice-mode/voice-call-summary-card"))
@@ -74,6 +75,11 @@ const LazyDirectRoomWorkItemsEmptyState = lazy(async () => ({
 const RoomActionReceiptCollector = lazy(async () => ({
   default: (await import("./action-receipt/room-action-receipt-collector"))
     .RoomActionReceiptCollector,
+}));
+
+const ReplyTelemetryCollector = lazy(async () => ({
+  default: (await import("./reply-telemetry-lingerx/reply-telemetry-collector"))
+    .ReplyTelemetryCollector,
 }));
 
 const LazySkillReferenceModal = lazy(
@@ -636,6 +642,10 @@ export function RoomChatTimelineSection({
           />
         </Suspense>
       ) : null}
+      <ReplyTelemetryPersistedBaselineSync
+        messages={presentedMessages}
+        roomId={room.id}
+      />
       {agentStreaming.runStatuses.length > 0 ? (
         <Suspense fallback={null}>
           <RoomActionReceiptCollector
@@ -647,6 +657,14 @@ export function RoomChatTimelineSection({
               agentStreaming.runtimePresentationEventsByRunStatusId
             }
             tenantId={tenantId}
+          />
+          <ReplyTelemetryCollector
+            messages={presentedMessages}
+            roomId={room.id}
+            runStatuses={agentStreaming.runStatuses}
+            runtimePresentationEventsByRunStatusId={
+              agentStreaming.runtimePresentationEventsByRunStatusId
+            }
           />
         </Suspense>
       ) : null}

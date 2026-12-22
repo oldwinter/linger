@@ -1,4 +1,9 @@
-import { isBackgroundModelCall, type ModelLease } from "../../model-tasks.js";
+import { isTrustedLocalModelTarget } from "@linger/service-kit/local-model-sampling";
+import {
+  INTERACTIVE_PRIORITY,
+  isBackgroundModelCall,
+  type ModelLease,
+} from "../../model-tasks.js";
 import { modelInvokeInputIncludesCached } from "../../usage-totals.js";
 import type {
   ModelInvoke,
@@ -47,6 +52,11 @@ const MODEL_INVOKE_REPLY_GRACE_MS = 30_000;
  */
 export const MODEL_INVOKE_LOCAL_LOAD_GRACE_MS = 120_000;
 
+/** Maximum times a single background call may be preempted by fast-background
+ * (`triage`) work before becoming immune to further fast-background preemption
+ * (real human interactive work <= INTERACTIVE_PRIORITY always still preempts). */
+const MAX_FAST_BACKGROUND_PREEMPTS_PER_CALL = 2;
+
 export interface RunnerModelInvokeRequest {
   readonly tenantId: string;
   readonly ownerActorId: string;
@@ -64,6 +74,13 @@ export interface RunnerModelInvokeRequest {
   readonly expectedSessionInstanceId?: ModelInvoke["expected_session_instance_id"];
   readonly timeoutMs: number;
   readonly maxOutputChars?: ModelInvoke["max_output_chars"];
+  readonly temperature?: number;
+  readonly maxTokens?: number;
+  /** When true, the gateway MUST send an explicit, live, trusted local Pi
+   * `model` on the wire frame (refusing legacy Daemons < 0.62.0 that drop
+   * `model` and aborting with `not_sent` if the bound model vanishes while
+   * queued). */
+  readonly requireBoundLocalModel?: boolean;
   readonly callLease?: ModelLease;
   readonly queue: ModelWork & {
     /** A one-shot call's priority is its kind's and never changes. */
@@ -72,6 +89,8 @@ export interface RunnerModelInvokeRequest {
      * place on the same endpoint, the approval runs in it: the Run waits for
      * the verdict, so queuing behind it would never end. */
     readonly runOperationId?: string;
+    /** Number of prior scheduler yields already incurred by this call attempt. */
+    readonly yieldCount?: number;
   };
   /** Aborting stops waiting, including in the queue; the Daemon is not told. */
   readonly signal: AbortSignal;
@@ -106,6 +125,16 @@ export class RunnerModelInvokeYieldedError extends RunnerGatewayError {
   }
 }
 
+/**
+ * The gateway wait timer expired before the Computer answered execute:model_invoke.
+ */
+export class RunnerModelInvokeTimeoutError extends RunnerGatewayError {
+  constructor() {
+    super("Local Computer did not answer the model invocation");
+    this.name = "RunnerModelInvokeTimeoutError";
+  }
+}
+
 interface InFlightCall {
   readonly runnerId: string;
   readonly connectionEpoch: number;
@@ -116,6 +145,8 @@ interface InFlightCall {
   readonly requestedModel?: string;
   readonly batchKey?: string;
   readonly priority: number;
+  /** Number of prior scheduler yields already incurred by this call attempt. */
+  readonly yieldCount: number;
   /** Background work nobody waits on, which may be swapped out. */
   readonly yieldable: boolean;
   readonly lease: Pick<ModelLease, "release">;
@@ -164,16 +195,26 @@ export class RunnerModelInvocation {
       throw new RangeError("Model invocation prompt exceeds 3 MiB");
     }
     this.#assertAvailable(computerId, request.runtimeType);
-    if (this.owners.connections().getConnection(computerId)?.draining) {
+    const initialConnection = this.owners
+      .connections()
+      .getConnection(computerId);
+    if (initialConnection?.draining) {
       return {
         outcome: "unavailable",
         duration_ms: 0,
         reason: "Local Computer Daemon is draining",
       };
     }
+    if (request.requireBoundLocalModel) {
+      if (!initialConnection) throw new LocalComputerOfflineError();
+      this.#assertBoundLocalModel(
+        computerId,
+        initialConnection.connectionEpoch,
+        request,
+      );
+    }
     if (request.expectedSessionInstanceId !== undefined) {
       const connections = this.owners.connections();
-      const initialConnection = connections.getConnection(computerId);
       if (
         initialConnection &&
         !connections.supportsModelInvokeDelta(
@@ -239,6 +280,13 @@ export class RunnerModelInvocation {
           reason: "Local Computer Daemon is draining",
         };
       }
+      if (request.requireBoundLocalModel) {
+        this.#assertBoundLocalModel(
+          computerId,
+          connection.connectionEpoch,
+          request,
+        );
+      }
       const supportsDeltaFields = connections.supportsModelInvokeDelta(
         computerId,
         connection.connectionEpoch,
@@ -257,6 +305,7 @@ export class RunnerModelInvocation {
       const wakeLocalModel = shouldWakeLocalModel(
         request.queue.kind,
         connection.localModelsSnapshot,
+        request.model,
       );
       const queueWaitMs =
         request.callLease?.queuedMs ??
@@ -268,6 +317,14 @@ export class RunnerModelInvocation {
         wakeLocalModel,
         queueWaitMs,
       );
+      if (
+        request.requireBoundLocalModel &&
+        (!command.model || command.model !== request.model?.trim())
+      ) {
+        throw new RunnerModelInvokeUnavailableError(
+          "Local-only model invocation requires an explicit bound local model in the wire command",
+        );
+      }
       const outcome = this.#wait(
         command,
         request,
@@ -359,6 +416,8 @@ export class RunnerModelInvocation {
           !call.yielding &&
           call.yieldable &&
           call.priority > priority &&
+          (priority <= INTERACTIVE_PRIORITY ||
+            call.yieldCount < MAX_FAST_BACKGROUND_PREEMPTS_PER_CALL) &&
           connections.supportsModelInvokeCancel(
             call.runnerId,
             call.connectionEpoch,
@@ -388,6 +447,45 @@ export class RunnerModelInvocation {
         continue;
       }
       this.#finish(invokeId, { error: new LocalComputerOfflineError() });
+    }
+  }
+
+  #assertBoundLocalModel(
+    computerId: string,
+    connectionEpoch: number,
+    request: RunnerModelInvokeRequest,
+  ): void {
+    const boundModel = request.model?.trim();
+    if (
+      request.runtimeType !== "pi" ||
+      !boundModel ||
+      !isTrustedLocalModelTarget("pi", boundModel)
+    ) {
+      throw new RunnerModelInvokeUnavailableError(
+        "Local-only model routing requires a ready, explicitly bound local Pi model",
+      );
+    }
+    const connections = this.owners.connections();
+    if (!connections.supportsModelInvokeModel(computerId, connectionEpoch)) {
+      throw new RunnerModelInvokeUnavailableError(
+        "Local-only model routing requires Local Computer Daemon >= 0.62.0 with explicit model selection",
+      );
+    }
+    const piModels = this.owners
+      .preparation()
+      .runtimeModelsForComputer(computerId).pi;
+    const matched = piModels.find(
+      (entry) => entry.runtimeModel?.trim() === boundModel,
+    );
+    if (
+      !matched ||
+      matched.link === "subscription" ||
+      !isTrustedLocalModelTarget("pi", matched.id, matched.link) ||
+      !isTrustedLocalModelTarget("pi", boundModel, matched.link)
+    ) {
+      throw new RunnerModelInvokeUnavailableError(
+        "Local-only model is no longer bound in the live Pi catalog",
+      );
     }
   }
 
@@ -434,6 +532,24 @@ export class RunnerModelInvocation {
       computerId,
       connectionEpoch,
     );
+    const supportsSamplingFields = connections.supportsModelInvokeSampling(
+      computerId,
+      connectionEpoch,
+    );
+    const temperature =
+      supportsSamplingFields &&
+      request.temperature !== undefined &&
+      Number.isFinite(request.temperature) &&
+      request.temperature >= 0 &&
+      request.temperature <= 2
+        ? Math.round(request.temperature * 100) / 100
+        : undefined;
+    const includeMaxTokens =
+      supportsSamplingFields &&
+      request.maxTokens !== undefined &&
+      Number.isInteger(request.maxTokens) &&
+      request.maxTokens >= 1 &&
+      request.maxTokens <= 131_072;
     const includeStreamDeltas =
       request.onDelta !== undefined && supportsDeltaFields;
     const includeExpectedSessionInstance =
@@ -475,6 +591,8 @@ export class RunnerModelInvocation {
       ...(request.maxOutputChars === undefined
         ? {}
         : { max_output_chars: request.maxOutputChars }),
+      ...(temperature !== undefined ? { temperature } : {}),
+      ...(includeMaxTokens ? { max_tokens: request.maxTokens } : {}),
     });
     if (command.type !== "execute" || command.kind !== "model_invoke") {
       throw new RunnerGatewayProtocolError("Invalid model invocation command");
@@ -521,9 +639,7 @@ export class RunnerModelInvocation {
       const timer = setTimeout(
         () =>
           this.#finish(command.invoke_id, {
-            error: new RunnerGatewayError(
-              "Local Computer did not answer the model invocation",
-            ),
+            error: new RunnerModelInvokeTimeoutError(),
           }),
         command.timeout_ms + MODEL_INVOKE_REPLY_GRACE_MS + loadGraceMs,
       );
@@ -563,6 +679,7 @@ export class RunnerModelInvocation {
         ...(requestedModel !== undefined ? { requestedModel } : {}),
         ...(batchKey !== undefined ? { batchKey } : {}),
         priority,
+        yieldCount: request.queue.yieldCount ?? 0,
         yieldable: isBackgroundModelCall(kind),
         lease,
         timer,

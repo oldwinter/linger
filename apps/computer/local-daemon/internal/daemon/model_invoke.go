@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
@@ -65,6 +68,8 @@ type modelInvokeRequest struct {
 	WorkspaceFiles            []provider.ModelInvokeFile `json:"workspace_files"`
 	TimeoutMS                 int64                      `json:"timeout_ms"`
 	MaxOutputChars            int                        `json:"max_output_chars"`
+	Temperature               *float64                   `json:"temperature,omitempty"`
+	MaxTokens                 int                        `json:"max_tokens,omitempty"`
 	SessionKey                string                     `json:"session_key"`
 	ExpectedSessionInstanceID string                     `json:"expected_session_instance_id,omitempty"`
 	WakeLocalModel            *bool                      `json:"wake_local_model,omitempty"`
@@ -190,6 +195,15 @@ func invalidModelInvokeRequest(request modelInvokeRequest) string {
 	}
 	if request.Input == "" {
 		return "Model invocation input is empty"
+	}
+	if request.Temperature != nil {
+		t := *request.Temperature
+		if math.IsNaN(t) || math.IsInf(t, 0) || t < 0 || t > 2 {
+			return "Model invocation temperature must be between 0 and 2"
+		}
+	}
+	if request.MaxTokens < 0 || request.MaxTokens > 131072 {
+		return "Model invocation max_tokens is out of range"
 	}
 	return ""
 }
@@ -342,6 +356,7 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 	}
 	piNativeJSONSchema := d.piSupportsNativeJSONSchema(command.RuntimeType, model, request.StreamDeltas)
 	reasoningEffort, reasoningBudget := d.resolveModelInvokeThinkingLevel(command.RuntimeType, model, request.Mode, request.ReasoningEffort, request.StreamDeltas, piNativeJSONSchema)
+	piDisableThinking := d.piShouldDisableThinking(command.RuntimeType, model, request.ReasoningEffort, reasoningEffort)
 	timeout := time.Duration(request.TimeoutMS) * time.Millisecond
 	invokeCtx, cancelInvoke := context.WithTimeout(ctx, provider.ModelInvokeTimeout(timeout))
 	var (
@@ -397,7 +412,11 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 		SessionKey: request.SessionKey, ExpectedSessionInstanceID: request.ExpectedSessionInstanceID, MaxOutputChars: request.MaxOutputChars,
 		PiNativeJSONSchema:      piNativeJSONSchema,
 		PiReasoningBudgetTokens: reasoningBudget,
+		Temperature:             filterModelInvokeTemperature(command.RuntimeType, model, request.Temperature),
+		MaxTokens:               request.MaxTokens,
+		PiDisableThinking:       piDisableThinking,
 		LocalEngine:             d.resolveLocalPiEngine(command.RuntimeType, model),
+		LocalOnly:               command.RuntimeType == "pi" && native.IsLocalManagedPiModel(model),
 		Environment:             envOverrides,
 		StreamDeltas:            request.StreamDeltas,
 		OnDelta:                 onDelta,
@@ -666,6 +685,162 @@ func localModelLoadFailureCode(ctx context.Context) string {
 		return "canceled"
 	}
 	return "local_model_load_failed"
+}
+
+func modelBasenameLower(model string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(model))
+	if trimmed == "" {
+		return ""
+	}
+	if idx := strings.LastIndex(trimmed, "/"); idx >= 0 && idx < len(trimmed)-1 {
+		return trimmed[idx+1:]
+	}
+	return trimmed
+}
+
+func matchesModelTokenPrefix(name, prefix string, allowDigits bool) bool {
+	if name == prefix {
+		return true
+	}
+	if !strings.HasPrefix(name, prefix) || len(name) <= len(prefix) {
+		return false
+	}
+	next := name[len(prefix)]
+	if next == '-' || next == '_' || next == '.' || next == ':' {
+		return true
+	}
+	return allowDigits && next >= '0' && next <= '9'
+}
+
+func isFixedTemperatureModel(model string) bool {
+	base := modelBasenameLower(model)
+	if base == "" {
+		return false
+	}
+	for _, prefix := range []string{
+		"o1", "o3", "o4", "gpt-5",
+		"deepseek-reasoner", "deepseek-v3-thinking",
+		"gemini-2.0-flash-thinking",
+		"claude-3-7-sonnet", "claude-3.7-sonnet",
+		"claude-sonnet-4", "claude-opus-4", "claude-haiku-4",
+		"claude-5",
+	} {
+		if matchesModelTokenPrefix(base, prefix, false) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTrustedLocalPiModelID(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	if lower == "" {
+		return false
+	}
+	if strings.HasPrefix(lower, "localmodels-byok") || strings.HasPrefix(lower, "subscription/") {
+		return false
+	}
+	for _, prefix := range []string{
+		"localmodels-lib",
+		"localmodels-library/",
+		"localmodels-llm/",
+		"localmodels/",
+		"local/",
+		"ollama/",
+		"lmstudio/",
+		"lm-studio/",
+		"omlx/",
+		"mlx/",
+		"vllm/",
+		"llamacpp/",
+		"llama.cpp/",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// exactCloudTemperatureMaxByModel mirrors packages/service-kit/src/local-model-sampling.ts:
+// only exact classic non-thinking cloud model IDs receive custom temperature on
+// Pi BYOK, bounded by their provider's protocol ceiling (1.0 for classic
+// Anthropic Claude 3/3.5, 2.0 for classic OpenAI/DeepSeek/Gemini).
+var exactCloudTemperatureMaxByModel = map[string]float64{
+	// OpenAI classic non-thinking (0..2)
+	"gpt-4o":                  2.0,
+	"gpt-4o-2024-05-13":       2.0,
+	"gpt-4o-2024-08-06":       2.0,
+	"gpt-4o-2024-11-20":       2.0,
+	"gpt-4o-mini":             2.0,
+	"gpt-4o-mini-2024-07-18":  2.0,
+	"gpt-4.1":                 2.0,
+	"gpt-4.1-2025-04-14":      2.0,
+	"gpt-4.1-mini":            2.0,
+	"gpt-4.1-mini-2025-04-14": 2.0,
+	"gpt-4.1-nano":            2.0,
+	"gpt-4.1-nano-2025-04-14": 2.0,
+	"gpt-4-turbo":             2.0,
+	"gpt-4-turbo-2024-04-09":  2.0,
+	"gpt-4-0613":              2.0,
+	"gpt-3.5-turbo":           2.0,
+	"gpt-3.5-turbo-0125":      2.0,
+	// Anthropic classic non-thinking Claude 3 / 3.5 ONLY (strictly 0..1)
+	"claude-3-5-sonnet-latest":   1.0,
+	"claude-3-5-sonnet-20241022": 1.0,
+	"claude-3-5-sonnet-20240620": 1.0,
+	"claude-3-5-haiku-latest":    1.0,
+	"claude-3-5-haiku-20241022":  1.0,
+	"claude-3-haiku-20240307":    1.0,
+	"claude-3-sonnet-20240229":   1.0,
+	"claude-3-opus-20240229":     1.0,
+	// DeepSeek classic non-thinking (0..2; excludes deepseek-reasoner & deepseek-v3-thinking)
+	"deepseek-chat":    2.0,
+	"deepseek-v3":      2.0,
+	"deepseek-v3-0324": 2.0,
+	"deepseek-v3.1":    2.0,
+	// Google classic non-thinking (0..2)
+	"gemini-1.5-pro":            2.0,
+	"gemini-1.5-pro-002":        2.0,
+	"gemini-1.5-flash":          2.0,
+	"gemini-1.5-flash-002":      2.0,
+	"gemini-2.0-flash":          2.0,
+	"gemini-2.0-flash-001":      2.0,
+	"gemini-2.0-flash-lite":     2.0,
+	"gemini-2.0-flash-lite-001": 2.0,
+}
+
+func cloudTemperatureMax(model string) (float64, bool) {
+	if isFixedTemperatureModel(model) {
+		return 0, false
+	}
+	base := modelBasenameLower(model)
+	if base == "" {
+		return 0, false
+	}
+	maxTemp, ok := exactCloudTemperatureMaxByModel[base]
+	return maxTemp, ok
+}
+
+func filterModelInvokeTemperature(runtimeType, model string, temp *float64) *float64 {
+	if temp == nil || runtimeType != "pi" || isFixedTemperatureModel(model) {
+		return nil
+	}
+	t := *temp
+	if math.IsNaN(t) || math.IsInf(t, 0) || t < 0 {
+		return nil
+	}
+	if isTrustedLocalPiModelID(model) {
+		if t > 2.0 {
+			return nil
+		}
+		return temp
+	}
+	maxTemp, ok := cloudTemperatureMax(model)
+	if !ok || t > maxTemp {
+		return nil
+	}
+	return temp
 }
 
 func resolveModelInvokeFailureCode(outcome, explicit string) string {

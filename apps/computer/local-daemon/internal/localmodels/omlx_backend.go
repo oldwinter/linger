@@ -94,6 +94,13 @@ type BackendAuthProvider interface {
 	LookupProbeAuth(model wire.LocalModel, baseURL string) (requestModel, apiKey string, ok bool)
 }
 
+// BackendAuthBindingProvider is an optional interface implemented by pluggable
+// backends that can also report the cleaned API key file path bound to the
+// resolved loopback probe credential.
+type BackendAuthBindingProvider interface {
+	LookupProbeAuthWithBinding(model wire.LocalModel, baseURL string) (requestModel, apiKey, keyPath string, ok bool)
+}
+
 // IdleUnloadableBackend is an optional interface implemented by pluggable
 // backends that support unloading idle model weights from RAM while keeping
 // engine-managed caches (such as oMLX paged SSD KV blocks) intact on disk.
@@ -613,7 +620,21 @@ func (b *OMLXBackend) Start(ctx context.Context, baseEnv map[string]string) erro
 		b.mu.Unlock()
 		return ctx.Err()
 	}
+	var logWriter *boundedRotatingLogWriter
+	if logPath := b.managedLogFilePath(); logPath != "" {
+		if w, openErr := newBoundedRotatingLogWriter(logPath, omlxMaxLogFileBytes); openErr == nil {
+			logWriter = w
+			cmd.Stdout = w
+			cmd.Stderr = w
+			if cmd.WaitDelay == 0 {
+				cmd.WaitDelay = 2 * time.Second
+			}
+		}
+	}
 	if err := process.Start(cmd); err != nil {
+		if logWriter != nil {
+			_ = logWriter.Close()
+		}
 		b.mu.Unlock()
 		return fmt.Errorf("start headless omlx: %w", err)
 	}
@@ -628,6 +649,9 @@ func (b *OMLXBackend) Start(ctx context.Context, baseEnv map[string]string) erro
 		_ = process.Signal(cmd, syscall.SIGKILL)
 		_ = process.WaitEmpty(cmd, 2*time.Second)
 		process.Release(cmd)
+		if logWriter != nil {
+			_ = logWriter.Close()
+		}
 		b.mu.Lock()
 		if b.cmd == cmd {
 			b.running = false
@@ -647,6 +671,19 @@ func (b *OMLXBackend) Running() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.running
+}
+
+func (b *OMLXBackend) managedLogFilePath() string {
+	if b == nil {
+		return ""
+	}
+	if base := strings.TrimSpace(b.cfg.BasePath); base != "" && filepath.IsAbs(base) {
+		return filepath.Join(filepath.Clean(base), "logs", "omlx.log")
+	}
+	if desc := strings.TrimSpace(b.cfg.RuntimeDescriptorPath); desc != "" && filepath.IsAbs(desc) {
+		return filepath.Join(filepath.Dir(filepath.Clean(desc)), "omlx.log")
+	}
+	return ""
 }
 
 // Stop gracefully shuts down a supervised headless oMLX subprocess, waiting up
@@ -759,6 +796,7 @@ func (b *OMLXBackend) HandlesModel(model wire.LocalModel) bool {
 
 // LookupProbeAuth resolves the served model ID and bearer key for an oMLX model
 // directly from in-memory backend state without reading legacy deploy records.
+// Requires BOTH normalized loopback endpoint match AND exact known model match.
 func (b *OMLXBackend) LookupProbeAuth(model wire.LocalModel, baseURL string) (requestModel, apiKey string, ok bool) {
 	if b == nil {
 		return "", "", false
@@ -766,19 +804,44 @@ func (b *OMLXBackend) LookupProbeAuth(model wire.LocalModel, baseURL string) (re
 	wantBase := normalizeEndpointURL(b.baseURL + "/v1")
 	gotBase := normalizeEndpointURL(baseURL)
 	matchesURL := gotBase != "" && (gotBase == wantBase || gotBase == normalizeEndpointURL(b.baseURL))
+	if !matchesURL {
+		return "", "", false
+	}
 	b.mu.Lock()
 	served, known := b.servedModels[model.ID]
+	if !known {
+		if _, suffix, hasSlash := strings.Cut(strings.TrimSpace(model.PiModel), "/"); hasSlash && strings.TrimSpace(suffix) != "" {
+			candidate := strings.TrimSpace(suffix)
+			for _, servedID := range b.servedModels {
+				if servedID == candidate {
+					served = servedID
+					known = true
+					break
+				}
+			}
+		}
+	}
 	b.mu.Unlock()
-	if !known && !matchesURL {
+	if !known {
 		return "", "", false
 	}
 	if served == "" {
 		served = model.ID
-		if _, suffix, hasSlash := strings.Cut(strings.TrimSpace(model.PiModel), "/"); hasSlash && suffix != "" {
-			served = suffix
-		}
 	}
 	return served, b.apiKey, true
+}
+
+// LookupProbeAuthWithBinding resolves the served model ID, bearer key, and
+// cleaned API key file path for an oMLX model strictly bound to endpoint+model.
+func (b *OMLXBackend) LookupProbeAuthWithBinding(model wire.LocalModel, baseURL string) (requestModel, apiKey, keyPath string, ok bool) {
+	reqModel, key, found := b.LookupProbeAuth(model, baseURL)
+	if !found {
+		return "", "", "", false
+	}
+	if p := strings.TrimSpace(b.cfg.APIKeyFile); p != "" {
+		keyPath = filepath.Clean(p)
+	}
+	return reqModel, key, keyPath, true
 }
 
 func (b *OMLXBackend) resolveServedModelID(modelID string) string {

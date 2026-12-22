@@ -3,6 +3,7 @@ package native
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"math"
 	"os"
@@ -1055,10 +1056,17 @@ func TestPiClassifyEngineDoesNotMisclassifyExternalGatewayOrProxyAsLlamaCpp(t *t
 }
 
 func TestPiTurnKVCachePropagatesToModelResponse(t *testing.T) {
+	promptMs := 340.5
+	decodeMs := 2450.25
+	tps := 86.4
 	obs := piTurnKVCacheObservation{
+		engine:               "llama.cpp",
 		promptTokens:         2000,
 		kvHitRatio:           0.25,
 		cumulativeKVHitRatio: 0.625,
+		promptMs:             &promptMs,
+		decodeMs:             &decodeMs,
+		tokensPerSecond:      &tps,
 		degraded: &piTurnKVCacheDegradation{
 			reason: "prefix_eviction",
 		},
@@ -1074,11 +1082,148 @@ func TestPiTurnKVCachePropagatesToModelResponse(t *testing.T) {
 	if response.KVDegradedReason != "prefix_eviction" {
 		t.Fatalf("KVDegradedReason = %q, want prefix_eviction", response.KVDegradedReason)
 	}
+	if response.Engine != "llama.cpp" {
+		t.Fatalf("Engine = %q, want llama.cpp", response.Engine)
+	}
+	if response.PromptMs == nil || *response.PromptMs != promptMs {
+		t.Fatalf("PromptMs = %v, want %v", response.PromptMs, promptMs)
+	}
+	if response.DecodeMs == nil || *response.DecodeMs != decodeMs {
+		t.Fatalf("DecodeMs = %v, want %v", response.DecodeMs, decodeMs)
+	}
+	if response.TokensPerSecond == nil || *response.TokensPerSecond != tps {
+		t.Fatalf("TokensPerSecond = %v, want %v", response.TokensPerSecond, tps)
+	}
 
 	// Zero prompt tokens must not attach bogus 0% hit ratios.
 	var emptyResp ModelResponse
 	piTurnKVCacheObservation{promptTokens: 0}.attachToModelResponse(&emptyResp)
 	if emptyResp.KVHitRatio != nil || emptyResp.CumulativeKVHitRatio != nil || emptyResp.KVDegradedReason != "" {
 		t.Fatalf("empty observation attached KV fields: %+v", emptyResp)
+	}
+}
+
+func TestPiTurnObserveKVCacheExtractsNativeTimings(t *testing.T) {
+	turn := &piTurn{operationID: "op-timings", localEngine: "polystrata"}
+	turn.observeKVCache(`{"turnIndex":0,"provider":"localmodels-lib-qwen","model":"Qwen3-14B","inputTokens":180,"cacheReadTokens":820,"cacheWriteTokens":0,"outputTokens":284,"promptMs":380.25,"decodeMs":3287.04,"tokensPerSecond":86.4}`)
+	msg := piWireMessage{
+		Provider: "localmodels-lib-qwen",
+		Model:    "Qwen3-14B",
+		Usage:    &piWireUsage{Input: 180, CacheRead: 820, Output: 284},
+	}
+	turn.mu.Lock()
+	obs, ok := turn.buildTurnKVCacheObservationLocked(msg, "", nil)
+	turn.mu.Unlock()
+	if !ok {
+		t.Fatal("buildTurnKVCacheObservationLocked returned false")
+	}
+	if obs.engine != "polystrata" {
+		t.Fatalf("engine = %q, want polystrata", obs.engine)
+	}
+	if obs.promptMs == nil || *obs.promptMs != 380.25 {
+		t.Fatalf("promptMs = %v, want 380.25", obs.promptMs)
+	}
+	if obs.decodeMs == nil || *obs.decodeMs != 3287.04 {
+		t.Fatalf("decodeMs = %v, want 3287.04", obs.decodeMs)
+	}
+	if obs.tokensPerSecond == nil || *obs.tokensPerSecond != 86.4 {
+		t.Fatalf("tokensPerSecond = %v, want 86.4", obs.tokensPerSecond)
+	}
+
+	// Negative / zero decode metrics are safely ignored.
+	turn.observeKVCache(`{"turnIndex":1,"provider":"localmodels-lib-qwen","model":"Qwen3-14B","inputTokens":100,"outputTokens":20,"promptMs":-5,"decodeMs":0,"tokensPerSecond":-1}`)
+	turn.mu.Lock()
+	obsInvalid, ok := turn.buildTurnKVCacheObservationLocked(msg, "", nil)
+	turn.mu.Unlock()
+	if !ok {
+		t.Fatal("buildTurnKVCacheObservationLocked returned false for invalid timings")
+	}
+	if obsInvalid.promptMs != nil || obsInvalid.decodeMs != nil || obsInvalid.tokensPerSecond != nil {
+		t.Fatalf("expected invalid timings omitted, got promptMs=%v decodeMs=%v tps=%v", obsInvalid.promptMs, obsInvalid.decodeMs, obsInvalid.tokensPerSecond)
+	}
+}
+
+func TestPiMessageEndReconcilesKVCacheUsageAndTimingsIntoModelResponse(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	turn := newPiTurn(ctx, cancel, &piProcess{sessionID: "sess-reconcile"}, false, releaseFence{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	turn.operationID = "op-reconcile"
+	turn.localEngine = "llama.cpp"
+	now := time.Now()
+
+	// Simulate pi-mcp.mjs reporting reconciled timings counts (250 in / 750 cache / 100 out / 50 tok/s)
+	// while Pi's message_end usage saw unsplit 1000 input / 0 cache / 0 output.
+	turn.observeKVCache(`{"turnIndex":0,"provider":"localmodels-lib-qwen","model":"Qwen3-14B","inputTokens":250,"cacheReadTokens":750,"cacheWriteTokens":0,"outputTokens":100,"promptMs":125,"decodeMs":2000,"tokensPerSecond":50}`)
+	turn.apply(piDecodeEventFrame(t, map[string]any{
+		"type": "message_end",
+		"message": map[string]any{
+			"role":       "assistant",
+			"provider":   "localmodels-lib-qwen",
+			"model":      "Qwen3-14B",
+			"stopReason": "stop",
+			"content":    []any{map[string]any{"type": "text", "text": "hello"}},
+			"usage":      map[string]any{"input": 1000, "cacheRead": 0, "cacheWrite": 0, "output": 0},
+		},
+	}), now)
+
+	var modelResp *ModelResponse
+	for len(turn.events) > 0 {
+		ev := <-turn.events
+		if ev.Kind == EventModelResponse && ev.Response != nil {
+			modelResp = ev.Response
+		}
+	}
+	if modelResp == nil {
+		t.Fatal("expected EventModelResponse to be emitted")
+	}
+	if modelResp.Usage.Input != 250 || modelResp.Usage.CacheRead != 750 || modelResp.Usage.Output != 100 {
+		t.Fatalf("Response.Usage = %+v, want {Input:250 CacheRead:750 Output:100}", modelResp.Usage)
+	}
+	if modelResp.DecodeMs == nil || *modelResp.DecodeMs != 2000 {
+		t.Fatalf("DecodeMs = %v, want 2000", modelResp.DecodeMs)
+	}
+	if modelResp.TokensPerSecond == nil || *modelResp.TokensPerSecond != 50 {
+		t.Fatalf("TokensPerSecond = %v, want 50", modelResp.TokensPerSecond)
+	}
+	if modelResp.KVHitRatio == nil || *modelResp.KVHitRatio != 0.75 {
+		t.Fatalf("KVHitRatio = %v, want 0.75", modelResp.KVHitRatio)
+	}
+	modelKey := "localmodels-lib-qwen/Qwen3-14B"
+	if got := turn.usage[modelKey]; got.Input != 250 || got.CacheRead != 750 || got.Output != 100 {
+		t.Fatalf("turn.usage = %+v, want reconciled counts", got)
+	}
+
+	// Timings-only payload with no message.Usage still propagates output and speed without bogus 0% KV ratio.
+	turn.observeKVCache(`{"turnIndex":1,"provider":"localmodels-lib-qwen","model":"Qwen3-14B","inputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":80,"decodeMs":1600,"tokensPerSecond":50}`)
+	turn.apply(piDecodeEventFrame(t, map[string]any{
+		"type": "message_end",
+		"message": map[string]any{
+			"role":       "assistant",
+			"provider":   "localmodels-lib-qwen",
+			"model":      "Qwen3-14B",
+			"stopReason": "stop",
+			"content":    []any{map[string]any{"type": "text", "text": "world"}},
+		},
+	}), now)
+
+	modelResp = nil
+	for len(turn.events) > 0 {
+		ev := <-turn.events
+		if ev.Kind == EventModelResponse && ev.Response != nil {
+			modelResp = ev.Response
+		}
+	}
+	if modelResp == nil {
+		t.Fatal("expected second EventModelResponse to be emitted")
+	}
+	if modelResp.Usage.Output != 80 {
+		t.Fatalf("timings-only Response.Usage.Output = %d, want 80", modelResp.Usage.Output)
+	}
+	if modelResp.TokensPerSecond == nil || *modelResp.TokensPerSecond != 50 {
+		t.Fatalf("timings-only TokensPerSecond = %v, want 50", modelResp.TokensPerSecond)
+	}
+	if modelResp.KVHitRatio != nil {
+		t.Fatalf("timings-only response unexpectedly attached KVHitRatio = %v", *modelResp.KVHitRatio)
 	}
 }
