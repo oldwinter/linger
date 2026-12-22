@@ -669,6 +669,7 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 	outcome := probeRuntime(ctx, kind, candidate.canonical, environment, budget, probeOptions{
 		runtimeHomeRoot:               options.RuntimeHomeRoot,
 		tempBase:                      options.TempBase,
+		runtimeVersion:                version,
 		skipModelCatalog:              options.SkipModelCatalog,
 		skipAntigravityContextWindows: options.SkipModelCatalog,
 		antigravityCustomWrapper:      kind == "antigravity" && localworkspace.IsCustomAntigravityWrapperPath(candidate.canonical, observation.ExecutableOverride),

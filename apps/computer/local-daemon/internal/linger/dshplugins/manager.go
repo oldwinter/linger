@@ -29,14 +29,27 @@ import (
 )
 
 const (
-	pluginCommandTimeout     = 120 * time.Second
-	maxStateFileBytes        = 512 * 1024
-	maxMarketCacheBytes      = 1536 * 1024
-	maxControlResponseBytes  = 3 * 1024 * 1024
-	lockPollInterval         = 25 * time.Millisecond
-	generationRetentionGrace = 15 * time.Minute
-	retiredMarkerFileName    = ".retired-at"
+	pluginCommandTimeout    = 120 * time.Second
+	maxStateFileBytes       = 512 * 1024
+	maxMarketCacheBytes     = 1536 * 1024
+	maxControlResponseBytes = 3 * 1024 * 1024
+	lockPollInterval        = 25 * time.Millisecond
 )
+
+type persistedExtensionSource struct {
+	SourceType     string `json:"source_type,omitempty"`
+	SourceCommit   string `json:"source_commit,omitempty"`
+	SourceRegistry string `json:"source_registry,omitempty"`
+	SourceGitURL   string `json:"source_git_url,omitempty"`
+	SourceGitPath  string `json:"source_git_path,omitempty"`
+}
+
+type persistedFailedAttempt struct {
+	AttemptedAt        string                    `json:"attempted_at,omitempty"`
+	RollbackReasonCode string                    `json:"rollback_reason_code,omitempty"`
+	RollbackDiagnostic string                    `json:"rollback_diagnostic,omitempty"`
+	Source             *persistedExtensionSource `json:"source,omitempty"`
+}
 
 type persistedExtensionStatus struct {
 	ProbeStatus        string `json:"probe_status,omitempty"`
@@ -44,11 +57,40 @@ type persistedExtensionStatus struct {
 	RolledBack         bool   `json:"rolled_back,omitempty"`
 	RollbackReasonCode string `json:"rollback_reason_code,omitempty"`
 	RollbackDiagnostic string `json:"rollback_diagnostic,omitempty"`
-	SourceType         string `json:"source_type,omitempty"`
-	SourceCommit       string `json:"source_commit,omitempty"`
-	SourceRegistry     string `json:"source_registry,omitempty"`
-	SourceGitURL       string `json:"source_git_url,omitempty"`
-	SourceGitPath      string `json:"source_git_path,omitempty"`
+	// InstalledSource records ONLY the verified source of the currently active
+	// promoted installation. Failed install/upgrade attempts are stored in
+	// LastFailedAttempt and NEVER overwrite InstalledSource.
+	InstalledSource   *persistedExtensionSource `json:"installed_source,omitempty"`
+	LastFailedAttempt *persistedFailedAttempt   `json:"last_failed_attempt,omitempty"`
+	// Legacy flat source fields kept read-only for backward compatibility with
+	// state files written prior to InstalledSource/LastFailedAttempt separation.
+	SourceType     string `json:"source_type,omitempty"`
+	SourceCommit   string `json:"source_commit,omitempty"`
+	SourceRegistry string `json:"source_registry,omitempty"`
+	SourceGitURL   string `json:"source_git_url,omitempty"`
+	SourceGitPath  string `json:"source_git_path,omitempty"`
+}
+
+func (s persistedExtensionStatus) activeInstalledSource(isInstalled bool) *persistedExtensionSource {
+	if !isInstalled {
+		return nil
+	}
+	if s.InstalledSource != nil {
+		cp := *s.InstalledSource
+		return &cp
+	}
+	// Legacy fallback only when no InstalledSource exists and the record was
+	// not solely created by a rolled-back attempt.
+	if s.SourceType != "" && !s.RolledBack {
+		return &persistedExtensionSource{
+			SourceType:     s.SourceType,
+			SourceCommit:   s.SourceCommit,
+			SourceRegistry: s.SourceRegistry,
+			SourceGitURL:   s.SourceGitURL,
+			SourceGitPath:  s.SourceGitPath,
+		}
+	}
+	return nil
 }
 
 type persistedState struct {
@@ -616,8 +658,12 @@ func (m *Manager) stageCandidateFromLiveLocked() (stageHome string, stageProfile
 		return "", "", func() {}, err
 	}
 
-	// Clone node_modules into the staged candidate with full per-generation
-	// isolation, refusing top-level symlinks and any absolute or escaping symlinks.
+	// Validate live node_modules with the unified runtime boundary validator
+	// and clone into the staged candidate with full per-generation isolation.
+	if vErr := localworkspace.ValidateDSHManagedNodeModulesTree(liveProfileDir); vErr != nil {
+		cleanup()
+		return "", "", func() {}, newCodedError(ErrCodeStateCorrupt, "Active managed extension node_modules failed boundary validation.", vErr)
+	}
 	liveNodeModules := filepath.Join(liveProfileDir, "node_modules")
 	nmInfo, nmErr := os.Lstat(liveNodeModules)
 	if nmErr != nil && !errors.Is(nmErr, os.ErrNotExist) {
@@ -706,18 +752,20 @@ func copyFileContents(srcPath, dstPath string, mode os.FileMode) error {
 	return out.Close()
 }
 
-// promoteStagedCandidateLocked bundles the new extension state alongside the
-// staged profile inside stageHome, moves stageHome into an immutable generation
-// directory, and flips `active-profile.json` in one atomic context-aware write.
-// Superseded generations are marked with a `.retired-at` timestamp and retained
-// for generationRetentionGrace so active chat sessions never lose their
-// dependency tree mid-turn.
+// promoteStagedCandidateLocked validates the staged node_modules boundary,
+// bundles the new extension state alongside the staged profile inside
+// stageHome, moves stageHome into an immutable generation directory, and flips
+// `active-profile.json` in one atomic context-aware write. Retired generations
+// are garbage-collected ONLY when zero in-process and cross-process sessions
+// hold an active generation lease, so long-running sessions never lose their
+// generation regardless of duration or subsequent cutovers.
 func (m *Manager) promoteStagedCandidateLocked(ctx context.Context, stageHome string, nextState persistedState) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	prevProfileDir, prevGenID, _ := localworkspace.ResolveDSHManagedProfileDir(m.stateDir)
-	_ = prevProfileDir
+	if err := localworkspace.ValidateDSHManagedNodeModulesTree(filepath.Join(stageHome, "profiles", ManagedProfileName)); err != nil {
+		return "", newCodedError(ErrCodeStateCorrupt, "Staged extension dependencies failed symlink boundary validation before activation.", err)
+	}
 
 	// Bundle the updated state file inside the candidate generation BEFORE
 	// moving and switching active-profile.json so half-commits are impossible.
@@ -770,38 +818,16 @@ func (m *Manager) promoteStagedCandidateLocked(ctx context.Context, stageHome st
 		return "", newCodedError(ErrCodeCommitFailed, "Failed to atomically switch active extension profile pointer.", err)
 	}
 
-	// Mark the immediately superseded generation with its retirement timestamp
-	// and only reclaim generations whose grace period has elapsed so live chats
-	// keep reading their generation undisturbed.
-	if prevGenID != "" && prevGenID != genID {
-		prevGenDir := filepath.Join(generationsDir, prevGenID)
-		markerPath := filepath.Join(prevGenDir, retiredMarkerFileName)
-		if _, statErr := os.Stat(markerPath); errors.Is(statErr, os.ErrNotExist) {
-			_ = os.WriteFile(markerPath, []byte(nowUTC.Format(time.RFC3339Nano)+"\n"), 0o600)
-		}
-	}
+	// Lease-protected GC: reclaim every retired generation that has zero
+	// active in-process refcounts and zero cross-process shared OS locks; any
+	// generation still used by an active session is skipped and kept intact.
 	if entries, readErr := os.ReadDir(generationsDir); readErr == nil {
 		for _, entry := range entries {
 			name := entry.Name()
-			if name == genID || name == prevGenID {
+			if name == genID {
 				continue
 			}
-			entryDir := filepath.Join(generationsDir, name)
-			markerPath := filepath.Join(entryDir, retiredMarkerFileName)
-			rawMarker, rErr := os.ReadFile(markerPath)
-			if rErr != nil {
-				if errors.Is(rErr, os.ErrNotExist) {
-					_ = os.WriteFile(markerPath, []byte(nowUTC.Format(time.RFC3339Nano)+"\n"), 0o600)
-				}
-				continue
-			}
-			retiredAt, pErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(rawMarker)))
-			if pErr != nil {
-				continue
-			}
-			if nowUTC.Sub(retiredAt) >= generationRetentionGrace {
-				_ = os.RemoveAll(entryDir)
-			}
+			_, _, _ = localworkspace.ReclaimUnusedDSHGeneration(m.stateDir, name)
 		}
 	}
 
@@ -876,19 +902,14 @@ func (m *Manager) List(ctx context.Context) (*Snapshot, error) {
 }
 
 func (m *Manager) resolveLiveBridgeReadiness(install dshInstallInfo) (bridgeReady, readOnlyEnforced bool) {
-	if !install.Installed || !localworkspace.DSHBridgeAvailable() {
+	if !install.Installed || strings.TrimSpace(install.Version) == "" || !localworkspace.DSHBridgeAvailable() {
 		return false, false
 	}
-	// Strictly require live in-process handshake verification for this exact
-	// DSH binary & runtime version; never fall back to persisted disk state
-	// from previous processes or prior runs.
-	if live, ok := localworkspace.LookupDSHBridgeVerification(install.BinaryPath); ok {
-		if install.Version != "" && (live.DSHVersion == "" || live.DSHVersion == install.Version) {
-			ready := live.IsReadOnlyReady()
-			return ready, ready
-		}
-	}
-	return false, false
+	// Strictly require full live in-process handshake verification bound to
+	// this exact (BinaryPath, Version) pair; never accept unversioned entries
+	// or persisted disk state from previous processes.
+	ready, _ := localworkspace.DSHBridgeReadOnlyVerifiedForVersion(install.BinaryPath, install.Version)
+	return ready, ready
 }
 
 func (m *Manager) recordProbeBridgeState(st *persistedState, install dshInstallInfo, probeRes ProbeResult) {
@@ -926,6 +947,15 @@ func (m *Manager) recordProbeBridgeState(st *persistedState, install dshInstallI
 }
 
 func (m *Manager) buildSnapshotLocked(ctx context.Context) (*Snapshot, error) {
+	return m.buildSnapshotWithMarketLocked(ctx, nil, false, true)
+}
+
+func (m *Manager) buildSnapshotWithMarketLocked(
+	ctx context.Context,
+	marketOverride *MarketIndexSummary,
+	useMarketOverride bool,
+	dropMarketIfOversized bool,
+) (*Snapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -943,7 +973,12 @@ func (m *Manager) buildSnapshotLocked(ctx context.Context) (*Snapshot, error) {
 		return nil, err
 	}
 	catalog := loadOfficialCatalogOffline(install, m.hostPlatform)
-	cachedMarket := m.readMarketCacheLocked()
+	var cachedMarket *MarketIndexSummary
+	if useMarketOverride {
+		cachedMarket = marketOverride
+	} else {
+		cachedMarket = m.readMarketCacheLocked()
+	}
 
 	profileDir, genID, err := localworkspace.ResolveDSHManagedProfileDir(m.stateDir)
 	if err != nil {
@@ -977,16 +1012,41 @@ func (m *Manager) buildSnapshotLocked(ctx context.Context) (*Snapshot, error) {
 		}
 	}
 
-	applyPersisted := func(entry *ExtensionEntry) {
+	// Strictly separate:
+	//  (1) Static official catalog metadata
+	//  (2) Active installed source (`InstalledSource`)
+	//  (3) Last failed install/upgrade attempt (`LastFailedAttempt`)
+	isInstalledDepTrustedOfficial := func(pkgName string) bool {
+		depSpec, inDeps := installedDeps[pkgName]
+		if !inDeps {
+			return false
+		}
+		trimmedDep := strings.TrimSpace(depSpec)
+		if strings.HasPrefix(trimmedDep, "git+") || strings.Contains(trimmedDep, "://") {
+			return false
+		}
+		saved, hasSaved := st.Extensions[pkgName]
+		if !hasSaved {
+			return false
+		}
+		activeSrc := saved.activeInstalledSource(true)
+		if activeSrc == nil {
+			return false
+		}
+		return isTrustedOfficialSource(pkgName, activeSrc.SourceType, activeSrc.SourceRegistry, activeSrc.SourceGitURL, catalog)
+	}
+
+	applyPersisted := func(entry *ExtensionEntry, isStaticOfficialSlot bool) {
 		if entry == nil {
 			return
 		}
-		if depVer, ok := installedDeps[entry.PackageName]; ok {
+		depSpec, isDepInstalled := installedDeps[entry.PackageName]
+		if isDepInstalled {
 			entry.Installed = true
 			if resolvedVer := readInstalledDepVersion(profileDir, entry.PackageName); resolvedVer != "" {
 				entry.InstalledVersion = resolvedVer
 			} else if entry.InstalledVersion == "" {
-				entry.InstalledVersion = depVer
+				entry.InstalledVersion = depSpec
 			}
 		}
 		if enabledSet[entry.PackageName] {
@@ -994,30 +1054,37 @@ func (m *Manager) buildSnapshotLocked(ctx context.Context) (*Snapshot, error) {
 			entry.Installed = true
 		}
 		if saved, ok := st.Extensions[entry.PackageName]; ok {
-			if saved.ProbeStatus != "" {
-				entry.ProbeStatus = saved.ProbeStatus
+			activeSrc := saved.activeInstalledSource(isDepInstalled)
+			if activeSrc != nil {
+				entry.SourceType = activeSrc.SourceType
+				entry.SourceCommit = activeSrc.SourceCommit
+				entry.SourceRegistry = activeSrc.SourceRegistry
+				entry.SourceGitURL = activeSrc.SourceGitURL
+				entry.SourceGitPath = activeSrc.SourceGitPath
 			}
-			entry.LastProbeAt = saved.LastProbeAt
-			entry.RollbackReasonCode = saved.RollbackReasonCode
-			entry.RollbackDiagnostic = saved.RollbackDiagnostic
-			if saved.SourceType != "" && entry.SourceType == "" {
-				entry.SourceType = saved.SourceType
-			}
-			if saved.SourceCommit != "" && entry.SourceCommit == "" {
-				entry.SourceCommit = saved.SourceCommit
-			}
-			if saved.SourceRegistry != "" && entry.SourceRegistry == "" {
-				entry.SourceRegistry = saved.SourceRegistry
-			}
-			if saved.SourceGitURL != "" && entry.SourceGitURL == "" {
-				entry.SourceGitURL = saved.SourceGitURL
-			}
-			if saved.SourceGitPath != "" && entry.SourceGitPath == "" {
-				entry.SourceGitPath = saved.SourceGitPath
-			}
-			if saved.RolledBack && !entry.Enabled {
-				entry.Status = "rolled_back"
-				return
+			// Never attribute a failed custom/untrusted-source install attempt
+			// onto a static official catalog slot.
+			suppressForeignFailure := isStaticOfficialSlot && !isDepInstalled &&
+				saved.LastFailedAttempt != nil &&
+				saved.LastFailedAttempt.Source != nil &&
+				!isTrustedOfficialSource(
+					entry.PackageName,
+					saved.LastFailedAttempt.Source.SourceType,
+					saved.LastFailedAttempt.Source.SourceRegistry,
+					saved.LastFailedAttempt.Source.SourceGitURL,
+					catalog,
+				)
+			if !suppressForeignFailure {
+				if saved.ProbeStatus != "" {
+					entry.ProbeStatus = saved.ProbeStatus
+				}
+				entry.LastProbeAt = saved.LastProbeAt
+				entry.RollbackReasonCode = saved.RollbackReasonCode
+				entry.RollbackDiagnostic = saved.RollbackDiagnostic
+				if saved.RolledBack && !entry.Enabled {
+					entry.Status = "rolled_back"
+					return
+				}
 			}
 		}
 		if entry.Status == "incompatible" {
@@ -1034,12 +1101,19 @@ func (m *Manager) buildSnapshotLocked(ctx context.Context) (*Snapshot, error) {
 
 	titles := map[string][2]string{}
 	knownPkgs := map[string]bool{}
+	officialCatalogByName := map[string]ExtensionEntry{}
 
 	builtins := make([]ExtensionEntry, 0, len(catalog.Builtins))
 	for _, b := range catalog.Builtins {
+		officialCatalogByName[b.PackageName] = b
+		if _, isDep := installedDeps[b.PackageName]; isDep && !isInstalledDepTrustedOfficial(b.PackageName) {
+			// Custom/untrusted-source override sharing an official package name
+			// MUST NOT be labeled Official; route it to InstalledExtensions.
+			continue
+		}
 		entry := b
 		entry.Official = true
-		applyPersisted(&entry)
+		applyPersisted(&entry, true)
 		builtins = append(builtins, entry)
 		knownPkgs[entry.PackageName] = true
 		titles[entry.PackageName] = [2]string{entry.Title, entry.TitleZh}
@@ -1047,24 +1121,33 @@ func (m *Manager) buildSnapshotLocked(ctx context.Context) (*Snapshot, error) {
 
 	connectors := make([]ExtensionEntry, 0, len(catalog.Connectors)+len(catalog.OnDemand))
 	for _, c := range catalog.Connectors {
+		officialCatalogByName[c.PackageName] = c
+		if _, isDep := installedDeps[c.PackageName]; isDep && !isInstalledDepTrustedOfficial(c.PackageName) {
+			continue
+		}
 		entry := c
 		entry.Official = true
-		applyPersisted(&entry)
+		applyPersisted(&entry, true)
 		connectors = append(connectors, entry)
 		knownPkgs[entry.PackageName] = true
 		titles[entry.PackageName] = [2]string{entry.Title, entry.TitleZh}
 	}
 	for _, od := range catalog.OnDemand {
+		officialCatalogByName[od.PackageName] = od
+		if _, isDep := installedDeps[od.PackageName]; isDep && !isInstalledDepTrustedOfficial(od.PackageName) {
+			continue
+		}
 		entry := od
 		entry.Official = true
-		applyPersisted(&entry)
+		applyPersisted(&entry, true)
 		connectors = append(connectors, entry)
 		knownPkgs[entry.PackageName] = true
 		titles[entry.PackageName] = [2]string{entry.Title, entry.TitleZh}
 	}
 
 	// Custom / community / market packages installed in linger-acp dependencies
-	// that aren't already represented in Builtins or Connectors.
+	// (including packages that share an official package name when their active
+	// InstalledSource is NOT a verified trusted official source).
 	installedCustom := []ExtensionEntry{}
 	depNames := make([]string, 0, len(installedDeps))
 	for depName := range installedDeps {
@@ -1075,6 +1158,10 @@ func (m *Manager) buildSnapshotLocked(ctx context.Context) (*Snapshot, error) {
 	}
 	sort.Strings(depNames)
 	for _, depName := range depNames {
+		defaultSrcType := "npm"
+		if strings.HasPrefix(strings.TrimSpace(installedDeps[depName]), "git+") {
+			defaultSrcType = "git"
+		}
 		entry := ExtensionEntry{
 			PackageName:      depName,
 			Category:         CategoryCustom,
@@ -1086,8 +1173,19 @@ func (m *Manager) buildSnapshotLocked(ctx context.Context) (*Snapshot, error) {
 			ProbeStatus:      "unknown",
 			OverlapHint:      connectorOverlapHints[depName],
 			Official:         false,
-			SourceType:       "npm",
+			SourceType:       defaultSrcType,
 			CanUninstall:     true,
+		}
+		if catEntry, ok := officialCatalogByName[depName]; ok {
+			if catEntry.Title != "" {
+				entry.Title = catEntry.Title
+			}
+			if catEntry.TitleZh != "" {
+				entry.TitleZh = catEntry.TitleZh
+			}
+			if catEntry.OverlapHint != "" && entry.OverlapHint == "" {
+				entry.OverlapHint = catEntry.OverlapHint
+			}
 		}
 		pkgDir, dirErr := resolveSafeBundleDirectoryWithErr(profileDir, "", depName)
 		if dirErr != nil {
@@ -1124,7 +1222,11 @@ func (m *Manager) buildSnapshotLocked(ctx context.Context) (*Snapshot, error) {
 				_ = root.Close()
 			}
 		}
-		applyPersisted(&entry)
+		applyPersisted(&entry, false)
+		// Custom-tier entries are NEVER official unless their active installed
+		// source passes trusted official validation (which already routes them
+		// to Builtins/Connectors above).
+		entry.Official = false
 		installedCustom = append(installedCustom, entry)
 		titles[entry.PackageName] = [2]string{entry.Title, entry.TitleZh}
 	}
@@ -1136,8 +1238,17 @@ func (m *Manager) buildSnapshotLocked(ctx context.Context) (*Snapshot, error) {
 		copied.Plugins = make([]ExtensionEntry, len(cachedMarket.Plugins))
 		for i, p := range cachedMarket.Plugins {
 			entry := p
-			entry.Official = isTrustedOfficialSource(entry.PackageName, entry.SourceType, entry.SourceRegistry, entry.SourceGitURL, catalog)
-			applyPersisted(&entry)
+			_, isDep := installedDeps[entry.PackageName]
+			if isDep {
+				entry.Official = isInstalledDepTrustedOfficial(entry.PackageName)
+			} else {
+				entry.Official = isTrustedOfficialSource(entry.PackageName, entry.SourceType, entry.SourceRegistry, entry.SourceGitURL, catalog)
+			}
+			applyPersisted(&entry, false)
+			// Re-apply source-based Official invariant after persisted overlay.
+			if isDep {
+				entry.Official = isInstalledDepTrustedOfficial(entry.PackageName)
+			}
 			copied.Plugins[i] = entry
 		}
 		marketSummary = &copied
@@ -1180,6 +1291,15 @@ func (m *Manager) buildSnapshotLocked(ctx context.Context) (*Snapshot, error) {
 		UpdatedAt:               m.now().UTC().Format(time.RFC3339),
 	}
 	if err := checkWireResponseSize(snap); err != nil {
+		if dropMarketIfOversized && snap.MarketIndex != nil {
+			// Gracefully omit the optional market cache so core installed and
+			// official extensions remain readable under the 3 MiB transport budget.
+			snap.MarketIndex = nil
+			if retryErr := checkWireResponseSize(snap); retryErr != nil {
+				return nil, retryErr
+			}
+			return snap, nil
+		}
 		return nil, err
 	}
 	return snap, nil
@@ -1488,6 +1608,17 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 		return nil, newCodedError(ErrCodeInvalidPackageSpec, "Installed package was not recorded in the extension configuration.", nil)
 	}
 
+	// Enforce the exact same node_modules symlink/boundary policy BEFORE
+	// probing and BEFORE atomic promotion so `add` can never pass probe and
+	// later fail at runtime.
+	if err := localworkspace.ValidateDSHManagedNodeModulesTree(stageProfileDir); err != nil {
+		return nil, newCodedError(
+			ErrCodeStateCorrupt,
+			"Installed extension created an unsupported dependency symlink layout and was discarded.",
+			err,
+		)
+	}
+
 	// Strict post-install on-disk manifest verification inside the staged candidate:
 	// package.json must exist, be readable valid JSON, match package name and
 	// pinned version, and pass manifestVersion/platform/engines.dsh checks.
@@ -1516,21 +1647,52 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 	}
 	m.recordProbeBridgeState(&st, install, probeRes)
 
+	attemptedSource := persistedExtensionSource{
+		SourceType:     specInfo.SourceType,
+		SourceCommit:   specInfo.CommitSHA,
+		SourceRegistry: specInfo.Registry,
+		SourceGitURL:   specInfo.GitURL,
+		SourceGitPath:  specInfo.GitPath,
+	}
+
 	if !probeRes.Passed {
 		// Discard staged candidate completely; live profile, previous dependencies,
-		// and previous patches remain 100% untouched.
-		st.Extensions[installedPkg] = persistedExtensionStatus{
-			ProbeStatus:        "failed",
-			LastProbeAt:        probeRes.CheckedAt,
-			RolledBack:         true,
+		// previous patches, and any active InstalledSource remain 100% untouched.
+		_, wasInstalled := prevManifest.Dependencies[installedPkg]
+		wasEnabled := slices.Contains(prevManifest.DSH.Profile.Bundles, installedPkg)
+		prevEntry := st.Extensions[installedPkg]
+		preservedInstalledSource := prevEntry.activeInstalledSource(wasInstalled)
+
+		nextEntry := prevEntry
+		nextEntry.InstalledSource = preservedInstalledSource
+		nextEntry.LastFailedAttempt = &persistedFailedAttempt{
+			AttemptedAt:        probeRes.CheckedAt,
 			RollbackReasonCode: probeRes.ReasonCode,
 			RollbackDiagnostic: probeRes.Diagnostic,
-			SourceType:         specInfo.SourceType,
-			SourceCommit:       specInfo.CommitSHA,
-			SourceRegistry:     specInfo.Registry,
-			SourceGitURL:       specInfo.GitURL,
-			SourceGitPath:      specInfo.GitPath,
+			Source:             &attemptedSource,
 		}
+		// Never overwrite legacy flat source fields with a failed attempt.
+		if preservedInstalledSource != nil {
+			nextEntry.SourceType = preservedInstalledSource.SourceType
+			nextEntry.SourceCommit = preservedInstalledSource.SourceCommit
+			nextEntry.SourceRegistry = preservedInstalledSource.SourceRegistry
+			nextEntry.SourceGitURL = preservedInstalledSource.SourceGitURL
+			nextEntry.SourceGitPath = preservedInstalledSource.SourceGitPath
+		} else {
+			nextEntry.SourceType = ""
+			nextEntry.SourceCommit = ""
+			nextEntry.SourceRegistry = ""
+			nextEntry.SourceGitURL = ""
+			nextEntry.SourceGitPath = ""
+		}
+		if !wasInstalled {
+			nextEntry.ProbeStatus = "failed"
+			nextEntry.LastProbeAt = probeRes.CheckedAt
+			nextEntry.RolledBack = true
+			nextEntry.RollbackReasonCode = probeRes.ReasonCode
+			nextEntry.RollbackDiagnostic = probeRes.Diagnostic
+		}
+		st.Extensions[installedPkg] = nextEntry
 		if err := m.writeStateOnlyLocked(ctx, st); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 				return nil, err
@@ -1544,8 +1706,8 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 		}
 		return &InstallResult{
 			PackageName:        installedPkg,
-			Installed:          false,
-			Enabled:            false,
+			Installed:          wasInstalled,
+			Enabled:            wasEnabled,
 			RolledBack:         true,
 			ProbeStatus:        "failed",
 			RollbackReasonCode: probeRes.ReasonCode,
@@ -1560,11 +1722,13 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 		RolledBack:         false,
 		RollbackReasonCode: "",
 		RollbackDiagnostic: "",
-		SourceType:         specInfo.SourceType,
-		SourceCommit:       specInfo.CommitSHA,
-		SourceRegistry:     specInfo.Registry,
-		SourceGitURL:       specInfo.GitURL,
-		SourceGitPath:      specInfo.GitPath,
+		InstalledSource:    &attemptedSource,
+		LastFailedAttempt:  nil,
+		SourceType:         attemptedSource.SourceType,
+		SourceCommit:       attemptedSource.SourceCommit,
+		SourceRegistry:     attemptedSource.SourceRegistry,
+		SourceGitURL:       attemptedSource.SourceGitURL,
+		SourceGitPath:      attemptedSource.SourceGitPath,
 	}
 	if _, err := m.promoteStagedCandidateLocked(ctx, stageHome, st); err != nil {
 		return nil, err
@@ -1722,6 +1886,9 @@ func (m *Manager) Uninstall(ctx context.Context, req UninstallRequest) (*Uninsta
 			return nil, newCodedError(ErrCodeUninstallFailed, "Failed to verify removed extension files.", lstatErr)
 		}
 	}
+	if err := localworkspace.ValidateDSHManagedNodeModulesTree(stageProfileDir); err != nil {
+		return nil, newCodedError(ErrCodeUninstallFailed, "Extension dependencies failed boundary validation after uninstall; keeping previous environment intact.", err)
+	}
 
 	manifest.DSH.Profile.Bundles = slices.DeleteFunc(manifest.DSH.Profile.Bundles, func(b string) bool {
 		return b == pkgName
@@ -1841,21 +2008,39 @@ func (m *Manager) RefreshMarket(ctx context.Context, req MarketRefreshRequest) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := m.writeMarketCacheLocked(ctx, summary); err != nil {
-		return nil, err
+	// Validate the candidate market cache size AND the FULL candidate List and
+	// RefreshMarket response sizes BEFORE touching `dsh-market-cache.json` on
+	// disk so an oversized catalog is rejected cleanly while preserving any
+	// existing valid cache.
+	if !isValidCachedMarketSummary(summary) {
+		return nil, newCodedError(ErrCodeInvalidMarketIndex, "Validated extension catalog is empty or malformed.", nil)
 	}
-	snap, err := m.buildSnapshotLocked(ctx)
+	cacheProbeBytes, err := json.Marshal(persistedMarketCache{
+		Schema:      MarketCacheSchema,
+		MarketIndex: summary,
+		UpdatedAt:   m.now().UTC().Format(time.RFC3339Nano),
+	})
 	if err != nil {
 		return nil, err
 	}
-	marketOut := snap.MarketIndex
-	snapForWire := *snap
+	if len(cacheProbeBytes) > maxMarketCacheBytes {
+		return nil, newCodedError(ErrCodeInvalidMarketIndex, "The validated extension catalog exceeds the local cache size limit.", nil)
+	}
+	candidateListSnap, err := m.buildSnapshotWithMarketLocked(ctx, summary, true, false)
+	if err != nil {
+		return nil, err
+	}
+	marketOut := candidateListSnap.MarketIndex
+	snapForWire := *candidateListSnap
 	snapForWire.MarketIndex = nil
 	res := &MarketRefreshResult{
 		MarketIndex: marketOut,
 		Snapshot:    &snapForWire,
 	}
 	if err := checkWireResponseSize(res); err != nil {
+		return nil, err
+	}
+	if err := m.writeMarketCacheLocked(ctx, summary); err != nil {
 		return nil, err
 	}
 	return res, nil
@@ -1968,6 +2153,39 @@ func resolveAndValidateInstallSpec(
 ) (validatedInstallSpec, error) {
 	reqSource := strings.ToLower(strings.TrimSpace(req.SourceType))
 	pkgName := strings.TrimSpace(req.PackageName)
+	rawSpec := strings.TrimSpace(req.Spec)
+
+	switch reqSource {
+	case "", "official", "npm", "git", "market":
+	default:
+		return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Unsupported extension source type.", nil)
+	}
+
+	// Enforce strict agreement between explicit source_type and provided fields/spec
+	// so selecting Git with a registry package name (or selecting Registry with
+	// a Git URL) is always rejected explicitly rather than silently reclassified.
+	if reqSource == "git" {
+		if strings.TrimSpace(req.Registry) != "" {
+			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Git repository source cannot specify a package registry URL.", nil)
+		}
+		if rawSpec != "" && !strings.HasPrefix(rawSpec, "git+https://") {
+			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Git repository source requires a pinned git+https:// repository URL with a 40-character commit hash.", nil)
+		}
+		if rawSpec == "" && strings.TrimSpace(req.GitURL) == "" {
+			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Git repository source requires a pinned git+https:// repository URL.", nil)
+		}
+	}
+	if reqSource == "npm" || reqSource == "official" {
+		if strings.TrimSpace(req.GitURL) != "" || strings.TrimSpace(req.GitCommit) != "" || strings.TrimSpace(req.GitPath) != "" {
+			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Registry source cannot include Git repository fields.", nil)
+		}
+		if strings.HasPrefix(strings.ToLower(rawSpec), "git+") || strings.Contains(rawSpec, "://") {
+			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Registry source requires an extension package name, not a repository URL.", nil)
+		}
+		if reqSource == "official" && strings.TrimSpace(req.Registry) != "" && !isTrustedOfficialRegistry(req.Registry) {
+			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Official extension installs cannot use a custom registry URL.", nil)
+		}
+	}
 
 	// When installing from the verified market catalog, bind and pin EVERY
 	// identifying field (package name, exact version, source type, registry,
@@ -2048,7 +2266,7 @@ func resolveAndValidateInstallSpec(
 	}
 
 	// Explicit Git fields (`git_url` + `git_commit`) without preformatted `spec`.
-	if strings.TrimSpace(req.Spec) == "" && strings.TrimSpace(req.GitURL) != "" {
+	if rawSpec == "" && strings.TrimSpace(req.GitURL) != "" {
 		gitSpec, gitHost, err := buildPinnedGitSpec(req.GitURL, req.GitCommit, req.GitPath)
 		if err != nil {
 			return validatedInstallSpec{}, err
@@ -2205,8 +2423,9 @@ func validateAndBuildInstallSpec(req InstallRequest, dshVersion string) (validat
 	if version != "" {
 		installSpec = pkgName + "@" + version
 	}
+	reqSource := strings.ToLower(strings.TrimSpace(req.SourceType))
 	srcType := "npm"
-	if strings.HasPrefix(pkgName, "@deepseek-ai/dsh-") {
+	if strings.HasPrefix(pkgName, "@deepseek-ai/dsh-") && isTrustedOfficialRegistry(registry) && reqSource != "npm" && reqSource != "git" {
 		srcType = "official"
 	}
 	return validatedInstallSpec{

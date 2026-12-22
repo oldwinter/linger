@@ -465,7 +465,7 @@ func TestDSHACPHelperProcess(t *testing.T) {
 				},
 			})
 			switch mode {
-			case "bridge_ready_ok":
+			case "bridge_ready_ok", "bridge_ready_ok_then_session_new_fail":
 				// Ensure parent stripped LINGER_DSH_BRIDGE_NONCE from child env.
 				if os.Getenv(localworkspace.DSHBridgeNonceEnvKey) != "" {
 					os.Exit(9)
@@ -483,6 +483,8 @@ func TestDSHACPHelperProcess(t *testing.T) {
 						"nonce":                patchBridgeNonce,
 					},
 				})
+			case "init_fail":
+				os.Exit(1)
 			case "bridge_ready_pre_execute_failed":
 				_ = enc.Encode(map[string]any{
 					"jsonrpc": "2.0",
@@ -563,6 +565,14 @@ func TestDSHACPHelperProcess(t *testing.T) {
 				"result":  map[string]any{"sessionId": req.Params["sessionId"]},
 			})
 		case "session/new":
+			if mode == "bridge_ready_ok_then_session_new_fail" {
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"error":   map[string]any{"code": -32603, "message": "session/new crashed after initialize"},
+				})
+				continue
+			}
 			initialModelVal := `["deepseek-official","deepseek-flash"]`
 			configOpts := []map[string]any{
 				{
@@ -1722,6 +1732,73 @@ func TestDSHReadOnlySweepRequiresLiveBridgeHandshakeFailClosed(t *testing.T) {
 			t.Fatalf("expected DSHBridgeReadOnlyVerified(wrapper) true after valid live handshake, reason=%q", reason)
 		}
 	})
+}
+
+func TestDSHRound3BridgeReadinessRequiresSessionNewVersionBindingAndRevokesOnFailure(t *testing.T) {
+	wrapper := makeDSHTestWrapper(t)
+	localworkspace.ResetDSHBridgeVerificationForTest()
+	t.Cleanup(localworkspace.ResetDSHBridgeVerificationForTest)
+
+	// 1. initialize succeeds WITH valid bridge_ready handshake, then session/new fails:
+	// MUST NOT record in-memory readiness!
+	invFailSession := NewInvocation(wrapper, nil).WithEnvironment(map[string]string{
+		"HOME":                 t.TempDir(),
+		"LINGER_DSH_FAKE_MODE": "bridge_ready_ok_then_session_new_fail",
+	})
+	if _, err := ProbeDSHACPWithVersion(context.Background(), invFailSession, t.TempDir(), "0.3.0-rc.4"); err == nil {
+		t.Fatal("expected ProbeDSHACPWithVersion to fail when session/new fails")
+	}
+	if ok, _ := localworkspace.DSHBridgeReadOnlyVerifiedForVersion(wrapper, "0.3.0-rc.4"); ok {
+		t.Fatal("initialize success followed by session/new failure MUST NOT mark (path, version) ready")
+	}
+	if ok, _ := localworkspace.DSHBridgeReadOnlyVerified(wrapper); ok {
+		t.Fatal("initialize success followed by session/new failure MUST NOT mark bridge ready")
+	}
+
+	// 2. Full probe (initialize + session/new + valid live bridge_ready) succeeds for v0.3.0-rc.4:
+	// MUST be ready ONLY for (wrapper, "0.3.0-rc.4"), NOT for an upgraded version "0.4.0"!
+	invOK := NewInvocation(wrapper, nil).WithEnvironment(map[string]string{
+		"HOME":                 t.TempDir(),
+		"LINGER_DSH_FAKE_MODE": "bridge_ready_ok",
+	})
+	if _, err := ProbeDSHACPWithVersion(context.Background(), invOK, t.TempDir(), "0.3.0-rc.4"); err != nil {
+		t.Fatalf("ProbeDSHACPWithVersion ok case failed: %v", err)
+	}
+	if ok, reason := localworkspace.DSHBridgeReadOnlyVerifiedForVersion(wrapper, "0.3.0-rc.4"); !ok {
+		t.Fatalf("expected (wrapper, 0.3.0-rc.4) verified after full probe, reason=%q", reason)
+	}
+	if ok, _ := localworkspace.DSHBridgeReadOnlyVerifiedForVersion(wrapper, "0.4.0"); ok {
+		t.Fatal("in-memory readiness MUST bind to (executablePath, runtimeVersion) and reject version 0.4.0")
+	}
+
+	// 3. Subsequent runtime start failure on the same executable MUST immediately revoke readiness!
+	rtFail, err := newBYORACPRuntime("dsh", Profile{
+		Program:        wrapper,
+		RuntimeVersion: "0.3.0-rc.4",
+		Env: map[string]string{
+			"HOME":                 t.TempDir(),
+			"LINGER_DSH_FAKE_MODE": "bridge_ready_ok_then_session_new_fail",
+		},
+	})
+	if err != nil {
+		t.Fatalf("newBYORACPRuntime: %v", err)
+	}
+	run, err := rtFail.Start(context.Background(), "hello", RunSpec{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	for range run.Events {
+	}
+	out := <-run.Outcome
+	if out.Status == "completed" {
+		t.Fatalf("expected failed run when session/new fails, got %+v", out)
+	}
+	if ok, _ := localworkspace.DSHBridgeReadOnlyVerifiedForVersion(wrapper, "0.3.0-rc.4"); ok {
+		t.Fatal("subsequent start/session failure MUST immediately revoke (wrapper, 0.3.0-rc.4) readiness")
+	}
+	if ok, _ := localworkspace.DSHBridgeReadOnlyVerified(wrapper); ok {
+		t.Fatal("subsequent start/session failure MUST immediately revoke wrapper readiness")
+	}
 }
 
 func mustMarshalJSON(t *testing.T, v any) json.RawMessage {

@@ -304,10 +304,10 @@ func ProbeBYORACP(ctx context.Context, kind string, inv Invocation) (BYORProbeRe
 }
 
 func probeBYORACPWithArgs(ctx context.Context, kind string, inv Invocation, launchArgs []string) (BYORProbeResult, error) {
-	return probeBYORACPWithArgsAndDefault(ctx, kind, inv, launchArgs, "", "")
+	return probeBYORACPWithArgsAndDefault(ctx, kind, inv, launchArgs, "", "", "")
 }
 
-func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invocation, launchArgs []string, fallbackDefaultID, expectedBridgeNonce string) (BYORProbeResult, error) {
+func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invocation, launchArgs []string, fallbackDefaultID, expectedBridgeNonce, runtimeVersion string) (BYORProbeResult, error) {
 	byor, ok := byorSpecByKind[kind]
 	if !ok {
 		return BYORProbeResult{}, fmt.Errorf("BYOR runtime %q is unsupported", kind)
@@ -375,27 +375,21 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 		signalProbe()
 	}, launchArgs)
 	if err != nil {
+		if kind == "dsh" {
+			localworkspace.RevokeDSHBridgeVerification(inv.Program, runtimeVersion, "DeepSeek Harness probe subprocess failed to start")
+		}
 		return BYORProbeResult{}, err
 	}
 	defer proc.stop()
 
-	if _, err := acpInitialize(ctx, proc.conn); err != nil {
-		if kind == "dsh" && expectedBridgeNonce != "" {
-			localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
-				BinaryPath:    inv.Program,
-				Verified:      false,
-				FailureReason: "ACP initialize failed before bridge verification",
-				VerifiedAt:    time.Now().UTC().Format(time.RFC3339),
-			})
+	caps, err := acpInitialize(ctx, proc.conn)
+	if err != nil {
+		if kind == "dsh" {
+			localworkspace.RevokeDSHBridgeVerification(inv.Program, runtimeVersion, "ACP initialize failed before bridge verification")
 		}
 		return BYORProbeResult{}, err
 	}
-	if kind == "dsh" && expectedBridgeNonce != "" {
-		probeMu.Lock()
-		obs := bridgeObserved
-		probeMu.Unlock()
-		recordDSHBridgeLiveVerification(inv.Program, "", expectedBridgeNonce, true, obs)
-	}
+	effectiveDSHVersion := cmp.Or(strings.TrimSpace(runtimeVersion), strings.TrimSpace(caps.AgentVersion))
 	raw, err := byorOpenSession(ctx, proc.conn, byor, envMap, func() (json.RawMessage, error) {
 		return proc.conn.call(ctx, "session/new", map[string]any{
 			"cwd":        dir,
@@ -403,6 +397,9 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 		})
 	})
 	if err != nil {
+		if kind == "dsh" {
+			localworkspace.RevokeDSHBridgeVerification(inv.Program, effectiveDSHVersion, "ACP session/new failed before bridge verification completed")
+		}
 		if acpNeedsAuth(err) {
 			return BYORProbeResult{AuthenticationRequired: true}, nil
 		}
@@ -410,7 +407,19 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 	}
 	var session acpSession
 	if err := json.Unmarshal(raw, &session); err != nil {
+		if kind == "dsh" {
+			localworkspace.RevokeDSHBridgeVerification(inv.Program, effectiveDSHVersion, "ACP session/new returned invalid payload")
+		}
 		return BYORProbeResult{}, fmt.Errorf("%s returned invalid session payload: %w", byor.DisplayName, err)
+	}
+	// Record live @lingerx/dsh-bridge readiness ONLY after the full probe
+	// (initialize + session/new + valid session payload) AND live bridge
+	// handshake have all succeeded, bound strictly to (program, runtimeVersion).
+	if kind == "dsh" && expectedBridgeNonce != "" {
+		probeMu.Lock()
+		obs := bridgeObserved
+		probeMu.Unlock()
+		recordDSHBridgeLiveVerification(inv.Program, effectiveDSHVersion, expectedBridgeNonce, true, obs)
 	}
 
 	// Give CLIs that emit usage_update asynchronously right after session/new a
@@ -927,6 +936,7 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 		}
 	}
 
+	dshRuntimeVersion := cmp.Or(strings.TrimSpace(r.profile.RuntimeVersion), strings.TrimSpace(spec.CodexVersion))
 	turn := &byorACPTurn{
 		spec:                   r.spec,
 		profile:                r.profile,
@@ -938,6 +948,7 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 		requests:               newModelRequestClock(GranularityDelta),
 		releaseTemp:            releaseTemp,
 		dshProgram:             program,
+		dshRuntimeVersion:      dshRuntimeVersion,
 		dshHostPlugins:         dshHostPlugins,
 		dshEffectiveHome:       dshEffectiveHome,
 		dshOverlayPatchPath:    dshOverlayPatchPath,
@@ -951,6 +962,9 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 	inv := profileInvocation(program, nil, childEnv).WithSandbox(r.profile.SandboxPolicy, r.profile.SandboxApplyOptions, r.profile.OnSandboxCleanup)
 	proc, err := startBYORACPProcess(inv, r.spec, spec.Dir, turn.handleFrame, launchArgs)
 	if err != nil {
+		if r.spec.Kind == "dsh" {
+			localworkspace.RevokeDSHBridgeVerification(program, dshRuntimeVersion, "DeepSeek Harness process failed to start")
+		}
 		cancel()
 		if releaseTemp != nil {
 			_ = releaseTemp()
@@ -1008,6 +1022,7 @@ type byorACPTurn struct {
 	outcome                chan Outcome
 	releaseTemp            func() error
 	dshProgram             string
+	dshRuntimeVersion      string
 	dshHostPlugins         bool
 	dshEffectiveHome       string
 	dshOverlayPatchPath    string
@@ -1587,6 +1602,9 @@ func (t *byorACPTurn) drive(prompt string, mcpServers []any) {
 func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 	caps, err := acpInitialize(t.runCtx, t.proc.conn)
 	if err != nil {
+		if t.spec.Kind == "dsh" {
+			localworkspace.RevokeDSHBridgeVerification(t.dshProgram, t.dshRuntimeVersion, "DeepSeek Harness ACP initialize failed")
+		}
 		code, diag := acpErrorFailure(err)
 		errMsg := t.spec.DisplayName + " initialize failed: " + err.Error()
 		publicDetail := ""
@@ -1598,6 +1616,7 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 		}
 		return Outcome{Status: statusFailed, FailureCode: code, Diagnostics: diag, Error: errMsg, PublicDetail: publicDetail}
 	}
+	effectiveDSHVersion := cmp.Or(strings.TrimSpace(t.dshRuntimeVersion), strings.TrimSpace(caps.AgentVersion))
 
 	var session acpSession
 	resumed := false
@@ -1658,10 +1677,16 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 			})
 		})
 		if err != nil {
+			if t.spec.Kind == "dsh" {
+				localworkspace.RevokeDSHBridgeVerification(t.dshProgram, effectiveDSHVersion, "DeepSeek Harness ACP session/new failed")
+			}
 			code, diag := acpErrorFailure(err)
 			return Outcome{Status: statusFailed, FailureCode: code, Diagnostics: diag, Error: t.spec.DisplayName + " session/new failed: " + err.Error()}
 		}
 		if err := json.Unmarshal(raw, &session); err != nil || session.SessionID == "" {
+			if t.spec.Kind == "dsh" {
+				localworkspace.RevokeDSHBridgeVerification(t.dshProgram, effectiveDSHVersion, "DeepSeek Harness returned no session ID")
+			}
 			return Outcome{Status: statusFailed, Error: t.spec.DisplayName + " returned no session ID"}
 		}
 	}
@@ -1915,7 +1940,7 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 		t.mu.Lock()
 		observed := t.dshBridgeReady
 		t.mu.Unlock()
-		if ok, reason := recordDSHBridgeLiveVerification(t.dshProgram, "", t.dshBridgeExpectedNonce, true, observed); !ok {
+		if ok, reason := recordDSHBridgeLiveVerification(t.dshProgram, effectiveDSHVersion, t.dshBridgeExpectedNonce, true, observed); !ok {
 			msg := fmt.Sprintf("LOOK_AROUND_RUNTIME_UNSUPPORTED: %s; refusing to send session/prompt", reason)
 			return Outcome{
 				Status:       statusFailed,

@@ -331,6 +331,7 @@ func (c *acpConn) respondError(id json.RawMessage, code int, message string) err
 type acpCapabilities struct {
 	SessionList   bool
 	SessionResume bool
+	AgentVersion  string
 }
 
 func (c acpCapabilities) supportsResidency() bool {
@@ -358,7 +359,11 @@ func acpInitialize(ctx context.Context, conn *acpConn) (acpCapabilities, error) 
 		Resume json.RawMessage `json:"resume"`
 	}
 	var result struct {
-		ProtocolVersion   int `json:"protocolVersion"`
+		ProtocolVersion int `json:"protocolVersion"`
+		AgentInfo       *struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"agentInfo"`
 		AgentCapabilities *struct {
 			SessionCapabilities      *sessionCapabilities `json:"sessionCapabilities"`
 			SessionCapabilitiesSnake *sessionCapabilities `json:"session_capabilities"`
@@ -368,6 +373,9 @@ func acpInitialize(ctx context.Context, conn *acpConn) (acpCapabilities, error) 
 		return acpCapabilities{}, fmt.Errorf("%s %w", conn.providerLabel(), errACPProtocolIncompatible)
 	}
 	var caps acpCapabilities
+	if result.AgentInfo != nil {
+		caps.AgentVersion = strings.TrimSpace(result.AgentInfo.Version)
+	}
 	if result.AgentCapabilities != nil {
 		sc := result.AgentCapabilities.SessionCapabilities
 		if sc == nil {

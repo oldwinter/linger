@@ -131,6 +131,10 @@ export const dshExtensionsMessages = defineMessages("deepseekExtensions", {
   installSourceLabel: "Source type",
   installSourceRegistry: "Extension registry",
   installSourceRepository: "Git repository (pinned revision)",
+  installSourceMismatchGit:
+    "Repository source requires a git+https:// link pinned to a 40-character revision.",
+  installSourceMismatchRegistry:
+    "Registry source requires an extension name (for example @org/extension@1.2.0), not a repository link.",
   installRiskHeading: "Security notice",
   installRiskBody:
     "Extensions run in the same local environment as the assistant and are not isolated inside the workspace sandbox. They can read local environment settings and perform actions alongside the assistant.",

@@ -523,6 +523,13 @@ func copyOptionalDSHProbeFile(srcPath, dstPath string) error {
 // ephemeral --patch overlay and isolated DSH_HOME so user sessions are never
 // written or modified.
 func ProbeDSHACP(ctx context.Context, inv Invocation, tempBase string) (BYORProbeResult, error) {
+	return ProbeDSHACPWithVersion(ctx, inv, tempBase, "")
+}
+
+// ProbeDSHACPWithVersion runs a zero-pollution DeepSeek Harness ACP probe and
+// binds any live @lingerx/dsh-bridge read-only verification strictly to
+// (inv.Program, runtimeVersion) only after both initialize and session/new succeed.
+func ProbeDSHACPWithVersion(ctx context.Context, inv Invocation, tempBase, runtimeVersion string) (BYORProbeResult, error) {
 	envMap := invocationEnvMap(inv.Env)
 	hostHome := localworkspace.EnvLookup(envMap, "HOME")
 	if hostHome == "" {
@@ -532,6 +539,7 @@ func ProbeDSHACP(ctx context.Context, inv Invocation, tempBase string) (BYORProb
 
 	overlay, err := PrepareDSHProbeOverlay(tempBase, envMap)
 	if err != nil {
+		localworkspace.RevokeDSHBridgeVerification(inv.Program, runtimeVersion, "failed to prepare DeepSeek Harness probe overlay")
 		return BYORProbeResult{}, fmt.Errorf("prepare DeepSeek Harness probe environment: %w", err)
 	}
 	defer overlay.Release()
@@ -542,7 +550,7 @@ func ProbeDSHACP(ctx context.Context, inv Invocation, tempBase string) (BYORProb
 	if prov, mod, ok := ReadDSHDefaultModelFromPatch(hostDSHHome); ok {
 		staticDefault = prov + "/" + mod
 	}
-	return probeBYORACPWithArgsAndDefault(ctx, "dsh", probeInv, args, staticDefault, overlay.BridgeNonce)
+	return probeBYORACPWithArgsAndDefault(ctx, "dsh", probeInv, args, staticDefault, overlay.BridgeNonce, runtimeVersion)
 }
 
 // dshSessionNotFoundHints lists dsh-acp-specific recoverable session resume

@@ -1470,6 +1470,7 @@ func refreshAuthenticationProbe(ctx context.Context, diagnostic RuntimeDiagnosti
 	probeOpts := probeOptions{
 		runtimeHomeRoot:               options.RuntimeHomeRoot,
 		tempBase:                      options.TempBase,
+		runtimeVersion:                diagnostic.Version,
 		attempt:                       attempt,
 		skipAntigravityContextWindows: shouldSkipAntigravityContextWindowSweep(diagnostic, urgent),
 		antigravityCustomWrapper:      isAntigravityCustomWrapperDiagnostic(diagnostic),

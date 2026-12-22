@@ -285,7 +285,7 @@ func permissionIsolationProbe(d RuntimeDiagnostic, workspace string) HealthObser
 		return HealthObservation{HealthStateFailed, "isolation_unverified", "permission_isolation_unverified", "use_a_runtime_with_hard_isolation"}
 	}
 	if strings.EqualFold(strings.TrimSpace(d.Type), "dsh") {
-		if verified, _ := localworkspace.DSHBridgeReadOnlyVerified(d.ExecutablePath); !verified {
+		if verified, _ := localworkspace.DSHBridgeReadOnlyVerifiedForVersion(d.ExecutablePath, d.Version); !verified {
 			return HealthObservation{HealthStateFailed, "isolation_unverified", "permission_isolation_unverified", "use_a_runtime_with_hard_isolation"}
 		}
 	}

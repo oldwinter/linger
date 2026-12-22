@@ -72,9 +72,15 @@ func (v DSHBridgeVerification) IsReadOnlyReady() bool {
 		strings.TrimSpace(v.BridgeVersion) != ""
 }
 
+type dshBridgeVerifyKey struct {
+	binaryPath string
+	dshVersion string
+}
+
 var (
 	dshBridgeVerifyMu     sync.RWMutex
 	dshBridgeVerifyByPath = map[string]DSHBridgeVerification{}
+	dshBridgeVerifyByKey  = map[dshBridgeVerifyKey]DSHBridgeVerification{}
 	dshBridgeVerifyLatest *DSHBridgeVerification
 )
 
@@ -91,9 +97,10 @@ func normalizeDSHBridgeBinaryKey(binaryPath string) string {
 }
 
 // RecordDSHBridgeVerification records the live handshake outcome for a DSH
-// subprocess (either a probe or a real run). Passing Verified=false immediately
-// revokes read-only readiness for that runtime until a subsequent live handshake
-// succeeds.
+// subprocess (either a probe or a real run) keyed by (binaryPath, dshVersion).
+// Passing Verified=false or any non-ready record immediately revokes all cached
+// read-only readiness entries for that executable path until a subsequent full
+// live handshake succeeds.
 func RecordDSHBridgeVerification(v DSHBridgeVerification) {
 	if strings.TrimSpace(v.VerifiedAt) == "" {
 		v.VerifiedAt = time.Now().UTC().Format(time.RFC3339)
@@ -102,13 +109,48 @@ func RecordDSHBridgeVerification(v DSHBridgeVerification) {
 	if key != "" {
 		v.BinaryPath = key
 	}
+	ver := strings.TrimSpace(v.DSHVersion)
+	v.DSHVersion = ver
 	dshBridgeVerifyMu.Lock()
-	if key != "" {
-		dshBridgeVerifyByPath[key] = v
+	if !v.IsReadOnlyReady() {
+		if key != "" {
+			for k := range dshBridgeVerifyByKey {
+				if k.binaryPath == key {
+					delete(dshBridgeVerifyByKey, k)
+				}
+			}
+			dshBridgeVerifyByPath[key] = v
+		} else {
+			clear(dshBridgeVerifyByKey)
+			clear(dshBridgeVerifyByPath)
+		}
+	} else {
+		if key != "" {
+			dshBridgeVerifyByPath[key] = v
+			if ver != "" {
+				dshBridgeVerifyByKey[dshBridgeVerifyKey{binaryPath: key, dshVersion: ver}] = v
+			}
+		}
 	}
 	copied := v
 	dshBridgeVerifyLatest = &copied
 	dshBridgeVerifyMu.Unlock()
+}
+
+// RevokeDSHBridgeVerification immediately revokes all in-memory live read-only
+// readiness entries for binaryPath after a failed start, probe, initialize, or
+// session setup.
+func RevokeDSHBridgeVerification(binaryPath, runtimeVersion, reason string) {
+	trimmedReason := strings.TrimSpace(reason)
+	if trimmedReason == "" {
+		trimmedReason = "DeepSeek Harness startup or verification failed"
+	}
+	RecordDSHBridgeVerification(DSHBridgeVerification{
+		BinaryPath:    binaryPath,
+		DSHVersion:    strings.TrimSpace(runtimeVersion),
+		Verified:      false,
+		FailureReason: trimmedReason,
+	})
 }
 
 // LookupDSHBridgeVerification returns the live bridge verification record for
@@ -127,15 +169,44 @@ func LookupDSHBridgeVerification(binaryPath string) (DSHBridgeVerification, bool
 	return *dshBridgeVerifyLatest, true
 }
 
+// LookupDSHBridgeVerificationForVersion returns the live bridge verification
+// record strictly matching (binaryPath, runtimeVersion) when both are provided,
+// never matching an older or unversioned entry against a known runtimeVersion.
+func LookupDSHBridgeVerificationForVersion(binaryPath, runtimeVersion string) (DSHBridgeVerification, bool) {
+	key := normalizeDSHBridgeBinaryKey(binaryPath)
+	ver := strings.TrimSpace(runtimeVersion)
+	dshBridgeVerifyMu.RLock()
+	defer dshBridgeVerifyMu.RUnlock()
+	if key != "" && ver != "" {
+		v, ok := dshBridgeVerifyByKey[dshBridgeVerifyKey{binaryPath: key, dshVersion: ver}]
+		return v, ok
+	}
+	if key != "" {
+		v, ok := dshBridgeVerifyByPath[key]
+		return v, ok
+	}
+	if dshBridgeVerifyLatest == nil {
+		return DSHBridgeVerification{}, false
+	}
+	return *dshBridgeVerifyLatest, true
+}
+
 // DSHBridgeReadOnlyVerified reports whether @lingerx/dsh-bridge is packaged AND
 // has passed live subprocess handshake verification proving protocol version,
 // read-only policy activation, and tools/pre-execute interceptor registration.
 // Embedded JS presence alone NEVER counts as verified.
 func DSHBridgeReadOnlyVerified(binaryPath string) (bool, string) {
+	return DSHBridgeReadOnlyVerifiedForVersion(binaryPath, "")
+}
+
+// DSHBridgeReadOnlyVerifiedForVersion reports whether @lingerx/dsh-bridge is
+// packaged AND has passed full live subprocess handshake verification for the
+// exact (binaryPath, runtimeVersion) pair when runtimeVersion is provided.
+func DSHBridgeReadOnlyVerifiedForVersion(binaryPath, runtimeVersion string) (bool, string) {
 	if !DSHBridgeAvailable() {
 		return false, "embedded @lingerx/dsh-bridge module is unavailable"
 	}
-	v, ok := LookupDSHBridgeVerification(binaryPath)
+	v, ok := LookupDSHBridgeVerificationForVersion(binaryPath, runtimeVersion)
 	if !ok {
 		return false, "DeepSeek Harness read-only bridge handshake has not been verified for this runtime"
 	}
@@ -155,6 +226,7 @@ func DSHBridgeReadOnlyVerified(binaryPath string) (bool, string) {
 func ResetDSHBridgeVerificationForTest() {
 	dshBridgeVerifyMu.Lock()
 	clear(dshBridgeVerifyByPath)
+	clear(dshBridgeVerifyByKey)
 	dshBridgeVerifyLatest = nil
 	dshBridgeVerifyMu.Unlock()
 }

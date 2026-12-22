@@ -56,6 +56,8 @@
     "installRiskBody": "扩展会与助手在同一本机环境中运行，不受工作区沙箱隔离，可能访问当前环境配置或随助手执行操作。",
     "installRiskHeading": "安全风险提示",
     "installSourceLabel": "来源类型",
+    "installSourceMismatchGit": "选择代码仓库来源时，请填写带 40 位锁定修订版本的 git+https:// 仓库链接。",
+    "installSourceMismatchRegistry": "选择扩展仓库名称时，请填写扩展名称（例如 @org/extension@1.2.0），不要填写仓库链接。",
     "installSourceRegistry": "扩展仓库名称",
     "installSourceRepository": "代码仓库链接（需锁定版本）",
     "installSpecLabel": "扩展名称或仓库地址",

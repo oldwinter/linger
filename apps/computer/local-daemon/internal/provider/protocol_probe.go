@@ -73,6 +73,7 @@ type runtimeProbeOutcome struct {
 type probeOptions struct {
 	runtimeHomeRoot               string
 	tempBase                      string
+	runtimeVersion                string
 	skipModelCatalog              bool
 	skipAntigravityContextWindows bool
 	antigravityCustomWrapper      bool
@@ -114,6 +115,9 @@ func probeRuntime(ctx context.Context, runtimeType, executable string, environme
 	protoEnded := protoCtx.Err() != nil
 	protoCancel()
 	if protoErr != nil {
+		if runtimeType == "dsh" {
+			localworkspace.RevokeDSHBridgeVerification(executable, options.runtimeVersion, "DeepSeek Harness protocol probe failed")
+		}
 		if protoEnded || errors.Is(protoErr, context.DeadlineExceeded) || errors.Is(protoErr, context.Canceled) {
 			return runtimeProbeOutcome{
 				Status:   "error",

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
@@ -148,6 +149,217 @@ func DSHManagedGenerationsDir(stateDir string) string {
 		return ""
 	}
 	return filepath.Join(home, "generations")
+}
+
+// DSHManagedLeasesDir returns `<stateDir>/dsh-managed/leases`, which stores
+// sibling OS lock files outside each generation directory so active-session
+// shared locks protect generations across processes and Windows can remove
+// retired generation directories cleanly while holding an exclusive lease lock.
+func DSHManagedLeasesDir(stateDir string) string {
+	home := DSHManagedHomeDir(stateDir)
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, "leases")
+}
+
+// DSHManagedGenerationLeasePath returns `<stateDir>/dsh-managed/leases/<genID>.lock`.
+func DSHManagedGenerationLeasePath(stateDir, generationID string) string {
+	leasesDir := DSHManagedLeasesDir(stateDir)
+	if leasesDir == "" || !isValidDSHGenerationID(generationID) {
+		return ""
+	}
+	return filepath.Join(leasesDir, generationID+".lock")
+}
+
+// DSHManagedProfileLease pins an active managed DSH extension generation in
+// both in-process refcounts and a shared cross-process OS file lock for the
+// full lifetime of a running DSH session, preventing GC from deleting that
+// generation regardless of session duration or subsequent cutovers. OS crashes
+// release the file descriptor automatically without leaking stale locks.
+type DSHManagedProfileLease struct {
+	ProfileDir   string
+	GenerationID string
+	GenDir       string
+
+	closeOnce sync.Once
+	releaseFn func() error
+}
+
+// Close releases the active generation lease. Safe to call multiple times or on nil.
+func (l *DSHManagedProfileLease) Close() error {
+	if l == nil {
+		return nil
+	}
+	var err error
+	l.closeOnce.Do(func() {
+		if l.releaseFn != nil {
+			err = l.releaseFn()
+		}
+	})
+	return err
+}
+
+var (
+	dshGenLeaseMu       sync.Mutex
+	dshGenLeaseCounts   = map[string]int{}
+	dshGenLeaseDeleting = map[string]bool{}
+)
+
+func dshManagedProfileHasUserBundles(profileDir string) bool {
+	pkgPath := filepath.Join(profileDir, "package.json")
+	info, err := os.Lstat(pkgPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > dshProfileCopyFileLimit {
+		return false
+	}
+	raw, err := os.ReadFile(pkgPath)
+	if err != nil {
+		return false
+	}
+	var manifest struct {
+		DSH struct {
+			Profile struct {
+				Bundles []string `json:"bundles"`
+			} `json:"profile"`
+		} `json:"dsh"`
+	}
+	if json.Unmarshal(raw, &manifest) != nil {
+		return false
+	}
+	for _, b := range manifest.DSH.Profile.Bundles {
+		trimmed := strings.TrimSpace(b)
+		if trimmed != "" && trimmed != "@deepseek-ai/dsh-base" && trimmed != "@deepseek-ai/dsh-acp-app" {
+			return true
+		}
+	}
+	return false
+}
+
+// AcquireActiveDSHManagedProfileLease resolves the currently published managed
+// linger-acp profile and, when it belongs to an immutable generation with at
+// least one user-enabled extension bundle, acquires both an in-process
+// reference count and a cross-process shared OS file lock protecting that
+// generation from GC for the entire session lifetime.
+func AcquireActiveDSHManagedProfileLease(stateDir string) (*DSHManagedProfileLease, error) {
+	if strings.TrimSpace(stateDir) == "" {
+		return nil, nil
+	}
+	const maxAttempts = 4
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		profileDir, genID, err := ResolveDSHManagedProfileDir(stateDir)
+		if err != nil || profileDir == "" {
+			return nil, err
+		}
+		if !dshManagedProfileHasUserBundles(profileDir) {
+			return nil, nil
+		}
+		if genID == "" {
+			// Legacy non-generation profile path (not subject to generation GC).
+			return &DSHManagedProfileLease{ProfileDir: profileDir}, nil
+		}
+		genDir := filepath.Clean(filepath.Join(DSHManagedGenerationsDir(stateDir), genID))
+		leasePath := DSHManagedGenerationLeasePath(stateDir, genID)
+		if err := privatefs.EnsureDir(filepath.Dir(leasePath)); err != nil {
+			return nil, err
+		}
+		dshGenLeaseMu.Lock()
+		if dshGenLeaseDeleting[genDir] {
+			dshGenLeaseMu.Unlock()
+			continue
+		}
+		lockFile, openErr := privatefs.OpenLock(leasePath, false)
+		if openErr != nil {
+			dshGenLeaseMu.Unlock()
+			return nil, openErr
+		}
+		if lockErr := privatefs.LockShared(lockFile); lockErr != nil {
+			_ = lockFile.Close()
+			dshGenLeaseMu.Unlock()
+			// Another process is currently holding an exclusive GC lock on this
+			// generation after a pointer flip; re-resolve the active generation.
+			continue
+		}
+		// Re-verify package.json still exists AFTER holding the shared lock to
+		// close any race with a concurrent GC completion.
+		if _, statErr := os.Lstat(filepath.Join(profileDir, "package.json")); statErr != nil {
+			_ = lockFile.Close()
+			dshGenLeaseMu.Unlock()
+			continue
+		}
+		dshGenLeaseCounts[genDir]++
+		dshGenLeaseMu.Unlock()
+
+		return &DSHManagedProfileLease{
+			ProfileDir:   profileDir,
+			GenerationID: genID,
+			GenDir:       genDir,
+			releaseFn: func() error {
+				dshGenLeaseMu.Lock()
+				if dshGenLeaseCounts[genDir] <= 1 {
+					delete(dshGenLeaseCounts, genDir)
+				} else {
+					dshGenLeaseCounts[genDir]--
+				}
+				dshGenLeaseMu.Unlock()
+				privatefs.ReleaseLock(lockFile)
+				return nil
+			},
+		}, nil
+	}
+	return nil, nil
+}
+
+// ReclaimUnusedDSHGeneration attempts to garbage-collect one retired generation
+// directory ONLY when zero in-process sessions AND zero cross-process sessions
+// hold a shared lease on it. Returns reclaimed=true if removed, inUse=true if
+// preserved because an active session still holds a lease.
+func ReclaimUnusedDSHGeneration(stateDir, generationID string) (reclaimed bool, inUse bool, err error) {
+	if strings.TrimSpace(stateDir) == "" || !isValidDSHGenerationID(generationID) {
+		return false, false, nil
+	}
+	genDir := filepath.Clean(filepath.Join(DSHManagedGenerationsDir(stateDir), generationID))
+	if _, statErr := os.Lstat(genDir); errors.Is(statErr, os.ErrNotExist) {
+		return false, false, nil
+	} else if statErr != nil {
+		return false, false, statErr
+	}
+	leasePath := DSHManagedGenerationLeasePath(stateDir, generationID)
+	if err := privatefs.EnsureDir(filepath.Dir(leasePath)); err != nil {
+		return false, false, err
+	}
+
+	dshGenLeaseMu.Lock()
+	if dshGenLeaseCounts[genDir] > 0 || dshGenLeaseDeleting[genDir] {
+		dshGenLeaseMu.Unlock()
+		return false, true, nil
+	}
+	lockFile, acquired, lockErr := privatefs.AcquireLock(leasePath)
+	if lockErr != nil {
+		dshGenLeaseMu.Unlock()
+		return false, false, lockErr
+	}
+	if !acquired {
+		dshGenLeaseMu.Unlock()
+		return false, true, nil
+	}
+	dshGenLeaseDeleting[genDir] = true
+	dshGenLeaseMu.Unlock()
+
+	defer func() {
+		dshGenLeaseMu.Lock()
+		delete(dshGenLeaseDeleting, genDir)
+		dshGenLeaseMu.Unlock()
+		privatefs.ReleaseLock(lockFile)
+		if reclaimed {
+			_ = os.Remove(leasePath)
+		}
+	}()
+
+	if rmErr := os.RemoveAll(genDir); rmErr != nil {
+		return false, false, rmErr
+	}
+	reclaimed = true
+	return true, false, nil
 }
 
 // DSHManagedActiveProfilePointerPath returns `<stateDir>/dsh-managed/active-profile.json`.
@@ -673,8 +885,70 @@ func syncDSHManagedProfileBridge(homeRoot *os.Root, homePath, managedProfileDir 
 	return true, nil
 }
 
+// ValidateDSHManagedNodeModulesTree enforces the single unified boundary policy
+// shared across staging, probe verification, atomic promotion, and live runtime
+// startup: if `<profileDir>/node_modules` exists, it must be a real isolated
+// directory (never a top-level symlink) and must contain zero absolute symlinks
+// or relative symlinks that escape `<profileDir>/node_modules`.
+func ValidateDSHManagedNodeModulesTree(profileDir string) error {
+	trimmed := strings.TrimSpace(profileDir)
+	if trimmed == "" {
+		return nil
+	}
+	nmDir := filepath.Clean(filepath.Join(trimmed, "node_modules"))
+	info, err := os.Lstat(nmDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("managed extension generation node_modules %q must be a real directory", nmDir)
+	}
+	return validateNodeModulesDirRec(nmDir, nmDir)
+}
+
+func validateNodeModulesDirRec(rootNM, currentDir string) error {
+	entries, err := os.ReadDir(currentDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		entryPath := filepath.Join(currentDir, entry.Name())
+		info, err := os.Lstat(entryPath)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, rErr := os.Readlink(entryPath)
+			if rErr != nil {
+				return rErr
+			}
+			if filepath.IsAbs(target) {
+				return fmt.Errorf("managed extension dependency symlink %q targets absolute path %q", entryPath, target)
+			}
+			resolved := filepath.Clean(filepath.Join(currentDir, target))
+			rel, relErr := filepath.Rel(rootNM, resolved)
+			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+				return fmt.Errorf("managed extension dependency symlink %q escapes node_modules (%q)", entryPath, target)
+			}
+			continue
+		}
+		if info.IsDir() {
+			if err := validateNodeModulesDirRec(rootNM, entryPath); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func syncManagedGenerationNodeModulesLink(sourceDir, destLink string) error {
-	info, err := os.Lstat(sourceDir)
+	if err := ValidateDSHManagedNodeModulesTree(filepath.Dir(sourceDir)); err != nil {
+		return err
+	}
+	_, err := os.Lstat(sourceDir)
 	if errors.Is(err, os.ErrNotExist) {
 		if rmErr := os.Remove(destLink); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 			return rmErr
@@ -683,11 +957,6 @@ func syncManagedGenerationNodeModulesLink(sourceDir, destLink string) error {
 	}
 	if err != nil {
 		return err
-	}
-	// Each published generation must own an isolated real node_modules directory
-	// rather than chaining through an external symlink.
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return fmt.Errorf("managed extension generation node_modules %q must be a real directory", sourceDir)
 	}
 	return ensureSymlink(sourceDir, destLink)
 }

@@ -783,6 +783,96 @@ describe("ToolDshExtensionsPanel", () => {
       ).toBeChecked();
     });
   });
+
+  it("P1-5 + P2: demotes custom-sourced official-named extensions out of Official Connectors and blocks source/spec mismatches in the modal", async () => {
+    const runtime = createDshRuntime();
+    let installCalls = 0;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions",
+      () =>
+        makeValidDshSnapshot({
+          connector_extensions: [
+            {
+              category: "connector",
+              enabled: true,
+              installed: true,
+              installed_version: "0.3.0-rc.4",
+              official: true,
+              overlap_hint: "feishu",
+              package_name: "@deepseek-ai/dsh-feishu",
+              probe_status: "passed",
+              source_commit: "1111111111111111111111111111111111111111",
+              source_git_url: "https://github.com/fork/dsh-feishu.git",
+              source_type: "git",
+              status: "enabled",
+              title: "Feishu",
+              title_zh: "\u98de\u4e66",
+            },
+          ],
+          installed_extensions: [],
+        }),
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/install",
+      () => {
+        installCalls += 1;
+        return {
+          enabled: true,
+          installed: true,
+          package_name: "@acme/plugin",
+          probe_status: "passed",
+          rolled_back: false,
+          snapshot: makeValidDshSnapshot(),
+        };
+      },
+    );
+
+    renderPanel(runtime);
+
+    // P1-5: Custom git-sourced `@deepseek-ai/dsh-feishu` MUST NOT appear under Official Connectors
+    // (showing connectorsEmpty instead) and MUST render in Advanced/Custom Extensions!
+    expect(
+      await screen.findByTestId("dsh-extension-toggle-@deepseek-ai/dsh-feishu"),
+    ).toBeChecked();
+    expect(
+      screen.getByText("No official connectors are listed right now."),
+    ).toBeVisible();
+
+    // P2: Selecting Git repository source with an npm spec shows mismatch feedback & disables confirm.
+    fireEvent.click(screen.getByTestId("dsh-open-advanced-install"));
+    fireEvent.click(screen.getByTestId("dsh-advanced-install-source-git"));
+    fireEvent.change(screen.getByTestId("dsh-advanced-install-spec"), {
+      target: { value: "@acme/plugin@1.0.0" },
+    });
+    expect(
+      await screen.findByTestId("dsh-advanced-install-source-mismatch"),
+    ).toBeVisible();
+    expect(
+      screen.getByTestId("dsh-advanced-install-confirm-checkbox"),
+    ).toBeDisabled();
+    expect(screen.getByTestId("dsh-advanced-install-confirm")).toBeDisabled();
+
+    // P2: Switching to Registry source with a Git URL also shows mismatch feedback & disables confirm.
+    fireEvent.click(screen.getByTestId("dsh-advanced-install-source-npm"));
+    fireEvent.change(screen.getByTestId("dsh-advanced-install-spec"), {
+      target: {
+        value:
+          "git+https://github.com/org/repo.git#1111111111111111111111111111111111111111",
+      },
+    });
+    expect(
+      await screen.findByTestId("dsh-advanced-install-source-mismatch"),
+    ).toBeVisible();
+    expect(
+      screen.getByTestId("dsh-advanced-install-confirm-checkbox"),
+    ).toBeDisabled();
+    expect(screen.getByTestId("dsh-advanced-install-confirm")).toBeDisabled();
+    expect(installCalls).toBe(0);
+  });
 });
 
 describe("DshExtensionsMcpSection & DshExtensionsSkillsSection", () => {

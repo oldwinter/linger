@@ -77,7 +77,11 @@ type Profile struct {
 	// DSHBridgeNonce holds the parent-side cryptographic handshake nonce embedded
 	// inside the declarative --patch for @lingerx/dsh-bridge. Kept exclusively in
 	// parent memory and never forwarded into subprocess environment variables.
-	DSHBridgeNonce      string `json:"-"`
+	DSHBridgeNonce string `json:"-"`
+	// RuntimeVersion holds the discovered runtime CLI version (for example the
+	// DeepSeek Harness version) so live bridge readiness binds to
+	// (executablePath, runtimeVersion).
+	RuntimeVersion      string
 	Program             string
 	Env                 map[string]string
 	Logger              *slog.Logger

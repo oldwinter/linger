@@ -35,7 +35,7 @@ func probeBYORAuthentication(kind string) func(context.Context, string, map[stri
 			err   error
 		)
 		if kind == "dsh" {
-			probe, err = native.ProbeDSHACP(probeCtx, native.NewInvocation(executable, nil).WithEnvironment(scoped), options.tempBase)
+			probe, err = native.ProbeDSHACPWithVersion(probeCtx, native.NewInvocation(executable, nil).WithEnvironment(scoped), options.tempBase, options.runtimeVersion)
 		} else {
 			probe, err = native.ProbeBYORACP(probeCtx, kind, native.NewInvocation(executable, nil).WithEnvironment(scoped))
 		}
@@ -78,9 +78,13 @@ func probeBYORAuthentication(kind string) func(context.Context, string, map[stri
 // For DeepSeek Harness (dsh), it prepares an ephemeral isolated DSH_HOME and
 // probe --patch so live checks never pollute the user's real ~/.dsh/sessions.
 func byorLiveReply(ctx context.Context, kind, executable string, environment map[string]string, tempBase string, timeout time.Duration) (string, error) {
+	return byorLiveReplyWithVersion(ctx, kind, executable, "", environment, tempBase, timeout)
+}
+
+func byorLiveReplyWithVersion(ctx context.Context, kind, executable, runtimeVersion string, environment map[string]string, tempBase string, timeout time.Duration) (string, error) {
 	scoped := scrubBYORUnrelatedSecrets(kind, environment)
 	workDir := environment["HOME"]
-	profile := native.Profile{Program: executable, Env: scoped}
+	profile := native.Profile{Program: executable, RuntimeVersion: strings.TrimSpace(runtimeVersion), Env: scoped}
 	if kind == "dsh" {
 		overlay, err := native.PrepareDSHProbeOverlay(tempBase, scoped)
 		if err != nil {

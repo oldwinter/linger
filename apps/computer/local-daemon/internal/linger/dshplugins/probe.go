@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,10 +26,31 @@ import (
 const (
 	defaultStdoutProbeTimeout = 20 * time.Second
 	probeShutdownDrainTimeout = 5 * time.Second
+	probeCleanupWaitTimeout   = 1 * time.Second
 	maxProbeLineBytes         = 1024 * 1024
 	maxProbeSampleRunes       = 160
 	expectedACPProtocolVer    = 1
 )
+
+var errProbeLineTooLong = errors.New("output frame exceeded maximum probe size")
+
+func readBoundedProbeLine(r *bufio.Reader, limit int) (string, error) {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(buf)+len(frag) > limit {
+			return "", errProbeLineTooLong
+		}
+		buf = append(buf, frag...)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			return string(buf), err
+		}
+		return string(buf), nil
+	}
+}
 
 // ProbeOptions configures an isolated one-shot ACP stdout purity self-check.
 type ProbeOptions struct {
@@ -217,24 +239,47 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 		err  error
 	}
 	lineCh := make(chan lineRead, 64)
+	stopReader := make(chan struct{})
+	var stopReaderOnce sync.Once
+	closeStopReader := func() {
+		stopReaderOnce.Do(func() {
+			close(stopReader)
+		})
+	}
+	defer closeStopReader()
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
 		defer close(lineCh)
+		sendLine := func(item lineRead) bool {
+			select {
+			case lineCh <- item:
+				return true
+			case <-stopReader:
+				return false
+			}
+		}
 		reader := bufio.NewReaderSize(stdoutPipe, 64*1024)
 		for {
-			rawLine, readErr := reader.ReadBytes('\n')
-			if len(rawLine) > maxProbeLineBytes {
-				lineCh <- lineRead{err: errors.New("output frame exceeded maximum probe size")}
+			select {
+			case <-stopReader:
+				return
+			default:
+			}
+			rawLine, readErr := readBoundedProbeLine(reader, maxProbeLineBytes)
+			if errors.Is(readErr, errProbeLineTooLong) {
+				sendLine(lineRead{err: errProbeLineTooLong})
 				return
 			}
 			if len(rawLine) > 0 {
-				trimmed := strings.TrimRight(string(rawLine), "\r\n")
-				lineCh <- lineRead{line: trimmed}
+				trimmed := strings.TrimRight(rawLine, "\r\n")
+				if !sendLine(lineRead{line: trimmed}) {
+					return
+				}
 			}
 			if readErr != nil {
 				if !errors.Is(readErr, io.EOF) {
-					lineCh <- lineRead{err: readErr}
+					sendLine(lineRead{err: readErr})
 				}
 				return
 			}
@@ -251,29 +296,45 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 		return wErr
 	}
 
-	// killAndReap terminates the entire child process tree/job and strictly
-	// finishes reading stdoutPipe BEFORE calling process.Wait(cmd) so there is
-	// never a StdoutPipe/Wait data race, an orphan descendant holding pipes, or
-	// a nil-channel deadlock.
+	// killAndReap cancels the reader goroutine before closing pipes so noisy
+	// output backlogs can never deadlock on a blocked channel send, waits
+	// boundedly for reader exit before process.Wait(cmd) to avoid StdoutPipe/Wait
+	// races, and bounds child reaping so cleanup never hangs indefinitely.
 	killAndReap := func() {
 		_ = stdinPipe.Close()
+		closeStopReader()
 		_ = process.Signal(cmd, syscall.SIGKILL)
-		reapTimer := time.NewTimer(1 * time.Second)
-		defer reapTimer.Stop()
-		for {
-			select {
-			case _, open := <-lineCh:
-				if !open {
-					_ = process.Wait(cmd)
-					return
-				}
-			case <-reapTimer.C:
-				_ = stdoutPipe.Close()
-				<-readerDone
-				_ = process.Wait(cmd)
-				return
-			}
+		_ = stdoutPipe.Close()
+
+		readerClosed := false
+		readerWait := time.NewTimer(probeCleanupWaitTimeout)
+		select {
+		case <-readerDone:
+			readerClosed = true
+		case <-readerWait.C:
 		}
+		readerWait.Stop()
+
+		if !readerClosed {
+			return
+		}
+		waitDone := make(chan error, 1)
+		go func() {
+			waitDone <- process.Wait(cmd)
+		}()
+		waitTimer := time.NewTimer(probeCleanupWaitTimeout)
+		select {
+		case <-waitDone:
+		case <-waitTimer.C:
+			_ = process.Signal(cmd, syscall.SIGKILL)
+			graceTimer := time.NewTimer(probeCleanupWaitTimeout)
+			select {
+			case <-waitDone:
+			case <-graceTimer.C:
+			}
+			graceTimer.Stop()
+		}
+		waitTimer.Stop()
 	}
 
 	var bridgeObserved *probeBridgeReadyParams
@@ -517,11 +578,21 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 		case <-drainTimer.C:
 			forceKilled = true
 			_ = process.Signal(cmd, syscall.SIGKILL)
-			waitErr = <-waitDoneCh
+			reapWait := time.NewTimer(probeCleanupWaitTimeout)
+			select {
+			case waitErr = <-waitDoneCh:
+			case <-reapWait.C:
+			}
+			reapWait.Stop()
 		case <-probeCtx.Done():
 			forceKilled = true
 			_ = process.Signal(cmd, syscall.SIGKILL)
-			waitErr = <-waitDoneCh
+			reapWait := time.NewTimer(probeCleanupWaitTimeout)
+			select {
+			case waitErr = <-waitDoneCh:
+			case <-reapWait.C:
+			}
+			reapWait.Stop()
 		}
 	}
 
@@ -653,16 +724,19 @@ func mirrorManagedProfileForProbe(srcDir, dstDir string) error {
 			return fmt.Errorf("write default probe cordis.yml: %w", err)
 		}
 	}
+	if err := localworkspace.ValidateDSHManagedNodeModulesTree(trimmedSrc); err != nil {
+		return fmt.Errorf("validate candidate node_modules: %w", err)
+	}
 	srcNodeModules := filepath.Join(trimmedSrc, "node_modules")
-	info, statErr := os.Stat(srcNodeModules)
+	info, statErr := os.Lstat(srcNodeModules)
 	if statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
 			return nil
 		}
 		return fmt.Errorf("stat candidate node_modules: %w", statErr)
 	}
-	if !info.IsDir() {
-		return errors.New("candidate node_modules is not a directory")
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return errors.New("candidate node_modules must be a real isolated directory")
 	}
 	if err := os.Symlink(srcNodeModules, filepath.Join(dstDir, "node_modules")); err != nil {
 		return fmt.Errorf("link candidate node_modules for probe: %w", err)

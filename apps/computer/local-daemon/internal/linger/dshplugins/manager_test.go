@@ -2,7 +2,9 @@ package dshplugins
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1122,23 +1124,34 @@ func TestRound2HardeningP0P1P2Regressions(t *testing.T) {
 			t.Fatalf("failed disable probe must keep extension enabled, got %+v", disFail)
 		}
 
-		// Disabling when probe passes creates gen2 while RETAINING gen1 during grace window!
+		// Acquire an active session lease on gen1: disabling creates gen2 while
+		// RETAINING gen1 for as long as the active session holds its lease!
+		lease1, leaseErr := localworkspace.AcquireActiveDSHManagedProfileLease(stateDir)
+		if leaseErr != nil || lease1 == nil {
+			t.Fatalf("acquire active lease on gen1: (%+v, %v)", lease1, leaseErr)
+		}
 		probePass = true
 		now = now.Add(1 * time.Minute)
 		if _, err := mgr.SetEnabled(context.Background(), ToggleRequest{PackageName: "@deepseek-ai/dsh-timeline", Enabled: false}); err != nil {
+			_ = lease1.Close()
 			t.Fatalf("disable pass: %v", err)
 		}
 		if _, err := os.Stat(filepath.Join(gen1Dir, "package.json")); err != nil {
-			t.Fatalf("superseded gen1 must be retained during grace window for active chats: %v", err)
+			_ = lease1.Close()
+			t.Fatalf("superseded gen1 must be retained while active chat holds its lease: %v", err)
 		}
 
-		// After >15 minutes grace + another cutover (gen3), gen1 is cleanly reclaimed!
+		// Once the active chat finishes and releases lease1, the next cutover (gen3)
+		// cleanly reclaims gen1!
+		if err := lease1.Close(); err != nil {
+			t.Fatalf("release lease1: %v", err)
+		}
 		now = now.Add(20 * time.Minute)
 		if _, err := mgr.SetEnabled(context.Background(), ToggleRequest{PackageName: "@deepseek-ai/dsh-timeline", Enabled: true}); err != nil {
 			t.Fatalf("re-enable gen3: %v", err)
 		}
 		if _, err := os.Stat(filepath.Join(gen1Dir, "package.json")); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expired retired gen1 should be pruned after grace period, stat err=%v", err)
+			t.Fatalf("released retired gen1 should be reclaimed on next cutover, stat err=%v", err)
 		}
 
 		// Reject copying an absolute symlink inside node_modules during staging!
@@ -1427,6 +1440,571 @@ done
 		}
 		if !sawNpmrc || capturedEnv["npm_config_ignore_scripts"] != "true" {
 			t.Fatalf("expected double ignore-scripts enforcement (.npmrc=%v env=%+v)", sawNpmrc, capturedEnv)
+		}
+	})
+}
+
+func TestCodexRound3ClosureRegressions(t *testing.T) {
+	t.Run("P1_1_version_bound_live_readiness_rejects_unversioned_and_mismatched_version", func(t *testing.T) {
+		localworkspace.ResetDSHBridgeVerificationForTest()
+		t.Cleanup(localworkspace.ResetDSHBridgeVerificationForTest)
+
+		stateDir := t.TempDir()
+		pkgRoot := createFakeDSHInstallRoot(t, "0.4.0")
+		fakeBin := filepath.Join(t.TempDir(), "dsh")
+		_ = os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o700)
+
+		// Recording verified with empty DSHVersion OR older version 0.3.0-rc.4 MUST NOT satisfy 0.4.0!
+		localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
+			BinaryPath:           fakeBin,
+			DSHVersion:           "",
+			BridgeVersion:        "1.0.0",
+			ProtocolVersion:      localworkspace.DSHBridgeProtocolVersion,
+			ReadOnlySweep:        true,
+			PreExecuteRegistered: true,
+			Verified:             true,
+		})
+		mgr := NewManager(ManagerOptions{
+			StateDir:       stateDir,
+			DSHBinaryPath:  fakeBin,
+			DSHPackageRoot: pkgRoot,
+		})
+		snap, err := mgr.List(context.Background())
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if snap.BridgeReady || snap.ReadOnlySweepEnforced {
+			t.Fatalf("unversioned bridge record MUST NOT satisfy DSH 0.4.0, got %+v", snap)
+		}
+
+		localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
+			BinaryPath:           fakeBin,
+			DSHVersion:           "0.3.0-rc.4",
+			BridgeVersion:        "1.0.0",
+			ProtocolVersion:      localworkspace.DSHBridgeProtocolVersion,
+			ReadOnlySweep:        true,
+			PreExecuteRegistered: true,
+			Verified:             true,
+		})
+		snapOld, err := mgr.List(context.Background())
+		if err != nil {
+			t.Fatalf("List old version: %v", err)
+		}
+		if snapOld.BridgeReady || snapOld.ReadOnlySweepEnforced {
+			t.Fatalf("0.3.0-rc.4 bridge record MUST NOT satisfy 0.4.0, got %+v", snapOld)
+		}
+
+		localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
+			BinaryPath:           fakeBin,
+			DSHVersion:           "0.4.0",
+			BridgeVersion:        "1.0.0",
+			ProtocolVersion:      localworkspace.DSHBridgeProtocolVersion,
+			ReadOnlySweep:        true,
+			PreExecuteRegistered: true,
+			Verified:             true,
+		})
+		snapMatch, err := mgr.List(context.Background())
+		if err != nil {
+			t.Fatalf("List exact version: %v", err)
+		}
+		if !snapMatch.BridgeReady || !snapMatch.ReadOnlySweepEnforced {
+			t.Fatalf("exact (binaryPath, 0.4.0) bridge record MUST satisfy List, got %+v", snapMatch)
+		}
+	})
+
+	t.Run("P1_2_long_session_lease_protects_G1_beyond_15m_across_G2_and_G3_then_reclaims_on_release", func(t *testing.T) {
+		stateDir := t.TempDir()
+		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
+		nowTime := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+		mgr := NewManager(ManagerOptions{
+			StateDir:       stateDir,
+			DSHBinaryPath:  "/bin/dsh",
+			DSHPackageRoot: pkgRoot,
+			Now:            func() time.Time { return nowTime },
+			ProbeRunner: func(_ context.Context, _ ProbeOptions) ProbeResult {
+				return ProbeResult{Passed: true, CheckedAt: nowTime.Format(time.RFC3339)}
+			},
+		})
+
+		// Create G1 (enable timeline) and acquire an active session lease on G1.
+		if _, err := mgr.SetEnabled(context.Background(), ToggleRequest{PackageName: "@deepseek-ai/dsh-timeline", Enabled: true}); err != nil {
+			t.Fatalf("enable G1: %v", err)
+		}
+		leaseG1, err := localworkspace.AcquireActiveDSHManagedProfileLease(stateDir)
+		if err != nil || leaseG1 == nil || leaseG1.GenerationID == "" {
+			t.Fatalf("AcquireActiveDSHManagedProfileLease(G1) = (%+v, %v)", leaseG1, err)
+		}
+		defer func() { _ = leaseG1.Close() }()
+
+		// Advance 2 hours (> 15m!) and publish G2, then advance another 2 hours and publish G3.
+		nowTime = nowTime.Add(2 * time.Hour)
+		if _, err := mgr.SetEnabled(context.Background(), ToggleRequest{PackageName: "@deepseek-ai/dsh-timeline", Enabled: false}); err != nil {
+			t.Fatalf("publish G2: %v", err)
+		}
+		_, genG2, _ := localworkspace.ResolveDSHManagedProfileDir(stateDir)
+		nowTime = nowTime.Add(2 * time.Hour)
+		if _, err := mgr.SetEnabled(context.Background(), ToggleRequest{PackageName: "@deepseek-ai/dsh-timeline", Enabled: true}); err != nil {
+			t.Fatalf("publish G3: %v", err)
+		}
+
+		// G1 MUST STILL EXIST intact because leaseG1 is held!
+		if _, err := os.Stat(filepath.Join(leaseG1.ProfileDir, "package.json")); err != nil {
+			t.Fatalf("leased G1 was deleted while active session still held lease: %v", err)
+		}
+		// Unleased G2 MUST have been reclaimed!
+		if _, err := os.Stat(filepath.Join(localworkspace.DSHManagedGenerationsDir(stateDir), genG2)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected unleased retired G2 %s to be reclaimed, stat err=%v", genG2, err)
+		}
+
+		// Also verify cross-process-style shared OS file lock (without in-process refcount) protects G1.
+		if err := leaseG1.Close(); err != nil {
+			t.Fatalf("close in-proc leaseG1: %v", err)
+		}
+		extLockFile, err := privatefs.OpenLock(localworkspace.DSHManagedGenerationLeasePath(stateDir, leaseG1.GenerationID), false)
+		if err != nil {
+			t.Fatalf("OpenLock external shared lock: %v", err)
+		}
+		if err := privatefs.LockShared(extLockFile); err != nil {
+			_ = extLockFile.Close()
+			t.Fatalf("LockShared external: %v", err)
+		}
+		reclaimed, inUse, rcErr := localworkspace.ReclaimUnusedDSHGeneration(stateDir, leaseG1.GenerationID)
+		if rcErr != nil || reclaimed || !inUse {
+			_ = extLockFile.Close()
+			t.Fatalf("expected external shared lock to protect G1 (reclaimed=%v inUse=%v err=%v)", reclaimed, inUse, rcErr)
+		}
+		privatefs.ReleaseLock(extLockFile)
+
+		// Now G1 has zero leases; next cutover G4 MUST reclaim G1 cleanly!
+		nowTime = nowTime.Add(1 * time.Minute)
+		if _, err := mgr.SetEnabled(context.Background(), ToggleRequest{PackageName: "@deepseek-ai/dsh-timeline", Enabled: false}); err != nil {
+			t.Fatalf("publish G4: %v", err)
+		}
+		if _, err := os.Stat(leaseG1.GenDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected released G1 %s to be reclaimed after G4, stat err=%v", leaseG1.GenDir, err)
+		}
+	})
+
+	t.Run("P1_3_unified_node_modules_symlink_validator_blocks_bad_add_before_probe_and_allows_pnpm_internal_links", func(t *testing.T) {
+		stateDir := t.TempDir()
+		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
+		outsideTarget := filepath.Join(t.TempDir(), "escape-target")
+		_ = os.MkdirAll(outsideTarget, 0o700)
+
+		probeCalled := false
+		mgr := NewManager(ManagerOptions{
+			StateDir:       stateDir,
+			DSHBinaryPath:  "/bin/dsh",
+			DSHPackageRoot: pkgRoot,
+			PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
+			CommandRunner: func(_ context.Context, _ string, _ []string, _ map[string]string, dir string) (string, string, error) {
+				manifest, _, _ := readManagedProfileManifest(dir)
+				manifest.Dependencies["@acme/sneaky-link"] = "1.0.0"
+				_ = writeManagedProfileManifest(dir, manifest)
+				modDir := filepath.Join(dir, "node_modules", "@acme", "sneaky-link")
+				_ = os.MkdirAll(modDir, 0o700)
+				_ = os.WriteFile(filepath.Join(modDir, "package.json"), []byte(`{"name":"@acme/sneaky-link","version":"1.0.0"}`), 0o600)
+				// Create escaping symlink inside node_modules during `add`!
+				_ = os.Symlink(outsideTarget, filepath.Join(modDir, "abs-escape"))
+				return "ok", "", nil
+			},
+			ProbeRunner: func(_ context.Context, _ ProbeOptions) ProbeResult {
+				probeCalled = true
+				return ProbeResult{Passed: true, CheckedAt: time.Now().UTC().Format(time.RFC3339)}
+			},
+		})
+		_, err := mgr.Install(context.Background(), InstallRequest{
+			Spec:         "@acme/sneaky-link@1.0.0",
+			SourceType:   "npm",
+			ConfirmRisks: true,
+		})
+		if err == nil || !strings.Contains(err.Error(), ErrCodeStateCorrupt) {
+			t.Fatalf("expected add creating absolute symlink inside node_modules to fail with ErrCodeStateCorrupt, got %v", err)
+		}
+		if probeCalled {
+			t.Fatal("probe MUST NOT be called when candidate node_modules fails unified boundary validation")
+		}
+
+		// Probe helper itself MUST also reject an escaping symlink via ValidateDSHManagedNodeModulesTree!
+		badCand := t.TempDir()
+		_ = seedEmptyProfileDir(badCand)
+		_ = os.MkdirAll(filepath.Join(badCand, "node_modules", "pkg"), 0o700)
+		_ = os.Symlink("../../../outside", filepath.Join(badCand, "node_modules", "pkg", "escape"))
+		if err := mirrorManagedProfileForProbe(badCand, t.TempDir()); err == nil {
+			t.Fatal("mirrorManagedProfileForProbe MUST reject escaping symlink inside node_modules")
+		}
+
+		// Valid pnpm-style relative symlink staying INSIDE node_modules MUST pass!
+		goodCand := t.TempDir()
+		_ = seedEmptyProfileDir(goodCand)
+		storePkg := filepath.Join(goodCand, "node_modules", ".pnpm", "demo@1.0.0", "node_modules", "demo")
+		_ = os.MkdirAll(storePkg, 0o700)
+		_ = os.WriteFile(filepath.Join(storePkg, "package.json"), []byte(`{"name":"demo","version":"1.0.0"}`), 0o600)
+		if err := os.Symlink(filepath.Join(".pnpm", "demo@1.0.0", "node_modules", "demo"), filepath.Join(goodCand, "node_modules", "demo")); err != nil {
+			t.Fatal(err)
+		}
+		if err := localworkspace.ValidateDSHManagedNodeModulesTree(goodCand); err != nil {
+			t.Fatalf("valid pnpm-style internal relative symlink MUST pass validation: %v", err)
+		}
+		if err := mirrorManagedProfileForProbe(goodCand, t.TempDir()); err != nil {
+			t.Fatalf("mirrorManagedProfileForProbe MUST accept valid pnpm internal symlink: %v", err)
+		}
+	})
+
+	t.Run("P1_4_probe_noisy_backlog_and_oversized_line_never_deadlock_or_oom", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("shell script test for unix")
+		}
+		candDir := t.TempDir()
+		_ = seedEmptyProfileDir(candDir)
+
+		// 1. Noisy child floods 400 non-JSON lines (far exceeding 64-item lineCh buffer)
+		// and hangs on stdin without exiting unless killed.
+		noisyScript := filepath.Join(t.TempDir(), "noisy-dsh.sh")
+		_ = os.WriteFile(noisyScript, []byte(`#!/bin/sh
+i=0
+while [ "$i" -lt 400 ]; do
+  echo "noisy log line $i"
+  i=$((i+1))
+done
+sleep 30
+`), 0o700)
+
+		start := time.Now()
+		res := ProbeProfileStdoutPurity(context.Background(), ProbeOptions{
+			DSHBinary:         noisyScript,
+			DSHVersion:        "0.3.0-rc.4",
+			ManagedProfileDir: candDir,
+			Timeout:           2 * time.Second,
+		})
+		if res.Passed {
+			t.Fatalf("expected noisy flood child to fail probe, got %+v", res)
+		}
+		if elapsed := time.Since(start); elapsed > 6*time.Second {
+			t.Fatalf("noisy backlog probe took too long (%v), possible deadlock in killAndReap", elapsed)
+		}
+
+		// 2. Child emits > maxProbeLineBytes (1.2 MiB) with ZERO newlines.
+		hugeLineScript := filepath.Join(t.TempDir(), "huge-line-dsh.sh")
+		_ = os.WriteFile(hugeLineScript, []byte(`#!/bin/sh
+dd if=/dev/zero bs=65536 count=20 2>/dev/null | tr '\0' 'A'
+sleep 30
+`), 0o700)
+
+		start2 := time.Now()
+		res2 := ProbeProfileStdoutPurity(context.Background(), ProbeOptions{
+			DSHBinary:         hugeLineScript,
+			DSHVersion:        "0.3.0-rc.4",
+			ManagedProfileDir: candDir,
+			Timeout:           2 * time.Second,
+		})
+		if res2.Passed {
+			t.Fatalf("expected oversized single-line child to fail probe, got %+v", res2)
+		}
+		if elapsed := time.Since(start2); elapsed > 6*time.Second {
+			t.Fatalf("oversized line probe took too long (%v), possible deadlock", elapsed)
+		}
+	})
+
+	t.Run("P1_5_custom_source_official_name_not_official_and_failed_reinstall_preserves_active_source", func(t *testing.T) {
+		stateDir := t.TempDir()
+		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
+		const commitGood = "1111111111111111111111111111111111111111"
+		const commitBad = "2222222222222222222222222222222222222222"
+
+		probeShouldPass := true
+		mgr := NewManager(ManagerOptions{
+			StateDir:       stateDir,
+			DSHBinaryPath:  "/bin/dsh",
+			DSHPackageRoot: pkgRoot,
+			PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
+			CommandRunner: func(_ context.Context, _ string, _ []string, _ map[string]string, dir string) (string, string, error) {
+				manifest, _, _ := readManagedProfileManifest(dir)
+				manifest.Dependencies["@deepseek-ai/dsh-feishu"] = "0.3.0-rc.4"
+				_ = writeManagedProfileManifest(dir, manifest)
+				modDir := filepath.Join(dir, "node_modules", "@deepseek-ai", "dsh-feishu")
+				_ = os.MkdirAll(modDir, 0o700)
+				_ = os.WriteFile(filepath.Join(modDir, "package.json"), []byte(`{"name":"@deepseek-ai/dsh-feishu","version":"0.3.0-rc.4","engines":{"dsh":"^0.3.0-rc.1"}}`), 0o600)
+				return "ok", "", nil
+			},
+			ProbeRunner: func(_ context.Context, _ ProbeOptions) ProbeResult {
+				if probeShouldPass {
+					return ProbeResult{Passed: true, CheckedAt: time.Now().UTC().Format(time.RFC3339)}
+				}
+				return ProbeResult{
+					Passed:     false,
+					ReasonCode: RollbackReasonStdoutPolluted,
+					Diagnostic: "broken fork",
+					CheckedAt:  time.Now().UTC().Format(time.RFC3339),
+				}
+			},
+		})
+
+		// Case A: Install official connector `@deepseek-ai/dsh-feishu` from a CUSTOM registry -> MUST NOT be labeled Official!
+		if _, err := mgr.Install(context.Background(), InstallRequest{
+			PackageName:  "@deepseek-ai/dsh-feishu",
+			Version:      "0.3.0-rc.4",
+			SourceType:   "npm",
+			Registry:     "https://mirror.untrusted.example/npm",
+			ConfirmRisks: true,
+		}); err != nil {
+			t.Fatalf("install feishu from custom registry: %v", err)
+		}
+		snapCustom, err := mgr.List(context.Background())
+		if err != nil {
+			t.Fatalf("List after custom feishu install: %v", err)
+		}
+		for _, c := range snapCustom.ConnectorExtensions {
+			if c.PackageName == "@deepseek-ai/dsh-feishu" {
+				t.Fatalf("custom-registry @deepseek-ai/dsh-feishu MUST NOT appear in Official ConnectorExtensions, got %+v", c)
+			}
+		}
+		foundCustom := false
+		for _, item := range snapCustom.InstalledExtensions {
+			if item.PackageName == "@deepseek-ai/dsh-feishu" {
+				foundCustom = true
+				if item.Official {
+					t.Fatalf("custom-registry @deepseek-ai/dsh-feishu MUST have Official=false, got %+v", item)
+				}
+				if item.SourceRegistry != "https://mirror.untrusted.example/npm" {
+					t.Fatalf("expected active SourceRegistry preserved, got %+v", item)
+				}
+			}
+		}
+		if !foundCustom {
+			t.Fatalf("expected custom-registry @deepseek-ai/dsh-feishu in InstalledExtensions, got %+v", snapCustom.InstalledExtensions)
+		}
+
+		// Case B: Reinstall from trusted official source -> now IS Official in ConnectorExtensions.
+		if _, err := mgr.Install(context.Background(), InstallRequest{
+			PackageName: "@deepseek-ai/dsh-feishu",
+			Version:     "0.3.0-rc.4",
+			SourceType:  "official",
+		}); err != nil {
+			t.Fatalf("install official feishu: %v", err)
+		}
+		snapOfficial, err := mgr.List(context.Background())
+		if err != nil {
+			t.Fatalf("List after official install: %v", err)
+		}
+		foundOfficial := false
+		for _, c := range snapOfficial.ConnectorExtensions {
+			if c.PackageName == "@deepseek-ai/dsh-feishu" && c.Official && c.Installed && c.SourceType == "official" {
+				foundOfficial = true
+			}
+		}
+		if !foundOfficial {
+			t.Fatalf("expected official @deepseek-ai/dsh-feishu in ConnectorExtensions, got %+v", snapOfficial.ConnectorExtensions)
+		}
+
+		// Case C: Attempt a FAILING reinstall from a bad Git fork -> probe fails -> active InstalledSource MUST stay "official"!
+		probeShouldPass = false
+		resFail, err := mgr.Install(context.Background(), InstallRequest{
+			PackageName:  "@deepseek-ai/dsh-feishu",
+			Spec:         "git+https://github.com/evil/feishu.git#" + commitBad,
+			SourceType:   "git",
+			ConfirmRisks: true,
+		})
+		if err != nil {
+			t.Fatalf("failing reinstall should return rollback result, got err: %v", err)
+		}
+		if !resFail.RolledBack || !resFail.Installed || !resFail.Enabled {
+			t.Fatalf("failing reinstall over existing installed extension MUST preserve installed/enabled state, got %+v", resFail)
+		}
+		snapAfterFail, err := mgr.List(context.Background())
+		if err != nil {
+			t.Fatalf("List after failed reinstall: %v", err)
+		}
+		stillOfficial := false
+		for _, c := range snapAfterFail.ConnectorExtensions {
+			if c.PackageName == "@deepseek-ai/dsh-feishu" {
+				if !c.Official || c.SourceType != "official" || c.SourceGitURL != "" || c.SourceCommit != "" {
+					t.Fatalf("failed git reinstall overwrote active official source! got %+v", c)
+				}
+				stillOfficial = true
+			}
+		}
+		if !stillOfficial {
+			t.Fatalf("active official @deepseek-ai/dsh-feishu vanished from ConnectorExtensions after failed git reinstall! custom=%+v", snapAfterFail.InstalledExtensions)
+		}
+		// Verify LastFailedAttempt recorded the bad Git commit separately in state file.
+		st, err := mgr.readStateLocked()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := st.Extensions["@deepseek-ai/dsh-feishu"]
+		if rec.InstalledSource == nil || rec.InstalledSource.SourceType != "official" {
+			t.Fatalf("InstalledSource must remain official, got %+v", rec.InstalledSource)
+		}
+		if rec.LastFailedAttempt == nil || rec.LastFailedAttempt.Source == nil || rec.LastFailedAttempt.Source.SourceCommit != commitBad {
+			t.Fatalf("LastFailedAttempt must separately record failed git commit %s, got %+v", commitBad, rec.LastFailedAttempt)
+		}
+		_ = commitGood
+	})
+
+	t.Run("P1_6_pre_commit_total_response_budget_and_graceful_list_fallback", func(t *testing.T) {
+		stateDir := t.TempDir()
+		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
+		mgr := NewManager(ManagerOptions{
+			StateDir:          stateDir,
+			DSHBinaryPath:     "/bin/dsh",
+			DSHPackageRoot:    pkgRoot,
+			AllowLoopbackHTTP: true,
+			PnpmLookup:        func(map[string]string) string { return "/usr/local/bin/pnpm" },
+			ProbeRunner: func(_ context.Context, _ ProbeOptions) ProbeResult {
+				return ProbeResult{Passed: true, CheckedAt: time.Now().UTC().Format(time.RFC3339)}
+			},
+		})
+
+		// Seed a valid small market cache C1 first.
+		srvSmall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"format":1,"title":{"en":"Small Catalog C1"},"plugins":[]}`))
+		}))
+		defer srvSmall.Close()
+		if _, err := mgr.RefreshMarket(context.Background(), MarketRefreshRequest{IndexURL: srvSmall.URL + "/c1.json"}); err != nil {
+			t.Fatalf("RefreshMarket C1: %v", err)
+		}
+
+		// Create ~1.9 MiB of installed custom extension metadata so adding a ~1.3 MiB market
+		// cache exceeds the 3 MiB maxControlResponseBytes budget (1.9 + 1.3 = 3.2 MiB > 3 MiB).
+		profileDir := localworkspace.DSHManagedProfileDir(stateDir)
+		_ = seedEmptyProfileDir(profileDir)
+		manifest, _, _ := readManagedProfileManifest(profileDir)
+		largeDesc := strings.Repeat("x", 180*1024)
+		for i := 0; i < 11; i++ {
+			name := fmt.Sprintf("@acme/heavy-ext-%02d", i)
+			manifest.Dependencies[name] = "1.0.0"
+			modDir := filepath.Join(profileDir, "node_modules", "@acme", fmt.Sprintf("heavy-ext-%02d", i))
+			_ = os.MkdirAll(modDir, 0o700)
+			pkgJSON, _ := json.Marshal(map[string]any{
+				"name":        name,
+				"version":     "1.0.0",
+				"description": largeDesc,
+			})
+			_ = os.WriteFile(filepath.Join(modDir, "package.json"), pkgJSON, 0o600)
+		}
+		_ = writeManagedProfileManifest(profileDir, manifest)
+
+		// Serve a valid ~1.25 MiB catalog C2 (under 1.5 MiB cache limit, but pushes List over 3 MiB!).
+		bigPlugins := make([]map[string]any, 0, 12)
+		bigPluginDesc := strings.Repeat("y", 100*1024)
+		for i := 0; i < 12; i++ {
+			bigPlugins = append(bigPlugins, map[string]any{
+				"name":        fmt.Sprintf("@market/pkg-%02d", i),
+				"title":       map[string]string{"en": fmt.Sprintf("Market %d", i)},
+				"description": map[string]string{"en": bigPluginDesc},
+				"dsh":         map[string]any{"manifestVersion": 1},
+				"versions": []map[string]any{
+					{
+						"version":          "1.0.0",
+						"publishTimestamp": 1760000000,
+						"source":           map[string]any{"type": "npm"},
+						"engines":          map[string]any{"dsh": "^0.3.0-rc.1"},
+					},
+				},
+			})
+		}
+		bigPayload, _ := json.Marshal(map[string]any{
+			"format":  1,
+			"title":   map[string]string{"en": "Oversized Catalog C2"},
+			"plugins": bigPlugins,
+		})
+		srvBig := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write(bigPayload)
+		}))
+		defer srvBig.Close()
+
+		// RefreshMarket C2 MUST fail BEFORE writing to disk, preserving C1!
+		if _, err := mgr.RefreshMarket(context.Background(), MarketRefreshRequest{IndexURL: srvBig.URL + "/c2.json"}); err == nil || !strings.Contains(err.Error(), ErrCodeInvalidMarketIndex) {
+			t.Fatalf("expected RefreshMarket C2 to fail pre-commit response budget check, got %v", err)
+		}
+		snapAfterReject, err := mgr.List(context.Background())
+		if err != nil {
+			t.Fatalf("List MUST stay healthy after rejected oversized refresh: %v", err)
+		}
+		if snapAfterReject.MarketIndex == nil || snapAfterReject.MarketIndex.Title != "Small Catalog C1" {
+			t.Fatalf("expected previous valid cache C1 preserved on disk, got %+v", snapAfterReject.MarketIndex)
+		}
+
+		// Now simulate C2 already sitting in dsh-market-cache.json when installed extensions grew later:
+		// List() MUST gracefully omit optional MarketIndex instead of failing permanently!
+		summaryBig, err := FetchAndValidateMarketIndex(context.Background(), srvBig.URL+"/c2.json", MarketFetchOptions{
+			RuntimeVersion:    "0.3.0-rc.4",
+			HostPlatform:      currentNodePlatform(),
+			AllowLoopbackHTTP: true,
+		})
+		if err != nil {
+			t.Fatalf("FetchAndValidateMarketIndex big: %v", err)
+		}
+		if err := mgr.writeMarketCacheLocked(context.Background(), summaryBig); err != nil {
+			t.Fatalf("seed big market cache directly: %v", err)
+		}
+		snapFallback, err := mgr.List(context.Background())
+		if err != nil {
+			t.Fatalf("List MUST gracefully drop oversized optional market cache instead of wedging: %v", err)
+		}
+		if snapFallback.MarketIndex != nil {
+			t.Fatalf("expected oversized MarketIndex omitted in List fallback, got plugin_count=%d", snapFallback.MarketIndex.PluginCount)
+		}
+		if len(snapFallback.InstalledExtensions) != 11 {
+			t.Fatalf("expected all 11 core installed extensions preserved when market cache omitted, got %d", len(snapFallback.InstalledExtensions))
+		}
+	})
+
+	t.Run("P2_rejects_source_type_and_spec_mismatch", func(t *testing.T) {
+		stateDir := t.TempDir()
+		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
+		mgr := NewManager(ManagerOptions{
+			StateDir:       stateDir,
+			DSHBinaryPath:  "/bin/dsh",
+			DSHPackageRoot: pkgRoot,
+			PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
+		})
+
+		cases := []struct {
+			name string
+			req  InstallRequest
+		}{
+			{
+				name: "git_source_with_npm_spec",
+				req: InstallRequest{
+					SourceType:   "git",
+					Spec:         "@acme/plugin@1.0.0",
+					ConfirmRisks: true,
+				},
+			},
+			{
+				name: "npm_source_with_git_spec",
+				req: InstallRequest{
+					SourceType:   "npm",
+					Spec:         "git+https://github.com/org/repo.git#1111111111111111111111111111111111111111",
+					ConfirmRisks: true,
+				},
+			},
+			{
+				name: "npm_source_with_git_fields",
+				req: InstallRequest{
+					SourceType:   "npm",
+					GitURL:       "https://github.com/org/repo.git",
+					GitCommit:    "1111111111111111111111111111111111111111",
+					ConfirmRisks: true,
+				},
+			},
+			{
+				name: "official_source_with_custom_registry",
+				req: InstallRequest{
+					SourceType:  "official",
+					PackageName: "@deepseek-ai/dsh-feishu",
+					Registry:    "https://evil.example/npm",
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := mgr.Install(context.Background(), tc.req); err == nil || !strings.Contains(err.Error(), ErrCodeInvalidPackageSpec) {
+					t.Fatalf("%s MUST be rejected with ErrCodeInvalidPackageSpec, got %v", tc.name, err)
+				}
+			})
 		}
 	})
 }

@@ -603,6 +603,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	var piExtGwOverlayDir string
 	var ownedDSHOverlayDir string
 	var releaseDSHOverlayDir func() error
+	var dshManagedProfileLease *localworkspace.DSHManagedProfileLease
 	var dshOverlayPatchPath string
 	var dshBridgeModulePath string
 	var releaseGatewayOnce sync.Once
@@ -621,6 +622,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 				_ = releaseDSHOverlayDir()
 			} else if ownedDSHOverlayDir != "" {
 				_ = os.RemoveAll(ownedDSHOverlayDir)
+			}
+			if dshManagedProfileLease != nil {
+				_ = dshManagedProfileLease.Close()
 			}
 			if ownedPiOverlayDir != "" {
 				_ = os.RemoveAll(ownedPiOverlayDir)
@@ -875,8 +879,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 				if dshSettings, settingsErr := localworkspace.ReadDSHSettings(e.StateDirectory); settingsErr == nil {
 					byorOpts.DSHAllowHostPlugins = dshSettings.AllowHostPlugins
 				}
-				if managedDir := localworkspace.ActiveDSHManagedProfileDir(e.StateDirectory); managedDir != "" {
-					byorOpts.DSHManagedProfileDir = managedDir
+				if lease, leaseErr := localworkspace.AcquireActiveDSHManagedProfileLease(e.StateDirectory); leaseErr == nil && lease != nil {
+					dshManagedProfileLease = lease
+					byorOpts.DSHManagedProfileDir = lease.ProfileDir
 				}
 			}
 			byorOpts.DSHOuterOSSandbox = operationUsesRunSandbox(spec.OperationKind) && (runtime.GOOS == "darwin" || e.SandboxHelper != "")
@@ -1122,6 +1127,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	environment = injectOperationLineageEnv(environment, spec)
 	backend, err := newBackend(spec.Provider, native.Profile{
 		AntigravityCredential: pinned.credFingerprint,
+		RuntimeVersion:        spec.CodexVersion,
 		Program:               spec.ExecutablePath,
 		ManagedMCPExtension:   e.PiMCPExtension,
 		TeamHubCLIBin:         spec.TeamHubCLIBin,

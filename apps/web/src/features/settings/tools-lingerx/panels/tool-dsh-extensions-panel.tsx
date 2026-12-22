@@ -212,6 +212,42 @@ function statusBadgeProps(
   }
 }
 
+const PINNED_GIT_SPEC_RE =
+  /^git\+https:\/\/[^/\s]+\/.+#[0-9a-f]{40}(?:&path:\/[^\s]+)?$/;
+
+function isTrustedOfficialExtensionEntry(
+  entry: LocalDshExtensionEntry,
+): boolean {
+  if (entry.official !== true) return false;
+  if (!entry.installed) return true;
+  if (entry.source_type === "git" || Boolean(entry.source_git_url?.trim())) {
+    return false;
+  }
+  const normalizedRegistry = (entry.source_registry ?? "")
+    .trim()
+    .replace(/\/+$/, "")
+    .toLowerCase();
+  return (
+    normalizedRegistry === "" ||
+    normalizedRegistry === "https://registry.npmjs.org"
+  );
+}
+
+function validateCustomInstallSourceSpec(
+  source: "npm" | "git",
+  rawSpec: string,
+): "git_required" | "registry_required" | null {
+  const trimmed = rawSpec.trim();
+  if (!trimmed) return null;
+  if (source === "git") {
+    return PINNED_GIT_SPEC_RE.test(trimmed) ? null : "git_required";
+  }
+  if (/^git\+/i.test(trimmed) || trimmed.includes("://")) {
+    return "registry_required";
+  }
+  return null;
+}
+
 export function ToolDshExtensionsPanel() {
   const { language, t } = useTranslation();
   const { client } = useTeamHubRuntime();
@@ -698,25 +734,58 @@ export function ToolDshExtensionsPanel() {
     !isLoadingView &&
     !isConfirmedOnline;
 
-  const builtins = useMemo<readonly LocalDshExtensionEntry[]>(
-    () =>
-      Array.isArray(view?.builtin_extensions) ? view.builtin_extensions : [],
-    [view?.builtin_extensions],
-  );
-  const connectors = useMemo<readonly LocalDshExtensionEntry[]>(
-    () =>
-      Array.isArray(view?.connector_extensions)
-        ? view.connector_extensions
-        : [],
-    [view?.connector_extensions],
-  );
-  const customInstalled = useMemo<readonly LocalDshExtensionEntry[]>(
-    () =>
-      Array.isArray(view?.installed_extensions)
-        ? view.installed_extensions
-        : [],
-    [view?.installed_extensions],
-  );
+  const { builtins, connectors, customInstalled } = useMemo(() => {
+    const rawBuiltins = Array.isArray(view?.builtin_extensions)
+      ? view.builtin_extensions
+      : [];
+    const rawConnectors = Array.isArray(view?.connector_extensions)
+      ? view.connector_extensions
+      : [];
+    const rawCustom = Array.isArray(view?.installed_extensions)
+      ? view.installed_extensions
+      : [];
+
+    const officialBuiltins: LocalDshExtensionEntry[] = [];
+    const officialConnectors: LocalDshExtensionEntry[] = [];
+    const demotedCustom: LocalDshExtensionEntry[] = [];
+    const seenCustom = new Set<string>();
+
+    for (const item of rawBuiltins) {
+      if (item.installed && !isTrustedOfficialExtensionEntry(item)) {
+        if (!seenCustom.has(item.package_name)) {
+          seenCustom.add(item.package_name);
+          demotedCustom.push({ ...item, official: false });
+        }
+      } else {
+        officialBuiltins.push(item);
+      }
+    }
+    for (const item of rawConnectors) {
+      if (item.installed && !isTrustedOfficialExtensionEntry(item)) {
+        if (!seenCustom.has(item.package_name)) {
+          seenCustom.add(item.package_name);
+          demotedCustom.push({ ...item, official: false });
+        }
+      } else {
+        officialConnectors.push(item);
+      }
+    }
+    for (const item of rawCustom) {
+      if (!seenCustom.has(item.package_name)) {
+        seenCustom.add(item.package_name);
+        demotedCustom.push({ ...item, official: false });
+      }
+    }
+    return {
+      builtins: officialBuiltins,
+      connectors: officialConnectors,
+      customInstalled: demotedCustom,
+    };
+  }, [
+    view?.builtin_extensions,
+    view?.connector_extensions,
+    view?.installed_extensions,
+  ]);
   const marketPlugins = useMemo<readonly LocalDshExtensionEntry[]>(
     () =>
       Array.isArray(view?.market_index?.plugins)
@@ -750,6 +819,11 @@ export function ToolDshExtensionsPanel() {
       ? installModalScope
       : null;
 
+  const customSourceMismatch = useMemo(() => {
+    if (activeInstallModal?.mode !== "custom") return null;
+    return validateCustomInstallSourceSpec(installSource, installSpec);
+  }, [activeInstallModal?.mode, installSource, installSpec]);
+
   const currentInstallTargetKey = useMemo(() => {
     if (!activeInstallModal) return null;
     if (
@@ -772,7 +846,7 @@ export function ToolDshExtensionsPanel() {
       ].join("\0");
     }
     const trimmed = installSpec.trim();
-    if (!trimmed) return null;
+    if (!trimmed || customSourceMismatch !== null) return null;
     return [
       "custom",
       activeInstallModal.tenantId,
@@ -781,7 +855,7 @@ export function ToolDshExtensionsPanel() {
       installSource,
       trimmed,
     ].join("\0");
-  }, [activeInstallModal, installSource, installSpec]);
+  }, [activeInstallModal, customSourceMismatch, installSource, installSpec]);
 
   const confirmRisks = Boolean(
     currentInstallTargetKey && confirmedTargetKey === currentInstallTargetKey,
@@ -1379,7 +1453,9 @@ export function ToolDshExtensionsPanel() {
               </SettingsCard>
             ) : (
               <SettingsCard>
-                {customInstalled.map((entry) => renderExtensionRow(entry))}
+                {customInstalled.map((entry) =>
+                  renderExtensionRow(entry, { showOverlap: true }),
+                )}
               </SettingsCard>
             )}
 
@@ -1476,6 +1552,7 @@ export function ToolDshExtensionsPanel() {
                 disabled={
                   !confirmRisks ||
                   installMutation.isPending ||
+                  customSourceMismatch !== null ||
                   (activeInstallModal.mode === "custom" && !installSpec.trim())
                 }
                 loading={installMutation.isPending}
@@ -1517,6 +1594,18 @@ export function ToolDshExtensionsPanel() {
                       title: entryTitle,
                       version: entry.available_version,
                     });
+                    return;
+                  }
+                  const mismatch = validateCustomInstallSourceSpec(
+                    installSource,
+                    installSpec,
+                  );
+                  if (mismatch !== null) {
+                    setInstallModalError(
+                      mismatch === "git_required"
+                        ? t(dm.installSourceMismatchGit)
+                        : t(dm.installSourceMismatchRegistry),
+                    );
                     return;
                   }
                   installMutation.mutate({
@@ -1653,6 +1742,15 @@ export function ToolDshExtensionsPanel() {
                     </Button>
                   </div>
                 </div>
+                {customSourceMismatch ? (
+                  <div data-testid="dsh-advanced-install-source-mismatch">
+                    <FormFeedback tone="danger">
+                      {customSourceMismatch === "git_required"
+                        ? t(dm.installSourceMismatchGit)
+                        : t(dm.installSourceMismatchRegistry)}
+                    </FormFeedback>
+                  </div>
+                ) : null}
               </>
             )}
 
