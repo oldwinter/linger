@@ -2279,8 +2279,12 @@ func (l *Library) mergeConfiguredBackends(
 	baseSpecs []DirectPiModelSpec,
 ) (wire.LocalModelsSnapshot, []DirectPiModelSpec, map[string]bool) {
 	transientIDs := make(map[string]bool)
+	baseIDs := make(map[string]bool, len(baseSnapshot.Models))
+	for _, row := range baseSnapshot.Models {
+		baseIDs[row.ID] = true
+	}
 	if len(l.backends) == 0 {
-		l.recordProducerSignals(baseSnapshot, transientIDs)
+		l.recordProducerSignals(baseSnapshot, transientIDs, nil, baseIDs)
 		return baseSnapshot, baseSpecs, transientIDs
 	}
 	backendSnapshots := make([]wire.LocalModelsSnapshot, 0, len(l.backends))
@@ -2332,7 +2336,7 @@ func (l *Library) mergeConfiguredBackends(
 			}
 		}
 	}
-	l.recordProducerSignals(merged, transientIDs, preservedIDs)
+	l.recordProducerSignals(merged, transientIDs, preservedIDs, baseIDs)
 	return merged, specs, transientIDs
 }
 
@@ -2341,11 +2345,7 @@ func (l *Library) mergeConfiguredBackends(
 // from the base snapshot or a successful backend snapshot this pass;
 // preserved rows (previous snapshot carried forward after a backend read
 // failure) are marked carried until a fresh successful read.
-func (l *Library) recordProducerSignals(merged wire.LocalModelsSnapshot, transientIDs map[string]bool, preservedIDsOpt ...[]string) {
-	var preservedIDs []string
-	if len(preservedIDsOpt) > 0 {
-		preservedIDs = preservedIDsOpt[0]
-	}
+func (l *Library) recordProducerSignals(merged wire.LocalModelsSnapshot, transientIDs map[string]bool, preservedIDs []string, baseIDs map[string]bool) {
 	preserved := make(map[string]bool, len(preservedIDs))
 	for _, id := range preservedIDs {
 		preserved[id] = true
@@ -2365,9 +2365,17 @@ func (l *Library) recordProducerSignals(merged wire.LocalModelsSnapshot, transie
 			delete(l.carriedRows, row.ID)
 		}
 		if row.State == "failed" {
-			if transientIDs[row.ID] {
+			switch {
+			case transientIDs[row.ID]:
+				// Explicit producer exit/liveness signal (managed-exit
+				// crash snapshot or a backend's TransientCrashModelIDs).
 				l.crashFailureKinds[row.ID] = crashKindTransientCrash
-			} else {
+			case baseIDs[row.ID] && row.Error != nil && strings.TrimSpace(row.Error.Code) == "HEALTH_CHECK_FAILED" && crashFailureKindForError(row.Error) != crashKindPermanent:
+				// Legacy tool producer: its structured HEALTH_CHECK_FAILED
+				// code is the typed liveness classification, unless the
+				// row carries a permanent structured/fatal veto.
+				l.crashFailureKinds[row.ID] = crashKindTransientCrash
+			default:
 				l.crashFailureKinds[row.ID] = crashFailureKindForError(row.Error)
 			}
 		} else {
@@ -2850,13 +2858,13 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 			}
 		}
 	}
-	refreshRow := func() *wire.LocalModel {
+	refreshRow := func() (*wire.LocalModel, bool) {
 		refreshCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		l.Refresh(refreshCtx)
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		return l.rowByIDLocked(modelID)
+		return l.rowByIDLocked(modelID), l.carriedRows[modelID]
 	}
 	deadline := time.NewTimer(crashBackendDrainTimeout)
 	defer deadline.Stop()
@@ -2879,26 +2887,32 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 			}
 			return
 		}
-		row := refreshRow()
-		if row == nil {
-			return
-		}
-		switch row.State {
-		case "loading":
-			// Server-side async load still in flight: wait for terminal.
-		case "loaded":
-			if !owns() {
-				return
+		row, carried := refreshRow()
+		if row != nil {
+			switch row.State {
+			case "loading":
+				// Server-side async load still in flight: wait for terminal.
+			case "loaded":
+				if !owns() {
+					return
+				}
+				correctCtx, correctCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				_ = unloadable.UnloadModel(correctCtx, modelID)
+				correctCancel()
+				// Loop to confirm a FRESH idle row (carried loaded rows
+				// never confirm settlement).
+			case "idle", "failed", "absent":
+				if !carried {
+					// Fresh terminal row: load settled without landing
+					// (or failed server-side). Nothing remains.
+					return
+				}
+				// Carried rows are stale: keep polling for a fresh read.
+			default:
+				// downloading etc.: not terminal settlement yet.
 			}
-			correctCtx, correctCancel := context.WithTimeout(context.Background(), 10*time.Second)
-			_ = unloadable.UnloadModel(correctCtx, modelID)
-			correctCancel()
-			// Loop to confirm idle (or unload again if it re-lands).
-		default:
-			// idle/failed/absent: load settled without landing (or failed
-			// server-side). Nothing remains to reconcile.
-			return
 		}
+		// nil/missing row is NEVER settlement: keep ownership and poll.
 		select {
 		case <-deadline.C:
 			return
@@ -2934,7 +2948,9 @@ func (l *Library) runBackendLoadActionWithOptions(
 	}
 	if !l.track(1) {
 		l.releaseLoadReservation(reservation)
-		if opts.workerDone != nil {
+		if opts.workerDoneClose != nil {
+			opts.workerDoneClose()
+		} else if opts.workerDone != nil {
 			close(opts.workerDone)
 		}
 		refusal := closedRefusal
@@ -2943,7 +2959,9 @@ func (l *Library) runBackendLoadActionWithOptions(
 	answer := newPendingAnswer()
 	go func() {
 		defer l.wg.Done()
-		if opts.workerDone != nil {
+		if opts.workerDoneClose != nil {
+			defer opts.workerDoneClose()
+		} else if opts.workerDone != nil {
 			defer close(opts.workerDone)
 		}
 		defer l.releaseLoadReservation(reservation)

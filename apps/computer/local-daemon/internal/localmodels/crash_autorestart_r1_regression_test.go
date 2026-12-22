@@ -53,6 +53,7 @@ func runFakeOMLXServer(args []string) int {
 		models[id] = &fakeModel{loaded: true}
 	}
 	health503 := false
+	loadPosts := 0
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -69,6 +70,12 @@ func runFakeOMLXServer(args []string) int {
 		health503 = r.URL.Query().Get("state") == "503"
 		mu.Unlock()
 		_, _ = w.Write([]byte(`{}`))
+	})
+	mux.HandleFunc("/__control__/state", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		posts := loadPosts
+		mu.Unlock()
+		_, _ = fmt.Fprintf(w, `{"load_posts":%d}`, posts)
 	})
 	mux.HandleFunc("/__control__/release-load", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -124,6 +131,7 @@ func runFakeOMLXServer(args []string) int {
 		status := http.StatusOK
 		if ok {
 			if strings.HasSuffix(r.URL.Path, "/load") {
+				loadPosts++
 				if holdMode == "1" {
 					m.loaded = false
 					m.loading = true

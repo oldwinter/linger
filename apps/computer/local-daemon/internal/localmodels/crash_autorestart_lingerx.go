@@ -154,6 +154,18 @@ type pendingCrashRestart struct {
 	// reservation until workerDone closes, so no manual load can enter
 	// while the worker is still running.
 	workerDone chan struct{}
+	// workerDoneOnce guards closing workerDone exactly once between the
+	// backend worker goroutine and the attempt's own cleanup defer
+	// (legacy attempts have no backend worker; their attempt cleanup
+	// closes it so reservation waiters never hang).
+	workerDoneOnce sync.Once
+}
+
+func (p *pendingCrashRestart) closeWorkerDone() {
+	if p == nil || p.workerDone == nil {
+		return
+	}
+	p.workerDoneOnce.Do(func() { close(p.workerDone) })
 }
 
 // crashAutoRestartJobHandle tracks one supervised legacy load child started
@@ -221,6 +233,10 @@ type loadReservation struct {
 	// Retained on the reservation until release so fence/unload retries
 	// can always wait on it — never dropped on cancel or drain timeout.
 	workerDone chan struct{}
+	// attemptDone is the owning attempt's pending.done (closes after
+	// attempt cleanup on EVERY path, legacy and backend). Fence waiters
+	// use it so legacy cancellation releases fences immediately.
+	attemptDone chan struct{}
 }
 
 // crashTeardownSettleTimeout bounds how long a teardown path waits for an
@@ -514,6 +530,14 @@ func isFatalNonRetryableDetail(detail string) (bool, string) {
 		"invalid startup options",
 		"startup options",
 		"invalid options",
+		"invalid launch",
+		"launch parameters",
+		"invalid socket",
+		"socket path",
+		"timeout must",
+		"must be positive",
+		"no crash",
+		"unspecified",
 		"invalid configuration",
 		"bad config",
 		"unknown argument",
@@ -597,14 +621,6 @@ func crashFailureVetoesRestart(modelErr *wire.LocalModelError) bool {
 	return false
 }
 
-// crashErrorVetoesLaunch is the fail-closed launch gate: a failed row may
-// launch only with present error metadata that is either a retryable
-// HEALTH_CHECK_FAILED trigger or a retryable attempt outcome, and with no
-// structured/fatal veto. Missing or unknown metadata always vetoes.
-func crashErrorVetoesLaunch(modelErr *wire.LocalModelError) bool {
-	return crashErrorVetoesLaunchKind(modelErr, crashFailureKindForError(modelErr))
-}
-
 // crashFailureKind is the typed producer classification of a failed row's
 // cause, carried internally (never on the wire) from the producing source
 // (legacy status parser, backend snapshot, or our own managed-exit crash
@@ -617,16 +633,13 @@ const (
 	crashKindPermanent
 )
 
-// transientCrashTokenPattern matches explicit producer exit/liveness-loss
-// vocabulary as whole words/phrases (never substrings inside other words).
-// Generic health-check prose without such a token is untyped/unknown.
-var transientCrashTokenPattern = regexp.MustCompile(`(?i)(\b(crash|crashed|died|dead|exit|exited|exiting|terminated|segfault|signal|abort|panic|hang|hung|unresponsive|unreachable|vanished|disappeared|disconnect|timeout|socket|eof|killed)\b|\b(process exited|engine exit|unexpected exit|did not answer|not responding|stopped responding|no longer running|connection refused|connection lost|broken pipe|timed out|probe failed|never became ready|did not become ready|no response)\b)`)
-
-// crashFailureKindForError derives the typed kind at the producer boundary:
-// fatal/structured-vetoed HEALTH failures are permanent; HEALTH failures
-// with an explicit exit/liveness-loss token are transient; any other
-// HEALTH failure is UNKNOWN (untyped) and must stay ineligible — there is
-// no generic HEALTH_CHECK_FAILED fallback.
+// crashFailureKindForError derives the typed kind from structured error
+// fields alone, WITHOUT any positive prose matching: fatal/structured-veto
+// HEALTH failures are permanent; clean HEALTH failures are UNKNOWN here —
+// they become TransientCrash only when a producer explicitly signals it
+// (managed-exit crash snapshot IDs, or the legacy tool producer's typed
+// HEALTH classification for base-snapshot rows). Callers must not fall
+// back to treating untyped HEALTH errors as transient.
 func crashFailureKindForError(modelErr *wire.LocalModelError) crashFailureKind {
 	if modelErr == nil {
 		return crashKindUnknown
@@ -635,25 +648,13 @@ func crashFailureKindForError(modelErr *wire.LocalModelError) crashFailureKind {
 	if code != "HEALTH_CHECK_FAILED" {
 		return crashKindUnknown
 	}
-	if fatal, _ := isFatalNonRetryableDetail(modelErr.Detail); fatal {
-		return crashKindPermanent
+	if retryable, _ := classifyCrashTriggerError(modelErr); retryable {
+		return crashKindUnknown
 	}
-	if modelErr.ShortfallBytes != nil && *modelErr.ShortfallBytes > 0 {
-		return crashKindPermanent
-	}
-	if strings.TrimSpace(modelErr.Cause) != "" {
-		return crashKindPermanent
-	}
-	if modelErr.NeedBytes != nil && modelErr.FreeBytes != nil && *modelErr.NeedBytes > *modelErr.FreeBytes {
-		return crashKindPermanent
-	}
-	if transientCrashTokenPattern.MatchString(modelErr.Detail) {
-		return crashKindTransientCrash
-	}
-	return crashKindUnknown
+	return crashKindPermanent
 }
 
-// crashErrorVetoesLaunchKind is crashErrorVetoesLaunch with the producer's
+// crashErrorVetoesLaunchKind is the fail-closed launch gate with the producer's typed kind:
 // typed kind: permanent kinds veto, and HEALTH failures require the typed
 // transient classification (falling back to pure-row classification only
 // when no producer tag exists).
@@ -974,15 +975,26 @@ func (l *Library) crashSettleChansLocked(modelID string) []chan struct{} {
 			chans = append(chans, st.pending.handle.done)
 		}
 	}
-	if res := l.loadReservations[modelID]; res != nil && res.workerDone != nil {
+	if res := l.loadReservations[modelID]; res != nil && res.done != nil {
 		dup := false
 		for _, ch := range chans {
-			if ch == res.workerDone {
+			if ch == res.done {
 				dup = true
 			}
 		}
 		if !dup {
-			chans = append(chans, res.workerDone)
+			chans = append(chans, res.done)
+		}
+	}
+	if res := l.loadReservations[modelID]; res != nil && res.attemptDone != nil {
+		dup := false
+		for _, ch := range chans {
+			if ch == res.attemptDone {
+				dup = true
+			}
+		}
+		if !dup {
+			chans = append(chans, res.attemptDone)
 		}
 	}
 	if jb := l.jobs[modelID]; jb != nil && jb.autoHandle != nil && jb.autoHandle.done != nil {
@@ -1552,6 +1564,38 @@ func (l *Library) isCrashRestartPendingCurrentLocked(modelID string, epoch, stop
 	return true
 }
 
+// crashLaunchRowFreshLocked is the shared fresh-row admission check used
+// at scheduling and at final pre-I/O admission: the row must be fresh
+// (not peer-carried), from an available snapshot, and eligible (failed
+// with a retryable typed trigger/outcome, or idle via the attempt's own
+// reset-before-load). Caller holds l.mu; the attempt's own reservation
+// is allowed.
+func (l *Library) crashLaunchRowFreshLocked(modelID string, pending *pendingCrashRestart) bool {
+	if l.carriedRows[modelID] {
+		return false
+	}
+	if l.current == nil || !l.current.Available {
+		return false
+	}
+	row := l.rowByIDLocked(modelID)
+	if row == nil {
+		return false
+	}
+	if row.EngineUpdate != nil &&
+		(row.EngineUpdate.UpgradeState == engineUpgradeStateRolledBack || row.EngineUpdate.UpgradeState == engineUpgradeStateFailed) {
+		return false
+	}
+	switch row.State {
+	case "failed":
+		return !crashErrorVetoesLaunchKind(row.Error, l.crashFailureKinds[modelID])
+	case "idle":
+		st := l.crashRestart.models[modelID]
+		return st != nil && st.resetToIdleByAutoRestart
+	default:
+		return false
+	}
+}
+
 func (l *Library) isCrashRestartEligibleToStartLocked(modelID string, epoch, stopGen uint64, pending *pendingCrashRestart) bool {
 	if !l.isCrashRestartPendingCurrentLocked(modelID, epoch, stopGen, pending) {
 		return false
@@ -1569,38 +1613,9 @@ func (l *Library) isCrashRestartEligibleToStartLocked(modelID string, epoch, sto
 		(notice.state == engineUpgradeStateRolledBack || notice.state == engineUpgradeStateFailed) {
 		return false
 	}
-	if l.current == nil || !l.current.Available {
-		// Never launch I/O without an available current snapshot row.
-		return false
-	}
-	{
-		row := l.rowByIDLocked(modelID)
-		if row == nil {
-			return false
-		}
-		if row.EngineUpdate != nil &&
-			(row.EngineUpdate.UpgradeState == engineUpgradeStateRolledBack || row.EngineUpdate.UpgradeState == engineUpgradeStateFailed) {
-			return false
-		}
-		st := l.crashRestart.models[modelID]
-		switch row.State {
-		case "failed":
-			// Full current-failure revalidation right before I/O: present
-			// metadata that is a retryable trigger or a retryable outcome
-			// with no structured/fatal veto is required on every launch.
-			if crashErrorVetoesLaunchKind(row.Error, l.crashFailureKinds[modelID]) {
-				return false
-			}
-		case "idle":
-			if st == nil || !st.resetToIdleByAutoRestart {
-				return false
-			}
-		default:
-			// Model is already loaded, loading, downloading, or absent.
-			return false
-		}
-	}
-	return true
+	// Fresh available eligible row required right before I/O (shared with
+	// the final admission check in execute).
+	return l.crashLaunchRowFreshLocked(modelID, pending)
 }
 
 func (l *Library) clearPendingCrashRestart(modelID string, pending *pendingCrashRestart) {
@@ -1638,6 +1653,7 @@ type backendLoadOptions struct {
 	// worker goroutine only after full reconciliation. workerReservation
 	// is the owning reservation corrective cleanup is bound to.
 	workerDone        chan struct{}
+	workerDoneClose   func()
 	workerReservation *loadReservation
 }
 
@@ -1652,6 +1668,9 @@ type crashAttemptOutcome struct {
 	err        error
 	veto       bool
 	vetoReason string
+	// deferUntilFresh: a retryable refusal observed against a carried
+	// (stale) row must not reschedule until a fresh observation arrives.
+	deferUntilFresh bool
 }
 
 var crashRestartFencedRefusal = wire.LocalModelActionRefusal{
@@ -1672,6 +1691,7 @@ func (l *Library) runCrashAutoRestartAttempt(
 	if pending.done != nil {
 		defer close(pending.done)
 	}
+	defer pending.closeWorkerDone()
 	defer func() {
 		// Kill any orphaned legacy child (attempt timeout while the
 		// supervised job still runs) and release the load reservation.
@@ -1790,6 +1810,7 @@ func (l *Library) runCrashAutoRestartAttempt(
 	pending.reservation = reservation
 	pending.workerDone = make(chan struct{})
 	reservation.workerDone = pending.workerDone
+	reservation.attemptDone = pending.done
 	st.attemptTimestamps = append(st.attemptTimestamps, now)
 	attemptNum := len(st.attemptTimestamps)
 	pending.attempt = attemptNum
@@ -1809,12 +1830,59 @@ func (l *Library) runCrashAutoRestartAttempt(
 	// immediately before updating outcome state.
 	outcome := l.executeCrashAutoRestartLoad(attemptCtx, modelID, epoch, stopGen, pending)
 	<-ensure.turn
-	// The load has settled; free the reservation before outcome handling so
-	// a scheduled next attempt (or a waiting manual load) can acquire it.
-	l.releaseLoadReservation(pending.reservation)
+	// The worker load settled; free the reservation before outcome
+	// handling so a scheduled next attempt (or a waiting manual load) can
+	// acquire it — unless the backend still owns an accepted async (202)
+	// operation for this model, in which case retention keeps the
+	// reservation (and its completion channels) until that operation
+	// settles, instead of releasing into a second POST.
+	retained := false
+	if backend, _ := l.backendForModelLoad(modelID); backend != nil {
+		if checker, ok := backend.(interface{ PendingAsyncLoad(string) bool }); ok && checker.PendingAsyncLoad(modelID) {
+			l.wg.Add(1)
+			go l.retainReservationUntilAsyncSettled(backend, modelID, pending, epoch, stopGen)
+			retained = true
+		}
+	}
+	if !retained {
+		l.releaseLoadReservation(pending.reservation)
+	}
 
 	// Phase 6: Reconcile outcome under l.mu with strict epoch fencing.
 	l.handleCrashAutoRestartOutcome(attemptCtx, modelID, epoch, stopGen, pending, attemptNum, outcome)
+}
+
+// retainReservationUntilAsyncSettled holds an attempt's reservation while
+// the backend's accepted async operation remains unresolved (ordinary
+// caller-context timeouts must not release ownership into a second POST).
+// On settlement it corrective-drains if the epoch was superseded, then
+// releases the reservation.
+func (l *Library) retainReservationUntilAsyncSettled(backend LoadableBackend, modelID string, pending *pendingCrashRestart, epoch, stopGen uint64) {
+	defer l.wg.Done()
+	defer l.releaseLoadReservation(pending.reservation)
+	settler, ok := backend.(interface {
+		WaitModelLoadSettled(ctx context.Context, modelID string) error
+	})
+	if !ok {
+		return
+	}
+	for {
+		if l.ctx.Err() != nil {
+			return
+		}
+		settleCtx, cancel := context.WithTimeout(l.ctx, crashBackendDrainTimeout)
+		err := settler.WaitModelLoadSettled(settleCtx, modelID)
+		cancel()
+		if err == nil {
+			break
+		}
+	}
+	l.mu.Lock()
+	current := l.isCrashRestartPendingCurrentLocked(modelID, epoch, stopGen, pending)
+	l.mu.Unlock()
+	if !current {
+		l.drainFencedBackendLoad(backend, modelID, pending.reservation)
+	}
 }
 
 func (l *Library) executeCrashAutoRestartLoad(
@@ -1837,6 +1905,15 @@ func (l *Library) executeCrashAutoRestartLoad(
 	// elapsed deadline for I/O; the injected Library clock is policy time
 	// only and must never be compared against time.Until.
 	if backend, engine := l.backendForModelLoad(modelID); backend != nil {
+		// Final admission under l.mu right before I/O: backend selection
+		// (HandlesModel) may have paused while the owning snapshot failed
+		// and the row became peer-carried — never launch from it.
+		l.mu.Lock()
+		freshOK := fenceLocked() && l.crashLaunchRowFreshLocked(modelID, pending)
+		l.mu.Unlock()
+		if !freshOK {
+			return crashAttemptOutcome{code: CodeModelBusy, err: &LocalModelLoadError{Code: CodeModelBusy, ModelID: modelID}}
+		}
 		refusal, answered := l.runBackendLoadActionWithOptions(
 			attemptCtx,
 			modelID,
@@ -1848,6 +1925,7 @@ func (l *Library) executeCrashAutoRestartLoad(
 				attemptCtx:        attemptCtx,
 				fenceLocked:       fenceLocked,
 				workerDone:        pending.workerDone,
+				workerDoneClose:   pending.closeWorkerDone,
 				workerReservation: pending.reservation,
 			},
 		)
@@ -1879,8 +1957,14 @@ func (l *Library) executeCrashAutoRestartLoad(
 			}
 			l.mu.Lock()
 			row := l.rowByIDLocked(modelID)
+			rowKind := l.crashFailureKinds[modelID]
+			carriedNow := l.carriedRows[modelID]
 			l.mu.Unlock()
-			if row != nil && row.State == "failed" && crashErrorVetoesLaunch(row.Error) {
+			if !outcome.veto && carriedNow {
+				// Row is stale evidence; defer rescheduling to the next
+				// fresh observation instead of vetoing or retrying blind.
+				outcome.deferUntilFresh = true
+			} else if row != nil && row.State == "failed" && crashErrorVetoesLaunchKind(row.Error, rowKind) {
 				outcome.veto = true
 				if outcome.vetoReason == "" {
 					outcome.vetoReason = "structured_row_veto"
@@ -1914,6 +1998,10 @@ func (l *Library) executeCrashAutoRestartLoad(
 	if !fenceLocked() {
 		l.mu.Unlock()
 		return cancelled(context.Canceled)
+	}
+	if !l.crashLaunchRowFreshLocked(modelID, pending) {
+		l.mu.Unlock()
+		return crashAttemptOutcome{code: CodeModelBusy, err: &LocalModelLoadError{Code: CodeModelBusy, ModelID: modelID}}
 	}
 	pending.handle = handle
 	since := l.commits
@@ -2056,9 +2144,9 @@ func (l *Library) handleCrashAutoRestartOutcome(
 			reason = outcome.vetoReason
 		}
 	}
-	if row := l.rowByIDLocked(modelID); row != nil && row.State == "failed" && crashErrorVetoesLaunchKind(row.Error, l.crashFailureKinds[modelID]) {
+	if row := l.rowByIDLocked(modelID); row != nil && row.State == "failed" && !outcome.deferUntilFresh && crashErrorVetoesLaunchKind(row.Error, l.crashFailureKinds[modelID]) {
 		veto = true
-		reason = "structured_veto_or_fatal_row"
+		reason = "structured_row_veto"
 	}
 	if notice := l.engineUpgradeNotices[modelID]; notice != nil &&
 		(notice.state == engineUpgradeStateRolledBack || notice.state == engineUpgradeStateFailed) {
@@ -2082,6 +2170,20 @@ func (l *Library) handleCrashAutoRestartOutcome(
 				"error_code", errCode,
 				"reason", reason,
 			},
+		})
+		l.mu.Unlock()
+		emitCrashLogEntries(logs)
+		return
+	}
+
+	if outcome.deferUntilFresh && !veto {
+		// Retryable refusal seen against a carried row: do not reschedule
+		// until a fresh observation arrives. Desired state is preserved;
+		// the next fresh failed Refresh re-derives scheduling.
+		logs = append(logs, crashLogEntry{
+			level: slog.LevelInfo,
+			msg:   "local_models.crash_autorestart_deferred_fresh",
+			attrs: []any{"model", modelID, "attempt", attemptNum},
 		})
 		l.mu.Unlock()
 		emitCrashLogEntries(logs)

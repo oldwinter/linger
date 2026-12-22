@@ -510,6 +510,7 @@ type omlxAsyncLoadOp struct {
 	served string
 	done   chan struct{}
 	gen    uint64
+	loaded bool // guarded by b.mu; set before done closes
 }
 
 // OMLXBackend implements LocalModelBackend for a headless or loopback-attached
@@ -1063,27 +1064,92 @@ func (b *OMLXBackend) unloadDrainTimeout() time.Duration {
 // POST /admin/api/models/{id}/load, falling back to POST /v1/models/{id}/load
 // when the admin endpoint returns HTTP 401 or 404. On darwin/arm64, Qwen3.5
 // models receive a best-effort a8_prefill_enabled=true setting beforehand.
-// trackAsyncLoad registers ownership of an accepted HTTP 202 load and
-// spawns the settlement tracker. It returns the operation's done channel.
-func (b *OMLXBackend) trackAsyncLoad(served string) chan struct{} {
+// admitAsyncLoad registers the single in-flight async-load admission for a
+// model BEFORE any POST is issued. If an operation is already admitted, it
+// returns that operation with joined=true and the caller must not POST a
+// second load; it joins the existing operation instead.
+func (b *OMLXBackend) admitAsyncLoad(served string) (*omlxAsyncLoadOp, bool) {
 	wireID := normalizeOMLXWireModelID(served)
 	if wireID == "" {
 		wireID = served
 	}
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.asyncLoads == nil {
 		b.asyncLoads = make(map[string]*omlxAsyncLoadOp)
 	}
 	if op, ok := b.asyncLoads[wireID]; ok {
-		done := op.done
-		b.mu.Unlock()
-		return done
+		return op, true
 	}
 	op := &omlxAsyncLoadOp{served: served, done: make(chan struct{}), gen: b.processGeneration}
 	b.asyncLoads[wireID] = op
-	b.mu.Unlock()
+	return op, false
+}
+
+// acceptAsyncLoad starts the settlement tracker for an admitted operation
+// whose HTTP 202 response was just accepted by the server.
+func (b *OMLXBackend) acceptAsyncLoad(op *omlxAsyncLoadOp) {
+	if op == nil {
+		return
+	}
+	wireID := normalizeOMLXWireModelID(op.served)
+	if wireID == "" {
+		wireID = op.served
+	}
 	go b.runAsyncLoadTracker(wireID, op)
-	return op.done
+}
+
+// releaseAsyncAdmission resolves an admitted operation that will not be
+// tracked (synchronous completion/failure): joiners wake with the result.
+func (b *OMLXBackend) releaseAsyncAdmission(op *omlxAsyncLoadOp, loaded bool) {
+	if op == nil {
+		return
+	}
+	wireID := normalizeOMLXWireModelID(op.served)
+	if wireID == "" {
+		wireID = op.served
+	}
+	b.mu.Lock()
+	op.loaded = loaded
+	if cur, ok := b.asyncLoads[wireID]; ok && cur == op {
+		delete(b.asyncLoads, wireID)
+	}
+	b.mu.Unlock()
+	close(op.done)
+}
+
+func (b *OMLXBackend) asyncLoadLoaded(op *omlxAsyncLoadOp) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return op.loaded
+}
+
+func (b *OMLXBackend) lookupAsyncLoadLocked(modelID string) *omlxAsyncLoadOp {
+	wireID := normalizeOMLXWireModelID(modelID)
+	for key, op := range b.asyncLoads {
+		if key == wireID || key == modelID || op.served == modelID {
+			return op
+		}
+	}
+	if served, ok := b.servedModels[strings.TrimSpace(modelID)]; ok {
+		for key, op := range b.asyncLoads {
+			if key == wireID || op.served == served {
+				return op
+			}
+		}
+	}
+	return nil
+}
+
+// PendingAsyncLoad reports whether an async load operation is currently
+// admitted/accepted for modelID.
+func (b *OMLXBackend) PendingAsyncLoad(modelID string) bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lookupAsyncLoadLocked(modelID) != nil
 }
 
 func (b *OMLXBackend) runAsyncLoadTracker(wireID string, op *omlxAsyncLoadOp) {
@@ -1120,6 +1186,9 @@ func (b *OMLXBackend) runAsyncLoadTracker(wireID string, op *omlxAsyncLoadOp) {
 				entryID := strings.TrimSpace(entry.ID)
 				if entryID == op.served || normalizeOMLXWireModelID(entryID) == wireID {
 					if entry.Loaded {
+						b.mu.Lock()
+						op.loaded = true
+						b.mu.Unlock()
 						return
 					}
 					break
@@ -1138,14 +1207,11 @@ func (b *OMLXBackend) WaitModelLoadSettled(ctx context.Context, modelID string) 
 	if b == nil {
 		return nil
 	}
-	wireID := normalizeOMLXWireModelID(modelID)
 	b.mu.Lock()
+	op := b.lookupAsyncLoadLocked(modelID)
 	var done chan struct{}
-	for key, op := range b.asyncLoads {
-		if key == wireID || key == modelID || op.served == modelID || op.served == b.resolveServedModelIDLocked(modelID) {
-			done = op.done
-			break
-		}
+	if op != nil {
+		done = op.done
 	}
 	b.mu.Unlock()
 	if done == nil {
@@ -1157,15 +1223,6 @@ func (b *OMLXBackend) WaitModelLoadSettled(ctx context.Context, modelID string) 
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-}
-
-func (b *OMLXBackend) resolveServedModelIDLocked(modelID string) string {
-	// Caller holds b.mu (via WaitModelLoadSettled's lookup loop helper path);
-	// resolveServedModelID acquires b.mu itself, so inline the map read.
-	if served, ok := b.servedModels[strings.TrimSpace(modelID)]; ok {
-		return served
-	}
-	return strings.TrimSpace(modelID)
 }
 
 // ensureManagedProcessForLoad is the single shared managed-process
@@ -1194,8 +1251,11 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 	gen := b.processGeneration
 	env := b.startEnv
 	b.mu.Unlock()
-	if !managed || deliberate {
+	if !managed {
 		return nil
+	}
+	if deliberate {
+		return errOMLXDeliberateStop
 	}
 	if !running {
 		if !unexpected && !persistent {
@@ -1354,12 +1414,31 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	if b == nil {
 		return errors.New("omlx backend is nil")
 	}
+	b.mu.Lock()
+	managedEntry := strings.TrimSpace(b.cfg.BinaryPath) != ""
+	b.mu.Unlock()
 	if err := b.ensureManagedProcessForLoad(ctx); err != nil {
 		return err
 	}
 	served := b.resolveServedModelID(modelID)
 	if served == "" {
 		return errors.New("omlx load requires a model ID")
+	}
+
+	// Single admission BEFORE POST: joiners wait on the existing operation
+	// instead of issuing a second HTTP load.
+	op, joined := b.admitAsyncLoad(served)
+	if joined {
+		select {
+		case <-op.done:
+			if b.asyncLoadLoaded(op) {
+				b.setCachedEmbeddingState(served, "loaded")
+				return nil
+			}
+			return errors.New("omlx async load did not complete")
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 
 	b.mu.Lock()
@@ -1378,14 +1457,32 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		cancel()
 	}
 
+	// HTTP admission fence: a deliberate stop (or any process-generation
+	// change) during readiness/tuning must never reach the POST.
+	if managedEntry {
+		b.mu.Lock()
+		deliberateNow := b.deliberateStop
+		genNow := b.processGeneration
+		b.mu.Unlock()
+		if deliberateNow {
+			b.releaseAsyncAdmission(op, false)
+			return errOMLXDeliberateStop
+		}
+		if genNow != op.gen {
+			b.releaseAsyncAdmission(op, false)
+			return errOMLXGenerationChanged
+		}
+	}
 	escaped := url.PathEscape(served)
 	statusCode, err := b.postModelLifecycle(ctx, b.loadClient, b.baseURL+"/admin/api/models/"+escaped+"/load")
 	if err != nil {
+		b.releaseAsyncAdmission(op, false)
 		return errors.New("omlx load request failed")
 	}
 	if statusCode == http.StatusUnauthorized || statusCode == http.StatusNotFound {
 		statusCode, err = b.postModelLifecycle(ctx, b.loadClient, b.baseURL+"/v1/models/"+escaped+"/load")
 		if err != nil {
+			b.releaseAsyncAdmission(op, false)
 			return errors.New("omlx load request failed")
 		}
 	}
@@ -1394,7 +1491,7 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		// caller's context: a queued load reporting loaded:false is NOT
 		// settlement. The tracker confirms terminal completion; unload
 		// paths wait for it before corrective unload.
-		b.trackAsyncLoad(served)
+		b.acceptAsyncLoad(op)
 		if err := b.waitModelLoadedState(ctx, served, true, defaultOMLXLoadPollInterval, defaultOMLXLoadTimeout, true); err != nil {
 			return err
 		}
@@ -1402,8 +1499,10 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		return nil
 	}
 	if statusCode < 200 || statusCode >= 300 {
+		b.releaseAsyncAdmission(op, false)
 		return &omlxHTTPStatusError{op: "load", statusCode: statusCode}
 	}
+	b.releaseAsyncAdmission(op, true)
 	b.setCachedEmbeddingState(served, "loaded")
 	return nil
 }

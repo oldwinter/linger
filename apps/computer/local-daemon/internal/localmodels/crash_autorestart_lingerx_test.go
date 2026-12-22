@@ -158,16 +158,17 @@ func failedRow(id, code, detail string) map[string]any {
 // fakeCrashBackend implements LocalModelBackend, LoadableBackend, and
 // IdleUnloadableBackend for fast deterministic unit and race stress testing.
 type fakeCrashBackend struct {
-	mu           sync.Mutex
-	snapshotErr  error
-	healthy      bool
-	rows         map[string]wire.LocalModel
-	loadCalls    []string
-	unloadCalls  []string
-	loadFn       func(ctx context.Context, modelID string) error
-	unloadFn     func(ctx context.Context, modelID string) error
-	loadNotify   chan string
-	unloadNotify chan string
+	mu              sync.Mutex
+	snapshotErr     error
+	transientHealth bool
+	healthy         bool
+	rows            map[string]wire.LocalModel
+	loadCalls       []string
+	unloadCalls     []string
+	loadFn          func(ctx context.Context, modelID string) error
+	unloadFn        func(ctx context.Context, modelID string) error
+	loadNotify      chan string
+	unloadNotify    chan string
 }
 
 func newFakeCrashBackend(models ...wire.LocalModel) *fakeCrashBackend {
@@ -176,10 +177,11 @@ func newFakeCrashBackend(models ...wire.LocalModel) *fakeCrashBackend {
 		rows[m.ID] = m
 	}
 	return &fakeCrashBackend{
-		healthy:      true,
-		rows:         rows,
-		loadNotify:   make(chan string, 128),
-		unloadNotify: make(chan string, 128),
+		transientHealth: true,
+		healthy:         true,
+		rows:            rows,
+		loadNotify:      make(chan string, 128),
+		unloadNotify:    make(chan string, 128),
 	}
 }
 
@@ -212,6 +214,24 @@ func (b *fakeCrashBackend) SetModel(m wire.LocalModel) {
 
 func (b *fakeCrashBackend) SupportsNativeJSONSchema(wire.LocalModel) bool { return true }
 func (b *fakeCrashBackend) Close(context.Context) error                   { return nil }
+
+// TransientCrashModelIDs is the fixture producer's explicit typed signal:
+// clean HEALTH_CHECK_FAILED rows are transient-signaled unless the fixture
+// disables it (untyped-health probes). Fatal/vetoed rows are excluded.
+func (b *fakeCrashBackend) TransientCrashModelIDs() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.transientHealth {
+		return nil
+	}
+	var ids []string
+	for id, row := range b.rows {
+		if row.State == "failed" && row.Error != nil && row.Error.Code == "HEALTH_CHECK_FAILED" && crashFailureKindForError(row.Error) == crashKindUnknown {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
 
 func (b *fakeCrashBackend) SetSnapshotErr(err error) {
 	b.mu.Lock()

@@ -46,7 +46,7 @@ func (b *r3StubBackend) Snapshot(_ context.Context, now time.Time) (wire.LocalMo
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !b.available {
-		return wire.LocalModelsSnapshot{Available: false, ObservedAt: now.UTC().Format(time.RFC3339Nano)}, nil, nil
+		return wire.LocalModelsSnapshot{}, nil, errors.New("stub backend unavailable")
 	}
 	models := make([]wire.LocalModel, 0, len(b.rows))
 	for _, row := range b.rows {
@@ -83,6 +83,21 @@ func (b *r3StubBackend) UnloadModel(_ context.Context, id string) error {
 	b.mu.Unlock()
 	return nil
 }
+
+// TransientCrashModelIDs mirrors the fakeCrashBackend fixture signal:
+// clean HEALTH_CHECK_FAILED rows are transient-signaled.
+func (b *r3StubBackend) TransientCrashModelIDs() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var ids []string
+	for id, row := range b.rows {
+		if row.State == "failed" && row.Error != nil && row.Error.Code == "HEALTH_CHECK_FAILED" && crashFailureKindForError(row.Error) == crashKindUnknown {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
 func (b *r3StubBackend) SetAvailable(v bool) {
 	b.mu.Lock()
 	b.available = v
