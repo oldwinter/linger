@@ -429,6 +429,7 @@ export const runnerGatewayEnvelopeSchema = {
         "compaction_token_details",
         "dsh_runtime",
         "model_response_telemetry",
+        "dsh_extensions",
       ],
     },
     ReasoningEffort: {
@@ -3914,6 +3915,12 @@ export const runnerGatewayEnvelopeSchema = {
         "hardware_accel_set",
         "dsh_settings_get",
         "dsh_settings_set",
+        "dsh_extensions_list",
+        "dsh_extensions_set_enabled",
+        "dsh_extensions_install",
+        "dsh_extensions_uninstall",
+        "dsh_extensions_probe",
+        "dsh_extensions_refresh_market",
         "local_benchmark_start",
         "local_benchmark_status",
         "local_benchmark_cancel",
@@ -8975,6 +8982,11 @@ export const runnerGatewayEnvelopeSchema = {
             "Effective host memory pressure staggering policy configured on the Computer. Sent only when runner.welcome service_features names host_memory_pressure_policy.",
           $ref: "#/$defs/HostMemoryPressurePolicy",
         },
+        dsh_extensions_supported: {
+          description:
+            "Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.",
+          type: "boolean",
+        },
       },
     },
     RunnerRuntimeDiagnostics: {
@@ -9027,6 +9039,11 @@ export const runnerGatewayEnvelopeSchema = {
           items: {
             $ref: "#/$defs/AgentRunnerSnapshot",
           },
+        },
+        dsh_extensions_supported: {
+          description:
+            "Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.",
+          type: "boolean",
         },
         byok_display_name: {
           description:

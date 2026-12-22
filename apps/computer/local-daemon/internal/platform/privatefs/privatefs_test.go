@@ -1,10 +1,12 @@
 package privatefs
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestPrivateFileRoundTripReplacementAndExclusiveCreation(t *testing.T) {
@@ -109,5 +111,36 @@ func TestProtectFileTightensPermissionsAndRejectsUnsafeTargets(t *testing.T) {
 		if err := ProtectFile(symlink); err == nil {
 			t.Fatal("symlink accepted by ProtectFile")
 		}
+	}
+}
+
+func TestWriteFileContextAndReplaceFileContextAbortOnExpiredDeadline(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	dest := filepath.Join(root, "active-profile.json")
+	if err := WriteFile(dest, []byte("original"), false); err != nil {
+		t.Fatal(err)
+	}
+
+	expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	if err := WriteFileContext(expiredCtx, dest, []byte("stale-write"), false); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on WriteFileContext, got %v", err)
+	}
+	if got, err := ReadFile(dest, 64); err != nil || string(got) != "original" {
+		t.Fatalf("expired WriteFileContext must not overwrite target: got=%q err=%v", got, err)
+	}
+
+	src := filepath.Join(root, "pending.tmp")
+	if err := WriteFile(src, []byte("stale-replace"), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReplaceFileContext(expiredCtx, src, dest); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on ReplaceFileContext, got %v", err)
+	}
+	if got, err := ReadFile(dest, 64); err != nil || string(got) != "original" {
+		t.Fatalf("expired ReplaceFileContext must not replace target: got=%q err=%v", got, err)
 	}
 }

@@ -719,8 +719,9 @@ func TestPropertyLookAroundRuntimeCapabilityGate(t *testing.T) {
 		"claude":      true,
 		"pi":          true,
 		"antigravity": true,
+		"dsh":         true,
 	}
-	byorSet := []string{"gemini", "cursor", "opencode", "hermes", "dsh"}
+	byorSet := []string{"gemini", "cursor", "opencode", "hermes"}
 
 	// Mutating the slice returned by AllRuntimeSecurityCapabilities must not corrupt internal table.
 	snapshot := AllRuntimeSecurityCapabilities()
@@ -735,7 +736,7 @@ func TestPropertyLookAroundRuntimeCapabilityGate(t *testing.T) {
 		var runtimeType string
 		switch rapid.IntRange(0, 4).Draw(t, "kind") {
 		case 0:
-			base := rapid.SampledFrom([]string{"codex", "claude", "pi", "antigravity"}).Draw(t, "allowed")
+			base := rapid.SampledFrom([]string{"codex", "claude", "pi", "antigravity", "dsh"}).Draw(t, "allowed")
 			runtimeType = drawRandomCasePadded(t, "allowedVar", base)
 		case 1:
 			base := rapid.SampledFrom(byorSet).Draw(t, "byor")

@@ -50,6 +50,12 @@ describe("Local AI control wire contract", () => {
     "local_media_manage",
     "dsh_settings_get",
     "dsh_settings_set",
+    "dsh_extensions_list",
+    "dsh_extensions_set_enabled",
+    "dsh_extensions_install",
+    "dsh_extensions_uninstall",
+    "dsh_extensions_probe",
+    "dsh_extensions_refresh_market",
   ])("accepts %s in CapabilityLocalAiControl envelope", (action) => {
     const parsed = parseAgentToDaemonEnvelope({
       type: "execute",

@@ -167,6 +167,24 @@ export function extractNormalizedMcpEndpoint(raw: string): string {
   }
 }
 
+/**
+ * Normalizes an MCP endpoint for cross-source deduplication (e.g. comparing
+ * LingerX MCP servers with DeepSeek extension-provided MCP servers): strips
+ * userinfo, query string, hash fragment, default ports (handled by URL), and
+ * any trailing slashes on the pathname so `https://host/mcp` and
+ * `https://host/mcp/` (or `https://host` and `https://host/`) match reliably.
+ */
+export function normalizeMcpEndpointForDeduplication(raw?: string): string {
+  if (!raw) return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const extracted = extractNormalizedMcpEndpoint(trimmed);
+  if (extracted) {
+    return extracted.replace(/\/+$/, "");
+  }
+  return trimmed.replace(/\/+$/, "").toLowerCase();
+}
+
 export interface SafeMcpEndpointDisplay {
   /** Safe display string (sanitized URL origin+pathname, or executable command name only). */
   readonly primary: string;

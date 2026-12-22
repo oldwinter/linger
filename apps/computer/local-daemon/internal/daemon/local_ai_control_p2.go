@@ -12,6 +12,7 @@ import (
 	"time"
 
 	bench "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/benchmark"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/dshplugins"
 	localmodelspkg "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	multimodalpkg "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	telemetrypkg "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
@@ -128,6 +129,13 @@ func classifyLocalAiControlError(err error) (code, message string, retryable boo
 	}
 	if code, msg, ok := classifyAutoReviewError(err); ok {
 		return code, msg, false
+	}
+	var dshErr *dshplugins.Error
+	if errors.As(err, &dshErr) {
+		return dshErr.Code, dshErr.Message, false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "LOCAL_AI_CONTROL_EXPIRED", "The local AI control request expired; try again.", true
 	}
 	return "LOCAL_AI_CONTROL_INVALID", err.Error(), false
 }

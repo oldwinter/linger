@@ -1046,6 +1046,16 @@ func run(args []string) (resultErr error) {
 		ModelSource:     modelSource,
 		SystemTelemetry: telemetryCollector, TelemetryTracker: telemetryCollector.Tracker(),
 		RuntimeSetup: runtimeSetup,
+		LookupDSHRuntime: func(ctx context.Context) (string, string, map[string]string, bool, error) {
+			installed, ok, err := providerCatalog.Lookup(ctx, "dsh")
+			if err != nil {
+				return "", "", nil, false, err
+			}
+			if !ok || strings.TrimSpace(installed.ExecutablePath) == "" {
+				return "", "", nil, false, nil
+			}
+			return installed.ExecutablePath, installed.Version, installed.Environment, true, nil
+		},
 		ModelInvoker: provider.ModelInvoker{
 			TempBase:            operationTempBase,
 			StableWorkDir:       filepath.Join(computer.StateDirectory, "model-invoke", "work"),

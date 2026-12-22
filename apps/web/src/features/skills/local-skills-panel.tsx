@@ -32,6 +32,11 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import {
+  isSkillFilterActive,
+  matchesSkillFilter,
+  parseSkillFilterQuery,
+} from "./skill-filter";
+import {
   formatLocalSkillRuntimeLabel,
   formatSkillBytes,
   isLocalSkillRuntime,
@@ -439,24 +444,26 @@ export function LocalSkillsPanel({
     return { entries: collected, runtimeErrors: errors };
   }, [runtimesToScan, scanQueries, t]);
 
-  const normalizedFilter = effectiveSearchQuery.trim().toLocaleLowerCase();
-  const isFiltered = normalizedFilter.length > 0;
+  const parsedFilter = useMemo(
+    () => parseSkillFilterQuery(effectiveSearchQuery),
+    [effectiveSearchQuery],
+  );
+  const isFiltered = isSkillFilterActive(parsedFilter);
 
   const filteredEntries = useMemo(() => {
-    if (!normalizedFilter) return entries;
-    return entries.filter(({ candidate, runtimeType }) => {
-      const haystack = [
-        candidate.name,
-        candidate.description,
-        candidate.native_source ?? "",
-        runtimeType,
-        formatLocalSkillRuntimeLabel(runtimeType),
-      ]
-        .join(" ")
-        .toLocaleLowerCase();
-      return haystack.includes(normalizedFilter);
-    });
-  }, [entries, normalizedFilter]);
+    if (!isFiltered) return entries;
+    return entries.filter(({ candidate, runtimeType }) =>
+      matchesSkillFilter(parsedFilter, {
+        fields: [
+          candidate.description,
+          candidate.native_source,
+          runtimeType,
+          formatLocalSkillRuntimeLabel(runtimeType),
+        ],
+        slashNames: [candidate.name],
+      }),
+    );
+  }, [entries, isFiltered, parsedFilter]);
 
   function rescanAll() {
     for (const query of scanQueries) {

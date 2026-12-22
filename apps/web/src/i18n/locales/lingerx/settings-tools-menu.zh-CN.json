@@ -28,6 +28,8 @@
     "toolConnectorsDescription": "管理第三方 OAuth 应用集成、Google 直连 OAuth、服务商密钥与入站 Webhook。",
     "toolCredentialVault": "凭据金库",
     "toolCredentialVaultDescription": "在本机系统钥匙串中加密保存登录凭据，供工具安全使用。",
+    "toolDeepSeekExtensions": "DeepSeek 扩展能力",
+    "toolDeepSeekExtensionsDescription": "管理 DeepSeek Harness 官方内置扩展、连接器与启动安全自检。",
     "mcpPageTitle": "MCP",
     "mcpPageDescription": "统一管理工作区共享的 MCP 服务器，以及各 Agent 单独挂载的 MCP 配置。",
     "mcpTabsLabel": "MCP 管理视图",

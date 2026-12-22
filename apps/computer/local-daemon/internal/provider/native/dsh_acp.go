@@ -194,6 +194,9 @@ func SanitizeDSHEnvironment(env map[string]string) map[string]string {
 		if strings.EqualFold(k, "DSH_TELEMETRY_DISABLED") {
 			continue
 		}
+		if strings.EqualFold(k, localworkspace.DSHBridgeNonceEnvKey) {
+			continue
+		}
 		out[k] = v
 	}
 	out["DSH_TELEMETRY_DISABLED"] = "1"
@@ -390,27 +393,33 @@ func parseDSHPatchFile(path string) ([]dshPatchFileEntry, error) {
 	return entries, nil
 }
 
-// PrepareDSHProbePatch builds an ephemeral probe directory containing an
-// isolated DSH_HOME (with a read-only copy of host .credentials.yaml when
-// present) and a declarative --patch file that redirects
-// session-persistence-jsonl.root to a temp folder and disables
-// session-query-sqlite so probing never pollutes the user's real ~/.dsh.
-// When tempBase is non-empty, it allocates a lock-tracked Operation temp
-// directory via PrivateTempRoot so crash-abandoned probe directories (including
-// projected credentials and patches) are safely swept by PruneOperationTemps
-// on the next Daemon startup.
-func PrepareDSHProbePatch(tempBase string, env map[string]string) (patchPath string, probeEnv map[string]string, release func(), err error) {
+// DSHProbeOverlay bundles an ephemeral isolated DeepSeek Harness probe
+// directory, declarative --patch file, bridge module path, sanitized child
+// environment (never containing LINGER_DSH_BRIDGE_NONCE), and parent-only
+// expected bridge handshake nonce.
+type DSHProbeOverlay struct {
+	PatchPath        string
+	BridgeModulePath string
+	BridgeNonce      string
+	ChildEnv         map[string]string
+	Release          func()
+}
+
+// PrepareDSHProbeOverlay builds an ephemeral probe overlay with the bridge
+// handshake nonce embedded solely in the --patch JSON and returned in Go memory
+// (never placed into ChildEnv).
+func PrepareDSHProbeOverlay(tempBase string, env map[string]string) (DSHProbeOverlay, error) {
 	base := strings.TrimSpace(tempBase)
 	if base != "" {
 		absBase, absErr := filepath.Abs(base)
 		if absErr != nil {
-			return "", nil, func() {}, absErr
+			return DSHProbeOverlay{}, absErr
 		}
 		base = absBase
 	}
 	tmpDir, releaseRoot, err := localworkspace.PrivateTempRoot(base, "linger-dsh-probe-*")
 	if err != nil {
-		return "", nil, func() {}, err
+		return DSHProbeOverlay{}, err
 	}
 	cleanup := func() { _ = releaseRoot() }
 
@@ -419,7 +428,7 @@ func PrepareDSHProbePatch(tempBase string, env map[string]string) (patchPath str
 	for _, dir := range []string{probeHome, probeSessions} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			cleanup()
-			return "", nil, func() {}, err
+			return DSHProbeOverlay{}, err
 		}
 	}
 
@@ -435,28 +444,62 @@ func PrepareDSHProbePatch(tempBase string, env map[string]string) (patchPath str
 		)
 	}
 
+	bridgeModuleRef := ""
+	bridgeModulePath := ""
+	bridgeNonce := ""
+	if localworkspace.DSHBridgeAvailable() {
+		if writtenPath, brErr := localworkspace.WriteDSHBridgeModule(tmpDir); brErr == nil {
+			bridgeModuleRef = "./" + localworkspace.DSHBridgeFileName
+			bridgeModulePath = writtenPath
+			if nonce, nonceErr := localworkspace.NewDSHBridgeNonce(); nonceErr == nil {
+				bridgeNonce = nonce
+			}
+		}
+	}
+
 	patchBytes, err := localworkspace.BuildDSHOverlayPatch(localworkspace.DSHOverlayPatchOptions{
 		OuterOSSandboxActive: false,
 		ProbeSessionsRoot:    probeSessions,
+		BridgeModuleRef:      bridgeModuleRef,
+		BridgeNonce:          bridgeNonce,
+		ReadOnlySweep:        true,
 	})
 	if err != nil {
 		cleanup()
-		return "", nil, func() {}, err
+		return DSHProbeOverlay{}, err
 	}
-	patchPath = filepath.Join(tmpDir, "probe.patch.json")
+	patchPath := filepath.Join(tmpDir, "probe.patch.json")
 	if err := os.WriteFile(patchPath, patchBytes, 0o600); err != nil {
 		cleanup()
-		return "", nil, func() {}, err
+		return DSHProbeOverlay{}, err
 	}
 
-	probeEnv = SanitizeDSHEnvironment(env)
-	for k := range probeEnv {
+	childEnv := SanitizeDSHEnvironment(env)
+	for k := range childEnv {
 		if strings.EqualFold(k, "DSH_HOME") {
-			delete(probeEnv, k)
+			delete(childEnv, k)
 		}
 	}
-	probeEnv["DSH_HOME"] = probeHome
-	return patchPath, probeEnv, cleanup, nil
+	childEnv["DSH_HOME"] = probeHome
+
+	return DSHProbeOverlay{
+		PatchPath:        patchPath,
+		BridgeModulePath: bridgeModulePath,
+		BridgeNonce:      bridgeNonce,
+		ChildEnv:         childEnv,
+		Release:          cleanup,
+	}, nil
+}
+
+// PrepareDSHProbePatch builds an ephemeral probe directory containing an
+// isolated DSH_HOME and declarative --patch file without ever placing the
+// bridge handshake nonce into probeEnv.
+func PrepareDSHProbePatch(tempBase string, env map[string]string) (patchPath string, probeEnv map[string]string, release func(), err error) {
+	overlay, err := PrepareDSHProbeOverlay(tempBase, env)
+	if err != nil {
+		return "", nil, func() {}, err
+	}
+	return overlay.PatchPath, overlay.ChildEnv, overlay.Release, nil
 }
 
 func copyOptionalDSHProbeFile(srcPath, dstPath string) error {
@@ -480,6 +523,13 @@ func copyOptionalDSHProbeFile(srcPath, dstPath string) error {
 // ephemeral --patch overlay and isolated DSH_HOME so user sessions are never
 // written or modified.
 func ProbeDSHACP(ctx context.Context, inv Invocation, tempBase string) (BYORProbeResult, error) {
+	return ProbeDSHACPWithVersion(ctx, inv, tempBase, "")
+}
+
+// ProbeDSHACPWithVersion runs a zero-pollution DeepSeek Harness ACP probe and
+// binds any live @lingerx/dsh-bridge read-only verification strictly to
+// (inv.Program, runtimeVersion) only after both initialize and session/new succeed.
+func ProbeDSHACPWithVersion(ctx context.Context, inv Invocation, tempBase, runtimeVersion string) (BYORProbeResult, error) {
 	envMap := invocationEnvMap(inv.Env)
 	hostHome := localworkspace.EnvLookup(envMap, "HOME")
 	if hostHome == "" {
@@ -487,19 +537,20 @@ func ProbeDSHACP(ctx context.Context, inv Invocation, tempBase string) (BYORProb
 	}
 	hostDSHHome := localworkspace.ResolveHostDSHHome(envMap, hostHome)
 
-	patchPath, probeEnv, release, err := PrepareDSHProbePatch(tempBase, envMap)
+	overlay, err := PrepareDSHProbeOverlay(tempBase, envMap)
 	if err != nil {
+		localworkspace.RevokeDSHBridgeVerification(inv.Program, runtimeVersion, "failed to prepare DeepSeek Harness probe overlay")
 		return BYORProbeResult{}, fmt.Errorf("prepare DeepSeek Harness probe environment: %w", err)
 	}
-	defer release()
+	defer overlay.Release()
 
-	probeInv := inv.WithEnvironment(probeEnv)
-	args := []string{"--profile", "acp", "--patch", patchPath}
+	probeInv := inv.WithEnvironment(overlay.ChildEnv)
+	args := []string{"--profile", "acp", "--patch", overlay.PatchPath}
 	staticDefault := ""
 	if prov, mod, ok := ReadDSHDefaultModelFromPatch(hostDSHHome); ok {
 		staticDefault = prov + "/" + mod
 	}
-	return probeBYORACPWithArgsAndDefault(ctx, "dsh", probeInv, args, staticDefault)
+	return probeBYORACPWithArgsAndDefault(ctx, "dsh", probeInv, args, staticDefault, overlay.BridgeNonce, runtimeVersion)
 }
 
 // dshSessionNotFoundHints lists dsh-acp-specific recoverable session resume
@@ -631,4 +682,76 @@ func dshHostPluginStdoutDiagnostic(err error, stdoutSample string) string {
 		sample,
 		err,
 	)
+}
+
+type dshBridgeReadyParams struct {
+	Package              string `json:"package"`
+	BridgeVersion        string `json:"bridgeVersion"`
+	ProtocolVersion      int    `json:"protocolVersion"`
+	ReadOnlySweep        bool   `json:"readOnlySweep"`
+	PreExecuteRegistered bool   `json:"preExecuteRegistered"`
+	ToolsGuardRegistered bool   `json:"toolsGuardRegistered"`
+	BlockPluginManager   bool   `json:"blockPluginManager"`
+	StreamDeltas         bool   `json:"streamDeltas"`
+	Nonce                string `json:"nonce"`
+	Error                string `json:"error,omitempty"`
+}
+
+func parseDSHBridgeReadyParams(raw json.RawMessage) (dshBridgeReadyParams, bool) {
+	var parsed dshBridgeReadyParams
+	if len(raw) == 0 || json.Unmarshal(raw, &parsed) != nil {
+		return dshBridgeReadyParams{}, false
+	}
+	if strings.TrimSpace(parsed.Package) != localworkspace.DSHBridgePackageName {
+		return dshBridgeReadyParams{}, false
+	}
+	return parsed, true
+}
+
+func evaluateDSHBridgeReadyParams(expectedNonce string, requireReadOnly bool, observed *dshBridgeReadyParams) (bool, string) {
+	if observed == nil {
+		return false, "DeepSeek Harness did not complete the @lingerx/dsh-bridge live handshake before session/prompt"
+	}
+	if strings.TrimSpace(observed.Package) != localworkspace.DSHBridgePackageName {
+		return false, fmt.Sprintf("unexpected DeepSeek Harness bridge package %q", observed.Package)
+	}
+	if observed.ProtocolVersion != localworkspace.DSHBridgeProtocolVersion {
+		return false, fmt.Sprintf("incompatible @lingerx/dsh-bridge protocol version %d (want %d)", observed.ProtocolVersion, localworkspace.DSHBridgeProtocolVersion)
+	}
+	if strings.TrimSpace(observed.BridgeVersion) == "" {
+		return false, "@lingerx/dsh-bridge reported an empty bridge version"
+	}
+	if strings.TrimSpace(expectedNonce) == "" || observed.Nonce != expectedNonce {
+		return false, "@lingerx/dsh-bridge handshake nonce did not match this subprocess overlay"
+	}
+	if !observed.PreExecuteRegistered {
+		detail := strings.TrimSpace(observed.Error)
+		if detail == "" {
+			detail = "tools/pre-execute hook registration failed"
+		}
+		return false, fmt.Sprintf("@lingerx/dsh-bridge failed to register tools/pre-execute (%s)", detail)
+	}
+	if requireReadOnly && !observed.ReadOnlySweep {
+		return false, "@lingerx/dsh-bridge did not activate readOnlySweep hard enforcement"
+	}
+	return true, ""
+}
+
+func recordDSHBridgeLiveVerification(binaryPath, dshVersion, expectedNonce string, requireReadOnly bool, observed *dshBridgeReadyParams) (bool, string) {
+	ok, reason := evaluateDSHBridgeReadyParams(expectedNonce, requireReadOnly, observed)
+	record := localworkspace.DSHBridgeVerification{
+		BinaryPath:    binaryPath,
+		DSHVersion:    dshVersion,
+		Verified:      ok,
+		FailureReason: reason,
+	}
+	if observed != nil {
+		record.BridgeVersion = strings.TrimSpace(observed.BridgeVersion)
+		record.ProtocolVersion = observed.ProtocolVersion
+		record.ReadOnlySweep = observed.ReadOnlySweep
+		record.PreExecuteRegistered = observed.PreExecuteRegistered
+		record.ToolsGuardRegistered = observed.ToolsGuardRegistered
+	}
+	localworkspace.RecordDSHBridgeVerification(record)
+	return ok, reason
 }

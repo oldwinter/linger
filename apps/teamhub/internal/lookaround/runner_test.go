@@ -219,7 +219,7 @@ func TestRuntimeSecurityCapabilitiesAndLookAroundFailClosedGate(t *testing.T) {
 		"cursor":      false,
 		"opencode":    false,
 		"hermes":      false,
-		"dsh":         false,
+		"dsh":         true,
 	}
 
 	for _, caps := range all {

@@ -1093,6 +1093,12 @@ const (
 	AutoreviewStatus            LocalAiControlRequestAction = "autoreview_status"
 	AutoreviewUpdateConfig      LocalAiControlRequestAction = "autoreview_update_config"
 	AutoreviewUpsertRule        LocalAiControlRequestAction = "autoreview_upsert_rule"
+	DshExtensionsInstall        LocalAiControlRequestAction = "dsh_extensions_install"
+	DshExtensionsList           LocalAiControlRequestAction = "dsh_extensions_list"
+	DshExtensionsProbe          LocalAiControlRequestAction = "dsh_extensions_probe"
+	DshExtensionsRefreshMarket  LocalAiControlRequestAction = "dsh_extensions_refresh_market"
+	DshExtensionsSetEnabled     LocalAiControlRequestAction = "dsh_extensions_set_enabled"
+	DshExtensionsUninstall      LocalAiControlRequestAction = "dsh_extensions_uninstall"
 	DshSettingsGet              LocalAiControlRequestAction = "dsh_settings_get"
 	DshSettingsSet              LocalAiControlRequestAction = "dsh_settings_set"
 	FlushEnterpriseAudit        LocalAiControlRequestAction = "flush_enterprise_audit"
@@ -1160,6 +1166,18 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case AutoreviewUpdateConfig:
 		return true
 	case AutoreviewUpsertRule:
+		return true
+	case DshExtensionsInstall:
+		return true
+	case DshExtensionsList:
+		return true
+	case DshExtensionsProbe:
+		return true
+	case DshExtensionsRefreshMarket:
+		return true
+	case DshExtensionsSetEnabled:
+		return true
+	case DshExtensionsUninstall:
 		return true
 	case DshSettingsGet:
 		return true

@@ -1460,6 +1460,126 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /** Read managed DeepSeek Harness extensions, connectors, MCP summaries, and Skills for an owned Local Computer. */
+    get: operations["getLocalComputerDshExtensions"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/toggle": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Enable or disable a DeepSeek Harness extension with mandatory isolated startup verification. */
+    post: operations["toggleLocalComputerDshExtension"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/install": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Install an official connector or confirmed extension into the isolated DeepSeek Harness environment. */
+    post: operations["installLocalComputerDshExtension"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/uninstall": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Remove a non-core installed DeepSeek Harness extension. */
+    post: operations["uninstallLocalComputerDshExtension"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/probe": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Run an on-demand isolated startup self-check for managed DeepSeek Harness extensions. */
+    post: operations["probeLocalComputerDshExtensions"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/market-refresh": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Refresh and strictly validate an online DeepSeek extension catalog index. */
+    post: operations["refreshLocalComputerDshMarket"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel": {
     parameters: {
       query?: never;
@@ -14481,6 +14601,171 @@ export interface components {
     /** @description Request body to toggle host DeepSeek Harness extension reuse on a Local Computer. */
     LocalDshSettingsUpdateRequest: {
       allow_host_plugins: boolean;
+    };
+    /** @description One managed or catalog DeepSeek Harness extension entry. */
+    LocalDshExtensionEntry: {
+      package_name: string;
+      /** @description Extension tier: builtin | connector | on_demand | custom | market. */
+      category: string;
+      title: string;
+      title_zh?: string;
+      description?: string;
+      description_zh?: string;
+      icon?: string;
+      platforms?: string[];
+      engines_dsh?: string;
+      manifest_version?: number;
+      experimental?: boolean;
+      installed: boolean;
+      enabled: boolean;
+      /** @description Extension status: enabled | disabled | checking | rolled_back | incompatible | not_installed. */
+      status: string;
+      installed_version?: string;
+      available_version?: string;
+      /** @description Self-check status: unknown | passed | failed. */
+      probe_status?: string;
+      last_probe_at?: string;
+      rollback_reason_code?: string;
+      rollback_diagnostic?: string;
+      overlap_hint?: string;
+      official?: boolean;
+      source_type?: string;
+      source_commit?: string;
+      source_registry?: string;
+      source_git_url?: string;
+      source_git_path?: string;
+      can_uninstall?: boolean;
+    };
+    /** @description Validated DeepSeek extension catalog index summary. */
+    LocalDshMarketIndexSummary: {
+      index_url: string;
+      title: string;
+      title_zh?: string;
+      description?: string;
+      description_zh?: string;
+      refreshed_at: string;
+      plugin_count: number;
+      plugins: components["schemas"]["LocalDshExtensionEntry"][];
+    };
+    /** @description Secret-redacted read-only MCP service provided by an enabled DeepSeek extension. */
+    LocalDshExtensionMcpServer: {
+      name: string;
+      transport: string;
+      endpoint?: string;
+      source_extension: string;
+      source_extension_title?: string;
+      source_extension_title_zh?: string;
+      enabled: boolean;
+    };
+    /** @description Read-only Skill provided by an enabled DeepSeek extension. */
+    LocalDshExtensionSkill: {
+      name: string;
+      description?: string;
+      source_extension: string;
+      source_extension_title?: string;
+      source_extension_title_zh?: string;
+    };
+    /** @description Managed DeepSeek Harness extensions view for an owned Local Computer. */
+    LocalDshExtensionsView: {
+      computer_id: components["schemas"]["Id"];
+      online: boolean;
+      unsupported?: boolean;
+      dsh_installed?: boolean;
+      dsh_version?: string;
+      managed_profile_ready?: boolean;
+      allow_host_plugins?: boolean;
+      bridge_ready?: boolean;
+      read_only_sweep_enforced?: boolean;
+      package_manager_available?: boolean;
+      builtin_extensions?: components["schemas"]["LocalDshExtensionEntry"][];
+      connector_extensions?: components["schemas"]["LocalDshExtensionEntry"][];
+      installed_extensions?: components["schemas"]["LocalDshExtensionEntry"][];
+      market_index?: components["schemas"]["LocalDshMarketIndexSummary"];
+      mcp_servers?: components["schemas"]["LocalDshExtensionMcpServer"][];
+      skills?: components["schemas"]["LocalDshExtensionSkill"][];
+      updated_at?: string;
+    };
+    /** @description Enable or disable one DeepSeek Harness extension in the isolated managed environment. */
+    LocalDshExtensionToggleRequest: {
+      package_name: string;
+      enabled: boolean;
+    };
+    /** @description Outcome of enabling or disabling a DeepSeek Harness extension, including startup check rollback details. */
+    LocalDshExtensionToggleResponse: {
+      computer_id: components["schemas"]["Id"];
+      package_name: string;
+      enabled: boolean;
+      rolled_back: boolean;
+      /** @description Self-check outcome: passed | failed | skipped. */
+      probe_status: string;
+      rollback_reason_code?: string;
+      diagnostic?: string;
+      snapshot?: components["schemas"]["LocalDshExtensionsView"];
+    };
+    /** @description Install an official connector, catalog extension, or custom extension into the isolated DeepSeek Harness environment. */
+    LocalDshExtensionInstallRequest: {
+      package_name?: string;
+      spec?: string;
+      version?: string;
+      /** @description Install source: official | npm | git | market. */
+      source_type?: string;
+      registry?: string;
+      git_url?: string;
+      git_commit?: string;
+      git_path?: string;
+      confirm_risks?: boolean;
+    };
+    /** @description Outcome of installing a DeepSeek Harness extension, including startup check rollback details. */
+    LocalDshExtensionInstallResponse: {
+      computer_id: components["schemas"]["Id"];
+      package_name: string;
+      installed: boolean;
+      enabled: boolean;
+      rolled_back: boolean;
+      /** @description Self-check outcome: passed | failed | skipped. */
+      probe_status: string;
+      rollback_reason_code?: string;
+      diagnostic?: string;
+      snapshot?: components["schemas"]["LocalDshExtensionsView"];
+    };
+    /** @description Remove a non-core installed DeepSeek Harness extension. */
+    LocalDshExtensionUninstallRequest: {
+      package_name: string;
+    };
+    /** @description Outcome of removing a DeepSeek Harness extension. */
+    LocalDshExtensionUninstallResponse: {
+      computer_id: components["schemas"]["Id"];
+      package_name: string;
+      uninstalled: boolean;
+      snapshot?: components["schemas"]["LocalDshExtensionsView"];
+    };
+    /** @description Run an isolated startup self-check against the managed DeepSeek Harness environment. */
+    LocalDshExtensionProbeRequest: {
+      package_name?: string;
+    };
+    /** @description Result of an isolated DeepSeek Harness extension self-check. */
+    LocalDshExtensionProbeResponse: {
+      computer_id: components["schemas"]["Id"];
+      passed: boolean;
+      duration_ms: number;
+      reason_code?: string;
+      diagnostic?: string;
+      bridge_verified?: boolean;
+      read_only_bridge_verified?: boolean;
+      bridge_version?: string;
+      bridge_failure_reason?: string;
+      checked_at: string;
+      snapshot?: components["schemas"]["LocalDshExtensionsView"];
+    };
+    /** @description Refresh and validate an online DeepSeek extension catalog index. */
+    LocalDshMarketRefreshRequest: {
+      index_url: string;
+    };
+    /** @description Validated catalog index and updated DeepSeek extensions snapshot. */
+    LocalDshMarketRefreshResponse: {
+      computer_id: components["schemas"]["Id"];
+      market_index?: components["schemas"]["LocalDshMarketIndexSummary"];
+      snapshot?: components["schemas"]["LocalDshExtensionsView"];
     };
     /** @description Local hardware acceleration preference and detected backend for a Local Computer. */
     LocalHardwareAccelView: {
@@ -31875,6 +32160,203 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["LocalDshSettingsView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getLocalComputerDshExtensions: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current managed DeepSeek Harness extensions snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalDshExtensionsView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  toggleLocalComputerDshExtension: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalDshExtensionToggleRequest"];
+      };
+    };
+    responses: {
+      /** @description Toggle outcome with optional automatic rollback diagnostic. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalDshExtensionToggleResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  installLocalComputerDshExtension: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalDshExtensionInstallRequest"];
+      };
+    };
+    responses: {
+      /** @description Install outcome with startup verification status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalDshExtensionInstallResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  uninstallLocalComputerDshExtension: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalDshExtensionUninstallRequest"];
+      };
+    };
+    responses: {
+      /** @description Uninstall outcome. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalDshExtensionUninstallResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  probeLocalComputerDshExtensions: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["LocalDshExtensionProbeRequest"];
+      };
+    };
+    responses: {
+      /** @description Self-check result. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalDshExtensionProbeResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  refreshLocalComputerDshMarket: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalDshMarketRefreshRequest"];
+      };
+    };
+    responses: {
+      /** @description Validated catalog index and refreshed snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalDshMarketRefreshResponse"];
         };
       };
       400: components["responses"]["BadRequest"];

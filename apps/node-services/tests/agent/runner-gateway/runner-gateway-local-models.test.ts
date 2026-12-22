@@ -249,6 +249,7 @@ describe("Runner Gateway local models", () => {
     "compaction_token_details",
     "dsh_runtime",
     "model_response_telemetry",
+    "dsh_extensions",
   ] as const;
 
   // A Computer sends runner.local_models only when welcome names the family;

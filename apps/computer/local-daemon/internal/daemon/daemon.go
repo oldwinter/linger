@@ -15,6 +15,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/assignment"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
 	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/dshplugins"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/registration"
@@ -197,6 +198,10 @@ type Options struct {
 	// OnModeChange is invoked synchronously on reversible full <-> gateway_only
 	// transitions so the host process can suspend/resume non-model watchers.
 	OnModeChange func(mode string)
+	// LookupDSHRuntime resolves the exact DeepSeek Harness executable path,
+	// version, and environment selected by runtime discovery so extension
+	// management shares the same binary as chat and probes.
+	LookupDSHRuntime dshplugins.DSHRuntimeLookup
 }
 
 // HerdrPanes types the owner's answer into a herdr agent pane that is still
@@ -433,6 +438,9 @@ type Daemon struct {
 	// serviceFeatureDSHRuntime in its welcome, allowing "dsh" in runtime
 	// diagnostics, registrations, and usage payloads.
 	dshRuntime atomic.Bool
+	// dshExtensions holds whether the current Agent Service declared
+	// serviceFeatureDSHExtensions in its welcome.
+	dshExtensions atomic.Bool
 	// antigravityHistory holds whether the current Agent Service declared
 	// serviceFeatureAntigravityHistory in its welcome.
 	antigravityHistory atomic.Bool
@@ -857,6 +865,9 @@ func New(options Options) (*Daemon, error) {
 		})
 		if d.stateDirectory != "" {
 			d.localAiControl.SetStateDir(d.stateDirectory)
+		}
+		if options.LookupDSHRuntime != nil {
+			d.localAiControl.SetDSHRuntimeLookup(options.LookupDSHRuntime)
 		}
 		if d.localMedia != nil {
 			if strings.TrimSpace(d.computerID) != "" {

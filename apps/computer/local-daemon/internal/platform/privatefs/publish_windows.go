@@ -1,6 +1,7 @@
 package privatefs
 
 import (
+	"context"
 	"errors"
 	"os"
 	"time"
@@ -42,8 +43,20 @@ func publishExclusive(source, destination string) error {
 // ReplaceFile atomically moves source onto destination, retrying briefly when
 // antivirus scanners or concurrent readers hold a transient sharing lock.
 func ReplaceFile(source, destination string) error {
+	return ReplaceFileContext(context.Background(), source, destination)
+}
+
+// ReplaceFileContext atomically moves source onto destination while honoring
+// ctx cancellation before every attempt and throughout every backoff wait.
+func ReplaceFileContext(ctx context.Context, source, destination string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var err error
 	for attempt := 0; ; attempt++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		err = renameFile(source, destination)
 		if err == nil {
 			return nil
@@ -54,6 +67,12 @@ func ReplaceFile(source, destination string) error {
 		if attempt >= len(replaceRetryDelay) {
 			return err
 		}
-		time.Sleep(replaceRetryDelay[attempt])
+		timer := time.NewTimer(replaceRetryDelay[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 }

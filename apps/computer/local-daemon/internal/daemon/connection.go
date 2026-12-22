@@ -589,6 +589,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	runtimeHealth := slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeHealth)
 	d.runtimeHealth.Store(runtimeHealth)
 	d.dshRuntime.Store(slices.Contains(command.ServiceFeatures, serviceFeatureDSHRuntime))
+	d.dshExtensions.Store(slices.Contains(command.ServiceFeatures, serviceFeatureDSHExtensions))
 	d.antigravityHistory.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityHistory))
 	d.antigravityUsageProvider.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityUsageProvider))
 	d.piUsageProvider.Store(slices.Contains(command.ServiceFeatures, serviceFeaturePiUsageProvider))
@@ -776,12 +777,17 @@ func (d *Daemon) updateRuntimeInventory(
 		// exist, skip emitting an empty diagnostics frame.
 		return nil
 	}
-	if err := d.diagnosticsStream.Send(ctx, protocol.Event{
+	ev := protocol.Event{
 		Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: d.protocolVersion,
 		RunnerID: d.computerID, Revision: revision, SentAt: time.Now().UTC(),
 		WindowsGitBash: d.WindowsGitBashReport(),
 		Payload:        payload,
-	}); err != nil {
+	}
+	if d.dshExtensions.Load() {
+		supported := true
+		ev.DshExtensionsSupported = &supported
+	}
+	if err := d.diagnosticsStream.Send(ctx, ev); err != nil {
 		return err
 	}
 	d.sentDiagnosticsRevision = max(d.sentDiagnosticsRevision, revision)
@@ -934,6 +940,8 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.runtimeAvailableVersion.Store(false)
 		d.runtimeIdentityDiagnostics.Store(false)
 		d.runtimeHealth.Store(false)
+		d.dshRuntime.Store(false)
+		d.dshExtensions.Store(false)
 		d.antigravityHistory.Store(false)
 		d.antigravityUsageProvider.Store(false)
 		d.piUsageProvider.Store(false)
@@ -1240,6 +1248,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	allowRuntimeIdentity := d.runtimeIdentityDiagnostics.Load()
 	allowRuntimeHealth := d.runtimeHealth.Load()
 	allowDSHRuntime := d.dshRuntime.Load()
+	allowDSHExtensions := d.dshExtensions.Load()
 	reportWindowsGitBash := d.WindowsGitBashReport()
 	reportByokDisplayName := d.ByokDisplayNameReport()
 	allowByokConcurrency := d.byokConcurrency.Load()
@@ -1308,6 +1317,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 			unlockedByWelcome ||
 			dshSyncNeeded ||
 			reportWindowsGitBash != nil)) ||
+		allowDSHExtensions ||
 		reportByokDisplayName != nil
 	if needPublish && latestRev <= d.sentDiagnosticsRevision {
 		d.diagnosticsRevision = nextRevisionAbove(saturatingIncrement(d.diagnosticsRevision), d.runtimeObservations)
@@ -1331,6 +1341,10 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	if allowDSHRuntime {
 		ev.ActiveOperations = postWelcomeActiveOps
 		ev.AgentRunners = postWelcomeAgentRunners
+	}
+	if allowDSHExtensions {
+		supported := true
+		ev.DshExtensionsSupported = &supported
 	}
 	if err := stream.Send(ctx, ev); err != nil {
 		return err
@@ -1656,6 +1670,7 @@ const serviceFeatureRuntimeHealth = "runtime_health"
 // serviceFeatureDSHRuntime says the Agent Service recognizes the "dsh" runtime
 // type in diagnostics, registrations, and usage payloads.
 const serviceFeatureDSHRuntime = "dsh_runtime"
+const serviceFeatureDSHExtensions = "dsh_extensions"
 
 func (d *Daemon) applyHostMemoryPressure(effectivePressure string) {
 	d.lastHostMemoryPressure.Store(effectivePressure)

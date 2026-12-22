@@ -32,4 +32,5 @@ export const dshSettingsMessages = defineMessages("deepseekHarness", {
   retryLoad: "Retry",
   saveFailed:
     "Could not save DeepSeek Harness extension settings. Please try again.",
+  manageExtensionsLink: "Manage DeepSeek Extensions",
 });
