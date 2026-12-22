@@ -96,14 +96,14 @@ func (a *App) registerW1ACliActionHandlers() {
 		return
 	}
 	registrations := map[string]CliActionHandler{
-		cliActionCodePrivacyPolicyDowngrade: a.privacyPolicyDowngradeExecutor(),
-		cliActionCodePrivacyGlossaryMutate:  a.privacyGlossaryMutateExecutor(),
-		cliActionCodePrivacyVaultClear:      a.privacyVaultClearExecutor(),
-		cliActionCodeModelsDownload:         a.modelsConfirmActionExecutor("download"),
-		cliActionCodeModelsRemove:           a.modelsConfirmActionExecutor("remove"),
-		cliActionCodeModelsLoadForce:        a.modelsConfirmActionExecutor("load"),
-		cliActionCodeModelsKitApply:         a.modelsKitApplyExecutor(),
-		cliActionCodeModelsSourceSwitch:     a.modelsSourceSwitchExecutor(),
+		cliActionCodePrivacyPolicyDowngrade:  a.privacyPolicyDowngradeExecutor(),
+		cliActionCodePrivacyGlossaryMutate:   a.privacyGlossaryMutateExecutor(),
+		cliActionCodePrivacyVaultClear:       a.privacyVaultClearExecutor(),
+		cliActionCodeModelsDownload:          a.modelsConfirmActionExecutor("download"),
+		cliActionCodeModelsRemove:            a.modelsConfirmActionExecutor("remove"),
+		cliActionCodeModelsLoadForce:         a.modelsConfirmActionExecutor("load"),
+		cliActionCodeModelsKitApply:          a.modelsKitApplyExecutor(),
+		cliActionCodeModelsSourceSwitch:      a.modelsSourceSwitchExecutor(),
 		cliActionCodeModelsMagpieTakeover:    a.modelsMagpieTakeoverExecutor(),
 		cliActionCodeModelsMagpieRestore:     a.modelsMagpieRestoreExecutor(),
 		cliActionCodeModelsMultimodalInstall: a.modelsMultimodalConfirmExecutor("install"),
