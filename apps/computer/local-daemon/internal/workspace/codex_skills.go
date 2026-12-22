@@ -85,10 +85,11 @@ type compiledCodexSkillRule struct {
 }
 
 type codexSkillRoot struct {
-	dir            string
-	source         string
-	sourcePriority int
-	isNativeRoot   bool
+	dir                string
+	source             string
+	sourcePriority     int
+	isNativeRoot       bool
+	suppressOnlyNative bool
 }
 
 type codexDiscoveredSkill struct {
@@ -175,7 +176,8 @@ type seenSkillIdentity struct {
 }
 
 type seenWalkDirIdentity struct {
-	dirInfo os.FileInfo
+	dirInfo        os.FileInfo
+	walkedDirectly bool
 }
 
 type manifestCheckState int
@@ -275,16 +277,14 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 		roots                    []codexSkillRoot
 		canonicalUserSkills      string
 		canonicalHomeCodexSkills string
+		homeCodexSkillsDir       string
 	)
 	if userHome != "" {
 		userSkillsDir := filepath.Join(userHome, ".agents", "skills")
 		if resolved, err := filepath.EvalSymlinks(userSkillsDir); err == nil {
 			canonicalUserSkills = filepath.Clean(resolved)
 		}
-		homeCodexSkillsDir := filepath.Join(userHome, ".codex", "skills")
-		if resolved, err := filepath.EvalSymlinks(homeCodexSkillsDir); err == nil {
-			canonicalHomeCodexSkills = filepath.Clean(resolved)
-		}
+		homeCodexSkillsDir = filepath.Join(userHome, ".codex", "skills")
 		roots = append(roots, codexSkillRoot{
 			dir:            userSkillsDir,
 			source:         "user",
@@ -464,14 +464,6 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 		return path
 	}
 
-	if canonicalHomeCodexSkills != "" {
-		if info, err := os.Stat(canonicalHomeCodexSkills); err == nil && info.IsDir() {
-			canonicalHomeCodexSkills = canonicalDirByIdentity(info, canonicalHomeCodexSkills)
-		} else {
-			canonicalHomeCodexSkills = ""
-		}
-	}
-
 	allowedCanonicalRoots := make([]string, 0, len(roots))
 	seenAllowedRoot := make(map[string]bool, len(roots))
 	for _, root := range roots {
@@ -512,6 +504,50 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 		skippedInvalidCount int
 		nativeVisibilityErr error
 	)
+
+	// When a custom CODEX_HOME is used alongside a separate default
+	// $HOME/.codex/skills directory (distinct by os.SameFile), Codex CLI still
+	// discovers $HOME/.codex/skills as scope=repo whenever cwd == HOME. Walk it
+	// under the same shared 4096-entry and depth budgets strictly as a
+	// suppress-only native root so its manifests receive exact-path disable
+	// rules and SkillDigest coverage without polluting custom CODEX_HOME's
+	// discovered source catalog.
+	if homeCodexSkillsDir != "" {
+		if _, lstatErr := os.Lstat(homeCodexSkillsDir); lstatErr != nil {
+			if isPermissionError(lstatErr) {
+				return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
+			}
+		} else if resolved, resolveErr := filepath.EvalSymlinks(homeCodexSkillsDir); resolveErr != nil {
+			if isPermissionError(resolveErr) {
+				return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
+			}
+			if !errors.Is(resolveErr, os.ErrNotExist) {
+				_, statErr := os.Stat(homeCodexSkillsDir)
+				if isSymlinkLoopError(resolveErr) || isSymlinkLoopError(statErr) || strings.Contains(resolveErr.Error(), "too many links") {
+					nativeVisibilityErr = fmt.Errorf("%w: symlink resolution loop in default Codex Skill tree", ErrCodexNativeVisibilityUnsafe)
+				}
+			}
+		} else {
+			resolved = filepath.Clean(resolved)
+			info, statErr := os.Stat(resolved)
+			if statErr != nil {
+				if isPermissionError(statErr) {
+					return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
+				}
+			} else if info.IsDir() {
+				canonicalHomeCodexSkills = canonicalDirByIdentity(info, resolved)
+				if !seenAllowedRoot[canonicalHomeCodexSkills] {
+					roots = append(roots, codexSkillRoot{
+						dir:                homeCodexSkillsDir,
+						source:             "codex",
+						sourcePriority:     codexSourcePriorityCodex,
+						isNativeRoot:       true,
+						suppressOnlyNative: true,
+					})
+				}
+			}
+		}
+	}
 	seenCanonical := make(map[string]*codexDiscoveredSkill)
 	seenByFold := make(map[string][]seenSkillIdentity)
 	recordUnsafeDir := func(ownerDir string, isNative bool, reason string) {
@@ -532,9 +568,11 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 		return append(paths, candidate)
 	}
 	recordUnprojected := func(root codexSkillRoot, graphDir, directDir string, isDirect bool, dirInfo os.FileInfo, insp confinedManifestInspection, parsedName, nativeEntryManifest string) {
-		manifestPath := filepath.Join(directDir, "SKILL.md")
-		if directDir == "" {
-			manifestPath = filepath.Join(graphDir, "SKILL.md")
+		manifestPath := filepath.Join(graphDir, "SKILL.md")
+		dirName := filepath.Base(graphDir)
+		if isDirect && directDir != "" {
+			manifestPath = filepath.Join(directDir, "SKILL.md")
+			dirName = filepath.Base(directDir)
 		}
 		// Treat both $HOME/.agents/skills and $HOME/.codex/skills (which Codex
 		// CLI discovers as scope=repo whenever cwd == HOME) as natively visible
@@ -549,6 +587,7 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 			}
 			if isDirect && !existing.directOnDisk {
 				existing.canonicalPath = manifestPath
+				existing.dirName = dirName
 				existing.directOnDisk = true
 			}
 			if nativeEntryManifest != "" {
@@ -568,14 +607,14 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 			dirInfo:          dirInfo,
 			source:           root.source,
 			parsedName:       parsedName,
-			dirName:          filepath.Base(graphDir),
+			dirName:          dirName,
 			size:             insp.size,
 			headSHA:          insp.headSHA,
 			nativeVisible:    nativeVisible,
 			directOnDisk:     isDirect,
 		}
 	}
-	inspectDirectoryManifest := func(root codexSkillRoot, graphDir, rawDir string, isDirect bool, dirInfo os.FileInfo, nativeEntryManifest string) {
+	inspectDirectoryManifest := func(root codexSkillRoot, graphDir, directDir string, isDirect bool, dirInfo os.FileInfo, nativeEntryManifest string) {
 		insp := inspectConfinedManifestState(graphDir)
 		switch insp.state {
 		case manifestMissing:
@@ -590,18 +629,22 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 			skippedInvalidCount++
 			return
 		case manifestUnprojectedRegular:
-			skippedInvalidCount++
-			recordUnprojected(root, graphDir, rawDir, isDirect, dirInfo, insp, insp.parsedName, nativeEntryManifest)
+			if unprojectedByGraph[graphDir] == nil {
+				skippedInvalidCount++
+			}
+			recordUnprojected(root, graphDir, directDir, isDirect, dirInfo, insp, insp.parsedName, nativeEntryManifest)
 			return
 		case manifestRegularValid:
 		}
 
 		canonicalManifest := filepath.Join(graphDir, "SKILL.md")
-		if isDirect && rawDir != "" {
-			canonicalManifest = filepath.Join(rawDir, "SKILL.md")
+		if isDirect && directDir != "" {
+			canonicalManifest = filepath.Join(directDir, "SKILL.md")
 		}
 		if existing := seenCanonical[filepath.Join(graphDir, "SKILL.md")]; existing != nil {
-			duplicateCount++
+			if !root.suppressOnlyNative {
+				duplicateCount++
+			}
 			if isDirect && !existing.directOnDisk {
 				existing.skill.Path = canonicalManifest
 				existing.directOnDisk = true
@@ -624,7 +667,9 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 			}
 		}
 		if existingSameFile != nil {
-			duplicateCount++
+			if !root.suppressOnlyNative {
+				duplicateCount++
+			}
 			if isDirect && !existingSameFile.directOnDisk {
 				existingSameFile.skill.Path = canonicalManifest
 				existingSameFile.directOnDisk = true
@@ -636,10 +681,21 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 			return
 		}
 
+		// Suppress-only native roots (separate default $HOME/.codex/skills when
+		// running with a custom CODEX_HOME) never enter the discovered source
+		// catalog; record every regular manifest strictly for exact-path
+		// suppression and SkillDigest accounting.
+		if root.suppressOnlyNative {
+			recordUnprojected(root, graphDir, directDir, isDirect, dirInfo, insp, parseSkillFrontmatterName(insp.raw), nativeEntryManifest)
+			return
+		}
+
 		meta, ok := parseSkillFrontmatter(insp.raw)
 		if !ok {
-			skippedInvalidCount++
-			recordUnprojected(root, graphDir, rawDir, isDirect, dirInfo, insp, parseSkillFrontmatterName(insp.raw), nativeEntryManifest)
+			if unprojectedByGraph[graphDir] == nil {
+				skippedInvalidCount++
+			}
+			recordUnprojected(root, graphDir, directDir, isDirect, dirInfo, insp, parseSkillFrontmatterName(insp.raw), nativeEntryManifest)
 			return
 		}
 		enabled, explicitlyEnabled := resolveCodexSkillEnabled(rules, canonicalManifest, graphDir, insp.info, dirInfo, meta.Name, root.source)
@@ -692,8 +748,12 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 	// OpenAI docs, Skill authoring) rather than the Agent. Every non-hidden
 	// directory is walked recursively even when it contains its own SKILL.md
 	// so nested child Skills cannot escape budget enforcement or disable rules.
-	var walkDir func(root codexSkillRoot, currentDir, currentCanonicalDir string, depth int, activeAncestors, walkedDirs map[string][]seenWalkDirIdentity) error
-	walkDir = func(root codexSkillRoot, currentDir, currentCanonicalDir string, depth int, activeAncestors, walkedDirs map[string][]seenWalkDirIdentity) error {
+	// Track directFromRoot so symlink-ancestor traversal (e.g. 00-alias ->
+	// Collection) never locks a case-variant alias spelling as on-disk truth;
+	// a subsequent full direct-from-root walk upgrades the node and its
+	// descendants to exact on-disk entry names.
+	var walkDir func(root codexSkillRoot, rootCanonicalDir, currentDir, currentCanonicalDir, currentDirectDir string, directFromRoot bool, depth int, activeAncestors, walkedDirs map[string][]seenWalkDirIdentity) error
+	walkDir = func(root codexSkillRoot, rootCanonicalDir, currentDir, currentCanonicalDir, currentDirectDir string, directFromRoot bool, depth int, activeAncestors, walkedDirs map[string][]seenWalkDirIdentity) error {
 		entries, exceeded, err := readBoundedDirEntries(currentDir, MaxCodexSkillScanEntries-scannedEntries)
 		if err != nil {
 			return err
@@ -760,6 +820,9 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 			canonicalDir = canonicalDirByIdentity(dirInfo, rawCanonicalDir)
 			dirFold := strings.ToLower(canonicalDir)
 			withinAllowed := isWithinAnyCanonicalRoot(allowedCanonicalRoots, canonicalDir) || seenAllowedRoot[canonicalDir]
+			if !withinAllowed && root.suppressOnlyNative {
+				withinAllowed = isWithinOrEqualCanonicalRoot(rootCanonicalDir, canonicalDir)
+			}
 			if !withinAllowed {
 				skippedInvalidCount++
 				recordUnsafeDir(currentCanonicalDir, root.isNativeRoot, "symlink resolves outside allowed Skill roots")
@@ -789,21 +852,43 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 			}
 
 			var nativeEntryManifest string
-			if root.isNativeRoot && canonicalUserSkills != "" {
+			if root.isNativeRoot && rootCanonicalDir != "" {
 				if relEntry, relErr := filepath.Rel(root.dir, entryPath); relErr == nil && relEntry != "." && relEntry != ".." && !strings.HasPrefix(relEntry, ".."+string(filepath.Separator)) {
-					nativeEntryManifest = filepath.Join(canonicalUserSkills, relEntry, "SKILL.md")
+					nativeEntryManifest = filepath.Join(rootCanonicalDir, relEntry, "SKILL.md")
 				}
+			}
+
+			childDirectFromRoot := directFromRoot && !isSymlinkEntry
+			childDirectDir := ""
+			if childDirectFromRoot && currentDirectDir != "" {
+				childDirectDir = filepath.Join(currentDirectDir, entry.Name())
 			}
 
 			// Inspect SKILL.md at this directory (if any), AND continue
 			// descending into its subdirectories so nested Skills inside a
 			// Skill directory are never missed (P1-2).
-			inspectDirectoryManifest(root, canonicalDir, rawCanonicalDir, !isSymlinkEntry, dirInfo, nativeEntryManifest)
+			inspectDirectoryManifest(root, canonicalDir, childDirectDir, childDirectFromRoot, dirInfo, nativeEntryManifest)
 
-			if hasVisitedDir(walkedDirs, dirFold, dirInfo) {
+			skipWalk := false
+			for i := range walkedDirs[dirFold] {
+				if os.SameFile(walkedDirs[dirFold][i].dirInfo, dirInfo) {
+					if childDirectFromRoot && !walkedDirs[dirFold][i].walkedDirectly {
+						walkedDirs[dirFold][i].walkedDirectly = true
+					} else {
+						skipWalk = true
+					}
+					break
+				}
+			}
+			if skipWalk {
 				continue
 			}
-			walkedDirs[dirFold] = append(walkedDirs[dirFold], seenWalkDirIdentity{dirInfo: dirInfo})
+			if !hasVisitedDir(walkedDirs, dirFold, dirInfo) {
+				walkedDirs[dirFold] = append(walkedDirs[dirFold], seenWalkDirIdentity{
+					dirInfo:        dirInfo,
+					walkedDirectly: childDirectFromRoot,
+				})
+			}
 			if depth+1 >= maxCodexSkillWalkDepth {
 				childEntries, childExceeded, childErr := readBoundedDirEntries(entryPath, MaxCodexSkillScanEntries-scannedEntries)
 				if childErr != nil {
@@ -843,7 +928,7 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 				continue
 			}
 			activeAncestors[dirFold] = append(activeAncestors[dirFold], seenWalkDirIdentity{dirInfo: dirInfo})
-			walkErr := walkDir(root, entryPath, canonicalDir, depth+1, activeAncestors, walkedDirs)
+			walkErr := walkDir(root, rootCanonicalDir, entryPath, canonicalDir, childDirectDir, childDirectFromRoot, depth+1, activeAncestors, walkedDirs)
 			activeAncestors[dirFold] = activeAncestors[dirFold][:len(activeAncestors[dirFold])-1]
 			if walkErr != nil {
 				return walkErr
@@ -872,16 +957,17 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome string, rawConfig 
 			strings.ToLower(cleanRoot): {{dirInfo: rootInfo}},
 		}
 		walkedDirs := map[string][]seenWalkDirIdentity{
-			strings.ToLower(cleanRoot): {{dirInfo: rootInfo}},
+			strings.ToLower(cleanRoot): {{dirInfo: rootInfo, walkedDirectly: true}},
 		}
 		// Inspect any SKILL.md placed directly inside the scan root itself
-		// (e.g. ~/.agents/skills/SKILL.md) before walking child entries (P1-2).
+		// (e.g. ~/.agents/skills/SKILL.md or ~/.codex/skills/SKILL.md) before
+		// walking child entries (P1-2).
 		var rootNativeManifest string
-		if root.isNativeRoot && canonicalUserSkills != "" {
-			rootNativeManifest = filepath.Join(canonicalUserSkills, "SKILL.md")
+		if root.isNativeRoot && cleanRoot != "" {
+			rootNativeManifest = filepath.Join(cleanRoot, "SKILL.md")
 		}
 		inspectDirectoryManifest(root, cleanRoot, cleanRoot, true, rootInfo, rootNativeManifest)
-		if err := walkDir(root, root.dir, cleanRoot, 0, activeAncestors, walkedDirs); err != nil {
+		if err := walkDir(root, cleanRoot, root.dir, cleanRoot, cleanRoot, true, 0, activeAncestors, walkedDirs); err != nil {
 			return codexSkillCatalog{}, err
 		}
 	}

@@ -62,18 +62,31 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 	if !filepath.IsAbs(home) || !filepath.IsAbs(opts.SharedHome) || filepath.Clean(home) == filepath.Clean(opts.SharedHome) {
 		return CodexProjection{}, errors.New("Codex projection requires distinct absolute source and Runtime homes")
 	}
-	config, err := readProjectionSource(filepath.Join(opts.SharedHome, "config.toml"))
-	if err != nil {
-		if isPermissionError(err) {
-			return CodexProjection{}, ErrCodexConfigUnreadable
+	// Enforce the 4 MiB config.toml cap BEFORE TOML parsing so oversized files
+	// (whether 4 MiB+1 malformed TOML or 32 MiB+1 valid TOML) always classify
+	// as ErrCodexConfigLimitExceeded rather than unreadable or a generic error.
+	var (
+		config    []byte
+		configErr error
+	)
+	rawConfig, readConfigErr := readBoundedRegularFile(filepath.Join(opts.SharedHome, "config.toml"), maxCodexConfigBytes, ErrCodexConfigLimitExceeded)
+	if readConfigErr != nil {
+		if errors.Is(readConfigErr, ErrCodexConfigLimitExceeded) {
+			configErr = ErrCodexConfigLimitExceeded
+		} else {
+			configErr = ErrCodexConfigUnreadable
 		}
-		return CodexProjection{}, err
+	} else {
+		config = rawConfig
 	}
 	settings := make(map[string]any)
-	if len(config) != 0 {
+	if configErr == nil && len(config) != 0 {
 		if err := toml.Unmarshal(config, &settings); err != nil {
-			return CodexProjection{}, ErrCodexConfigUnreadable
+			configErr = ErrCodexConfigUnreadable
 		}
+	}
+	if configErr != nil {
+		return CodexProjection{}, failClosedCodexHomeOnConfigError(home, opts, configErr, logger)
 	}
 	stripCodexUserKeys(settings)
 	if profiles, ok := settings["profiles"].(map[string]any); ok {
@@ -364,6 +377,61 @@ func isLowerHexSHA256(value string) bool {
 	return true
 }
 
+// failClosedCodexHomeOnConfigError validates any existing projection record
+// first (so corrupt state is never silently mutated), then cleans pre-existing
+// managed Skill links in the pinned skills directory before returning the
+// path-free config error.
+func failClosedCodexHomeOnConfigError(home string, opts CodexHomeOptions, configErr error, logger *slog.Logger) error {
+	root, openErr := os.OpenRoot(home)
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			return sanitizeCodexSkillSyncError(configErr)
+		}
+		return sanitizeCodexSkillSyncError(errors.Join(configErr, stripPathError(openErr)))
+	}
+	defer root.Close()
+	if source, statErr := os.Stat(opts.SharedHome); statErr == nil {
+		target, targetErr := root.Stat(".")
+		if targetErr != nil {
+			return stripPathError(targetErr)
+		}
+		if os.SameFile(source, target) {
+			return errors.New("Codex source resolves to the Runtime home")
+		}
+	}
+	previousBytes, readErr := root.ReadFile(projectionState)
+	if readErr != nil {
+		if !errors.Is(readErr, os.ErrNotExist) {
+			return stripPathError(readErr)
+		}
+	} else if _, parseErr := parseCodexProjectionRecord(previousBytes); parseErr != nil {
+		return parseErr
+	}
+	if opts.probeOnly {
+		return sanitizeCodexSkillSyncError(configErr)
+	}
+	finalErr := configErr
+	skillsRoot, openSkillsErr := root.OpenRoot("skills")
+	if openSkillsErr == nil {
+		defer skillsRoot.Close()
+		if cleanErr := cleanupProjectedCodexSkills(skillsRoot, logger); cleanErr != nil {
+			finalErr = errors.Join(finalErr, fmt.Errorf("cleanup stale Codex Skill projections: %w", cleanErr))
+		}
+	} else if !errors.Is(openSkillsErr, os.ErrNotExist) {
+		finalErr = errors.Join(finalErr, fmt.Errorf("open Codex skills directory for cleanup: %w", stripPathError(openSkillsErr)))
+	}
+	sanitizedErr := sanitizeCodexSkillSyncError(finalErr)
+	if logger != nil {
+		logger.Warn(
+			"Codex Skill projection unavailable",
+			"error", sanitizedErr,
+			"impact", "Codex home preparation failed closed so disable rules and stale skill projections cannot leak",
+			"remediation", "fix the Codex config.toml, skill directory size, or skills directory permissions and re-run",
+		)
+	}
+	return fmt.Errorf("project Codex skills: %w", sanitizedErr)
+}
+
 // sanitizeCodexSkillSyncError removes raw host filesystem paths from known
 // unreadable-directory and unreadable-config errors while preserving errors.Is
 // chains (including errors.Join cleanup failures).
@@ -386,6 +454,8 @@ func sanitizeCodexSkillSyncError(err error) error {
 		return ErrSkillDirectoryUnreadable
 	case errors.Is(err, ErrCodexConfigUnreadable):
 		return ErrCodexConfigUnreadable
+	case errors.Is(err, ErrCodexConfigLimitExceeded):
+		return ErrCodexConfigLimitExceeded
 	default:
 		return stripPathError(err)
 	}
