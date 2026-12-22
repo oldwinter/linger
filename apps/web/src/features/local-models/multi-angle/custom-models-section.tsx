@@ -943,6 +943,7 @@ export function CustomModelsSection({
                         {model.can_remove && !isDownloading ? (
                           <Button
                             data-custom-remove-btn={model.id}
+                            data-voice-risk="never"
                             disabled={busyModelId !== null}
                             loading={isBusy}
                             onClick={() =>
