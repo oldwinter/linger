@@ -653,7 +653,7 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 			hasUnsafeControl := hadUnclosedFilterControl ||
 				wasThinkingOpen ||
 				piMessageEndsInThinking(message.Content) ||
-				piTextHasUnsafeTruncatedControl(rawText)
+				piTextHasUnclosedTruncatedControl(rawText)
 			hasVisibleOutput := piHasVisibleText(t.output)
 			if !t.oneShot && !isOverflow && !hasToolCalls && !hasUnsafeControl && hasVisibleOutput {
 				// Preserve visible prose generated before the single-response

@@ -11991,6 +11991,30 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
   )) as MessageEndResult;
   expect(plainResult).toBeUndefined();
 
+  // 1b. Round-3 P2: closed private blocks followed by public prose preserve
+  // cleanly at stopReason="length" (zero unclosed private/control state).
+  for (const closedBlockText of [
+    "<think>plan</think>Visible answer",
+    "<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer",
+  ]) {
+    handlers.get("before_provider_request")?.(
+      { payload: { max_tokens: 4096 } },
+      ctx,
+    );
+    const closedBlockResult = (await handlers.get("message_end")?.(
+      {
+        message: {
+          role: "assistant",
+          stopReason: "length",
+          content: [{ type: "text", text: closedBlockText }],
+          usage: { input: 200, output: 4096 },
+        },
+      },
+      ctx,
+    )) as MessageEndResult;
+    expect(closedBlockResult).toBeUndefined();
+  }
+
   // 2. Truncated tool call with retries exhausted STILL rewrites to stopReason="error" and omits via context_edit.
   handlers.get("before_provider_request")?.(
     { payload: { max_tokens: 4096 } },
@@ -12050,6 +12074,22 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
     [{ type: "text", text: "<scratchpad>private-note" }],
     [{ type: "text", text: "<thought>private-note" }],
     [{ type: "text", text: '<tool_call>{"name":"bash"' }],
+    // Round-3 mirrors: escape-decoded keys, envelope after a closed private
+    // block, direct private special token, attributed tool-call header.
+    [
+      {
+        type: "text",
+        text: '{"\\u0061ction":"NO_REPLY","content":"private-note',
+      },
+    ],
+    [
+      {
+        type: "text",
+        text: '<think>plan</think>{"action":"NO_REPLY","content":"private-note',
+      },
+    ],
+    [{ type: "text", text: "<|analysis|> private-note" }],
+    [{ type: "text", text: '<tool_call id="1">private-note' }],
     [
       { type: "text", text: "Pre-thought text" },
       { type: "thinking", thinking: "Cut off mid-thinking" },

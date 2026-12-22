@@ -38,16 +38,32 @@ const CONTROL_TAG_NAMES = [
   "reasoning",
   "tool_call",
   "tool_response",
+  "function_call",
+  "invoke",
 ];
 
-const UNSAFE_CONTROL_TAG_PATTERN =
-  /<\/?(?:think|thinking|scratchpad|thought|analysis|reasoning|tool_call|tool_response)(?:\b|[\s>/]|$)/i;
+const STRICT_CONTROL_KEYS = new Set([
+  "action",
+  "no_reply",
+  "tool_call",
+  "tool_calls",
+  "tool_name",
+  "function_call",
+]);
 
-const UNSAFE_CHANNEL_PATTERN =
-  /<\|channel\|>|<\|(?:analysis|commentary|thought|internal)\|>/i;
-
-const CONTROL_ENVELOPE_KEY_PATTERN =
-  /"(?:action|no_reply|tool_call|tool_calls|tool_name|function_call)"\s*:/;
+// Direct harmony-style special tokens that open a private channel payload
+// without a preceding <|channel|> header.
+const PRIVATE_DIRECT_TOKENS = new Set([
+  "analysis",
+  "commentary",
+  "thought",
+  "thinking",
+  "reasoning",
+  "scratchpad",
+  "internal",
+  "tool_call",
+  "function_call",
+]);
 
 const CONTROL_ENVELOPE_FIRST_KEYS = [
   "action",
@@ -67,69 +83,239 @@ const CONTROL_ENVELOPE_FIRST_KEYS = [
   "parameters",
 ];
 
+function isJSONSpace(c) {
+  return c === " " || c === "\t" || c === "\n" || c === "\r";
+}
+
+// Decodes JSON string escapes (\uXXXX including surrogate pairs, \", \\,
+// \/, \b, \f, \n, \r, \t) in raw string content. dangling reports an
+// incomplete escape at EOF, whose decoded prefix could still complete a
+// control key.
+function decodeJSONStringContent(content) {
+  let decoded = "";
+  let dangling = false;
+  for (let i = 0; i < content.length; ) {
+    const c = content[i];
+    if (c !== "\\") {
+      decoded += c;
+      i += 1;
+      continue;
+    }
+    if (i + 1 >= content.length) {
+      dangling = true;
+      break;
+    }
+    const e = content[i + 1];
+    switch (e) {
+      case '"':
+      case "\\":
+      case "/":
+        decoded += e;
+        i += 2;
+        break;
+      case "b":
+        decoded += "\b";
+        i += 2;
+        break;
+      case "f":
+        decoded += "\f";
+        i += 2;
+        break;
+      case "n":
+        decoded += "\n";
+        i += 2;
+        break;
+      case "r":
+        decoded += "\r";
+        i += 2;
+        break;
+      case "t":
+        decoded += "\t";
+        i += 2;
+        break;
+      case "u": {
+        if (i + 6 > content.length) {
+          dangling = true;
+          i = content.length;
+          break;
+        }
+        const hex = content.slice(i + 2, i + 6);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+          decoded += "�";
+          i += 6;
+          break;
+        }
+        // Appending both code units composes surrogate pairs naturally.
+        decoded += String.fromCharCode(parseInt(hex, 16));
+        i += 6;
+        break;
+      }
+      default:
+        decoded += e;
+        i += 2;
+        break;
+    }
+  }
+  return { decoded, dangling };
+}
+
 function hasControlEnvelope(text) {
-  // Complete and truncated (mid-JSON) control/tool envelopes fail closed:
-  // a truncated prefix never parses, so inspect the first-key prefix.
-  if (CONTROL_ENVELOPE_KEY_PATTERN.test(text)) {
+  // Complete and truncated (mid-JSON) control/tool envelopes fail closed.
+  // Keys are compared after JSON escape decoding, so {"\u0061ction":...}
+  // counts as "action"; an unterminated first key whose decoded prefix (or
+  // dangling escape) could still complete a control key fails closed too.
+  if (text.trim() === "{") {
     return true;
   }
+  let firstNonWS = -1;
   for (let i = 0; i < text.length; i += 1) {
-    if (text[i] !== "{") {
+    if (!isJSONSpace(text[i])) {
+      firstNonWS = i;
+      break;
+    }
+  }
+  for (let i = 0; i < text.length; ) {
+    if (text[i] !== '"') {
+      i += 1;
       continue;
     }
-    const isLead = text.slice(0, i).trim() === "";
-    let j = i + 1;
-    while (j < text.length && /\s/.test(text[j])) {
-      j += 1;
-    }
-    if (j >= text.length) {
-      if (isLead) {
-        return true;
+    let prevIdx = -1;
+    let prev = "";
+    for (let p = i - 1; p >= 0; p -= 1) {
+      if (!isJSONSpace(text[p])) {
+        prevIdx = p;
+        prev = text[p];
+        break;
       }
-      continue;
     }
-    if (text[j] !== '"') {
-      continue;
-    }
-    let k = j + 1;
+    const isFirstKey = prev === "{";
+    const isLeadBrace = isFirstKey && prevIdx === firstNonWS;
+    let j = i + 1;
     let escaped = false;
     let closed = false;
-    while (k < text.length) {
-      const c = text[k];
+    while (j < text.length) {
+      const c = text[j];
       if (escaped) {
         escaped = false;
-        k += 1;
+        j += 1;
         continue;
       }
       if (c === "\\") {
         escaped = true;
-        k += 1;
+        j += 1;
         continue;
       }
       if (c === '"') {
         closed = true;
         break;
       }
-      k += 1;
+      j += 1;
     }
     if (!closed) {
-      const partial = text.slice(j + 1);
-      if (partial === "") {
-        if (isLead) {
-          return true;
-        }
-        continue;
-      }
-      if (CONTROL_ENVELOPE_FIRST_KEYS.some((key) => key.startsWith(partial))) {
+      const { decoded, dangling } = decodeJSONStringContent(text.slice(i + 1));
+      if (STRICT_CONTROL_KEYS.has(decoded)) {
         return true;
       }
+      if (isFirstKey) {
+        for (const key of CONTROL_ENVELOPE_FIRST_KEYS) {
+          if (
+            key.startsWith(decoded) &&
+            (decoded !== "" || dangling || isLeadBrace)
+          ) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    const { decoded } = decodeJSONStringContent(text.slice(i + 1, j));
+    let k = j + 1;
+    while (k < text.length && isJSONSpace(text[k])) {
+      k += 1;
+    }
+    if (
+      k < text.length &&
+      text[k] === ":" &&
+      STRICT_CONTROL_KEYS.has(decoded)
+    ) {
+      return true;
+    }
+    if (isFirstKey && CONTROL_ENVELOPE_FIRST_KEYS.includes(decoded)) {
+      return true;
+    }
+    i = j + 1;
+  }
+  return false;
+}
+
+// Parser-state mirror of the Go streaming filter's EOF verdict: unclosed
+// private/tool tags (attributed headers included), an unclosed private
+// channel or direct private special token, or a pending non-final channel
+// header. Closed private blocks followed by public prose are safe.
+function hasUnclosedPrivateMarkup(text) {
+  const counts = new Map();
+  const tagPattern = /<\/?([A-Za-z][A-Za-z0-9_-]*)[^>]*>/g;
+  let match;
+  while ((match = tagPattern.exec(text)) !== null) {
+    const name = match[1].toLowerCase();
+    if (!CONTROL_TAG_NAMES.includes(name)) {
       continue;
     }
-    if (CONTROL_ENVELOPE_FIRST_KEYS.includes(text.slice(j + 1, k))) {
+    if (match[0].startsWith("</")) {
+      counts.set(name, Math.max(0, (counts.get(name) ?? 0) - 1));
+    } else if (!/\/\s*>$/.test(match[0])) {
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+  }
+  for (const count of counts.values()) {
+    if (count > 0) {
       return true;
     }
   }
-  return false;
+  const tokenPattern = /<\|([^|>]*)\|>/g;
+  let inPrivate = false;
+  let pendingChannel = null;
+  while ((match = tokenPattern.exec(text)) !== null) {
+    const core = match[1].trim().toLowerCase();
+    if (core === "channel") {
+      const nameMatch = /^\s*([A-Za-z0-9_-]+)/.exec(
+        text.slice(tokenPattern.lastIndex),
+      );
+      pendingChannel = nameMatch ? nameMatch[1].toLowerCase() : "";
+      inPrivate = false;
+      continue;
+    }
+    if (core === "message") {
+      if (
+        pendingChannel !== null &&
+        pendingChannel !== "" &&
+        pendingChannel !== "final"
+      ) {
+        inPrivate = true;
+      } else if (pendingChannel === "final") {
+        inPrivate = false;
+      }
+      pendingChannel = null;
+      continue;
+    }
+    if (core === "end" || core === "return" || core === "final") {
+      inPrivate = false;
+      pendingChannel = null;
+      continue;
+    }
+    if (PRIVATE_DIRECT_TOKENS.has(core)) {
+      inPrivate = true;
+      pendingChannel = null;
+    }
+  }
+  if (inPrivate) {
+    return true;
+  }
+  return (
+    pendingChannel !== null &&
+    pendingChannel !== "" &&
+    pendingChannel !== "final"
+  );
 }
 
 const PI_ALT_QUOTE = '<|"|>';
@@ -310,9 +496,8 @@ function hasUnsafeTruncatedControlMarkup(content) {
     return false;
   }
   return (
-    UNSAFE_CONTROL_TAG_PATTERN.test(combinedText) ||
-    UNSAFE_CHANNEL_PATTERN.test(combinedText) ||
     hasControlEnvelope(combinedText) ||
+    hasUnclosedPrivateMarkup(combinedText) ||
     hasTrailingPartialControlTag(combinedText) ||
     hasUnclosedInlineCallObject(combinedText)
   );

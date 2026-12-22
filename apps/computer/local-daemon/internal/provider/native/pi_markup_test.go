@@ -12,7 +12,9 @@ var piMarkupExamples = map[string]string{
 	`response:tool{q:<|"|>}|{x}}done`:     "done",
 	`call:tool{"split": "<|"|>{value}"}!`: "!",
 
-	`Début <|analysis|>hidden call:tool{"path":"{value}","nested":{"x":1}} Fin`:        "Début   Fin",
+	// Round-3 P1-2: a direct <|analysis|> token now opens a private channel
+	// payload suppressed until an explicit public/final boundary (none here).
+	`Début <|analysis|>hidden call:tool{"path":"{value}","nested":{"x":1}} Fin`:        "Début ",
 	`a response:tool{value:<|"|>{literal}<|"|>} b`:                                     "a  b",
 	`<plain> & call: prose <|incomplete`:                                               `<plain> & call: prose <|incomplete`,
 	`visible <assistant|> tail`:                                                        "visible  tail",
@@ -55,6 +57,28 @@ var piMarkupExamples = map[string]string{
 	`{"tool_call":{"name":"read","args":"private-note`: `{"tool_call":{"name":"read","args":"private-note`,
 	`{"action":"send_message","content":"hi"}visible`:  "visible",
 	`{"key":"value"} rest`:                             `{"key":"value"} rest`,
+
+	// Round-3 P1-1: JSON key escapes are decoded before control-key checks,
+	// and candidate JSON is buffered at the first visible token even when a
+	// closed private block precedes it (flushed literal only when complete).
+	`{"\u0061ction":"NO_REPLY","content":"private-note`:               `{"\u0061ction":"NO_REPLY","content":"private-note`,
+	`{"act\u0069on":"NO_REPLY","content":"private-note`:               `{"act\u0069on":"NO_REPLY","content":"private-note`,
+	`<think>plan</think>{"action":"NO_REPLY","content":"private-note`: `{"action":"NO_REPLY","content":"private-note`,
+
+	// Round-3 P1-2: direct private special tokens and attributed tool-call
+	// headers suppress until an explicit boundary/close.
+	`<|analysis|>private-note`:                            "",
+	`<|analysis|>plan<|end|>visible`:                      "visible",
+	`<|thought|>plan<|channel|>final<|message|>visible`:   "visible",
+	`<|commentary|>plan<|return|>visible`:                 "visible",
+	`<tool_call id="1">private-note`:                      `<tool_call id="1">private-note`,
+	`<tool_call id="1">secret</tool_call>visible`:         "visible",
+	`<function_call id="1">secret</function_call>visible`: "visible",
+	`<invoke id="1">secret</invoke>visible`:               "visible",
+
+	// Round-3 P2: closed private blocks preserve the public prose cleanly.
+	`<think>plan</think>Visible answer`:                                           "Visible answer",
+	`<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer`: "Visible answer",
 }
 
 func piStreamChunks(chunks []string) string {
@@ -95,7 +119,9 @@ func TestPiMarkupFilterStreamsVisibleTextEarly(t *testing.T) {
 	if got := filter.push("hello <|ana"); got != "hello " {
 		t.Fatalf("pushed = %q", got)
 	}
-	if got := filter.push("lysis|>secret more."); got != " more." {
+	// The completed <|analysis|> token opens a private payload suppressed
+	// until the explicit <|end|> boundary; only public text streams early.
+	if got := filter.push("lysis|>secret<|end|> more."); got != " more." {
 		t.Fatalf("pushed = %q", got)
 	}
 	if got := filter.push(" ca"); got != " " {

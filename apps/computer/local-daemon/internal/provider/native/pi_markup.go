@@ -3,7 +3,9 @@ package native
 import (
 	"encoding/json"
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 // An angle token's closing '>' must lie within the first 64 bytes.
@@ -19,14 +21,13 @@ var (
 		"reasoning",
 		"tool_call",
 		"tool_response",
+		"function_call",
+		"invoke",
 	}
-	piTruncatedControlTagPattern = regexp.MustCompile(`(?i)</?(?:think|thinking|scratchpad|thought|analysis|reasoning|tool_call|tool_response)(?:\b|[\s>/]|$)`)
+	piTruncatedControlTagPattern = regexp.MustCompile(`(?i)</?(?:think|thinking|scratchpad|thought|analysis|reasoning|tool_call|tool_response|function_call|invoke)(?:\b|[\s>/]|$)`)
 	// Harmony-style channel headers carry private reasoning payloads under
 	// non-final channels; any channel header in truncated text fails closed.
-	piChannelControlPattern = regexp.MustCompile(`(?i)<\|channel\|>|<\|(?:analysis|commentary|thought|internal)\|>`)
-	// A JSON key with a control/tool name signals an internal envelope even
-	// when the object is truncated mid-string and json.Valid fails.
-	piControlEnvelopeKeyPattern = regexp.MustCompile(`"(?:action|no_reply|tool_call|tool_calls|tool_name|function_call)"\s*:`)
+	piChannelControlPattern = regexp.MustCompile(`(?i)<\|channel\|>|<\|(?:analysis|commentary|thought|thinking|reasoning|scratchpad|internal|tool_call|function_call)\|>`)
 )
 
 // piToolBlockLimit bounds a leaked XML tool block (<tool_call>...</tool_call>
@@ -78,73 +79,184 @@ var piControlEnvelopeFirstKeys = []string{
 	"content", "input", "parameters",
 }
 
+// piStrictControlKeys are decoded JSON keys that always signal an internal
+// control/tool envelope when they appear as an object key.
+var piStrictControlKeys = map[string]bool{
+	"action": true, "no_reply": true, "tool_call": true,
+	"tool_calls": true, "tool_name": true, "function_call": true,
+}
+
+// piPrivateDirectTokens are harmony-style special tokens that open a private
+// channel payload directly, without a preceding <|channel|> header.
+var piPrivateDirectTokens = map[string]bool{
+	"analysis": true, "commentary": true, "thought": true, "thinking": true,
+	"reasoning": true, "scratchpad": true, "internal": true,
+	"tool_call": true, "function_call": true,
+}
+
+func piIsJSONSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// piDecodeJSONStringContent decodes JSON string escapes (\uXXXX including
+// surrogate pairs, \", \\, \/, \b, \f, \n, \r, \t) in raw string content
+// (the bytes between the quotes). dangling reports an incomplete escape at
+// EOF, whose decoded prefix could still complete a control key.
+func piDecodeJSONStringContent(content string) (decoded string, dangling bool) {
+	var b strings.Builder
+	b.Grow(len(content))
+	for i := 0; i < len(content); {
+		c := content[i]
+		if c != '\\' {
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		if i+1 >= len(content) {
+			return b.String(), true
+		}
+		switch content[i+1] {
+		case '"', '\\', '/':
+			b.WriteByte(content[i+1])
+			i += 2
+		case 'b':
+			b.WriteByte('\b')
+			i += 2
+		case 'f':
+			b.WriteByte('\f')
+			i += 2
+		case 'n':
+			b.WriteByte('\n')
+			i += 2
+		case 'r':
+			b.WriteByte('\r')
+			i += 2
+		case 't':
+			b.WriteByte('\t')
+			i += 2
+		case 'u':
+			if i+6 > len(content) {
+				return b.String(), true
+			}
+			v, err := strconv.ParseUint(content[i+2:i+6], 16, 32)
+			if err != nil {
+				b.WriteRune(unicode.ReplacementChar)
+				i += 6
+				continue
+			}
+			r := rune(v)
+			switch {
+			case r >= 0xD800 && r <= 0xDBFF:
+				if i+12 <= len(content) && content[i+6] == '\\' && content[i+7] == 'u' {
+					if v2, err2 := strconv.ParseUint(content[i+8:i+12], 16, 32); err2 == nil {
+						if r2 := rune(v2); r2 >= 0xDC00 && r2 <= 0xDFFF {
+							b.WriteRune(0x10000 + ((r - 0xD800) << 10) + (r2 - 0xDC00))
+							i += 12
+							continue
+						}
+					}
+				}
+				b.WriteRune(unicode.ReplacementChar)
+				i += 6
+			case r >= 0xDC00 && r <= 0xDFFF:
+				b.WriteRune(unicode.ReplacementChar)
+				i += 6
+			default:
+				b.WriteRune(r)
+				i += 6
+			}
+		default:
+			b.WriteByte(content[i+1])
+			i += 2
+		}
+	}
+	return b.String(), false
+}
+
 // piHasControlEnvelope reports whether raw contains a JSON object envelope
-// beginning with a control/tool key, complete or truncated mid-JSON. The
-// strict-key pattern catches envelopes whose control key is not first.
+// beginning with a control/tool key, complete or truncated mid-JSON. Keys
+// are compared after JSON escape decoding, so {"\u0061ction":...} counts as
+// "action"; an unterminated first key whose decoded prefix (or dangling
+// escape) could still complete a control key fails closed as well.
 func piHasControlEnvelope(raw string) bool {
-	if piControlEnvelopeKeyPattern.MatchString(raw) {
+	if strings.TrimSpace(raw) == "{" {
 		return true
 	}
+	firstNonWS := -1
 	for i := 0; i < len(raw); i++ {
-		if raw[i] != '{' {
+		if !piIsJSONSpace(raw[i]) {
+			firstNonWS = i
+			break
+		}
+	}
+	for i := 0; i < len(raw); {
+		if raw[i] != '"' {
+			i++
 			continue
 		}
-		isLead := strings.TrimSpace(raw[:i]) == ""
-		j := i + 1
-		for j < len(raw) && (raw[j] == ' ' || raw[j] == '\t' || raw[j] == '\n' || raw[j] == '\r') {
-			j++
-		}
-		if j >= len(raw) {
-			if isLead {
-				return true
+		// Locate the previous non-whitespace byte to tell first object keys
+		// (immediately after '{') from ordinary string values.
+		prevIdx := -1
+		var prev byte
+		for p := i - 1; p >= 0; p-- {
+			if !piIsJSONSpace(raw[p]) {
+				prevIdx, prev = p, raw[p]
+				break
 			}
-			continue
 		}
-		if raw[j] != '"' {
-			continue
-		}
-		k := j + 1
+		isFirstKey := prev == '{'
+		isLeadBrace := isFirstKey && prevIdx == firstNonWS
+		j := i + 1
 		escaped := false
 		closed := false
-		for k < len(raw) {
-			c := raw[k]
+		for j < len(raw) {
+			c := raw[j]
 			if escaped {
 				escaped = false
-				k++
+				j++
 				continue
 			}
 			if c == '\\' {
 				escaped = true
-				k++
+				j++
 				continue
 			}
 			if c == '"' {
 				closed = true
 				break
 			}
-			k++
+			j++
 		}
 		if !closed {
-			partial := raw[j+1:]
-			if partial == "" {
-				if isLead {
-					return true
-				}
-				continue
-			}
-			for _, key := range piControlEnvelopeFirstKeys {
-				if strings.HasPrefix(key, partial) {
-					return true
-				}
-			}
-			continue
-		}
-		key := raw[j+1 : k]
-		for _, candidate := range piControlEnvelopeFirstKeys {
-			if key == candidate {
+			decoded, dangling := piDecodeJSONStringContent(raw[i+1:])
+			if piStrictControlKeys[decoded] {
 				return true
 			}
+			if isFirstKey {
+				for _, key := range piControlEnvelopeFirstKeys {
+					if strings.HasPrefix(key, decoded) && (decoded != "" || dangling || isLeadBrace) {
+						return true
+					}
+				}
+			}
+			return false
 		}
+		decoded, _ := piDecodeJSONStringContent(raw[i+1 : j])
+		k := j + 1
+		for k < len(raw) && piIsJSONSpace(raw[k]) {
+			k++
+		}
+		if k < len(raw) && raw[k] == ':' && piStrictControlKeys[decoded] {
+			return true
+		}
+		if isFirstKey {
+			for _, candidate := range piControlEnvelopeFirstKeys {
+				if decoded == candidate {
+					return true
+				}
+			}
+		}
+		i = j + 1
 	}
 	return false
 }
@@ -168,6 +280,7 @@ type piMarkupFilter struct {
 	// stays bounded while content is suppressed across chunk boundaries.
 	angleSuppress  bool
 	tagLastByte    byte
+	tagTool        bool
 	channelBuf     []byte
 	hasChannel     bool
 	channelPrivate bool
@@ -254,6 +367,25 @@ func piTextHasUnsafeTruncatedControl(raw string) bool {
 	return f.hasUnclosedControl()
 }
 
+// piTextHasUnclosedTruncatedControl is the parser-state gate for Pi
+// max_tokens preservation: raw is unsafe only when a control/tool envelope
+// is present (keys compared after JSON escape decoding) or the streaming
+// markup parser ends inside an unclosed private tag/channel, tool block,
+// inline call object, leading JSON object, or partial control tag. Closed
+// private blocks followed by public prose are safe and preserve cleanly
+// (their sanitized public text is what gets delivered).
+func piTextHasUnclosedTruncatedControl(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	if piHasControlEnvelope(raw) {
+		return true
+	}
+	var f piMarkupFilter
+	_ = f.push(raw)
+	return f.hasUnclosedControl()
+}
+
 func piNameByte(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-'
 }
@@ -264,6 +396,10 @@ func piToolBlockCloseTag(name string) string {
 		return "</tool_call>"
 	case "tool_response":
 		return "</tool_response>"
+	case "function_call":
+		return "</function_call>"
+	case "invoke":
+		return "</invoke>"
 	default:
 		return ""
 	}
@@ -280,16 +416,18 @@ func (f *piMarkupFilter) push(chunk string) string {
 func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 	switch f.state {
 	case piPlain:
+		// leadDone tracks whether any *visible* public byte has been
+		// emitted yet. Silently consumed private blocks, channels, and
+		// tokens do not clear it, so a candidate JSON object is still
+		// buffered when "{" is the first visible token after a closed
+		// private block (e.g. <think>plan</think>{"action":...}).
 		switch c {
 		case '<':
-			f.leadDone = true
 			f.state = piAngle
 		case 'c':
-			f.leadDone = true
 			f.prefix = "call:"
 			f.state = piPrefix
 		case 'r':
-			f.leadDone = true
 			f.prefix = "response:"
 			f.state = piPrefix
 		case '{':
@@ -329,6 +467,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			}
 			return
 		}
+		f.leadDone = true
 		out.Write(f.held)
 		f.held = f.held[:0]
 		f.state = piPlain
@@ -350,6 +489,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			for _, prefix := range []string{"call:", "response:"} {
 				n := len(prefix) - 1
 				if len(name) >= n && string(name[len(name)-n:]) == prefix[:n] {
+					f.leadDone = true
 					out.Write(f.held[:len(f.held)-n])
 					f.held = append(f.held[:0], prefix...)
 					f.prefix = prefix
@@ -357,6 +497,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				}
 			}
 		}
+		f.leadDone = true
 		out.Write(f.held)
 		f.held = f.held[:0]
 		f.state = piPlain
@@ -367,12 +508,22 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			return
 		}
 		body := string(f.held[1:])
-		if c != '>' && (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '/') && piIsPrivateBlockTag(body) {
-			// Attributed or self-closing private tag header: drop bytes
-			// until '>' in piTagAttrs, then suppress to the close tag.
-			f.closeTag = "</" + strings.ToLower(body) + ">"
+		if c != '>' && (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '/') &&
+			(piIsPrivateBlockTag(body) || piToolBlockCloseTag(strings.ToLower(body)) != "") {
+			// Attributed or self-closing private/tool tag header: consume
+			// bytes until '>' in piTagAttrs, then suppress to close tag.
+			// Tool headers keep their bytes in held so piXMLToolBlock can
+			// reconstruct/flush them like a bare <tool_call> header.
+			lower := strings.ToLower(body)
+			f.tagTool = !piIsPrivateBlockTag(body)
+			if f.tagTool {
+				f.closeTag = piToolBlockCloseTag(lower)
+				f.held = append(f.held, c)
+			} else {
+				f.closeTag = "</" + lower + ">"
+				f.held = f.held[:0]
+			}
 			f.tagLastByte = c
-			f.held = f.held[:0]
 			f.state = piTagAttrs
 			return
 		}
@@ -388,7 +539,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 					f.channelBuf = f.channelBuf[:0]
 					f.hasChannel = false
 					f.channelPrivate = false
-				case "end", "return":
+				case "end", "return", "final":
 					f.state = piPlain
 					f.hasChannel = false
 					f.channelPrivate = false
@@ -418,6 +569,15 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 					}
 					return
 				default:
+					if piPrivateDirectTokens[strings.ToLower(core)] {
+						// Direct private special token (<|analysis|>, ...):
+						// suppress like a private channel payload until an
+						// explicit public/final boundary.
+						f.state = piSuppressChannel
+						f.hasChannel = false
+						f.channelPrivate = true
+						return
+					}
 					f.state = piSkipName
 				}
 			}
@@ -457,6 +617,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			return
 		}
 		f.state = piPlain
+		f.leadDone = true
 		out.WriteByte('<')
 		for _, b := range held[1:] {
 			f.consume(b, out)
@@ -475,6 +636,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			f.held = nil
 			f.closeTag = ""
 			f.state = piPlain
+			f.leadDone = true
 			out.WriteByte('<')
 			for _, b := range held[1:] {
 				f.consume(b, out)
@@ -530,12 +692,23 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 	case piLeadJSON:
 		f.consumeLeadJSON(c, out)
 	case piTagAttrs:
+		if f.tagTool {
+			f.held = append(f.held, c)
+		}
 		if c == '>' {
 			if f.angleSuppress {
 				f.angleSuppress = false
+				f.held = f.held[:0]
+				f.tagTool = false
 				f.state = piSuppressChannel
 			} else if f.tagLastByte == '/' {
+				f.held = f.held[:0]
+				f.closeTag = ""
+				f.tagTool = false
 				f.state = piPlain
+			} else if f.tagTool {
+				f.tagTool = false
+				f.state = piXMLToolBlock
 			} else {
 				f.held = f.held[:0]
 				f.state = piPrivateBlock
@@ -644,7 +817,8 @@ func (f *piMarkupFilter) consumeLeadJSON(c byte, out *strings.Builder) {
 			if f.leadKeyString {
 				f.leadKeyString = false
 				if len(f.leadKeyBuf) >= 2 {
-					f.leadKey = string(f.leadKeyBuf[1 : len(f.leadKeyBuf)-1])
+					decoded, _ := piDecodeJSONStringContent(string(f.leadKeyBuf[1 : len(f.leadKeyBuf)-1]))
+					f.leadKey = decoded
 				} else {
 					f.leadKey = ""
 				}

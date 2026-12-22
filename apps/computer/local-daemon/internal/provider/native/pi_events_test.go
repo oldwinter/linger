@@ -1518,6 +1518,13 @@ func TestPiLengthTruncationRejectsEnvelopesAndPrivateChannelsWithoutStreamingLea
 		{"think", []string{"<think>private-note"}, "<think>private-note", "private-note"},
 		{"tool_call tag", []string{`<tool_call>{"name":"bash"`}, `<tool_call>{"name":"bash"`, "bash"},
 		{"partial tool_call tag", []string{"Partial answer <tool_cal"}, "Partial answer <tool_cal", "<tool_cal"},
+		{"escaped action key envelope", []string{`{"\u0061ction":"NO_REPLY","content":"private-note`}, `{"\u0061ction":"NO_REPLY","content":"private-note`, "private-note"},
+		{"envelope after closed think block", []string{`<think>plan</think>{"action":"NO_REPLY","content":"private-note`}, `<think>plan</think>{"action":"NO_REPLY","content":"private-note`, "private-note"},
+		{"envelope after closed think block split", []string{`<think>pl`, `an</think>{"act`, `ion":"NO_REPLY","content":"private-note`}, `<think>plan</think>{"action":"NO_REPLY","content":"private-note`, "private-note"},
+		{"direct analysis token", []string{"<|analysis|> private-note"}, "<|analysis|> private-note", "private-note"},
+		{"direct analysis token split chunks", []string{"<|analy", "sis|> private-note"}, "<|analysis|> private-note", "private-note"},
+		{"attributed tool_call tag", []string{`<tool_call id="1">private-note`}, `<tool_call id="1">private-note`, "private-note"},
+		{"attributed tool_call tag split chunks", []string{`<tool_call id="`, `1">private-note`}, `<tool_call id="1">private-note`, "private-note"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1549,6 +1556,58 @@ func TestPiLengthTruncationRejectsEnvelopesAndPrivateChannelsWithoutStreamingLea
 				if ev.Kind == EventModelResponse && ev.Response != nil && ev.Response.TruncatedReason != "" {
 					t.Fatalf("stamped TruncatedReason=%q on fail-closed response", ev.Response.TruncatedReason)
 				}
+			}
+		})
+	}
+}
+
+func TestPiLengthTruncationPreservesClosedBlockPublicProse(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	cases := []struct {
+		name   string
+		deltas []string
+		raw    string
+	}{
+		{"closed think block", []string{"<think>plan</think>Visible answer"}, "<think>plan</think>Visible answer"},
+		{"closed think block split chunks", []string{"<thi", "nk>plan</thi", "nk>Visible answer"}, "<think>plan</think>Visible answer"},
+		{"analysis to final channel", []string{"<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer"}, "<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer"},
+		{"closed scratchpad block", []string{"<scratchpad>plan</scratchpad>Visible answer"}, "<scratchpad>plan</scratchpad>Visible answer"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := newTestPiTurn(t)
+			turn.contextWindow = 128000
+			turn.maxTokens = 4096
+			turn.apply(piEventFrame{Type: "message_start", Message: json.RawMessage(`{"role":"assistant"}`)}, now)
+			for _, delta := range tc.deltas {
+				turn.apply(piEventFrame{
+					Type:                  "message_update",
+					AssistantMessageEvent: &piAssistantUpdate{Type: "text_delta", Delta: delta},
+				}, now)
+			}
+			for _, ev := range piDrainEmitted(turn) {
+				if ev.Kind == EventText && strings.Contains(ev.Body, "plan") {
+					t.Fatalf("streamed private block payload %q as EventText: %+v", "plan", ev)
+				}
+			}
+			turn.apply(piAssistantEndFrame(t, "length", "", []any{
+				map[string]any{"type": "text", "text": tc.raw},
+			}, 4096), now)
+			if turn.failure != "" || turn.truncatedReason != TruncatedReasonMaxTokens || turn.output != "Visible answer" {
+				t.Fatalf("failure=%q truncatedReason=%q output=%q, want preserved Visible answer with max_tokens", turn.failure, turn.truncatedReason, turn.output)
+			}
+			var gotResp *Event
+			for _, ev := range piDrainEmitted(turn) {
+				if ev.Kind == EventModelResponse {
+					copyEv := ev
+					gotResp = &copyEv
+				}
+			}
+			if gotResp == nil || gotResp.IsError || gotResp.Response == nil || gotResp.Response.TruncatedReason != TruncatedReasonMaxTokens {
+				t.Fatalf("model response = %+v, want non-error max_tokens response", gotResp)
+			}
+			if body, reason := piSafeTruncatedPublicBody(tc.raw); body != "Visible answer" || reason != "" {
+				t.Fatalf("piSafeTruncatedPublicBody(%q) = (%q, %q), want clean Visible answer delivery", tc.raw, body, reason)
 			}
 		})
 	}

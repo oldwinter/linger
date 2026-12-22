@@ -525,7 +525,6 @@ func TestPiTruncatedRoomReplyDeliveryAndGuards(t *testing.T) {
 		{"  \u200b ", piReplyEmpty},
 		{"NO_REPLY", piReplySilent},
 		{`{"action":"NO_REPLY","content":""}`, piReplySilent},
-		{"<think>private</think>visible", piReplyInvalidContent},
 		{`Halfway <tool_call>{"name":"bash"`, piReplyInvalidContent},
 		{`{"action":"send_message","content":"raw json"}`, piReplyInvalidContent},
 		{`{"tool_call":"bash","args":{}}`, piReplyInvalidContent},
@@ -543,6 +542,12 @@ func TestPiTruncatedRoomReplyDeliveryAndGuards(t *testing.T) {
 		{"<scratchpad>private-note", piReplyInvalidContent},
 		{"<thought>private-note", piReplyInvalidContent},
 		{"<think>private-note", piReplyInvalidContent},
+		// Round-3 P1-1/P1-2: escape-decoded keys, envelopes after closed
+		// private blocks, direct private tokens, attributed tool headers.
+		{`{"\u0061ction":"NO_REPLY","content":"private-note`, piReplyInvalidContent},
+		{`<think>plan</think>{"action":"NO_REPLY","content":"private-note`, piReplyInvalidContent},
+		{"<|analysis|> private-note", piReplyInvalidContent},
+		{`<tool_call id="1">private-note`, piReplyInvalidContent},
 	} {
 		if body, reason := piSafeTruncatedPublicBody(tc.raw); body != "" || reason != tc.wantReason {
 			t.Fatalf("piSafeTruncatedPublicBody(%q) = (%q, %q), want (\"\", %q)", tc.raw, body, reason, tc.wantReason)
@@ -550,6 +555,16 @@ func TestPiTruncatedRoomReplyDeliveryAndGuards(t *testing.T) {
 	}
 	if body, reason := piSafeTruncatedPublicBody("  Section 1: Overview.\nSection 2: Details  "); body != "Section 1: Overview.\nSection 2: Details" || reason != "" {
 		t.Fatalf("safe prose rejected: (%q, %q)", body, reason)
+	}
+	// Round-3 P2: closed private blocks preserve/deliver the sanitized
+	// public prose cleanly at stopReason=length.
+	for _, raw := range []string{
+		"<think>plan</think>Visible answer",
+		"<|channel|>analysis<|message|>plan<|channel|>final<|message|>Visible answer",
+	} {
+		if body, reason := piSafeTruncatedPublicBody(raw); body != "Visible answer" || reason != "" {
+			t.Fatalf("closed-block prose %q rejected: (%q, %q)", raw, body, reason)
+		}
 	}
 
 	if runtime.GOOS == "windows" {

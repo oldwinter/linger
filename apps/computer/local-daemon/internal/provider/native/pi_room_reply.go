@@ -86,7 +86,7 @@ const (
 )
 
 var piReplyID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
-var piReplyControl = regexp.MustCompile(`(?i)</?(think|thinking|scratchpad|thought|analysis|reasoning|tool_call|tool_response)\b`)
+var piReplyControl = regexp.MustCompile(`(?i)</?(think|thinking|scratchpad|thought|analysis|reasoning|tool_call|tool_response|function_call|invoke)\b`)
 
 // piHasVisibleText reports whether s contains at least one rune that is neither
 // Unicode whitespace nor an invisible format character (unicode.Cf).
@@ -259,9 +259,26 @@ func (t *piTurn) sendRoomReply(ctx context.Context, messageID, body string) piRo
 
 // piSafeTruncatedPublicBody validates that a max_tokens-truncated assistant
 // output is safe visible prose rather than private scratchpad, control/thinking
-// markup, NO_REPLY silence, or an internal JSON tool/action envelope.
+// markup, NO_REPLY silence, or an internal JSON tool/action envelope. Closed
+// private blocks are stripped by the markup filter and the remaining public
+// prose is delivered cleanly; unclosed private/control state or any
+// control/tool envelope (complete or truncated, keys compared after JSON
+// escape decoding) fails closed.
 func piSafeTruncatedPublicBody(raw string) (body, reason string) {
-	body = strings.TrimSpace(raw)
+	trimmed := strings.TrimSpace(raw)
+	if !piHasVisibleText(trimmed) {
+		return "", piReplyEmpty
+	}
+	if piExplicitSilence(trimmed) {
+		return "", piReplySilent
+	}
+	if piHasControlEnvelope(raw) {
+		return "", piReplyInvalidContent
+	}
+	if piTextHasUnclosedTruncatedControl(raw) {
+		return "", piReplyInvalidContent
+	}
+	body = strings.TrimSpace(piFilterMarkup(raw))
 	if !piHasVisibleText(body) {
 		return "", piReplyEmpty
 	}
@@ -269,15 +286,8 @@ func piSafeTruncatedPublicBody(raw string) (body, reason string) {
 		return "", piReplySilent
 	}
 	if len(body) > 50000 ||
-		piTextHasUnsafeTruncatedControl(raw) ||
-		piFilterMarkup(raw) != raw ||
+		piHasControlEnvelope(body) ||
 		piReplyControl.MatchString(body) {
-		return "", piReplyInvalidContent
-	}
-	// Complete and truncated (mid-JSON) control/tool envelopes fail closed:
-	// a truncated prefix such as {"action":"NO_REPLY","content":"... never
-	// parses as valid JSON, so key-prefix inspection must not require it.
-	if strings.HasPrefix(body, "{") && piHasControlEnvelope(body) {
 		return "", piReplyInvalidContent
 	}
 	return body, ""
