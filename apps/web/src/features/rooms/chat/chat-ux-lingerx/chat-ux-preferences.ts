@@ -10,11 +10,6 @@ export type StreamingScrollMode = "follow_bottom" | "stay_at_prompt";
 export const DEFAULT_STREAMING_SCROLL_MODE: StreamingScrollMode =
   "follow_bottom";
 
-export const STREAMING_SCROLL_MODES: readonly StreamingScrollMode[] = [
-  "follow_bottom",
-  "stay_at_prompt",
-];
-
 export const STREAMING_SCROLL_STORAGE_KEY =
   "lingerx.chat-ux.streaming-scroll.v1";
 export const COMPOSER_CUSTOM_HEIGHT_STORAGE_KEY =

@@ -1,22 +1,21 @@
-import { lazy, Suspense, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 
-import { containsMathSyntax } from "./math-detection";
 import type { MathMarkdownRendererProps } from "./math-markdown-renderer";
-
-export { containsMathSyntax } from "./math-detection";
 
 const LazyMathMarkdownRenderer = lazy(() => import("./math-markdown-renderer"));
 
 export interface LazyMathMarkdownProps extends MathMarkdownRendererProps {
-  /** Fallback rendered synchronously for non-math messages and while the KaTeX chunk loads. */
+  /** Fallback rendered for non-math messages and while detection/KaTeX chunks load. */
   readonly fallback: ReactNode;
 }
 
 /**
- * Zero-overhead boundary for offline KaTeX math rendering:
- * - Plain messages without math never trigger the dynamic `import()`.
- * - Messages containing real math syntax render `fallback` smoothly until the
- *   isolated KaTeX + local font chunk finishes loading.
+ * Offline KaTeX math boundary that reads as plain markdown until math is
+ * confirmed:
+ * - The detection/KaTeX chunks load on demand instead of bloating the
+ *   static Room Chat closure.
+ * - Plain messages keep rendering `fallback` unchanged once detection
+ *   resolves false; math messages swap to the isolated renderer.
  */
 export function LazyMathMarkdown({
   allowedElements,
@@ -27,7 +26,25 @@ export function LazyMathMarkdown({
   remarkPlugins,
   urlTransform,
 }: LazyMathMarkdownProps) {
-  if (!containsMathSyntax(markdown, authorKind)) {
+  const [detected, setDetected] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void import("./math-detection")
+      .then((mod) => {
+        if (!cancelled) {
+          setDetected(mod.containsMathSyntax(markdown, authorKind));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDetected(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authorKind, markdown]);
+
+  if (detected !== true) {
     return <>{fallback}</>;
   }
 

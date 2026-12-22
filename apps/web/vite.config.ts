@@ -265,7 +265,7 @@ export default defineConfig(({ command, mode }) => {
                 includeDependenciesRecursively: false,
                 name: "math-vendor",
                 priority: 80,
-                test: /[\\/]node_modules[\\/](katex|remark-math|rehype-katex|mdast-util-math|micromark-extension-math)[\\/]/,
+                test: /[\\/]node_modules[\\/](katex|remark-math|rehype-katex|mdast-util-math|micromark-extension-math|hastscript|hast-util-to-text|hast-util-from-dom|hast-util-from-html-isomorphic|hast-util-parse-selector|web-namespaces)[\\/]/,
               },
               {
                 name: "markdown-vendor",
