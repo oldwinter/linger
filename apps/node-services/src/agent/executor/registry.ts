@@ -288,6 +288,7 @@ export class ExecutorRegistry<
     }
   >();
   readonly #authSettlementRetries = new Map<string, number>();
+  readonly #queuedRestoreRetryTokens = new Map<string, symbol>();
   readonly #closeAbort = new AbortController();
   readonly #readyTracker = new ReadyWakeGenerationTracker<TRuntimeSettings>();
   #restoreInProgress = 0;
@@ -858,6 +859,12 @@ export class ExecutorRegistry<
       }
       this.#pausedUnavailableRestores.delete(key);
       if (this.#deferredContextRestores.has(key)) continue;
+      if (paused.retryBoundaryProbeOnly) {
+        // Keep the 503 budget exhausted so post-exhaustion ready grants one
+        // single-shot recovery attempt; another read_failed immediately
+        // re-parks in retryBoundaryProbeOnly instead of burning 4 attempts.
+        this.#authSettlementRetries.set(key, MAX_AUTH_SETTLEMENT_RETRIES);
+      }
       this.#armDeferredRestore(key, 0, {
         record: paused.record,
         bootstrap: "restored",
@@ -1979,6 +1986,7 @@ export class ExecutorRegistry<
   }
 
   #cancelDeferredRestore(key: string): boolean {
+    this.#queuedRestoreRetryTokens.delete(key);
     const deferred = this.#deferredContextRestores.get(key);
     if (!deferred) return false;
     clearTimeout(deferred.timer);
@@ -2119,18 +2127,39 @@ export class ExecutorRegistry<
   #launchRestoreRetry(
     deferred: DeferredContextRestore<TRuntimeSettings>,
   ): void {
-    const operation = this.#agentLifecycle.runContext(deferred.record.ref, () =>
-      this.#restoreOperations.run(() =>
-        this.#retryRestore(
-          deferred.record,
-          deferred.bootstrap,
-          deferred.runtime,
-          deferred.retryAttempt,
-          deferred.categoryAttempts,
-          deferred.accumulatedWaitMs,
-        ),
-      ),
-    );
+    const key = encodeExecutionContextRef(deferred.record.ref);
+    const token = deferred.afterUnbind ? undefined : Symbol("restore-retry");
+    if (token !== undefined) {
+      this.#queuedRestoreRetryTokens.set(key, token);
+    }
+    const isStillValid = () =>
+      token === undefined || this.#queuedRestoreRetryTokens.get(key) === token;
+    const operation = this.#agentLifecycle
+      .runContext(deferred.record.ref, async () => {
+        if (!isStillValid()) return;
+        await this.#restoreOperations.run(async () => {
+          if (!isStillValid()) return;
+          if (token !== undefined) {
+            this.#queuedRestoreRetryTokens.delete(key);
+          }
+          await this.#retryRestore(
+            deferred.record,
+            deferred.bootstrap,
+            deferred.runtime,
+            deferred.retryAttempt,
+            deferred.categoryAttempts,
+            deferred.accumulatedWaitMs,
+          );
+        });
+      })
+      .finally(() => {
+        if (
+          token !== undefined &&
+          this.#queuedRestoreRetryTokens.get(key) === token
+        ) {
+          this.#queuedRestoreRetryTokens.delete(key);
+        }
+      });
     this.#trackBackground(
       operation,
       deferred.record.ref,
@@ -2248,6 +2277,9 @@ export class ExecutorRegistry<
             activeRuntime,
             () => context.requestActive("restore_retry"),
           );
+        }
+        if (!this.#deferredContextRestores.get(key)?.afterUnbind) {
+          this.#cancelDeferredRestore(key);
         }
         this.#pausedUnavailableRestores.delete(key);
         this.#authSettlementRetries.delete(key);
@@ -2451,10 +2483,7 @@ export class ExecutorRegistry<
     this.#readyTracker.clearKey(key);
     this.#pausedUnavailableRestores.delete(key);
     this.#authSettlementRetries.delete(key);
-    const deferred = this.#deferredContextRestores.get(key);
-    if (!deferred) return;
-    clearTimeout(deferred.timer);
-    this.#deferredContextRestores.delete(key);
+    this.#cancelDeferredRestore(key);
   }
 
   #clearRestoreRetriesForAgent(agentId: AgentId): number {
@@ -2474,6 +2503,15 @@ export class ExecutorRegistry<
       try {
         if (decodeExecutionContextKey(key).agentId === agentId) {
           this.#authSettlementRetries.delete(key);
+        }
+      } catch {
+        // Ignore malformed context keys defensively.
+      }
+    }
+    for (const key of this.#queuedRestoreRetryTokens.keys()) {
+      try {
+        if (decodeExecutionContextKey(key).agentId === agentId) {
+          this.#queuedRestoreRetryTokens.delete(key);
         }
       } catch {
         // Ignore malformed context keys defensively.
@@ -2765,20 +2803,22 @@ export class ExecutorRegistry<
       // re-freeze and settle once transient work-state reads recover.
       if (deferred) {
         if (deferred.retryCategory !== "auth_settlement_retry") return;
-        clearTimeout(deferred.timer);
-        this.#deferredContextRestores.delete(key);
+        this.#cancelDeferredRestore(key);
       }
       const paused = this.#pausedUnavailableRestores.get(key);
       if (paused) {
         if (paused.retryBoundaryProbeOnly) {
           // 503 boundary-read retry budget is exhausted: perform one light
           // work-state probe without activating. Stay paused if work-state
-          // still fails; only unpause and activate once a boundary is readable.
+          // still fails; only unpause and activate if the exact paused entry
+          // was not already taken over (e.g. by a matching ready wake).
           const probed = await context
             .refreshWaitingInputSnapshot()
             .then(() => true)
             .catch(() => false);
-          if (!probed) return;
+          if (!probed || this.#pausedUnavailableRestores.get(key) !== paused) {
+            return;
+          }
           this.#pausedUnavailableRestores.delete(key);
         } else {
           const readyNow =
@@ -2816,7 +2856,12 @@ export class ExecutorRegistry<
               }
             }
           }
-          if (!readyNow && !hasNewerInput) return;
+          if (
+            (!readyNow && !hasNewerInput) ||
+            this.#pausedUnavailableRestores.get(key) !== paused
+          ) {
+            return;
+          }
           this.#pausedUnavailableRestores.delete(key);
         }
       }
@@ -2851,6 +2896,9 @@ export class ExecutorRegistry<
           this.#authSettlementRetries.delete(key);
         }
         throw error;
+      }
+      if (!this.#deferredContextRestores.get(key)?.afterUnbind) {
+        this.#cancelDeferredRestore(key);
       }
       this.#pausedUnavailableRestores.delete(key);
       this.#authSettlementRetries.delete(key);
@@ -2897,6 +2945,7 @@ export class ExecutorRegistry<
       const key = encodeExecutionContextRef(ref);
       this.#pausedUnavailableRestores.delete(key);
       this.#authSettlementRetries.delete(key);
+      this.#queuedRestoreRetryTokens.delete(key);
     }
     if (released && detachedTimers.length > 0) {
       this.#scheduleDetachedMaintenanceTimers(
@@ -3880,6 +3929,7 @@ export class ExecutorRegistry<
     this.#readyTracker.clear();
     this.#pausedUnavailableRestores.clear();
     this.#authSettlementRetries.clear();
+    this.#queuedRestoreRetryTokens.clear();
     if (failures.length > 0) {
       throw new AggregateError(failures, "Executor registry close failed");
     }
