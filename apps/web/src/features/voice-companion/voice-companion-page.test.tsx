@@ -13,7 +13,13 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router";
+import {
+  createMemoryRouter,
+  MemoryRouter,
+  Route,
+  RouterProvider,
+  Routes,
+} from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -37,6 +43,9 @@ import {
 } from "@/features/rooms/room-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomEvent } from "@/features/teamhub/teamhub-types";
+import { setWorldRadioFetchForTest } from "@/features/teamhub/world-radio-client";
+import { resetWorldRadioForTest } from "@/features/world-radio/store";
+import { WorldRadioPage } from "@/features/world-radio/world-radio-page";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -2461,6 +2470,551 @@ describe("VoiceCompanionPage", () => {
         view.unmount();
         queryClient.clear();
       }
+    }
+  });
+
+  it("does not duplicate POST when remounting /briefing via /radio while a prior scheduling fetch is pending (existing server routine)", async () => {
+    function createCompanionClient() {
+      const companionFetch = vi.fn<typeof fetch>(async (input) => {
+        const url = new URL(requestUrlText(input));
+        if (url.pathname.endsWith("/voices")) {
+          return Response.json({
+            profiles: [],
+            assignments: {
+              another_me: null,
+              podcast_host: null,
+              co_host: null,
+            },
+          });
+        }
+        if (url.pathname.endsWith("/briefings/latest")) {
+          return Response.json({ briefing: null });
+        }
+        if (url.pathname.endsWith("/meeting-coach/state")) {
+          return Response.json({
+            privacy: {
+              localOnly: true,
+              cloudUploadBlocked: true,
+              asrEndpointHost: "127.0.0.1",
+              llmEndpointHost: null,
+            },
+            quietMode: false,
+            cards: [],
+            pinnedCardIds: [],
+            windowChunkCount: 0,
+          });
+        }
+        return Response.json({ ok: true });
+      });
+      return createVoiceCompanionClient({
+        baseOrigin: "http://127.0.0.1:4100",
+        fetchImpl: companionFetch,
+      });
+    }
+
+    const tenantId = "tenant-northstar";
+    const roomId = "room-another-me-1";
+    const existingRoutine = {
+      id: "routine-morning-existing",
+      revision: 1,
+      enabled: true,
+      name: "Morning Commute Briefing",
+      instruction: "Deliver morning briefing.",
+      cadence: { kind: "daily", timezone: "UTC", hour: 7, minute: 30 },
+      mention_actor_id: "actor-another-me-1",
+    };
+
+    const serverRoutines: Array<Record<string, unknown>> = [existingRoutine];
+    let getCount = 0;
+    let postCount = 0;
+    let get2Completed = false;
+    let releaseGet2!: () => void;
+    const get2Gate = new Promise<void>((resolve) => {
+      releaseGet2 = resolve;
+    });
+
+    setWorldRadioFetchForTest(async () =>
+      Response.json({ stations: [], version: 1 }),
+    );
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+      agent_actor_id: "actor-another-me-1",
+      room_id: roomId,
+    }));
+    runtime.server.on("GET", "/v0/rooms/{roomId}/routines", async () => {
+      getCount += 1;
+      if (getCount === 1) {
+        // Initial cached snapshot is empty so the schedule button is clickable.
+        return { items: [], page: { has_more: false } };
+      }
+      if (getCount === 2) {
+        // First click GET2 stays pending across /briefing -> /radio -> /briefing remount.
+        await get2Gate;
+        get2Completed = true;
+        return { items: [...serverRoutines], page: { has_more: false } };
+      }
+      // Second click GET3 resolves quickly with the existing server routine before GET2 settles.
+      return { items: [...serverRoutines], page: { has_more: false } };
+    });
+    runtime.server.on("POST", "/v0/rooms/{roomId}/routines", ({ body }) => {
+      postCount += 1;
+      const created = {
+        id: `routine-morning-dup-${postCount}`,
+        revision: 1,
+        enabled: true,
+        ...(body as Record<string, unknown>),
+      };
+      serverRoutines.push(created);
+      return created;
+    });
+
+    const queryClient = createQueryClient();
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <BriefingRoutePage
+              client={createCompanionClient()}
+              scope="remount-existing-routine"
+            />
+          ),
+          path: "/t/:tenantId/briefing",
+        },
+        {
+          element: <WorldRadioPage />,
+          path: "/t/:tenantId/radio",
+        },
+      ],
+      { initialEntries: [`/t/${tenantId}/briefing`] },
+    );
+
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      const firstButton = await screen.findByRole("button", {
+        name: "Schedule daily 07:30 morning briefing",
+      });
+      await waitFor(() => {
+        expect(getCount).toBe(1);
+      });
+
+      // Click 1 starts GET2 (held pending).
+      fireEvent.click(firstButton);
+      await waitFor(() => {
+        expect(getCount).toBe(2);
+      });
+
+      // Navigate to standalone /radio so /briefing unmounts, then return to /briefing.
+      await router.navigate(`/t/${tenantId}/radio`);
+      const stage = await screen.findByTestId("world-radio-stage");
+      expect(stage).toBeVisible();
+      expect(stage.tagName).toBe("MAIN");
+      expect(
+        screen.queryByRole("heading", { level: 1, name: "Bot FM & Briefing" }),
+      ).toBeNull();
+
+      await router.navigate(`/t/${tenantId}/briefing`);
+      expect(
+        await screen.findByRole("heading", {
+          level: 1,
+          name: "Bot FM & Briefing",
+        }),
+      ).toBeVisible();
+
+      // Click 2 on the remounted page issues GET3 and settles before GET2 is released.
+      const remountedButton = await screen.findByRole("button", {
+        name: "Schedule daily 07:30 morning briefing",
+      });
+      fireEvent.click(remountedButton);
+      await screen.findByRole("button", {
+        name: "Daily 07:30 briefing scheduled",
+      });
+      expect(getCount).toBeGreaterThanOrEqual(3);
+
+      // Release stale GET2 and flush microtasks to ensure it cannot trigger a late POST.
+      releaseGet2();
+      await waitFor(() => {
+        expect(get2Completed).toBe(true);
+      });
+      await act(async () => {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 10));
+      });
+
+      expect(postCount).toBe(0);
+      expect(serverRoutines).toHaveLength(1);
+      expect(
+        queryClient.getQueryData(roomRoutinesQueryKey(tenantId, roomId)),
+      ).toEqual({
+        items: [existingRoutine],
+        page: { has_more: false },
+      });
+    } finally {
+      router.dispose();
+      view.unmount();
+      queryClient.clear();
+      setWorldRadioFetchForTest(null);
+      resetWorldRadioForTest();
+    }
+  });
+
+  it("sends at most one POST when remounting /briefing via /radio while a prior scheduling fetch is pending (empty server)", async () => {
+    function PersistentRoomRoutinesObserver({
+      tenantId,
+      roomId,
+    }: {
+      tenantId: string;
+      roomId: string;
+    }) {
+      useQuery({
+        enabled: false,
+        queryFn: async () => ({ items: [], page: { has_more: false } }),
+        queryKey: roomRoutinesQueryKey(tenantId, roomId),
+      });
+      return null;
+    }
+
+    function createCompanionClient() {
+      const companionFetch = vi.fn<typeof fetch>(async (input) => {
+        const url = new URL(requestUrlText(input));
+        if (url.pathname.endsWith("/voices")) {
+          return Response.json({
+            profiles: [],
+            assignments: {
+              another_me: null,
+              podcast_host: null,
+              co_host: null,
+            },
+          });
+        }
+        if (url.pathname.endsWith("/briefings/latest")) {
+          return Response.json({ briefing: null });
+        }
+        if (url.pathname.endsWith("/meeting-coach/state")) {
+          return Response.json({
+            privacy: {
+              localOnly: true,
+              cloudUploadBlocked: true,
+              asrEndpointHost: "127.0.0.1",
+              llmEndpointHost: null,
+            },
+            quietMode: false,
+            cards: [],
+            pinnedCardIds: [],
+            windowChunkCount: 0,
+          });
+        }
+        return Response.json({ ok: true });
+      });
+      return createVoiceCompanionClient({
+        baseOrigin: "http://127.0.0.1:4100",
+        fetchImpl: companionFetch,
+      });
+    }
+
+    const tenantId = "tenant-northstar";
+    const roomId = "room-another-me-1";
+
+    for (const keepSiblingObserver of [false, true]) {
+      const serverRoutines: Array<Record<string, unknown>> = [];
+      let getCount = 0;
+      let postCount = 0;
+      let get2Completed = false;
+      let releaseGet2!: () => void;
+      const get2Gate = new Promise<void>((resolve) => {
+        releaseGet2 = resolve;
+      });
+
+      setWorldRadioFetchForTest(async () =>
+        Response.json({ stations: [], version: 1 }),
+      );
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+        agent_actor_id: "actor-another-me-1",
+        room_id: roomId,
+      }));
+      runtime.server.on("GET", "/v0/rooms/{roomId}/routines", async () => {
+        getCount += 1;
+        if (getCount === 1) {
+          return { items: [], page: { has_more: false } };
+        }
+        if (getCount === 2) {
+          // Click 1 GET2 stays hanging across remount and resolves with empty list.
+          await get2Gate;
+          get2Completed = true;
+          return { items: [], page: { has_more: false } };
+        }
+        return { items: [...serverRoutines], page: { has_more: false } };
+      });
+      runtime.server.on("POST", "/v0/rooms/{roomId}/routines", ({ body }) => {
+        postCount += 1;
+        const created = {
+          id: `routine-morning-created-${postCount}`,
+          revision: 1,
+          enabled: true,
+          ...(body as Record<string, unknown>),
+        };
+        serverRoutines.push(created);
+        return created;
+      });
+
+      const queryClient = createQueryClient();
+      const router = createMemoryRouter(
+        [
+          {
+            element: (
+              <BriefingRoutePage
+                client={createCompanionClient()}
+                scope={`remount-empty-${String(keepSiblingObserver)}`}
+              />
+            ),
+            path: "/t/:tenantId/briefing",
+          },
+          {
+            element: <WorldRadioPage />,
+            path: "/t/:tenantId/radio",
+          },
+        ],
+        { initialEntries: [`/t/${tenantId}/briefing`] },
+      );
+
+      const view = render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            {keepSiblingObserver ? (
+              <PersistentRoomRoutinesObserver
+                roomId={roomId}
+                tenantId={tenantId}
+              />
+            ) : null}
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      try {
+        const firstButton = await screen.findByRole("button", {
+          name: "Schedule daily 07:30 morning briefing",
+        });
+        await waitFor(() => {
+          expect(getCount).toBe(1);
+        });
+
+        // Click 1 starts GET2 (pending).
+        fireEvent.click(firstButton);
+        await waitFor(() => {
+          expect(getCount).toBe(2);
+        });
+
+        // Navigate away to standalone /radio so /briefing unmounts, then return.
+        await router.navigate(`/t/${tenantId}/radio`);
+        const stage = await screen.findByTestId("world-radio-stage");
+        expect(stage).toBeVisible();
+        expect(stage.tagName).toBe("MAIN");
+        expect(
+          screen.queryByRole("heading", {
+            level: 1,
+            name: "Bot FM & Briefing",
+          }),
+        ).toBeNull();
+
+        await router.navigate(`/t/${tenantId}/briefing`);
+        const remountedButton = await screen.findByRole("button", {
+          name: "Schedule daily 07:30 morning briefing",
+        });
+
+        // Click 2 cancels GET2 (revert: true when sibling observer kept it alive),
+        // runs GET3 (empty), and creates exactly 1 morning routine.
+        fireEvent.click(remountedButton);
+        await screen.findByRole("button", {
+          name: "Daily 07:30 briefing scheduled",
+        });
+
+        // Release stale GET2 afterward and flush timers.
+        releaseGet2();
+        await waitFor(() => {
+          expect(get2Completed).toBe(true);
+        });
+        await act(async () => {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 10));
+        });
+
+        expect(postCount).toBe(1);
+        expect(serverRoutines).toHaveLength(1);
+        expect(
+          queryClient.getQueryData(roomRoutinesQueryKey(tenantId, roomId)),
+        ).toEqual({
+          items: [serverRoutines[0]],
+          page: { has_more: false },
+        });
+      } finally {
+        router.dispose();
+        view.unmount();
+        queryClient.clear();
+        setWorldRadioFetchForTest(null);
+        resetWorldRadioForTest();
+      }
+    }
+  });
+
+  it("aborts cleanly with zero POST when external cancelQueries (default revert: true) cancels an in-flight pre-check, then allows a retry to succeed", async () => {
+    function createCompanionClient() {
+      const companionFetch = vi.fn<typeof fetch>(async (input) => {
+        const url = new URL(requestUrlText(input));
+        if (url.pathname.endsWith("/voices")) {
+          return Response.json({
+            profiles: [],
+            assignments: {
+              another_me: null,
+              podcast_host: null,
+              co_host: null,
+            },
+          });
+        }
+        if (url.pathname.endsWith("/briefings/latest")) {
+          return Response.json({ briefing: null });
+        }
+        if (url.pathname.endsWith("/meeting-coach/state")) {
+          return Response.json({
+            privacy: {
+              localOnly: true,
+              cloudUploadBlocked: true,
+              asrEndpointHost: "127.0.0.1",
+              llmEndpointHost: null,
+            },
+            quietMode: false,
+            cards: [],
+            pinnedCardIds: [],
+            windowChunkCount: 0,
+          });
+        }
+        return Response.json({ ok: true });
+      });
+      return createVoiceCompanionClient({
+        baseOrigin: "http://127.0.0.1:4100",
+        fetchImpl: companionFetch,
+      });
+    }
+
+    const tenantId = "tenant-northstar";
+    const roomId = "room-another-me-1";
+    const serverRoutines: Array<Record<string, unknown>> = [];
+    let getCount = 0;
+    let postCount = 0;
+    let get2Completed = false;
+    let releaseGet2!: () => void;
+    const get2Gate = new Promise<void>((resolve) => {
+      releaseGet2 = resolve;
+    });
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+      agent_actor_id: "actor-another-me-1",
+      room_id: roomId,
+    }));
+    runtime.server.on("GET", "/v0/rooms/{roomId}/routines", async () => {
+      getCount += 1;
+      if (getCount === 1) {
+        return { items: [], page: { has_more: false } };
+      }
+      if (getCount === 2) {
+        await get2Gate;
+        get2Completed = true;
+        return { items: [], page: { has_more: false } };
+      }
+      return { items: [...serverRoutines], page: { has_more: false } };
+    });
+    runtime.server.on("POST", "/v0/rooms/{roomId}/routines", ({ body }) => {
+      postCount += 1;
+      const created = {
+        id: `routine-morning-retry-${postCount}`,
+        revision: 1,
+        enabled: true,
+        ...(body as Record<string, unknown>),
+      };
+      serverRoutines.push(created);
+      return created;
+    });
+
+    const queryClient = createQueryClient();
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={[`/t/${tenantId}/briefing`]}>
+            <Routes>
+              <Route
+                element={
+                  <VoiceCompanionPage
+                    client={createCompanionClient()}
+                    scope="external-cancel-revert"
+                  />
+                }
+                path="/t/:tenantId/briefing"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      const scheduleButton = await screen.findByRole("button", {
+        name: "Schedule daily 07:30 morning briefing",
+      });
+      await waitFor(() => {
+        expect(getCount).toBe(1);
+      });
+
+      // Click 1 starts GET2 (pending while cached empty list is already present).
+      fireEvent.click(scheduleButton);
+      await waitFor(() => {
+        expect(getCount).toBe(2);
+      });
+
+      // External cancelQueries uses default revert: true, which resolves fetchQuery
+      // with the reverted empty cache instead of throwing CancelledError.
+      await queryClient.cancelQueries({
+        exact: true,
+        queryKey: roomRoutinesQueryKey(tenantId, roomId),
+      });
+
+      releaseGet2();
+      await waitFor(() => {
+        expect(get2Completed).toBe(true);
+      });
+      await act(async () => {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 10));
+      });
+
+      expect(postCount).toBe(0);
+      expect(serverRoutines).toHaveLength(0);
+
+      // Retry click must proceed normally and create the single morning routine.
+      const retryButton = await screen.findByRole("button", {
+        name: "Schedule daily 07:30 morning briefing",
+      });
+      expect(retryButton).toBeEnabled();
+      fireEvent.click(retryButton);
+      await screen.findByRole("button", {
+        name: "Daily 07:30 briefing scheduled",
+      });
+
+      expect(postCount).toBe(1);
+      expect(serverRoutines).toHaveLength(1);
+      expect(
+        queryClient.getQueryData(roomRoutinesQueryKey(tenantId, roomId)),
+      ).toEqual({
+        items: [serverRoutines[0]],
+        page: { has_more: false },
+      });
+    } finally {
+      view.unmount();
+      queryClient.clear();
     }
   });
 });

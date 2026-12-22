@@ -523,7 +523,7 @@ function VoiceCompanionPageContent({
       }
       // Cancel any pre-click in-flight room routines GET and run a fresh
       // TanStack-managed fetchQuery so we never coalesce onto a stale snapshot
-      // and automatically abort if logout or a newer invalidation cancels it.
+      // and automatically abort if logout, remount, or external cancellation hits.
       const options = roomRoutinesQueryOptions(
         runtime.client,
         tenantId,
@@ -533,10 +533,26 @@ function VoiceCompanionPageContent({
         exact: true,
         queryKey: options.queryKey,
       });
+      const beforeUpdateCount =
+        queryClient.getQueryState(options.queryKey)?.dataUpdateCount ?? 0;
+      const baseQueryFn = options.queryFn;
+      let runSignal: AbortSignal | undefined;
+      let resolvedFromOwnFetch = false;
       let latest;
       try {
         latest = await queryClient.fetchQuery({
           ...options,
+          queryFn: async (ctx) => {
+            runSignal = ctx.signal;
+            if (typeof baseQueryFn !== "function") {
+              throw new Error("Missing room routines queryFn");
+            }
+            const result = await baseQueryFn(ctx);
+            if (!ctx.signal.aborted) {
+              resolvedFromOwnFetch = true;
+            }
+            return result;
+          },
           retry: false,
           staleTime: 0,
         });
@@ -549,6 +565,19 @@ function VoiceCompanionPageContent({
           };
         }
         throw error;
+      }
+      const afterState = queryClient.getQueryState(options.queryKey);
+      if (
+        !afterState ||
+        afterState.dataUpdateCount <= beforeUpdateCount ||
+        (runSignal !== undefined &&
+          (runSignal.aborted || !resolvedFromOwnFetch))
+      ) {
+        return {
+          kind: "unchanged" as const,
+          roomId: anotherMeRoomId,
+          tenantId,
+        };
       }
       const existing = findMorningBriefingRoutine(
         safeArray(latest?.items),
