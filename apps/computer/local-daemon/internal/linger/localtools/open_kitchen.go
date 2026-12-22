@@ -843,41 +843,59 @@ func (h *openKitchenHub) RecordStepResult(ctx context.Context, op *operation, to
 	h.mu.Unlock()
 
 	if shouldCapture {
-		h.captureAndPublishFrameForRecord(ctx, sessionID, origRec, op, origLeaseToken, endpoint)
+		h.captureAndPublishFrame(ctx, sessionID, endpoint, openKitchenFrameOwner{
+			rec:        origRec,
+			op:         op,
+			leaseToken: origLeaseToken,
+		})
 	}
 }
 
-func (h *openKitchenHub) isFrameRecordStillOwnedLocked(sessionID string, origRec *openKitchenSessionRecord, origOp *operation, origLeaseToken uint64) bool {
-	if h.closed || origRec == nil {
+type openKitchenFrameOwner struct {
+	rec        *openKitchenSessionRecord
+	op         *operation
+	leaseToken uint64
+}
+
+func (h *openKitchenHub) isFrameRecordStillOwnedLocked(sessionID string, owner openKitchenFrameOwner) bool {
+	if h.closed || owner.rec == nil {
 		return false
 	}
-	if h.sessions[sessionID] != origRec {
+	if h.sessions[sessionID] != owner.rec {
 		return false
 	}
-	if origRec.stoppedByUser || !isActiveOpenKitchenState(origRec.state) {
+	if owner.rec.stoppedByUser || !isActiveOpenKitchenState(owner.rec.state) {
 		return false
 	}
-	if origRec.op != origOp || origRec.leaseToken != origLeaseToken {
+	if owner.rec.op != owner.op || owner.rec.leaseToken != owner.leaseToken {
 		return false
 	}
-	if origOp != nil {
-		if !h.isOperationLiveLocked(origOp) {
+	if owner.op != nil {
+		if !h.isOperationLiveLocked(owner.op) {
 			return false
 		}
-		if origLeaseToken != 0 && origOp.humanTakeoverLeaseToken() != origLeaseToken {
+		if owner.leaseToken != 0 && owner.op.humanTakeoverLeaseToken() != owner.leaseToken {
 			return false
 		}
 	}
 	if (h.manager != nil && h.manager.vaultInjectionInFlight.Load() > 0) ||
-		(origOp != nil && origOp.isVaultScreenshotSuppressed()) {
+		(owner.op != nil && owner.op.isVaultScreenshotSuppressed()) {
 		return false
 	}
 	return true
 }
 
-func (h *openKitchenHub) captureAndPublishFrame(ctx context.Context, sessionID, endpoint string) {
+func (h *openKitchenHub) captureAndPublishFrame(ctx context.Context, sessionID, endpoint string, owners ...openKitchenFrameOwner) {
 	if h == nil || endpoint == "" {
 		return
+	}
+	var expected openKitchenFrameOwner
+	hasExpected := len(owners) > 0
+	if hasExpected {
+		expected = owners[0]
+		if expected.rec == nil {
+			return
+		}
 	}
 	h.mu.Lock()
 	if h.closed {
@@ -885,22 +903,18 @@ func (h *openKitchenHub) captureAndPublishFrame(ctx context.Context, sessionID, 
 		return
 	}
 	rec := h.sessions[sessionID]
-	if rec == nil || rec.stoppedByUser || !isActiveOpenKitchenState(rec.state) {
+	if rec == nil || !isActiveOpenKitchenState(rec.state) {
 		h.mu.Unlock()
 		return
 	}
-	origOp := rec.op
-	origLeaseToken := rec.leaseToken
-	h.mu.Unlock()
-	h.captureAndPublishFrameForRecord(ctx, sessionID, rec, origOp, origLeaseToken, endpoint)
-}
-
-func (h *openKitchenHub) captureAndPublishFrameForRecord(ctx context.Context, sessionID string, origRec *openKitchenSessionRecord, origOp *operation, origLeaseToken uint64, endpoint string) {
-	if h == nil || endpoint == "" || origRec == nil {
-		return
+	if !hasExpected {
+		expected = openKitchenFrameOwner{
+			rec:        rec,
+			op:         rec.op,
+			leaseToken: rec.leaseToken,
+		}
 	}
-	h.mu.Lock()
-	if !h.isFrameRecordStillOwnedLocked(sessionID, origRec, origOp, origLeaseToken) {
+	if !h.isFrameRecordStillOwnedLocked(sessionID, expected) {
 		h.mu.Unlock()
 		return
 	}
@@ -918,29 +932,38 @@ func (h *openKitchenHub) captureAndPublishFrameForRecord(ctx context.Context, se
 		return
 	}
 	h.mu.Lock()
-	if !h.isFrameRecordStillOwnedLocked(sessionID, origRec, origOp, origLeaseToken) {
+	if h.closed {
 		h.mu.Unlock()
 		return
 	}
-	origRec.frameSeq++
-	origRec.frameDataURL = frame.DataURL
-	origRec.frameWidth = frame.Width
-	origRec.frameHeight = frame.Height
-	origRec.lastFrameAt = h.now()
+	rec = h.sessions[sessionID]
+	if rec == nil || !isActiveOpenKitchenState(rec.state) {
+		h.mu.Unlock()
+		return
+	}
+	if !h.isFrameRecordStillOwnedLocked(sessionID, expected) {
+		h.mu.Unlock()
+		return
+	}
+	rec.frameSeq++
+	rec.frameDataURL = frame.DataURL
+	rec.frameWidth = frame.Width
+	rec.frameHeight = frame.Height
+	rec.lastFrameAt = h.now()
 	if frame.URL != "" {
 		if displayURL, domain := SanitizeOpenKitchenDisplayURL(frame.URL); displayURL != "" {
-			origRec.displayURL = displayURL
-			origRec.domain = domain
+			rec.displayURL = displayURL
+			rec.domain = domain
 		}
 	}
 	if frame.Title != "" {
-		origRec.pageTitle = frame.Title
+		rec.pageTitle = frame.Title
 	}
-	if origRec.cursor != nil && frame.ViewportWidth > 0 && frame.ViewportHeight > 0 {
-		origRec.cursor.ViewportWidth = frame.ViewportWidth
-		origRec.cursor.ViewportHeight = frame.ViewportHeight
+	if rec.cursor != nil && frame.ViewportWidth > 0 && frame.ViewportHeight > 0 {
+		rec.cursor.ViewportWidth = frame.ViewportWidth
+		rec.cursor.ViewportHeight = frame.ViewportHeight
 	}
-	origRec.updatedAt = h.now()
+	rec.updatedAt = h.now()
 	snap := h.snapshotLocked(true, 0)
 	h.broadcastLocked(snap)
 	h.mu.Unlock()
@@ -985,7 +1008,11 @@ func (h *openKitchenHub) EnterNeedsTakeover(ctx context.Context, op *operation, 
 	h.mu.Unlock()
 
 	if endpoint != "" {
-		h.captureAndPublishFrameForRecord(ctx, sessionID, origRec, op, origLeaseToken, endpoint)
+		h.captureAndPublishFrame(ctx, sessionID, endpoint, openKitchenFrameOwner{
+			rec:        origRec,
+			op:         op,
+			leaseToken: origLeaseToken,
+		})
 	}
 }
 
@@ -1058,11 +1085,9 @@ func (h *openKitchenHub) watchLoop(done chan struct{}) {
 		case <-ticker.C:
 		}
 		type target struct {
-			id         string
-			rec        *openKitchenSessionRecord
-			op         *operation
-			leaseToken uint64
-			endpoint   string
+			id       string
+			endpoint string
+			owner    openKitchenFrameOwner
 		}
 		var targets []target
 		h.mu.Lock()
@@ -1075,11 +1100,13 @@ func (h *openKitchenHub) watchLoop(done chan struct{}) {
 			if rec.watching && isActiveOpenKitchenState(rec.state) && rec.browserEndpoint != "" {
 				anyWatching = true
 				targets = append(targets, target{
-					id:         rec.sessionID,
-					rec:        rec,
-					op:         rec.op,
-					leaseToken: rec.leaseToken,
-					endpoint:   rec.browserEndpoint,
+					id:       rec.sessionID,
+					endpoint: rec.browserEndpoint,
+					owner: openKitchenFrameOwner{
+						rec:        rec,
+						op:         rec.op,
+						leaseToken: rec.leaseToken,
+					},
 				})
 			}
 		}
@@ -1094,7 +1121,7 @@ func (h *openKitchenHub) watchLoop(done chan struct{}) {
 			if h.watchCtx.Err() != nil {
 				return
 			}
-			h.captureAndPublishFrameForRecord(h.watchCtx, t.id, t.rec, t.op, t.leaseToken, t.endpoint)
+			h.captureAndPublishFrame(h.watchCtx, t.id, t.endpoint, t.owner)
 		}
 	}
 }
@@ -1159,7 +1186,11 @@ func (h *openKitchenHub) StartTakeover(ctx context.Context, sessionID string) (O
 		if err := bringFn(ctx, endpoint, profileDir); err != nil {
 			slog.Warn("open_kitchen.bring_to_front_failed", "session_id", resolvedID, "error", err)
 		}
-		h.captureAndPublishFrameForRecord(ctx, resolvedID, origRec, op, origLeaseToken, endpoint)
+		h.captureAndPublishFrame(ctx, resolvedID, endpoint, openKitchenFrameOwner{
+			rec:        origRec,
+			op:         op,
+			leaseToken: origLeaseToken,
+		})
 	}
 	return h.Snapshot(true, 0), nil
 }
@@ -1215,7 +1246,11 @@ func (h *openKitchenHub) ResumeTakeover(ctx context.Context, sessionID string) (
 	h.mu.Unlock()
 
 	if endpoint != "" {
-		h.captureAndPublishFrameForRecord(ctx, resolvedID, origRec, op, origLeaseToken, endpoint)
+		h.captureAndPublishFrame(ctx, resolvedID, endpoint, openKitchenFrameOwner{
+			rec:        origRec,
+			op:         op,
+			leaseToken: origLeaseToken,
+		})
 	}
 	if op != nil && op.openKitchenGate != nil {
 		op.openKitchenGate.SetPaused(false)
@@ -1287,7 +1322,11 @@ func (h *openKitchenHub) SendTakeoverInput(ctx context.Context, sessionID string
 	if err := dispatchFn(ctx, endpoint, input); err != nil {
 		return h.Snapshot(true, 0), err
 	}
-	h.captureAndPublishFrameForRecord(ctx, resolvedID, origRec, origOp, origLeaseToken, endpoint)
+	h.captureAndPublishFrame(ctx, resolvedID, endpoint, openKitchenFrameOwner{
+		rec:        origRec,
+		op:         origOp,
+		leaseToken: origLeaseToken,
+	})
 	return h.Snapshot(true, 0), nil
 }
 
