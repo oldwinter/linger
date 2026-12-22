@@ -80,9 +80,12 @@ const mountedMessageHosts = new Map<string, Set<string>>();
 const mountedRoomDocks = new Map<string, Set<string>>();
 
 // Competing speech producers (such as Voice Mode dictation auto-read) register
-// here so starting manual read-aloud cancels them synchronously without circular
-// module dependencies.
-const exclusiveAudioClaimHandlers = new Set<() => void>();
+// here so starting manual read-aloud cancels them synchronously and can await
+// hardware microphone mute confirmation before producing sound.
+export type ReadAloudExclusiveAudioHandler = () => Promise<void> | void;
+const exclusiveAudioClaimHandlers = new Set<ReadAloudExclusiveAudioHandler>();
+let exclusiveAudioReadyToken = 0;
+let exclusiveAudioReadyPromise: Promise<void> | null = null;
 
 // Keep persisted rate in sync when changed in another tab or cleared in Settings.
 let rateSubscriptionBound = false;
@@ -112,14 +115,50 @@ function emitChange(): void {
   }
 }
 
-function notifyExclusiveAudioClaimHandlers(): void {
+function notifyExclusiveAudioClaimHandlers(token: number): void {
+  const pending: Promise<void>[] = [];
   for (const handler of [...exclusiveAudioClaimHandlers]) {
     try {
-      handler();
+      const result = handler();
+      if (result && typeof (result as PromiseLike<void>).then === "function") {
+        pending.push(Promise.resolve(result).catch(() => undefined));
+      }
     } catch {
       // Keep audio focus handoff resilient if a subscriber throws.
     }
   }
+  exclusiveAudioReadyToken = token;
+  exclusiveAudioReadyPromise =
+    pending.length > 0 ? Promise.all(pending).then(() => undefined) : null;
+}
+
+/**
+ * Waits until any active competing audio producer (such as Voice Mode dictation
+ * muting its physical microphone) has confirmed exclusive audio readiness for
+ * `token`, returning immediately when no async barrier was registered.
+ */
+export function waitForReadAloudExclusiveAudioReady(
+  token: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (
+    token !== sessionToken ||
+    token !== exclusiveAudioReadyToken ||
+    !exclusiveAudioReadyPromise
+  ) {
+    return Promise.resolve();
+  }
+  if (signal?.aborted) return Promise.resolve();
+  const barrier = exclusiveAudioReadyPromise;
+  if (!signal) return barrier;
+  return new Promise<void>((resolve) => {
+    const onAbort = () => resolve();
+    signal.addEventListener("abort", onAbort, { once: true });
+    void barrier.finally(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    });
+  });
 }
 
 function getPrimaryMessageHost(messageId: string): string | undefined {
@@ -149,9 +188,11 @@ function detachPageUnloadGuard(): void {
 /**
  * Registers a callback invoked synchronously whenever manual single-reply
  * read-aloud claims audio focus (for example, Voice Mode dictation reply speech).
+ * Returning a Promise registers an async readiness barrier (such as physical
+ * microphone mute confirmation) awaited before playback outputs sound.
  */
 export function registerReadAloudExclusiveAudioHandler(
-  handler: () => void,
+  handler: ReadAloudExclusiveAudioHandler,
 ): () => void {
   exclusiveAudioClaimHandlers.add(handler);
   return () => {
@@ -360,7 +401,7 @@ export function beginReadAloudSession(target: {
   activeDriver = null;
   previousDriver?.stop();
   pauseLoadedBotFmForExclusiveAudio();
-  notifyExclusiveAudioClaimHandlers();
+  notifyExclusiveAudioClaimHandlers(token);
 
   const currentRate = readReadAloudRate();
   snapshot = {
@@ -513,6 +554,8 @@ export function resetReadAloudStoreForTest(): void {
   mountedMessageHosts.clear();
   mountedRoomDocks.clear();
   exclusiveAudioClaimHandlers.clear();
+  exclusiveAudioReadyToken = 0;
+  exclusiveAudioReadyPromise = null;
   snapshot = makeIdleSnapshot(readReadAloudRate());
   emitChange();
 }

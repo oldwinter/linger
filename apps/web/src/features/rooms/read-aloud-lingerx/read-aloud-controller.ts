@@ -18,6 +18,7 @@ import {
   registerReadAloudDriver,
   stopReadAloud,
   updateReadAloudSession,
+  waitForReadAloudExclusiveAudioReady,
   type ReadAloudPlaybackDriver,
   type StartReadAloudRequest,
 } from "./read-aloud-store";
@@ -85,12 +86,48 @@ type ChunkWaitOutcome =
   | "voice_unavailable";
 
 type LocalEngineModule = typeof import("./read-aloud-local-engine");
+type LocalEngineLoader = () => Promise<LocalEngineModule>;
 type SessionRunner = (
   token: number,
   request: StartReadAloudRequest,
 ) => Promise<void>;
 
 let sessionRunnerOverride: SessionRunner | null = null;
+let localEngineLoaderOverride: LocalEngineLoader | null = null;
+
+function loadLocalEngineModule(): Promise<LocalEngineModule> {
+  return localEngineLoaderOverride
+    ? localEngineLoaderOverride()
+    : import("./read-aloud-local-engine");
+}
+
+function racePromiseWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+): Promise<T | undefined> {
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.resolve(undefined);
+  }
+  return new Promise<T | undefined>((resolve, reject) => {
+    const onAbort = () => resolve(undefined);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(signal.aborted ? undefined : value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) {
+          resolve(undefined);
+        } else {
+          reject(error);
+        }
+      },
+    );
+  });
+}
 
 function clampUnit(value: number): number {
   if (!Number.isFinite(value)) return 1;
@@ -742,9 +779,14 @@ export async function runReadAloudSession(
       return;
     }
 
+    // Wait until any competing audio producer (e.g. Voice Mode dictation muting
+    // its physical microphone) has confirmed exclusive audio readiness before
+    // claiming speechSynthesis or producing sound.
+    await waitForReadAloudExclusiveAudioReady(token, signal);
+    if (signal.aborted || !isReadAloudTokenCurrent(token)) return;
+
     // Clear any stale non-read-aloud browser speech only once we are confirmed
     // current and ready to claim system speech with a verified local voice.
-    if (signal.aborted || !isReadAloudTokenCurrent(token)) return;
     safeCancelSystemSpeech();
 
     updateReadAloudSession(token, {
@@ -897,7 +939,11 @@ export async function runReadAloudSession(
       // GET or chunk import so hanging network calls immediately degrade.
       attachOfflineWatcher();
       try {
-        localEngine = await import("./read-aloud-local-engine");
+        const loaded = await racePromiseWithAbort(
+          loadLocalEngineModule(),
+          localAbortController.signal,
+        );
+        localEngine = loaded ?? null;
       } catch {
         // Dynamic chunk unavailable (e.g. cold cache after network drop):
         // degrade smoothly to statically bundled offline system speech.
@@ -1045,6 +1091,11 @@ export async function runReadAloudSession(
         if (signal.aborted || !isReadAloudTokenCurrent(token)) return;
       }
 
+      // Ensure competing Voice Mode dictation microphone mute is confirmed
+      // before starting local audio playback.
+      await waitForReadAloudExclusiveAudioReady(token, signal);
+      if (signal.aborted || !isReadAloudTokenCurrent(token)) return;
+
       updateReadAloudSession(token, {
         chunkIndex: i,
         engine: "local",
@@ -1135,4 +1186,11 @@ export function setReadAloudSessionRunnerForTest(
   runner: SessionRunner | null,
 ): void {
   sessionRunnerOverride = runner;
+}
+
+/** Test hook to simulate a hanging or failing dynamic local-engine import. */
+export function setReadAloudLocalEngineLoaderForTest(
+  loader: LocalEngineLoader | null,
+): void {
+  localEngineLoaderOverride = loader;
 }

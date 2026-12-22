@@ -24,6 +24,12 @@ import {
   pauseBotFmForExclusiveAudio,
   resetBotFmForTest,
 } from "@/features/bot-fm/store";
+import {
+  beginReadAloudSession,
+  getReadAloudSnapshot,
+  resetReadAloudStoreForTest,
+  stopReadAloud,
+} from "@/features/rooms/read-aloud-lingerx/read-aloud-store";
 import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { setWorldRadioFetchForTest } from "@/features/teamhub/world-radio-client";
@@ -791,5 +797,62 @@ describe("World Radio Phases 1-3", () => {
       localHourMax: 4,
     });
     expect(relaxed.map((s) => s.id)).toEqual(["jp-ja"]);
+  });
+
+  it("invalidates in-flight tuneGen when manual single-reply read-aloud claims exclusive audio while awaiting getBridge()", async () => {
+    resetReadAloudStoreForTest();
+    const mockEngine = createMockAudioEngine(true);
+    setWorldRadioAudioEngineFactoryForTest(() => mockEngine);
+
+    let resolveBridge!: (bridge: {
+      airGapped: boolean;
+      baseUrl: string;
+      token: string;
+    }) => void;
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      worldRadio: {
+        getBridge: () =>
+          new Promise((resolve) => {
+            resolveBridge = resolve;
+          }),
+        syncState: () => undefined,
+        notifyBreakRecall: () => undefined,
+        onPowerEvent: () => () => undefined,
+        onCommand: () => () => undefined,
+      },
+    };
+
+    try {
+      const tunePromise = tuneWorldRadioStation(FALLBACK_SEED_STATIONS[0]!, {
+        playStatic: true,
+      });
+
+      // Wait until getBridge() has been invoked and tune is suspended awaiting it.
+      await vi.waitFor(() => expect(resolveBridge).toBeDefined());
+
+      // Manual single-reply read-aloud claims exclusive audio before getBridge() resolves.
+      beginReadAloudSession({
+        messageId: "msg-radio-race",
+        previewText: "Read aloud wins",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+
+      // Now getBridge() resolves; superseded tuneGen must abort without starting playback.
+      resolveBridge({
+        airGapped: false,
+        baseUrl: "http://127.0.0.1:4319",
+        token: "tok-race",
+      });
+
+      const started = await tunePromise;
+      expect(started).toBe(false);
+      expect(mockEngine.calls.playStream).toHaveLength(0);
+      expect(getWorldRadioState().playbackStatus).not.toBe("playing");
+      expect(getReadAloudSnapshot().messageId).toBe("msg-radio-race");
+    } finally {
+      stopReadAloud();
+      resetReadAloudStoreForTest();
+    }
   });
 });

@@ -84,6 +84,7 @@ export function runVoiceModeSession({
   onLive,
   onSilenceChange,
   onState,
+  onSyncHardwareMute,
   prefix,
   present,
   queryClient,
@@ -109,6 +110,8 @@ export function runVoiceModeSession({
   /** Whether active microphone capture has remained strictly all-zero. */
   onSilenceChange?: (silent: boolean) => void;
   onState: (state: VoiceModeState) => void;
+  /** Registers the unified serialized hardware-mute reconciler for this session. */
+  onSyncHardwareMute?: (sync: (() => Promise<void>) | undefined) => void;
   prefix: VoiceTurnPrefix;
   present: (state: VoiceModeState) => VoiceModePresentation;
   queryClient: QueryClient | undefined;
@@ -159,7 +162,8 @@ export function runVoiceModeSession({
   let systemTtsSeq = 0;
   let systemTtsMicPaused = false;
   let manualReadAloudMicPaused = false;
-  let micMutedForSpeech = false;
+  let appliedHardwareMuted: boolean | undefined;
+  let hardwareMuteChain: Promise<void> = Promise.resolve();
   let systemTtsResumeTimer: ReturnType<typeof setTimeout> | undefined;
   let systemTtsPlayer:
     | ReturnType<
@@ -172,28 +176,31 @@ export function runVoiceModeSession({
       systemTtsResumeTimer = undefined;
     }
   };
-  const syncDictationSpeechMicMute = () => {
-    const shouldMuteForSpeech =
-      mode === "dictation" && (systemTtsMicPaused || manualReadAloudMicPaused);
-    if (shouldMuteForSpeech) {
-      clearSystemTtsResumeTimer();
-      if (!muted?.() && !micMutedForSpeech) {
-        micMutedForSpeech = true;
-        void controller.setMuted(true).catch(() => undefined);
-      }
-      return;
-    }
-    if (!micMutedForSpeech) return;
-    micMutedForSpeech = false;
-    if (entered() && !muted?.()) {
-      void controller.setMuted(false).catch(() => undefined);
-    }
+  const isPlaybackMuteActive = () =>
+    mode === "dictation" && (systemTtsMicPaused || manualReadAloudMicPaused);
+  const desiredHardwareMuted = () =>
+    Boolean(muted?.()) || isPlaybackMuteActive();
+  // Single serialized promise chain reconciling `userMuted || playbackMuted`
+  // onto the physical microphone so concurrent mute/unmute operations never
+  // race out of order and user unmute clicks cannot reopen the mic during speech.
+  const syncHardwareMute = (): Promise<void> => {
+    const run = hardwareMuteChain
+      .catch(() => undefined)
+      .then(async () => {
+        const desired = desiredHardwareMuted();
+        if (!entered() && !desired) return;
+        if (appliedHardwareMuted === desired) return;
+        await controller.setMuted(desired);
+        appliedHardwareMuted = desired;
+      });
+    hardwareMuteChain = run.catch(() => undefined);
+    return run;
   };
   const releaseSystemTtsMic = () => {
     clearSystemTtsResumeTimer();
     if (!systemTtsMicPaused) return;
     systemTtsMicPaused = false;
-    syncDictationSpeechMicMute();
+    void syncHardwareMute().catch(() => undefined);
   };
   const cancelSystemReplySpeech = () => {
     systemTtsSeq += 1;
@@ -218,10 +225,7 @@ export function runVoiceModeSession({
         // AEC graph. Temporarily mute the microphone while System speech speaks
         // so loudspeaker output is never re-transcribed as user speech.
         systemTtsMicPaused = true;
-        if (!muted?.() && !micMutedForSpeech) {
-          micMutedForSpeech = true;
-          await controller.setMuted(true).catch(() => undefined);
-        }
+        await syncHardwareMute().catch(() => undefined);
         if (seq !== systemTtsSeq || !entered() || soundOff()) {
           releaseSystemTtsMic();
           return;
@@ -449,24 +453,29 @@ export function runVoiceModeSession({
     prepareSend: (turn) => prepare(turn.text, turn.id, turn.continuationOf),
   });
   setController(controller);
+  onSyncHardwareMute?.(syncHardwareMute);
   // Hold dictation microphone mute across the entire handoff into manual
-  // single-reply read-aloud so loudspeaker output is never re-transcribed, and
-  // restore listening safely once manual read-aloud finishes or stops.
+  // single-reply read-aloud and return the serialized hardware-mute promise so
+  // read-aloud waits for physical microphone mute confirmation before speaking.
   const unregisterReadAloudExclusiveAudio =
     registerReadAloudExclusiveAudioHandler(() => {
+      let ready: Promise<void> | undefined;
       if (mode === "dictation" && entered()) {
+        clearSystemTtsResumeTimer();
         manualReadAloudMicPaused = true;
-        syncDictationSpeechMicMute();
+        ready = syncHardwareMute();
       }
       cancelSystemReplySpeech();
       dictationConnection?.cancelReplySpeech?.("read_aloud");
+      return ready;
     });
   const unsubscribeReadAloud = subscribeReadAloud(() => {
     const active = getReadAloudSnapshot().status !== "idle";
     const nextMuted = mode === "dictation" && entered() && active;
     if (nextMuted === manualReadAloudMicPaused) return;
+    if (nextMuted) clearSystemTtsResumeTimer();
     manualReadAloudMicPaused = nextMuted;
-    syncDictationSpeechMicMute();
+    void syncHardwareMute().catch(() => undefined);
   });
   const unsubscribe = controller.subscribe((next) => {
     onState(next);
@@ -482,6 +491,7 @@ export function runVoiceModeSession({
   return () => {
     unregisterReadAloudExclusiveAudio();
     unsubscribeReadAloud();
+    onSyncHardwareMute?.(undefined);
     manualReadAloudMicPaused = false;
     stopReplyWatcher?.();
     stopReplyWatcher = undefined;
@@ -590,6 +600,7 @@ export function createVoiceModeSessionEngine({
   let closing = false;
   let exitPromise: Promise<void> | undefined;
   let controller: VoiceModeController | undefined;
+  let syncSessionHardwareMute: (() => Promise<void>) | undefined;
   let stop: (() => void) | undefined;
   const abortRef: { current: AbortController | undefined } = {
     current: undefined,
@@ -705,6 +716,9 @@ export function createVoiceModeSessionEngine({
           if (!next.microphoneActive && microphoneSilent)
             microphoneSilent = false;
           snapshot();
+        },
+        onSyncHardwareMute: (sync) => {
+          syncSessionHardwareMute = sync;
         },
         prefix,
         present: (next) => present(current, next),
@@ -873,13 +887,18 @@ export function createVoiceModeSessionEngine({
       void controller?.retry();
     },
     async setMuted(next: boolean) {
+      const previous = muted;
       muted = next;
       if (next) microphoneSilent = false;
       snapshot();
       try {
-        await controller?.setMuted(next);
+        if (syncSessionHardwareMute) {
+          await syncSessionHardwareMute();
+        } else {
+          await controller?.setMuted(next);
+        }
       } catch {
-        muted = !next;
+        muted = previous;
         snapshot();
       }
     },

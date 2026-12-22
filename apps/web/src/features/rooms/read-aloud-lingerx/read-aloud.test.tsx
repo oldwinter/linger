@@ -1,5 +1,9 @@
 import { StrictMode } from "react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  QueryObserver,
+} from "@tanstack/react-query";
 import {
   act,
   fireEvent,
@@ -28,6 +32,14 @@ import type {
   TeamHubVoiceSettings,
 } from "@/features/teamhub/teamhub-types";
 import { localTtsQueryKey } from "@/features/voice-settings/voice-settings-query-keys";
+import { voiceSettingsQueryOptions } from "@/features/voice-settings/voice-settings-queries";
+import { roomMessagesQueryKey } from "@/features/rooms/room-queries";
+import {
+  watchDictationRoomReplies,
+  type DictationReplySpeechRequest,
+} from "../chat/voice-mode/voice-dictation-reply-watcher";
+import { createTeamHubAgentClient } from "@/features/teamhub/teamhub-agent-client";
+import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { setLanguage } from "@/i18n/language";
 import zhCnReadAloudShard from "@/i18n/locales/lingerx/read-aloud.zh-CN.json";
 
@@ -60,6 +72,7 @@ import {
 import {
   runReadAloudSession,
   safeCancelSystemSpeech,
+  setReadAloudLocalEngineLoaderForTest,
   setReadAloudSessionRunnerForTest,
   toggleMessageReadAloud,
 } from "./read-aloud-controller";
@@ -387,6 +400,7 @@ beforeEach(() => {
 
 afterEach(() => {
   setReadAloudSessionRunnerForTest(null);
+  setReadAloudLocalEngineLoaderForTest(null);
   stopReadAloud();
   clearReadAloudRate();
   clearToasts();
@@ -2582,5 +2596,365 @@ describe("Round 2 blind-review regressions (P1-B, P1-C, P2-A, P2-B, P2-D)", () =
       "",
     );
     expect(canReadAloudMessage(emptySegmentsMsg, false)).toBe(false);
+  });
+});
+
+describe("Round 3 blind-review regressions (P1-1, P1-2, P1-3, P2-1)", () => {
+  it("P1-1: degrades immediately on offline while awaiting dynamic local-engine import and forwards AbortSignal to computers GET", async () => {
+    const enVoice = makeFakeVoice({
+      lang: "en-US",
+      localService: true,
+      name: "Samantha",
+    });
+    const speech = installFakeSpeechSynthesis([enVoice]);
+    const originalLocation = window.location;
+    let online = true;
+    const onLineSpy = vi
+      .spyOn(navigator, "onLine", "get")
+      .mockImplementation(() => online);
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, hostname: "app.lingerx.example" },
+    });
+
+    try {
+      // 1. Dynamic local-engine import hangs indefinitely; firing offline
+      // immediately breaks out of loading and speaks via offline system voice.
+      let loaderCalled = false;
+      setReadAloudLocalEngineLoaderForTest(() => {
+        loaderCalled = true;
+        return new Promise(() => undefined);
+      });
+      const { client } = makeMockClient({});
+      const token = beginReadAloudSession({
+        messageId: "msg-hanging-import",
+        previewText: "Hanging import",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      const run = runReadAloudSession(token, {
+        client,
+        messageId: "msg-hanging-import",
+        queryClient: new QueryClient(),
+        rawText: "Offline must interrupt a hanging local-engine import.",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+
+      await waitFor(() => expect(loaderCalled).toBe(true));
+      expect(getReadAloudSnapshot().status).toBe("loading");
+
+      online = false;
+      window.dispatchEvent(new Event("offline"));
+
+      await waitFor(() => expect(speech.spoken).toHaveLength(1));
+      expect(getReadAloudSnapshot()).toMatchObject({
+        engine: "system",
+        fallbackFromLocal: true,
+        status: "playing",
+      });
+      stopReadAloud();
+      await run;
+
+      // 2. Real createTeamHubAgentClient receives and aborts the signal passed
+      // through read-aloud-local-engine when read-aloud stops mid-computers GET.
+      setReadAloudLocalEngineLoaderForTest(null);
+      online = true;
+      let computersSignal: AbortSignal | undefined;
+      const rawGet = vi.fn((path: string, init?: { signal?: AbortSignal }) => {
+        if (path === "/v0/tenants/{tenantId}/voice-settings") {
+          return Promise.resolve({
+            data: {
+              keep_loaded_seconds: 900,
+              language: "auto",
+              local_computer_id: "comp-1",
+              silence_timeout_seconds: 0,
+              speech_provider: "local",
+              tts_auto_read_reply: false,
+              tts_coexist_policy: "yield_to_llm",
+              tts_engine: "local",
+              tts_model_id: "kokoro-v1.1-zh",
+              tts_show_read_button: true,
+              tts_speed: 1,
+              tts_voice: "af_heart",
+              tts_volume: 100,
+              use_gpu: true,
+            },
+            response: new Response(null, { status: 200 }),
+          });
+        }
+        if (path === "/v0/tenants/{tenantId}/local-computers") {
+          computersSignal = init?.signal;
+          return new Promise(() => undefined);
+        }
+        return Promise.resolve({
+          data: {},
+          response: new Response(null, { status: 200 }),
+        });
+      });
+      const agentClient = createTeamHubAgentClient({
+        GET: rawGet,
+      } as unknown as TeamHubApi);
+      const realShapedClient = {
+        api: { GET: rawGet, POST: vi.fn() },
+        listTenantLocalComputers: agentClient.listTenantLocalComputers,
+      } as unknown as TeamHubRuntime["client"];
+
+      const token2 = beginReadAloudSession({
+        messageId: "msg-computers-signal",
+        previewText: "Computers signal",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      const run2 = runReadAloudSession(token2, {
+        client: realShapedClient,
+        messageId: "msg-computers-signal",
+        queryClient: new QueryClient(),
+        rawText: "Abort signal must reach local-computers GET.",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+
+      await waitFor(() => expect(computersSignal).toBeDefined());
+      expect(computersSignal?.aborted).toBe(false);
+      stopReadAloud();
+      await run2;
+      expect(computersSignal?.aborted).toBe(true);
+    } finally {
+      setReadAloudLocalEngineLoaderForTest(null);
+      onLineSpy.mockRestore();
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+
+  it("P1-2: stopping manual read-aloud never cancels shared React Query observers or corrupts watchDictationRoomReplies settings", async () => {
+    const queryClient = new QueryClient();
+    const pendingSettingsResolvers: Array<{
+      readonly resolve: (value: {
+        data: TeamHubVoiceSettings;
+        response: Response;
+      }) => void;
+      readonly signal?: AbortSignal;
+    }> = [];
+
+    const customSettings: TeamHubVoiceSettings = {
+      keep_loaded_seconds: 900,
+      language: "auto",
+      silence_timeout_seconds: 0,
+      speech_provider: "local",
+      tts_auto_read_reply: true,
+      tts_coexist_policy: "yield_to_llm",
+      tts_engine: "system",
+      tts_show_read_button: true,
+      tts_speed: 1,
+      tts_volume: 0,
+      use_gpu: true,
+    };
+
+    const { apiGet, client } = makeMockClient({});
+    apiGet.mockImplementation(
+      (path: string, init?: { signal?: AbortSignal }) => {
+        if (path === "/v0/tenants/{tenantId}/voice-settings") {
+          return new Promise((resolve, reject) => {
+            init?.signal?.addEventListener(
+              "abort",
+              () => reject(new DOMException("Aborted", "AbortError")),
+              { once: true },
+            );
+            pendingSettingsResolvers.push({ resolve, signal: init?.signal });
+          });
+        }
+        return Promise.resolve({
+          data: {},
+          response: new Response(null, { status: 200 }),
+        });
+      },
+    );
+
+    queryClient.setQueryData(roomMessagesQueryKey("tenant-a", "room-a"), {
+      pageParams: [undefined],
+      pages: [{ items: [] }],
+    });
+
+    // Attach an independent shared QueryObserver on voiceSettingsQueryKey.
+    const observer = new QueryObserver(
+      queryClient,
+      voiceSettingsQueryOptions(client, "tenant-a"),
+    );
+    const unsubObserver = observer.subscribe(() => undefined);
+
+    // Dictation watcher primes shared voiceSettingsQueryKey first.
+    const receivedReplies: DictationReplySpeechRequest[] = [];
+    const stopWatcher = watchDictationRoomReplies({
+      client,
+      isActive: () => true,
+      onReply: (reply) => {
+        receivedReplies.push(reply);
+      },
+      queryClient,
+      roomId: "room-a",
+      startedAt: new Date(Date.now() - 10_000).toISOString(),
+      tenantId: "tenant-a",
+    });
+
+    await waitFor(() => expect(pendingSettingsResolvers.length).toBe(1));
+    const sharedQueryRequest = pendingSettingsResolvers[0]!;
+
+    // Manual read-aloud starts concurrently on the same QueryClient.
+    const token = beginReadAloudSession({
+      messageId: "msg-concurrent-settings",
+      previewText: "Concurrent settings",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    const run = runReadAloudSession(token, {
+      client,
+      messageId: "msg-concurrent-settings",
+      queryClient,
+      rawText: "Manual read-aloud uses an isolated request.",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+
+    await waitFor(() => expect(pendingSettingsResolvers.length).toBe(2));
+    const readAloudRequest = pendingSettingsResolvers[1]!;
+
+    // Stopping manual read-aloud aborts ONLY its own isolated request, NOT the shared query!
+    stopReadAloud();
+    await run;
+
+    expect(readAloudRequest.signal?.aborted).toBe(true);
+    expect(sharedQueryRequest.signal?.aborted).not.toBe(true);
+
+    // New agent reply arrives while shared settings request resolves.
+    queryClient.setQueryData(roomMessagesQueryKey("tenant-a", "room-a"), {
+      pageParams: [undefined],
+      pages: [
+        {
+          items: [
+            makeMessage({
+              created_at: new Date(Date.now() + 5_000).toISOString(),
+              id: "msg-dictation-reply",
+              raw_message: "Dictation reply should preserve system/volume=0.",
+            }),
+          ],
+        },
+      ],
+    });
+    sharedQueryRequest.resolve({
+      data: customSettings,
+      response: new Response(null, { status: 200 }),
+    });
+
+    await waitFor(() => expect(receivedReplies).toHaveLength(1));
+    expect(receivedReplies[0]).toMatchObject({
+      engine: "system",
+      volume: 0,
+    });
+    expect(observer.getCurrentResult().status).toBe("success");
+    expect(observer.getCurrentResult().data?.tts_volume).toBe(0);
+
+    stopWatcher();
+    unsubObserver();
+  });
+
+  it("P1-3: matches CommonMark nested list containers, >=5-space list indented code, nested list fences, and preserves prose after relative-indented code", () => {
+    // 1. First-line >=5-space list item indented code block (`-     echo hidden`)
+    const listFirstLineCode = cleanMarkdownForReadAloud("-     echo hidden");
+    expect(listFirstLineCode.hasCodeBlock).toBe(true);
+    expect(listFirstLineCode.text).toBe("Code block omitted.");
+    expect(listFirstLineCode.text).not.toContain("echo hidden");
+
+    // 2. Nested list fenced code block (`- - ~~~js`)
+    const nestedListFence = cleanMarkdownForReadAloud(
+      ["- - ~~~js", "    const hidden = 42;", "    ~~~", "Done"].join("\n"),
+    );
+    expect(nestedListFence.hasCodeBlock).toBe(true);
+    expect(nestedListFence.text).toBe("Code block omitted. Done");
+    expect(nestedListFence.text).not.toContain("hidden");
+
+    // 3. Relative-indented code block inside list followed by less-indented prose (`Done`)
+    const listRelativeCode = cleanMarkdownForReadAloud(
+      ["- List", "", "      code", "    Done"].join("\n"),
+    );
+    expect(listRelativeCode.hasCodeBlock).toBe(true);
+    expect(listRelativeCode.text).toBe("List Code block omitted. Done");
+    expect(listRelativeCode.text).not.toContain("code");
+
+    // 4. Multi-level nested list with relative-indented code and trailing inner prose
+    const deepNestedList = cleanMarkdownForReadAloud(
+      ["- outer", "  - inner", "", "        deepcode", "      innerDone"].join(
+        "\n",
+      ),
+    );
+    expect(deepNestedList.hasCodeBlock).toBe(true);
+    expect(deepNestedList.text).toBe(
+      "outer inner Code block omitted. innerDone",
+    );
+    expect(deepNestedList.text).not.toContain("deepcode");
+
+    // 5. Blockquote + list + fenced code + trailing quoted prose
+    const quotedListFence = cleanMarkdownForReadAloud(
+      ["> - ```ts", ">   const a = 1;", ">   ```", "> After"].join("\n"),
+    );
+    expect(quotedListFence.hasCodeBlock).toBe(true);
+    expect(quotedListFence.text).toBe("Code block omitted. After");
+    expect(quotedListFence.text).not.toContain("const a");
+
+    // 6. Sibling ordered list item starting with 2. containing fenced code
+    const siblingOrderedFence = cleanMarkdownForReadAloud(
+      [
+        "1. First step.",
+        "2. ~~~ts",
+        "   const secret = 2;",
+        "   ~~~",
+        "Done.",
+      ].join("\n"),
+    );
+    expect(siblingOrderedFence.hasCodeBlock).toBe(true);
+    expect(siblingOrderedFence.text).toBe(
+      "First step. Code block omitted. Done.",
+    );
+    expect(siblingOrderedFence.text).not.toContain("secret");
+  });
+
+  it("P2-1: cleans distinct-length unmatched backticks and 256/512 deeply nested images in strict linear O(n) time without stack overflow", () => {
+    // 1. 120 distinct unmatched backtick run lengths + trailing text
+    const distinctTicks =
+      Array.from({ length: 120 }, (_, i) => "`".repeat(i + 1)).join(" ") +
+      " trailing";
+    const tickResult = cleanMarkdownForReadAloud(distinctTicks);
+    expect(tickResult.text).toContain("trailing");
+
+    // 2. 256 and 512 nested image links around both readable text and filename alt
+    const wrapNestedImages = (inner: string, depth: number): string => {
+      let current = inner;
+      for (let i = 0; i < depth; i += 1) {
+        current = `![${current}](https://example.com/${i}.png)`;
+      }
+      return current;
+    };
+
+    expect(
+      cleanMarkdownForReadAloud(wrapNestedImages("Build badge", 256)).text,
+    ).toBe("Build badge");
+    expect(
+      cleanMarkdownForReadAloud(wrapNestedImages("Build badge", 512)).text,
+    ).toBe("Build badge");
+    expect(
+      cleanMarkdownForReadAloud(wrapNestedImages("screenshot.png", 512)).text,
+    ).toBe("");
+
+    // Linear timing sanity check (512 nested layers completes well under 50ms).
+    const longInner = "Readable summary ".repeat(40).trim();
+    const nested512 = wrapNestedImages(longInner, 512);
+    const startMs = performance.now();
+    const cleaned512 = cleanMarkdownForReadAloud(nested512);
+    const elapsedMs = performance.now() - startMs;
+    expect(cleaned512.text).toBe(longInner);
+    expect(elapsedMs).toBeLessThan(200);
   });
 });

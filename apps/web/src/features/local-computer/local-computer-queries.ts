@@ -20,7 +20,8 @@ export function localComputersQueryOptions(
   tenantId: string,
 ) {
   return queryOptions({
-    queryFn: () => client.listTenantLocalComputers(tenantId),
+    queryFn: ({ signal }) =>
+      client.listTenantLocalComputers(tenantId, { signal }),
     queryKey: localComputersQueryKey(tenantId),
     retry: false,
     staleTime: 2_000,

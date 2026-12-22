@@ -1,9 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
 
-import {
-  localComputersQueryKey,
-  localComputersQueryOptions,
-} from "@/features/local-computer/local-computer-queries";
+import { localComputersQueryKey } from "@/features/local-computer/local-computer-queries";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
@@ -18,7 +15,6 @@ import {
   localTtsQueryKey,
   resolveSpeechComputer,
   voiceSettingsQueryKey,
-  voiceSettingsQueryOptions,
 } from "@/features/voice-settings/voice-settings-queries";
 import { resolveSelectedTtsModel } from "@/features/voice-settings/voice-tts-copy";
 import {
@@ -27,7 +23,6 @@ import {
 } from "@/features/voice-settings/voice-tts-player";
 import {
   isValidLocalTtsVoiceId,
-  localTtsQueryOptions,
   synthesizeLocalComputerTts,
 } from "@/features/voice-settings/voice-tts-queries";
 
@@ -40,6 +35,9 @@ export {
 };
 
 const DESKTOP_STATUS_TIMEOUT_MS = 200;
+const VOICE_SETTINGS_STALE_TIME_MS = 30_000;
+const LOCAL_COMPUTERS_STALE_TIME_MS = 2_000;
+const LOCAL_TTS_STALE_TIME_MS = 0;
 
 export interface LocalTtsTarget {
   readonly computerId: string;
@@ -79,7 +77,10 @@ function raceWithAbort<T>(
   promise: Promise<T>,
   signal: AbortSignal,
 ): Promise<T | undefined> {
-  if (signal.aborted) return Promise.resolve(undefined);
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.resolve(undefined);
+  }
   return new Promise<T | undefined>((resolve, reject) => {
     const onAbort = () => resolve(undefined);
     signal.addEventListener("abort", onAbort, { once: true });
@@ -100,24 +101,48 @@ function raceWithAbort<T>(
   });
 }
 
-async function fetchWithLocalAbort<T>(
-  queryClient: QueryClient | undefined,
-  queryKey: readonly unknown[],
-  runFetch: () => Promise<T>,
-  localSignal: AbortSignal,
-): Promise<T | undefined> {
+/**
+ * Reads a non-invalidated fresh cache hit from React Query when available, or
+ * issues an isolated direct client fetch bound exclusively to `localSignal`.
+ *
+ * Crucially, this NEVER calls `queryClient.cancelQueries` on shared keys and
+ * never joins/cancels another consumer's in-flight query (such as Voice Mode's
+ * dictation reply watcher), while still populating the shared cache when no
+ * other fetch is currently in progress.
+ */
+async function readOrFetchIsolated<T>(options: {
+  readonly fetchExclusive: (signal: AbortSignal) => Promise<T>;
+  readonly localSignal: AbortSignal;
+  readonly queryClient: QueryClient | undefined;
+  readonly queryKey: readonly unknown[];
+  readonly staleTimeMs: number;
+}): Promise<T | undefined> {
+  const { fetchExclusive, localSignal, queryClient, queryKey, staleTimeMs } =
+    options;
   if (localSignal.aborted) return undefined;
-  const onAbort = () => {
-    if (queryClient) {
-      void queryClient.cancelQueries({ exact: true, queryKey });
+
+  if (queryClient && staleTimeMs > 0) {
+    const state = queryClient.getQueryState<T>(queryKey);
+    if (
+      state &&
+      state.status === "success" &&
+      state.data !== undefined &&
+      !state.isInvalidated &&
+      Date.now() - state.dataUpdatedAt < staleTimeMs
+    ) {
+      return state.data;
     }
-  };
-  localSignal.addEventListener("abort", onAbort, { once: true });
-  try {
-    return await raceWithAbort(runFetch(), localSignal);
-  } finally {
-    localSignal.removeEventListener("abort", onAbort);
   }
+
+  const fetched = await raceWithAbort(fetchExclusive(localSignal), localSignal);
+  if (fetched !== undefined && queryClient && !localSignal.aborted) {
+    const state = queryClient.getQueryState<T>(queryKey);
+    // Avoid overwriting or perturbing an already in-flight shared query.
+    if (!state || state.fetchStatus !== "fetching") {
+      queryClient.setQueryData<T>(queryKey, fetched);
+    }
+  }
+  return fetched;
 }
 
 async function readDesktopComputerId(
@@ -185,10 +210,14 @@ function resolveLocalVoiceForLanguage(
 
 /**
  * Resolves whether an online read-aloud session should use a ready local TTS
- * model or degrade to system speech, honoring TanStack Query invalidation via
- * `fetchQuery`, propagating normalized `tts_volume` (preserving `0` mute), and
- * re-checking online state / aborting hanging queries before and during each
- * resolution step so offline transitions never stall in `loading`.
+ * model or degrade to system speech:
+ * - reuses fresh non-invalidated React Query cache entries when valid
+ * - issues isolated `localSignal`-bound client requests on cache miss /
+ *   invalidation without ever cancelling shared React Query observers
+ * - forwards `localSignal` to settings, local-computers, and local-tts GETs
+ * - re-checks online state before and after every step so offline transitions
+ *   never stall in `loading`
+ * - propagates normalized `tts_volume` (preserving `0` mute) across every path
  */
 export async function resolveOnlineReadAloudEngine(options: {
   readonly client: TeamHubClient;
@@ -230,20 +259,19 @@ export async function resolveOnlineReadAloudEngine(options: {
   if (beforeSettings) return beforeSettings;
 
   try {
-    const loaded = await fetchWithLocalAbort(
-      queryClient,
-      voiceSettingsQueryKey(tenantId),
-      () =>
-        queryClient
-          ? queryClient.fetchQuery(voiceSettingsQueryOptions(client, tenantId))
-          : teamHubData(
-              client.api.GET("/v0/tenants/{tenantId}/voice-settings", {
-                params: { path: { tenantId } },
-                signal: localSignal,
-              }),
-            ),
+    const loaded = await readOrFetchIsolated<TeamHubVoiceSettings>({
+      fetchExclusive: (signal) =>
+        teamHubData(
+          client.api.GET("/v0/tenants/{tenantId}/voice-settings", {
+            params: { path: { tenantId } },
+            signal,
+          }),
+        ),
       localSignal,
-    );
+      queryClient,
+      queryKey: voiceSettingsQueryKey(tenantId),
+      staleTimeMs: VOICE_SETTINGS_STALE_TIME_MS,
+    });
     if (loaded) {
       settings = loaded;
       volume = normalizeVoiceSettingsVolume(loaded.tts_volume);
@@ -267,15 +295,14 @@ export async function resolveOnlineReadAloudEngine(options: {
 
   let computersPage: TeamHubLocalComputerPage | undefined;
   try {
-    computersPage = await fetchWithLocalAbort(
-      queryClient,
-      localComputersQueryKey(tenantId),
-      () =>
-        queryClient
-          ? queryClient.fetchQuery(localComputersQueryOptions(client, tenantId))
-          : client.listTenantLocalComputers(tenantId),
+    computersPage = await readOrFetchIsolated<TeamHubLocalComputerPage>({
+      fetchExclusive: (signal) =>
+        client.listTenantLocalComputers(tenantId, { signal }),
       localSignal,
-    );
+      queryClient,
+      queryKey: localComputersQueryKey(tenantId),
+      staleTimeMs: LOCAL_COMPUTERS_STALE_TIME_MS,
+    });
   } catch {
     if (sessionSignal.aborted || !isTokenCurrent()) {
       return { kind: "aborted" };
@@ -298,27 +325,24 @@ export async function resolveOnlineReadAloudEngine(options: {
 
   let ttsView: TeamHubLocalTtsView | undefined;
   try {
-    ttsView = await fetchWithLocalAbort(
-      queryClient,
-      localTtsQueryKey(tenantId, computer.computer_id),
-      () =>
-        queryClient
-          ? queryClient.fetchQuery(
-              localTtsQueryOptions(client, tenantId, computer.computer_id),
-            )
-          : teamHubData(
-              client.api.GET(
-                "/v0/tenants/{tenantId}/local-computers/{computerId}/local-tts",
-                {
-                  params: {
-                    path: { computerId: computer.computer_id, tenantId },
-                  },
-                  signal: localSignal,
-                },
-              ),
-            ),
+    ttsView = await readOrFetchIsolated<TeamHubLocalTtsView>({
+      fetchExclusive: (signal) =>
+        teamHubData(
+          client.api.GET(
+            "/v0/tenants/{tenantId}/local-computers/{computerId}/local-tts",
+            {
+              params: {
+                path: { computerId: computer.computer_id, tenantId },
+              },
+              signal,
+            },
+          ),
+        ),
       localSignal,
-    );
+      queryClient,
+      queryKey: localTtsQueryKey(tenantId, computer.computer_id),
+      staleTimeMs: LOCAL_TTS_STALE_TIME_MS,
+    });
   } catch {
     if (sessionSignal.aborted || !isTokenCurrent()) {
       return { kind: "aborted" };

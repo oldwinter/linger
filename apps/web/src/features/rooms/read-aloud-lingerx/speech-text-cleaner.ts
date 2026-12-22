@@ -17,8 +17,7 @@ export interface CleanedReadAloudText {
 const TABLE_DELIMITER = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
 const THEMATIC_BREAK = /^\s{0,3}([-*_=])(?:\s*\1){2,}\s*$/;
 const REFERENCE_LINK_DEF = /^\s{0,3}\[[^\]]+\]:\s+\S+/;
-const INDENTED_CODE_LINE = /^(?: {4}|\t| {0,3}\t)/;
-const LIST_ITEM_MARKER = /^( {0,3}(?:[-*+]|\d{1,9}[.)]))( {1,4}|\t|$)/;
+const LIST_MARKER_PREFIX = /^([-*+]|\d{1,9}[.)])(?=[ \t]|$)/;
 const CITATION_MARKER = /\uE200cite\uE202[^\uE200\uE201]*\uE201/gu;
 const CJK_IDEOGRAPH = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/gu;
 const ASCII_LATIN = /[A-Za-z]/gu;
@@ -85,11 +84,14 @@ interface CodeBlockSegment {
 
 type ParsedSegment = CodeBlockSegment | TableSegment | TextSegment;
 
+type BlockContainer =
+  | { readonly kind: "blockquote" }
+  | { readonly contentIndent: number; readonly kind: "list" };
+
 interface OpenFence {
   readonly char: "`" | "~";
+  readonly containerDepth: number;
   readonly length: number;
-  readonly minContentIndent: number;
-  readonly quoteDepth: number;
 }
 
 /**
@@ -113,8 +115,9 @@ export function detectPrimarySpeechLanguage(
  * Cleans an Assistant Markdown reply into natural, listenable prose before
  * local or system speech playback:
  * - strips Markdown syntax (`#`, `**`, `*`, backticks, `>`, list markers, URLs)
- * - replaces fenced (including inside blockquotes) and 4-space/tab indented
- *   code blocks with a concise natural transition
+ * - replaces fenced and indented code blocks (including inside nested
+ *   blockquotes and nested lists per CommonMark container rules) with a
+ *   concise natural transition
  * - summarizes long Markdown tables to their column headers or an omission note
  * - safely handles empty, punctuation-only, image-only, and code-only replies
  */
@@ -266,25 +269,131 @@ export function splitSystemSpeechChunks(
   return packChunksByChars(bounded, limit);
 }
 
-function stripBlockquotePrefix(
-  line: string,
-  maxDepth: number = Number.POSITIVE_INFINITY,
-): { readonly depth: number; readonly rest: string } {
-  let rest = line;
-  let depth = 0;
-  while (depth < maxDepth) {
-    const match = /^ {0,3}> ?/.exec(rest);
-    if (!match) break;
-    rest = rest.slice(match[0].length);
-    depth += 1;
+function isBlankLine(line: string): boolean {
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch !== " " && ch !== "\t") return false;
   }
-  return { depth, rest };
+  return true;
+}
+
+function peekIndent(line: string, startCol: number): number {
+  let col = startCol;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === " ") {
+      col += 1;
+    } else if (ch === "\t") {
+      col += 4 - (col % 4);
+    } else {
+      break;
+    }
+  }
+  return col - startCol;
+}
+
+function consumeIndent(
+  line: string,
+  startCol: number,
+  maxColumns: number,
+): {
+  readonly consumed: number;
+  readonly nextCol: number;
+  readonly rest: string;
+} {
+  if (maxColumns <= 0) {
+    return { consumed: 0, nextCol: startCol, rest: line };
+  }
+  let col = startCol;
+  let consumed = 0;
+  let i = 0;
+  while (i < line.length && consumed < maxColumns) {
+    const ch = line[i];
+    if (ch === " ") {
+      col += 1;
+      consumed += 1;
+      i += 1;
+    } else if (ch === "\t") {
+      const tabWidth = 4 - (col % 4);
+      if (consumed + tabWidth <= maxColumns) {
+        col += tabWidth;
+        consumed += tabWidth;
+        i += 1;
+      } else {
+        const needed = maxColumns - consumed;
+        const leftoverSpaces = tabWidth - needed;
+        return {
+          consumed: maxColumns,
+          nextCol: col + needed,
+          rest: `${" ".repeat(leftoverSpaces)}${line.slice(i + 1)}`,
+        };
+      }
+    } else {
+      break;
+    }
+  }
+  return { consumed, nextCol: col, rest: line.slice(i) };
+}
+
+function matchExistingContainers(
+  line: string,
+  containers: readonly BlockContainer[],
+): {
+  readonly col: number;
+  readonly hitBlankInList: boolean;
+  readonly matched: number;
+  readonly rest: string;
+} {
+  let rest = line;
+  let col = 0;
+  let matched = 0;
+  let hitBlankInList = false;
+
+  for (; matched < containers.length; matched += 1) {
+    const container = containers[matched]!;
+    if (container.kind === "blockquote") {
+      const indent = peekIndent(rest, col);
+      if (indent <= 3) {
+        const afterIndent = consumeIndent(rest, col, indent);
+        if (afterIndent.rest.startsWith(">")) {
+          rest = afterIndent.rest.slice(1);
+          col = afterIndent.nextCol + 1;
+          if (rest.startsWith(" ") || rest.startsWith("\t")) {
+            const afterSpace = consumeIndent(rest, col, 1);
+            rest = afterSpace.rest;
+            col = afterSpace.nextCol;
+          }
+          continue;
+        }
+      }
+      break;
+    }
+
+    if (isBlankLine(rest)) {
+      hitBlankInList = true;
+      break;
+    }
+    const indent = peekIndent(rest, col);
+    if (indent >= container.contentIndent) {
+      const stripped = consumeIndent(rest, col, container.contentIndent);
+      rest = stripped.rest;
+      col = stripped.nextCol;
+      continue;
+    }
+    break;
+  }
+
+  return { col, hitBlankInList, matched, rest };
 }
 
 function matchOpeningFence(
   line: string,
+  col: number,
 ): { readonly char: "`" | "~"; readonly length: number } | null {
-  const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  const indent = peekIndent(line, col);
+  if (indent > 3) return null;
+  const trimmed = consumeIndent(line, col, indent).rest;
+  const match = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
   if (!match) return null;
   const marker = match[1]!;
   const info = match[2] ?? "";
@@ -296,211 +405,247 @@ function matchOpeningFence(
   };
 }
 
-function isClosingFence(line: string, fence: OpenFence): boolean {
+function isClosingFence(line: string, col: number, fence: OpenFence): boolean {
+  const indent = peekIndent(line, col);
+  if (indent > 3) return false;
+  const trimmed = consumeIndent(line, col, indent).rest;
   // Closing fences must match the opening char, be at least as long, and
   // contain only optional trailing spaces/tabs (no language/info string).
-  const match = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+  const match = /^(`{3,}|~{3,})[ \t]*$/.exec(trimmed);
   if (!match) return false;
   const marker = match[1]!;
   return marker[0] === fence.char && marker.length >= fence.length;
 }
 
-function leadingIndentWidth(line: string): number {
-  let width = 0;
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i];
-    if (ch === " ") width += 1;
-    else if (ch === "\t") width += 4 - (width % 4);
-    else break;
-  }
-  return width;
-}
-
-function stripLeadingIndent(line: string, maxColumns: number): string {
-  if (maxColumns <= 0) return line;
-  let width = 0;
-  let i = 0;
-  while (i < line.length && width < maxColumns) {
-    const ch = line[i];
-    if (ch === " ") {
-      width += 1;
-      i += 1;
-    } else if (ch === "\t") {
-      const step = 4 - (width % 4);
-      if (width + step > maxColumns) break;
-      width += step;
-      i += 1;
-    } else {
-      break;
-    }
-  }
-  return line.slice(i);
-}
-
-function stripListItemMarker(line: string): {
-  readonly contentIndent: number;
-  readonly matched: boolean;
-  readonly rest: string;
-} {
-  const match = LIST_ITEM_MARKER.exec(line);
-  if (!match) {
-    return { contentIndent: 0, matched: false, rest: line };
-  }
-  const markerPart = match[1]!;
-  const sepPart = match[2] ?? "";
-  const rest = line.slice(match[0].length);
-  const contentIndent =
-    leadingIndentWidth(markerPart) +
-    markerPart.trimStart().length +
-    (sepPart === "\t" ? 4 : Math.max(1, sepPart.length));
-  return { contentIndent, matched: true, rest };
-}
-
+/**
+ * CommonMark block-container stack parser handling arbitrarily nested
+ * blockquotes and ordered/unordered lists, first-line >=5-space list-item
+ * indented code blocks (`-     echo hidden`), relative continuation indented
+ * code blocks (`- List\n\n      code\n    Done`), and fenced code blocks at
+ * any nesting depth (`- - ~~~js`, `> - ```ts`).
+ */
 function parseMarkdownSegments(markdown: string): ParsedSegment[] {
   const source = markdown.split(/\r?\n/);
   const segments: ParsedSegment[] = [];
+  const containers: BlockContainer[] = [];
   let fence: OpenFence | null = null;
-  let inIndentedCode = false;
-  let canStartIndentedCode = true;
-  let listContentIndent = 0;
+  let indentedCodeDepth: number | null = null;
+  let inParagraph = false;
 
   for (let index = 0; index < source.length; index += 1) {
     const line = source[index]!;
+    const step = matchExistingContainers(line, containers);
+    let { col, rest } = step;
+    const { hitBlankInList, matched } = step;
 
-    if (fence) {
-      const stripped = stripBlockquotePrefix(line, fence.quoteDepth);
-      if (stripped.depth < fence.quoteDepth) {
-        // Exited the enclosing blockquote: close the fence and process this line.
+    // 1. Blank lines (either top-level or inside matched containers).
+    if (hitBlankInList || isBlankLine(rest)) {
+      if (!hitBlankInList && matched < containers.length) {
+        containers.length = matched;
+      }
+      if (fence !== null) {
+        if (fence.containerDepth <= containers.length) {
+          continue;
+        }
         fence = null;
-        inIndentedCode = false;
-        canStartIndentedCode = true;
-        listContentIndent = 0;
-      } else {
-        const afterListIndent =
-          fence.minContentIndent > 0
-            ? stripLeadingIndent(stripped.rest, fence.minContentIndent)
-            : stripped.rest;
-        if (isClosingFence(afterListIndent, fence)) {
-          fence = null;
-          inIndentedCode = false;
-          canStartIndentedCode = true;
-          continue;
-        }
-        // In CommonMark, a non-blank line at shallower indent than a list
-        // container exits the list item (and any unclosed fence inside it).
-        if (
-          fence.minContentIndent > 0 &&
-          stripped.rest.trim().length > 0 &&
-          leadingIndentWidth(stripped.rest) < fence.minContentIndent
-        ) {
-          fence = null;
-          inIndentedCode = false;
-          canStartIndentedCode = true;
-          listContentIndent = 0;
-        } else {
-          continue;
-        }
       }
-    }
-
-    const { depth: quoteDepth, rest } = stripBlockquotePrefix(line);
-    const trimmedRest = rest.trim();
-
-    if (!trimmedRest) {
-      inIndentedCode = false;
-      canStartIndentedCode = true;
+      indentedCodeDepth = null;
+      inParagraph = false;
       continue;
     }
 
-    // Handle active list-item continuation indentation before top-level
-    // indented code checks so indented fences and nested lists inside a list
-    // container follow CommonMark container semantics.
-    let containerText = rest;
-    let currentListIndent = listContentIndent;
-    if (
-      !inIndentedCode &&
-      listContentIndent > 0 &&
-      leadingIndentWidth(rest) >= listContentIndent
-    ) {
-      containerText = stripLeadingIndent(rest, listContentIndent);
-    } else if (!INDENTED_CODE_LINE.test(rest)) {
-      currentListIndent = 0;
-    }
-
-    // Inside a non-list context, any >=4-space/tab indented block after a
-    // block boundary is an indented code block even if its text starts with
-    // `- `, `* `, or `1. `.
-    const isIndentedCodeCandidate =
-      inIndentedCode ||
-      (canStartIndentedCode && INDENTED_CODE_LINE.test(containerText));
-    if (isIndentedCodeCandidate && INDENTED_CODE_LINE.test(containerText)) {
-      if (!inIndentedCode) {
-        inIndentedCode = true;
-        segments.push({ kind: "code_block" });
-      }
-      continue;
-    }
-    inIndentedCode = false;
-
-    const opened = matchOpeningFence(containerText);
-    if (opened) {
-      fence = {
-        char: opened.char,
-        length: opened.length,
-        minContentIndent: currentListIndent,
-        quoteDepth,
-      };
-      canStartIndentedCode = true;
-      listContentIndent = currentListIndent;
-      segments.push({ kind: "code_block" });
-      continue;
-    }
-
-    // Unwrap list item marker(s) (e.g. `- ~~~js` or `1. ```ts`) and check for
-    // an immediate fenced code block inside the list item.
-    const listItem = stripListItemMarker(containerText);
-    if (listItem.matched) {
-      const nextListIndent = currentListIndent + listItem.contentIndent;
-      const openedInList = matchOpeningFence(listItem.rest);
-      if (openedInList) {
-        fence = {
-          char: openedInList.char,
-          length: openedInList.length,
-          minContentIndent: nextListIndent,
-          quoteDepth,
-        };
-        listContentIndent = nextListIndent;
-        canStartIndentedCode = true;
-        segments.push({ kind: "code_block" });
+    // 2. Active fenced code block.
+    if (fence !== null) {
+      if (matched >= fence.containerDepth) {
+        if (isClosingFence(rest, col, fence)) {
+          fence = null;
+          indentedCodeDepth = null;
+          inParagraph = false;
+        }
         continue;
       }
-      listContentIndent = nextListIndent;
-      containerText = listItem.rest;
-    } else {
-      listContentIndent = currentListIndent;
+      // Enclosing container (blockquote or list item) closed -> close fence
+      // and continue parsing this line at `matched` container depth.
+      fence = null;
+      indentedCodeDepth = null;
+      inParagraph = false;
     }
 
-    if (REFERENCE_LINK_DEF.test(containerText)) {
-      canStartIndentedCode = true;
+    // 3. Close any unmatched containers.
+    let closedList = false;
+    if (matched < containers.length) {
+      for (let i = matched; i < containers.length; i += 1) {
+        if (containers[i]!.kind === "blockquote") {
+          inParagraph = false;
+        } else {
+          closedList = true;
+        }
+      }
+      containers.length = matched;
+      indentedCodeDepth = null;
+    }
+
+    // 4. Continue or terminate an active indented code block at current depth.
+    if (indentedCodeDepth === containers.length) {
+      if (peekIndent(rest, col) >= 4) {
+        continue;
+      }
+      indentedCodeDepth = null;
+      inParagraph = false;
+    } else if (indentedCodeDepth !== null) {
+      indentedCodeDepth = null;
+    }
+
+    // 5. Peel new nested block containers (blockquotes / list items) and check
+    //    indented or fenced code blocks at each opened container level.
+    let handledAsLeafCode = false;
+    while (true) {
+      const indent = peekIndent(rest, col);
+      if (!inParagraph && indent >= 4) {
+        indentedCodeDepth = containers.length;
+        inParagraph = false;
+        segments.push({ kind: "code_block" });
+        handledAsLeafCode = true;
+        break;
+      }
+      if (indent > 3) {
+        break;
+      }
+
+      const afterIndent = consumeIndent(rest, col, indent);
+      const afterIndentText = afterIndent.rest;
+      const afterIndentCol = afterIndent.nextCol;
+
+      // Blockquote opener: `>`
+      if (afterIndentText.startsWith(">")) {
+        containers.push({ kind: "blockquote" });
+        rest = afterIndentText.slice(1);
+        col = afterIndentCol + 1;
+        if (rest.startsWith(" ") || rest.startsWith("\t")) {
+          const afterSpace = consumeIndent(rest, col, 1);
+          rest = afterSpace.rest;
+          col = afterSpace.nextCol;
+        }
+        inParagraph = false;
+        if (isBlankLine(rest)) {
+          handledAsLeafCode = true;
+          break;
+        }
+        continue;
+      }
+
+      // Opening code fence at current container depth
+      const openedFence = matchOpeningFence(rest, col);
+      if (openedFence) {
+        fence = {
+          char: openedFence.char,
+          containerDepth: containers.length,
+          length: openedFence.length,
+        };
+        indentedCodeDepth = null;
+        inParagraph = false;
+        segments.push({ kind: "code_block" });
+        handledAsLeafCode = true;
+        break;
+      }
+
+      // Thematic break (checked before bullet list markers so `- - -` is not a list)
+      if (THEMATIC_BREAK.test(afterIndentText)) {
+        break;
+      }
+
+      // List item marker: `- `, `* `, `+ `, `1. `, `1) `
+      const listMatch = LIST_MARKER_PREFIX.exec(afterIndentText);
+      if (listMatch) {
+        const marker = listMatch[1]!;
+        const afterMarker = afterIndentText.slice(marker.length);
+        const afterMarkerCol = afterIndentCol + marker.length;
+        const wsWidth = peekIndent(afterMarker, afterMarkerCol);
+        const afterWs = consumeIndent(
+          afterMarker,
+          afterMarkerCol,
+          wsWidth,
+        ).rest;
+        const isOrdered = /^\d/.test(marker);
+
+        // CommonMark: interrupting a non-list paragraph with a list requires
+        // non-empty content, and for ordered lists the start number must be 1.
+        // Sibling list items (when a previous list item just closed) may start
+        // with any number.
+        if (
+          !inParagraph ||
+          closedList ||
+          (afterWs.length > 0 &&
+            (!isOrdered || marker === "1." || marker === "1)"))
+        ) {
+          closedList = false;
+          let contentIndent: number;
+          if (afterWs.length === 0) {
+            contentIndent = indent + marker.length + 1;
+            rest = "";
+            col = afterMarkerCol + 1;
+          } else if (wsWidth >= 5) {
+            // CommonMark §5.2: >=5 columns after list marker starts an
+            // indented code block inside the list item (1 column separator).
+            contentIndent = indent + marker.length + 1;
+            const sep = consumeIndent(afterMarker, afterMarkerCol, 1);
+            rest = sep.rest;
+            col = sep.nextCol;
+          } else {
+            contentIndent = indent + marker.length + wsWidth;
+            const sep = consumeIndent(afterMarker, afterMarkerCol, wsWidth);
+            rest = sep.rest;
+            col = sep.nextCol;
+          }
+          containers.push({ contentIndent, kind: "list" });
+          inParagraph = false;
+          if (isBlankLine(rest)) {
+            handledAsLeafCode = true;
+            break;
+          }
+          continue;
+        }
+      }
+
+      break;
+    }
+
+    if (handledAsLeafCode) {
       continue;
     }
 
-    const nextStripped =
+    const containerText = rest;
+
+    if (REFERENCE_LINK_DEF.test(containerText)) {
+      inParagraph = false;
+      continue;
+    }
+
+    // Markdown table inside the exact same container stack.
+    const nextStep =
       index + 1 < source.length
-        ? stripBlockquotePrefix(source[index + 1]!)
+        ? matchExistingContainers(source[index + 1]!, containers)
         : null;
     if (
       containerText.includes("|") &&
-      nextStripped !== null &&
-      nextStripped.depth === quoteDepth &&
-      TABLE_DELIMITER.test(nextStripped.rest)
+      nextStep !== null &&
+      nextStep.matched === containers.length &&
+      !nextStep.hitBlankInList &&
+      TABLE_DELIMITER.test(nextStep.rest)
     ) {
       const headerCells = parseTableRowCells(containerText);
       index += 1; // Skip delimiter row.
       const bodyRows: string[][] = [];
       while (index + 1 < source.length) {
-        const candidate = stripBlockquotePrefix(source[index + 1]!);
-        if (candidate.depth !== quoteDepth || !candidate.rest.includes("|")) {
+        const candidate = matchExistingContainers(
+          source[index + 1]!,
+          containers,
+        );
+        if (
+          candidate.matched !== containers.length ||
+          candidate.hitBlankInList ||
+          !candidate.rest.includes("|")
+        ) {
           break;
         }
         index += 1;
@@ -517,17 +662,17 @@ function parseMarkdownSegments(markdown: string): ParsedSegment[] {
           kind: "table",
         });
       }
-      canStartIndentedCode = true;
+      inParagraph = false;
       continue;
     }
 
     if (containerText.includes("|") && TABLE_DELIMITER.test(containerText)) {
-      canStartIndentedCode = true;
+      inParagraph = false;
       continue;
     }
 
     if (THEMATIC_BREAK.test(containerText)) {
-      canStartIndentedCode = true;
+      inParagraph = false;
       continue;
     }
 
@@ -538,7 +683,7 @@ function parseMarkdownSegments(markdown: string): ParsedSegment[] {
       .replace(/^(\s*)\[[ xX]\](?:\s+|$)/, "$1");
 
     const plain = cleanInlineMarkdown(strippedBlockPrefix).trim();
-    canStartIndentedCode = isHeading;
+    inParagraph = !isHeading;
     if (!plain) continue;
 
     if (isHeading && !/[.!?\u3002\uff01\uff1f:;\uff1a\uff1b]$/u.test(plain)) {
@@ -562,16 +707,6 @@ function parseTableRowCells(line: string): string[] {
     .split(/(?<!\\)\|/)
     .map((cell) => cleanInlineMarkdown(cell.trim()).trim())
     .filter((cell) => cell.length > 0);
-}
-
-function cleanImageAlt(alt: string): string {
-  const trimmed = alt.trim();
-  if (!trimmed) return "";
-  if (/^https?:\/\//i.test(trimmed)) return "";
-  if (/^[\w./-]+\.(?:png|jpe?g|gif|webp|svg|bmp|ico)$/i.test(trimmed)) {
-    return "";
-  }
-  return trimmed;
 }
 
 function stripBareUrl(raw: string): string {
@@ -604,10 +739,9 @@ function stripBareUrl(raw: string): string {
 }
 
 /**
- * Linear-time (O(n)) CommonMark inline code-span protector. Replaces matched
- * backtick runs with sentinel placeholders before link/emphasis parsing so
- * links whose labels contain code (e.g. `` [`code`](rel/path) ``) strip the
- * link destination cleanly while keeping code text verbatim.
+ * Strictly O(n) CommonMark inline code-span protector. Pre-indexes all backtick
+ * runs by length in one linear pass and advances a monotonic cursor per length
+ * so unmatched runs of arbitrary distinct lengths never cause quadratic scans.
  */
 function protectInlineCodeSpans(text: string): {
   readonly codeSpans: string[];
@@ -617,81 +751,220 @@ function protectInlineCodeSpans(text: string): {
     return { codeSpans: [], masked: text };
   }
   const n = text.length;
+  const runLenAt = new Int32Array(n);
+  const runsByLen = new Map<number, number[]>();
+
+  let pos = 0;
+  while (pos < n) {
+    if (text[pos] !== "`") {
+      pos += 1;
+      continue;
+    }
+    let end = pos + 1;
+    while (end < n && text[end] === "`") {
+      end += 1;
+    }
+    const len = end - pos;
+    runLenAt[pos] = len;
+    let bucket = runsByLen.get(len);
+    if (!bucket) {
+      bucket = [];
+      runsByLen.set(len, bucket);
+    }
+    bucket.push(pos);
+    pos = end;
+  }
+
+  const cursorByLen = new Map<number, number>();
   const codeSpans: string[] = [];
-  const unmatchedLengths = new Set<number>();
-  let masked = "";
+  const outParts: string[] = [];
+  let plainStart = 0;
   let i = 0;
 
   while (i < n) {
-    if (text[i] !== "`") {
-      masked += text[i]!;
+    const tickLen = runLenAt[i]!;
+    if (tickLen === 0) {
       i += 1;
       continue;
     }
-    let openEnd = i;
-    while (openEnd < n && text[openEnd] === "`") {
-      openEnd += 1;
-    }
-    const tickLen = openEnd - i;
 
-    if (unmatchedLengths.has(tickLen)) {
-      masked += text.slice(i, openEnd);
-      i = openEnd;
-      continue;
+    const bucket = runsByLen.get(tickLen)!;
+    let cursor = cursorByLen.get(tickLen) ?? 0;
+    while (cursor < bucket.length && bucket[cursor]! <= i) {
+      cursor += 1;
     }
 
-    let cursor = openEnd;
-    let foundStart = -1;
-    while (cursor < n) {
-      if (text[cursor] !== "`") {
-        cursor += 1;
-        continue;
+    if (cursor < bucket.length) {
+      const closeStart = bucket[cursor]!;
+      cursorByLen.set(tickLen, cursor + 1);
+      if (i > plainStart) {
+        outParts.push(text.slice(plainStart, i));
       }
-      let runEnd = cursor;
-      while (runEnd < n && text[runEnd] === "`") {
-        runEnd += 1;
+      let inner = text.slice(i + tickLen, closeStart);
+      if (
+        inner.length >= 2 &&
+        inner.startsWith(" ") &&
+        inner.endsWith(" ") &&
+        /[^ ]/.test(inner)
+      ) {
+        inner = inner.slice(1, -1);
       }
-      if (runEnd - cursor === tickLen) {
-        foundStart = cursor;
-        break;
-      }
-      cursor = runEnd;
+      const id = codeSpans.push(inner) - 1;
+      outParts.push(`\uE010${id}\uE011`);
+      i = closeStart + tickLen;
+      plainStart = i;
+    } else {
+      cursorByLen.set(tickLen, cursor);
+      i += tickLen;
     }
-
-    if (foundStart === -1) {
-      unmatchedLengths.add(tickLen);
-      masked += text.slice(i, openEnd);
-      i = openEnd;
-      continue;
-    }
-
-    let inner = text.slice(openEnd, foundStart);
-    if (
-      inner.length >= 2 &&
-      inner.startsWith(" ") &&
-      inner.endsWith(" ") &&
-      /[^ ]/.test(inner)
-    ) {
-      inner = inner.slice(1, -1);
-    }
-    const id = codeSpans.push(inner) - 1;
-    masked += `\uE010${id}\uE011`;
-    i = foundStart + tickLen;
   }
 
-  return { codeSpans, masked };
+  if (plainStart < n) {
+    outParts.push(text.slice(plainStart));
+  }
+
+  return { codeSpans, masked: outParts.join("") };
+}
+
+interface AltTextSummary {
+  allFilenameChars: boolean;
+  firstNonWs: string;
+  hasInternalWs: boolean;
+  lastNonWs: string;
+  nonWsLen: number;
+  trailingWs: boolean;
+}
+
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|ico)$/i;
+const FILENAME_CHAR_RE = /[A-Za-z0-9_./-]/;
+
+function createEmptyAltSummary(): AltTextSummary {
+  return {
+    allFilenameChars: true,
+    firstNonWs: "",
+    hasInternalWs: false,
+    lastNonWs: "",
+    nonWsLen: 0,
+    trailingWs: false,
+  };
+}
+
+function appendRawTextToAltSummary(
+  summary: AltTextSummary,
+  chunk: string,
+): void {
+  for (let i = 0; i < chunk.length; i += 1) {
+    const ch = chunk[i]!;
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      if (summary.nonWsLen > 0) {
+        summary.trailingWs = true;
+      }
+      continue;
+    }
+    if (summary.trailingWs) {
+      summary.hasInternalWs = true;
+      summary.trailingWs = false;
+    }
+    summary.nonWsLen += 1;
+    if (summary.firstNonWs.length < 8) {
+      summary.firstNonWs += ch;
+    }
+    summary.lastNonWs =
+      summary.lastNonWs.length >= 8
+        ? summary.lastNonWs.slice(1) + ch
+        : summary.lastNonWs + ch;
+    if (summary.allFilenameChars && !FILENAME_CHAR_RE.test(ch)) {
+      summary.allFilenameChars = false;
+    }
+  }
+}
+
+function appendMaskedToAltSummary(
+  summary: AltTextSummary,
+  slice: string,
+  codeSpans: readonly string[],
+): void {
+  if (!slice.includes("\uE010")) {
+    appendRawTextToAltSummary(summary, slice);
+    return;
+  }
+  let cursor = 0;
+  while (cursor < slice.length) {
+    const tokenStart = slice.indexOf("\uE010", cursor);
+    if (tokenStart === -1) {
+      appendRawTextToAltSummary(summary, slice.slice(cursor));
+      break;
+    }
+    if (tokenStart > cursor) {
+      appendRawTextToAltSummary(summary, slice.slice(cursor, tokenStart));
+    }
+    const tokenEnd = slice.indexOf("\uE011", tokenStart + 1);
+    if (tokenEnd === -1) {
+      appendRawTextToAltSummary(summary, slice.slice(tokenStart));
+      break;
+    }
+    const id = Number(slice.slice(tokenStart + 1, tokenEnd));
+    const expanded = codeSpans[id];
+    if (expanded !== undefined) {
+      appendRawTextToAltSummary(summary, expanded);
+    }
+    cursor = tokenEnd + 1;
+  }
+}
+
+/** Merges a child frame's O(1) 8-char summary into its parent in O(1) time. */
+function mergeAltSummary(parent: AltTextSummary, child: AltTextSummary): void {
+  if (child.nonWsLen === 0) {
+    if (parent.nonWsLen > 0 && child.trailingWs) {
+      parent.trailingWs = true;
+    }
+    return;
+  }
+  if (parent.nonWsLen === 0) {
+    parent.allFilenameChars = child.allFilenameChars;
+    parent.firstNonWs = child.firstNonWs;
+    parent.hasInternalWs = child.hasInternalWs;
+    parent.lastNonWs = child.lastNonWs;
+    parent.nonWsLen = child.nonWsLen;
+    parent.trailingWs = child.trailingWs;
+    return;
+  }
+  if (parent.trailingWs) {
+    parent.hasInternalWs = true;
+  }
+  parent.hasInternalWs = parent.hasInternalWs || child.hasInternalWs;
+  parent.allFilenameChars = parent.allFilenameChars && child.allFilenameChars;
+  if (parent.firstNonWs.length < 8) {
+    parent.firstNonWs = (parent.firstNonWs + child.firstNonWs).slice(0, 8);
+  }
+  const combinedLast = parent.lastNonWs + child.lastNonWs;
+  parent.lastNonWs =
+    combinedLast.length > 8 ? combinedLast.slice(-8) : combinedLast;
+  parent.nonWsLen += child.nonWsLen;
+  parent.trailingWs = child.trailingWs;
+}
+
+function shouldDiscardImageAlt(summary: AltTextSummary): boolean {
+  if (summary.nonWsLen === 0) return true;
+  if (/^https?:\/\//i.test(summary.firstNonWs)) return true;
+  if (summary.allFilenameChars && !summary.hasInternalWs) {
+    const ext = IMAGE_EXT_RE.exec(summary.lastNonWs);
+    if (ext && summary.nonWsLen > ext[0].length) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
  * Strictly O(n) iterative Markdown link and image stripper using precomputed
- * match tables and an explicit frame stack (zero regex backtracking and zero
- * call-stack overflow risk). Supports nested image links (`[![alt](img)](url)`),
- * inline code inside link labels, angle-bracketed destinations, and balanced
- * parentheses inside URLs (`[text](https://example.com/a_(b))`).
+ * bracket/paren match tables, a single flat output chunk buffer, and O(1)
+ * bottom-up alt-text summary reduction. Never re-scans inner subtrees even
+ * under hundreds of nested `![![...](a)](b)` wrappers.
  */
 function stripMarkdownLinksAndImages(
   input: string,
-  restoreCode: (value: string) => string,
+  codeSpans: readonly string[],
 ): string {
   const n = input.length;
   if (!input.includes("[")) return input;
@@ -747,22 +1020,32 @@ function stripMarkdownLinksAndImages(
     readonly end: number;
     i: number;
     readonly isImage: boolean;
-    out: string;
+    readonly startPartIndex: number;
+    readonly summary: AltTextSummary;
   }
 
-  const frames: RenderFrame[] = [{ end: n, i: 0, isImage: false, out: "" }];
+  const outParts: string[] = [];
+  const frames: RenderFrame[] = [
+    {
+      end: n,
+      i: 0,
+      isImage: false,
+      startPartIndex: 0,
+      summary: createEmptyAltSummary(),
+    },
+  ];
 
   while (frames.length > 0) {
     const frame = frames[frames.length - 1]!;
     if (frame.i >= frame.end) {
       frames.pop();
-      const finished = frame.isImage
-        ? cleanImageAlt(restoreCode(frame.out))
-        : frame.out;
-      if (frames.length === 0) {
-        return finished;
+      if (frame.isImage && shouldDiscardImageAlt(frame.summary)) {
+        outParts.length = frame.startPartIndex;
+        continue;
       }
-      frames[frames.length - 1]!.out += finished;
+      if (frames.length > 0) {
+        mergeAltSummary(frames[frames.length - 1]!.summary, frame.summary);
+      }
       continue;
     }
 
@@ -782,7 +1065,8 @@ function stripMarkdownLinksAndImages(
               end: closeBracket,
               i: openBracket + 1,
               isImage,
-              out: "",
+              startPartIndex: outParts.length,
+              summary: createEmptyAltSummary(),
             });
             continue;
           }
@@ -794,32 +1078,38 @@ function stripMarkdownLinksAndImages(
               end: closeBracket,
               i: openBracket + 1,
               isImage,
-              out: "",
+              startPartIndex: outParts.length,
+              summary: createEmptyAltSummary(),
             });
             continue;
           }
         }
       }
     }
-    frame.out += input[i]!;
-    frame.i += 1;
+
+    // Copy a contiguous run of plain characters (until the next `[` or `!`)
+    // in one slice to avoid per-character string allocations.
+    let runEnd = i + 1;
+    while (
+      runEnd < frame.end &&
+      input[runEnd] !== "[" &&
+      input[runEnd] !== "!"
+    ) {
+      runEnd += 1;
+    }
+    const slice = input.slice(i, runEnd);
+    outParts.push(slice);
+    appendMaskedToAltSummary(frame.summary, slice, codeSpans);
+    frame.i = runEnd;
   }
 
-  return "";
+  return outParts.join("");
 }
 
 function cleanInlineMarkdown(text: string): string {
-  // 1. Protect inline code spans first so links wrapping code (e.g.
-  //    `[`code`](rel/path)`) parse as complete Markdown links while code text
-  //    remains verbatim without backticks or emphasis corruption.
+  // 1. Protect inline code spans first in strict O(n) time so links wrapping
+  //    code (e.g. `[`code`](rel/path)`) parse cleanly while code stays verbatim.
   const { codeSpans, masked } = protectInlineCodeSpans(text);
-  const restoreCode = (value: string) =>
-    codeSpans.length > 0
-      ? value.replace(
-          /\uE010(\d+)\uE011/g,
-          (_, at: string) => codeSpans[Number(at)]!,
-        )
-      : value;
 
   // 2. Protect backslash-escaped ASCII punctuation outside code spans.
   const escaped: string[] = [];
@@ -828,9 +1118,9 @@ function cleanInlineMarkdown(text: string): string {
     (_, char: string) => `\uE000${escaped.push(char) - 1}\uE001`,
   );
 
-  // 3. Strip links and images (including nested image links, code-in-link
-  //    labels, and URLs containing balanced parentheses).
-  next = stripMarkdownLinksAndImages(next, restoreCode)
+  // 3. Strip links and images (including deeply nested image links, code-in-link
+  //    labels, and URLs containing balanced parentheses) in strict O(n) time.
+  next = stripMarkdownLinksAndImages(next, codeSpans)
     // Autolinks, HTML tags, and bare URLs: discard raw URL/tag noise.
     .replace(/<(?:https?|mailto):[^>\s]+>/gi, " ")
     .replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^<>]*)?\/?>/g, " ")
@@ -852,7 +1142,12 @@ function cleanInlineMarkdown(text: string): string {
       (_, at: string) => escaped[Number(at)]!,
     );
   }
-  next = restoreCode(next);
+  if (codeSpans.length > 0) {
+    next = next.replace(
+      /\uE010(\d+)\uE011/g,
+      (_, at: string) => codeSpans[Number(at)]!,
+    );
+  }
 
   return next
     .replace(/\s+/gu, " ")
