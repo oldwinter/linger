@@ -641,7 +641,7 @@ func cleanupVerifiedSourceTree(source string, manifest map[string]copiedFileReco
 			if rerr == nil {
 				kept = append(kept, rel)
 			}
-			return nil //nolint:nilerr // unverifiable entry is kept untouched; continue inspecting siblings
+			return nil
 		}
 		if path == source {
 			return nil
@@ -667,7 +667,7 @@ func cleanupVerifiedSourceTree(source string, manifest map[string]copiedFileReco
 		info, ierr := d.Info()
 		if ierr != nil || info.Size() != rec.Size || info.ModTime().UnixNano() != rec.ModTimeUnixNano {
 			kept = append(kept, rel)
-			return nil
+			return nil //nolint:nilerr // changed or unverifiable files are kept untouched, never deleted
 		}
 		if rerr := os.Remove(path); rerr != nil {
 			kept = append(kept, rel)
