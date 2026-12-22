@@ -22,12 +22,14 @@ interface HastElementNode {
 }
 
 export interface RemarkSafeMathOptions {
+  readonly listItemWidths?: ReadonlyMap<number, number>;
   readonly protectedCodeRanges?: readonly SourceRange[];
   readonly source?: string;
 }
 
 const FENCED_MATH_CODE_CLASS_PLACEHOLDER = "__lingerx_fenced_math_code__";
 const EMPTY_RANGES: readonly SourceRange[] = [];
+const EMPTY_LIST_ITEM_WIDTHS: ReadonlyMap<number, number> = new Map();
 
 /**
  * Registers `remark-math`'s mdast handlers and swaps its micromark `flow[36]`
@@ -51,6 +53,7 @@ export const remarkSafeMath: Plugin<[RemarkSafeMathOptions?]> =
 
     const safeExt = safeMathMicromarkExtension({
       current: options?.protectedCodeRanges ?? EMPTY_RANGES,
+      listItemWidths: options?.listItemWidths ?? EMPTY_LIST_ITEM_WIDTHS,
       rejectedFenceOffsets: new Set<number>(),
       source: options?.source ?? "",
     });

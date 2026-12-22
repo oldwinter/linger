@@ -44,6 +44,7 @@ interface ParserData {
 }
 
 const EMPTY_RANGES: readonly SourceRange[] = [];
+const EMPTY_LIST_ITEM_WIDTHS: ReadonlyMap<number, number> = new Map();
 
 function sentinelMathFromMarkdown() {
   return {
@@ -113,6 +114,7 @@ function createBaseParser(authorKind: MarkdownAuthorKind) {
 
 const activeProtectedRangesRef: ProtectedCodeRangesRef = {
   current: EMPTY_RANGES,
+  listItemWidths: EMPTY_LIST_ITEM_WIDTHS,
   rejectedFenceOffsets: new Set<number>(),
   source: "",
 };
@@ -131,21 +133,68 @@ const sentinelParsers = {
     .freeze(),
 } as const;
 
+function computeListItemMarkerAndPadding(
+  source: string,
+  markerOffset: number,
+): number | null {
+  const markerMatch = /^([-*+]|\d{1,9}[.)])/.exec(
+    source.slice(markerOffset, markerOffset + 12),
+  );
+  if (!markerMatch) return null;
+  const markerWidth = markerMatch[0].length;
+  let lineStart = markerOffset;
+  while (
+    lineStart > 0 &&
+    source[lineStart - 1] !== "\n" &&
+    source[lineStart - 1] !== "\r"
+  ) {
+    lineStart -= 1;
+  }
+  let col = 0;
+  for (let index = lineStart; index < markerOffset + markerWidth; index += 1) {
+    col += source[index] === "\t" ? 4 - (col % 4) : 1;
+  }
+  const markerEndCol = col;
+  let index = markerOffset + markerWidth;
+  while (
+    index < source.length &&
+    (source[index] === " " || source[index] === "\t")
+  ) {
+    col += source[index] === "\t" ? 4 - (col % 4) : 1;
+    index += 1;
+  }
+  const whitespaceColumns = col - markerEndCol;
+  const restIsEmpty =
+    index >= source.length || source[index] === "\n" || source[index] === "\r";
+  const padding = restIsEmpty || whitespaceColumns > 4 ? 1 : whitespaceColumns;
+  return markerWidth + padding;
+}
+
+export interface MathScanContextRanges {
+  readonly listItemWidths: ReadonlyMap<number, number>;
+  readonly protectedRanges: readonly SourceRange[];
+}
+
 /**
- * Pre-extracts exact sorted CommonMark `code` and `inlineCode` source offset
- * ranges using the exact same `authorKind` parse pipeline as `MessageMarkdown`
- * (without math), so neither single-line nor multiline flow math can interrupt
- * or close inside a code span or code block.
+ * Single plain-AST walk (exact `authorKind` pipeline as `MessageMarkdown`,
+ * without math) extracting both the protected `code`/`inlineCode` ranges and
+ * the AST-confirmed `listItem` marker widths (marker start offset ->
+ * marker width + CommonMark padding), so container tracking never guesses
+ * list markers from text alone.
  */
-export function extractProtectedCodeRanges(
+export function extractMathScanContext(
   markdown: string,
   authorKind: MarkdownAuthorKind = "agent",
-): readonly SourceRange[] {
+): MathScanContextRanges {
   if (!markdown.includes("$")) {
-    return EMPTY_RANGES;
+    return {
+      listItemWidths: EMPTY_LIST_ITEM_WIDTHS,
+      protectedRanges: EMPTY_RANGES,
+    };
   }
   const tree = plainParsers[authorKind].parse(markdown) as unknown as MdastNode;
   const ranges: SourceRange[] = [];
+  const listItemWidths = new Map<number, number>();
 
   const visit = (node: MdastNode): void => {
     if (node.type === "code" || node.type === "inlineCode") {
@@ -156,6 +205,13 @@ export function extractProtectedCodeRanges(
       }
       return;
     }
+    if (node.type === "listItem") {
+      const start = node.position?.start?.offset;
+      if (typeof start === "number") {
+        const width = computeListItemMarkerAndPadding(markdown, start);
+        if (width !== null) listItemWidths.set(start, width);
+      }
+    }
     if (Array.isArray(node.children)) {
       for (const child of node.children) {
         visit(child);
@@ -164,7 +220,20 @@ export function extractProtectedCodeRanges(
   };
 
   visit(tree);
-  return ranges;
+  return { listItemWidths, protectedRanges: ranges };
+}
+
+/**
+ * Pre-extracts exact sorted CommonMark `code` and `inlineCode` source offset
+ * ranges using the exact same `authorKind` parse pipeline as `MessageMarkdown`
+ * (without math), so neither single-line nor multiline flow math can interrupt
+ * or close inside a code span or code block.
+ */
+export function extractProtectedCodeRanges(
+  markdown: string,
+  authorKind: MarkdownAuthorKind = "agent",
+): readonly SourceRange[] {
+  return extractMathScanContext(markdown, authorKind).protectedRanges;
 }
 
 function treeContainsMathNode(node: MdastNode): boolean {
@@ -201,8 +270,9 @@ export function containsMathSyntax(
   if (!markdown.includes("$")) {
     return false;
   }
-  const protectedRanges = extractProtectedCodeRanges(markdown, authorKind);
-  activeProtectedRangesRef.current = protectedRanges;
+  const scanContext = extractMathScanContext(markdown, authorKind);
+  activeProtectedRangesRef.current = scanContext.protectedRanges;
+  activeProtectedRangesRef.listItemWidths = scanContext.listItemWidths;
   activeProtectedRangesRef.rejectedFenceOffsets.clear();
   activeProtectedRangesRef.source = markdown;
   try {
@@ -212,6 +282,7 @@ export function containsMathSyntax(
     return treeContainsMathNode(tree);
   } finally {
     activeProtectedRangesRef.current = EMPTY_RANGES;
+    activeProtectedRangesRef.listItemWidths = EMPTY_LIST_ITEM_WIDTHS;
     activeProtectedRangesRef.rejectedFenceOffsets.clear();
     activeProtectedRangesRef.source = "";
   }

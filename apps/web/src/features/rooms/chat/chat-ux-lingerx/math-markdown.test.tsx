@@ -1746,4 +1746,62 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
       unmount();
     },
   );
+
+  it.each([
+    {
+      body: '-\n  > $$\n  > x\n    > $$\n  >     echo "$x$"',
+      name: "bare-dash",
+    },
+    {
+      body: '1.\n   > $$\n   > x\n     > $$\n   >     echo "$x$"',
+      name: "bare-ordered",
+    },
+    {
+      body: '-     echo hi\n  > $$\n  > x\n    > $$\n  >     echo "$x$"',
+      name: "overpadded",
+    },
+    {
+      body: 'a\n2. b\n   > $$\n> x\n> $$\n>     echo "$x$"',
+      name: "paragraph-continuation",
+    },
+    {
+      body: 'a\n\n2. b\n   > $$\n   > x\n     > $$\n   >     echo "$x$"',
+      name: "blank-line-ordered",
+    },
+  ])(
+    "gates list discovery on real listItems rendering $name (Round-17)",
+    async ({ body }) => {
+      expect(containsMathSyntax(body)).toBe(true);
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText },
+      });
+      const { container, unmount } = render(
+        <MessageMarkdown authorKind="agent" body={body} />,
+      );
+      await waitFor(() =>
+        expect(container.querySelectorAll(".katex-display")).toHaveLength(1),
+      );
+      expect(container.querySelectorAll(".katex")).toHaveLength(1);
+      expect(container.querySelector(".katex-error")).toBeNull();
+      expect(
+        container.querySelector(
+          '.katex-display annotation[encoding="application/x-tex"]',
+        )?.textContent,
+      ).toBe("x");
+      const codeTexts = Array.from(container.querySelectorAll("pre code")).map(
+        (code) => code.textContent?.trim(),
+      );
+      expect(codeTexts).toContain('echo "$x$"');
+      const copyBtns = container.querySelectorAll<HTMLButtonElement>(
+        'button[aria-label="Copy code"]',
+      );
+      const copyBtn = copyBtns[codeTexts.indexOf('echo "$x$"')] ?? copyBtns[0];
+      expect(copyBtn).not.toBeNull();
+      fireEvent.click(copyBtn!);
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith('echo "$x$"'));
+      unmount();
+    },
+  );
 });

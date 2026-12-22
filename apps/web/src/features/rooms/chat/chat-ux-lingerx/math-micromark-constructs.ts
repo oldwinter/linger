@@ -19,6 +19,7 @@ export interface SourceRange {
 
 export interface ProtectedCodeRangesRef {
   current: readonly SourceRange[];
+  listItemWidths: ReadonlyMap<number, number>;
   readonly rejectedFenceOffsets: Set<number>;
   source: string;
 }
@@ -179,6 +180,7 @@ function parseOpeningContainerPrefix(
   source: string,
   openStartOffset: number,
   initialSize: number,
+  listItemWidths?: ReadonlyMap<number, number>,
 ): OpeningContainerPrefix {
   let lineStart = openStartOffset;
   while (
@@ -230,6 +232,10 @@ function parseOpeningContainerPrefix(
     const listMatch = LIST_PREFIX_RE.exec(prefix.slice(cursor.idx));
     if (listMatch) {
       const matched = listMatch[0];
+      const markerAndPadding = listItemWidths?.get(lineStart + cursor.idx);
+      if (listItemWidths !== undefined && markerAndPadding === undefined) {
+        break;
+      }
       if (spaces >= 4) {
         frames.push({ indent: spaces, kind: "list" });
         const nestedStartCol = cursor.col;
@@ -240,7 +246,13 @@ function parseOpeningContainerPrefix(
       }
       cursor.col = advanceVisualCols(matched, cursor.col);
       cursor.idx += matched.length;
-      frames.push({ indent: cursor.col - frameStartCol, kind: "list" });
+      frames.push({
+        indent:
+          markerAndPadding !== undefined
+            ? spaces + markerAndPadding
+            : cursor.col - frameStartCol,
+        kind: "list",
+      });
       continue;
     }
     break;
@@ -405,6 +417,8 @@ function findLineBounds(
 function matchListOpenerLine(
   line: string,
   frames: readonly ContainerFrame[],
+  lineStartOffset = 0,
+  listItemWidths?: ReadonlyMap<number, number>,
 ): MatchedContainerLine {
   const cursor: LineCursor = { col: 0, idx: 0, virtualSpaces: 0 };
   let sawListMarker = false;
@@ -430,6 +444,12 @@ function matchListOpenerLine(
       }
       const listMatch = LIST_PREFIX_RE.exec(line.slice(cursor.idx));
       if (!listMatch) {
+        return { cursor, isBlank: false, matched: false };
+      }
+      if (
+        listItemWidths !== undefined &&
+        !listItemWidths.has(lineStartOffset + cursor.idx)
+      ) {
         return { cursor, isBlank: false, matched: false };
       }
       const matchedStr = listMatch[0];
@@ -474,6 +494,7 @@ interface FramesSegments {
 
 interface MathPlanContext {
   readonly blockRanges: readonly SourceRange[];
+  readonly listItemWidths: ReadonlyMap<number, number>;
   confirmedMathLines: Set<number>;
   forwardActiveFrames: ContainerFrame[];
   forwardFramesByLineStart: Map<number, readonly ContainerFrame[]>;
@@ -514,9 +535,11 @@ function buildSourceLines(source: string): readonly SourceLineRange[] {
 function createMathPlanContext(
   source: string,
   ranges: readonly SourceRange[],
+  listItemWidths: ReadonlyMap<number, number>,
 ): MathPlanContext {
   return {
     blockRanges: ranges.filter((range) => range.kind === "code"),
+    listItemWidths,
     confirmedMathLines: new Set<number>(),
     forwardActiveFrames: [],
     forwardFramesByLineStart: new Map<number, readonly ContainerFrame[]>(),
@@ -598,6 +621,7 @@ function openChildContainers(
   extraFrames: ContainerFrame[],
   lineStart: number,
   protectedRanges: readonly SourceRange[],
+  listItemWidths: ReadonlyMap<number, number>,
 ): void {
   while (!isRemainingBlank(line, cursor)) {
     const saved = snapshotCursor(cursor);
@@ -615,20 +639,19 @@ function openChildContainers(
       continue;
     }
     const listCursor = snapshotCursor(cursor);
-    const baseCol = listCursor.col;
     const spaces = consumeWhitespaceCols(line, listCursor);
     if (spaces > 3 || listCursor.idx >= line.length) break;
     if (isOffsetInRanges(lineStart + listCursor.idx, protectedRanges)) break;
-    const rest = line.slice(listCursor.idx);
-    if (THEMATIC_BREAK_RE.test(rest)) break;
-    const listMatch = LIST_PREFIX_RE.exec(rest);
-    if (!listMatch) break;
-    const matched = listMatch[0];
-    const nextCol = advanceVisualCols(matched, listCursor.col);
-    const indent = nextCol - baseCol;
+    const markerAndPadding = listItemWidths.get(lineStart + listCursor.idx);
+    if (markerAndPadding === undefined) break;
+    const markerMatch = /^([-*+]|\d{1,9}[.)])/.exec(line.slice(listCursor.idx));
+    if (!markerMatch) break;
+    const markerText = markerMatch[0];
+    listCursor.idx += markerText.length;
+    listCursor.col = advanceVisualCols(markerText, listCursor.col);
+    consumeWhitespaceCols(line, listCursor);
+    const indent = spaces + markerAndPadding;
     if (indent <= 0) break;
-    listCursor.col = nextCol;
-    listCursor.idx += matched.length;
     restoreCursor(cursor, listCursor);
     extraFrames.push({ indent, kind: "list" });
   }
@@ -675,7 +698,14 @@ function buildSegmentsForFrames(
         segmentIndexByLineStart.set(sourceLine.start, currentIndex);
         return;
       }
-      if (matchListOpenerLine(line, frames).matched) {
+      if (
+        matchListOpenerLine(
+          line,
+          frames,
+          sourceLine.start,
+          context.listItemWidths,
+        ).matched
+      ) {
         segments.push({
           endLineIndex: lineIndex,
           startLineIndex: lineIndex,
@@ -751,7 +781,12 @@ function computeSegmentMatchPlan(
     let effectiveExtra: ContainerFrame[];
 
     if (lineIndex === segment.startLineIndex && segment.startsWithListOpener) {
-      const openerMatch = matchListOpenerLine(line, frames);
+      const openerMatch = matchListOpenerLine(
+        line,
+        frames,
+        sourceLine.start,
+        context.listItemWidths,
+      );
       if (!openerMatch.matched) break;
       parentCursor = snapshotCursor(openerMatch.cursor);
       parentBlank = openerMatch.isBlank;
@@ -823,6 +858,7 @@ function computeSegmentMatchPlan(
         effectiveExtra,
         sourceLine.start,
         protectedRanges,
+        context.listItemWidths,
       );
     }
     extraFrames = effectiveExtra;
@@ -1218,6 +1254,7 @@ function advanceForwardLineFrames(
           effectiveFrames,
           sourceLine.start,
           context.ranges,
+          context.listItemWidths,
         );
       }
     }
@@ -1235,11 +1272,9 @@ function advanceForwardLineFrames(
 
 function recordConfirmedMathSpan(
   context: MathPlanContext,
-  openStartOffset: number,
-  closeStartOffset: number,
+  startLineIndex: number,
+  endLineIndex: number,
 ): void {
-  const startLineIndex = findLineIndexForOffset(context.lines, openStartOffset);
-  const endLineIndex = findLineIndexForOffset(context.lines, closeStartOffset);
   // Skip child discovery on content/closer lines only: the opener line's
   // own container markers must still establish the active frames.
   for (
@@ -1272,6 +1307,7 @@ function resolveMatchedClosingMathFence(
     source,
     openStartOffset,
     initialSize,
+    context.listItemWidths,
   );
   const openBounds = findLineBounds(source, openStartOffset);
   const openLineStart = openBounds.lineStart;
@@ -1283,10 +1319,11 @@ function resolveMatchedClosingMathFence(
   // actual active container frames for every line (only real list/quote
   // containers opened by earlier lines), so the canonical frames for
   // this line are a single O(1) map lookup with zero lookback.
+  const openLineIndex = findLineIndexForOffset(context.lines, openStartOffset);
   if (parsedPrefix.blockquoteSpaces.some((record) => record.spaces >= 1)) {
     const candidate = advanceForwardLineFrames(
       context,
-      findLineIndexForOffset(context.lines, openStartOffset),
+      openLineIndex,
       isLazyLine,
     );
     if (
@@ -1296,7 +1333,12 @@ function resolveMatchedClosingMathFence(
       const openLine = source.slice(openLineStart, openBounds.lineEnd);
       if (
         (matchContainerFrames(openLine, candidate).matched ||
-          matchListOpenerLine(openLine, candidate).matched) &&
+          matchListOpenerLine(
+            openLine,
+            candidate,
+            openLineStart,
+            context.listItemWidths,
+          ).matched) &&
         buildSegmentsForFrames(context, candidate).segmentIndexByLineStart.has(
           openLineStart,
         )
@@ -1312,7 +1354,7 @@ function resolveMatchedClosingMathFence(
   if (segmentIndex !== undefined) {
     segment = built.segments[segmentIndex]!;
   } else {
-    const lineIndex = findLineIndexForOffset(context.lines, openStartOffset);
+    const lineIndex = openLineIndex;
     const sourceLine = context.lines[lineIndex]!;
     const lineText = source.slice(sourceLine.start, sourceLine.end);
     segment = {
@@ -1839,6 +1881,7 @@ export function multilineMathFlow(
     // eslint-disable-next-line @typescript-eslint/no-this-alias -- micromark tokenizer receives context via `this`
     const self = this;
     const openStartOffset = self.now().offset;
+    const openLineIndex = self.now().line - 1;
     const tail = self.events[self.events.length - 1];
     const initialSize =
       tail && tail[1].type === "linePrefix"
@@ -1921,11 +1964,13 @@ export function multilineMathFlow(
       if (
         planContext === null ||
         planContext.source !== protectedRangesRef.source ||
-        planContext.ranges !== protectedRangesRef.current
+        planContext.ranges !== protectedRangesRef.current ||
+        planContext.listItemWidths !== protectedRangesRef.listItemWidths
       ) {
         planContext = createMathPlanContext(
           protectedRangesRef.source,
           protectedRangesRef.current,
+          protectedRangesRef.listItemWidths,
         );
         cachedSource = protectedRangesRef.source;
         cachedRanges = protectedRangesRef.current;
@@ -2018,8 +2063,8 @@ export function multilineMathFlow(
       ) {
         recordConfirmedMathSpan(
           planContext,
-          openStartOffset,
-          matchedCloseOffset,
+          openLineIndex,
+          self.now().line - 1,
         );
       }
       effects.exit("mathFlow" as Token["type"]);

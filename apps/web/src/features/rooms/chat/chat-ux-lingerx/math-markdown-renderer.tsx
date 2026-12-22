@@ -4,7 +4,7 @@ import { type ComponentProps, useMemo } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeKatex from "rehype-katex";
 
-import { extractProtectedCodeRanges } from "./math-detection";
+import { extractMathScanContext } from "./math-detection";
 import type { MarkdownAuthorKind } from "./math-markdown-parse-plugins";
 import {
   rehypeProtectFencedMathCode,
@@ -100,13 +100,17 @@ export function MathMarkdownRenderer({
     [allowedElements],
   );
   const mergedRemarkPlugins = useMemo<RemarkPlugins>(() => {
-    const protectedCodeRanges = extractProtectedCodeRanges(
-      markdown,
-      authorKind,
-    );
+    const scanContext = extractMathScanContext(markdown, authorKind);
     return [
       ...remarkPlugins,
-      [remarkSafeMath, { protectedCodeRanges, source: markdown }],
+      [
+        remarkSafeMath,
+        {
+          listItemWidths: scanContext.listItemWidths,
+          protectedCodeRanges: scanContext.protectedRanges,
+          source: markdown,
+        },
+      ],
     ];
   }, [authorKind, markdown, remarkPlugins]);
   const mergedRehypePlugins = useMemo(

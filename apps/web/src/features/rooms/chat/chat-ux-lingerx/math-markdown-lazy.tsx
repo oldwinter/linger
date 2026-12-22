@@ -29,6 +29,10 @@ export function LazyMathMarkdown({
   const [detected, setDetected] = useState<boolean | null>(null);
 
   useEffect(() => {
+    if (!markdown.includes("$")) {
+      setDetected(false);
+      return;
+    }
     let cancelled = false;
     void import("./math-detection")
       .then((mod) => {
