@@ -14304,8 +14304,23 @@ export interface components {
       safe_budget_bytes: number;
       /** Format: int64 */
       host_total_memory_bytes: number;
-      /** Format: int64 */
+      /**
+       * Format: int64
+       * @description Configured unified-memory safety reserve in bytes for pinned local retrieval models in the arbiter budget.
+       */
       pinned_bytes: number;
+      /**
+       * Format: int64
+       * @description Live resident memory in bytes held by loaded local retrieval models (0 when unloaded or stopped; distinct from the static pinned_bytes budget reserve).
+       */
+      pinned_resident_bytes?: number;
+      /**
+       * @description Measurement provenance for pinned_resident_bytes (measured from live engine telemetry, estimated from active runtime state, or unavailable when residency cannot be verified).
+       * @enum {string}
+       */
+      pinned_resident_basis?: "measured" | "estimated" | "unavailable";
+      /** @description Currently resident local retrieval model identifiers observed by the runtime. */
+      pinned_active_models?: string[];
       /** Format: int64 */
       loaded_llm_bytes: number;
       /** Format: int64 */
@@ -16371,9 +16386,14 @@ export interface components {
       compute_buffer_bytes: number;
       /**
        * Format: int64
-       * @description Pinned local retrieval models (embedding and reranker) from the memory arbiter.
+       * @description Live resident local retrieval models (embedding and reranker) memory in bytes when actually loaded; omitted when no retrieval model is resident.
        */
       pinned_retrieval_bytes?: number | null;
+      /**
+       * @description Provenance of pinned_retrieval_bytes (measured from live engine telemetry or estimated from an active runtime; absent on legacy daemons that reported static arbiter reserve).
+       * @enum {string|null}
+       */
+      pinned_retrieval_source?: "measured" | "estimated" | null;
       /**
        * Format: int64
        * @description Active on-demand multimodal leases (image and video engines) from the memory arbiter.

@@ -910,6 +910,19 @@ func projectLocalMultimodalStatusView(
 			ExclusiveActive:       localAiBool(rawArbiter, "exclusive_active"),
 			QueuedWaiters:         localAiNonNegInt(rawArbiter, "queued_waiters"),
 		}
+		if _, exists := rawArbiter["pinned_resident_bytes"]; exists && rawArbiter["pinned_resident_bytes"] != nil {
+			v := localAiNonNegInt64(rawArbiter, "pinned_resident_bytes")
+			arb.PinnedResidentBytes = &v
+		}
+		if basisRaw := localAiOptString(rawArbiter, "pinned_resident_basis", 32); basisRaw != nil {
+			basis := httpapi.LocalMultimodalArbiterStatusPinnedResidentBasis(*basisRaw)
+			if basis.Valid() {
+				arb.PinnedResidentBasis = &basis
+			}
+		}
+		if models := localAiOptStringSlice(rawArbiter, "pinned_active_models", 16, 128); models != nil {
+			arb.PinnedActiveModels = models
+		}
 		if _, exists := rawArbiter["onnx_resident_bytes"]; exists && rawArbiter["onnx_resident_bytes"] != nil {
 			v := localAiNonNegInt64(rawArbiter, "onnx_resident_bytes")
 			arb.OnnxResidentBytes = &v

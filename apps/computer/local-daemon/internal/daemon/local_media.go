@@ -94,26 +94,27 @@ type cachedLocalMediaArtifact struct {
 
 // LocalMediaOptions configures LocalMediaService and its loopback HTTP gateway.
 type LocalMediaOptions struct {
-	Arbiter             *multimodal.MemoryArbiter
-	MFlux               *multimodal.MFluxAdapter
-	WanVideo            *multimodal.WanVideoAdapter
-	ONNX                *multimodal.ONNXAdapter
-	Manager             *multimodal.Manager
-	ExtraPathDirs       []string
-	StateDirectory      string
-	ComputerID          string
-	BaseDirectory       string
-	ToolsDirectory      string
-	PythonPath          string
-	PythonResolver      func() string
-	OMLXRunningProbe    func() bool
-	OnOMLXControl       func(ctx context.Context, action string) error
-	ListenAddress       string
-	BearerToken         string
-	MaxCachedBytes      int
-	MaxPendingVideoJobs int
-	ArtifactTTL         time.Duration
-	Now                 func() time.Time
+	Arbiter                *multimodal.MemoryArbiter
+	MFlux                  *multimodal.MFluxAdapter
+	WanVideo               *multimodal.WanVideoAdapter
+	ONNX                   *multimodal.ONNXAdapter
+	Manager                *multimodal.Manager
+	ExtraPathDirs          []string
+	StateDirectory         string
+	ComputerID             string
+	BaseDirectory          string
+	ToolsDirectory         string
+	PythonPath             string
+	PythonResolver         func() string
+	OMLXRunningProbe       func() bool
+	OnOMLXControl          func(ctx context.Context, action string) error
+	EngineTelemetryScraper func(ctx context.Context) (localmodels.EngineTelemetrySnapshot, error)
+	ListenAddress          string
+	BearerToken            string
+	MaxCachedBytes         int
+	MaxPendingVideoJobs    int
+	ArtifactTTL            time.Duration
+	Now                    func() time.Time
 }
 
 // LocalMediaService owns 24 GiB multimodal arbitration, on-demand mflux image
@@ -121,23 +122,24 @@ type LocalMediaOptions struct {
 // engine/model package management, bounded artifact caching, and an
 // owner-authenticated loopback HTTP gateway.
 type LocalMediaService struct {
-	arbiter             *multimodal.MemoryArbiter
-	mflux               *multimodal.MFluxAdapter
-	wanVideo            *multimodal.WanVideoAdapter
-	onnx                *multimodal.ONNXAdapter
-	manager             *multimodal.Manager
-	omlxRunningProbe    func() bool
-	onOMLXControl       func(ctx context.Context, action string) error
-	audioMemoryProbe    func() (uint64, []string)
-	stateDirectory      string
-	computerID          string
-	onnxInstanceID      string
-	listenAddress       string
-	bearerToken         string
-	maxCachedBytes      int
-	maxPendingVideoJobs int
-	artifactTTL         time.Duration
-	now                 func() time.Time
+	arbiter                *multimodal.MemoryArbiter
+	mflux                  *multimodal.MFluxAdapter
+	wanVideo               *multimodal.WanVideoAdapter
+	onnx                   *multimodal.ONNXAdapter
+	manager                *multimodal.Manager
+	omlxRunningProbe       func() bool
+	onOMLXControl          func(ctx context.Context, action string) error
+	engineTelemetryScraper func(ctx context.Context) (localmodels.EngineTelemetrySnapshot, error)
+	audioMemoryProbe       func() (uint64, []string)
+	stateDirectory         string
+	computerID             string
+	onnxInstanceID         string
+	listenAddress          string
+	bearerToken            string
+	maxCachedBytes         int
+	maxPendingVideoJobs    int
+	artifactTTL            time.Duration
+	now                    func() time.Time
 
 	serviceCtx    context.Context
 	serviceCancel context.CancelFunc
@@ -164,6 +166,10 @@ type localModelSnapshotReader interface {
 
 type localModelPythonProvider interface {
 	ManagedPythonPath() string
+}
+
+type localModelEngineTelemetryScraper interface {
+	ScrapeEngineTelemetry(ctx context.Context) (localmodels.EngineTelemetrySnapshot, error)
 }
 
 // NewLocalMediaService builds a LocalMediaService with safe 24 GiB defaults.
@@ -283,26 +289,27 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 	}
 	serviceCtx, serviceCancel := context.WithCancel(context.Background())
 	svc := &LocalMediaService{
-		arbiter:             arbiter,
-		mflux:               mflux,
-		wanVideo:            wanVideo,
-		onnx:                onnxAdapter,
-		manager:             manager,
-		omlxRunningProbe:    opts.OMLXRunningProbe,
-		onOMLXControl:       opts.OnOMLXControl,
-		stateDirectory:      strings.TrimSpace(opts.StateDirectory),
-		computerID:          strings.TrimSpace(opts.ComputerID),
-		onnxInstanceID:      instanceID,
-		listenAddress:       listenAddr,
-		bearerToken:         token,
-		maxCachedBytes:      maxCached,
-		maxPendingVideoJobs: maxPendingVideos,
-		artifactTTL:         ttl,
-		now:                 nowFn,
-		serviceCtx:          serviceCtx,
-		serviceCancel:       serviceCancel,
-		jobs:                make(map[string]LocalMediaJobRecord),
-		artifacts:           make(map[string]cachedLocalMediaArtifact),
+		arbiter:                arbiter,
+		mflux:                  mflux,
+		wanVideo:               wanVideo,
+		onnx:                   onnxAdapter,
+		manager:                manager,
+		omlxRunningProbe:       opts.OMLXRunningProbe,
+		onOMLXControl:          opts.OnOMLXControl,
+		engineTelemetryScraper: opts.EngineTelemetryScraper,
+		stateDirectory:         strings.TrimSpace(opts.StateDirectory),
+		computerID:             strings.TrimSpace(opts.ComputerID),
+		onnxInstanceID:         instanceID,
+		listenAddress:          listenAddr,
+		bearerToken:            token,
+		maxCachedBytes:         maxCached,
+		maxPendingVideoJobs:    maxPendingVideos,
+		artifactTTL:            ttl,
+		now:                    nowFn,
+		serviceCtx:             serviceCtx,
+		serviceCancel:          serviceCancel,
+		jobs:                   make(map[string]LocalMediaJobRecord),
+		artifacts:              make(map[string]cachedLocalMediaArtifact),
 	}
 	if manager != nil {
 		manager.SetOnAsyncActionSettled(func(_ multimodal.ManagerActionRequest, _ error) {
@@ -356,15 +363,20 @@ func resolveDefaultLocalMedia(explicit *LocalMediaService, stateDirectory string
 		LLM:                      llmCtrl,
 	})
 	var pythonResolver func() string
+	var engineTelemetryScraper func(ctx context.Context) (localmodels.EngineTelemetrySnapshot, error)
 	if lib != nil {
 		if pyProvider, ok := lib.(localModelPythonProvider); ok {
 			pythonResolver = pyProvider.ManagedPythonPath
 		}
+		if scraper, ok := lib.(localModelEngineTelemetryScraper); ok {
+			engineTelemetryScraper = scraper.ScrapeEngineTelemetry
+		}
 	}
 	svc, err := NewLocalMediaService(LocalMediaOptions{
-		Arbiter:        arbiter,
-		StateDirectory: stateDirectory,
-		PythonResolver: pythonResolver,
+		Arbiter:                arbiter,
+		StateDirectory:         stateDirectory,
+		PythonResolver:         pythonResolver,
+		EngineTelemetryScraper: engineTelemetryScraper,
 	})
 	if err != nil {
 		slog.Warn("local_media.init_failed", "error", err)
@@ -555,6 +567,127 @@ func (s *LocalMediaService) ArbiterStatus() (multimodal.ArbiterStatus, bool) {
 	return s.arbiter.Status(), true
 }
 
+// OMLXRunning reports whether the configured oMLX probe currently observes a
+// running oMLX engine instance.
+func (s *LocalMediaService) OMLXRunning() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	probe := s.omlxRunningProbe
+	s.mu.Unlock()
+	if probe == nil {
+		return false
+	}
+	return probe()
+}
+
+// ONNXRetrievalResidentMemory returns estimated resident RAM held specifically
+// by currently loaded ONNX retrieval models (embedding and reranker), or 0 when
+// the ONNX worker is idle/stopped. Never spawns Python.
+func (s *LocalMediaService) ONNXRetrievalResidentMemory() (uint64, []string) {
+	if s == nil || s.onnx == nil {
+		return 0, nil
+	}
+	return s.onnx.RetrievalResidentMemory()
+}
+
+// ONNXNonRetrievalResidentMemory returns estimated resident RAM held by active
+// non-retrieval ONNX models (such as PP-OCRv6), excluding retrieval models so
+// hardware monitor reconciliation never double-counts them.
+func (s *LocalMediaService) ONNXNonRetrievalResidentMemory() uint64 {
+	if s == nil || s.onnx == nil {
+		return 0
+	}
+	total, _ := s.onnx.ResidentMemory()
+	retrieval, _ := s.onnx.RetrievalResidentMemory()
+	if total <= retrieval {
+		return 0
+	}
+	return total - retrieval
+}
+
+const pinnedRetrievalProbeTimeout = 600 * time.Millisecond
+
+func (s *LocalMediaService) probePinnedRetrievalResidency(
+	ctx context.Context,
+	mgrStatus *multimodal.ManagerStatus,
+) (*uint64, string, []string) {
+	if s == nil {
+		return nil, multimodal.PinnedResidentBasisUnavailable, nil
+	}
+	s.mu.Lock()
+	omlxProbe := s.omlxRunningProbe
+	scraper := s.engineTelemetryScraper
+	s.mu.Unlock()
+
+	zero := uint64(0)
+	hasManagedOMLXInventory := false
+	omlxInstalledInMgr := false
+	installedOMLXRetrievalCount := 0
+	if mgrStatus != nil {
+		for _, eng := range mgrStatus.Engines {
+			if eng.ID == "omlx" {
+				hasManagedOMLXInventory = true
+				omlxInstalledInMgr = eng.Installed
+				break
+			}
+		}
+		for _, mdl := range mgrStatus.Models {
+			if mdl.Modality == "retrieval" && mdl.Engine == "omlx" && mdl.Installed {
+				installedOMLXRetrievalCount++
+			}
+		}
+	}
+
+	scrapeOMLX := func() (*uint64, string, []string, bool) {
+		if scraper == nil {
+			return nil, "", nil, false
+		}
+		probeCtx := ctx
+		if probeCtx == nil {
+			probeCtx = context.Background()
+		}
+		boundedCtx, cancel := context.WithTimeout(probeCtx, pinnedRetrievalProbeTimeout)
+		defer cancel()
+		snap, err := scraper(boundedCtx)
+		if err != nil || snap.OMLX == nil {
+			return nil, "", nil, false
+		}
+		if snap.OMLX.Running && snap.OMLX.Healthy && snap.OMLX.RetrievalTelemetryKnown {
+			v := snap.OMLX.LoadedRetrievalBytes
+			basis := multimodal.PinnedResidentBasisEstimated
+			if v == 0 || snap.OMLX.LoadedRetrievalMeasured {
+				basis = multimodal.PinnedResidentBasisMeasured
+			}
+			return &v, basis, slices.Clone(snap.OMLX.LoadedRetrievalModels), true
+		}
+		if snap.OMLX.Configured && !snap.OMLX.Running {
+			z := uint64(0)
+			return &z, multimodal.PinnedResidentBasisMeasured, nil, true
+		}
+		return nil, "", nil, false
+	}
+
+	if omlxProbe != nil {
+		if !omlxProbe() {
+			return &zero, multimodal.PinnedResidentBasisMeasured, nil
+		}
+		if bytes, basis, models, ok := scrapeOMLX(); ok {
+			return bytes, basis, models
+		}
+		return nil, multimodal.PinnedResidentBasisUnavailable, nil
+	}
+
+	if bytes, basis, models, ok := scrapeOMLX(); ok {
+		return bytes, basis, models
+	}
+	if hasManagedOMLXInventory && (!omlxInstalledInMgr || installedOMLXRetrievalCount == 0) {
+		return &zero, multimodal.PinnedResidentBasisMeasured, nil
+	}
+	return nil, multimodal.PinnedResidentBasisUnavailable, nil
+}
+
 // SetArbiterEventSink wires a structured event observer for MemoryArbiter
 // SoftYield and ExclusiveLease transitions.
 func (s *LocalMediaService) SetArbiterEventSink(fn func(multimodal.ArbiterEvent)) {
@@ -646,6 +779,24 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 	if arb.ONNXResidentBytes > 0 || arb.AudioResidentBytes > 0 {
 		arb.ResidentMemoryEstimated = true
 	}
+	var resolvedMgrStatus *multimodal.ManagerStatus
+	if precomputed != nil {
+		copied := *precomputed
+		s.overlayLiveEngineStates(&copied, mf.Running, wv.Running, ox.Running)
+		resolvedMgrStatus = &copied
+	} else if s.manager != nil {
+		if mgrStatus, err := s.manager.Status(ctx); err == nil {
+			s.overlayLiveEngineStates(&mgrStatus, mf.Running, wv.Running, ox.Running)
+			resolvedMgrStatus = &mgrStatus
+		} else {
+			slog.Debug("local_media.manager_status_failed", "error", err)
+		}
+	}
+	resBytes, resBasis, resModels := s.probePinnedRetrievalResidency(ctx, resolvedMgrStatus)
+	arb.PinnedResidentBytes = resBytes
+	arb.PinnedResidentBasis = resBasis
+	arb.PinnedActiveModels = resModels
+
 	payload := map[string]any{
 		"available":            true,
 		"installed":            mf.Installed,
@@ -680,28 +831,13 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 		},
 		"video_models": wv.Presets,
 	}
-	if precomputed != nil {
-		mgrStatus := *precomputed
-		s.overlayLiveEngineStates(&mgrStatus, mf.Running, wv.Running, ox.Running)
+	if resolvedMgrStatus != nil {
 		payload["management_available"] = true
-		payload["platform_supported"] = mgrStatus.Platform.Supported
-		payload["managed_engines"] = mgrStatus.Engines
-		payload["managed_models"] = mgrStatus.Models
-		if mgrStatus.CustomModels != nil {
-			payload["custom_models"] = mgrStatus.CustomModels
-		}
-	} else if s.manager != nil {
-		if mgrStatus, err := s.manager.Status(ctx); err == nil {
-			s.overlayLiveEngineStates(&mgrStatus, mf.Running, wv.Running, ox.Running)
-			payload["management_available"] = true
-			payload["platform_supported"] = mgrStatus.Platform.Supported
-			payload["managed_engines"] = mgrStatus.Engines
-			payload["managed_models"] = mgrStatus.Models
-			if mgrStatus.CustomModels != nil {
-				payload["custom_models"] = mgrStatus.CustomModels
-			}
-		} else {
-			slog.Debug("local_media.manager_status_failed", "error", err)
+		payload["platform_supported"] = resolvedMgrStatus.Platform.Supported
+		payload["managed_engines"] = resolvedMgrStatus.Engines
+		payload["managed_models"] = resolvedMgrStatus.Models
+		if resolvedMgrStatus.CustomModels != nil {
+			payload["custom_models"] = resolvedMgrStatus.CustomModels
 		}
 	}
 	return payload

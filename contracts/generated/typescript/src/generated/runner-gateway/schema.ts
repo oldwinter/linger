@@ -2902,6 +2902,10 @@ export const runnerGatewayEnvelopeSchema = {
         pinned_retrieval_bytes: {
           $ref: "#/$defs/NonNegativeInteger",
         },
+        pinned_retrieval_source: {
+          type: "string",
+          enum: ["measured", "estimated"],
+        },
         multimodal_bytes: {
           $ref: "#/$defs/NonNegativeInteger",
         },

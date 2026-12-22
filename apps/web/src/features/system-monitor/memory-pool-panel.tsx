@@ -52,6 +52,7 @@ function buildMemorySegments(
   t: Translate,
 ): MemorySegment[] {
   const pinnedBytes = memory.pinned_retrieval_bytes ?? 0;
+  const pinnedSource = memory.pinned_retrieval_source ?? null;
   const multimodalBytes = memory.multimodal_bytes ?? 0;
   const voiceBytes = memory.voice_bytes ?? 0;
 
@@ -131,12 +132,27 @@ function buildMemorySegments(
 
   const segments: MemorySegment[] = [];
   if (pinnedBytes > 0) {
+    const pinnedMeta =
+      pinnedSource === "measured"
+        ? {
+            label: t(m.segmentPinnedMeasured),
+            note: t(m.segmentPinnedMeasuredNote),
+          }
+        : pinnedSource === "estimated"
+          ? {
+              label: t(m.segmentPinnedEstimated),
+              note: t(m.segmentPinnedEstimatedNote),
+            }
+          : {
+              label: t(m.segmentPinnedReserved),
+              note: t(m.segmentPinnedReservedNote),
+            };
     segments.push({
       id: "pinned",
-      label: t(m.segmentPinned),
+      label: pinnedMeta.label,
       bytes: pinnedBytes,
       colorVar: "var(--telemetry-pinned)",
-      note: t(m.segmentPinnedNote),
+      note: pinnedMeta.note,
     });
   }
   segments.push(
@@ -310,11 +326,17 @@ export function MemoryPoolPanel({
           })
       : null;
 
+  const pinnedRetrievalState =
+    (memory.pinned_retrieval_bytes ?? 0) > 0
+      ? (memory.pinned_retrieval_source ?? "reserved")
+      : "none";
+
   return (
     <section
       aria-label={t(m.memoryRegion)}
       className="rounded-xl border border-border bg-card p-4"
       data-memory-architecture={hardware.architecture}
+      data-pinned-retrieval-source={pinnedRetrievalState}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>

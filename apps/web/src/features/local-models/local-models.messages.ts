@@ -754,6 +754,12 @@ export const localModelsMessages = defineMessages("localModels", {
   multimodalBudgetBarAria:
     "Unified memory usage: {active} active against {ceiling} safe ceiling out of {total} total.",
   multimodalLegendPinned: "Pinned retrieval · {size}",
+  multimodalLegendPinnedMeasured: "Pinned retrieval (measured) · {size}",
+  multimodalLegendPinnedEstimated: "Pinned retrieval (est.) · ~{size}",
+  multimodalLegendPinnedInactive:
+    "Pinned retrieval · 0 GB ({reserve} est. when enabled)",
+  multimodalLegendPinnedUnavailable:
+    "Pinned retrieval · telemetry unavailable ({reserve} reserve)",
   multimodalLegendLlm: "Primary LLM · {size}",
   multimodalLegendActiveBurst: "Active multimodal · {size}",
   multimodalLegendCeiling: "Safe ceiling · {ceiling}",
@@ -786,17 +792,33 @@ export const localModelsMessages = defineMessages("localModels", {
   multimodalGroupVideoNote:
     "Unloads active LLM during async clip render and returns Metal memory immediately on exit (14B blocked).",
   multimodalStrategyCoexist: "Coexist",
+  multimodalStrategyCoexistEstimated: "Coexist (est.)",
+  multimodalStrategyPartialMeasured: "Partially resident",
+  multimodalStrategyPartialEstimated: "Partially resident (est.)",
   multimodalStrategySoftYield: "Soft yield",
   multimodalStrategyExclusive: "Exclusive lease",
   multimodalStrategyOverBudget: "Over ceiling",
   multimodalStrategyActive: "Active",
   multimodalStrategyStandby: "Standby",
+  multimodalStrategyTelemetryUnavailable: "Telemetry unavailable",
   multimodalPeakSize: "{size} peak",
   multimodalDiskSize: "{size} disk",
   multimodalBudgetSubtitle:
     "Install or uninstall non-LLM engines and weights on this computer; primary LLMs are managed in the model list below.",
   multimodalGroupResidentInactiveNote:
-    "Install oMLX and retrieval models below to enable local hybrid search and /v1/systemone memory decisions (~{size} when active).",
+    "0 GB currently resident. Install oMLX and retrieval models below to enable local hybrid search and /v1/systemone memory decisions (~{size} estimated when enabled).",
+  multimodalGroupResidentInactiveSimpleNote:
+    "0 GB currently resident; ~{size} estimated when local memory search is enabled.",
+  multimodalGroupResidentMeasuredNote:
+    "Measured resident {size} in active local retrieval memory.",
+  multimodalGroupResidentMeasuredPartialNote:
+    "Measured resident {size} currently loaded ({reserve} full reserve when all retrieval models are active).",
+  multimodalGroupResidentEstimatedNote:
+    "Estimated resident ~{size} in active local retrieval runtime (not directly measured).",
+  multimodalGroupResidentEstimatedPartialNote:
+    "Estimated resident ~{size} currently active ({reserve} full reserve, not directly measured).",
+  multimodalGroupResidentTelemetryUnavailableNote:
+    "Live retrieval memory telemetry unavailable (~{size} reference reserve, excluded from active usage).",
   multimodalGroupResidentSystemOneHint:
     "oMLX /v1/systemone reuses the active oMLX runtime with no separate weights.",
   multimodalEngineLabel: "{name} engine",
@@ -999,6 +1021,10 @@ export const localModelsMessages = defineMessages("localModels", {
   hardwareBudgetFreeHeadroom: "Free headroom",
   hardwareBudgetLoadedLlms: "Loaded LLMs",
   hardwareBudgetPinnedRetrieval: "Pinned retrieval",
+  hardwareBudgetPinnedRetrievalMeasured: "Pinned retrieval (measured)",
+  hardwareBudgetPinnedRetrievalEstimated: "Pinned retrieval (est.)",
+  hardwareBudgetRetrievalTelemetryUnavailable:
+    "Retrieval telemetry unavailable · ~{size} reserve",
   hardwareBudgetActiveMultimodal: "Active multimodal",
   hardwareBudgetExternalApps: "External apps",
   hardwareBudgetExternalHoldersHeading:

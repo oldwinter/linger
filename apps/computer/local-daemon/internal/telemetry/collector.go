@@ -33,10 +33,12 @@ const (
 // CompanionMemorySample holds point-in-time non-LLM local AI memory footprints
 // reconciled into SystemTelemetryMemory without double-counting against OS/app pages.
 type CompanionMemorySample struct {
-	PinnedRetrievalBytes uint64
-	MultimodalBytes      uint64
-	VoiceVRAMBytes       uint64
-	VoiceRAMBytes        uint64
+	PinnedRetrievalBytes  uint64
+	PinnedRetrievalSource string
+	MultimodalBytes       uint64
+	VoiceVRAMBytes        uint64
+	VoiceRAMBytes         uint64
+	OMLXRunning           bool
 }
 
 // VoiceFallbackState captures device fallback metadata from local Speech (STT)
@@ -390,9 +392,24 @@ func (c *Collector) Sample(ctx context.Context) (wire.SystemTelemetrySnapshot, e
 		rawHost = c.host.sample(ctx, c.effectiveDiskPath(), now)
 	}()
 	modelCacheBytes = c.modelCacheBytes(now)
-	inf, loadedWeightsBytes, loadedKVBytes, loadedComputeBytes = c.sampleInference(ctx, library, trackerSummary, now)
 	if c.snapshotCompanionMemory != nil {
 		companion = c.snapshotCompanionMemory()
+	}
+	var (
+		omlxRetrievalBytes  uint64
+		omlxRetrievalSource string
+	)
+	inf, loadedWeightsBytes, loadedKVBytes, loadedComputeBytes, omlxRetrievalBytes, omlxRetrievalSource = c.sampleInferenceWithRetrieval(ctx, library, trackerSummary, companion.OMLXRunning, now)
+	if omlxRetrievalBytes > 0 {
+		if companion.PinnedRetrievalBytes == 0 {
+			companion.PinnedRetrievalBytes = omlxRetrievalBytes
+			companion.PinnedRetrievalSource = omlxRetrievalSource
+		} else {
+			companion.PinnedRetrievalBytes += omlxRetrievalBytes
+			if companion.PinnedRetrievalSource != "measured" || omlxRetrievalSource != "measured" {
+				companion.PinnedRetrievalSource = "estimated"
+			}
+		}
 	}
 	sampleWG.Wait()
 
@@ -862,6 +879,9 @@ func buildHardwareTelemetryWithCompanion(
 		if pinned > 0 {
 			v := pinned
 			mem.PinnedRetrievalBytes = &v
+			if companion.PinnedRetrievalSource == "measured" || companion.PinnedRetrievalSource == "estimated" {
+				mem.PinnedRetrievalSource = companion.PinnedRetrievalSource
+			}
 		}
 		if multimodal > 0 {
 			v := multimodal
@@ -980,6 +1000,17 @@ func (c *Collector) sampleInference(
 	tracker TrackerSummary,
 	now time.Time,
 ) (inf wire.SystemTelemetryInference, weightsBytes, kvBytes, computeBytes uint64) {
+	inf, weightsBytes, kvBytes, computeBytes, _, _ = c.sampleInferenceWithRetrieval(ctx, library, tracker, false, now)
+	return inf, weightsBytes, kvBytes, computeBytes
+}
+
+func (c *Collector) sampleInferenceWithRetrieval(
+	ctx context.Context,
+	library *wire.LocalModelsSnapshot,
+	tracker TrackerSummary,
+	probeOMLXRetrieval bool,
+	now time.Time,
+) (inf wire.SystemTelemetryInference, weightsBytes, kvBytes, computeBytes, omlxRetrievalBytes uint64, omlxRetrievalSource string) {
 	inf = wire.SystemTelemetryInference{
 		TtftLiveMs:          tracker.TTFTLiveMs,
 		TtftP50Ms:           tracker.TTFTP50Ms,
@@ -993,8 +1024,34 @@ func (c *Collector) sampleInference(
 	if inf.Requests == nil {
 		inf.Requests = []wire.SystemTelemetryRequest{}
 	}
+	var engineSnap *engineTelemetrySnapshot
+	hasLoadedOMLX := false
+	if library != nil && library.Available {
+		for _, model := range library.Models {
+			if model.State == "loaded" && normalizeModelEngine(model.Engine) == "omlx" {
+				hasLoadedOMLX = true
+				break
+			}
+		}
+	}
+	if (hasLoadedOMLX || probeOMLXRetrieval) && c.scrapeEngineTelemetry != nil {
+		scrapeCtx, cancel := context.WithTimeout(ctx, omlxScrapeTimeout)
+		if snap, err := c.scrapeEngineTelemetry(scrapeCtx); err == nil {
+			engineSnap = &snap
+		}
+		cancel()
+	}
+	if engineSnap != nil && engineSnap.OMLX != nil && engineSnap.OMLX.Running && engineSnap.OMLX.Healthy &&
+		engineSnap.OMLX.RetrievalTelemetryKnown && engineSnap.OMLX.LoadedRetrievalBytes > 0 {
+		omlxRetrievalBytes = engineSnap.OMLX.LoadedRetrievalBytes
+		if engineSnap.OMLX.LoadedRetrievalMeasured {
+			omlxRetrievalSource = "measured"
+		} else {
+			omlxRetrievalSource = "estimated"
+		}
+	}
 	if library == nil || !library.Available {
-		return inf, 0, 0, 0
+		return inf, 0, 0, 0, omlxRetrievalBytes, omlxRetrievalSource
 	}
 
 	var aggPrefillTokS, aggDecodeTokS float64
@@ -1008,22 +1065,6 @@ func (c *Collector) sampleInference(
 	var hasKVCacheRatio bool
 	var bestOMLXCacheEfficiency float64
 	var hasOMLXCacheEfficiency bool
-
-	var engineSnap *engineTelemetrySnapshot
-	hasLoadedOMLX := false
-	for _, model := range library.Models {
-		if model.State == "loaded" && normalizeModelEngine(model.Engine) == "omlx" {
-			hasLoadedOMLX = true
-			break
-		}
-	}
-	if hasLoadedOMLX && c.scrapeEngineTelemetry != nil {
-		scrapeCtx, cancel := context.WithTimeout(ctx, omlxScrapeTimeout)
-		if snap, err := c.scrapeEngineTelemetry(scrapeCtx); err == nil {
-			engineSnap = &snap
-		}
-		cancel()
-	}
 
 	loadedIndices := make([]int, 0, len(library.Models))
 	for i := range library.Models {
@@ -1409,7 +1450,7 @@ func (c *Collector) sampleInference(
 			inf.PrefixCacheHitRatePct = &hit
 		}
 	}
-	return inf, weightsBytes, kvBytes, computeBytes
+	return inf, weightsBytes, kvBytes, computeBytes, omlxRetrievalBytes, omlxRetrievalSource
 }
 
 func llamaAuthTargetKey(modelID, baseURL string) string {

@@ -98,22 +98,26 @@ type EngineHostMemoryTelemetry struct {
 // EngineOMLXRuntimeStatus summarizes zero-Python detection and loopback
 // telemetry for a configured or running local oMLX engine instance.
 type EngineOMLXRuntimeStatus struct {
-	Configured        bool                  `json:"configured"`
-	BinaryFound       bool                  `json:"binary_found"`
-	Running           bool                  `json:"running"`
-	Healthy           bool                  `json:"healthy"`
-	Stalled           bool                  `json:"stalled,omitempty"`
-	BaseURL           string                `json:"base_url,omitempty"`
-	Reason            string                `json:"reason,omitempty"`
-	LoadedModelCount  int                   `json:"loaded_model_count"`
-	LoadedModelBytes  uint64                `json:"loaded_model_bytes,omitempty"`
-	MemoryGuardMode   string                `json:"memory_guard_mode,omitempty"`
-	MemoryGuardGB     int                   `json:"memory_guard_gb,omitempty"`
-	MaxConcurrency    int                   `json:"max_concurrency,omitempty"`
-	HotCacheMaxSize   string                `json:"hot_cache_max_size,omitempty"`
-	PagedSSDCacheSize string                `json:"paged_ssd_cache_max_size,omitempty"`
-	Stats             *OMLXStatsSnapshot    `json:"stats,omitempty"`
-	Activity          *OMLXActivitySnapshot `json:"activity,omitempty"`
+	Configured              bool                  `json:"configured"`
+	BinaryFound             bool                  `json:"binary_found"`
+	Running                 bool                  `json:"running"`
+	Healthy                 bool                  `json:"healthy"`
+	Stalled                 bool                  `json:"stalled,omitempty"`
+	BaseURL                 string                `json:"base_url,omitempty"`
+	Reason                  string                `json:"reason,omitempty"`
+	LoadedModelCount        int                   `json:"loaded_model_count"`
+	LoadedModelBytes        uint64                `json:"loaded_model_bytes,omitempty"`
+	RetrievalTelemetryKnown bool                  `json:"retrieval_telemetry_known,omitempty"`
+	LoadedRetrievalBytes    uint64                `json:"loaded_retrieval_bytes,omitempty"`
+	LoadedRetrievalMeasured bool                  `json:"loaded_retrieval_measured,omitempty"`
+	LoadedRetrievalModels   []string              `json:"loaded_retrieval_models,omitempty"`
+	MemoryGuardMode         string                `json:"memory_guard_mode,omitempty"`
+	MemoryGuardGB           int                   `json:"memory_guard_gb,omitempty"`
+	MaxConcurrency          int                   `json:"max_concurrency,omitempty"`
+	HotCacheMaxSize         string                `json:"hot_cache_max_size,omitempty"`
+	PagedSSDCacheSize       string                `json:"paged_ssd_cache_max_size,omitempty"`
+	Stats                   *OMLXStatsSnapshot    `json:"stats,omitempty"`
+	Activity                *OMLXActivitySnapshot `json:"activity,omitempty"`
 }
 
 // EngineOMLXModelTelemetry holds sanitized oMLX runtime counters for one
@@ -731,12 +735,38 @@ func probeOMLXEndpointTelemetry(
 
 	models := make([]EngineModelTelemetry, 0, len(modelsEntries))
 	seen := make(map[string]struct{}, len(modelsEntries))
+	seenRetrieval := make(map[string]struct{}, 4)
+	var retrievalModels []string
+	var retrievalBytes uint64
+	allRetrievalMeasured := true
 	var totalBytes uint64
+	if hasLoadedFlag {
+		status.RetrievalTelemetryKnown = true
+	}
 	for _, entry := range modelsEntries {
-		if len(models) >= maxEngineTelemetryModels {
-			break
-		}
 		role := classifyOMLXModelRole(entry.ModelType, entry.EngineType, entry.ID)
+		if role == "embedding" || role == "reranker" {
+			if hasLoadedFlag && entry.Loaded {
+				served := strings.TrimSpace(entry.ID)
+				if served == "" {
+					continue
+				}
+				if _, dup := seenRetrieval[served]; dup {
+					continue
+				}
+				seenRetrieval[served] = struct{}{}
+				retrievalModels = append(retrievalModels, served)
+				memBytes := entry.effectiveMemoryBytes(true)
+				retrievalBytes += memBytes
+				if entry.ActualSize == 0 && entry.MemoryBytes == 0 {
+					allRetrievalMeasured = false
+				}
+			}
+			continue
+		}
+		if len(models) >= maxEngineTelemetryModels {
+			continue
+		}
 		if role != "llm" && role != "vlm" {
 			continue
 		}
@@ -779,6 +809,12 @@ func probeOMLXEndpointTelemetry(
 			Metrics:          metricsSnap,
 			OMLX:             omlxMeta,
 		})
+	}
+	if hasLoadedFlag {
+		sort.Strings(retrievalModels)
+		status.LoadedRetrievalBytes = retrievalBytes
+		status.LoadedRetrievalModels = retrievalModels
+		status.LoadedRetrievalMeasured = allRetrievalMeasured
 	}
 	status.LoadedModelBytes = totalBytes
 	status.LoadedModelCount = len(models)

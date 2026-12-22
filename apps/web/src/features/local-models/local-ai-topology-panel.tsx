@@ -33,6 +33,7 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { localAiCompanionHealthQueryOptions } from "./companion-health-queries";
+import { useCheckupInterfaceMode } from "./health-checkup/checkup-command-copy";
 import {
   getTakenOverRuntimes,
   isMagpieActive,
@@ -46,6 +47,11 @@ import type {
   LocalMultimodalStatusView,
 } from "./local-models-queries";
 import type { ModelSourceStatus } from "./model-source-queries";
+import { hasUnifiedMultimodalHost } from "./multimodal-budget";
+import {
+  PINNED_RETRIEVAL_RESERVE_BYTES,
+  resolvePinnedRetrievalFootprint,
+} from "./retrieval-memory-footprint";
 
 type RouteKind =
   | "cloud_fallback"
@@ -166,6 +172,7 @@ export function LocalAiTopologyPanel({
   view,
 }: LocalAiTopologyPanelProps) {
   const { language, t } = useTranslation();
+  const isSimpleMode = useCheckupInterfaceMode()?.simple === true;
   const { client } = useTeamHubRuntime();
   const [searchParams] = useSearchParams();
   const initialOpen = defaultOpen ?? searchParams.get("section") === "topology";
@@ -315,7 +322,7 @@ export function LocalAiTopologyPanel({
           ? "magpie_byok"
           : "cloud_fallback";
 
-  // 3. Memory Intelligence summary (Node-Services companion health)
+  // 3. Memory Intelligence summary (Node-Services companion health + real runtime residency)
   const retrieval = companionQuery.data?.retrieval;
   const decision = companionQuery.data?.decision;
   const companionAvailable = Boolean(
@@ -324,16 +331,106 @@ export function LocalAiTopologyPanel({
   const anyMemoryCircuitOpen = Boolean(
     retrieval?.circuit_open || decision?.circuit_open,
   );
-  const anyMemoryEnabled = Boolean(
-    retrieval?.embedding_enabled ||
-    retrieval?.rerank_enabled ||
-    decision?.enabled,
-  );
+  const enabledMemoryComponentCount =
+    Number(Boolean(retrieval?.embedding_enabled)) +
+    Number(Boolean(retrieval?.rerank_enabled)) +
+    Number(Boolean(decision?.enabled));
+  const anyMemoryEnabled = enabledMemoryComponentCount > 0;
   const memoryRouteKind: RouteKind =
     !companionAvailable || !anyMemoryEnabled || anyMemoryCircuitOpen
       ? "cloud_fallback"
       : "local_resident";
-  const pinnedBytes = liveMultimodalStatus?.arbiter?.pinned_bytes ?? 0;
+  const unifiedPoolHolders = Array.isArray(view?.pools)
+    ? (view.pools.find((pool) => pool?.kind === "unified")?.holders ?? [])
+    : [];
+  const poolComponentBytes = unifiedPoolHolders
+    .filter((holder) => holder.kind === "component")
+    .reduce((sum, holder) => sum + Math.max(0, holder.bytes), 0);
+  const memoryFootprint = resolvePinnedRetrievalFootprint({
+    defaultReserveBytes:
+      view && hasUnifiedMultimodalHost(view)
+        ? PINNED_RETRIEVAL_RESERVE_BYTES
+        : 0,
+    includeOnnxRetrieval: true,
+    liveStatus: liveMultimodalStatus,
+    poolComponentBytes,
+  });
+  const memoryFootprintLabel = (() => {
+    const reserveText =
+      memoryFootprint.reservedBytes > 0
+        ? formatGiB(memoryFootprint.reservedBytes, language)
+        : null;
+    switch (memoryFootprint.kind) {
+      case "measured_resident": {
+        const sizeText = formatGiB(memoryFootprint.residentBytes, language);
+        return reserveText && memoryFootprint.partial
+          ? t(m.memoryFootprintMeasuredWithReserve, {
+              reserve: reserveText,
+              size: sizeText,
+            })
+          : t(m.memoryFootprintMeasured, { size: sizeText });
+      }
+      case "estimated_resident": {
+        const sizeText = formatGiB(memoryFootprint.residentBytes, language);
+        if (memoryFootprint.source === "onnx" && !isSimpleMode) {
+          return reserveText
+            ? t(m.memoryFootprintEstimatedOnnxWithReserve, {
+                reserve: reserveText,
+                size: sizeText,
+              })
+            : t(m.memoryFootprintEstimatedOnnx, { size: sizeText });
+        }
+        return reserveText && memoryFootprint.partial
+          ? t(m.memoryFootprintEstimatedWithReserve, {
+              reserve: reserveText,
+              size: sizeText,
+            })
+          : t(m.memoryFootprintEstimated, { size: sizeText });
+      }
+      case "inactive":
+        return reserveText
+          ? t(m.memoryFootprintInactiveWithReserve, { reserve: reserveText })
+          : t(m.memoryFootprintInactive);
+      case "telemetry_unavailable":
+        return reserveText
+          ? t(m.memoryFootprintTelemetryUnavailableWithReserve, {
+              reserve: reserveText,
+            })
+          : t(m.memoryFootprintTelemetryUnavailable);
+      default: {
+        const _exhaustive: never = memoryFootprint;
+        return _exhaustive;
+      }
+    }
+  })();
+  const companionSummaryPill = (() => {
+    if (!companionAvailable) return null;
+    if (anyMemoryCircuitOpen) {
+      return {
+        label: t(m.collapsedCompanionDegraded),
+        tone: "warning" as const,
+      };
+    }
+    if (enabledMemoryComponentCount === 0) {
+      return {
+        label: t(m.collapsedCompanionStandby),
+        tone: "neutral" as const,
+      };
+    }
+    if (enabledMemoryComponentCount < 3) {
+      return {
+        label: t(m.collapsedCompanionPartial, {
+          active: formatInteger(enabledMemoryComponentCount, language),
+          total: formatInteger(3, language),
+        }),
+        tone: "info" as const,
+      };
+    }
+    return {
+      label: t(m.collapsedCompanionOk),
+      tone: "success" as const,
+    };
+  })();
 
   // 4. Media & Voice summary
   const multimodalModels = Array.isArray(liveMultimodalStatus?.models)
@@ -455,13 +552,9 @@ export function LocalAiTopologyPanel({
                   })}
                 </span>
               ) : null}
-              {companionAvailable ? (
-                <StatusPill tone={anyMemoryCircuitOpen ? "warning" : "success"}>
-                  {t(
-                    anyMemoryCircuitOpen
-                      ? m.collapsedCompanionDegraded
-                      : m.collapsedCompanionOk,
-                  )}
+              {companionSummaryPill ? (
+                <StatusPill tone={companionSummaryPill.tone}>
+                  {companionSummaryPill.label}
                 </StatusPill>
               ) : null}
             </div>
@@ -750,18 +843,28 @@ export function LocalAiTopologyPanel({
                         t={t}
                       />
                     </div>
-                    {pinnedBytes > 0 ? (
-                      <div className="font-mono text-[11px] text-muted-foreground">
-                        {t(m.memoryPinnedFootprint, {
-                          size: formatGiB(pinnedBytes, language),
-                        })}
+                    <div
+                      className="font-mono text-[11px] text-muted-foreground"
+                      data-memory-footprint-state={memoryFootprint.kind}
+                    >
+                      {memoryFootprintLabel}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    <p className="text-xs text-muted-foreground">
+                      {t(m.healthUnavailable)}
+                    </p>
+                    {memoryFootprint.kind === "measured_resident" ||
+                    memoryFootprint.kind === "estimated_resident" ? (
+                      <div
+                        className="font-mono text-[11px] text-muted-foreground"
+                        data-memory-footprint-state={memoryFootprint.kind}
+                      >
+                        {memoryFootprintLabel}
                       </div>
                     ) : null}
                   </div>
-                ) : (
-                  <p className="text-xs text-muted-foreground">
-                    {t(m.healthUnavailable)}
-                  </p>
                 )}
               </TopologyRow>
 

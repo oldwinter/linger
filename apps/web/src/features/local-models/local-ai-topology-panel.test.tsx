@@ -95,6 +95,7 @@ function renderTopology(
   runtime = createTestTeamHubRuntime(),
   options?: {
     readonly defaultOpen?: boolean;
+    readonly liveMultimodalStatus?: LocalMultimodalStatusView | null;
     readonly status?: ModelSourceStatus;
     readonly view?: LocalModelsView;
   },
@@ -102,6 +103,10 @@ function renderTopology(
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
+  const liveMultimodalStatus =
+    options && "liveMultimodalStatus" in options
+      ? options.liveMultimodalStatus
+      : sampleMultimodalStatus();
   return render(
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
@@ -109,7 +114,7 @@ function renderTopology(
           <LocalAiTopologyPanel
             computerId="comp-1"
             defaultOpen={options?.defaultOpen ?? false}
-            liveMultimodalStatus={sampleMultimodalStatus()}
+            liveMultimodalStatus={liveMultimodalStatus}
             status={
               options?.status ?? {
                 mode: "local",
@@ -371,5 +376,205 @@ describe("LocalAiTopologyPanel", () => {
 
     expect(await screen.findByText("Interactive Chat Agents")).toBeVisible();
     expect(gatewayRequests).toBe(0);
+  });
+
+  it("distinguishes disabled, partial, measured resident (even if toggles disabled), and missing telemetry in zh-CN and en (#2012)", async () => {
+    await setLanguage("zh-CN");
+
+    const mountWith = (
+      companion: {
+        decisionEnabled: boolean;
+        embeddingEnabled: boolean;
+        rerankEnabled: boolean;
+      },
+      liveMultimodalStatus: LocalMultimodalStatusView | null,
+    ) => {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server
+        .on(
+          "GET",
+          "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router",
+          () => teamHubErrorResponse(404, "NOT_FOUND", "missing"),
+        )
+        .on("GET", "/v0/tenants/{tenantId}/local-ai/companion-health", () => ({
+          decision: {
+            available: true,
+            circuit_open: false,
+            consecutive_failures: 0,
+            enabled: companion.decisionEnabled,
+            in_flight: 0,
+            model: "clef-flash-4bit",
+          },
+          model_queue: {
+            available: true,
+            lanes: [],
+            total_active_leases: 0,
+            total_waiting: 0,
+          },
+          observed_at: "2026-12-22T06:05:00Z",
+          retrieval: {
+            available: true,
+            circuit_open: false,
+            consecutive_failures: 0,
+            embedding_enabled: companion.embeddingEnabled,
+            enabled: companion.embeddingEnabled || companion.rerankEnabled,
+            in_flight: 0,
+            rerank_enabled: companion.rerankEnabled,
+          },
+        }));
+      return renderTopology(runtime, {
+        defaultOpen: true,
+        liveMultimodalStatus,
+      });
+    };
+
+    // 1. All memory models disabled + confirmed 0 resident: must not show pinned 1.3 GB or green healthy pill.
+    const disabledRender = mountWith(
+      { decisionEnabled: false, embeddingEnabled: false, rerankEnabled: false },
+      {
+        ...sampleMultimodalStatus(),
+        arbiter: {
+          ...sampleMultimodalStatus().arbiter!,
+          pinned_active_models: [],
+          pinned_resident_basis: "measured",
+          pinned_resident_bytes: 0,
+        },
+      },
+    );
+    expect(
+      await screen.findByText(zhCN.localAiTopology.collapsedCompanionStandby),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(zhCN.localAiTopology.collapsedCompanionOk),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(
+        zhCN.localAiTopology.memoryPinnedFootprint.replace("{size}", "1.3 GB"),
+      ),
+    ).not.toBeInTheDocument();
+    expect(
+      disabledRender.container.querySelector(
+        '[data-memory-footprint-state="inactive"]',
+      ),
+    ).toHaveTextContent(
+      zhCN.localAiTopology.memoryFootprintInactiveWithReserve.replace(
+        "{reserve}",
+        "1.3 GB",
+      ),
+    );
+    expect(
+      disabledRender.container.querySelector(
+        '[data-topology-row="memory-intelligence"]',
+      ),
+    ).toHaveTextContent(zhCN.localAiTopology.routeCloudFallback);
+    disabledRender.unmount();
+
+    // 2. Partial enabled & partial measured resident (only qwen3-embedding loaded ~0.7 GB)
+    const partialRender = mountWith(
+      { decisionEnabled: false, embeddingEnabled: true, rerankEnabled: false },
+      {
+        ...sampleMultimodalStatus(),
+        arbiter: {
+          ...sampleMultimodalStatus().arbiter!,
+          pinned_active_models: ["qwen3-embedding-0.6b"],
+          pinned_resident_basis: "measured",
+          pinned_resident_bytes: 750_000_000,
+        },
+      },
+    );
+    expect(
+      await screen.findByText(
+        zhCN.localAiTopology.collapsedCompanionPartial
+          .replace("{active}", "1")
+          .replace("{total}", "3"),
+      ),
+    ).toBeVisible();
+    expect(
+      partialRender.container.querySelector(
+        '[data-memory-footprint-state="measured_resident"]',
+      ),
+    ).toHaveTextContent(
+      zhCN.localAiTopology.memoryFootprintMeasuredWithReserve
+        .replace("{size}", "0.7 GB")
+        .replace("{reserve}", "1.3 GB"),
+    );
+    partialRender.unmount();
+
+    // 3. CRITICAL: Companion toggles ALL disabled, yet daemon measures real resident weights -> must not blindly zero.
+    const independentResidentRender = mountWith(
+      { decisionEnabled: false, embeddingEnabled: false, rerankEnabled: false },
+      {
+        ...sampleMultimodalStatus(),
+        arbiter: {
+          ...sampleMultimodalStatus().arbiter!,
+          pinned_active_models: ["qwen3-embedding-0.6b", "qwen3-reranker-0.6b"],
+          pinned_resident_basis: "measured",
+          pinned_resident_bytes: 1.3 * GiB,
+        },
+      },
+    );
+    expect(
+      await independentResidentRender.findByText(
+        zhCN.localAiTopology.collapsedCompanionStandby,
+      ),
+    ).toBeVisible();
+    expect(
+      independentResidentRender.container.querySelector(
+        '[data-memory-footprint-state="measured_resident"]',
+      ),
+    ).toHaveTextContent(
+      zhCN.localAiTopology.memoryFootprintMeasured.replace("{size}", "1.3 GB"),
+    );
+    independentResidentRender.unmount();
+
+    // 4. Telemetry missing / unavailable -> explicit unknown notice, never claiming resident 1.3 GB.
+    const unavailableRender = mountWith(
+      { decisionEnabled: false, embeddingEnabled: false, rerankEnabled: false },
+      {
+        ...sampleMultimodalStatus(),
+        arbiter: {
+          ...sampleMultimodalStatus().arbiter!,
+          pinned_resident_basis: "unavailable",
+        },
+      },
+    );
+    expect(
+      await unavailableRender.findByText(
+        zhCN.localAiTopology.memoryFootprintTelemetryUnavailableWithReserve.replace(
+          "{reserve}",
+          "1.3 GB",
+        ),
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(
+        zhCN.localAiTopology.memoryPinnedFootprint.replace("{size}", "1.3 GB"),
+      ),
+    ).not.toBeInTheDocument();
+    unavailableRender.unmount();
+
+    // 5. Active ONNX retrieval fallback surfaces estimated footprint without confusing with static reserve.
+    const onnxRender = mountWith(
+      { decisionEnabled: false, embeddingEnabled: true, rerankEnabled: false },
+      {
+        ...sampleMultimodalStatus(),
+        arbiter: {
+          ...sampleMultimodalStatus().arbiter!,
+          onnx_active_models: ["qwen3-embedding-0.6b-onnx"],
+          onnx_resident_bytes: 750_000_000,
+          pinned_active_models: [],
+          pinned_resident_basis: "measured",
+          pinned_resident_bytes: 0,
+        },
+      },
+    );
+    expect(
+      await onnxRender.findByText(
+        zhCN.localAiTopology.memoryFootprintEstimatedOnnxWithReserve
+          .replace("{size}", "0.7 GB")
+          .replace("{reserve}", "1.3 GB"),
+      ),
+    ).toBeVisible();
+    onnxRender.unmount();
   });
 });

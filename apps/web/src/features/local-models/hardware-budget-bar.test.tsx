@@ -359,4 +359,116 @@ describe("HardwareBudgetBar", () => {
       screen.queryByTestId("hardware-budget-sparkline"),
     ).not.toBeInTheDocument();
   });
+
+  it("distinguishes disabled, measured resident, estimated resident, and missing retrieval telemetry in the UMA budget bar", () => {
+    const view = labView({
+      models: [],
+      pools: [memoryPool("unified", 24, [])],
+    });
+
+    // 1. Disabled (measured 0 resident): 0 GB active, no pinned bar segment.
+    const { container, rerender } = renderWithRouter(
+      <HardwareBudgetBar
+        computerId="computer-lab"
+        liveMultimodalStatus={{
+          arbiter: {
+            active_leases: 0,
+            active_multimodal_bytes: 0,
+            exclusive_active: false,
+            host_total_memory_bytes: gb(24),
+            loaded_llm_bytes: 0,
+            pinned_active_models: [],
+            pinned_bytes: gb(1.3),
+            pinned_resident_basis: "measured",
+            pinned_resident_bytes: 0,
+            queued_waiters: 0,
+            safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+          },
+          available: true,
+          computer_id: "computer-lab",
+          online: true,
+        }}
+        tenantId="tenant-northstar"
+        view={view}
+      />,
+    );
+    expect(
+      container.querySelector('[data-retrieval-footprint-state="inactive"]'),
+    ).toBeVisible();
+    expect(screen.getByText("0 GB / 15.5 GB active")).toBeVisible();
+    expect(
+      container.querySelector('[data-memory-segment="pinned"]'),
+    ).toBeNull();
+
+    // 2. Measured resident (partial 0.7 GB): shows Pinned retrieval (measured).
+    rerender(
+      <MemoryRouter>
+        <HardwareBudgetBar
+          computerId="computer-lab"
+          liveMultimodalStatus={{
+            arbiter: {
+              active_leases: 0,
+              active_multimodal_bytes: 0,
+              exclusive_active: false,
+              host_total_memory_bytes: gb(24),
+              loaded_llm_bytes: 0,
+              pinned_active_models: ["qwen3-embedding-0.6b"],
+              pinned_bytes: gb(1.3),
+              pinned_resident_basis: "measured",
+              pinned_resident_bytes: 750_000_000,
+              queued_waiters: 0,
+              safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+            },
+            available: true,
+            computer_id: "computer-lab",
+            online: true,
+          }}
+          tenantId="tenant-northstar"
+          view={view}
+        />
+      </MemoryRouter>,
+    );
+    expect(
+      container.querySelector(
+        '[data-retrieval-footprint-state="measured_resident"]',
+      ),
+    ).toBeVisible();
+    expect(screen.getByText("Pinned retrieval (measured)")).toBeVisible();
+
+    // 3. Telemetry unavailable: omits fabricated pinned bar and shows explicit notice.
+    rerender(
+      <MemoryRouter>
+        <HardwareBudgetBar
+          computerId="computer-lab"
+          liveMultimodalStatus={{
+            arbiter: {
+              active_leases: 0,
+              active_multimodal_bytes: 0,
+              exclusive_active: false,
+              host_total_memory_bytes: gb(24),
+              loaded_llm_bytes: 0,
+              pinned_bytes: gb(1.3),
+              pinned_resident_basis: "unavailable",
+              queued_waiters: 0,
+              safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+            },
+            available: true,
+            computer_id: "computer-lab",
+            online: true,
+          }}
+          tenantId="tenant-northstar"
+          view={view}
+        />
+      </MemoryRouter>,
+    );
+    expect(
+      container.querySelector(
+        '[data-retrieval-footprint-state="telemetry_unavailable"]',
+      ),
+    ).toBeVisible();
+    expect(screen.getByText("0 GB / 15.5 GB active")).toBeVisible();
+    expect(
+      container.querySelector("[data-retrieval-telemetry-notice]"),
+    ).toHaveTextContent("Retrieval telemetry unavailable · ~1.3 GB reserve");
+  });
 });

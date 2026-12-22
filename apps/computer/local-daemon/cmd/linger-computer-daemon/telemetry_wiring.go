@@ -43,11 +43,16 @@ func newDaemonTelemetryCollector(
 			if daemonProvider != nil {
 				if localDaemon := daemonProvider(); localDaemon != nil {
 					if localMediaSvc := localDaemon.LocalMedia(); localMediaSvc != nil {
+						sample.OMLXRunning = localMediaSvc.OMLXRunning()
 						if arb, ok := localMediaSvc.ArbiterStatus(); ok {
-							if arb.HostTotalMemoryBytes > 0 {
-								sample.PinnedRetrievalBytes = arb.PinnedBytes
-							}
 							sample.MultimodalBytes = arb.ActiveMultimodalBytes
+						}
+						if onnxRetBytes, _ := localMediaSvc.ONNXRetrievalResidentMemory(); onnxRetBytes > 0 {
+							sample.PinnedRetrievalBytes += onnxRetBytes
+							sample.PinnedRetrievalSource = "estimated"
+						}
+						if onnxOtherBytes := localMediaSvc.ONNXNonRetrievalResidentMemory(); onnxOtherBytes > 0 {
+							sample.MultimodalBytes += onnxOtherBytes
 						}
 					}
 				}

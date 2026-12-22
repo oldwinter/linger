@@ -7,6 +7,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { localModelsCustomHubMessages as ch } from "./multi-angle/custom-hub.messages";
+import { useCheckupInterfaceMode } from "./health-checkup/checkup-command-copy";
 import { localModelsMessages as m } from "./local-models.messages";
 import type {
   LocalModelsView,
@@ -565,6 +566,7 @@ export function MultimodalBudgetSection({
   view: LocalModelsView;
 }) {
   const t = useT();
+  const isSimpleMode = useCheckupInterfaceMode()?.simple === true;
   const budget = useMemo(
     () => computeUnifiedMultimodalBudget(view, liveStatus),
     [liveStatus, view],
@@ -577,6 +579,99 @@ export function MultimodalBudgetSection({
   const totalText = formatGigabytes(budget.totalBytes, t);
   const pinnedText = formatGigabytes(budget.pinnedBytes, t);
   const retrievalEstText = formatGigabytes(budget.retrievalEstimatedBytes, t);
+  const retrievalFootprint = budget.retrievalFootprint;
+  const pinnedLegendText = (() => {
+    switch (retrievalFootprint.kind) {
+      case "measured_resident":
+        return t(m.multimodalLegendPinnedMeasured, { size: pinnedText });
+      case "estimated_resident":
+        return t(m.multimodalLegendPinnedEstimated, { size: pinnedText });
+      case "inactive":
+        return t(m.multimodalLegendPinnedInactive, {
+          reserve: retrievalEstText,
+        });
+      case "telemetry_unavailable":
+        return t(m.multimodalLegendPinnedUnavailable, {
+          reserve: retrievalEstText,
+        });
+      default: {
+        const _exhaustive: never = retrievalFootprint;
+        return _exhaustive;
+      }
+    }
+  })();
+  const residentPill = (() => {
+    switch (retrievalFootprint.kind) {
+      case "measured_resident":
+        return retrievalFootprint.partial
+          ? {
+              className: strategyBadgeTone("coexist"),
+              label: t(m.multimodalStrategyPartialMeasured),
+            }
+          : {
+              className: strategyBadgeTone("coexist"),
+              label: strategyLabel("coexist", t),
+            };
+      case "estimated_resident":
+        return retrievalFootprint.partial
+          ? {
+              className: strategyBadgeTone("coexist"),
+              label: t(m.multimodalStrategyPartialEstimated),
+            }
+          : {
+              className: strategyBadgeTone("coexist"),
+              label: t(m.multimodalStrategyCoexistEstimated),
+            };
+      case "inactive":
+        return {
+          className: "bg-muted text-muted-foreground",
+          label: t(m.multimodalStrategyStandby),
+        };
+      case "telemetry_unavailable":
+        return {
+          className: "bg-muted text-muted-foreground",
+          label: t(m.multimodalStrategyTelemetryUnavailable),
+        };
+      default: {
+        const _exhaustive: never = retrievalFootprint;
+        return _exhaustive;
+      }
+    }
+  })();
+  const residentNoteText = (() => {
+    switch (retrievalFootprint.kind) {
+      case "measured_resident":
+        return retrievalFootprint.partial
+          ? t(m.multimodalGroupResidentMeasuredPartialNote, {
+              reserve: retrievalEstText,
+              size: pinnedText,
+            })
+          : t(m.multimodalGroupResidentMeasuredNote, { size: pinnedText });
+      case "estimated_resident":
+        return retrievalFootprint.partial
+          ? t(m.multimodalGroupResidentEstimatedPartialNote, {
+              reserve: retrievalEstText,
+              size: pinnedText,
+            })
+          : t(m.multimodalGroupResidentEstimatedNote, { size: pinnedText });
+      case "inactive":
+        return isSimpleMode
+          ? t(m.multimodalGroupResidentInactiveSimpleNote, {
+              size: retrievalEstText,
+            })
+          : t(m.multimodalGroupResidentInactiveNote, {
+              size: retrievalEstText,
+            });
+      case "telemetry_unavailable":
+        return t(m.multimodalGroupResidentTelemetryUnavailableNote, {
+          size: retrievalEstText,
+        });
+      default: {
+        const _exhaustive: never = retrievalFootprint;
+        return _exhaustive;
+      }
+    }
+  })();
   const llmText = formatGigabytes(budget.loadedLlmBytes, t);
   const onnxText = formatGigabytes(budget.onnxResidentBytes, t);
   const audioText = formatGigabytes(budget.audioResidentBytes, t);
@@ -718,7 +813,7 @@ export function MultimodalBudgetSection({
                 <span
                   className="relative z-10 h-full shrink-0 border-r border-card bg-lichen-500"
                   style={{ width: `${budget.pinnedPercent}%` }}
-                  title={t(m.multimodalLegendPinned, { size: pinnedText })}
+                  title={pinnedLegendText}
                 />
               ) : null}
               {budget.llmPercent > 0 ? (
@@ -775,9 +870,14 @@ export function MultimodalBudgetSection({
             <span className="inline-flex items-center gap-1.5">
               <span
                 aria-hidden
-                className="size-1.5 rounded-full bg-lichen-500"
+                className={cn(
+                  "size-1.5 rounded-full",
+                  budget.pinnedBytes > 0
+                    ? "bg-lichen-500"
+                    : "bg-muted-foreground/45",
+                )}
               />
-              {t(m.multimodalLegendPinned, { size: pinnedText })}
+              {pinnedLegendText}
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span
@@ -843,22 +943,17 @@ export function MultimodalBudgetSection({
       )}
 
       <div className="mt-3.5 grid gap-2.5 sm:grid-cols-2">
-        <div className="min-w-0 rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5">
+        <div
+          className="min-w-0 rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5"
+          data-resident-retrieval-card={retrievalFootprint.kind}
+        >
           <div className="flex items-center justify-between gap-2">
             <span className="min-w-0 truncate text-xs font-medium text-foreground">
               {t(m.multimodalGroupResidentTitle)}
             </span>
             <StrategyPill
-              className={
-                budget.retrievalActive
-                  ? strategyBadgeTone("coexist")
-                  : "bg-muted text-muted-foreground"
-              }
-              label={
-                budget.retrievalActive
-                  ? strategyLabel("coexist", t)
-                  : t(m.multimodalStrategyStandby)
-              }
+              className={residentPill.className}
+              label={residentPill.label}
             />
           </div>
 
@@ -887,20 +982,23 @@ export function MultimodalBudgetSection({
                 </ul>
               ) : null}
               <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
-                {budget.retrievalActive
-                  ? t(m.multimodalGroupResidentSystemOneHint)
-                  : t(m.multimodalGroupResidentInactiveNote, {
-                      size: retrievalEstText,
-                    })}
+                {residentNoteText}
               </p>
+              {budget.retrievalActive && !isSimpleMode ? (
+                <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                  {t(m.multimodalGroupResidentSystemOneHint)}
+                </p>
+              ) : null}
             </>
           ) : (
             <>
-              <p className="mt-1 break-words text-[11px] leading-snug font-medium text-foreground/85">
-                {t(m.multimodalGroupResidentModels)}
-              </p>
+              {!isSimpleMode ? (
+                <p className="mt-1 break-words text-[11px] leading-snug font-medium text-foreground/85">
+                  {t(m.multimodalGroupResidentModels)}
+                </p>
+              ) : null}
               <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                {t(m.multimodalGroupResidentNote, { size: pinnedText })}
+                {residentNoteText}
               </p>
             </>
           )}

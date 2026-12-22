@@ -546,6 +546,19 @@ func onnxModelDirName(modelID string) string {
 // loaded ONNX models when the loopback onnx_server.py worker is alive, or 0
 // when unloaded/idle. Never spawns Python or fakes non-zero numbers.
 func (a *ONNXAdapter) ResidentMemory() (uint64, []string) {
+	return a.residentMemoryFiltered(nil)
+}
+
+// RetrievalResidentMemory returns estimated resident RAM held specifically by
+// currently loaded ONNX retrieval models (embedding and reranker), or 0 when
+// unloaded/idle.
+func (a *ONNXAdapter) RetrievalResidentMemory() (uint64, []string) {
+	return a.residentMemoryFiltered(func(modelID string) bool {
+		return modelID == ONNXModelEmbeddingID || modelID == ONNXModelRerankerID
+	})
+}
+
+func (a *ONNXAdapter) residentMemoryFiltered(include func(modelID string) bool) (uint64, []string) {
 	if a == nil {
 		return 0, nil
 	}
@@ -558,6 +571,9 @@ func (a *ONNXAdapter) ResidentMemory() (uint64, []string) {
 	active := make([]string, 0, len(a.loadedModels))
 	for modelID, loaded := range a.loadedModels {
 		if !loaded {
+			continue
+		}
+		if include != nil && !include(modelID) {
 			continue
 		}
 		active = append(active, modelID)

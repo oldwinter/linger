@@ -82,6 +82,15 @@ export const systemMonitorMessages = defineMessages("systemMonitor", {
   segmentPinned: "Pinned Retrieval",
   segmentPinnedNote:
     "Always-hot local embedding and reranker memory reserved by the arbiter.",
+  segmentPinnedMeasured: "Pinned Retrieval (Measured)",
+  segmentPinnedMeasuredNote:
+    "Live resident local embedding and reranker memory measured from the active engine.",
+  segmentPinnedEstimated: "Pinned Retrieval (Est.)",
+  segmentPinnedEstimatedNote:
+    "Estimated resident memory of active local retrieval models (not a static budget reserve).",
+  segmentPinnedReserved: "Pinned Retrieval (Reserve)",
+  segmentPinnedReservedNote:
+    "Arbiter budget reserve reported by an older Local Computer version — not live measured resident memory.",
   segmentWeights: "Model Weights",
   segmentWeightsNote: "Resident GGUF/MLX tensor pages pinned for inference.",
   segmentKv: "KV Cache",

@@ -1582,9 +1582,29 @@ components:
           format: int64
           minimum: 0
         pinned_bytes:
+          description: Configured unified-memory safety reserve in bytes for pinned local retrieval models in the arbiter budget.
           type: integer
           format: int64
           minimum: 0
+        pinned_resident_bytes:
+          description: Live resident memory in bytes held by loaded local retrieval models (0 when unloaded or stopped; distinct from the static pinned_bytes budget reserve).
+          type: integer
+          format: int64
+          minimum: 0
+        pinned_resident_basis:
+          description: Measurement provenance for pinned_resident_bytes (measured from live engine telemetry, estimated from active runtime state, or unavailable when residency cannot be verified).
+          type: string
+          enum:
+            - measured
+            - estimated
+            - unavailable
+        pinned_active_models:
+          description: Currently resident local retrieval model identifiers observed by the runtime.
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            maxLength: 128
         loaded_llm_bytes:
           type: integer
           format: int64

@@ -517,11 +517,19 @@ export function HardwareBudgetBar({
 
   if (umaBudget) {
     if (umaBudget.pinnedBytes > 0) {
+      const pinnedLabel =
+        umaBudget.retrievalFootprint.kind === "measured_resident"
+          ? t(m.hardwareBudgetPinnedRetrievalMeasured)
+          : t(m.hardwareBudgetPinnedRetrievalEstimated);
       umaSegments.push({
         colorVar: "var(--telemetry-wired)",
+        dataAttributes: {
+          "data-memory-segment": "pinned",
+          "data-retrieval-basis": umaBudget.retrievalFootprint.kind,
+        },
         id: "pinned",
         interactive: false,
-        label: t(m.hardwareBudgetPinnedRetrieval),
+        label: pinnedLabel,
         value: umaBudget.pinnedBytes,
       });
     }
@@ -669,6 +677,7 @@ export function HardwareBudgetBar({
       aria-label={t(m.hardwareBudgetRegion)}
       className="mt-3 rounded-2xl border border-border bg-card px-4 py-3.5"
       data-hardware-budget-bar={mode}
+      data-retrieval-footprint-state={umaBudget?.retrievalFootprint.kind}
     >
       <div className="flex flex-wrap items-start justify-between gap-2.5">
         <div className="min-w-0 flex-1">
@@ -796,6 +805,20 @@ export function HardwareBudgetBar({
                     ceiling: formatGigabytes(umaBudget.safeCeilingBytes, t),
                   })}
                 </span>
+                {umaBudget.retrievalFootprint.kind ===
+                "telemetry_unavailable" ? (
+                  <span
+                    className="rounded-md bg-muted/60 px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                    data-retrieval-telemetry-notice=""
+                  >
+                    {t(m.hardwareBudgetRetrievalTelemetryUnavailable, {
+                      size: formatGigabytes(
+                        umaBudget.retrievalEstimatedBytes,
+                        t,
+                      ),
+                    })}
+                  </span>
+                ) : null}
                 {umaExternalHolders.length > 0 ? (
                   <button
                     aria-expanded={showUmaExternal}

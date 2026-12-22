@@ -1,8 +1,11 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
+
+import { containsSimpleModeJargon } from "./locmodel-ux-lingerx/simple-mode-copy";
 
 import type {
   LocalModelsView,
@@ -105,7 +108,15 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
       screen.getByRole("region", { name: "Unified memory multimodal budget" }),
     ).toBeVisible();
     expect(screen.getByText("Safe ceiling 15.5 GB / 24 GB")).toBeVisible();
-    expect(screen.getByText("8.8 GB / 15.5 GB active")).toBeVisible();
+    // Without live retrieval telemetry, active memory counts only confirmed loaded LLMs (7.5 GB),
+    // never fabricating the 1.3 GB static arbiter reserve into active usage.
+    expect(screen.getByText("7.5 GB / 15.5 GB active")).toBeVisible();
+    expect(screen.getByText("Telemetry unavailable")).toBeVisible();
+    expect(
+      screen.getByText(
+        "Pinned retrieval · telemetry unavailable (1.3 GB reserve)",
+      ),
+    ).toBeVisible();
     expect(screen.getByText("Qwen3.5-9B-oQ4e")).toBeVisible();
     expect(screen.getByText("FLUX.2 Klein 4B")).toBeVisible();
     expect(screen.getByText("Z-Image-Turbo")).toBeVisible();
@@ -236,7 +247,10 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
         exclusive_active: false,
         host_total_memory_bytes: gb(24),
         loaded_llm_bytes: 0,
+        pinned_active_models: ["qwen3-embedding-0.6b", "qwen3-reranker-0.6b"],
         pinned_bytes: gb(1.3),
+        pinned_resident_basis: "measured",
+        pinned_resident_bytes: gb(1.3),
         queued_waiters: 2,
         safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
         yielded_models: ["Qwen3.5-9B-MLX-4bit"],
@@ -507,5 +521,93 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
       target_id: "mlx-video",
       target_type: "engine",
     });
+  });
+
+  it("distinguishes partial measured, full measured, disabled, and telemetry-unavailable retrieval states with jargon-free Simple Mode copy", async () => {
+    const view = mac24GbView();
+
+    // 1. Partial measured resident (only embedding loaded ~0.7 GB)
+    const partialStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: 0,
+        pinned_active_models: ["qwen3-embedding-0.6b"],
+        pinned_bytes: gb(1.3),
+        pinned_resident_basis: "measured",
+        pinned_resident_bytes: 750_000_000,
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "computer-m6-24gb",
+      online: true,
+    };
+    const { container, rerender } = render(
+      <MultimodalBudgetSection liveStatus={partialStatus} view={view} />,
+    );
+    expect(
+      container.querySelector(
+        '[data-resident-retrieval-card="measured_resident"]',
+      ),
+    ).toBeVisible();
+    expect(screen.getByText("Partially resident")).toBeVisible();
+    expect(
+      screen.getByText(/Measured resident 0\.7 GB currently loaded/u),
+    ).toBeVisible();
+
+    // 2. Simple Mode disabled state must contain zero developer jargon in en & zh-CN.
+    const disabledStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 0,
+        active_multimodal_bytes: 0,
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: 0,
+        pinned_active_models: [],
+        pinned_bytes: gb(1.3),
+        pinned_resident_basis: "measured",
+        pinned_resident_bytes: 0,
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "computer-m6-24gb",
+      online: true,
+    };
+    rerender(
+      <InterfaceContext value={{ simple: true } as never}>
+        <MultimodalBudgetSection liveStatus={disabledStatus} view={view} />
+      </InterfaceContext>,
+    );
+    const simpleCardEn = container.querySelector<HTMLElement>(
+      '[data-resident-retrieval-card="inactive"]',
+    )!;
+    expect(simpleCardEn).toBeVisible();
+    expect(simpleCardEn.textContent).toContain("0 GB currently resident");
+    expect(containsSimpleModeJargon(simpleCardEn.textContent ?? "")).toBe(
+      false,
+    );
+
+    await setLanguage("zh-CN");
+    rerender(
+      <InterfaceContext value={{ simple: true } as never}>
+        <MultimodalBudgetSection liveStatus={disabledStatus} view={view} />
+      </InterfaceContext>,
+    );
+    const simpleCardZh = container.querySelector<HTMLElement>(
+      '[data-resident-retrieval-card="inactive"]',
+    )!;
+    expect(simpleCardZh.textContent).toContain(
+      zhCN.localModels.multimodalGroupResidentInactiveSimpleNote.replace(
+        "{size}",
+        "1.3 GB",
+      ),
+    );
+    expect(containsSimpleModeJargon(simpleCardZh.textContent ?? "")).toBe(
+      false,
+    );
   });
 });

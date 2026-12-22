@@ -4923,6 +4923,7 @@ export interface SystemTelemetryMemory {
   kv_cache_bytes: NonNegativeInteger;
   compute_buffer_bytes: NonNegativeInteger;
   pinned_retrieval_bytes?: NonNegativeInteger;
+  pinned_retrieval_source?: "measured" | "estimated";
   multimodal_bytes?: NonNegativeInteger;
   voice_bytes?: NonNegativeInteger;
   os_wired_bytes?: NonNegativeInteger;

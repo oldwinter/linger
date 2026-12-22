@@ -34,6 +34,16 @@ const (
 	// YieldedReasonPrefix namespaces the modality yield reason recorded while a
 	// loaded LLM has yielded unified memory to another modality.
 	YieldedReasonPrefix = "yielded_to_modality:"
+
+	// PinnedResidentBasisMeasured indicates live engine telemetry confirmed
+	// resident retrieval memory (including confirmed zero when stopped/unloaded).
+	PinnedResidentBasisMeasured = "measured"
+	// PinnedResidentBasisEstimated indicates active retrieval runtime weights
+	// whose byte footprint is estimated rather than directly measured.
+	PinnedResidentBasisEstimated = "estimated"
+	// PinnedResidentBasisUnavailable indicates residency telemetry could not
+	// be verified for retrieval models.
+	PinnedResidentBasisUnavailable = "unavailable"
 )
 
 // Modality identifies an on-demand local multimodal workload class.
@@ -295,6 +305,9 @@ type ArbiterStatus struct {
 	SafeBudgetBytes         uint64   `json:"safe_budget_bytes"`
 	HostTotalMemoryBytes    uint64   `json:"host_total_memory_bytes"`
 	PinnedBytes             uint64   `json:"pinned_bytes"`
+	PinnedResidentBytes     *uint64  `json:"pinned_resident_bytes,omitempty"`
+	PinnedResidentBasis     string   `json:"pinned_resident_basis,omitempty"`
+	PinnedActiveModels      []string `json:"pinned_active_models,omitempty"`
 	LoadedLLMBytes          uint64   `json:"loaded_llm_bytes"`
 	ActiveMultimodalBytes   uint64   `json:"active_multimodal_bytes"`
 	ActiveModality          string   `json:"active_modality,omitempty"`

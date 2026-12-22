@@ -947,6 +947,9 @@ func TestGetLocalComputerMultimodalStatusLiveOfflineAndAuth(t *testing.T) {
 					"safe_budget_bytes":       16642998272,
 					"host_total_memory_bytes": 25769803776,
 					"pinned_bytes":            1395864371,
+					"pinned_resident_bytes":   0,
+					"pinned_resident_basis":   "measured",
+					"pinned_active_models":    []string{},
 					"loaded_llm_bytes":        0,
 					"active_multimodal_bytes": 11274289152,
 					"yielded_to_modality":     "image",
@@ -996,6 +999,9 @@ func TestGetLocalComputerMultimodalStatusLiveOfflineAndAuth(t *testing.T) {
 	arbiter, ok := body["arbiter"].(map[string]any)
 	if !ok || arbiter["yielded_to_modality"] != "image" || arbiter["queued_waiters"] != float64(2) {
 		t.Fatalf("unexpected arbiter payload: %+v", body["arbiter"])
+	}
+	if arbiter["pinned_resident_bytes"] != float64(0) || arbiter["pinned_resident_basis"] != "measured" {
+		t.Fatalf("expected projected pinned_resident_bytes=0 and pinned_resident_basis=measured, got %+v", arbiter)
 	}
 	image, ok := body["image"].(map[string]any)
 	if !ok || image["installed"] != true || image["active_model"] != "flux2-klein-4b" {

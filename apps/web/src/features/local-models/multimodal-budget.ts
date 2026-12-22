@@ -4,6 +4,11 @@ import type {
   LocalMultimodalModelView,
   LocalMultimodalStatusView,
 } from "./local-models-queries";
+import {
+  PINNED_RETRIEVAL_RESERVE_BYTES,
+  type PinnedRetrievalFootprint,
+  resolvePinnedRetrievalFootprint,
+} from "./retrieval-memory-footprint";
 
 export const GIB = 1024 ** 3;
 export const MIB = 1024 ** 2;
@@ -11,7 +16,7 @@ export const MIB = 1024 ** 2;
 /** Matches Go `multimodal.Default24GBSafeBudgetBytes` (15.5 GiB on 24 GiB Mac). */
 export const DEFAULT_24GB_SAFE_CEILING_BYTES = 15 * GIB + 512 * MIB;
 /** Matches Go `multimodal.DefaultPinnedReserveBytes` (~1.3 GiB for Qwen3 Embed + Rerank 0.6B 8-bit). */
-export const PINNED_RETRIEVAL_BYTES = 1_395_864_371;
+export const PINNED_RETRIEVAL_BYTES = PINNED_RETRIEVAL_RESERVE_BYTES;
 /** Peak unified memory footprints of curated Apache-2.0 MLX multimodal presets. */
 export const FLUX2_KLEIN_4B_PEAK_BYTES = 10 * GIB + 512 * MIB;
 export const Z_IMAGE_TURBO_PEAK_BYTES = 5 * GIB + 512 * MIB;
@@ -71,6 +76,7 @@ export interface UnifiedMultimodalBudget {
   readonly platformSupported: boolean;
   readonly retrievalActive: boolean;
   readonly retrievalEstimatedBytes: number;
+  readonly retrievalFootprint: PinnedRetrievalFootprint;
   readonly activeLeases: number;
   readonly exclusiveActive: boolean;
   readonly queuedWaiters: number;
@@ -222,36 +228,24 @@ export function computeUnifiedMultimodalBudget(
   const componentBytes = poolHolders
     .filter((holder) => holder.kind === "component")
     .reduce((sum, holder) => sum + Math.max(0, holder.bytes), 0);
-  const livePinnedBytes = liveArbiter?.pinned_bytes ?? 0;
-  const plannedPinnedBytes =
-    livePinnedBytes > 0
-      ? livePinnedBytes
-      : Math.max(PINNED_RETRIEVAL_BYTES, componentBytes);
 
-  // When the companion multimodal manager reports live engine/model inventory,
-  // only count resident retrieval memory as actively used when oMLX is running
-  // and at least one retrieval model is actually installed on disk.
-  const hasManagedRetrievalProbe =
-    managementAvailable &&
-    enginesById.omlx !== undefined &&
-    retrievalModels.length > 0;
-  const installedRetrievalModels = retrievalModels.filter(
-    (mdl) => mdl.installed,
-  );
-  const retrievalActive = hasManagedRetrievalProbe
-    ? Boolean(enginesById.omlx?.running && installedRetrievalModels.length > 0)
-    : true;
-  const pinnedBytes = hasManagedRetrievalProbe
-    ? retrievalActive
-      ? Math.min(
-          plannedPinnedBytes,
-          installedRetrievalModels.reduce(
-            (sum, mdl) => sum + Math.max(0, mdl.estimated_peak_bytes),
-            0,
-          ) || plannedPinnedBytes,
-        )
-      : 0
-    : plannedPinnedBytes;
+  const retrievalFootprint = resolvePinnedRetrievalFootprint({
+    defaultReserveBytes: PINNED_RETRIEVAL_BYTES,
+    includeOnnxRetrieval: false,
+    liveStatus,
+    poolComponentBytes: componentBytes,
+  });
+  const retrievalActive =
+    retrievalFootprint.kind === "measured_resident" ||
+    retrievalFootprint.kind === "estimated_resident";
+  const pinnedBytes = retrievalActive ? retrievalFootprint.residentBytes : 0;
+  const plannedPinnedBytes = retrievalFootprint.reservedBytes;
+  // Keep scheduling conservative when residency telemetry is unavailable
+  // without fabricating active resident usage in the memory bar.
+  const planningPinnedBytes =
+    retrievalFootprint.kind === "telemetry_unavailable"
+      ? plannedPinnedBytes
+      : pinnedBytes;
 
   const loadedModels = models.filter(
     (entry) => entry?.model?.state === "loaded",
@@ -365,7 +359,7 @@ export function computeUnifiedMultimodalBudget(
       quant: "4-bit MLX",
       peakBytes: FLUX2_KLEIN_4B_PEAK_BYTES,
       strategy: evaluateOnDemandStrategy(
-        pinnedBytes,
+        planningPinnedBytes,
         loadedLlmBytes,
         FLUX2_KLEIN_4B_PEAK_BYTES,
         safeCeilingBytes,
@@ -379,7 +373,7 @@ export function computeUnifiedMultimodalBudget(
       quant: "4-bit MLX",
       peakBytes: Z_IMAGE_TURBO_PEAK_BYTES,
       strategy: evaluateOnDemandStrategy(
-        pinnedBytes,
+        planningPinnedBytes,
         loadedLlmBytes,
         Z_IMAGE_TURBO_PEAK_BYTES,
         safeCeilingBytes,
@@ -395,7 +389,7 @@ export function computeUnifiedMultimodalBudget(
     quant: "MLX staged",
     peakBytes: WAN21_T2V_1_3B_PEAK_BYTES,
     strategy: evaluateExclusiveStrategy(
-      pinnedBytes,
+      planningPinnedBytes,
       WAN21_T2V_1_3B_PEAK_BYTES,
       safeCeilingBytes,
     ),
@@ -432,6 +426,7 @@ export function computeUnifiedMultimodalBudget(
     platformSupported,
     retrievalActive,
     retrievalEstimatedBytes: plannedPinnedBytes,
+    retrievalFootprint,
     activeLeases: liveArbiter?.active_leases ?? 0,
     exclusiveActive: Boolean(liveArbiter?.exclusive_active),
     queuedWaiters: liveArbiter?.queued_waiters ?? 0,

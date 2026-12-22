@@ -287,3 +287,104 @@ func derefUint64(v *uint64) uint64 {
 	}
 	return *v
 }
+
+func TestCollectorPinnedRetrievalDistinguishesDisabledVsIndependentResident(t *testing.T) {
+	const GiB = uint64(1 << 30)
+
+	// 1. Disabled / stopped oMLX with no resident retrieval: PinnedRetrievalBytes MUST stay nil and never subtract from OS wired.
+	hwDisabled := buildHardwareTelemetryWithCompanion(
+		rawHostSample{
+			Architecture:            "uma",
+			Platform:                "darwin",
+			Arch:                    "arm64",
+			SystemRAMTotalBytes:     24 * GiB,
+			SystemRAMAvailableBytes: 10 * GiB,
+			OSWiredBytes:            5 * GiB,
+			ActiveAppsBytes:         8 * GiB,
+			CompressedBytes:         1 * GiB,
+			MemoryPressure:          "normal",
+		},
+		nil,
+		nil,
+		0,
+		0,
+		0,
+		CompanionMemorySample{},
+		0,
+	)
+	if hwDisabled.Memory.PinnedRetrievalBytes != nil {
+		t.Fatalf("expected nil pinned_retrieval_bytes when disabled, got %d", *hwDisabled.Memory.PinnedRetrievalBytes)
+	}
+	if hwDisabled.Memory.PinnedRetrievalSource != "" {
+		t.Fatalf("expected empty pinned_retrieval_source when disabled, got %q", hwDisabled.Memory.PinnedRetrievalSource)
+	}
+	if derefUint64(hwDisabled.Memory.OsWiredBytes) != 5*GiB {
+		t.Fatalf("expected OS wired 5 GiB untouched when disabled, got %d", derefUint64(hwDisabled.Memory.OsWiredBytes))
+	}
+
+	// 2. Independent oMLX retrieval resident even when NO chat LLM is loaded (ModelWeightsBytes == 0).
+	collector := NewCollector(Options{
+		SnapshotLocalModels: func() *wire.LocalModelsSnapshot {
+			return &wire.LocalModelsSnapshot{Available: true, Models: []wire.LocalModel{}}
+		},
+		SnapshotCompanionMemory: func() CompanionMemorySample {
+			return CompanionMemorySample{OMLXRunning: true}
+		},
+		ScrapeEngineTelemetry: func(context.Context) (localmodels.EngineTelemetrySnapshot, error) {
+			return localmodels.EngineTelemetrySnapshot{
+				Available: true,
+				OMLX: &localmodels.EngineOMLXRuntimeStatus{
+					Running:                 true,
+					Healthy:                 true,
+					RetrievalTelemetryKnown: true,
+					LoadedRetrievalBytes:    750_000_000,
+					LoadedRetrievalMeasured: true,
+					LoadedRetrievalModels:   []string{"qwen3-embedding-0.6b"},
+				},
+			}, nil
+		},
+	})
+	_, weights, _, _, retBytes, retSource := collector.sampleInferenceWithRetrieval(
+		context.Background(),
+		&wire.LocalModelsSnapshot{Available: true, Models: []wire.LocalModel{}},
+		TrackerSummary{},
+		true,
+		time.Now(),
+	)
+	if weights != 0 {
+		t.Fatalf("expected 0 chat weights, got %d", weights)
+	}
+	if retBytes != 750_000_000 || retSource != "measured" {
+		t.Fatalf("expected independent oMLX retrieval (750MB, measured), got (%d, %q)", retBytes, retSource)
+	}
+
+	// 3. Reconciled measured vs estimated provenance propagates to SystemTelemetryMemory.
+	hwMeasured := buildHardwareTelemetryWithCompanion(
+		rawHostSample{
+			Architecture:            "uma",
+			Platform:                "darwin",
+			Arch:                    "arm64",
+			SystemRAMTotalBytes:     24 * GiB,
+			SystemRAMAvailableBytes: 10 * GiB,
+			OSWiredBytes:            5 * GiB,
+			ActiveAppsBytes:         8 * GiB,
+			CompressedBytes:         1 * GiB,
+		},
+		nil,
+		nil,
+		0,
+		0,
+		0,
+		CompanionMemorySample{
+			PinnedRetrievalBytes:  750_000_000,
+			PinnedRetrievalSource: "measured",
+		},
+		0,
+	)
+	if hwMeasured.Memory.PinnedRetrievalBytes == nil || *hwMeasured.Memory.PinnedRetrievalBytes != 750_000_000 {
+		t.Fatalf("expected 750MB measured pinned_retrieval_bytes, got %v", hwMeasured.Memory.PinnedRetrievalBytes)
+	}
+	if hwMeasured.Memory.PinnedRetrievalSource != "measured" {
+		t.Fatalf("expected pinned_retrieval_source=measured, got %q", hwMeasured.Memory.PinnedRetrievalSource)
+	}
+}

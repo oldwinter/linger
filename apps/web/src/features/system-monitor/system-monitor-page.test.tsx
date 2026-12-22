@@ -1327,6 +1327,7 @@ describe("SystemMonitorPage (Magpie Cockpit)", () => {
       memory: {
         ...omlxSnap.hardware.memory,
         pinned_retrieval_bytes: 1.3 * GiB,
+        pinned_retrieval_source: "measured",
         multimodal_bytes: 2.0 * GiB,
         voice_bytes: 0.5 * GiB,
         active_apps_bytes: 0.2 * GiB,
@@ -1389,7 +1390,7 @@ describe("SystemMonitorPage (Magpie Cockpit)", () => {
     expect(await screen.findByText("Unified Memory Pool")).toBeVisible();
 
     // Reconciled companion memory segments and live KV ratio badge
-    expect(screen.getByText("Pinned Retrieval")).toBeVisible();
+    expect(screen.getByText("Pinned Retrieval (Measured)")).toBeVisible();
     expect(screen.getByText("Multimodal")).toBeVisible();
     expect(screen.getByText("Voice STT/TTS")).toBeVisible();
     expect(container.querySelector("[data-kv-usage-ratio]")).toHaveTextContent(
@@ -1424,5 +1425,76 @@ describe("SystemMonitorPage (Magpie Cockpit)", () => {
     expect(
       container.querySelector('[data-waterfall-segment="fresh-prefill"]'),
     ).toBeInTheDocument();
+  });
+
+  it("omits Pinned Retrieval when zero resident and labels estimated vs legacy reserve provenance explicitly (#2012)", async () => {
+    const sse = createFakeEventSourceHarness();
+    const disabledSnap = umaSnapshot();
+    disabledSnap.hardware = {
+      ...disabledSnap.hardware,
+      memory: {
+        ...disabledSnap.hardware.memory,
+        model_weights_bytes: 0,
+        pinned_retrieval_bytes: null,
+        pinned_retrieval_source: null,
+      },
+    };
+    const runtime = setupRuntime({
+      "comp-mac": makeView("comp-mac", "Mac Studio M4", {
+        telemetry: disabledSnap,
+      }),
+    });
+
+    const { container } = renderSystemMonitor({
+      eventSourceFactory: sse.factory,
+      runtime,
+    });
+
+    expect(await screen.findByText("Unified Memory Pool")).toBeVisible();
+    expect(
+      container.querySelector('[data-pinned-retrieval-source="none"]'),
+    ).toBeVisible();
+    expect(screen.queryByText(/Pinned Retrieval/i)).not.toBeInTheDocument();
+
+    // Live SSE update with estimated ONNX retrieval residency -> labeled (Est.)
+    const estSnap = umaSnapshot();
+    estSnap.hardware = {
+      ...estSnap.hardware,
+      memory: {
+        ...estSnap.hardware.memory,
+        pinned_retrieval_bytes: 750_000_000,
+        pinned_retrieval_source: "estimated",
+      },
+    };
+    const stream = sse.created[0]!;
+    reactAct(() => {
+      stream.emit(
+        "telemetry",
+        JSON.stringify(
+          makeView("comp-mac", "Mac Studio M4", { telemetry: estSnap }),
+        ),
+      );
+    });
+    expect(await screen.findByText("Pinned Retrieval (Est.)")).toBeVisible();
+
+    // Legacy daemon payload without pinned_retrieval_source -> labeled (Reserve)
+    const legacySnap = umaSnapshot();
+    legacySnap.hardware = {
+      ...legacySnap.hardware,
+      memory: {
+        ...legacySnap.hardware.memory,
+        pinned_retrieval_bytes: 1.3 * GiB,
+        pinned_retrieval_source: null,
+      },
+    };
+    reactAct(() => {
+      stream.emit(
+        "telemetry",
+        JSON.stringify(
+          makeView("comp-mac", "Mac Studio M4", { telemetry: legacySnap }),
+        ),
+      );
+    });
+    expect(await screen.findByText("Pinned Retrieval (Reserve)")).toBeVisible();
   });
 });
