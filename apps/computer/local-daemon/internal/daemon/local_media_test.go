@@ -804,20 +804,33 @@ func TestP1_9DaemonCacheCapacityProtectsRemoveReceiptsAndCapsConcurrentFlood(t *
 	}
 
 	// 2. Exact TestR3DaemonFlood: 532 concurrent distinct IDs MUST stay strictly <= 512 during & after!
+	const floodOverflow = 20
+	const floodTotal = daemonOpIdemMaxEntries + floodOverflow
 	floodCache := &daemonOpIdempotencyCache{}
-	entered := make(chan struct{}, daemonOpIdemMaxEntries)
+	// Every goroutine signals reached once before release is closed: either it
+	// entered fn() (admitted=true, held in-flight until release closes) or
+	// Execute returned immediately (admitted=false). Waiting for all 532
+	// goroutines ensures the 20 overflow attempts contend against 512 actively
+	// in-flight slots instead of racing after release allows evicting completed
+	// non-protected entries.
+	reached := make(chan bool, floodTotal)
 	release := make(chan struct{})
 	var succeeded, rejected atomic.Int32
 	var wg sync.WaitGroup
-	for i := 0; i < daemonOpIdemMaxEntries+20; i++ {
+	for i := 0; i < floodTotal; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
+			admitted := false
 			_, execErr := floodCache.Execute(context.Background(), "hardware_accel_set", fmt.Sprintf("flood-%d", idx), idx, func() (map[string]any, error) {
-				entered <- struct{}{}
+				admitted = true
+				reached <- true
 				<-release
 				return map[string]any{"idx": idx}, nil
 			})
+			if !admitted {
+				defer func() { reached <- false }()
+			}
 			if execErr == nil {
 				succeeded.Add(1)
 				return
@@ -830,21 +843,43 @@ func TestP1_9DaemonCacheCapacityProtectsRemoveReceiptsAndCapsConcurrentFlood(t *
 			t.Errorf("unexpected flood error for idx=%d: %v", idx, execErr)
 		}(i)
 	}
-	// Wait until all 512 slots are actively in-flight.
-	for i := 0; i < daemonOpIdemMaxEntries; i++ {
-		<-entered
+	// Wait until all 532 goroutines have either occupied an in-flight slot or
+	// been rejected while all 512 slots remain actively in-flight.
+	var admittedCount, settledEarlyCount int
+	barrierTimer := time.NewTimer(10 * time.Second)
+	defer barrierTimer.Stop()
+	for i := 0; i < floodTotal; i++ {
+		select {
+		case admitted := <-reached:
+			if admitted {
+				admittedCount++
+			} else {
+				settledEarlyCount++
+			}
+		case <-barrierTimer.C:
+			close(release)
+			wg.Wait()
+			t.Fatalf("timed out waiting for flood barrier: admitted=%d settledEarly=%d total=%d", admittedCount, settledEarlyCount, floodTotal)
+		}
 	}
 	floodCache.mu.Lock()
 	inFlightLen := len(floodCache.entries)
 	floodCache.mu.Unlock()
-	if inFlightLen > daemonOpIdemMaxEntries {
-		t.Fatalf("concurrent flood bypassed capacity cap while in-flight: %d > %d", inFlightLen, daemonOpIdemMaxEntries)
+	if inFlightLen != daemonOpIdemMaxEntries {
+		close(release)
+		wg.Wait()
+		t.Fatalf("concurrent flood in-flight capacity mismatch: got %d, want %d", inFlightLen, daemonOpIdemMaxEntries)
+	}
+	if admittedCount != daemonOpIdemMaxEntries || settledEarlyCount != floodOverflow {
+		close(release)
+		wg.Wait()
+		t.Fatalf("expected %d admitted and %d early rejections at barrier, got admitted=%d settledEarly=%d", daemonOpIdemMaxEntries, floodOverflow, admittedCount, settledEarlyCount)
 	}
 	close(release)
 	wg.Wait()
 
-	if succeeded.Load() != daemonOpIdemMaxEntries || rejected.Load() != 20 {
-		t.Fatalf("expected 512 succeeded and 20 IDEMPOTENCY_STORE_FULL, got succeeded=%d rejected=%d", succeeded.Load(), rejected.Load())
+	if succeeded.Load() != daemonOpIdemMaxEntries || rejected.Load() != floodOverflow {
+		t.Fatalf("expected %d succeeded and %d IDEMPOTENCY_STORE_FULL, got succeeded=%d rejected=%d", daemonOpIdemMaxEntries, floodOverflow, succeeded.Load(), rejected.Load())
 	}
 	floodCache.mu.Lock()
 	afterLen := len(floodCache.entries)

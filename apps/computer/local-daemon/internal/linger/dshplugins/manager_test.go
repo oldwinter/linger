@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -135,7 +136,7 @@ func TestOfflineCatalogToggleAutoRollbackAndSurfaceDiscovery(t *testing.T) {
 	probeCalls := 0
 	mgr := NewManager(ManagerOptions{
 		StateDir:       stateDir,
-		DSHBinaryPath:  "/bin/dsh",
+		DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 		DSHPackageRoot: pkgRoot,
 		HostEnv:        map[string]string{"HOME": hostHome},
 		PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
@@ -254,7 +255,7 @@ func TestInstallSecurityValidationInjectionAndAirgap(t *testing.T) {
 	// Missing pnpm guidance check.
 	mgrNoPnpm := NewManager(ManagerOptions{
 		StateDir:       stateDir,
-		DSHBinaryPath:  "/bin/dsh",
+		DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 		DSHPackageRoot: pkgRoot,
 		PnpmLookup:     func(map[string]string) string { return "" },
 	})
@@ -267,7 +268,7 @@ func TestInstallSecurityValidationInjectionAndAirgap(t *testing.T) {
 	var ranArgs []string
 	mgr := NewManager(ManagerOptions{
 		StateDir:       stateDir,
-		DSHBinaryPath:  "/bin/dsh",
+		DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 		DSHPackageRoot: pkgRoot,
 		PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
 		CommandRunner: func(_ context.Context, _ string, args []string, _ map[string]string, dir string) (string, string, error) {
@@ -337,7 +338,7 @@ func TestInstallSecurityValidationInjectionAndAirgap(t *testing.T) {
 	ledger := &networkactivity.Ledger{}
 	mgrAirgap := NewManager(ManagerOptions{
 		StateDir:       stateDir,
-		DSHBinaryPath:  "/bin/dsh",
+		DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 		DSHPackageRoot: pkgRoot,
 		Recorder:       ledger,
 		PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
@@ -417,7 +418,7 @@ func TestMarketIndexValidationAirgapAndNetworkActivity(t *testing.T) {
 	transferLedger := &networkactivity.Ledger{}
 	mgr := NewManager(ManagerOptions{
 		StateDir:          stateDir,
-		DSHBinaryPath:     "/bin/dsh",
+		DSHBinaryPath:     filepath.Join(t.TempDir(), "dsh"),
 		DSHPackageRoot:    pkgRoot,
 		Recorder:          transferLedger,
 		AllowLoopbackHTTP: true,
@@ -471,6 +472,9 @@ func TestCorruptStateReturnsHonestErrorNeverEmptyList(t *testing.T) {
 
 func TestProbeProfileStdoutPurityCatchesPollutionAndPassesCleanACP(t *testing.T) {
 	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell test harness uses POSIX sh")
+	}
 
 	tmp := t.TempDir()
 	profileDir := filepath.Join(tmp, "profile")
@@ -526,11 +530,208 @@ printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
 		TempBase:          filepath.Join(tmp, "probe-tmp-2"),
 		Timeout:           5 * time.Second,
 	})
-	if badRes.Passed {
-		t.Fatalf("expected polluted stdout probe to FAIL, got %+v", badRes)
+	if badRes.Passed || badRes.ReasonCode != RollbackReasonStdoutPolluted {
+		t.Fatalf("expected polluted stdout probe to fail with stdout_polluted, got %+v", badRes)
 	}
 	if badRes.PollutedStdoutSample == "" || strings.Contains(badRes.PollutedStdoutSample, "sk-secret1234567890") {
 		t.Fatalf("expected redacted non-empty polluted stdout sample, got %q", badRes.PollutedStdoutSample)
+	}
+}
+
+func TestProbeProfileStdoutPurityCatchesPollutionAcrossEarlyStdinClose(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell test harness uses POSIX sh")
+	}
+
+	tmp := t.TempDir()
+	profileDir := filepath.Join(tmp, "profile")
+	if err := os.MkdirAll(profileDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profileDir, "package.json"), []byte(`{"name":"dsh-profile-linger-acp","private":true,"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base","@deepseek-ai/dsh-acp-app"]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	writeBin := func(name, script string) string {
+		p := filepath.Join(tmp, name)
+		if err := os.WriteFile(p, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// 1. Subprocess closes stdin before emitting initialize response + polluted
+	// stdout so writeFrame(session/new) deterministically hits EPIPE.
+	postInitEPIPE := writeBin("post-init-epipe.sh", `#!/bin/sh
+IFS= read -r _
+exec <&-
+printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+printf 'post-init banner token=sk-secret9876543210\n'
+exit 0
+`)
+	resPostInit := ProbeProfileStdoutPurity(context.Background(), ProbeOptions{
+		DSHBinary:         postInitEPIPE,
+		ManagedProfileDir: profileDir,
+		TempBase:          filepath.Join(tmp, "epipe-post-init"),
+		Timeout:           5 * time.Second,
+	})
+	if resPostInit.Passed || resPostInit.ReasonCode != RollbackReasonStdoutPolluted {
+		t.Fatalf("expected stdout_polluted on post-init EPIPE, got %+v", resPostInit)
+	}
+	if resPostInit.PollutedStdoutSample == "" || strings.Contains(resPostInit.PollutedStdoutSample, "sk-secret9876543210") {
+		t.Fatalf("expected redacted non-empty polluted stdout sample on post-init EPIPE, got %q", resPostInit.PollutedStdoutSample)
+	}
+
+	// 2. Subprocess closes stdin immediately, emits polluted startup banner, and exits.
+	earlyEPIPE := writeBin("early-epipe.sh", `#!/bin/sh
+exec <&-
+printf 'startup crash token=sk-earlysecret123456\n'
+exit 1
+`)
+	resEarly := ProbeProfileStdoutPurity(context.Background(), ProbeOptions{
+		DSHBinary:         earlyEPIPE,
+		ManagedProfileDir: profileDir,
+		TempBase:          filepath.Join(tmp, "epipe-early"),
+		Timeout:           5 * time.Second,
+	})
+	if resEarly.Passed || resEarly.ReasonCode != RollbackReasonStdoutPolluted {
+		t.Fatalf("expected stdout_polluted on early stdin close, got %+v", resEarly)
+	}
+	if resEarly.PollutedStdoutSample == "" || strings.Contains(resEarly.PollutedStdoutSample, "sk-earlysecret123456") {
+		t.Fatalf("expected redacted non-empty polluted stdout sample on early stdin close, got %q", resEarly.PollutedStdoutSample)
+	}
+
+	// 3. Subprocess closes stdin and exits with clean empty stdout -> handshake_failed, empty sample.
+	silentExit := writeBin("silent-exit.sh", `#!/bin/sh
+exec <&-
+exit 1
+`)
+	resSilent := ProbeProfileStdoutPurity(context.Background(), ProbeOptions{
+		DSHBinary:         silentExit,
+		ManagedProfileDir: profileDir,
+		TempBase:          filepath.Join(tmp, "epipe-silent"),
+		Timeout:           5 * time.Second,
+	})
+	if resSilent.Passed || (resSilent.ReasonCode != RollbackReasonHandshakeFailed && resSilent.ReasonCode != RollbackReasonProcessExitFailed) {
+		t.Fatalf("expected handshake_failed or process_exit_failed on silent exit, got %+v", resSilent)
+	}
+	if resSilent.PollutedStdoutSample != "" {
+		t.Fatalf("expected empty polluted sample on silent exit, got %q", resSilent.PollutedStdoutSample)
+	}
+
+	// 4. Continuous valid JSON-RPC frames emitted after session/new EPIPE must
+	// respect the bounded 1s drain window (never starving to the 5s outer
+	// timeout) and kill/reap the child process cleanly.
+	pacedPidFile := filepath.Join(tmp, "paced.pid")
+	pacedStream := writeBin("post-init-paced-stream.sh", fmt.Sprintf(`#!/bin/sh
+echo "$$" > %q
+IFS= read -r _
+exec <&-
+printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+i=0
+while [ "$i" -lt 200 ]; do
+  printf '{"jsonrpc":"2.0","method":"keepalive","params":{"seq":%%d}}\n' "$i"
+  sleep 0.05
+  i=$((i+1))
+done
+`, pacedPidFile))
+	startPaced := time.Now()
+	resPaced := ProbeProfileStdoutPurity(context.Background(), ProbeOptions{
+		DSHBinary:         pacedStream,
+		ManagedProfileDir: profileDir,
+		TempBase:          filepath.Join(tmp, "epipe-paced"),
+		Timeout:           5 * time.Second,
+	})
+	elapsedPaced := time.Since(startPaced)
+	if resPaced.Passed || resPaced.ReasonCode != RollbackReasonSessionFailed {
+		t.Fatalf("expected session_failed on continuous post-init EPIPE stream, got %+v", resPaced)
+	}
+	if elapsedPaced >= 3*time.Second {
+		t.Fatalf("post-init EPIPE drain starved past bounded 1s window: elapsed=%v", elapsedPaced)
+	}
+	pidBytes, err := os.ReadFile(pacedPidFile)
+	if err != nil {
+		t.Fatalf("expected paced child to record pid: %v", err)
+	}
+	if pidStr := strings.TrimSpace(string(pidBytes)); pidStr == "" || exec.Command("kill", "-0", pidStr).Run() == nil {
+		t.Fatalf("child process pid=%q was not killed and reaped after bounded EPIPE drain", pidStr)
+	}
+
+	// 5. Unthrottled tight valid JSON-RPC flood after session/new EPIPE must
+	// also terminate well within the bounded drain window and reap the child.
+	floodPidFile := filepath.Join(tmp, "flood.pid")
+	floodStream := writeBin("post-init-flood-stream.sh", fmt.Sprintf(`#!/bin/sh
+echo "$$" > %q
+IFS= read -r _
+exec <&-
+printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+while printf '{"jsonrpc":"2.0","method":"flood"}\n'; do :; done
+`, floodPidFile))
+	startFlood := time.Now()
+	resFlood := ProbeProfileStdoutPurity(context.Background(), ProbeOptions{
+		DSHBinary:         floodStream,
+		ManagedProfileDir: profileDir,
+		TempBase:          filepath.Join(tmp, "epipe-flood"),
+		Timeout:           5 * time.Second,
+	})
+	elapsedFlood := time.Since(startFlood)
+	if resFlood.Passed || resFlood.ReasonCode != RollbackReasonSessionFailed {
+		t.Fatalf("expected session_failed on tight post-init EPIPE flood, got %+v", resFlood)
+	}
+	if elapsedFlood >= 3*time.Second {
+		t.Fatalf("post-init EPIPE tight flood starved past bounded drain window: elapsed=%v", elapsedFlood)
+	}
+	floodPidBytes, err := os.ReadFile(floodPidFile)
+	if err != nil {
+		t.Fatalf("expected flood child to record pid: %v", err)
+	}
+	if pidStr := strings.TrimSpace(string(floodPidBytes)); pidStr == "" || exec.Command("kill", "-0", pidStr).Run() == nil {
+		t.Fatalf("flood child process pid=%q was not killed and reaped after bounded EPIPE drain", pidStr)
+	}
+
+	// 6. Malformed JSON-RPC frame with numeric method emitted around EPIPE must
+	// be caught identically to the main startup loop with a redacted sample.
+	numericMethodPostInit := writeBin("numeric-method-post-init.sh", `#!/bin/sh
+IFS= read -r _
+exec <&-
+printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+printf '{"jsonrpc":"2.0","method":123,"token":"sk-nummethod1234567890"}\n'
+exit 0
+`)
+	resNumericPostInit := ProbeProfileStdoutPurity(context.Background(), ProbeOptions{
+		DSHBinary:         numericMethodPostInit,
+		ManagedProfileDir: profileDir,
+		TempBase:          filepath.Join(tmp, "epipe-numeric-post-init"),
+		Timeout:           5 * time.Second,
+	})
+	if resNumericPostInit.Passed || resNumericPostInit.ReasonCode != RollbackReasonStdoutPolluted {
+		t.Fatalf("expected stdout_polluted for numeric method after post-init EPIPE, got %+v", resNumericPostInit)
+	}
+	if resNumericPostInit.PollutedStdoutSample == "" ||
+		!strings.Contains(resNumericPostInit.PollutedStdoutSample, `"method":123`) ||
+		strings.Contains(resNumericPostInit.PollutedStdoutSample, "sk-nummethod1234567890") {
+		t.Fatalf("expected redacted non-empty numeric-method sample on post-init EPIPE, got %q", resNumericPostInit.PollutedStdoutSample)
+	}
+
+	numericMethodEarly := writeBin("numeric-method-early.sh", `#!/bin/sh
+exec <&-
+printf '{"jsonrpc":"2.0","method":456,"token":"sk-earlynum1234567890"}\n'
+exit 1
+`)
+	resNumericEarly := ProbeProfileStdoutPurity(context.Background(), ProbeOptions{
+		DSHBinary:         numericMethodEarly,
+		ManagedProfileDir: profileDir,
+		TempBase:          filepath.Join(tmp, "epipe-numeric-early"),
+		Timeout:           5 * time.Second,
+	})
+	if resNumericEarly.Passed || resNumericEarly.ReasonCode != RollbackReasonStdoutPolluted {
+		t.Fatalf("expected stdout_polluted for numeric method on early stdin close, got %+v", resNumericEarly)
+	}
+	if resNumericEarly.PollutedStdoutSample == "" ||
+		!strings.Contains(resNumericEarly.PollutedStdoutSample, `"method":456`) ||
+		strings.Contains(resNumericEarly.PollutedStdoutSample, "sk-earlynum1234567890") {
+		t.Fatalf("expected redacted non-empty numeric-method sample on early stdin close, got %q", resNumericEarly.PollutedStdoutSample)
 	}
 }
 
@@ -543,7 +744,7 @@ func TestStagedCandidateCutoverLeavesLiveUntouchedOnProbeFailure(t *testing.T) {
 	probePass := true
 	mgr := NewManager(ManagerOptions{
 		StateDir:       stateDir,
-		DSHBinaryPath:  "/bin/dsh",
+		DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 		DSHPackageRoot: pkgRoot,
 		PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
 		CommandRunner: func(_ context.Context, _ string, args []string, _ map[string]string, dir string) (string, string, error) {
@@ -715,7 +916,7 @@ func TestPostInstallManifestVerificationAndMarketPinning(t *testing.T) {
 	// 1. Exit 0 install with MISSING node_modules/<pkg>/package.json must be rejected (P1-05).
 	mgrMissingDisk := NewManager(ManagerOptions{
 		StateDir:       stateDir,
-		DSHBinaryPath:  "/bin/dsh",
+		DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 		DSHPackageRoot: pkgRoot,
 		PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
 		CommandRunner: func(_ context.Context, _ string, _ []string, _ map[string]string, dir string) (string, string, error) {
@@ -740,7 +941,7 @@ func TestPostInstallManifestVerificationAndMarketPinning(t *testing.T) {
 	var marketArgs []string
 	mgrMarket := NewManager(ManagerOptions{
 		StateDir:       t.TempDir(),
-		DSHBinaryPath:  "/bin/dsh",
+		DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 		DSHPackageRoot: pkgRoot,
 		PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
 		CommandRunner: func(_ context.Context, _ string, args []string, _ map[string]string, dir string) (string, string, error) {
@@ -821,7 +1022,7 @@ func TestUninstallFailurePreservesLiveStateNeverFalseUninstalled(t *testing.T) {
 	hasPnpm := true
 	mgr := NewManager(ManagerOptions{
 		StateDir:       stateDir,
-		DSHBinaryPath:  "/bin/dsh",
+		DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 		DSHPackageRoot: pkgRoot,
 		PnpmLookup: func(map[string]string) string {
 			if !hasPnpm {
@@ -910,15 +1111,16 @@ func TestMarketCacheSplitCorruptRecoveryCustomResolveAndExpiredContext(t *testin
 	stateDir := t.TempDir()
 	pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
 
+	customBin := filepath.Join(t.TempDir(), "dsh-custom")
 	// P1-12: Custom ResolveDSH overrides PATH discovery.
 	mgr := NewManager(ManagerOptions{
 		StateDir:       stateDir,
 		DSHPackageRoot: pkgRoot,
 		ResolveDSH: func(context.Context) (string, string, map[string]string, bool, error) {
-			return "/custom/bin/dsh-custom", "0.3.0-rc.4", map[string]string{"CUSTOM": "1"}, true, nil
+			return customBin, "0.3.0-rc.4", map[string]string{"CUSTOM": "1"}, true, nil
 		},
 		ProbeRunner: func(_ context.Context, opts ProbeOptions) ProbeResult {
-			if opts.DSHBinary != "/custom/bin/dsh-custom" {
+			if opts.DSHBinary != customBin {
 				return ProbeResult{Passed: false, Diagnostic: "wrong binary: " + opts.DSHBinary}
 			}
 			return ProbeResult{Passed: true, CheckedAt: time.Now().UTC().Format(time.RFC3339)}
@@ -966,7 +1168,7 @@ func TestMarketCacheSplitCorruptRecoveryCustomResolveAndExpiredContext(t *testin
 	probeCount := 0
 	contendMgr := NewManager(ManagerOptions{
 		StateDir:       t.TempDir(),
-		DSHBinaryPath:  "/bin/dsh",
+		DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 		DSHPackageRoot: pkgRoot,
 		ProbeRunner: func(_ context.Context, _ ProbeOptions) ProbeResult {
 			mu.Lock()
@@ -1040,7 +1242,7 @@ func TestRound2HardeningP0P1P2Regressions(t *testing.T) {
 		probeOK := true
 		mgr := NewManager(ManagerOptions{
 			StateDir:       stateDir,
-			DSHBinaryPath:  "/bin/dsh",
+			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
 			ProbeRunner: func(_ context.Context, _ ProbeOptions) ProbeResult {
 				if probeOK {
@@ -1094,7 +1296,7 @@ func TestRound2HardeningP0P1P2Regressions(t *testing.T) {
 		probePass := true
 		mgr := NewManager(ManagerOptions{
 			StateDir:       stateDir,
-			DSHBinaryPath:  "/bin/dsh",
+			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
 			Now:            func() time.Time { return now },
 			ProbeRunner: func(_ context.Context, _ ProbeOptions) ProbeResult {
@@ -1212,7 +1414,7 @@ done
 		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
 		mgr := NewManager(ManagerOptions{
 			StateDir:       stateDir,
-			DSHBinaryPath:  "/bin/dsh",
+			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
 			PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
 		})
@@ -1267,7 +1469,7 @@ done
 		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
 		mgr := NewManager(ManagerOptions{
 			StateDir:       stateDir,
-			DSHBinaryPath:  "/bin/dsh",
+			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
 			PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
 			CommandRunner: func(_ context.Context, _ string, _ []string, _ map[string]string, dir string) (string, string, error) {
@@ -1313,7 +1515,7 @@ done
 
 		mgr := NewManager(ManagerOptions{
 			StateDir:       stateDir,
-			DSHBinaryPath:  "/bin/dsh",
+			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
 			PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
 		})
@@ -1327,7 +1529,7 @@ done
 		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
 		mgr := NewManager(ManagerOptions{
 			StateDir:          stateDir,
-			DSHBinaryPath:     "/bin/dsh",
+			DSHBinaryPath:     filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot:    pkgRoot,
 			AllowLoopbackHTTP: true,
 		})
@@ -1362,7 +1564,7 @@ done
 
 		mgr := NewManager(ManagerOptions{
 			StateDir:       stateDir,
-			DSHBinaryPath:  "/bin/dsh",
+			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
 			ProbeRunner: func(_ context.Context, _ ProbeOptions) ProbeResult {
 				return ProbeResult{Passed: true, CheckedAt: time.Now().UTC().Format(time.RFC3339)}
@@ -1415,7 +1617,7 @@ done
 		var sawNpmrc bool
 		mgrP2 := NewManager(ManagerOptions{
 			StateDir:       stateDir,
-			DSHBinaryPath:  "/bin/dsh",
+			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
 			PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
 			CommandRunner: func(_ context.Context, _ string, _ []string, env map[string]string, dir string) (string, string, error) {
@@ -1518,7 +1720,7 @@ func TestCodexRound3ClosureRegressions(t *testing.T) {
 		nowTime := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
 		mgr := NewManager(ManagerOptions{
 			StateDir:       stateDir,
-			DSHBinaryPath:  "/bin/dsh",
+			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
 			Now:            func() time.Time { return nowTime },
 			ProbeRunner: func(_ context.Context, _ ProbeOptions) ProbeResult {
@@ -1594,7 +1796,7 @@ func TestCodexRound3ClosureRegressions(t *testing.T) {
 		probeCalled := false
 		mgr := NewManager(ManagerOptions{
 			StateDir:       stateDir,
-			DSHBinaryPath:  "/bin/dsh",
+			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
 			PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
 			CommandRunner: func(_ context.Context, _ string, _ []string, _ map[string]string, dir string) (string, string, error) {
@@ -1715,7 +1917,7 @@ sleep 30
 		probeShouldPass := true
 		mgr := NewManager(ManagerOptions{
 			StateDir:       stateDir,
-			DSHBinaryPath:  "/bin/dsh",
+			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
 			PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
 			CommandRunner: func(_ context.Context, _ string, _ []string, _ map[string]string, dir string) (string, string, error) {
@@ -1847,7 +2049,7 @@ sleep 30
 		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
 		mgr := NewManager(ManagerOptions{
 			StateDir:          stateDir,
-			DSHBinaryPath:     "/bin/dsh",
+			DSHBinaryPath:     filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot:    pkgRoot,
 			AllowLoopbackHTTP: true,
 			PnpmLookup:        func(map[string]string) string { return "/usr/local/bin/pnpm" },
@@ -1956,7 +2158,7 @@ sleep 30
 		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
 		mgr := NewManager(ManagerOptions{
 			StateDir:       stateDir,
-			DSHBinaryPath:  "/bin/dsh",
+			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
 			PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
 		})
@@ -2015,7 +2217,7 @@ func TestCodexRound4ClosureRegressions(t *testing.T) {
 		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
 		mgr := NewManager(ManagerOptions{
 			StateDir:       stateDir,
-			DSHBinaryPath:  "/bin/dsh",
+			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
 			ProbeRunner: func(_ context.Context, _ ProbeOptions) ProbeResult {
 				return ProbeResult{Passed: true, CheckedAt: time.Now().UTC().Format(time.RFC3339)}
@@ -2085,7 +2287,7 @@ func TestCodexRound4ClosureRegressions(t *testing.T) {
 
 		mgr := NewManager(ManagerOptions{
 			StateDir:       stateDir,
-			DSHBinaryPath:  "/bin/dsh",
+			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
 			PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
 			CommandRunner: func(_ context.Context, _ string, _ []string, _ map[string]string, dir string) (string, string, error) {
@@ -2204,7 +2406,7 @@ func TestCodexRound4ClosureRegressions(t *testing.T) {
 		const gitCommit = "4444444444444444444444444444444444444444"
 		mgr := NewManager(ManagerOptions{
 			StateDir:       stateDir,
-			DSHBinaryPath:  "/bin/dsh",
+			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
 			PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
 		})

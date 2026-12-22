@@ -24,13 +24,37 @@ import (
 )
 
 const (
-	defaultStdoutProbeTimeout = 20 * time.Second
-	probeShutdownDrainTimeout = 5 * time.Second
-	probeCleanupWaitTimeout   = 1 * time.Second
-	maxProbeLineBytes         = 1024 * 1024
-	maxProbeSampleRunes       = 160
-	expectedACPProtocolVer    = 1
+	defaultStdoutProbeTimeout  = 20 * time.Second
+	probeShutdownDrainTimeout  = 5 * time.Second
+	probeCleanupWaitTimeout    = 1 * time.Second
+	maxWriteFailureDrainFrames = 256
+	maxProbeLineBytes          = 1024 * 1024
+	maxProbeSampleRunes        = 160
+	expectedACPProtocolVer     = 1
 )
+
+type probeACPFrame struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+	Result  json.RawMessage `json:"result"`
+	Error   *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func parseProbeACPFrame(line string) (frame probeACPFrame, pollutedSample string, blank bool, ok bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return probeACPFrame{}, "<blank line>", true, false
+	}
+	if err := json.Unmarshal([]byte(trimmed), &frame); err != nil || frame.JSONRPC != "2.0" {
+		return probeACPFrame{}, sanitizeProbeSample(trimmed), false, false
+	}
+	return frame, "", false, true
+}
 
 var errProbeLineTooLong = errors.New("output frame exceeded maximum probe size")
 
@@ -351,6 +375,75 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 		}
 	}
 
+	classifyStartupLine := func(line string) (probeACPFrame, *ProbeResult) {
+		frame, sample, blank, ok := parseProbeACPFrame(line)
+		if ok {
+			return frame, nil
+		}
+		killAndReap()
+		if blank {
+			r := failResult(
+				RollbackReasonStdoutPolluted,
+				"The extension wrote unexpected blank output into the assistant communication channel and was automatically turned off.",
+				sample,
+			)
+			return probeACPFrame{}, &r
+		}
+		r := failResult(
+			RollbackReasonStdoutPolluted,
+			"The extension wrote unexpected text into the assistant output channel during startup and was automatically turned off so normal conversations stay reliable.",
+			sample,
+		)
+		return probeACPFrame{}, &r
+	}
+
+	// finishAfterWriteFailure handles stdin write failures (such as EPIPE when
+	// a subprocess writes startup pollution to stdout and exits before
+	// initialize or session/new is sent). Drain buffered stdout strictly within
+	// probeCleanupWaitTimeout, maxWriteFailureDrainFrames, and probeCtx before
+	// reaping so stdout pollution is surfaced without letting continuous valid
+	// frames starve the drain timer or context cancellation.
+	finishAfterWriteFailure := func(fallbackReason, fallbackDiag string) ProbeResult {
+		_ = stdinPipe.Close()
+		drainDeadline := time.Now().Add(probeCleanupWaitTimeout)
+		drainTimer := time.NewTimer(probeCleanupWaitTimeout)
+		defer drainTimer.Stop()
+
+		for drainedFrames := 0; ; drainedFrames++ {
+			if probeCtx.Err() != nil || !time.Now().Before(drainDeadline) || drainedFrames >= maxWriteFailureDrainFrames {
+				killAndReap()
+				return failResult(fallbackReason, fallbackDiag, "")
+			}
+			select {
+			case <-probeCtx.Done():
+				killAndReap()
+				return failResult(fallbackReason, fallbackDiag, "")
+			case <-drainTimer.C:
+				killAndReap()
+				return failResult(fallbackReason, fallbackDiag, "")
+			case item, open := <-lineCh:
+				if !open {
+					killAndReap()
+					return failResult(fallbackReason, fallbackDiag, "")
+				}
+				if item.err != nil {
+					killAndReap()
+					if errors.Is(item.err, errProbeLineTooLong) {
+						return failResult(
+							RollbackReasonProcessExitFailed,
+							"Extension startup self-check failed while reading the assistant output channel; the extension was automatically turned off.",
+							"",
+						)
+					}
+					return failResult(fallbackReason, fallbackDiag, "")
+				}
+				if _, res := classifyStartupLine(item.line); res != nil {
+					return *res
+				}
+			}
+		}
+	}
+
 	if err := writeFrame(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
@@ -361,12 +454,10 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 			"clientInfo":         map[string]any{"name": "linger-dsh-extension-probe", "version": "1.0.0"},
 		},
 	}); err != nil {
-		killAndReap()
-		return failResult(RollbackReasonHandshakeFailed, "Failed to send startup handshake during extension verification.", "")
+		return finishAfterWriteFailure(RollbackReasonHandshakeFailed, "Failed to send startup handshake during extension verification.")
 	}
 
 	var initOK, sessionOK bool
-	var pollutedSample string
 
 	for !sessionOK {
 		select {
@@ -375,18 +466,11 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 			return failResult(
 				RollbackReasonProbeTimeout,
 				"Extension startup self-check timed out before the assistant became ready; the extension was automatically turned off to protect normal chats.",
-				pollutedSample,
+				"",
 			)
 		case item, open := <-lineCh:
 			if !open {
 				killAndReap()
-				if pollutedSample != "" {
-					return failResult(
-						RollbackReasonStdoutPolluted,
-						"The extension printed unexpected text into the assistant output channel during startup and was automatically turned off to protect normal chats.",
-						pollutedSample,
-					)
-				}
 				return failResult(
 					RollbackReasonProcessExitFailed,
 					"Extension startup self-check exited before the assistant became ready; the extension was automatically turned off to protect normal chats.",
@@ -398,38 +482,12 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 				return failResult(
 					RollbackReasonProcessExitFailed,
 					"Extension startup self-check failed while reading the assistant output channel; the extension was automatically turned off.",
-					pollutedSample,
+					"",
 				)
 			}
-			trimmed := strings.TrimSpace(item.line)
-			if trimmed == "" {
-				pollutedSample = "<blank line>"
-				killAndReap()
-				return failResult(
-					RollbackReasonStdoutPolluted,
-					"The extension wrote unexpected blank output into the assistant communication channel and was automatically turned off.",
-					pollutedSample,
-				)
-			}
-			var frame struct {
-				JSONRPC string          `json:"jsonrpc"`
-				ID      json.RawMessage `json:"id"`
-				Method  string          `json:"method"`
-				Params  json.RawMessage `json:"params"`
-				Result  json.RawMessage `json:"result"`
-				Error   *struct {
-					Code    int    `json:"code"`
-					Message string `json:"message"`
-				} `json:"error"`
-			}
-			if unmarshalErr := json.Unmarshal([]byte(trimmed), &frame); unmarshalErr != nil || frame.JSONRPC != "2.0" {
-				pollutedSample = sanitizeProbeSample(trimmed)
-				killAndReap()
-				return failResult(
-					RollbackReasonStdoutPolluted,
-					"The extension wrote unexpected text into the assistant output channel during startup and was automatically turned off so normal conversations stay reliable.",
-					pollutedSample,
-				)
+			frame, pollutedRes := classifyStartupLine(item.line)
+			if pollutedRes != nil {
+				return *pollutedRes
 			}
 
 			inspectBridgeFrame(frame.Method, frame.Params)
@@ -468,8 +526,7 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 						"mcpServers": []any{},
 					},
 				}); err != nil {
-					killAndReap()
-					return failResult(RollbackReasonSessionFailed, "Failed to start a verification session after extension change.", "")
+					return finishAfterWriteFailure(RollbackReasonSessionFailed, "Failed to start a verification session after extension change.")
 				}
 			} else if idStr == "2" {
 				if frame.Error != nil {
@@ -530,26 +587,16 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 				drainErr = &r
 				continue
 			}
-			trimmed := strings.TrimSpace(item.line)
-			if trimmed == "" {
+			check, sample, blank, ok := parseProbeACPFrame(item.line)
+			if !ok {
+				diag := "The extension printed unexpected text during shutdown and was automatically turned off."
+				if blank {
+					diag = "The extension wrote unexpected blank output during shutdown and was automatically turned off."
+				}
 				r := failResult(
 					RollbackReasonStdoutPolluted,
-					"The extension wrote unexpected blank output during shutdown and was automatically turned off.",
-					"<blank line>",
-				)
-				drainErr = &r
-				continue
-			}
-			var check struct {
-				JSONRPC string          `json:"jsonrpc"`
-				Method  string          `json:"method"`
-				Params  json.RawMessage `json:"params"`
-			}
-			if json.Unmarshal([]byte(trimmed), &check) != nil || check.JSONRPC != "2.0" {
-				r := failResult(
-					RollbackReasonStdoutPolluted,
-					"The extension printed unexpected text during shutdown and was automatically turned off.",
-					sanitizeProbeSample(trimmed),
+					diag,
+					sample,
 				)
 				drainErr = &r
 				continue
