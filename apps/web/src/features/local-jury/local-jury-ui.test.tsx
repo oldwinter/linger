@@ -994,7 +994,7 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
 });
 
 describe("MessageComposer layered slash menu", () => {
-  it("opens Room actions menu on leading / when slashCommands are provided and invokes /jury on Enter", () => {
+  it("opens Room actions menu on leading / when slashCommands are provided and invokes /jury on Enter", async () => {
     const onSelectJury = vi.fn();
     const onSend = vi.fn();
     render(
@@ -1015,7 +1015,7 @@ describe("MessageComposer layered slash menu", () => {
 
     const editor = screen.getByRole("textbox");
     fireEvent.change(editor, { target: { value: "/ju", selectionStart: 3 } });
-    expect(screen.getByText("Room actions")).toBeInTheDocument();
+    expect(await screen.findByText("Room actions")).toBeInTheDocument();
     expect(screen.getByRole("option", { name: /\/jury/i })).toBeInTheDocument();
 
     fireEvent.keyDown(editor, { key: "Enter" });
@@ -1043,7 +1043,9 @@ describe("MessageComposer layered slash menu", () => {
       );
       const editor = screen.getByRole("textbox");
       fireEvent.change(editor, { target: { value: "/", selectionStart: 1 } });
-      expect(screen.getByText(zhCN.composer.roomActions)).toBeInTheDocument();
+      expect(
+        await screen.findByText(zhCN.composer.roomActions),
+      ).toBeInTheDocument();
     } finally {
       resetLanguageForTest();
     }

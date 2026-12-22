@@ -86,8 +86,9 @@ import {
 import { useVoicePackAvailability } from "./voice-mode/use-voice-pack-availability";
 
 import { VoiceMaterialsPreview } from "./voice-mode/voice-materials-preview";
-import { ComposerSlashMenu } from "./composer-slash-menu";
 import {
+  LazyComposerResizeHandle as ComposerResizeHandle,
+  LazyComposerSlashMenu as ComposerSlashMenu,
   LazyImageAttachmentDialog,
   LazyVoiceModeControls as VoiceModeControls,
 } from "./message-composer-lazy";
@@ -139,8 +140,10 @@ import {
   useComposerVoiceState,
   useComposerVoiceTurn,
 } from "./use-composer-voice";
+import { useComposerResizeViewport } from "./chat-ux-lingerx/use-composer-resize";
 
 export interface MessageComposition {
+  clientId?: string;
   deliveryMode?: TeamHubMessageDeliveryMode;
   voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
   contextMessages?: TeamHubMessage[];
@@ -528,6 +531,8 @@ function useMessageComposer(
       ? "queue"
       : manualDeliveryMode
     : undefined;
+  const chatComposer = ariaLabel === undefined;
+  const restoreFocusAfterSendRef = useRef(false);
   const sending = useComposerSend({
     attachments,
     deliveryMode: activeDeliveryMode,
@@ -538,6 +543,7 @@ function useMessageComposer(
       if (sentMode === "queue") {
         setManualDeliveryMode("steer");
       }
+      restoreFocusAfterSendRef.current = true;
     },
     onSend,
     onStageAttachment,
@@ -546,6 +552,63 @@ function useMessageComposer(
     voice,
     voiceModeTarget,
   });
+  useEffect(() => {
+    if (draft.submitting || !restoreFocusAfterSendRef.current) return;
+    restoreFocusAfterSendRef.current = false;
+    if (chatComposer && !disabled && !voice.voiceMode.entered && !submitLabel) {
+      void import("./chat-ux-lingerx/composer-focus-guard").then((mod) => {
+        mod.restoreComposerFocusIfSafe(draft.textareaRef.current, {
+          reason: "post_send",
+        });
+      });
+    }
+  }, [
+    chatComposer,
+    disabled,
+    draft.submitting,
+    draft.textareaRef,
+    submitLabel,
+    voice.voiceMode.entered,
+  ]);
+  const focusScopeKey = historyScope
+    ? `${historyScope.accountId}:${historyScope.tenantId}:${historyScope.roomId}:${historyScope.threadId ?? ""}`
+    : "";
+  const prevReplyFocusStateRef = useRef({
+    scopeKey: focusScopeKey,
+    working: agentWorking,
+  });
+  useEffect(() => {
+    const prev = prevReplyFocusStateRef.current;
+    prevReplyFocusStateRef.current = {
+      scopeKey: focusScopeKey,
+      working: agentWorking,
+    };
+    if (
+      prev.scopeKey === focusScopeKey &&
+      prev.working &&
+      !agentWorking &&
+      chatComposer &&
+      !disabled &&
+      !draft.submitting &&
+      !voice.voiceMode.entered &&
+      !submitLabel
+    ) {
+      void import("./chat-ux-lingerx/composer-focus-guard").then((mod) => {
+        mod.restoreComposerFocusIfSafe(draft.textareaRef.current, {
+          reason: "reply_finished",
+        });
+      });
+    }
+  }, [
+    agentWorking,
+    chatComposer,
+    disabled,
+    draft.submitting,
+    draft.textareaRef,
+    focusScopeKey,
+    submitLabel,
+    voice.voiceMode.entered,
+  ]);
   const quoteReply = useComposerQuoteReply({ draft });
   const clearReplyContext =
     selectedContextMessages.length > 0 && onRemoveContextMessage
@@ -580,8 +643,20 @@ function useMessageComposer(
     quoteReply,
     sending,
   });
+  const resizeEnabled =
+    chatComposer && !submitLabel && !disabled && !voice.voiceMode.entered;
+  const syncHighlightScroll = useCallback(
+    () =>
+      syncComposerHighlightScroll(
+        draft.textareaRef.current,
+        draft.highlightContentRef.current,
+      ),
+    [draft.highlightContentRef, draft.textareaRef],
+  );
+  const resize = useComposerResizeViewport(resizeEnabled);
   useComposerTextarea({
     attachments,
+    customHeight: resize.customHeight,
     draft,
     insertion,
     picker,
@@ -611,7 +686,10 @@ function useMessageComposer(
     ariaLabel: ariaLabel ?? t(composerMessages.messageRoom),
     // Voice Mode finds the chat composer by this marker, not by its label,
     // which follows the language.
-    chatComposer: ariaLabel === undefined,
+    chatComposer,
+    resize,
+    resizeEnabled,
+    syncHighlightScroll,
     attachmentEnabled,
     attachmentError: attachments.attachmentError,
     directAgent,
@@ -784,12 +862,21 @@ function MessageComposerView({
       {!voiceMode.entered ? composerHeaderAddon : null}
 
       <div
-        className="message-composer-box"
+        className="message-composer-box relative"
         data-voice-mode={voiceMode.entered || undefined}
         data-voice-prefix={(voiceMode.entered && visibleBody) || undefined}
         data-attachment-enabled={attachmentEnabled || undefined}
         data-compact={compact || undefined}
       >
+        {controller.resize.canResize ? (
+          <Suspense fallback={null}>
+            <ComposerResizeHandle
+              onSyncHighlightScroll={controller.syncHighlightScroll}
+              textareaRef={controller.textareaRef}
+              viewport={controller.resize}
+            />
+          </Suspense>
+        ) : null}
         {voiceModeTarget && voiceMaterialRows ? (
           <VoiceMaterialsPreview />
         ) : null}
@@ -960,28 +1047,30 @@ function ComposerPickerMenus({
         />
       ) : null}
       {slashPickerOpen ? (
-        <ComposerSlashMenu
-          activeIndex={activeMentionIndex}
-          availableSources={availableSkillSources}
-          items={slashPickerItems}
-          listId={mentionListId}
-          onManageSkills={
-            onManageSkills
-              ? (scopedAgent) => {
-                  closePicker();
-                  onManageSkills(scopedAgent);
-                }
-              : undefined
-          }
-          onSelectCommand={selectSlashCommand}
-          onSelectSkill={insertSkill}
-          onSelectionChange={setMentionSelection}
-          onSourceFilterChange={setSkillSourceFilter}
-          sectionLabel={slashSectionLabel}
-          skillQuery={skillQuery}
-          sourceFilter={effectiveSkillSourceFilter}
-          tokenMap={skillTokenMap}
-        />
+        <Suspense fallback={null}>
+          <ComposerSlashMenu
+            activeIndex={activeMentionIndex}
+            availableSources={availableSkillSources}
+            items={slashPickerItems}
+            listId={mentionListId}
+            onManageSkills={
+              onManageSkills
+                ? (scopedAgent) => {
+                    closePicker();
+                    onManageSkills(scopedAgent);
+                  }
+                : undefined
+            }
+            onSelectCommand={selectSlashCommand}
+            onSelectSkill={insertSkill}
+            onSelectionChange={setMentionSelection}
+            onSourceFilterChange={setSkillSourceFilter}
+            sectionLabel={slashSectionLabel}
+            skillQuery={skillQuery}
+            sourceFilter={effectiveSkillSourceFilter}
+            tokenMap={skillTokenMap}
+          />
+        </Suspense>
       ) : null}
     </>
   );
@@ -1909,16 +1998,16 @@ function ComposerToolbar({
   const hasLeftTools = showAttach || showTools;
   const leftToolbarFlexClass =
     showTools && modelSwitch && toolbarAddon
-      ? "min-w-0 flex-1 sm:min-w-[min(100%,14rem)]"
+      ? "min-w-0 flex-1 basis-[min(100%,14rem)] sm:basis-auto sm:min-w-[min(100%,14rem)]"
       : showTools && modelSwitch
-        ? "min-w-0 flex-1 sm:min-w-[min(100%,9.5rem)]"
+        ? "min-w-0 flex-1 basis-[min(100%,9.5rem)] sm:basis-auto sm:min-w-[min(100%,9.5rem)]"
         : "min-w-0 max-w-full";
   return (
-    <div className="message-composer-toolbar mt-1.5 flex min-h-7 flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+    <div className="message-composer-toolbar mt-1.5 flex min-h-7 flex-wrap items-center justify-between gap-x-2 gap-y-2">
       {hasLeftTools ? (
         <div
           className={cn(
-            "message-composer-toolbar-left flex items-center gap-1.5 sm:gap-2",
+            "message-composer-toolbar-left flex flex-wrap items-center gap-x-1.5 gap-y-2 sm:gap-x-2",
             leftToolbarFlexClass,
           )}
         >

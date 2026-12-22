@@ -26,9 +26,6 @@ import ReactMarkdown, {
   defaultUrlTransform,
   type Components,
 } from "react-markdown";
-import remarkBreaks from "remark-breaks";
-import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
-import remarkGfm from "remark-gfm";
 
 import "./message-markdown.css";
 
@@ -64,7 +61,8 @@ import {
 import { codeDownloadMessages } from "./code-block-download-lingerx.messages";
 import type { CodeToken } from "./code-block-highlight";
 import { normalizeAgentReplyMarkdown } from "../markdown/normalize-agent-reply-markdown";
-import { remarkAutolinkCjkBoundary } from "../markdown/remark-autolink-cjk-boundary";
+import { LazyMathMarkdown } from "./chat-ux-lingerx/math-markdown-lazy";
+import { getBaseRemarkParsePlugins } from "./chat-ux-lingerx/math-markdown-parse-plugins";
 
 const LazyLocalVaultCitationsCard = lazy(
   () => import("@/features/local-vaults/local-vault-citations-card"),
@@ -89,12 +87,6 @@ const mentionUrlPrefix = "linger-actor:";
 const documentUrlPrefix = "linger-document:";
 const skillUrlPrefix = "linger-skill:";
 const everyoneUrl = "linger-everyone:";
-
-// Require GFM double tildes (~~deleted~~) so single-tilde numeric ranges such
-// as 13~23℃ or 1~2 render as literal text instead of strikethrough.
-const remarkGfmPlugin: NonNullable<
-  ComponentProps<typeof ReactMarkdown>["remarkPlugins"]
->[number] = [remarkGfm, { singleTilde: false }];
 
 const humanElements = [
   "a",
@@ -301,50 +293,58 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
       : markdownBody;
   const vaultCites = cites.join("\n");
 
+  const allowedElements =
+    authorKind === "agent" ? agentElements : humanElements;
+  const remarkPlugins: NonNullable<
+    ComponentProps<typeof ReactMarkdown>["remarkPlugins"]
+  > = [
+    ...getBaseRemarkParsePlugins(authorKind),
+    ...(authorKind === "agent"
+      ? [unavailableCitationPlugin(t(chatMessages.sourceLinkUnavailable))]
+      : []),
+    structuredReferencePlugin(
+      inlineLinks,
+      Boolean(mentionEveryone && authorKind === "human"),
+    ),
+  ];
+  const urlTransform: ComponentProps<typeof ReactMarkdown>["urlTransform"] = (
+    url,
+  ) =>
+    url === everyoneUrl ||
+    mentionsByUrl.has(url) ||
+    documentsByUrl.has(url) ||
+    skillsByUrl.has(url)
+      ? url
+      : defaultUrlTransform(url);
+
+  const plainMarkdown = (
+    <ReactMarkdown
+      allowedElements={allowedElements}
+      components={markdownComponents}
+      remarkPlugins={remarkPlugins}
+      skipHtml
+      unwrapDisallowed
+      urlTransform={urlTransform}
+    >
+      {renderedMarkdown}
+    </ReactMarkdown>
+  );
+
   return (
     <div
       className="message-markdown min-w-0 max-w-full [overflow-wrap:anywhere]"
       data-variant={variant}
     >
       <MarkdownLinksContext.Provider value={links}>
-        <ReactMarkdown
-          allowedElements={
-            authorKind === "agent" ? agentElements : humanElements
-          }
+        <LazyMathMarkdown
+          allowedElements={allowedElements}
+          authorKind={authorKind}
           components={markdownComponents}
-          remarkPlugins={[
-            remarkBreaks,
-            // CommonMark ignores ** next to CJK punctuation, such as a fullwidth colon
-            // (U+FF1A) right before the closing ** that CJK text follows directly.
-            remarkCjkFriendly,
-            ...(authorKind === "agent"
-              ? [remarkGfmPlugin, remarkAutolinkCjkBoundary]
-              : []),
-            ...(authorKind === "agent"
-              ? [
-                  unavailableCitationPlugin(
-                    t(chatMessages.sourceLinkUnavailable),
-                  ),
-                ]
-              : []),
-            structuredReferencePlugin(
-              inlineLinks,
-              Boolean(mentionEveryone && authorKind === "human"),
-            ),
-          ]}
-          skipHtml
-          unwrapDisallowed
-          urlTransform={(url) =>
-            url === everyoneUrl ||
-            mentionsByUrl.has(url) ||
-            documentsByUrl.has(url) ||
-            skillsByUrl.has(url)
-              ? url
-              : defaultUrlTransform(url)
-          }
-        >
-          {renderedMarkdown}
-        </ReactMarkdown>
+          fallback={plainMarkdown}
+          markdown={renderedMarkdown}
+          remarkPlugins={remarkPlugins}
+          urlTransform={urlTransform}
+        />
       </MarkdownLinksContext.Provider>
       {vaultCites ? (
         <div data-lv-cites={vaultCites}>

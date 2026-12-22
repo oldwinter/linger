@@ -25,6 +25,8 @@ import { subscribeRehearsalCases } from "@/features/skills/rehearsal/cases";
 import { subscribeRecentSkills } from "@/features/skills/skill-recent-storage";
 import { subscribeRecentWikiPages } from "@/features/wiki/recent-wiki-pages";
 import { subscribeProfileReviewCards } from "@/features/review-cards/profile-review-cards";
+import { chatUxMessages } from "@/features/rooms/chat/chat-ux-lingerx/chat-ux-lingerx.messages";
+import { subscribeChatUxPreferences } from "@/features/rooms/chat/chat-ux-lingerx/chat-ux-preferences";
 import { subscribeReplyTelemetryVisibility } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-preference";
 import { replyTelemetryMessages } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry.messages";
 import { subscribeReadAloudRate } from "@/features/rooms/read-aloud-lingerx/read-aloud-preference";
@@ -71,6 +73,8 @@ const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
     replyTelemetryMessages.browserPreferenceLabel,
   "features/rooms/read-aloud-lingerx/read-aloud-preference.ts":
     readAloudMessages.browserPreferenceLabel,
+  "features/rooms/chat/chat-ux-lingerx/chat-ux-preferences.ts":
+    chatUxMessages.browserPreferenceLabel,
 };
 
 /**
@@ -121,6 +125,7 @@ export function BrowserPreferencesSettings({
       subscribeRehearsalCases(refresh),
       subscribeReplyTelemetryVisibility(refresh),
       subscribeReadAloudRate(refresh),
+      subscribeChatUxPreferences(refresh),
     ];
     refresh();
     return () => {

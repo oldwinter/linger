@@ -81,6 +81,10 @@ import {
 import { RoomChatComposerNotices } from "./room-chat-composer-notices";
 import { RoomExecutionDock } from "./message-timeline";
 
+const StreamingScrollToggle = lazy(async () => ({
+  default: (await import("./chat-ux-lingerx/streaming-scroll-toggle"))
+    .StreamingScrollToggle,
+}));
 const LazyRoomArchivedBanner = lazy(async () => ({
   default: (await import("../room-archived-banner")).RoomArchivedBanner,
 }));
@@ -1234,7 +1238,7 @@ export function RoomChatComposerSection({
         slashCommands={slashCommands}
         slashSectionLabel={t(localJuryEntryMessages.slashSectionRoomActions)}
         toolbarAddon={
-          <div className="flex items-center gap-1">
+          <div className="flex shrink-0 flex-wrap items-center gap-1">
             <Suspense fallback={null}>
               <ComposerPrivacyShield
                 agentWorking={agentWorking}
@@ -1250,6 +1254,11 @@ export function RoomChatComposerSection({
                 tenantId={tenantId}
               />
             </Suspense>
+            {!initialChat && !room.channel ? (
+              <Suspense fallback={null}>
+                <StreamingScrollToggle />
+              </Suspense>
+            ) : null}
           </div>
         }
         onVoiceModePresentation={updateVoiceLiveDraft}
@@ -1263,7 +1272,7 @@ export function RoomChatComposerSection({
           (!room.archived_at &&
             !room.channel &&
             members.items.some((member) => member.actor.kind === "agent")) ? (
-            <div className="flex min-w-0 items-center gap-0.5">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-1 gap-y-1">
               <Suspense fallback={null}>
                 <ComposerContextGauge
                   agentActorId={directAgentRegistration?.actor.id}

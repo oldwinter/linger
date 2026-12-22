@@ -399,7 +399,8 @@ export function useRoomMessageDelivery({
         status: attachmentsWereStaged ? "ready" : "staging",
       })),
       body: value.body,
-      clientId: value.messageIdempotencyKey ?? createLocalMessageId(),
+      clientId:
+        value.clientId ?? value.messageIdempotencyKey ?? createLocalMessageId(),
       contextDocumentVersionIds:
         value.documentContexts?.map((context) => context.documentVersionId) ??
         [],
@@ -658,7 +659,7 @@ function normalizeRestoredIntent(intent: PersistedRoomMessageIntent) {
   };
 }
 
-function createLocalMessageId() {
+export function createLocalMessageId() {
   const randomUuid = globalThis.crypto?.randomUUID?.();
   if (randomUuid) {
     return randomUuid;
