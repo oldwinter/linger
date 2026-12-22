@@ -284,6 +284,7 @@ export class ExecutorRegistry<
       readonly pausedAtMaxInputSequence?: string;
       readonly pausedAtWaitingInputIds?: ReadonlySet<string>;
       readonly requireReadyTransition?: boolean;
+      readonly retryBoundaryProbeOnly?: boolean;
     }
   >();
   readonly #authSettlementRetries = new Map<string, number>();
@@ -831,7 +832,7 @@ export class ExecutorRegistry<
   ): number {
     if (this.#closePromise) return 0;
     this.#readyTracker.bump(matches, readyScopeKeys);
-    let wakeCount = 0;
+    const wokenKeys = new Set<string>();
     for (const [key, deferred] of this.#deferredContextRestores) {
       if (
         deferred.retryCategory !== "runtime_admission_unavailable" &&
@@ -846,10 +847,12 @@ export class ExecutorRegistry<
       }
       clearTimeout(deferred.timer);
       this.#deferredContextRestores.delete(key);
+      this.#pausedUnavailableRestores.delete(key);
       this.#launchRestoreRetry(deferred);
-      wakeCount += 1;
+      wokenKeys.add(key);
     }
     for (const [key, paused] of this.#pausedUnavailableRestores) {
+      if (wokenKeys.has(key)) continue;
       if (!matches({ ref: paused.record.ref, runtime: paused.runtime })) {
         continue;
       }
@@ -864,9 +867,9 @@ export class ExecutorRegistry<
         categoryAttempts: new Map(),
         accumulatedWaitMs: 0,
       });
-      wakeCount += 1;
+      wokenKeys.add(key);
     }
-    return wakeCount;
+    return wokenKeys.size;
   }
 
   /**
@@ -1025,6 +1028,9 @@ export class ExecutorRegistry<
       const runId = await context.acceptTrustedTurn(delivery.messages);
       try {
         await this.#activateWithReadyTracking(context, "trusted_turn");
+        if (!this.#deferredContextRestores.get(context.key)?.afterUnbind) {
+          this.#cancelDeferredRestore(context.key);
+        }
         this.#readyTracker.clearKey(context.key);
       } catch (error) {
         this.#contextLogger(delivery.target).log(
@@ -1121,6 +1127,9 @@ export class ExecutorRegistry<
           this.#authSettlementRetries.delete(key);
           const context = await this.#ensureMaterializedContext(ref, false);
           await this.#activateWithReadyTracking(context, "start");
+          if (!this.#deferredContextRestores.get(context.key)?.afterUnbind) {
+            this.#cancelDeferredRestore(context.key);
+          }
           this.#readyTracker.clearKey(context.key);
         }),
       ref,
@@ -1144,6 +1153,9 @@ export class ExecutorRegistry<
           }
           const context = await this.#materializeCurrentContextRevision(record);
           await this.#activateWithReadyTracking(context, "resume");
+          if (!this.#deferredContextRestores.get(context.key)?.afterUnbind) {
+            this.#cancelDeferredRestore(context.key);
+          }
           this.#readyTracker.clearKey(context.key);
         }),
       ref,
@@ -1966,11 +1978,22 @@ export class ExecutorRegistry<
     }
   }
 
+  #cancelDeferredRestore(key: string): boolean {
+    const deferred = this.#deferredContextRestores.get(key);
+    if (!deferred) return false;
+    clearTimeout(deferred.timer);
+    this.#deferredContextRestores.delete(key);
+    return true;
+  }
+
   #armDeferredRestore(
     key: string,
     delayMs: number,
     entry: Omit<DeferredContextRestore<TRuntimeSettings>, "timer">,
   ): void {
+    // Enforce strict XOR between deferred retry timers and paused states.
+    this.#pausedUnavailableRestores.delete(key);
+    this.#cancelDeferredRestore(key);
     const timer = setTimeout(() => {
       const deferred = this.#deferredContextRestores.get(key);
       if (!deferred || deferred.timer !== timer) return;
@@ -1979,6 +2002,24 @@ export class ExecutorRegistry<
     }, delayMs);
     timer.unref();
     this.#deferredContextRestores.set(key, { ...entry, timer });
+  }
+
+  #setPausedUnavailableRestore(
+    key: string,
+    entry: {
+      readonly record: ExecutionContextRecord;
+      readonly runtime: TRuntimeSettings;
+      readonly pausedAtMaxInputSequence?: string;
+      readonly pausedAtWaitingInputIds?: ReadonlySet<string>;
+      readonly requireReadyTransition?: boolean;
+      readonly retryBoundaryProbeOnly?: boolean;
+    },
+  ): void {
+    // Enforce strict XOR: cancel any stale deferred backoff timer before
+    // pausing, while preserving afterUnbind protection if unbinding.
+    if (this.#deferredContextRestores.get(key)?.afterUnbind) return;
+    this.#cancelDeferredRestore(key);
+    this.#pausedUnavailableRestores.set(key, entry);
   }
 
   async #scheduleRestoreRetry(
@@ -2379,7 +2420,7 @@ export class ExecutorRegistry<
         ) {
           return;
         }
-        this.#pausedUnavailableRestores.set(key, {
+        this.#setPausedUnavailableRestore(key, {
           record: effectiveRecord,
           runtime,
           ...(pausedAtMaxInputSequence !== undefined
@@ -2547,6 +2588,7 @@ export class ExecutorRegistry<
       return;
     }
     this.#authSettlementRetries.delete(key);
+    if (this.#deferredContextRestores.get(key)?.afterUnbind) return;
     // If a matching ready transition arrived while activation or the 405 RPC
     // was in flight, consume it once and schedule an immediate retry instead
     // of parking behind requireReadyTransition.
@@ -2554,24 +2596,21 @@ export class ExecutorRegistry<
     const readyGenBefore = this.#readyTracker.inFlightGeneration(key, scopeKey);
     if (this.#readyTracker.hasNewer(key, scopeKey, readyGenBefore)) {
       this.#readyTracker.markShortCircuited(key, scopeKey);
-      this.#pausedUnavailableRestores.delete(key);
-      if (!this.#deferredContextRestores.has(key)) {
-        this.#armDeferredRestore(key, 0, {
-          record: effectiveRecord,
-          bootstrap: "restored",
-          runtime: context.runtime,
-          retryAttempt: 0,
-          retryCategory: "runtime_admission_unavailable",
-          categoryAttempts: new Map(),
-          accumulatedWaitMs: 0,
-        });
-      }
+      this.#armDeferredRestore(key, 0, {
+        record: effectiveRecord,
+        bootstrap: "restored",
+        runtime: context.runtime,
+        retryAttempt: 0,
+        retryCategory: "runtime_admission_unavailable",
+        categoryAttempts: new Map(),
+        accumulatedWaitMs: 0,
+      });
       return;
     }
     // Pause baseline must stay strictly immutable from the pre-activation
     // snapshot — never copy mutable state that may include concurrent arrivals.
     this.#readyTracker.clearKey(key);
-    this.#pausedUnavailableRestores.set(key, {
+    this.#setPausedUnavailableRestore(key, {
       record: effectiveRecord,
       runtime: context.runtime,
       requireReadyTransition: true,
@@ -2609,19 +2648,10 @@ export class ExecutorRegistry<
     ) {
       return;
     }
-    const attempts = (this.#authSettlementRetries.get(key) ?? 0) + 1;
-    if (attempts > MAX_AUTH_SETTLEMENT_RETRIES) {
-      this.#authSettlementRetries.delete(key);
-      this.#contextLogger(context.ref).log(
-        "warn",
-        "activation.auth_settlement_retry_exhausted",
-        { reason, attempts: attempts - 1, ...(error ? { error } : {}) },
-      );
-      return;
-    }
-    this.#authSettlementRetries.set(key, attempts);
-    this.#pausedUnavailableRestores.delete(key);
-    if (this.#deferredContextRestores.has(key)) return;
+    // Preserve afterUnbind protection while replacing any stale ordinary
+    // backoff timer (e.g. a 30s admission retry superseded by auth settlement).
+    if (this.#deferredContextRestores.get(key)?.afterUnbind) return;
+    const previousAttempts = this.#authSettlementRetries.get(key) ?? 0;
     const scopeKey = this.#scopeKey(context.runtime);
     const readyGenBefore = this.#readyTracker.inFlightGeneration(key, scopeKey);
     const recoveredInFlight = this.#readyTracker.hasNewer(
@@ -2631,15 +2661,57 @@ export class ExecutorRegistry<
     );
     if (recoveredInFlight) {
       this.#readyTracker.markShortCircuited(key, scopeKey);
+      if (previousAttempts > 0) {
+        this.#authSettlementRetries.set(
+          key,
+          Math.min(previousAttempts, MAX_AUTH_SETTLEMENT_RETRIES),
+        );
+      }
+      this.#armDeferredRestore(key, 0, {
+        record: effectiveRecord,
+        bootstrap: "restored",
+        runtime: context.runtime,
+        retryAttempt: previousAttempts,
+        retryCategory: "auth_settlement_retry",
+        categoryAttempts: new Map([
+          ["auth_settlement_retry", previousAttempts],
+        ]),
+        accumulatedWaitMs: 0,
+      });
+      return;
     }
-    const defaultDelayMs =
-      AUTH_SETTLEMENT_RETRY_BASE_DELAY_MS * 2 ** (attempts - 1);
+    const attempts = previousAttempts + 1;
+    if (attempts > MAX_AUTH_SETTLEMENT_RETRIES) {
+      this.#authSettlementRetries.delete(key);
+      this.#readyTracker.clearKey(key);
+      this.#contextLogger(context.ref).log(
+        "warn",
+        "activation.auth_settlement_retry_exhausted",
+        { reason, attempts: previousAttempts, ...(error ? { error } : {}) },
+      );
+      if (reason === "read_failed") {
+        // Park in a boundary-probe pause so matching ready or explicit calls
+        // wake immediately, while periodic scans probe work-state lightly
+        // without triggering fresh 4-activation storms during prolonged 503s.
+        this.#setPausedUnavailableRestore(key, {
+          record: effectiveRecord,
+          runtime: context.runtime,
+          requireReadyTransition: true,
+          retryBoundaryProbeOnly: true,
+        });
+      }
+      return;
+    }
+    this.#authSettlementRetries.set(key, attempts);
     const baseDelayMs =
       typeof this.#restoreRetryDelayMs === "number"
-        ? Math.min(this.#restoreRetryDelayMs, defaultDelayMs)
-        : defaultDelayMs;
+        ? Math.min(
+            this.#restoreRetryDelayMs,
+            AUTH_SETTLEMENT_RETRY_BASE_DELAY_MS,
+          )
+        : AUTH_SETTLEMENT_RETRY_BASE_DELAY_MS;
     const delayMs =
-      recoveredInFlight || reason === "stale_empty_snapshot" ? 0 : baseDelayMs;
+      reason === "stale_empty_snapshot" ? 0 : baseDelayMs * 2 ** (attempts - 1);
     this.#contextLogger(context.ref).log(
       "warn",
       "activation.auth_settlement_retry_scheduled",
@@ -2698,43 +2770,55 @@ export class ExecutorRegistry<
       }
       const paused = this.#pausedUnavailableRestores.get(key);
       if (paused) {
-        const readyNow =
-          !paused.requireReadyTransition &&
-          this.#restoreRecovery?.isRuntimeReady?.(context.runtime) === true;
-        let hasNewerInput = false;
-        if (!readyNow) {
-          const hasBaseline =
-            paused.pausedAtWaitingInputIds !== undefined ||
-            paused.pausedAtMaxInputSequence !== undefined;
-          if (!hasBaseline) {
-            // Older TeamHub builds omit waiting snapshot metadata; let live
-            // new-input events bypass an empty baseline pause so upgraded
-            // servers or newly arrived inputs self-heal while periodic scans
-            // stay paused.
-            hasNewerInput = source === "event";
-          } else {
-            const snapshot = await context
-              .refreshWaitingInputSnapshot()
-              .catch(() => undefined);
-            if (
-              paused.pausedAtWaitingInputIds !== undefined &&
-              snapshot?.waitingInputIds !== undefined
-            ) {
-              hasNewerInput = snapshot.waitingInputIds.some(
-                (id) => !paused.pausedAtWaitingInputIds!.has(id),
-              );
-            } else if (
-              paused.pausedAtMaxInputSequence !== undefined &&
-              snapshot?.maxInputSequence !== undefined
-            ) {
-              hasNewerInput =
-                BigInt(snapshot.maxInputSequence) >
-                BigInt(paused.pausedAtMaxInputSequence);
+        if (paused.retryBoundaryProbeOnly) {
+          // 503 boundary-read retry budget is exhausted: perform one light
+          // work-state probe without activating. Stay paused if work-state
+          // still fails; only unpause and activate once a boundary is readable.
+          const probed = await context
+            .refreshWaitingInputSnapshot()
+            .then(() => true)
+            .catch(() => false);
+          if (!probed) return;
+          this.#pausedUnavailableRestores.delete(key);
+        } else {
+          const readyNow =
+            !paused.requireReadyTransition &&
+            this.#restoreRecovery?.isRuntimeReady?.(context.runtime) === true;
+          let hasNewerInput = false;
+          if (!readyNow) {
+            const hasBaseline =
+              paused.pausedAtWaitingInputIds !== undefined ||
+              paused.pausedAtMaxInputSequence !== undefined;
+            if (!hasBaseline) {
+              // Older TeamHub builds omit waiting snapshot metadata; let live
+              // new-input events bypass an empty baseline pause so upgraded
+              // servers or newly arrived inputs self-heal while periodic scans
+              // stay paused.
+              hasNewerInput = source === "event";
+            } else {
+              const snapshot = await context
+                .refreshWaitingInputSnapshot()
+                .catch(() => undefined);
+              if (
+                paused.pausedAtWaitingInputIds !== undefined &&
+                snapshot?.waitingInputIds !== undefined
+              ) {
+                hasNewerInput = snapshot.waitingInputIds.some(
+                  (id) => !paused.pausedAtWaitingInputIds!.has(id),
+                );
+              } else if (
+                paused.pausedAtMaxInputSequence !== undefined &&
+                snapshot?.maxInputSequence !== undefined
+              ) {
+                hasNewerInput =
+                  BigInt(snapshot.maxInputSequence) >
+                  BigInt(paused.pausedAtMaxInputSequence);
+              }
             }
           }
+          if (!readyNow && !hasNewerInput) return;
+          this.#pausedUnavailableRestores.delete(key);
         }
-        if (!readyNow && !hasNewerInput) return;
-        this.#pausedUnavailableRestores.delete(key);
       }
       this.#contextLogger(ref).log("info", "activation.requested", {
         reason: "queued_input",
