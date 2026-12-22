@@ -11926,8 +11926,32 @@ it("parses and forwards opt-in PolyStrata prefill progress without breaking Open
 }, 30_000);
 
 it("preserves visible plain-text stopReason=length once incomplete-response retries exhaust while keeping truncated tool calls failing closed", async () => {
+  type MessageEndResult =
+    | {
+        message?: {
+          stopReason?: string;
+          errorMessage?: string;
+        };
+      }
+    | undefined;
   const { registerIncompleteResponseGuard, INCOMPLETE_RESPONSE_ERROR } =
-    await import("../tools/pi-incomplete-response.mjs");
+    (await import(
+      new URL("../tools/pi-incomplete-response.mjs", import.meta.url).href
+    )) as {
+      registerIncompleteResponseGuard: (
+        pi: {
+          on: (event: string, fn: (...args: unknown[]) => unknown) => void;
+        },
+        options: { maxConsecutiveRetries: number; maxRetriesPerRun: number },
+        deps: {
+          extractRequestMaxTokens: (
+            payload: Record<string, unknown>,
+          ) => number | undefined;
+          lengthIndicatesContextOverflow: () => boolean;
+        },
+      ) => void;
+      INCOMPLETE_RESPONSE_ERROR: string;
+    };
   const handlers = new Map<string, (...args: unknown[]) => unknown>();
   const pi = {
     on(event: string, fn: (...args: unknown[]) => unknown) {
@@ -11960,7 +11984,7 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
   const plainResult = handlers.get("message_end")?.(
     { message: plainTextMsg },
     ctx,
-  );
+  ) as MessageEndResult;
   expect(plainResult).toBeUndefined();
 
   // 2. Truncated tool call with retries exhausted STILL rewrites to stopReason="error" and omits via context_edit.
@@ -11980,7 +12004,7 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
   const toolResult = handlers.get("message_end")?.(
     { message: toolCallMsg },
     ctx,
-  );
+  ) as MessageEndResult;
   expect(toolResult?.message?.stopReason).toBe("error");
   expect(toolResult?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
 
@@ -11998,7 +12022,7 @@ it("preserves visible plain-text stopReason=length once incomplete-response retr
   const thinkingResult = handlers.get("message_end")?.(
     { message: thinkingOnlyMsg },
     ctx,
-  );
+  ) as MessageEndResult;
   expect(thinkingResult?.message?.stopReason).toBe("error");
   expect(thinkingResult?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
 });
