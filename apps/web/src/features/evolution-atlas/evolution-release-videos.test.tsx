@@ -78,10 +78,11 @@ describe("evolution release videos manifest & cross-language parity", () => {
       "v0.10.0",
       "v0.11.0",
       "v0.12.0",
+      "v0.13.0",
     ]);
     expect(resolveAtlasReleaseVideo("v0.11.0")?.status).toBe("ready");
     expect(resolveAtlasReleaseVideo("v0.12.0")?.status).toBe("ready");
-    expect(resolveAtlasReleaseVideo("v0.13.0")?.status).toBe("upcoming");
+    expect(resolveAtlasReleaseVideo("v0.13.0")?.status).toBe("ready");
     expect(resolveAtlasReleaseVideo("v0.3.3")?.version).toBe("v0.3.0");
     expect(resolveAtlasReleaseVideo("v0.7.1")?.version).toBe("v0.7.0");
     expect(resolveAtlasReleaseVideo("0.10.4")?.version).toBe("v0.10.0");
@@ -157,7 +158,7 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
 
     const { unmount } = renderAtlas();
 
-    // All 12 ready releases show spine play micro-badges; v0.13.0 shows a quiet upcoming indicator.
+    // All 13 ready releases show spine play micro-badges; no upcoming indicator remains on v0.12.0 or v0.13.0.
     for (const entry of READY_ATLAS_RELEASE_VIDEOS) {
       expect(
         screen.getByTestId(`evolution-spine-video-badge-${entry.version}`),
@@ -167,8 +168,8 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
       screen.queryByTestId("evolution-spine-video-upcoming-v0.12.0"),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByTestId("evolution-spine-video-upcoming-v0.13.0"),
-    ).toBeInTheDocument();
+      screen.queryByTestId("evolution-spine-video-upcoming-v0.13.0"),
+    ).not.toBeInTheDocument();
     expect(fetchSpy).not.toHaveBeenCalled();
 
     // Hovering v0.9.0 spine badge reveals compact motif preview popover without any network fetch
@@ -495,7 +496,7 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
       within(v12Card).getByTestId("evolution-inspector-watch-film"),
     ).toBeInTheDocument();
 
-    // Upcoming v0.13.0 node shows quiet upcoming message in Inspector
+    // Published v0.13.0 node shows its localized release film card and Watch button in Inspector
     fireEvent.click(
       screen.getByTestId("atlas-node-multimodal-hub-hardware-fit-v013"),
     );
@@ -504,10 +505,10 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     );
     expect(v13Card).toHaveAttribute("data-version", "v0.13.0");
     expect(v13Card).toHaveTextContent(
-      zhShard.evolutionAtlasVideos.inspectorUpcomingHint,
+      zhShard.evolutionAtlasVideos.release_v0_13_0_motif,
     );
     expect(
-      within(v13Card).queryByTestId("evolution-inspector-watch-film"),
-    ).not.toBeInTheDocument();
+      within(v13Card).getByTestId("evolution-inspector-watch-film"),
+    ).toBeInTheDocument();
   });
 });

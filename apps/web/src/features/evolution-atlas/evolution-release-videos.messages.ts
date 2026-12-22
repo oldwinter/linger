@@ -121,10 +121,10 @@ export const evolutionReleaseVideoMessages = defineMessages(
       "Connects local voice and images into traceable desktop outputs: Local Models Hub with Kokoro v1.1, Qwen3-TTS, FunASR Nano, Qwen3-ASR, ONNX embeddings/reranker, PP-OCRv6, and dual-lane background queues; in-place Live Center popovers with voice dictation and pin/box annotation; per-reply inference telemetry and one-click code downloads; all 9 IM channels in the Another Me side-chat tree; visible ~/LingerX/Assistants/ folders and unified Storage & Files; and low-memory Gateway Mode with native DeepSeek Harness.",
 
     release_v0_13_0_title:
-      "Multimodal Models Tuning, DeepSeek Extensions, CUA Takeover Guard & Inline Markdown",
-    release_v0_13_0_motif: "Production Cut Pending",
+      "Multimodal Models Tuning, DeepSeek Extensions, 3s Human Yield & Inline Markdown",
+    release_v0_13_0_motif: "The Yielding Halo: Shared-Desk Choreography",
     release_v0_13_0_summary:
-      "Expands Local Models Hub with open custom models, VAD card, memory pool breakdown, hardware-fit filter, inline quant picker, engine logs, BYOK aliases, and gateway timings; adds visual DeepSeek Harness Extensions with streaming and read-only bridge support; pauses Computer Use on human input with 3-second auto-resume; and brings WYSIWYG local Markdown preview editing plus local-first single-reply read aloud. Release showcase film is currently in production.",
+      "Pairs local multimodal power with calm human control: open custom models, Silero VAD, memory pool breakdown, hardware-fit filter, inline quantization picker, offline-redacted engine logs, BYOK aliases, and gateway timings; isolated DeepSeek Harness Extensions with startup self-check, token-by-token streaming bridge, and strict read-only Look Around; 3-second human-takeover pause during Computer Use; direct WYSIWYG local Markdown preview editing with properties tables; local-first single-reply read aloud; one-click continue on truncated replies; and seamless pre-upgrade context recovery.",
   },
 );
 
