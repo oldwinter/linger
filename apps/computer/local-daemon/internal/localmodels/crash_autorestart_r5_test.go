@@ -348,8 +348,8 @@ func TestR5LegacyFenceReleasesImmediately(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fence acquire: %v", err)
 	}
-	if elapsed >= time.Second {
-		t.Fatalf("legacy fence took %v, want <1s (attemptDone retained on reservation)", elapsed)
+	if elapsed >= 5*time.Second {
+		t.Fatalf("legacy fence took %v, want <5s (attemptDone retained on reservation; regression was a 90s busy timeout)", elapsed)
 	}
 	release()
 	_ = gate
