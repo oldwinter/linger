@@ -278,8 +278,8 @@ func TestExternalGatewayM1BCapabilitiesInstallSpecVersionCapAndModelsCap(t *test
 
 	// Dynamic capability matrix (zero hardcoded 6+2).
 	capsOn := ExternalGatewayRuntimeCapabilities(nil, true)
-	if len(capsOn) != 8 {
-		t.Fatalf("expected 8 runtime capabilities, got %d", len(capsOn))
+	if len(capsOn) != 9 {
+		t.Fatalf("expected 9 runtime capabilities, got %d", len(capsOn))
 	}
 	eligible := []string{}
 	byRT := map[string]ExternalGatewayRuntimeCapability{}
@@ -289,8 +289,11 @@ func TestExternalGatewayM1BCapabilitiesInstallSpecVersionCapAndModelsCap(t *test
 			eligible = append(eligible, c.Runtime)
 		}
 	}
-	if !slices.Equal(eligible, []string{"claude", "codex", "pi", "opencode"}) {
-		t.Fatalf("eligible runtimes = %v, want [claude codex pi opencode]", eligible)
+	if !slices.Equal(eligible, []string{"claude", "codex", "pi", "opencode", "dsh"}) {
+		t.Fatalf("eligible runtimes = %v, want [claude codex pi opencode dsh]", eligible)
+	}
+	if byRT["dsh"].Tier != ExternalGatewayTier1 || !byRT["dsh"].TakeoverEligible || byRT["dsh"].Protocol != "openai-chat" {
+		t.Fatalf("unexpected dsh cap: %+v", byRT["dsh"])
 	}
 	if byRT["gemini"].Status != "paused_unsupported_protocol" || byRT["gemini"].ReasonCode != ExternalGatewayErrAirlockUnsupportedProtocol {
 		t.Fatalf("unexpected gemini cap (airlock on): %+v", byRT["gemini"])

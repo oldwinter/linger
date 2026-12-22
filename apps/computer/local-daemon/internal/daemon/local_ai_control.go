@@ -27,6 +27,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -155,6 +157,8 @@ type LocalAiController struct {
 	pending               map[string]LocalAiPendingDecision
 	pendingOrder          []string
 	pendingWaiters        map[string]chan privacy.DecisionChoice
+	humanWaitersBySession map[string]int
+	onHumanWaitChange     func()
 	decisionsLog          map[string]string
 	decisionsOrder        []string
 	overrides             []approvedDecisionOverride
@@ -361,6 +365,42 @@ func (c *LocalAiController) SetHasActiveOperation(fn func() bool) {
 	c.mu.Unlock()
 }
 
+// SetOnHumanWaitChange registers an optional notification hook fired (outside
+// c.mu) whenever a synchronous Privacy Airlock human approval waiter begins or
+// finishes blocking.
+func (c *LocalAiController) SetOnHumanWaitChange(fn func()) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.onHumanWaitChange = fn
+	c.mu.Unlock()
+}
+
+// WaitingHumanDecisionSessions returns a snapshot map of active synchronous
+// Privacy Airlock human-approval waiter counts keyed by session ID, or nil when
+// no decision is currently blocking on a human.
+func (c *LocalAiController) WaitingHumanDecisionSessions() map[string]int {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.humanWaitersBySession) == 0 {
+		return nil
+	}
+	copied := make(map[string]int, len(c.humanWaitersBySession))
+	for k, v := range c.humanWaitersBySession {
+		if v > 0 {
+			copied[k] = v
+		}
+	}
+	if len(copied) == 0 {
+		return nil
+	}
+	return copied
+}
+
 // SetStateDir binds a private state directory for persisting non-secret Privacy
 // Airlock policy and glossary configuration across Daemon restarts. Raw vault
 // mappings remain strictly volatile in RAM and are never written to disk.
@@ -531,13 +571,21 @@ func (c *LocalAiController) resolveBlockedDecision(ctx context.Context, sessionI
 	waitTimeout = c.decisionWaitTimeout
 	shouldWait := waitTimeout > 0 && activeOp
 
-	var waitCh chan privacy.DecisionChoice
+	var (
+		waitCh           chan privacy.DecisionChoice
+		notifyWaitChange func()
+	)
 	if shouldWait {
 		waitCh = make(chan privacy.DecisionChoice, 1)
 		if c.pendingWaiters == nil {
 			c.pendingWaiters = map[string]chan privacy.DecisionChoice{}
 		}
 		c.pendingWaiters[decisionID] = waitCh
+		if c.humanWaitersBySession == nil {
+			c.humanWaitersBySession = map[string]int{}
+		}
+		c.humanWaitersBySession[sessionID]++
+		notifyWaitChange = c.onHumanWaitChange
 	}
 
 	c.pending[decisionID] = LocalAiPendingDecision{
@@ -557,6 +605,23 @@ func (c *LocalAiController) resolveBlockedDecision(ctx context.Context, sessionI
 	if !shouldWait {
 		return ""
 	}
+
+	if notifyWaitChange != nil {
+		notifyWaitChange()
+	}
+	defer func() {
+		c.mu.Lock()
+		if n := c.humanWaitersBySession[sessionID]; n <= 1 {
+			delete(c.humanWaitersBySession, sessionID)
+		} else {
+			c.humanWaitersBySession[sessionID] = n - 1
+		}
+		notify := c.onHumanWaitChange
+		c.mu.Unlock()
+		if notify != nil {
+			notify()
+		}
+	}()
 
 	timer := time.NewTimer(waitTimeout)
 	defer timer.Stop()
@@ -1377,6 +1442,11 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 		svc := c.localMedia
 		c.mu.RUnlock()
 		return svc.Manage(ctx, rawPayload)
+	case "local_ocr":
+		c.mu.RLock()
+		svc := c.localMedia
+		c.mu.RUnlock()
+		return svc.OCR(ctx, rawPayload)
 	case "hardware_accel_get":
 		return c.hardwareAccelGet(), nil
 	case "hardware_accel_set":
@@ -1388,6 +1458,16 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 			return nil, errors.New("invalid hardware_accel_set payload")
 		}
 		return c.hardwareAccelSet(*req.Enabled, req.Seq)
+	case "dsh_settings_get":
+		return c.dshSettingsGet()
+	case "dsh_settings_set":
+		var req struct {
+			AllowHostPlugins *bool `json:"allow_host_plugins"`
+		}
+		if len(rawPayload) == 0 || json.Unmarshal(rawPayload, &req) != nil || req.AllowHostPlugins == nil {
+			return nil, errors.New("invalid dsh_settings_set payload")
+		}
+		return c.dshSettingsSet(*req.AllowHostPlugins)
 	case "local_gateway_status":
 		c.mu.RLock()
 		svc := c.externalGateway
@@ -1449,6 +1529,43 @@ func (c *LocalAiController) hardwareAccelSet(enabled bool, seq int64) (map[strin
 		onChange(status.Enabled)
 	}
 	return hardwareAccelStatusMap(status), nil
+}
+
+func (c *LocalAiController) dshSettingsGet() (map[string]any, error) {
+	c.mu.RLock()
+	stateDir := c.stateDir
+	c.mu.RUnlock()
+	settings, err := localworkspace.ReadDSHSettings(stateDir)
+	if err != nil {
+		slog.Warn("dsh_settings.read_failed", "error", redact.Text(err.Error()))
+		return nil, err
+	}
+	res := map[string]any{
+		"allow_host_plugins": settings.AllowHostPlugins,
+	}
+	if settings.UpdatedAt != "" {
+		res["updated_at"] = settings.UpdatedAt
+	}
+	return res, nil
+}
+
+func (c *LocalAiController) dshSettingsSet(allowHostPlugins bool) (map[string]any, error) {
+	c.mu.RLock()
+	stateDir := c.stateDir
+	c.mu.RUnlock()
+	saved, err := localworkspace.WriteDSHSettings(stateDir, localworkspace.DSHSettings{
+		AllowHostPlugins: allowHostPlugins,
+	})
+	if err != nil {
+		return nil, err
+	}
+	res := map[string]any{
+		"allow_host_plugins": saved.AllowHostPlugins,
+	}
+	if saved.UpdatedAt != "" {
+		res["updated_at"] = saved.UpdatedAt
+	}
+	return res, nil
 }
 
 func hardwareAccelStatusMap(status multimodal.HardwareAccelStatus) map[string]any {

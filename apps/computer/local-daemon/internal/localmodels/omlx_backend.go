@@ -668,15 +668,34 @@ func (b *OMLXBackend) Stop(ctx context.Context) error {
 	defer timer.Stop()
 	select {
 	case <-exited:
+		b.revokeRuntimeDescriptorOnStop()
 		return nil
 	case <-timer.C:
 		_ = killOMLXGroup(cmd)
 		<-exited
+		b.revokeRuntimeDescriptorOnStop()
 		return nil
 	case <-ctx.Done():
 		_ = killOMLXGroup(cmd)
 		<-exited
+		b.revokeRuntimeDescriptorOnStop()
 		return ctx.Err()
+	}
+}
+
+func (b *OMLXBackend) revokeRuntimeDescriptorOnStop() {
+	if b == nil {
+		return
+	}
+	descriptorPath := strings.TrimSpace(b.cfg.RuntimeDescriptorPath)
+	b.mu.Lock()
+	b.hasWrittenDescriptor = false
+	b.hasDescriptor = false
+	b.mu.Unlock()
+	if descriptorPath != "" {
+		if err := revokeOMLXRuntimeDescriptor(descriptorPath); err != nil {
+			slog.Warn("local_models.omlx_runtime_descriptor_revoke_failed", "error", err)
+		}
 	}
 }
 
@@ -2004,7 +2023,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		UpdatedAt:      now.UTC().Format(time.RFC3339),
 	}
 
-	var shouldWriteDescriptor bool
+	var contentChanged bool
 	descriptorPath := strings.TrimSpace(b.cfg.RuntimeDescriptorPath)
 	b.mu.Lock()
 	b.servedModels = servedByWireID
@@ -2014,21 +2033,19 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	b.lastDescriptor = descriptor
 	b.hasDescriptor = true
 	if descriptorPath != "" && (!b.hasWrittenDescriptor || !b.lastWrittenDescriptor.sameContent(descriptor)) {
-		shouldWriteDescriptor = true
+		contentChanged = true
 	}
 	b.mu.Unlock()
 
-	if shouldWriteDescriptor {
-		if encoded, encErr := json.MarshalIndent(descriptor, "", "  "); encErr == nil {
-			encoded = append(encoded, '\n')
-			if writeErr := writePrivateFileAtomic(descriptorPath, encoded); writeErr != nil {
-				slog.Warn("local_models.omlx_runtime_descriptor_write_failed", "error", writeErr)
-			} else {
-				b.mu.Lock()
-				b.lastWrittenDescriptor = descriptor
-				b.hasWrittenDescriptor = true
-				b.mu.Unlock()
-			}
+	if descriptorPath != "" {
+		wrote, writeErr := publishOMLXRuntimeDescriptor(descriptorPath, descriptor, contentChanged)
+		if writeErr != nil {
+			slog.Warn("local_models.omlx_runtime_descriptor_write_failed", "error", writeErr)
+		} else if wrote {
+			b.mu.Lock()
+			b.lastWrittenDescriptor = descriptor
+			b.hasWrittenDescriptor = true
+			b.mu.Unlock()
 		}
 	}
 

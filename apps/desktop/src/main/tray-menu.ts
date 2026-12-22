@@ -6,6 +6,7 @@ import type {
   DesktopInterfaceMode,
   DesktopResourceHealth,
   DesktopSettings,
+  PowerAwakeStateSnapshot,
   UpdateScope,
   WorldRadioDesktopState,
 } from "../shared/api.js";
@@ -37,6 +38,8 @@ export const RESOURCES_NAVIGATE_PATH = "/settings/resources";
 export const LOCAL_MODEL_CHECKUP_NAVIGATE_PATH = "/settings/models/checkup";
 export const PINNED_CARDS_NAVIGATE_PATH = "/library/pinned-cards";
 export const SETTINGS_NAVIGATE_PATH = "/settings";
+export const POWER_AWAKE_SETTINGS_NAVIGATE_PATH =
+  "/settings/general#power-awake";
 export const ABOUT_NAVIGATE_PATH = "/settings/about";
 export const EVOLUTION_ATLAS_NAVIGATE_PATH = "/evolution";
 
@@ -70,6 +73,9 @@ export const TRAY_MENU_SF_SYMBOLS = {
   "pinned-cards": "rectangle.on.rectangle",
   "close-all": "xmark.rectangle",
   "keep-online": "cup.and.saucer",
+  "power-awake-active": "sun.max",
+  "power-awake-paused": "moon.zzz",
+  "power-awake-low-battery": "battery.25",
   "hud-island": "capsule.inset.filled",
   "reset-position": "arrow.counterclockwise",
   "interface-simple": "leaf",
@@ -149,6 +155,8 @@ export type TrayAction =
   | "toggle-hud-island"
   | "reset-hud-island-position"
   | "toggle-prevent-sleep"
+  | "toggle-power-awake-pause"
+  | "open-power-awake-settings"
   | "set-interface-mode"
   | "enter-gateway-mode"
   | "exit-gateway-mode"
@@ -216,6 +224,8 @@ export interface TrayMenuState {
   readonly status: StatusSummary;
   readonly preventSleep: boolean;
   readonly closedLid?: DesktopSettings["closedLid"];
+  // Active smart power-awake guard status shared across Full & Gateway modes.
+  readonly powerAwake?: PowerAwakeStateSnapshot;
   readonly enrolled: boolean;
   readonly platform?: NodeJS.Platform;
   readonly now?: number;
@@ -894,6 +904,59 @@ function joinMenuSections(
   return result;
 }
 
+function powerAwakeMenuItem(
+  powerAwake: PowerAwakeStateSnapshot | undefined,
+  t: Translate,
+  isMac: boolean,
+): TrayMenuItem | null {
+  if (!powerAwake) return null;
+  switch (powerAwake.effectiveState) {
+    case "blocking":
+      return {
+        kind: "action",
+        action: "toggle-power-awake-pause",
+        icon: "power-awake-active",
+        label: t(m.powerAwakeRunning),
+        sublabel: t(m.powerAwakeClickToPause),
+      };
+    case "paused_manual": {
+      const keepOnlineSuffix = powerAwake.keepOnlineActive
+        ? t(m.powerAwakePausedKeepOnline)
+        : undefined;
+      return {
+        kind: "action",
+        action: "toggle-power-awake-pause",
+        icon: "power-awake-paused",
+        // Electron only renders `sublabel` natively on macOS; inline the Keep
+        // Online notice on Linux/Windows so users still see accurate state.
+        label:
+          !isMac && keepOnlineSuffix
+            ? `${t(m.powerAwakePaused)} · ${keepOnlineSuffix}`
+            : t(m.powerAwakePaused),
+        sublabel: keepOnlineSuffix ?? t(m.powerAwakeClickToResume),
+      };
+    }
+    case "paused_low_battery": {
+      const keepOnlineSuffix = powerAwake.keepOnlineActive
+        ? t(m.powerAwakePausedKeepOnline)
+        : undefined;
+      return {
+        kind: "action",
+        action: "open-power-awake-settings",
+        icon: "power-awake-low-battery",
+        label:
+          !isMac && keepOnlineSuffix
+            ? `${t(m.powerAwakeLowBattery)} · ${keepOnlineSuffix}`
+            : t(m.powerAwakeLowBattery),
+        sublabel: keepOnlineSuffix ?? t(m.powerAwakeOpenSettings),
+      };
+    }
+    case "idle":
+    case "off":
+      return null;
+  }
+}
+
 function liveStatusSublabel(
   state: TrayMenuState,
   t: Translate,
@@ -904,22 +967,33 @@ function liveStatusSublabel(
     return appName ? `${t(m.computerUse)} · ${appName}` : t(m.computerUse);
   }
   const deferred = state.deferredUpgrade;
-  if (!deferred || deferred.phase === "idle") return undefined;
-  const version = deferred.targetVersion ?? "";
-  if (deferred.phase === "switching") {
-    return t(m.deferredEngineSwitching, { version });
+  if (deferred && deferred.phase !== "idle") {
+    const version = deferred.targetVersion ?? "";
+    if (deferred.phase === "switching") {
+      return t(m.deferredEngineSwitching, { version });
+    }
+    if (deferred.phase === "failed") {
+      return t(m.deferredEngineFailed);
+    }
+    const activeCount =
+      sanitizeNonNegativeInt(deferred.activeOperations) +
+      sanitizeNonNegativeInt(deferred.activeModelInvokes);
+    return deferred.mode === "draining"
+      ? t(m.deferredEngineDraining, { version })
+      : activeCount > 0
+        ? t(m.deferredEnginePending, { version, count: activeCount })
+        : t(m.deferredEngineIdlePending, { version });
   }
-  if (deferred.phase === "failed") {
-    return t(m.deferredEngineFailed);
+  if (state.powerAwake?.effectiveState === "blocking") {
+    return t(m.powerAwakeRunning);
   }
-  const activeCount =
-    sanitizeNonNegativeInt(deferred.activeOperations) +
-    sanitizeNonNegativeInt(deferred.activeModelInvokes);
-  return deferred.mode === "draining"
-    ? t(m.deferredEngineDraining, { version })
-    : activeCount > 0
-      ? t(m.deferredEnginePending, { version, count: activeCount })
-      : t(m.deferredEngineIdlePending, { version });
+  if (state.powerAwake?.effectiveState === "paused_manual") {
+    return t(m.powerAwakePaused);
+  }
+  if (state.powerAwake?.effectiveState === "paused_low_battery") {
+    return t(m.powerAwakeLowBattery);
+  }
+  return undefined;
 }
 
 function liveStatusSubmenu(
@@ -1023,6 +1097,8 @@ function liveStatusSubmenu(
   }
 
   statusItems.push(...computerUseItems(state.computerUseApps, t));
+  const awakeItem = powerAwakeMenuItem(state.powerAwake, t, isMac);
+  if (awakeItem) statusItems.push(awakeItem);
 
   const deferredItems = deferredUpgradeItems(state.deferredUpgrade, t);
 
@@ -1435,16 +1511,27 @@ function gatewayModeTrayMenu(
   const baseUrl = gw?.baseUrl || `http://127.0.0.1:${port}/v1`;
   const loadedCount = sanitizeNonNegativeInt(gw?.loadedModelCount);
 
+  const baseSublabel =
+    loadedCount > 0
+      ? t(m.gatewayModeSublabelLoaded, { count: loadedCount })
+      : t(m.gatewayModeSublabelLowMem);
+  const awakeHeaderSuffix =
+    state.powerAwake?.effectiveState === "blocking"
+      ? t(m.powerAwakeShortActive)
+      : state.powerAwake?.effectiveState === "paused_manual"
+        ? t(m.powerAwakeShortPaused)
+        : state.powerAwake?.effectiveState === "paused_low_battery"
+          ? t(m.powerAwakeShortLowBattery)
+          : undefined;
   const headerSection: TrayMenuItem[] = [
     {
       kind: "label",
       label: running
         ? t(m.gatewayModeStatusRunning, { port })
         : t(m.gatewayModeStatusStopped),
-      sublabel:
-        loadedCount > 0
-          ? t(m.gatewayModeSublabelLoaded, { count: loadedCount })
-          : t(m.gatewayModeSublabelLowMem),
+      sublabel: awakeHeaderSuffix
+        ? `${baseSublabel} · ${awakeHeaderSuffix}`
+        : baseSublabel,
     },
   ];
 
@@ -1479,6 +1566,11 @@ function gatewayModeTrayMenu(
 
   const airgapEnabled = Boolean(state.airgapEnabled);
   const airgapBlocked = sanitizeNonNegativeInt(state.airgapBlockedCount);
+  const gatewayAwakeItem = powerAwakeMenuItem(
+    state.powerAwake,
+    t,
+    (state.platform ?? process.platform) === "darwin",
+  );
   const modesSubmenu: TrayMenuItem = {
     kind: "submenu",
     icon: airgapEnabled ? "airgap" : "gateway-mode",
@@ -1490,9 +1582,18 @@ function gatewayModeTrayMenu(
               ? t(m.airgapSublabelBlocked, { count: airgapBlocked })
               : t(m.airgapSublabelActive),
         }
-      : {}),
+      : state.powerAwake?.effectiveState === "blocking"
+        ? { sublabel: t(m.powerAwakeRunning) }
+        : state.powerAwake?.effectiveState === "paused_manual"
+          ? { sublabel: t(m.powerAwakePaused) }
+          : state.powerAwake?.effectiveState === "paused_low_battery"
+            ? { sublabel: t(m.powerAwakeLowBattery) }
+            : {}),
     items: joinMenuSections([
-      [airgapModeItem(state, t)],
+      [
+        airgapModeItem(state, t),
+        ...(gatewayAwakeItem ? [gatewayAwakeItem] : []),
+      ],
       [
         {
           kind: "action",

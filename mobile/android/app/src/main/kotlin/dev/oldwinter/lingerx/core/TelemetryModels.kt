@@ -541,7 +541,7 @@ object ContextGaugeMapper {
     const val BAD_THRESHOLD_PCT: Double = 85.0
     const val COMPACTION_NEAR_RATIO: Double = 0.90
 
-    private val BYOR_RUNTIMES = setOf("gemini", "cursor", "opencode", "hermes")
+    private val BYOR_RUNTIMES = setOf("gemini", "cursor", "opencode", "hermes", "dsh")
 
     fun isByorUnavailable(item: RoomAgentContextTelemetryDto?): Boolean {
         if (item == null) return false

@@ -95,6 +95,7 @@ var baseRuntimeAllowlist = map[string]struct{}{
 	"OPENCODE_CONFIG_DIR": {},
 	"OPENCODE_CONFIG":     {},
 	"HERMES_HOME":         {},
+	"DSH_HOME":            {},
 	"HERDR_SOCKET_PATH":   {},
 	"HC_INSTALL_DIR":      {},
 	"HC_SESSION":          {},
@@ -102,6 +103,7 @@ var baseRuntimeAllowlist = map[string]struct{}{
 
 	// Non-secret runtime traffic toggle.
 	"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": {},
+	"DSH_TELEMETRY_DISABLED":                   {},
 }
 
 // runtimeAuthKeyAllowlist maps each runtime type to the minimal API key
@@ -114,6 +116,7 @@ var runtimeAuthKeyAllowlist = map[string][]string{
 	"cursor":      {"CURSOR_API_KEY"},
 	"opencode":    {"OPENCODE_API_KEY"},
 	"hermes":      {"HERMES_API_KEY"},
+	"dsh":         {"DEEPSEEK_API_KEY"},
 }
 
 // ProcessEnvironment returns the current environment. Windows keys are upper

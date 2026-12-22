@@ -139,8 +139,8 @@ func TestSecurityContractCodexHooksAndProtectedPathsAcrossRuntimes(t *testing.T)
 		t.Fatalf("Codex read_only_sweep rules must not emit allow rules:\n%s", rulesText)
 	}
 
-	// Verify permission.Reviewer blocks protected paths, write+teamhub bypasses, and mutating commands across all 8 runtimes.
-	runtimes := []string{"codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"}
+	// Verify permission.Reviewer blocks protected paths, write+teamhub bypasses, and mutating commands across all 9 runtimes.
+	runtimes := []string{"codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh"}
 	for _, rt := range runtimes {
 		t.Run(rt, func(t *testing.T) {
 			roReviewer := &permission.Reviewer{

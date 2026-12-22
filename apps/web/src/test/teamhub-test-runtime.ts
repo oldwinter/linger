@@ -1504,6 +1504,42 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     )
     .on(
       "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-settings",
+      ({ params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        return {
+          allow_host_plugins: false,
+          computer_id: computer.computer_id,
+          online: computer.status === "online",
+        };
+      },
+    )
+    .on(
+      "PUT",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-settings",
+      ({ body, params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        const allowHostPlugins =
+          typeof body === "object" &&
+          body !== null &&
+          "allow_host_plugins" in body &&
+          Boolean(body.allow_host_plugins);
+        return {
+          allow_host_plugins: allowHostPlugins,
+          computer_id: computer.computer_id,
+          online: computer.status === "online",
+          updated_at: "2026-12-22T02:00:00.000Z",
+        };
+      },
+    )
+    .on(
+      "GET",
       "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel",
       ({ params }) => {
         const computer = seed.localComputers.find(

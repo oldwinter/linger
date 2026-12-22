@@ -78,6 +78,7 @@ func propReadOnlyAllowlistSet() map[string]struct{} {
 		http.MethodPost + " /api/agent/v1/computer/herdr-core/call",
 		http.MethodPost + " /api/agent/v1/computer/local-media/models",
 		http.MethodPost + " /api/agent/v1/computer/local-media/jobs/:jobId",
+		http.MethodPost + " /api/agent/v1/computer/local-ocr",
 		http.MethodPost + " /api/agent/v1/proactive/subscriptions/list",
 		http.MethodPost + " /api/agent/v1/webhooks/query",
 		http.MethodPost + " /api/agent/v1/webhooks/get",

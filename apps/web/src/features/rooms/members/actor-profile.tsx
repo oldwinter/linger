@@ -759,6 +759,7 @@ function PanelAgentRuntimeDetails({
     cursor: "Cursor CLI",
     opencode: "OpenCode",
     hermes: "Hermes",
+    dsh: "DeepSeek Harness",
   }[type];
   const computer =
     localRuntime?.display_name ||

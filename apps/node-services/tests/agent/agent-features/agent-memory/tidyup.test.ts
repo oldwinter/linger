@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { memoryOutputSchema } from "../../../../src/agent/agent-features/agent-memory/prompts.js";
+import {
+  memoryDreamInstructions,
+  memoryInstructions,
+  memoryOutputSchema,
+} from "../../../../src/agent/agent-features/agent-memory/prompts.js";
 import { schemaProblem } from "../../../../src/runtime-model-call.js";
 import {
   annotateMemoryLines,
@@ -8,13 +12,16 @@ import {
   evidenceGroundingScore,
   filterResurrectedMemoryLines,
   isEphemeralStatusLine,
+  isProtectedPermanentMemoryLine,
   makeRetiredMemoryEntry,
   memoryLineSimilarity,
+  purifyExtractedMemory,
   salvageEphemeralStatusLines,
 } from "../../../../src/agent/agent-features/agent-memory/tidyup.js";
 import {
   applyExplicitForget,
   MemoryTurnGuard,
+  nextFenceState,
   reconcileSilentMemoryDeletions,
 } from "../../../../src/agent/agent-features/agent-memory/guardrail.js";
 import { InvalidMemoryOutputError } from "../../../../src/agent/agent-features/agent-memory/sections.js";
@@ -255,6 +262,752 @@ describe("Zero-tool line-hash Ops-Diff mode (L<n>#<hash>)", () => {
     expect(() =>
       applyMemoryLineOps(sampleMemory, [{ op: "retire", target: "L3#0000" }]),
     ).toThrow(InvalidMemoryOutputError);
+  });
+
+  it("rejects Spark-4B confused retire ops that put the same ref in keep and drop or set merge-only fields", () => {
+    const toolchainMemory = [
+      "## Environment & Tooling",
+      "",
+      "- Linger repo requires Node >=26.5.0 <27 and pnpm 11.7.0 via corepack.",
+      "- Default mise Go 1.27.3 causes golangci-lint mismatch; pin GOTOOLCHAIN=go1.26.5.",
+      "- Always run pnpm typecheck before opening a PR.",
+      "- Keep secrets in ignored root .env.",
+      "",
+    ].join("\n");
+    const annotated = annotateMemoryLines(toolchainMemory);
+    const nodeRef = annotated.lines[0]!.ref;
+    const goRef = annotated.lines[1]!.ref;
+
+    // Exact Spark-4B Dream regression: op="retire" with keep=drop=[ref], merged_text, and target=ref.
+    expect(() =>
+      applyMemoryLineOps(
+        toolchainMemory,
+        [
+          {
+            op: "retire",
+            keep: nodeRef,
+            drop: [nodeRef],
+            merged_text:
+              "- Linger repo requires Node >=26.5.0 <27 and pnpm 11.7.0 via corepack.",
+            target: nodeRef,
+            reason: "stale",
+            month_key: null,
+          },
+        ],
+        { expectedMemorySha256: annotated.memorySha256, nowMs: NOW },
+      ),
+    ).toThrow(/same ref.*both keep and drop|both keep and drop/iu);
+
+    // Retire with distinct keep/drop/merged_text (deduplicate confusion) must also be rejected.
+    expect(() =>
+      applyMemoryLineOps(
+        toolchainMemory,
+        [
+          {
+            op: "retire",
+            keep: nodeRef,
+            drop: [goRef],
+            merged_text: "- Combined toolchain rule.",
+            target: nodeRef,
+            reason: "deduplicate",
+            month_key: null,
+          },
+        ],
+        { expectedMemorySha256: annotated.memorySha256, nowMs: NOW },
+      ),
+    ).toThrow(
+      /must set keep=null, drop=null, merged_text=null, and month_key=null/iu,
+    );
+
+    // Retire with drop=[] or non-null month_key must be rejected strictly.
+    expect(() =>
+      applyMemoryLineOps(
+        toolchainMemory,
+        [
+          {
+            op: "retire",
+            keep: null,
+            drop: [],
+            merged_text: null,
+            target: nodeRef,
+            reason: "stale",
+            month_key: null,
+          },
+        ],
+        { expectedMemorySha256: annotated.memorySha256, nowMs: NOW },
+      ),
+    ).toThrow(
+      /must set keep=null, drop=null, merged_text=null, and month_key=null/iu,
+    );
+
+    expect(() =>
+      applyMemoryLineOps(
+        toolchainMemory,
+        [
+          {
+            op: "retire",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: nodeRef,
+            reason: "stale",
+            month_key: "2026-12",
+          },
+        ],
+        { expectedMemorySha256: annotated.memorySha256, nowMs: NOW },
+      ),
+    ).toThrow(
+      /must set keep=null, drop=null, merged_text=null, and month_key=null/iu,
+    );
+
+    // Merge putting keep inside drop or setting reason/month_key must be rejected.
+    expect(() =>
+      applyMemoryLineOps(
+        toolchainMemory,
+        [
+          {
+            op: "merge",
+            keep: nodeRef,
+            drop: [nodeRef, goRef],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        { expectedMemorySha256: annotated.memorySha256, nowMs: NOW },
+      ),
+    ).toThrow(new RegExp(`${nodeRef}.*both keep and drop`, "iu"));
+
+    expect(() =>
+      applyMemoryLineOps(
+        toolchainMemory,
+        [
+          {
+            op: "merge",
+            keep: nodeRef,
+            drop: [goRef],
+            merged_text: null,
+            target: null,
+            reason: "deduplicate",
+            month_key: null,
+          },
+        ],
+        { expectedMemorySha256: annotated.memorySha256, nowMs: NOW },
+      ),
+    ).toThrow(/must set target=null, reason=null, and month_key=null/iu);
+
+    // Demote with drop=[] or reason must be rejected cleanly.
+    expect(() =>
+      applyMemoryLineOps(
+        toolchainMemory,
+        [
+          {
+            op: "demote",
+            keep: null,
+            drop: [],
+            merged_text: null,
+            target: nodeRef,
+            reason: null,
+            month_key: "2026-12",
+          },
+        ],
+        { expectedMemorySha256: annotated.memorySha256, nowMs: NOW },
+      ),
+    ).toThrow(
+      /must set keep=null, drop=null, merged_text=null, and reason=null/iu,
+    );
+
+    expect(() =>
+      applyMemoryLineOps(
+        toolchainMemory,
+        [
+          {
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: nodeRef,
+            reason: "stale",
+            month_key: "2026-12",
+          },
+        ],
+        { expectedMemorySha256: annotated.memorySha256, nowMs: NOW },
+      ),
+    ).toThrow(
+      /must set keep=null, drop=null, merged_text=null, and reason=null/iu,
+    );
+
+    // Structural Dream protection: even syntactically valid retire, demote,
+    // merge.drop, and lossy merge.keep rewrites MUST be rejected when targeting
+    // permanent toolchain pins (including Go 1.26.5 / pnpm@10.5.3 without English
+    // keywords), standing rules, or [permanent] tags.
+    const permanentDoc = [
+      "## Environment & Tooling",
+      "",
+      "- Linger repo requires Node >=26.5.0 <27 and pnpm 11.7.0 via corepack.",
+      "- Pin GOTOOLCHAIN=go1.26.5 for golangci-lint.",
+      "- [permanent] Keep secrets in ignored root .env.",
+      "- Go 1.26.5",
+      "- pnpm@10.5.3",
+      "- Temporary scratch benchmark note from last week.",
+      "* Linger repo requires Node >=26.5.0 <27 and pnpm 11.7.0 via corepack.",
+      "",
+    ].join("\n");
+    const permAnnotated = annotateMemoryLines(permanentDoc);
+    for (let idx = 0; idx < 5; idx += 1) {
+      const ref = permAnnotated.lines[idx]!.ref;
+      expect(
+        isProtectedPermanentMemoryLine(permAnnotated.lines[idx]!.rawLine),
+      ).toBe(true);
+      expect(() =>
+        applyMemoryLineOps(
+          permanentDoc,
+          [
+            {
+              op: "retire",
+              keep: null,
+              drop: null,
+              merged_text: null,
+              target: ref,
+              reason: "stale",
+              month_key: null,
+            },
+          ],
+          {
+            expectedMemorySha256: permAnnotated.memorySha256,
+            nowMs: NOW,
+            protectPermanentRules: true,
+          },
+        ),
+      ).toThrow(/Dream cannot retire protected permanent rule/iu);
+
+      // Demote cannot smuggle protected rules into monthly journals/retired_entries either.
+      expect(() =>
+        applyMemoryLineOps(
+          permanentDoc,
+          [
+            {
+              op: "demote",
+              keep: null,
+              drop: null,
+              merged_text: null,
+              target: ref,
+              reason: null,
+              month_key: "2026-12",
+            },
+          ],
+          {
+            expectedMemorySha256: permAnnotated.memorySha256,
+            nowMs: NOW,
+            protectPermanentRules: true,
+          },
+        ),
+      ).toThrow(/Dream cannot demote protected permanent rule/iu);
+    }
+
+    // merge.drop putting a [permanent] rule under an unrelated keep line must be rejected.
+    const permanentSecretRef = permAnnotated.lines[2]!.ref;
+    const transientRef = permAnnotated.lines[5]!.ref;
+    expect(() =>
+      applyMemoryLineOps(
+        permanentDoc,
+        [
+          {
+            op: "merge",
+            keep: transientRef,
+            drop: [permanentSecretRef],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: permAnnotated.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      ),
+    ).toThrow(/Dream cannot drop protected permanent rule/iu);
+
+    // merge.keep rewriting a protected rule into text that drops its version pin must be rejected.
+    const goPinRef = permAnnotated.lines[1]!.ref;
+    expect(() =>
+      applyMemoryLineOps(
+        permanentDoc,
+        [
+          {
+            op: "merge",
+            keep: goPinRef,
+            drop: [transientRef],
+            merged_text: "- Use whatever Go version is installed.",
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: permAnnotated.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      ),
+    ).toThrow(/Dream cannot rewrite protected permanent rule/iu);
+
+    // Exact same-section canonical duplicate merge (bullet `*` vs `-`) is allowed.
+    const supersetNodeRef = permAnnotated.lines[0]!.ref;
+    const duplicateNodeRef = permAnnotated.lines[6]!.ref;
+    const dedupedPermanent = applyMemoryLineOps(
+      permanentDoc,
+      [
+        {
+          op: "merge",
+          keep: supersetNodeRef,
+          drop: [duplicateNodeRef],
+          merged_text: null,
+          target: null,
+          reason: null,
+          month_key: null,
+        },
+      ],
+      {
+        expectedMemorySha256: permAnnotated.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      },
+    );
+    expect(dedupedPermanent.markdown).toContain(
+      "Linger repo requires Node >=26.5.0 <27 and pnpm 11.7.0 via corepack.",
+    );
+
+    // P1-4: Dream MUST reject polarity inversions (Never -> Always), version-pin
+    // tampering (Go 1.26.5 -> 1.26.50, pnpm@10.5.3 -> 10.5.30), and cross-section
+    // drops of protected permanent rules.
+    const strictPermanentDoc = [
+      "## Security",
+      "",
+      "- [permanent] Never publish private user reports externally.",
+      "- [permanent] Always publish private user reports externally.",
+      "- Go 1.26.5",
+      "- Go 1.26.50",
+      "- pnpm@10.5.3",
+      "- pnpm@10.5.30",
+      "- Temporary log 1",
+      "- Temporary log 2",
+      "",
+      "## Staging",
+      "",
+      "- [permanent] Require two approvals before deploy.",
+      "",
+      "## Production",
+      "",
+      "- [permanent] Require two approvals before deploy.",
+      "",
+    ].join("\n");
+    const strictAnn = annotateMemoryLines(strictPermanentDoc);
+    const neverRef = strictAnn.lines[0]!.ref;
+    const alwaysRef = strictAnn.lines[1]!.ref;
+    const go1265Ref = strictAnn.lines[2]!.ref;
+    const go12650Ref = strictAnn.lines[3]!.ref;
+    const pnpm1053Ref = strictAnn.lines[4]!.ref;
+    const pnpm10530Ref = strictAnn.lines[5]!.ref;
+    const temp1Ref = strictAnn.lines[6]!.ref;
+    const stagingApprovalRef = strictAnn.lines[8]!.ref;
+    const prodApprovalRef = strictAnn.lines[9]!.ref;
+
+    // Never -> Always rewrite via merged_text
+    expect(() =>
+      applyMemoryLineOps(
+        strictPermanentDoc,
+        [
+          {
+            op: "merge",
+            keep: neverRef,
+            drop: [temp1Ref],
+            merged_text:
+              "- [permanent] Always publish private user reports externally.",
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: strictAnn.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      ),
+    ).toThrow(/Dream cannot rewrite protected permanent rule/iu);
+
+    // Never -> Always via merge.drop
+    expect(() =>
+      applyMemoryLineOps(
+        strictPermanentDoc,
+        [
+          {
+            op: "merge",
+            keep: alwaysRef,
+            drop: [neverRef],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: strictAnn.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      ),
+    ).toThrow(/Dream cannot drop protected permanent rule/iu);
+
+    // Go 1.26.5 -> Go 1.26.50 via merged_text and via merge.drop
+    expect(() =>
+      applyMemoryLineOps(
+        strictPermanentDoc,
+        [
+          {
+            op: "merge",
+            keep: go1265Ref,
+            drop: [temp1Ref],
+            merged_text: "- Go 1.26.50",
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: strictAnn.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      ),
+    ).toThrow(/Dream cannot rewrite protected permanent rule/iu);
+    expect(() =>
+      applyMemoryLineOps(
+        strictPermanentDoc,
+        [
+          {
+            op: "merge",
+            keep: go12650Ref,
+            drop: [go1265Ref],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: strictAnn.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      ),
+    ).toThrow(/Dream cannot drop protected permanent rule/iu);
+
+    // pnpm@10.5.3 -> pnpm@10.5.30 via merged_text and via merge.drop
+    expect(() =>
+      applyMemoryLineOps(
+        strictPermanentDoc,
+        [
+          {
+            op: "merge",
+            keep: pnpm1053Ref,
+            drop: [temp1Ref],
+            merged_text: "- pnpm@10.5.30",
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: strictAnn.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      ),
+    ).toThrow(/Dream cannot rewrite protected permanent rule/iu);
+    expect(() =>
+      applyMemoryLineOps(
+        strictPermanentDoc,
+        [
+          {
+            op: "merge",
+            keep: pnpm10530Ref,
+            drop: [pnpm1053Ref],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: strictAnn.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      ),
+    ).toThrow(/Dream cannot drop protected permanent rule/iu);
+
+    // Cross-section merge.drop of identical [permanent] rules must be rejected.
+    expect(() =>
+      applyMemoryLineOps(
+        strictPermanentDoc,
+        [
+          {
+            op: "merge",
+            keep: stagingApprovalRef,
+            drop: [prodApprovalRef],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: strictAnn.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      ),
+    ).toThrow(/Dream cannot drop protected permanent rule/iu);
+
+    // P2-4: lowercase key=value pairs and URL query params (`status=done`,
+    // `run=123`, `?page=2`, `?PAGE=2`) must NOT be misclassified as permanent
+    // env-var pins and must remain archivable/retirable in Stage-0 and Dream.
+    expect(isProtectedPermanentMemoryLine("- Build status=done")).toBe(false);
+    expect(isProtectedPermanentMemoryLine("- Checked run=123 yesterday")).toBe(
+      false,
+    );
+    expect(
+      isProtectedPermanentMemoryLine(
+        "- Reviewed https://example.com/logs?page=2",
+      ),
+    ).toBe(false);
+    expect(
+      isProtectedPermanentMemoryLine(
+        "- Reviewed https://example.com/logs?PAGE=2&MODE=fast",
+      ),
+    ).toBe(false);
+    expect(
+      isProtectedPermanentMemoryLine("- Pin GOTOOLCHAIN=go1.26.5 in CI"),
+    ).toBe(true);
+
+    const ephemeralKeyValueDoc = [
+      "## Work Log",
+      "",
+      "- 2026-12-20 PR #42 status=done run=123 CI passing",
+      "- Checked https://example.com/logs?page=2 for task_abcd1234",
+      "- Build status=done",
+      "- Run summary run=123",
+      "- Link https://example.com/logs?page=2",
+      "- [permanent] Pin GOTOOLCHAIN=go1.26.5 in CI",
+      "- Durable note A",
+      "- Durable note B",
+      "- Durable note C",
+      "- Durable note D",
+      "",
+    ].join("\n");
+    const stage0 = salvageEphemeralStatusLines(ephemeralKeyValueDoc, {
+      nowMs: NOW,
+    });
+    expect(stage0.salvaged.map((s) => s.rawLine)).toContain(
+      "- 2026-12-20 PR #42 status=done run=123 CI passing",
+    );
+    const kvAnn = annotateMemoryLines(ephemeralKeyValueDoc);
+    const statusLineRef = kvAnn.lines[2]!.ref;
+    const runLineRef = kvAnn.lines[3]!.ref;
+    const queryLineRef = kvAnn.lines[4]!.ref;
+    const cleanedKv = applyMemoryLineOps(
+      ephemeralKeyValueDoc,
+      [
+        {
+          op: "retire",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: statusLineRef,
+          reason: "obsolete status",
+          month_key: null,
+        },
+        {
+          op: "demote",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: runLineRef,
+          reason: null,
+          month_key: "2026-12",
+        },
+        {
+          op: "demote",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: queryLineRef,
+          reason: null,
+          month_key: "2026-12",
+        },
+      ],
+      {
+        expectedMemorySha256: kvAnn.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      },
+    );
+    expect(cleanedKv.markdown).not.toContain("- Build status=done");
+    expect(cleanedKv.markdown).not.toContain("- Run summary run=123");
+    expect(cleanedKv.markdown).not.toContain(
+      "- Link https://example.com/logs?page=2",
+    );
+    expect(cleanedKv.demotedJournals).toHaveLength(2);
+
+    // Non-permanent transient line can still be retired in Dream mode.
+    const retiredTransient = applyMemoryLineOps(
+      permanentDoc,
+      [
+        {
+          op: "retire",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: transientRef,
+          reason: "stale",
+          month_key: null,
+        },
+      ],
+      {
+        expectedMemorySha256: permAnnotated.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      },
+    );
+    expect(retiredTransient.markdown).not.toContain(
+      "Temporary scratch benchmark",
+    );
+  });
+
+  it("enforces budget-driven extract prompt rules, lean consolidate overhead, and Dream permanent-toolchain protections", () => {
+    const extractPrompt = memoryInstructions("extract");
+    expect(extractPrompt).toContain("target_raw_memory_bytes");
+    expect(extractPrompt).toContain("target_raw_memory_max_bullets");
+    expect(extractPrompt).not.toContain("<=1200 UTF-8 bytes");
+    expect(extractPrompt).toContain("NEVER copy exploration traces");
+    expect(extractPrompt).toContain("never emit XML tool tags");
+
+    const consolidatePrompt = memoryInstructions("consolidate");
+    expect(consolidatePrompt).toContain('with "replace" (NEVER "add")');
+    expect(consolidatePrompt).toContain('NEVER put "## " inside content');
+    expect(consolidatePrompt).toContain("keep NOT in drop");
+    // Fixed consolidate prompt + schema overhead must fit well inside a 4096-token (3072-byte) budget.
+    const consolidateOverhead =
+      Buffer.byteLength(consolidatePrompt, "utf8") +
+      Buffer.byteLength(
+        JSON.stringify(memoryOutputSchema("consolidate")),
+        "utf8",
+      );
+    expect(consolidateOverhead).toBeLessThan(2_500);
+
+    const dreamPrompt = memoryDreamInstructions();
+    expect(dreamPrompt).toContain('NEVER retire or mark as "stale"');
+    expect(dreamPrompt).toContain("[permanent]/[pinned]");
+    expect(dreamPrompt).toContain("Node/Go/pnpm/runtime version floors");
+    expect(dreamPrompt).toContain(
+      'NEVER set "keep", "drop" (including []), "merged_text", or "month_key" on a "retire" op',
+    );
+  });
+
+  it("purifies extracted memory without stripping dated PR permanent requirements or leaving unclosed code fences", () => {
+    const existingWaiting = "- Always run make check before opening a PR.\n";
+    const noisyRaw = [
+      "- Always run make check before opening a PR.",
+      "- 2026-12-21 PR #1968 commit 9f8a2b1 CI green and merged",
+      "- task_812c89a2 pending review in round 3",
+      "- 2026-12-20 PR #1900: Linger repo requires Node >=26.5.0 <27",
+      "- Never force-push main; require CI green before merge.",
+      "- Never force-push main; require CI green before merge.",
+      `- Verbose detail: ${"x".repeat(400)}`,
+      `- Another verbose detail: ${"y".repeat(400)}`,
+    ].join("\n");
+
+    expect(
+      isEphemeralStatusLine(
+        "- 2026-12-20 PR #1900: Linger repo requires Node >=26.5.0 <27",
+      ),
+    ).toBe(false);
+
+    const purified = purifyExtractedMemory(
+      `Long cumulative summary ${"z".repeat(1_500)}`,
+      noisyRaw,
+      {
+        existingWaiting,
+        maxSessionSummaryBytes: 300,
+        maxRawMemoryBytes: 240,
+      },
+    );
+
+    expect(purified.dedupedLines).toBe(2);
+    expect(purified.droppedEphemeralLines).toBe(2);
+    expect(purified.cappedToBudget).toBe(true);
+    expect(purified.summaryAfterBytes).toBeLessThanOrEqual(300);
+    expect(purified.rawAfterBytes).toBeLessThanOrEqual(240);
+    // Standing rules AND dated PR permanent Node requirement survive; ephemeral churn dropped.
+    expect(purified.rawMemory).toContain(
+      "- 2026-12-20 PR #1900: Linger repo requires Node >=26.5.0 <27",
+    );
+    expect(purified.rawMemory).toContain(
+      "- Never force-push main; require CI green before merge.",
+    );
+    expect(purified.rawMemory).not.toContain("PR #1968");
+    expect(purified.rawMemory).not.toContain("task_812c89a2");
+
+    // A single oversized fenced code block must remain cleanly closed after compaction.
+    const hugeFence = [
+      "```ts",
+      ...Array.from(
+        { length: 40 },
+        (_, i) => `const line${i} = "${"v".repeat(30)}";`,
+      ),
+      "```",
+    ].join("\n");
+    const fencedCompacted = purifyExtractedMemory("summary", hugeFence, {
+      maxRawMemoryBytes: 220,
+    });
+    expect(fencedCompacted.cappedToBudget).toBe(true);
+    expect(fencedCompacted.rawAfterBytes).toBeLessThanOrEqual(220);
+    let fenceState: string | undefined;
+    for (const line of fencedCompacted.rawMemory.split("\n")) {
+      fenceState = nextFenceState(line, fenceState).fence;
+    }
+    expect(fenceState).toBeUndefined();
+    expect(fencedCompacted.rawMemory.startsWith("```ts\n")).toBe(true);
+    expect(fencedCompacted.rawMemory.endsWith("\n```")).toBe(true);
+
+    // Oversized tilde fence info string (2041 or 2042 chars under 2048-byte cap)
+    // must never exceed maxRawMemoryBytes or collapse to empty string.
+    for (const repeatCount of [2041, 2042]) {
+      const longTildeFence = `~~~${"s".repeat(repeatCount)}\n~~~`;
+      const res = purifyExtractedMemory("summary", longTildeFence, {
+        maxRawMemoryBytes: 2048,
+      });
+      expect(res.rawAfterBytes).toBeLessThanOrEqual(2048);
+      expect(res.rawMemory.length).toBeGreaterThan(0);
+      expect(res.unrepresentable).toBeUndefined();
+      let tildeState: string | undefined;
+      for (const line of res.rawMemory.split("\n")) {
+        tildeState = nextFenceState(line, tildeState).fence;
+      }
+      expect(tildeState).toBeUndefined();
+    }
+
+    // Impossibly small budget marks unrepresentable instead of silently emptying rawMemory.
+    const impossible = purifyExtractedMemory("summary", "~~~\ncode\n~~~", {
+      maxRawMemoryBytes: 4,
+    });
+    expect(impossible.unrepresentable).toBe(true);
+    expect(impossible.rawMemory).toBe("~~~\ncode\n~~~");
   });
 });
 

@@ -73,6 +73,12 @@ export const RUNTIME_SECURITY_CAPABILITIES: Readonly<
     readOnlySweepHardEnforced: false,
     unverifiedIsolation: true,
   },
+  dsh: {
+    isolatedHome: true,
+    forcedApprovalFlags: true,
+    readOnlySweepHardEnforced: false,
+    unverifiedIsolation: true,
+  },
 };
 
 export function supportsLookAroundReadOnlySweep(

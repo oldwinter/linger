@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
@@ -57,8 +58,40 @@ func modelEndpoints(runtimeType string, environment map[string]string, defaultMo
 				endpoints = []string{endpoint.baseURL}
 			}
 		}
+	case "dsh":
+		endpoints = dshModelEndpoints(environment, defaultModel)
 	}
 	return parseModelEndpoints(endpoints)
+}
+
+func dshModelEndpoints(environment map[string]string, defaultModel string) []string {
+	hostHome := localworkspace.EnvLookup(environment, "HOME")
+	if hostHome == "" {
+		hostHome = localworkspace.EnvLookup(environment, "USERPROFILE")
+	}
+	dshHome := localworkspace.ResolveHostDSHHome(environment, hostHome)
+	overlayPatch := localworkspace.EnvLookup(environment, localworkspace.DSHOverlayPatchEnvKey)
+
+	providerID := ""
+	trimmedModel := strings.TrimSpace(defaultModel)
+	if trimmedModel != "" && !strings.EqualFold(trimmedModel, native.DSHDefaultModelID) {
+		if _, prov, _, ok := native.DecodeDSHModelOptionValue(trimmedModel); ok {
+			providerID = prov
+		}
+	}
+	if providerID == "" {
+		if prov, _, ok := native.ReadDSHDefaultModelFromPatches(dshHome, overlayPatch); ok {
+			providerID = prov
+		}
+	}
+	if providerID == "" || strings.EqualFold(providerID, native.DSHDefaultProviderID) {
+		return []string{"https://api.deepseek.com"}
+	}
+	routes := native.ReadDSHCustomProvidersFromPatches(dshHome, overlayPatch)
+	if route, ok := routes[providerID]; ok && strings.TrimSpace(route.BaseURL) != "" {
+		return []string{route.BaseURL}
+	}
+	return nil
 }
 
 // codexEndpoints reads the source Codex home a model call copies its provider

@@ -35,10 +35,34 @@ const ANY_ISO_DATE = /\b(\d{4}-\d{2})-\d{2}\b/u;
 const LINE_REF_PATTERN = /^L([1-9]\d*)#([a-f0-9]{4})$/u;
 const MONTH_KEY_PATTERN = /^\d{4}-\d{2}$/u;
 
-// Durable preference/policy terms exempt a line from deterministic status-line
-// salvage so long-lived rules are never mistaken for transient work status.
+// Durable preference/policy/requirement terms exempt a line from deterministic
+// status-line salvage and automated Dream retirement so long-lived rules are
+// never mistaken for transient work status.
 const SALVAGE_EXEMPTION_PATTERN =
-  /\b(?:always|never|prefer(?:s|red)?|rule|policy|convention|invariant|guideline|standard|must\s+not|do\s+not|don't|default\s+to)\b/iu;
+  /\b(?:always|never|prefer(?:s|red)?|rule|policy|convention|invariant|guideline|standard|must(?:\s+not)?|do\s+not|don't|default\s+to|require(?:s|d)?|pinned?|forbidden|prohibited|redline)\b/iu;
+
+const EXPLICIT_PERMANENT_TAG_PATTERN =
+  /\[(?:permanent|pinned?|protected|keep|locked|immutable)\]|<!--\s*(?:permanent|pinned?|protected)\s*-->/iu;
+
+const EXPLICIT_PERMANENT_TAG_GLOBAL =
+  /\[(?:permanent|pinned?|protected|keep|locked|immutable)\]|<!--\s*(?:permanent|pinned?|protected)\s*-->/giu;
+
+// Case-insensitive toolchain version constraints with strict right-hand version
+// boundaries so `1.26.5` never partially matches `1.26.50`.
+const TOOLCHAIN_VERSION_PIN_PATTERN =
+  /(?:(?:>=|<=|==|~=|\^)\s*v?\d+\.\d+(?:\.\d+)?(?![\d.])|\b[a-z][a-z0-9._-]{1,30}@v?\d+\.\d+(?:\.\d+)?(?![\d.])|\b(?:node(?:\.js)?|go(?:lang)?|pnpm|npm|yarn|bun|python|rust|cargo|java|jdk|postgres(?:ql)?|sqlite|swift|xcode|docker|kubectl|terraform|golangci-lint|typescript|vitest|eslint)\s+v?\d+\.\d+(?:\.\d+)?(?![\d.]))/iu;
+
+const TOOLCHAIN_VERSION_PIN_GLOBAL =
+  /(?:(?:>=|<=|==|~=|\^)\s*v?\d+\.\d+(?:\.\d+)?(?![\d.])|\b[a-z][a-z0-9._-]{1,30}@v?\d+\.\d+(?:\.\d+)?(?![\d.])|\b(?:node(?:\.js)?|go(?:lang)?|pnpm|npm|yarn|bun|python|rust|cargo|java|jdk|postgres(?:ql)?|sqlite|swift|xcode|docker|kubectl|terraform|golangci-lint|typescript|vitest|eslint)\s+v?\d+\.\d+(?:\.\d+)?(?![\d.]))/giu;
+
+// Case-sensitive ALL-CAPS environment variable pins (e.g. `GOTOOLCHAIN=go1.26.5`,
+// `NODE_ENV=production`). Deliberately excludes lowercase `status=done`/`run=123`
+// and URL query/fragment parameters (`?page=2`, `&PAGE=2`, `#PAGE=2`).
+const ENV_VAR_PIN_PATTERN =
+  /(?<![A-Za-z0-9_?&/#])\b[A-Z][A-Z0-9_]{2,}=[^\s,;)`"'<>|&]+/u;
+
+const ENV_VAR_PIN_GLOBAL =
+  /(?<![A-Za-z0-9_?&/#])\b[A-Z][A-Z0-9_]{2,}=[^\s,;)`"'<>|&]+/gu;
 
 // Structural ephemeral work-state markers inspired by Orca's Stage-0 salvage
 // detector. A line must match at least 2 distinct markers and carry no
@@ -164,12 +188,88 @@ export function countEphemeralStatusMarkers(line: string): number {
   return count;
 }
 
+/**
+ * Reports whether a durable MEMORY.md line carries explicit permanent
+ * protection markers (`[permanent]`, `[pinned]`, `<!-- permanent -->`),
+ * structural version/env-var toolchain pins (`Node >=26.5.0`, `Go 1.26.5`,
+ * `pnpm@10.5.3`, `GOTOOLCHAIN=go1.26.5`), or standing policy/requirement terms
+ * that must not be auto-salvaged as ephemeral status or removed/weakened by
+ * automated Dream pruning.
+ */
+export function isProtectedPermanentMemoryLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  return (
+    EXPLICIT_PERMANENT_TAG_PATTERN.test(trimmed) ||
+    TOOLCHAIN_VERSION_PIN_PATTERN.test(trimmed) ||
+    ENV_VAR_PIN_PATTERN.test(trimmed) ||
+    SALVAGE_EXEMPTION_PATTERN.test(trimmed)
+  );
+}
+
+function canonicalProtectedPermanentLine(line: string): string {
+  return line
+    .normalize("NFKC")
+    .trim()
+    .replace(/^[-*]\s+/u, "")
+    .replace(/\s+/gu, " ");
+}
+
+function extractProtectedStructuralTokenSet(line: string): Set<string> {
+  const tokens = new Set<string>();
+  for (const match of line.matchAll(EXPLICIT_PERMANENT_TAG_GLOBAL)) {
+    tokens.add(`tag:${match[0].trim().replace(/\s+/gu, " ").toLowerCase()}`);
+  }
+  for (const match of line.matchAll(TOOLCHAIN_VERSION_PIN_GLOBAL)) {
+    tokens.add(`ver:${match[0].trim().replace(/\s+/gu, " ").toLowerCase()}`);
+  }
+  for (const match of line.matchAll(ENV_VAR_PIN_GLOBAL)) {
+    tokens.add(`env:${match[0].replace(/\.+$/u, "")}`);
+  }
+  return tokens;
+}
+
+function equalStringSets(
+  a: ReadonlySet<string>,
+  b: ReadonlySet<string>,
+): boolean {
+  if (a.size !== b.size) return false;
+  for (const value of a) {
+    if (!b.has(value)) return false;
+  }
+  return true;
+}
+
+/**
+ * Reports whether `targetLine` is a strict canonical equivalent of a protected
+ * permanent `sourceLine` (forbidding free rewrites, polarity inversions such
+ * as `Never` -> `Always`, and version-pin tampering such as `1.26.5` ->
+ * `1.26.50` or `10.5.3` -> `10.5.30`). Only exact normalized full-text and
+ * exact structural pin equality qualify for Dream `merge` deduplication.
+ */
+export function preservesProtectedRuleSemantics(
+  sourceLine: string,
+  targetLine: string,
+): boolean {
+  if (!isProtectedPermanentMemoryLine(targetLine)) return false;
+  if (
+    canonicalProtectedPermanentLine(sourceLine) !==
+    canonicalProtectedPermanentLine(targetLine)
+  ) {
+    return false;
+  }
+  return equalStringSets(
+    extractProtectedStructuralTokenSet(sourceLine),
+    extractProtectedStructuralTokenSet(targetLine),
+  );
+}
+
 /** Reports whether a line qualifies for zero-LLM Stage-0 status-line salvage. */
 export function isEphemeralStatusLine(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed) return false;
   if (HEADING.test(line) || DOC_TITLE.test(line)) return false;
-  if (SALVAGE_EXEMPTION_PATTERN.test(trimmed)) return false;
+  if (isProtectedPermanentMemoryLine(trimmed)) return false;
   return countEphemeralStatusMarkers(trimmed) >= 2;
 }
 
@@ -484,23 +584,46 @@ function resolveLineRef(
   label: string,
 ): AnnotatedMemoryLine {
   if (typeof rawRef !== "string") {
+    const hint =
+      label === "merge.keep"
+        ? ' — op="merge" requires keep="L<n>#<hash>" and drop=["L<m>#<hash>", ...] with distinct refs (or use op="retire" with target="L<n>#<hash>")'
+        : ` — copy an exact "L<n>#<hash>" ref from annotated_memory for ${label}`;
     throw new InvalidMemoryOutputError(
-      `Invalid memory line ref (${label}): ${String(rawRef)}`,
+      `Invalid memory line ref (${label}): ${String(rawRef)}${hint}`,
     );
   }
   const ref = normalizeLineRefToken(rawRef);
   if (!LINE_REF_PATTERN.test(ref)) {
     throw new InvalidMemoryOutputError(
-      `Invalid memory line ref (${label}): ${String(rawRef)}`,
+      `Invalid memory line ref (${label}): ${String(rawRef)} — expected "L<n>#<hash>" copied verbatim from annotated_memory`,
     );
   }
   const entry = annotated.byRef.get(ref);
   if (!entry) {
     throw new InvalidMemoryOutputError(
-      `Unknown or stale memory line ref (${label}): ${ref}`,
+      `Unknown or stale memory line ref (${label}): ${ref} — copy the exact "[L<n>#<hash>]" ref verbatim from annotated_memory, or remove this op`,
     );
   }
   return entry;
+}
+
+function overlappingKeepDropRef(
+  keep: unknown,
+  drop: unknown,
+): string | undefined {
+  if (typeof keep !== "string" || !Array.isArray(drop)) return undefined;
+  const keepToken = normalizeLineRefToken(keep);
+  if (!keepToken) return undefined;
+  for (const item of drop) {
+    if (typeof item === "string" && normalizeLineRefToken(item) === keepToken) {
+      return keepToken;
+    }
+  }
+  return undefined;
+}
+
+function isNonNullField(value: unknown): boolean {
+  return value !== undefined && value !== null;
 }
 
 /**
@@ -508,6 +631,9 @@ function resolveLineRef(
  * `retire`, `demote`) against `markdown`, enforcing:
  * - exact `L<n>#<hash>` existence and hash integrity
  * - optional optimistic concurrency check against `expectedMemorySha256`
+ * - strict per-op field isolation (e.g. rejecting `retire` ops that set
+ *   `keep`, `drop` (including `[]`), `merged_text`, or `month_key`)
+ * - optional Dream protection rejecting `retire` on protected permanent rules
  * - no duplicate/conflicting targets across ops
  * - strict <= 25% cap on `merge + retire` removals per pass (`demote` uncapped)
  */
@@ -518,8 +644,13 @@ export function applyMemoryLineOps(
     readonly expectedMemorySha256?: string;
     readonly nowMs?: number;
     readonly maxMergeRetireRatio?: number;
+    readonly protectPermanentRules?: boolean;
+    /** @deprecated alias for protectPermanentRules */
+    readonly protectPermanentOnRetire?: boolean;
   } = {},
 ): ApplyMemoryLineOpsResult {
+  const protectPermanent =
+    options.protectPermanentRules ?? options.protectPermanentOnRetire ?? false;
   if (ops === undefined || ops === null) {
     return {
       markdown,
@@ -583,30 +714,43 @@ export function applyMemoryLineOps(
   const claim = (entry: AnnotatedMemoryLine, label: string): void => {
     if (claimedLines.has(entry.lineNumber)) {
       throw new InvalidMemoryOutputError(
-        `Memory line targeted twice (${label}): ${entry.ref}`,
+        `Memory line targeted twice (${label}): ${entry.ref} — reference each line ref at most once across all ops`,
       );
     }
     claimedLines.add(entry.lineNumber);
   };
 
-  for (const rawOp of ops as unknown[]) {
+  for (let opIndex = 0; opIndex < ops.length; opIndex += 1) {
+    const rawOp = (ops as unknown[])[opIndex];
     if (!rawOp || typeof rawOp !== "object") {
-      throw new InvalidMemoryOutputError("Invalid memory line op");
+      throw new InvalidMemoryOutputError(
+        `ops[${opIndex}]: Invalid memory line op`,
+      );
     }
     const record = rawOp as Record<string, unknown>;
     const op = record.op;
     if (op === "merge") {
+      if (
+        isNonNullField(record.target) ||
+        isNonNullField(record.reason) ||
+        isNonNullField(record.month_key)
+      ) {
+        throw new InvalidMemoryOutputError(
+          `ops[${opIndex}]: Invalid merge op: "merge" must set target=null, reason=null, and month_key=null (use only keep, drop, and optional merged_text)`,
+        );
+      }
       const keepEntry = resolveLineRef(annotated, record.keep, "merge.keep");
       claim(keepEntry, "merge.keep");
       if (!Array.isArray(record.drop) || record.drop.length === 0) {
         throw new InvalidMemoryOutputError(
-          `merge op requires at least one drop line ref: ${keepEntry.ref}`,
+          `ops[${opIndex}]: merge op requires at least one drop line ref distinct from keep: ${keepEntry.ref}`,
         );
       }
+      let resultingKeepLine = keepEntry.normalizedLine;
       if (record.merged_text !== undefined && record.merged_text !== null) {
         if (typeof record.merged_text !== "string") {
           throw new InvalidMemoryOutputError(
-            `merge.merged_text must be a string: ${keepEntry.ref}`,
+            `ops[${opIndex}]: merge.merged_text must be a string: ${keepEntry.ref}`,
           );
         }
         const cleaned = record.merged_text.trim();
@@ -617,10 +761,23 @@ export function applyMemoryLineOps(
           DOC_TITLE.test(cleaned)
         ) {
           throw new InvalidMemoryOutputError(
-            `merge.merged_text must be a single non-heading line: ${keepEntry.ref}`,
+            `ops[${opIndex}]: merge.merged_text must be a single non-heading line: ${keepEntry.ref}`,
           );
         }
-        if (normalizeMemoryLine(cleaned) !== keepEntry.normalizedLine) {
+        resultingKeepLine = normalizeMemoryLine(cleaned);
+        if (
+          protectPermanent &&
+          isProtectedPermanentMemoryLine(keepEntry.normalizedLine) &&
+          !preservesProtectedRuleSemantics(
+            keepEntry.normalizedLine,
+            resultingKeepLine,
+          )
+        ) {
+          throw new InvalidMemoryOutputError(
+            `ops[${opIndex}]: Dream cannot rewrite protected permanent rule (${keepEntry.ref}) in merge.merged_text without preserving its protection markers, version pins, and core rule semantics`,
+          );
+        }
+        if (resultingKeepLine !== keepEntry.normalizedLine) {
           replacements.set(keepEntry.lineNumber, cleaned);
           authorizedRemovedSectionLines.push({
             section: keepEntry.section,
@@ -630,6 +787,24 @@ export function applyMemoryLineOps(
       }
       for (const dropRef of record.drop) {
         const dropEntry = resolveLineRef(annotated, dropRef, "merge.drop");
+        if (dropEntry.lineNumber === keepEntry.lineNumber) {
+          throw new InvalidMemoryOutputError(
+            `ops[${opIndex}]: Invalid merge op: ref ${keepEntry.ref} appears in both keep and drop — remove ${keepEntry.ref} from drop so drop lists only redundant lines to remove`,
+          );
+        }
+        if (
+          protectPermanent &&
+          isProtectedPermanentMemoryLine(dropEntry.normalizedLine) &&
+          (dropEntry.section !== keepEntry.section ||
+            !preservesProtectedRuleSemantics(
+              dropEntry.normalizedLine,
+              resultingKeepLine,
+            ))
+        ) {
+          throw new InvalidMemoryOutputError(
+            `ops[${opIndex}]: Dream cannot drop protected permanent rule (${dropEntry.ref}) via merge unless keep is in the same section with exact canonical full-text equality`,
+          );
+        }
         claim(dropEntry, "merge.drop");
         removals.add(dropEntry.lineNumber);
         mergeAndRetireCount += 1;
@@ -641,11 +816,49 @@ export function applyMemoryLineOps(
       continue;
     }
     if (op === "retire") {
+      const overlap = overlappingKeepDropRef(record.keep, record.drop);
+      const hasDisallowedFields =
+        isNonNullField(record.keep) ||
+        isNonNullField(record.drop) ||
+        isNonNullField(record.merged_text) ||
+        isNonNullField(record.month_key);
+      if (overlap) {
+        throw new InvalidMemoryOutputError(
+          `ops[${opIndex}]: Invalid retire op (${overlap}): "retire" placed ref ${overlap} in both keep and drop with merge-only fields — set keep=null, drop=null, merged_text=null, month_key=null on "retire" (only target + reason), or use op="merge" with distinct keep and drop refs to deduplicate lines`,
+        );
+      }
+      if (hasDisallowedFields) {
+        const refHint =
+          typeof record.target === "string"
+            ? ` (${normalizeLineRefToken(record.target)})`
+            : typeof record.keep === "string"
+              ? ` (${normalizeLineRefToken(record.keep)})`
+              : "";
+        throw new InvalidMemoryOutputError(
+          `ops[${opIndex}]: Invalid retire op${refHint}: "retire" must set keep=null, drop=null, merged_text=null, and month_key=null (provide only target + reason)`,
+        );
+      }
+      if (
+        isNonNullField(record.reason) &&
+        (typeof record.reason !== "string" || !record.reason.trim())
+      ) {
+        throw new InvalidMemoryOutputError(
+          `ops[${opIndex}]: Invalid retire reason — provide a non-empty string or null`,
+        );
+      }
       const targetEntry = resolveLineRef(
         annotated,
         record.target,
         "retire.target",
       );
+      if (
+        protectPermanent &&
+        isProtectedPermanentMemoryLine(targetEntry.normalizedLine)
+      ) {
+        throw new InvalidMemoryOutputError(
+          `ops[${opIndex}]: Dream cannot retire protected permanent rule/constraint (${targetEntry.ref}) — keep permanent toolchain, environment, security, and standing policy lines intact (use op="merge" only to deduplicate equivalent redundant rules, or omit this op)`,
+        );
+      }
       claim(targetEntry, "retire.target");
       removals.add(targetEntry.lineNumber);
       mergeAndRetireCount += 1;
@@ -663,11 +876,33 @@ export function applyMemoryLineOps(
       continue;
     }
     if (op === "demote") {
+      const hasDisallowedFields =
+        isNonNullField(record.keep) ||
+        isNonNullField(record.drop) ||
+        isNonNullField(record.merged_text) ||
+        isNonNullField(record.reason);
+      if (hasDisallowedFields) {
+        const refHint =
+          typeof record.target === "string"
+            ? ` (${normalizeLineRefToken(record.target)})`
+            : "";
+        throw new InvalidMemoryOutputError(
+          `ops[${opIndex}]: Invalid demote op${refHint}: "demote" must set keep=null, drop=null, merged_text=null, and reason=null (provide only target and optional month_key)`,
+        );
+      }
       const targetEntry = resolveLineRef(
         annotated,
         record.target,
         "demote.target",
       );
+      if (
+        protectPermanent &&
+        isProtectedPermanentMemoryLine(targetEntry.normalizedLine)
+      ) {
+        throw new InvalidMemoryOutputError(
+          `ops[${opIndex}]: Dream cannot demote protected permanent rule/constraint (${targetEntry.ref}) to a monthly journal — keep permanent toolchain, environment, security, and standing policy lines in MEMORY.md`,
+        );
+      }
       claim(targetEntry, "demote.target");
       let monthKey = extractMonthKey(targetEntry.normalizedLine, fallbackMonth);
       if (record.month_key !== undefined && record.month_key !== null) {
@@ -680,7 +915,7 @@ export function applyMemoryLineOps(
               ? record.month_key
               : typeof record.month_key;
           throw new InvalidMemoryOutputError(
-            `Invalid demote month_key: ${detail}`,
+            `ops[${opIndex}]: Invalid demote month_key: ${detail} — use "YYYY-MM" or null`,
           );
         }
         monthKey = record.month_key.trim();
@@ -707,7 +942,9 @@ export function applyMemoryLineOps(
       });
       continue;
     }
-    throw new InvalidMemoryOutputError(`Unknown memory line op: ${String(op)}`);
+    throw new InvalidMemoryOutputError(
+      `ops[${opIndex}]: Unknown memory line op: ${String(op)}`,
+    );
   }
 
   // Enforce the <= 25% merge+retire cap per pass (demote is uncapped).
@@ -716,8 +953,11 @@ export function applyMemoryLineOps(
     (annotated.totalDurableLines === 0 ||
       mergeAndRetireCount / annotated.totalDurableLines > maxRatio + 1e-9)
   ) {
+    const maxAllowed = Math.floor(
+      annotated.totalDurableLines * maxRatio + 1e-9,
+    );
     throw new InvalidMemoryOutputError(
-      `Ops-diff merge+retire removed ${mergeAndRetireCount} of ${annotated.totalDurableLines} lines, exceeding the ${Math.round(maxRatio * 100)}% per-pass cap`,
+      `Ops-diff merge+retire removed ${mergeAndRetireCount} of ${annotated.totalDurableLines} lines, exceeding the ${Math.round(maxRatio * 100)}% per-pass cap (max ${maxAllowed} lines) — reduce merge+retire removals to <= ${maxAllowed} or use op="demote" for historical details`,
     );
   }
 
@@ -736,5 +976,360 @@ export function applyMemoryLineOps(
     authorizedRemovedSectionLines,
     mergeAndRetireCount,
     demoteCount,
+  };
+}
+
+export interface PurifyExtractedMemoryOptions {
+  readonly existingWaiting?: string;
+  readonly maxRawMemoryBytes?: number;
+  readonly maxSessionSummaryBytes?: number;
+}
+
+export interface PurifyExtractedMemoryResult {
+  readonly sessionSummary: string;
+  readonly rawMemory: string;
+  readonly rawBeforeBytes: number;
+  readonly rawAfterBytes: number;
+  readonly summaryBeforeBytes: number;
+  readonly summaryAfterBytes: number;
+  readonly dedupedLines: number;
+  readonly droppedEphemeralLines: number;
+  readonly cappedToBudget: boolean;
+  /** True when non-empty durable rawMemory could not be represented within maxRawMemoryBytes. */
+  readonly unrepresentable?: boolean;
+}
+
+function utf8Length(value: string): number {
+  return Buffer.byteLength(value, "utf8");
+}
+
+function clipTextToUtf8Budget(value: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (utf8Length(value) <= maxBytes) return value;
+  const suffix = "…";
+  const suffixBytes = utf8Length(suffix);
+  if (maxBytes <= suffixBytes) return "";
+  const budget = maxBytes - suffixBytes;
+  let low = 0;
+  let high = value.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (utf8Length(value.slice(0, mid)) <= budget) low = mid;
+    else high = mid - 1;
+  }
+  let end = low;
+  if (end > 0) {
+    const lastCode = value.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+  }
+  return `${value.slice(0, end).trimEnd()}${suffix}`;
+}
+
+function clipFencedBlockToUtf8Budget(
+  blockText: string,
+  maxBytes: number,
+): string {
+  const blockLines = blockText.split("\n");
+  const openLine = blockLines[0] ?? "";
+  const openState = nextFenceState(openLine, undefined);
+  if (!openState.isFenceLine || !openState.fence) {
+    return clipTextToUtf8Budget(blockText, maxBytes);
+  }
+  const fenceMarker = openState.fence;
+  const closeLine = fenceMarker;
+  const closeSuffix = `\n${closeLine}`;
+  const closeSuffixBytes = utf8Length(closeSuffix);
+  const markerBytes = utf8Length(fenceMarker);
+  if (markerBytes + closeSuffixBytes > maxBytes) {
+    return "";
+  }
+
+  const innerLines = blockLines.slice(1);
+  if (
+    innerLines.length > 0 &&
+    nextFenceState(innerLines.at(-1)!, fenceMarker).fence === undefined
+  ) {
+    innerLines.pop();
+  }
+
+  const ellipsis = "…";
+  const closeBlock = `\n${ellipsis}\n${closeLine}`;
+  const closeBlockBytes = utf8Length(closeBlock);
+
+  // If there are no inner lines (e.g. an oversized opening info string), clip
+  // the info string cleanly while preserving the opening & closing fence markers.
+  if (innerLines.length === 0) {
+    const maxOpenBytes = maxBytes - closeSuffixBytes;
+    if (utf8Length(openLine) <= maxOpenBytes) {
+      return `${openLine}${closeSuffix}`;
+    }
+    const infoBudget = maxOpenBytes - markerBytes;
+    const rawInfo = openLine.slice(fenceMarker.length);
+    const clippedInfo =
+      infoBudget > 0 ? clipTextToUtf8Budget(rawInfo, infoBudget) : "";
+    return `${fenceMarker}${clippedInfo}${closeSuffix}`;
+  }
+
+  // Ensure the opening fence line leaves room for either an ellipsis or at
+  // least one clipped inner line plus the closing fence.
+  let safeOpenLine = openLine;
+  const minInnerNeeded = Math.min(
+    closeBlockBytes,
+    closeSuffixBytes + 1 + utf8Length(ellipsis),
+  );
+  if (utf8Length(safeOpenLine) + minInnerNeeded > maxBytes) {
+    const maxOpenBytes = maxBytes - minInnerNeeded;
+    if (maxOpenBytes < markerBytes) {
+      // Fall back to empty closed fence if ellipsis + inner line won't fit.
+      return `${fenceMarker}${closeSuffix}`;
+    }
+    const infoBudget = maxOpenBytes - markerBytes;
+    const clippedInfo =
+      infoBudget > 0
+        ? clipTextToUtf8Budget(openLine.slice(fenceMarker.length), infoBudget)
+        : "";
+    safeOpenLine = `${fenceMarker}${clippedInfo}`;
+  }
+
+  const kept: string[] = [];
+  let usedBytes = utf8Length(safeOpenLine);
+  for (const line of innerLines) {
+    const candidateBytes = usedBytes + 1 + utf8Length(line) + closeBlockBytes;
+    if (candidateBytes <= maxBytes) {
+      kept.push(line);
+      usedBytes += 1 + utf8Length(line);
+    } else {
+      if (kept.length === 0) {
+        const remainingForLine = maxBytes - usedBytes - 1 - closeSuffixBytes;
+        if (remainingForLine > 0) {
+          const clippedLine = clipTextToUtf8Budget(line, remainingForLine);
+          if (clippedLine) {
+            return `${safeOpenLine}\n${clippedLine}${closeSuffix}`;
+          }
+        }
+      }
+      break;
+    }
+  }
+  if (kept.length > 0) {
+    return `${safeOpenLine}\n${kept.join("\n")}${closeBlock}`;
+  }
+  if (utf8Length(safeOpenLine) + closeBlockBytes <= maxBytes) {
+    return `${safeOpenLine}${closeBlock}`;
+  }
+  return `${safeOpenLine}${closeSuffix}`;
+}
+
+function compactRawMemoryToBudget(rawMemory: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (utf8Length(rawMemory) <= maxBytes) return rawMemory;
+
+  // Group into atomic blocks (fenced blocks stay whole; headings attach to
+  // non-empty content lines) so we never split a code fence or orphan a heading.
+  const lines = rawMemory.split("\n");
+  interface Block {
+    readonly index: number;
+    readonly text: string;
+    readonly bytes: number;
+    readonly priority: number;
+    readonly isFenced: boolean;
+  }
+  const blocks: Block[] = [];
+  let fence: string | undefined;
+  let fencedLines: string[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const state = nextFenceState(line, fence);
+    if (fence !== undefined || state.isFenceLine) {
+      fencedLines.push(line);
+      fence = state.fence;
+      if (fence === undefined) {
+        const text = fencedLines.join("\n");
+        blocks.push({
+          index: blocks.length,
+          text,
+          bytes: utf8Length(text),
+          priority: 0,
+          isFenced: true,
+        });
+        fencedLines = [];
+      }
+      continue;
+    }
+    if (!line.trim()) continue;
+    const isRule = isProtectedPermanentMemoryLine(line);
+    const isHeading = HEADING.test(line) || DOC_TITLE.test(line);
+    blocks.push({
+      index: blocks.length,
+      text: line,
+      bytes: utf8Length(line),
+      priority: isRule ? 2 : isHeading ? 1 : 0,
+      isFenced: false,
+    });
+  }
+  if (fencedLines.length > 0) {
+    const text = fencedLines.join("\n");
+    blocks.push({
+      index: blocks.length,
+      text,
+      bytes: utf8Length(text),
+      priority: 0,
+      isFenced: true,
+    });
+  }
+
+  const chosen = new Set<number>();
+  let usedBytes = 0;
+  // Pass 1: retain high-signal rule/preference/policy lines first.
+  for (const block of blocks) {
+    if (block.priority < 2) continue;
+    const extra = chosen.size === 0 ? block.bytes : block.bytes + 1;
+    if (usedBytes + extra <= maxBytes) {
+      chosen.add(block.index);
+      usedBytes += extra;
+    }
+  }
+  // Pass 2: fill remaining budget in document order.
+  for (const block of blocks) {
+    if (chosen.has(block.index)) continue;
+    const extra = chosen.size === 0 ? block.bytes : block.bytes + 1;
+    if (usedBytes + extra <= maxBytes) {
+      chosen.add(block.index);
+      usedBytes += extra;
+    }
+  }
+
+  if (chosen.size === 0) {
+    const first = blocks[0];
+    if (!first) return "";
+    return first.isFenced
+      ? clipFencedBlockToUtf8Budget(first.text, maxBytes)
+      : clipTextToUtf8Budget(first.text, maxBytes);
+  }
+  return blocks
+    .filter((block) => chosen.has(block.index))
+    .map((block) => block.text)
+    .join("\n");
+}
+
+/**
+ * Purifies `agent_memory:extract` output before persistence:
+ * 1. Removes exact duplicate durable lines within `rawMemory` and already
+ *    waiting in `existingWaiting` (preserving fenced code blocks intact).
+ * 2. Strips pure ephemeral work-state lines (>= 2 structural ephemeral markers
+ *    with no durable policy/preference exemption term).
+ * 3. When constrained budgets are given, compacts oversized summaries and raw
+ *    memories cleanly at line boundaries while prioritizing standing rules.
+ */
+export function purifyExtractedMemory(
+  sessionSummary: string,
+  rawMemory: string,
+  options: PurifyExtractedMemoryOptions = {},
+): PurifyExtractedMemoryResult {
+  const summaryBeforeBytes = utf8Length(sessionSummary);
+  const rawBeforeBytes = utf8Length(rawMemory);
+
+  const seenLines = new Set<string>();
+  if (options.existingWaiting) {
+    let fence: string | undefined;
+    for (const line of options.existingWaiting.split("\n")) {
+      const state = nextFenceState(line, fence);
+      fence = state.fence;
+      if (state.isFenceLine || fence !== undefined) continue;
+      if (isDurableLine(line, false)) {
+        seenLines.add(normalizeMemoryLine(line));
+      }
+    }
+  }
+
+  let dedupedLines = 0;
+  let droppedEphemeralLines = 0;
+  let nextRaw = rawMemory;
+  if (rawMemory.trim()) {
+    const kept: string[] = [];
+    let fence: string | undefined;
+    for (const line of rawMemory.split("\n")) {
+      const state = nextFenceState(line, fence);
+      fence = state.fence;
+      if (state.isFenceLine || fence !== undefined) {
+        kept.push(line);
+        continue;
+      }
+      if (isDurableLine(line, false)) {
+        const normalized = normalizeMemoryLine(line);
+        if (seenLines.has(normalized)) {
+          dedupedLines += 1;
+          continue;
+        }
+        if (isEphemeralStatusLine(line)) {
+          droppedEphemeralLines += 1;
+          continue;
+        }
+        seenLines.add(normalized);
+      }
+      kept.push(line);
+    }
+    if (dedupedLines > 0 || droppedEphemeralLines > 0) {
+      nextRaw = kept
+        .join("\n")
+        .replace(/\n{3,}/gu, "\n\n")
+        .trim();
+      // If only empty headings remained after stripping all bullets under them,
+      // drop orphan headings so empty boilerplate does not accumulate.
+      const nonEmptyLines = nextRaw
+        .split("\n")
+        .filter((line) => line.trim().length > 0);
+      if (
+        nonEmptyLines.length > 0 &&
+        nonEmptyLines.every(
+          (line) => HEADING.test(line) || DOC_TITLE.test(line),
+        )
+      ) {
+        nextRaw = "";
+      }
+    }
+  }
+
+  let cappedToBudget = false;
+  let unrepresentable = false;
+  if (
+    options.maxRawMemoryBytes !== undefined &&
+    utf8Length(nextRaw) > options.maxRawMemoryBytes
+  ) {
+    const compacted = compactRawMemoryToBudget(
+      nextRaw,
+      options.maxRawMemoryBytes,
+    );
+    if (!compacted && nextRaw.trim().length > 0) {
+      unrepresentable = true;
+    } else {
+      nextRaw = compacted;
+      cappedToBudget = true;
+    }
+  }
+
+  let nextSummary = sessionSummary;
+  if (
+    options.maxSessionSummaryBytes !== undefined &&
+    utf8Length(nextSummary) > options.maxSessionSummaryBytes
+  ) {
+    nextSummary = clipTextToUtf8Budget(
+      nextSummary,
+      options.maxSessionSummaryBytes,
+    );
+    cappedToBudget = true;
+  }
+
+  return {
+    sessionSummary: nextSummary,
+    rawMemory: nextRaw,
+    rawBeforeBytes,
+    rawAfterBytes: utf8Length(nextRaw),
+    summaryBeforeBytes,
+    summaryAfterBytes: utf8Length(nextSummary),
+    dedupedLines,
+    droppedEphemeralLines,
+    cappedToBudget,
+    ...(unrepresentable ? { unrepresentable: true } : {}),
   };
 }

@@ -169,7 +169,11 @@ export class DingTalkStreamClient {
         await waitForAbort(signal);
         return;
       }
-      failures += 1;
+      if (result === "disconnected") {
+        failures = 0;
+      } else {
+        failures += 1;
+      }
       await this.#sleepImpl(backoff(failures, this.#randomImpl), signal).catch(
         () => undefined,
       );
@@ -179,7 +183,7 @@ export class DingTalkStreamClient {
     endpoint: string,
     ticket: string,
     signal: AbortSignal,
-  ): Promise<"aborted" | "closed" | DingTalkPermanentError> {
+  ): Promise<"aborted" | "closed" | "disconnected" | DingTalkPermanentError> {
     if (isNodeAirgapBlockingOutbound()) {
       recordNodeAirgapBlocked("channel", "stream", DINGTALK_STREAM_HOST);
       return "aborted";
@@ -234,7 +238,7 @@ export class DingTalkStreamClient {
           this.#connectionClose = undefined;
       };
       const finish = (
-        result: "aborted" | "closed" | DingTalkPermanentError,
+        result: "aborted" | "closed" | "disconnected" | DingTalkPermanentError,
       ) => {
         if (settled) return;
         settled = true;
@@ -352,7 +356,7 @@ export class DingTalkStreamClient {
               : JSON.stringify(frame.data ?? "");
           const permanent = permanentForDisconnect(undefined, reason);
           closeSocket(permanent ? "complete" : "cancelled");
-          finish(permanent ?? "closed");
+          finish(permanent ?? (connected ? "disconnected" : "closed"));
           return;
         }
         this.#options.onFrame(frame);
@@ -377,7 +381,7 @@ export class DingTalkStreamClient {
           targetUrlOrHost: host,
           state: "complete",
         });
-        finish(permanent ?? (connected ? "closed" : "closed"));
+        finish(permanent ?? (connected ? "disconnected" : "closed"));
       };
       if (signal.aborted) onAbort();
       else signal.addEventListener("abort", onAbort, { once: true });

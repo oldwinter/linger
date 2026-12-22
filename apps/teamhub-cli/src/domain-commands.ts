@@ -38,6 +38,7 @@ import { wikiAnnotationsCommandDefinitions } from "./wiki-annotations-commands.j
 import { capabilitiesCommandDefinitions } from "./capabilities-commands.js";
 import { privacyCommandDefinitions } from "./privacy-commands.js";
 import { modelsCommandDefinitions } from "./models-commands.js";
+import { ocrCommandDefinitions } from "./ocr-commands.js";
 import { systemCommandDefinitions } from "./system-commands.js";
 import { juryCommandDefinitions } from "./jury-commands.js";
 import { memoryCommandDefinitions } from "./memory-commands.js";
@@ -84,6 +85,7 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...wikiAnnotationsCommandDefinitions,
   ...privacyCommandDefinitions,
   ...modelsCommandDefinitions,
+  ...ocrCommandDefinitions,
   ...systemCommandDefinitions,
   ...juryCommandDefinitions,
   ...memoryCommandDefinitions,

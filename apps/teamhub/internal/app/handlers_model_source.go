@@ -984,6 +984,7 @@ var subscriptionRuntimePriority = []httpapi.ModelSourceRuntime{
 	httpapi.ModelSourceRuntimeCursor,
 	httpapi.ModelSourceRuntimeOpencode,
 	httpapi.ModelSourceRuntimeHermes,
+	httpapi.ModelSourceRuntimeDsh,
 }
 
 // resolveDefaultSubscriptionRuntime maps the daemon's unconfigured fallback

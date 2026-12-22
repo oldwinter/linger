@@ -174,8 +174,12 @@ describe("Agent Management local_ai_control P2 actions", () => {
       { code: "LOCAL_BENCHMARK_MEMORY_PRESSURE", status: 409 },
       { code: "LOCAL_BENCHMARK_NOT_RUNNING", status: 409 },
       { code: "HUB_SEARCH_AIRGAP_BLOCKED", status: 409 },
+      { code: "AIRGAP_BLOCKED", status: 409 },
+      { code: "PAYLOAD_TOO_LARGE", status: 413 },
       { code: "HUB_SEARCH_RATE_LIMITED", status: 503 },
+      { code: "LOCAL_MEDIA_NOT_INSTALLED", status: 503 },
       { code: "HUB_SEARCH_TIMEOUT", status: 504 },
+      { code: "LOCAL_MEDIA_TIMEOUT", status: 504 },
       { code: "HUB_SEARCH_UPSTREAM_FAILED", status: 502 },
     ];
 

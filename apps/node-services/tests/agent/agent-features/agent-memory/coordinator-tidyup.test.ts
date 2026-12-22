@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
+import { sha256Hex } from "@linger/service-kit/node";
 import {
   AgentMemoryCoordinator,
   type AgentMemoryHost,
 } from "../../../../src/agent/agent-features/agent-memory/coordinator.js";
+import { salvageConservativeConsolidate } from "../../../../src/agent/agent-features/agent-memory/coordinator-tidyup.js";
 import type {
   MemoryClient,
   MemoryDocument,
@@ -393,5 +395,2031 @@ describe("Agent memory coordinator tidy-up and concurrency", () => {
     } finally {
       await fConcurrent.coordinator.close();
     }
+  });
+
+  it("sanitizes leaked Spark-4B XML tool tags on extract and consolidate and logs diagnostics", async () => {
+    const f = createTidyupFixture();
+    f.documents.set("A", {
+      revision: 1,
+      summary: "Old summary",
+      memory: "## QA\n\n- Keep existing rule.\n",
+      cursors: {},
+      sessions: {
+        ["a".repeat(64)]: waitingSession(
+          "Capture screenshots across 1440x900.",
+          1,
+        ),
+      },
+    });
+    f.respond.mockResolvedValueOnce({
+      summary: "QA updated</arg_value></tool_call>",
+      edits: [
+        {
+          op: "replace",
+          heading: "QA",
+          content:
+            "- Keep existing rule.\n- Capture screenshots across 1440x900. [session](session_summaries/abc123.md)}]}</arg_value></tool_call><tool_call>{",
+        },
+      ],
+      ops: [],
+    });
+    try {
+      await f.coordinator.wake("A");
+      const doc = f.documents.get("A")!;
+      expect(doc.summary).toBe("QA updated");
+      expect(doc.memory).toContain(
+        "- Capture screenshots across 1440x900. [session](session_summaries/abc123.md)",
+      );
+      expect(doc.memory).not.toContain("</arg_value>");
+      expect(doc.memory).not.toContain("<tool_call>");
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "warn",
+        "agent_memory.tool_call_leak_sanitized",
+        expect.objectContaining({
+          agentId: "A",
+          stage: "consolidate",
+          strippedCount: 2,
+          affectedFields: ["summary", "edits[0].content"],
+        }),
+      );
+    } finally {
+      await f.coordinator.close();
+    }
+  });
+
+  it("uses conservative no-loss fallback when consolidate exhausts retries on broken ops-diff or destructive edits", async () => {
+    const baseline = [
+      "## Governance",
+      "",
+      "- Always run make check before PRs.",
+      "- Never force-push main.",
+      "- Keep secrets in ignored root .env.",
+      "- Node >=26.5.0 <27 is required.",
+      "",
+    ].join("\n");
+    const sessionKey = "d".repeat(64);
+    const f = createTidyupFixture();
+    f.documents.set("A", {
+      revision: 5,
+      summary: "Governance index",
+      memory: baseline,
+      cursors: {},
+      sessions: {
+        [sessionKey]: waitingSession(
+          "- Pin GOTOOLCHAIN=go1.26.5 when running golangci-lint.",
+          5,
+        ),
+      },
+      // Simulate the 3rd and final stage pass (attempt 2 of MAX_STAGE_ATTEMPTS = 3).
+      pending: {
+        stage: "consolidate",
+        attempt: 2,
+        prompt: JSON.stringify({
+          previous: { summary: "Governance index", memory: baseline },
+          memory_sections: ["Governance"],
+          extractions: [
+            {
+              key: sessionKey,
+              context_key: "source",
+              summary: "Go toolchain pin",
+              raw_memory:
+                "- Pin GOTOOLCHAIN=go1.26.5 when running golangci-lint.",
+            },
+          ],
+          max_memory_bytes: 200_000,
+        }),
+      },
+    });
+
+    // Model persistently emits an invalid `add` on an existing heading, a destructive
+    // `delete`, and a confused Spark-4B `retire` op with keep=drop.
+    f.respond.mockResolvedValue({
+      summary: "Updated governance index",
+      edits: [
+        {
+          op: "add",
+          heading: "Governance",
+          content: "- Pin GOTOOLCHAIN=go1.26.5 when running golangci-lint.",
+        },
+        {
+          op: "delete",
+          heading: "Governance",
+          content: "",
+        },
+      ],
+      ops: [
+        {
+          op: "retire",
+          keep: "L3#0000",
+          drop: ["L3#0000"],
+          merged_text: "bad",
+          target: "L3#0000",
+          reason: "stale",
+          month_key: null,
+        },
+      ],
+    });
+
+    try {
+      await f.coordinator.wake("A");
+      const doc = f.documents.get("A")!;
+      expect(doc.pending).toBeUndefined();
+      expect(doc.sessions[sessionKey]!.raw_memory).toBe("");
+      // 100% of existing durable lines survived (zero silent deletion!).
+      expect(doc.memory).toContain("- Always run make check before PRs.");
+      expect(doc.memory).toContain("- Never force-push main.");
+      expect(doc.memory).toContain("- Keep secrets in ignored root .env.");
+      expect(doc.memory).toContain("- Node >=26.5.0 <27 is required.");
+      // New extracted conclusion was safely preserved.
+      expect(doc.memory).toContain(
+        "- Pin GOTOOLCHAIN=go1.26.5 when running golangci-lint.",
+      );
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "warn",
+        "agent_memory.consolidate_conservative_fallback",
+        expect.objectContaining({
+          agentId: "A",
+          strategy: "safe_edits_only",
+          droppedOpsCount: 1,
+          droppedDestructiveEditsCount: 1,
+        }),
+      );
+    } finally {
+      await f.coordinator.close();
+    }
+  });
+
+  it("falls back to appending durable extractions into Recent Notes when only broken ops are returned on final pass", async () => {
+    const baseline = "## Tooling\n\n- Node >=26.5.0 <27 is required.\n";
+    const sessionKey = "e".repeat(64);
+    const f = createTidyupFixture();
+    f.documents.set("A", {
+      revision: 3,
+      summary: "Tooling",
+      memory: baseline,
+      cursors: {},
+      sessions: {
+        [sessionKey]: waitingSession(
+          "- Always verify OpenAPI contracts with pnpm contracts:verify.",
+          3,
+        ),
+      },
+      pending: {
+        stage: "consolidate",
+        attempt: 2,
+        prompt: JSON.stringify({
+          previous: { summary: "Tooling", memory: baseline },
+          memory_sections: ["Tooling"],
+          extractions: [
+            {
+              key: sessionKey,
+              context_key: "source",
+              summary: "Contracts check",
+              raw_memory:
+                "- Always verify OpenAPI contracts with pnpm contracts:verify.",
+            },
+          ],
+          max_memory_bytes: 200_000,
+        }),
+      },
+    });
+    f.respond.mockResolvedValue({
+      summary: "Tooling",
+      edits: [],
+      ops: [
+        {
+          op: "merge",
+          keep: null,
+          drop: ["L3#aaaa"],
+          merged_text: null,
+          target: null,
+          reason: null,
+          month_key: null,
+        },
+      ],
+    });
+    try {
+      await f.coordinator.wake("A");
+      const doc = f.documents.get("A")!;
+      expect(doc.pending).toBeUndefined();
+      expect(doc.memory).toContain("- Node >=26.5.0 <27 is required.");
+      expect(doc.memory).toContain("## Recent Notes");
+      expect(doc.memory).toContain(
+        "- Always verify OpenAPI contracts with pnpm contracts:verify.",
+      );
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "warn",
+        "agent_memory.consolidate_conservative_fallback",
+        expect.objectContaining({
+          agentId: "A",
+          strategy: "append_extractions",
+          droppedOpsCount: 1,
+        }),
+      );
+    } finally {
+      await f.coordinator.close();
+    }
+  });
+
+  it("purifies bloated extract output on constrained local Pi models to avoid extraction clipping", async () => {
+    const f = createTidyupFixture();
+    const historySpy = vi.fn(async () => ({
+      status: "available" as const,
+      snapshot: {
+        id: "snap-pi",
+        threadId: "thread-pi",
+        tailState: "clean" as const,
+        recordCount: 1,
+      },
+      records: [
+        {
+          ordinal: 1,
+          category: "message" as const,
+          nativeRecord: { role: "user", text: "Always use pnpm in Linger." },
+        },
+      ],
+    }));
+    // Configure local Pi runtime with a constrained 65K context window.
+    const host = {
+      getGhost: vi.fn(async () => ({
+        runtime: {
+          type: "local",
+          placement: {
+            ...OWNER,
+            computerId: "computer-1",
+            runtimeType: "pi",
+          },
+        },
+      })),
+      inspectDebugContextHistory: historySpy,
+    } as unknown as AgentMemoryHost;
+    const runtimeState = {
+      listContexts: async (id?: string) => [
+        {
+          ref: {
+            kind: "meta" as const,
+            agent_id: id ?? "A",
+            room_id: `room-${id ?? "A"}`,
+          },
+          context_key: encodeExecutionContextRef({
+            kind: "meta",
+            agentId: id ?? "A",
+            roomId: `room-${id ?? "A"}`,
+          }),
+          next_input_sequence: "1",
+        },
+      ],
+      getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+    } as unknown as TeamHubRuntimeStateClient;
+    const respond = vi.fn(async (req: ModelCallRequest) => {
+      if (req.schemaName === "memory_extract") {
+        const parsed = JSON.parse(req.input) as {
+          target_raw_memory_bytes?: number;
+          target_session_summary_bytes?: number;
+        };
+        expect(parsed.target_raw_memory_bytes).toBeLessThanOrEqual(3_500);
+        expect(parsed.target_session_summary_bytes).toBeLessThanOrEqual(1_200);
+        const bloatedLines = [
+          "- Always use pnpm instead of npm in Linger.",
+          "- 2026-12-21 PR #1968 commit 9f8a2b1 CI green and merged",
+          ...Array.from(
+            { length: 60 },
+            (_, idx) => `- Verbose trace ${idx}: ${"x".repeat(250)}`,
+          ),
+        ];
+        return {
+          session_summary: `Cumulative summary ${"s".repeat(5_000)}`,
+          raw_memory: `${bloatedLines.join("\n")}"}</arg_value></tool_call>{`,
+        };
+      }
+      return {
+        summary: "Compact summary",
+        edits: [
+          {
+            op: "add",
+            heading: "Tooling",
+            content: "- Always use pnpm instead of npm in Linger.",
+          },
+        ],
+        ops: [],
+      };
+    });
+    const coordinator = new AgentMemoryCoordinator({
+      host,
+      runtimeState,
+      memory: f.memory,
+      modelCall: stubModelCall({
+        contextWindow: async () => 65_536,
+        call: async (req) => ({ output: await respond(req), model: "pi" }),
+      }),
+      logger: f.logger,
+      canReadHistory: () => true,
+      now: () => 1_000,
+    });
+    try {
+      await coordinator.wake("A");
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "warn",
+        "agent_memory.tool_call_leak_sanitized",
+        expect.objectContaining({ agentId: "A", stage: "extract" }),
+      );
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "info",
+        "agent_memory.extract_purified",
+        expect.objectContaining({
+          agentId: "A",
+          dropped_ephemeral_lines: 1,
+          capped_to_budget: true,
+        }),
+      );
+      // Because extraction was purified to budget, consolidation never triggered extraction_clipped.
+      expect(f.logger.log).not.toHaveBeenCalledWith(
+        "warn",
+        "agent_memory.extraction_clipped",
+        expect.anything(),
+      );
+    } finally {
+      await coordinator.close();
+      await f.coordinator.close();
+    }
+  });
+
+  it("never washes forget targets into wildcard whole-section deletes and redacts tag attributes from sanitizer logs", async () => {
+    const f = createTidyupFixture();
+    const initialMemory = [
+      "## Rules",
+      "",
+      '* <tool_call>{"x":1}</tool_call>',
+      "- Keep rule alpha untouched.",
+      "- Keep rule beta untouched.",
+      "",
+    ].join("\n");
+    const sessionKey = "f".repeat(64);
+    f.documents.set("A", {
+      revision: 2,
+      summary: "Rules summary",
+      memory: initialMemory,
+      cursors: {},
+      sessions: {
+        [sessionKey]: waitingSession("Forget single protocol test line", 2),
+      },
+    });
+    f.respond.mockResolvedValueOnce({
+      summary: 'Rules updated.<tool_call api_key="sk-secret-token-42">{"x":1}',
+      edits: [
+        {
+          op: "forget",
+          heading: "Rules",
+          // Single-line forget target must NOT be sanitized into `*` (whole-section delete).
+          content: '* <tool_call>{"x":1}</tool_call>',
+        },
+      ],
+      ops: [],
+    });
+    try {
+      await f.coordinator.wake("A");
+      const doc = f.documents.get("A")!;
+      expect(doc.summary).toBe("Rules updated.");
+      expect(doc.memory).not.toContain('* <tool_call>{"x":1}</tool_call>');
+      // Sibling rules in the same section stayed intact!
+      expect(doc.memory).toContain("- Keep rule alpha untouched.");
+      expect(doc.memory).toContain("- Keep rule beta untouched.");
+
+      // Also verify even a real chained protocol leak in a forget target `* </arg_value></tool_call>` is NEVER washed to `*`.
+      f.documents.set("A", {
+        revision: doc.revision,
+        summary: doc.summary,
+        memory: initialMemory,
+        cursors: {},
+        sessions: {
+          [sessionKey]: waitingSession("Forget malformed target", doc.revision),
+        },
+      });
+      f.respond.mockResolvedValueOnce({
+        summary: "Rules kept",
+        edits: [
+          {
+            op: "forget",
+            heading: "Rules",
+            content: "* </arg_value></tool_call>",
+          },
+        ],
+        ops: [],
+      });
+      await f.coordinator.wake("A");
+      const afterUnclosed = f.documents.get("A")!;
+      expect(afterUnclosed.memory).toContain("- Keep rule alpha untouched.");
+      expect(afterUnclosed.memory).toContain("- Keep rule beta untouched.");
+
+      // Sanitizer diagnostics recorded only fixed tag name/counts, never the secret attribute.
+      const sanitizeCall = f.logger.log.mock.calls.find(
+        ([, event]) => event === "agent_memory.tool_call_leak_sanitized",
+      );
+      expect(sanitizeCall).toBeDefined();
+      expect(sanitizeCall![2]).toMatchObject({
+        matchedTags: ["tool_call"],
+        matchedTagCounts: { tool_call: 1 },
+      });
+      expect(JSON.stringify(sanitizeCall![2])).not.toContain(
+        "sk-secret-token-42",
+      );
+    } finally {
+      await f.coordinator.close();
+    }
+  });
+
+  it("conservative fallback preserves fenced code blocks, avoids duplicate adds, and emits silent_delete_restored", async () => {
+    const baseline = [
+      "## Governance",
+      "",
+      "- Always run make check before PRs.",
+      "- Never force-push main.",
+      "",
+      "```bash",
+      "pnpm --filter @linger/node-services check",
+      "```",
+      "",
+    ].join("\n");
+    const sessionKey = "1".repeat(64);
+    const f = createTidyupFixture();
+    f.documents.set("A", {
+      revision: 5,
+      summary: "Governance index",
+      memory: baseline,
+      cursors: {},
+      sessions: {
+        [sessionKey]: waitingSession("- Pin GOTOOLCHAIN=go1.26.5.", 5),
+      },
+      pending: {
+        stage: "consolidate",
+        attempt: 2,
+        prompt: JSON.stringify({
+          previous: { summary: "Governance index", memory: baseline },
+          memory_sections: ["Governance"],
+          extractions: [
+            {
+              key: sessionKey,
+              context_key: "source",
+              summary: "Go toolchain",
+              raw_memory: "- Pin GOTOOLCHAIN=go1.26.5.",
+            },
+          ],
+          max_memory_bytes: 200_000,
+        }),
+      },
+    });
+    // Final attempt sends a lossy `replace` dropping both `- Never force-push main.`
+    // and the fenced bash block, duplicate `add`s repeating the same rule, and bad ops.
+    f.respond.mockResolvedValue({
+      summary: "Updated governance",
+      edits: [
+        {
+          op: "replace",
+          heading: "Governance",
+          content:
+            "- Always run make check before PRs.\n- Pin GOTOOLCHAIN=go1.26.5.",
+        },
+        {
+          op: "add",
+          heading: "Governance",
+          content: "- Pin GOTOOLCHAIN=go1.26.5.",
+        },
+        {
+          op: "add",
+          heading: "Governance",
+          content: "- Pin GOTOOLCHAIN=go1.26.5.",
+        },
+      ],
+      ops: [
+        {
+          op: "retire",
+          keep: "L3#0000",
+          drop: ["L3#0000"],
+          merged_text: "bad",
+          target: "L3#0000",
+          reason: "stale",
+          month_key: null,
+        },
+      ],
+    });
+    try {
+      await f.coordinator.wake("A");
+      const doc = f.documents.get("A")!;
+      // Fenced code block and omitted ordinary rule survived intact.
+      expect(doc.memory).toContain("```bash");
+      expect(doc.memory).toContain("pnpm --filter @linger/node-services check");
+      expect(doc.memory).toContain("- Never force-push main.");
+      // New rule appears exactly once (not duplicated 2x/3x).
+      expect(doc.memory.match(/- Pin GOTOOLCHAIN=go1\.26\.5\./gu)).toHaveLength(
+        1,
+      );
+      // Silent delete restoration telemetry was emitted.
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "warn",
+        "agent_memory.silent_delete_restored",
+        expect.objectContaining({
+          agentId: "A",
+          restoredCount: 1,
+        }),
+      );
+    } finally {
+      await f.coordinator.close();
+    }
+  });
+
+  it("preserves unconsumed candidates on 36-byte headroom and rejects zero-progress fallback without clearing sessions", async () => {
+    // 1. 65,536-token window -> memoryLimit = 24,576 bytes. Build a baseline
+    //    leaving exactly 36 bytes of headroom with two waiting candidates.
+    const memoryLimit = 24_576;
+    const prefix = "## Recent Notes\n\n- Existing baseline ";
+    const suffix = "\n";
+    const padLen =
+      memoryLimit -
+      36 -
+      Buffer.byteLength(prefix, "utf8") -
+      Buffer.byteLength(suffix, "utf8");
+    const baseline = `${prefix}${"x".repeat(padLen)}${suffix}`;
+    expect(Buffer.byteLength(baseline, "utf8")).toBe(memoryLimit - 36);
+
+    const key1 = "2".repeat(64);
+    const key2 = "3".repeat(64);
+    const cand1 = "- Short fact alpha"; // fits inside 36 bytes
+    const cand2 = "- Second durable candidate that exceeds remaining 36 bytes";
+
+    const fPartial = createTidyupFixture();
+    const partialCoordinator = new AgentMemoryCoordinator({
+      host: {
+        getGhost: vi.fn(async () => ({
+          runtime: {
+            type: "local",
+            placement: {
+              ...OWNER,
+              computerId: "computer-1",
+              runtimeType: "codex",
+            },
+          },
+        })),
+        inspectDebugContextHistory: vi.fn(),
+      } as unknown as AgentMemoryHost,
+      runtimeState: {
+        listContexts: async () => [],
+        getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+      } as unknown as TeamHubRuntimeStateClient,
+      memory: fPartial.memory,
+      modelCall: stubModelCall({
+        contextWindow: async () => 65_536,
+        call: async (req) => {
+          const out = {
+            summary: "Full memory",
+            edits: [],
+            ops: [
+              {
+                op: "merge",
+                keep: null,
+                drop: ["L3#aaaa"],
+                merged_text: null,
+                target: null,
+                reason: null,
+                month_key: null,
+              },
+            ],
+          };
+          const problem = await req.validate?.(out);
+          throw new ModelCallError("invalid_output", problem ?? "bad ops");
+        },
+      }),
+      logger: fPartial.logger,
+      canReadHistory: () => false,
+      now: () => 1_000,
+    });
+    fPartial.documents.set("A", {
+      revision: 4,
+      summary: "Near-full summary",
+      memory: baseline,
+      cursors: {},
+      sessions: {
+        [key1]: waitingSession(cand1, 4),
+        [key2]: waitingSession(cand2, 5),
+      },
+      pending: {
+        stage: "consolidate",
+        attempt: 2,
+        prompt: JSON.stringify({
+          previous: { summary: "Near-full summary", memory: baseline },
+          memory_sections: ["Recent Notes"],
+          extractions: [
+            {
+              key: key1,
+              context_key: "source",
+              summary: "s1",
+              raw_memory: cand1,
+            },
+            {
+              key: key2,
+              context_key: "source",
+              summary: "s2",
+              raw_memory: cand2,
+            },
+          ],
+          max_memory_bytes: memoryLimit,
+        }),
+      },
+    });
+    try {
+      await partialCoordinator.wake("A");
+      const doc = fPartial.documents.get("A")!;
+      expect(Buffer.byteLength(doc.memory, "utf8")).toBeLessThanOrEqual(
+        memoryLimit,
+      );
+      // Candidate 1 was safely appended; session 1 cleared.
+      expect(doc.memory).toContain(cand1);
+      expect(doc.sessions[key1]!.raw_memory).toBe("");
+      // Candidate 2 did NOT fit -> MUST remain intact in session 2!
+      expect(doc.memory).not.toContain(cand2);
+      expect(doc.sessions[key2]!.raw_memory).toBe(cand2);
+      expect(doc.pending).toBeUndefined();
+    } finally {
+      await partialCoordinator.close();
+      await fPartial.coordinator.close();
+    }
+
+    // 2. Zero-progress fallback (edits echo only existing lines, extractions cannot fit)
+    //    must reject the batch and NEVER clear waiting candidates.
+    const fullBaseline = `${prefix}${"x".repeat(padLen + 35)}${suffix}`; // only 1 byte left
+    const fZero = createTidyupFixture();
+    const zeroCoordinator = new AgentMemoryCoordinator({
+      host: {
+        getGhost: vi.fn(async () => ({
+          runtime: {
+            type: "local",
+            placement: {
+              ...OWNER,
+              computerId: "computer-1",
+              runtimeType: "codex",
+            },
+          },
+        })),
+        inspectDebugContextHistory: vi.fn(),
+      } as unknown as AgentMemoryHost,
+      runtimeState: {
+        listContexts: async () => [],
+        getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+      } as unknown as TeamHubRuntimeStateClient,
+      memory: fZero.memory,
+      modelCall: stubModelCall({
+        contextWindow: async () => 65_536,
+        call: async (req) => {
+          const out = {
+            summary: "No progress",
+            edits: [
+              {
+                op: "replace",
+                heading: "Recent Notes",
+                content: `- Existing baseline ${"x".repeat(padLen + 35)}`,
+              },
+            ],
+            ops: [
+              {
+                op: "merge",
+                keep: null,
+                drop: ["L3#aaaa"],
+                merged_text: null,
+                target: null,
+                reason: null,
+                month_key: null,
+              },
+            ],
+          };
+          const problem = await req.validate?.(out);
+          throw new ModelCallError("invalid_output", problem ?? "bad ops");
+        },
+      }),
+      logger: fZero.logger,
+      canReadHistory: () => false,
+      now: () => 1_000,
+    });
+    fZero.documents.set("A", {
+      revision: 4,
+      summary: "Full summary",
+      memory: fullBaseline,
+      cursors: {},
+      sessions: {
+        [key2]: waitingSession(cand2, 5),
+      },
+      pending: {
+        stage: "consolidate",
+        attempt: 2,
+        prompt: JSON.stringify({
+          previous: { summary: "Full summary", memory: fullBaseline },
+          memory_sections: ["Recent Notes"],
+          extractions: [
+            {
+              key: key2,
+              context_key: "source",
+              summary: "s2",
+              raw_memory: cand2,
+            },
+          ],
+          max_memory_bytes: memoryLimit,
+        }),
+      },
+    });
+    try {
+      await zeroCoordinator.wake("A");
+      const doc = fZero.documents.get("A")!;
+      // Zero progress -> candidate was NOT cleared and fallback was NOT logged.
+      expect(doc.sessions[key2]!.raw_memory).toBe(cand2);
+      expect(doc.pending?.attempt).toBe(3);
+      expect(fZero.logger.log).not.toHaveBeenCalledWith(
+        "warn",
+        "agent_memory.consolidate_conservative_fallback",
+        expect.anything(),
+      );
+    } finally {
+      await zeroCoordinator.close();
+      await fZero.coordinator.close();
+    }
+  });
+
+  it("handles 4096-token windows without empty raw_memory sends and preserves candidates when budget cannot fit", async () => {
+    const sessionKey = "4".repeat(64);
+    const candidateText = "- Always run pnpm typecheck before opening a PR.";
+    const f4k = createTidyupFixture();
+    const sentInputs: string[] = [];
+    const coord4k = new AgentMemoryCoordinator({
+      host: {
+        getGhost: vi.fn(async () => ({
+          runtime: {
+            type: "local",
+            placement: {
+              ...OWNER,
+              computerId: "computer-1",
+              runtimeType: "pi",
+            },
+          },
+        })),
+        inspectDebugContextHistory: vi.fn(),
+      } as unknown as AgentMemoryHost,
+      runtimeState: {
+        listContexts: async () => [],
+        getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+      } as unknown as TeamHubRuntimeStateClient,
+      memory: f4k.memory,
+      modelCall: stubModelCall({
+        contextWindow: async () => 4_096,
+        call: async (req) => {
+          sentInputs.push(req.input);
+          return {
+            output: {
+              summary: "Tooling",
+              edits: [
+                {
+                  op: "add",
+                  heading: "Tooling",
+                  content: candidateText,
+                },
+              ],
+              ops: [],
+            },
+            model: "local-4k",
+          };
+        },
+      }),
+      logger: f4k.logger,
+      canReadHistory: () => false,
+      now: () => 1_000,
+    });
+    f4k.documents.set("A", {
+      revision: 1,
+      summary: "",
+      memory: "",
+      cursors: {},
+      sessions: {
+        [sessionKey]: waitingSession(candidateText, 1),
+      },
+    });
+    try {
+      await coord4k.wake("A");
+      expect(sentInputs).toHaveLength(1);
+      const payload = JSON.parse(sentInputs[0]!) as {
+        extractions: { raw_memory: string }[];
+      };
+      // Non-empty raw_memory was sent inside the 4096-token (3072-byte) budget.
+      expect(payload.extractions[0]!.raw_memory).toBe(candidateText);
+      expect(f4k.documents.get("A")!.memory).toContain(candidateText);
+      expect(f4k.documents.get("A")!.sessions[sessionKey]!.raw_memory).toBe("");
+    } finally {
+      await coord4k.close();
+      await f4k.coordinator.close();
+    }
+
+    // Extreme tiny window where overhead exceeds budget -> MUST NOT send empty
+    // raw_memory and MUST preserve the original waiting candidate intact.
+    const fStarved = createTidyupFixture();
+    const starvedCall = vi.fn();
+    const coordStarved = new AgentMemoryCoordinator({
+      host: {
+        getGhost: vi.fn(async () => ({
+          runtime: {
+            type: "local",
+            placement: {
+              ...OWNER,
+              computerId: "computer-1",
+              runtimeType: "pi",
+            },
+          },
+        })),
+        inspectDebugContextHistory: vi.fn(),
+      } as unknown as AgentMemoryHost,
+      runtimeState: {
+        listContexts: async () => [],
+        getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+      } as unknown as TeamHubRuntimeStateClient,
+      memory: fStarved.memory,
+      modelCall: stubModelCall({
+        contextWindow: async () => 2_048,
+        call: starvedCall,
+      }),
+      logger: fStarved.logger,
+      canReadHistory: () => false,
+      now: () => 1_000,
+    });
+    fStarved.documents.set("A", {
+      revision: 1,
+      summary: "",
+      memory: "",
+      cursors: {},
+      sessions: {
+        [sessionKey]: waitingSession(candidateText, 1),
+      },
+    });
+    try {
+      await coordStarved.wake("A");
+      expect(starvedCall).not.toHaveBeenCalled();
+      expect(
+        fStarved.documents.get("A")!.sessions[sessionKey]!.raw_memory,
+      ).toBe(candidateText);
+      expect(fStarved.documents.get("A")!.pending).toBeUndefined();
+      expect(fStarved.logger.log).toHaveBeenCalledWith(
+        "warn",
+        "agent_memory.consolidate_budget_insufficient",
+        expect.objectContaining({ agentId: "A", session_id: sessionKey }),
+      );
+    } finally {
+      await coordStarved.close();
+      await fStarved.coordinator.close();
+    }
+  });
+
+  it("does not apply constrained extract caps or lossy filtering to large-window Pi models", async () => {
+    const f = createTidyupFixture();
+    const permanentLine =
+      "- 2026-12-20 PR #1900: Linger repo requires Node >=26.5.0 <27";
+    const largeExtractRaw = [
+      permanentLine,
+      ...Array.from(
+        { length: 20 },
+        (_, i) => `- Detailed decision ${i}: ${"d".repeat(220)}`,
+      ),
+    ].join("\n");
+    const host = {
+      getGhost: vi.fn(async () => ({
+        runtime: {
+          type: "local",
+          placement: {
+            ...OWNER,
+            computerId: "computer-1",
+            runtimeType: "pi",
+          },
+        },
+      })),
+      inspectDebugContextHistory: vi.fn(async () => ({
+        status: "available" as const,
+        snapshot: {
+          id: "snap-large-pi",
+          threadId: "thread-large-pi",
+          tailState: "clean" as const,
+          recordCount: 1,
+        },
+        records: [
+          {
+            ordinal: 1,
+            category: "message" as const,
+            nativeRecord: { role: "user", text: permanentLine },
+          },
+        ],
+      })),
+    } as unknown as AgentMemoryHost;
+    const runtimeState = {
+      listContexts: async (id?: string) => [
+        {
+          ref: {
+            kind: "meta" as const,
+            agent_id: id ?? "A",
+            room_id: `room-${id ?? "A"}`,
+          },
+          context_key: encodeExecutionContextRef({
+            kind: "meta",
+            agentId: id ?? "A",
+            roomId: `room-${id ?? "A"}`,
+          }),
+          next_input_sequence: "1",
+        },
+      ],
+      getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+    } as unknown as TeamHubRuntimeStateClient;
+    let extractInput: Record<string, unknown> | undefined;
+    const coordinator = new AgentMemoryCoordinator({
+      host,
+      runtimeState,
+      memory: f.memory,
+      modelCall: stubModelCall({
+        contextWindow: async () => 200_000,
+        call: async (req) => {
+          if (req.schemaName === "memory_extract") {
+            extractInput = JSON.parse(req.input) as Record<string, unknown>;
+            return {
+              output: {
+                session_summary: "Large summary " + "s".repeat(2_000),
+                raw_memory: largeExtractRaw,
+              },
+              model: "pi-claude-sonnet",
+            };
+          }
+          return {
+            output: {
+              summary: "Consolidated",
+              edits: [
+                { op: "add", heading: "Decisions", content: permanentLine },
+              ],
+              ops: [],
+            },
+            model: "pi-claude-sonnet",
+          };
+        },
+      }),
+      logger: f.logger,
+      canReadHistory: () => true,
+      now: () => 1_000,
+    });
+    try {
+      // Run extract-only pass (10 runs) so we can inspect the exact persisted session extraction.
+      for (let i = 0; i < 10; i += 1) {
+        await coordinator.recordRun("A");
+      }
+      expect(extractInput).toBeDefined();
+      expect(extractInput).not.toHaveProperty("target_raw_memory_bytes");
+      expect(extractInput).not.toHaveProperty("target_session_summary_bytes");
+      expect(extractInput).not.toHaveProperty("target_raw_memory_max_bullets");
+      const sessions = Object.values(f.documents.get("A")!.sessions);
+      expect(sessions).toHaveLength(1);
+      expect(sessions[0]!.raw_memory).toBe(largeExtractRaw);
+      expect(sessions[0]!.raw_memory).toContain(permanentLine);
+    } finally {
+      await coordinator.close();
+      await f.coordinator.close();
+    }
+  });
+
+  it("retains uncovered dual-session candidates and preserves cross-section identical rules and section indentation in fallback", async () => {
+    const baseline = [
+      "## Notes",
+      "",
+      "    const a = 4;",
+      "",
+      "## Staging",
+      "",
+      "- Deploy requires manual approval.",
+      "",
+    ].join("\n");
+    const keyA = "a".repeat(64);
+    const keyB = "b".repeat(64);
+    const f = createTidyupFixture();
+    f.documents.set("A", {
+      revision: 6,
+      summary: "Dual session index",
+      memory: baseline,
+      cursors: {},
+      sessions: {
+        [keyA]: waitingSession("- fact1\n- fact2", 6),
+        [keyB]: waitingSession("- Use Go modules", 7),
+      },
+      pending: {
+        stage: "consolidate",
+        attempt: 2,
+        prompt: JSON.stringify({
+          previous: { summary: "Dual session index", memory: baseline },
+          memory_sections: ["Notes", "Staging"],
+          extractions: [
+            {
+              key: keyA,
+              context_key: "source-a",
+              summary: "sa",
+              raw_memory: "- fact1\n- fact2",
+            },
+            {
+              key: keyB,
+              context_key: "source-b",
+              summary: "sb",
+              raw_memory: "- Use Go modules",
+            },
+          ],
+          max_memory_bytes: 200_000,
+        }),
+      },
+    });
+    // Model fails 3 times with merge.keep=null, writes ONLY fact1 into Notes
+    // (omitting fact2 from A and all of B), and adds the same staging rule under Production.
+    f.respond.mockResolvedValue({
+      summary: "Dual session updated",
+      edits: [
+        {
+          op: "replace",
+          heading: "Notes",
+          content: "- fact1",
+        },
+        {
+          op: "add",
+          heading: "Production",
+          content: "- Deploy requires manual approval.",
+        },
+      ],
+      ops: [
+        {
+          op: "merge",
+          keep: null,
+          drop: ["L3#aaaa"],
+          merged_text: null,
+          target: null,
+          reason: null,
+          month_key: null,
+        },
+      ],
+    });
+    try {
+      await f.coordinator.wake("A");
+      const doc = f.documents.get("A")!;
+      // Leading 4-space indentation in existing section Notes stayed verbatim!
+      expect(doc.memory).toContain("## Notes\n\n    const a = 4;\n- fact1");
+      // Identical rule under Production was NOT falsely deduplicated against Staging!
+      expect(doc.memory).toContain(
+        "## Staging\n\n- Deploy requires manual approval.",
+      );
+      expect(doc.memory).toContain(
+        "## Production\n\n- Deploy requires manual approval.",
+      );
+      // Session A kept uncovered fact2; Session B kept uncovered Use Go modules!
+      expect(doc.sessions[keyA]!.raw_memory).toBe("- fact2");
+      expect(doc.sessions[keyB]!.raw_memory).toBe("- Use Go modules");
+    } finally {
+      await f.coordinator.close();
+    }
+  });
+
+  it("slices oversized fenced code blocks cleanly under 4096-token windows and never wedges across 5 wakes on bad ops", async () => {
+    const fenced60 = [
+      "```ts",
+      ...Array.from({ length: 60 }, () => "const n=11;"),
+      "```",
+    ].join("\n");
+    const sessionKey = "c".repeat(64);
+    const f = createTidyupFixture();
+    const sentRawSlices: string[] = [];
+    const coord = new AgentMemoryCoordinator({
+      host: {
+        getGhost: vi.fn(async () => ({
+          runtime: {
+            type: "local",
+            placement: {
+              ...OWNER,
+              computerId: "computer-1",
+              runtimeType: "pi",
+            },
+          },
+        })),
+        inspectDebugContextHistory: vi.fn(),
+      } as unknown as AgentMemoryHost,
+      runtimeState: {
+        listContexts: async () => [],
+        getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+      } as unknown as TeamHubRuntimeStateClient,
+      memory: f.memory,
+      modelCall: stubModelCall({
+        contextWindow: async () => 4_096,
+        call: async (req) => {
+          const parsed = JSON.parse(req.input) as {
+            extractions: { raw_memory: string }[];
+          };
+          sentRawSlices.push(parsed.extractions[0]!.raw_memory);
+          const out = {
+            summary: "Bad ops",
+            edits: [],
+            ops: [
+              {
+                op: "merge",
+                keep: null,
+                drop: ["L3#aaaa"],
+                merged_text: null,
+                target: null,
+                reason: null,
+                month_key: null,
+              },
+            ],
+          };
+          const problem = await req.validate?.(out);
+          throw new ModelCallError("invalid_output", problem ?? "bad ops");
+        },
+      }),
+      logger: f.logger,
+      canReadHistory: () => false,
+      now: () => 1_000,
+    });
+    f.documents.set("A", {
+      revision: 8,
+      summary: "",
+      memory: "## Code\n\n- Keep examples.\n",
+      cursors: {},
+      sessions: {
+        [sessionKey]: waitingSession(fenced60, 8),
+      },
+    });
+    try {
+      for (let i = 0; i < 5; i += 1) {
+        await coord.wake("A");
+      }
+      // Every sent slice had a properly closed fenced block.
+      expect(sentRawSlices.length).toBeGreaterThan(0);
+      for (const slice of sentRawSlices) {
+        expect(slice.startsWith("```ts\n")).toBe(true);
+        expect(slice.endsWith("\n```")).toBe(true);
+      }
+      const doc = f.documents.get("A")!;
+      // Revision advanced cleanly (never wedged at revision=8, attempt=2).
+      expect(doc.revision).toBeGreaterThan(8);
+      expect(doc.pending?.attempt ?? 0).not.toBe(2);
+    } finally {
+      await coord.close();
+      await f.coordinator.close();
+    }
+  });
+
+  it("fits first extraction under 4096-token window with 7 small sections without starving and preserves indented remainders", async () => {
+    const sevenSections = Array.from(
+      { length: 7 },
+      (_, idx) => `## Section ${idx + 1}\n\n- Short item ${idx + 1}.`,
+    ).join("\n\n");
+    const candidate = "- Keep pnpm lockfile clean.";
+    const sessionKey = "d".repeat(64);
+    const f = createTidyupFixture();
+    const sentInputs: string[] = [];
+    const coord = new AgentMemoryCoordinator({
+      host: {
+        getGhost: vi.fn(async () => ({
+          runtime: {
+            type: "local",
+            placement: {
+              ...OWNER,
+              computerId: "computer-1",
+              runtimeType: "pi",
+            },
+          },
+        })),
+        inspectDebugContextHistory: vi.fn(),
+      } as unknown as AgentMemoryHost,
+      runtimeState: {
+        listContexts: async () => [],
+        getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+      } as unknown as TeamHubRuntimeStateClient,
+      memory: f.memory,
+      modelCall: stubModelCall({
+        contextWindow: async () => 4_096,
+        call: async (req) => {
+          sentInputs.push(req.input);
+          return {
+            output: {
+              summary: "Updated",
+              edits: [
+                {
+                  op: "replace",
+                  heading: "Section 1",
+                  content: `- Short item 1.\n${candidate}`,
+                },
+              ],
+              ops: [],
+            },
+            model: "local-4k",
+          };
+        },
+      }),
+      logger: f.logger,
+      canReadHistory: () => false,
+      now: () => 1_000,
+    });
+    f.documents.set("A", {
+      revision: 2,
+      summary: "Seven sections",
+      memory: `${sevenSections}\n`,
+      cursors: {},
+      sessions: {
+        [sessionKey]: waitingSession(candidate, 2),
+      },
+    });
+    try {
+      await coord.wake("A");
+      expect(sentInputs).toHaveLength(1);
+      const parsed = JSON.parse(sentInputs[0]!) as {
+        extractions: { raw_memory: string }[];
+      };
+      expect(parsed.extractions[0]!.raw_memory).toBe(candidate);
+      expect(f.documents.get("A")!.memory).toContain(candidate);
+      expect(f.documents.get("A")!.sessions[sessionKey]!.raw_memory).toBe("");
+    } finally {
+      await coord.close();
+      await f.coordinator.close();
+    }
+
+    // Also verify indented remaining raw_memory keeps exact leading indentation
+    // without inserting stray blank lines or calling trimStart on split/fallback.
+    const indentedSessionKey = "e".repeat(64);
+    const fIndent = createTidyupFixture();
+    let callNum = 0;
+    let firstSentRaw = "";
+    const coordIndent = new AgentMemoryCoordinator({
+      host: {
+        getGhost: vi.fn(async () => ({
+          runtime: {
+            type: "local",
+            placement: {
+              ...OWNER,
+              computerId: "computer-1",
+              runtimeType: "pi",
+            },
+          },
+        })),
+        inspectDebugContextHistory: vi.fn(),
+      } as unknown as AgentMemoryHost,
+      runtimeState: {
+        listContexts: async () => [],
+        getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+      } as unknown as TeamHubRuntimeStateClient,
+      memory: fIndent.memory,
+      modelCall: stubModelCall({
+        contextWindow: async () => 4_096,
+        call: async (req) => {
+          callNum += 1;
+          if (callNum === 1) {
+            const parsed = JSON.parse(req.input) as {
+              extractions: { raw_memory: string }[];
+            };
+            firstSentRaw = parsed.extractions[0]!.raw_memory;
+            return {
+              output: {
+                summary: "Part 1",
+                edits: [{ op: "add", heading: "Notes", content: "- Alpha" }],
+                ops: [],
+              },
+              model: "local-4k",
+            };
+          }
+          throw new ModelCallError("computer_offline", "pause before part 2");
+        },
+      }),
+      logger: fIndent.logger,
+      canReadHistory: () => false,
+      now: () => 1_000,
+    });
+    const indentedLines = Array.from(
+      { length: 40 },
+      (_, idx) => `    const line${idx} = ${idx};`,
+    ).join("\n");
+    fIndent.documents.set("A", {
+      revision: 1,
+      summary: "",
+      memory: "",
+      cursors: {},
+      sessions: {
+        [indentedSessionKey]: waitingSession(indentedLines, 1),
+      },
+    });
+    try {
+      await coordIndent.wake("A");
+      const remaining =
+        fIndent.documents.get("A")!.sessions[indentedSessionKey]!.raw_memory;
+      expect(firstSentRaw.length).toBeGreaterThan(0);
+      expect(remaining.length).toBeGreaterThan(0);
+      // Remaining indented line kept its exact 4-space leading indentation (no trimStart!).
+      expect(remaining.startsWith("    const line")).toBe(true);
+      expect(`${firstSentRaw}\n${remaining}`).toBe(indentedLines);
+    } finally {
+      await coordIndent.close();
+      await fIndent.coordinator.close();
+    }
+  });
+
+  it("does not hard-clip high-quality 7 KB extractions on 128K cloud windows (128,000 / 131,072)", async () => {
+    for (const windowTokens of [128_000, 131_072]) {
+      const f = createTidyupFixture();
+      const qualityRaw = Array.from(
+        { length: 30 },
+        (_, i) => `- Architectural decision ${i}: ${"q".repeat(220)}`,
+      ).join("\n");
+      expect(Buffer.byteLength(qualityRaw, "utf8")).toBeGreaterThan(7_100);
+      const host = {
+        getGhost: vi.fn(async () => ({
+          runtime: {
+            type: "local",
+            placement: {
+              ...OWNER,
+              computerId: "computer-1",
+              runtimeType: "codex",
+            },
+          },
+        })),
+        inspectDebugContextHistory: vi.fn(async () => ({
+          status: "available" as const,
+          snapshot: {
+            id: `snap-${windowTokens}`,
+            threadId: `thread-${windowTokens}`,
+            tailState: "clean" as const,
+            recordCount: 1,
+          },
+          records: [
+            {
+              ordinal: 1,
+              category: "message" as const,
+              nativeRecord: { role: "user", text: "Record all 28 decisions." },
+            },
+          ],
+        })),
+      } as unknown as AgentMemoryHost;
+      const runtimeState = {
+        listContexts: async (id?: string) => [
+          {
+            ref: {
+              kind: "meta" as const,
+              agent_id: id ?? "A",
+              room_id: `room-${id ?? "A"}`,
+            },
+            context_key: encodeExecutionContextRef({
+              kind: "meta",
+              agentId: id ?? "A",
+              roomId: `room-${id ?? "A"}`,
+            }),
+            next_input_sequence: "1",
+          },
+        ],
+        getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+      } as unknown as TeamHubRuntimeStateClient;
+      let extractInput: Record<string, unknown> | undefined;
+      const coord = new AgentMemoryCoordinator({
+        host,
+        runtimeState,
+        memory: f.memory,
+        modelCall: stubModelCall({
+          contextWindow: async () => windowTokens,
+          call: async (req) => {
+            extractInput = JSON.parse(req.input) as Record<string, unknown>;
+            return {
+              output: {
+                session_summary: "Cumulative summary",
+                raw_memory: qualityRaw,
+              },
+              model: "cloud-128k",
+            };
+          },
+        }),
+        logger: f.logger,
+        canReadHistory: () => true,
+        now: () => 1_000,
+      });
+      try {
+        for (let i = 0; i < 10; i += 1) {
+          await coord.recordRun("A");
+        }
+        expect(extractInput).not.toHaveProperty("target_raw_memory_bytes");
+        const sessions = Object.values(f.documents.get("A")!.sessions);
+        expect(sessions[0]!.raw_memory).toBe(qualityRaw);
+      } finally {
+        await coord.close();
+        await f.coordinator.close();
+      }
+    }
+  });
+
+  it("preserves ## section headings on unconsumed candidates across two fallback rounds and Strategy 2 overflow", () => {
+    // P1-1: `staging` already contains `Require two approvals`; candidate under
+    // `## production` contains both `Require two approvals` and `Block direct publish`.
+    // Round 1 (`safe_edits_only`) persists only `Block direct publish`; the unconsumed
+    // remainder MUST retain `## production` so Round 2 writes `Require two approvals`
+    // under `## production` instead of matching `## staging` globally and dropping it.
+    const initialMemory = [
+      "## staging",
+      "",
+      "- Require two approvals",
+      "",
+    ].join("\n");
+    const prodCandidate = [
+      "## production",
+      "- Require two approvals",
+      "- Block direct publish",
+    ].join("\n");
+    const round1 = salvageConservativeConsolidate({
+      previous: initialMemory,
+      previousSummary: "Initial",
+      candidate: {
+        summary: "Partial production edit",
+        edits: [
+          {
+            op: "add",
+            heading: "production",
+            content: "- Block direct publish",
+          },
+        ],
+        ops: [
+          {
+            op: "merge",
+            keep: null,
+            drop: [],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+      },
+      promptMeta: {
+        baseMemorySha256: sha256Hex(initialMemory),
+        evidenceTexts: [prodCandidate],
+        rawMemoryTexts: [prodCandidate],
+        extractions: [{ key: "sess_prod", rawMemory: prodCandidate }],
+      },
+      retiredEntries: undefined,
+      memoryLimit: 24_576,
+      nowMs: 1_000,
+    });
+    expect(round1).toBeDefined();
+    expect(round1!.strategy).toBe("safe_edits_only");
+    expect(round1!.hasUnconsumedCandidates).toBe(true);
+    expect(round1!.unconsumedBySession?.get("sess_prod")).toBe(
+      "## production\n- Require two approvals",
+    );
+
+    const remainingAfterRound1 = round1!.unconsumedBySession!.get("sess_prod")!;
+    const round2 = salvageConservativeConsolidate({
+      previous: round1!.markdown,
+      previousSummary: round1!.summary,
+      candidate: {
+        summary: "Broken ops only",
+        edits: [],
+        ops: [
+          {
+            op: "merge",
+            keep: null,
+            drop: [],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+      },
+      promptMeta: {
+        baseMemorySha256: sha256Hex(round1!.markdown),
+        evidenceTexts: [remainingAfterRound1],
+        rawMemoryTexts: [remainingAfterRound1],
+        extractions: [{ key: "sess_prod", rawMemory: remainingAfterRound1 }],
+      },
+      retiredEntries: undefined,
+      memoryLimit: 24_576,
+      nowMs: 2_000,
+    });
+    expect(round2).toBeDefined();
+    expect(round2!.strategy).toBe("append_extractions");
+    expect(round2!.hasUnconsumedCandidates).toBe(false);
+    expect(round2!.unconsumedBySession?.get("sess_prod")).toBe("");
+    // Both `staging` and `production` now have `Require two approvals`.
+    const prodSectionStart = round2!.markdown.indexOf("## production");
+    expect(prodSectionStart).toBeGreaterThan(-1);
+    const prodBody = round2!.markdown.slice(prodSectionStart);
+    expect(prodBody).toContain("- Block direct publish");
+    expect(prodBody).toContain("- Require two approvals");
+
+    // Strategy 2 budget overflow must ALSO preserve `## production` on unconsumed items.
+    const overflowCandidate = [
+      "## production",
+      "- Rule one fits",
+      "- Rule two overflows tight memory limit for production",
+    ].join("\n");
+    const overflowLimit =
+      Buffer.byteLength(initialMemory, "utf8") +
+      Buffer.byteLength("\n## production\n\n- Rule one fits\n", "utf8") +
+      8;
+    const overflowRes = salvageConservativeConsolidate({
+      previous: initialMemory,
+      previousSummary: "Initial",
+      candidate: { summary: "Broken", edits: [], ops: [] },
+      promptMeta: {
+        baseMemorySha256: sha256Hex(initialMemory),
+        evidenceTexts: [overflowCandidate],
+        rawMemoryTexts: [overflowCandidate],
+        extractions: [{ key: "sess_ov", rawMemory: overflowCandidate }],
+      },
+      retiredEntries: undefined,
+      memoryLimit: overflowLimit,
+      nowMs: 3_000,
+    });
+    expect(overflowRes).toBeDefined();
+    expect(overflowRes!.strategy).toBe("append_extractions");
+    expect(overflowRes!.hasUnconsumedCandidates).toBe(true);
+    expect(overflowRes!.unconsumedBySession?.get("sess_ov")).toBe(
+      "## production\n- Rule two overflows tight memory limit for production",
+    );
+  });
+
+  it("preserves unsent tail and trailing permanent rule for leading-blank-line long fences in normal and fallback paths", async () => {
+    // P1-2: leading `\n~~~sh\n` + 45 echo lines + closing `~~~` + `[permanent]` rule
+    // under a 4096-token window must never drop lines 25..45 or the permanent rule.
+    const longLeadingNewlineFence = [
+      "",
+      "~~~sh",
+      ...Array.from(
+        { length: 45 },
+        (_, i) => `echo "step_${String(i + 1).padStart(2, "0")}"`,
+      ),
+      "~~~",
+      "[permanent] Never release drafts",
+    ].join("\n");
+
+    // 1. Normal add path across multiple slices until fully drained.
+    {
+      const f = createTidyupFixture();
+      const sessionKey = "f".repeat(64);
+      let callCount = 0;
+      const coord = new AgentMemoryCoordinator({
+        host: {
+          getGhost: vi.fn(async () => ({
+            runtime: {
+              type: "local",
+              placement: {
+                ...OWNER,
+                computerId: "computer-1",
+                runtimeType: "pi",
+              },
+            },
+          })),
+          inspectDebugContextHistory: vi.fn(),
+        } as unknown as AgentMemoryHost,
+        runtimeState: {
+          listContexts: async () => [],
+          getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+        } as unknown as TeamHubRuntimeStateClient,
+        memory: f.memory,
+        modelCall: stubModelCall({
+          contextWindow: async () => 4_096,
+          call: async (req) => {
+            callCount += 1;
+            const parsed = JSON.parse(req.input) as {
+              extractions: { raw_memory: string }[];
+            };
+            const slice = parsed.extractions[0]!.raw_memory;
+            // Internal `_slice_meta` must be stripped before reaching the LLM.
+            expect(parsed).not.toHaveProperty("_slice_meta");
+            return {
+              output: {
+                summary: `Part ${callCount}`,
+                edits: [
+                  {
+                    op: "add",
+                    heading: `Part ${callCount}`,
+                    content: slice,
+                  },
+                ],
+                ops: [],
+              },
+              model: "local-4k",
+            };
+          },
+        }),
+        logger: f.logger,
+        canReadHistory: () => false,
+        now: () => 1_000,
+      });
+      f.documents.set("A", {
+        revision: 1,
+        summary: "",
+        memory: "",
+        cursors: {},
+        sessions: {
+          [sessionKey]: waitingSession(longLeadingNewlineFence, 1),
+        },
+      });
+      try {
+        await coord.wake("A");
+        expect(callCount).toBeGreaterThanOrEqual(2);
+        const finalDoc = f.documents.get("A")!;
+        expect(finalDoc.sessions[sessionKey]!.raw_memory).toBe("");
+        expect(finalDoc.memory).toContain('echo "step_01"');
+        expect(finalDoc.memory).toContain('echo "step_45"');
+        expect(finalDoc.memory).toContain("[permanent] Never release drafts");
+      } finally {
+        await coord.close();
+        await f.coordinator.close();
+      }
+    }
+
+    // 2. Conservative fallback path: invalid ops on every attempt must preserve
+    //    the unsent remainder (lines 25..45 + permanent rule) rather than clearing it.
+    {
+      const f = createTidyupFixture();
+      const sessionKey = "g".repeat(64);
+      let nowMs = 1_000;
+      const coord = new AgentMemoryCoordinator({
+        host: {
+          getGhost: vi.fn(async () => ({
+            runtime: {
+              type: "local",
+              placement: {
+                ...OWNER,
+                computerId: "computer-1",
+                runtimeType: "pi",
+              },
+            },
+          })),
+          inspectDebugContextHistory: vi.fn(),
+        } as unknown as AgentMemoryHost,
+        runtimeState: {
+          listContexts: async () => [],
+          getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+        } as unknown as TeamHubRuntimeStateClient,
+        memory: f.memory,
+        modelCall: stubModelCall({
+          contextWindow: async () => 4_096,
+          call: async (req) => {
+            const bad = {
+              summary: "Broken",
+              edits: [],
+              ops: [
+                {
+                  op: "merge",
+                  keep: null,
+                  drop: [],
+                  merged_text: null,
+                  target: null,
+                  reason: null,
+                  month_key: null,
+                },
+              ],
+            };
+            const err = await req.validate?.(bad);
+            throw new ModelCallError("invalid_output", err ?? "invalid");
+          },
+        }),
+        logger: f.logger,
+        canReadHistory: () => false,
+        now: () => nowMs,
+      });
+      f.documents.set("A", {
+        revision: 1,
+        summary: "",
+        memory: "",
+        cursors: {},
+        sessions: {
+          [sessionKey]: waitingSession(longLeadingNewlineFence, 1),
+        },
+      });
+      try {
+        // First 3 wakes (advancing past retry backoff) trigger fallback for slice 1.
+        for (let i = 0; i < 3; i += 1) {
+          nowMs += 2 * 60 * 60_000;
+          await coord.wake("A");
+        }
+        const midRemaining =
+          f.documents.get("A")!.sessions[sessionKey]!.raw_memory;
+        expect(midRemaining.length).toBeGreaterThan(0);
+        expect(midRemaining).toContain('echo "step_45"');
+        expect(midRemaining).toContain("[permanent] Never release drafts");
+
+        // Additional wakes drain the remaining slices all the way to the permanent rule.
+        for (let w = 0; w < 15; w += 1) {
+          if (!f.documents.get("A")!.sessions[sessionKey]!.raw_memory) break;
+          nowMs += 2 * 60 * 60_000;
+          await coord.wake("A");
+        }
+        const finalDoc = f.documents.get("A")!;
+        expect(finalDoc.sessions[sessionKey]!.raw_memory).toBe("");
+        expect(finalDoc.memory).toContain('echo "step_01"');
+        expect(finalDoc.memory).toContain('echo "step_45"');
+        expect(finalDoc.memory).toContain("[permanent] Never release drafts");
+      } finally {
+        await coord.close();
+        await f.coordinator.close();
+      }
+    }
+  });
+
+  it("rejoins mid-line split unconsumed remainders without inserting a phantom newline (P2-1)", async () => {
+    const f = createTidyupFixture();
+    const sessionKey = "h".repeat(64);
+    const firstLine = "- Keep rule 1"; // 13 chars
+    const longSecondLine = `- ${"x".repeat(1_134)}`; // 1,136 chars
+    const fullCandidate = `${firstLine}\n${longSecondLine}`; // 1,150 chars total
+    expect(fullCandidate.length).toBe(1_150);
+    expect(longSecondLine.length).toBe(1_136);
+    let nowMs = 1_000;
+
+    const coord = new AgentMemoryCoordinator({
+      host: {
+        getGhost: vi.fn(async () => ({
+          runtime: {
+            type: "local",
+            placement: {
+              ...OWNER,
+              computerId: "computer-1",
+              runtimeType: "pi",
+            },
+          },
+        })),
+        inspectDebugContextHistory: vi.fn(),
+      } as unknown as AgentMemoryHost,
+      runtimeState: {
+        listContexts: async () => [],
+        getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+      } as unknown as TeamHubRuntimeStateClient,
+      memory: f.memory,
+      modelCall: stubModelCall({
+        contextWindow: async () => 4_096,
+        call: async (req) => {
+          // Return safe edit consuming ONLY `firstLine` + broken op so
+          // conservative fallback Strategy 1 leaves the mid-line-sliced
+          // prefix of `longSecondLine` in `unconsumedBySession`.
+          const bad = {
+            summary: "Partial",
+            edits: [{ op: "add", heading: "Rules", content: firstLine }],
+            ops: [
+              {
+                op: "merge",
+                keep: null,
+                drop: [],
+                merged_text: null,
+                target: null,
+                reason: null,
+                month_key: null,
+              },
+            ],
+          };
+          const err = await req.validate?.(bad);
+          throw new ModelCallError("invalid_output", err ?? "invalid");
+        },
+      }),
+      logger: f.logger,
+      canReadHistory: () => false,
+      now: () => nowMs,
+    });
+    f.documents.set("A", {
+      revision: 1,
+      summary: "",
+      memory: "",
+      cursors: {},
+      sessions: {
+        [sessionKey]: waitingSession(fullCandidate, 1),
+      },
+    });
+    try {
+      for (let i = 0; i < 3; i += 1) {
+        nowMs += 2 * 60 * 60_000;
+        await coord.wake("A");
+      }
+      const doc = f.documents.get("A")!;
+      expect(doc.memory).toContain(firstLine);
+      const remaining = doc.sessions[sessionKey]!.raw_memory;
+      // Exact 1,136-char match with zero phantom newline inserted at the split offset.
+      expect(remaining.length).toBe(1_136);
+      expect(remaining).toBe(longSecondLine);
+    } finally {
+      await coord.close();
+      await f.coordinator.close();
+    }
+  });
+
+  it("does not let an unslicable first session starve subsequent fittable sessions and shortens oversized fence headers (P2-3)", async () => {
+    // Case A: Session 1 starts with `~~~sh\n` + 270 leading spaces + `echo hi\n~~~`
+    // (unslicable body under a tight 4096 window); Session 2 has a short durable
+    // rule that fits easily. Session 2 MUST be consolidated instead of 0 calls.
+    {
+      const f = createTidyupFixture();
+      const s1 = "1".repeat(64);
+      const s2 = "2".repeat(64);
+      const unslicableFence = `~~~sh\n${" ".repeat(270)}echo hi\n~~~`;
+      const shortRule = "- Always run vitest before push.";
+      const calledSessionKeys: string[] = [];
+      const coord = new AgentMemoryCoordinator({
+        host: {
+          getGhost: vi.fn(async () => ({
+            runtime: {
+              type: "local",
+              placement: {
+                ...OWNER,
+                computerId: "computer-1",
+                runtimeType: "pi",
+              },
+            },
+          })),
+          inspectDebugContextHistory: vi.fn(),
+        } as unknown as AgentMemoryHost,
+        runtimeState: {
+          listContexts: async () => [],
+          getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+        } as unknown as TeamHubRuntimeStateClient,
+        memory: f.memory,
+        modelCall: stubModelCall({
+          contextWindow: async () => 4_096,
+          call: async (req) => {
+            const parsed = JSON.parse(req.input) as {
+              extractions: { key: string; raw_memory: string }[];
+            };
+            calledSessionKeys.push(...parsed.extractions.map((e) => e.key));
+            return {
+              output: {
+                summary: "Consolidated session 2",
+                edits: [{ op: "add", heading: "Testing", content: shortRule }],
+                ops: [],
+              },
+              model: "local-4k",
+            };
+          },
+        }),
+        logger: f.logger,
+        canReadHistory: () => false,
+        now: () => 1_000,
+      });
+      f.documents.set("A", {
+        revision: 2,
+        summary: "",
+        memory: "",
+        cursors: {},
+        sessions: {
+          [s1]: waitingSession(unslicableFence, 1),
+          [s2]: waitingSession(shortRule, 2),
+        },
+      });
+      try {
+        await coord.wake("A");
+        expect(calledSessionKeys).toEqual([s2]);
+        const doc = f.documents.get("A")!;
+        expect(doc.memory).toContain(shortRule);
+        expect(doc.sessions[s2]!.raw_memory).toBe("");
+        // Unfittable session 1 stays intact (never wiped).
+        expect(doc.sessions[s1]!.raw_memory).toBe(unslicableFence);
+      } finally {
+        await coord.close();
+        await f.coordinator.close();
+      }
+    }
+
+    // Case B: Session 1 has an oversized fence info header (`~~~` + 400 chars);
+    // display header is shortened cleanly to `~~~` while keeping exact offsets.
+    {
+      const f = createTidyupFixture();
+      const s1 = "3".repeat(64);
+      const s2 = "4".repeat(64);
+      const oversizedHeaderFence = `~~~${"x".repeat(400)}\necho ok\n~~~`;
+      const shortRule = "- Keep pnpm lockfile clean.";
+      const sentRaws: string[] = [];
+      const coord = new AgentMemoryCoordinator({
+        host: {
+          getGhost: vi.fn(async () => ({
+            runtime: {
+              type: "local",
+              placement: {
+                ...OWNER,
+                computerId: "computer-1",
+                runtimeType: "pi",
+              },
+            },
+          })),
+          inspectDebugContextHistory: vi.fn(),
+        } as unknown as AgentMemoryHost,
+        runtimeState: {
+          listContexts: async () => [],
+          getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+        } as unknown as TeamHubRuntimeStateClient,
+        memory: f.memory,
+        modelCall: stubModelCall({
+          contextWindow: async () => 4_096,
+          call: async (req) => {
+            const parsed = JSON.parse(req.input) as {
+              extractions: { key: string; raw_memory: string }[];
+            };
+            sentRaws.push(...parsed.extractions.map((e) => e.raw_memory));
+            return {
+              output: {
+                summary: `Batch ${sentRaws.length}`,
+                edits: [
+                  {
+                    op: "add",
+                    heading: `Batch ${sentRaws.length}`,
+                    content: parsed.extractions
+                      .map((e) => e.raw_memory)
+                      .join("\n"),
+                  },
+                ],
+                ops: [],
+              },
+              model: "local-4k",
+            };
+          },
+        }),
+        logger: f.logger,
+        canReadHistory: () => false,
+        now: () => 1_000,
+      });
+      f.documents.set("A", {
+        revision: 2,
+        summary: "",
+        memory: "",
+        cursors: {},
+        sessions: {
+          [s1]: waitingSession(oversizedHeaderFence, 1),
+          [s2]: waitingSession(shortRule, 2),
+        },
+      });
+      try {
+        await coord.wake("A");
+        expect(sentRaws).toContain("~~~\necho ok\n~~~");
+        expect(sentRaws).toContain(shortRule);
+        const doc = f.documents.get("A")!;
+        expect(doc.sessions[s1]!.raw_memory).toBe("");
+        expect(doc.sessions[s2]!.raw_memory).toBe("");
+        expect(doc.memory).toContain("echo ok");
+        expect(doc.memory).toContain(shortRule);
+      } finally {
+        await coord.close();
+        await f.coordinator.close();
+      }
+    }
+  });
+
+  it("unifies dedup and coverage keys for unbulleted candidates like `Use Go modules.` (P2-5)", () => {
+    const previous = "## Existing\n\n- Keep CI green.\n";
+    const rawCandidate = "Use Go modules.";
+    const round1 = salvageConservativeConsolidate({
+      previous,
+      previousSummary: "Initial",
+      candidate: {
+        summary: "Added Build section",
+        edits: [
+          {
+            op: "add",
+            heading: "Build",
+            content: "Use Go modules.",
+          },
+        ],
+        ops: [
+          {
+            op: "merge",
+            keep: null,
+            drop: [],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+      },
+      promptMeta: {
+        baseMemorySha256: sha256Hex(previous),
+        evidenceTexts: [rawCandidate],
+        rawMemoryTexts: [rawCandidate],
+        extractions: [{ key: "sess_go", rawMemory: rawCandidate }],
+      },
+      retiredEntries: undefined,
+      memoryLimit: 24_576,
+      nowMs: 1_000,
+    });
+    expect(round1).toBeDefined();
+    expect(round1!.strategy).toBe("safe_edits_only");
+    expect(round1!.markdown).toContain("## Build\n\nUse Go modules.");
+    // Coverage check recognizes unbulleted `Use Go modules.` as consumed -> empty unconsumed.
+    expect(round1!.hasUnconsumedCandidates).toBe(false);
+    expect(round1!.unconsumedBySession?.get("sess_go")).toBe("");
+
+    // Even if re-submitted to Strategy 2, `Use Go modules.` must NOT be
+    // duplicated into `## Recent Notes`.
+    const duplicateAttempt = salvageConservativeConsolidate({
+      previous: round1!.markdown,
+      previousSummary: round1!.summary,
+      candidate: { summary: "Broken", edits: [], ops: [] },
+      promptMeta: {
+        baseMemorySha256: sha256Hex(round1!.markdown),
+        evidenceTexts: [rawCandidate],
+        rawMemoryTexts: [rawCandidate],
+        extractions: [{ key: "sess_go", rawMemory: rawCandidate }],
+      },
+      retiredEntries: undefined,
+      memoryLimit: 24_576,
+      nowMs: 2_000,
+    });
+    // Zero new items -> conservatively returns undefined instead of duplicating into Recent Notes.
+    expect(duplicateAttempt).toBeUndefined();
   });
 });

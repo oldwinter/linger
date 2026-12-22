@@ -258,6 +258,17 @@ func TestResolveDefaultSubscriptionRuntimeUsesReadyHostRuntime(t *testing.T) {
 		t.Fatalf("codex-only fallback runtime = %q, want %q", got.Runtime, httpapi.ModelSourceRuntimeCodex)
 	}
 
+	dshOnly := agentruntimestate.LocalComputer{
+		Runtimes: json.RawMessage(`["dsh"]`),
+		RuntimeDiagnostics: json.RawMessage(`[
+			{"type":"claude","status":"not_installed"},
+			{"type":"dsh","status":"ready"}
+		]`),
+	}
+	if got := resolveDefaultSubscriptionRuntime(defaultClaude, dshOnly); got.Runtime != httpapi.ModelSourceRuntimeDsh {
+		t.Fatalf("dsh-only fallback runtime = %q, want %q", got.Runtime, httpapi.ModelSourceRuntimeDsh)
+	}
+
 	preferredGemini := agentruntimestate.LocalComputer{
 		Runtimes: json.RawMessage(`["codex","gemini"]`),
 		RuntimeDiagnostics: json.RawMessage(`[

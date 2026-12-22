@@ -35,6 +35,7 @@ var defaultLocalRuntimeModels = map[string]httpapi.AgentModel{
 	"cursor":      {Id: "cursor-default", Label: "Cursor default"},
 	"opencode":    {Id: "opencode-default", Label: "OpenCode default"},
 	"hermes":      {Id: "hermes-default", Label: "Hermes default"},
+	"dsh":         {Id: "dsh-default", Label: "DeepSeek Harness default"},
 }
 
 type storedRuntimeDiagnostic struct {
@@ -419,6 +420,99 @@ func resolveDefaultReasoningEffort(allowed []httpapi.AgentReasoningEffort, prefe
 	return allowed[0]
 }
 
+var dshLegacyModelAliases = map[string]string{
+	"deepseek-v4-flash": "deepseek-flash",
+}
+
+func decodeDSHModelPair(raw string) (provider, model string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "dsh-default") {
+		return "", "", false
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var pair []string
+		if json.Unmarshal([]byte(trimmed), &pair) == nil && len(pair) == 2 {
+			p := strings.TrimSpace(pair[0])
+			m := strings.TrimSpace(pair[1])
+			if p != "" && m != "" {
+				return p, m, true
+			}
+		}
+		return "", "", false
+	}
+	if p, m, found := strings.Cut(trimmed, "/"); found {
+		p = strings.TrimSpace(p)
+		m = strings.TrimSpace(m)
+		if p != "" && m != "" {
+			return p, m, true
+		}
+	}
+	return "", "", false
+}
+
+func normalizeDSHModelLeaf(model string) string {
+	trimmed := strings.TrimSpace(model)
+	if mapped, ok := dshLegacyModelAliases[strings.ToLower(trimmed)]; ok {
+		return mapped
+	}
+	return trimmed
+}
+
+func matchCatalogRuntimeModel(runtimeType string, catalog []httpapi.AgentModel, requestedID string) (httpapi.AgentModel, bool) {
+	trimmed := strings.TrimSpace(requestedID)
+	if trimmed == "" {
+		return httpapi.AgentModel{}, false
+	}
+	for _, item := range catalog {
+		if item.Id == trimmed {
+			return item, true
+		}
+	}
+	if runtimeType != "dsh" {
+		return httpapi.AgentModel{}, false
+	}
+	reqProv, reqMod, hasPair := decodeDSHModelPair(trimmed)
+	if hasPair {
+		reqNorm := normalizeDSHModelLeaf(reqMod)
+		for _, item := range catalog {
+			itemProv, itemMod, ok := decodeDSHModelPair(item.Id)
+			if !ok || !strings.EqualFold(itemProv, reqProv) {
+				continue
+			}
+			if strings.EqualFold(normalizeDSHModelLeaf(itemMod), reqNorm) {
+				return item, true
+			}
+		}
+		return httpapi.AgentModel{}, false
+	}
+	// Bare leaf selector (e.g. legacy "deepseek-v4-flash"): prefer deepseek-official,
+	// otherwise accept only an unambiguous single-provider catalog match.
+	reqNorm := normalizeDSHModelLeaf(trimmed)
+	var candidate httpapi.AgentModel
+	matches := 0
+	for _, item := range catalog {
+		itemProv, itemMod, ok := decodeDSHModelPair(item.Id)
+		if !ok {
+			if strings.EqualFold(normalizeDSHModelLeaf(item.Id), reqNorm) {
+				candidate = item
+				matches++
+			}
+			continue
+		}
+		if strings.EqualFold(normalizeDSHModelLeaf(itemMod), reqNorm) {
+			if strings.EqualFold(itemProv, "deepseek-official") {
+				return item, true
+			}
+			candidate = item
+			matches++
+		}
+	}
+	if matches == 1 {
+		return candidate, true
+	}
+	return httpapi.AgentModel{}, false
+}
+
 // storedRuntimeModel looks up one advertised model in a Computer's recorded
 // RuntimeDiagnostics for runtimeType, falling back to the default or first
 // advertised model for legacy "<runtime>-default" aliases.
@@ -431,10 +525,8 @@ func storedRuntimeModel(raw []byte, runtimeType, modelID string) (httpapi.AgentM
 		if string(runtime.Type) != runtimeType {
 			continue
 		}
-		for _, model := range runtime.Models {
-			if model.Id == modelID {
-				return model, true
-			}
+		if matched, ok := matchCatalogRuntimeModel(runtimeType, runtime.Models, modelID); ok {
+			return matched, true
 		}
 		if modelID == runtimeType+"-default" && len(runtime.Models) > 0 {
 			for _, model := range runtime.Models {
@@ -535,17 +627,15 @@ func ResolveSubscriptionModelTarget(
 	}
 
 	if trimmedModel != "" && hasAdvertisedCatalog {
-		matched := trimmedModel == runtimeType+"-default"
-		if !matched {
-			for _, item := range catalog {
-				if item.Id == trimmedModel {
-					matched = true
-					break
-				}
+		if trimmedModel != runtimeType+"-default" {
+			matched, ok := matchCatalogRuntimeModel(runtimeType, catalog, trimmedModel)
+			if !ok {
+				return "", "", ErrInvalidModelTarget
 			}
-		}
-		if !matched {
-			return "", "", ErrInvalidModelTarget
+			effectiveModel = matched.Id
+			if len(effectiveModel) > 120 {
+				return "", "", ErrInvalidModelTarget
+			}
 		}
 	}
 

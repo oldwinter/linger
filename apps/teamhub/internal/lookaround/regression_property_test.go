@@ -720,7 +720,7 @@ func TestPropertyLookAroundRuntimeCapabilityGate(t *testing.T) {
 		"pi":          true,
 		"antigravity": true,
 	}
-	byorSet := []string{"gemini", "cursor", "opencode", "hermes"}
+	byorSet := []string{"gemini", "cursor", "opencode", "hermes", "dsh"}
 
 	// Mutating the slice returned by AllRuntimeSecurityCapabilities must not corrupt internal table.
 	snapshot := AllRuntimeSecurityCapabilities()

@@ -189,7 +189,7 @@ export function computeUnifiedMultimodalBudget(
   if (liveConnected && Array.isArray(liveStatus?.models)) {
     for (const mdl of liveStatus.models) {
       modelsById[mdl.id] = mdl;
-      if (mdl.modality === "retrieval") {
+      if (mdl.modality === "retrieval" && mdl.engine === "omlx") {
         retrievalModels.push(mdl);
       }
     }

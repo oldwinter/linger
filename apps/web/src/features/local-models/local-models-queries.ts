@@ -24,6 +24,7 @@ export type LocalMultimodalArbiterStatus =
   Schemas["LocalMultimodalArbiterStatus"];
 export type LocalMultimodalImageStatus = Schemas["LocalMultimodalImageStatus"];
 export type LocalMultimodalVideoStatus = Schemas["LocalMultimodalVideoStatus"];
+export type LocalMultimodalOcrStatus = Schemas["LocalMultimodalOcrStatus"];
 export type LocalMultimodalEngineView = Schemas["LocalMultimodalEngineView"];
 export type LocalMultimodalModelView = Schemas["LocalMultimodalModelView"];
 export type LocalMultimodalJobStatus = Schemas["LocalMultimodalJobStatus"];

@@ -421,6 +421,10 @@ type Daemon struct {
 	// runtimeHealth holds whether the current Agent Service declared
 	// serviceFeatureRuntimeHealth in its welcome.
 	runtimeHealth atomic.Bool
+	// dshRuntime holds whether the current Agent Service declared
+	// serviceFeatureDSHRuntime in its welcome, allowing "dsh" in runtime
+	// diagnostics, registrations, and usage payloads.
+	dshRuntime atomic.Bool
 	// antigravityHistory holds whether the current Agent Service declared
 	// serviceFeatureAntigravityHistory in its welcome.
 	antigravityHistory atomic.Bool
@@ -664,6 +668,8 @@ type activeOperation struct {
 	pendingInputs           map[string]*pendingOperationInput
 	rejectionSnapshot       provider.RejectionSnapshot
 	hasRejectionSnapshot    bool
+	waitingForHuman         func() bool
+	airlockSessionID        string
 }
 
 func New(options Options) (*Daemon, error) {
@@ -836,6 +842,9 @@ func New(options Options) (*Daemon, error) {
 			d.localAiControl.SetStateDir(d.stateDirectory)
 		}
 		if d.localMedia != nil {
+			if strings.TrimSpace(d.computerID) != "" {
+				d.localMedia.SetComputerID(d.computerID)
+			}
 			d.localAiControl.SetLocalMedia(d.localMedia)
 		}
 		if d.audioProvider != nil {
@@ -1158,6 +1167,72 @@ func (d *Daemon) ActiveOperationCount() int {
 	d.activeMu.Lock()
 	defer d.activeMu.Unlock()
 	return len(d.activeOperations)
+}
+
+// SetHumanWaitChangeHook registers a callback fired whenever a synchronous
+// human approval wait (such as Privacy Airlock blocked-decision resolution)
+// starts or completes so desktop status observers wake promptly.
+func (d *Daemon) SetHumanWaitChangeHook(fn func()) {
+	if d == nil || d.localAiControl == nil {
+		return
+	}
+	d.localAiControl.SetOnHumanWaitChange(fn)
+}
+
+// ActiveExecutingOperationCount returns the number of active Operations that
+// are actively executing rather than paused waiting for human approval/input
+// (including native questions, phone waits, and synchronous Privacy Airlock
+// human approval waiters).
+func (d *Daemon) ActiveExecutingOperationCount() int {
+	type opSnapshot struct {
+		execution        *provider.Execution
+		mcpProxies       *mcpproxy.Set
+		waitingForHuman  func() bool
+		airlockSessionID string
+	}
+	d.activeMu.Lock()
+	ops := make([]opSnapshot, 0, len(d.activeOperations))
+	for _, op := range d.activeOperations {
+		if op == nil {
+			continue
+		}
+		ops = append(ops, opSnapshot{
+			execution:        op.execution,
+			mcpProxies:       op.mcpProxies,
+			waitingForHuman:  op.waitingForHuman,
+			airlockSessionID: op.airlockSessionID,
+		})
+	}
+	localAi := d.localAiControl
+	d.activeMu.Unlock()
+
+	if len(ops) == 0 {
+		return 0
+	}
+
+	var airlockWaiters map[string]int
+	if localAi != nil {
+		airlockWaiters = localAi.WaitingHumanDecisionSessions()
+	}
+
+	executing := 0
+	for _, op := range ops {
+		if op.execution != nil && op.execution.HasActiveMachineInteraction() {
+			executing++
+			continue
+		}
+		// Classify each active operation strictly by its own human-wait state
+		// (deduplicating interaction-bridge waits and Privacy Airlock waiters
+		// on the same operation so one operation can never deduct another).
+		waiting := (op.execution != nil && op.execution.WaitingForHuman()) ||
+			(op.mcpProxies != nil && op.mcpProxies.WaitingForHuman()) ||
+			(op.waitingForHuman != nil && op.waitingForHuman()) ||
+			(op.airlockSessionID != "" && airlockWaiters[op.airlockSessionID] > 0)
+		if !waiting {
+			executing++
+		}
+	}
+	return executing
 }
 
 // ActiveModelInvokeCount returns the number of in-flight one-shot model

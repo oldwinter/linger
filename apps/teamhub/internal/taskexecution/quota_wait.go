@@ -409,6 +409,8 @@ func quotaRuntimeLabel(runtime string) string {
 		return "OpenCode"
 	case "hermes":
 		return "Hermes"
+	case "dsh":
+		return "DeepSeek Harness"
 	default:
 		return "Subscription"
 	}

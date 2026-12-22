@@ -279,6 +279,11 @@ export class DriverUpdater implements DriverUpdaterHost {
     return this.#state;
   }
 
+  /** Pure in-memory busy flag matching `onBusyChange` for late-starting listeners. */
+  isBusy(): boolean {
+    return Boolean(this.#activeRun);
+  }
+
   clearInstallState(): void {
     if (this.#starting || this.#activeRun) return;
     this.#options.directInstall?.writePendingUpdate(undefined);

@@ -3,9 +3,11 @@ package provider
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 // probeBYORAuthentication returns a runtimeDetectionPolicy authentication probe
@@ -26,7 +28,15 @@ func probeBYORAuthentication(kind string) func(context.Context, string, map[stri
 		probeCtx, cancel := context.WithTimeout(ctx, effectiveTimeout)
 		defer cancel()
 		scoped := scrubBYORUnrelatedSecrets(kind, environment)
-		probe, err := native.ProbeBYORACP(probeCtx, kind, native.NewInvocation(executable, nil).WithEnvironment(scoped))
+		var (
+			probe native.BYORProbeResult
+			err   error
+		)
+		if kind == "dsh" {
+			probe, err = native.ProbeDSHACP(probeCtx, native.NewInvocation(executable, nil).WithEnvironment(scoped), options.tempBase)
+		} else {
+			probe, err = native.ProbeBYORACP(probeCtx, kind, native.NewInvocation(executable, nil).WithEnvironment(scoped))
+		}
 		if err != nil {
 			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(probeCtx.Err(), context.DeadlineExceeded)
 			canceled := !timedOut && (errors.Is(err, context.Canceled) || errors.Is(probeCtx.Err(), context.Canceled))
@@ -62,14 +72,27 @@ func probeBYORAuthentication(kind string) func(context.Context, string, map[stri
 	}
 }
 
-// byorLiveReply runs the live-check prompt through a BYOR ACP runtime in HOME.
-func byorLiveReply(ctx context.Context, kind, executable string, environment map[string]string, timeout time.Duration) (string, error) {
+// byorLiveReply runs the live-check prompt through a BYOR ACP runtime.
+// For DeepSeek Harness (dsh), it prepares an ephemeral isolated DSH_HOME and
+// probe --patch so live checks never pollute the user's real ~/.dsh/sessions.
+func byorLiveReply(ctx context.Context, kind, executable string, environment map[string]string, tempBase string, timeout time.Duration) (string, error) {
 	scoped := scrubBYORUnrelatedSecrets(kind, environment)
+	workDir := environment["HOME"]
+	if kind == "dsh" {
+		patchPath, probeEnv, release, err := native.PrepareDSHProbePatch(tempBase, scoped)
+		if err != nil {
+			return "", err
+		}
+		defer release()
+		probeEnv[localworkspace.DSHOverlayPatchEnvKey] = patchPath
+		scoped = probeEnv
+		workDir = filepath.Dir(patchPath)
+	}
 	backend, err := native.Open(kind, native.Profile{Program: executable, Env: scoped})
 	if err != nil {
 		return "", err
 	}
-	run, err := backend.Start(ctx, liveCheckPrompt, native.RunSpec{Dir: environment["HOME"], Budget: timeout})
+	run, err := backend.Start(ctx, liveCheckPrompt, native.RunSpec{Dir: workDir, Budget: timeout})
 	if err != nil {
 		return "", err
 	}

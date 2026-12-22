@@ -80,6 +80,13 @@ export interface PowerApi {
 // dreaming) do not sleep between calls.
 export const MODEL_ACTIVITY_TAIL_MS = 3 * 60_000;
 
+export interface PowerGuardOptions {
+  // When true, runtime activity / model / install / driver-update blocking is
+  // owned by PowerAwakeLingerxModule so user-configured sleep modes, low-battery
+  // auto-pause, and single-run pause take real OS effect without a duplicate lock.
+  readonly delegateActivityBlocking?: boolean;
+}
+
 // Keeps the system awake while operations, background model invocations, or
 // installations run, or in always-on mode. The daemon reconnects by itself
 // after a resume.
@@ -87,6 +94,7 @@ export class PowerGuardModule implements Module {
   readonly name = "PowerGuard";
   readonly dependsOn = ["ComputerDaemon"];
   readonly #power: PowerApi;
+  readonly #delegateActivityBlocking: boolean;
   #ctx: ModuleContext | undefined;
   #running = 0;
   #modelInvokes = 0;
@@ -104,8 +112,9 @@ export class PowerGuardModule implements Module {
     | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
-  constructor(power: PowerApi) {
+  constructor(power: PowerApi, options?: PowerGuardOptions) {
     this.#power = power;
+    this.#delegateActivityBlocking = Boolean(options?.delegateActivityBlocking);
     this.#closedLid = power.closedLidHelper ? "off" : undefined;
   }
 
@@ -202,13 +211,14 @@ export class PowerGuardModule implements Module {
         this.#closedLid = "off";
       }
     }
-    const want =
-      alwaysOn ||
-      this.#running > 0 ||
-      this.#modelInvokes > 0 ||
-      this.#modelTail !== undefined ||
-      this.#installing ||
-      this.#updatingDriver;
+    const want = this.#delegateActivityBlocking
+      ? alwaysOn
+      : alwaysOn ||
+        this.#running > 0 ||
+        this.#modelInvokes > 0 ||
+        this.#modelTail !== undefined ||
+        this.#installing ||
+        this.#updatingDriver;
     if (want && this.#blocker === undefined) {
       this.#blocker = this.#power.block();
       this.#ctx!.log.info("power.blocking", {

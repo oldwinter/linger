@@ -54,7 +54,14 @@ async function runStage1Triage(
 }> {
   if (!deps.triage) return { fallback: false };
   try {
-    const decision = await deps.triage({ owner, roomId, window, now, signal });
+    const decision = await deps.triage({
+      owner,
+      roomId,
+      window,
+      now,
+      signal,
+      ...(deps.logger ? { logger: deps.logger } : {}),
+    });
     return { decision, fallback: false };
   } catch (error) {
     if (signal?.aborted) throw error;

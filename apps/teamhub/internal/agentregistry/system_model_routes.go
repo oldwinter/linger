@@ -79,6 +79,18 @@ func (s *Service) ListSystemModelRoutes(
 	}, nil
 }
 
+func isSystemModelInvokeRuntime(runtimeType httpapi.LocalRuntimeType) bool {
+	switch runtimeType {
+	case httpapi.LocalRuntimeTypeClaude,
+		httpapi.LocalRuntimeTypeCodex,
+		httpapi.LocalRuntimeTypeAntigravity,
+		httpapi.LocalRuntimeTypePi:
+		return true
+	default:
+		return false
+	}
+}
+
 // UpdateSystemModelRoute switches one built-in workload between following
 // Another Me and targeting a specific Local Computer, Runtime, model, and
 // optional reasoning effort owned by the signed-in Human.
@@ -112,7 +124,7 @@ func (s *Service) UpdateSystemModelRoute(
 		}
 		computerID := strings.TrimSpace(*request.ComputerId)
 		runtimeType := *request.LocalRuntimeType
-		if computerID == "" || !runtimeType.Valid() {
+		if computerID == "" || !runtimeType.Valid() || !isSystemModelInvokeRuntime(runtimeType) {
 			return httpapi.SystemModelRouteItem{}, ErrInvalidSystemModelRoute
 		}
 		computer, err := s.queries.GetAgentRuntimeLocalComputer(ctx, computerID)
@@ -215,7 +227,7 @@ func (s *Service) ApplySystemModelRoutePreset(
 		if hasComputer {
 			computerID := strings.TrimSpace(*request.ComputerId)
 			runtimeType := *request.LocalRuntimeType
-			if !runtimeType.Valid() {
+			if !runtimeType.Valid() || !isSystemModelInvokeRuntime(runtimeType) {
 				return httpapi.ApplySystemModelRoutePresetResponse{}, ErrInvalidSystemModelRoute
 			}
 			computer, err := s.queries.GetAgentRuntimeLocalComputer(ctx, computerID)

@@ -6,12 +6,18 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 func airgapBlockedExecution(spec OperationSpec) *Execution {
+	return airgapBlockedExecutionForEnvironment(spec, spec.Environment)
+}
+
+func airgapBlockedExecutionForEnvironment(spec OperationSpec, environment map[string]string) *Execution {
 	if !airgap.Enabled() {
 		return nil
 	}
@@ -24,7 +30,7 @@ func airgapBlockedExecution(spec OperationSpec) *Execution {
 	}
 	err := CheckAirgapModelPreflight(
 		spec.Provider,
-		spec.Environment,
+		environment,
 		effectiveModel,
 		spec.ExternalGateway != nil,
 		networkactivity.RoomScope(spec.ScopeID, spec.AgentID, spec.ExecutionRunRef),
@@ -142,7 +148,55 @@ func CheckAirgapModelPreflight(
 			}
 		}
 		return nil
+	case "dsh":
+		// DeepSeek Harness is allowed under Air-Gapped Mode ONLY when the active
+		// route is a custom llm-pi-ai provider pointing to a strictly validated
+		// loopback address (such as a local model server). Built-in
+		// deepseek-official and all non-loopback llm-pi-ai routes fail fast with
+		// AIRGAP_CLOUD_MODEL_BLOCKED and a 0-byte blocked_by_airgap audit event.
+		providerID := dshAirgapProviderID(environment, model)
+		if providerID == "" || strings.EqualFold(providerID, "deepseek-official") {
+			airgap.RecordBlocked(&networkactivity.Device, scope, "model", "prompt", "deepseek-official")
+			return airgap.NewCloudModelBlockedError(
+				"Air-Gapped Mode is active: DeepSeek Harness cloud models are blocked. Switch to a local model to continue.",
+			)
+		}
+		endpoints := modelEndpoints("dsh", environment, model)
+		if len(endpoints) == 0 {
+			airgap.RecordBlocked(&networkactivity.Device, scope, "model", "prompt", providerID)
+			return airgap.NewCloudModelBlockedError(
+				fmt.Sprintf("Air-Gapped Mode is active: DeepSeek Harness provider (%s) does not resolve to a verified local loopback endpoint. Switch to a local model to continue.", providerID),
+			)
+		}
+		for _, ep := range endpoints {
+			if err := netaddr.ValidateLoopbackHostSyntax(ep.Hostname()); err != nil {
+				airgap.RecordBlocked(&networkactivity.Device, scope, "model", "prompt", ep.Hostname())
+				return airgap.NewCloudModelBlockedError(
+					fmt.Sprintf("Air-Gapped Mode is active: DeepSeek Harness model endpoint (%s) is not local loopback. Switch to a local model to continue.", ep.Hostname()),
+				)
+			}
+		}
+		return nil
 	default:
 		return nil
 	}
+}
+
+func dshAirgapProviderID(environment map[string]string, model string) string {
+	trimmed := strings.TrimSpace(model)
+	if trimmed != "" && !strings.EqualFold(trimmed, "dsh-default") {
+		if _, prov, _, ok := native.DecodeDSHModelOptionValue(trimmed); ok {
+			return prov
+		}
+	}
+	hostHome := localworkspace.EnvLookup(environment, "HOME")
+	if hostHome == "" {
+		hostHome = localworkspace.EnvLookup(environment, "USERPROFILE")
+	}
+	dshHome := localworkspace.ResolveHostDSHHome(environment, hostHome)
+	overlayPatch := localworkspace.EnvLookup(environment, localworkspace.DSHOverlayPatchEnvKey)
+	if prov, _, ok := native.ReadDSHDefaultModelFromPatches(dshHome, overlayPatch); ok {
+		return prov
+	}
+	return "deepseek-official"
 }

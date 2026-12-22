@@ -3,12 +3,18 @@ import { localDateWindow, localTimeZone } from "./date.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { isRecord } from "@linger/service-kit";
 import { createTeamHubTrackingItemClient } from "@linger/wire-contracts/teamhub-internal/client";
 import type { components } from "@linger/wire-contracts/teamhub-internal/types";
+import {
+  normalizeNullableStringField,
+  sanitizeStructuredOutput,
+  sanitizeToolCallLeakText,
+} from "../structured-output-sanitize.js";
 import { loadAnotherMeSubjects } from "./collector.js";
 import { requestMemoryStructuredOutput } from "./llm.js";
 import { promptRoot } from "./paths.js";
-import { writeMemoryLog } from "./run-telemetry.js";
+import { memoryLogger, writeMemoryLog } from "./run-telemetry.js";
 import {
   loadPocketNote,
   pocketNoteSessionContent,
@@ -78,6 +84,56 @@ const TRACKING_RECONCILE_SCHEMA = objectSchema({
 const TRACKING_RETRACT_SCHEMA = objectSchema({
   retract: arrayOf({ type: "string", minLength: 1 }),
 });
+function normalizeTrackingEntry(raw: unknown): unknown {
+  if (!isRecord(raw)) return raw;
+  const dueAt = normalizeNullableStringField(raw.due_at);
+  const dueText = normalizeNullableStringField(raw.due_text);
+  if (dueAt === raw.due_at && dueText === raw.due_text) return raw;
+  return { ...raw, due_at: dueAt, due_text: dueText };
+}
+
+const TRACKING_DISPLAY_FIELD_PATTERN: Readonly<
+  Record<"tracking_extract" | "tracking_reconcile", RegExp>
+> = {
+  tracking_extract: /^create\[\d+\]\.(?:content|due_text)$/u,
+  tracking_reconcile: /^update\[\d+\]\.(?:content|due_text)$/u,
+};
+
+/** Strips leaked XML tool tags ONLY from display fields (`content`,
+ * `due_text`) and coerces nullable placeholder strings on `due_at`/`due_text`
+ * before schema checks. Control/ID/deletion fields (`id`, `status`, `kind`,
+ * `source_ref`, `matched`, `retract`) are never sanitized. */
+export function normalizeTrackingOutput(
+  output: Record<string, unknown>,
+  schemaName: "tracking_extract" | "tracking_reconcile" | "tracking_retract",
+): Record<string, unknown> {
+  if (schemaName === "tracking_retract") {
+    return output;
+  }
+  const allowField = TRACKING_DISPLAY_FIELD_PATTERN[schemaName];
+  const sanitized = sanitizeStructuredOutput(output, {
+    shouldSanitize: ({ fieldPath }) => allowField.test(fieldPath),
+  });
+  if (sanitized.strippedCount > 0) {
+    memoryLogger().log("warn", "memory.tool_call_leak_sanitized", {
+      schemaName,
+      strippedCount: sanitized.strippedCount,
+      removedBytes: sanitized.removedBytes,
+      affectedFields: sanitized.affectedFields,
+      matchedTags: sanitized.matchedTags,
+      matchedTagCounts: sanitized.matchedTagCounts,
+    });
+  }
+  const cleaned = sanitized.value;
+  if (schemaName === "tracking_extract" && Array.isArray(cleaned.create)) {
+    return { ...cleaned, create: cleaned.create.map(normalizeTrackingEntry) };
+  }
+  if (schemaName === "tracking_reconcile" && Array.isArray(cleaned.update)) {
+    return { ...cleaned, update: cleaned.update.map(normalizeTrackingEntry) };
+  }
+  return cleaned;
+}
+
 function evidence(
   value: Evidence,
   refs: Map<string, string>,
@@ -85,37 +141,49 @@ function evidence(
 ): S["TrackingItemFields"] {
   const source = refs.get(value.source_ref);
   if (!source) throw new Error("Unknown Tracking Item source");
+  const content =
+    typeof value.content === "string"
+      ? sanitizeToolCallLeakText(value.content).text.trim()
+      : "";
   if (
     !["todo", "question", "meeting"].includes(value.kind) ||
-    !value.content?.trim() ||
-    [...value.content.trim()].length > 200
+    !content ||
+    [...content].length > 200
   )
     throw new Error(
       "Tracking Item content must be 1-200 characters with a valid kind",
     );
+  const rawDueText = normalizeNullableStringField(
+    typeof value.due_text === "string"
+      ? sanitizeToolCallLeakText(value.due_text).text
+      : value.due_text,
+  );
   if (
-    value.due_text !== null &&
-    (typeof value.due_text !== "string" ||
-      !value.due_text.trim() ||
+    rawDueText !== null &&
+    (typeof rawDueText !== "string" ||
+      !rawDueText.trim() ||
       // Counted in characters like content, not UTF-16 code units.
-      [...value.due_text].length > 500)
+      [...rawDueText].length > 500)
   )
     throw new Error("Invalid due_text");
-  let due = value.due_at;
+  let due = normalizeNullableStringField(value.due_at);
   if (due !== null) {
     if (
       typeof due !== "string" ||
       !/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/u.test(due) ||
-      !Number.isFinite(Date.parse(due))
+      !Number.isFinite(Date.parse(due)) ||
+      // Date.parse rolls a day the month does not have into the next month.
+      new Date(`${due.slice(0, 10)}T00:00:00Z`).toISOString().slice(0, 10) !==
+        due.slice(0, 10)
     )
       throw new Error("Tracking Item due_at is not an ISO time");
     due = new Date(due).toISOString();
   }
   return {
     kind: value.kind,
-    content: value.content.trim(),
+    content,
     due_at: due,
-    due_text: value.due_text,
+    due_text: rawDueText,
     source_ref: source,
     source_date: date,
     source_timezone: localTimeZone(),
@@ -171,6 +239,20 @@ export async function updateTrackingItems(
       schemaName: "tracking_extract",
       schema: TRACKING_EXTRACT_SCHEMA,
       reasoningEffort: "low",
+      normalize: (raw) => normalizeTrackingOutput(raw, "tracking_extract"),
+      validate: (output) => {
+        const create = output.create;
+        if (!Array.isArray(create) || create.length > 200)
+          return "create must be an array of at most 200 items";
+        for (const entry of create as Evidence[]) {
+          try {
+            evidence(entry, refs, input.date);
+          } catch (error) {
+            return error instanceof Error ? error.message : String(error);
+          }
+        }
+        return undefined;
+      },
     })) as { create: Evidence[] };
     if (!Array.isArray(extracted.create) || extracted.create.length > 200)
       throw new Error("Invalid Tracking Item extraction");
@@ -227,6 +309,7 @@ export async function updateTrackingItems(
         schemaName: "tracking_reconcile",
         schema: TRACKING_RECONCILE_SCHEMA,
         reasoningEffort: "low",
+        normalize: (raw) => normalizeTrackingOutput(raw, "tracking_reconcile"),
         validate: (output) => {
           const matched = output.matched;
           const update = output.update;
@@ -418,6 +501,7 @@ export async function refreshPocketNoteTrackingItems(
       schemaName: "tracking_retract",
       schema: TRACKING_RETRACT_SCHEMA,
       reasoningEffort: "low",
+      normalize: (raw) => normalizeTrackingOutput(raw, "tracking_retract"),
       validate: (output) => {
         const ids = output.retract;
         if (!Array.isArray(ids)) return "retract must be an array";

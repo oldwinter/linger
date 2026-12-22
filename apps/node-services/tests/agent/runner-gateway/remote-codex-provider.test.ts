@@ -70,6 +70,52 @@ const wirePlanSteps: Extract<WireRunEvent, { type: "plan.updated" }>["steps"] =
   ];
 
 describe("RemoteCodexProvider", () => {
+  it("uses empty threadId for first-turn dsh sessions and normalizes threadId/thread_id checkpoints", async () => {
+    const dispatcher = new ScriptedDispatcher();
+    const provider = new RemoteCodexProvider({
+      dispatcher,
+      runtime: { type: "dsh", model: "deepseek-official/deepseek-chat" },
+      target: {
+        tenantId: "tenant-acme",
+        runnerId: "runner-local",
+        ...contextScope,
+        agentId: "agent-dsh",
+        workspaceGrantId: "grant-repo",
+      },
+      contextRunResources: contextRunResources(),
+    });
+    const created = await provider.createSession(sessionOptions());
+    expect(created).toEqual({ threadId: "" });
+
+    // Resuming an empty first-turn session marker stays fresh ({ threadId: "" }).
+    const resumedEmpty = await provider.resumeSession(
+      { threadId: "" },
+      sessionOptions(),
+    );
+    expect(resumedEmpty).toEqual({ threadId: "" });
+
+    // Historical snake_case thread_id checkpoints normalize cleanly to threadId.
+    const legacySession = { thread_id: "dsh-legacy-thread-9" };
+    const resumedLegacy = await provider.resumeSession(
+      legacySession,
+      sessionOptions(),
+    );
+    expect(resumedLegacy).toEqual({ threadId: "dsh-legacy-thread-9" });
+
+    // First run populates the real threadId from run.started checkpoint without sending a random sessionId.
+    const run = await provider.startRun(
+      created,
+      { type: "text", text: "hello dsh" },
+      runSpec,
+    );
+    await collect(run.events);
+    await run.wait();
+    expect(created).toEqual({
+      threadId: "thread-resumed",
+      last_turn_id: "turn-1",
+    });
+  });
+
   it.each([
     ["the judge's verdict", false, false],
     ["unavailable when the judge fails", true, false],

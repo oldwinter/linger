@@ -77,6 +77,7 @@ function parseQueueEndpoint(
     "cursor",
     "opencode",
     "hermes",
+    "dsh",
   ]);
   if (
     computerId.length === 0 ||

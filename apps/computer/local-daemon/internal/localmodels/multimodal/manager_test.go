@@ -75,13 +75,16 @@ func TestManagerStatusAndModelDownloadRemoveRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Status: %v", err)
 	}
-	wantEngines := []string{"omlx", "mflux", "mlx-video", "sherpa-onnx", "mlx-audio"}
+	wantEngines := []string{"omlx", "mflux", "mlx-video", ONNXEngineID, "sherpa-onnx", "mlx-audio"}
 	wantModels := []string{
 		"qwen3-embedding-0.6b",
 		"qwen3-reranker-0.6b",
 		"flux2-klein-4b",
 		"z-image-turbo",
 		"wan2.1-t2v-1.3b",
+		ONNXModelEmbeddingID,
+		ONNXModelRerankerID,
+		ONNXModelOCRID,
 		"lx-kokoro-v1.1-multi",
 		"lx-funasr-nano-int8",
 		"lx-qwen3-asr-1.7b-8bit",

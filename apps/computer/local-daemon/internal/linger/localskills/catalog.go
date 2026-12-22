@@ -467,7 +467,7 @@ func validateCommand(command Command, now time.Time) error {
 
 func isSupportedLocalSkillRuntime(runtimeType string) bool {
 	switch runtimeType {
-	case "codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes":
+	case "codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh":
 		return true
 	default:
 		return false

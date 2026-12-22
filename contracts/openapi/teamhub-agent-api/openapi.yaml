@@ -1756,6 +1756,8 @@ paths:
     $ref: "../paths/agent-herdr-core.yaml#/ask"
   /api/agent/v1/computer/herdr-core/call:
     $ref: "../paths/agent-herdr-core.yaml#/call"
+  /api/agent/v1/computer/local-ocr:
+    $ref: "../paths/agent-local-ocr.yaml#/post"
   /api/agent/v1/apps/tools/bind:
     $ref: ../paths/agent-connector-cli.yaml#/bindings
   /api/agent/v1/apps/account:

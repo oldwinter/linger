@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-var runtimeTypes = []string{"codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"}
+var runtimeTypes = []string{"codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh"}
 
 // command is one parsed command line.
 type command struct {
@@ -228,7 +228,7 @@ func parseArguments(rawArgs []string, options parseOptions) (command, error) {
 			}
 			runtime, ok := runtimeAliases[runtimeName]
 			if !ok {
-				return command{}, newError(categoryUsage, fmt.Sprintf("Unknown runtime: %s. Use codex, claude, pi, antigravity, gemini, cursor, opencode, or hermes.", runtimeName))
+				return command{}, newError(categoryUsage, fmt.Sprintf("Unknown runtime: %s. Use codex, claude, pi, antigravity, gemini, cursor, opencode, hermes, or dsh.", runtimeName))
 			}
 			parsed.runtime = runtime
 		}
@@ -239,11 +239,11 @@ func parseArguments(rawArgs []string, options parseOptions) (command, error) {
 			return command{}, err
 		}
 		if len(args) != 1 {
-			return command{}, newError(categoryUsage, "runtime login requires one runtime: codex, claude, antigravity, gemini, cursor, opencode, or hermes")
+			return command{}, newError(categoryUsage, "runtime login requires one runtime: codex, claude, antigravity, gemini, cursor, opencode, hermes, or dsh")
 		}
 		runtime, ok := runtimeAliases[args[0]]
 		if !ok {
-			return command{}, newError(categoryUsage, fmt.Sprintf("Unknown runtime: %s. Use codex, claude, antigravity, gemini, cursor, opencode, or hermes.", args[0]))
+			return command{}, newError(categoryUsage, fmt.Sprintf("Unknown runtime: %s. Use codex, claude, antigravity, gemini, cursor, opencode, hermes, or dsh.", args[0]))
 		}
 		if runtime == "pi" {
 			return command{}, newError(categoryUsage, "Pi is managed by Linger for local models and BYOK. Configure a local model or BYOK in Settings > Models instead.")
@@ -497,6 +497,7 @@ var runtimeAliases = map[string]string{
 	"cursor": "cursor", "cursor-agent": "cursor",
 	"opencode": "opencode",
 	"hermes":   "hermes",
+	"dsh":      "dsh", "deepseek": "dsh", "deepseek-harness": "dsh",
 }
 
 func parseLogin(args []string, configPath string, options parseOptions) (command, error) {
@@ -623,7 +624,7 @@ func removeEnabledRuntimes(args *[]string) ([]string, error) {
 		return nil, nil
 	}
 	if !validRuntimeSelection(types) {
-		return nil, newError(categoryUsage, "--enabled-runtime requires unique codex, claude, pi, antigravity, gemini, cursor, opencode, or hermes values")
+		return nil, newError(categoryUsage, "--enabled-runtime requires unique codex, claude, pi, antigravity, gemini, cursor, opencode, hermes, or dsh values")
 	}
 	return types, nil
 }

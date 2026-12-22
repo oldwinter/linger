@@ -427,3 +427,68 @@ func TestProjectStoredRuntimesProjectsContextWindowLinkAndFallbacks(t *testing.T
 		t.Fatalf("pi downloaded model = %+v, want nominal 16384", piModels[1])
 	}
 }
+
+func TestResolveSubscriptionModelTargetAcceptsDSHLegacyAliases(t *testing.T) {
+	diagnostics := []byte(`[
+		{
+			"type": "dsh",
+			"status": "ready",
+			"models": [
+				{
+					"id": "deepseek-official/deepseek-flash",
+					"is_default": true,
+					"allowed_reasoning_effort": ["low", "high"],
+					"default_reasoning_effort": "low"
+				},
+				{
+					"id": "deepseek-official/deepseek-chat",
+					"allowed_reasoning_effort": ["low", "high"],
+					"default_reasoning_effort": "low"
+				}
+			]
+		}
+	]`)
+
+	high := "high"
+	for _, alias := range []string{
+		"deepseek-official/deepseek-v4-flash",
+		`["deepseek-official","deepseek-v4-flash"]`,
+		"deepseek-v4-flash",
+	} {
+		model, effort, err := ResolveSubscriptionModelTarget(diagnostics, "dsh", alias, "", &high)
+		if err != nil {
+			t.Fatalf("ResolveSubscriptionModelTarget(%q) unexpected error: %v", alias, err)
+		}
+		if model != "deepseek-official/deepseek-flash" || effort != "high" {
+			t.Fatalf("ResolveSubscriptionModelTarget(%q) = (%q, %q), want (deepseek-official/deepseek-flash, high)", alias, model, effort)
+		}
+	}
+
+	if _, _, err := ResolveSubscriptionModelTarget(diagnostics, "dsh", "other-provider/deepseek-v4-flash", "", nil); err == nil {
+		t.Fatal("expected ResolveSubscriptionModelTarget to reject mismatched provider alias")
+	}
+
+	resolvedEffort := resolveRegistrationReasoningEffort(diagnostics, "dsh", "deepseek-official/deepseek-v4-flash", nil)
+	if resolvedEffort == nil || *resolvedEffort != "low" {
+		t.Fatalf("resolveRegistrationReasoningEffort(legacy alias) = %v, want low", resolvedEffort)
+	}
+
+	// P2-2: After expanding a short legacy alias into its canonical catalog ID,
+	// enforce the 120-character maximum model target cap.
+	overlongProvider := strings.Repeat("p", 108)
+	overlongDiagnostics := []byte(fmt.Sprintf(`[
+		{
+			"type": "dsh",
+			"status": "ready",
+			"models": [
+				{
+					"id": "%s/deepseek-flash",
+					"is_default": true
+				}
+			]
+		}
+	]`, overlongProvider))
+	if _, _, err := ResolveSubscriptionModelTarget(overlongDiagnostics, "dsh", "deepseek-v4-flash", "", nil); !errors.Is(err, ErrInvalidModelTarget) {
+		t.Fatalf("expected ErrInvalidModelTarget when expanded DSH model ID exceeds 120 chars, got %v", err)
+	}
+}

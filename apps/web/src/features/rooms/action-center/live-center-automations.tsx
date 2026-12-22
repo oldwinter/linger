@@ -58,6 +58,8 @@ import {
   LIVE_CENTER_HOVER_ICON_BTN,
   sidebarMessages as tm,
 } from "./live-center-ui";
+import { isExplicitJumpClick } from "./popover-lingerx/activity-popover-types";
+import { activityPopoverMessages as pm } from "./popover-lingerx/activity-popover.messages";
 
 const MAX_OVERVIEW_ROUTINES = 6;
 
@@ -175,12 +177,15 @@ export function selectLiveCenterAutomations({
 export interface LiveCenterAutomationsSectionProps {
   agentActorId: string | null;
   compact?: boolean;
+  hasDraft?: (key: string) => boolean;
   hideWhenEmpty?: boolean;
   nowMs: number;
   onJumpToRoom: (roomId: string) => void;
+  onSelectRoutine?: (entry: AggregatedRoutineEntry) => void;
   onViewAll?: () => void;
   query: string;
   rooms: readonly TeamHubRoomListItem[];
+  selectedTargetKey?: string | null;
   tenantId: string;
 }
 
@@ -220,12 +225,15 @@ function isRoomArchivedOrInactive(
 function LiveCenterAutomationsSectionConnected({
   agentActorId,
   compact = false,
+  hasDraft,
   hideWhenEmpty = false,
   nowMs,
   onJumpToRoom,
+  onSelectRoutine,
   onViewAll,
   query,
   rooms,
+  selectedTargetKey,
   tenantId,
 }: LiveCenterAutomationsSectionProps) {
   const { language, t } = useTranslation();
@@ -474,9 +482,19 @@ function LiveCenterAutomationsSectionConnected({
             ].filter(Boolean);
             const subtitle = subtitleParts.join(" · ");
 
+            const routineKey = `routine:${routine.id}`;
+            const selected = selectedTargetKey === routineKey;
+            const routineHasDraft = Boolean(hasDraft?.(routineKey));
+
             return (
               <div
-                className="group/routine relative flex min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 transition-colors hover:bg-accent focus-within:bg-accent"
+                className={cn(
+                  "group/routine relative flex min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 transition-colors",
+                  selected
+                    ? "bg-accent ring-1 ring-inset ring-border-hover"
+                    : "hover:bg-accent focus-within:bg-accent",
+                )}
+                data-popover-selected={selected ? "true" : undefined}
                 data-testid={`live-center-routine-${routine.id}`}
                 key={routine.id}
                 role="listitem"
@@ -486,8 +504,23 @@ function LiveCenterAutomationsSectionConnected({
                     "flex min-w-0 flex-1 items-center gap-2 text-left",
                     "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                   )}
-                  disabled={!editable}
-                  onClick={() => {
+                  disabled={!editable && !onSelectRoutine}
+                  onAuxClick={(event) => {
+                    if (event.button === 1) {
+                      event.preventDefault();
+                      onJumpToRoom(roomId);
+                    }
+                  }}
+                  onClick={(event) => {
+                    if (isExplicitJumpClick(event)) {
+                      event.preventDefault();
+                      onJumpToRoom(roomId);
+                      return;
+                    }
+                    if (onSelectRoutine) {
+                      onSelectRoutine(entry);
+                      return;
+                    }
                     if (editable && scheduled) {
                       setEditingEntry({ room, roomId, routine });
                     }
@@ -508,16 +541,26 @@ function LiveCenterAutomationsSectionConnected({
                     />
                   </span>
                   <div className="min-w-0 flex-1">
-                    <p
-                      className={cn(
-                        "truncate text-[13px] leading-5",
-                        routine.enabled
-                          ? "text-foreground"
-                          : "text-muted-foreground",
-                      )}
-                    >
-                      {title}
-                    </p>
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <p
+                        className={cn(
+                          "min-w-0 flex-1 truncate text-[13px] leading-5",
+                          routine.enabled
+                            ? "text-foreground"
+                            : "text-muted-foreground",
+                        )}
+                      >
+                        {title}
+                      </p>
+                      {routineHasDraft ? (
+                        <span
+                          className="inline-flex shrink-0 items-center rounded-full border border-border/80 bg-app-surface-soft px-1.5 py-px text-[10px] leading-3.5 font-medium text-foreground/80"
+                          data-testid="live-center-row-draft"
+                        >
+                          {t(pm.draftBadge)}
+                        </span>
+                      ) : null}
+                    </div>
                     <p className="truncate text-[11px] leading-4 text-muted-foreground">
                       {subtitle}
                     </p>

@@ -793,7 +793,7 @@ func validMultimodalActionRequest(targetType, targetID, action string) bool {
 	switch targetType {
 	case "engine":
 		switch targetID {
-		case "omlx", "mflux", "mlx-video":
+		case "omlx", "mflux", "mlx-video", "onnx-runtime":
 		default:
 			return false
 		}
@@ -807,7 +807,9 @@ func validMultimodalActionRequest(targetType, targetID, action string) bool {
 		}
 	case "model":
 		switch targetID {
-		case "qwen3-embedding-0.6b", "qwen3-reranker-0.6b", "flux2-klein-4b", "z-image-turbo", "wan2.1-t2v-1.3b":
+		case "qwen3-embedding-0.6b", "qwen3-reranker-0.6b",
+			"qwen3-embedding-0.6b-onnx", "qwen3-reranker-0.6b-onnx", "pp-ocrv6-medium",
+			"flux2-klein-4b", "z-image-turbo", "wan2.1-t2v-1.3b":
 		default:
 			return false
 		}
@@ -862,6 +864,17 @@ func projectLocalMultimodalStatusView(
 			Running:     localAiBool(rawVideo, "running"),
 			Attached:    localAiBool(rawVideo, "attached"),
 			ActiveModel: localAiOptString(rawVideo, "active_model", 128),
+		}
+	}
+
+	if rawOcr, ok := raw["ocr"].(map[string]any); ok {
+		view.Ocr = &httpapi.LocalMultimodalOcrStatus{
+			Installed:      localAiBool(rawOcr, "installed"),
+			EngineReady:    localAiBool(rawOcr, "engine_ready"),
+			ModelInstalled: localAiBool(rawOcr, "model_installed"),
+			Running:        localAiBool(rawOcr, "running"),
+			ActiveProvider: localAiOptString(rawOcr, "active_provider", 64),
+			Model:          localAiOptString(rawOcr, "model", 128),
 		}
 	}
 
@@ -970,7 +983,8 @@ func projectLocalMultimodalEngines(raw any) []httpapi.LocalMultimodalEngineView 
 		switch id {
 		case httpapi.LocalMultimodalEngineViewIdOmlx,
 			httpapi.LocalMultimodalEngineViewIdMflux,
-			httpapi.LocalMultimodalEngineViewIdMlxVideo:
+			httpapi.LocalMultimodalEngineViewIdMlxVideo,
+			httpapi.LocalMultimodalEngineViewIdOnnxRuntime:
 		default:
 			continue
 		}
@@ -978,7 +992,9 @@ func projectLocalMultimodalEngines(raw any) []httpapi.LocalMultimodalEngineView 
 		switch modality {
 		case httpapi.LocalMultimodalEngineViewModalityRetrieval,
 			httpapi.LocalMultimodalEngineViewModalityImage,
-			httpapi.LocalMultimodalEngineViewModalityVideo:
+			httpapi.LocalMultimodalEngineViewModalityVideo,
+			httpapi.LocalMultimodalEngineViewModalityOcr,
+			httpapi.LocalMultimodalEngineViewModalityOnnx:
 		default:
 			continue
 		}
@@ -1049,7 +1065,8 @@ func projectLocalMultimodalModels(raw any) []httpapi.LocalMultimodalModelView {
 		switch engine {
 		case httpapi.LocalMultimodalModelViewEngineOmlx,
 			httpapi.LocalMultimodalModelViewEngineMflux,
-			httpapi.LocalMultimodalModelViewEngineMlxVideo:
+			httpapi.LocalMultimodalModelViewEngineMlxVideo,
+			httpapi.LocalMultimodalModelViewEngineOnnxRuntime:
 		default:
 			continue
 		}
@@ -1057,7 +1074,8 @@ func projectLocalMultimodalModels(raw any) []httpapi.LocalMultimodalModelView {
 		switch modality {
 		case httpapi.LocalMultimodalModelViewModalityRetrieval,
 			httpapi.LocalMultimodalModelViewModalityImage,
-			httpapi.LocalMultimodalModelViewModalityVideo:
+			httpapi.LocalMultimodalModelViewModalityVideo,
+			httpapi.LocalMultimodalModelViewModalityOcr:
 		default:
 			continue
 		}
@@ -2101,6 +2119,105 @@ func defaultSavingsSnapshot(referenceModelID string) map[string]any {
 		"per_task":                []any{},
 		"updated_at":              now.Format(time.RFC3339),
 	}
+}
+
+func (a *App) getLocalComputerDshSettings(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+
+	if !online {
+		c.Header("Cache-Control", "no-store")
+		c.JSON(http.StatusOK, httpapi.LocalDshSettingsView{
+			ComputerId: computer.ComputerID,
+			Online:     false,
+		})
+		return
+	}
+
+	raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "dsh_settings_get", nil)
+	if err != nil {
+		a.writeError(c, http.StatusBadGateway, "DAEMON_REQUEST_FAILED", "Failed to read DeepSeek Harness settings from this Computer")
+		return
+	}
+	view, valid := projectLocalDshSettingsView(computer.ComputerID, true, raw)
+	if !valid {
+		a.writeError(c, http.StatusBadGateway, "DAEMON_REQUEST_FAILED", "Computer returned an invalid DeepSeek Harness settings payload")
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, view)
+}
+
+func (a *App) setLocalComputerDshSettings(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+
+	var req struct {
+		AllowHostPlugins *bool `json:"allow_host_plugins"`
+	}
+	if !a.decodeLocalAiLabJSON(c, &req, "Invalid DeepSeek Harness settings payload.") || req.AllowHostPlugins == nil {
+		if req.AllowHostPlugins == nil && !c.IsAborted() && c.Writer.Status() < 400 {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "allow_host_plugins boolean is required")
+		}
+		return
+	}
+	if !online {
+		a.writeError(c, http.StatusConflict, "COMPUTER_OFFLINE", "Computer must be online to update DeepSeek Harness settings")
+		return
+	}
+
+	raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "dsh_settings_set", map[string]any{
+		"allow_host_plugins": *req.AllowHostPlugins,
+	})
+	if err != nil {
+		if isNodeServicesBadRequest(err) {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid DeepSeek Harness settings update")
+			return
+		}
+		a.writeError(c, http.StatusBadGateway, "DAEMON_REQUEST_FAILED", "Failed to save DeepSeek Harness settings on this Computer")
+		return
+	}
+	view, valid := projectLocalDshSettingsView(computer.ComputerID, true, raw)
+	if !valid {
+		a.writeError(c, http.StatusBadGateway, "DAEMON_REQUEST_FAILED", "Computer returned an invalid DeepSeek Harness settings payload")
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, view)
+}
+
+func projectLocalDshSettingsView(computerID string, online bool, raw map[string]any) (httpapi.LocalDshSettingsView, bool) {
+	view := httpapi.LocalDshSettingsView{
+		ComputerId: computerID,
+		Online:     online,
+	}
+	if raw == nil {
+		return view, false
+	}
+	allow, ok := raw["allow_host_plugins"].(bool)
+	if !ok {
+		return view, false
+	}
+	view.AllowHostPlugins = &allow
+	if updatedRaw, ok := raw["updated_at"].(string); ok {
+		if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(updatedRaw)); err == nil {
+			ts := parsed.UTC()
+			view.UpdatedAt = &ts
+		}
+	}
+	return view, true
 }
 
 func defaultPricingModels() []map[string]any {

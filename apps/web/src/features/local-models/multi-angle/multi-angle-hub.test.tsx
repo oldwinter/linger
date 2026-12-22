@@ -26,10 +26,11 @@ import {
 import { type LocalModelAngle, ModelAngleTabs } from "./model-angle-tabs";
 import {
   MultiAngleMultimodalPanel,
-  OcrComingNextCard,
+  OcrAnglePanel,
   useVoiceModelCounts,
   VoiceModelsUnifiedSection,
 } from "./multi-angle-sections";
+import { localComputerOcrPath } from "./ocr-queries";
 
 const tenantId = "tenant-northstar";
 const computerId = "computer-jenny-mac";
@@ -526,18 +527,832 @@ describe("Local Models Multi-Angle Hub", () => {
     ).toBeVisible();
   });
 
-  it("renders honest OCR coming-next state and links to Vision VLM models", () => {
+  it("renders OcrAnglePanel with dual PP-OCRv6 repos, guided install when absent, and live OCR testing when ready", async () => {
     const onOpenVision = vi.fn();
-    render(<OcrComingNextCard onOpenVisionModels={onOpenVision} />);
+    const onManageAction = vi.fn();
+    const runtime = createTestTeamHubRuntime();
+    let seenOcrModel = "";
+    runtime.server.on("POST", localComputerOcrPath, ({ body }) => {
+      if (
+        typeof body === "object" &&
+        body !== null &&
+        "model" in body &&
+        typeof body.model === "string"
+      ) {
+        seenOcrModel = body.model;
+      }
+      return {
+        latency_ms: 214,
+        lines: [
+          {
+            box: [
+              [12, 16],
+              [300, 16],
+              [300, 46],
+              [12, 46],
+            ],
+            confidence: 0.996,
+            text: "LingerX Local Models 2026",
+          },
+          {
+            box: [
+              [12, 60],
+              [280, 60],
+              [280, 90],
+              [12, 90],
+            ],
+            confidence: 0.984,
+            text: "Cross-Platform ONNX OCR",
+          },
+        ],
+        model: "pp-ocrv6-medium",
+        provider: "CoreMLExecutionProvider",
+        text: "LingerX Local Models 2026\nCross-Platform ONNX OCR",
+      };
+    });
+
+    const absentStatus: LocalMultimodalStatusView = {
+      available: true,
+      computer_id: computerId,
+      engines: [
+        {
+          can_install: true,
+          can_uninstall: false,
+          description: "Cross-platform ONNX Runtime.",
+          id: "onnx-runtime",
+          installed: false,
+          modality: "onnx",
+          name: "ONNX Runtime",
+          origin: "none",
+          running: false,
+          state: "absent",
+          supported: true,
+          supported_platforms: [
+            "darwin/arm64",
+            "darwin/x86_64",
+            "linux/x86_64",
+            "linux/arm64",
+            "windows/x86_64",
+          ],
+          supports_service_control: false,
+        },
+      ],
+      management_available: true,
+      models: [
+        {
+          artifact_repo_id: "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+          artifacts_count: 2,
+          can_download: true,
+          can_remove: false,
+          disk_bytes: 0,
+          engine: "onnx-runtime",
+          estimated_disk_bytes: 146_800_640,
+          estimated_peak_bytes: 671_088_640,
+          id: "pp-ocrv6-medium",
+          installed: false,
+          license: "Apache-2.0",
+          modality: "ocr",
+          name: "PP-OCRv6 Medium (ONNX)",
+          origin: "none",
+          quantization: "FP32 ONNX",
+          repo_id: "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+          requires_exclusive_lease: false,
+          resident: false,
+          role: "ocr",
+          state: "absent",
+          supported: true,
+          supports_edit: false,
+          upstream_repo_id:
+            "PaddlePaddle/PP-OCRv6_medium_det_onnx + PaddlePaddle/PP-OCRv6_medium_rec_onnx",
+        },
+      ],
+      ocr: {
+        active_provider: "CoreMLExecutionProvider",
+        engine_ready: false,
+        installed: false,
+        model: "pp-ocrv6-medium",
+        model_installed: false,
+        running: false,
+      },
+      online: true,
+      platform_supported: true,
+    };
+
+    const { rerender } = render(
+      <MemoryRouter>
+        <QueryClientProvider client={createQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <OcrAnglePanel
+              computerId={computerId}
+              liveStatus={absentStatus}
+              offline={false}
+              onManageAction={onManageAction}
+              onOpenVisionModels={onOpenVision}
+              readOnly={false}
+              tenantId={tenantId}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
 
     expect(
-      screen.getByText("Dedicated local OCR models are scheduled next"),
+      screen.getByText("PaddlePaddle/PP-OCRv6_medium_det_onnx"),
     ).toBeVisible();
-    expect(screen.getByText("Coming next")).toBeVisible();
+    expect(
+      screen.getByText("PaddlePaddle/PP-OCRv6_medium_rec_onnx"),
+    ).toBeVisible();
+    expect(screen.getByText("2 packages")).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Install ONNX Runtime" }),
+    );
+    expect(onManageAction).toHaveBeenCalledWith({
+      action: "install",
+      target_id: "onnx-runtime",
+      target_type: "engine",
+    });
+
     fireEvent.click(
       screen.getByRole("button", { name: "Browse Vision (VLM) models" }),
     );
     expect(onOpenVision).toHaveBeenCalledTimes(1);
+
+    const readyStatus: LocalMultimodalStatusView = {
+      ...absentStatus,
+      engines: [
+        {
+          ...absentStatus.engines![0]!,
+          can_install: false,
+          can_uninstall: true,
+          installed: true,
+          origin: "managed",
+          running: true,
+          state: "installed",
+        },
+      ],
+      models: [
+        {
+          ...absentStatus.models![0]!,
+          can_download: false,
+          can_remove: true,
+          disk_bytes: 145_000_000,
+          installed: true,
+          origin: "managed",
+          state: "installed",
+        },
+      ],
+      ocr: {
+        active_provider: "CoreMLExecutionProvider",
+        engine_ready: true,
+        installed: true,
+        model: "pp-ocrv6-medium",
+        model_installed: true,
+        running: true,
+      },
+    };
+
+    rerender(
+      <MemoryRouter>
+        <QueryClientProvider client={createQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <OcrAnglePanel
+              computerId={computerId}
+              liveStatus={readyStatus}
+              offline={false}
+              onManageAction={onManageAction}
+              onOpenVisionModels={onOpenVision}
+              readOnly={false}
+              tenantId={tenantId}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const fileInput = document.querySelector<HTMLInputElement>(
+      "[data-ocr-file-input]",
+    );
+    expect(fileInput).not.toBeNull();
+    const sampleFile = new File(
+      [new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])],
+      "receipt.png",
+      { type: "image/png" },
+    );
+    fireEvent.change(fileInput!, { target: { files: [sampleFile] } });
+
+    const runBtn = await screen.findByRole("button", {
+      name: "Recognize text",
+    });
+    fireEvent.click(runBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText("214 ms")).toBeVisible();
+    });
+    expect(seenOcrModel).toBe("pp-ocrv6-medium");
+    expect(screen.getByText("LingerX Local Models 2026")).toBeVisible();
+    expect(screen.getByText("99.6%")).toBeVisible();
+    expect(screen.getByText("98.4%")).toBeVisible();
+  });
+
+  it("distinguishes cross-platform ONNX retrieval models from Apple Silicon MLX models", () => {
+    const status: LocalMultimodalStatusView = {
+      available: true,
+      computer_id: computerId,
+      engines: [
+        {
+          can_install: false,
+          can_uninstall: true,
+          id: "omlx",
+          installed: true,
+          modality: "retrieval",
+          name: "oMLX",
+          origin: "managed",
+          running: true,
+          state: "installed",
+          supported: true,
+          supports_service_control: true,
+        },
+        {
+          can_install: false,
+          can_uninstall: true,
+          id: "onnx-runtime",
+          installed: true,
+          modality: "onnx",
+          name: "ONNX Runtime",
+          origin: "managed",
+          running: false,
+          state: "installed",
+          supported: true,
+          supports_service_control: false,
+        },
+      ],
+      management_available: true,
+      models: [
+        {
+          can_download: false,
+          can_remove: true,
+          disk_bytes: 680_000_000,
+          engine: "omlx",
+          estimated_disk_bytes: 680_000_000,
+          estimated_peak_bytes: 750_000_000,
+          id: "qwen3-embedding-0.6b",
+          installed: true,
+          license: "Apache-2.0",
+          modality: "retrieval",
+          name: "Qwen3-Embedding-0.6B",
+          origin: "managed",
+          quantization: "8-bit MLX",
+          repo_id: "mlx-community/Qwen3-Embedding-0.6B-8bit",
+          requires_exclusive_lease: false,
+          resident: true,
+          role: "embedding",
+          state: "installed",
+          supported: true,
+          supports_edit: false,
+          upstream_repo_id: "Qwen/Qwen3-Embedding-0.6B",
+        },
+        {
+          can_download: true,
+          can_remove: false,
+          disk_bytes: 0,
+          engine: "onnx-runtime",
+          estimated_disk_bytes: 645_000_000,
+          estimated_peak_bytes: 950_000_000,
+          id: "qwen3-embedding-0.6b-onnx",
+          installed: false,
+          license: "Apache-2.0",
+          modality: "retrieval",
+          name: "Qwen3-Embedding-0.6B (ONNX)",
+          origin: "none",
+          quantization: "INT8 ONNX",
+          repo_id: "onnx-community/Qwen3-Embedding-0.6B-ONNX",
+          requires_exclusive_lease: false,
+          resident: false,
+          role: "embedding",
+          state: "absent",
+          supported: true,
+          supports_edit: false,
+          upstream_repo_id: "onnx-community/Qwen3-Embedding-0.6B-ONNX",
+        },
+      ],
+      online: true,
+      platform_supported: true,
+    };
+
+    render(
+      <MemoryRouter>
+        <MultiAngleMultimodalPanel
+          focus="retrieval"
+          liveStatus={status}
+          offline={false}
+          readOnly={false}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("ONNX Runtime")).toBeVisible();
+    expect(screen.getByText("oMLX")).toBeVisible();
+    expect(screen.getByText("Cross-platform")).toBeVisible();
+    expect(screen.getByText("Cross-platform · ONNX")).toBeVisible();
+    expect(screen.getAllByText("Apple Silicon · MLX").length).toBeGreaterThan(
+      0,
+    );
+    expect(screen.getByText("Qwen3-Embedding-0.6B (ONNX)")).toBeVisible();
+    expect(
+      screen.getByText("Source: onnx-community/Qwen3-Embedding-0.6B-ONNX"),
+    ).toBeVisible();
+  });
+
+  it("aborts stale OCR requests on image replacement/cancel and never leaks image A text under image B", async () => {
+    interface OcrMockResponse {
+      latency_ms: number;
+      lines: Array<{
+        box: number[][];
+        confidence: number;
+        text: string;
+      }>;
+      model: string;
+      provider: string;
+      text: string;
+    }
+    let resolveFirst: ((value: OcrMockResponse) => void) | null = null;
+    const seenSignals: Array<AbortSignal | undefined> = [];
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/ocr",
+      ({ request }) => {
+        seenSignals.push(request.signal);
+        if (seenSignals.length === 1 || seenSignals.length === 2) {
+          return new Promise<OcrMockResponse>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return {
+          latency_ms: 42,
+          lines: [
+            {
+              box: [
+                [0, 0],
+                [50, 0],
+                [50, 20],
+                [0, 20],
+              ],
+              confidence: 0.99,
+              text: "Image B Result",
+            },
+          ],
+          model: "pp-ocrv6-medium",
+          provider: "CPUExecutionProvider",
+          text: "Image B Result",
+        };
+      },
+    );
+
+    const readyStatus: LocalMultimodalStatusView = {
+      available: true,
+      computer_id: computerId,
+      engines: [
+        {
+          can_install: false,
+          can_uninstall: true,
+          id: "onnx-runtime",
+          installed: true,
+          modality: "onnx",
+          name: "ONNX Runtime",
+          origin: "managed",
+          running: true,
+          state: "installed",
+          supported: true,
+          supports_service_control: false,
+        },
+      ],
+      management_available: true,
+      models: [
+        {
+          can_download: false,
+          can_remove: true,
+          disk_bytes: 28_000_000,
+          engine: "onnx-runtime",
+          estimated_disk_bytes: 28_000_000,
+          estimated_peak_bytes: 180_000_000,
+          id: "pp-ocrv6-medium",
+          installed: true,
+          license: "Apache-2.0",
+          modality: "ocr",
+          name: "PP-OCRv6 Medium (ONNX)",
+          origin: "managed",
+          quantization: "FP32 ONNX",
+          repo_id: "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+          requires_exclusive_lease: false,
+          resident: false,
+          role: "ocr",
+          state: "installed",
+          supported: true,
+          supports_edit: false,
+          upstream_repo_id:
+            "PaddlePaddle/PP-OCRv6_medium_det_onnx + PaddlePaddle/PP-OCRv6_medium_rec_onnx",
+        },
+      ],
+      ocr: {
+        active_provider: "CoreMLExecutionProvider",
+        engine_ready: true,
+        installed: true,
+        model: "pp-ocrv6-medium",
+        model_installed: true,
+        running: true,
+      },
+      online: true,
+      platform_supported: true,
+    };
+
+    const { container } = render(
+      <MemoryRouter>
+        <QueryClientProvider client={createQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <OcrAnglePanel
+              computerId={computerId}
+              liveStatus={readyStatus}
+              offline={false}
+              onOpenVisionModels={() => undefined}
+              readOnly={false}
+              tenantId={tenantId}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const fileInput = container.querySelector<HTMLInputElement>(
+      "[data-ocr-file-input]",
+    )!;
+    const fileA = new File(
+      [new Uint8Array([0x89, 0x50, 0x4e, 0x47])],
+      "a.png",
+      {
+        type: "image/png",
+      },
+    );
+    const fileB = new File(
+      [new Uint8Array([0x89, 0x50, 0x4e, 0x47])],
+      "b.png",
+      {
+        type: "image/png",
+      },
+    );
+
+    // Select Image A and start recognition (stays pending).
+    fireEvent.change(fileInput, { target: { files: [fileA] } });
+    await screen.findByText("a.png");
+    fireEvent.click(screen.getByRole("button", { name: "Recognize text" }));
+    await screen.findByRole("button", { name: "Cancel recognition" });
+    expect(seenSignals).toHaveLength(1);
+    expect(seenSignals[0]?.aborted).toBe(false);
+
+    // Replace with Image B while Image A is in flight -> A's signal aborts immediately.
+    const dropzone = container.querySelector("[data-ocr-dropzone]")!;
+    fireEvent.drop(dropzone, { dataTransfer: { files: [fileB] } });
+    await screen.findByText("b.png");
+    expect(seenSignals[0]?.aborted).toBe(true);
+
+    // Even if Image A's late response resolves now, Image B MUST NOT show Image A's text.
+    const releaseA = resolveFirst as ((value: OcrMockResponse) => void) | null;
+    if (releaseA) {
+      releaseA({
+        latency_ms: 999,
+        lines: [],
+        model: "pp-ocrv6-medium",
+        provider: "CoreMLExecutionProvider",
+        text: "STALE IMAGE A TEXT",
+      });
+    }
+    await new Promise((r) => setTimeout(r, 25));
+    expect(screen.queryByText("STALE IMAGE A TEXT")).toBeNull();
+    expect(screen.getByText("b.png")).toBeVisible();
+
+    // Explicit Cancel button aborts an in-flight recognition request immediately while keeping preview.
+    fireEvent.click(screen.getByRole("button", { name: "Recognize text" }));
+    const cancelBtn = await screen.findByRole("button", {
+      name: "Cancel recognition",
+    });
+    expect(seenSignals).toHaveLength(2);
+    expect(seenSignals[1]?.aborted).toBe(false);
+    fireEvent.click(cancelBtn);
+    expect(seenSignals[1]?.aborted).toBe(true);
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("button", { name: "Cancel recognition" }),
+      ).toBeNull();
+    });
+    expect(screen.getByText("b.png")).toBeVisible();
+
+    // Run recognition on Image B and verify honest clipboard failure when clipboard API is absent.
+    const origClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    const origExec = document.execCommand;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: undefined,
+    });
+    document.execCommand = vi.fn(() => false);
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Recognize text" }));
+      await waitFor(() => {
+        expect(
+          container.querySelector("[data-ocr-result-text]")?.textContent,
+        ).toBe("Image B Result");
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Copy text" }));
+      await screen.findByText(
+        "Could not access the clipboard. Select and copy the recognized text manually.",
+      );
+      expect(screen.queryByText("Copied")).toBeNull();
+    } finally {
+      document.execCommand = origExec;
+      if (origClipboard) {
+        Object.defineProperty(navigator, "clipboard", origClipboard);
+      }
+    }
+  });
+
+  it("clears previous image immediately while reading a replacement image so image A can never submit under image B sequence", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const computerId = "comp_ocr_read_race";
+    const seenPayloads: string[] = [];
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/ocr",
+      async ({ request }) => {
+        const body = (await request.json()) as { image_base64: string };
+        seenPayloads.push(body.image_base64);
+        return {
+          latency_ms: 15,
+          lines: [
+            {
+              box: [
+                [0, 0],
+                [10, 0],
+                [10, 10],
+                [0, 10],
+              ],
+              confidence: 0.99,
+              text:
+                body.image_base64 === "QkJC" ? "Image B OK" : "Image A LEAK",
+            },
+          ],
+          model: "pp-ocrv6-medium",
+          provider: "CoreMLExecutionProvider",
+          text: body.image_base64 === "QkJC" ? "Image B OK" : "Image A LEAK",
+        };
+      },
+    );
+
+    const readyStatus: LocalMultimodalStatusView = {
+      available: true,
+      computer_id: computerId,
+      engines: [
+        {
+          can_install: false,
+          can_uninstall: true,
+          id: "onnx-runtime",
+          installed: true,
+          modality: "onnx",
+          name: "ONNX Runtime",
+          origin: "managed",
+          running: true,
+          state: "installed",
+          supported: true,
+          supported_platforms: ["darwin/arm64", "linux/x86_64"],
+          supports_service_control: false,
+        },
+      ],
+      management_available: true,
+      models: [
+        {
+          artifact_repo_id: "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+          artifacts_count: 2,
+          can_download: false,
+          can_remove: true,
+          disk_bytes: 145_000_000,
+          engine: "onnx-runtime",
+          estimated_disk_bytes: 146_800_640,
+          estimated_peak_bytes: 671_088_640,
+          id: "pp-ocrv6-medium",
+          installed: true,
+          license: "Apache-2.0",
+          modality: "ocr",
+          name: "PP-OCRv6 Medium (ONNX)",
+          origin: "managed",
+          quantization: "FP32 ONNX",
+          repo_id: "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+          requires_exclusive_lease: false,
+          resident: false,
+          role: "ocr",
+          state: "installed",
+          supported: true,
+          supports_edit: false,
+          upstream_repo_id:
+            "PaddlePaddle/PP-OCRv6_medium_det_onnx + PaddlePaddle/PP-OCRv6_medium_rec_onnx",
+        },
+      ],
+      ocr: {
+        active_provider: "CoreMLExecutionProvider",
+        engine_ready: true,
+        installed: true,
+        model: "pp-ocrv6-medium",
+        model_installed: true,
+        running: true,
+      },
+      online: true,
+      platform_supported: true,
+    };
+
+    const OriginalFileReader = globalThis.FileReader;
+    let releaseFileBRead: (() => void) | null = null;
+    class ControlledFileReader {
+      result: string | ArrayBuffer | null = null;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readAsDataURL(blob: Blob) {
+        const name = blob instanceof File ? blob.name : "";
+        if (name === "b.png") {
+          releaseFileBRead = () => {
+            this.result = "data:image/png;base64,QkJC";
+            this.onload?.();
+          };
+          return;
+        }
+        this.result = "data:image/png;base64,QUFB";
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal("FileReader", ControlledFileReader);
+
+    try {
+      const { container } = render(
+        <MemoryRouter>
+          <QueryClientProvider client={createQueryClient()}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <OcrAnglePanel
+                computerId={computerId}
+                liveStatus={readyStatus}
+                offline={false}
+                onOpenVisionModels={() => undefined}
+                readOnly={false}
+                tenantId={tenantId}
+              />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+
+      const fileInput = container.querySelector<HTMLInputElement>(
+        "[data-ocr-file-input]",
+      )!;
+      const dropzone = container.querySelector("[data-ocr-dropzone]")!;
+      const fileA = new File(
+        [new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x01])],
+        "a.png",
+        { type: "image/png" },
+      );
+      const fileB = new File(
+        [new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x02])],
+        "b.png",
+        { type: "image/png" },
+      );
+
+      // Select valid PNG A -> A is displayed and Recognize button is available.
+      fireEvent.change(fileInput, { target: { files: [fileA] } });
+      await screen.findByText("a.png");
+      expect(
+        screen.getByRole("button", { name: "Recognize text" }),
+      ).toBeEnabled();
+
+      // Drop PNG B while B's FileReader is suspended -> old A and Recognize button MUST disappear immediately.
+      fireEvent.drop(dropzone, { dataTransfer: { files: [fileB] } });
+      await waitFor(() => {
+        expect(screen.queryByText("a.png")).toBeNull();
+      });
+      expect(
+        screen.queryByRole("button", { name: "Recognize text" }),
+      ).toBeNull();
+      expect(seenPayloads).toHaveLength(0);
+      expect(releaseFileBRead).not.toBeNull();
+
+      // Now finish reading B -> b.png renders and Recognize submits ONLY B's bytes, never A's.
+      const finishB = releaseFileBRead as (() => void) | null;
+      finishB?.();
+      await screen.findByText("b.png");
+      fireEvent.click(screen.getByRole("button", { name: "Recognize text" }));
+      await waitFor(() => {
+        expect(
+          container.querySelector("[data-ocr-result-text]")?.textContent,
+        ).toBe("Image B OK");
+      });
+      expect(seenPayloads).toEqual(["QkJC"]);
+      expect(screen.queryByText("Image A LEAK")).toBeNull();
+    } finally {
+      vi.stubGlobal("FileReader", OriginalFileReader);
+    }
+  });
+
+  it("disables unsupported OCR setup button with reason and keeps retrieval accel badge honest", async () => {
+    const status: LocalMultimodalStatusView = {
+      available: true,
+      computer_id: computerId,
+      engines: [
+        {
+          can_install: false,
+          can_uninstall: false,
+          id: "onnx-runtime",
+          installed: false,
+          modality: "onnx",
+          name: "ONNX Runtime",
+          origin: "none",
+          running: false,
+          state: "absent",
+          supported: false,
+          supported_platforms: ["darwin/arm64", "linux/x86_64"],
+          supports_service_control: false,
+          unsupported_reason: "ONNX Runtime is unavailable on windows/arm64.",
+        },
+      ],
+      management_available: true,
+      models: [],
+      ocr: {
+        active_provider: "CoreMLExecutionProvider",
+        engine_ready: false,
+        installed: false,
+        model: "pp-ocrv6-medium",
+        model_installed: false,
+        running: false,
+      },
+      online: true,
+      platform_supported: true,
+    };
+
+    const { rerender } = render(
+      <MemoryRouter>
+        <QueryClientProvider client={createQueryClient()}>
+          <TeamHubRuntimeProvider runtime={createTestTeamHubRuntime()}>
+            <OcrAnglePanel
+              computerId={computerId}
+              liveStatus={status}
+              offline={false}
+              onManageAction={() => undefined}
+              onOpenVisionModels={() => undefined}
+              readOnly={false}
+              tenantId={tenantId}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const installBtn = screen.getByRole("button", {
+      name: "Install ONNX Runtime",
+    });
+    expect(installBtn).toBeDisabled();
+    expect(
+      screen.getAllByText("ONNX Runtime is unavailable on windows/arm64.")
+        .length,
+    ).toBeGreaterThan(0);
+
+    // Retrieval tab must NOT borrow liveStatus.ocr.active_provider (CoreML) as retrieval's EP.
+    rerender(
+      <MemoryRouter>
+        <MultiAngleMultimodalPanel
+          focus="retrieval"
+          hardwareAccel={{
+            available_providers: [
+              "CoreMLExecutionProvider",
+              "CPUExecutionProvider",
+            ],
+            computer_id: computerId,
+            detected_backend: "metal",
+            device_label: "Apple Silicon",
+            effective_backend: "metal",
+            enabled: true,
+            excluded_engines: [],
+            online: true,
+            sync_state: "synced",
+            voice_use_gpu_synced: true,
+          }}
+          liveStatus={status}
+          offline={false}
+          readOnly={false}
+        />
+      </MemoryRouter>,
+    );
+    expect(
+      screen.getByText("Follows hardware acceleration setting"),
+    ).toBeVisible();
+    expect(screen.queryByText("Backend · CoreML")).toBeNull();
   });
 
   it("gates local speech and TTS queries behind voice-media-policy.local_speech_enabled", async () => {

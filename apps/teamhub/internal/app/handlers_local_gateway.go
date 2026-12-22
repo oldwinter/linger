@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -31,6 +32,19 @@ func (a *App) dispatchLocalGatewayControl(
 	action string,
 	payload map[string]any,
 ) (map[string]any, error) {
+	return a.dispatchLocalGatewayControlWithTimeout(ctx, computer, action, payload, localAiControlTimeout)
+}
+
+func (a *App) dispatchLocalGatewayControlWithTimeout(
+	ctx context.Context,
+	computer agentruntimestate.LocalComputer,
+	action string,
+	payload map[string]any,
+	timeout time.Duration,
+) (map[string]any, error) {
+	if timeout <= 0 {
+		timeout = localAiControlTimeout
+	}
 	baseURL := strings.TrimRight(strings.TrimSpace(a.cfg.NodeServicesURL), "/")
 	token := strings.TrimSpace(a.cfg.NodeServicesInternalToken)
 	if baseURL == "" || token == "" {
@@ -54,7 +68,7 @@ func (a *App) dispatchLocalGatewayControl(
 	if err != nil {
 		return nil, err
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, localAiControlTimeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, baseURL+upstreamPath, bytes.NewReader(encoded))
 	if err != nil {
@@ -62,9 +76,16 @@ func (a *App) dispatchLocalGatewayControl(
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
-	client := newLocalAiHTTPClient(localAiControlTimeout)
+	client := newLocalAiHTTPClient(timeout)
 	resp, err := client.Do(req)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+			return nil, &localGatewayUpstreamError{
+				Status:  http.StatusGatewayTimeout,
+				Code:    "LOCAL_AI_CONTROL_TIMEOUT",
+				Message: "Local computer request timed out.",
+			}
+		}
 		return nil, &localGatewayUpstreamError{
 			Status:  http.StatusServiceUnavailable,
 			Code:    "SERVICE_UNAVAILABLE",
@@ -74,6 +95,13 @@ func (a *App) dispatchLocalGatewayControl(
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+			return nil, &localGatewayUpstreamError{
+				Status:  http.StatusGatewayTimeout,
+				Code:    "LOCAL_AI_CONTROL_TIMEOUT",
+				Message: "Local computer response timed out.",
+			}
+		}
 		return nil, &localGatewayUpstreamError{
 			Status:  http.StatusBadGateway,
 			Code:    "BAD_GATEWAY",
@@ -125,12 +153,17 @@ func (a *App) dispatchLocalGatewayControl(
 }
 
 func mapLocalGatewayErrorStatus(upstreamStatus int, code string) int {
+	if upstreamStatus == http.StatusGatewayTimeout {
+		return http.StatusGatewayTimeout
+	}
 	switch code {
 	case "EXTGW_INVALID_REQUEST", "EXTGW_INVALID_PORT", "EXTGW_INVALID_RUNTIME",
-		"INVALID_REQUEST", "INVALID_TARGET", "ENGINE_UNKNOWN", "MODEL_UNKNOWN", "ACTION_UNSUPPORTED",
+		"INVALID_REQUEST", "INVALID_INPUT", "INVALID_TARGET", "ENGINE_UNKNOWN", "MODEL_UNKNOWN", "ACTION_UNSUPPORTED",
 		"LOCAL_BENCHMARK_INVALID", "HUB_SEARCH_INVALID",
 		"AUTOREVIEW_NON_LOOPBACK_ENDPOINT", "AUTOREVIEW_INVALID", "ORG_POLICY_INVALID":
 		return http.StatusBadRequest
+	case "PAYLOAD_TOO_LARGE":
+		return http.StatusRequestEntityTooLarge
 	case "POLICY_LOCKED", "AUTOREVIEW_POLICY_LOCKED":
 		return http.StatusForbidden
 	case "HUB_SEARCH_RATE_LIMITED":
@@ -140,12 +173,15 @@ func mapLocalGatewayErrorStatus(upstreamStatus int, code string) int {
 		"EXTGW_UPSTREAM_UNAVAILABLE", "LOCAL_COMPUTER_OFFLINE",
 		"JOB_RUNNING", "EXTERNAL_ENGINE_UNMANAGED", "EXTERNAL_MODEL_UNMANAGED",
 		"PLATFORM_UNSUPPORTED", "DISK_INSUFFICIENT", "ENGINE_NOT_INSTALLED",
+		"ONNX_ENGINE_NOT_INSTALLED", "OCR_UNAVAILABLE", "OCR_MODEL_NOT_INSTALLED", "MODEL_FILES_MISSING",
 		"MANAGER_UNAVAILABLE", "PYTHON_NOT_FOUND",
 		"LOCAL_BENCHMARK_ALREADY_RUNNING", "LOCAL_BENCHMARK_MODEL_NOT_LOADED",
 		"LOCAL_BENCHMARK_MEMORY_PRESSURE", "LOCAL_BENCHMARK_NOT_RUNNING",
 		"HUB_SEARCH_AIRGAP_BLOCKED", "AIRGAP_BLOCKED":
 		return http.StatusConflict
-	case "LOCAL_AI_CONTROL_UNSUPPORTED", "LOCAL_AI_CONTROL_SERVICE_UNAVAILABLE", "SERVICE_UNAVAILABLE", "HUB_SEARCH_TIMEOUT":
+	case "LOCAL_MEDIA_TIMEOUT", "LOCAL_AI_CONTROL_TIMEOUT":
+		return http.StatusGatewayTimeout
+	case "LOCAL_MEDIA_NOT_INSTALLED", "LOCAL_AI_CONTROL_UNSUPPORTED", "LOCAL_AI_CONTROL_SERVICE_UNAVAILABLE", "SERVICE_UNAVAILABLE", "HUB_SEARCH_TIMEOUT":
 		return http.StatusServiceUnavailable
 	}
 	if upstreamStatus == http.StatusTooManyRequests {
@@ -157,7 +193,10 @@ func mapLocalGatewayErrorStatus(upstreamStatus int, code string) int {
 	if upstreamStatus == http.StatusConflict {
 		return http.StatusConflict
 	}
-	if upstreamStatus == http.StatusServiceUnavailable || upstreamStatus == http.StatusGatewayTimeout {
+	if upstreamStatus == http.StatusGatewayTimeout {
+		return http.StatusGatewayTimeout
+	}
+	if upstreamStatus == http.StatusServiceUnavailable {
 		return http.StatusServiceUnavailable
 	}
 	if upstreamStatus >= 400 && upstreamStatus < 500 {

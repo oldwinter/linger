@@ -1999,7 +1999,17 @@ components:
           items:
             type: string
             enum:
-              [codex, claude, pi, antigravity, gemini, cursor, opencode, hermes]
+              [
+                codex,
+                claude,
+                pi,
+                antigravity,
+                gemini,
+                cursor,
+                opencode,
+                hermes,
+                dsh,
+              ]
         runtime_diagnostics:
           type: array
           items:
@@ -2076,7 +2086,17 @@ components:
           items:
             type: string
             enum:
-              [codex, claude, pi, antigravity, gemini, cursor, opencode, hermes]
+              [
+                codex,
+                claude,
+                pi,
+                antigravity,
+                gemini,
+                cursor,
+                opencode,
+                hermes,
+                dsh,
+              ]
         runtime_diagnostics:
           type: array
           items:
@@ -2171,7 +2191,17 @@ components:
           items:
             type: string
             enum:
-              [codex, claude, pi, antigravity, gemini, cursor, opencode, hermes]
+              [
+                codex,
+                claude,
+                pi,
+                antigravity,
+                gemini,
+                cursor,
+                opencode,
+                hermes,
+                dsh,
+              ]
         runtime_diagnostics:
           type: array
           items:
@@ -2552,6 +2582,7 @@ components:
                 cursor,
                 opencode,
                 hermes,
+                dsh,
               ],
           }
         surface:

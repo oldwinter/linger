@@ -14,6 +14,7 @@ import type { LocalRuntimeSettings } from "../../runtime-settings.js";
 import type { TeamHubRuntimeStateClient } from "../../executor/teamhub-runtime-state-client.js";
 import type { AgentLogger } from "../../observability/agent-log.js";
 import { ModelCallError, type ModelCall } from "../../../runtime-model-call.js";
+import { sanitizeStructuredOutput } from "../../../structured-output-sanitize.js";
 import {
   ExhaustedCheckpoints,
   checkpointResetReason,
@@ -33,9 +34,10 @@ import {
   type MemoryTidyStatus,
 } from "./tidy-gate.js";
 export type { MemoryTidyResult, MemoryTidyStatus };
-import type {
-  MemoryTurnGuard,
-  SilentDeleteReconcileResult,
+import {
+  nextFenceState,
+  type MemoryTurnGuard,
+  type SilentDeleteReconcileResult,
 } from "./guardrail.js";
 import {
   abortStaleConsolidateCheckpoint,
@@ -45,6 +47,7 @@ import {
   parseConsolidatePromptMetadata,
   runStage0Salvage,
   runStage0SalvageWithStats,
+  salvageConservativeConsolidate,
   verifyConsolidateCandidate,
   verifyDreamCandidate,
   withConsolidateMemoryLimit,
@@ -58,9 +61,10 @@ import {
   type DreamTriggerReason,
 } from "./dream-schedule.js";
 export type { AgentMemoryDreamConfig, DreamRunSummary, DreamTriggerReason };
-import type {
-  ApplyMemoryLineOpsResult,
-  BlockedResurrection,
+import {
+  purifyExtractedMemory,
+  type ApplyMemoryLineOpsResult,
+  type BlockedResurrection,
 } from "./tidyup.js";
 import { sha256Hex } from "@linger/service-kit/node";
 
@@ -100,6 +104,11 @@ const WINDOW_INPUT_SHARE = 0.5;
 const BYTES_PER_TOKEN = 3;
 const CONSTRAINED_BYTES_PER_TOKEN = 1.5;
 const CONSTRAINED_CONTEXT_WINDOW = 131_072;
+// Small local-model windows (<= 64K tokens, e.g. 4K-65K Spark/Qwen local models)
+// enable tight extract target caps and purification; 128K+ cloud models keep
+// full extraction quality without forced 6 KB hard clipping.
+const SMALL_LOCAL_EXTRACT_WINDOW = 65_536;
+const SMALL_LOCAL_EXTRACT_INPUT_BYTES = 49_152;
 const MAX_INPUT_BYTES = 400_000;
 const MAX_EXTRACTION_RECORD_BYTES = 250_000;
 const MAX_MEMORY_BYTES = 200_000;
@@ -290,36 +299,370 @@ function snapBeforeSurrogate(value: string, index: number): number {
     : index;
 }
 
+interface RawMemorySliceMeta {
+  /** Inclusive UTF-16 start offset in the source session's `raw_memory`. */
+  readonly start: number;
+  /** Exclusive UTF-16 end offset in the source session's `raw_memory`. */
+  readonly end: number;
+  /** SHA-256 of `waiting.slice(start, end)` to verify source alignment on commit. */
+  readonly slice_sha256: string;
+  /** Opening fence line used to re-open a synthetically closed fenced slice. */
+  readonly reopen_fence?: string;
+  /** Fence marker (` ``` ` / `~~~`) used to detect the original closing fence line. */
+  readonly fence_marker?: string;
+  /** True when `end` split inside a line (neither side of `end` is `\n` or `\r`). */
+  readonly mid_line_split?: boolean;
+  /** Active `## <heading>` at `end` (outside code fences) so sliced remainders retain section context. */
+  readonly active_section?: string;
+}
+
+const SLICE_SECTION_HEADING = /^## +(.*\S)\s*$/u;
+
+function trailingActiveSectionHeading(text: string): string | undefined {
+  let fence: string | undefined;
+  let section: string | undefined;
+  for (const line of text.split("\n")) {
+    const state = nextFenceState(line, fence);
+    fence = state.fence;
+    if (!state.isFenceLine && fence === undefined) {
+      const match = SLICE_SECTION_HEADING.exec(line);
+      if (match?.[1]) section = match[1].trim();
+    }
+  }
+  return section;
+}
+
 interface RawMemorySplit {
   readonly head: string;
   readonly remaining: string;
+  readonly sliceMeta: RawMemorySliceMeta;
+}
+
+function stripLeadingNewlines(value: string): string {
+  return value.replace(/^(?:\r?\n)+/u, "");
+}
+
+function trimTrailingNewlinesEndOffset(value: string, limit: number): number {
+  let end = limit;
+  while (end > 0) {
+    const code = value.charCodeAt(end - 1);
+    if (code === 0x0a || code === 0x0d) {
+      end -= 1;
+      continue;
+    }
+    break;
+  }
+  return end;
+}
+
+function isMidLineCut(value: string, end: number): boolean {
+  if (end <= 0 || end >= value.length) return false;
+  const before = value.charCodeAt(end - 1);
+  const after = value.charCodeAt(end);
+  return before !== 0x0a && before !== 0x0d && after !== 0x0a && after !== 0x0d;
+}
+
+/**
+ * Inspects fence state across `text` and returns the opening fence line +
+ * marker and UTF-16 offset of any still-open fence at the end of `text`.
+ */
+function trailingOpenFence(text: string):
+  | {
+      readonly fence: string;
+      readonly openLine: string;
+      readonly openLineStart: number;
+    }
+  | undefined {
+  let fence: string | undefined;
+  let openLine = "";
+  let openLineStart = 0;
+  let offset = 0;
+  for (const line of text.split("\n")) {
+    const state = nextFenceState(line, fence);
+    if (fence === undefined && state.isFenceLine && state.fence !== undefined) {
+      openLine = line;
+      openLineStart = offset;
+    }
+    fence = state.fence;
+    offset += line.length + 1;
+  }
+  return fence !== undefined ? { fence, openLine, openLineStart } : undefined;
+}
+
+/**
+ * Finds the exclusive UTF-16 offset immediately after the matching closing
+ * fence line in `value` for an opening fence that ends at `openLineEnd`.
+ */
+function findClosingFenceEndOffset(
+  value: string,
+  openLineEnd: number,
+  fenceMarker: string,
+): number | undefined {
+  let pos = openLineEnd;
+  if (pos < value.length && value[pos] === "\n") pos += 1;
+  else return undefined;
+  while (pos <= value.length) {
+    const nextNl = value.indexOf("\n", pos);
+    const lineEnd = nextNl >= 0 ? nextNl : value.length;
+    const line = value.slice(pos, lineEnd);
+    if (nextFenceState(line, fenceMarker).fence === undefined) {
+      return lineEnd;
+    }
+    if (nextNl < 0) break;
+    pos = nextNl + 1;
+  }
+  return undefined;
+}
+
+/**
+ * Rebuilds the unsent tail after a synthetically closed fenced slice: if the
+ * next line in source is the original closing fence, drops ONLY that closing
+ * fence line and preserves everything after it; otherwise re-opens the fence
+ * with `reopenFence`.
+ */
+function buildReopenedFenceTail(
+  rawTail: string,
+  reopenFence: string,
+  fenceMarker: string,
+): string {
+  const afterLeadingNl = stripLeadingNewlines(rawTail);
+  if (!afterLeadingNl) return "";
+  const firstNl = afterLeadingNl.indexOf("\n");
+  const firstLine =
+    firstNl >= 0 ? afterLeadingNl.slice(0, firstNl) : afterLeadingNl;
+  if (nextFenceState(firstLine, fenceMarker).fence === undefined) {
+    return firstNl >= 0
+      ? stripLeadingNewlines(afterLeadingNl.slice(firstNl + 1))
+      : "";
+  }
+  return `${reopenFence}\n${afterLeadingNl}`;
 }
 
 /**
  * Splits `value` into a head prefix whose JSON representation fits within
- * `maxJsonBytes` and the unconsumed tail for the next consolidation. Prefers
- * paragraph (`\n\n`) and line (`\n`) boundaries without breaking UTF-16
- * surrogate pairs, and returns an empty head and tail when not even one code
- * point fits so consolidation still terminates.
+ * `maxJsonBytes`, the unconsumed tail for the next consolidation, and exact
+ * source slice metadata `[start, end)` so commit never has to reverse-engineer
+ * cut points from synthetic fence strings.
  */
 function splitRawMemoryToJsonBytes(
   value: string,
   maxJsonBytes: number,
 ): RawMemorySplit {
   if (bytes(JSON.stringify(value)) <= maxJsonBytes) {
-    return { head: value, remaining: "" };
+    return {
+      head: value,
+      remaining: "",
+      sliceMeta: {
+        start: 0,
+        end: value.length,
+        slice_sha256: sha256Hex(value),
+      },
+    };
   }
+  const unfittableResult = (): RawMemorySplit => ({
+    head: "",
+    remaining: value,
+    sliceMeta: { start: 0, end: 0, slice_sha256: sha256Hex("") },
+  });
   if (maxJsonBytes <= 2) {
-    return { head: "", remaining: "" };
+    return unfittableResult();
   }
-  let low = 0;
-  let high = value.length;
+  const findMaxEndForBudget = (limit: number): number => {
+    let low = 0;
+    let high = value.length;
+    while (low < high) {
+      let mid = Math.ceil((low + high) / 2);
+      let step = 1;
+      if (
+        mid > 0 &&
+        mid < value.length &&
+        isHighSurrogate(value.charCodeAt(mid - 1)) &&
+        isLowSurrogate(value.charCodeAt(mid))
+      ) {
+        if (mid - 1 > low) {
+          mid -= 1;
+        } else {
+          mid += 1;
+          step = 2;
+        }
+      }
+      if (bytes(JSON.stringify(value.slice(0, mid))) <= limit) {
+        low = mid;
+      } else {
+        high = snapBeforeSurrogate(value, mid - step);
+      }
+    }
+    return low;
+  };
+
+  const snapEndToCleanBoundary = (maxEnd: number): number => {
+    const minBoundary = Math.max(1, Math.floor(maxEnd / 2));
+    let end = maxEnd;
+    if (!value.startsWith("\n\n", maxEnd)) {
+      const paraIdx = maxEnd >= 2 ? value.lastIndexOf("\n\n", maxEnd - 2) : -1;
+      if (paraIdx >= minBoundary) {
+        end = paraIdx;
+      } else if (!value.startsWith("\n", maxEnd)) {
+        const lineIdx = value.lastIndexOf("\n", maxEnd - 1);
+        if (lineIdx >= minBoundary) {
+          end =
+            lineIdx > 1 && value.charCodeAt(lineIdx - 1) === 0x0d
+              ? lineIdx - 1
+              : lineIdx;
+        }
+      }
+    }
+    if (
+      end === maxEnd &&
+      end > 1 &&
+      value.charCodeAt(end - 1) === 0x0d &&
+      value.charCodeAt(end) === 0x0a
+    ) {
+      end -= 1;
+    }
+    return end;
+  };
+
+  const maxEnd = findMaxEndForBudget(maxJsonBytes);
+  if (maxEnd <= 0) {
+    return unfittableResult();
+  }
+  const end = snapEndToCleanBoundary(maxEnd);
+  const head = value.slice(0, end);
+  const open = trailingOpenFence(head);
+  if (!open) {
+    const midLine = isMidLineCut(value, end);
+    const activeSection = trailingActiveSectionHeading(head);
+    return {
+      head,
+      remaining: midLine
+        ? value.slice(end)
+        : stripLeadingNewlines(value.slice(end)),
+      sliceMeta: {
+        start: 0,
+        end,
+        slice_sha256: sha256Hex(head),
+        ...(midLine ? { mid_line_split: true } : {}),
+        ...(activeSection ? { active_section: activeSection } : {}),
+      },
+    };
+  }
+
+  // Case 1: there is real non-whitespace content before the opening fence ->
+  // end cleanly right before the fence so the entire fenced code block stays intact.
+  const beforeFenceEnd = trimTrailingNewlinesEndOffset(
+    value,
+    open.openLineStart,
+  );
+  const beforeFence = value.slice(0, beforeFenceEnd);
+  if (beforeFence.trim().length > 0) {
+    const activeSection = trailingActiveSectionHeading(beforeFence);
+    return {
+      head: beforeFence,
+      remaining: value.slice(open.openLineStart),
+      sliceMeta: {
+        start: 0,
+        end: beforeFenceEnd,
+        slice_sha256: sha256Hex(beforeFence),
+        ...(activeSection ? { active_section: activeSection } : {}),
+      },
+    };
+  }
+
+  // Case 2: the oversized fenced block starts at offset 0 (or after leading
+  // blank lines only, e.g. `\n~~~sh\n...`). Inspect the FULL opening fence line
+  // in `value` (even if `end` cut mid-header), shorten oversized fence info
+  // lines for display when needed, and record exact source offsets `[openLineStart, fenceEnd)`.
+  const fullOpenLineNl = value.indexOf("\n", open.openLineStart);
+  const openLineEnd = fullOpenLineNl >= 0 ? fullOpenLineNl : value.length;
+  const fullOpenLine = value.slice(open.openLineStart, openLineEnd);
+  const closeSuffix = `\n${open.fence}`;
+  let displayOpenLine = fullOpenLine;
+  const trimmedOpenLine = fullOpenLine.trimEnd();
+  if (
+    trimmedOpenLine !== displayOpenLine &&
+    bytes(JSON.stringify(`${displayOpenLine}${closeSuffix}`)) + 16 >
+      maxJsonBytes
+  ) {
+    displayOpenLine = trimmedOpenLine;
+  }
+  if (
+    bytes(JSON.stringify(`${displayOpenLine}${closeSuffix}`)) + 16 >
+    maxJsonBytes
+  ) {
+    displayOpenLine = open.fence;
+  }
+  if (
+    bytes(JSON.stringify(`${displayOpenLine}${closeSuffix}`)) > maxJsonBytes
+  ) {
+    return unfittableResult();
+  }
+
+  // If shortening an oversized fence info line lets the entire remainder fit,
+  // send the whole fenced block (and any trailing content) with exact offsets.
+  const fullShortened = `${displayOpenLine}${value.slice(openLineEnd)}`;
+  if (bytes(JSON.stringify(fullShortened)) <= maxJsonBytes) {
+    const stillOpen = trailingOpenFence(fullShortened);
+    if (!stillOpen) {
+      return {
+        head: fullShortened,
+        remaining: "",
+        sliceMeta: {
+          start: open.openLineStart,
+          end: value.length,
+          slice_sha256: sha256Hex(value.slice(open.openLineStart)),
+        },
+      };
+    }
+    const closedFull = `${fullShortened}${closeSuffix}`;
+    if (bytes(JSON.stringify(closedFull)) <= maxJsonBytes) {
+      return {
+        head: closedFull,
+        remaining: "",
+        sliceMeta: {
+          start: open.openLineStart,
+          end: value.length,
+          slice_sha256: sha256Hex(value.slice(open.openLineStart)),
+        },
+      };
+    }
+  }
+
+  // If the entire fenced block itself (up to its original closing fence) fits
+  // with the shortened display header, send the whole block without a synthetic close.
+  const closingFenceEnd = findClosingFenceEndOffset(
+    value,
+    openLineEnd,
+    open.fence,
+  );
+  if (closingFenceEnd !== undefined) {
+    const wholeBlock = `${displayOpenLine}${value.slice(openLineEnd, closingFenceEnd)}`;
+    if (bytes(JSON.stringify(wholeBlock)) <= maxJsonBytes) {
+      return {
+        head: wholeBlock,
+        remaining: stripLeadingNewlines(value.slice(closingFenceEnd)),
+        sliceMeta: {
+          start: open.openLineStart,
+          end: closingFenceEnd,
+          slice_sha256: sha256Hex(
+            value.slice(open.openLineStart, closingFenceEnd),
+          ),
+        },
+      };
+    }
+  }
+
+  // Binary search the maximum slice inside the fence body that fits alongside
+  // `displayOpenLine` and the synthetic `closeSuffix`.
+  const fenceSearchUpper = closingFenceEnd ?? value.length;
+  let low = openLineEnd;
+  let high = fenceSearchUpper;
   while (low < high) {
     let mid = Math.ceil((low + high) / 2);
     let step = 1;
     if (
-      mid > 0 &&
-      mid < value.length &&
+      mid > openLineEnd &&
+      mid < fenceSearchUpper &&
       isHighSurrogate(value.charCodeAt(mid - 1)) &&
       isLowSurrogate(value.charCodeAt(mid))
     ) {
@@ -330,44 +673,138 @@ function splitRawMemoryToJsonBytes(
         step = 2;
       }
     }
-    if (bytes(JSON.stringify(value.slice(0, mid))) <= maxJsonBytes) {
+    const candidate = `${displayOpenLine}${value.slice(openLineEnd, mid)}${closeSuffix}`;
+    if (bytes(JSON.stringify(candidate)) <= maxJsonBytes) {
       low = mid;
     } else {
-      high = snapBeforeSurrogate(value, mid - step);
+      high = Math.max(openLineEnd, snapBeforeSurrogate(value, mid - step));
     }
   }
-  const maxEnd = low;
-  if (maxEnd <= 0) {
-    return { head: "", remaining: "" };
+  const maxFenceEnd = low;
+  if (maxFenceEnd <= openLineEnd) {
+    return unfittableResult();
   }
-  const minBoundary = Math.max(1, Math.floor(maxEnd / 2));
-  let end = maxEnd;
-  if (!value.startsWith("\n\n", maxEnd)) {
-    const paraIdx = maxEnd >= 2 ? value.lastIndexOf("\n\n", maxEnd - 2) : -1;
-    if (paraIdx >= minBoundary) {
-      end = paraIdx;
-    } else if (!value.startsWith("\n", maxEnd)) {
-      const lineIdx = value.lastIndexOf("\n", maxEnd - 1);
-      if (lineIdx >= minBoundary) {
-        end =
-          lineIdx > 1 && value.charCodeAt(lineIdx - 1) === 0x0d
-            ? lineIdx - 1
-            : lineIdx;
-      }
+  let fenceEnd = maxFenceEnd;
+  if (maxFenceEnd < value.length && !value.startsWith("\n", maxFenceEnd)) {
+    const lineIdx = value.lastIndexOf("\n", maxFenceEnd - 1);
+    if (lineIdx > openLineEnd) {
+      fenceEnd =
+        lineIdx > 1 && value.charCodeAt(lineIdx - 1) === 0x0d
+          ? lineIdx - 1
+          : lineIdx;
     }
   }
-  if (
-    end === maxEnd &&
-    end > 1 &&
-    value.charCodeAt(end - 1) === 0x0d &&
-    value.charCodeAt(end) === 0x0a
-  ) {
-    end -= 1;
+  const bodySlice = value.slice(openLineEnd, fenceEnd);
+  if (fenceEnd <= openLineEnd || !bodySlice.trim()) {
+    return unfittableResult();
   }
+  const closedHead = `${displayOpenLine}${bodySlice}${closeSuffix}`;
+  if (bytes(JSON.stringify(closedHead)) > maxJsonBytes) {
+    return unfittableResult();
+  }
+  const remaining = buildReopenedFenceTail(
+    value.slice(fenceEnd),
+    displayOpenLine,
+    open.fence,
+  );
   return {
-    head: value.slice(0, end),
-    remaining: value.slice(end).trimStart(),
+    head: closedHead,
+    remaining,
+    sliceMeta: {
+      start: open.openLineStart,
+      end: fenceEnd,
+      slice_sha256: sha256Hex(value.slice(open.openLineStart, fenceEnd)),
+      reopen_fence: displayOpenLine,
+      fence_marker: open.fence,
+    },
   };
+}
+
+/**
+ * Computes the verbatim unsent portion of `waiting` using exact persisted
+ * source-offset metadata `[start, end)` + SHA-256 verification (falling back
+ * to strict prefix matching for legacy checkpoints without `_slice_meta`).
+ * Never guesses cut points from synthetic fence strings and returns
+ * `matched: false` on mismatch so waiting candidates are conservatively kept.
+ */
+function extractUnsentWaitingSlice(
+  waiting: string,
+  sent: string,
+  sliceMeta: RawMemorySliceMeta | undefined,
+): {
+  readonly matched: boolean;
+  readonly rawTail: string;
+  readonly syntheticFenceTail: boolean;
+  readonly midLineSplit: boolean;
+} {
+  if (
+    sliceMeta &&
+    Number.isInteger(sliceMeta.start) &&
+    Number.isInteger(sliceMeta.end) &&
+    sliceMeta.start >= 0 &&
+    sliceMeta.end >= sliceMeta.start &&
+    sliceMeta.end <= waiting.length &&
+    sha256Hex(waiting.slice(sliceMeta.start, sliceMeta.end)) ===
+      sliceMeta.slice_sha256
+  ) {
+    const rawTail = waiting.slice(sliceMeta.end);
+    if (sliceMeta.reopen_fence && sliceMeta.fence_marker) {
+      return {
+        matched: true,
+        rawTail: buildReopenedFenceTail(
+          rawTail,
+          sliceMeta.reopen_fence,
+          sliceMeta.fence_marker,
+        ),
+        syntheticFenceTail: true,
+        midLineSplit: false,
+      };
+    }
+    return {
+      matched: true,
+      rawTail,
+      syntheticFenceTail: false,
+      midLineSplit: sliceMeta.mid_line_split === true,
+    };
+  }
+  // Legacy checkpoint compatibility (no `_slice_meta` recorded):
+  if (sent === waiting) {
+    return {
+      matched: true,
+      rawTail: "",
+      syntheticFenceTail: false,
+      midLineSplit: false,
+    };
+  }
+  if (sent.length < waiting.length && waiting.startsWith(sent)) {
+    const rawTail = waiting.slice(sent.length);
+    return {
+      matched: true,
+      rawTail,
+      syntheticFenceTail: false,
+      midLineSplit: isMidLineCut(waiting, sent.length),
+    };
+  }
+  // Mismatch: conservatively retain `waiting` intact rather than wiping it.
+  return {
+    matched: false,
+    rawTail: waiting,
+    syntheticFenceTail: false,
+    midLineSplit: false,
+  };
+}
+
+function isConstrainedExtractBudget(
+  contextWindow: number | undefined,
+  inputBudget: number,
+): boolean {
+  if (inputBudget <= SMALL_LOCAL_EXTRACT_INPUT_BYTES) {
+    return true;
+  }
+  if (contextWindow !== undefined) {
+    return contextWindow <= SMALL_LOCAL_EXTRACT_WINDOW;
+  }
+  return false;
 }
 
 interface ConsolidateExtraction {
@@ -380,9 +817,11 @@ interface ConsolidateExtraction {
 interface FittedExtraction {
   readonly extraction: ConsolidateExtraction;
   readonly clipped: boolean;
+  readonly unfittable: boolean;
   readonly beforeBytes: number;
   readonly afterBytes: number;
   readonly remainingBytes: number;
+  readonly sliceMeta: RawMemorySliceMeta;
 }
 
 function fitExtractionToBytes(
@@ -394,9 +833,15 @@ function fitExtractionToBytes(
     return {
       extraction,
       clipped: false,
+      unfittable: false,
       beforeBytes,
       afterBytes: beforeBytes,
       remainingBytes: 0,
+      sliceMeta: {
+        start: 0,
+        end: extraction.raw_memory.length,
+        slice_sha256: sha256Hex(extraction.raw_memory),
+      },
     };
   }
   const emptyShell = bytes(
@@ -408,12 +853,15 @@ function fitExtractionToBytes(
       summary: "",
       raw_memory: "",
     };
+    const hasRaw = extraction.raw_memory.length > 0;
     return {
       extraction: fitted,
       clipped: true,
+      unfittable: hasRaw,
       beforeBytes,
       afterBytes: emptyShell,
-      remainingBytes: 0,
+      remainingBytes: hasRaw ? bytes(extraction.raw_memory) : 0,
+      sliceMeta: { start: 0, end: 0, slice_sha256: sha256Hex("") },
     };
   }
   const contentBudget = maxBytes - emptyShell;
@@ -421,13 +869,24 @@ function fitExtractionToBytes(
     bytes(JSON.stringify(extraction.summary)),
     Math.max(2, Math.floor(contentBudget / 3) + 2),
   );
-  const summary = clipJsonStringToBytes(extraction.summary, summaryBudget);
+  let summary = clipJsonStringToBytes(extraction.summary, summaryBudget);
   const usedBySummary = bytes(JSON.stringify(summary)) - 2;
   const rawMemoryBudget = Math.max(2, contentBudget - usedBySummary + 2);
-  const split = splitRawMemoryToJsonBytes(
-    extraction.raw_memory,
-    rawMemoryBudget,
-  );
+  let split = splitRawMemoryToJsonBytes(extraction.raw_memory, rawMemoryBudget);
+  // On tight budgets, drop summary before starving raw_memory to empty.
+  if (
+    extraction.raw_memory.length > 0 &&
+    split.head.length === 0 &&
+    usedBySummary > 0
+  ) {
+    summary = "";
+    split = splitRawMemoryToJsonBytes(
+      extraction.raw_memory,
+      Math.max(2, contentBudget + 2),
+    );
+  }
+  const unfittable =
+    extraction.raw_memory.length > 0 && split.head.length === 0;
   const fitted: ConsolidateExtraction = {
     ...extraction,
     summary,
@@ -436,9 +895,13 @@ function fitExtractionToBytes(
   return {
     extraction: fitted,
     clipped: true,
+    unfittable,
     beforeBytes,
     afterBytes: bytes(JSON.stringify(fitted)),
-    remainingBytes: bytes(split.remaining),
+    remainingBytes: unfittable
+      ? bytes(extraction.raw_memory)
+      : bytes(split.remaining),
+    sliceMeta: split.sliceMeta,
   };
 }
 
@@ -516,7 +979,8 @@ export class AgentMemoryCoordinator {
           | "gemini"
           | "cursor"
           | "opencode"
-          | "hermes",
+          | "hermes"
+          | "dsh",
       ) => boolean;
       readonly memoryTurnGuard?: MemoryTurnGuard;
       readonly dream?: AgentMemoryDreamConfig;
@@ -976,18 +1440,39 @@ export class AgentMemoryCoordinator {
           // The records share the input with the instructions, schema, and the
           // previous summary.
           const currentBudget = await budgetOf();
+          const constrainedExtract = isConstrainedExtractBudget(
+            resolvedWindow?.value,
+            currentBudget.input,
+          );
           const extractOverhead =
             bytes(memoryInstructions("extract")) +
             bytes(JSON.stringify(memoryOutputSchema("extract")));
           const available = Math.max(0, currentBudget.input - extractOverhead);
+          const previousCap = constrainedExtract
+            ? Math.min(4_000, Math.floor(available / 3))
+            : Math.floor(available / 3);
           const clippedPrevious =
             previous === undefined
               ? null
-              : clipStringToBytes(previous, Math.floor(available / 3));
+              : clipStringToBytes(previous, previousCap);
+          const extractTargetHints = constrainedExtract
+            ? {
+                target_session_summary_bytes: Math.min(
+                  1_200,
+                  Math.max(512, Math.floor(currentBudget.input / 24)),
+                ),
+                target_raw_memory_bytes: Math.min(
+                  3_500,
+                  Math.max(1_024, Math.floor(currentBudget.input / 10)),
+                ),
+                target_raw_memory_max_bullets: 12,
+              }
+            : {};
           const wrapperBytes = bytes(
             JSON.stringify({
               source_context: context.context_key,
               previous: clippedPrevious,
+              ...extractTargetHints,
               records: [],
             }),
           );
@@ -1047,6 +1532,7 @@ export class AgentMemoryCoordinator {
           const prompt = JSON.stringify({
             source_context: context.context_key,
             previous: clippedPrevious,
+            ...extractTargetHints,
             records: batch,
           });
           document = await memory.commit(
@@ -1125,6 +1611,36 @@ export class AgentMemoryCoordinator {
           const consolidateOverhead =
             bytes(memoryInstructions("consolidate")) +
             bytes(JSON.stringify(memoryOutputSchema("consolidate")));
+          const sortedWaiting = waiting.sort(
+            ([, a], [, b]) => a.updated_revision - b.updated_revision,
+          );
+          const firstWaiting = sortedWaiting[0];
+          const firstExtractionFullBytes = firstWaiting
+            ? bytes(
+                JSON.stringify({
+                  key: firstWaiting[0],
+                  context_key: firstWaiting[1].context_key,
+                  summary: firstWaiting[1].summary,
+                  raw_memory: firstWaiting[1].raw_memory,
+                }),
+              )
+            : 0;
+          const firstExtractionEmptyBytes = firstWaiting
+            ? bytes(
+                JSON.stringify({
+                  key: firstWaiting[0],
+                  context_key: firstWaiting[1].context_key,
+                  summary: "",
+                  raw_memory: "",
+                }),
+              )
+            : 0;
+          const minExtractionReserveBytes = firstWaiting
+            ? Math.min(
+                firstExtractionFullBytes,
+                Math.max(firstExtractionEmptyBytes + 64, 512),
+              )
+            : 0;
           const { shell: baseConsolidateShell, size: initialSize } =
             buildConsolidateBaseShell<ConsolidateExtraction>({
               document,
@@ -1132,18 +1648,17 @@ export class AgentMemoryCoordinator {
               memoryLimit,
               consolidateOverhead,
               inputBudget: currentBudget.input,
+              minExtractionReserveBytes,
               clipJsonStringToBytes,
             });
           let size = initialSize;
           // Sessions least recently extracted go first. Those that do not fit
-          // wait for the next consolidation of this pass. A consolidation
-          // always takes at least one session; when a sole extraction exceeds
-          // the current input budget, its raw_memory is sliced to fit and the
-          // unconsumed tail stays in the session for the next consolidation.
+          // wait for the next consolidation of this pass. If the oldest session
+          // is currently unslicable within this window, retain it untouched and
+          // continue checking subsequent sessions so it never starves later ones.
           const extractions: ConsolidateExtraction[] = [];
-          for (const [key, session] of waiting.sort(
-            ([, a], [, b]) => a.updated_revision - b.updated_revision,
-          )) {
+          const sliceMetaByKey: Record<string, RawMemorySliceMeta> = {};
+          for (const [key, session] of sortedWaiting) {
             let extraction: ConsolidateExtraction = {
               key,
               context_key: session.context_key,
@@ -1158,6 +1673,11 @@ export class AgentMemoryCoordinator {
             )
               break;
             let clipped = false;
+            let sliceMeta: RawMemorySliceMeta = {
+              start: 0,
+              end: session.raw_memory.length,
+              slice_sha256: sha256Hex(session.raw_memory),
+            };
             if (
               !extractions.length &&
               size + extractionBytes > currentBudget.input
@@ -1166,8 +1686,24 @@ export class AgentMemoryCoordinator {
                 extraction,
                 Math.max(0, currentBudget.input - size),
               );
+              if (fitted.unfittable) {
+                this.options.logger.log(
+                  "warn",
+                  "agent_memory.consolidate_budget_insufficient",
+                  {
+                    agentId,
+                    session_id: key,
+                    input_budget: currentBudget.input,
+                    overhead_bytes: consolidateOverhead,
+                    shell_bytes: size,
+                    raw_memory_bytes: bytes(session.raw_memory),
+                  },
+                );
+                continue;
+              }
               extraction = fitted.extraction;
               clipped = fitted.clipped;
+              sliceMeta = fitted.sliceMeta;
               if (fitted.clipped) {
                 this.options.logger.log(
                   "warn",
@@ -1183,14 +1719,23 @@ export class AgentMemoryCoordinator {
               }
             }
             extractions.push(extraction);
+            if (session.raw_memory.length > 0) {
+              sliceMetaByKey[key] = sliceMeta;
+            }
             size +=
               bytes(JSON.stringify(extraction)) +
               (extractions.length > 1 ? 1 : 0);
             if (clipped) break;
           }
+          if (extractions.length === 0) {
+            return false;
+          }
           const prompt = JSON.stringify({
             ...baseConsolidateShell,
             extractions,
+            ...(Object.keys(sliceMetaByKey).length > 0
+              ? { _slice_meta: sliceMetaByKey }
+              : {}),
           });
           document = await memory.commit(
             agentId,
@@ -1216,6 +1761,10 @@ export class AgentMemoryCoordinator {
         let opsResult: ApplyMemoryLineOpsResult | undefined;
         let blockedResurrections: readonly BlockedResurrection[];
         let explicitForgetLines: readonly string[];
+        let fallbackUnconsumedBySession:
+          | ReadonlyMap<string, string>
+          | undefined;
+        let fallbackHasUnconsumedCandidates = false;
         const { stage } = pending;
         const previous = document.memory;
         const parsedConsolidatePrompt =
@@ -1335,6 +1884,18 @@ export class AgentMemoryCoordinator {
             nowMs: this.#now(),
           });
         };
+        let lastCandidate: Record<string, unknown> | undefined;
+        const sanitizedCache = new WeakMap<object, Record<string, unknown>>();
+        const sanitizeOnce = (
+          raw: Record<string, unknown>,
+        ): Record<string, unknown> => {
+          const cached = sanitizedCache.get(raw);
+          if (cached) return cached;
+          const cleaned = this.#sanitizeStageOutput(agentId, stage, raw);
+          sanitizedCache.set(raw, cleaned);
+          sanitizedCache.set(cleaned, cleaned);
+          return cleaned;
+        };
         try {
           ({ output } = await this.options.modelCall.call({
             kind: "agent_memory",
@@ -1346,11 +1907,14 @@ export class AgentMemoryCoordinator {
             schemaName: `memory_${stage}`,
             outputSchema,
             timeoutMs: STAGE_TIMEOUT_MS[stage],
+            normalize: sanitizeOnce,
             // The call corrects an output these checks reject, so a stage
             // fails only past its kind's attempts.
             validate: (candidate) => {
+              const sanitized = sanitizeOnce(candidate);
+              lastCandidate = sanitized;
               try {
-                checked(candidate);
+                checked(sanitized);
                 return undefined;
               } catch (error) {
                 if (error instanceof InvalidMemoryOutputError)
@@ -1360,6 +1924,7 @@ export class AgentMemoryCoordinator {
             },
             signal,
           }));
+          output = sanitizeOnce(output);
           const verified = checked(output);
           consolidated = verified.markdown;
           guardedResult = verified.guarded;
@@ -1367,144 +1932,205 @@ export class AgentMemoryCoordinator {
           blockedResurrections = verified.blocked ?? [];
           explicitForgetLines = verified.forgottenLines ?? [];
         } catch (error) {
+          let fallback: ReturnType<typeof salvageConservativeConsolidate>;
           if (
-            error instanceof ModelCallError &&
-            error.kind === "invalid_request"
+            stage === "consolidate" &&
+            attempt >= MAX_STAGE_ATTEMPTS - 1 &&
+            (error instanceof InvalidMemoryOutputError ||
+              (error instanceof ModelCallError &&
+                error.kind === "invalid_output"))
           ) {
-            const promptBytes = sendInputBytes;
-            const totalSentBytes =
-              bytes(instructions) +
-              bytes(JSON.stringify(outputSchema)) +
-              promptBytes;
-            const currentCap = currentBudget.input;
-            const nextCap = Math.max(
-              MIN_ADAPTIVE_INPUT_BYTES,
-              Math.min(
-                currentCap - 1,
-                Math.floor(Math.min(currentCap, totalSentBytes) / 2),
-              ),
-            );
-            const canRebuild = stage === "consolidate" || readable;
-            hadInvalidRequestShrink = true;
-            if (canRebuild && nextCap < currentCap) {
-              this.#adaptiveInputBytes.set(agentId, {
-                bytes: nextCap,
-                window: resolvedWindow?.value,
+            try {
+              fallback = salvageConservativeConsolidate({
+                previous,
+                previousSummary: document.summary,
+                candidate: lastCandidate,
+                promptMeta: parsedConsolidatePrompt,
+                retiredEntries: document.retired_entries,
+                memoryLimit,
+                nowMs: this.#now(),
               });
-              const { pending: _dropped, ...rest } = document;
-              this.options.logger.log("warn", "agent_memory.batch_shrunk", {
+            } catch (fallbackError) {
+              this.options.logger.log(
+                "warn",
+                "agent_memory.consolidate_conservative_fallback_failed",
+                {
+                  agentId,
+                  error:
+                    fallbackError instanceof Error
+                      ? fallbackError.message
+                      : String(fallbackError),
+                },
+              );
+              fallback = undefined;
+            }
+          }
+          if (fallback) {
+            this.options.logger.log(
+              "warn",
+              "agent_memory.consolidate_conservative_fallback",
+              {
                 agentId,
-                stage,
-                before_bytes: promptBytes,
-                target_input_bytes: nextCap,
-                reason: error.kind,
-              });
-              document = await memory.commit(agentId, rest, signal);
-              builtInPass = false;
-              lastBuiltExtract = undefined;
-              if (shrinkSteps < MAX_SHRINK_STEPS_PER_PASS) {
+                strategy: fallback.strategy,
+                restoredCount: fallback.restoredCount,
+                droppedOpsCount: fallback.droppedOpsCount,
+                droppedDestructiveEditsCount:
+                  fallback.droppedDestructiveEditsCount,
+                addedLinesCount: fallback.addedLinesCount,
+              },
+            );
+            output = { summary: fallback.summary, edits: [], ops: [] };
+            consolidated = fallback.markdown;
+            guardedResult = fallback.guarded;
+            opsResult = undefined;
+            blockedResurrections = fallback.blocked;
+            explicitForgetLines = [];
+            fallbackUnconsumedBySession = fallback.unconsumedBySession;
+            fallbackHasUnconsumedCandidates = fallback.hasUnconsumedCandidates;
+          } else {
+            if (
+              error instanceof ModelCallError &&
+              error.kind === "invalid_request"
+            ) {
+              const promptBytes = sendInputBytes;
+              const totalSentBytes =
+                bytes(instructions) +
+                bytes(JSON.stringify(outputSchema)) +
+                promptBytes;
+              const currentCap = currentBudget.input;
+              const nextCap = Math.max(
+                MIN_ADAPTIVE_INPUT_BYTES,
+                Math.min(
+                  currentCap - 1,
+                  Math.floor(Math.min(currentCap, totalSentBytes) / 2),
+                ),
+              );
+              const canRebuild = stage === "consolidate" || readable;
+              hadInvalidRequestShrink = true;
+              if (canRebuild && nextCap < currentCap) {
+                this.#adaptiveInputBytes.set(agentId, {
+                  bytes: nextCap,
+                  window: resolvedWindow?.value,
+                });
+                const { pending: _dropped, ...rest } = document;
+                this.options.logger.log("warn", "agent_memory.batch_shrunk", {
+                  agentId,
+                  stage,
+                  before_bytes: promptBytes,
+                  target_input_bytes: nextCap,
+                  reason: error.kind,
+                });
+                document = await memory.commit(agentId, rest, signal);
+                builtInPass = false;
+                lastBuiltExtract = undefined;
+                if (shrinkSteps < MAX_SHRINK_STEPS_PER_PASS) {
+                  shrinkSteps += 1;
+                  rebuildStage = stage;
+                  break;
+                }
+                throw error;
+              }
+              if (
+                canRebuild &&
+                stage === "extract" &&
+                lastBuiltExtract &&
+                lastBuiltExtract.recordCount > 1 &&
+                shrinkSteps < MAX_SHRINK_STEPS_PER_PASS
+              ) {
                 shrinkSteps += 1;
+                maxRecordsInBatch = Math.max(
+                  1,
+                  Math.floor(lastBuiltExtract.recordCount / 2),
+                );
+                const { pending: _dropped, ...rest } = document;
+                this.options.logger.log("warn", "agent_memory.batch_shrunk", {
+                  agentId,
+                  stage,
+                  before_bytes: promptBytes,
+                  target_input_bytes: currentCap,
+                  reason: error.kind,
+                });
+                document = await memory.commit(agentId, rest, signal);
+                builtInPass = false;
+                lastBuiltExtract = undefined;
+                rebuildStage = "extract";
+                break;
+              }
+              if (
+                canRebuild &&
+                !builtInPass &&
+                shrinkSteps < MAX_SHRINK_STEPS_PER_PASS
+              ) {
+                shrinkSteps += 1;
+                this.#adaptiveInputBytes.set(agentId, {
+                  bytes: nextCap,
+                  window: resolvedWindow?.value,
+                });
+                const { pending: _dropped, ...rest } = document;
+                document = await memory.commit(agentId, rest, signal);
                 rebuildStage = stage;
                 break;
               }
-              throw error;
-            }
-            if (
-              canRebuild &&
-              stage === "extract" &&
-              lastBuiltExtract &&
-              lastBuiltExtract.recordCount > 1 &&
-              shrinkSteps < MAX_SHRINK_STEPS_PER_PASS
-            ) {
-              shrinkSteps += 1;
-              maxRecordsInBatch = Math.max(
-                1,
-                Math.floor(lastBuiltExtract.recordCount / 2),
-              );
-              const { pending: _dropped, ...rest } = document;
-              this.options.logger.log("warn", "agent_memory.batch_shrunk", {
-                agentId,
-                stage,
-                before_bytes: promptBytes,
-                target_input_bytes: currentCap,
-                reason: error.kind,
-              });
-              document = await memory.commit(agentId, rest, signal);
-              builtInPass = false;
-              lastBuiltExtract = undefined;
-              rebuildStage = "extract";
-              break;
-            }
-            if (
-              canRebuild &&
-              !builtInPass &&
-              shrinkSteps < MAX_SHRINK_STEPS_PER_PASS
-            ) {
-              shrinkSteps += 1;
-              this.#adaptiveInputBytes.set(agentId, {
-                bytes: nextCap,
-                window: resolvedWindow?.value,
-              });
-              const { pending: _dropped, ...rest } = document;
-              document = await memory.commit(agentId, rest, signal);
-              rebuildStage = stage;
-              break;
-            }
-            if (
-              stage === "extract" &&
-              lastBuiltExtract &&
-              lastBuiltExtract.recordCount === 1
-            ) {
-              const { pending: _dropped, ...rest } = document;
-              this.options.logger.log(
-                "warn",
-                "agent_memory.record_skipped_oversized",
-                {
+              if (
+                stage === "extract" &&
+                lastBuiltExtract &&
+                lastBuiltExtract.recordCount === 1
+              ) {
+                const { pending: _dropped, ...rest } = document;
+                this.options.logger.log(
+                  "warn",
+                  "agent_memory.record_skipped_oversized",
+                  {
+                    agentId,
+                    source_key: lastBuiltExtract.sourceKey,
+                    ordinal: lastBuiltExtract.firstOrdinal,
+                    prompt_bytes: promptBytes,
+                  },
+                );
+                document = await memory.commit(
                   agentId,
-                  source_key: lastBuiltExtract.sourceKey,
-                  ordinal: lastBuiltExtract.firstOrdinal,
-                  prompt_bytes: promptBytes,
-                },
-              );
-              document = await memory.commit(
-                agentId,
-                {
-                  ...rest,
-                  cursors: {
-                    ...document.cursors,
-                    [lastBuiltExtract.sourceKey]: {
-                      thread_id: lastBuiltExtract.threadId,
-                      through: lastBuiltExtract.firstOrdinal,
+                  {
+                    ...rest,
+                    cursors: {
+                      ...document.cursors,
+                      [lastBuiltExtract.sourceKey]: {
+                        thread_id: lastBuiltExtract.threadId,
+                        through: lastBuiltExtract.firstOrdinal,
+                      },
                     },
                   },
-                },
-                signal,
-              );
-              builtInPass = false;
-              lastBuiltExtract = undefined;
-              maxRecordsInBatch = undefined;
-              rebuildStage = "extract";
-              break;
-            }
-          } else if (
-            !(error instanceof InvalidMemoryOutputError) &&
-            !(
-              error instanceof ModelCallError &&
-              (error.kind === "invalid_output" ||
-                error.kind === "timed_out" ||
-                error.kind === "output_limited")
+                  signal,
+                );
+                builtInPass = false;
+                lastBuiltExtract = undefined;
+                maxRecordsInBatch = undefined;
+                rebuildStage = "extract";
+                break;
+              }
+            } else if (
+              !(error instanceof InvalidMemoryOutputError) &&
+              !(
+                error instanceof ModelCallError &&
+                (error.kind === "invalid_output" ||
+                  error.kind === "timed_out" ||
+                  error.kind === "output_limited")
+              )
             )
-          )
+              throw error;
+            await memory.commit(
+              agentId,
+              {
+                ...document,
+                pending: {
+                  ...pending,
+                  attempt: attempt + 1,
+                  target: targetKey,
+                },
+              },
+              signal,
+            );
             throw error;
-          await memory.commit(
-            agentId,
-            {
-              ...document,
-              pending: { ...pending, attempt: attempt + 1, target: targetKey },
-            },
-            signal,
-          );
-          throw error;
+          }
         }
         shrinkSteps = 0;
         builtInPass = false;
@@ -1524,13 +2150,73 @@ export class AgentMemoryCoordinator {
             source_context: string;
           };
           const waiting = document.sessions[key]?.raw_memory ?? "";
-          const found = outputText(output, "raw_memory", 32_000);
+          const rawSummary = outputText(output, "session_summary", 32_000);
+          const rawFound = outputText(output, "raw_memory", 32_000);
+          const constrainedExtract = isConstrainedExtractBudget(
+            resolvedWindow?.value,
+            currentBudget.input,
+          );
+          const approachesConsolidationBudget =
+            bytes(waiting) + bytes(rawFound) >
+            Math.floor(currentBudget.input / 2);
+          let nextSummary = rawSummary;
+          let found = rawFound;
+          if (constrainedExtract || approachesConsolidationBudget) {
+            const purified = purifyExtractedMemory(rawSummary, rawFound, {
+              existingWaiting: waiting,
+              ...(constrainedExtract
+                ? {
+                    maxSessionSummaryBytes: Math.min(
+                      3_000,
+                      Math.max(1_024, Math.floor(currentBudget.input / 12)),
+                    ),
+                    maxRawMemoryBytes: Math.min(
+                      6_000,
+                      Math.max(2_048, Math.floor(currentBudget.input / 6)),
+                    ),
+                  }
+                : {}),
+            });
+            if (
+              purified.dedupedLines > 0 ||
+              purified.droppedEphemeralLines > 0 ||
+              purified.cappedToBudget
+            ) {
+              this.options.logger.log("info", "agent_memory.extract_purified", {
+                agentId,
+                source_key: key,
+                raw_before_bytes: purified.rawBeforeBytes,
+                raw_after_bytes: purified.rawAfterBytes,
+                summary_before_bytes: purified.summaryBeforeBytes,
+                summary_after_bytes: purified.summaryAfterBytes,
+                deduped_lines: purified.dedupedLines,
+                dropped_ephemeral_lines: purified.droppedEphemeralLines,
+                capped_to_budget: purified.cappedToBudget,
+              });
+            }
+            if (purified.unrepresentable) {
+              // Never silently discard an unrepresentable extraction and
+              // advance the cursor; keep rawFound intact for consolidation.
+              this.options.logger.log(
+                "warn",
+                "agent_memory.extract_budget_unrepresentable",
+                {
+                  agentId,
+                  source_key: key,
+                  raw_before_bytes: purified.rawBeforeBytes,
+                },
+              );
+            } else {
+              nextSummary = purified.sessionSummary;
+              found = purified.rawMemory;
+            }
+          }
           const sessions = { ...document.sessions };
           sessions[key] = {
             context_key: source.source_context,
             thread_id,
             through,
-            summary: outputText(output, "session_summary", 32_000),
+            summary: nextSummary,
             // Candidates wait here until the next consolidation merges them.
             raw_memory:
               waiting && found ? `${waiting}\n\n${found}` : waiting || found,
@@ -1559,21 +2245,76 @@ export class AgentMemoryCoordinator {
           );
           continue;
         }
-        const { extractions } = JSON.parse(pending.prompt) as {
+        const { extractions, _slice_meta: sliceMetaByKey } = JSON.parse(
+          pending.prompt,
+        ) as {
           extractions: readonly { key: string; raw_memory?: string }[];
+          _slice_meta?: Record<string, RawMemorySliceMeta>;
         };
         const sessions = { ...document.sessions };
         for (const { key, raw_memory: sent } of extractions) {
           const session = sessions[key];
-          if (!session) continue;
+          if (!session || !session.raw_memory) continue;
           const waiting = session.raw_memory;
-          const remaining =
-            typeof sent === "string" &&
-            sent.length > 0 &&
-            sent.length < waiting.length &&
-            waiting.startsWith(sent)
-              ? waiting.slice(sent.length).trimStart()
-              : "";
+          if (typeof sent !== "string" || sent.length === 0) {
+            // Never clear waiting candidates when an empty raw_memory slice was sent.
+            continue;
+          }
+          const sliceMeta = sliceMetaByKey?.[key];
+          const { matched, rawTail, syntheticFenceTail, midLineSplit } =
+            extractUnsentWaitingSlice(waiting, sent, sliceMeta);
+          if (!matched) {
+            // Conservative guard: never wipe waiting text if sent slice cannot be aligned.
+            continue;
+          }
+          const activeSection = sliceMeta?.active_section;
+          const tailNeedsSectionPrefix = (tail: string): boolean => {
+            if (!activeSection || midLineSplit) return false;
+            const trimmed = stripLeadingNewlines(tail);
+            return (
+              trimmed.length > 0 &&
+              !SLICE_SECTION_HEADING.test(trimmed.split("\n", 1)[0] ?? "")
+            );
+          };
+          const unconsumed = fallbackUnconsumedBySession?.get(key) ?? "";
+          let remaining: string;
+          if (!unconsumed) {
+            const baseTail =
+              syntheticFenceTail || midLineSplit
+                ? rawTail
+                : stripLeadingNewlines(rawTail);
+            remaining = tailNeedsSectionPrefix(baseTail)
+              ? `## ${activeSection}\n${baseTail}`
+              : baseTail;
+          } else if (!rawTail) {
+            remaining = unconsumed;
+          } else if (!syntheticFenceTail && unconsumed === sent) {
+            // Nothing from the sent slice was consumed -> keep verbatim original waiting text.
+            remaining = waiting;
+          } else if (midLineSplit) {
+            const lastNlInSent = sent.lastIndexOf("\n");
+            const lastLineOfSent =
+              lastNlInSent >= 0 ? sent.slice(lastNlInSent + 1) : sent;
+            // Rejoin a mid-line split without inserting a phantom newline when
+            // the unconsumed tail ends with the exact split line prefix.
+            remaining =
+              lastLineOfSent.length > 0 && unconsumed.endsWith(lastLineOfSent)
+                ? `${unconsumed}${rawTail}`
+                : `${unconsumed}\n${rawTail}`;
+          } else if (
+            tailNeedsSectionPrefix(rawTail) &&
+            trailingActiveSectionHeading(unconsumed) !== activeSection
+          ) {
+            remaining = `${unconsumed}\n## ${activeSection}\n${stripLeadingNewlines(rawTail)}`;
+          } else if (
+            !syntheticFenceTail &&
+            (rawTail.startsWith("\n") || rawTail.startsWith("\r\n"))
+          ) {
+            // Preserve the exact original newline separator and leading indentation of rawTail.
+            remaining = `${unconsumed}${rawTail}`;
+          } else {
+            remaining = `${unconsumed}\n${rawTail}`;
+          }
           sessions[key] = { ...session, raw_memory: remaining };
         }
         if (guardedResult?.restored) {
@@ -1618,6 +2359,9 @@ export class AgentMemoryCoordinator {
             agentId,
             document.retired_entries,
           );
+        }
+        if (fallbackHasUnconsumedCandidates) {
+          return false;
         }
       }
     }
@@ -1773,6 +2517,20 @@ export class AgentMemoryCoordinator {
         });
       };
       let output: Record<string, unknown>;
+      const dreamSanitizedCache = new WeakMap<
+        object,
+        Record<string, unknown>
+      >();
+      const sanitizeDreamOnce = (
+        raw: Record<string, unknown>,
+      ): Record<string, unknown> => {
+        const cached = dreamSanitizedCache.get(raw);
+        if (cached) return cached;
+        const cleaned = this.#sanitizeStageOutput(agentId, "dream", raw);
+        dreamSanitizedCache.set(raw, cleaned);
+        dreamSanitizedCache.set(cleaned, cleaned);
+        return cleaned;
+      };
       try {
         ({ output } = await this.options.modelCall.call({
           kind: "agent_memory",
@@ -1784,9 +2542,11 @@ export class AgentMemoryCoordinator {
           schemaName: "memory_consolidate",
           outputSchema,
           timeoutMs: STAGE_TIMEOUT_MS.consolidate,
+          normalize: sanitizeDreamOnce,
           validate: (candidate) => {
+            const sanitized = sanitizeDreamOnce(candidate);
             try {
-              checked(candidate);
+              checked(sanitized);
               return undefined;
             } catch (error) {
               if (error instanceof InvalidMemoryOutputError) {
@@ -1797,6 +2557,7 @@ export class AgentMemoryCoordinator {
           },
           signal,
         }));
+        output = sanitizeDreamOnce(output);
       } catch (error) {
         if (
           error instanceof ModelCallError &&
@@ -1906,6 +2667,47 @@ export class AgentMemoryCoordinator {
       });
       return true;
     }
+  }
+
+  #sanitizeStageOutput(
+    agentId: string,
+    stage: "extract" | "consolidate" | "dream",
+    raw: Record<string, unknown>,
+  ): Record<string, unknown> {
+    const sanitized = sanitizeStructuredOutput(raw, {
+      shouldSanitize: ({ fieldPath, parent }) => {
+        if (stage === "extract") {
+          return fieldPath === "session_summary" || fieldPath === "raw_memory";
+        }
+        if (fieldPath === "summary") return true;
+        if (
+          stage === "consolidate" &&
+          /^edits\[\d+\]\.content$/u.test(fieldPath) &&
+          (parent?.op === "add" || parent?.op === "replace")
+        ) {
+          return true;
+        }
+        if (
+          /^ops\[\d+\]\.merged_text$/u.test(fieldPath) &&
+          parent?.op === "merge"
+        ) {
+          return true;
+        }
+        return false;
+      },
+    });
+    if (sanitized.strippedCount > 0) {
+      this.options.logger.log("warn", "agent_memory.tool_call_leak_sanitized", {
+        agentId,
+        stage,
+        strippedCount: sanitized.strippedCount,
+        removedBytes: sanitized.removedBytes,
+        affectedFields: sanitized.affectedFields,
+        matchedTags: sanitized.matchedTags,
+        matchedTagCounts: sanitized.matchedTagCounts,
+      });
+    }
+    return sanitized.value;
   }
 
   #now(): number {

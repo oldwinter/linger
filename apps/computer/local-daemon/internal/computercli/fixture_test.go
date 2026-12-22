@@ -288,7 +288,8 @@ func runtimeFixtures(configuredPaths map[string]string) []runtimeDiagnostic {
 	cursor := runtimeDiagnostic{Type: "cursor", Status: "not_installed", ErrorMessage: "Runtime executable not found"}
 	opencode := runtimeDiagnostic{Type: "opencode", Status: "not_installed", ErrorMessage: "Runtime executable not found"}
 	hermes := runtimeDiagnostic{Type: "hermes", Status: "not_installed", ErrorMessage: "Runtime executable not found"}
-	return []runtimeDiagnostic{codex, claude, pi, antigravity, gemini, cursor, opencode, hermes}
+	dsh := runtimeDiagnostic{Type: "dsh", Status: "not_installed", ErrorMessage: "Runtime executable not found"}
+	return []runtimeDiagnostic{codex, claude, pi, antigravity, gemini, cursor, opencode, hermes, dsh}
 }
 
 func onlyRuntime(runtimeType string) []runtimeDiagnostic {

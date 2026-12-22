@@ -33,6 +33,11 @@ func TestMapLocalGatewayErrorStatusAndLegacySupportDetection(t *testing.T) {
 		{503, "LOCAL_COMPUTER_OFFLINE", http.StatusConflict},
 		{409, "LOCAL_AI_CONTROL_UNSUPPORTED", http.StatusServiceUnavailable},
 		{503, "SERVICE_UNAVAILABLE", http.StatusServiceUnavailable},
+		{504, "LOCAL_AI_CONTROL_TIMEOUT", http.StatusGatewayTimeout},
+		{504, "LOCAL_MEDIA_TIMEOUT", http.StatusGatewayTimeout},
+		{504, "HUB_SEARCH_TIMEOUT", http.StatusGatewayTimeout},
+		{504, "SERVICE_UNAVAILABLE", http.StatusGatewayTimeout},
+		{504, "UPSTREAM_GENERIC_TIMEOUT", http.StatusGatewayTimeout},
 		{403, "FORBIDDEN", http.StatusForbidden},
 		{502, "UNKNOWN_FAILURE", http.StatusBadGateway},
 	} {
@@ -169,5 +174,35 @@ func TestListLocalComputerLocalGatewayModelsReturnsBadGatewayOnUpstreamNull(t *t
 	}
 	if !strings.Contains(rec.Body.String(), "BAD_GATEWAY") {
 		t.Fatalf("expected BAD_GATEWAY response body, got %s", rec.Body.String())
+	}
+}
+
+func TestDispatchLocalGatewayControlDeadlineExceededReturns504(t *testing.T) {
+	slowNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(120 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"result":{"ok":true}}`))
+	}))
+	defer slowNode.Close()
+
+	a := &App{cfg: config.Config{NodeServicesURL: slowNode.URL, NodeServicesInternalToken: "tok-test"}}
+	comp := agentruntimestate.LocalComputer{
+		ComputerID: "comp_slow",
+		Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_1", OwnerActorID: "actor_1"},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+
+	_, err := a.dispatchLocalGatewayControlWithTimeout(ctx, comp, "local_ocr", map[string]any{}, time.Second)
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	var upErr *localGatewayUpstreamError
+	if !errors.As(err, &upErr) || upErr.Status != http.StatusGatewayTimeout || upErr.Code != "LOCAL_AI_CONTROL_TIMEOUT" {
+		t.Fatalf("expected 504 LOCAL_AI_CONTROL_TIMEOUT on DeadlineExceeded, got %#v", err)
 	}
 }

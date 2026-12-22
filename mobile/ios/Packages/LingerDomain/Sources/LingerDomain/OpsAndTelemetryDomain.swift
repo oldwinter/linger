@@ -394,7 +394,7 @@ public enum OpsModelSourceHelper {
     public static let supportedRuntimes = ["pi", "claude", "codex"]
     public static let supportedProtocols = ["openai-chat", "openai-responses", "anthropic"]
     public static let validRuntimes: Set<String> = [
-        "pi", "claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes",
+        "pi", "claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh",
     ]
 
     public static func validRuntime(_ rt: String?) -> Bool {
@@ -713,7 +713,7 @@ public enum ContextGaugeMapper {
     public static let badThresholdPct: Double = 85.0
     public static let compactionNearRatio: Double = 0.90
 
-    private static let byorRuntimes: Set<String> = ["gemini", "cursor", "opencode", "hermes"]
+    private static let byorRuntimes: Set<String> = ["gemini", "cursor", "opencode", "hermes", "dsh"]
 
     public static func isByorUnavailable(_ item: RoomAgentContextTelemetryDTO?) -> Bool {
         guard let item,

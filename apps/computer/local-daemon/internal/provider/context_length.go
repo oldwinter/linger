@@ -20,6 +20,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/netguard"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
 // Context length lookup bounds. The lookup runs during discovery, off every
@@ -109,6 +110,40 @@ func newGetModelLink(ctx context.Context, kind string, environment map[string]st
 			provider, id, ok := strings.Cut(model.ID, "/")
 			endpoint, configured := providers[provider]
 			return gatewayModel{endpoint: endpoint, id: id, useDeclaredWindow: native.IsByokPiProvider(provider)}, ok && configured
+		}
+	case "dsh":
+		hostHome := localworkspace.EnvLookup(environment, "HOME")
+		if hostHome == "" {
+			hostHome = localworkspace.EnvLookup(environment, "USERPROFILE")
+		}
+		dshHome := localworkspace.ResolveHostDSHHome(environment, hostHome)
+		overlayPatch := localworkspace.EnvLookup(environment, localworkspace.DSHOverlayPatchEnvKey)
+		customProviders := native.ReadDSHCustomProvidersFromPatches(dshHome, overlayPatch)
+		apiLink = func(model RuntimeModel) (gatewayModel, bool) {
+			_, prov, modelName, ok := native.DecodeDSHModelOptionValue(model.ID)
+			if !ok || prov == "" || strings.EqualFold(prov, native.DSHDefaultProviderID) || strings.HasPrefix(strings.ToLower(prov), "extgw-") {
+				return gatewayModel{}, false
+			}
+			if route, configured := customProviders[prov]; configured && strings.TrimSpace(route.BaseURL) != "" {
+				parsed, parseErr := url.Parse(strings.TrimSpace(route.BaseURL))
+				if parseErr != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || netaddr.ValidateLoopbackHostSyntax(parsed.Hostname()) != nil {
+					// Non-loopback custom llm-pi-ai routes target remote cloud/proxy
+					// APIs and must stay on the unlimited cloud/subscription path rather
+					// than entering local VRAM protection.
+					return gatewayModel{}, false
+				}
+				token := ""
+				if route.APIKeyEnv != "" {
+					token = localworkspace.EnvLookup(environment, route.APIKeyEnv)
+				}
+				return gatewayModel{
+					endpoint: gatewayEndpoint{baseURL: route.BaseURL, token: token},
+					id:       modelName,
+				}, true
+			}
+			// Never infer locality from provider name alone; only explicitly
+			// configured loopback llm-pi-ai routes enter link="api".
+			return gatewayModel{}, false
 		}
 	case "antigravity", "gemini", "cursor", "opencode", "hermes":
 		// ACP-backed Runtimes use their own subscription/provider session link.
