@@ -130,6 +130,7 @@ export function ArtifactPreviewSurface({
   const [backgroundLoadError, setBackgroundLoadError] =
     useState<BackgroundArtifactPreviewError | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
+  const [appliedLoadAttempt, setAppliedLoadAttempt] = useState(0);
   const [sessionRefreshCount, setSessionRefreshCount] = useState(0);
   const mountedRef = useRef(true);
   const activeTransferRef = useRef<AbortController | null>(null);
@@ -243,8 +244,12 @@ export function ArtifactPreviewSurface({
       if (previous && previous !== next) {
         previous.dispose();
       }
+      sessionRefreshGenRef.current += 1;
       previewRef.current = next;
       setPreview(next);
+      if (next) {
+        setSessionRefreshCount((count) => count + 1);
+      }
     },
     [],
   );
@@ -455,6 +460,7 @@ export function ArtifactPreviewSurface({
           documentId,
           versionId: loadedVerId,
         };
+        setAppliedLoadAttempt(loadAttempt);
         replaceActivePreview(loadedPreview);
       })
       .catch((loadError: unknown) => {
@@ -1143,6 +1149,7 @@ export function ArtifactPreviewSurface({
               )}
               objectUrl={preview.objectUrl}
               onError={setError}
+              previewRefreshKey={appliedLoadAttempt}
               previewUrl={preview.previewUrl}
               sourceSizeBytes={preview.sourceSizeBytes}
               readingPosition={preview.readingPosition}

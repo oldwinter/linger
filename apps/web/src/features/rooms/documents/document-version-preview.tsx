@@ -118,6 +118,7 @@ export function DocumentVersionPreview({
 }) {
   const t = useT();
   const [attempt, setAttempt] = useState(0);
+  const [appliedRefreshAttempt, setAppliedRefreshAttempt] = useState(0);
   const [sessionRefreshCount, setSessionRefreshCount] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [backgroundLoadError, setBackgroundLoadError] =
@@ -241,8 +242,12 @@ export function DocumentVersionPreview({
       if (previous && previous !== next) {
         disposeLoadedPreview(previous);
       }
+      sessionRefreshGenRef.current += 1;
       previewRef.current = next;
       setPreview(next);
+      if (next) {
+        setSessionRefreshCount((count) => count + 1);
+      }
     },
     [],
   );
@@ -459,6 +464,7 @@ export function DocumentVersionPreview({
           documentId: document.id,
           versionId: loadedVerId,
         };
+        setAppliedRefreshAttempt(attempt);
         replaceActivePreview(loaded);
       } catch (loadError) {
         if (active && !controller.signal.aborted) {
@@ -1055,6 +1061,7 @@ export function DocumentVersionPreview({
               pageResource ??
               (wikiPage ? (pageKey ?? document.title) : undefined)
             }
+            previewRefreshKey={appliedRefreshAttempt}
             previewUrl={preview.previewUrl}
             presentation={wikiPage ? "knowledge" : "default"}
             resolveLink={wikiPage ? resolveLink : undefined}

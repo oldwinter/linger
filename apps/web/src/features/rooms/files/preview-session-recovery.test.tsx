@@ -246,3 +246,96 @@ it("shows expiry notice promptly when expiresAt is already in the past", async (
   expect(screen.getByRole("status")).toBeInTheDocument();
   view.unmount();
 });
+
+for (const surface of ["details", "attachment"] as const) {
+  it(`${surface} html resets expiry notice and reloads iframe when refresh returns identical preview_url and expires_at`, async () => {
+    const runtime = createDocumentTestRuntime();
+    const document = await seedUploadedDocument(
+      runtime,
+      `same-second-html-${surface}`,
+      {
+        file: new File(["<h1>HTML Preview</h1>"], "index.html", {
+          type: "text/html",
+        }),
+        representationFormat: "binary",
+      },
+    );
+    const baseNow = Date.parse("2026-12-22T10:00:00Z");
+    const sameExpiresAt = new Date(baseNow + 60_000).toISOString();
+    const samePreviewUrl =
+      "https://preview.example.test/v0/document-previews/deterministic-token/index.html";
+    const create = vi.fn(() => ({
+      expires_at: sameExpiresAt,
+      preview_url: samePreviewUrl,
+    }));
+    runtime.server.on(
+      "POST",
+      "/v0/document-versions/{documentVersionId}/preview-sessions",
+      create,
+    );
+    const element = (title: string) => (
+      <TeamHubRuntimeProvider runtime={runtime}>
+        {surface === "details" ? (
+          <DocumentVersionPreview
+            client={runtime.client}
+            document={{ ...document, title }}
+          />
+        ) : (
+          <ArtifactPreviewSurface node={{ ...document, title }} />
+        )}
+      </TeamHubRuntimeProvider>
+    );
+
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: baseNow });
+    const view = render(element(document.title));
+    const initialFrame = await vi.waitFor(
+      () => screen.getByTitle("Preview index.html"),
+      { timeout: 5_000 },
+    );
+    expect(initialFrame).toHaveAttribute("src", samePreviewUrl);
+
+    // Unrelated prop updates must keep the active iframe mounted.
+    view.rerender(element("Unrelated title update"));
+    expect(screen.getByTitle("Preview index.html")).toBe(initialFrame);
+    expect(
+      screen.queryByRole("button", { name: "Refresh preview" }),
+    ).toBeNull();
+
+    // Advance past expires_at so the manual refresh banner appears while
+    // keeping the existing iframe intact until the user clicks refresh.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(61_000);
+    });
+    expect(
+      screen.getByRole("button", { name: "Refresh preview" }),
+    ).toBeVisible();
+    expect(screen.getByTitle("Preview index.html")).toBe(initialFrame);
+
+    // Re-align browser clock before the deterministic deadline (same-second
+    // renewal or auth-session-capped TTL) and trigger explicit refresh.
+    vi.setSystemTime(Date.parse(sameExpiresAt) - 30_000);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh preview" }));
+
+    await vi.waitFor(
+      () => {
+        expect(create).toHaveBeenCalledTimes(2);
+        expect(
+          screen.queryByRole("button", { name: "Refresh preview" }),
+        ).toBeNull();
+        const refreshedFrame = screen.getByTitle("Preview index.html");
+        expect(refreshedFrame).toHaveAttribute("src", samePreviewUrl);
+        expect(refreshedFrame).not.toBe(initialFrame);
+      },
+      { timeout: 5_000 },
+    );
+
+    // The remounted expiry notice must schedule a fresh deadline timer.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(31_000);
+    });
+    expect(
+      screen.getByRole("button", { name: "Refresh preview" }),
+    ).toBeVisible();
+    view.unmount();
+  });
+}
