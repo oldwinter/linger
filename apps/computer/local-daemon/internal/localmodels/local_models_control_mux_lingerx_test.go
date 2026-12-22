@@ -6,7 +6,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -134,6 +136,81 @@ func TestUnifiedLocalModelsControlHandlerOverUnixSocket(t *testing.T) {
 		_ = res.Body.Close()
 		if res.StatusCode == http.StatusNotFound && strings.Contains(string(raw), "Unknown local-models control endpoint") {
 			t.Fatalf("%s %s over unix socket returned unknown-endpoint 404: %s", tc.method, tc.path, raw)
+		}
+	}
+}
+
+func TestUnifiedLocalModelsPreflightBothSpellingsOverUnixSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket wiring test")
+	}
+	fake := newFakeTool(t)
+	entry := storageModelEntry(t, fake, "idle", true)
+	fake.write("status.json", status(entry))
+	library := newLibrary(t, fake, &recorder{}, time.Second)
+	library.Refresh(context.Background())
+	handler := NewUnifiedLocalModelsControlHandler(
+		NewLocalModelsControlHTTPHandler(EngineLogsOptions{}),
+		NewModelStorageHTTPHandler(ModelStorageOptions{Library: library}),
+	)
+	stateDir := t.TempDir()
+	server, err := ctrlserver.New(stateDir, muxFakeController{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.SetLocalModelsHandler(handler)
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = server.Close(ctx)
+	})
+	socketPath, err := ctrlserver.SocketPath(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := unixHTTPClient(socketPath)
+	target := filepath.Join(t.TempDir(), "dest", "models")
+	payload := `{"target_dir":` + strconv.Quote(target) + `}`
+	for _, path := range []string{
+		"/v1/local-models/storage/preflight",
+		"/v1/local-models/storage/relocate/preflight",
+	} {
+		req, err := http.NewRequest(http.MethodPost, "http://control.sock"+path, strings.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		raw, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s = %d %s, want exact 200", path, res.StatusCode, raw)
+		}
+		if !strings.Contains(string(raw), `"ok":true`) {
+			t.Fatalf("POST %s body = %s, want ok payload", path, raw)
+		}
+	}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/v1/local-models/logs"},
+		{http.MethodGet, "/v1/local-models/storage"},
+		{http.MethodPost, "/v1/local-models/storage/relocate/cancel"},
+	} {
+		req, err := http.NewRequest(tc.method, "http://control.sock"+tc.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		_ = res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("%s %s = %d, want 200", tc.method, tc.path, res.StatusCode)
 		}
 	}
 }

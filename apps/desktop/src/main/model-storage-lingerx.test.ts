@@ -73,9 +73,36 @@ describe("model storage bridge (trash + relocate)", () => {
       "POST",
       "/v1/local-models/trash-delete",
       { model_id: "qwen3-4b:Q4_K_M", permanent: false },
-      { timeoutMs: 120_000 },
+      { timeoutMs: 210_000 },
     );
     expect(res).toMatchObject({ ok: false, code: "TRASH_UNAVAILABLE" });
+  });
+
+  it("passes through DELETE_OUTCOME_UNCONFIRMED with a deadline-aligned timeout", async () => {
+    const { bridge, requestDaemon } = bridgeWith({
+      status: 504,
+      body: {
+        ok: false,
+        error: {
+          code: "DELETE_OUTCOME_UNCONFIRMED",
+          message: "permanent delete outcome is unconfirmed",
+        },
+      },
+    });
+    const res = await bridge.trashDeleteModel({
+      modelId: "qwen3-4b:Q4_K_M",
+      permanent: true,
+    });
+    expect(requestDaemon).toHaveBeenCalledWith(
+      "POST",
+      "/v1/local-models/trash-delete",
+      { model_id: "qwen3-4b:Q4_K_M", permanent: true },
+      { timeoutMs: 210_000 },
+    );
+    expect(res).toMatchObject({
+      ok: false,
+      code: "DELETE_OUTCOME_UNCONFIRMED",
+    });
   });
 
   it("forwards relocate + cancel and returns the native picker path", async () => {

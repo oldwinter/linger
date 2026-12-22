@@ -396,10 +396,11 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
     body: Record<string, unknown> | undefined,
     map: (data: Record<string, unknown>) => T,
     fallbackCode: string,
+    timeoutMs = 120_000,
   ): Promise<LocalModelStorageResult<T>> {
     try {
       const res = await this.#requestDaemon(method, route, body, {
-        timeoutMs: 120_000,
+        timeoutMs,
       });
       const env = res.body as ControlEnvelope<Record<string, unknown>> | null;
       if (
@@ -530,6 +531,10 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
           : {}),
       }),
       "TRASH_DELETE_FAILED",
+      // Exceeds the daemon's 3-minute permanent-delete deadline so an
+      // unconfirmed outcome surfaces as DELETE_OUTCOME_UNCONFIRMED (504)
+      // instead of a generic transport timeout.
+      210_000,
     );
   }
 

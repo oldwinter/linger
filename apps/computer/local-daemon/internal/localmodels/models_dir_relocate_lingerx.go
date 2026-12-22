@@ -111,6 +111,9 @@ type relocationJob struct {
 	// the uncancellable commit phase (rename + config persist). Guarded by
 	// DirRelocator.mu.
 	committing bool
+	// reservation is the shared exclusive storage-mutation reservation held
+	// for the whole job lifecycle.
+	reservation *storageReservation
 }
 
 // NewDirRelocator builds a relocator for sourceDir.
@@ -232,18 +235,13 @@ func (r *DirRelocator) Preflight(ctx context.Context, targetDir string) (Relocat
 	if err != nil {
 		return RelocationPreflight{}, err
 	}
-	// Target must be absent or an empty directory.
-	if tinfo, terr := os.Lstat(targetDir); terr == nil {
-		if tinfo.Mode()&os.ModeSymlink != 0 || !tinfo.IsDir() {
-			return RelocationPreflight{}, fmt.Errorf("%w: target exists and is not a directory", ErrRelocationInvalidPath)
-		}
-		entries, rerr := os.ReadDir(targetDir)
-		if rerr != nil {
-			return RelocationPreflight{}, rerr
-		}
-		if len(entries) > 0 {
-			return RelocationPreflight{}, fmt.Errorf("%w: target folder is not empty", ErrRelocationInvalidPath)
-		}
+	// The final target must not already exist (even as an empty directory):
+	// publication renames onto the exact path, so any pre-existing entry
+	// would be ambiguous or fail unpredictably per platform.
+	if _, terr := os.Lstat(targetDir); terr == nil {
+		return RelocationPreflight{}, fmt.Errorf("%w: target already exists; choose a folder that does not exist yet", ErrRelocationInvalidPath)
+	} else if !os.IsNotExist(terr) {
+		return RelocationPreflight{}, fmt.Errorf("%w: cannot inspect target: %w", ErrRelocationInvalidPath, terr)
 	}
 	parent := filepath.Dir(targetDir)
 	if err := os.MkdirAll(parent, 0o700); err != nil {
@@ -322,9 +320,16 @@ func (r *DirRelocator) Start(ctx context.Context, targetDir string) (RelocationS
 		cancel()
 		return RelocationStatus{}, ErrRelocationInProgress
 	}
+	reservation := tryAcquireStorageReservation()
+	if reservation == nil {
+		r.mu.Unlock()
+		cancel()
+		return RelocationStatus{}, ErrStorageMutationBusy
+	}
 	r.job = &relocationJob{
-		ctx:    jobCtx,
-		cancel: cancel,
+		ctx:         jobCtx,
+		cancel:      cancel,
+		reservation: reservation,
 		status: RelocationStatus{
 			Phase: RelocationPhasePreflight, SourceDir: filepath.Clean(r.SourceDir), TargetDir: targetDir,
 			StartedAt: now, UpdatedAt: now,
@@ -336,19 +341,23 @@ func (r *DirRelocator) Start(ctx context.Context, targetDir string) (RelocationS
 	if err != nil {
 		if jobCtx.Err() != nil {
 			r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCancelled })
+			reservation.release()
 			return r.Status(), nil //nolint:nilerr // user cancellation during preflight is a clean cancelled status, not a Start failure
 		}
 		r.clearJob(jobCtx)
+		reservation.release()
 		cancel()
 		return RelocationStatus{}, err
 	}
 	if jobCtx.Err() != nil {
 		r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCancelled })
+		reservation.release()
 		return r.Status(), nil //nolint:nilerr // cancelled after preflight succeeded; report the cancelled job status
 	}
 	r.mu.Lock()
 	if r.job == nil || r.job.ctx != jobCtx {
 		r.mu.Unlock()
+		reservation.release()
 		cancel()
 		return RelocationStatus{}, ErrRelocationInProgress
 	}
@@ -436,6 +445,7 @@ func (r *DirRelocator) fail(code string, err error) {
 }
 
 func (r *DirRelocator) run(ctx context.Context, preflight RelocationPreflight) {
+	defer r.releaseJobReservation(ctx)
 	source := preflight.SourceDir
 	target := preflight.TargetDir
 	if preflight.SameFilesystem {
@@ -444,6 +454,16 @@ func (r *DirRelocator) run(ctx context.Context, preflight RelocationPreflight) {
 		}
 	}
 	r.runCrossFilesystem(ctx, source, target, preflight)
+}
+
+func (r *DirRelocator) releaseJobReservation(ctx context.Context) {
+	r.mu.Lock()
+	var reservation *storageReservation
+	if r.job != nil && r.job.ctx == ctx {
+		reservation = r.job.reservation
+	}
+	r.mu.Unlock()
+	reservation.release()
 }
 
 // runSameFilesystem attempts the atomic rename fast path. It returns false
@@ -462,27 +482,11 @@ func (r *DirRelocator) runSameFilesystem(ctx context.Context, source, target str
 		r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCancelled })
 		return true
 	}
-	// An existing empty target directory (allowed by preflight) would make
-	// os.Rename fail with EEXIST on macOS; remove only a verified-empty,
-	// owned placeholder immediately before the atomic rename.
-	if info, err := os.Lstat(target); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			r.fail("TARGET_CONFLICT", fmt.Errorf("target exists and is not a directory"))
-			return true
-		}
-		entries, rerr := os.ReadDir(target)
-		if rerr != nil {
-			r.fail("TARGET_READ_FAILED", rerr)
-			return true
-		}
-		if len(entries) > 0 {
-			r.fail("TARGET_NOT_EMPTY", fmt.Errorf("target folder filled during relocation"))
-			return true
-		}
-		if err := os.Remove(target); err != nil {
-			r.fail("TARGET_PREPARE_FAILED", err)
-			return true
-		}
+	// Preflight rejects pre-existing targets; refuse any target that
+	// appeared by publication time instead of renaming onto it.
+	if _, err := os.Lstat(target); err == nil {
+		r.fail("TARGET_CONFLICT", fmt.Errorf("target appeared during relocation"))
+		return true
 	} else if !os.IsNotExist(err) {
 		r.fail("TARGET_READ_FAILED", err)
 		return true
@@ -565,14 +569,20 @@ func (r *DirRelocator) runCrossFilesystem(ctx context.Context, source, target st
 	}
 	cleaned = true // staging path no longer exists; target owns the data now.
 	if err := r.persist(context.Background(), target); err != nil {
-		// Roll back: remove the verified copy, keep the source untouched.
-		_ = os.RemoveAll(target)
-		r.fail("CONFIG_SWITCH_FAILED", err)
+		// Manifest-only rollback: remove solely unchanged, positively
+		// identified copies; late user files in the published tree stay
+		// untouched and are reported. The source remains the live copy.
+		keptRollback, _ := cleanupManifestTree(target, manifest, true)
+		if len(keptRollback) > 0 {
+			r.fail("CONFIG_SWITCH_FAILED", fmt.Errorf("%w; rollback retained files at: %s", err, strings.Join(keptRollback, ", ")))
+		} else {
+			r.fail("CONFIG_SWITCH_FAILED", err)
+		}
 		return
 	}
 	r.afterSwitch(context.Background(), target)
 	r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCleaning })
-	kept, cerr := cleanupVerifiedSourceTree(source, manifest)
+	kept, cerr := cleanupManifestTree(source, manifest, false)
 	if len(kept) > 0 {
 		r.setStatus(func(s *RelocationStatus) {
 			s.Phase = RelocationPhaseDone
@@ -597,21 +607,9 @@ var errTargetConflict = errors.New("target appeared during relocation")
 // verified-empty directory (the preflight placeholder), and every inspection
 // error fails closed.
 func publishStagingDir(staging, target string) error {
-	switch info, err := os.Lstat(target); {
+	switch _, err := os.Lstat(target); {
 	case err == nil:
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return fmt.Errorf("%w: target exists and is not a directory", errTargetConflict)
-		}
-		entries, rerr := os.ReadDir(target)
-		if rerr != nil {
-			return fmt.Errorf("%w: cannot inspect target: %w", errTargetConflict, rerr)
-		}
-		if len(entries) > 0 {
-			return fmt.Errorf("%w: target folder filled during relocation", errTargetConflict)
-		}
-		if err := os.Remove(target); err != nil {
-			return fmt.Errorf("%w: cannot clear empty target placeholder: %w", errTargetConflict, err)
-		}
+		return fmt.Errorf("%w: target already exists", errTargetConflict)
 	case os.IsNotExist(err):
 	default:
 		return fmt.Errorf("%w: cannot inspect target: %w", errTargetConflict, err)
@@ -627,26 +625,34 @@ func publishStagingDir(staging, target string) error {
 type copiedFileRecord struct {
 	Size            int64
 	ModTimeUnixNano int64
+	SHA256          string
+	SrcDev          uint64
+	SrcIno          uint64
+	DstDev          uint64
+	DstIno          uint64
 }
 
-// cleanupVerifiedSourceTree deletes only files whose size and mtime still
-// match the verified copy manifest. New, changed, or unverifiable entries
-// are kept untouched and returned so the caller can warn without data loss.
-func cleanupVerifiedSourceTree(source string, manifest map[string]copiedFileRecord) ([]string, error) {
+// cleanupManifestTree removes only positively identified manifest entries:
+// each candidate is isolated by a same-directory rename, then its physical
+// identity and SHA-256 digest must match the copied manifest before it is
+// unlinked. New, changed, replaced, or unverifiable entries are preserved
+// untouched (restored to their path, or kept at the isolation path when the
+// original path was retaken) and reported in kept.
+func cleanupManifestTree(root string, manifest map[string]copiedFileRecord, useDestIdentity bool) ([]string, error) {
 	var kept []string
 	var dirs []string
-	walkErr := filepath.WalkDir(source, func(path string, d os.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
-			rel, rerr := filepath.Rel(source, path)
+			rel, rerr := filepath.Rel(root, path)
 			if rerr == nil {
 				kept = append(kept, rel)
 			}
 			return nil
 		}
-		if path == source {
+		if path == root {
 			return nil
 		}
-		rel, rerr := filepath.Rel(source, path)
+		rel, rerr := filepath.Rel(root, path)
 		if rerr != nil {
 			kept = append(kept, path)
 			return nil //nolint:nilerr // unrelatable entry is kept untouched; continue inspecting siblings
@@ -664,21 +670,15 @@ func cleanupVerifiedSourceTree(source string, manifest map[string]copiedFileReco
 			kept = append(kept, rel)
 			return nil
 		}
-		info, ierr := d.Info()
-		if ierr != nil || info.Size() != rec.Size || info.ModTime().UnixNano() != rec.ModTimeUnixNano {
-			kept = append(kept, rel)
-			return nil //nolint:nilerr // changed or unverifiable files are kept untouched, never deleted
-		}
-		if rerr := os.Remove(path); rerr != nil {
-			kept = append(kept, rel)
+		removed, keptPath := unlinkManifestVerified(path, rec, useDestIdentity)
+		if !removed {
+			kept = append(kept, keptPath)
 		}
 		return nil
 	})
 	if walkErr != nil {
 		return kept, walkErr
 	}
-	// Remove now-empty directories deepest-first; the root goes last and
-	// only when nothing was kept inside it.
 	for i := len(dirs) - 1; i >= 0; i-- {
 		entries, rerr := os.ReadDir(dirs[i])
 		if rerr == nil && len(entries) == 0 {
@@ -686,14 +686,59 @@ func cleanupVerifiedSourceTree(source string, manifest map[string]copiedFileReco
 		}
 	}
 	if len(kept) == 0 {
-		if entries, rerr := os.ReadDir(source); rerr == nil && len(entries) == 0 {
-			if err := os.Remove(source); err != nil {
+		if entries, rerr := os.ReadDir(root); rerr == nil && len(entries) == 0 {
+			if err := os.Remove(root); err != nil {
 				return kept, err
 			}
 		}
 	}
 	sort.Strings(kept)
 	return kept, nil
+}
+
+func manifestIdentity(rec copiedFileRecord, useDestIdentity bool) (uint64, uint64) {
+	if useDestIdentity {
+		return rec.DstDev, rec.DstIno
+	}
+	return rec.SrcDev, rec.SrcIno
+}
+
+// unlinkManifestVerified isolates path via a same-directory rename and
+// unlinks it only when identity and SHA-256 still match the manifest. On
+// any mismatch it restores the file to its original path when possible and
+// otherwise keeps it at the isolation path, which it returns as keptPath.
+func unlinkManifestVerified(path string, rec copiedFileRecord, useDestIdentity bool) (bool, string) {
+	isolated := filepath.Join(filepath.Dir(path), ".linger-relocate-isolate-"+randomSuffix())
+	if err := os.Rename(path, isolated); err != nil {
+		return false, path
+	}
+	if manifestMatches(isolated, rec, useDestIdentity) && os.Remove(isolated) == nil {
+		return true, ""
+	}
+	if err := os.Rename(isolated, path); err == nil {
+		return false, path
+	}
+	return false, isolated
+}
+
+func manifestMatches(path string, rec copiedFileRecord, useDestIdentity bool) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if info.Size() != rec.Size {
+		return false
+	}
+	dev, ino := fileIdentityOf(info)
+	wantDev, wantIno := manifestIdentity(rec, useDestIdentity)
+	if wantIno != 0 && (dev != wantDev || ino != wantIno) {
+		return false
+	}
+	if rec.SHA256 == "" {
+		return false
+	}
+	digest, err := sha256OfFile(context.Background(), path)
+	return err == nil && digest == rec.SHA256
 }
 
 // persist and afterSwitch run the optional hooks.
@@ -750,10 +795,19 @@ func (r *DirRelocator) copyTree(ctx context.Context, source, staging string, pre
 			return ierr
 		}
 		r.setStatus(func(s *RelocationStatus) { s.CurrentFile = rel })
-		if cerr := copyFileStreaming(ctx, path, dest, info.Mode().Perm(), buf); cerr != nil {
+		digest, cerr := copyFileStreaming(ctx, path, dest, info.Mode().Perm(), buf)
+		if cerr != nil {
 			return cerr
 		}
-		manifest[rel] = copiedFileRecord{Size: info.Size(), ModTimeUnixNano: info.ModTime().UnixNano()}
+		srcDev, srcIno := fileIdentityOf(info)
+		var dstDev, dstIno uint64
+		if dinfo, derr := os.Stat(dest); derr == nil {
+			dstDev, dstIno = fileIdentityOf(dinfo)
+		}
+		manifest[rel] = copiedFileRecord{
+			Size: info.Size(), ModTimeUnixNano: info.ModTime().UnixNano(), SHA256: digest,
+			SrcDev: srcDev, SrcIno: srcIno, DstDev: dstDev, DstIno: dstIno,
+		}
 		copiedFiles++
 		copiedBytes += info.Size()
 		now := r.now()
@@ -783,19 +837,20 @@ func (r *DirRelocator) copyTree(ctx context.Context, source, staging string, pre
 	return manifest, nil
 }
 
-func copyFileStreaming(ctx context.Context, src, dest string, perm os.FileMode, buf []byte) error {
+func copyFileStreaming(ctx context.Context, src, dest string, perm os.FileMode, buf []byte) (string, error) {
 	in, err := os.Open(src)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer in.Close()
 	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
-		return err
+		return "", err
 	}
 	out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
 	if err != nil {
-		return err
+		return "", err
 	}
+	hasher := sha256.New()
 	var copyErr error
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -812,6 +867,7 @@ func copyFileStreaming(ctx context.Context, src, dest string, perm os.FileMode, 
 					copyErr = werr
 					break
 				}
+				_, _ = hasher.Write(buf[written-m : written])
 			}
 			if copyErr != nil {
 				break
@@ -828,18 +884,18 @@ func copyFileStreaming(ctx context.Context, src, dest string, perm os.FileMode, 
 	syncErr := out.Sync()
 	closeErr := out.Close()
 	if copyErr != nil {
-		return copyErr
+		return "", copyErr
 	}
 	if syncErr != nil {
-		return syncErr
+		return "", syncErr
 	}
 	if closeErr != nil {
-		return closeErr
+		return "", closeErr
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return "", err
 	}
-	return nil
+	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
 func verifyTreesIdentical(ctx context.Context, source, staging string) error {

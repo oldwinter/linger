@@ -20,12 +20,16 @@ import (
 
 // Model storage control-socket errors. Codes are stable for Desktop mapping.
 var (
-	ErrModelStorageBusy       = errors.New("a local model is running or downloading; stop it before continuing")
-	ErrModelStorageNotFound   = errors.New("local model not found")
-	ErrModelTrashUnavailable  = errors.New("OS Trash is unavailable for this model's files on this drive")
-	ErrModelTrashPathRejected = errors.New("model files are outside the managed models folder and were not touched")
-	ErrModelStorageUnknown    = errors.New("this computer's localmodels version does not describe where the model files are")
+	ErrModelStorageBusy         = errors.New("a local model is running or downloading; stop it before continuing")
+	ErrModelStorageNotFound     = errors.New("local model not found")
+	ErrModelTrashUnavailable    = errors.New("OS Trash is unavailable for this model's files on this drive")
+	ErrModelTrashPathRejected   = errors.New("model files are outside the managed models folder and were not touched")
+	ErrModelStorageUnknown      = errors.New("this computer's localmodels version does not describe where the model files are")
+	ErrDeleteOutcomeUnconfirmed = errors.New("permanent delete outcome is unconfirmed; verify the model state before retrying")
 )
+
+// trashDeleteActTimeout bounds the authoritative permanent-delete call.
+var trashDeleteActTimeout = 3 * time.Minute
 
 // TrashDeleteResult reports the outcome of POST /v1/local-models/trash-delete.
 type TrashDeleteResult struct {
@@ -60,6 +64,7 @@ type modelStorageHandler struct {
 // for safe local-model Trash deletion and one-click models-folder relocation:
 //
 //	GET  /v1/local-models/storage
+//	POST /v1/local-models/storage/preflight (alias of the relocate spelling)
 //	POST /v1/local-models/storage/relocate/preflight
 //	POST /v1/local-models/storage/relocate
 //	POST /v1/local-models/storage/relocate/cancel
@@ -79,7 +84,7 @@ func (h *modelStorageHandler) serveHTTP(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		h.handleGetStorage(timeoutCtx, w)
-	case "/v1/local-models/storage/relocate/preflight":
+	case "/v1/local-models/storage/preflight", "/v1/local-models/storage/relocate/preflight":
 		if r.Method != http.MethodPost {
 			writeModelStorageError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is allowed for relocate preflight.")
 			return
@@ -297,7 +302,9 @@ func (h *modelStorageHandler) storageSnapshot(ctx context.Context) modelStorageS
 }
 
 // physicalStorageTotal sums only files that are present on disk right now,
-// deduplicated by path. Absent models and download estimates contribute 0.
+// deduplicated by physical file identity (dev+ino, falling back to the
+// cleaned path where identity is unavailable). Absent models and download
+// estimates contribute 0.
 func physicalStorageTotal(models []wire.LocalModel) uint64 {
 	seen := map[string]bool{}
 	var total uint64
@@ -317,15 +324,78 @@ func physicalFileBytes(storage *wire.LocalModelStorage, seen map[string]bool) ui
 			continue
 		}
 		cleaned := filepath.Clean(strings.TrimSpace(file.Path))
-		if cleaned == "" || seen[cleaned] {
+		if cleaned == "" {
 			continue
 		}
 		info, err := os.Lstat(cleaned)
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		seen[cleaned] = true
+		key := physicalFileKey(cleaned, info)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		total += uint64(info.Size())
+	}
+	return total
+}
+
+// physicalFileKey identifies a physical file for deduplication: OS file
+// identity (dev+ino) where available, else the cleaned path.
+func physicalFileKey(cleaned string, info os.FileInfo) string {
+	dev, ino := fileIdentityOf(info)
+	if ino != 0 {
+		return fmt.Sprintf("%d:%d", dev, ino)
+	}
+	return cleaned
+}
+
+type freedCandidate struct {
+	path string
+	size uint64
+}
+
+// permanentFreedCandidates lists the model's exclusive present files on
+// disk, deduplicated by physical identity. Shared files are excluded: their
+// bytes are retained for other models and never credited as reclaimed.
+func permanentFreedCandidates(storage *wire.LocalModelStorage) []freedCandidate {
+	if storage == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var candidates []freedCandidate
+	for _, file := range storage.Files {
+		if !file.Present || file.Shared {
+			continue
+		}
+		cleaned := filepath.Clean(strings.TrimSpace(file.Path))
+		if cleaned == "" {
+			continue
+		}
+		info, err := os.Lstat(cleaned)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		key := physicalFileKey(cleaned, info)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		candidates = append(candidates, freedCandidate{path: cleaned, size: uint64(info.Size())})
+	}
+	return candidates
+}
+
+// verifiedFreedBytes credits only candidates confirmed gone after the
+// permanent-delete action. Anything still present (or unverifiable) earns
+// no reclaimed-space claim.
+func verifiedFreedBytes(candidates []freedCandidate) uint64 {
+	var total uint64
+	for _, candidate := range candidates {
+		if _, err := os.Lstat(candidate.path); os.IsNotExist(err) {
+			total += candidate.size
+		}
 	}
 	return total
 }
@@ -428,6 +498,8 @@ func writeRelocationError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrRelocationInProgress):
 		writeModelStorageError(w, http.StatusConflict, "RELOCATION_IN_PROGRESS", err.Error())
+	case errors.Is(err, ErrStorageMutationBusy):
+		writeModelStorageError(w, http.StatusConflict, "STORAGE_BUSY", err.Error())
 	case errors.Is(err, ErrRelocationBusyModels):
 		writeModelStorageError(w, http.StatusConflict, "MODELS_BUSY", err.Error())
 	case errors.Is(err, ErrRelocationInsufficientSpace):
@@ -459,6 +531,10 @@ func (h *modelStorageHandler) handleTrashDelete(w http.ResponseWriter, r *http.R
 	result, err := lib.TrashDeleteModel(r.Context(), strings.TrimSpace(req.ModelID), req.Permanent)
 	if err != nil {
 		switch {
+		case errors.Is(err, ErrDeleteOutcomeUnconfirmed):
+			writeModelStorageError(w, http.StatusGatewayTimeout, "DELETE_OUTCOME_UNCONFIRMED", err.Error())
+		case errors.Is(err, ErrStorageMutationBusy):
+			writeModelStorageError(w, http.StatusConflict, "STORAGE_BUSY", err.Error())
 		case errors.Is(err, ErrModelStorageBusy):
 			writeModelStorageError(w, http.StatusConflict, "MODEL_BUSY", err.Error())
 		case errors.Is(err, ErrModelStorageNotFound):
@@ -517,11 +593,17 @@ func (l *Library) TrashDeleteModel(ctx context.Context, modelID string, permanen
 	if l.ActiveInferenceLeaseCount() > 0 && l.modelLeaseActive(modelID) {
 		return result, ErrModelStorageBusy
 	}
+	reservation := tryAcquireStorageReservation()
+	if reservation == nil {
+		return result, ErrStorageMutationBusy
+	}
+	defer reservation.release()
 	if permanent {
-		result.FreedBytes = physicalFileBytes(row.Storage, map[string]bool{})
-		refusal, answered := l.Act(ctx, Action{Name: ActionRemove, Model: modelID}, time.Now().Add(3*time.Minute))
+		candidates := permanentFreedCandidates(row.Storage)
+		refusal, answered := l.Act(ctx, Action{Name: ActionRemove, Model: modelID}, time.Now().Add(trashDeleteActTimeout))
 		if !answered {
-			return result, fmt.Errorf("permanent delete did not answer in time; check the model state before retrying")
+			l.Refresh(ctx)
+			return result, ErrDeleteOutcomeUnconfirmed
 		}
 		if refusal != nil {
 			if refusal.Code == CodeModelBusy {
@@ -529,6 +611,7 @@ func (l *Library) TrashDeleteModel(ctx context.Context, modelID string, permanen
 			}
 			return result, fmt.Errorf("permanent delete refused (%s)", refusal.Code)
 		}
+		result.FreedBytes = verifiedFreedBytes(candidates)
 		result.Trashed = false
 		return result, nil
 	}
@@ -652,6 +735,25 @@ func (l *Library) resolveModelTrashTargets(ctx context.Context, modelID string, 
 	if len(storage.Files) >= maxTrashInventoryFiles {
 		return nil, fmt.Errorf("%w: model file inventory is incomplete; refusing Trash delete", ErrModelStorageUnknown)
 	}
+	if !storage.FilesPresent || len(storage.Files) == 0 {
+		return nil, ErrModelStorageUnknown
+	}
+	// Any present shared file breaks exclusive ownership proof on both the
+	// dedicated-dir and file-list branches.
+	for _, file := range storage.Files {
+		if file.Present && file.Shared {
+			return nil, fmt.Errorf("%w: model files are shared with other models; refusing Trash delete", ErrModelStorageUnknown)
+		}
+	}
+	weightsProved := false
+	for _, file := range storage.Files {
+		if file.Present && !file.Shared && file.Role == "weights" {
+			weightsProved = true
+		}
+	}
+	if !weightsProved {
+		return nil, fmt.Errorf("%w: no exclusive primary weights file is proven; refusing Trash delete", ErrModelStorageUnknown)
+	}
 
 	var targets []string
 	seen := map[string]bool{}
@@ -679,22 +781,17 @@ func (l *Library) resolveModelTrashTargets(ctx context.Context, modelID string, 
 		if err := add(dir); err != nil {
 			return nil, err
 		}
-		// A dedicated directory is exclusive by definition, but prove it
-		// contains only regular files and directories before trashing it.
-		if err := verifyPlainTree(ctx, dir); err != nil {
+		// Prove every contained file belongs exclusively to this model:
+		// walk the folder and require each regular file to be a present,
+		// exclusive inventory entry inside the dedicated directory.
+		if err := verifyDedicatedDirOwnership(ctx, dir, storage); err != nil {
 			return nil, err
 		}
 	} else {
-		if !storage.FilesPresent || len(storage.Files) == 0 {
-			return nil, ErrModelStorageUnknown
-		}
 		exclusive := 0
 		for _, file := range storage.Files {
 			if !file.Present {
 				continue
-			}
-			if file.Shared {
-				return nil, fmt.Errorf("%w: model files are shared with other models; refusing Trash delete", ErrModelStorageUnknown)
 			}
 			cleaned := filepath.Clean(strings.TrimSpace(file.Path))
 			info, err := os.Lstat(cleaned)
@@ -752,8 +849,26 @@ func validateInBase(p, canonBase string) (string, error) {
 	return cleaned, nil
 }
 
-func verifyPlainTree(ctx context.Context, root string) error {
-	return filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+// verifyDedicatedDirOwnership walks a dedicated models directory and proves
+// every contained regular file is a present, exclusive inventory entry for
+// this model inside that directory. Foreign, shared, symlinked, or
+// out-of-scope entries refuse the Trash delete.
+func verifyDedicatedDirOwnership(ctx context.Context, dir string, storage *wire.LocalModelStorage) error {
+	inventory := map[string]bool{}
+	for _, file := range storage.Files {
+		if !file.Present {
+			continue
+		}
+		cleaned := filepath.Clean(strings.TrimSpace(file.Path))
+		canon := canonicalExistingPath(cleaned)
+		canonDir := canonicalExistingPath(dir)
+		if canon == canonDir || !pathWithinRoot(canon, canonDir) {
+			return fmt.Errorf("%w: dedicated inventory entry is outside the model folder", ErrModelStorageUnknown)
+		}
+		inventory[cleaned] = true
+		inventory[canon] = true
+	}
+	return filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return fmt.Errorf("%w: cannot inspect model files", ErrModelStorageUnknown)
 		}
@@ -768,6 +883,10 @@ func verifyPlainTree(ctx context.Context, root string) error {
 		}
 		if !d.Type().IsRegular() {
 			return ErrModelTrashPathRejected
+		}
+		cleaned := filepath.Clean(path)
+		if !inventory[cleaned] && !inventory[canonicalExistingPath(cleaned)] {
+			return fmt.Errorf("%w: model folder contains a file that is not proven exclusive to this model", ErrModelStorageUnknown)
 		}
 		return nil
 	})
@@ -799,76 +918,102 @@ func (l *Library) pruneModelDiskRecords(modelID string) error {
 	}
 	stateDir := filepath.Clean(tool.StateDirectory)
 	pruned := false
+	var failures []error
 
 	modelsDir := filepath.Join(stateDir, "library", "models")
-	if entries, err := os.ReadDir(modelsDir); err == nil {
-		for _, entry := range entries {
-			if entry.IsDir() || !isSafeJSONEntryName(entry.Name()) {
-				continue
-			}
-			path := filepath.Join(modelsDir, entry.Name())
-			info, err := os.Lstat(path)
-			if err != nil || !info.Mode().IsRegular() {
-				continue
-			}
-			raw, err := readBounded(path, maxDeployRecordBytes)
-			if err != nil {
-				continue
-			}
-			var doc struct {
-				ID string `json:"id"`
-			}
-			if json.Unmarshal(raw, &doc) != nil || strings.TrimSpace(doc.ID) != modelID {
-				continue
-			}
-			if err := os.Remove(path); err == nil {
-				pruned = true
-			}
+	entries, readErr := os.ReadDir(modelsDir)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		failures = append(failures, fmt.Errorf("read per-model records: %w", readErr))
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !isSafeJSONEntryName(entry.Name()) {
+			continue
+		}
+		path := filepath.Join(modelsDir, entry.Name())
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		raw, err := readBounded(path, maxDeployRecordBytes)
+		if err != nil {
+			continue
+		}
+		var doc struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(raw, &doc) != nil || strings.TrimSpace(doc.ID) != modelID {
+			continue
+		}
+		if err := os.Remove(path); err != nil {
+			failures = append(failures, fmt.Errorf("remove per-model record %s: %w", entry.Name(), err))
+		} else {
+			pruned = true
 		}
 	}
 
 	indexPath := filepath.Join(stateDir, runtimeIndexFilename)
 	if info, err := os.Lstat(indexPath); err == nil && info.Mode().IsRegular() {
-		raw, err := readBounded(indexPath, maxRuntimeIndexBytes+1)
-		if err == nil && len(raw) <= maxRuntimeIndexBytes {
-			var fields map[string]json.RawMessage
-			if json.Unmarshal(raw, &fields) == nil {
-				var schema string
-				_ = json.Unmarshal(fields["schema"], &schema)
-				if schema == runtimeIndexSchemaV1 {
-					var models []map[string]json.RawMessage
-					if json.Unmarshal(fields["models"], &models) == nil {
-						kept := make([]map[string]json.RawMessage, 0, len(models))
-						for _, entry := range models {
-							var id string
-							_ = json.Unmarshal(entry["id"], &id)
-							if strings.TrimSpace(id) == modelID {
-								continue
-							}
-							kept = append(kept, entry)
-						}
-						if len(kept) != len(models) {
-							encodedModels, err := json.Marshal(kept)
-							if err == nil {
-								fields["models"] = encodedModels
-								encoded, err := json.MarshalIndent(fields, "", "  ")
-								if err == nil {
-									encoded = append(encoded, '\n')
-									if err := writeFileAtomically(indexPath, encoded); err == nil {
-										pruned = true
-									}
-								}
-							}
-						}
-					}
-				}
-			}
+		prunedIndex, indexErr := pruneRuntimeIndexRecord(indexPath, modelID)
+		if indexErr != nil {
+			failures = append(failures, indexErr)
 		}
+		pruned = pruned || prunedIndex
+	}
+	if len(failures) > 0 {
+		return errors.Join(failures...)
 	}
 	if !pruned {
 		return errors.New("no on-disk catalog record found to prune")
 	}
 	return nil
+}
+
+func pruneRuntimeIndexRecord(indexPath, modelID string) (bool, error) {
+	raw, err := readBounded(indexPath, maxRuntimeIndexBytes+1)
+	if err != nil {
+		return false, fmt.Errorf("read runtime index: %w", err)
+	}
+	if len(raw) > maxRuntimeIndexBytes {
+		return false, errors.New("runtime index is too large to prune safely")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return false, fmt.Errorf("decode runtime index: %w", err)
+	}
+	var schema string
+	if err := json.Unmarshal(fields["schema"], &schema); err != nil || schema != runtimeIndexSchemaV1 {
+		return false, errors.New("runtime index schema is unsupported; cannot confirm prune")
+	}
+	var models []map[string]json.RawMessage
+	if err := json.Unmarshal(fields["models"], &models); err != nil {
+		return false, fmt.Errorf("decode runtime index models: %w", err)
+	}
+	kept := make([]map[string]json.RawMessage, 0, len(models))
+	for _, entry := range models {
+		var id string
+		_ = json.Unmarshal(entry["id"], &id)
+		if strings.TrimSpace(id) == modelID {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	if len(kept) == len(models) {
+		return false, nil
+	}
+	encodedModels, err := json.Marshal(kept)
+	if err != nil {
+		return false, fmt.Errorf("encode pruned runtime index: %w", err)
+	}
+	fields["models"] = encodedModels
+	encoded, err := json.MarshalIndent(fields, "", "  ")
+	if err != nil {
+		return false, fmt.Errorf("encode pruned runtime index: %w", err)
+	}
+	encoded = append(encoded, '\n')
+	if err := writeFileAtomically(indexPath, encoded); err != nil {
+		return false, fmt.Errorf("write pruned runtime index: %w", err)
+	}
+	return true, nil
 }
 
 func writeFileAtomically(path string, data []byte) error {

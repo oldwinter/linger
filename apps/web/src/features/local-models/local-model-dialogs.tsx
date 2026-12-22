@@ -309,11 +309,19 @@ export function RemoveModelDialog({
     assignableAgents,
     view.computer.computer_id,
   );
-  const physicalBytes =
-    entry.model.storage && entry.model.storage.disk_bytes > 0
+  // Verified on-disk bytes only: disk_bytes from the daemon's physical
+  // inventory. The download estimate is never used for immediate
+  // reclamation claims; unknown sizes fall back to plain copy.
+  const storedBytes =
+    entry.model.storage?.files_present && entry.model.storage.disk_bytes > 0
       ? entry.model.storage.disk_bytes
-      : entry.model.download_bytes;
-  const size = formatGigabytes(physicalBytes, t);
+      : 0;
+  const size = formatGigabytes(
+    storedBytes > 0 ? storedBytes : entry.model.download_bytes,
+    t,
+  );
+  const permanentSize =
+    storedBytes > 0 ? formatGigabytes(storedBytes, t) : null;
 
   const confirm = async () => {
     if (!canTrash || !api?.trashDeleteModel) {
@@ -352,12 +360,20 @@ export function RemoveModelDialog({
         onClose();
         return;
       }
+      if (res.code === "DELETE_OUTCOME_UNCONFIRMED") {
+        const computerId = view.computer.computer_id;
+        void queryClient?.invalidateQueries({
+          predicate: (query) => query.queryKey.includes(computerId),
+        });
+      }
       setErrorNotice(
-        res.code === "TRASH_UNAVAILABLE"
-          ? t(ux.removeTrashUnavailableNotice)
-          : res.code === "MODEL_BUSY"
-            ? t(ux.removeBusyNotice)
-            : t(ux.removeFailedGeneric),
+        res.code === "DELETE_OUTCOME_UNCONFIRMED"
+          ? t(ux.removeOutcomeUnconfirmedNotice)
+          : res.code === "TRASH_UNAVAILABLE"
+            ? t(ux.removeTrashUnavailableNotice)
+            : res.code === "MODEL_BUSY"
+              ? t(ux.removeBusyNotice)
+              : t(ux.removeFailedGeneric),
       );
     } catch {
       setErrorNotice(t(ux.removeFailedGeneric));
@@ -369,18 +385,20 @@ export function RemoveModelDialog({
   return (
     <ModalDialog
       description={
-        canTrash
-          ? withAgents(
-              t(
-                permanent
-                  ? ux.removePermanentDescription
-                  : ux.removeTrashDescription,
-                { size },
-              ),
-              names,
-              t,
-            )
-          : withAgents(t(m.removeDescription, { size }), names, t)
+        canTrash && permanent && permanentSize === null
+          ? withAgents(t(ux.removePermanentDescriptionPlain), names, t)
+          : canTrash
+            ? withAgents(
+                t(
+                  permanent
+                    ? ux.removePermanentDescription
+                    : ux.removeTrashDescription,
+                  { size: permanent ? (permanentSize ?? size) : size },
+                ),
+                names,
+                t,
+              )
+            : withAgents(t(m.removeDescription, { size }), names, t)
       }
       footer={
         <>
@@ -422,7 +440,11 @@ export function RemoveModelDialog({
                 }}
                 type="checkbox"
               />
-              <span>{t(ux.removePermanentCheckbox, { size })}</span>
+              <span>
+                {permanentSize !== null
+                  ? t(ux.removePermanentCheckbox, { size: permanentSize })
+                  : t(ux.removePermanentCheckboxPlain)}
+              </span>
             </label>
           ) : null}
           {errorNotice ? (

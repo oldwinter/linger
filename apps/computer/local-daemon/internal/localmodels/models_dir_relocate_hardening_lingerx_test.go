@@ -49,6 +49,18 @@ func TestPublishStagingDirNeverDeletesUnownedTarget(t *testing.T) {
 		t.Fatalf("occupied target must be preserved: %v", err)
 	}
 
+	// Existing empty directory at target: refuse (never remove/replace).
+	emptyTarget := filepath.Join(root, "empty-target")
+	if err := os.MkdirAll(emptyTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishStagingDir(staging, emptyTarget); !errors.Is(err, errTargetConflict) {
+		t.Fatalf("empty target err = %v, want conflict", err)
+	}
+	if _, err := os.Stat(emptyTarget); err != nil {
+		t.Fatalf("empty target dir must be preserved: %v", err)
+	}
+
 	// Missing target: publish succeeds.
 	missing := filepath.Join(root, "fresh", "models")
 	if err := os.MkdirAll(filepath.Dir(missing), 0o700); err != nil {
@@ -97,7 +109,7 @@ func TestRelocationCrossFilesystemPreservesLateWrites(t *testing.T) {
 	}
 }
 
-func TestRelocationSameFilesystemOntoExistingEmptyDir(t *testing.T) {
+func TestRelocationRejectsExistingEmptyTargetDir(t *testing.T) {
 	root := t.TempDir()
 	source := writeRelocationFixture(t, root)
 	target := filepath.Join(root, "newdrive", "models")
@@ -105,12 +117,17 @@ func TestRelocationSameFilesystemOntoExistingEmptyDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := NewDirRelocator(source, nil, func(_ context.Context, _ string) error { return nil })
-	if _, err := r.Start(context.Background(), target); err != nil {
-		t.Fatalf("Start: %v", err)
+	if _, err := r.Preflight(context.Background(), target); !errors.Is(err, ErrRelocationInvalidPath) {
+		t.Fatalf("preflight err = %v, want ErrRelocationInvalidPath for existing empty target", err)
 	}
-	waitForPhase(t, r, RelocationPhaseDone)
-	if _, err := os.Stat(filepath.Join(target, "model-b.bin")); err != nil {
-		t.Fatalf("target file missing after move onto empty dir: %v", err)
+	if _, err := r.Start(context.Background(), target); !errors.Is(err, ErrRelocationInvalidPath) {
+		t.Fatalf("Start err = %v, want ErrRelocationInvalidPath", err)
+	}
+	if _, err := os.Stat(filepath.Join(source, "model-b.bin")); err != nil {
+		t.Fatalf("source must be untouched after rejection: %v", err)
+	}
+	if _, err := os.Stat(source); err != nil {
+		t.Fatalf("source dir must remain: %v", err)
 	}
 }
 

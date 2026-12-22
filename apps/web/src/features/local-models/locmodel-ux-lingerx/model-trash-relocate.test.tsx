@@ -103,8 +103,12 @@ describe("RemoveModelDialog safe delete (Phase 2C)", () => {
       throw new Error("expected a checkbox input");
     }
     expect(checkboxEl.checked).toBe(false);
+    // No verified on-disk inventory in this fixture: no freed-space claim.
     expect(checkboxEl.closest("label")?.textContent ?? "").toContain(
-      "Permanently delete to free",
+      "Permanently delete immediately (skip Trash)",
+    );
+    expect(checkboxEl.closest("label")?.textContent ?? "").not.toContain(
+      "to free",
     );
     expect(screen.getByRole("button", { name: "Move to Trash" })).toBeTruthy();
 
@@ -291,6 +295,36 @@ describe("RemoveModelDialog safe delete (Phase 2C)", () => {
       ).toBe(true),
     );
     await waitFor(() => expect(onClose).toHaveBeenCalled());
+  });
+
+  it("warns to verify before retrying when permanent delete is unconfirmed", async () => {
+    const { entry, view } = idleEntry();
+    const api = fakeStorageApi({
+      ok: false,
+      code: "DELETE_OUTCOME_UNCONFIRMED",
+      message: "permanent delete outcome is unconfirmed",
+    });
+    const onClose = vi.fn();
+    render(
+      <RemoveModelDialog
+        disabled={false}
+        entry={entry}
+        isLocalDesktop
+        onClose={onClose}
+        onConfirm={vi.fn()}
+        storageApi={api}
+        view={view}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("remove-model-permanent"));
+    fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+    expect(
+      await screen.findByText(/could not confirm whether this model was/),
+    ).toBeTruthy();
+    expect(
+      screen.queryByText("Could not remove this model. Please try again."),
+    ).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
   });
 });
 

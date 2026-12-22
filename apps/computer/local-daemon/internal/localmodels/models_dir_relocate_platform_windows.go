@@ -4,6 +4,7 @@ package localmodels
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -19,4 +20,8 @@ func isCrossDeviceError(err error) bool {
 	}
 	text := err.Error()
 	return strings.Contains(text, "not same device") || strings.Contains(text, "different device")
+}
+
+func fileIdentityOf(info os.FileInfo) (dev, ino uint64) {
+	return 0, 0
 }
