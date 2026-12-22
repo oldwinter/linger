@@ -101,9 +101,48 @@ const takeoverInputSchema = z
           action: z.enum(["resume_now", "keep_control", "stop_control"]),
           pauseId: z.string().trim().min(1).max(160).optional(),
           roomId: z.string().trim().min(1).max(160).optional(),
-          scope: z.enum(["room", "device"]).optional(),
+          scope: z.enum(["room", "device"]),
         })
-        .strict(),
+        .strict()
+        .superRefine((v, ctx) => {
+          if (v.scope === "room") {
+            if (!v.roomId) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: "roomId is required when scope is 'room'",
+                path: ["roomId"],
+              });
+            }
+            if (
+              (v.action === "resume_now" || v.action === "keep_control") &&
+              !v.pauseId
+            ) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: "pauseId is required for room resume/keep control",
+                path: ["pauseId"],
+              });
+            }
+          } else {
+            if (v.roomId !== undefined) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: "roomId must not be set when scope is 'device'",
+                path: ["roomId"],
+              });
+            }
+            if (
+              (v.action === "resume_now" || v.action === "keep_control") &&
+              !v.pauseId
+            ) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: "pauseId is required for resume/keep control",
+                path: ["pauseId"],
+              });
+            }
+          }
+        }),
     ]),
   })
   .strict();

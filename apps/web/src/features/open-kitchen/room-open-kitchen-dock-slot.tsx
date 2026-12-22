@@ -70,13 +70,18 @@ export function RoomOpenKitchenDockSlot({
     roomId,
     runRef: activeRun?.runId,
   });
-  const humanTakeoverPaused = shouldShowHumanTakeoverBannerForRoom(
+  // Never borrow an urgent session belonging to a different room as ownership
+  // for this room's human-takeover banner.
+  const hasStrictMatchedRoomSession = Boolean(
+    session && (!roomId || session.roomId === roomId),
+  );
+  const showHumanTakeoverBanner = shouldShowHumanTakeoverBannerForRoom(
     snapshot,
     roomId,
-    Boolean(session),
+    hasStrictMatchedRoomSession,
   );
 
-  if (!session && !humanTakeoverPaused) return null;
+  if (!session && !showHumanTakeoverBanner) return null;
 
   const handleEmergencyStop =
     activeRun?.runId && cancelRoomRun
@@ -108,11 +113,13 @@ export function RoomOpenKitchenDockSlot({
       className="@container relative room-readable pb-1"
       data-testid={standalone ? "agent-streaming-status-dock" : undefined}
     >
-      {humanTakeoverPaused ? (
+      {showHumanTakeoverBanner ? (
         <Suspense fallback={null}>
           <LazyCuaHumanTakeoverBanner
             roomId={roomId}
-            sessionId={session?.sessionId}
+            sessionId={
+              hasStrictMatchedRoomSession ? session?.sessionId : undefined
+            }
           />
         </Suspense>
       ) : null}

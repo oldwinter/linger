@@ -29,9 +29,12 @@ let desktopUnsubscribe: (() => void) | null = null;
 let subscribedBridge: OpenKitchenBridgeApi | null = null;
 let inflightRefresh: Promise<OpenKitchenSnapshot | null> | null = null;
 let bridgeEpoch = 0;
+let connectionEpoch = 0;
 let storeApplySeq = 0;
 let lastDaemonInstanceId: string | undefined;
 let lastStateSeq = 0;
+let disconnectedFromDaemon = false;
+const retiredDaemonInstanceIds = new Set<string>();
 
 export function getOpenKitchenBridge(): OpenKitchenBridgeApi | undefined {
   if (typeof window === "undefined") return undefined;
@@ -119,8 +122,18 @@ function mergeIncomingSnapshot(
       updatedAt: "",
     };
   }
+  const preservedPrefs =
+    normalizedIncoming.available &&
+    normalizedIncoming.humanTakeoverPrefs === undefined &&
+    prev?.humanTakeoverPrefs !== undefined
+      ? prev.humanTakeoverPrefs
+      : normalizedIncoming.humanTakeoverPrefs;
   const prevSessions = normalizeSessions(prev?.sessions);
-  if (!prev || prevSessions.length === 0) return normalizedIncoming;
+  if (!prev || prevSessions.length === 0) {
+    return preservedPrefs !== undefined
+      ? { ...normalizedIncoming, humanTakeoverPrefs: preservedPrefs }
+      : normalizedIncoming;
+  }
   const prevById = new Map(prevSessions.map((s) => [s.sessionId, s]));
   const mergedSessions = normalizedIncoming.sessions.map((session) => {
     if (session.frameDataUrl || session.state === "stopped") {
@@ -136,7 +149,13 @@ function mergeIncomingSnapshot(
     }
     return session;
   });
-  return { ...normalizedIncoming, sessions: mergedSessions };
+  return {
+    ...normalizedIncoming,
+    ...(preservedPrefs !== undefined
+      ? { humanTakeoverPrefs: preservedPrefs }
+      : {}),
+    sessions: mergedSessions,
+  };
 }
 
 function reconcileDismissedErrors(
@@ -174,25 +193,60 @@ export function dismissOpenKitchenError(
   });
 }
 
+interface SnapshotRequestMeta {
+  readonly requestApplySeq: number;
+  readonly requestBridgeEpoch: number;
+  readonly requestConnectionEpoch: number;
+  readonly source: "get" | "mutation";
+}
+
 function shouldAcceptIncomingSnapshot(
   prev: OpenKitchenSnapshot | null,
   incoming: OpenKitchenSnapshot,
-  requestMeta?: {
-    readonly requestApplySeq: number;
-    readonly requestBridgeEpoch: number;
-  },
+  requestMeta?: SnapshotRequestMeta,
 ): boolean {
-  if (requestMeta && requestMeta.requestBridgeEpoch !== bridgeEpoch) {
-    return false;
+  if (requestMeta) {
+    if (
+      requestMeta.requestBridgeEpoch !== bridgeEpoch ||
+      requestMeta.requestConnectionEpoch !== connectionEpoch
+    ) {
+      return false;
+    }
+    // An in-flight GET that finishes AFTER any newer SSE, disconnect, restart,
+    // or mutation snapshot must NEVER overwrite newer state, even if it carries
+    // an older daemonInstanceId/stateSeq pair.
+    if (
+      requestMeta.source === "get" &&
+      storeApplySeq > requestMeta.requestApplySeq
+    ) {
+      return false;
+    }
+  }
+  if (!incoming.available) {
+    return true;
   }
   if (
     typeof incoming.daemonInstanceId === "string" &&
     incoming.daemonInstanceId.length > 0 &&
     typeof incoming.stateSeq === "number"
   ) {
+    if (retiredDaemonInstanceIds.has(incoming.daemonInstanceId)) {
+      return false;
+    }
+    if (lastDaemonInstanceId === incoming.daemonInstanceId) {
+      if (disconnectedFromDaemon) {
+        if (incoming.stateSeq < lastStateSeq) {
+          return false;
+        }
+      } else if (incoming.stateSeq <= lastStateSeq) {
+        return false;
+      }
+      return true;
+    }
     if (
-      lastDaemonInstanceId === incoming.daemonInstanceId &&
-      incoming.stateSeq < lastStateSeq
+      lastDaemonInstanceId &&
+      requestMeta &&
+      storeApplySeq > requestMeta.requestApplySeq
     ) {
       return false;
     }
@@ -200,8 +254,7 @@ function shouldAcceptIncomingSnapshot(
   }
 
   // Fallback ordering guard for snapshots without explicit daemon sequence
-  // numbers: an in-flight GET that finishes AFTER a newer SSE or mutation
-  // snapshot must never overwrite newer state.
+  // numbers.
   if (requestMeta && storeApplySeq > requestMeta.requestApplySeq) {
     return false;
   }
@@ -220,10 +273,7 @@ function shouldAcceptIncomingSnapshot(
 
 function applySnapshot(
   snapshot: OpenKitchenSnapshot | null,
-  requestMeta?: {
-    readonly requestApplySeq: number;
-    readonly requestBridgeEpoch: number;
-  },
+  requestMeta?: SnapshotRequestMeta,
 ): void {
   const bridge = getOpenKitchenBridge();
   if (!snapshot) {
@@ -240,27 +290,39 @@ function applySnapshot(
     return;
   }
   let merged = mergeIncomingSnapshot(currentState.snapshot, snapshot);
-  // If daemon disconnected or became unavailable, never retain stale paused
-  // controls from a prior snapshot.
-  if (!merged.available && merged.humanTakeover?.paused) {
-    merged = {
-      ...merged,
-      humanTakeover: {
-        ...merged.humanTakeover,
-        status: "idle",
-        paused: false,
-        manualHold: false,
-        remainingMs: 0,
-      },
-    };
-  }
-  if (
+  // If daemon disconnected or became unavailable, increment connectionEpoch to
+  // invalidate all pre-disconnect in-flight GETs/mutations and clear paused controls.
+  if (!merged.available) {
+    connectionEpoch += 1;
+    disconnectedFromDaemon = true;
+    if (merged.humanTakeover?.paused) {
+      merged = {
+        ...merged,
+        humanTakeover: {
+          ...merged.humanTakeover,
+          status: "idle",
+          paused: false,
+          manualHold: false,
+          remainingMs: 0,
+        },
+      };
+    }
+  } else if (
     typeof merged.daemonInstanceId === "string" &&
     merged.daemonInstanceId.length > 0 &&
     typeof merged.stateSeq === "number"
   ) {
+    if (
+      lastDaemonInstanceId &&
+      lastDaemonInstanceId !== merged.daemonInstanceId
+    ) {
+      retiredDaemonInstanceIds.add(lastDaemonInstanceId);
+    }
     lastDaemonInstanceId = merged.daemonInstanceId;
     lastStateSeq = merged.stateSeq;
+    disconnectedFromDaemon = false;
+  } else {
+    disconnectedFromDaemon = false;
   }
   storeApplySeq += 1;
   reconcileDismissedErrors(merged.sessions);
@@ -276,9 +338,12 @@ function ensureDesktopSubscription(): void {
   if (!bridge) {
     if (currentState.supported || currentState.snapshot !== null) {
       bridgeEpoch += 1;
+      connectionEpoch += 1;
       inflightRefresh = null;
       lastDaemonInstanceId = undefined;
       lastStateSeq = 0;
+      disconnectedFromDaemon = false;
+      retiredDaemonInstanceIds.clear();
       emitState({
         ...currentState,
         supported: false,
@@ -293,9 +358,12 @@ function ensureDesktopSubscription(): void {
   desktopUnsubscribe?.();
   subscribedBridge = bridge;
   bridgeEpoch += 1;
+  connectionEpoch += 1;
   inflightRefresh = null;
   lastDaemonInstanceId = undefined;
   lastStateSeq = 0;
+  disconnectedFromDaemon = false;
+  retiredDaemonInstanceIds.clear();
   emitState({
     ...currentState,
     supported: true,
@@ -315,6 +383,7 @@ function teardownDesktopSubscriptionIfIdle(): void {
   desktopUnsubscribe = null;
   subscribedBridge = null;
   bridgeEpoch += 1;
+  connectionEpoch += 1;
   inflightRefresh = null;
 }
 
@@ -345,11 +414,17 @@ export async function refreshOpenKitchenSnapshot(): Promise<OpenKitchenSnapshot 
   if (inflightRefresh) return inflightRefresh;
   const requestApplySeq = storeApplySeq;
   const requestBridgeEpoch = bridgeEpoch;
+  const requestConnectionEpoch = connectionEpoch;
   const pending = bridge
     .getState({ includeFrame: true })
     .then((snap) => {
       if (snap) {
-        applySnapshot(snap, { requestApplySeq, requestBridgeEpoch });
+        applySnapshot(snap, {
+          requestApplySeq,
+          requestBridgeEpoch,
+          requestConnectionEpoch,
+          source: "get",
+        });
       }
       return snap;
     })
@@ -455,10 +530,18 @@ async function runSessionMutation(
       error: "Desktop bridge unavailable",
     };
   }
+  const requestApplySeq = storeApplySeq;
+  const requestBridgeEpoch = bridgeEpoch;
+  const requestConnectionEpoch = connectionEpoch;
   try {
     const result = await fn(bridge);
     if (result.snapshot) {
-      applySnapshot(result.snapshot);
+      applySnapshot(result.snapshot, {
+        requestApplySeq,
+        requestBridgeEpoch,
+        requestConnectionEpoch,
+        source: "mutation",
+      });
     }
     return result;
   } catch (cause) {
@@ -545,9 +628,12 @@ export function resetOpenKitchenStoreForTests(): void {
   subscribedBridge = null;
   inflightRefresh = null;
   bridgeEpoch += 1;
+  connectionEpoch += 1;
   storeApplySeq = 0;
   lastDaemonInstanceId = undefined;
   lastStateSeq = 0;
+  disconnectedFromDaemon = false;
+  retiredDaemonInstanceIds.clear();
   dismissedErrorSessions.clear();
   listeners.clear();
   currentState = { dismissedVersion: 0, supported: false, snapshot: null };

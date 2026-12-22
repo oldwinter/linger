@@ -88,13 +88,33 @@ export async function updateCuaHumanTakeoverPrefs(patch: {
     };
   }
 
-  return sendOpenKitchenTakeoverInput(CUA_HUMAN_TAKEOVER_SESSION_ID, {
-    type: "human_takeover_prefs",
-    ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
-    ...(patch.resumeDelaySeconds !== undefined
-      ? { resumeDelaySeconds: patch.resumeDelaySeconds }
-      : {}),
-  });
+  const res = await sendOpenKitchenTakeoverInput(
+    CUA_HUMAN_TAKEOVER_SESSION_ID,
+    {
+      type: "human_takeover_prefs",
+      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+      ...(patch.resumeDelaySeconds !== undefined
+        ? { resumeDelaySeconds: patch.resumeDelaySeconds }
+        : {}),
+    },
+  );
+  if (!res.ok) {
+    return res;
+  }
+  const readback = res.snapshot?.humanTakeoverPrefs;
+  const matchesEnabled =
+    patch.enabled === undefined || readback?.enabled === patch.enabled;
+  const matchesDelay =
+    patch.resumeDelaySeconds === undefined ||
+    readback?.resumeDelaySeconds === patch.resumeDelaySeconds;
+  if (!readback || !matchesEnabled || !matchesDelay) {
+    return {
+      ok: false,
+      code: "UNCONFIRMED_PREFS_SAVE",
+      error: "Local daemon response did not confirm the requested setting",
+    };
+  }
+  return res;
 }
 
 function sendControlAction(

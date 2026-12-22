@@ -155,51 +155,7 @@ func (m *Manager) OpenKitchenHTTPHandler() http.Handler {
 				writeOpenKitchenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
 				return
 			}
-			if m.humanTakeover == nil {
-				writeOpenKitchenError(w, http.StatusServiceUnavailable, "HUMAN_TAKEOVER_UNAVAILABLE", "Human takeover controller is unavailable")
-				return
-			}
-			var req struct {
-				Action    string `json:"action"`
-				PauseID   string `json:"pause_id,omitempty"`
-				RoomID    string `json:"room_id,omitempty"`
-				SessionID string `json:"session_id,omitempty"`
-				Scope     string `json:"scope,omitempty"`
-			}
-			if !decodeOpenKitchenRequiredObjectBody(w, r, &req) {
-				return
-			}
-			if req.Scope != "" && req.Scope != "room" && req.Scope != "device" {
-				writeOpenKitchenError(w, http.StatusBadRequest, "INVALID_SCOPE", "Unsupported control scope")
-				return
-			}
-			target := uiruntime.HumanTakeoverControlTarget{
-				PauseID:   strings.TrimSpace(req.PauseID),
-				RoomID:    strings.TrimSpace(req.RoomID),
-				SessionID: strings.TrimSpace(req.SessionID),
-				Scope:     strings.TrimSpace(req.Scope),
-			}
-			var ctrlErr error
-			switch req.Action {
-			case "resume_now":
-				_, ctrlErr = m.humanTakeover.ResumeNowWithTarget(target)
-			case "keep_control":
-				_, ctrlErr = m.humanTakeover.KeepControlWithTarget(target)
-			case "stop_control":
-				_, ctrlErr = m.humanTakeover.StopControlWithTarget(target)
-			default:
-				writeOpenKitchenError(w, http.StatusBadRequest, "INVALID_ACTION", "Unsupported human takeover action")
-				return
-			}
-			if ctrlErr != nil {
-				code := uiruntime.ErrorCode(ctrlErr)
-				if code == "" {
-					code = "CONTROL_REJECTED"
-				}
-				writeOpenKitchenErrorWithData(w, http.StatusConflict, code, ctrlErr.Error(), m.openKitchen.Snapshot(false, 0))
-				return
-			}
-			writeOpenKitchenOK(w, m.openKitchen.Snapshot(false, 0))
+			m.handleHumanTakeoverControlRequest(w, r, "")
 			return
 
 		case strings.HasPrefix(path, "/sessions/"):
@@ -209,6 +165,63 @@ func (m *Manager) OpenKitchenHTTPHandler() http.Handler {
 
 		writeOpenKitchenError(w, http.StatusNotFound, "not_found", "Unknown Open Kitchen route")
 	})
+}
+
+func (m *Manager) handleHumanTakeoverControlRequest(w http.ResponseWriter, r *http.Request, forcedAction string) {
+	if m.humanTakeover == nil {
+		writeOpenKitchenError(w, http.StatusServiceUnavailable, "HUMAN_TAKEOVER_UNAVAILABLE", "Human takeover controller is unavailable")
+		return
+	}
+	var req struct {
+		Action    string `json:"action"`
+		PauseID   string `json:"pause_id,omitempty"`
+		RoomID    string `json:"room_id,omitempty"`
+		SessionID string `json:"session_id,omitempty"`
+		Scope     string `json:"scope,omitempty"`
+	}
+	if !decodeOpenKitchenRequiredObjectBody(w, r, &req) {
+		return
+	}
+	action := strings.TrimSpace(req.Action)
+	if forcedAction != "" {
+		action = forcedAction
+	}
+	scope := strings.TrimSpace(req.Scope)
+	if scope != "room" && scope != "device" {
+		writeOpenKitchenError(w, http.StatusBadRequest, "INVALID_SCOPE", "Control scope must be 'room' or 'device'")
+		return
+	}
+	target := uiruntime.HumanTakeoverControlTarget{
+		PauseID:   strings.TrimSpace(req.PauseID),
+		RoomID:    strings.TrimSpace(req.RoomID),
+		SessionID: strings.TrimSpace(req.SessionID),
+		Scope:     scope,
+	}
+	var ctrlErr error
+	switch action {
+	case "resume_now":
+		_, ctrlErr = m.humanTakeover.ResumeNowWithStrictTarget(target)
+	case "keep_control":
+		_, ctrlErr = m.humanTakeover.KeepControlWithStrictTarget(target)
+	case "stop_control":
+		_, ctrlErr = m.humanTakeover.StopControlWithTarget(target)
+	default:
+		writeOpenKitchenError(w, http.StatusBadRequest, "INVALID_ACTION", "Unsupported human takeover action")
+		return
+	}
+	if ctrlErr != nil {
+		code := uiruntime.ErrorCode(ctrlErr)
+		if code == "" {
+			code = "CONTROL_REJECTED"
+		}
+		status := http.StatusConflict
+		if errors.Is(ctrlErr, uiruntime.ErrInvalidControlTarget) {
+			status = http.StatusBadRequest
+		}
+		writeOpenKitchenErrorWithData(w, status, code, ctrlErr.Error(), m.openKitchen.Snapshot(false, 0))
+		return
+	}
+	writeOpenKitchenOK(w, m.openKitchen.Snapshot(false, 0))
 }
 
 func (m *Manager) handleOpenKitchenSessionAction(w http.ResponseWriter, r *http.Request, rest string) {
@@ -231,16 +244,13 @@ func (m *Manager) handleOpenKitchenSessionAction(w http.ResponseWriter, r *http.
 	if sessionID == "cua:human-takeover" && m.humanTakeover != nil {
 		switch action {
 		case "takeover/resume":
-			m.humanTakeover.ResumeNow()
-			writeOpenKitchenOK(w, m.openKitchen.Snapshot(false, 0))
+			m.handleHumanTakeoverControlRequest(w, r, "resume_now")
 			return
 		case "takeover/start":
-			m.humanTakeover.KeepControl()
-			writeOpenKitchenOK(w, m.openKitchen.Snapshot(false, 0))
+			m.handleHumanTakeoverControlRequest(w, r, "keep_control")
 			return
 		case "stop":
-			m.humanTakeover.StopControl()
-			writeOpenKitchenOK(w, m.openKitchen.Snapshot(false, 0))
+			m.handleHumanTakeoverControlRequest(w, r, "stop_control")
 			return
 		}
 	}

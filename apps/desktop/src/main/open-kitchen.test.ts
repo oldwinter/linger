@@ -155,6 +155,18 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
             pack_installed: true,
             airgap_enabled: false,
             sessions: [],
+            ...(path === "/open-kitchen/human-takeover/prefs" &&
+            payload &&
+            typeof payload === "object"
+              ? {
+                  human_takeover_prefs: {
+                    enabled: (payload as { enabled?: boolean }).enabled ?? true,
+                    resume_delay_seconds:
+                      (payload as { resume_delay_seconds?: number })
+                        .resume_delay_seconds ?? 3,
+                  },
+                }
+              : {}),
             updated_at: "2026-12-15T00:00:00Z",
           },
         },
@@ -258,6 +270,8 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       input: {
         type: "human_takeover_control",
         action: "keep_control",
+        pauseId: "pause-dev-1",
+        scope: "device",
       },
     })) as { ok: boolean };
     expect(ctrlRes.ok).toBe(true);
@@ -271,11 +285,16 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       {
         method: "POST",
         path: "/open-kitchen/human-takeover/control",
-        payload: { action: "keep_control" },
+        payload: {
+          action: "keep_control",
+          pause_id: "pause-dev-1",
+          scope: "device",
+        },
       },
     ]);
 
-    // Reject unsupported delay presets, empty prefs patches, and unknown control actions.
+    // Reject unsupported delay presets, empty prefs patches, unknown control
+    // actions, incomplete room/device scopes, and mutually exclusive targets (P1-09).
     expect(() =>
       handlers.get(IPC.openKitchenSendInput)!({
         sessionId: "cua:human-takeover",
@@ -292,6 +311,38 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       handlers.get(IPC.openKitchenSendInput)!({
         sessionId: "cua:human-takeover",
         input: { type: "human_takeover_control", action: "unknown" },
+      }),
+    ).toThrow();
+    expect(() =>
+      handlers.get(IPC.openKitchenSendInput)!({
+        sessionId: "cua:human-takeover",
+        input: {
+          type: "human_takeover_control",
+          action: "resume_now",
+          scope: "room",
+        },
+      }),
+    ).toThrow();
+    expect(() =>
+      handlers.get(IPC.openKitchenSendInput)!({
+        sessionId: "cua:human-takeover",
+        input: {
+          type: "human_takeover_control",
+          action: "resume_now",
+          roomId: "room-A",
+          scope: "room",
+        },
+      }),
+    ).toThrow();
+    expect(() =>
+      handlers.get(IPC.openKitchenSendInput)!({
+        sessionId: "cua:human-takeover",
+        input: {
+          type: "human_takeover_control",
+          action: "stop_control",
+          roomId: "room-A",
+          scope: "device",
+        },
       }),
     ).toThrow();
 
@@ -442,10 +493,14 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       );
       await vi.waitFor(() => expect(delivered).toHaveLength(1));
       expect(delivered[0]!.humanTakeover?.pauseId).toBe("pause-fast-2");
+      // Live mount getState also avoids awaiting optional-pack manifest lookups!
+      const mountSnap = await bridge.getState();
+      expect(mountSnap.available).toBe(true);
       expect(packLookupCount).toBe(0);
       expect(daemonCalls).toEqual([
         "POST /open-kitchen/human-takeover/control",
         "POST /open-kitchen/human-takeover/control",
+        "GET /open-kitchen/state",
       ]);
 
       // Out-of-order older state_seq for same daemon instance is dropped.
@@ -480,6 +535,103 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
         fs.rmSync(path.dirname(sockPath), { recursive: true, force: true });
       }
     }
+  });
+
+  it("rejects malformed or unconfirmed prefs readbacks and drops retired daemon snapshots (N-P2-02, P1-10)", async () => {
+    const bridge = new OpenKitchenBridge({
+      requestDaemon: async () => ({
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            daemon_instance_id: "inst-1",
+            state_seq: 4,
+            available: true,
+            sessions: [],
+            human_takeover_prefs: {},
+            updated_at: "2026-12-22T08:00:00Z",
+          },
+        },
+      }),
+      isAirgapEnabled: () => false,
+    });
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const remove = registerOpenKitchenIpcHandlers(
+      (channel, handler) => {
+        handlers.set(channel, handler);
+      },
+      () => true,
+      rejectForbiddenKeys,
+      bridge,
+    );
+    try {
+      const result = (await handlers.get(IPC.openKitchenSendInput)!({
+        sessionId: "cua:human-takeover",
+        input: { type: "human_takeover_prefs", enabled: false },
+      })) as { ok: boolean; code?: string };
+      expect(result.ok).toBe(false);
+      expect(result.code).toBe("INVALID_PREFS_READBACK");
+    } finally {
+      remove();
+    }
+
+    // Retired daemon instance snapshots must never overwrite a newer instance.
+    let seqCall = 0;
+    const orderBridge = new OpenKitchenBridge({
+      requestDaemon: async () => {
+        seqCall += 1;
+        if (seqCall === 1) {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                daemon_instance_id: "inst-old",
+                state_seq: 8,
+                available: true,
+                sessions: [],
+                updated_at: "2026-12-22T08:00:00Z",
+              },
+            },
+          };
+        }
+        if (seqCall === 2) {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                daemon_instance_id: "inst-new",
+                state_seq: 1,
+                available: true,
+                sessions: [],
+                updated_at: "2026-12-22T08:00:05Z",
+              },
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              daemon_instance_id: "inst-old",
+              state_seq: 9,
+              available: true,
+              sessions: [],
+              updated_at: "2026-12-22T08:00:06Z",
+            },
+          },
+        };
+      },
+      isAirgapEnabled: () => false,
+    });
+    const s1 = await orderBridge.getState();
+    expect(s1.daemonInstanceId).toBe("inst-old");
+    const s2 = await orderBridge.getState();
+    expect(s2.daemonInstanceId).toBe("inst-new");
+    const s3 = await orderBridge.getState();
+    expect(s3.daemonInstanceId).toBe("inst-new");
   });
 
   it("normalizes human_takeover live state and preferences from daemon snapshots", () => {

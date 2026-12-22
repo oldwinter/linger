@@ -220,11 +220,22 @@ func New(options Options) (*Manager, error) {
 		OnStopControl:       m.handleHumanTakeoverStop,
 		OnStopControlTarget: m.handleHumanTakeoverStopTarget,
 	})
-	m.humanTakeoverUnsub = m.humanTakeover.Subscribe(func(_ uiruntime.HumanTakeoverSnapshot) {
-		if m.openKitchen != nil {
-			m.openKitchen.NotifyHumanTakeoverChanged()
+	initSucceeded := false
+	defer func() {
+		if initSucceeded {
+			return
 		}
-	})
+		if m.humanTakeoverUnsub != nil {
+			m.humanTakeoverUnsub()
+			m.humanTakeoverUnsub = nil
+		}
+		if m.humanTakeover != nil {
+			m.humanTakeover.Close()
+		}
+		if m.openKitchen != nil {
+			m.openKitchen.Close()
+		}
+	}()
 	if options.CredentialVault != nil {
 		options.CredentialVault.SetSecureFormFiller(m.ExecuteSecureFormFill)
 	}
@@ -251,6 +262,14 @@ func New(options Options) (*Manager, error) {
 		return nil, err
 	}
 	m.takeover = bridge
+	// Subscribe only after all fallible initialization succeeds so error paths
+	// never spawn or leak the controller's notifyLoop goroutine.
+	m.humanTakeoverUnsub = m.humanTakeover.Subscribe(func(_ uiruntime.HumanTakeoverSnapshot) {
+		if m.openKitchen != nil {
+			m.openKitchen.NotifyHumanTakeoverChanged()
+		}
+	})
+	initSucceeded = true
 	return m, nil
 }
 
@@ -270,12 +289,28 @@ func (m *Manager) handleHumanTakeoverStopTarget(ev uiruntime.HumanTakeoverStopEv
 	if m == nil {
 		return
 	}
-	if ev.Scope == "room" && (strings.TrimSpace(ev.RoomID) != "" || len(ev.OperationIDs) > 0) {
+	if ev.Scope == "room" {
+		if len(ev.OperationIDs) == 0 && strings.TrimSpace(ev.RoomID) == "" {
+			return
+		}
 		m.StopComputerUseForTarget(ev.RoomID, ev.OperationIDs)
 		if m.openKitchen != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			m.openKitchen.StopSessionsForTarget(ctx, ev.RoomID, ev.OperationIDs)
+		}
+		return
+	}
+	// Device scope: when the controller captured an exact frozen snapshot of
+	// leased operation IDs at stop time, stop ONLY that frozen set (preventing
+	// delayed callbacks from cancelling newly started generations or unleased ops).
+	if len(ev.OperationIDs) > 0 {
+		m.takeover.revoke()
+		m.StopComputerUseForTarget("", ev.OperationIDs)
+		if m.openKitchen != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			m.openKitchen.StopSessionsForTarget(ctx, "", ev.OperationIDs)
 		}
 		return
 	}
@@ -399,14 +434,18 @@ type operation struct {
 	// holding cuaMu. cuaUnconfirmed means a failed open left a client whose
 	// cleanup is unconfirmed; it stays in cua for close and blocks any second
 	// client.
-	cuaMu                 sync.Mutex
-	cuaUnconfirmed        bool
-	pauseGate             *pauseGate
-	openKitchenGate       *pauseGate
-	openKitchenStopped    atomic.Bool
-	htMu                  sync.Mutex
+	cuaMu              sync.Mutex
+	cuaUnconfirmed     bool
+	pauseGate          *pauseGate
+	openKitchenGate    *pauseGate
+	openKitchenStopped atomic.Bool
+	// Human takeover lease fields guarded by op.mu (unified with op.closing so
+	// concurrent first acquire and op.close are race-free and single-flight).
+	htStarting            bool
+	htReadyCh             chan struct{}
 	htOpID                string
 	htRelease             func()
+	browserPageGen        atomic.Uint64
 	outputGuard           *toolOutputGuard
 	secretScrubber        *vault.SecretScrubber
 	vaultBrowserCallFn    func(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error)
@@ -558,50 +597,66 @@ func (op *operation) ensureHumanTakeoverActive() string {
 	if op == nil || op.manager == nil || op.manager.humanTakeover == nil {
 		return ""
 	}
-	op.htMu.Lock()
-	if op.htRelease != nil {
-		id := op.htOpID
-		op.htMu.Unlock()
-		return id
-	}
-	opID := strings.TrimSpace(op.identity.OperationID)
-	if opID == "" {
-		opID = strings.TrimSpace(op.label)
-	}
-	meta := uiruntime.HumanTakeoverOperation{
-		OperationID: opID,
-		RoomID:      strings.TrimSpace(op.spec.ScopeID),
-		RunRef:      strings.TrimSpace(op.spec.ExecutionRunRef),
-		AgentID:     strings.TrimSpace(op.spec.AgentID),
-	}
-	op.htMu.Unlock()
+	for {
+		op.mu.Lock()
+		if op.closing {
+			id := op.htOpID
+			op.mu.Unlock()
+			return id
+		}
+		if op.htRelease != nil {
+			id := op.htOpID
+			op.mu.Unlock()
+			return id
+		}
+		if op.htStarting {
+			waitCh := op.htReadyCh
+			op.mu.Unlock()
+			<-waitCh
+			continue
+		}
+		op.htStarting = true
+		readyCh := make(chan struct{})
+		op.htReadyCh = readyCh
+		opID := strings.TrimSpace(op.identity.OperationID)
+		if opID == "" {
+			opID = strings.TrimSpace(op.label)
+		}
+		meta := uiruntime.HumanTakeoverOperation{
+			OperationID: opID,
+			RoomID:      strings.TrimSpace(op.spec.ScopeID),
+			RunRef:      strings.TrimSpace(op.spec.ExecutionRunRef),
+			AgentID:     strings.TrimSpace(op.spec.AgentID),
+		}
+		op.mu.Unlock()
 
-	assignedID, release := op.manager.humanTakeover.AcquireOperationWithMeta(meta)
-	op.htMu.Lock()
-	if op.closing {
-		op.htMu.Unlock()
-		release()
+		assignedID, release := op.manager.humanTakeover.AcquireOperationWithMeta(meta)
+
+		op.mu.Lock()
+		op.htStarting = false
+		op.htReadyCh = nil
+		closing := op.closing
+		if !closing {
+			op.htOpID = assignedID
+			op.htRelease = release
+		}
+		close(readyCh)
+		op.mu.Unlock()
+
+		if closing {
+			release()
+		}
 		return assignedID
 	}
-	if op.htRelease != nil {
-		existingID := op.htOpID
-		op.htMu.Unlock()
-		release()
-		return existingID
-	}
-	op.htOpID = assignedID
-	op.htRelease = release
-	op.htMu.Unlock()
-	return assignedID
 }
 
 func (op *operation) humanTakeoverOpID() string {
 	if op == nil {
 		return ""
 	}
-	op.htMu.Lock()
+	op.mu.Lock()
 	id := op.htOpID
-	op.htMu.Unlock()
+	op.mu.Unlock()
 	if id != "" {
 		return id
 	}
@@ -615,12 +670,21 @@ func (op *operation) releaseHumanTakeover() {
 	if op == nil {
 		return
 	}
-	op.htMu.Lock()
-	rel := op.htRelease
-	op.htRelease = nil
-	op.htMu.Unlock()
-	if rel != nil {
-		rel()
+	for {
+		op.mu.Lock()
+		if op.htStarting {
+			waitCh := op.htReadyCh
+			op.mu.Unlock()
+			<-waitCh
+			continue
+		}
+		rel := op.htRelease
+		op.htRelease = nil
+		op.mu.Unlock()
+		if rel != nil {
+			rel()
+		}
+		return
 	}
 }
 

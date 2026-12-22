@@ -709,7 +709,7 @@ func TestWindowsKeyboardMetaOffsetExcludesKeycodes(t *testing.T) {
 	}
 }
 
-func TestHumanTakeoverManualHoldSurvivesShortReleaseAndReacquire(t *testing.T) {
+func TestHumanTakeoverCompletedTaskDoesNotLeakPauseOrFreshnessToNewTask(t *testing.T) {
 	t.Parallel()
 	clk := newFakeMonoClock()
 	mon := &fakeInputMonitor{}
@@ -720,19 +720,261 @@ func TestHumanTakeoverManualHoldSurvivesShortReleaseAndReacquire(t *testing.T) {
 	})
 	defer ctrl.Close()
 
-	rel := ctrl.AcquireOperation()
+	// Task A pauses in manual hold, then completes and releases its lease.
+	_, doneA := ctrl.AcquireOperationWithMeta(HumanTakeoverOperation{OperationID: "prev", RoomID: "A"})
+	mon.Emit(InputSignal{Kind: InputKindKeyboard})
 	ctrl.KeepControl()
-	rel()
-
-	// Re-acquiring after short release preserves manual hold until ResumeNow/StopControl.
-	rel2 := ctrl.AcquireOperation()
-	defer rel2()
-	if !ctrl.IsPaused() || ctrl.Snapshot().Status != HumanTakeoverStatusPausedManual {
-		t.Fatalf("expected manual hold preserved across release/reacquire, got %+v", ctrl.Snapshot())
+	idA := ctrl.Snapshot().PauseID
+	if idA == "" || !ctrl.IsPaused() {
+		t.Fatalf("expected task A paused with pauseID, got %+v", ctrl.Snapshot())
 	}
+	doneA()
+
+	// Brand-new unrelated Room B must NOT inherit task A's manual hold or pauseId (P1-04).
+	opB, doneB := ctrl.AcquireOperationWithMeta(HumanTakeoverOperation{OperationID: "next", RoomID: "B"})
+	if ctrl.IsPaused() || ctrl.IsPausedFor(opB) || ctrl.Snapshot().PauseID == idA {
+		t.Fatalf("new task B leaked pause state from completed task A: %+v", ctrl.Snapshot())
+	}
+	mon.Emit(InputSignal{Kind: InputKindKeyboard})
 	ctrl.ResumeNow()
+	doneB()
+
+	// Brand-new unrelated Room C must NOT inherit Room B's historical resume freshness gate.
+	opC, doneC := ctrl.AcquireOperationWithMeta(HumanTakeoverOperation{OperationID: "later", RoomID: "C"})
+	defer doneC()
+	if stale, rev := ctrl.RequiresFreshObservation(opC, BrowserTargetKey(opC, 0)); stale || rev != 0 {
+		t.Fatalf("brand-new task C inherited stale freshness requirement: stale=%t rev=%d", stale, rev)
+	}
+}
+
+func TestHumanTakeoverCloseDrainsAllMonitorWaitersWithoutDeadlock(t *testing.T) {
+	t.Parallel()
+	m := &blockingStopMonitor{stopping: make(chan struct{}), finish: make(chan struct{})}
+	h := NewHumanTakeoverController(HumanTakeoverOptions{Monitor: m, CountdownTickInterval: -1})
+
+	rel := h.AcquireOperation()
+	h.StopControl()
+	<-m.stopping
+
+	done := make(chan struct{})
+	go func() {
+		rel()
+		close(done)
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		h.mu.Lock()
+		n := len(h.monitorWaiters)
+		h.mu.Unlock()
+		if n != 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for release waiter to enqueue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		h.Close()
+		close(closed)
+	}()
+	<-h.closeCh
+	close(m.finish)
+
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("Close timed out")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("releaseOperation hung after Close() (P1-06 waiter leak)")
+	}
+	h.mu.Lock()
+	leftover := len(h.monitorWaiters)
+	h.mu.Unlock()
+	if leftover != 0 {
+		t.Fatalf("expected 0 remaining monitorWaiters after Close, got %d", leftover)
+	}
+}
+
+func TestHumanTakeoverGapBlocksNewOpWhilePreviousStopIsDraining(t *testing.T) {
+	t.Parallel()
+	m := &blockingStopMonitor{stopping: make(chan struct{}), finish: make(chan struct{})}
+	h := NewHumanTakeoverController(HumanTakeoverOptions{Monitor: m, CountdownTickInterval: -1})
+	defer h.Close()
+
+	release := h.AcquireOperation()
+	out := make(chan struct{})
+	go func() {
+		release()
+		close(out)
+	}()
+	<-m.stopping
+
+	// Acquire a new operation while old Stop() is still blocked.
+	id, rel := h.AcquireOperationWithMeta(HumanTakeoverOperation{OperationID: "next", RoomID: "B"})
+	defer rel()
+
+	if snap := h.Snapshot(); snap.ListenerHealth == MonitorHealthActive {
+		t.Fatalf("controller falsely advertised active monitor while old Stop() was blocking: %+v", snap)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := h.WaitIfPausedFor(ctx, id); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitIfPausedFor allowed unprotected execution before new monitor started: err=%v", err)
+	}
+
+	// Unblock old Stop() -> new Start() completes -> now healthy and unblocked!
+	close(m.finish)
+	<-out
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+	defer waitCancel()
+	if _, err := h.WaitIfPausedFor(waitCtx, id); err != nil {
+		t.Fatalf("expected WaitIfPausedFor to succeed after monitor restarted, got %v", err)
+	}
+	if snap := h.Snapshot(); snap.ListenerHealth != MonitorHealthActive {
+		t.Fatalf("expected ListenerHealth active after restart completed, got %+v", snap)
+	}
+}
+
+func TestHumanTakeoverFirstLargePointerMoveAfterResumePausesAndJitterIgnored(t *testing.T) {
+	t.Parallel()
+	clk := newFakeMonoClock()
+	mon := &fakeInputMonitor{}
+	ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+		Monitor:               mon,
+		Clock:                 clk,
+		PointerJitterPx:       12,
+		CountdownTickInterval: -1,
+	})
+	defer ctrl.Close()
+
+	rel := ctrl.AcquireOperation()
+	defer rel()
+
+	// Anchor at (0,0) -> large move to (80,0) pauses.
+	mon.Emit(InputSignal{Kind: InputKindPointer, HasCoords: true, IsAnchor: true, X: 0, Y: 0})
+	mon.Emit(InputSignal{Kind: InputKindPointer, HasCoords: true, X: 80, Y: 0})
+	if !ctrl.IsPaused() {
+		t.Fatal("expected initial large move to pause")
+	}
+
+	// Manual resume retains last trusted anchor (80,0): micro-jitter ignored,
+	// first large move pauses immediately (P2-05).
+	ctrl.ResumeNow()
+	mon.Emit(InputSignal{Kind: InputKindPointer, HasCoords: true, X: 85, Y: 2})
 	if ctrl.IsPaused() {
-		t.Fatal("expected ResumeNow to release preserved manual hold")
+		t.Fatal("sub-12px micro-jitter after manual resume must not pause")
+	}
+	mon.Emit(InputSignal{Kind: InputKindPointer, HasCoords: true, X: 500, Y: 0})
+	if !ctrl.IsPaused() {
+		t.Fatal("first large pointer move after manual resume must pause immediately")
+	}
+
+	// Countdown auto-resume also retains last trusted anchor (500,0).
+	<-clk.onTimerArmed
+	clk.Advance(3 * time.Second)
+	deadline := time.Now().Add(time.Second)
+	for ctrl.IsPaused() {
+		if time.Now().After(deadline) {
+			t.Fatal("countdown did not auto-resume")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	mon.Emit(InputSignal{Kind: InputKindPointer, HasCoords: true, X: 504, Y: 3})
+	if ctrl.IsPaused() {
+		t.Fatal("sub-12px micro-jitter after countdown resume must not pause")
+	}
+	mon.Emit(InputSignal{Kind: InputKindPointer, HasCoords: true, X: 700, Y: 0})
+	if !ctrl.IsPaused() {
+		t.Fatal("first large pointer move after countdown resume must pause immediately")
+	}
+}
+
+type rapidCrashMonitor struct {
+	mu       sync.Mutex
+	starts   int
+	onHealth func(MonitorStatusEvent)
+}
+
+func (m *rapidCrashMonitor) Start(onSignal func(InputSignal)) (bool, error) {
+	ev, err := m.StartWithHealth(onSignal, nil)
+	return ev.Health != MonitorHealthActive, err
+}
+
+func (m *rapidCrashMonitor) StartWithHealth(_ func(InputSignal), onHealth func(MonitorStatusEvent)) (MonitorStatusEvent, error) {
+	m.mu.Lock()
+	m.starts++
+	m.onHealth = onHealth
+	m.mu.Unlock()
+	return MonitorStatusEvent{Health: MonitorHealthActive}, nil
+}
+
+func (m *rapidCrashMonitor) Stop() {}
+
+func (m *rapidCrashMonitor) crash() {
+	m.mu.Lock()
+	fn := m.onHealth
+	m.mu.Unlock()
+	if fn != nil {
+		fn(MonitorStatusEvent{Health: MonitorHealthUnavailable, Reason: "helper_exited", Fatal: true})
+	}
+}
+
+func TestHumanTakeoverMonitorCrashLoopRespectsBackoffCap(t *testing.T) {
+	t.Parallel()
+	clk := newFakeMonoClock()
+	mon := &rapidCrashMonitor{}
+	ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+		Monitor:               mon,
+		Clock:                 clk,
+		CountdownTickInterval: -1,
+		MonitorRestartBackoff: []time.Duration{50 * time.Millisecond},
+		MonitorStableDuration: 5 * time.Second,
+	})
+	defer ctrl.Close()
+
+	rel := ctrl.AcquireOperation()
+	defer rel()
+
+	// Crash #1 within 100ms (< stableDuration) triggers retry #1.
+	clk.Advance(100 * time.Millisecond)
+	mon.crash()
+	<-clk.onTimerArmed
+	clk.Advance(50 * time.Millisecond)
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		mon.mu.Lock()
+		n := mon.starts
+		mon.mu.Unlock()
+		if n == 2 && ctrl.Snapshot().ListenerHealth == MonitorHealthActive {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected 1 backoff restart, starts=%d snap=%+v", n, ctrl.Snapshot())
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Crash #2 within 100ms (< stableDuration): backoff cap reached -> stays
+	// unavailable permanently without looping forever.
+	clk.Advance(100 * time.Millisecond)
+	mon.crash()
+	time.Sleep(30 * time.Millisecond)
+	snap := ctrl.Snapshot()
+	if snap.ListenerHealth != MonitorHealthUnavailable || !snap.ListenerDegraded {
+		t.Fatalf("expected unavailable after backoff exhaustion, got %+v", snap)
+	}
+	mon.mu.Lock()
+	finalStarts := mon.starts
+	mon.mu.Unlock()
+	if finalStarts != 2 {
+		t.Fatalf("expected restarts capped at 2, got %d", finalStarts)
 	}
 }
 
@@ -966,6 +1208,113 @@ func TestHumanTakeoverInitialAnchorAllowsFirstLargeMove(t *testing.T) {
 	mon.Emit(InputSignal{Kind: InputKindPointer, X: 150, Y: 100, HasCoords: true})
 	if !ctrl.IsPaused() {
 		t.Fatal("first large pointer move after anchor must pause immediately")
+	}
+}
+
+func TestRuntimeFreshObservationStrictTargetsAndNonEmptyPayloads(t *testing.T) {
+	cases := []struct {
+		mode      string
+		wantAllow bool
+	}{
+		{mode: "pidonly", wantAllow: false},
+		{mode: "empty", wantAllow: false},
+		{mode: "same", wantAllow: true},
+		{mode: "cross", wantAllow: false},
+		{mode: "failed", wantAllow: false},
+		{mode: "help", wantAllow: false},
+		{mode: "script", wantAllow: false},
+		{mode: "hotkey", wantAllow: false},
+		{mode: "move", wantAllow: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.mode, func(t *testing.T) {
+			m := &fakeInputMonitor{}
+			h := NewHumanTakeoverController(HumanTakeoverOptions{Monitor: m, CountdownTickInterval: -1})
+			defer h.Close()
+
+			var mutatingDispatched atomic.Int32
+			r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+				if c.Method != "get_window_state" && c.Namespace != "help" {
+					mutatingDispatched.Add(1)
+				}
+				if tc.mode == "empty" && c.Method == "get_window_state" {
+					return json.RawMessage(`{"content":[]}`), nil
+				}
+				if tc.mode == "failed" && c.Method == "get_window_state" {
+					return json.RawMessage(`{"isError":true,"content":[]}`), nil
+				}
+				return json.RawMessage(`{"content":[{"type":"text","text":"window_id=77 pid=500 snapshot_id=s1\n[1] AXButton \"Save\""}]}`), nil
+			}, Limits{})
+			r.opts.HumanTakeover = h
+			r.opts.Operation = HumanTakeoverOperation{OperationID: "r2-" + tc.mode, RoomID: "A"}
+
+			execute(t, r, "return 1")
+			m.Emit(InputSignal{Kind: InputKindKeyboard})
+			h.KeepControl()
+			h.ResumeNow()
+
+			setup := `try{await ui.computer.get_window_state({pid:500,window_id:77})}catch(e){};`
+			action := `await ui.computer.click({pid:500,window_id:77,x:10,y:10})`
+			switch tc.mode {
+			case "pidonly":
+				setup = `try{await ui.computer.get_window_state({pid:500})}catch(e){};`
+				action = `await ui.computer.click({pid:500,window_id:88,x:10,y:10})`
+			case "cross":
+				action = `await ui.computer.click({pid:500,window_id:88,x:10,y:10})`
+			case "help":
+				setup = `await ui.help("browser");`
+			case "script":
+				action = `await ui.computer.run_script({script:"return 1"})`
+			case "hotkey":
+				action = `await ui.computer.hotkey({pid:999,keys:["cmd","a"]})`
+			case "move":
+				action = `await ui.computer.move_cursor({x:50,y:50})`
+			}
+			res := execute(t, r, setup+`try{`+action+`; return "sent"}catch(e){return String(e && e.message || e)}`)
+			if tc.wantAllow {
+				if string(res.Value) != `"sent"` || mutatingDispatched.Load() != 1 {
+					t.Fatalf("mode=%s expected allowed dispatch, got val=%s count=%d", tc.mode, res.Value, mutatingDispatched.Load())
+				}
+			} else {
+				if !strings.Contains(string(res.Value), "COMPUTER_STALE_SNAPSHOT") || mutatingDispatched.Load() != 0 {
+					t.Fatalf("mode=%s expected COMPUTER_STALE_SNAPSHOT with 0 dispatches, got val=%s count=%d", tc.mode, res.Value, mutatingDispatched.Load())
+				}
+			}
+		})
+	}
+}
+
+func TestRuntimeTimeoutPreservesManualHoldAndRequiresFreshObserve(t *testing.T) {
+	m := &fakeInputMonitor{}
+	h := NewHumanTakeoverController(HumanTakeoverOptions{Monitor: m, CountdownTickInterval: -1})
+	defer h.Close()
+
+	dispatched := 0
+	r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, _ Call) (json.RawMessage, error) {
+		dispatched++
+		return json.RawMessage(`{"content":[]}`), nil
+	}, Limits{})
+	r.opts.HumanTakeover = h
+	r.opts.Operation = HumanTakeoverOperation{OperationID: "timeout-op", RoomID: "A"}
+
+	execute(t, r, "return 1")
+	m.Emit(InputSignal{Kind: InputKindKeyboard})
+	h.KeepControl()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	_, err := r.Exec(ctx, ctx, "return 2")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded during manual hold, got %v", err)
+	}
+	if snap := h.Snapshot(); !snap.ManualHold || snap.ActiveOperations != 1 {
+		t.Fatalf("manual hold lost after Exec timeout: %+v", snap)
+	}
+
+	h.ResumeNow()
+	res := execute(t, r, `try {await ui.computer.click({pid:500,window_id:77,x:10,y:10});return "sent"}catch(e){return String(e && e.message || e)}`)
+	if !strings.Contains(string(res.Value), "COMPUTER_STALE_SNAPSHOT") || dispatched != 0 {
+		t.Fatalf("expected post-resume click blocked without fresh observe, val=%s dispatched=%d", res.Value, dispatched)
 	}
 }
 

@@ -46,10 +46,12 @@ static CGEventRef lingerEventTapCB(
 		return event;
 	}
 	if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+		int reenabled = 0;
 		if (ctx->tap != NULL) {
 			CGEventTapEnable(ctx->tap, true);
+			reenabled = CGEventTapIsEnabled(ctx->tap) ? 1 : 0;
 		}
-		lingerDarwinHealthCallback(ctx->handle, 2); // tap_disabled
+		lingerDarwinHealthCallback(ctx->handle, reenabled ? 2 : 3); // 2=degraded tap_disabled, 3=fatal tap_disabled
 		return event;
 	}
 
@@ -322,6 +324,14 @@ func lingerDarwinHealthCallback(handle C.uintptr_t, eventCode C.int) {
 				Reason: "tap_disabled",
 			})
 		}
+	case 3:
+		if reg.onHealth != nil {
+			reg.onHealth(MonitorStatusEvent{
+				Health: MonitorHealthUnavailable,
+				Reason: "tap_disabled",
+				Fatal:  true,
+			})
+		}
 	}
 }
 
@@ -329,6 +339,7 @@ type darwinCGEventTapMonitor struct {
 	isSelfPID func(int) bool
 
 	mu       sync.Mutex
+	runID    uint64
 	running  bool
 	stopping atomic.Bool
 	handle   uintptr
@@ -338,6 +349,17 @@ type darwinCGEventTapMonitor struct {
 
 func newPlatformInputMonitor(isSelfPID func(int) bool) InputMonitor {
 	return &darwinCGEventTapMonitor{isSelfPID: isSelfPID}
+}
+
+func (m *darwinCGEventTapMonitor) clearIfRunID(runID uint64) {
+	m.mu.Lock()
+	if m.runID == runID {
+		m.running = false
+		m.handle = 0
+		m.ctx = nil
+		m.done = nil
+	}
+	m.mu.Unlock()
 }
 
 func (m *darwinCGEventTapMonitor) Start(onSignal func(InputSignal)) (bool, error) {
@@ -357,6 +379,8 @@ func (m *darwinCGEventTapMonitor) StartWithHealth(
 		m.mu.Unlock()
 		return MonitorStatusEvent{Health: MonitorHealthActive}, nil
 	}
+	m.runID++
+	runID := m.runID
 	handle := darwinTapNextHandle.Add(1)
 	if handle == 0 {
 		handle = darwinTapNextHandle.Add(1)
@@ -393,6 +417,7 @@ func (m *darwinCGEventTapMonitor) StartWithHealth(
 			darwinTapRegistryMu.Lock()
 			delete(darwinTapRegistry, handle)
 			darwinTapRegistryMu.Unlock()
+			m.clearIfRunID(runID)
 			return
 		}
 		var ax, ay C.double
@@ -411,6 +436,9 @@ func (m *darwinCGEventTapMonitor) StartWithHealth(
 		darwinTapRegistryMu.Lock()
 		delete(darwinTapRegistry, handle)
 		darwinTapRegistryMu.Unlock()
+		// Atomically clear this generation's running flag BEFORE reporting
+		// fatal exit so a backoff retry genuinely starts a fresh tap loop.
+		m.clearIfRunID(runID)
 		if !m.stopping.Load() && onHealth != nil {
 			onHealth(MonitorStatusEvent{
 				Health: MonitorHealthUnavailable,
@@ -423,25 +451,30 @@ func (m *darwinCGEventTapMonitor) StartWithHealth(
 	started := <-startedCh
 	if !started {
 		<-done
-		m.mu.Lock()
-		m.running = false
-		m.handle = 0
-		m.ctx = nil
-		m.done = nil
-		m.mu.Unlock()
+		m.clearIfRunID(runID)
 		return MonitorStatusEvent{
 			Health: MonitorHealthUnavailable,
 			Reason: "permission_denied",
 		}, nil
 	}
-	// Wait briefly for CFRunLoopRun to actually enter before declaring ready so
-	// an immediate Stop() always reaches an active runloop cleanly.
+	// Wait for CFRunLoopRun to actually enter before declaring active; never
+	// report active if the loop exited prematurely or timed out entering.
 	select {
 	case <-enteredCh:
+		return MonitorStatusEvent{Health: MonitorHealthActive}, nil
 	case <-done:
+		m.clearIfRunID(runID)
+		return MonitorStatusEvent{
+			Health: MonitorHealthUnavailable,
+			Reason: "tap_loop_exited",
+		}, nil
 	case <-time.After(500 * time.Millisecond):
+		m.Stop()
+		return MonitorStatusEvent{
+			Health: MonitorHealthUnavailable,
+			Reason: "tap_start_timeout",
+		}, nil
 	}
-	return MonitorStatusEvent{Health: MonitorHealthActive}, nil
 }
 
 func (m *darwinCGEventTapMonitor) Stop() {
@@ -450,6 +483,7 @@ func (m *darwinCGEventTapMonitor) Stop() {
 		m.mu.Unlock()
 		return
 	}
+	m.runID++
 	m.stopping.Store(true)
 	handle := m.handle
 	tapCtx := m.ctx

@@ -55,8 +55,11 @@ private let callback: CGEventTapCallBack = { _, type, event, _ in
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
         if let tap = globalTap {
             CGEvent.tapEnable(tap: tap, enable: true)
+            let enabled = CGEvent.tapIsEnabled(tap: tap)
+            emit("{\"status\":\"tap_disabled\",\"reenabled\":\(enabled ? "true" : "false")}")
+        } else {
+            emit("{\"status\":\"tap_disabled\",\"reenabled\":false}")
         }
-        emit("{\"status\":\"tap_disabled\"}")
         return Unmanaged.passUnretained(event)
     }
     let userData = event.getIntegerValueField(.eventSourceUserData)
@@ -197,6 +200,7 @@ type darwinNoCgoMonitor struct {
 	isSelfPID func(int) bool
 
 	mu     sync.Mutex
+	runID  uint64
 	cancel context.CancelFunc
 	stdin  io.WriteCloser
 	cmd    *exec.Cmd
@@ -205,6 +209,20 @@ type darwinNoCgoMonitor struct {
 
 func newPlatformInputMonitor(isSelfPID func(int) bool) InputMonitor {
 	return &darwinNoCgoMonitor{isSelfPID: isSelfPID}
+}
+
+func (m *darwinNoCgoMonitor) clearIfRunID(runID uint64) context.CancelFunc {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.runID != runID {
+		return nil
+	}
+	cancel := m.cancel
+	m.cancel = nil
+	m.stdin = nil
+	m.cmd = nil
+	m.done = nil
+	return cancel
 }
 
 func (m *darwinNoCgoMonitor) Start(onSignal func(InputSignal)) (bool, error) {
@@ -224,27 +242,30 @@ func (m *darwinNoCgoMonitor) StartWithHealth(
 		m.mu.Unlock()
 		return MonitorStatusEvent{Health: MonitorHealthActive}, nil
 	}
+	m.runID++
+	runID := m.runID
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	m.mu.Unlock()
 
-	if ok := m.tryStartSwiftTap(ctx, onSignal, onHealth); ok {
+	if ok := m.tryStartSwiftTap(ctx, runID, onSignal, onHealth); ok {
 		return MonitorStatusEvent{Health: MonitorHealthActive}, nil
 	}
 	// Fallback when swiftc or CGEventTap permission is unavailable:
 	// passively observe IOHIDSystem HIDIdleTime advances. Explicitly reported
 	// as DEGRADED because IOHIDSystem lacks event-source provenance and jitter
 	// coordinates.
-	if ok := m.tryStartHIDIdleFallback(ctx, onSignal, onHealth); ok {
+	if ok := m.tryStartHIDIdleFallback(ctx, runID, onSignal, onHealth); ok {
 		return MonitorStatusEvent{
 			Health: MonitorHealthDegraded,
 			Reason: "idle_poll_fallback",
 		}, nil
 	}
-	m.mu.Lock()
-	m.cancel = nil
-	m.mu.Unlock()
-	cancel()
+	if oldCancel := m.clearIfRunID(runID); oldCancel != nil {
+		oldCancel()
+	} else {
+		cancel()
+	}
 	return MonitorStatusEvent{
 		Health: MonitorHealthUnavailable,
 		Reason: "permission_denied",
@@ -253,6 +274,7 @@ func (m *darwinNoCgoMonitor) StartWithHealth(
 
 func (m *darwinNoCgoMonitor) tryStartSwiftTap(
 	ctx context.Context,
+	runID uint64,
 	onSignal func(InputSignal),
 	onHealth func(MonitorStatusEvent),
 ) bool {
@@ -278,6 +300,13 @@ func (m *darwinNoCgoMonitor) tryStartSwiftTap(
 	readyCh := make(chan bool, 1)
 	done := make(chan struct{})
 	m.mu.Lock()
+	if m.runID != runID || ctx.Err() != nil {
+		m.mu.Unlock()
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return false
+	}
 	m.stdin = stdin
 	m.cmd = cmd
 	m.done = done
@@ -295,6 +324,7 @@ func (m *darwinNoCgoMonitor) tryStartSwiftTap(
 		for scanner.Scan() {
 			var msg struct {
 				Status    string  `json:"status"`
+				Reenabled *bool   `json:"reenabled"`
 				Kind      string  `json:"kind"`
 				X         float64 `json:"x"`
 				Y         float64 `json:"y"`
@@ -330,6 +360,19 @@ func (m *darwinNoCgoMonitor) tryStartSwiftTap(
 				}
 			}
 			if msg.Status == "tap_disabled" {
+				if msg.Reenabled != nil && !*msg.Reenabled {
+					if oldCancel := m.clearIfRunID(runID); oldCancel != nil {
+						oldCancel()
+					}
+					if onHealth != nil {
+						onHealth(MonitorStatusEvent{
+							Health: MonitorHealthUnavailable,
+							Reason: "tap_disabled",
+							Fatal:  true,
+						})
+					}
+					return
+				}
 				if onHealth != nil {
 					onHealth(MonitorStatusEvent{
 						Health: MonitorHealthDegraded,
@@ -357,12 +400,19 @@ func (m *darwinNoCgoMonitor) tryStartSwiftTap(
 			return
 		}
 		// Helper exited AFTER declaring ready while stop was NOT requested.
-		if ctx.Err() == nil && onHealth != nil {
-			onHealth(MonitorStatusEvent{
-				Health: MonitorHealthUnavailable,
-				Reason: "helper_exited",
-				Fatal:  true,
-			})
+		// Atomically clear this generation's monitor state BEFORE notifying
+		// onHealth so a backoff retry actually spawns a fresh helper process.
+		if ctx.Err() == nil {
+			if oldCancel := m.clearIfRunID(runID); oldCancel != nil {
+				oldCancel()
+			}
+			if onHealth != nil {
+				onHealth(MonitorStatusEvent{
+					Health: MonitorHealthUnavailable,
+					Reason: "helper_exited",
+					Fatal:  true,
+				})
+			}
 		}
 	}()
 
@@ -376,9 +426,11 @@ func (m *darwinNoCgoMonitor) tryStartSwiftTap(
 	_ = stdin.Close()
 	waitBoundedHelperExit(cmd, done, 400*time.Millisecond, time.Second)
 	m.mu.Lock()
-	m.stdin = nil
-	m.cmd = nil
-	m.done = nil
+	if m.runID == runID {
+		m.stdin = nil
+		m.cmd = nil
+		m.done = nil
+	}
 	m.mu.Unlock()
 	return false
 }
@@ -424,6 +476,7 @@ func readDarwinHIDIdleDuration(ctx context.Context) (time.Duration, bool) {
 
 func (m *darwinNoCgoMonitor) tryStartHIDIdleFallback(
 	ctx context.Context,
+	runID uint64,
 	onSignal func(InputSignal),
 	onHealth func(MonitorStatusEvent),
 ) bool {
@@ -434,6 +487,10 @@ func (m *darwinNoCgoMonitor) tryStartHIDIdleFallback(
 	}
 	done := make(chan struct{})
 	m.mu.Lock()
+	if m.runID != runID || ctx.Err() != nil {
+		m.mu.Unlock()
+		return false
+	}
 	m.done = done
 	m.mu.Unlock()
 
@@ -453,12 +510,17 @@ func (m *darwinNoCgoMonitor) tryStartHIDIdleFallback(
 				nowMono := time.Since(startTime)
 				if !ok {
 					consecutiveFailures++
-					if consecutiveFailures >= 5 && ctx.Err() == nil && onHealth != nil {
-						onHealth(MonitorStatusEvent{
-							Health: MonitorHealthUnavailable,
-							Reason: "idle_poll_failed",
-							Fatal:  true,
-						})
+					if consecutiveFailures >= 5 && ctx.Err() == nil {
+						if oldCancel := m.clearIfRunID(runID); oldCancel != nil {
+							oldCancel()
+						}
+						if onHealth != nil {
+							onHealth(MonitorStatusEvent{
+								Health: MonitorHealthUnavailable,
+								Reason: "idle_poll_failed",
+								Fatal:  true,
+							})
+						}
 						return
 					}
 					continue
@@ -481,6 +543,7 @@ func (m *darwinNoCgoMonitor) tryStartHIDIdleFallback(
 
 func (m *darwinNoCgoMonitor) Stop() {
 	m.mu.Lock()
+	m.runID++
 	cancel := m.cancel
 	stdin := m.stdin
 	cmd := m.cmd

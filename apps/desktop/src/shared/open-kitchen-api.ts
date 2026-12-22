@@ -96,6 +96,8 @@ export interface CuaHumanTakeoverState {
   readonly lastInputKind?: CuaHumanTakeoverInputKind;
   readonly activeOperations: number;
   readonly activeRoomIds?: readonly string[];
+  readonly pausedRoomIds?: readonly string[];
+  readonly roomPauseIds?: Readonly<Record<string, string>>;
   readonly activeOperationIds?: readonly string[];
   readonly listenerHealth?: CuaHumanTakeoverListenerHealth;
   readonly listenerDegraded?: boolean;

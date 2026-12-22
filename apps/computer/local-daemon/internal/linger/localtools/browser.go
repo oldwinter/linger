@@ -146,19 +146,8 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 	defer releaseFocus()
 	// Re-verify human takeover AFTER acquiring all browser queue/lane/focus
 	// locks and before creating an action receipt or sending over stdio.
-	if ht := op.manager.humanTakeover; ht != nil {
-		htOpID := op.humanTakeoverOpID()
-		if ht.IsStoppedFor(htOpID) {
-			return nil, fmt.Errorf("%w: %w", uiruntime.ErrHumanKeptControl, errNotSent)
-		}
-		if ht.IsPaused() {
-			return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input before browser dispatch; capture a fresh page snapshot before acting: %w", errNotSent)
-		}
-		if !isOpenKitchenReadOnlyBrowserTool(name, args) {
-			if needsFresh, _ := ht.RequiresFreshObservation(htOpID, "browser:default"); needsFresh {
-				return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh page snapshot before acting: %w", errNotSent)
-			}
-		}
+	if err := op.checkHumanTakeoverBeforeBrowserSend(ctx, name, args); err != nil {
+		return nil, err
 	}
 	if resuming && !op.originalBrowserAvailable(ctx) {
 		return nil, op.stopTakeoverResume()
@@ -267,6 +256,9 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 		if err != nil {
 			return nil, err
 		}
+	}
+	if err := op.checkHumanTakeoverBeforeBrowserSend(ctx, name, args); err != nil {
+		return nil, err
 	}
 	op.nativeProxy.resume()
 	if op.browser == nil {
@@ -880,7 +872,37 @@ func (op *operation) activeBrowserOutput() string {
 	return op.browserOutput()
 }
 
+func (op *operation) checkHumanTakeoverBeforeBrowserSend(ctx context.Context, name string, args json.RawMessage) error {
+	if op == nil || op.manager == nil || op.manager.humanTakeover == nil {
+		return nil
+	}
+	ht := op.manager.humanTakeover
+	htOpID := op.humanTakeoverOpID()
+	if op.openKitchenStopped.Load() {
+		return ErrOpenKitchenStopped
+	}
+	if ht.IsStoppedFor(htOpID) {
+		return fmt.Errorf("%w: %w", uiruntime.ErrHumanKeptControl, errNotSent)
+	}
+	readOnly := isOpenKitchenReadOnlyBrowserTool(name, args)
+	expectedRev, hasExpectedRev := browserHumanTakeoverRevFromContext(ctx)
+	if ht.IsPausedFor(htOpID) || (hasExpectedRev && !readOnly && ht.Revision() != expectedRev) {
+		return codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input before browser dispatch; capture a fresh page snapshot before acting: %w", errNotSent)
+	}
+	if !readOnly {
+		if needsFresh, _ := ht.RequiresFreshObservation(htOpID, op.browserObservationTargetKey()); needsFresh {
+			return codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh page snapshot before acting: %w", errNotSent)
+		}
+	}
+	return nil
+}
+
 func (op *operation) requestBrowserTimed(ctx context.Context, name string, args json.RawMessage, timing *browserCallTiming) (json.RawMessage, error) {
+	// Final pre-stdio guard AFTER journal.begin, pacing, and browser startup
+	// (also protects userChromeCallTimed, vault fills, and retries).
+	if err := op.checkHumanTakeoverBeforeBrowserSend(ctx, name, args); err != nil {
+		return nil, err
+	}
 	stdioStarted := time.Now()
 	result, err := op.browser.request(ctx, "tools/call", map[string]any{"name": name, "arguments": args})
 	if timing != nil {

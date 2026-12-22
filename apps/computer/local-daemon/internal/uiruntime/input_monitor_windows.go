@@ -57,10 +57,11 @@ type winMsg struct {
 }
 
 var (
-	winHookActiveMu sync.RWMutex
-	winHookOnSignal func(InputSignal)
-	winMouseCB      = windows.NewCallback(winMouseHookProc)
-	winKeyboardCB   = windows.NewCallback(winKeyboardHookProc)
+	winHookActiveMu    sync.RWMutex
+	winHookActiveRunID uint64
+	winHookOnSignal    func(InputSignal)
+	winMouseCB         = windows.NewCallback(winMouseHookProc)
+	winKeyboardCB      = windows.NewCallback(winKeyboardHookProc)
 )
 
 func winMouseHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
@@ -108,6 +109,7 @@ func winKeyboardHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 
 type windowsInputMonitor struct {
 	mu       sync.Mutex
+	runID    uint64
 	running  bool
 	stopping atomic.Bool
 	threadID uint32
@@ -116,6 +118,25 @@ type windowsInputMonitor struct {
 
 func newPlatformInputMonitor(_ func(int) bool) InputMonitor {
 	return &windowsInputMonitor{}
+}
+
+func (m *windowsInputMonitor) clearIfRunID(runID uint64) {
+	m.mu.Lock()
+	cleared := false
+	if m.runID == runID {
+		m.running = false
+		m.threadID = 0
+		m.done = nil
+		cleared = true
+	}
+	m.mu.Unlock()
+	if cleared {
+		winHookActiveMu.Lock()
+		if winHookActiveRunID == runID {
+			winHookOnSignal = nil
+		}
+		winHookActiveMu.Unlock()
+	}
 }
 
 func (m *windowsInputMonitor) Start(onSignal func(InputSignal)) (bool, error) {
@@ -135,6 +156,8 @@ func (m *windowsInputMonitor) StartWithHealth(
 		m.mu.Unlock()
 		return MonitorStatusEvent{Health: MonitorHealthActive}, nil
 	}
+	m.runID++
+	runID := m.runID
 	m.running = true
 	m.stopping.Store(false)
 	done := make(chan struct{})
@@ -142,6 +165,7 @@ func (m *windowsInputMonitor) StartWithHealth(
 	m.mu.Unlock()
 
 	winHookActiveMu.Lock()
+	winHookActiveRunID = runID
 	winHookOnSignal = onSignal
 	winHookActiveMu.Unlock()
 
@@ -169,6 +193,7 @@ func (m *windowsInputMonitor) StartWithHealth(
 		mouseHook, _, _ := procSetWindowsHookExW.Call(winWHMouseLL, winMouseCB, 0, 0)
 		kbHook, _, _ := procSetWindowsHookExW.Call(winWHKeyboardLL, winKeyboardCB, 0, 0)
 		if mouseHook == 0 && kbHook == 0 {
+			m.clearIfRunID(runID)
 			startedCh <- startResult{
 				health: MonitorStatusEvent{Health: MonitorHealthUnavailable, Reason: "hook_failed"},
 			}
@@ -210,6 +235,9 @@ func (m *windowsInputMonitor) StartWithHealth(
 			//nolint:gosec // Win32 GetMessageW populates caller-allocated MSG struct synchronously.
 			ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
 			if int32(ret) <= 0 {
+				// Atomically clear this generation's running state BEFORE
+				// reporting fatal exit so backoff retry spawns a fresh loop.
+				m.clearIfRunID(runID)
 				if !m.stopping.Load() && onHealth != nil {
 					onHealth(MonitorStatusEvent{
 						Health: MonitorHealthUnavailable,
@@ -225,18 +253,13 @@ func (m *windowsInputMonitor) StartWithHealth(
 	res := <-startedCh
 	if res.health.Health == MonitorHealthUnavailable {
 		<-done
-		winHookActiveMu.Lock()
-		winHookOnSignal = nil
-		winHookActiveMu.Unlock()
-		m.mu.Lock()
-		m.running = false
-		m.threadID = 0
-		m.done = nil
-		m.mu.Unlock()
+		m.clearIfRunID(runID)
 		return res.health, nil
 	}
 	m.mu.Lock()
-	m.threadID = res.threadID
+	if m.runID == runID {
+		m.threadID = res.threadID
+	}
 	m.mu.Unlock()
 	return res.health, nil
 }
@@ -247,6 +270,7 @@ func (m *windowsInputMonitor) Stop() {
 		m.mu.Unlock()
 		return
 	}
+	m.runID++
 	m.stopping.Store(true)
 	tid := m.threadID
 	done := m.done

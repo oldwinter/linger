@@ -218,6 +218,7 @@ type Runtime struct {
 	lastHumanTakeoverRev uint64
 	humanTakeoverOpID    string
 	releaseHumanTakeover func()
+	browserPageGen       uint64
 	generation           uint64
 	execution            uint64
 	closed               bool
@@ -418,7 +419,7 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 		}
 		var pauseSig <-chan struct{}
 		if r.opts.HumanTakeover != nil {
-			pauseSig = r.opts.HumanTakeover.PauseSignal()
+			pauseSig = r.opts.HumanTakeover.PauseSignalFor(takeoverOpID)
 		}
 		var msg message
 		select {
@@ -482,7 +483,7 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 			}
 			lastID = msg.ID
 			var preCallTakeoverRev uint64
-			targetKey := uiCallTargetKey(msg.Namespace, msg.Method, msg.Arguments)
+			targetKey := r.uiCallTargetKey(takeoverOpID, msg.Namespace, msg.Method, msg.Arguments)
 			readOnly := isReadOnlyUICall(msg.Namespace, msg.Method, msg.Arguments)
 			freshGranting := isFreshObservationUICall(msg.Namespace, msg.Method)
 			if ht := r.opts.HumanTakeover; ht != nil {
@@ -552,10 +553,31 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 					// The action has completed; reject only this call so the
 					// script keeps its state and can read a smaller result.
 					err = c.send(hard, map[string]any{"type": "reply", "execution": execution, "id": msg.ID, "error": "UI call completed, but its result exceeds the byte limit; do not replay it"}, r.opts.Limits.MaxProtocolBytes)
-				} else if err == nil && freshGranting && r.opts.HumanTakeover != nil && preCallTakeoverRev > 0 && !isToolResultJSONError(value) {
-					// Clear fresh-observation requirement ONLY after the fresh
-					// screen/tree observation succeeded AND was delivered to the guest.
-					r.opts.HumanTakeover.RecordFreshObservation(takeoverOpID, targetKey, preCallTakeoverRev)
+				} else if err == nil && r.opts.HumanTakeover != nil {
+					if freshGranting && preCallTakeoverRev > 0 {
+						// Clear fresh-observation requirement ONLY after a
+						// non-empty valid observation for a concrete target
+						// succeeded AND was delivered to the guest.
+						switch msg.Namespace {
+						case "computer":
+							if obsKey := ResolveDesktopObservedTargetKey(msg.Method, msg.Arguments, value); obsKey != "" {
+								r.opts.HumanTakeover.RecordFreshObservation(takeoverOpID, obsKey, preCallTakeoverRev)
+							}
+						case "browser":
+							if IsValidFreshObservationResult(value) {
+								r.opts.HumanTakeover.RecordFreshObservation(takeoverOpID, targetKey, preCallTakeoverRev)
+							}
+						}
+					} else if !isToolResultJSONError(value) {
+						if isBrowserPageChangingUICall(msg.Namespace, msg.Method, msg.Arguments) {
+							r.mu.Lock()
+							r.browserPageGen++
+							r.mu.Unlock()
+							r.opts.HumanTakeover.InvalidateFreshObservation(takeoverOpID, "browser:")
+						} else if msg.Namespace == "computer" && msg.Method == "launch_app" {
+							r.opts.HumanTakeover.InvalidateFreshObservation(takeoverOpID, "desktop:")
+						}
+					}
 				}
 			}
 			if err != nil {
@@ -645,22 +667,36 @@ func isFreshObservationUICall(namespace, method string) bool {
 	}
 }
 
-func uiCallTargetKey(namespace, method string, args json.RawMessage) string {
+func isBrowserPageChangingUICall(namespace, method string, args json.RawMessage) bool {
+	if namespace != "browser" {
+		return false
+	}
+	switch method {
+	case "navigate", "browser_navigate", "navigate_back", "browser_navigate_back", "navigate_forward", "browser_navigate_forward", "close", "browser_close":
+		return true
+	case "tabs", "browser_tabs":
+		var params struct {
+			Action string `json:"action"`
+		}
+		if json.Unmarshal(args, &params) == nil {
+			act := strings.TrimSpace(params.Action)
+			return act != "" && act != "list"
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *Runtime) uiCallTargetKey(opID, namespace, method string, args json.RawMessage) string {
 	switch namespace {
 	case "computer":
-		if method == "get_desktop_state" {
-			return "desktop:*"
-		}
-		var params struct {
-			PID      *float64 `json:"pid"`
-			WindowID *float64 `json:"window_id"`
-		}
-		if json.Unmarshal(args, &params) == nil && params.PID != nil && *params.PID > 0 && params.WindowID != nil && *params.WindowID > 0 {
-			return fmt.Sprintf("desktop:%d:%d", int64(*params.PID), int64(*params.WindowID))
-		}
-		return "desktop:*"
+		return ResolveDesktopActionTargetKey(method, args)
 	case "browser":
-		return "browser:default"
+		r.mu.Lock()
+		gen := r.browserPageGen
+		r.mu.Unlock()
+		return BrowserTargetKey(opID, gen)
 	default:
 		return namespace + ":*"
 	}

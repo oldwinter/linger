@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,6 +43,9 @@ const (
 	// to ambiguous-source fallback monitors (such as IOHIDSystem idle polling)
 	// that cannot distinguish self-injected events by PID or source magic.
 	DefaultSelfInjectTail = 180 * time.Millisecond
+	// DefaultMonitorStableDuration is how long a restarted input monitor must
+	// remain healthy before resetting its crash-loop backoff counter.
+	DefaultMonitorStableDuration = 5 * time.Second
 )
 
 var (
@@ -62,6 +66,12 @@ var (
 	ErrControlScopeMismatch = WithErrorCode(
 		errors.New("control target does not match any active computer operation"),
 		"SCOPE_MISMATCH",
+	)
+	// ErrInvalidControlTarget is returned when a control request omits required
+	// scope, room_id, or pause_id fields or mixes mutually exclusive targets.
+	ErrInvalidControlTarget = WithErrorCode(
+		errors.New("control request is missing required scope or target fields"),
+		"INVALID_TARGET",
 	)
 	// ErrEmptyPrefsPatch is returned when a preference update supplies neither
 	// enabled nor resume_delay_seconds.
@@ -90,11 +100,11 @@ type HumanTakeoverControlTarget struct {
 	PauseID   string
 	RoomID    string
 	SessionID string
-	Scope     string // "room" | "device" | ""
+	Scope     string // "room" | "device"
 }
 
-// HumanTakeoverStopEvent describes which operations were terminally stopped by
-// a user StopControl action.
+// HumanTakeoverStopEvent describes the exact immutable snapshot of operations
+// terminally stopped by a user StopControl action.
 type HumanTakeoverStopEvent struct {
 	Scope        string
 	RoomID       string
@@ -292,6 +302,8 @@ type HumanTakeoverSnapshot struct {
 	LastInputKind          InputKind           `json:"last_input_kind,omitempty"`
 	ActiveOperations       int                 `json:"active_operations"`
 	ActiveRoomIDs          []string            `json:"active_room_ids,omitempty"`
+	PausedRoomIDs          []string            `json:"paused_room_ids,omitempty"`
+	RoomPauseIDs           map[string]string   `json:"room_pause_ids,omitempty"`
 	ActiveOperationIDs     []string            `json:"active_operation_ids,omitempty"`
 	ListenerHealth         MonitorHealth       `json:"listener_health,omitempty"`
 	ListenerDegraded       bool                `json:"listener_degraded,omitempty"`
@@ -309,6 +321,7 @@ type HumanTakeoverOptions struct {
 	PointerJitterPx       float64
 	CountdownTickInterval time.Duration
 	MonitorRestartBackoff []time.Duration
+	MonitorStableDuration time.Duration
 	OnStopControl         func()
 	OnStopControlTarget   func(HumanTakeoverStopEvent)
 }
@@ -319,8 +332,18 @@ type activeOpLease struct {
 	epoch            uint64
 	stopped          bool
 	stopCh           chan struct{}
+	status           HumanTakeoverStatus
+	pauseID          string
+	pausedAtWall     time.Time
+	resumeAtMono     time.Duration
+	resumeCh         chan struct{}
+	pauseSigCh       chan struct{}
 	requiredFreshRev uint64
 	observedTargets  map[string]uint64
+}
+
+func (l *activeOpLease) isPaused() bool {
+	return l != nil && !l.stopped && (l.status == HumanTakeoverStatusPausedCountdown || l.status == HumanTakeoverStatusPausedManual)
 }
 
 // HumanTakeoverController coordinates passive physical mouse/keyboard input
@@ -335,6 +358,7 @@ type HumanTakeoverController struct {
 	jitterPx              float64
 	tickInterval          time.Duration
 	monitorRestartBackoff []time.Duration
+	monitorStableDuration time.Duration
 	onStopControl         func()
 	onStopControlTarget   func(HumanTakeoverStopEvent)
 
@@ -354,7 +378,6 @@ type HumanTakeoverController struct {
 	nextAnonOpSeq          uint64
 	activeOpMap            map[string]*activeOpLease
 	activeOps              int // count of unstopped active leases
-	manualHoldPreserved    bool
 	pausedAtWall           time.Time
 	resumeAtMono           time.Duration
 	updatedAtWall          time.Time
@@ -368,7 +391,7 @@ type HumanTakeoverController struct {
 	listenerHealth         MonitorHealth
 	listenerDegraded       bool
 	listenerDegradedReason string
-	lastResumedRev         uint64
+	anonRequiredFreshRev   uint64
 	anonObservedTargets    map[string]uint64
 
 	// Monitor actor fields (serialized inside monitorActorLoop; never hold mu
@@ -380,9 +403,12 @@ type HumanTakeoverController struct {
 	monitorWakeCh                chan struct{}
 	monitorRetryCh               chan struct{}
 	monitorWaiters               []chan struct{}
+	monitorReadyCh               chan struct{}
+	monitorStartedMono           time.Duration
 	monitorRestartAttempts       int
 	monitorRestartExhausted      bool
 	monitorRestartBackoffPending bool
+	monitorFatalGen              uint64
 	monitorGen                   atomic.Uint64
 
 	// Single O(1) countdown goroutine fields.
@@ -425,6 +451,10 @@ func NewHumanTakeoverController(opts HumanTakeoverOptions) *HumanTakeoverControl
 	if len(backoff) == 0 {
 		backoff = []time.Duration{250 * time.Millisecond, 1 * time.Second, 4 * time.Second}
 	}
+	stableDur := opts.MonitorStableDuration
+	if stableDur <= 0 {
+		stableDur = DefaultMonitorStableDuration
+	}
 	instanceID := strings.TrimSpace(opts.DaemonInstanceID)
 	if instanceID == "" {
 		instanceID = "ht-" + rand.Text()
@@ -441,6 +471,7 @@ func NewHumanTakeoverController(opts HumanTakeoverOptions) *HumanTakeoverControl
 		jitterPx:              jitter,
 		tickInterval:          tick,
 		monitorRestartBackoff: backoff,
+		monitorStableDuration: stableDur,
 		onStopControl:         opts.OnStopControl,
 		onStopControlTarget:   opts.OnStopControlTarget,
 		prefs:                 prefs,
@@ -481,6 +512,85 @@ func (c *HumanTakeoverController) Prefs() HumanTakeoverPrefs {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.prefs
+}
+
+func (c *HumanTakeoverController) ensureMonitorReadyOpenLocked() {
+	if c.monitorReadyCh == nil {
+		c.monitorReadyCh = make(chan struct{})
+	}
+}
+
+func (c *HumanTakeoverController) closeMonitorReadyLocked() {
+	if c.monitorReadyCh != nil {
+		close(c.monitorReadyCh)
+		c.monitorReadyCh = nil
+	}
+}
+
+func (c *HumanTakeoverController) isMonitorPendingStartLocked() bool {
+	if c.closed || c.monitor == nil || !c.prefs.Enabled || c.activeOps <= 0 {
+		return false
+	}
+	if c.monitorStopping {
+		return true
+	}
+	return !c.monitorRunning && !c.monitorRestartExhausted && !c.monitorRestartBackoffPending
+}
+
+func (c *HumanTakeoverController) recomputeAggregateStatusLocked() chan struct{} {
+	var anyPaused bool
+	var anyCountdown bool
+	var earliestResume time.Duration
+	var latestPauseID string
+	var latestPausedAt time.Time
+
+	for _, lease := range c.activeOpMap {
+		if lease.stopped {
+			continue
+		}
+		if lease.isPaused() {
+			anyPaused = true
+			if lease.pauseID != "" && (latestPauseID == "" || lease.pausedAtWall.After(latestPausedAt) || (lease.pausedAtWall.Equal(latestPausedAt) && lease.pauseID > latestPauseID)) {
+				latestPauseID = lease.pauseID
+				latestPausedAt = lease.pausedAtWall
+			}
+			if lease.status == HumanTakeoverStatusPausedCountdown {
+				if !anyCountdown || lease.resumeAtMono < earliestResume {
+					earliestResume = lease.resumeAtMono
+				}
+				anyCountdown = true
+			}
+		}
+	}
+
+	var globalResumeToClose chan struct{}
+	if anyPaused {
+		if anyCountdown {
+			c.status = HumanTakeoverStatusPausedCountdown
+			c.resumeAtMono = earliestResume
+		} else {
+			c.status = HumanTakeoverStatusPausedManual
+			c.resumeAtMono = 0
+		}
+		c.pauseID = latestPauseID
+		c.pausedAtWall = latestPausedAt
+		if c.resumeCh == nil {
+			c.resumeCh = make(chan struct{})
+		}
+	} else {
+		c.status = c.activeStatusLocked()
+		c.pauseID = ""
+		c.pausedAtWall = time.Time{}
+		c.resumeAtMono = 0
+		if c.resumeCh != nil {
+			globalResumeToClose = c.resumeCh
+			c.resumeCh = nil
+		}
+		if c.pauseSigCh == nil {
+			c.pauseSigCh = make(chan struct{})
+		}
+	}
+	return globalResumeToClose
 }
 
 // UpdatePrefs validates, serializes, persists locally, and applies preference
@@ -525,7 +635,7 @@ func (c *HumanTakeoverController) UpdatePrefs(patch HumanTakeoverPrefsPatch) (Hu
 
 	var wakeCountdown bool
 	var needMonitorSync bool
-	var resumeChToClose chan struct{}
+	var toClose []chan struct{}
 
 	c.mu.Lock()
 	if c.closed {
@@ -539,52 +649,66 @@ func (c *HumanTakeoverController) UpdatePrefs(patch HumanTakeoverPrefsPatch) (Hu
 	c.stateSeq++
 
 	if !next.Enabled {
-		c.manualHoldPreserved = false
 		c.monitorRestartAttempts = 0
 		c.monitorRestartExhausted = false
+		c.monitorRestartBackoffPending = false
+		c.closeMonitorReadyLocked()
 		needMonitorSync = true
-		if c.isPausedLocked() {
-			c.status = c.activeStatusLocked()
-			c.pauseID = ""
-			c.pausedAtWall = time.Time{}
-			c.resumeAtMono = 0
-			rev := c.revision.Add(1)
-			c.markFreshObsRequiredLocked(rev)
-			resumeChToClose = c.resumeCh
-			c.resumeCh = nil
-			c.pauseSigCh = make(chan struct{})
+		var pausedLeases []*activeOpLease
+		for _, lease := range c.activeOpMap {
+			if lease.isPaused() {
+				pausedLeases = append(pausedLeases, lease)
+			} else if !lease.stopped {
+				lease.status = HumanTakeoverStatusIdle
+			}
+		}
+		if len(pausedLeases) > 0 {
+			toClose = append(toClose, c.resumeLeasesLocked(pausedLeases)...)
 			wakeCountdown = true
-		} else {
-			c.status = c.activeStatusLocked()
+		} else if ch := c.recomputeAggregateStatusLocked(); ch != nil {
+			toClose = append(toClose, ch)
 		}
 	} else {
 		if !prev.Enabled {
 			c.monitorRestartAttempts = 0
 			c.monitorRestartExhausted = false
+			c.monitorRestartBackoffPending = false
 		}
 		if c.activeOps > 0 {
 			needMonitorSync = true
-			if c.status == HumanTakeoverStatusIdle {
-				c.status = HumanTakeoverStatusMonitoring
+			for _, lease := range c.activeOpMap {
+				if !lease.stopped && lease.status == HumanTakeoverStatusIdle {
+					lease.status = HumanTakeoverStatusMonitoring
+				}
+			}
+			if !c.monitorRunning {
+				c.ensureMonitorReadyOpenLocked()
 			}
 		}
-		// Only adjust an active countdown when ResumeDelaySeconds actually changed.
-		if c.status == HumanTakeoverStatusPausedCountdown && next.ResumeDelaySeconds != prev.ResumeDelaySeconds {
-			if next.ResumeDelaySeconds == 0 {
-				c.status = HumanTakeoverStatusPausedManual
-				c.resumeAtMono = 0
-				wakeCountdown = true
-			} else {
-				c.resumeAtMono = nowMono + time.Duration(next.ResumeDelaySeconds)*time.Second
+		// Only adjust active countdowns when ResumeDelaySeconds actually changed.
+		if next.ResumeDelaySeconds != prev.ResumeDelaySeconds {
+			for _, lease := range c.activeOpMap {
+				if lease.stopped || lease.status != HumanTakeoverStatusPausedCountdown {
+					continue
+				}
+				if next.ResumeDelaySeconds == 0 {
+					lease.status = HumanTakeoverStatusPausedManual
+					lease.resumeAtMono = 0
+				} else {
+					lease.resumeAtMono = nowMono + time.Duration(next.ResumeDelaySeconds)*time.Second
+				}
 				wakeCountdown = true
 			}
+		}
+		if ch := c.recomputeAggregateStatusLocked(); ch != nil {
+			toClose = append(toClose, ch)
 		}
 	}
 	c.enqueueNotifyLocked()
 	c.mu.Unlock()
 
-	if resumeChToClose != nil {
-		close(resumeChToClose)
+	for _, ch := range toClose {
+		close(ch)
 	}
 	if wakeCountdown {
 		c.signalCountdownWake()
@@ -603,7 +727,9 @@ func (c *HumanTakeoverController) AcquireOperation() func() {
 
 // AcquireOperationWithMeta binds one Computer Use operation (with room/run/agent
 // ownership metadata) to the controller lifetime, lazily starting OS physical
-// input monitoring on 0 -> 1 and stopping it cleanly on 1 -> 0.
+// input monitoring on 0 -> 1 and stopping it cleanly on 1 -> 0. Each newly
+// registered task starts completely clean and never inherits pause state,
+// pauseId, or fresh-observation requirements from completed unrelated tasks.
 func (c *HumanTakeoverController) AcquireOperationWithMeta(meta HumanTakeoverOperation) (string, func()) {
 	if c == nil {
 		return "", func() {}
@@ -622,23 +748,26 @@ func (c *HumanTakeoverController) AcquireOperationWithMeta(meta HumanTakeoverOpe
 		opID = "op-anon-" + strconv.FormatUint(c.nextAnonOpSeq, 10)
 	}
 	meta.OperationID = opID
-	if existing, exists := c.activeOpMap[opID]; exists {
-		// Re-entrant acquire for the same operation ID: return no-op release
-		// so the primary owner still governs the operation's full lifetime.
+	if existing, exists := c.activeOpMap[opID]; exists && !existing.stopped {
+		// Re-entrant acquire for the same active operation ID: return no-op
+		// release so the primary owner still governs the operation's full lifetime.
 		existing.meta = mergeOpMeta(existing.meta, meta)
 		c.mu.Unlock()
 		return opID, func() {}
 	}
 	wasZero := c.activeOps == 0
+	initialStatus := HumanTakeoverStatusIdle
+	if c.prefs.Enabled {
+		initialStatus = HumanTakeoverStatusMonitoring
+	}
 	lease := &activeOpLease{
 		opID:            opID,
 		meta:            meta,
 		epoch:           c.currentEpoch,
 		stopCh:          make(chan struct{}),
+		status:          initialStatus,
+		pauseSigCh:      make(chan struct{}),
 		observedTargets: map[string]uint64{},
-	}
-	if c.lastResumedRev > 0 && c.freshObsPending.Load() {
-		lease.requiredFreshRev = c.lastResumedRev
 	}
 	c.activeOpMap[opID] = lease
 	c.activeOps++
@@ -646,27 +775,26 @@ func (c *HumanTakeoverController) AcquireOperationWithMeta(meta HumanTakeoverOpe
 		c.hasPointerAnchor = false
 		c.monitorRestartAttempts = 0
 		c.monitorRestartExhausted = false
+		c.monitorRestartBackoffPending = false
+		c.anonRequiredFreshRev = 0
+		clear(c.anonObservedTargets)
+		c.freshObsPending.Store(false)
 		if c.prefs.Enabled {
-			if c.manualHoldPreserved {
-				c.status = HumanTakeoverStatusPausedManual
-				if c.pauseID == "" {
-					c.pauseSeq++
-					c.pauseID = fmt.Sprintf("pause-%s-%d", c.daemonInstanceID, c.pauseSeq)
-				}
-				if c.resumeCh == nil {
-					c.resumeCh = make(chan struct{})
-				}
-				c.pauseSigCh = nil
-			} else if c.status == HumanTakeoverStatusIdle {
-				c.status = HumanTakeoverStatusMonitoring
+			if !c.monitorRunning || c.monitorStopping {
+				c.ensureMonitorReadyOpenLocked()
+				c.listenerHealth = MonitorHealthUnavailable
+				c.listenerDegraded = true
+				c.listenerDegradedReason = "monitor_starting"
 			}
 			shouldSyncMonitor = true
 			// Wait synchronously for Start() when no Stop() is currently in
-			// progress so callers can observe events immediately; avoid waiting
-			// while a Stop() is blocked so concurrent Stop + Acquire never deadlocks.
+			// progress; when Stop() is still running, return without deadlocking
+			// while keeping monitorReadyCh open so WaitIfPausedFor refuses to
+			// execute actions until the new monitor generation is actually ready.
 			waitMonitor = !c.monitorStopping
 		}
 	}
+	c.recomputeAggregateStatusLocked()
 	c.updatedAtWall = c.clock.NowWall()
 	c.stateSeq++
 	c.enqueueNotifyLocked()
@@ -700,7 +828,7 @@ func mergeOpMeta(prev, next HumanTakeoverOperation) HumanTakeoverOperation {
 func (c *HumanTakeoverController) releaseOperation(opID string) {
 	var needMonitorStop bool
 	var wakeCountdown bool
-	var resumeChToClose chan struct{}
+	var toClose []chan struct{}
 	var countdownDone chan struct{}
 
 	c.mu.Lock()
@@ -710,40 +838,34 @@ func (c *HumanTakeoverController) releaseOperation(opID string) {
 		return
 	}
 	delete(c.activeOpMap, opID)
+	if lease.resumeCh != nil {
+		toClose = append(toClose, lease.resumeCh)
+		lease.resumeCh = nil
+	}
 	if !lease.stopped && c.activeOps > 0 {
 		c.activeOps--
 	}
 	if c.activeOps == 0 {
 		needMonitorStop = true
-		preserveManual := c.status == HumanTakeoverStatusPausedManual
-		c.manualHoldPreserved = preserveManual
-		if preserveManual {
-			// Keep manual hold preserved across short-call releases while
-			// releasing OS hooks until the next operation resumes/acquires.
-			c.resumeAtMono = 0
-		} else {
-			c.status = HumanTakeoverStatusIdle
-			c.pauseID = ""
-			c.pausedAtWall = time.Time{}
-			c.resumeAtMono = 0
-			c.lastInputKind = ""
-			c.hasPointerAnchor = false
-			if c.resumeCh != nil {
-				resumeChToClose = c.resumeCh
-				c.resumeCh = nil
-			}
-			c.pauseSigCh = make(chan struct{})
-		}
+		c.lastInputKind = ""
+		c.hasPointerAnchor = false
+		c.anonRequiredFreshRev = 0
+		clear(c.anonObservedTargets)
+		c.freshObsPending.Store(false)
+		c.closeMonitorReadyLocked()
 		wakeCountdown = true
 		countdownDone = c.countdownDone
+	}
+	if ch := c.recomputeAggregateStatusLocked(); ch != nil {
+		toClose = append(toClose, ch)
 	}
 	c.updatedAtWall = c.clock.NowWall()
 	c.stateSeq++
 	c.enqueueNotifyLocked()
 	c.mu.Unlock()
 
-	if resumeChToClose != nil {
-		close(resumeChToClose)
+	for _, ch := range toClose {
+		close(ch)
 	}
 	if wakeCountdown {
 		c.signalCountdownWake()
@@ -782,7 +904,10 @@ func (c *HumanTakeoverController) syncMonitor(wait bool) {
 	c.mu.Unlock()
 
 	if done != nil {
-		<-done
+		select {
+		case <-done:
+		case <-c.closeCh:
+		}
 	}
 }
 
@@ -814,10 +939,16 @@ func (c *HumanTakeoverController) monitorActorLoop(actorDone chan struct{}) {
 			c.mu.Unlock()
 			continue
 		}
+		// Drain and wake ALL waiters (both pre-transition and those that
+		// arrived while Start/Stop was running) before sleeping or exiting so
+		// Close() never orphans any blocked releaseOperation waiter.
+		waiters = append(waiters, c.monitorWaiters...)
+		c.monitorWaiters = nil
 		for _, w := range waiters {
 			close(w)
 		}
 		if c.closed && !runningNow {
+			c.closeMonitorReadyLocked()
 			c.monitorActorRunning = false
 			c.mu.Unlock()
 			return
@@ -862,8 +993,16 @@ func (c *HumanTakeoverController) startMonitorInActor() {
 		}
 	}
 
+	var scheduleRetry time.Duration
 	c.mu.Lock()
-	if err != nil || health.Health == MonitorHealthUnavailable {
+	if c.monitorFatalGen == gen {
+		// A fatal health event arrived synchronously/concurrently BEFORE
+		// StartWithHealth returned (e.g. helper printed ready and exited
+		// immediately). Preserve the fatal state and any scheduled backoff
+		// retry instead of falsely marking the dead monitor as active.
+		c.monitorRunning = false
+		c.closeMonitorReadyLocked()
+	} else if err != nil || health.Health == MonitorHealthUnavailable {
 		c.monitorRunning = false
 		c.listenerHealth = MonitorHealthUnavailable
 		c.listenerDegraded = true
@@ -871,18 +1010,30 @@ func (c *HumanTakeoverController) startMonitorInActor() {
 		if c.listenerDegradedReason == "" {
 			c.listenerDegradedReason = "unavailable"
 		}
-		c.monitorRestartExhausted = true
+		if c.monitorRestartAttempts > 0 && c.monitorRestartAttempts < len(c.monitorRestartBackoff) && !c.closed && c.activeOps > 0 && c.prefs.Enabled {
+			scheduleRetry = c.monitorRestartBackoff[c.monitorRestartAttempts]
+			c.monitorRestartAttempts++
+			c.monitorRestartBackoffPending = true
+		} else {
+			c.monitorRestartExhausted = true
+		}
+		c.closeMonitorReadyLocked()
 	} else {
 		c.monitorRunning = true
-		c.monitorRestartAttempts = 0
+		c.monitorStartedMono = c.clock.NowMono()
 		c.monitorRestartExhausted = false
 		c.listenerHealth = health.Health
 		c.listenerDegraded = health.Health == MonitorHealthDegraded
 		c.listenerDegradedReason = health.Reason
+		c.closeMonitorReadyLocked()
 	}
 	c.stateSeq++
 	c.enqueueNotifyLocked()
 	c.mu.Unlock()
+
+	if scheduleRetry > 0 {
+		c.scheduleMonitorRetry(gen, scheduleRetry)
+	}
 }
 
 func (c *HumanTakeoverController) stopMonitorInActor() {
@@ -890,18 +1041,18 @@ func (c *HumanTakeoverController) stopMonitorInActor() {
 		return
 	}
 	// Advance monitorGen first so any in-flight native callbacks from the
-	// stopping monitor are discarded immediately.
+	// stopping monitor are discarded immediately, and NEVER keep advertising
+	// MonitorHealthActive while Stop() is blocking.
 	c.monitorGen.Add(1)
 	c.mu.Lock()
 	c.monitorStopping = true
-	c.mu.Unlock()
-
-	c.monitor.Stop()
-
-	c.mu.Lock()
-	c.monitorStopping = false
 	c.monitorRunning = false
-	if c.activeOps == 0 || !c.prefs.Enabled || c.closed {
+	if c.activeOps > 0 && c.prefs.Enabled && !c.closed {
+		c.ensureMonitorReadyOpenLocked()
+		c.listenerHealth = MonitorHealthUnavailable
+		c.listenerDegraded = true
+		c.listenerDegradedReason = "monitor_starting"
+	} else {
 		c.listenerHealth = MonitorHealthIdle
 		c.listenerDegraded = false
 		c.listenerDegradedReason = ""
@@ -909,6 +1060,45 @@ func (c *HumanTakeoverController) stopMonitorInActor() {
 	c.stateSeq++
 	c.enqueueNotifyLocked()
 	c.mu.Unlock()
+
+	c.monitor.Stop()
+
+	c.mu.Lock()
+	c.monitorStopping = false
+	c.monitorRunning = false
+	c.hasPointerAnchor = false
+	if c.activeOps == 0 || !c.prefs.Enabled || c.closed {
+		c.listenerHealth = MonitorHealthIdle
+		c.listenerDegraded = false
+		c.listenerDegradedReason = ""
+		c.closeMonitorReadyLocked()
+	}
+	c.stateSeq++
+	c.enqueueNotifyLocked()
+	c.mu.Unlock()
+}
+
+func (c *HumanTakeoverController) scheduleMonitorRetry(gen uint64, delay time.Duration) {
+	go func() {
+		tm := c.clock.NewTimer(delay)
+		defer tm.Stop()
+		select {
+		case <-c.closeCh:
+			return
+		case <-tm.C():
+			c.mu.Lock()
+			if c.closed || c.monitorGen.Load() != gen {
+				c.mu.Unlock()
+				return
+			}
+			c.monitorRestartBackoffPending = false
+			c.mu.Unlock()
+			select {
+			case c.monitorRetryCh <- struct{}{}:
+			default:
+			}
+		}
+	}()
 }
 
 func (c *HumanTakeoverController) handleMonitorHealth(gen uint64, ev MonitorStatusEvent) {
@@ -926,8 +1116,15 @@ func (c *HumanTakeoverController) handleMonitorHealth(gen uint64, ev MonitorStat
 	c.listenerDegraded = ev.Health == MonitorHealthDegraded || ev.Health == MonitorHealthUnavailable
 	c.listenerDegradedReason = ev.Reason
 	if ev.Fatal {
+		c.monitorFatalGen = gen
 		c.monitorRunning = false
 		if c.activeOps > 0 && c.prefs.Enabled {
+			// Reset backoff attempts ONLY if the monitor ran stably for at
+			// least monitorStableDuration; rapid ready->exit crash loops hit
+			// the backoff cap and stay explicitly unavailable.
+			if c.monitorStartedMono > 0 && c.clock.NowMono()-c.monitorStartedMono >= c.monitorStableDuration {
+				c.monitorRestartAttempts = 0
+			}
 			if c.monitorRestartAttempts < len(c.monitorRestartBackoff) {
 				scheduleRetry = c.monitorRestartBackoff[c.monitorRestartAttempts]
 				c.monitorRestartAttempts++
@@ -936,6 +1133,7 @@ func (c *HumanTakeoverController) handleMonitorHealth(gen uint64, ev MonitorStat
 				c.monitorRestartExhausted = true
 			}
 		}
+		c.closeMonitorReadyLocked()
 	}
 	c.updatedAtWall = c.clock.NowWall()
 	c.stateSeq++
@@ -943,25 +1141,7 @@ func (c *HumanTakeoverController) handleMonitorHealth(gen uint64, ev MonitorStat
 	c.mu.Unlock()
 
 	if scheduleRetry > 0 {
-		go func(delay time.Duration) {
-			tm := c.clock.NewTimer(delay)
-			defer tm.Stop()
-			select {
-			case <-c.closeCh:
-				return
-			case <-tm.C():
-				c.mu.Lock()
-				c.monitorRestartBackoffPending = false
-				closed := c.closed
-				c.mu.Unlock()
-				if !closed {
-					select {
-					case c.monitorRetryCh <- struct{}{}:
-					default:
-					}
-				}
-			}
-		}(scheduleRetry)
+		c.scheduleMonitorRetry(gen, scheduleRetry)
 	}
 }
 
@@ -1033,8 +1213,9 @@ func (c *HumanTakeoverController) BeginSelfInjection(tail time.Duration) func() 
 
 // HandleSignal processes one non-content physical input presence signal.
 // Self-injected events and sub-threshold pointer micro-jitter are discarded;
-// real physical human input immediately pauses CUA and arms/resets the
-// monotonic countdown timer without ever blocking on downstream locks or I/O.
+// real physical human input immediately pauses active CUA operations and
+// arms/resets the monotonic countdown timer without ever blocking on downstream
+// locks or I/O.
 func (c *HumanTakeoverController) HandleSignal(sig InputSignal) {
 	if c == nil {
 		return
@@ -1050,7 +1231,7 @@ func (c *HumanTakeoverController) HandleSignal(sig InputSignal) {
 
 	var startCountdown bool
 	var wakeCountdown bool
-	var pauseSigToClose chan struct{}
+	var pauseSigsToClose []chan struct{}
 
 	c.mu.Lock()
 	if c.closed || !c.prefs.Enabled || c.activeOps <= 0 {
@@ -1111,26 +1292,44 @@ func (c *HumanTakeoverController) HandleSignal(sig InputSignal) {
 	c.lastInputKind = sig.Kind
 	c.updatedAtWall = nowWall
 
-	wasPaused := c.isPausedLocked()
-	if !wasPaused {
-		c.pausedAtWall = nowWall
-		c.pauseSeq++
-		c.pauseID = fmt.Sprintf("pause-%s-%d", c.daemonInstanceID, c.pauseSeq)
-		if c.resumeCh == nil {
-			c.resumeCh = make(chan struct{})
+	var wavePauseID string
+	anyCountdown := false
+	for _, lease := range c.activeOpMap {
+		if lease.stopped {
+			continue
 		}
-		pauseSigToClose = c.pauseSigCh
+		if !lease.isPaused() {
+			if wavePauseID == "" {
+				c.pauseSeq++
+				wavePauseID = fmt.Sprintf("pause-%s-%d", c.daemonInstanceID, c.pauseSeq)
+			}
+			lease.pauseID = wavePauseID
+			lease.pausedAtWall = nowWall
+			if lease.resumeCh == nil {
+				lease.resumeCh = make(chan struct{})
+			}
+			if lease.pauseSigCh != nil {
+				pauseSigsToClose = append(pauseSigsToClose, lease.pauseSigCh)
+				lease.pauseSigCh = nil
+			}
+		}
+		// Keep explicit manual hold without re-arming auto-resume.
+		if lease.status == HumanTakeoverStatusPausedManual || c.prefs.ResumeDelaySeconds == 0 {
+			lease.status = HumanTakeoverStatusPausedManual
+			lease.resumeAtMono = 0
+		} else {
+			lease.status = HumanTakeoverStatusPausedCountdown
+			lease.resumeAtMono = nowMono + time.Duration(c.prefs.ResumeDelaySeconds)*time.Second
+			anyCountdown = true
+		}
+	}
+	if c.pauseSigCh != nil {
+		pauseSigsToClose = append(pauseSigsToClose, c.pauseSigCh)
 		c.pauseSigCh = nil
 	}
+	c.recomputeAggregateStatusLocked()
 
-	// If already in explicit manual hold (Keep Control or manual-only preset),
-	// keep manual hold without re-arming auto-resume.
-	if c.status == HumanTakeoverStatusPausedManual || c.prefs.ResumeDelaySeconds == 0 {
-		c.status = HumanTakeoverStatusPausedManual
-		c.resumeAtMono = 0
-	} else {
-		c.status = HumanTakeoverStatusPausedCountdown
-		c.resumeAtMono = nowMono + time.Duration(c.prefs.ResumeDelaySeconds)*time.Second
+	if anyCountdown {
 		if !c.countdownRunning {
 			c.countdownRunning = true
 			c.countdownDone = make(chan struct{})
@@ -1144,8 +1343,8 @@ func (c *HumanTakeoverController) HandleSignal(sig InputSignal) {
 	c.enqueueNotifyLocked()
 	c.mu.Unlock()
 
-	if pauseSigToClose != nil {
-		close(pauseSigToClose)
+	for _, ch := range pauseSigsToClose {
+		close(ch)
 	}
 	if startCountdown {
 		go c.countdownLoop(c.countdownDone)
@@ -1174,25 +1373,52 @@ func (c *HumanTakeoverController) countdownLoop(done chan struct{}) {
 
 	for {
 		c.mu.Lock()
-		if c.closed || c.status != HumanTakeoverStatusPausedCountdown || c.activeOps <= 0 {
+		if c.closed || c.activeOps <= 0 {
 			c.countdownRunning = false
 			c.mu.Unlock()
 			return
 		}
 		nowMono := c.clock.NowMono()
-		remaining := c.resumeAtMono - nowMono
-		if remaining <= 0 {
-			c.countdownRunning = false
-			resumeCh := c.completeResumeLocked()
+		var expired []*activeOpLease
+		var earliest time.Duration
+		hasPending := false
+		for _, lease := range c.activeOpMap {
+			if lease.stopped || lease.status != HumanTakeoverStatusPausedCountdown {
+				continue
+			}
+			if lease.resumeAtMono <= nowMono {
+				expired = append(expired, lease)
+			} else {
+				rem := lease.resumeAtMono - nowMono
+				if !hasPending || rem < earliest {
+					earliest = rem
+					hasPending = true
+				}
+			}
+		}
+		if len(expired) > 0 {
+			toClose := c.resumeLeasesLocked(expired)
+			stillHasCountdown := c.status == HumanTakeoverStatusPausedCountdown
+			if !stillHasCountdown {
+				c.countdownRunning = false
+			}
 			c.enqueueNotifyLocked()
 			c.mu.Unlock()
-			if resumeCh != nil {
-				close(resumeCh)
+			for _, ch := range toClose {
+				close(ch)
 			}
+			if !stillHasCountdown {
+				return
+			}
+			continue
+		}
+		if !hasPending {
+			c.countdownRunning = false
+			c.mu.Unlock()
 			return
 		}
 
-		waitDur := remaining
+		waitDur := earliest
 		isTick := false
 		if c.tickInterval > 0 && len(c.subscribers) > 0 && waitDur > c.tickInterval {
 			waitDur = c.tickInterval
@@ -1223,114 +1449,169 @@ func (c *HumanTakeoverController) countdownLoop(done chan struct{}) {
 	}
 }
 
-func (c *HumanTakeoverController) markFreshObsRequiredLocked(rev uint64) {
-	c.lastResumedRev = rev
+// resumeLeasesLocked transitions ONLY the matched leases from paused to active
+// monitoring, increments the freshness revision for those leases, and keeps
+// the last trusted pointer anchor intact while the monitor remains running
+// (P2-05) so the very first large physical pointer move after resume pauses.
+func (c *HumanTakeoverController) resumeLeasesLocked(leases []*activeOpLease) []chan struct{} {
+	if len(leases) == 0 {
+		return nil
+	}
+	rev := c.revision.Add(1)
 	c.freshObsPending.Store(true)
-	for _, lease := range c.activeOpMap {
-		if !lease.stopped {
-			lease.requiredFreshRev = rev
+	c.anonRequiredFreshRev = rev
+
+	var toClose []chan struct{}
+	for _, lease := range leases {
+		if lease == nil || lease.stopped {
+			continue
+		}
+		lease.status = c.activeStatusLocked()
+		lease.pauseID = ""
+		lease.pausedAtWall = time.Time{}
+		lease.resumeAtMono = 0
+		lease.requiredFreshRev = rev
+		if lease.resumeCh != nil {
+			toClose = append(toClose, lease.resumeCh)
+			lease.resumeCh = nil
+		}
+		if lease.pauseSigCh == nil {
+			lease.pauseSigCh = make(chan struct{})
 		}
 	}
-}
-
-func (c *HumanTakeoverController) completeResumeLocked() chan struct{} {
-	c.status = c.activeStatusLocked()
-	c.pauseID = ""
-	c.manualHoldPreserved = false
-	c.pausedAtWall = time.Time{}
-	c.resumeAtMono = 0
-	c.hasPointerAnchor = false
 	c.updatedAtWall = c.clock.NowWall()
 	c.stateSeq++
-	rev := c.revision.Add(1)
-	c.markFreshObsRequiredLocked(rev)
-	resumeCh := c.resumeCh
-	c.resumeCh = nil
-	c.pauseSigCh = make(chan struct{})
-	return resumeCh
+	if globalCh := c.recomputeAggregateStatusLocked(); globalCh != nil {
+		toClose = append(toClose, globalCh)
+	}
+	return toClose
 }
 
-func (c *HumanTakeoverController) validateControlTargetLocked(target HumanTakeoverControlTarget, requirePaused bool) ([]*activeOpLease, error) {
-	if target.PauseID != "" {
-		if !c.isPausedLocked() || c.pauseID != target.PauseID {
-			return nil, ErrStalePauseID
-		}
-	} else if requirePaused && !c.isPausedLocked() {
-		return nil, ErrStalePauseID
+func (c *HumanTakeoverController) validateControlTargetLocked(
+	target HumanTakeoverControlTarget,
+	action string,
+	requirePauseID bool,
+) ([]*activeOpLease, error) {
+	scope := strings.TrimSpace(target.Scope)
+	roomID := strings.TrimSpace(target.RoomID)
+	pauseID := strings.TrimSpace(target.PauseID)
+	sessionID := strings.TrimSpace(target.SessionID)
+
+	if scope != "room" && scope != "device" {
+		return nil, ErrInvalidControlTarget
 	}
 
-	if target.Scope == "device" {
+	if scope == "device" {
+		if roomID != "" {
+			return nil, ErrInvalidControlTarget
+		}
+		if requirePauseID && pauseID == "" {
+			return nil, ErrInvalidControlTarget
+		}
 		out := make([]*activeOpLease, 0, len(c.activeOpMap))
+		var pausedMatches []*activeOpLease
 		for _, lease := range c.activeOpMap {
-			if !lease.stopped {
-				out = append(out, lease)
+			if lease.stopped {
+				continue
 			}
+			out = append(out, lease)
+			if pauseID != "" && lease.isPaused() && lease.pauseID == pauseID {
+				pausedMatches = append(pausedMatches, lease)
+			}
+		}
+		if pauseID != "" {
+			if len(pausedMatches) == 0 {
+				return nil, ErrStalePauseID
+			}
+			return pausedMatches, nil
 		}
 		return out, nil
 	}
 
-	if roomID := strings.TrimSpace(target.RoomID); roomID != "" {
-		var matched []*activeOpLease
-		for _, lease := range c.activeOpMap {
-			if !lease.stopped && lease.meta.RoomID == roomID {
-				matched = append(matched, lease)
-			}
-		}
-		if len(matched) == 0 {
-			return nil, ErrControlScopeMismatch
-		}
-		return matched, nil
+	// scope == "room": room_id is ALWAYS required; pause_id is required for
+	// resume_now and keep_control so incomplete room payloads never silently
+	// affect other rooms or act on stale pause generations.
+	if roomID == "" {
+		return nil, ErrInvalidControlTarget
+	}
+	if (action == "resume_now" || action == "keep_control") && pauseID == "" {
+		return nil, ErrInvalidControlTarget
 	}
 
-	if sid := strings.TrimSpace(target.SessionID); sid != "" && sid != "cua:human-takeover" {
-		var matched []*activeOpLease
-		for _, lease := range c.activeOpMap {
-			if !lease.stopped && (lease.opID == sid || lease.meta.RunRef == sid) {
-				matched = append(matched, lease)
-			}
-		}
-		if len(matched) == 0 {
-			return nil, ErrControlScopeMismatch
-		}
-		return matched, nil
-	}
-
-	out := make([]*activeOpLease, 0, len(c.activeOpMap))
+	var matched []*activeOpLease
 	for _, lease := range c.activeOpMap {
-		if !lease.stopped {
-			out = append(out, lease)
+		if lease.stopped {
+			continue
 		}
+		if lease.meta.RoomID != roomID {
+			continue
+		}
+		if sessionID != "" && sessionID != "cua:human-takeover" && lease.opID != sessionID && lease.meta.RunRef != sessionID {
+			continue
+		}
+		matched = append(matched, lease)
 	}
-	return out, nil
+	if len(matched) == 0 {
+		return nil, ErrControlScopeMismatch
+	}
+	if pauseID != "" {
+		var pausedMatches []*activeOpLease
+		for _, lease := range matched {
+			if lease.isPaused() && lease.pauseID == pauseID {
+				pausedMatches = append(pausedMatches, lease)
+			}
+		}
+		if len(pausedMatches) == 0 {
+			return nil, ErrStalePauseID
+		}
+		return pausedMatches, nil
+	}
+	return matched, nil
 }
 
-// ResumeNow skips any remaining countdown (or releases manual hold), flags
-// forced fresh observation, and resumes paused CUA execution immediately.
+// ResumeNow skips any remaining countdown (or releases manual hold) across
+// active leases, flags forced fresh observation, and resumes immediately.
 func (c *HumanTakeoverController) ResumeNow() HumanTakeoverSnapshot {
-	snap, _ := c.ResumeNowWithTarget(HumanTakeoverControlTarget{Scope: "device"})
+	snap, _ := c.resumeWithTarget(HumanTakeoverControlTarget{Scope: "device"}, false)
 	return snap
 }
 
-// ResumeNowWithTarget validates pause/scope ownership before resuming.
+// ResumeNowWithTarget validates scope, room ownership, and pause_id before
+// resuming ONLY the matching leases (other paused rooms remain paused).
 func (c *HumanTakeoverController) ResumeNowWithTarget(target HumanTakeoverControlTarget) (HumanTakeoverSnapshot, error) {
+	return c.resumeWithTarget(target, target.Scope == "room")
+}
+
+// ResumeNowWithStrictTarget requires pause_id on both room and device scopes
+// (used by external HTTP/IPC endpoints).
+func (c *HumanTakeoverController) ResumeNowWithStrictTarget(target HumanTakeoverControlTarget) (HumanTakeoverSnapshot, error) {
+	return c.resumeWithTarget(target, true)
+}
+
+func (c *HumanTakeoverController) resumeWithTarget(target HumanTakeoverControlTarget, requirePauseID bool) (HumanTakeoverSnapshot, error) {
 	if c == nil {
 		return HumanTakeoverSnapshot{Status: HumanTakeoverStatusIdle}, nil
 	}
-	var resumeCh chan struct{}
+	var toClose []chan struct{}
 	var wakeCountdown bool
 
 	c.mu.Lock()
 	nowMono := c.clock.NowMono()
 	if !c.closed {
-		if target.PauseID != "" || target.RoomID != "" || (target.SessionID != "" && target.SessionID != "cua:human-takeover") {
-			if _, err := c.validateControlTargetLocked(target, target.PauseID != ""); err != nil {
-				snap := c.snapshotLocked(nowMono)
-				c.mu.Unlock()
-				return snap, err
+		matched, err := c.validateControlTargetLocked(target, "resume_now", requirePauseID)
+		if err != nil {
+			snap := c.snapshotLocked(nowMono)
+			c.mu.Unlock()
+			return snap, err
+		}
+		var pausedToResume []*activeOpLease
+		for _, lease := range matched {
+			if lease.isPaused() {
+				pausedToResume = append(pausedToResume, lease)
 			}
 		}
-		if c.isPausedLocked() || c.manualHoldPreserved {
-			resumeCh = c.completeResumeLocked()
+		if len(pausedToResume) > 0 {
+			toClose = c.resumeLeasesLocked(pausedToResume)
 			wakeCountdown = true
 			c.enqueueNotifyLocked()
 		}
@@ -1338,8 +1619,8 @@ func (c *HumanTakeoverController) ResumeNowWithTarget(target HumanTakeoverContro
 	snap := c.snapshotLocked(nowMono)
 	c.mu.Unlock()
 
-	if resumeCh != nil {
-		close(resumeCh)
+	for _, ch := range toClose {
+		close(ch)
 	}
 	if wakeCountdown {
 		c.signalCountdownWake()
@@ -1347,46 +1628,80 @@ func (c *HumanTakeoverController) ResumeNowWithTarget(target HumanTakeoverContro
 	return snap, nil
 }
 
-// KeepControl cancels the automatic countdown and holds automation paused in
-// manual takeover mode until the user explicitly chooses ResumeNow or StopControl.
+// KeepControl cancels the automatic countdown and holds all active leases
+// paused in manual takeover mode until ResumeNow or StopControl.
 func (c *HumanTakeoverController) KeepControl() HumanTakeoverSnapshot {
-	snap, _ := c.KeepControlWithTarget(HumanTakeoverControlTarget{Scope: "device"})
+	snap, _ := c.keepControlWithTarget(HumanTakeoverControlTarget{Scope: "device"}, false)
 	return snap
 }
 
-// KeepControlWithTarget validates pause/scope ownership before entering manual hold.
+// KeepControlWithTarget validates scope, room ownership, and pause_id before
+// placing ONLY the matching leases into manual hold.
 func (c *HumanTakeoverController) KeepControlWithTarget(target HumanTakeoverControlTarget) (HumanTakeoverSnapshot, error) {
+	return c.keepControlWithTarget(target, target.Scope == "room")
+}
+
+// KeepControlWithStrictTarget requires pause_id on both room and device scopes
+// (used by external HTTP/IPC endpoints).
+func (c *HumanTakeoverController) KeepControlWithStrictTarget(target HumanTakeoverControlTarget) (HumanTakeoverSnapshot, error) {
+	return c.keepControlWithTarget(target, true)
+}
+
+func (c *HumanTakeoverController) keepControlWithTarget(target HumanTakeoverControlTarget, requirePauseID bool) (HumanTakeoverSnapshot, error) {
 	if c == nil {
 		return HumanTakeoverSnapshot{Status: HumanTakeoverStatusIdle}, nil
 	}
 	var wakeCountdown bool
-	var pauseSigToClose chan struct{}
+	var pauseSigsToClose []chan struct{}
 
 	c.mu.Lock()
 	nowMono := c.clock.NowMono()
 	if !c.closed {
-		if target.PauseID != "" || target.RoomID != "" || (target.SessionID != "" && target.SessionID != "cua:human-takeover") {
-			if _, err := c.validateControlTargetLocked(target, target.PauseID != ""); err != nil {
-				snap := c.snapshotLocked(nowMono)
-				c.mu.Unlock()
-				return snap, err
-			}
+		matched, err := c.validateControlTargetLocked(target, "keep_control", requirePauseID)
+		if err != nil {
+			snap := c.snapshotLocked(nowMono)
+			c.mu.Unlock()
+			return snap, err
 		}
-		if c.isPausedLocked() || c.activeOps > 0 {
-			if !c.isPausedLocked() {
-				c.pausedAtWall = c.clock.NowWall()
+		if len(matched) > 0 {
+			nowWall := c.clock.NowWall()
+			// Device-wide KeepControl() with no explicit pause_id mints a fresh
+			// pause generation so any older pause_id is invalidated immediately.
+			var newPauseID string
+			if strings.TrimSpace(target.PauseID) == "" {
 				c.pauseSeq++
-				c.pauseID = fmt.Sprintf("pause-%s-%d", c.daemonInstanceID, c.pauseSeq)
-				if c.resumeCh == nil {
-					c.resumeCh = make(chan struct{})
+				newPauseID = fmt.Sprintf("pause-%s-%d", c.daemonInstanceID, c.pauseSeq)
+			}
+			for _, lease := range matched {
+				if lease.stopped {
+					continue
 				}
-				pauseSigToClose = c.pauseSigCh
+				if !lease.isPaused() {
+					lease.pausedAtWall = nowWall
+					if lease.resumeCh == nil {
+						lease.resumeCh = make(chan struct{})
+					}
+					if lease.pauseSigCh != nil {
+						pauseSigsToClose = append(pauseSigsToClose, lease.pauseSigCh)
+						lease.pauseSigCh = nil
+					}
+				}
+				if newPauseID != "" {
+					lease.pauseID = newPauseID
+					lease.pausedAtWall = nowWall
+				} else if lease.pauseID == "" {
+					c.pauseSeq++
+					lease.pauseID = fmt.Sprintf("pause-%s-%d", c.daemonInstanceID, c.pauseSeq)
+				}
+				lease.status = HumanTakeoverStatusPausedManual
+				lease.resumeAtMono = 0
+			}
+			if c.pauseSigCh != nil {
+				pauseSigsToClose = append(pauseSigsToClose, c.pauseSigCh)
 				c.pauseSigCh = nil
 			}
-			c.status = HumanTakeoverStatusPausedManual
-			c.manualHoldPreserved = true
-			c.resumeAtMono = 0
-			c.updatedAtWall = c.clock.NowWall()
+			c.recomputeAggregateStatusLocked()
+			c.updatedAtWall = nowWall
 			c.stateSeq++
 			wakeCountdown = true
 			c.enqueueNotifyLocked()
@@ -1395,8 +1710,8 @@ func (c *HumanTakeoverController) KeepControlWithTarget(target HumanTakeoverCont
 	snap := c.snapshotLocked(nowMono)
 	c.mu.Unlock()
 
-	if pauseSigToClose != nil {
-		close(pauseSigToClose)
+	for _, ch := range pauseSigsToClose {
+		close(ch)
 	}
 	if wakeCountdown {
 		c.signalCountdownWake()
@@ -1413,15 +1728,16 @@ func (c *HumanTakeoverController) StopControl() HumanTakeoverSnapshot {
 }
 
 // StopControlWithTarget terminally stops either the targeted room/session
-// operations or all operations on this device (when Scope=="device").
+// operations or all operations on this device (when Scope=="device"), emitting
+// an exact immutable snapshot of stopped operation IDs so delayed cleanup
+// callbacks never cancel unleased or newly started operations.
 func (c *HumanTakeoverController) StopControlWithTarget(target HumanTakeoverControlTarget) (HumanTakeoverSnapshot, error) {
 	if c == nil {
 		return HumanTakeoverSnapshot{Status: HumanTakeoverStatusIdle}, nil
 	}
-	var resumeCh chan struct{}
+	var toClose []chan struct{}
 	var wakeCountdown bool
 	var stopMonitor bool
-	var stopChs []chan struct{}
 	var stopEvent HumanTakeoverStopEvent
 	var onStop func()
 	var onStopTarget func(HumanTakeoverStopEvent)
@@ -1429,22 +1745,29 @@ func (c *HumanTakeoverController) StopControlWithTarget(target HumanTakeoverCont
 	c.mu.Lock()
 	nowMono := c.clock.NowMono()
 	if !c.closed {
-		matched, err := c.validateControlTargetLocked(target, false)
+		matched, err := c.validateControlTargetLocked(target, "stop_control", false)
 		if err != nil {
 			snap := c.snapshotLocked(nowMono)
 			c.mu.Unlock()
 			return snap, err
 		}
-		isDeviceScope := target.Scope == "device" || (strings.TrimSpace(target.RoomID) == "" && (strings.TrimSpace(target.SessionID) == "" || target.SessionID == "cua:human-takeover"))
+		isDeviceScope := strings.TrimSpace(target.Scope) == "device"
 
 		stoppedIDs := make([]string, 0, len(matched))
 		for _, lease := range matched {
 			if !lease.stopped {
 				lease.stopped = true
+				lease.status = HumanTakeoverStatusIdle
+				lease.pauseID = ""
+				lease.resumeAtMono = 0
 				if c.activeOps > 0 {
 					c.activeOps--
 				}
-				stopChs = append(stopChs, lease.stopCh)
+				toClose = append(toClose, lease.stopCh)
+				if lease.resumeCh != nil {
+					toClose = append(toClose, lease.resumeCh)
+					lease.resumeCh = nil
+				}
 			}
 			stoppedIDs = append(stoppedIDs, lease.opID)
 		}
@@ -1453,30 +1776,25 @@ func (c *HumanTakeoverController) StopControlWithTarget(target HumanTakeoverCont
 		if isDeviceScope || c.activeOps == 0 {
 			c.stoppedEpoch = c.currentEpoch
 			c.currentEpoch++
-			c.status = HumanTakeoverStatusIdle
-			c.pauseID = ""
-			c.manualHoldPreserved = false
-			c.pausedAtWall = time.Time{}
-			c.resumeAtMono = 0
 			c.hasPointerAnchor = false
-			c.updatedAtWall = c.clock.NowWall()
-			c.stateSeq++
-			rev := c.revision.Add(1)
-			c.markFreshObsRequiredLocked(rev)
-			resumeCh = c.resumeCh
-			c.resumeCh = nil
-			c.pauseSigCh = make(chan struct{})
+			c.anonRequiredFreshRev = 0
+			clear(c.anonObservedTargets)
+			c.freshObsPending.Store(false)
+			c.closeMonitorReadyLocked()
 			wakeCountdown = true
 			stopMonitor = true
-		} else {
-			c.updatedAtWall = c.clock.NowWall()
-			c.stateSeq++
-			c.revision.Add(1)
 		}
+		if globalCh := c.recomputeAggregateStatusLocked(); globalCh != nil {
+			toClose = append(toClose, globalCh)
+		}
+		c.updatedAtWall = c.clock.NowWall()
+		c.stateSeq++
+		c.revision.Add(1)
+
 		stopEvent = HumanTakeoverStopEvent{
 			Scope:        map[bool]string{true: "device", false: "room"}[isDeviceScope],
 			RoomID:       strings.TrimSpace(target.RoomID),
-			OperationIDs: stoppedIDs,
+			OperationIDs: slices.Clone(stoppedIDs),
 		}
 		onStop = c.onStopControl
 		onStopTarget = c.onStopControlTarget
@@ -1485,11 +1803,8 @@ func (c *HumanTakeoverController) StopControlWithTarget(target HumanTakeoverCont
 	snap := c.snapshotLocked(nowMono)
 	c.mu.Unlock()
 
-	for _, ch := range stopChs {
+	for _, ch := range toClose {
 		close(ch)
-	}
-	if resumeCh != nil {
-		close(resumeCh)
 	}
 	if wakeCountdown {
 		c.signalCountdownWake()
@@ -1505,7 +1820,7 @@ func (c *HumanTakeoverController) StopControlWithTarget(target HumanTakeoverCont
 	return snap, nil
 }
 
-// IsPaused reports whether human input currently holds CUA paused.
+// IsPaused reports whether any active lease is currently held paused for human input.
 func (c *HumanTakeoverController) IsPaused() bool {
 	if c == nil {
 		return false
@@ -1514,6 +1829,26 @@ func (c *HumanTakeoverController) IsPaused() bool {
 	paused := !c.closed && c.isPausedLocked()
 	c.mu.Unlock()
 	return paused
+}
+
+// IsPausedFor reports whether opID specifically is currently held paused for
+// human input (or whether any active lease is paused when opID is empty).
+func (c *HumanTakeoverController) IsPausedFor(opID string) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	if opID != "" {
+		if lease, ok := c.activeOpMap[opID]; ok {
+			return lease.isPaused()
+		}
+		return false
+	}
+	return c.isPausedLocked()
 }
 
 // IsStoppedFor reports whether opID (or the current anonymous epoch when opID
@@ -1528,6 +1863,7 @@ func (c *HumanTakeoverController) IsStoppedFor(opID string) bool {
 		if lease, ok := c.activeOpMap[opID]; ok {
 			return lease.stopped || lease.epoch <= c.stoppedEpoch
 		}
+		return false
 	}
 	if c.activeOps == 0 && c.stoppedEpoch > 0 && c.hasStoppedLeaseLocked() {
 		return true
@@ -1544,15 +1880,33 @@ func (c *HumanTakeoverController) hasStoppedLeaseLocked() bool {
 	return false
 }
 
-// PauseSignal returns a channel that is closed immediately when human input
-// pauses execution (or is already closed if currently paused). Callers can
-// select on it to interrupt long waits without polling.
+// PauseSignal returns a channel closed immediately when human input pauses
+// execution (or already closed if currently paused).
 func (c *HumanTakeoverController) PauseSignal() <-chan struct{} {
+	return c.PauseSignalFor("")
+}
+
+// PauseSignalFor returns a channel closed immediately when opID is paused for
+// human input (or already closed if opID is already paused).
+func (c *HumanTakeoverController) PauseSignalFor(opID string) <-chan struct{} {
 	if c == nil {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if opID != "" {
+		if lease, ok := c.activeOpMap[opID]; ok {
+			if lease.isPaused() {
+				ch := make(chan struct{})
+				close(ch)
+				return ch
+			}
+			if lease.pauseSigCh == nil {
+				lease.pauseSigCh = make(chan struct{})
+			}
+			return lease.pauseSigCh
+		}
+	}
 	if c.isPausedLocked() {
 		ch := make(chan struct{})
 		close(ch)
@@ -1574,10 +1928,7 @@ func (c *HumanTakeoverController) Revision() uint64 {
 }
 
 // ConsumeFreshObservationRequired returns true once after a human-takeover
-// resume for compatibility callers. Operation-scoped callers should prefer
-// RequiresFreshObservation / RecordFreshObservation so freshness persists
-// across executions and is cleared only by a verified observation of the
-// matching target.
+// resume for compatibility callers.
 func (c *HumanTakeoverController) ConsumeFreshObservationRequired() bool {
 	if c == nil {
 		return false
@@ -1586,7 +1937,8 @@ func (c *HumanTakeoverController) ConsumeFreshObservationRequired() bool {
 }
 
 // RequiresFreshObservation reports whether opID must obtain a fresh visual/tree
-// observation for targetKey before dispatching any mutating action.
+// observation for targetKey before dispatching any mutating action. New
+// operations never inherit fresh-observation requirements from earlier tasks.
 func (c *HumanTakeoverController) RequiresFreshObservation(opID, targetKey string) (bool, uint64) {
 	if c == nil {
 		return false, 0
@@ -1596,16 +1948,15 @@ func (c *HumanTakeoverController) RequiresFreshObservation(opID, targetKey strin
 	var reqRev uint64
 	var obs map[string]uint64
 	if opID != "" {
-		if lease, ok := c.activeOpMap[opID]; ok {
-			reqRev = lease.requiredFreshRev
-			obs = lease.observedTargets
+		lease, ok := c.activeOpMap[opID]
+		if !ok {
+			return false, 0
 		}
-	}
-	if reqRev == 0 {
-		reqRev = c.lastResumedRev
-		if obs == nil {
-			obs = c.anonObservedTargets
-		}
+		reqRev = lease.requiredFreshRev
+		obs = lease.observedTargets
+	} else {
+		reqRev = c.anonRequiredFreshRev
+		obs = c.anonObservedTargets
 	}
 	if reqRev == 0 {
 		return false, 0
@@ -1616,32 +1967,31 @@ func (c *HumanTakeoverController) RequiresFreshObservation(opID, targetKey strin
 	return true, reqRev
 }
 
+// isTargetObservedLocked enforces strict target binding with zero wildcard
+// cross-window or cross-PID bleed:
+//   - "desktop:<pid>:<wid>" is satisfied ONLY by exact "desktop:<pid>:<wid>" or
+//     an explicit whole-desktop "desktop:full" observation.
+//   - "desktop:pid:<pid>" is satisfied ONLY by "desktop:pid:<pid>", any concrete
+//     window "desktop:<pid>:<wid>" of that SAME pid, or "desktop:full".
+//   - "desktop:full" (untargeted move_cursor / untargeted run_script) is
+//     satisfied ONLY by an explicit whole-desktop "desktop:full" observation.
+//   - "browser:<session>:gen:<N>" is satisfied ONLY by exact match on that
+//     session and page/tab generation.
 func isTargetObservedLocked(obs map[string]uint64, targetKey string, reqRev uint64) bool {
-	if len(obs) == 0 {
+	if len(obs) == 0 || targetKey == "" {
 		return false
 	}
 	if obs[targetKey] >= reqRev {
 		return true
 	}
-	switch {
-	case strings.HasPrefix(targetKey, "desktop:"):
-		if obs["desktop:*"] >= reqRev {
+	if strings.HasPrefix(targetKey, "desktop:") {
+		if obs["desktop:full"] >= reqRev {
 			return true
 		}
-		if targetKey == "desktop:*" {
+		if pidStr, ok := strings.CutPrefix(targetKey, "desktop:pid:"); ok && pidStr != "" {
+			prefix := "desktop:" + pidStr + ":"
 			for k, v := range obs {
-				if strings.HasPrefix(k, "desktop:") && v >= reqRev {
-					return true
-				}
-			}
-		}
-	case strings.HasPrefix(targetKey, "browser:"):
-		if obs["browser:*"] >= reqRev {
-			return true
-		}
-		if targetKey == "browser:*" {
-			for k, v := range obs {
-				if strings.HasPrefix(k, "browser:") && v >= reqRev {
+				if strings.HasPrefix(k, prefix) && v >= reqRev {
 					return true
 				}
 			}
@@ -1669,10 +2019,241 @@ func (c *HumanTakeoverController) RecordFreshObservation(opID, targetKey string,
 			}
 			return
 		}
+		return
 	}
 	if observedAtRev > c.anonObservedTargets[targetKey] {
 		c.anonObservedTargets[targetKey] = observedAtRev
 	}
+}
+
+// InvalidateFreshObservation revokes previously recorded fresh observations
+// matching targetPrefix for opID (e.g. "browser:" after browser_tabs select /
+// navigation, or "desktop:" after launch_app replaces the window), forcing a
+// fresh observation before the next mutating action whenever this operation has
+// an active post-pause freshness requirement.
+func (c *HumanTakeoverController) InvalidateFreshObservation(opID, targetPrefix string) {
+	if c == nil || targetPrefix == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var obs map[string]uint64
+	if opID != "" {
+		if lease, ok := c.activeOpMap[opID]; ok {
+			obs = lease.observedTargets
+		}
+	} else {
+		obs = c.anonObservedTargets
+	}
+	for k := range obs {
+		if strings.HasPrefix(k, targetPrefix) {
+			delete(obs, k)
+		}
+	}
+}
+
+var (
+	obsHeaderPIDRe = regexp.MustCompile(`\bpid=(\d+)\b`)
+	obsHeaderWIDRe = regexp.MustCompile(`\bwindow_id=(\d+)\b`)
+)
+
+// IsValidFreshObservationResult reports whether raw is a non-error JSON tool
+// result containing at least one usable observation payload (non-empty text,
+// non-empty image data, or non-empty structured accessibility/window content).
+// Empty payloads such as `{"content":[]}` are rejected.
+func IsValidFreshObservationResult(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var parsed struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+			Data string `json:"data"`
+		} `json:"content"`
+		Structured map[string]any `json:"structuredContent"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil || parsed.IsError {
+		return false
+	}
+	for _, item := range parsed.Content {
+		if strings.TrimSpace(item.Text) != "" {
+			return true
+		}
+		if item.Type == "image" && strings.TrimSpace(item.Data) != "" {
+			return true
+		}
+	}
+	for _, key := range []string{"tree", "tree_diff", "snapshot", "image", "screenshot"} {
+		if s, ok := parsed.Structured[key].(string); ok && strings.TrimSpace(s) != "" {
+			return true
+		}
+	}
+	for _, key := range []string{"elements", "windows"} {
+		if arr, ok := parsed.Structured[key].([]any); ok && len(arr) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func extractJSONPositiveInt(m map[string]any, keys ...string) int64 {
+	for _, k := range keys {
+		raw, ok := m[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case float64:
+			if v > 0 {
+				return int64(v)
+			}
+		case int64:
+			if v > 0 {
+				return v
+			}
+		case int:
+			if v > 0 {
+				return int64(v)
+			}
+		case json.Number:
+			if n, err := v.Int64(); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+// ResolveDesktopActionTargetKey computes the strict freshness target key for a
+// mutating desktop action from its arguments. Untargeted actions map to
+// "desktop:full" so observing a single window can never authorize them.
+func ResolveDesktopActionTargetKey(method string, args json.RawMessage) string {
+	if method == "get_desktop_state" {
+		return "desktop:full"
+	}
+	var m map[string]any
+	if json.Unmarshal(args, &m) == nil {
+		pid := extractJSONPositiveInt(m, "pid")
+		wid := extractJSONPositiveInt(m, "window_id", "windowId")
+		if method == "run_script" {
+			if sub, ok := m["args"].(map[string]any); ok {
+				if pid == 0 {
+					pid = extractJSONPositiveInt(sub, "pid")
+				}
+				if wid == 0 {
+					wid = extractJSONPositiveInt(sub, "window_id", "windowId")
+				}
+			}
+		}
+		if pid > 0 && wid > 0 {
+			return fmt.Sprintf("desktop:%d:%d", pid, wid)
+		}
+		if pid > 0 {
+			return fmt.Sprintf("desktop:pid:%d", pid)
+		}
+	}
+	return "desktop:full"
+}
+
+// ResolveDesktopActionTargetKeyFromMap computes the strict freshness target key
+// from an already-decoded argument map (e.g. after window_id resolution).
+func ResolveDesktopActionTargetKeyFromMap(method string, m map[string]any) string {
+	if method == "get_desktop_state" {
+		return "desktop:full"
+	}
+	if m != nil {
+		pid := extractJSONPositiveInt(m, "pid")
+		wid := extractJSONPositiveInt(m, "window_id", "windowId")
+		if method == "run_script" {
+			if sub, ok := m["args"].(map[string]any); ok {
+				if pid == 0 {
+					pid = extractJSONPositiveInt(sub, "pid")
+				}
+				if wid == 0 {
+					wid = extractJSONPositiveInt(sub, "window_id", "windowId")
+				}
+			}
+		}
+		if pid > 0 && wid > 0 {
+			return fmt.Sprintf("desktop:%d:%d", pid, wid)
+		}
+		if pid > 0 {
+			return fmt.Sprintf("desktop:pid:%d", pid)
+		}
+	}
+	return "desktop:full"
+}
+
+// ResolveDesktopObservedTargetKey validates raw as a non-empty observation and
+// extracts the concrete observed target ("desktop:<pid>:<wid>" or
+// "desktop:full"). Returns "" if the observation is empty/errored or if a
+// get_window_state call lacks a concrete resolved pid AND window_id.
+func ResolveDesktopObservedTargetKey(method string, args, result json.RawMessage) string {
+	if !IsValidFreshObservationResult(result) {
+		return ""
+	}
+	if method == "get_desktop_state" {
+		return "desktop:full"
+	}
+	if method != "get_window_state" {
+		return ""
+	}
+	var argMap map[string]any
+	var pid, wid int64
+	if json.Unmarshal(args, &argMap) == nil {
+		pid = extractJSONPositiveInt(argMap, "pid")
+		wid = extractJSONPositiveInt(argMap, "window_id", "windowId")
+	}
+	if pid == 0 || wid == 0 {
+		var res struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+			Structured map[string]any `json:"structuredContent"`
+		}
+		if json.Unmarshal(result, &res) == nil {
+			if res.Structured != nil {
+				if pid == 0 {
+					pid = extractJSONPositiveInt(res.Structured, "pid")
+				}
+				if wid == 0 {
+					wid = extractJSONPositiveInt(res.Structured, "window_id", "windowId")
+				}
+			}
+			for _, item := range res.Content {
+				if pid == 0 {
+					if m := obsHeaderPIDRe.FindStringSubmatch(item.Text); len(m) == 2 {
+						if n, err := strconv.ParseInt(m[1], 10, 64); err == nil && n > 0 {
+							pid = n
+						}
+					}
+				}
+				if wid == 0 {
+					if m := obsHeaderWIDRe.FindStringSubmatch(item.Text); len(m) == 2 {
+						if n, err := strconv.ParseInt(m[1], 10, 64); err == nil && n > 0 {
+							wid = n
+						}
+					}
+				}
+			}
+		}
+	}
+	if pid > 0 && wid > 0 {
+		return fmt.Sprintf("desktop:%d:%d", pid, wid)
+	}
+	return ""
+}
+
+// BrowserTargetKey builds a concrete session+generation freshness key so tab
+// switches or navigations immediately invalidate prior page observations.
+func BrowserTargetKey(sessionKey string, pageGen uint64) string {
+	key := strings.TrimSpace(sessionKey)
+	if key == "" {
+		key = "default"
+	}
+	return fmt.Sprintf("browser:%s:gen:%d", key, pageGen)
 }
 
 // WaitIfPaused blocks without holding locks while execution is paused for
@@ -1681,8 +2262,9 @@ func (c *HumanTakeoverController) WaitIfPaused(ctx context.Context) (bool, error
 	return c.WaitIfPausedFor(ctx, "")
 }
 
-// WaitIfPausedFor blocks without holding locks while execution is paused for
-// human input, returning ErrHumanKeptControl immediately if opID (or its
+// WaitIfPausedFor blocks without holding locks while opID is paused for human
+// input OR while a newly acquired monitor generation is still starting behind
+// a draining Stop(), returning ErrHumanKeptControl immediately if opID (or its
 // operation epoch) was terminally stopped.
 func (c *HumanTakeoverController) WaitIfPausedFor(ctx context.Context, opID string) (bool, error) {
 	if c == nil {
@@ -1699,23 +2281,56 @@ func (c *HumanTakeoverController) WaitIfPausedFor(ctx context.Context, opID stri
 			return false, nil
 		}
 		var opStopCh <-chan struct{}
+		var lease *activeOpLease
 		if opID != "" {
-			if lease, ok := c.activeOpMap[opID]; ok {
-				if lease.stopped || lease.epoch <= c.stoppedEpoch {
+			if l, ok := c.activeOpMap[opID]; ok {
+				if l.stopped || l.epoch <= c.stoppedEpoch {
 					c.mu.Unlock()
 					return false, ErrHumanKeptControl
 				}
-				opStopCh = lease.stopCh
+				lease = l
+				opStopCh = l.stopCh
 			}
 		} else if c.activeOps == 0 && c.stoppedEpoch > 0 && c.hasStoppedLeaseLocked() {
 			c.mu.Unlock()
 			return false, ErrHumanKeptControl
 		}
-		if !c.isPausedLocked() {
+
+		// Never allow a newly acquired operation to proceed unprotected while
+		// the previous monitor generation's Stop() is still blocking and the
+		// new generation's Start() has not yet completed.
+		if c.isMonitorPendingStartLocked() {
+			c.ensureMonitorReadyOpenLocked()
+			readyCh := c.monitorReadyCh
+			c.mu.Unlock()
+			select {
+			case <-opStopCh:
+				return false, ErrHumanKeptControl
+			case <-readyCh:
+				continue
+			case <-c.closeCh:
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				return false, nil
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		}
+
+		var paused bool
+		var ch chan struct{}
+		if lease != nil {
+			paused = lease.isPaused()
+			ch = lease.resumeCh
+		} else if opID == "" {
+			paused = c.isPausedLocked()
+			ch = c.resumeCh
+		}
+		if !paused {
 			c.mu.Unlock()
 			return resumedAny, nil
 		}
-		ch := c.resumeCh
 		c.waiters.Add(1)
 		c.mu.Unlock()
 
@@ -1728,8 +2343,8 @@ func (c *HumanTakeoverController) WaitIfPausedFor(ctx context.Context, opID stri
 			c.mu.Lock()
 			stopped := false
 			if opID != "" {
-				if lease, ok := c.activeOpMap[opID]; ok {
-					stopped = lease.stopped || lease.epoch <= c.stoppedEpoch
+				if l, ok := c.activeOpMap[opID]; ok {
+					stopped = l.stopped || l.epoch <= c.stoppedEpoch
 				}
 			} else if c.activeOps == 0 && c.stoppedEpoch > 0 && c.hasStoppedLeaseLocked() {
 				stopped = true
@@ -1841,11 +2456,10 @@ func (c *HumanTakeoverController) Close() {
 	if c == nil {
 		return
 	}
-	var resumeCh chan struct{}
+	var toClose []chan struct{}
 	var countdownDone chan struct{}
 	var monitorActorDone chan struct{}
 	var notifyDone chan struct{}
-	var stopChs []chan struct{}
 
 	c.mu.Lock()
 	if c.closed {
@@ -1854,21 +2468,27 @@ func (c *HumanTakeoverController) Close() {
 	}
 	c.closed = true
 	close(c.closeCh)
+	c.closeMonitorReadyLocked()
 	c.status = HumanTakeoverStatusIdle
 	c.pauseID = ""
-	c.manualHoldPreserved = false
 	for _, lease := range c.activeOpMap {
 		if !lease.stopped {
 			lease.stopped = true
-			stopChs = append(stopChs, lease.stopCh)
+			toClose = append(toClose, lease.stopCh)
+		}
+		if lease.resumeCh != nil {
+			toClose = append(toClose, lease.resumeCh)
+			lease.resumeCh = nil
 		}
 	}
 	clear(c.activeOpMap)
 	c.activeOps = 0
 	c.pausedAtWall = time.Time{}
 	c.resumeAtMono = 0
-	resumeCh = c.resumeCh
-	c.resumeCh = nil
+	if c.resumeCh != nil {
+		toClose = append(toClose, c.resumeCh)
+		c.resumeCh = nil
+	}
 	countdownDone = c.countdownDone
 	monitorActorDone = c.monitorActorDone
 	notifyDone = c.notifyDone
@@ -1883,11 +2503,8 @@ func (c *HumanTakeoverController) Close() {
 	}
 	c.mu.Unlock()
 
-	for _, ch := range stopChs {
+	for _, ch := range toClose {
 		close(ch)
-	}
-	if resumeCh != nil {
-		close(resumeCh)
 	}
 	c.signalCountdownWake()
 	if monitorActorDone != nil {
@@ -1928,6 +2545,8 @@ func (c *HumanTakeoverController) snapshotLocked(nowMono time.Duration) HumanTak
 		updatedAt = c.clock.NowWall()
 	}
 	roomSet := map[string]struct{}{}
+	pausedRoomSet := map[string]struct{}{}
+	roomPauseIDs := map[string]string{}
 	opIDs := make([]string, 0, len(c.activeOpMap))
 	for _, lease := range c.activeOpMap {
 		if lease.stopped {
@@ -1936,6 +2555,12 @@ func (c *HumanTakeoverController) snapshotLocked(nowMono time.Duration) HumanTak
 		opIDs = append(opIDs, lease.opID)
 		if lease.meta.RoomID != "" {
 			roomSet[lease.meta.RoomID] = struct{}{}
+			if lease.isPaused() {
+				pausedRoomSet[lease.meta.RoomID] = struct{}{}
+				if lease.pauseID != "" {
+					roomPauseIDs[lease.meta.RoomID] = lease.pauseID
+				}
+			}
 		}
 	}
 	slices.Sort(opIDs)
@@ -1944,6 +2569,25 @@ func (c *HumanTakeoverController) snapshotLocked(nowMono time.Duration) HumanTak
 		roomIDs = append(roomIDs, r)
 	}
 	slices.Sort(roomIDs)
+	pausedRoomIDs := make([]string, 0, len(pausedRoomSet))
+	for r := range pausedRoomSet {
+		pausedRoomIDs = append(pausedRoomIDs, r)
+	}
+	slices.Sort(pausedRoomIDs)
+	if len(roomPauseIDs) == 0 {
+		roomPauseIDs = nil
+	}
+
+	listenerHealth := c.listenerHealth
+	listenerDegraded := c.listenerDegraded
+	listenerReason := c.listenerDegradedReason
+	if c.isMonitorPendingStartLocked() {
+		listenerHealth = MonitorHealthUnavailable
+		listenerDegraded = true
+		if listenerReason == "" {
+			listenerReason = "monitor_starting"
+		}
+	}
 
 	return HumanTakeoverSnapshot{
 		DaemonInstanceID:       c.daemonInstanceID,
@@ -1957,10 +2601,12 @@ func (c *HumanTakeoverController) snapshotLocked(nowMono time.Duration) HumanTak
 		LastInputKind:          c.lastInputKind,
 		ActiveOperations:       c.activeOps,
 		ActiveRoomIDs:          roomIDs,
+		PausedRoomIDs:          pausedRoomIDs,
+		RoomPauseIDs:           roomPauseIDs,
 		ActiveOperationIDs:     opIDs,
-		ListenerHealth:         c.listenerHealth,
-		ListenerDegraded:       c.listenerDegraded,
-		ListenerDegradedReason: c.listenerDegradedReason,
+		ListenerHealth:         listenerHealth,
+		ListenerDegraded:       listenerDegraded,
+		ListenerDegradedReason: listenerReason,
 		PausedAt:               pausedAt,
 		UpdatedAt:              updatedAt.UTC().Format(time.RFC3339),
 	}

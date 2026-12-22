@@ -69,32 +69,46 @@ export function resolveEffectiveDelaySeconds(
 }
 
 /**
- * Determines whether the live pause banner belongs to the currently viewed
- * room so unrelated chat rooms never render or control another room's paused
- * desktop/browser automation.
+ * Determines whether the live human-takeover banner belongs to the currently
+ * viewed room — either while paused for human input OR while actively running
+ * in this room with input detection unavailable/degraded. Unrelated rooms and
+ * snapshots lacking reliable room ownership never render cross-room controls.
  */
 export function shouldShowHumanTakeoverBannerForRoom(
   snapshot: OpenKitchenSnapshot | null,
   roomId: string | undefined,
-  hasMatchedRoomSession: boolean,
+  hasStrictMatchedRoomSession: boolean,
 ): boolean {
   if (!snapshot || !snapshot.available) return false;
   const ht = snapshot.humanTakeover;
-  if (
-    !ht ||
-    !ht.paused ||
-    (ht.status !== "paused_countdown" && ht.status !== "paused_manual")
-  ) {
+  if (!ht) return false;
+
+  const isPaused = Boolean(
+    ht.paused &&
+    (ht.status === "paused_countdown" || ht.status === "paused_manual"),
+  );
+  const isRunningListenerFault = Boolean(
+    !ht.paused &&
+    ht.activeOperations > 0 &&
+    (ht.listenerHealth === "unavailable" || ht.listenerDegraded),
+  );
+  if (!isPaused && !isRunningListenerFault) {
     return false;
   }
   if (!roomId) {
     return true;
   }
-  const activeRooms = ht.activeRoomIds;
-  if (Array.isArray(activeRooms) && activeRooms.length > 0) {
-    return activeRooms.includes(roomId);
+  if (isPaused) {
+    if (Array.isArray(ht.pausedRoomIds)) {
+      return ht.pausedRoomIds.includes(roomId);
+    }
+    if (Array.isArray(ht.activeRoomIds)) {
+      return ht.activeRoomIds.includes(roomId);
+    }
+    return hasStrictMatchedRoomSession;
   }
-  // When activeRoomIds is absent, show only if a room-matched session exists
-  // for this room; never surface unscoped global stop controls in unrelated rooms.
-  return hasMatchedRoomSession;
+  if (Array.isArray(ht.activeRoomIds)) {
+    return ht.activeRoomIds.includes(roomId);
+  }
+  return hasStrictMatchedRoomSession;
 }

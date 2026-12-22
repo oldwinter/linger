@@ -1,4 +1,5 @@
 import {
+  Alert02Icon,
   KeyboardIcon,
   MouseLeftClick01Icon,
   PauseIcon,
@@ -58,9 +59,19 @@ export function CuaHumanTakeoverBanner({
   const controlsAvailable =
     stateOverride !== undefined ? true : live.connectedToDaemon;
 
-  const isCountdown = state?.status === "paused_countdown";
-  const isManual = state?.status === "paused_manual";
-  const isVisible = Boolean(state && state.paused && (isCountdown || isManual));
+  const isCountdown = Boolean(
+    state?.paused && state.status === "paused_countdown",
+  );
+  const isManual = Boolean(state?.paused && state.status === "paused_manual");
+  const isRunningListenerFault = Boolean(
+    state &&
+    !state.paused &&
+    state.activeOperations > 0 &&
+    (state.listenerHealth === "unavailable" || state.listenerDegraded),
+  );
+  const isVisible = Boolean(
+    state && (isCountdown || isManual || isRunningListenerFault),
+  );
 
   const anchorKey = state
     ? `${state.pauseId ?? ""}:${state.stateSeq ?? 0}:${state.status}:${state.remainingMs}:${state.updatedAt}`
@@ -116,8 +127,10 @@ export function CuaHumanTakeoverBanner({
     ? computeCountdownPercent(remainingMs, totalDelayMs)
     : 0;
   const remainingLabel = formatRemainingSeconds(remainingMs);
+  const effectivePauseId =
+    (roomId ? state.roomPauseIds?.[roomId] : undefined) ?? state.pauseId;
   const controlOptions = {
-    ...(state.pauseId ? { pauseId: state.pauseId } : {}),
+    ...(effectivePauseId ? { pauseId: effectivePauseId } : {}),
     ...(roomId ? { roomId } : {}),
     ...(sessionId ? { sessionId } : {}),
     scope: roomId ? ("room" as const) : ("device" as const),
@@ -148,15 +161,19 @@ export function CuaHumanTakeoverBanner({
     }
   }
 
-  const inputIcon =
-    state.lastInputKind === "keyboard"
+  const inputIcon = isRunningListenerFault
+    ? Alert02Icon
+    : state.lastInputKind === "keyboard"
       ? KeyboardIcon
       : state.lastInputKind === "pointer" || state.lastInputKind === "scroll"
         ? MouseLeftClick01Icon
         : PauseIcon;
 
-  const statusText =
-    pendingAction === "resume"
+  const statusText = isRunningListenerFault
+    ? state.listenerHealth === "unavailable"
+      ? t(m.bannerListenerUnavailableCopy)
+      : t(m.bannerListenerSlowRunningCopy)
+    : pendingAction === "resume"
       ? t(m.bannerResumingCopy)
       : isCountdown
         ? t(m.bannerCountdownCopy, {
@@ -165,18 +182,24 @@ export function CuaHumanTakeoverBanner({
           })
         : t(m.bannerManualCopy);
 
+  const bannerDataState = isRunningListenerFault
+    ? state.listenerHealth === "unavailable"
+      ? "listener_unavailable"
+      : "listener_degraded"
+    : state.status;
+
   return (
     <section
       aria-label={t(m.bannerAriaLabel)}
       className={cn(
         "mb-2 overflow-hidden rounded-xl border bg-card shadow-xs transition-colors duration-150 motion-reduce:transition-none",
-        isCountdown
+        isCountdown || isRunningListenerFault
           ? "border-(--app-status-warning-border)/60"
           : "border-border",
         className,
       )}
-      data-pause-id={state.pauseId ?? ""}
-      data-state={state.status}
+      data-pause-id={effectivePauseId ?? ""}
+      data-state={bannerDataState}
       data-testid="cua-human-takeover-banner"
     >
       <div className="flex flex-col gap-2.5 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
@@ -185,7 +208,7 @@ export function CuaHumanTakeoverBanner({
             aria-hidden="true"
             className={cn(
               "mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg ring-1 sm:mt-0",
-              isCountdown
+              isCountdown || isRunningListenerFault
                 ? "bg-(--app-status-warning-surface) text-(--app-status-warning-text) ring-(--app-status-warning-border)/45"
                 : "bg-muted/70 text-foreground/80 ring-border",
             )}
@@ -197,17 +220,25 @@ export function CuaHumanTakeoverBanner({
             <p
               aria-live={isCountdown ? "off" : "polite"}
               className="text-xs font-medium leading-5 text-foreground tabular-nums"
-              data-testid="cua-human-takeover-status-text"
+              data-testid={
+                isRunningListenerFault
+                  ? "cua-human-takeover-banner-degraded"
+                  : "cua-human-takeover-status-text"
+              }
               role="status"
             >
               {statusText}
             </p>
-            {state.listenerDegraded ? (
+            {!isRunningListenerFault &&
+            (state.listenerDegraded ||
+              state.listenerHealth === "unavailable") ? (
               <p
                 className="mt-0.5 text-[11px] leading-4 text-(--app-status-warning-text)"
                 data-testid="cua-human-takeover-banner-degraded"
               >
-                {t(m.bannerListenerDegradedHint)}
+                {state.listenerHealth === "unavailable"
+                  ? t(m.bannerListenerUnavailableCopy)
+                  : t(m.bannerListenerDegradedHint)}
               </p>
             ) : null}
             {actionError ? (
@@ -222,24 +253,26 @@ export function CuaHumanTakeoverBanner({
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-1.5 pl-9 sm:pl-0">
-          <Button
-            data-testid="cua-human-takeover-resume-btn"
-            data-voice-risk="never"
-            disabled={!controlsAvailable || pendingAction !== null}
-            loading={pendingAction === "resume"}
-            onClick={() =>
-              void runAction(
-                "resume",
-                onResumeNow ??
-                  (() => resumeCuaHumanTakeoverNow(controlOptions)),
-              )
-            }
-            size="compact"
-            tone="primary"
-          >
-            <Icon icon={PlayIcon} size={12} />
-            <span>{t(m.bannerResumeNowAction)}</span>
-          </Button>
+          {!isRunningListenerFault ? (
+            <Button
+              data-testid="cua-human-takeover-resume-btn"
+              data-voice-risk="never"
+              disabled={!controlsAvailable || pendingAction !== null}
+              loading={pendingAction === "resume"}
+              onClick={() =>
+                void runAction(
+                  "resume",
+                  onResumeNow ??
+                    (() => resumeCuaHumanTakeoverNow(controlOptions)),
+                )
+              }
+              size="compact"
+              tone="primary"
+            >
+              <Icon icon={PlayIcon} size={12} />
+              <span>{t(m.bannerResumeNowAction)}</span>
+            </Button>
+          ) : null}
 
           {isCountdown ? (
             <Button

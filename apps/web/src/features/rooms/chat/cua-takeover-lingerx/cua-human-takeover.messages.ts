@@ -23,10 +23,11 @@ export const cuaHumanTakeoverMessages = defineMessages("cuaHumanTakeover", {
   unavailableConnectingNotice:
     "Connecting to the local computer service. Controls will unlock as soon as this computer is ready.",
   listenerDegradedNotice:
-    "Mouse and keyboard detection is running in limited compatibility mode on this computer. Check Accessibility permissions for instant pausing.",
+    "Mouse and keyboard detection may respond slightly slower on this computer. Check Accessibility permissions for instant pausing.",
   listenerUnavailableNotice:
-    "Mouse and keyboard detection is currently unavailable on this computer, so auto-pause cannot trigger. Check system permissions or restart the desktop app.",
-  saveError: "Could not save this setting right now. Try again.",
+    "Cannot detect your mouse or keyboard right now, so the assistant will not auto-pause. Check system permissions or restart the desktop app.",
+  saveError:
+    "Could not confirm this setting change. Kept your previous setting; try again.",
   bannerAriaLabel: "Computer control auto-pause status",
   bannerCountdownCopy:
     "You're using the computer — assistant paused · Resuming in {remaining}s ({delay}s idle)",
@@ -41,6 +42,10 @@ export const cuaHumanTakeoverMessages = defineMessages("cuaHumanTakeover", {
   bannerInputKeyboard: "Keyboard activity detected",
   bannerInputScroll: "Scroll activity detected",
   bannerListenerDegradedHint:
-    "Input detection is running in limited mode on this computer.",
+    "Mouse and keyboard detection may respond slightly slower on this computer.",
+  bannerListenerUnavailableCopy:
+    "Cannot detect your mouse or keyboard right now, so the assistant will not auto-pause. Check system permissions.",
+  bannerListenerSlowRunningCopy:
+    "Mouse and keyboard detection may respond slightly slower right now. Check Accessibility permissions or stop manually anytime.",
   controlError: "Could not update control state right now. Try again.",
 });

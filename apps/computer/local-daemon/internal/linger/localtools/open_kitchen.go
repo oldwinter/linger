@@ -1218,13 +1218,17 @@ func (h *openKitchenHub) StopSessionsForTarget(ctx context.Context, roomID strin
 			continue
 		}
 		matched := false
-		if roomID != "" && strings.TrimSpace(rec.roomID) == roomID {
-			matched = true
-		}
-		if !matched && len(opIDSet) > 0 {
-			if opIDSet[id] || opIDSet[strings.TrimSpace(rec.runRef)] || (rec.op != nil && (opIDSet[rec.op.humanTakeoverOpID()] || opIDSet[strings.TrimSpace(rec.op.identity.OperationID)])) {
+		// When exact operation IDs were frozen by the takeover controller, match
+		// strictly against that set and never broaden via roomID OR-matching.
+		if len(opIDSet) > 0 {
+			if opIDSet[id] || opIDSet[strings.TrimSpace(rec.runRef)] ||
+				(rec.op != nil && (opIDSet[rec.op.humanTakeoverOpID()] ||
+					opIDSet[strings.TrimSpace(rec.op.identity.OperationID)] ||
+					opIDSet[strings.TrimSpace(rec.op.label)])) {
 				matched = true
 			}
+		} else if roomID != "" && strings.TrimSpace(rec.roomID) == roomID {
+			matched = true
 		}
 		if matched {
 			ids = append(ids, id)
@@ -1358,6 +1362,45 @@ func isOpenKitchenFreshObservationBrowserTool(name string) bool {
 	return name == "browser_snapshot" || name == "browser_take_screenshot"
 }
 
+func isOpenKitchenBrowserPageChangingTool(name string, args json.RawMessage) bool {
+	switch name {
+	case "browser_navigate", "browser_navigate_back", "browser_navigate_forward", "browser_close":
+		return true
+	case "browser_tabs":
+		var params struct {
+			Action string `json:"action"`
+		}
+		if json.Unmarshal(args, &params) == nil {
+			act := strings.TrimSpace(params.Action)
+			return act != "" && act != "list"
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+type browserHumanTakeoverRevKey struct{}
+
+func withBrowserHumanTakeoverRev(ctx context.Context, rev uint64) context.Context {
+	return context.WithValue(ctx, browserHumanTakeoverRevKey{}, rev)
+}
+
+func browserHumanTakeoverRevFromContext(ctx context.Context) (uint64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	rev, ok := ctx.Value(browserHumanTakeoverRevKey{}).(uint64)
+	return rev, ok
+}
+
+func (op *operation) browserObservationTargetKey() string {
+	if op == nil {
+		return uiruntime.BrowserTargetKey("default", 0)
+	}
+	return uiruntime.BrowserTargetKey(sessionIDForOp(op), op.browserPageGen.Load())
+}
+
 func isOpenKitchenMutatingBrowserTool(name string) bool {
 	return !isOpenKitchenReadOnlyBrowserTool(name, nil)
 }
@@ -1462,7 +1505,7 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 				}
 				return nil, uiruntime.ErrHumanKeptControl
 			}
-			if ht.IsPaused() {
+			if ht.IsPausedFor(htOpID) {
 				if _, waitErr := ht.WaitIfPausedFor(ctx, htOpID); waitErr != nil {
 					if op.openKitchenStopped.Load() {
 						return nil, ErrOpenKitchenStopped
@@ -1483,16 +1526,18 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 		}
 		break
 	}
+	targetKey := op.browserObservationTargetKey()
 	if ht != nil {
 		if ht.IsStoppedFor(htOpID) {
 			return nil, uiruntime.ErrHumanKeptControl
 		}
 		if !readOnly {
-			if needsFresh, _ := ht.RequiresFreshObservation(htOpID, "browser:default"); needsFresh {
+			if needsFresh, _ := ht.RequiresFreshObservation(htOpID, targetKey); needsFresh {
 				return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh page snapshot before acting: %w", errNotSent)
 			}
 		}
 		preCallHTRev = ht.Revision()
+		ctx = withBrowserHumanTakeoverRev(ctx, preCallHTRev)
 	}
 	if err := op.checkBrowserAirgap(name, args); err != nil {
 		return nil, err
@@ -1535,8 +1580,15 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 	}
 
 	text, frameURLs, isErr := extractToolResultTextAndFrames(result)
-	if ht != nil && !isErr && isOpenKitchenFreshObservationBrowserTool(name) {
-		ht.RecordFreshObservation(htOpID, "browser:default", preCallHTRev)
+	if ht != nil && !isErr {
+		if isOpenKitchenFreshObservationBrowserTool(name) {
+			if uiruntime.IsValidFreshObservationResult(result) {
+				ht.RecordFreshObservation(htOpID, targetKey, preCallHTRev)
+			}
+		} else if isOpenKitchenBrowserPageChangingTool(name, args) {
+			op.browserPageGen.Add(1)
+			ht.InvalidateFreshObservation(htOpID, "browser:")
+		}
 	}
 	var observedURL, pageTitle string
 	if isPageStateBrowserTool(name) {

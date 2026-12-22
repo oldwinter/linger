@@ -4,6 +4,7 @@ package uiruntime
 
 import (
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -61,5 +62,101 @@ func TestDetectHIDIdleActivityMidInterval(t *testing.T) {
 	// Truly idle: 10ms -> 130ms over 120ms (activity time unchanged).
 	if detectHIDIdleActivity(100*time.Millisecond, 10*time.Millisecond, 220*time.Millisecond, 130*time.Millisecond) {
 		t.Fatal("expected monotonic idle growth (10ms -> 130ms over 120ms) not to detect activity")
+	}
+}
+
+func TestDarwinNoCgoCrashRetryRelaunchesFreshHelperAndStopsAtCap(t *testing.T) {
+	macInputTapCacheMu.Lock()
+	origPath, origTried := macInputTapBinPath, macInputTapTried
+	macInputTapCacheMu.Unlock()
+	t.Cleanup(func() {
+		macInputTapCacheMu.Lock()
+		macInputTapBinPath, macInputTapTried = origPath, origTried
+		macInputTapCacheMu.Unlock()
+	})
+
+	d := t.TempDir()
+	helper := d + "/tap"
+	script := "#!/bin/sh\necho x >> " + d + "/starts\necho '{\"status\":\"ready\"}'\nsleep .03\necho '{\"status\":\"tap_disabled\"}'\nsleep .08\nexit 1\n"
+	if err := os.WriteFile(helper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	macInputTapCacheMu.Lock()
+	macInputTapBinPath, macInputTapTried = helper, true
+	macInputTapCacheMu.Unlock()
+
+	m := &darwinNoCgoMonitor{}
+	h := NewHumanTakeoverController(HumanTakeoverOptions{
+		Monitor:               m,
+		CountdownTickInterval: -1,
+		MonitorRestartBackoff: []time.Duration{60 * time.Millisecond},
+		MonitorStableDuration: 5 * time.Second,
+	})
+	defer h.Close()
+
+	rel := h.AcquireOperation()
+	defer rel()
+
+	m.mu.Lock()
+	firstDone := m.done
+	m.mu.Unlock()
+
+	// Wait for helper #1 to exit, backoff retry to spawn helper #2, and helper #2 to exit.
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		b, _ := os.ReadFile(d + "/starts")
+		snap := h.Snapshot()
+		m.mu.Lock()
+		cancelCleared := m.cancel == nil
+		sameDone := firstDone == m.done
+		m.mu.Unlock()
+		if strings.Count(string(b), "x") == 2 && cancelCleared && !sameDone && snap.ListenerHealth == MonitorHealthUnavailable && snap.ListenerDegraded {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected 2 real helper launches and final unavailable state; launches=%d cancelCleared=%t sameDone=%t snap=%+v",
+				strings.Count(string(b), "x"), cancelCleared, sameDone, snap)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func TestDarwinNoCgoHelperHandshakeTimeoutAndBoundedStop(t *testing.T) {
+	macInputTapCacheMu.Lock()
+	origPath, origTried := macInputTapBinPath, macInputTapTried
+	macInputTapCacheMu.Unlock()
+	t.Cleanup(func() {
+		macInputTapCacheMu.Lock()
+		macInputTapBinPath, macInputTapTried = origPath, origTried
+		macInputTapCacheMu.Unlock()
+	})
+
+	d := t.TempDir()
+	helper := d + "/hang-tap"
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\necho '{\"status\":\"ready\"}'\necho '{\"status\":\"tap_disabled\"}'\nexec /bin/sleep 8\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	macInputTapCacheMu.Lock()
+	macInputTapBinPath, macInputTapTried = helper, true
+	macInputTapCacheMu.Unlock()
+
+	m := &darwinNoCgoMonitor{}
+	healthCh := make(chan MonitorStatusEvent, 4)
+	ev, err := m.StartWithHealth(func(InputSignal) {}, func(e MonitorStatusEvent) { healthCh <- e })
+	if err != nil || ev.Health != MonitorHealthActive {
+		t.Fatalf("expected active start before disabled event, ev=%+v err=%v", ev, err)
+	}
+	select {
+	case deg := <-healthCh:
+		if deg.Health != MonitorHealthDegraded || deg.Reason != "tap_disabled" {
+			t.Fatalf("unexpected disabled event: %+v", deg)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing tap_disabled health event")
+	}
+	startStop := time.Now()
+	m.Stop()
+	if elapsed := time.Since(startStop); elapsed > 2*time.Second {
+		t.Fatalf("Stop() exceeded bounded timeout: %v", elapsed)
 	}
 }

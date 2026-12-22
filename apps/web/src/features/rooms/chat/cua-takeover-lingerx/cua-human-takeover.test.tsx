@@ -10,7 +10,10 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { resetThemeForTest, setThemePreference } from "@/app/theme";
-import { resetOpenKitchenStoreForTests } from "@/features/open-kitchen/open-kitchen-store";
+import {
+  resetOpenKitchenStoreForTests,
+  sendOpenKitchenTakeoverInput,
+} from "@/features/open-kitchen/open-kitchen-store";
 import type {
   CuaHumanTakeoverState,
   OpenKitchenBridgeApi,
@@ -36,7 +39,7 @@ import {
 } from "./cua-human-takeover-store";
 
 const FORBIDDEN_JARGON_RE =
-  /\b(?:CUA|CGEventTap|HID|hook|debounce|uiruntime)\b/iu;
+  /\b(?:CUA|CGEventTap|HID|hook|debounce|uiruntime|compatibility mode)\b|\u517c\u5bb9\u964d\u7ea7\u6a21\u5f0f/iu;
 
 function installMockOpenKitchenBridge(initial?: Partial<OpenKitchenSnapshot>) {
   const subscribers = new Set<(snap: OpenKitchenSnapshot) => void>();
@@ -75,10 +78,13 @@ function installMockOpenKitchenBridge(initial?: Partial<OpenKitchenSnapshot>) {
 
   const emit = (next: OpenKitchenSnapshot) => {
     seq += 1;
+    const nextSeq =
+      next.stateSeq !== undefined && next.stateSeq > seq ? next.stateSeq : seq;
+    seq = nextSeq;
     snapshot = {
       ...next,
       daemonInstanceId: next.daemonInstanceId ?? "inst-test-1",
-      stateSeq: next.stateSeq ?? seq,
+      stateSeq: nextSeq,
     };
     for (const cb of subscribers) cb(snapshot);
   };
@@ -586,5 +592,279 @@ describe("CuaHumanTakeoverBanner & Room Scoping / Stale GET Ordering", () => {
       resolvePendingGet?.(pausedSnap);
     });
     expect(screen.queryByTestId("cua-human-takeover-banner")).toBeNull();
+  });
+
+  it.each(["same", "restart", "disconnect", "bridge-swap"] as const)(
+    "never resurrects dismissed banner or Stop button on late %s response (P1-10)",
+    async (mode) => {
+      const makeSnap = (
+        daemonInstanceId: string,
+        stateSeq: number,
+        paused: boolean,
+      ): OpenKitchenSnapshot => ({
+        daemonInstanceId,
+        stateSeq,
+        available: true,
+        packInstalled: true,
+        airgapEnabled: false,
+        sessions: [],
+        humanTakeoverPrefs: { enabled: true, resumeDelaySeconds: 3 },
+        humanTakeover: {
+          daemonInstanceId,
+          stateSeq,
+          paused,
+          pauseId: paused ? `p-${daemonInstanceId}` : undefined,
+          status: paused ? "paused_manual" : "monitoring",
+          activeRoomIds: ["A"],
+          pausedRoomIds: paused ? ["A"] : [],
+          activeOperations: 1,
+          manualHold: paused,
+          remainingMs: 0,
+          resumeDelayMs: 3000,
+          updatedAt: "2026-12-22T08:00:00Z",
+        },
+        updatedAt: "2026-12-22T08:00:00Z",
+      });
+
+      const createBridge = () => {
+        let emitFn: ((snap: OpenKitchenSnapshot) => void) | undefined;
+        let resolveGet: ((snap: OpenKitchenSnapshot) => void) | undefined;
+        let resolveMut:
+          | ((res: { ok: boolean; snapshot?: OpenKitchenSnapshot }) => void)
+          | undefined;
+        const api: OpenKitchenBridgeApi = {
+          subscribe: vi.fn((cb) => {
+            emitFn = cb;
+            return () => {};
+          }),
+          getState: vi.fn(
+            () =>
+              new Promise<OpenKitchenSnapshot>((resolve) => {
+                resolveGet = resolve;
+              }),
+          ),
+          setWatching: vi.fn(async () => ({ ok: true })),
+          startTakeover: vi.fn(async () => ({ ok: true })),
+          resumeTakeover: vi.fn(async () => ({ ok: true })),
+          sendTakeoverInput: vi.fn(
+            () =>
+              new Promise<{ ok: boolean; snapshot?: OpenKitchenSnapshot }>(
+                (resolve) => {
+                  resolveMut = resolve;
+                },
+              ),
+          ),
+          stopSession: vi.fn(async () => ({ ok: true })),
+          listProfileSites: vi.fn(async () => ({
+            profileIsolated: true,
+            sites: [],
+          })),
+          clearSiteSession: vi.fn(async () => ({ ok: true })),
+          clearAllSessions: vi.fn(async () => ({ ok: true })),
+        };
+        (window as OpenKitchenWindow).lingerDesktop = { openKitchen: api };
+        return {
+          emit: (snap: OpenKitchenSnapshot) => act(() => emitFn?.(snap)),
+          finishGet: (snap: OpenKitchenSnapshot) =>
+            act(async () => resolveGet?.(snap)),
+          finishMut: (res: { ok: boolean; snapshot?: OpenKitchenSnapshot }) =>
+            act(async () => resolveMut?.(res)),
+        };
+      };
+
+      const slot = (
+        <RoomOpenKitchenDockSlot
+          dock={{ roomId: "A", standalone: true, entries: [] }}
+        />
+      );
+      const b1 = createBridge();
+      const view = render(slot);
+      const paused = makeSnap("one", 8, true);
+      b1.emit(paused);
+      await screen.findByTestId("cua-human-takeover-banner");
+
+      if (mode === "bridge-swap") {
+        const job = sendOpenKitchenTakeoverInput("cua:human-takeover", {
+          type: "human_takeover_control",
+          pauseId: "p-one",
+          roomId: "A",
+          scope: "room",
+          action: "keep_control",
+        });
+        view.unmount();
+        const b2 = createBridge();
+        render(slot);
+        b2.emit(makeSnap("two", 1, false));
+        expect(screen.queryByTestId("cua-human-takeover-banner")).toBeNull();
+        await b1.finishMut({ ok: true, snapshot: makeSnap("one", 9, true) });
+        await job;
+      } else {
+        b1.emit(
+          mode === "disconnect"
+            ? {
+                available: false,
+                packInstalled: false,
+                airgapEnabled: false,
+                sessions: [],
+                updatedAt: "2026-12-22T08:00:05Z",
+              }
+            : mode === "restart"
+              ? makeSnap("two", 1, false)
+              : makeSnap("one", 9, false),
+        );
+        expect(screen.queryByTestId("cua-human-takeover-banner")).toBeNull();
+        await b1.finishGet(paused);
+      }
+
+      expect(screen.queryByTestId("cua-human-takeover-banner")).toBeNull();
+      expect(screen.queryByTestId("cua-human-takeover-stop-btn")).toBeNull();
+    },
+  );
+
+  it("hides banner when activeRoomIds is omitted and never borrows another room's urgent session (P1-09)", async () => {
+    const { emit } = installMockOpenKitchenBridge();
+    render(
+      <RoomOpenKitchenDockSlot
+        dock={{ roomId: "A", standalone: true, entries: [] }}
+      />,
+    );
+    act(() => {
+      emit({
+        daemonInstanceId: "one",
+        stateSeq: 10,
+        available: true,
+        packInstalled: true,
+        airgapEnabled: false,
+        sessions: [
+          {
+            sessionId: "B-urgent",
+            roomId: "B",
+            state: "needs_takeover",
+            canTakeOver: true,
+            interactive: true,
+            isolated: true,
+            frameSeq: 1,
+            updatedAt: "2026-12-22T08:00:00Z",
+          },
+        ],
+        humanTakeover: {
+          daemonInstanceId: "one",
+          stateSeq: 10,
+          paused: true,
+          pauseId: "p-one",
+          status: "paused_manual",
+          activeOperations: 1,
+          manualHold: true,
+          remainingMs: 0,
+          resumeDelayMs: 3000,
+          updatedAt: "2026-12-22T08:00:00Z",
+        },
+        updatedAt: "2026-12-22T08:00:00Z",
+      });
+    });
+    expect(screen.queryByTestId("cua-human-takeover-banner")).toBeNull();
+  });
+
+  it("shows plain-human unavailable notice with manual Stop while running unpaused (P1-07)", async () => {
+    await setLanguage("zh-CN");
+    const { emit, sentInputs } = installMockOpenKitchenBridge();
+    render(
+      <RoomOpenKitchenDockSlot
+        dock={{ roomId: "A", standalone: true, entries: [] }}
+      />,
+    );
+    act(() => {
+      emit({
+        daemonInstanceId: "one",
+        stateSeq: 12,
+        available: true,
+        packInstalled: true,
+        airgapEnabled: false,
+        sessions: [],
+        humanTakeover: {
+          daemonInstanceId: "one",
+          stateSeq: 12,
+          paused: false,
+          status: "monitoring",
+          activeRoomIds: ["A"],
+          activeOperations: 1,
+          manualHold: false,
+          remainingMs: 0,
+          resumeDelayMs: 3000,
+          listenerHealth: "unavailable",
+          listenerDegraded: true,
+          updatedAt: "2026-12-22T08:00:00Z",
+        },
+        updatedAt: "2026-12-22T08:00:00Z",
+      });
+    });
+
+    const notice = await screen.findByTestId(
+      "cua-human-takeover-banner-degraded",
+    );
+    expect(notice.textContent).toBe(
+      zhTakeoverShard.cuaHumanTakeover.bannerListenerUnavailableCopy,
+    );
+    expect(notice.textContent).not.toMatch(FORBIDDEN_JARGON_RE);
+    const stopBtn = screen.getByTestId("cua-human-takeover-stop-btn");
+    fireEvent.click(stopBtn);
+    await waitFor(() => expect(sentInputs).toHaveLength(1));
+    expect(sentInputs[0]!.input).toEqual({
+      type: "human_takeover_control",
+      action: "stop_control",
+      roomId: "A",
+      scope: "room",
+    });
+  });
+
+  it("keeps previous trusted toggle value and surfaces error when prefs readback fails to confirm (N-P2-02)", async () => {
+    await setLanguage("zh-CN");
+    let emitFn: ((snap: OpenKitchenSnapshot) => void) | undefined;
+    const baseSnap: OpenKitchenSnapshot = {
+      daemonInstanceId: "one",
+      stateSeq: 5,
+      available: true,
+      packInstalled: true,
+      airgapEnabled: false,
+      sessions: [],
+      humanTakeoverPrefs: { enabled: true, resumeDelaySeconds: 3 },
+      updatedAt: "2026-12-22T08:00:00Z",
+    };
+    const bridge: OpenKitchenBridgeApi = {
+      subscribe: vi.fn((cb) => {
+        emitFn = cb;
+        return () => {};
+      }),
+      getState: vi.fn(async () => baseSnap),
+      setWatching: vi.fn(async () => ({ ok: true })),
+      startTakeover: vi.fn(async () => ({ ok: true })),
+      resumeTakeover: vi.fn(async () => ({ ok: true })),
+      sendTakeoverInput: vi.fn(async () => ({
+        ok: true,
+        // Simulates malformed/unconfirmed daemon response that still reports enabled=true.
+        snapshot: { ...baseSnap, stateSeq: 6 },
+      })),
+      stopSession: vi.fn(async () => ({ ok: true })),
+      listProfileSites: vi.fn(async () => ({
+        profileIsolated: true,
+        sites: [],
+      })),
+      clearSiteSession: vi.fn(async () => ({ ok: true })),
+      clearAllSessions: vi.fn(async () => ({ ok: true })),
+    };
+    (window as OpenKitchenWindow).lingerDesktop = { openKitchen: bridge };
+
+    render(<CuaHumanTakeoverSettingsSection hostAvailability="local" />);
+    act(() => emitFn?.(baseSnap));
+
+    const toggle = screen.getByTestId("cua-human-takeover-toggle");
+    expect(toggle).toBeChecked();
+    fireEvent.click(toggle);
+
+    const errBanner = await screen.findByTestId(
+      "cua-human-takeover-save-error",
+    );
+    expect(errBanner).toBeVisible();
+    expect(toggle).toBeChecked();
   });
 });

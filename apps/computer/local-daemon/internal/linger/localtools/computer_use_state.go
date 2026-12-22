@@ -234,15 +234,16 @@ func (m *Manager) StopComputerUseForTarget(roomID string, operationIDs []string)
 		if op == nil {
 			return false
 		}
-		if roomID != "" && strings.TrimSpace(op.spec.ScopeID) == roomID {
-			return true
-		}
+		// When the controller froze an exact snapshot of stopped operation IDs,
+		// match strictly against that immutable set and NEVER broaden via
+		// roomID OR-matching (prevents cancelling unleased or newly started ops).
 		if len(opIDSet) > 0 {
-			if opIDSet[op.humanTakeoverOpID()] || opIDSet[strings.TrimSpace(op.identity.OperationID)] || opIDSet[strings.TrimSpace(op.spec.ExecutionRunRef)] {
-				return true
-			}
+			return opIDSet[op.humanTakeoverOpID()] ||
+				opIDSet[strings.TrimSpace(op.identity.OperationID)] ||
+				opIDSet[strings.TrimSpace(op.label)] ||
+				opIDSet[strings.TrimSpace(op.spec.ExecutionRunRef)]
 		}
-		return false
+		return roomID != "" && strings.TrimSpace(op.spec.ScopeID) == roomID
 	}
 
 	matchedSet := map[*operation]bool{}

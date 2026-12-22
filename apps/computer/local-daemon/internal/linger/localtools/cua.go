@@ -696,18 +696,57 @@ func isCuaFreshObservationTool(name string) bool {
 	return name == "get_window_state" || name == "get_desktop_state"
 }
 
-func cuaTargetKey(name string, args json.RawMessage) string {
-	if name == "get_desktop_state" {
-		return "desktop:*"
+func cuaActionTargetKeys(name string, args json.RawMessage) []string {
+	if name == "run_actions" {
+		var batch struct {
+			Actions []json.RawMessage `json:"actions"`
+		}
+		if json.Unmarshal(args, &batch) == nil && len(batch.Actions) > 0 {
+			seen := make(map[string]struct{}, len(batch.Actions))
+			keys := make([]string, 0, len(batch.Actions))
+			for _, raw := range batch.Actions {
+				var step struct {
+					Tool string `json:"tool"`
+				}
+				_ = json.Unmarshal(raw, &step)
+				k := uiruntime.ResolveDesktopActionTargetKey(step.Tool, raw)
+				if _, dup := seen[k]; !dup {
+					seen[k] = struct{}{}
+					keys = append(keys, k)
+				}
+			}
+			return keys
+		}
 	}
-	var params struct {
-		PID      *float64 `json:"pid"`
-		WindowID *float64 `json:"window_id"`
+	return []string{uiruntime.ResolveDesktopActionTargetKey(name, args)}
+}
+
+func (c *cuaSession) checkHumanTakeoverBeforeWrite(
+	ht *uiruntime.HumanTakeoverController,
+	htOpID string,
+	preCallHTRev uint64,
+	targetKeys []string,
+	requireFresh bool,
+) error {
+	if ht == nil {
+		return nil
 	}
-	if json.Unmarshal(args, &params) == nil && params.PID != nil && *params.PID > 0 && params.WindowID != nil && *params.WindowID > 0 {
-		return fmt.Sprintf("desktop:%d:%d", int64(*params.PID), int64(*params.WindowID))
+	if ht.IsStoppedFor(htOpID) {
+		return fmt.Errorf("%w: %w", uiruntime.ErrHumanKeptControl, errNotSent)
 	}
-	return "desktop:*"
+	if ht.IsPausedFor(htOpID) || ht.Revision() != preCallHTRev {
+		c.invalidateSnapshotsAfterPause()
+		return codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input before dispatch; capture a fresh window observation before acting: %w", errNotSent)
+	}
+	if requireFresh {
+		for _, targetKey := range targetKeys {
+			if needsFresh, _ := ht.RequiresFreshObservation(htOpID, targetKey); needsFresh {
+				c.invalidateSnapshotsAfterPause()
+				return codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh window observation before acting: %w", errNotSent)
+			}
+		}
+	}
+	return nil
 }
 
 func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage) (output json.RawMessage, callErr error) {
@@ -715,7 +754,7 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 	var htOpID string
 	var preCallHTRev uint64
 	mutating := isCuaMutatingTool(name)
-	targetKey := cuaTargetKey(name, args)
+	targetKeys := cuaActionTargetKeys(name, args)
 	if ht != nil {
 		if c.op != nil {
 			htOpID = c.op.ensureHumanTakeoverActive()
@@ -724,9 +763,17 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 			if ht.IsStoppedFor(htOpID) {
 				return nil, fmt.Errorf("%w: %w", uiruntime.ErrHumanKeptControl, errNotSent)
 			}
-			if ht.IsPaused() || ht.Revision() != c.lastHumanTakeoverRev.Load() {
+			if ht.IsPausedFor(htOpID) || ht.Revision() != c.lastHumanTakeoverRev.Load() {
 				c.invalidateSnapshotsAfterPause()
 				return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input during batch; observe again: %w", errNotSent)
+			}
+			if mutating {
+				for _, targetKey := range targetKeys {
+					if needsFresh, _ := ht.RequiresFreshObservation(htOpID, targetKey); needsFresh {
+						c.invalidateSnapshotsAfterPause()
+						return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh window observation before acting: %w", errNotSent)
+					}
+				}
 			}
 		} else {
 			resumed, waitErr := ht.WaitIfPausedFor(ctx, htOpID)
@@ -739,9 +786,11 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 				c.invalidateSnapshotsAfterPause()
 			}
 			if mutating {
-				if needsFresh, _ := ht.RequiresFreshObservation(htOpID, targetKey); needsFresh {
-					c.invalidateSnapshotsAfterPause()
-					return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh window observation before acting: %w", errNotSent)
+				for _, targetKey := range targetKeys {
+					if needsFresh, _ := ht.RequiresFreshObservation(htOpID, targetKey); needsFresh {
+						c.invalidateSnapshotsAfterPause()
+						return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh window observation before acting: %w", errNotSent)
+					}
 				}
 			}
 		}
@@ -788,16 +837,18 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		if ht.IsStoppedFor(htOpID) {
 			return nil, fmt.Errorf("%w: %w", uiruntime.ErrHumanKeptControl, errNotSent)
 		}
-		if ht.IsPaused() || ht.Revision() != preCallHTRev {
+		if ht.IsPausedFor(htOpID) || ht.Revision() != preCallHTRev {
 			c.invalidateSnapshotsAfterPause()
 			if mutating || ctx.Value(cuaInternalInput{}) != nil {
 				return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input while queued; capture a fresh window observation before acting: %w", errNotSent)
 			}
 		}
 		if mutating {
-			if needsFresh, _ := ht.RequiresFreshObservation(htOpID, targetKey); needsFresh {
-				c.invalidateSnapshotsAfterPause()
-				return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh window observation before acting: %w", errNotSent)
+			for _, targetKey := range targetKeys {
+				if needsFresh, _ := ht.RequiresFreshObservation(htOpID, targetKey); needsFresh {
+					c.invalidateSnapshotsAfterPause()
+					return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh window observation before acting: %w", errNotSent)
+				}
 			}
 		}
 		preCallHTRev = ht.Revision()
@@ -1144,15 +1195,30 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 			c.trackActiveWindow(ctx, arguments)
 		}
 	}
+	finalTargetKeys := targetKeys
+	if mutating && name != "run_actions" {
+		if resolvedKey := uiruntime.ResolveDesktopActionTargetKeyFromMap(name, arguments); resolvedKey != "" && !slices.Contains(finalTargetKeys, resolvedKey) {
+			finalTargetKeys = append(slices.Clone(finalTargetKeys), resolvedKey)
+		}
+	}
 	if name == "launch_app" && runtime.GOOS == "darwin" {
+		if err := c.checkHumanTakeoverBeforeWrite(ht, htOpID, preCallHTRev, finalTargetKeys, mutating); err != nil {
+			return nil, err
+		}
 		if c.snapshots != nil {
 			c.snapshots.sent(name)
 		}
 		result, err := c.launchApp(ctx, arguments)
 		confirmed = !errors.Is(err, errOutcomeUnknown)
+		if err == nil && ht != nil {
+			ht.InvalidateFreshObservation(htOpID, "desktop:")
+		}
 		return result, err
 	}
 	if name == "launch_app" && runtime.GOOS == "windows" {
+		if err := c.checkHumanTakeoverBeforeWrite(ht, htOpID, preCallHTRev, finalTargetKeys, mutating); err != nil {
+			return nil, err
+		}
 		if own, _ := arguments["agent_browser"].(bool); own {
 			selector, _ := arguments["bundle_id"].(string)
 			if selector == "" {
@@ -1170,6 +1236,9 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 			reopen, _ := arguments["reopen"].(bool)
 			result, err := c.launchWindowsAgentBrowserWithOptions(ctx, selector, addresses, allowDeepLinkArg(arguments), reopen)
 			confirmed = !errors.Is(err, errOutcomeUnknown)
+			if err == nil && ht != nil {
+				ht.InvalidateFreshObservation(htOpID, "desktop:")
+			}
 			return result, err
 		}
 		rawURLs, _ := arguments["urls"].([]any)
@@ -1188,7 +1257,17 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 	var extraFocusMs int64
 	bgAXHandled := false
 	if runtime.GOOS == "darwin" && appKeys && name == "type_text" && !agentChrome && !foregroundInput(name, arguments) {
+		if err := c.checkHumanTakeoverBeforeWrite(ht, htOpID, preCallHTRev, finalTargetKeys, mutating); err != nil {
+			return nil, err
+		}
+		var endSelfInject func()
+		if ht != nil {
+			endSelfInject = ht.BeginSelfInjection(uiruntime.DefaultSelfInjectTail)
+		}
 		bgResult, handled, bgErr := c.tryMacBackgroundAXType(ctx, arguments)
+		if endSelfInject != nil {
+			endSelfInject()
+		}
 		if bgErr != nil {
 			confirmed = !errors.Is(bgErr, errOutcomeUnknown)
 			return nil, bgErr
@@ -1199,6 +1278,9 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		}
 	}
 	if !bgAXHandled && (appKeys || runtime.GOOS == "darwin" && foregroundInput(name, arguments)) {
+		if err := c.checkHumanTakeoverBeforeWrite(ht, htOpID, preCallHTRev, finalTargetKeys, mutating); err != nil {
+			return nil, err
+		}
 		focusStarted := time.Now()
 		targetPanel, err := c.focusAppWithPanel(ctx, name, arguments)
 		focusMs = time.Since(focusStarted).Milliseconds()
@@ -1226,9 +1308,8 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		*batch.dispatched = true
 	}
 	if !bgAXHandled && runtime.GOOS == "darwin" && !appKeys && name == "click" && !agentChrome && !foregroundInput(name, arguments) {
-		if ht != nil && (ht.IsStoppedFor(htOpID) || ht.IsPaused() || ht.Revision() != preCallHTRev) {
-			c.invalidateSnapshotsAfterPause()
-			return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input before dispatch; capture a fresh window observation before acting: %w", errNotSent)
+		if err := c.checkHumanTakeoverBeforeWrite(ht, htOpID, preCallHTRev, finalTargetKeys, mutating); err != nil {
+			return nil, err
 		}
 		var endSelfInject func()
 		if ht != nil {
@@ -1248,9 +1329,10 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		}
 	}
 	if !bgAXHandled {
-		if ht != nil && mutating && (ht.IsStoppedFor(htOpID) || ht.IsPaused() || ht.Revision() != preCallHTRev) {
-			c.invalidateSnapshotsAfterPause()
-			return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input before dispatch; capture a fresh window observation before acting: %w", errNotSent)
+		if mutating {
+			if err := c.checkHumanTakeoverBeforeWrite(ht, htOpID, preCallHTRev, finalTargetKeys, mutating); err != nil {
+				return nil, err
+			}
 		}
 		var endSelfInject func()
 		if ht != nil && mutating {
@@ -1266,8 +1348,10 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		*batch.escalated = true
 	}
 	if err == nil && prevFrontPID > 0 && !activatedForeground && !foregroundInput(name, arguments) {
-		if targetPID, ok := asFloat64(arguments["pid"]); ok && targetPID > 0 {
-			c.restoreFocusIfStolen(ctx, prevFrontPID, int(targetPID))
+		if ht == nil || (!ht.IsPaused() && !ht.IsStoppedFor(htOpID)) {
+			if targetPID, ok := asFloat64(arguments["pid"]); ok && targetPID > 0 {
+				c.restoreFocusIfStolen(ctx, prevFrontPID, int(targetPID))
+			}
 		}
 	}
 	if err == nil && pagePress && !failed(result) {
@@ -1346,13 +1430,22 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 	if err == nil && prevFrontPID > 0 && !appKeys && !activatedForeground && !foregroundInput(name, arguments) && !inBatch {
 		// Re-check after finishInput's post-action settle/readback window so
 		// delayed self-activation (e.g. wxWidgets dialogs/dropdowns popping up
-		// 150-300 ms after a background click) is silently pushed back too.
-		if targetPID, ok := asFloat64(arguments["pid"]); ok && targetPID > 0 {
-			c.restoreFocusIfStolen(ctx, prevFrontPID, int(targetPID))
+		// 150-300 ms after a background click) is silently pushed back too,
+		// unless the human paused or stopped automation.
+		if ht == nil || (!ht.IsPaused() && !ht.IsStoppedFor(htOpID)) {
+			if targetPID, ok := asFloat64(arguments["pid"]); ok && targetPID > 0 {
+				c.restoreFocusIfStolen(ctx, prevFrontPID, int(targetPID))
+			}
 		}
 	}
-	if err == nil && ht != nil && isCuaFreshObservationTool(name) && !failed(result) {
-		ht.RecordFreshObservation(htOpID, targetKey, preCallHTRev)
+	if err == nil && ht != nil {
+		if isCuaFreshObservationTool(name) && !failed(result) {
+			if obsKey := uiruntime.ResolveDesktopObservedTargetKey(name, args, result); obsKey != "" {
+				ht.RecordFreshObservation(htOpID, obsKey, preCallHTRev)
+			}
+		} else if name == "launch_app" && !failed(result) {
+			ht.InvalidateFreshObservation(htOpID, "desktop:")
+		}
 	}
 	if err != nil {
 		var occErr *windowOcclusionError
@@ -8128,6 +8221,9 @@ func (c *cuaSession) restoreFocusIfStolen(ctx context.Context, prevFrontPID, tar
 
 func (c *cuaSession) restoreFocusIfStolenForOS(ctx context.Context, goos string, prevFrontPID, targetPID int) {
 	if goos != "darwin" || prevFrontPID <= 0 || targetPID <= 0 || prevFrontPID == targetPID {
+		return
+	}
+	if ht := c.humanTakeover(); ht != nil && (ht.IsPaused() || ht.IsStoppedFor(c.op.humanTakeoverOpID())) {
 		return
 	}
 	c.mu.Lock()
