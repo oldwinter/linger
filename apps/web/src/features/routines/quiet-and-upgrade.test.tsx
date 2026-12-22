@@ -232,10 +232,26 @@ describe("Quiet Automation contract & Schedule -> Event Upgrade Advisor", () => 
     const missingAlert = screen.getByTestId(
       `global-routine-missing-source-${routine.id}`,
     );
-    expect(missingAlert.textContent).toContain("GitHub OAuth token expired");
+    expect(missingAlert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "auth_credential",
+    );
+    expect(missingAlert.textContent).toContain(
+      "Last run could not verify source authorization.",
+    );
+    expect(missingAlert.textContent).not.toContain(
+      "GitHub OAuth token expired",
+    );
     expect(
       missingAlert.querySelector(`a[href="/t/${TENANT_ID}/settings/apps"]`),
     ).not.toBeNull();
+    fireEvent.click(
+      screen.getByTestId(`global-routine-missing-source-toggle-${routine.id}`),
+    );
+    expect(
+      screen.getByTestId(`global-routine-missing-source-detail-${routine.id}`)
+        .textContent,
+    ).toContain("GitHub OAuth token expired");
 
     // One-click apply triggers POST /event-upgrade/apply and offers rollback toast.
     fireEvent.click(screen.getByTestId(`event-upgrade-apply-${routine.id}`));
