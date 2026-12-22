@@ -24,7 +24,10 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { hasOpenModalDialog } from "@/lib/modal-presence";
 
-import { AtlasReleaseTheaterModal } from "./atlas-release-theater-modal";
+import {
+  AtlasReleaseTheaterModal,
+  type AtlasStatusRefreshOptions,
+} from "./atlas-release-theater-modal";
 import {
   executeAtlasAction,
   executeAtlasSecondaryAction,
@@ -222,6 +225,11 @@ export function EvolutionAtlasPage() {
   }, [runningVersion]);
 
   const mountedRef = useRef(true);
+  const videoBridgeRef = useRef<AtlasVideosBridgeConfig | null>(null);
+  const statusSeqRef = useRef(0);
+  const minValidStatusSeqRef = useRef(0);
+  const committedStatusSeqRef = useRef(0);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -229,19 +237,51 @@ export function EvolutionAtlasPage() {
     };
   }, []);
 
-  const refreshAtlasVideoStatus = useCallback(
-    async (resolvedStatus?: AtlasVideosStatusResponse) => {
-      if (resolvedStatus) {
-        setVideoStatus(resolvedStatus);
-        return;
+  // Unified sequenced status reader shared by initial discovery, post-play
+  // refresh, 404 recheck, and cache clear so out-of-order stale snapshots
+  // never overwrite newer state, while non-mutating cancelled reads never
+  // suppress a genuine newer response.
+  const runSequencedStatusFetch = useCallback(
+    async (
+      targetBridge: AtlasVideosBridgeConfig,
+      options?: AtlasStatusRefreshOptions,
+    ): Promise<AtlasVideosStatusResponse | null> => {
+      const seq = ++statusSeqRef.current;
+      if (options?.invalidatePrior) {
+        minValidStatusSeqRef.current = Math.max(
+          minValidStatusSeqRef.current,
+          seq,
+        );
       }
-      if (!videoBridge) return;
-      const nextStatus = await fetchAtlasVideosStatus(videoBridge);
-      if (mountedRef.current && nextStatus) {
-        setVideoStatus(nextStatus);
+      const nextStatus = await fetchAtlasVideosStatus(
+        targetBridge,
+        options?.signal,
+      );
+      if (
+        !mountedRef.current ||
+        options?.signal?.aborted ||
+        !nextStatus ||
+        seq < minValidStatusSeqRef.current ||
+        seq <= committedStatusSeqRef.current
+      ) {
+        return nextStatus;
       }
+      committedStatusSeqRef.current = seq;
+      setVideoStatus(nextStatus);
+      return nextStatus;
     },
-    [videoBridge],
+    [],
+  );
+
+  const refreshAtlasVideoStatus = useCallback(
+    async (
+      options?: AtlasStatusRefreshOptions,
+    ): Promise<AtlasVideosStatusResponse | null> => {
+      const targetBridge = videoBridgeRef.current;
+      if (!targetBridge) return null;
+      return runSequencedStatusFetch(targetBridge, options);
+    },
+    [runSequencedStatusFetch],
   );
 
   // Zero-egress local cache discovery on mount: queries ONLY loopback daemon
@@ -258,15 +298,10 @@ export function EvolutionAtlasPage() {
           setVideoBridgeReady(true);
           return;
         }
+        videoBridgeRef.current = bridge;
         setVideoBridge(bridge);
         setVideoBridgeReady(true);
-        const nextStatus = await fetchAtlasVideosStatus(
-          bridge,
-          controller.signal,
-        );
-        if (active && nextStatus) {
-          setVideoStatus(nextStatus);
-        }
+        await runSequencedStatusFetch(bridge, { signal: controller.signal });
       })
       .catch(() => {
         if (active) setVideoBridgeReady(true);
@@ -275,7 +310,7 @@ export function EvolutionAtlasPage() {
       active = false;
       controller.abort();
     };
-  }, []);
+  }, [runSequencedStatusFetch]);
 
   const registerEpochRef = useCallback(
     (
@@ -1227,6 +1262,7 @@ export function EvolutionAtlasPage() {
             bridge={videoBridge}
             bridgeReady={videoBridgeReady}
             onClose={() => setActiveTheaterVersion(null)}
+            onFetchStatus={refreshAtlasVideoStatus}
             onLocateVersion={handleLocateVersionFromTheater}
             onRefreshStatus={refreshAtlasVideoStatus}
             onSelectVersion={setActiveTheaterVersion}

@@ -58,6 +58,15 @@ type StageState =
   | { readonly kind: "integrity_error" }
   | { readonly kind: "error"; readonly detail?: string };
 
+export interface AtlasStatusRefreshOptions {
+  readonly signal?: AbortSignal;
+  /**
+   * True when triggered after a cache mutation (media cache fill or cache
+   * delete) so any earlier in-flight snapshot cannot overwrite post-mutation state.
+   */
+  readonly invalidatePrior?: boolean;
+}
+
 export interface AtlasReleaseTheaterModalProps {
   readonly version: string;
   readonly bridge: AtlasVideosBridgeConfig | null;
@@ -66,9 +75,12 @@ export interface AtlasReleaseTheaterModalProps {
   readonly directBaseUrlOverride?: string;
   readonly onSelectVersion: (version: string) => void;
   readonly onLocateVersion: (version: string) => void;
+  readonly onFetchStatus?: (
+    options?: AtlasStatusRefreshOptions,
+  ) => Promise<AtlasVideosStatusResponse | null>;
   readonly onRefreshStatus: (
-    resolvedStatus?: AtlasVideosStatusResponse,
-  ) => void | Promise<void>;
+    options?: AtlasStatusRefreshOptions,
+  ) => void | Promise<void | AtlasVideosStatusResponse | null>;
   readonly onClose: () => void;
 }
 
@@ -100,11 +112,16 @@ export function AtlasReleaseTheaterModal({
   directBaseUrlOverride,
   onSelectVersion,
   onLocateVersion,
+  onFetchStatus,
   onRefreshStatus,
   onClose,
 }: AtlasReleaseTheaterModalProps) {
   const t = useT();
   const videoRef = useRef<HTMLVideoElement>(null);
+  const onFetchStatusRef = useRef(onFetchStatus);
+  useEffect(() => {
+    onFetchStatusRef.current = onFetchStatus;
+  }, [onFetchStatus]);
   const onRefreshStatusRef = useRef(onRefreshStatus);
   useEffect(() => {
     onRefreshStatusRef.current = onRefreshStatus;
@@ -207,7 +224,7 @@ export function AtlasReleaseTheaterModal({
               "video",
             );
             setStage({ kind: "playing", videoUrl });
-            void onRefreshStatusRef.current();
+            void onRefreshStatusRef.current({ invalidatePrior: true });
             return;
           }
           switch (result.code) {
@@ -224,14 +241,13 @@ export function AtlasReleaseTheaterModal({
               // Loopback-only status check (0 B outbound) with built-in 3s timeout
               // + caller abort distinguishes an older local-daemon manifest from
               // a missing upstream R2 object without blocking indefinitely or
-              // bypassing the gateway.
-              const freshStatus = await fetchAtlasVideosStatus(
-                bridge,
-                controller.signal,
-              );
+              // bypassing the gateway. Routes through parent sequencer when present.
+              const freshStatus = onFetchStatusRef.current
+                ? await onFetchStatusRef.current({ signal: controller.signal })
+                : await fetchAtlasVideosStatus(bridge, controller.signal);
               if (!active) return;
-              if (freshStatus) {
-                void onRefreshStatusRef.current(freshStatus);
+              if (!onFetchStatusRef.current && freshStatus) {
+                void onRefreshStatusRef.current();
               }
               const resolved = resolveAtlasReleaseVideoAvailability(
                 entry,
@@ -355,7 +371,7 @@ export function AtlasReleaseTheaterModal({
             size: formatCacheBytes(result.freedBytes),
           }),
         );
-        await onRefreshStatus();
+        await onRefreshStatus({ invalidatePrior: true });
       }
     } finally {
       setClearingCache(false);

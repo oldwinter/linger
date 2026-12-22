@@ -256,8 +256,13 @@ describe(
     }) => {
       const daemonOrigin = "http://127.0.0.1:49763";
       let daemonV013Status: "ready" | "upcoming" = "upcoming";
-      let statusBehavior: "ok" | "fail_once_then_ok" | "hang" = "ok";
+      let statusBehavior:
+        | "ok"
+        | "fail_once_then_ok"
+        | "hang"
+        | "hold_first_cached_then_clear" = "ok";
       let statusCalls = 0;
+      let cacheClearedInPhase5 = false;
       const releaseHungStatuses: Array<() => void> = [];
       const flushHungStatuses = () => {
         while (releaseHungStatuses.length > 0) {
@@ -357,6 +362,47 @@ describe(
               await route.abort().catch(() => undefined);
               return;
             }
+            if (
+              statusBehavior === "hold_first_cached_then_clear" &&
+              statusCalls === 1
+            ) {
+              // Hold initial pre-cached snapshot until after clear-cache settles (<3s)
+              await new Promise<void>((resolve) => {
+                releaseHungStatuses.push(resolve);
+              });
+              const staleCached = buildDaemonStatusPayload("ready");
+              staleCached.versions["v0.13.0"]!.video_cached = true;
+              staleCached.versions["v0.13.0"]!.video_size_bytes = 7_426_789;
+              staleCached.cache_dir_bytes = 12_678_076;
+              await route
+                .fulfill({
+                  headers: { "access-control-allow-origin": "*" },
+                  json: staleCached,
+                  status: 200,
+                })
+                .catch(() => undefined);
+              return;
+            }
+            if (statusBehavior === "hold_first_cached_then_clear") {
+              const payload = buildDaemonStatusPayload("ready");
+              if (cacheClearedInPhase5) {
+                payload.versions["v0.12.0"]!.video_cached = false;
+                payload.versions["v0.12.0"]!.video_size_bytes = 0;
+                payload.versions["v0.13.0"]!.video_cached = false;
+                payload.versions["v0.13.0"]!.video_size_bytes = 0;
+                payload.cache_dir_bytes = 0;
+              } else {
+                payload.versions["v0.13.0"]!.video_cached = true;
+                payload.versions["v0.13.0"]!.video_size_bytes = 7_426_789;
+                payload.cache_dir_bytes = 12_678_076;
+              }
+              await route.fulfill({
+                headers: { "access-control-allow-origin": "*" },
+                json: payload,
+                status: 200,
+              });
+              return;
+            }
             if (statusBehavior === "fail_once_then_ok" && statusCalls === 1) {
               await route.fulfill({
                 headers: { "access-control-allow-origin": "*" },
@@ -387,6 +433,23 @@ describe(
               return;
             }
             await fulfillMp4(route);
+            return;
+          }
+          if (
+            url.includes("/v0/atlas-videos/cache") &&
+            route.request.method === "DELETE"
+          ) {
+            cacheClearedInPhase5 = true;
+            await route.fulfill({
+              headers: { "access-control-allow-origin": "*" },
+              json: {
+                cache_dir_bytes: 0,
+                freed_bytes: 12_678_076,
+                ok: true,
+                removed_files: 2,
+              },
+              status: 200,
+            });
             return;
           }
           if (url.includes("/v0/atlas-videos/media/v0.12.0/video")) {
@@ -542,6 +605,48 @@ describe(
         videoCheck.inViewport && videoCheck.inStage,
         `expected video inside stage and viewport: ${JSON.stringify(videoCheck)}`,
       ).toBe(true);
+      expect(externalR2Requests).toEqual([]);
+
+      // 5. Out-of-order delayed initial cached /status arriving after Clear local cache must NOT revert cleared state
+      statusBehavior = "hold_first_cached_then_clear";
+      statusCalls = 0;
+      cacheClearedInPhase5 = false;
+      await app.open(`/t/${MOCK_TENANT_ID}/evolution`);
+      await expect(
+        screen.getByTestId("evolution-spine-video-badge-v0.13.0"),
+      ).toBeVisible();
+      await browser.evaluate(() => {
+        const badge = document.querySelector<SVGElement>(
+          '[data-testid="evolution-spine-video-badge-v0.13.0"]',
+        );
+        badge?.dispatchEvent(
+          new MouseEvent("click", { bubbles: true, cancelable: true }),
+        );
+      });
+      await expect(screen.getByTestId("theater-video-element")).toBeVisible();
+      await expect(screen.getByTestId("theater-clear-cache")).toBeVisible();
+      await screen.getByTestId("theater-clear-cache").tap();
+      await screen.getByTestId("theater-clear-cache").tap();
+      await expect(
+        screen.getByTestId("theater-cache-cleared-notice"),
+      ).toBeVisible();
+      await expect(screen.getByTestId("theater-clear-cache")).toBeHidden();
+
+      // Release stale initial cached snapshot before timeout and confirm UI stays uncached (0 B)
+      flushHungStatuses();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const postStaleState = await browser.evaluate(() => ({
+        clearBtnVisible: Boolean(
+          document.querySelector('[data-testid="theater-clear-cache"]'),
+        ),
+        v13Cached: document
+          .querySelector('[data-testid="theater-episode-v0.13.0"]')
+          ?.getAttribute("data-cached"),
+      }));
+      expect(postStaleState).toEqual({
+        clearBtnVisible: false,
+        v13Cached: "false",
+      });
       expect(externalR2Requests).toEqual([]);
     });
   },
