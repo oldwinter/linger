@@ -1,11 +1,15 @@
 import {
   Airplane01Icon,
+  ArrowDown01Icon,
+  ArrowUp01Icon,
   Cancel01Icon,
   Compass01Icon,
   Delete02Icon,
   Film01Icon,
+  InformationCircleIcon,
   PlayIcon,
   RefreshIcon,
+  SystemUpdate01Icon,
 } from "@hugeicons/core-free-icons";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -15,6 +19,7 @@ import {
   buildAtlasVideoDaemonMediaUrl,
   buildAtlasVideoDirectUrl,
   clearAtlasVideosCache,
+  fetchAtlasVideosStatus,
   observeAtlasVideoDirectPlayback,
   preflightAtlasVideoDaemonMedia,
   type AtlasVideosBridgeConfig,
@@ -26,8 +31,10 @@ import { cn } from "@/lib/cn";
 import {
   ATLAS_RELEASE_VIDEO_BY_VERSION,
   READY_ATLAS_RELEASE_VIDEOS,
+  filterPlayableAtlasReleaseVideos,
   formatCacheBytes,
   formatReleaseDuration,
+  resolveAtlasReleaseVideoAvailability,
   resolveConfiguredAtlasVideoBaseUrl,
   type AtlasReleaseVideoEntry,
 } from "./evolution-release-videos";
@@ -44,6 +51,8 @@ type StageState =
       readonly posterUrl?: string;
     }
   | { readonly kind: "air_gapped_uncached" }
+  | { readonly kind: "daemon_update_required" }
+  | { readonly kind: "unavailable" }
   | { readonly kind: "unconfigured" }
   | { readonly kind: "integrity_error" }
   | { readonly kind: "error"; readonly detail?: string };
@@ -51,6 +60,7 @@ type StageState =
 export interface AtlasReleaseTheaterModalProps {
   readonly version: string;
   readonly bridge: AtlasVideosBridgeConfig | null;
+  readonly bridgeReady?: boolean;
   readonly status: AtlasVideosStatusResponse | null;
   readonly directBaseUrlOverride?: string;
   readonly onSelectVersion: (version: string) => void;
@@ -82,6 +92,7 @@ function isInteractiveControl(target: EventTarget | null): boolean {
 export function AtlasReleaseTheaterModal({
   version,
   bridge,
+  bridgeReady = true,
   status,
   directBaseUrlOverride,
   onSelectVersion,
@@ -95,6 +106,10 @@ export function AtlasReleaseTheaterModal({
   useEffect(() => {
     onRefreshStatusRef.current = onRefreshStatus;
   }, [onRefreshStatus]);
+  const statusVersionsRef = useRef(status?.versions);
+  useEffect(() => {
+    statusVersionsRef.current = status?.versions;
+  }, [status?.versions]);
   const [autoplayNext, setAutoplayNext] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [stage, setStage] = useState<StageState>({ kind: "loading" });
@@ -115,7 +130,17 @@ export function AtlasReleaseTheaterModal({
   );
 
   const versionCache = status?.versions[entry.version];
-  const isCached = Boolean(versionCache?.videoCached);
+  const entryAvailability = useMemo(
+    () => resolveAtlasReleaseVideoAvailability(entry, status?.versions),
+    [entry, status?.versions],
+  );
+  const playableVideos = useMemo(
+    () => filterPlayableAtlasReleaseVideos(status?.versions),
+    [status?.versions],
+  );
+  const isCached = Boolean(
+    entryAvailability === "ready" && versionCache?.videoCached,
+  );
   const isAirGapped = Boolean(status?.airGapped ?? bridge?.airGapped);
   const totalCacheBytes = status?.cacheDirBytes ?? 0;
 
@@ -127,24 +152,21 @@ export function AtlasReleaseTheaterModal({
   const durationLabel = formatReleaseDuration(entry.durationSec);
 
   const readyIndex = useMemo(
-    () =>
-      READY_ATLAS_RELEASE_VIDEOS.findIndex(
-        (item) => item.version === entry.version,
-      ),
-    [entry.version],
+    () => playableVideos.findIndex((item) => item.version === entry.version),
+    [entry.version, playableVideos],
   );
 
   const stepEpisode = useCallback(
     (delta: -1 | 1) => {
       if (readyIndex < 0) return;
-      const next = READY_ATLAS_RELEASE_VIDEOS[readyIndex + delta];
+      const next = playableVideos[readyIndex + delta];
       if (next) {
         setConfirmClearCache(false);
         setClearedNotice(null);
         onSelectVersion(next.version);
       }
     },
-    [onSelectVersion, readyIndex],
+    [onSelectVersion, playableVideos, readyIndex],
   );
 
   // Resolve playback source on demand whenever the active release or retry nonce changes.
@@ -154,10 +176,20 @@ export function AtlasReleaseTheaterModal({
       return;
     }
 
+    if (!bridgeReady) {
+      setStage({ kind: "loading" });
+      return;
+    }
+
     const controller = new AbortController();
     let active = true;
 
     if (bridge) {
+      if (entryAvailability === "daemon_update_required") {
+        setStage({ kind: "daemon_update_required" });
+        return;
+      }
+
       setStage({ kind: "loading" });
       void preflightAtlasVideoDaemonMedia(
         bridge,
@@ -165,7 +197,7 @@ export function AtlasReleaseTheaterModal({
         "video",
         controller.signal,
       )
-        .then((result) => {
+        .then(async (result) => {
           if (!active) return;
           if (result.ok) {
             const videoUrl = buildAtlasVideoDaemonMediaUrl(
@@ -187,6 +219,28 @@ export function AtlasReleaseTheaterModal({
             case "atlas_video_integrity_mismatch":
               setStage({ kind: "integrity_error" });
               return;
+            case "atlas_video_unavailable": {
+              // Loopback-only status check (0 B outbound) distinguishes an older
+              // local-daemon manifest from a missing upstream R2 object without
+              // bypassing the gateway or misreporting 404 as a retryable network error.
+              const freshStatus = await fetchAtlasVideosStatus(
+                bridge,
+                controller.signal,
+              );
+              if (!active) return;
+              void onRefreshStatusRef.current();
+              const resolved = resolveAtlasReleaseVideoAvailability(
+                entry,
+                freshStatus?.versions ?? statusVersionsRef.current,
+              );
+              setStage({
+                kind:
+                  resolved === "daemon_update_required"
+                    ? "daemon_update_required"
+                    : "unavailable",
+              });
+              return;
+            }
             default:
               setStage({ kind: "error", detail: result.message });
           }
@@ -231,11 +285,10 @@ export function AtlasReleaseTheaterModal({
     };
   }, [
     bridge,
+    bridgeReady,
     directBaseUrl,
-    entry.posterKey,
-    entry.status,
-    entry.version,
-    entry.videoKey,
+    entry,
+    entryAvailability,
     isAirGapped,
     reloadNonce,
   ]);
@@ -310,6 +363,18 @@ export function AtlasReleaseTheaterModal({
       return {
         dotColor: "#FF6363",
         label: t(vm.theaterStatusAirGappedBlocked),
+      };
+    }
+    if (stage.kind === "daemon_update_required") {
+      return {
+        dotColor: "#F59E0B",
+        label: t(vm.theaterStatusDaemonUpdateRequired),
+      };
+    }
+    if (stage.kind === "unavailable") {
+      return {
+        dotColor: "#8E929B",
+        label: t(vm.theaterStatusUnavailable),
       };
     }
     if (isCached) {
@@ -449,14 +514,19 @@ export function AtlasReleaseTheaterModal({
           </div>
         </header>
 
-        {/* Main 16:9 Darkroom Screening Stage */}
+        {/* Main Darkroom Screening Stage: 16:9 for active video, flexible non-clipping surface for loading/diagnostics */}
         <div
-          className="relative aspect-video w-full shrink-0 overflow-hidden bg-black"
+          className={cn(
+            "relative w-full overflow-hidden bg-black",
+            stage.kind === "playing"
+              ? "aspect-video shrink-0"
+              : "flex min-h-0 flex-1 flex-col lg:min-h-[min(540px,58dvh)]",
+          )}
           data-testid="theater-stage"
         >
           {stage.kind === "loading" ? (
             <div
-              className="flex h-full w-full flex-col items-center justify-center gap-4 px-6 text-center"
+              className="flex min-h-[220px] flex-1 flex-col items-center justify-center gap-4 px-6 py-8 text-center"
               data-testid="theater-loading-state"
             >
               <div className="flex size-11 items-center justify-center rounded-xl border border-white/10 bg-zinc-900">
@@ -501,6 +571,8 @@ export function AtlasReleaseTheaterModal({
           ) : null}
 
           {stage.kind === "air_gapped_uncached" ||
+          stage.kind === "daemon_update_required" ||
+          stage.kind === "unavailable" ||
           stage.kind === "unconfigured" ||
           stage.kind === "integrity_error" ||
           stage.kind === "error" ? (
@@ -508,6 +580,7 @@ export function AtlasReleaseTheaterModal({
               baselineLabel={baselineLabel}
               durationLabel={durationLabel}
               entry={entry}
+              key={entry.version}
               mode={stage.kind}
               onRetry={
                 stage.kind === "error" || stage.kind === "integrity_error"
@@ -532,14 +605,14 @@ export function AtlasReleaseTheaterModal({
         {/* Bottom Binge Switcher & Atlas Locate Strip */}
         <footer className="flex shrink-0 flex-col gap-2.5 border-t border-white/10 bg-zinc-900 px-4 py-3 md:px-5">
           <div className="flex flex-wrap items-center justify-between gap-2.5">
-            {/* Horizontal Episode Switcher (v0.1.0 -> v0.9.0) */}
+            {/* Horizontal Episode Switcher (playable releases for current gateway/Web) */}
             <div
               aria-label={t(vm.theaterSwitchHint)}
-              className="workspace-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto pb-0.5"
+              className="workspace-scrollbar flex w-full min-w-0 basis-full items-center gap-1 overflow-x-auto pb-0.5 sm:w-auto sm:basis-0 sm:flex-1"
               data-testid="theater-episode-strip"
               role="tablist"
             >
-              {READY_ATLAS_RELEASE_VIDEOS.map((item) => {
+              {playableVideos.map((item) => {
                 const selected = item.version === entry.version;
                 const itemCached = Boolean(
                   status?.versions[item.version]?.videoCached,
@@ -655,6 +728,8 @@ function TheaterFallbackPoster({
   readonly durationLabel: string;
   readonly mode:
     | "air_gapped_uncached"
+    | "daemon_update_required"
+    | "unavailable"
     | "unconfigured"
     | "integrity_error"
     | "error";
@@ -662,26 +737,46 @@ function TheaterFallbackPoster({
 }) {
   const t = useT();
   const msgs = getReleaseVideoMessages(entry.version);
+  const [summaryExpanded, setSummaryExpanded] = useState(false);
 
   const bannerTitle =
     mode === "air_gapped_uncached"
       ? t(vm.fallbackAirGappedTitle)
-      : mode === "unconfigured"
-        ? t(vm.fallbackUnconfiguredTitle)
-        : t(vm.fallbackErrorTitle, { version: entry.version });
+      : mode === "daemon_update_required"
+        ? t(vm.fallbackDaemonUpdateTitle, { version: entry.version })
+        : mode === "unavailable"
+          ? t(vm.fallbackUnavailableTitle, { version: entry.version })
+          : mode === "unconfigured"
+            ? t(vm.fallbackUnconfiguredTitle)
+            : t(vm.fallbackErrorTitle, { version: entry.version });
 
   const bannerDescription =
     mode === "air_gapped_uncached"
       ? t(vm.fallbackAirGappedDescription)
-      : mode === "unconfigured"
-        ? t(vm.fallbackUnconfiguredDescription)
-        : mode === "integrity_error"
-          ? t(vm.fallbackIntegrityError)
-          : t(vm.fallbackErrorDescription);
+      : mode === "daemon_update_required"
+        ? t(vm.fallbackDaemonUpdateDescription)
+        : mode === "unavailable"
+          ? t(vm.fallbackUnavailableDescription)
+          : mode === "unconfigured"
+            ? t(vm.fallbackUnconfiguredDescription)
+            : mode === "integrity_error"
+              ? t(vm.fallbackIntegrityError)
+              : t(vm.fallbackErrorDescription);
+
+  const bannerIcon =
+    mode === "air_gapped_uncached"
+      ? Airplane01Icon
+      : mode === "daemon_update_required"
+        ? SystemUpdate01Icon
+        : mode === "unavailable"
+          ? InformationCircleIcon
+          : mode === "unconfigured"
+            ? PlayIcon
+            : RefreshIcon;
 
   return (
     <div
-      className="relative flex h-full w-full flex-col justify-between overflow-hidden bg-zinc-950 p-5 sm:p-8"
+      className="relative flex min-h-0 w-full flex-1 flex-col gap-3 overflow-hidden bg-zinc-950 p-4 sm:gap-4 sm:p-7"
       data-fallback-mode={mode}
       data-testid="theater-fallback-card"
       style={{
@@ -693,21 +788,21 @@ function TheaterFallbackPoster({
       {/* Subtle architectural corner reticle framing in version accent color */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-4 rounded-xl border border-white/10"
+        className="pointer-events-none absolute inset-2.5 rounded-xl border border-white/10 sm:inset-4"
       />
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute top-4 left-4 h-3 w-3 border-t-2 border-l-2"
+        className="pointer-events-none absolute top-2.5 left-2.5 h-3 w-3 border-t-2 border-l-2 sm:top-4 sm:left-4"
         style={{ borderColor: entry.accentHex }}
       />
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute right-4 bottom-4 h-3 w-3 border-r-2 border-b-2"
+        className="pointer-events-none absolute right-2.5 bottom-2.5 h-3 w-3 border-r-2 border-b-2 sm:right-4 sm:bottom-4"
         style={{ borderColor: entry.accentHex }}
       />
 
       {/* Top Edition Metadata */}
-      <div className="relative z-10 flex items-center justify-between gap-3">
+      <div className="relative z-10 flex shrink-0 items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <span
             aria-hidden="true"
@@ -737,34 +832,58 @@ function TheaterFallbackPoster({
         </div>
       </div>
 
-      {/* Editorial Motif & Highlights Centerpiece */}
-      <div className="relative z-10 my-auto max-w-2xl space-y-2.5 py-2">
-        <p className="font-mono text-[11px] tracking-wider text-zinc-400 uppercase">
-          {t(vm.fallbackKeyHighlightsLabel)}
-        </p>
-        <h3 className="text-xl leading-tight font-semibold tracking-tight text-white sm:text-2xl">
-          {t(msgs.motif)}
-        </h3>
-        <p className="text-sm font-medium text-zinc-300">{t(msgs.title)}</p>
-        <p className="text-xs leading-relaxed text-zinc-400 sm:text-sm">
-          {t(msgs.summary)}
-        </p>
+      {/* Editorial Motif & Highlights Centerpiece (scrolls safely before diagnostic banner ever clips) */}
+      <div
+        className="workspace-scrollbar relative z-10 flex min-h-0 flex-1 flex-col overflow-y-auto pr-1"
+        data-testid="theater-fallback-summary-region"
+      >
+        <div className="my-auto max-w-2xl space-y-2 py-1">
+          <p className="font-mono text-[11px] tracking-wider text-zinc-400 uppercase">
+            {t(vm.fallbackKeyHighlightsLabel)}
+          </p>
+          <h3 className="text-lg leading-tight font-semibold tracking-tight text-white sm:text-2xl">
+            {t(msgs.motif)}
+          </h3>
+          <p className="text-xs font-medium text-zinc-300 sm:text-sm">
+            {t(msgs.title)}
+          </p>
+          <p
+            className={cn(
+              "text-xs leading-relaxed text-zinc-400 sm:text-sm",
+              !summaryExpanded && "line-clamp-3 sm:line-clamp-none",
+            )}
+            data-testid="theater-fallback-summary"
+          >
+            {t(msgs.summary)}
+          </p>
+          <button
+            aria-expanded={summaryExpanded}
+            className="inline-flex cursor-pointer items-center gap-1 rounded py-0.5 text-[11px] font-medium text-zinc-300 transition-colors hover:text-white focus-visible:ring-2 focus-visible:ring-white/40 focus-visible:outline-none sm:hidden"
+            data-testid="theater-summary-toggle"
+            onClick={() => setSummaryExpanded((prev) => !prev)}
+            type="button"
+          >
+            <span>
+              {summaryExpanded
+                ? t(vm.fallbackSummaryCollapse)
+                : t(vm.fallbackSummaryExpand)}
+            </span>
+            <Icon
+              icon={summaryExpanded ? ArrowUp01Icon : ArrowDown01Icon}
+              size={12}
+            />
+          </button>
+        </div>
       </div>
 
-      {/* Bottom Calm Diagnostic Banner */}
-      <div className="relative z-10 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-zinc-900/95 px-4 py-3">
-        <div className="flex min-w-0 items-start gap-2.5">
+      {/* Bottom Calm Diagnostic Banner (pinned shrink-0 so status and Retry remain visible & clickable) */}
+      <div
+        className="relative z-10 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-zinc-900/95 px-3.5 py-2.5 sm:px-4 sm:py-3"
+        data-testid="theater-diagnostic-banner"
+      >
+        <div className="flex min-w-0 flex-1 items-start gap-2.5">
           <span className="mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-white/[0.06] text-zinc-200">
-            <Icon
-              icon={
-                mode === "air_gapped_uncached"
-                  ? Airplane01Icon
-                  : mode === "unconfigured"
-                    ? PlayIcon
-                    : RefreshIcon
-              }
-              size={13}
-            />
+            <Icon icon={bannerIcon} size={13} />
           </span>
           <div className="min-w-0 space-y-0.5">
             <p className="text-xs font-semibold text-zinc-100">{bannerTitle}</p>

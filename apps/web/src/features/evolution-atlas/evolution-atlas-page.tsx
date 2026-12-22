@@ -16,6 +16,7 @@ import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import {
   fetchAtlasVideosStatus,
   getAtlasVideosDaemonBridge,
+  hasAtlasVideosDaemonBridge,
   type AtlasVideosBridgeConfig,
   type AtlasVideosStatusResponse,
 } from "@/features/teamhub/atlas-videos-client";
@@ -160,6 +161,9 @@ export function EvolutionAtlasPage() {
   );
   const [videoBridge, setVideoBridge] =
     useState<AtlasVideosBridgeConfig | null>(null);
+  const [videoBridgeReady, setVideoBridgeReady] = useState(
+    () => !hasAtlasVideosDaemonBridge(),
+  );
   const [videoStatus, setVideoStatus] =
     useState<AtlasVideosStatusResponse | null>(null);
   const [activeTheaterVersion, setActiveTheaterVersion] = useState<
@@ -235,17 +239,28 @@ export function EvolutionAtlasPage() {
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
-    void getAtlasVideosDaemonBridge().then(async (bridge) => {
-      if (!active || !bridge) return;
-      setVideoBridge(bridge);
-      const nextStatus = await fetchAtlasVideosStatus(
-        bridge,
-        controller.signal,
-      );
-      if (active && nextStatus) {
-        setVideoStatus(nextStatus);
-      }
-    });
+    void getAtlasVideosDaemonBridge()
+      .then(async (bridge) => {
+        if (!active) return;
+        if (!bridge) {
+          setVideoBridgeReady(true);
+          return;
+        }
+        setVideoBridge(bridge);
+        const nextStatus = await fetchAtlasVideosStatus(
+          bridge,
+          controller.signal,
+        );
+        if (active && nextStatus) {
+          setVideoStatus(nextStatus);
+        }
+        if (active) {
+          setVideoBridgeReady(true);
+        }
+      })
+      .catch(() => {
+        if (active) setVideoBridgeReady(true);
+      });
     return () => {
       active = false;
       controller.abort();
@@ -1200,6 +1215,7 @@ export function EvolutionAtlasPage() {
         {activeTheaterVersion ? (
           <AtlasReleaseTheaterModal
             bridge={videoBridge}
+            bridgeReady={videoBridgeReady}
             onClose={() => setActiveTheaterVersion(null)}
             onLocateVersion={handleLocateVersionFromTheater}
             onRefreshStatus={refreshAtlasVideoStatus}

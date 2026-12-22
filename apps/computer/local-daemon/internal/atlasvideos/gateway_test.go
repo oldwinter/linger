@@ -547,3 +547,115 @@ func TestGatewayRoutesCitationFaviconsBehindBearerAuthAndForwardsAirGap(t *testi
 		t.Fatal("expected Close to propagate to favicon handler")
 	}
 }
+
+func TestGatewayLegacyManifestV0130UpcomingReturnsUnavailableWhileV0120Plays(t *testing.T) {
+	v12Payload := bytes.Repeat([]byte("V12-MP4-BYTES-"), 128)
+	v12Poster := []byte("RIFF\x10\x00\x00\x00WEBPVP8 v12-poster")
+
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		if r.URL.Path == "/v0.12.0/lingerx-v0.12.0-atlas.mp4" {
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write(v12Payload)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+
+	// Exact 7fef0763 compatibility shape: v0.12.0 ready, v0.13.0 still upcoming.
+	legacyManifest := &Manifest{
+		SchemaVersion: 1,
+		Releases: []ReleaseAsset{
+			{
+				Version:         "v0.12.0",
+				BaselineVersion: "v0.11.0",
+				AccentHex:       "#4C5DF5",
+				SurfaceHex:      "#16181D",
+				DurationSec:     34.0,
+				VideoKey:        "v0.12.0/lingerx-v0.12.0-atlas.mp4",
+				PosterKey:       "v0.12.0/poster.webp",
+				SHA256:          sha256Hex(v12Payload),
+				SizeBytes:       int64(len(v12Payload)),
+				PosterSHA256:    sha256Hex(v12Poster),
+				PosterSizeBytes: int64(len(v12Poster)),
+				Status:          StatusReady,
+			},
+			{
+				Version:         "v0.13.0",
+				BaselineVersion: "v0.12.0",
+				AccentHex:       "#10B981",
+				SurfaceHex:      "#0F1C1A",
+				DurationSec:     0,
+				VideoKey:        "v0.13.0/lingerx-v0.13.0-atlas.mp4",
+				PosterKey:       "v0.13.0/poster.webp",
+				Status:          StatusUpcoming,
+			},
+		},
+	}
+
+	gw, err := NewGateway(GatewayOptions{
+		CacheDirectory: filepath.Join(t.TempDir(), "cache"),
+		BearerToken:    "legacy-7fef-token",
+		BaseURL:        upstream.URL,
+		Manifest:       legacyManifest,
+		Recorder:       &networkactivity.Ledger{},
+		Getenv:         func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("NewGateway failed: %v", err)
+	}
+	srv := httptest.NewServer(gw.Handler())
+	defer srv.Close()
+
+	// 1) /status advertises v0.13.0 as upcoming and v0.12.0 as ready with 0 upstream hits.
+	statusReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/v0/atlas-videos/status", nil)
+	statusReq.Header.Set("Authorization", "Bearer legacy-7fef-token")
+	statusResp, err := http.DefaultClient.Do(statusReq)
+	if err != nil {
+		t.Fatalf("status request failed: %v", err)
+	}
+	var status StatusResponse
+	if err := json.NewDecoder(statusResp.Body).Decode(&status); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	_ = statusResp.Body.Close()
+	if statusResp.StatusCode != http.StatusOK || status.Versions["v0.13.0"].Status != StatusUpcoming || status.Versions["v0.12.0"].Status != StatusReady {
+		t.Fatalf("unexpected legacy status payload: code=%d versions=%+v", statusResp.StatusCode, status.Versions)
+	}
+
+	// 2) /media/v0.13.0/video returns structured 404 atlas_video_unavailable without dialing upstream.
+	v13Req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v0/atlas-videos/media/v0.13.0/video", nil)
+	v13Req.Header.Set("Authorization", "Bearer legacy-7fef-token")
+	v13Req.Header.Set("Range", "bytes=0-0")
+	v13Resp, err := http.DefaultClient.Do(v13Req)
+	if err != nil {
+		t.Fatalf("v0.13.0 media request failed: %v", err)
+	}
+	var v13Err map[string]any
+	_ = json.NewDecoder(v13Resp.Body).Decode(&v13Err)
+	_ = v13Resp.Body.Close()
+	if v13Resp.StatusCode != http.StatusNotFound || v13Err["code"] != CodeUnavailable {
+		t.Fatalf("expected 404 %s for upcoming v0.13.0, got status=%d body=%+v", CodeUnavailable, v13Resp.StatusCode, v13Err)
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("upcoming v0.13.0 must not contact upstream, got %d hits", upstreamHits.Load())
+	}
+
+	// 3) v0.12.0 remains fully playable and cacheable over the same legacy gateway.
+	v12Req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v0/atlas-videos/media/v0.12.0/video?token=legacy-7fef-token", nil)
+	v12Req.Header.Set("Range", "bytes=0-13")
+	v12Resp, err := http.DefaultClient.Do(v12Req)
+	if err != nil {
+		t.Fatalf("v0.12.0 media request failed: %v", err)
+	}
+	chunk, _ := io.ReadAll(v12Resp.Body)
+	_ = v12Resp.Body.Close()
+	if v12Resp.StatusCode != http.StatusPartialContent || string(chunk) != "V12-MP4-BYTES-" {
+		t.Fatalf("unexpected v0.12.0 response: status=%d chunk=%q", v12Resp.StatusCode, string(chunk))
+	}
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("expected 1 upstream hit for v0.12.0, got %d", upstreamHits.Load())
+	}
+}

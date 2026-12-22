@@ -75,6 +75,16 @@ function safeUrl(raw: string): URL {
   }
 }
 
+export function hasAtlasVideosDaemonBridge(): boolean {
+  if (typeof window === "undefined") return false;
+  const api = (
+    window as {
+      lingerDesktop?: { atlasVideos?: DesktopAtlasVideosBridge };
+    }
+  ).lingerDesktop?.atlasVideos;
+  return typeof api?.getBridge === "function";
+}
+
 export async function getAtlasVideosDaemonBridge(): Promise<AtlasVideosBridgeConfig | null> {
   if (typeof window === "undefined") return null;
   const api = (
@@ -117,7 +127,7 @@ function parseVersionsMap(
     if (!value || typeof value !== "object") continue;
     const rec = value as Record<string, unknown>;
     out[version] = {
-      status: rec.status === "upcoming" ? "upcoming" : "ready",
+      status: rec.status === "ready" ? "ready" : "upcoming",
       videoCached: Boolean(rec.video_cached ?? rec.videoCached),
       videoSizeBytes:
         typeof rec.video_size_bytes === "number" &&

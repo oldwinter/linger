@@ -3,6 +3,15 @@ import rawManifest from "./evolution-release-videos.manifest.json";
 
 export type AtlasReleaseVideoStatus = "ready" | "upcoming";
 
+export type AtlasReleaseVideoAvailability =
+  | "ready"
+  | "upcoming"
+  | "daemon_update_required";
+
+export interface AtlasDaemonVersionStatusLike {
+  readonly status: AtlasReleaseVideoStatus;
+}
+
 export interface AtlasReleaseVideoEntry {
   readonly version: string;
   readonly baselineVersion: string;
@@ -32,6 +41,39 @@ export const ATLAS_RELEASE_VIDEOS: readonly AtlasReleaseVideoEntry[] =
 
 export const READY_ATLAS_RELEASE_VIDEOS: readonly AtlasReleaseVideoEntry[] =
   ATLAS_RELEASE_VIDEOS.filter((entry) => entry.status === "ready");
+
+/**
+ * Resolves effective playback availability for a release film.
+ * - Pure Web mode (`daemonVersions === undefined`): follows Web's static manifest.
+ * - Local-daemon mode (`daemonVersions` populated by `/v0/atlas-videos/status`):
+ *   defers to the running daemon's allowlisted catalog so an older daemon binary
+ *   (e.g. v0.13.0 `7fef0763` where `v0.13.0` is still `upcoming` or older daemons
+ *   predating the release) degrades honestly to `daemon_update_required` instead
+ *   of advertising broken playback or misreporting 404 as a network outage.
+ */
+export function resolveAtlasReleaseVideoAvailability(
+  entry: Pick<AtlasReleaseVideoEntry, "version" | "status">,
+  daemonVersions?: Readonly<Record<string, AtlasDaemonVersionStatusLike>>,
+): AtlasReleaseVideoAvailability {
+  if (entry.status !== "ready") return "upcoming";
+  if (!daemonVersions) return "ready";
+  const daemonEntry = daemonVersions[entry.version];
+  if (daemonEntry) {
+    return daemonEntry.status === "ready" ? "ready" : "daemon_update_required";
+  }
+  return Object.keys(daemonVersions).length > 0
+    ? "daemon_update_required"
+    : "ready";
+}
+
+export function filterPlayableAtlasReleaseVideos(
+  daemonVersions?: Readonly<Record<string, AtlasDaemonVersionStatusLike>>,
+): readonly AtlasReleaseVideoEntry[] {
+  return READY_ATLAS_RELEASE_VIDEOS.filter(
+    (entry) =>
+      resolveAtlasReleaseVideoAvailability(entry, daemonVersions) === "ready",
+  );
+}
 
 export const ATLAS_RELEASE_VIDEO_BY_VERSION: Readonly<
   Record<string, AtlasReleaseVideoEntry>
