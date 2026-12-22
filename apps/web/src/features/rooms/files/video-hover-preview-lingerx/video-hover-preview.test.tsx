@@ -727,8 +727,9 @@ describe("useVideoHoverPreview and VideoHoverPreviewOverlay", () => {
       screen.getByTestId("video-hover-preview-duration"),
     ).toHaveTextContent("0:10 / 0:20");
 
-    // Right edge of visible track (114 + 172 = 286) clamps safely inside final
-    // frame (19.95s for 20s clip) with loop=false so Chromium never wraps to 0 (P1-2).
+    // Right edge of visible track (114 + 172 = 286) clamps 1ms inside final
+    // frame (19.999s for 20s clip -> 0:20 / 0:20) with loop=false so Chromium
+    // decodes the true final frame without wrapping to 0 (Round 2 P1-2, Round 3 P2-1).
     fireEvent.pointerMove(scrubber, {
       clientX: 286,
       clientY: 280,
@@ -741,9 +742,12 @@ describe("useVideoHoverPreview and VideoHoverPreviewOverlay", () => {
       }
     });
     expect(video.loop).toBe(false);
-    expect(video.currentTime).toBeCloseTo(19.95, 2);
+    expect(video.currentTime).toBeCloseTo(19.999, 3);
+    expect(
+      screen.getByTestId("video-hover-preview-duration"),
+    ).toHaveTextContent("0:20 / 0:20");
 
-    // Moving 1px past the right edge (287) deduplicates without wrapping to 0 (P1-2).
+    // Moving 1px past the right edge (287) deduplicates without wrapping to 0.
     fireEvent.pointerMove(scrubber, {
       clientX: 287,
       clientY: 280,
@@ -755,21 +759,26 @@ describe("useVideoHoverPreview and VideoHoverPreviewOverlay", () => {
         cb(64);
       }
     });
-    expect(video.currentTime).toBeCloseTo(19.95, 2);
+    expect(video.currentTime).toBeCloseTo(19.999, 3);
 
-    // Pressing End twice keeps video paused at final frame (19.95s, never 0) (P1-2).
-    fireEvent.keyDown(scrubber, { key: "End" });
-    fireEvent.keyDown(scrubber, { key: "End" });
-    expect(video.loop).toBe(false);
-    expect(video.currentTime).toBeCloseTo(19.95, 2);
-
-    // Moving from scrub rail back up onto the video stage restores loop=true & resumes (P2-5).
+    // Moving from mouse scrub rail back up onto the video stage restores loop=true & resumes (P2-5).
     fireEvent.pointerLeave(scrubber, {
       pointerType: "mouse",
       relatedTarget: stage,
     });
     expect(video.loop).toBe(true);
     expect(media.playSpy).toHaveBeenCalledTimes(2);
+
+    // Pressing End twice keeps video paused at final frame (19.999s, pill 0:20 / 0:20, never 0).
+    fireEvent.keyDown(scrubber, { key: "End" });
+    fireEvent.keyDown(scrubber, { key: "End" });
+    expect(video.loop).toBe(false);
+    expect(video.currentTime).toBeCloseTo(19.999, 3);
+    expect(
+      screen.getByTestId("video-hover-preview-duration"),
+    ).toHaveTextContent("0:20 / 0:20");
+    // Blurring scrubber back to stage unlocks keyboard lock so subsequent mouse scrub works.
+    fireEvent.blur(scrubber, { relatedTarget: stage });
 
     // Active hover_preview scroll cancels queued rAF, exits preview cleanly, and
     // blocks synthetic pointerenter re-entry until pointer leaves the card (P2-3).
@@ -909,13 +918,172 @@ describe("useVideoHoverPreview and VideoHoverPreviewOverlay", () => {
     expect(stage).toHaveAttribute("data-video-preview-phase", "idle");
   });
 
-  it("freezes scrubbed timestamp when diagonal exit drops below the visible track (Round 2 P2-1)", async () => {
+  it("excludes bottom 72px controls zone on compact 238x134 videos while keeping upper stage hoverable (Round 3 P1-1)", async () => {
+    vi.useFakeTimers();
+    stubMatchMedia(false);
+    const coordinator = createHoverPreviewCoordinator();
+
+    render(<Harness coordinator={coordinator} />);
+    const card = screen.getByTestId("vid-card");
+    const stage = screen.getByTestId("vid-stage");
+    const video = screen.getByLabelText<HTMLVideoElement>("demo.mp4");
+    const media = configureVideoElement(video, { duration: 12 });
+    // Compact 238x134 video: controlsHeight = min(72, 134 - 44) = 72px -> y >= 62 excluded.
+    vi.spyOn(video, "getBoundingClientRect").mockReturnValue(
+      makeRect(0, 238, 0, 134),
+    );
+    fireEvent.loadedMetadata(video);
+
+    // Native mute/fullscreen button center sits 48px from bottom (y=86 >= 62): stays idle >350ms.
+    fireEvent.pointerEnter(stage, { clientY: 86, pointerType: "mouse" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(380);
+    });
+    expect(stage).toHaveAttribute("data-video-preview-phase", "idle");
+    expect(media.playSpy).not.toHaveBeenCalled();
+
+    // Moving up to y=24 (24px from top, well above controls zone) enters hover_preview cleanly.
+    fireEvent.pointerLeave(card, { pointerType: "mouse" });
+    fireEvent.pointerEnter(stage, { clientY: 24, pointerType: "mouse" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(HOVER_PREVIEW_DWELL_MS);
+    });
+    expect(stage).toHaveAttribute("data-video-preview-phase", "hover_preview");
+    expect(media.playSpy).toHaveBeenCalledOnce();
+  });
+
+  it("releases held pre-preview restore snapshot when user manually drags native timeline (Round 3 P1-2)", async () => {
+    vi.useFakeTimers();
+    stubMatchMedia(false);
+    const coordinator = createHoverPreviewCoordinator();
+
+    render(<Harness coordinator={coordinator} showFooterAction />);
+    const card = screen.getByTestId("vid-card");
+    const stage = screen.getByTestId("vid-stage");
+    const footerAction = screen.getByTestId("vid-footer-action");
+    const video = screen.getByLabelText<HTMLVideoElement>("demo.mp4");
+    configureVideoElement(video, { duration: 20 });
+    vi.spyOn(video, "getBoundingClientRect").mockReturnValue(
+      makeRect(0, 448, 0, 252),
+    );
+    fireEvent.loadedMetadata(video);
+
+    // Prior baseline 6.5s -> hover -> scrub 10s -> move to footer (arms heldPreviewRef).
+    video.currentTime = 6.5;
+    fireEvent.pointerEnter(stage, { clientY: 80, pointerType: "mouse" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(HOVER_PREVIEW_DWELL_MS);
+    });
+    const scrubber = screen.getByTestId("video-hover-preview-scrubber");
+    const track = screen.getByTestId("video-hover-preview-track");
+    vi.spyOn(track, "getBoundingClientRect").mockReturnValue(
+      makeRect(100, 200, 230, 6),
+    );
+    fireEvent.pointerMove(scrubber, {
+      clientX: 200,
+      clientY: 233,
+      pointerType: "mouse",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(video.currentTime).toBe(10);
+
+    fireEvent.pointerLeave(scrubber, {
+      pointerType: "mouse",
+      relatedTarget: footerAction,
+    });
+    fireEvent.pointerLeave(stage, {
+      pointerType: "mouse",
+      relatedTarget: footerAction,
+    });
+    expect(video.currentTime).toBe(10);
+
+    // Return to native timeline controls and manually drag to 13.43s.
+    fireEvent.pointerEnter(stage, { clientY: 238, pointerType: "mouse" });
+    video.currentTime = 13.43;
+    fireEvent.seeking(video);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(350);
+    });
+    fireEvent.seeked(video);
+
+    // Leaving card MUST preserve 13.43s (never revert to old 6.5s baseline).
+    fireEvent.pointerLeave(card, { pointerType: "mouse" });
+    expect(video.currentTime).toBe(13.43);
+    expect(coordinator.getActiveId()).toBeNull();
+  });
+
+  it("preserves keyboard End selection when pointer passively crosses the scrubber toward footer actions (Round 3 P1-3)", async () => {
+    vi.useFakeTimers();
+    stubMatchMedia(false);
+    const coordinator = createHoverPreviewCoordinator();
+
+    render(
+      <Harness coordinator={coordinator} showFooterAction videoTabIndex={0} />,
+    );
+    const stage = screen.getByTestId("vid-stage");
+    const footerAction = screen.getByTestId("vid-footer-action");
+    const video = screen.getByLabelText<HTMLVideoElement>("demo.mp4");
+    configureVideoElement(video, { duration: 20 });
+    fireEvent.loadedMetadata(video);
+
+    fireEvent.pointerEnter(stage, { clientY: 80, pointerType: "mouse" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(HOVER_PREVIEW_DWELL_MS);
+    });
+
+    const scrubber = screen.getByTestId("video-hover-preview-scrubber");
+    const track = screen.getByTestId("video-hover-preview-track");
+    vi.spyOn(track, "getBoundingClientRect").mockReturnValue(
+      makeRect(100, 200, 280, 6),
+    );
+
+    // Keyboard End twice locks true final frame (19.999s, pill 0:20 / 0:20).
+    scrubber.focus();
+    fireEvent.keyDown(scrubber, { key: "End" });
+    fireEvent.keyDown(scrubber, { key: "End" });
+    expect(video.currentTime).toBeCloseTo(19.999, 3);
+    expect(
+      screen.getByTestId("video-hover-preview-duration"),
+    ).toHaveTextContent("0:20 / 0:20");
+
+    // Diagonal pointer path crosses the scrubber at 75% (15s) heading downward
+    // toward footer actions: MUST NOT overwrite keyboard End selection!
+    fireEvent.pointerEnter(scrubber, {
+      clientX: 250,
+      clientY: 274,
+      pointerType: "mouse",
+    });
+    for (let step = 0; step < 5; step++) {
+      fireEvent.pointerMove(scrubber, {
+        clientX: 250 + step * 3,
+        clientY: 277 + step * 3,
+        pointerType: "mouse",
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(18);
+      });
+    }
+    fireEvent.pointerLeave(scrubber, {
+      pointerType: "mouse",
+      relatedTarget: footerAction,
+    });
+    fireEvent.pointerLeave(stage, {
+      pointerType: "mouse",
+      relatedTarget: footerAction,
+    });
+    expect(video.currentTime).toBeCloseTo(19.999, 3);
+  });
+
+  it("freezes and reverts brief downward diagonal drift when exiting the expanded track toward footer actions (Round 2 P2-1, Round 3 P2-2)", async () => {
     vi.useFakeTimers();
     stubMatchMedia(false);
     const coordinator = createHoverPreviewCoordinator();
 
     render(<Harness coordinator={coordinator} showFooterAction />);
     const stage = screen.getByTestId("vid-stage");
+    const footerAction = screen.getByTestId("vid-footer-action");
     const video = screen.getByLabelText<HTMLVideoElement>("demo.mp4");
     configureVideoElement(video, { duration: 20 });
     fireEvent.loadedMetadata(video);
@@ -932,19 +1100,38 @@ describe("useVideoHoverPreview and VideoHoverPreviewOverlay", () => {
       makeRect(100, 200, 280, 6),
     );
 
-    // Scrub to exact 50% (10s) inside visible track.
+    // 1. Scrub horizontally 4s -> 10s (pure horizontal stays smooth and unblocked).
     fireEvent.pointerMove(scrubber, {
-      clientX: 200,
+      clientX: 140,
       clientY: 283,
       pointerType: "mouse",
     });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20);
     });
+    expect(video.currentTime).toBe(4);
+
+    fireEvent.pointerMove(scrubber, {
+      clientX: 200,
+      clientY: 283,
+      pointerType: "mouse",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
     expect(video.currentTime).toBe(10);
 
-    // Diagonal exit drops below track bottom (y=287 > 286) while moving right:
-    // timestamp MUST stay frozen at 10s (never drift to 16s).
+    // 2. Slow shallow diagonal exit: step 1 lands inside lower half of expanded
+    // track (y=284.8 <= 286, x=206 -> transient 10.6s), then step 2 drops below
+    // track bottom (y=287 > 286) -> immediately reverts back to settled 10.0s!
+    fireEvent.pointerMove(scrubber, {
+      clientX: 206,
+      clientY: 284.8,
+      pointerType: "mouse",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
     fireEvent.pointerMove(scrubber, {
       clientX: 260,
       clientY: 287,
@@ -952,6 +1139,12 @@ describe("useVideoHoverPreview and VideoHoverPreviewOverlay", () => {
     });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(video.currentTime).toBe(10);
+
+    fireEvent.pointerLeave(scrubber, {
+      pointerType: "mouse",
+      relatedTarget: footerAction,
     });
     expect(video.currentTime).toBe(10);
   });
