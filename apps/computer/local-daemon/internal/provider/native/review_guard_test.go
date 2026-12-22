@@ -113,7 +113,7 @@ func runBYORPermissionTurn(
 		cancel:  runCancel,
 		events:  make(chan Event, 32),
 		outcome: make(chan Outcome, 1),
-		tools:   map[string]BackgroundTool{},
+		tools:   map[byorToolCallKey]BackgroundTool{},
 	}
 	proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
 	if err != nil {

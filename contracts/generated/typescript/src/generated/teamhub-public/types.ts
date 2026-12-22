@@ -1362,6 +1362,33 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-settings": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read DeepSeek Harness extension isolation settings for an owned Local Computer.
+     * @description Only the Computer owner may read DeepSeek Harness settings. When the Computer is offline, returns the safe default isolated setting (allow_host_plugins=false).
+     */
+    get: operations["getLocalComputerDshSettings"];
+    /**
+     * Update DeepSeek Harness extension isolation settings on an owned Local Computer.
+     * @description Persists whether LingerX may reuse host DeepSeek Harness extensions directly alongside the assistant outside the workspace sandbox on the Local Computer. Default is false (isolated managed home).
+     */
+    put: operations["setLocalComputerDshSettings"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel": {
     parameters: {
       query?: never;
@@ -12201,7 +12228,8 @@ export interface components {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes";
+      | "hermes"
+      | "dsh";
     /** @description Agents run on one of the Sponsor's Local Computers. Placement requires computer_id, runtime_type, and workspace_grant_id; TeamHub validates that invariant before persistence. */
     AgentRuntimePlacement: {
       /** @enum {string} */
@@ -13688,7 +13716,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
     };
     LocalSkillCandidate: {
       native_source?: string;
@@ -13720,7 +13749,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
       expires_at: components["schemas"]["Timestamp"];
       items: components["schemas"]["LocalSkillCandidate"][];
     };
@@ -13734,7 +13764,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
       skill_name: string;
       expected_package_sha256?: string;
       /** @description Must be true to import a local Skill whose package includes runnable scripts. */
@@ -14211,6 +14242,18 @@ export interface components {
       latency_ms: number;
       provider: string;
       model: string;
+    };
+    /** @description DeepSeek Harness extension isolation preference for a Local Computer. */
+    LocalDshSettingsView: {
+      computer_id: components["schemas"]["Id"];
+      online: boolean;
+      /** @description Whether LingerX reuses local DeepSeek Harness extensions directly alongside the assistant (off by default). Omitted when the Computer is offline and the live value cannot be confirmed. */
+      allow_host_plugins?: boolean;
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    /** @description Request body to toggle host DeepSeek Harness extension reuse on a Local Computer. */
+    LocalDshSettingsUpdateRequest: {
+      allow_host_plugins: boolean;
     };
     /** @description Local hardware acceleration preference and detected backend for a Local Computer. */
     LocalHardwareAccelView: {
@@ -15326,7 +15369,8 @@ export interface components {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes";
+      | "hermes"
+      | "dsh";
     /**
      * @description Wire format of a BYOK upstream endpoint. The owner's client derives it from the end of the request address, else from the Runtime's own format; the Computer does not probe for it.
      * @enum {string}
@@ -31314,6 +31358,67 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       413: components["responses"]["PayloadTooLarge"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getLocalComputerDshSettings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current DeepSeek Harness settings for this Computer. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalDshSettingsView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  setLocalComputerDshSettings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalDshSettingsUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated DeepSeek Harness settings for this Computer. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalDshSettingsView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
     };

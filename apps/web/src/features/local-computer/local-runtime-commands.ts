@@ -17,6 +17,7 @@ export const loginCommands = {
   cursor: "cursor-agent login",
   opencode: "opencode auth login",
   hermes: "hermes login",
+  dsh: "dsh login",
 } satisfies Record<TeamHubLocalRuntimeType, string>;
 
 // The first Computer CLI with `runtime login`, which opens a Runtime with the
@@ -76,6 +77,7 @@ export function installCommand(
   if (runtimeType === "opencode")
     return "curl -fsSL https://opencode.ai/install | bash";
   if (runtimeType === "hermes") return "pipx install hermes-agent";
+  if (runtimeType === "dsh") return "npm install -g @deepseek-ai/dsh@latest";
   return runtimeType === "codex"
     ? "npm install -g @openai/codex"
     : "npm install -g @earendil-works/pi-coding-agent";

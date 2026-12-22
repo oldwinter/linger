@@ -48,7 +48,8 @@ export interface AgentMemoryServicesOptions {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes",
+      | "hermes"
+      | "dsh",
   ) => boolean;
   readonly now?: () => number;
   /** Optional pre-configured turn-level memory guardrail; created automatically when omitted. */

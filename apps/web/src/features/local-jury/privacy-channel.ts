@@ -16,13 +16,19 @@ const RUNTIME_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   claude: "Claude Code",
   codex: "Codex",
   cursor: "Cursor CLI",
+  dsh: "DeepSeek Harness",
   gemini: "Gemini CLI",
   hermes: "Hermes",
   opencode: "OpenCode",
   pi: "Pi",
 };
 
-const TIER1_PROXIABLE_RUNTIMES = new Set(["claude", "codex", "opencode"]);
+const TIER1_PROXIABLE_RUNTIMES = new Set([
+  "claude",
+  "codex",
+  "opencode",
+  "dsh",
+]);
 
 export function runtimeDisplayLabel(runtimeType: string | undefined): string {
   if (!runtimeType) return "Cloud";

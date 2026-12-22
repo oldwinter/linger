@@ -35,6 +35,7 @@ export const RUNTIME_DISPLAY_NAMES = {
   cursor: "Cursor CLI",
   opencode: "OpenCode",
   hermes: "Hermes",
+  dsh: "DeepSeek Harness",
 } as const satisfies Record<TeamHubLocalRuntimeType, string>;
 
 export interface ComputerBadgeIdentity {

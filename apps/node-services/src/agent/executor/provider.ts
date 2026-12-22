@@ -152,7 +152,8 @@ export type LocalRuntimeType =
   | "gemini"
   | "cursor"
   | "opencode"
-  | "hermes";
+  | "hermes"
+  | "dsh";
 
 export function isSupportedLocalRuntimeType(
   value: unknown,
@@ -165,7 +166,8 @@ export function isSupportedLocalRuntimeType(
     value === "gemini" ||
     value === "cursor" ||
     value === "opencode" ||
-    value === "hermes"
+    value === "hermes" ||
+    value === "dsh"
   );
 }
 

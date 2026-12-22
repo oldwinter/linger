@@ -14,6 +14,7 @@ var runtimeNames = map[string]string{
 	"cursor":      "Cursor CLI",
 	"opencode":    "OpenCode",
 	"hermes":      "Hermes",
+	"dsh":         "DeepSeek Harness",
 }
 
 var runtimeStatuses = map[string]string{
@@ -60,6 +61,8 @@ func installStep(runtimeType, goos string) string {
 		return "Install: curl -fsSL https://opencode.ai/install | bash"
 	case "hermes":
 		return "Install Hermes CLI: https://github.com/NousResearch/hermes-agent"
+	case "dsh":
+		return "Install: npm install -g @deepseek-ai/dsh@latest"
 	default:
 		return "Pi is bundled with Linger for local models and BYOK"
 	}
@@ -77,6 +80,7 @@ var signInSteps = map[string]string{
 	"cursor":      "Run cursor-agent login, or set CURSOR_API_KEY",
 	"opencode":    "Run opencode auth login, or configure a provider key in OpenCode",
 	"hermes":      "Run hermes login, or configure your Hermes provider credentials",
+	"dsh":         "Run dsh login, or set DEEPSEEK_API_KEY",
 }
 
 // signInStep names the command a user follows to sign a Runtime in. On Windows

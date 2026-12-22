@@ -36,6 +36,36 @@ describe("resolvePrivacyChannelStatus", () => {
     }
   });
 
+  it("reports protected via gateway for DeepSeek Harness when taken over by Magpie", () => {
+    const runtime = {
+      model: "extgw-magpie/deepseek-chat",
+      placement: {
+        computer_id: "comp_1",
+        runtime_type: "dsh" as const,
+        type: "local" as const,
+      },
+    };
+    expect(needsGatewayStatusForChannel(runtime)).toBe(true);
+    expect(
+      resolvePrivacyChannelStatus({
+        directAgentRuntime: runtime,
+        gatewayStatus: {
+          enabled: true,
+          taken_over_runtimes: ["dsh"],
+        },
+      }),
+    ).toEqual({ kind: "protected", via: "gateway" });
+    expect(
+      resolvePrivacyChannelStatus({
+        directAgentRuntime: runtime,
+        gatewayStatus: {
+          enabled: true,
+          taken_over_runtimes: ["claude"],
+        },
+      }),
+    ).toEqual({ kind: "direct", runtimeLabel: "DeepSeek Harness" });
+  });
+
   it("reports local for Pi local library models without extra queries", () => {
     const runtime = {
       model: "localmodels-library/qwen3-8b",

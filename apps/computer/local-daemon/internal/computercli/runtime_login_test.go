@@ -174,7 +174,7 @@ func TestRuntimeLoginHelp(t *testing.T) {
 	if got := f.stdout.String(); got != commandHelp["runtime login"] {
 		t.Fatalf("help=%q", got)
 	}
-	contains(t, commandHelp["runtime"], "runtime login <codex|claude|antigravity|gemini|cursor|opencode|hermes>")
+	contains(t, commandHelp["runtime"], "runtime login <codex|claude|antigravity|gemini|cursor|opencode|hermes|dsh>")
 }
 
 func TestRuntimeCheckOverlaysManagedPiHomeAndScrubsUserPiDir(t *testing.T) {

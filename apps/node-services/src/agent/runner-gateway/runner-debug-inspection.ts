@@ -143,7 +143,8 @@ export class RunnerDebugInspection {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes",
+      | "hermes"
+      | "dsh",
   ): boolean {
     const connection = this.owners.connections().getConnection(computerId);
     if (!isServingConnection(connection)) return false;

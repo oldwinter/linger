@@ -15,7 +15,8 @@ export type UsageLocalRuntimeType =
   | "gemini"
   | "cursor"
   | "opencode"
-  | "hermes";
+  | "hermes"
+  | "dsh";
 
 export type UsageProviderName =
   | "openai"
@@ -26,6 +27,7 @@ export type UsageProviderName =
   | "cursor"
   | "opencode"
   | "hermes"
+  | "dsh"
   | "unknown";
 
 export interface UsageTotalsTokenCounts {
@@ -78,6 +80,7 @@ export function usageProviderForRuntime(
     case "cursor":
     case "opencode":
     case "hermes":
+    case "dsh":
       return runtimeType;
   }
 }

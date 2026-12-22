@@ -53,7 +53,7 @@ func terminalRuntimeFailure(raw json.RawMessage) (*PublicRuntimeFailure, error) 
 	}
 	// A failure observed without a selected Runtime names none.
 	switch failure.RuntimeType {
-	case "", "codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes":
+	case "", "codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh":
 	default:
 		return nil, ErrInvalid
 	}

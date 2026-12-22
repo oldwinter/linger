@@ -43,6 +43,7 @@ const STANDBY_FALLBACK_RUNTIME_ORDER: readonly LocalRuntimeType[] = [
   "cursor",
   "opencode",
   "hermes",
+  "dsh",
 ];
 
 export type BackgroundBreakerFailureKind =
@@ -420,6 +421,7 @@ export function resolveStandbyFallbackTarget<
   readonly kind?: ModelCallKind;
   readonly workloadKind?: SystemWorkloadKind;
   readonly localOnly?: boolean;
+  readonly explicitRoute?: boolean;
   readonly avoidFamily?: string;
   readonly reactive?: boolean;
   readonly isRuntimeBlocked?: (
@@ -428,6 +430,9 @@ export function resolveStandbyFallbackTarget<
     wireModel: string | undefined,
   ) => boolean;
 }): StandbyFallbackTarget<TModel> | undefined {
+  // Explicit custom routes must never be silently substituted by another
+  // runtime via standby fallback.
+  if (options.explicitRoute) return undefined;
   if (options.currentRuntimeType !== "pi") return undefined;
   const isBackground =
     options.kind !== undefined
@@ -564,9 +569,11 @@ export function selectStandbyFallback<
   readonly kind?: ModelCallKind;
   readonly workloadKind?: SystemWorkloadKind;
   readonly preference?: { readonly localOnly?: boolean };
+  readonly explicitRoute?: boolean;
   readonly avoidFamily?: string;
   readonly reactive?: boolean;
 }): StandbyFallbackTarget<TModel> | undefined {
+  if (options.explicitRoute) return undefined;
   return resolveStandbyFallbackTarget({
     gateway: options.gateway,
     computerId: options.computerId,

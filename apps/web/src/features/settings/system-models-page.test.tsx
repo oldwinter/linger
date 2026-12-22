@@ -1104,4 +1104,66 @@ describe("SystemModelsPage", () => {
     );
     expect(putSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("excludes runtimes without model_invoke support (including dsh) from custom system model selectors", async () => {
+    const putSpy = vi.fn().mockResolvedValue(undefined);
+    const computersWithDsh: TeamHubLocalComputerPage = {
+      items: [
+        {
+          ...computersFixture.items[0]!,
+          runtimes: [
+            {
+              models: [
+                { id: "gpt-5.4-mini", is_default: true, label: "GPT-5.4 Mini" },
+              ],
+              status: "ready",
+              type: "codex",
+            },
+            {
+              models: [
+                {
+                  id: "deepseek-official/deepseek-chat",
+                  is_default: true,
+                  label: "DeepSeek Chat",
+                },
+              ],
+              status: "ready",
+              type: "dsh",
+            },
+            {
+              models: [
+                { id: "gemini-default", is_default: true, label: "Gemini" },
+              ],
+              status: "ready",
+              type: "gemini",
+            },
+          ],
+        },
+      ],
+    };
+    renderSystemModelsPage(putSpy, { computers: computersWithDsh });
+
+    const workloadsRegion = await screen.findByRole("region", {
+      name: "System & background workers",
+    });
+    const wikiCard = within(workloadsRegion)
+      .getByText("Wiki compiler")
+      .closest("article") as HTMLElement;
+    await selectOption(
+      "Routing mode for Wiki compiler",
+      "Custom Runtime & model",
+    );
+
+    const runtimeTrigger = await within(wikiCard).findByRole("combobox", {
+      name: "Runtime for Wiki compiler",
+    });
+    fireEvent.click(runtimeTrigger);
+    const options = await screen.findAllByRole("option");
+    const optionTexts = options.map((opt) => opt.textContent ?? "");
+    expect(optionTexts.some((txt) => txt.includes("Codex"))).toBe(true);
+    expect(optionTexts.some((txt) => txt.includes("DeepSeek Harness"))).toBe(
+      false,
+    );
+    expect(optionTexts.some((txt) => txt.includes("Gemini"))).toBe(false);
+  });
 });

@@ -175,6 +175,9 @@ func (d *Daemon) handleModelSourceCommand(ctx context.Context, stream transport.
 		if request.Runtime == "antigravity" && !d.antigravityModelSource.Load() {
 			return sendFailed("MODEL_SOURCE_UNSUPPORTED", "Upgrade Linger to manage Antigravity model source state.", false)
 		}
+		if request.Runtime == "dsh" && !d.dshRuntime.Load() {
+			return sendFailed("MODEL_SOURCE_UNSUPPORTED", "Upgrade Linger to manage DeepSeek Harness model source state.", false)
+		}
 		if request.Byok != nil && !validByokProtocol(request.Byok.Protocol) {
 			return sendFailed("BYOK_INVALID_CONFIG", "A BYOK endpoint with a supported wire format is required.", false)
 		}
@@ -208,6 +211,11 @@ func (d *Daemon) handleModelSourceCommand(ctx context.Context, stream transport.
 			// An Agent Service that predates antigravity_model_source rejects
 			// status.runtime "antigravity" and closes the connection with 1002.
 			return sendFailed("MODEL_SOURCE_UNSUPPORTED", "Upgrade Linger to manage Antigravity model source state.", false)
+		}
+		if status.Runtime == "dsh" && !d.dshRuntime.Load() {
+			// An Agent Service that predates dsh_runtime rejects
+			// status.runtime "dsh" and closes the connection with 1002.
+			return sendFailed("MODEL_SOURCE_UNSUPPORTED", "Upgrade Linger to manage DeepSeek Harness model source state.", false)
 		}
 		if !d.byokEndpoint.Load() {
 			// An Agent Service that predates BYOK paths rejects the unknown keys.

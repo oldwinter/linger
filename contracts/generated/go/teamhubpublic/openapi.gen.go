@@ -8957,6 +8957,7 @@ const (
 	LocalRuntimeTypeClaude      LocalRuntimeType = "claude"
 	LocalRuntimeTypeCodex       LocalRuntimeType = "codex"
 	LocalRuntimeTypeCursor      LocalRuntimeType = "cursor"
+	LocalRuntimeTypeDsh         LocalRuntimeType = "dsh"
 	LocalRuntimeTypeGemini      LocalRuntimeType = "gemini"
 	LocalRuntimeTypeHermes      LocalRuntimeType = "hermes"
 	LocalRuntimeTypeOpencode    LocalRuntimeType = "opencode"
@@ -8973,6 +8974,8 @@ func (e LocalRuntimeType) Valid() bool {
 	case LocalRuntimeTypeCodex:
 		return true
 	case LocalRuntimeTypeCursor:
+		return true
+	case LocalRuntimeTypeDsh:
 		return true
 	case LocalRuntimeTypeGemini:
 		return true
@@ -9029,6 +9032,7 @@ const (
 	LocalSkillImportRequestRuntimeClaude      LocalSkillImportRequestRuntimeType = "claude"
 	LocalSkillImportRequestRuntimeCodex       LocalSkillImportRequestRuntimeType = "codex"
 	LocalSkillImportRequestRuntimeCursor      LocalSkillImportRequestRuntimeType = "cursor"
+	LocalSkillImportRequestRuntimeDsh         LocalSkillImportRequestRuntimeType = "dsh"
 	LocalSkillImportRequestRuntimeGemini      LocalSkillImportRequestRuntimeType = "gemini"
 	LocalSkillImportRequestRuntimeHermes      LocalSkillImportRequestRuntimeType = "hermes"
 	LocalSkillImportRequestRuntimeOpencode    LocalSkillImportRequestRuntimeType = "opencode"
@@ -9045,6 +9049,8 @@ func (e LocalSkillImportRequestRuntimeType) Valid() bool {
 	case LocalSkillImportRequestRuntimeCodex:
 		return true
 	case LocalSkillImportRequestRuntimeCursor:
+		return true
+	case LocalSkillImportRequestRuntimeDsh:
 		return true
 	case LocalSkillImportRequestRuntimeGemini:
 		return true
@@ -9065,6 +9071,7 @@ const (
 	LocalSkillScanRuntimeClaude      LocalSkillScanRuntimeType = "claude"
 	LocalSkillScanRuntimeCodex       LocalSkillScanRuntimeType = "codex"
 	LocalSkillScanRuntimeCursor      LocalSkillScanRuntimeType = "cursor"
+	LocalSkillScanRuntimeDsh         LocalSkillScanRuntimeType = "dsh"
 	LocalSkillScanRuntimeGemini      LocalSkillScanRuntimeType = "gemini"
 	LocalSkillScanRuntimeHermes      LocalSkillScanRuntimeType = "hermes"
 	LocalSkillScanRuntimeOpencode    LocalSkillScanRuntimeType = "opencode"
@@ -9081,6 +9088,8 @@ func (e LocalSkillScanRuntimeType) Valid() bool {
 	case LocalSkillScanRuntimeCodex:
 		return true
 	case LocalSkillScanRuntimeCursor:
+		return true
+	case LocalSkillScanRuntimeDsh:
 		return true
 	case LocalSkillScanRuntimeGemini:
 		return true
@@ -9101,6 +9110,7 @@ const (
 	LocalSkillScanRequestRuntimeClaude      LocalSkillScanRequestRuntimeType = "claude"
 	LocalSkillScanRequestRuntimeCodex       LocalSkillScanRequestRuntimeType = "codex"
 	LocalSkillScanRequestRuntimeCursor      LocalSkillScanRequestRuntimeType = "cursor"
+	LocalSkillScanRequestRuntimeDsh         LocalSkillScanRequestRuntimeType = "dsh"
 	LocalSkillScanRequestRuntimeGemini      LocalSkillScanRequestRuntimeType = "gemini"
 	LocalSkillScanRequestRuntimeHermes      LocalSkillScanRequestRuntimeType = "hermes"
 	LocalSkillScanRequestRuntimeOpencode    LocalSkillScanRequestRuntimeType = "opencode"
@@ -9117,6 +9127,8 @@ func (e LocalSkillScanRequestRuntimeType) Valid() bool {
 	case LocalSkillScanRequestRuntimeCodex:
 		return true
 	case LocalSkillScanRequestRuntimeCursor:
+		return true
+	case LocalSkillScanRequestRuntimeDsh:
 		return true
 	case LocalSkillScanRequestRuntimeGemini:
 		return true
@@ -10271,6 +10283,7 @@ const (
 	ModelSourceRuntimeClaude      ModelSourceRuntime = "claude"
 	ModelSourceRuntimeCodex       ModelSourceRuntime = "codex"
 	ModelSourceRuntimeCursor      ModelSourceRuntime = "cursor"
+	ModelSourceRuntimeDsh         ModelSourceRuntime = "dsh"
 	ModelSourceRuntimeGemini      ModelSourceRuntime = "gemini"
 	ModelSourceRuntimeHermes      ModelSourceRuntime = "hermes"
 	ModelSourceRuntimeOpencode    ModelSourceRuntime = "opencode"
@@ -10287,6 +10300,8 @@ func (e ModelSourceRuntime) Valid() bool {
 	case ModelSourceRuntimeCodex:
 		return true
 	case ModelSourceRuntimeCursor:
+		return true
+	case ModelSourceRuntimeDsh:
 		return true
 	case ModelSourceRuntimeGemini:
 		return true
@@ -25811,6 +25826,24 @@ type LocalComputerWorkspaceGrant struct {
 // LocalComputerWorkspaceGrantMode defines model for LocalComputerWorkspaceGrant.Mode.
 type LocalComputerWorkspaceGrantMode string
 
+// LocalDshSettingsUpdateRequest Request body to toggle host DeepSeek Harness extension reuse on a Local Computer.
+type LocalDshSettingsUpdateRequest struct {
+	AllowHostPlugins bool `json:"allow_host_plugins"`
+}
+
+// LocalDshSettingsView DeepSeek Harness extension isolation preference for a Local Computer.
+type LocalDshSettingsView struct {
+	// AllowHostPlugins Whether LingerX reuses local DeepSeek Harness extensions directly alongside the assistant (off by default). Omitted when the Computer is offline and the live value cannot be confirmed.
+	AllowHostPlugins *bool `json:"allow_host_plugins,omitempty"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId Id   `json:"computer_id"`
+	Online     bool `json:"online"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
 // LocalGatewayFallbackPolicy Offline fallback behavior when the local Magpie gateway is unreachable. When Privacy Airlock is active, silent fallback to direct unproxied cloud endpoints is always blocked fail-closed.
 type LocalGatewayFallbackPolicy string
 
@@ -38934,6 +38967,9 @@ type PutLocalComputerBrowserConnectionJSONRequestBody = BrowserConnectionConfigu
 
 // PostLocalComputerBrowserPairingJSONRequestBody defines body for PostLocalComputerBrowserPairing for application/json ContentType.
 type PostLocalComputerBrowserPairingJSONRequestBody = BrowserPairingStartRequest
+
+// SetLocalComputerDshSettingsJSONRequestBody defines body for SetLocalComputerDshSettings for application/json ContentType.
+type SetLocalComputerDshSettingsJSONRequestBody = LocalDshSettingsUpdateRequest
 
 // StartLocalComputerBenchmarkRunJSONRequestBody defines body for StartLocalComputerBenchmarkRun for application/json ContentType.
 type StartLocalComputerBenchmarkRunJSONRequestBody = LocalBenchmarkStartRequest

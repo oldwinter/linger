@@ -32,6 +32,7 @@ var MinimumVersions = map[string]string{
 	"cursor":   "2025.0.0",
 	"opencode": "1.0.0",
 	"hermes":   "0.10.0",
+	"dsh":      "0.2.0",
 }
 
 var (

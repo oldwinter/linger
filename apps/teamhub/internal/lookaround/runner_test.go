@@ -206,8 +206,8 @@ func TestRuntimeSecurityCapabilitiesAndLookAroundFailClosedGate(t *testing.T) {
 	t.Parallel()
 
 	all := AllRuntimeSecurityCapabilities()
-	if len(all) != 8 {
-		t.Fatalf("len(AllRuntimeSecurityCapabilities()) = %d, want 8", len(all))
+	if len(all) != 9 {
+		t.Fatalf("len(AllRuntimeSecurityCapabilities()) = %d, want 9", len(all))
 	}
 
 	wantHardEnforced := map[string]bool{
@@ -219,6 +219,7 @@ func TestRuntimeSecurityCapabilitiesAndLookAroundFailClosedGate(t *testing.T) {
 		"cursor":      false,
 		"opencode":    false,
 		"hermes":      false,
+		"dsh":         false,
 	}
 
 	for _, caps := range all {

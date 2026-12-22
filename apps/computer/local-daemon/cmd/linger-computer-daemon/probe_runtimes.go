@@ -95,7 +95,7 @@ func runProbeRuntimes(ctx context.Context, args []string, environment map[string
 	var asJSON bool
 	var includeBundled bool
 	var runtimes repeatedStringFlag
-	var codexPath, claudePath, piPath, antigravityPath, geminiPath, cursorPath, opencodePath, hermesPath, harnessRoot string
+	var codexPath, claudePath, piPath, antigravityPath, geminiPath, cursorPath, opencodePath, hermesPath, dshPath, harnessRoot string
 	var timeoutMs int
 	flags.BoolVar(&asJSON, "json", true, "emit JSON output")
 	flags.BoolVar(&includeBundled, "include-bundled", false, "include bundled runtimes such as Pi when absent from PATH")
@@ -108,6 +108,7 @@ func runProbeRuntimes(ctx context.Context, args []string, environment map[string
 	flags.StringVar(&cursorPath, "cursor-path", "", "explicit cursor executable path")
 	flags.StringVar(&opencodePath, "opencode-path", "", "explicit opencode executable path")
 	flags.StringVar(&hermesPath, "hermes-path", "", "explicit hermes executable path")
+	flags.StringVar(&dshPath, "dsh-path", "", "explicit DeepSeek Harness (dsh) executable path")
 	flags.StringVar(&harnessRoot, "harness-root", "", "managed harness root directory scanned after user PATH")
 	flags.IntVar(&timeoutMs, "timeout-ms", 0, "per-stage probe timeout in milliseconds")
 	if err := flags.Parse(args); err != nil {
@@ -156,6 +157,7 @@ func runProbeRuntimes(ctx context.Context, args []string, environment map[string
 			"cursor":      cursorPath,
 			"opencode":    opencodePath,
 			"hermes":      hermesPath,
+			"dsh":         dshPath,
 		},
 		ManagedPaths:         managedPaths,
 		BundledPaths:         bundledPaths,

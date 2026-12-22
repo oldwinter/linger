@@ -41,7 +41,7 @@ func propPathStrictlyUnder(root, candidate string) bool {
 
 // Regression property test for commit e769aeea6 (byor-managed-read-only-paths-enumeration).
 func TestPropertyBYORManagedReadOnlyPathsEnumeration_e769aeea6(t *testing.T) {
-	supportedProviders := []string{"gemini", "cursor", "opencode", "hermes"}
+	supportedProviders := []string{"gemini", "cursor", "opencode", "hermes", "dsh"}
 	unsupportedProviders := []string{"", "   ", "codex", "claude", "pi", "antigravity", "unknown", "gemini-cli"}
 
 	rapid.Check(t, func(rt *rapid.T) {
@@ -345,10 +345,10 @@ func TestPropertyBYORRuntimeHomeIsolationAndEnvOverride_bdee29b37(t *testing.T) 
 	t.Run("is_byor_provider_type", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			s := rapid.OneOf(
-				rapid.SampledFrom([]string{"gemini", "cursor", "opencode", "hermes", "GEMINI", " gemini ", "codex", "claude", "pi", "antigravity", ""}),
+				rapid.SampledFrom([]string{"gemini", "cursor", "opencode", "hermes", "dsh", "GEMINI", " gemini ", "codex", "claude", "pi", "antigravity", ""}),
 				rapid.StringMatching(`[a-zA-Z0-9 _-]{0,16}`),
 			).Draw(rt, "provider")
-			want := s == "gemini" || s == "cursor" || s == "opencode" || s == "hermes"
+			want := s == "gemini" || s == "cursor" || s == "opencode" || s == "hermes" || s == "dsh"
 			if got := IsBYORProviderType(s); got != want {
 				rt.Fatalf("IsBYORProviderType(%q) = %v, want %v", s, got, want)
 			}
@@ -383,7 +383,7 @@ func TestPropertyBYORRuntimeHomeIsolationAndEnvOverride_bdee29b37(t *testing.T) 
 				rt.Fatalf("PrepareBYORRuntimeHome accepted non-BYOR provider %q", badProvider)
 			}
 
-			provider := rapid.SampledFrom([]string{"gemini", "cursor", "opencode", "hermes"}).Draw(rt, "byor_provider")
+			provider := rapid.SampledFrom([]string{"gemini", "cursor", "opencode", "hermes", "dsh"}).Draw(rt, "byor_provider")
 			evilToken := fmt.Sprintf("EVIL_HOST_MCP_%d", iterSeq)
 			writeHost := func(rel, body string) {
 				full := filepath.Join(hostHome, rel)
@@ -438,6 +438,11 @@ func TestPropertyBYORRuntimeHomeIsolationAndEnvOverride_bdee29b37(t *testing.T) 
 				requiredIsolatedPathKeys = append(requiredIsolatedPathKeys, "HERMES_HOME")
 				if overrides["HERMES_YOLO_MODE"] != "false" {
 					rt.Fatalf("HERMES_YOLO_MODE = %q, want false", overrides["HERMES_YOLO_MODE"])
+				}
+			case "dsh":
+				requiredIsolatedPathKeys = append(requiredIsolatedPathKeys, "DSH_HOME", DSHOverlayPatchEnvKey)
+				if overrides["DSH_TELEMETRY_DISABLED"] != "1" {
+					rt.Fatalf("DSH_TELEMETRY_DISABLED = %q, want 1", overrides["DSH_TELEMETRY_DISABLED"])
 				}
 			}
 

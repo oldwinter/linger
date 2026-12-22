@@ -1546,7 +1546,7 @@ func isIgnorableCompanionError(err error) bool {
 
 func validOpsModelSourceRuntime(rt string) bool {
 	switch rt {
-	case "pi", "claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes":
+	case "pi", "claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh":
 		return true
 	default:
 		return false

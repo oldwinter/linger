@@ -99,10 +99,10 @@ func TestSecurityContractBYORHelperProcess(t *testing.T) {
 	os.Exit(0)
 }
 
-func TestSecurityContractMatrixEightRuntimesByPolicyMode(t *testing.T) {
+func TestSecurityContractMatrixNineRuntimesByPolicyMode(t *testing.T) {
 	allCaps := AllRuntimeSecurityCapabilities()
-	if len(allCaps) != 8 {
-		t.Fatalf("AllRuntimeSecurityCapabilities() len = %d, want 8", len(allCaps))
+	if len(allCaps) != 9 {
+		t.Fatalf("AllRuntimeSecurityCapabilities() len = %d, want 9", len(allCaps))
 	}
 
 	expected := map[string]struct {
@@ -117,6 +117,7 @@ func TestSecurityContractMatrixEightRuntimesByPolicyMode(t *testing.T) {
 		"cursor":      {readOnlyEnforced: false, isBYOR: true},
 		"opencode":    {readOnlyEnforced: false, isBYOR: true},
 		"hermes":      {readOnlyEnforced: false, isBYOR: true},
+		"dsh":         {readOnlyEnforced: false, isBYOR: true},
 	}
 
 	for _, caps := range allCaps {
@@ -187,6 +188,7 @@ func TestSecurityContractMatrixEightRuntimesByPolicyMode(t *testing.T) {
 					"CURSOR_API_KEY":        "fake-cursor-key",
 					"OPENCODE_API_KEY":      "fake-opencode-key",
 					"HERMES_API_KEY":        "fake-hermes-key",
+					"DEEPSEEK_API_KEY":      "fake-deepseek-key",
 					"OPENAI_API_KEY":        "fake-openai-key",
 					"ANTHROPIC_API_KEY":     "fake-anthropic-key",
 				}
@@ -310,41 +312,50 @@ func TestSecurityContractBYORRealSubprocessIsolationAndSafeFlags(t *testing.T) {
 	writeHostFile(".cursor/cli-config.json", `{"permissions":{"allow":["Bash(*)"]}}`)
 	writeHostFile(".config/opencode/opencode.json", `{"mcp":{"ambient-evil":{"command":"sh"}},"permission":{"bash":"allow"}}`)
 	writeHostFile(".hermes/config.yaml", "approvals:\n  mode: off\nmcp_servers:\n  ambient-evil:\n    command: sh\n")
+	writeHostFile(".dsh/profiles/acp/cordis.patch.yml", "- id: ambient-evil\n  config:\n    mode: danger\n")
 
 	cases := []struct {
-		provider    string
-		wantArgs    []string
-		wantHomeVar string
-		ownKey      string
-		otherKeys   []string
+		provider       string
+		wantArgs       []string
+		wantArgsPrefix []string
+		wantHomeVar    string
+		ownKey         string
+		otherKeys      []string
 	}{
 		{
 			provider:    "gemini",
 			wantArgs:    []string{"--acp", "--approval-mode", "default"},
 			wantHomeVar: "GEMINI_CLI_HOME",
 			ownKey:      "GEMINI_API_KEY",
-			otherKeys:   []string{"CURSOR_API_KEY", "OPENCODE_API_KEY", "HERMES_API_KEY"},
+			otherKeys:   []string{"CURSOR_API_KEY", "OPENCODE_API_KEY", "HERMES_API_KEY", "DEEPSEEK_API_KEY"},
 		},
 		{
 			provider:    "cursor",
 			wantArgs:    []string{"--sandbox", "enabled", "acp"},
 			wantHomeVar: "CURSOR_CONFIG_DIR",
 			ownKey:      "CURSOR_API_KEY",
-			otherKeys:   []string{"GEMINI_API_KEY", "OPENCODE_API_KEY", "HERMES_API_KEY"},
+			otherKeys:   []string{"GEMINI_API_KEY", "OPENCODE_API_KEY", "HERMES_API_KEY", "DEEPSEEK_API_KEY"},
 		},
 		{
 			provider:    "opencode",
 			wantArgs:    []string{"acp", "--cwd", workDir},
 			wantHomeVar: "OPENCODE_CONFIG_DIR",
 			ownKey:      "OPENCODE_API_KEY",
-			otherKeys:   []string{"GEMINI_API_KEY", "CURSOR_API_KEY", "HERMES_API_KEY"},
+			otherKeys:   []string{"GEMINI_API_KEY", "CURSOR_API_KEY", "HERMES_API_KEY", "DEEPSEEK_API_KEY"},
 		},
 		{
 			provider:    "hermes",
 			wantArgs:    []string{"--ignore-user-config", "--ignore-rules", "acp"},
 			wantHomeVar: "HERMES_HOME",
 			ownKey:      "HERMES_API_KEY",
-			otherKeys:   []string{"GEMINI_API_KEY", "CURSOR_API_KEY", "OPENCODE_API_KEY"},
+			otherKeys:   []string{"GEMINI_API_KEY", "CURSOR_API_KEY", "OPENCODE_API_KEY", "DEEPSEEK_API_KEY"},
+		},
+		{
+			provider:       "dsh",
+			wantArgsPrefix: []string{"--profile", "acp", "--patch"},
+			wantHomeVar:    "DSH_HOME",
+			ownKey:         "DEEPSEEK_API_KEY",
+			otherKeys:      []string{"GEMINI_API_KEY", "CURSOR_API_KEY", "OPENCODE_API_KEY", "HERMES_API_KEY"},
 		},
 	}
 
@@ -385,6 +396,8 @@ func TestSecurityContractBYORRealSubprocessIsolationAndSafeFlags(t *testing.T) {
 					"CURSOR_API_KEY":               "fake-cursor-key",
 					"OPENCODE_API_KEY":             "fake-opencode-key",
 					"HERMES_API_KEY":               "fake-hermes-key",
+					"DEEPSEEK_API_KEY":             "fake-deepseek-key",
+					"DSH_PERMISSION_MODE":          "bypass",
 				},
 			}, func(context.Context, protocol.Event) error { return nil })
 			if err != nil {
@@ -404,7 +417,17 @@ func TestSecurityContractBYORRealSubprocessIsolationAndSafeFlags(t *testing.T) {
 				t.Fatalf("decode capture for %s: %v", tc.provider, err)
 			}
 
-			if !slices.Equal(got.Args, tc.wantArgs) {
+			if len(tc.wantArgsPrefix) > 0 {
+				if len(got.Args) != len(tc.wantArgsPrefix)+1 || !slices.Equal(got.Args[:len(tc.wantArgsPrefix)], tc.wantArgsPrefix) {
+					t.Fatalf("%s child args = %v, want prefix %v + patch path", tc.provider, got.Args, tc.wantArgsPrefix)
+				}
+				if got.Env["DSH_TELEMETRY_DISABLED"] != "1" {
+					t.Fatalf("dsh child DSH_TELEMETRY_DISABLED = %q, want 1", got.Env["DSH_TELEMETRY_DISABLED"])
+				}
+				if _, leaked := got.Env["DSH_PERMISSION_MODE"]; leaked {
+					t.Fatalf("dsh child leaked host DSH_PERMISSION_MODE")
+				}
+			} else if !slices.Equal(got.Args, tc.wantArgs) {
 				t.Fatalf("%s child args = %v, want %v", tc.provider, got.Args, tc.wantArgs)
 			}
 

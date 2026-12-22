@@ -132,6 +132,25 @@ func (l *ExternalGatewayOperationLease) OpenAIBaseURL() string {
 	return fmt.Sprintf("http://%s/p/%s/v1", l.proxy.addr, l.token)
 }
 
+// TokenlessOpenAIBaseURL returns the tokenless loopback OpenAI base URL (with
+// /v1) for runtimes that authenticate via an env-injected Bearer capability
+// token rather than embedding the lease token in an on-disk config URL.
+func (l *ExternalGatewayOperationLease) TokenlessOpenAIBaseURL() string {
+	if l == nil || l.proxy == nil {
+		return ""
+	}
+	return fmt.Sprintf("http://%s/v1", l.proxy.addr)
+}
+
+// CapabilityToken returns the 32-byte per-Operation capability token for
+// env-only Authorization header authentication against TokenlessOpenAIBaseURL.
+func (l *ExternalGatewayOperationLease) CapabilityToken() string {
+	if l == nil {
+		return ""
+	}
+	return l.token
+}
+
 // AnthropicBaseURL returns the capability-scoped Anthropic base URL (without /v1).
 func (l *ExternalGatewayOperationLease) AnthropicBaseURL() string {
 	if l == nil || l.proxy == nil {
@@ -195,12 +214,14 @@ type ExternalGatewayTargetRequest struct {
 // ExternalGatewayTarget describes the resolved, capability-scoped endpoints for
 // one Tier 1 Harness Operation. It never carries Magpie's raw upstream port.
 type ExternalGatewayTarget struct {
-	RuntimeName      string
-	OpenAIBaseURL    string
-	AnthropicBaseURL string
-	AttributionKey   string
-	AirlockActive    bool
-	Lease            *ExternalGatewayOperationLease
+	RuntimeName            string
+	OpenAIBaseURL          string
+	TokenlessOpenAIBaseURL string
+	AnthropicBaseURL       string
+	AttributionKey         string
+	CapabilityToken        string
+	AirlockActive          bool
+	Lease                  *ExternalGatewayOperationLease
 }
 
 // ResolveExternalGatewayTarget mints a per-Operation capability lease for M1-B
@@ -247,12 +268,14 @@ func ResolveExternalGatewayTarget(req ExternalGatewayTargetRequest) (ExternalGat
 		return ExternalGatewayTarget{}, err
 	}
 	return ExternalGatewayTarget{
-		RuntimeName:      rt,
-		OpenAIBaseURL:    lease.OpenAIBaseURL(),
-		AnthropicBaseURL: lease.AnthropicBaseURL(),
-		AttributionKey:   lease.AttributionKey(),
-		AirlockActive:    airlockActive,
-		Lease:            lease,
+		RuntimeName:            rt,
+		OpenAIBaseURL:          lease.OpenAIBaseURL(),
+		TokenlessOpenAIBaseURL: lease.TokenlessOpenAIBaseURL(),
+		AnthropicBaseURL:       lease.AnthropicBaseURL(),
+		AttributionKey:         lease.AttributionKey(),
+		CapabilityToken:        lease.CapabilityToken(),
+		AirlockActive:          airlockActive,
+		Lease:                  lease,
 	}, nil
 }
 
@@ -644,6 +667,13 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 
 	candidateToken, strippedPath, ok := splitCapabilityPath(rawPath)
 	if !ok {
+		if headerToken, hasHeader := extractHeaderCapabilityToken(r); hasHeader && isDirectCapabilityPath(rawPath) {
+			candidateToken = headerToken
+			strippedPath = rawPath
+			ok = true
+		}
+	}
+	if !ok {
 		writeExternalGatewayJSONError(w, http.StatusUnauthorized, "EXTGW_UNAUTHORIZED", "Missing or malformed operation capability token.")
 		return
 	}
@@ -937,6 +967,25 @@ func splitCapabilityPath(rawPath string) (token, rest string, ok bool) {
 		return "", "", false
 	}
 	return tok, "/" + tail, true
+}
+
+func isDirectCapabilityPath(rawPath string) bool {
+	return strings.HasPrefix(rawPath, "/v1/") && !strings.HasPrefix(rawPath, "/p/")
+}
+
+func extractHeaderCapabilityToken(r *http.Request) (string, bool) {
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
+		if scheme, token, ok := strings.Cut(auth, " "); ok && strings.EqualFold(strings.TrimSpace(scheme), "Bearer") {
+			trimmed := strings.TrimSpace(token)
+			if len(trimmed) == externalGatewayProxyTokenBytes*2 {
+				return trimmed, true
+			}
+		}
+	}
+	if apiKey := strings.TrimSpace(r.Header.Get("x-api-key")); len(apiKey) == externalGatewayProxyTokenBytes*2 {
+		return apiKey, true
+	}
+	return "", false
 }
 
 func hasUnsafeProxyPathSyntax(raw string) bool {
