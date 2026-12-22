@@ -3,6 +3,7 @@ import {
   ArrowTurnBackwardIcon,
   ArrowTurnForwardIcon,
   CheckmarkCircle02Icon,
+  Copy01Icon,
   FloppyDiskIcon,
   PencilEdit01Icon,
   SourceCodeIcon,
@@ -11,6 +12,8 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -29,6 +32,12 @@ import {
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useT } from "@/i18n/use-translation";
 
+import {
+  markdownDirtyGuardRegistry,
+  useHasAnyDirtyMarkdownEditor,
+  useIsRouterBlockerLeader,
+  usePanelTabGuardId,
+} from "./dirty-guard-registry";
 import {
   canRedoDraft,
   canUndoDraft,
@@ -50,6 +59,8 @@ import {
 } from "./frontmatter-codec";
 import {
   applyInlineMarkdownFormat,
+  fromTextareaSourceValue,
+  toTextareaSourceValue,
   type InlineFormatKind,
 } from "./markdown-block-codec";
 import { MarkdownInlineFormatToolbar } from "./markdown-inline-format-toolbar";
@@ -65,8 +76,16 @@ export interface MarkdownEditorLeaveGuard {
    * switching documents. Invokes `proceed` immediately when clean, or opens
    * the Save / Discard / Continue confirmation dialog when dirty.
    */
-  requestLeave(proceed: () => void): void;
+  requestLeave(proceed: () => void, cancel?: () => void): void;
   hasUnsavedChanges(): boolean;
+}
+
+export interface MarkdownRemoteConflict {
+  readonly latestMarkdown: string;
+  readonly latestVersionId: string;
+  readonly latestVersionNumber?: number;
+  readonly onAdoptLatest: () => void;
+  readonly onOverwriteSave: (nextMarkdown: string) => Promise<void>;
 }
 
 export interface MarkdownPreviewEditorProps {
@@ -74,32 +93,44 @@ export interface MarkdownPreviewEditorProps {
   readonly assetBaseUrl?: string;
   readonly initialMarkdown: string;
   readonly leaveGuardRef?: MutableRefObject<MarkdownEditorLeaveGuard | null>;
+  readonly onDirtyChange?: (dirty: boolean) => void;
   readonly onSave: (nextMarkdown: string) => Promise<void>;
+  readonly remoteConflict?: MarkdownRemoteConflict;
   readonly resetKey: string;
 }
 
 interface PendingLeaveAction {
+  readonly id: number;
   readonly proceed: () => void;
   readonly cancel?: () => void;
 }
 
 const SAVED_BADGE_DURATION_MS = 2400;
+const COPIED_BADGE_DURATION_MS = 2000;
 
 /**
- * Lazy-loaded local Markdown Preview Editor with visual Front-matter
- * properties table, inline click-to-edit preview, zero-loss Source view toggle,
- * unified Undo/Redo, explicit unsaved state, and leave confirmation.
+ * Lazy-loaded local Markdown Preview Editor with visual document properties
+ * table, inline click-to-edit preview, zero-loss Source view toggle, unified
+ * Undo/Redo, explicit unsaved state, remote conflict recovery, and multi-tab
+ * leave confirmation.
  */
 export function MarkdownPreviewEditor({
   ariaLabel,
   assetBaseUrl,
   initialMarkdown,
   leaveGuardRef,
+  onDirtyChange,
   onSave,
+  remoteConflict,
   resetKey,
 }: MarkdownPreviewEditorProps) {
   const t = useT();
+  const instanceId = useId();
+  const panelTabId = usePanelTabGuardId();
   const inDataRouter = useContext(UNSAFE_DataRouterContext) !== null;
+  const isRouterLeader = useIsRouterBlockerLeader(instanceId);
+  const anyEditorDirty = useHasAnyDirtyMarkdownEditor();
+
   const [mode, setMode] = useState<MarkdownPreviewMode>("preview");
   const [savedMarkdown, setSavedMarkdown] = useState(initialMarkdown);
   const [history, setHistory] = useState(() =>
@@ -111,15 +142,23 @@ export function MarkdownPreviewEditor({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [justSaved, setJustSaved] = useState(false);
+  const [copiedDraft, setCopiedDraft] = useState(false);
+  const [hasPendingPropertyInput, setHasPendingPropertyInput] = useState(false);
   const [pendingLeave, setPendingLeave] = useState<PendingLeaveAction | null>(
     null,
   );
   const [sourceHasSelection, setSourceHasSelection] = useState(false);
   const [sourceLinkPromptOpen, setSourceLinkPromptOpen] = useState(false);
+
   const rootRef = useRef<HTMLDivElement>(null);
   const sourceTextareaRef = useRef<HTMLTextAreaElement>(null);
-  const allowNextNavigationRef = useRef(false);
+  const propertiesFlushRef = useRef<((md: string) => string) | null>(null);
+  const bodyFlushRef = useRef<((body: string) => string) | null>(null);
   const savedBadgeTimerRef = useRef<number | undefined>(undefined);
+  const copiedBadgeTimerRef = useRef<number | undefined>(undefined);
+  const mountedRef = useRef(true);
+  const editorGenRef = useRef(0);
+  const leaveRequestIdRef = useRef(0);
 
   // Reset buffer when switching to a different document.
   if (resetKey !== prevResetKey) {
@@ -129,12 +168,13 @@ export function MarkdownPreviewEditor({
     setHistory(resetDraftHistory(initialMarkdown));
     setSaveError(null);
     setJustSaved(false);
+    setCopiedDraft(false);
     setPendingLeave(null);
   } else if (
     initialMarkdown !== prevInitialMarkdown &&
     history.present === savedMarkdown
   ) {
-    // Sync clean buffer when external content refreshes (e.g. preview refresh).
+    // Sync clean buffer when external content refreshes.
     setPrevInitialMarkdown(initialMarkdown);
     setSavedMarkdown(initialMarkdown);
     setHistory(resetDraftHistory(initialMarkdown));
@@ -148,14 +188,47 @@ export function MarkdownPreviewEditor({
     () => parseFrontmatterDocument(draftMarkdown),
     [draftMarkdown],
   );
+  const sourceDisplayValue = useMemo(
+    () => toTextareaSourceValue(draftMarkdown),
+    [draftMarkdown],
+  );
+
+  const draftMarkdownRef = useRef(draftMarkdown);
+  const savedMarkdownRef = useRef(savedMarkdown);
+  const isDirtyRef = useRef(isDirty);
+
+  useLayoutEffect(() => {
+    draftMarkdownRef.current = draftMarkdown;
+    savedMarkdownRef.current = savedMarkdown;
+    isDirtyRef.current = isDirty;
+  }, [draftMarkdown, isDirty, savedMarkdown]);
+
+  useLayoutEffect(() => {
+    editorGenRef.current += 1;
+    leaveRequestIdRef.current += 1;
+  }, [resetKey]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      editorGenRef.current += 1;
+      leaveRequestIdRef.current += 1;
       if (savedBadgeTimerRef.current !== undefined) {
         window.clearTimeout(savedBadgeTimerRef.current);
       }
+      if (copiedBadgeTimerRef.current !== undefined) {
+        window.clearTimeout(copiedBadgeTimerRef.current);
+      }
     };
   }, []);
+
+  // Notify host containers (DocumentVersionPreview / ArtifactPreviewSurface)
+  // whenever dirty state changes so remote updates never unmount a dirty draft.
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+    markdownDirtyGuardRegistry.setDirty(instanceId, isDirty);
+  }, [instanceId, isDirty, onDirtyChange]);
 
   // Warn browser tab close/reload when unsaved changes exist.
   useEffect(() => {
@@ -194,70 +267,194 @@ export function MarkdownPreviewEditor({
   const handleDiscard = useCallback(() => {
     setSaveError(null);
     setJustSaved(false);
-    setHistory(resetDraftHistory(savedMarkdown));
-  }, [savedMarkdown]);
+    const baseline = savedMarkdownRef.current;
+    draftMarkdownRef.current = baseline;
+    isDirtyRef.current = false;
+    markdownDirtyGuardRegistry.setDirty(instanceId, false);
+    setHistory(resetDraftHistory(baseline));
+  }, [instanceId]);
 
-  const handleSave = useCallback(async (): Promise<boolean> => {
-    if (!isDirty || saving) return true;
-    setSaving(true);
-    setSaveError(null);
-    const snapshot = draftMarkdown;
-    try {
-      await onSave(snapshot);
-      setSavedMarkdown(snapshot);
-      setPrevInitialMarkdown(snapshot);
-      setJustSaved(true);
-      if (savedBadgeTimerRef.current !== undefined) {
-        window.clearTimeout(savedBadgeTimerRef.current);
-      }
-      savedBadgeTimerRef.current = window.setTimeout(() => {
-        setJustSaved(false);
-      }, SAVED_BADGE_DURATION_MS);
-      return true;
-    } catch (error) {
-      if (
-        error instanceof TeamHubError &&
-        (error.status === 409 || error.code === "VERSION_CONFLICT")
-      ) {
-        setSaveError(t(m.saveConflict));
-      } else {
-        setSaveError(t(m.saveFailed));
-      }
-      return false;
-    } finally {
-      setSaving(false);
+  /**
+   * Synchronously flushes any unblurred property key renames, pending tag
+   * inputs, or active heading/cell trim buffers into the latest Markdown string
+   * before saving.
+   */
+  const flushPendingInputs = useCallback((): string => {
+    let flushed = draftMarkdownRef.current;
+    if (propertiesFlushRef.current) {
+      flushed = propertiesFlushRef.current(flushed);
     }
-  }, [draftMarkdown, isDirty, onSave, saving, t]);
+    if (bodyFlushRef.current) {
+      const currentParsed = parseFrontmatterDocument(flushed);
+      const nextBody = bodyFlushRef.current(currentParsed.body);
+      if (nextBody !== currentParsed.body) {
+        flushed = replaceFrontmatterBody(flushed, nextBody);
+      }
+    }
+    if (flushed !== draftMarkdownRef.current) {
+      draftMarkdownRef.current = flushed;
+      setHistory((current) => commitDraftChange(current, flushed));
+    }
+    return flushed;
+  }, []);
 
-  // Expose imperative leave guard to drawer/panel close buttons.
-  useEffect(() => {
-    if (!leaveGuardRef) return;
-    leaveGuardRef.current = {
-      hasUnsavedChanges: () => isDirty,
-      requestLeave: (proceed: () => void) => {
-        if (!isDirty) {
-          proceed();
-          return;
+  const runSave = useCallback(
+    async (
+      saveExecutor: (snapshot: string) => Promise<void>,
+      allowWhenClean = false,
+    ): Promise<boolean> => {
+      if (saving) return false;
+      const snapshot = flushPendingInputs();
+      const dirtyNow = snapshot !== savedMarkdownRef.current;
+      if (!dirtyNow && !allowWhenClean) return true;
+
+      const startGen = editorGenRef.current;
+      setSaving(true);
+      setSaveError(null);
+      try {
+        await saveExecutor(snapshot);
+        if (!mountedRef.current || editorGenRef.current !== startGen) {
+          return false;
         }
-        setPendingLeave({ proceed });
-      },
-    };
-    return () => {
-      leaveGuardRef.current = null;
-    };
-  }, [isDirty, leaveGuardRef]);
+        // Only clear dirty up to the exact saved snapshot; any characters typed
+        // while the upload was in flight remain dirty and preserved in `history`.
+        setSavedMarkdown(snapshot);
+        savedMarkdownRef.current = snapshot;
+        setPrevInitialMarkdown(snapshot);
+        const stillDirtyAfterSave = draftMarkdownRef.current !== snapshot;
+        isDirtyRef.current = stillDirtyAfterSave;
+        markdownDirtyGuardRegistry.setDirty(instanceId, stillDirtyAfterSave);
+        if (!stillDirtyAfterSave) {
+          setJustSaved(true);
+          if (savedBadgeTimerRef.current !== undefined) {
+            window.clearTimeout(savedBadgeTimerRef.current);
+          }
+          savedBadgeTimerRef.current = window.setTimeout(() => {
+            if (mountedRef.current) setJustSaved(false);
+          }, SAVED_BADGE_DURATION_MS);
+        }
+        return true;
+      } catch (error) {
+        if (!mountedRef.current || editorGenRef.current !== startGen) {
+          return false;
+        }
+        if (
+          error instanceof TeamHubError &&
+          (error.status === 409 || error.code === "VERSION_CONFLICT")
+        ) {
+          setSaveError(t(m.saveConflict));
+        } else if (
+          error instanceof TeamHubError &&
+          (error.status === 400 ||
+            error.code === "NAME_CONFLICT" ||
+            error.code === "INVALID_INPUT")
+        ) {
+          setSaveError(t(m.saveNameConflict));
+        } else {
+          setSaveError(t(m.saveFailed));
+        }
+        return false;
+      } finally {
+        if (mountedRef.current && editorGenRef.current === startGen) {
+          setSaving(false);
+        }
+      }
+    },
+    [flushPendingInputs, instanceId, saving, t],
+  );
 
-  const handleRouterBlocked = useCallback(
-    (controls: { proceed: () => void; reset: () => void }) => {
-      setPendingLeave({
-        proceed: controls.proceed,
-        cancel: controls.reset,
-      });
+  const handleSave = useCallback(
+    () => runSave(onSave, false),
+    [onSave, runSave],
+  );
+
+  const handleOverwriteSave = useCallback(() => {
+    if (!remoteConflict) return Promise.resolve(false);
+    return runSave(remoteConflict.onOverwriteSave, true);
+  }, [remoteConflict, runSave]);
+
+  const handleCopyDraft = useCallback(async () => {
+    const content = flushPendingInputs();
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(content);
+      }
+      if (!mountedRef.current) return;
+      setCopiedDraft(true);
+      if (copiedBadgeTimerRef.current !== undefined) {
+        window.clearTimeout(copiedBadgeTimerRef.current);
+      }
+      copiedBadgeTimerRef.current = window.setTimeout(() => {
+        if (mountedRef.current) setCopiedDraft(false);
+      }, COPIED_BADGE_DURATION_MS);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts; draft stays intact.
+    }
+  }, [flushPendingInputs]);
+
+  const handleAdoptLatest = useCallback(() => {
+    if (!remoteConflict) return;
+    const latest = remoteConflict.latestMarkdown;
+    setSaveError(null);
+    setJustSaved(false);
+    setSavedMarkdown(latest);
+    savedMarkdownRef.current = latest;
+    draftMarkdownRef.current = latest;
+    isDirtyRef.current = false;
+    markdownDirtyGuardRegistry.setDirty(instanceId, false);
+    setPrevInitialMarkdown(latest);
+    setHistory(resetDraftHistory(latest));
+    remoteConflict.onAdoptLatest();
+  }, [instanceId, remoteConflict]);
+
+  const openLeavePrompt = useCallback(
+    (proceed: () => void, cancel?: () => void) => {
+      if (!isDirtyRef.current) {
+        proceed();
+        return;
+      }
+      const nextId = ++leaveRequestIdRef.current;
+      setPendingLeave({ id: nextId, proceed, cancel });
     },
     [],
   );
 
+  const cancelPendingLeave = useCallback(() => {
+    const action = pendingLeave;
+    // Invalidate any in-flight save-and-leave callback so cancelling mid-save
+    // can never trigger a surprise delayed navigation.
+    leaveRequestIdRef.current += 1;
+    setPendingLeave(null);
+    action?.cancel?.();
+  }, [pendingLeave]);
+
+  // Register this editor instance in the unified multi-instance dirty registry
+  // (protects sidebar tab close, Close Other Tabs, LRU eviction, and multi-tab
+  // route navigation).
+  useEffect(() => {
+    return markdownDirtyGuardRegistry.register({
+      id: instanceId,
+      tabId: panelTabId,
+      isDirty: () => isDirtyRef.current,
+      requestLeave: openLeavePrompt,
+    });
+  }, [instanceId, openLeavePrompt, panelTabId]);
+
+  // Expose imperative leave guard to modal/drawer close buttons.
+  useEffect(() => {
+    if (!leaveGuardRef) return;
+    leaveGuardRef.current = {
+      hasUnsavedChanges: () => isDirtyRef.current,
+      requestLeave: openLeavePrompt,
+    };
+    return () => {
+      leaveGuardRef.current = null;
+    };
+  }, [leaveGuardRef, openLeavePrompt]);
+
   // Unified shortcuts: Cmd/Ctrl+S save, Cmd/Ctrl+Z undo, Cmd/Ctrl+Shift+Z / Ctrl+Y redo.
+  // Local uncommitted property/link inputs keep native Undo/Redo so Cmd/Ctrl+Z
+  // while typing a key name or tag draft never undoes the document body.
   useEffect(() => {
     const root = rootRef.current;
     if (!root) return;
@@ -272,7 +469,14 @@ export function MarkdownPreviewEditor({
         void handleSave();
         return;
       }
+
+      const target = event.target;
+      const isLocalTextInput =
+        target instanceof HTMLElement &&
+        target.dataset.localTextInput === "true";
+
       if (lower === "z") {
+        if (isLocalTextInput) return;
         event.preventDefault();
         if (event.shiftKey) {
           handleRedo();
@@ -282,6 +486,7 @@ export function MarkdownPreviewEditor({
         return;
       }
       if (event.ctrlKey && !event.metaKey && !event.shiftKey && lower === "y") {
+        if (isLocalTextInput) return;
         event.preventDefault();
         handleRedo();
       }
@@ -292,16 +497,15 @@ export function MarkdownPreviewEditor({
 
   function applySourceFormat(kind: InlineFormatKind, linkUrl?: string) {
     const el = sourceTextareaRef.current;
+    const lfText = toTextareaSourceValue(draftMarkdownRef.current);
     const start = el?.selectionStart ?? 0;
-    const end = el?.selectionEnd ?? draftMarkdown.length;
-    const result = applyInlineMarkdownFormat(
-      draftMarkdown,
-      start,
-      end,
-      kind,
-      linkUrl,
+    const end = el?.selectionEnd ?? lfText.length;
+    const result = applyInlineMarkdownFormat(lfText, start, end, kind, linkUrl);
+    const restoredRaw = fromTextareaSourceValue(
+      result.text,
+      draftMarkdownRef.current,
     );
-    commitDraft(result.text);
+    commitDraft(restoredRaw);
     requestAnimationFrame(() => {
       const node = sourceTextareaRef.current;
       if (!node) return;
@@ -366,12 +570,8 @@ export function MarkdownPreviewEditor({
       data-testid="md-preview-editor"
       ref={rootRef}
     >
-      {inDataRouter ? (
-        <DataRouterLeaveBlocker
-          allowNextNavigationRef={allowNextNavigationRef}
-          onBlocked={handleRouterBlocked}
-          when={isDirty}
-        />
+      {inDataRouter && isRouterLeader ? (
+        <MultiInstanceRouterLeaveBlocker when={anyEditorDirty} />
       ) : null}
 
       {/* Sticky quiet top bar: Read & Edit / Source toggle + Undo/Redo + Unsaved/Save/Discard */}
@@ -383,6 +583,7 @@ export function MarkdownPreviewEditor({
           items={modeTabs}
           label={t(m.modeGroupAria)}
           onChange={(nextMode) => {
+            flushPendingInputs();
             setSourceLinkPromptOpen(false);
             setSourceHasSelection(false);
             setMode(nextMode);
@@ -455,7 +656,7 @@ export function MarkdownPreviewEditor({
           <Button
             aria-label={t(m.saveWithShortcut, { shortcut: saveShortcutLabel })}
             data-testid="md-editor-save"
-            disabled={!isDirty}
+            disabled={!isDirty && !hasPendingPropertyInput}
             loading={saving}
             onClick={() => void handleSave()}
             size="compact"
@@ -468,7 +669,55 @@ export function MarkdownPreviewEditor({
         </div>
       </div>
 
-      {saveError ? (
+      {remoteConflict ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-4 py-2 text-xs text-app-warning"
+          data-testid="md-editor-remote-conflict"
+          role="alert"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <Icon className="shrink-0" icon={Alert02Icon} size={14} />
+            <span className="leading-5">{t(m.remoteUpdateBanner)}</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              data-testid="md-conflict-overwrite"
+              loading={saving}
+              onClick={() => void handleOverwriteSave()}
+              size="compact"
+              tone="primary"
+            >
+              {t(m.remoteUpdateOverwrite)}
+            </Button>
+            <Button
+              data-testid="md-conflict-copy"
+              disabled={saving}
+              onClick={() => void handleCopyDraft()}
+              size="compact"
+              tone="secondary"
+            >
+              <Icon icon={Copy01Icon} size={13} />
+              <span>
+                {copiedDraft
+                  ? t(m.remoteUpdateCopied)
+                  : t(m.remoteUpdateCopyDraft)}
+              </span>
+            </Button>
+            <Button
+              data-testid="md-conflict-adopt"
+              data-voice-risk="never"
+              disabled={saving}
+              onClick={handleAdoptLatest}
+              size="compact"
+              tone="ghost"
+            >
+              {t(m.remoteUpdateAdoptLatest)}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {saveError && !(remoteConflict && saveError === t(m.saveConflict)) ? (
         <div
           className="flex items-center gap-2 border-b border-app-danger-border bg-app-status-danger-surface px-4 py-2 text-xs text-app-danger"
           data-testid="md-editor-save-error"
@@ -488,37 +737,59 @@ export function MarkdownPreviewEditor({
           data-editable="true"
         >
           <MarkdownPreviewProperties
+            flushPendingRef={propertiesFlushRef}
             onAddProperty={(key, type) =>
-              commitDraft(addFrontmatterProperty(draftMarkdown, key, type))
+              commitDraft(
+                addFrontmatterProperty(draftMarkdownRef.current, key, type),
+              )
             }
             onChangePropertyType={(entryId, type: FrontmatterPropertyType) =>
               commitDraft(
-                updateFrontmatterPropertyType(draftMarkdown, entryId, type),
+                updateFrontmatterPropertyType(
+                  draftMarkdownRef.current,
+                  entryId,
+                  type,
+                ),
               )
             }
             onChangePropertyValue={(entryId, value, coalesceKey) =>
               commitDraft(
-                updateFrontmatterPropertyValue(draftMarkdown, entryId, value),
+                updateFrontmatterPropertyValue(
+                  draftMarkdownRef.current,
+                  entryId,
+                  value,
+                ),
                 coalesceKey,
               )
             }
             onDeleteProperty={(entryId) =>
-              commitDraft(deleteFrontmatterProperty(draftMarkdown, entryId))
-            }
-            onRenameProperty={(entryId, nextKey) =>
               commitDraft(
-                renameFrontmatterProperty(draftMarkdown, entryId, nextKey),
+                deleteFrontmatterProperty(draftMarkdownRef.current, entryId),
               )
             }
-            onSwitchToSource={() => setMode("source")}
+            onPendingInputChange={setHasPendingPropertyInput}
+            onRenameProperty={(entryId, nextKey) =>
+              commitDraft(
+                renameFrontmatterProperty(
+                  draftMarkdownRef.current,
+                  entryId,
+                  nextKey,
+                ),
+              )
+            }
+            onSwitchToSource={() => {
+              flushPendingInputs();
+              setMode("source");
+            }}
             parsed={parsed}
           />
           <MarkdownPreviewBody
             assetBaseUrl={assetBaseUrl}
             body={parsed.body}
+            flushPendingRef={bodyFlushRef}
             onChangeBody={(nextBody, coalesceKey) =>
               commitDraft(
-                replaceFrontmatterBody(draftMarkdown, nextBody),
+                replaceFrontmatterBody(draftMarkdownRef.current, nextBody),
                 coalesceKey,
               )
             }
@@ -541,7 +812,13 @@ export function MarkdownPreviewEditor({
             className="min-h-[460px] w-full flex-1 resize-y rounded-lg border border-border bg-muted/20 p-4 font-mono text-[13px] leading-6 text-app-ink placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             data-testid="md-source-textarea"
             onChange={(event) => {
-              commitDraft(event.target.value, "source-editor");
+              commitDraft(
+                fromTextareaSourceValue(
+                  event.target.value,
+                  draftMarkdownRef.current,
+                ),
+                "source-editor",
+              );
               setSourceHasSelection(
                 event.currentTarget.selectionEnd >
                   event.currentTarget.selectionStart,
@@ -568,7 +845,7 @@ export function MarkdownPreviewEditor({
             }
             ref={sourceTextareaRef}
             spellCheck={false}
-            value={draftMarkdown}
+            value={sourceDisplayValue}
           />
         </div>
       )}
@@ -583,12 +860,7 @@ export function MarkdownPreviewEditor({
               <Button
                 data-autofocus
                 data-testid="md-unsaved-continue"
-                disabled={saving}
-                onClick={() => {
-                  const action = pendingLeave;
-                  setPendingLeave(null);
-                  action.cancel?.();
-                }}
+                onClick={cancelPendingLeave}
                 tone="secondary"
               >
                 {t(m.unsavedDialogContinue)}
@@ -599,7 +871,7 @@ export function MarkdownPreviewEditor({
                 disabled={saving}
                 onClick={() => {
                   const action = pendingLeave;
-                  allowNextNavigationRef.current = true;
+                  leaveRequestIdRef.current += 1;
                   handleDiscard();
                   setPendingLeave(null);
                   action.proceed();
@@ -612,15 +884,25 @@ export function MarkdownPreviewEditor({
                 data-testid="md-unsaved-save"
                 loading={saving}
                 onClick={() => {
+                  const action = pendingLeave;
+                  const requestId = action.id;
                   void (async () => {
-                    const action = pendingLeave;
                     const ok = await handleSave();
+                    // Abort navigation if user cancelled/closed the dialog or
+                    // switched documents while the save was in flight (P2-1).
+                    if (
+                      !mountedRef.current ||
+                      leaveRequestIdRef.current !== requestId
+                    ) {
+                      return;
+                    }
                     if (!ok) {
+                      leaveRequestIdRef.current += 1;
                       setPendingLeave(null);
                       action.cancel?.();
                       return;
                     }
-                    allowNextNavigationRef.current = true;
+                    leaveRequestIdRef.current += 1;
                     setPendingLeave(null);
                     action.proceed();
                   })();
@@ -631,11 +913,7 @@ export function MarkdownPreviewEditor({
               </Button>
             </>
           }
-          onClose={() => {
-            const action = pendingLeave;
-            setPendingLeave(null);
-            action.cancel?.();
-          }}
+          onClose={cancelPendingLeave}
           size="sm"
           title={t(m.unsavedDialogTitle)}
         >
@@ -646,24 +924,17 @@ export function MarkdownPreviewEditor({
   );
 }
 
-function DataRouterLeaveBlocker({
-  allowNextNavigationRef,
-  onBlocked,
-  when,
-}: {
-  readonly allowNextNavigationRef: MutableRefObject<boolean>;
-  readonly onBlocked: (controls: {
-    proceed: () => void;
-    reset: () => void;
-  }) => void;
-  readonly when: boolean;
-}) {
+/**
+ * Single leader-mounted React Router blocker that coordinates unsaved leave
+ * confirmation sequentially across ALL mounted MarkdownPreviewEditor instances.
+ */
+function MultiInstanceRouterLeaveBlocker({ when }: { readonly when: boolean }) {
+  const handlingBlockRef = useRef(false);
   const blocker = useBlocker(({ currentLocation, nextLocation }) => {
-    if (allowNextNavigationRef.current) {
-      allowNextNavigationRef.current = false;
+    if (markdownDirtyGuardRegistry.consumeAllowedNavigation()) {
       return false;
     }
-    if (!when) return false;
+    if (!when && !markdownDirtyGuardRegistry.hasAnyDirty()) return false;
     if (nextLocation.pathname === "/login") return false;
     return (
       currentLocation.pathname !== nextLocation.pathname ||
@@ -672,13 +943,24 @@ function DataRouterLeaveBlocker({
   });
 
   useEffect(() => {
-    if (blocker.state === "blocked") {
-      onBlocked({
-        proceed: () => blocker.proceed(),
-        reset: () => blocker.reset(),
-      });
+    if (blocker.state !== "blocked") {
+      handlingBlockRef.current = false;
+      return;
     }
-  }, [blocker, onBlocked]);
+    if (handlingBlockRef.current) return;
+    handlingBlockRef.current = true;
+    markdownDirtyGuardRegistry.requestLeaveAll(
+      () => {
+        markdownDirtyGuardRegistry.allowNextNavigation();
+        handlingBlockRef.current = false;
+        blocker.proceed();
+      },
+      () => {
+        handlingBlockRef.current = false;
+        blocker.reset();
+      },
+    );
+  }, [blocker]);
 
   return null;
 }

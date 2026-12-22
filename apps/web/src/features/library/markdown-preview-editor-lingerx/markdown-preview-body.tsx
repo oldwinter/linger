@@ -1,16 +1,19 @@
 import {
   Alert02Icon,
+  Image01Icon,
   InformationCircleIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import {
   Fragment,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type KeyboardEvent,
+  type MutableRefObject,
   type ReactNode,
 } from "react";
 
@@ -19,13 +22,13 @@ import { useT } from "@/i18n/use-translation";
 
 import {
   applyInlineMarkdownFormat,
+  isExternalImageUrl,
   parseInlineTokens,
   parseMarkdownBlocks,
   replaceBodyLineRange,
   resolveSafeMarkdownImageUrl,
   resolveSafeMarkdownLinkHref,
   toggleTaskCheckboxAtLine,
-  updateBlockquoteBlockText,
   updateFencedCodeBlock,
   updateHeadingBlockText,
   updateListItemTextAtLine,
@@ -44,73 +47,272 @@ import {
 import { MarkdownInlineFormatToolbar } from "./markdown-inline-format-toolbar";
 import { markdownPreviewEditorMessages as m } from "./markdown-preview-editor-lingerx.messages";
 
-type ActiveEditTarget =
-  | { readonly kind: "block"; readonly blockId: string }
+type ActiveEditSession =
+  | {
+      readonly kind: "empty-root";
+      readonly sessionId: number;
+      readonly draftValue: string;
+    }
+  | {
+      readonly kind: "heading";
+      readonly sessionId: number;
+      readonly block: MarkdownHeadingBlock;
+      readonly draftValue: string;
+    }
+  | {
+      readonly kind: "paragraph";
+      readonly sessionId: number;
+      readonly startLine: number;
+      readonly endLine: number;
+      readonly draftValue: string;
+    }
+  | {
+      readonly kind: "blockquote";
+      readonly sessionId: number;
+      readonly startLine: number;
+      readonly endLine: number;
+      readonly draftValue: string;
+    }
+  | {
+      readonly kind: "callout";
+      readonly sessionId: number;
+      readonly startLine: number;
+      readonly endLine: number;
+      readonly draftValue: string;
+    }
+  | {
+      readonly kind: "fenced-code";
+      readonly sessionId: number;
+      readonly block: MarkdownFencedCodeBlock;
+      readonly startLine: number;
+      readonly endLine: number;
+      readonly draftValue: string;
+    }
   | {
       readonly kind: "list-item";
+      readonly sessionId: number;
       readonly blockId: string;
       readonly lineIndex: number;
+      readonly draftValue: string;
     }
   | {
       readonly kind: "table-cell";
-      readonly blockId: string;
+      readonly sessionId: number;
+      readonly block: MarkdownTableBlock;
       readonly rowIndex: number;
       readonly colIndex: number;
+      readonly draftValue: string;
     };
 
 interface MarkdownPreviewBodyProps {
   readonly assetBaseUrl?: string;
   readonly body: string;
+  readonly flushPendingRef?: MutableRefObject<
+    ((currentBody: string) => string) | null
+  >;
   readonly onChangeBody: (nextBody: string, coalesceKey?: string) => void;
 }
 
 /**
  * Direct-editing Markdown preview body. Renders rich Town typography and
  * surgically edits only the clicked block, list item, task checkbox, or table
- * cell so untouched blocks, `[[wikilink]]`, code indentation, and callouts stay
- * 100% lossless.
+ * cell using a pinned active-edit session so typing into an empty document,
+ * pressing Enter at paragraph end, or typing trailing spaces in headings and
+ * table cells never unmounts focus or swallows input.
  */
 export function MarkdownPreviewBody({
   assetBaseUrl,
   body,
+  flushPendingRef,
   onChangeBody,
 }: MarkdownPreviewBodyProps) {
   const t = useT();
   const blocks = useMemo(() => parseMarkdownBlocks(body), [body]);
-  const [activeTarget, setActiveTarget] = useState<ActiveEditTarget | null>(
+  const [activeSession, setActiveSession] = useState<ActiveEditSession | null>(
     null,
   );
   const [hasSelection, setHasSelection] = useState(false);
   const [linkPromptOpen, setLinkPromptOpen] = useState(false);
   const activeEditorRef = useRef<HTMLTextAreaElement | null>(null);
   const activeContainerRef = useRef<HTMLDivElement | null>(null);
+  const nextSessionIdRef = useRef(1);
+  const [lastCommittedBody, setLastCommittedBody] = useState(body);
+  const activeSessionRef = useRef<ActiveEditSession | null>(activeSession);
+  const bodyRef = useRef(body);
 
-  function startBlockEdit(blockId: string) {
-    setLinkPromptOpen(false);
-    setHasSelection(false);
-    setActiveTarget({ kind: "block", blockId });
+  useLayoutEffect(() => {
+    activeSessionRef.current = activeSession;
+    bodyRef.current = body;
+  }, [activeSession, body]);
+
+  // Detect external body updates (Undo, Redo, Discard, Adopt latest, doc switch)
+  // and release any stale inline session so restored text renders immediately.
+  if (body !== lastCommittedBody) {
+    setLastCommittedBody(body);
+    if (activeSession !== null) {
+      setActiveSession(null);
+      setHasSelection(false);
+      setLinkPromptOpen(false);
+    }
   }
 
-  function startListItemEdit(blockId: string, lineIndex: number) {
+  const commitBody = useCallback(
+    (nextBody: string, coalesceKey?: string) => {
+      setLastCommittedBody(nextBody);
+      bodyRef.current = nextBody;
+      onChangeBody(nextBody, coalesceKey);
+    },
+    [onChangeBody],
+  );
+
+  // Normalize any trailing spaces in an active heading or table cell right
+  // before save or blur without interrupting live typing.
+  const normalizeActiveSessionBody = useCallback(
+    (currentBody: string, session: ActiveEditSession | null): string => {
+      if (!session) return currentBody;
+      if (session.kind === "heading") {
+        return updateHeadingBlockText(
+          currentBody,
+          session.block,
+          session.draftValue,
+          { trim: true },
+        );
+      }
+      if (session.kind === "table-cell") {
+        return updateMarkdownTableCell(
+          currentBody,
+          session.block,
+          session.rowIndex,
+          session.colIndex,
+          session.draftValue,
+          { trim: true },
+        );
+      }
+      return currentBody;
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!flushPendingRef) return;
+    flushPendingRef.current = (currentBody: string) =>
+      normalizeActiveSessionBody(currentBody, activeSessionRef.current);
+    return () => {
+      flushPendingRef.current = null;
+    };
+  }, [flushPendingRef, normalizeActiveSessionBody]);
+
+  function openSession(session: ActiveEditSession) {
     setLinkPromptOpen(false);
     setHasSelection(false);
-    setActiveTarget({ kind: "list-item", blockId, lineIndex });
+    setActiveSession(session);
+  }
+
+  function startEmptyEdit() {
+    openSession({
+      kind: "empty-root",
+      sessionId: nextSessionIdRef.current++,
+      draftValue: bodyRef.current,
+    });
+  }
+
+  function startBlockEdit(block: MarkdownBlock) {
+    const sessionId = nextSessionIdRef.current++;
+    switch (block.kind) {
+      case "heading":
+        openSession({
+          kind: "heading",
+          sessionId,
+          block,
+          draftValue: block.text,
+        });
+        return;
+      case "paragraph":
+        openSession({
+          kind: "paragraph",
+          sessionId,
+          startLine: block.startLine,
+          endLine: block.endLine,
+          draftValue: block.text,
+        });
+        return;
+      case "blockquote":
+        openSession({
+          kind: "blockquote",
+          sessionId,
+          startLine: block.startLine,
+          endLine: block.endLine,
+          draftValue: block.text,
+        });
+        return;
+      case "callout":
+        openSession({
+          kind: "callout",
+          sessionId,
+          startLine: block.startLine,
+          endLine: block.endLine,
+          draftValue: block.rawLines.join("\n"),
+        });
+        return;
+      case "fenced-code":
+        openSession({
+          kind: "fenced-code",
+          sessionId,
+          block,
+          startLine: block.startLine,
+          endLine: block.endLine,
+          draftValue: block.code,
+        });
+        return;
+      default:
+        return;
+    }
+  }
+
+  function startListItemEdit(
+    blockId: string,
+    lineIndex: number,
+    initialText: string,
+  ) {
+    openSession({
+      kind: "list-item",
+      sessionId: nextSessionIdRef.current++,
+      blockId,
+      lineIndex,
+      draftValue: initialText,
+    });
   }
 
   function startTableCellEdit(
-    blockId: string,
+    block: MarkdownTableBlock,
     rowIndex: number,
     colIndex: number,
+    initialText: string,
   ) {
-    setLinkPromptOpen(false);
-    setHasSelection(false);
-    setActiveTarget({ kind: "table-cell", blockId, rowIndex, colIndex });
+    openSession({
+      kind: "table-cell",
+      sessionId: nextSessionIdRef.current++,
+      block,
+      rowIndex,
+      colIndex,
+      draftValue: initialText,
+    });
   }
 
   function closeInlineEdit() {
+    const currentSession = activeSessionRef.current;
+    if (currentSession) {
+      const normalized = normalizeActiveSessionBody(
+        bodyRef.current,
+        currentSession,
+      );
+      if (normalized !== bodyRef.current) {
+        commitBody(normalized);
+      }
+    }
     setLinkPromptOpen(false);
     setHasSelection(false);
-    setActiveTarget(null);
+    setActiveSession(null);
   }
 
   function handleContainerBlur(event: React.FocusEvent<HTMLDivElement>) {
@@ -121,13 +323,142 @@ export function MarkdownPreviewBody({
     closeInlineEdit();
   }
 
-  function handleApplyFormatToActive(
-    currentValue: string,
-    onCommit: (nextValue: string) => void,
-    kind: InlineFormatKind,
-    linkUrl?: string,
-  ) {
+  function applyDraftToSession(nextValue: string, coalesceKey?: string) {
+    const session = activeSessionRef.current;
+    if (!session) return;
+    const currentBody = bodyRef.current;
+
+    switch (session.kind) {
+      case "empty-root": {
+        setActiveSession({ ...session, draftValue: nextValue });
+        commitBody(nextValue, coalesceKey);
+        return;
+      }
+      case "heading": {
+        setActiveSession({ ...session, draftValue: nextValue });
+        commitBody(
+          updateHeadingBlockText(currentBody, session.block, nextValue, {
+            trim: false,
+          }),
+          coalesceKey,
+        );
+        return;
+      }
+      case "paragraph": {
+        const replacementLines = nextValue.split(/\r?\n/u);
+        const nextEndLine = session.startLine + replacementLines.length;
+        setActiveSession({
+          ...session,
+          endLine: nextEndLine,
+          draftValue: nextValue,
+        });
+        commitBody(
+          replaceBodyLineRange(
+            currentBody,
+            session.startLine,
+            session.endLine,
+            replacementLines,
+          ),
+          coalesceKey,
+        );
+        return;
+      }
+      case "blockquote": {
+        const quoteLines = nextValue
+          .split(/\r?\n/u)
+          .map((line) => (line.length > 0 ? `> ${line}` : ">"));
+        const nextEndLine = session.startLine + quoteLines.length;
+        setActiveSession({
+          ...session,
+          endLine: nextEndLine,
+          draftValue: nextValue,
+        });
+        commitBody(
+          replaceBodyLineRange(
+            currentBody,
+            session.startLine,
+            session.endLine,
+            quoteLines,
+          ),
+          coalesceKey,
+        );
+        return;
+      }
+      case "callout": {
+        const rawLines = nextValue.split(/\r?\n/u);
+        const nextEndLine = session.startLine + rawLines.length;
+        setActiveSession({
+          ...session,
+          endLine: nextEndLine,
+          draftValue: nextValue,
+        });
+        commitBody(
+          replaceBodyLineRange(
+            currentBody,
+            session.startLine,
+            session.endLine,
+            rawLines,
+          ),
+          coalesceKey,
+        );
+        return;
+      }
+      case "fenced-code": {
+        const codeLines =
+          nextValue.length === 0 ? [] : nextValue.split(/\r?\n/u);
+        const nextEndLine =
+          session.startLine +
+          1 +
+          codeLines.length +
+          (session.block.closed ? 1 : 0);
+        const updatedBody = updateFencedCodeBlock(
+          currentBody,
+          {
+            ...session.block,
+            startLine: session.startLine,
+            endLine: session.endLine,
+          },
+          nextValue,
+        );
+        setActiveSession({
+          ...session,
+          endLine: nextEndLine,
+          draftValue: nextValue,
+        });
+        commitBody(updatedBody, coalesceKey);
+        return;
+      }
+      case "list-item": {
+        setActiveSession({ ...session, draftValue: nextValue });
+        commitBody(
+          updateListItemTextAtLine(currentBody, session.lineIndex, nextValue),
+          coalesceKey,
+        );
+        return;
+      }
+      case "table-cell": {
+        setActiveSession({ ...session, draftValue: nextValue });
+        commitBody(
+          updateMarkdownTableCell(
+            currentBody,
+            session.block,
+            session.rowIndex,
+            session.colIndex,
+            nextValue,
+            { trim: false },
+          ),
+          coalesceKey,
+        );
+        return;
+      }
+    }
+  }
+
+  function handleApplyFormatToActive(kind: InlineFormatKind, linkUrl?: string) {
+    const session = activeSessionRef.current;
+    if (!session) return;
     const el = activeEditorRef.current;
+    const currentValue = session.draftValue;
     const start = el?.selectionStart ?? 0;
     const end = el?.selectionEnd ?? currentValue.length;
     const result = applyInlineMarkdownFormat(
@@ -137,7 +468,7 @@ export function MarkdownPreviewBody({
       kind,
       linkUrl,
     );
-    onCommit(result.text);
+    applyDraftToSession(result.text);
     requestAnimationFrame(() => {
       const node = activeEditorRef.current;
       if (!node) return;
@@ -149,8 +480,6 @@ export function MarkdownPreviewBody({
 
   function handleInlineShortcuts(
     event: KeyboardEvent<HTMLTextAreaElement>,
-    currentValue: string,
-    onCommit: (nextValue: string) => void,
     singleLine: boolean,
   ) {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -171,17 +500,17 @@ export function MarkdownPreviewBody({
       const lower = event.key.toLowerCase();
       if (lower === "b") {
         event.preventDefault();
-        handleApplyFormatToActive(currentValue, onCommit, "bold");
+        handleApplyFormatToActive("bold");
         return;
       }
       if (lower === "i") {
         event.preventDefault();
-        handleApplyFormatToActive(currentValue, onCommit, "italic");
+        handleApplyFormatToActive("italic");
         return;
       }
       if (lower === "e") {
         event.preventDefault();
-        handleApplyFormatToActive(currentValue, onCommit, "code");
+        handleApplyFormatToActive("code");
         return;
       }
       if (lower === "k") {
@@ -191,63 +520,296 @@ export function MarkdownPreviewBody({
     }
   }
 
-  const visibleBlocks = blocks.filter((block) => block.kind !== "blank");
-
-  if (visibleBlocks.length === 0) {
-    const editingEmpty =
-      activeTarget?.kind === "block" && activeTarget.blockId === "empty-root";
+  // Keep the empty-document editor stably mounted even after the first
+  // character is typed, until the user blurs or presses Escape.
+  if (activeSession?.kind === "empty-root") {
     return (
       <div
         aria-label={t(m.previewCanvasAria)}
         className="min-h-[240px]"
         data-testid="md-preview-body"
       >
-        {editingEmpty ? (
-          <div onBlur={handleContainerBlur} ref={activeContainerRef}>
-            {hasSelection || linkPromptOpen ? (
-              <MarkdownInlineFormatToolbar
-                linkPromptOpen={linkPromptOpen}
-                onApplyFormat={(kind, url) =>
-                  handleApplyFormatToActive(
-                    body,
-                    (next) => onChangeBody(next),
-                    kind,
-                    url,
-                  )
-                }
-                onLinkPromptOpenChange={setLinkPromptOpen}
-              />
-            ) : null}
-            <AutoSizeInlineTextarea
-              ariaLabel={t(m.editBlockAria)}
-              className="w-full resize-none rounded-md bg-muted/30 px-2 py-1.5 text-[15px] leading-[1.6] text-app-ink placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              onChange={(next) => onChangeBody(next, "block:empty-root")}
-              onKeyDown={(event) =>
-                handleInlineShortcuts(
-                  event,
-                  body,
-                  (next) => onChangeBody(next),
-                  false,
-                )
-              }
-              onSelectionChange={setHasSelection}
-              placeholder={t(m.emptyDocumentPlaceholder)}
-              textareaRef={activeEditorRef}
-              value={body}
+        <div
+          key={`empty-root-${activeSession.sessionId}`}
+          onBlur={handleContainerBlur}
+          ref={activeContainerRef}
+        >
+          {hasSelection || linkPromptOpen ? (
+            <MarkdownInlineFormatToolbar
+              linkPromptOpen={linkPromptOpen}
+              onApplyFormat={handleApplyFormatToActive}
+              onLinkPromptOpenChange={setLinkPromptOpen}
             />
-          </div>
-        ) : (
-          <button
-            className="block w-full rounded-md px-1 py-2 text-left text-[15px] text-app-placeholder transition-colors hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            data-testid="md-preview-empty-trigger"
-            onClick={() => startBlockEdit("empty-root")}
-            type="button"
-          >
-            {t(m.emptyDocumentPlaceholder)}
-          </button>
-        )}
+          ) : null}
+          <AutoSizeInlineTextarea
+            ariaLabel={t(m.editBlockAria)}
+            className="w-full resize-none rounded-md bg-muted/30 px-2 py-1.5 text-[15px] leading-[1.6] text-app-ink placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onChange={(next) => applyDraftToSession(next, "block:empty-root")}
+            onKeyDown={(event) => handleInlineShortcuts(event, false)}
+            onSelectionChange={setHasSelection}
+            placeholder={t(m.emptyDocumentPlaceholder)}
+            textareaRef={activeEditorRef}
+            value={activeSession.draftValue}
+          />
+        </div>
       </div>
     );
+  }
+
+  const visibleBlocks = blocks.filter((block) => block.kind !== "blank");
+
+  if (visibleBlocks.length === 0) {
+    return (
+      <div
+        aria-label={t(m.previewCanvasAria)}
+        className="min-h-[240px]"
+        data-testid="md-preview-body"
+      >
+        <button
+          className="block w-full rounded-md px-1 py-2 text-left text-[15px] text-app-placeholder transition-colors hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-testid="md-preview-empty-trigger"
+          onClick={startEmptyEdit}
+          type="button"
+        >
+          {t(m.emptyDocumentPlaceholder)}
+        </button>
+      </div>
+    );
+  }
+
+  // When a block-level session (heading/paragraph/blockquote/callout/code) is
+  // active, render it once at its pinned line range `[startLine, endLine)` so
+  // inserting blank lines or Markdown prefixes inside it never causes React to
+  // unmount or steal focus mid-keystroke.
+  const pinnedRange =
+    activeSession &&
+    (activeSession.kind === "heading" ||
+      activeSession.kind === "paragraph" ||
+      activeSession.kind === "blockquote" ||
+      activeSession.kind === "callout" ||
+      activeSession.kind === "fenced-code")
+      ? {
+          startLine:
+            activeSession.kind === "heading"
+              ? activeSession.block.startLine
+              : activeSession.startLine,
+          endLine:
+            activeSession.kind === "heading"
+              ? activeSession.block.endLine
+              : activeSession.endLine,
+        }
+      : null;
+
+  const renderedItems: ReactNode[] = [];
+  let activeEditorInserted = false;
+
+  const renderPinnedBlockEditor = () => {
+    if (!activeSession) return null;
+    if (activeSession.kind === "heading") {
+      const typoClass = headingClassName(activeSession.block.level);
+      return (
+        <div
+          className="rounded-md bg-muted/30 px-1.5 py-0.5 ring-1 ring-border"
+          key={`active-session-${activeSession.sessionId}`}
+          onBlur={handleContainerBlur}
+          ref={activeContainerRef}
+        >
+          {hasSelection || linkPromptOpen ? (
+            <MarkdownInlineFormatToolbar
+              linkPromptOpen={linkPromptOpen}
+              onApplyFormat={handleApplyFormatToActive}
+              onLinkPromptOpenChange={setLinkPromptOpen}
+            />
+          ) : null}
+          <AutoSizeInlineTextarea
+            ariaLabel={t(m.editBlockAria)}
+            className={`w-full resize-none bg-transparent text-app-ink focus-visible:outline-none ${typoClass} !mt-0 !mb-0`}
+            onChange={(next) =>
+              applyDraftToSession(next, `heading:${activeSession.block.id}`)
+            }
+            onKeyDown={(event) => handleInlineShortcuts(event, true)}
+            onSelectionChange={setHasSelection}
+            textareaRef={activeEditorRef}
+            value={activeSession.draftValue}
+          />
+        </div>
+      );
+    }
+    if (activeSession.kind === "paragraph") {
+      return (
+        <div
+          className="rounded-md bg-muted/30 px-2 py-1.5 ring-1 ring-border"
+          key={`active-session-${activeSession.sessionId}`}
+          onBlur={handleContainerBlur}
+          ref={activeContainerRef}
+        >
+          {hasSelection || linkPromptOpen ? (
+            <MarkdownInlineFormatToolbar
+              linkPromptOpen={linkPromptOpen}
+              onApplyFormat={handleApplyFormatToActive}
+              onLinkPromptOpenChange={setLinkPromptOpen}
+            />
+          ) : null}
+          <AutoSizeInlineTextarea
+            ariaLabel={t(m.editBlockAria)}
+            className="w-full resize-none bg-transparent text-[15px] leading-[1.6] text-app-ink focus-visible:outline-none"
+            onChange={(next) =>
+              applyDraftToSession(next, `para:${activeSession.sessionId}`)
+            }
+            onKeyDown={(event) => handleInlineShortcuts(event, false)}
+            onSelectionChange={setHasSelection}
+            textareaRef={activeEditorRef}
+            value={activeSession.draftValue}
+          />
+        </div>
+      );
+    }
+    if (activeSession.kind === "blockquote") {
+      return (
+        <div
+          className="border-l-2 border-border-hover bg-muted/30 py-1.5 pl-3.5 pr-2"
+          key={`active-session-${activeSession.sessionId}`}
+          onBlur={handleContainerBlur}
+          ref={activeContainerRef}
+        >
+          {hasSelection || linkPromptOpen ? (
+            <MarkdownInlineFormatToolbar
+              linkPromptOpen={linkPromptOpen}
+              onApplyFormat={handleApplyFormatToActive}
+              onLinkPromptOpenChange={setLinkPromptOpen}
+            />
+          ) : null}
+          <AutoSizeInlineTextarea
+            ariaLabel={t(m.editBlockAria)}
+            className="w-full resize-none bg-transparent text-[15px] leading-[1.6] text-muted-foreground focus-visible:outline-none"
+            onChange={(next) =>
+              applyDraftToSession(next, `quote:${activeSession.sessionId}`)
+            }
+            onKeyDown={(event) => handleInlineShortcuts(event, false)}
+            onSelectionChange={setHasSelection}
+            textareaRef={activeEditorRef}
+            value={activeSession.draftValue}
+          />
+        </div>
+      );
+    }
+    if (activeSession.kind === "callout") {
+      return (
+        <div
+          className="rounded-lg border border-border bg-muted/35 p-3"
+          key={`active-session-${activeSession.sessionId}`}
+          onBlur={handleContainerBlur}
+          ref={activeContainerRef}
+        >
+          <AutoSizeInlineTextarea
+            ariaLabel={t(m.editBlockAria)}
+            className="w-full resize-none bg-transparent font-mono text-xs leading-5 text-app-ink focus-visible:outline-none"
+            onChange={(next) =>
+              applyDraftToSession(next, `callout:${activeSession.sessionId}`)
+            }
+            onKeyDown={(event) => handleInlineShortcuts(event, false)}
+            onSelectionChange={setHasSelection}
+            textareaRef={activeEditorRef}
+            value={activeSession.draftValue}
+          />
+        </div>
+      );
+    }
+    if (activeSession.kind === "fenced-code") {
+      return (
+        <div
+          className="overflow-hidden rounded-lg border border-border bg-muted/60"
+          data-testid="md-preview-block-code"
+          key={`active-session-${activeSession.sessionId}`}
+        >
+          {activeSession.block.language ? (
+            <div className="flex items-center justify-between border-b border-border/70 px-3 py-1 text-[11px] font-mono text-muted-foreground">
+              <span>{activeSession.block.language}</span>
+            </div>
+          ) : null}
+          <div
+            className="p-3"
+            onBlur={handleContainerBlur}
+            ref={activeContainerRef}
+          >
+            <AutoSizeInlineTextarea
+              ariaLabel={t(m.editBlockAria)}
+              className="w-full resize-none bg-transparent font-mono text-[13px] leading-5 text-app-ink focus-visible:outline-none"
+              onChange={(next) =>
+                applyDraftToSession(next, `code:${activeSession.sessionId}`)
+              }
+              onKeyDown={(event) => {
+                if (event.key === "Tab") {
+                  event.preventDefault();
+                  const el = event.currentTarget;
+                  const s = el.selectionStart;
+                  const e = el.selectionEnd;
+                  const current = activeSession.draftValue;
+                  const next = `${current.slice(0, s)}  ${current.slice(e)}`;
+                  applyDraftToSession(next);
+                  requestAnimationFrame(() => {
+                    el.setSelectionRange(s + 2, s + 2);
+                  });
+                  return;
+                }
+                handleInlineShortcuts(event, false);
+              }}
+              onSelectionChange={setHasSelection}
+              textareaRef={activeEditorRef}
+              value={activeSession.draftValue}
+            />
+          </div>
+        </div>
+      );
+    }
+    return null;
+  };
+
+  for (const block of visibleBlocks) {
+    if (pinnedRange) {
+      const overlapsPinned =
+        block.startLine < pinnedRange.endLine &&
+        block.endLine > pinnedRange.startLine;
+      if (overlapsPinned) {
+        if (!activeEditorInserted) {
+          renderedItems.push(renderPinnedBlockEditor());
+          activeEditorInserted = true;
+        }
+        continue;
+      }
+      if (!activeEditorInserted && block.startLine >= pinnedRange.endLine) {
+        renderedItems.push(renderPinnedBlockEditor());
+        activeEditorInserted = true;
+      }
+    }
+
+    renderedItems.push(
+      <MarkdownBlockView
+        activeContainerRef={activeContainerRef}
+        activeEditorRef={activeEditorRef}
+        activeSession={activeSession}
+        assetBaseUrl={assetBaseUrl}
+        block={block}
+        body={body}
+        hasSelection={hasSelection}
+        key={block.id}
+        linkPromptOpen={linkPromptOpen}
+        onApplyDraft={applyDraftToSession}
+        onApplyFormat={handleApplyFormatToActive}
+        onCommitBody={commitBody}
+        onContainerBlur={handleContainerBlur}
+        onInlineShortcuts={handleInlineShortcuts}
+        onLinkPromptOpenChange={setLinkPromptOpen}
+        onSelectionChange={setHasSelection}
+        onStartBlockEdit={startBlockEdit}
+        onStartListItemEdit={startListItemEdit}
+        onStartTableCellEdit={startTableCellEdit}
+      />,
+    );
+  }
+
+  if (pinnedRange && !activeEditorInserted) {
+    renderedItems.push(renderPinnedBlockEditor());
   }
 
   return (
@@ -256,28 +818,7 @@ export function MarkdownPreviewBody({
       className="space-y-3 text-[15px] leading-[1.6] text-app-ink"
       data-testid="md-preview-body"
     >
-      {visibleBlocks.map((block) => (
-        <MarkdownBlockView
-          activeContainerRef={activeContainerRef}
-          activeEditorRef={activeEditorRef}
-          activeTarget={activeTarget}
-          assetBaseUrl={assetBaseUrl}
-          block={block}
-          body={body}
-          hasSelection={hasSelection}
-          key={block.id}
-          linkPromptOpen={linkPromptOpen}
-          onApplyFormat={handleApplyFormatToActive}
-          onChangeBody={onChangeBody}
-          onContainerBlur={handleContainerBlur}
-          onInlineShortcuts={handleInlineShortcuts}
-          onLinkPromptOpenChange={setLinkPromptOpen}
-          onSelectionChange={setHasSelection}
-          onStartBlockEdit={startBlockEdit}
-          onStartListItemEdit={startListItemEdit}
-          onStartTableCellEdit={startTableCellEdit}
-        />
-      ))}
+      {renderedItems}
     </div>
   );
 }
@@ -285,14 +826,15 @@ export function MarkdownPreviewBody({
 function MarkdownBlockView({
   activeContainerRef,
   activeEditorRef,
-  activeTarget,
+  activeSession,
   assetBaseUrl,
   block,
   body,
   hasSelection,
   linkPromptOpen,
+  onApplyDraft,
   onApplyFormat,
-  onChangeBody,
+  onCommitBody,
   onContainerBlur,
   onInlineShortcuts,
   onLinkPromptOpenChange,
@@ -303,39 +845,36 @@ function MarkdownBlockView({
 }: {
   readonly activeContainerRef: React.RefObject<HTMLDivElement | null>;
   readonly activeEditorRef: React.RefObject<HTMLTextAreaElement | null>;
-  readonly activeTarget: ActiveEditTarget | null;
+  readonly activeSession: ActiveEditSession | null;
   readonly assetBaseUrl?: string;
   readonly block: MarkdownBlock;
   readonly body: string;
   readonly hasSelection: boolean;
   readonly linkPromptOpen: boolean;
-  readonly onApplyFormat: (
-    currentValue: string,
-    onCommit: (nextValue: string) => void,
-    kind: InlineFormatKind,
-    linkUrl?: string,
-  ) => void;
-  readonly onChangeBody: (nextBody: string, coalesceKey?: string) => void;
+  readonly onApplyDraft: (nextValue: string, coalesceKey?: string) => void;
+  readonly onApplyFormat: (kind: InlineFormatKind, linkUrl?: string) => void;
+  readonly onCommitBody: (nextBody: string, coalesceKey?: string) => void;
   readonly onContainerBlur: (event: React.FocusEvent<HTMLDivElement>) => void;
   readonly onInlineShortcuts: (
     event: KeyboardEvent<HTMLTextAreaElement>,
-    currentValue: string,
-    onCommit: (nextValue: string) => void,
     singleLine: boolean,
   ) => void;
   readonly onLinkPromptOpenChange: (open: boolean) => void;
   readonly onSelectionChange: (selected: boolean) => void;
-  readonly onStartBlockEdit: (blockId: string) => void;
-  readonly onStartListItemEdit: (blockId: string, lineIndex: number) => void;
-  readonly onStartTableCellEdit: (
+  readonly onStartBlockEdit: (block: MarkdownBlock) => void;
+  readonly onStartListItemEdit: (
     blockId: string,
+    lineIndex: number,
+    initialText: string,
+  ) => void;
+  readonly onStartTableCellEdit: (
+    block: MarkdownTableBlock,
     rowIndex: number,
     colIndex: number,
+    initialText: string,
   ) => void;
 }) {
   const t = useT();
-  const isEditingThisBlock =
-    activeTarget?.kind === "block" && activeTarget.blockId === block.id;
 
   switch (block.kind) {
     case "blank":
@@ -344,42 +883,18 @@ function MarkdownBlockView({
     case "heading":
       return (
         <HeadingBlockView
-          activeContainerRef={activeContainerRef}
-          activeEditorRef={activeEditorRef}
           assetBaseUrl={assetBaseUrl}
           block={block}
-          body={body}
-          hasSelection={hasSelection}
-          isEditing={isEditingThisBlock}
-          linkPromptOpen={linkPromptOpen}
-          onApplyFormat={onApplyFormat}
-          onChangeBody={onChangeBody}
-          onContainerBlur={onContainerBlur}
-          onInlineShortcuts={onInlineShortcuts}
-          onLinkPromptOpenChange={onLinkPromptOpenChange}
-          onSelectionChange={onSelectionChange}
-          onStartEdit={() => onStartBlockEdit(block.id)}
+          onStartEdit={() => onStartBlockEdit(block)}
         />
       );
 
     case "paragraph":
       return (
         <ParagraphBlockView
-          activeContainerRef={activeContainerRef}
-          activeEditorRef={activeEditorRef}
           assetBaseUrl={assetBaseUrl}
           block={block}
-          body={body}
-          hasSelection={hasSelection}
-          isEditing={isEditingThisBlock}
-          linkPromptOpen={linkPromptOpen}
-          onApplyFormat={onApplyFormat}
-          onChangeBody={onChangeBody}
-          onContainerBlur={onContainerBlur}
-          onInlineShortcuts={onInlineShortcuts}
-          onLinkPromptOpenChange={onLinkPromptOpenChange}
-          onSelectionChange={onSelectionChange}
-          onStartEdit={() => onStartBlockEdit(block.id)}
+          onStartEdit={() => onStartBlockEdit(block)}
         />
       );
 
@@ -388,14 +903,15 @@ function MarkdownBlockView({
         <ListBlockView
           activeContainerRef={activeContainerRef}
           activeEditorRef={activeEditorRef}
-          activeTarget={activeTarget}
+          activeSession={activeSession}
           assetBaseUrl={assetBaseUrl}
           block={block}
           body={body}
           hasSelection={hasSelection}
           linkPromptOpen={linkPromptOpen}
+          onApplyDraft={onApplyDraft}
           onApplyFormat={onApplyFormat}
-          onChangeBody={onChangeBody}
+          onCommitBody={onCommitBody}
           onContainerBlur={onContainerBlur}
           onInlineShortcuts={onInlineShortcuts}
           onLinkPromptOpenChange={onLinkPromptOpenChange}
@@ -407,54 +923,26 @@ function MarkdownBlockView({
     case "blockquote":
       return (
         <BlockquoteBlockView
-          activeContainerRef={activeContainerRef}
-          activeEditorRef={activeEditorRef}
           assetBaseUrl={assetBaseUrl}
           block={block}
-          body={body}
-          hasSelection={hasSelection}
-          isEditing={isEditingThisBlock}
-          linkPromptOpen={linkPromptOpen}
-          onApplyFormat={onApplyFormat}
-          onChangeBody={onChangeBody}
-          onContainerBlur={onContainerBlur}
-          onInlineShortcuts={onInlineShortcuts}
-          onLinkPromptOpenChange={onLinkPromptOpenChange}
-          onSelectionChange={onSelectionChange}
-          onStartEdit={() => onStartBlockEdit(block.id)}
+          onStartEdit={() => onStartBlockEdit(block)}
         />
       );
 
     case "callout":
       return (
         <CalloutBlockView
-          activeContainerRef={activeContainerRef}
-          activeEditorRef={activeEditorRef}
           assetBaseUrl={assetBaseUrl}
           block={block}
-          body={body}
-          isEditing={isEditingThisBlock}
-          onChangeBody={onChangeBody}
-          onContainerBlur={onContainerBlur}
-          onInlineShortcuts={onInlineShortcuts}
-          onSelectionChange={onSelectionChange}
-          onStartEdit={() => onStartBlockEdit(block.id)}
+          onStartEdit={() => onStartBlockEdit(block)}
         />
       );
 
     case "fenced-code":
       return (
         <FencedCodeBlockView
-          activeContainerRef={activeContainerRef}
-          activeEditorRef={activeEditorRef}
           block={block}
-          body={body}
-          isEditing={isEditingThisBlock}
-          onChangeBody={onChangeBody}
-          onContainerBlur={onContainerBlur}
-          onInlineShortcuts={onInlineShortcuts}
-          onSelectionChange={onSelectionChange}
-          onStartEdit={() => onStartBlockEdit(block.id)}
+          onStartEdit={() => onStartBlockEdit(block)}
         />
       );
 
@@ -463,14 +951,13 @@ function MarkdownBlockView({
         <TableBlockView
           activeContainerRef={activeContainerRef}
           activeEditorRef={activeEditorRef}
-          activeTarget={activeTarget}
+          activeSession={activeSession}
           assetBaseUrl={assetBaseUrl}
           block={block}
-          body={body}
           hasSelection={hasSelection}
           linkPromptOpen={linkPromptOpen}
+          onApplyDraft={onApplyDraft}
           onApplyFormat={onApplyFormat}
-          onChangeBody={onChangeBody}
           onContainerBlur={onContainerBlur}
           onInlineShortcuts={onInlineShortcuts}
           onLinkPromptOpenChange={onLinkPromptOpenChange}
@@ -503,84 +990,15 @@ function headingClassName(level: MarkdownHeadingBlock["level"]): string {
 }
 
 function HeadingBlockView({
-  activeContainerRef,
-  activeEditorRef,
   assetBaseUrl,
   block,
-  body,
-  hasSelection,
-  isEditing,
-  linkPromptOpen,
-  onApplyFormat,
-  onChangeBody,
-  onContainerBlur,
-  onInlineShortcuts,
-  onLinkPromptOpenChange,
-  onSelectionChange,
   onStartEdit,
 }: {
-  readonly activeContainerRef: React.RefObject<HTMLDivElement | null>;
-  readonly activeEditorRef: React.RefObject<HTMLTextAreaElement | null>;
   readonly assetBaseUrl?: string;
   readonly block: MarkdownHeadingBlock;
-  readonly body: string;
-  readonly hasSelection: boolean;
-  readonly isEditing: boolean;
-  readonly linkPromptOpen: boolean;
-  readonly onApplyFormat: (
-    currentValue: string,
-    onCommit: (nextValue: string) => void,
-    kind: InlineFormatKind,
-    linkUrl?: string,
-  ) => void;
-  readonly onChangeBody: (nextBody: string, coalesceKey?: string) => void;
-  readonly onContainerBlur: (event: React.FocusEvent<HTMLDivElement>) => void;
-  readonly onInlineShortcuts: (
-    event: KeyboardEvent<HTMLTextAreaElement>,
-    currentValue: string,
-    onCommit: (nextValue: string) => void,
-    singleLine: boolean,
-  ) => void;
-  readonly onLinkPromptOpenChange: (open: boolean) => void;
-  readonly onSelectionChange: (selected: boolean) => void;
   readonly onStartEdit: () => void;
 }) {
-  const t = useT();
   const typoClass = headingClassName(block.level);
-  const commit = (nextText: string, coalesce?: string) =>
-    onChangeBody(updateHeadingBlockText(body, block, nextText), coalesce);
-
-  if (isEditing) {
-    return (
-      <div
-        className="rounded-md bg-muted/30 px-1.5 py-0.5 ring-1 ring-border"
-        onBlur={onContainerBlur}
-        ref={activeContainerRef}
-      >
-        {hasSelection || linkPromptOpen ? (
-          <MarkdownInlineFormatToolbar
-            linkPromptOpen={linkPromptOpen}
-            onApplyFormat={(kind, url) =>
-              onApplyFormat(block.text, (next) => commit(next), kind, url)
-            }
-            onLinkPromptOpenChange={onLinkPromptOpenChange}
-          />
-        ) : null}
-        <AutoSizeInlineTextarea
-          ariaLabel={t(m.editBlockAria)}
-          className={`w-full resize-none bg-transparent text-app-ink focus-visible:outline-none ${typoClass} !mt-0 !mb-0`}
-          onChange={(next) => commit(next, `heading:${block.id}`)}
-          onKeyDown={(event) =>
-            onInlineShortcuts(event, block.text, (next) => commit(next), true)
-          }
-          onSelectionChange={onSelectionChange}
-          textareaRef={activeEditorRef}
-          value={block.text}
-        />
-      </div>
-    );
-  }
-
   const content = (
     <button
       className="block w-full cursor-text rounded-md px-1 -mx-1 text-left transition-colors hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -609,91 +1027,14 @@ function HeadingBlockView({
 }
 
 function ParagraphBlockView({
-  activeContainerRef,
-  activeEditorRef,
   assetBaseUrl,
   block,
-  body,
-  hasSelection,
-  isEditing,
-  linkPromptOpen,
-  onApplyFormat,
-  onChangeBody,
-  onContainerBlur,
-  onInlineShortcuts,
-  onLinkPromptOpenChange,
-  onSelectionChange,
   onStartEdit,
 }: {
-  readonly activeContainerRef: React.RefObject<HTMLDivElement | null>;
-  readonly activeEditorRef: React.RefObject<HTMLTextAreaElement | null>;
   readonly assetBaseUrl?: string;
   readonly block: MarkdownParagraphBlock;
-  readonly body: string;
-  readonly hasSelection: boolean;
-  readonly isEditing: boolean;
-  readonly linkPromptOpen: boolean;
-  readonly onApplyFormat: (
-    currentValue: string,
-    onCommit: (nextValue: string) => void,
-    kind: InlineFormatKind,
-    linkUrl?: string,
-  ) => void;
-  readonly onChangeBody: (nextBody: string, coalesceKey?: string) => void;
-  readonly onContainerBlur: (event: React.FocusEvent<HTMLDivElement>) => void;
-  readonly onInlineShortcuts: (
-    event: KeyboardEvent<HTMLTextAreaElement>,
-    currentValue: string,
-    onCommit: (nextValue: string) => void,
-    singleLine: boolean,
-  ) => void;
-  readonly onLinkPromptOpenChange: (open: boolean) => void;
-  readonly onSelectionChange: (selected: boolean) => void;
   readonly onStartEdit: () => void;
 }) {
-  const t = useT();
-  const commit = (nextText: string, coalesce?: string) =>
-    onChangeBody(
-      replaceBodyLineRange(
-        body,
-        block.startLine,
-        block.endLine,
-        nextText.split(/\r?\n/u),
-      ),
-      coalesce,
-    );
-
-  if (isEditing) {
-    return (
-      <div
-        className="rounded-md bg-muted/30 px-2 py-1.5 ring-1 ring-border"
-        onBlur={onContainerBlur}
-        ref={activeContainerRef}
-      >
-        {hasSelection || linkPromptOpen ? (
-          <MarkdownInlineFormatToolbar
-            linkPromptOpen={linkPromptOpen}
-            onApplyFormat={(kind, url) =>
-              onApplyFormat(block.text, (next) => commit(next), kind, url)
-            }
-            onLinkPromptOpenChange={onLinkPromptOpenChange}
-          />
-        ) : null}
-        <AutoSizeInlineTextarea
-          ariaLabel={t(m.editBlockAria)}
-          className="w-full resize-none bg-transparent text-[15px] leading-[1.6] text-app-ink focus-visible:outline-none"
-          onChange={(next) => commit(next, `para:${block.id}`)}
-          onKeyDown={(event) =>
-            onInlineShortcuts(event, block.text, (next) => commit(next), false)
-          }
-          onSelectionChange={onSelectionChange}
-          textareaRef={activeEditorRef}
-          value={block.text}
-        />
-      </div>
-    );
-  }
-
   return (
     <div
       className="cursor-text rounded-md px-1 -mx-1 py-0.5 [overflow-wrap:anywhere] transition-colors hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -733,14 +1074,15 @@ function ParagraphBlockView({
 function ListBlockView({
   activeContainerRef,
   activeEditorRef,
-  activeTarget,
+  activeSession,
   assetBaseUrl,
   block,
   body,
   hasSelection,
   linkPromptOpen,
+  onApplyDraft,
   onApplyFormat,
-  onChangeBody,
+  onCommitBody,
   onContainerBlur,
   onInlineShortcuts,
   onLinkPromptOpenChange,
@@ -749,29 +1091,27 @@ function ListBlockView({
 }: {
   readonly activeContainerRef: React.RefObject<HTMLDivElement | null>;
   readonly activeEditorRef: React.RefObject<HTMLTextAreaElement | null>;
-  readonly activeTarget: ActiveEditTarget | null;
+  readonly activeSession: ActiveEditSession | null;
   readonly assetBaseUrl?: string;
   readonly block: MarkdownListBlock;
   readonly body: string;
   readonly hasSelection: boolean;
   readonly linkPromptOpen: boolean;
-  readonly onApplyFormat: (
-    currentValue: string,
-    onCommit: (nextValue: string) => void,
-    kind: InlineFormatKind,
-    linkUrl?: string,
-  ) => void;
-  readonly onChangeBody: (nextBody: string, coalesceKey?: string) => void;
+  readonly onApplyDraft: (nextValue: string, coalesceKey?: string) => void;
+  readonly onApplyFormat: (kind: InlineFormatKind, linkUrl?: string) => void;
+  readonly onCommitBody: (nextBody: string, coalesceKey?: string) => void;
   readonly onContainerBlur: (event: React.FocusEvent<HTMLDivElement>) => void;
   readonly onInlineShortcuts: (
     event: KeyboardEvent<HTMLTextAreaElement>,
-    currentValue: string,
-    onCommit: (nextValue: string) => void,
     singleLine: boolean,
   ) => void;
   readonly onLinkPromptOpenChange: (open: boolean) => void;
   readonly onSelectionChange: (selected: boolean) => void;
-  readonly onStartListItemEdit: (blockId: string, lineIndex: number) => void;
+  readonly onStartListItemEdit: (
+    blockId: string,
+    lineIndex: number,
+    initialText: string,
+  ) => void;
 }) {
   const t = useT();
   return (
@@ -780,14 +1120,9 @@ function ListBlockView({
         const indentSpaces = item.indent.replaceAll("\t", "  ").length;
         const indentLevel = Math.min(4, Math.floor(indentSpaces / 2));
         const isEditingItem =
-          activeTarget?.kind === "list-item" &&
-          activeTarget.blockId === block.id &&
-          activeTarget.lineIndex === item.lineIndex;
-        const commitItem = (nextText: string, coalesce?: string) =>
-          onChangeBody(
-            updateListItemTextAtLine(body, item.lineIndex, nextText),
-            coalesce,
-          );
+          activeSession?.kind === "list-item" &&
+          activeSession.blockId === block.id &&
+          activeSession.lineIndex === item.lineIndex;
 
         return (
           <li
@@ -810,7 +1145,7 @@ function ListBlockView({
                 }`}
                 data-testid="md-task-checkbox"
                 onClick={() =>
-                  onChangeBody(toggleTaskCheckboxAtLine(body, item.lineIndex))
+                  onCommitBody(toggleTaskCheckboxAtLine(body, item.lineIndex))
                 }
                 role="checkbox"
                 type="button"
@@ -836,14 +1171,7 @@ function ListBlockView({
                   {hasSelection || linkPromptOpen ? (
                     <MarkdownInlineFormatToolbar
                       linkPromptOpen={linkPromptOpen}
-                      onApplyFormat={(kind, url) =>
-                        onApplyFormat(
-                          item.text,
-                          (next) => commitItem(next),
-                          kind,
-                          url,
-                        )
-                      }
+                      onApplyFormat={onApplyFormat}
                       onLinkPromptOpenChange={onLinkPromptOpenChange}
                     />
                   ) : null}
@@ -851,19 +1179,12 @@ function ListBlockView({
                     ariaLabel={t(m.editBlockAria)}
                     className="w-full resize-none bg-transparent text-[15px] leading-[1.6] text-app-ink focus-visible:outline-none"
                     onChange={(next) =>
-                      commitItem(next, `list:${item.lineIndex}`)
+                      onApplyDraft(next, `list:${item.lineIndex}`)
                     }
-                    onKeyDown={(event) =>
-                      onInlineShortcuts(
-                        event,
-                        item.text,
-                        (next) => commitItem(next),
-                        true,
-                      )
-                    }
+                    onKeyDown={(event) => onInlineShortcuts(event, true)}
                     onSelectionChange={onSelectionChange}
                     textareaRef={activeEditorRef}
-                    value={item.text}
+                    value={activeSession.draftValue}
                   />
                 </div>
               ) : (
@@ -871,11 +1192,13 @@ function ListBlockView({
                   className={`cursor-text rounded-md px-1 -mx-1 [overflow-wrap:anywhere] transition-colors hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                     item.taskChecked ? "text-muted-foreground line-through" : ""
                   }`}
-                  onClick={() => onStartListItemEdit(block.id, item.lineIndex)}
+                  onClick={() =>
+                    onStartListItemEdit(block.id, item.lineIndex, item.text)
+                  }
                   onKeyDown={(event) => {
                     if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();
-                      onStartListItemEdit(block.id, item.lineIndex);
+                      onStartListItemEdit(block.id, item.lineIndex, item.text);
                     }
                   }}
                   role="button"
@@ -896,83 +1219,14 @@ function ListBlockView({
 }
 
 function BlockquoteBlockView({
-  activeContainerRef,
-  activeEditorRef,
   assetBaseUrl,
   block,
-  body,
-  hasSelection,
-  isEditing,
-  linkPromptOpen,
-  onApplyFormat,
-  onChangeBody,
-  onContainerBlur,
-  onInlineShortcuts,
-  onLinkPromptOpenChange,
-  onSelectionChange,
   onStartEdit,
 }: {
-  readonly activeContainerRef: React.RefObject<HTMLDivElement | null>;
-  readonly activeEditorRef: React.RefObject<HTMLTextAreaElement | null>;
   readonly assetBaseUrl?: string;
   readonly block: MarkdownBlockquoteBlock;
-  readonly body: string;
-  readonly hasSelection: boolean;
-  readonly isEditing: boolean;
-  readonly linkPromptOpen: boolean;
-  readonly onApplyFormat: (
-    currentValue: string,
-    onCommit: (nextValue: string) => void,
-    kind: InlineFormatKind,
-    linkUrl?: string,
-  ) => void;
-  readonly onChangeBody: (nextBody: string, coalesceKey?: string) => void;
-  readonly onContainerBlur: (event: React.FocusEvent<HTMLDivElement>) => void;
-  readonly onInlineShortcuts: (
-    event: KeyboardEvent<HTMLTextAreaElement>,
-    currentValue: string,
-    onCommit: (nextValue: string) => void,
-    singleLine: boolean,
-  ) => void;
-  readonly onLinkPromptOpenChange: (open: boolean) => void;
-  readonly onSelectionChange: (selected: boolean) => void;
   readonly onStartEdit: () => void;
 }) {
-  const t = useT();
-  const commit = (nextText: string, coalesce?: string) =>
-    onChangeBody(updateBlockquoteBlockText(body, block, nextText), coalesce);
-
-  if (isEditing) {
-    return (
-      <div
-        className="border-l-2 border-border-hover bg-muted/30 py-1.5 pl-3.5 pr-2"
-        onBlur={onContainerBlur}
-        ref={activeContainerRef}
-      >
-        {hasSelection || linkPromptOpen ? (
-          <MarkdownInlineFormatToolbar
-            linkPromptOpen={linkPromptOpen}
-            onApplyFormat={(kind, url) =>
-              onApplyFormat(block.text, (next) => commit(next), kind, url)
-            }
-            onLinkPromptOpenChange={onLinkPromptOpenChange}
-          />
-        ) : null}
-        <AutoSizeInlineTextarea
-          ariaLabel={t(m.editBlockAria)}
-          className="w-full resize-none bg-transparent text-[15px] leading-[1.6] text-muted-foreground focus-visible:outline-none"
-          onChange={(next) => commit(next, `quote:${block.id}`)}
-          onKeyDown={(event) =>
-            onInlineShortcuts(event, block.text, (next) => commit(next), false)
-          }
-          onSelectionChange={onSelectionChange}
-          textareaRef={activeEditorRef}
-          value={block.text}
-        />
-      </div>
-    );
-  }
-
   return (
     <div
       className="cursor-text rounded-r-md border-l-2 border-border-hover py-0.5 pl-3.5 text-muted-foreground transition-colors hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -995,86 +1249,17 @@ function BlockquoteBlockView({
 }
 
 function CalloutBlockView({
-  activeContainerRef,
-  activeEditorRef,
   assetBaseUrl,
   block,
-  body,
-  isEditing,
-  onChangeBody,
-  onContainerBlur,
-  onInlineShortcuts,
-  onSelectionChange,
   onStartEdit,
 }: {
-  readonly activeContainerRef: React.RefObject<HTMLDivElement | null>;
-  readonly activeEditorRef: React.RefObject<HTMLTextAreaElement | null>;
   readonly assetBaseUrl?: string;
   readonly block: MarkdownCalloutBlock;
-  readonly body: string;
-  readonly isEditing: boolean;
-  readonly onChangeBody: (nextBody: string, coalesceKey?: string) => void;
-  readonly onContainerBlur: (event: React.FocusEvent<HTMLDivElement>) => void;
-  readonly onInlineShortcuts: (
-    event: KeyboardEvent<HTMLTextAreaElement>,
-    currentValue: string,
-    onCommit: (nextValue: string) => void,
-    singleLine: boolean,
-  ) => void;
-  readonly onSelectionChange: (selected: boolean) => void;
   readonly onStartEdit: () => void;
 }) {
-  const t = useT();
   const isWarning = ["warning", "caution", "danger", "attention"].includes(
     block.calloutType,
   );
-  const rawJoined = block.rawLines.join("\n");
-
-  if (isEditing) {
-    return (
-      <div
-        className="rounded-lg border border-border bg-muted/35 p-3"
-        onBlur={onContainerBlur}
-        ref={activeContainerRef}
-      >
-        <AutoSizeInlineTextarea
-          ariaLabel={t(m.editBlockAria)}
-          className="w-full resize-none bg-transparent font-mono text-xs leading-5 text-app-ink focus-visible:outline-none"
-          onChange={(next) =>
-            onChangeBody(
-              replaceBodyLineRange(
-                body,
-                block.startLine,
-                block.endLine,
-                next.split(/\r?\n/u),
-              ),
-              `callout:${block.id}`,
-            )
-          }
-          onKeyDown={(event) =>
-            onInlineShortcuts(
-              event,
-              rawJoined,
-              (next) =>
-                onChangeBody(
-                  replaceBodyLineRange(
-                    body,
-                    block.startLine,
-                    block.endLine,
-                    next.split(/\r?\n/u),
-                  ),
-                ),
-              false,
-            )
-          }
-          onSelectionChange={onSelectionChange}
-          textareaRef={activeEditorRef}
-          value={rawJoined}
-        />
-      </div>
-    );
-  }
-
   return (
     <div
       className={`cursor-text rounded-lg border px-3.5 py-2.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
@@ -1115,37 +1300,12 @@ function CalloutBlockView({
 }
 
 function FencedCodeBlockView({
-  activeContainerRef,
-  activeEditorRef,
   block,
-  body,
-  isEditing,
-  onChangeBody,
-  onContainerBlur,
-  onInlineShortcuts,
-  onSelectionChange,
   onStartEdit,
 }: {
-  readonly activeContainerRef: React.RefObject<HTMLDivElement | null>;
-  readonly activeEditorRef: React.RefObject<HTMLTextAreaElement | null>;
   readonly block: MarkdownFencedCodeBlock;
-  readonly body: string;
-  readonly isEditing: boolean;
-  readonly onChangeBody: (nextBody: string, coalesceKey?: string) => void;
-  readonly onContainerBlur: (event: React.FocusEvent<HTMLDivElement>) => void;
-  readonly onInlineShortcuts: (
-    event: KeyboardEvent<HTMLTextAreaElement>,
-    currentValue: string,
-    onCommit: (nextValue: string) => void,
-    singleLine: boolean,
-  ) => void;
-  readonly onSelectionChange: (selected: boolean) => void;
   readonly onStartEdit: () => void;
 }) {
-  const t = useT();
-  const commit = (nextCode: string, coalesce?: string) =>
-    onChangeBody(updateFencedCodeBlock(body, block, nextCode), coalesce);
-
   return (
     <div
       className="overflow-hidden rounded-lg border border-border bg-muted/60"
@@ -1156,55 +1316,22 @@ function FencedCodeBlockView({
           <span>{block.language}</span>
         </div>
       ) : null}
-      {isEditing ? (
-        <div className="p-3" onBlur={onContainerBlur} ref={activeContainerRef}>
-          <AutoSizeInlineTextarea
-            ariaLabel={t(m.editBlockAria)}
-            className="w-full resize-none bg-transparent font-mono text-[13px] leading-5 text-app-ink focus-visible:outline-none"
-            onChange={(next) => commit(next, `code:${block.id}`)}
-            onKeyDown={(event) => {
-              if (event.key === "Tab") {
-                event.preventDefault();
-                const el = event.currentTarget;
-                const s = el.selectionStart;
-                const e = el.selectionEnd;
-                const next = `${block.code.slice(0, s)}  ${block.code.slice(e)}`;
-                commit(next);
-                requestAnimationFrame(() => {
-                  el.setSelectionRange(s + 2, s + 2);
-                });
-                return;
-              }
-              onInlineShortcuts(
-                event,
-                block.code,
-                (next) => commit(next),
-                false,
-              );
-            }}
-            onSelectionChange={onSelectionChange}
-            textareaRef={activeEditorRef}
-            value={block.code}
-          />
-        </div>
-      ) : (
-        <div
-          className="cursor-text overflow-x-auto p-3 transition-colors hover:bg-muted/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-          onClick={onStartEdit}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" || event.key === " ") {
-              event.preventDefault();
-              onStartEdit();
-            }
-          }}
-          role="button"
-          tabIndex={0}
-        >
-          <pre className="font-mono text-[13px] leading-5 text-app-ink">
-            <code>{block.code}</code>
-          </pre>
-        </div>
-      )}
+      <div
+        className="cursor-text overflow-x-auto p-3 transition-colors hover:bg-muted/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        onClick={onStartEdit}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            onStartEdit();
+          }
+        }}
+        role="button"
+        tabIndex={0}
+      >
+        <pre className="font-mono text-[13px] leading-5 text-app-ink">
+          <code>{block.code}</code>
+        </pre>
+      </div>
     </div>
   );
 }
@@ -1212,14 +1339,13 @@ function FencedCodeBlockView({
 function TableBlockView({
   activeContainerRef,
   activeEditorRef,
-  activeTarget,
+  activeSession,
   assetBaseUrl,
   block,
-  body,
   hasSelection,
   linkPromptOpen,
+  onApplyDraft,
   onApplyFormat,
-  onChangeBody,
   onContainerBlur,
   onInlineShortcuts,
   onLinkPromptOpenChange,
@@ -1228,50 +1354,39 @@ function TableBlockView({
 }: {
   readonly activeContainerRef: React.RefObject<HTMLDivElement | null>;
   readonly activeEditorRef: React.RefObject<HTMLTextAreaElement | null>;
-  readonly activeTarget: ActiveEditTarget | null;
+  readonly activeSession: ActiveEditSession | null;
   readonly assetBaseUrl?: string;
   readonly block: MarkdownTableBlock;
-  readonly body: string;
   readonly hasSelection: boolean;
   readonly linkPromptOpen: boolean;
-  readonly onApplyFormat: (
-    currentValue: string,
-    onCommit: (nextValue: string) => void,
-    kind: InlineFormatKind,
-    linkUrl?: string,
-  ) => void;
-  readonly onChangeBody: (nextBody: string, coalesceKey?: string) => void;
+  readonly onApplyDraft: (nextValue: string, coalesceKey?: string) => void;
+  readonly onApplyFormat: (kind: InlineFormatKind, linkUrl?: string) => void;
   readonly onContainerBlur: (event: React.FocusEvent<HTMLDivElement>) => void;
   readonly onInlineShortcuts: (
     event: KeyboardEvent<HTMLTextAreaElement>,
-    currentValue: string,
-    onCommit: (nextValue: string) => void,
     singleLine: boolean,
   ) => void;
   readonly onLinkPromptOpenChange: (open: boolean) => void;
   readonly onSelectionChange: (selected: boolean) => void;
   readonly onStartCellEdit: (
-    blockId: string,
+    block: MarkdownTableBlock,
     rowIndex: number,
     colIndex: number,
+    initialText: string,
   ) => void;
 }) {
   const t = useT();
   const activeCell =
-    activeTarget?.kind === "table-cell" && activeTarget.blockId === block.id
-      ? activeTarget
+    activeSession?.kind === "table-cell" &&
+    activeSession.block.startLine === block.startLine
+      ? activeSession
       : null;
 
   function renderCellContent(rowIndex: number, colIndex: number, text: string) {
     const isEditingCell =
       activeCell?.rowIndex === rowIndex && activeCell?.colIndex === colIndex;
-    const commitCell = (nextText: string, coalesce?: string) =>
-      onChangeBody(
-        updateMarkdownTableCell(body, block, rowIndex, colIndex, nextText),
-        coalesce,
-      );
 
-    if (isEditingCell) {
+    if (isEditingCell && activeCell) {
       return (
         <div
           className="min-w-[88px]"
@@ -1281,9 +1396,7 @@ function TableBlockView({
           {hasSelection || linkPromptOpen ? (
             <MarkdownInlineFormatToolbar
               linkPromptOpen={linkPromptOpen}
-              onApplyFormat={(kind, url) =>
-                onApplyFormat(text, (next) => commitCell(next), kind, url)
-              }
+              onApplyFormat={onApplyFormat}
               onLinkPromptOpenChange={onLinkPromptOpenChange}
             />
           ) : null}
@@ -1291,14 +1404,12 @@ function TableBlockView({
             ariaLabel={t(m.editCellAria)}
             className="w-full resize-none rounded bg-card px-1.5 py-0.5 text-xs leading-5 text-app-ink ring-1 ring-ring focus-visible:outline-none"
             onChange={(next) =>
-              commitCell(next, `cell:${block.id}:${rowIndex}:${colIndex}`)
+              onApplyDraft(next, `cell:${block.id}:${rowIndex}:${colIndex}`)
             }
-            onKeyDown={(event) =>
-              onInlineShortcuts(event, text, (next) => commitCell(next), true)
-            }
+            onKeyDown={(event) => onInlineShortcuts(event, true)}
             onSelectionChange={onSelectionChange}
             textareaRef={activeEditorRef}
-            value={text}
+            value={activeCell.draftValue}
           />
         </div>
       );
@@ -1308,11 +1419,11 @@ function TableBlockView({
       <div
         className="cursor-text rounded px-1 -mx-1 py-0.5 transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         data-testid={`md-table-cell-${rowIndex}-${colIndex}`}
-        onClick={() => onStartCellEdit(block.id, rowIndex, colIndex)}
+        onClick={() => onStartCellEdit(block, rowIndex, colIndex, text)}
         onKeyDown={(event) => {
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
-            onStartCellEdit(block.id, rowIndex, colIndex);
+            onStartCellEdit(block, rowIndex, colIndex, text);
           }
         }}
         role="button"
@@ -1437,13 +1548,16 @@ function InlineMarkdownContent({
   readonly assetBaseUrl?: string;
   readonly text: string;
 }) {
+  const t = useT();
+  const blockedLabel = t(m.externalImageBlocked);
   const tokens = useMemo(() => parseInlineTokens(text), [text]);
-  return <>{renderInlineTokens(tokens, assetBaseUrl)}</>;
+  return <>{renderInlineTokens(tokens, assetBaseUrl, blockedLabel)}</>;
 }
 
 function renderInlineTokens(
   tokens: readonly InlineToken[],
   assetBaseUrl: string | undefined,
+  externalImageBlockedLabel: string,
 ): ReactNode[] {
   return tokens.map((token, idx) => {
     switch (token.kind) {
@@ -1454,19 +1568,31 @@ function renderInlineTokens(
       case "bold":
         return (
           <strong className="font-semibold text-foreground" key={idx}>
-            {renderInlineTokens(token.children, assetBaseUrl)}
+            {renderInlineTokens(
+              token.children,
+              assetBaseUrl,
+              externalImageBlockedLabel,
+            )}
           </strong>
         );
       case "italic":
         return (
           <em className="italic" key={idx}>
-            {renderInlineTokens(token.children, assetBaseUrl)}
+            {renderInlineTokens(
+              token.children,
+              assetBaseUrl,
+              externalImageBlockedLabel,
+            )}
           </em>
         );
       case "strike":
         return (
           <del className="text-muted-foreground line-through" key={idx}>
-            {renderInlineTokens(token.children, assetBaseUrl)}
+            {renderInlineTokens(
+              token.children,
+              assetBaseUrl,
+              externalImageBlockedLabel,
+            )}
           </del>
         );
       case "code":
@@ -1510,6 +1636,25 @@ function renderInlineTokens(
       case "image": {
         const resolved = resolveSafeMarkdownImageUrl(token.src, assetBaseUrl);
         if (!resolved) {
+          if (isExternalImageUrl(token.src)) {
+            return (
+              <span
+                className="my-1 inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-muted/40 px-2.5 py-1 text-xs text-muted-foreground"
+                data-testid="md-external-image-placeholder"
+                key={idx}
+              >
+                <Icon className="shrink-0" icon={Image01Icon} size={13} />
+                {token.alt ? (
+                  <span className="truncate font-medium text-foreground">
+                    {token.alt}
+                  </span>
+                ) : null}
+                <span className="shrink-0 opacity-85">
+                  {externalImageBlockedLabel}
+                </span>
+              </span>
+            );
+          }
           return (
             <span className="text-xs text-muted-foreground" key={idx}>
               {token.alt || token.src}

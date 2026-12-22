@@ -15,6 +15,7 @@
     "editCellAria": "编辑表格单元格",
     "emptyDocumentPlaceholder": "点击此处开始输入内容…",
     "expandProperties": "展开属性",
+    "externalImageBlocked": "外部图片未自动加载",
     "finishEditing": "完成",
     "formatBold": "加粗",
     "formatCode": "行内代码",
@@ -23,6 +24,7 @@
     "formatStrike": "删除线",
     "formatToolbarAria": "文字格式",
     "invalidKeyError": "请输入有效的属性名，不要包含冒号。",
+    "invalidLinkUrlError": "请输入安全的链接地址（支持 https://、http://、mailto: 或相对路径）。",
     "linkUrlPlaceholder": "输入链接地址，如 https://…",
     "malformedPropertiesNotice": "复杂属性请切换源码编辑，原内容已完整保留。",
     "modeGroupAria": "文档视图切换",
@@ -36,11 +38,17 @@
     "propertyValueAria": "属性 {name} 的内容",
     "propertyValuePlaceholder": "输入内容…",
     "redo": "重做",
+    "remoteUpdateAdoptLatest": "放弃并加载最新",
+    "remoteUpdateBanner": "该文档已在别处更新为新版本，当前草稿已为你安全保留。",
+    "remoteUpdateCopied": "草稿已复制",
+    "remoteUpdateCopyDraft": "复制草稿",
+    "remoteUpdateOverwrite": "覆盖保存",
     "removeTagAria": "移除 {tag}",
     "renamePropertyAria": "修改属性名称 {name}",
     "save": "保存",
     "saveConflict": "文档已在别处更新，请确认当前草稿后再重试保存。",
     "saveFailed": "保存失败，你的修改仍保留在当前草稿中。",
+    "saveNameConflict": "文档名称冲突或无效，请先重命名文档或复制草稿后再重试。",
     "saveWithShortcut": "保存（{shortcut}）",
     "saved": "已保存",
     "saving": "保存中…",
@@ -59,5 +67,8 @@
     "unsavedDialogDiscard": "放弃修改",
     "unsavedDialogSave": "保存",
     "unsavedDialogTitle": "有未保存的修改"
+  },
+  "markdownPreviewGuard": {
+    "invalidEncodingReadOnly": "此文件包含无法安全按文本编辑的编码内容，已以只读模式打开以保护原文件。"
   }
 }

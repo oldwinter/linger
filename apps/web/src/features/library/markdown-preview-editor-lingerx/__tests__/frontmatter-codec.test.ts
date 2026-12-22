@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 
 import {
   addFrontmatterProperty,
+  canonicalPropertyKey,
   deleteFrontmatterProperty,
+  formatYamlKey,
   formatYamlScalar,
   isValidIsoDate,
   isValidPropertyKey,
@@ -240,5 +242,113 @@ describe("frontmatter-codec lossless round-trip and safety", () => {
     expect(formatYamlScalar("hello: world")).toBe('"hello: world"');
     expect(formatYamlScalar("plain text # note")).toBe('"plain text # note"');
     expect(formatYamlScalar(CJK_TITLE)).toBe(CJK_TITLE);
+  });
+
+  it("P1-7: preserves comment-only frontmatter on body edits, treats anchors/comments/escaped newlines as complex, and renames keys surgically without re-encoding values", () => {
+    // 1. Pure comment-only frontmatter must survive body edits intact.
+    const commentOnly = ["---", CJK_COMMENT, "---", "", "Original body"].join(
+      "\n",
+    );
+    const updatedBody = replaceFrontmatterBody(commentOnly, "\nEdited body");
+    expect(updatedBody).toBe(
+      ["---", CJK_COMMENT, "---", "", "Edited body"].join("\n"),
+    );
+
+    // 2. Lists with YAML anchors/aliases, comments inside block lists, and
+    //    escaped newlines in double-quoted scalars must degrade to complex.
+    const complexDoc = [
+      "---",
+      "title: 'Keep Single Quotes' # preserve me",
+      'multiline_note: "First line\\nSecond line"',
+      "anchored_list:",
+      "  - &core primary",
+      "  - *core",
+      "flow_anchor: [&a alpha, *a]",
+      "commented_list:",
+      "  # inline list comment",
+      "  - item1 # item comment",
+      "---",
+      "",
+      "Body",
+    ].join("\n");
+
+    const parsed = parseFrontmatterDocument(complexDoc);
+    expect(parsed.status).toBe("partial-complex");
+    const complexKeys = parsed.entries
+      .filter((entry) => entry.kind === "complex")
+      .map((entry) => entry.key);
+    expect(complexKeys).toEqual([
+      "multiline_note",
+      "anchored_list",
+      "flow_anchor",
+      "commented_list",
+    ]);
+
+    // 3. Surgical key rename preserves untouched single-quoted value & comment byte-for-byte.
+    const titleEntry = parsed.entries.find(
+      (entry) => entry.kind === "property" && entry.key === "title",
+    )!;
+    const renamed = renameFrontmatterProperty(
+      complexDoc,
+      titleEntry.id,
+      "subject",
+    );
+    expect(renamed).toContain("subject: 'Keep Single Quotes' # preserve me");
+    expect(renamed).toContain('multiline_note: "First line\\nSecond line"');
+    expect(renamed).toContain("  - &core primary\n  - *core");
+    expect(renamed).toContain(
+      "  # inline list comment\n  - item1 # item comment",
+    );
+  });
+
+  it("P1-8: deduplicates quoted keys canonically, rejects control/newline keys, and safely quotes keys containing #", () => {
+    const quotedDoc = [
+      "---",
+      '"title": Existing Quoted',
+      "'author': Alice",
+      "---",
+      "",
+      "Body",
+    ].join("\n");
+
+    const parsed = parseFrontmatterDocument(quotedDoc);
+    expect(parsed.status).toBe("editable");
+    const keys = parsed.entries
+      .filter((entry) => entry.kind === "property")
+      .map((entry) => entry.key);
+    expect(keys).toEqual(["title", "author"]);
+    expect(canonicalPropertyKey("Title")).toBe("title");
+
+    // Duplicate against quoted key must be rejected (no-op).
+    expect(addFrontmatterProperty(quotedDoc, "title", "text", "Dup")).toBe(
+      quotedDoc,
+    );
+    expect(addFrontmatterProperty(quotedDoc, "AUTHOR", "text", "Dup")).toBe(
+      quotedDoc,
+    );
+
+    // Control characters and newlines rejected.
+    expect(isValidPropertyKey("bad\nkey")).toBe(false);
+    expect(isValidPropertyKey("bad\rkey")).toBe(false);
+    expect(isValidPropertyKey("bad\u0007key")).toBe(false);
+
+    // Keys containing `#` must be safely quoted so `: value` never turns into a comment.
+    expect(isValidPropertyKey("foo #bar")).toBe(true);
+    expect(formatYamlKey("foo #bar")).toBe('"foo #bar"');
+    const withHashKey = addFrontmatterProperty(
+      quotedDoc,
+      "foo #bar",
+      "text",
+      "safe value",
+    );
+    expect(withHashKey).toContain('"foo #bar": safe value');
+    const reparsed = parseFrontmatterDocument(withHashKey);
+    expect(reparsed.status).toBe("editable");
+    const hashEntry = reparsed.entries.find(
+      (entry) => entry.kind === "property" && entry.key === "foo #bar",
+    );
+    expect(hashEntry?.kind === "property" && hashEntry.value).toBe(
+      "safe value",
+    );
   });
 });

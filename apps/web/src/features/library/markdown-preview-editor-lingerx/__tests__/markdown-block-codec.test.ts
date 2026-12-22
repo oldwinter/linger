@@ -2,11 +2,15 @@ import { describe, expect, it } from "vitest";
 
 import {
   applyInlineMarkdownFormat,
+  fromTextareaSourceValue,
+  isAllowedInsertLinkUrl,
+  isExternalImageUrl,
   isSafeLinkHref,
   parseInlineTokens,
   parseMarkdownBlocks,
   resolveSafeMarkdownImageUrl,
   toggleTaskCheckboxAtLine,
+  toTextareaSourceValue,
   updateBlockquoteBlockText,
   updateFencedCodeBlock,
   updateHeadingBlockText,
@@ -211,5 +215,123 @@ describe("markdown-block-codec surgical lossless fidelity", () => {
         "https://preview.example.test/v0/document-previews/token-1/readme.md",
       ),
     ).toBeUndefined();
+  });
+
+  it("P1-6: maps CRLF + BOM documents cleanly to/from LF textarea coordinates without selection drift", () => {
+    const raw = "\uFEFF# Title\r\n\r\nLine two\r\nTarget word here\r\n";
+    const lf = toTextareaSourceValue(raw);
+    expect(lf).toBe("# Title\n\nLine two\nTarget word here\n");
+    const wordStart = lf.indexOf("word");
+    const wordEnd = wordStart + 4;
+    const formatted = applyInlineMarkdownFormat(lf, wordStart, wordEnd, "bold");
+    const restored = fromTextareaSourceValue(formatted.text, raw);
+    expect(restored).toBe(
+      "\uFEFF# Title\r\n\r\nLine two\r\nTarget **word** here\r\n",
+    );
+  });
+
+  it("P1-10: preserves trailing spaces in headings and table cells when trim is disabled during live typing", () => {
+    const body = "# Hello\n\n| Name | Value |\n| --- | --- |\n| A | B |";
+    const blocks = parseMarkdownBlocks(body);
+    const heading = blocks.find(
+      (b): b is MarkdownHeadingBlock => b.kind === "heading",
+    )!;
+    const table = blocks.find(
+      (b): b is MarkdownTableBlock => b.kind === "table",
+    )!;
+
+    const liveHeading = updateHeadingBlockText(body, heading, "Hello ", {
+      trim: false,
+    });
+    expect(liveHeading.split("\n")[0]).toBe("# Hello ");
+
+    const liveTable = updateMarkdownTableCell(body, table, 0, 0, "A ", {
+      trim: false,
+    });
+    expect(liveTable.split("\n")[4]).toBe("| A  | B |");
+  });
+
+  it("P1-11: tracks unclosed fenced code blocks without duplicating the last line on repeated edits", () => {
+    const unclosed = "```ts\nconst a = 1;\nconst b = 2;";
+    const blocks = parseMarkdownBlocks(unclosed);
+    const codeBlock = blocks.find(
+      (b): b is MarkdownFencedCodeBlock => b.kind === "fenced-code",
+    )!;
+    expect(codeBlock.closed).toBe(false);
+
+    const edit1 = updateFencedCodeBlock(
+      unclosed,
+      codeBlock,
+      "const a = 1;\nconst b = 2;\nconst c = 3;",
+    );
+    expect(edit1).toBe("```ts\nconst a = 1;\nconst b = 2;\nconst c = 3;");
+
+    const reparsed = parseMarkdownBlocks(edit1).find(
+      (b): b is MarkdownFencedCodeBlock => b.kind === "fenced-code",
+    )!;
+    expect(reparsed.closed).toBe(false);
+    const edit2 = updateFencedCodeBlock(
+      edit1,
+      reparsed,
+      "const a = 1;\nconst b = 2;\nconst c = 34;",
+    );
+    expect(edit2).toBe("```ts\nconst a = 1;\nconst b = 2;\nconst c = 34;");
+  });
+
+  it("P1-12 & P2-2: blocks external http(s) image auto-loading and enforces strict link protocol allowlist", () => {
+    const baseUrl =
+      "https://preview.example.test/v0/document-previews/token-1/readme.md";
+    expect(
+      resolveSafeMarkdownImageUrl(
+        "https://tracker.example.test/pixel.png",
+        baseUrl,
+      ),
+    ).toBeUndefined();
+    expect(
+      resolveSafeMarkdownImageUrl(
+        "http://tracker.example.test/pixel.png",
+        baseUrl,
+      ),
+    ).toBeUndefined();
+    expect(
+      resolveSafeMarkdownImageUrl("//tracker.example.test/pixel.png", baseUrl),
+    ).toBeUndefined();
+    expect(isExternalImageUrl("https://tracker.example.test/pixel.png")).toBe(
+      true,
+    );
+    expect(
+      resolveSafeMarkdownImageUrl("data:image/png;base64,aGVsbG8=", baseUrl),
+    ).toBe("data:image/png;base64,aGVsbG8=");
+    expect(
+      resolveSafeMarkdownImageUrl(
+        "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+        baseUrl,
+      ),
+    ).toBeUndefined();
+
+    // Strict link allowlist
+    expect(isAllowedInsertLinkUrl("https://example.com/path")).toBe(true);
+    expect(isAllowedInsertLinkUrl("http://example.com")).toBe(true);
+    expect(isAllowedInsertLinkUrl("mailto:team@example.com")).toBe(true);
+    expect(isAllowedInsertLinkUrl("#section-1")).toBe(true);
+    expect(isAllowedInsertLinkUrl("./guide.md")).toBe(true);
+
+    expect(isAllowedInsertLinkUrl("javascript:alert(1)")).toBe(false);
+    expect(isAllowedInsertLinkUrl("JAVA\u0000SCRIPT:alert(1)")).toBe(false);
+    expect(isAllowedInsertLinkUrl("data:text/html,<script>")).toBe(false);
+    expect(isAllowedInsertLinkUrl("vbscript:msgbox(1)")).toBe(false);
+    expect(isAllowedInsertLinkUrl("file:///etc/passwd")).toBe(false);
+    expect(isAllowedInsertLinkUrl("//evil.example/path")).toBe(false);
+    expect(isAllowedInsertLinkUrl("https://")).toBe(false);
+
+    // Programmatic link insertion rejects unsafe protocols without mutating text.
+    const unchanged = applyInlineMarkdownFormat(
+      "click here",
+      6,
+      10,
+      "link",
+      "javascript:alert(1)",
+    );
+    expect(unchanged.text).toBe("click here");
   });
 });

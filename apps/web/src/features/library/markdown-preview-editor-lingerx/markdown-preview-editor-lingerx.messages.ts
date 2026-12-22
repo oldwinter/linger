@@ -49,6 +49,14 @@ export const markdownPreviewEditorMessages = defineMessages(
     saveFailed: "Could not save changes. Your draft is still here.",
     saveConflict:
       "This document changed elsewhere. Review your draft before saving again.",
+    saveNameConflict:
+      "A document with this name already exists or the name is invalid. Rename it or copy your draft before trying again.",
+    remoteUpdateBanner:
+      "A newer version of this document was saved elsewhere. Your draft is safely kept.",
+    remoteUpdateOverwrite: "Overwrite & save",
+    remoteUpdateCopyDraft: "Copy draft",
+    remoteUpdateCopied: "Draft copied",
+    remoteUpdateAdoptLatest: "Discard & load latest",
     formatToolbarAria: "Text formatting",
     formatBold: "Bold",
     formatItalic: "Italic",
@@ -56,7 +64,10 @@ export const markdownPreviewEditorMessages = defineMessages(
     formatStrike: "Strikethrough",
     formatLink: "Link",
     linkUrlPlaceholder: "https://example.com",
+    invalidLinkUrlError:
+      "Enter a safe link address (https://, http://, mailto:, or a relative path).",
     applyLink: "Apply",
+    externalImageBlocked: "External image not loaded automatically",
     emptyDocumentPlaceholder: "Click here to start writing\u2026",
     sourceEditorAria: "Document source editor",
     previewCanvasAria: "Editable document preview",

@@ -160,6 +160,7 @@ export function UnifiedDocumentBody({
                         sha256: savedVersion.sha256,
                         version_number: savedVersion.version_number,
                       },
+                      title: savedVersion.filename || previous.title,
                       updated_at: savedVersion.created_at,
                     }
                   : previous,

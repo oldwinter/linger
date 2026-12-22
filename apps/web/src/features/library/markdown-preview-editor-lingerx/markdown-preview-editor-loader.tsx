@@ -8,6 +8,7 @@ export type {
   MarkdownEditorLeaveGuard,
   MarkdownPreviewEditorProps,
   MarkdownPreviewMode,
+  MarkdownRemoteConflict,
 } from "./markdown-preview-editor";
 
 const LazyMarkdownPreviewEditor = lazy(() =>

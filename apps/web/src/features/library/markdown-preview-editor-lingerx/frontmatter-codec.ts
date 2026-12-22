@@ -16,6 +16,7 @@ export interface FrontmatterPropertyEntry {
   readonly kind: "property";
   readonly id: string;
   readonly key: string;
+  readonly rawKey: string;
   readonly valueType: FrontmatterPropertyType;
   readonly value: string | readonly string[] | boolean;
   readonly rawLines: readonly string[];
@@ -29,6 +30,7 @@ export interface FrontmatterComplexEntry {
   readonly kind: "complex";
   readonly id: string;
   readonly key: string;
+  readonly rawKey: string;
   readonly summary: string;
   readonly rawLines: readonly string[];
   readonly reason: FrontmatterComplexReason;
@@ -60,11 +62,19 @@ export interface ParsedFrontmatterDocument {
 
 const KNOWN_LIST_KEYS = new Set(["tags", "aliases", "cssclasses", "keywords"]);
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/u;
-const TOP_KEY_RE = /^([^:\s#][^:]*?):(?:([ \t]+)(.*))?$/u;
 const BLOCK_SCALAR_RE = /^[|>](?:[+-]|\d+[+-]?|[+-]\d+)?(?:\s+#.*)?$/u;
 const YAML_RESERVED_LITERAL_RE =
   /^(?:true|false|yes|no|on|off|null|~|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|0x[0-9a-fA-F]+|0o[0-7]+|\.inf|-\.inf|\.nan)$/iu;
 const YAML_LEADING_SPECIAL_RE = /^[-?:,[\]{}#&*!|>'"%@`]/u;
+const YAML_ANCHOR_ALIAS_OR_TAG_RE = /^(?:&|\*|!)/u;
+
+/**
+ * Returns a canonical case-insensitive lookup key for duplicate detection
+ * across quoted and unquoted YAML keys.
+ */
+export function canonicalPropertyKey(key: string): string {
+  return key.trim().toLowerCase();
+}
 
 /**
  * Validates that an ISO YYYY-MM-DD string represents an actual calendar date.
@@ -86,14 +96,40 @@ export function isValidIsoDate(value: string): boolean {
 
 /**
  * Validates a property key name for editing/adding in the Properties table.
+ * Rejects control characters, newlines, tabs, colons, and leading YAML
+ * syntax indicators; keys containing safe internal special characters (such as
+ * `#` or spaces) are accepted and safely quoted by `formatYamlKey`.
  */
 export function isValidPropertyKey(key: string): boolean {
   const trimmed = key.trim();
   if (!trimmed || trimmed.length > 120) return false;
-  if (/[\r\n\t:]/u.test(trimmed)) return false;
+  // eslint-disable-next-line no-control-regex -- reject control chars and newlines in YAML keys
+  if (/[\r\n\t:\u0000-\u001f\u007f]/u.test(trimmed)) return false;
   if (trimmed.startsWith("#") || trimmed.startsWith("-")) return false;
   if (/^[[\]{}"'&*!|>%@`]/u.test(trimmed)) return false;
   return true;
+}
+
+/**
+ * Formats a YAML mapping key safely, double-quoting keys that contain `#`,
+ * colons, quotes, control chars, leading/trailing spaces, or YAML indicators
+ * so the separator colon and value can never be turned into a YAML comment or
+ * syntax error.
+ */
+export function formatYamlKey(key: string): string {
+  if (key.length === 0) return '""';
+  const needsQuotes =
+    key !== key.trim() ||
+    YAML_LEADING_SPECIAL_RE.test(key) ||
+    YAML_RESERVED_LITERAL_RE.test(key) ||
+    key.includes("#") ||
+    key.includes(":") ||
+    key.includes('"') ||
+    key.includes("'") ||
+    /[\r\n\t]/u.test(key) ||
+    // eslint-disable-next-line no-control-regex -- quote ASCII control chars safely
+    /[\u0000-\u001f\u007f]/u.test(key);
+  return needsQuotes ? JSON.stringify(key) : key;
 }
 
 function detectLineEnding(source: string): "\n" | "\r\n" {
@@ -206,6 +242,125 @@ function parseQuotedScalar(raw: string): {
   return { ok: true, value: trimmed, quoted: false };
 }
 
+interface ParsedMappingLine {
+  readonly key: string;
+  readonly rawKey: string;
+  readonly colonIndex: number;
+  readonly afterColon: string;
+}
+
+/**
+ * Parses a top-level YAML mapping line, supporting double-quoted,
+ * single-quoted, and plain unquoted keys while preserving the exact `rawKey`
+ * span and colon index for lossless surgical edits.
+ */
+function parseFrontmatterMappingLine(line: string): ParsedMappingLine | null {
+  if (!line || /^[ \t]/u.test(line) || line.startsWith("#")) return null;
+
+  if (line.startsWith('"')) {
+    let i = 1;
+    let closedAt = -1;
+    while (i < line.length) {
+      const ch = line[i]!;
+      if (ch === "\\") {
+        if (i + 1 >= line.length) return null;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        closedAt = i;
+        break;
+      }
+      i += 1;
+    }
+    if (closedAt === -1) return null;
+    const rawKeyToken = line.slice(0, closedAt + 1);
+    let restStart = closedAt + 1;
+    while (restStart < line.length && /[ \t]/u.test(line[restStart]!)) {
+      restStart += 1;
+    }
+    if (line[restStart] !== ":") return null;
+    const colonIndex = restStart;
+    const afterColonRaw = line.slice(colonIndex + 1);
+    if (afterColonRaw.length > 0 && !/^[ \t]/u.test(afterColonRaw)) {
+      return null;
+    }
+    const parsed = parseQuotedScalar(rawKeyToken);
+    if (!parsed.ok || parsed.value.length === 0) return null;
+    return {
+      key: parsed.value,
+      rawKey: rawKeyToken,
+      colonIndex,
+      afterColon: afterColonRaw.replace(/^[ \t]+/u, ""),
+    };
+  }
+
+  if (line.startsWith("'")) {
+    let i = 1;
+    let closedAt = -1;
+    while (i < line.length) {
+      const ch = line[i]!;
+      if (ch === "'") {
+        if (line[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        closedAt = i;
+        break;
+      }
+      i += 1;
+    }
+    if (closedAt === -1) return null;
+    const rawKeyToken = line.slice(0, closedAt + 1);
+    let restStart = closedAt + 1;
+    while (restStart < line.length && /[ \t]/u.test(line[restStart]!)) {
+      restStart += 1;
+    }
+    if (line[restStart] !== ":") return null;
+    const colonIndex = restStart;
+    const afterColonRaw = line.slice(colonIndex + 1);
+    if (afterColonRaw.length > 0 && !/^[ \t]/u.test(afterColonRaw)) {
+      return null;
+    }
+    const parsed = parseQuotedScalar(rawKeyToken);
+    if (!parsed.ok || parsed.value.length === 0) return null;
+    return {
+      key: parsed.value,
+      rawKey: rawKeyToken,
+      colonIndex,
+      afterColon: afterColonRaw.replace(/^[ \t]+/u, ""),
+    };
+  }
+
+  // Plain unquoted key: scan for `:` followed by whitespace or EOL.
+  // An unquoted ` #` before `:` starts a YAML comment, making the line invalid.
+  let colonIndex = -1;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (ch === "#" && i > 0 && /[ \t]/u.test(line[i - 1]!)) {
+      return null;
+    }
+    if (ch === ":") {
+      const next = line[i + 1];
+      if (next === undefined || next === " " || next === "\t") {
+        colonIndex = i;
+        break;
+      }
+      return null;
+    }
+  }
+  if (colonIndex <= 0) return null;
+  const rawKey = line.slice(0, colonIndex).trimEnd();
+  if (!rawKey) return null;
+  const afterColon = line.slice(colonIndex + 1).replace(/^[ \t]+/u, "");
+  return {
+    key: rawKey,
+    rawKey,
+    colonIndex,
+    afterColon,
+  };
+}
+
 function parseFlowList(
   raw: string,
 ):
@@ -270,6 +425,12 @@ function parseFlowList(
       if (piece.length > 0) {
         const parsed = parseQuotedScalar(piece);
         if (!parsed.ok) return { kind: "malformed" };
+        if (
+          (!parsed.quoted && YAML_ANCHOR_ALIAS_OR_TAG_RE.test(parsed.value)) ||
+          /[\r\n]/u.test(parsed.value)
+        ) {
+          return { kind: "complex" };
+        }
         items.push(parsed.value);
       }
       token = "";
@@ -285,6 +446,12 @@ function parseFlowList(
   if (last.length > 0) {
     const parsed = parseQuotedScalar(last);
     if (!parsed.ok) return { kind: "malformed" };
+    if (
+      (!parsed.quoted && YAML_ANCHOR_ALIAS_OR_TAG_RE.test(parsed.value)) ||
+      /[\r\n]/u.test(parsed.value)
+    ) {
+      return { kind: "complex" };
+    }
     items.push(parsed.value);
   }
   return { kind: "list", items };
@@ -301,8 +468,8 @@ function summarizeComplexLines(lines: readonly string[]): string {
     .filter((line) => line.length > 0 && !line.startsWith("#"));
   if (nonEmpty.length === 0) {
     const first = lines[0]?.trim() ?? "";
-    const colonIdx = first.indexOf(":");
-    const tail = colonIdx >= 0 ? first.slice(colonIdx + 1).trim() : first;
+    const parsedLine = parseFrontmatterMappingLine(first);
+    const tail = parsedLine ? parsedLine.afterColon.trim() : first;
     return tail.length > 64 ? `${tail.slice(0, 64)}\u2026` : tail;
   }
   const preview = nonEmpty.slice(0, 2).join(" \u00b7 ");
@@ -432,8 +599,8 @@ export function parseFrontmatterDocument(
       };
     }
 
-    const topMatch = TOP_KEY_RE.exec(line);
-    if (!topMatch) {
+    const mapping = parseFrontmatterMappingLine(line);
+    if (!mapping) {
       return {
         status: "malformed",
         hasBom,
@@ -448,8 +615,7 @@ export function parseFrontmatterDocument(
       };
     }
 
-    const key = topMatch[1]!.trim();
-    const rawValueAfterColon = topMatch[3] ?? "";
+    const { key, rawKey, afterColon: rawValueAfterColon } = mapping;
     const { valuePart, trailingComment } =
       splitTrailingComment(rawValueAfterColon);
     const trimmedValue = valuePart.trim();
@@ -512,12 +678,13 @@ export function parseFrontmatterDocument(
     }
 
     // YAML merge keys / anchors / aliases / explicit tags -> safe complex row.
-    if (key === "<<" || /^(?:&|\*|!)/u.test(trimmedValue)) {
+    if (key === "<<" || YAML_ANCHOR_ALIAS_OR_TAG_RE.test(trimmedValue)) {
       hasComplex = true;
       entries.push({
         kind: "complex",
         id: makeId("complex"),
         key,
+        rawKey,
         summary: summarizeComplexLines(entryRawLines),
         rawLines: entryRawLines,
         reason: "unsupported-syntax",
@@ -532,6 +699,7 @@ export function parseFrontmatterDocument(
         kind: "complex",
         id: makeId("complex"),
         key,
+        rawKey,
         summary: summarizeComplexLines(entryRawLines),
         rawLines: entryRawLines,
         reason: "multiline-block",
@@ -560,6 +728,7 @@ export function parseFrontmatterDocument(
         kind: "complex",
         id: makeId("complex"),
         key,
+        rawKey,
         summary: summarizeComplexLines(entryRawLines),
         rawLines: entryRawLines,
         reason: "nested-object",
@@ -590,6 +759,7 @@ export function parseFrontmatterDocument(
           kind: "complex",
           id: makeId("complex"),
           key,
+          rawKey,
           summary: summarizeComplexLines(entryRawLines),
           rawLines: entryRawLines,
           reason: "complex-list",
@@ -600,6 +770,7 @@ export function parseFrontmatterDocument(
         kind: "property",
         id: makeId("prop"),
         key,
+        rawKey,
         valueType: "list",
         value: flow.items,
         rawLines: entryRawLines,
@@ -612,19 +783,38 @@ export function parseFrontmatterDocument(
 
     // Block value (`key:` with indented or 0-indent child lines).
     if (trimmedValue === "" && childLines.length > 0) {
+      const hasStandaloneChildComment = childLines.some((child) =>
+        child.trimStart().startsWith("#"),
+      );
       const meaningfulChildren = childLines.filter(
         (child) => child.trim() !== "" && !child.trimStart().startsWith("#"),
       );
       if (meaningfulChildren.length === 0) {
+        if (hasStandaloneChildComment) {
+          hasComplex = true;
+          entries.push({
+            kind: "complex",
+            id: makeId("complex"),
+            key,
+            rawKey,
+            summary: summarizeComplexLines(entryRawLines),
+            rawLines: entryRawLines,
+            reason: "unsupported-syntax",
+          });
+          continue;
+        }
         entries.push({
           kind: "property",
           id: makeId("prop"),
           key,
-          valueType: KNOWN_LIST_KEYS.has(key.toLowerCase()) ? "list" : "text",
-          value: KNOWN_LIST_KEYS.has(key.toLowerCase()) ? [] : "",
+          rawKey,
+          valueType: KNOWN_LIST_KEYS.has(canonicalPropertyKey(key))
+            ? "list"
+            : "text",
+          value: KNOWN_LIST_KEYS.has(canonicalPropertyKey(key)) ? [] : "",
           rawLines: entryRawLines,
           trailingComment,
-          ...(KNOWN_LIST_KEYS.has(key.toLowerCase())
+          ...(KNOWN_LIST_KEYS.has(canonicalPropertyKey(key))
             ? { listStyle: "block" as const, blockIndent: "  " }
             : {}),
           dirty: false,
@@ -646,6 +836,7 @@ export function parseFrontmatterDocument(
           kind: "complex",
           id: makeId("complex"),
           key,
+          rawKey,
           summary: summarizeComplexLines(entryRawLines),
           rawLines: entryRawLines,
           reason: "nested-object",
@@ -653,27 +844,56 @@ export function parseFrontmatterDocument(
         continue;
       }
 
+      // Preserve block lists with internal comments untouched as read-only
+      // complex properties so editing items can never discard comments.
+      if (hasStandaloneChildComment) {
+        hasComplex = true;
+        entries.push({
+          kind: "complex",
+          id: makeId("complex"),
+          key,
+          rawKey,
+          summary: summarizeComplexLines(entryRawLines),
+          rawLines: entryRawLines,
+          reason: "unsupported-syntax",
+        });
+        continue;
+      }
+
       const parsedItems: string[] = [];
-      let complexList = false;
+      let complexListReason: FrontmatterComplexReason | null = null;
       let malformedList = false;
 
       for (const child of meaningfulChildren) {
         const rest = child.slice(baseIndent.length);
         const rawItem = rest.length > 1 ? rest.slice(1).trim() : "";
-        const { valuePart: itemValPart } = splitTrailingComment(rawItem);
+        const { valuePart: itemValPart, trailingComment: itemComment } =
+          splitTrailingComment(rawItem);
         const itemTrimmed = itemValPart.trim();
+        if (itemComment.length > 0) {
+          complexListReason = "unsupported-syntax";
+          break;
+        }
         if (
           itemTrimmed.startsWith("{") ||
           itemTrimmed.startsWith("[") ||
           BLOCK_SCALAR_RE.test(itemTrimmed) ||
           looksLikeNestedMappingLine(itemTrimmed)
         ) {
-          complexList = true;
+          complexListReason = "complex-list";
           break;
         }
         const scalar = parseQuotedScalar(itemTrimmed);
         if (!scalar.ok) {
           malformedList = true;
+          break;
+        }
+        if (!scalar.quoted && YAML_ANCHOR_ALIAS_OR_TAG_RE.test(scalar.value)) {
+          complexListReason = "unsupported-syntax";
+          break;
+        }
+        if (/[\r\n]/u.test(scalar.value)) {
+          complexListReason = "multiline-block";
           break;
         }
         parsedItems.push(scalar.value);
@@ -694,15 +914,16 @@ export function parseFrontmatterDocument(
         };
       }
 
-      if (complexList) {
+      if (complexListReason !== null) {
         hasComplex = true;
         entries.push({
           kind: "complex",
           id: makeId("complex"),
           key,
+          rawKey,
           summary: summarizeComplexLines(entryRawLines),
           rawLines: entryRawLines,
-          reason: "complex-list",
+          reason: complexListReason,
         });
         continue;
       }
@@ -711,6 +932,7 @@ export function parseFrontmatterDocument(
         kind: "property",
         id: makeId("prop"),
         key,
+        rawKey,
         valueType: "list",
         value: parsedItems,
         rawLines: entryRawLines,
@@ -729,6 +951,7 @@ export function parseFrontmatterDocument(
         kind: "complex",
         id: makeId("complex"),
         key,
+        rawKey,
         summary: summarizeComplexLines(entryRawLines),
         rawLines: entryRawLines,
         reason: "multiline-block",
@@ -738,11 +961,12 @@ export function parseFrontmatterDocument(
 
     // Empty scalar value (`key:`).
     if (trimmedValue === "") {
-      const isKnownList = KNOWN_LIST_KEYS.has(key.toLowerCase());
+      const isKnownList = KNOWN_LIST_KEYS.has(canonicalPropertyKey(key));
       entries.push({
         kind: "property",
         id: makeId("prop"),
         key,
+        rawKey,
         valueType: isKnownList ? "list" : "text",
         value: isKnownList ? [] : "",
         rawLines: entryRawLines,
@@ -772,6 +996,22 @@ export function parseFrontmatterDocument(
       };
     }
 
+    // Quoted scalars containing escaped newlines (`\n` / `\r`) must never be
+    // flattened into a single-line `<input type="text">`.
+    if (/[\r\n]/u.test(scalar.value)) {
+      hasComplex = true;
+      entries.push({
+        kind: "complex",
+        id: makeId("complex"),
+        key,
+        rawKey,
+        summary: scalar.value.replace(/\r?\n/gu, " \u00b7 ").slice(0, 72),
+        rawLines: entryRawLines,
+        reason: "multiline-block",
+      });
+      continue;
+    }
+
     if (
       !scalar.quoted &&
       (scalar.value === "true" || scalar.value === "false")
@@ -780,6 +1020,7 @@ export function parseFrontmatterDocument(
         kind: "property",
         id: makeId("prop"),
         key,
+        rawKey,
         valueType: "boolean",
         value: scalar.value === "true",
         rawLines: entryRawLines,
@@ -794,6 +1035,7 @@ export function parseFrontmatterDocument(
         kind: "property",
         id: makeId("prop"),
         key,
+        rawKey,
         valueType: "date",
         value: scalar.value,
         rawLines: entryRawLines,
@@ -807,6 +1049,7 @@ export function parseFrontmatterDocument(
       kind: "property",
       id: makeId("prop"),
       key,
+      rawKey,
       valueType: "text",
       value: scalar.value,
       rawLines: entryRawLines,
@@ -868,38 +1111,39 @@ function serializePropertyEntry(entry: FrontmatterPropertyEntry): string[] {
   if (!entry.dirty && entry.rawLines.length > 0) {
     return [...entry.rawLines];
   }
+  const serializedKey = entry.rawKey || formatYamlKey(entry.key);
   const comment = entry.trailingComment;
   if (entry.valueType === "boolean") {
     const literal = entry.value === true ? "true" : "false";
-    return [`${entry.key}: ${literal}${comment}`];
+    return [`${serializedKey}: ${literal}${comment}`];
   }
   if (entry.valueType === "date") {
     const raw = typeof entry.value === "string" ? entry.value.trim() : "";
     if (!raw) {
-      return [`${entry.key}: ""${comment}`];
+      return [`${serializedKey}: ""${comment}`];
     }
     return [
-      `${entry.key}: ${isValidIsoDate(raw) ? raw : formatYamlScalar(raw)}${comment}`,
+      `${serializedKey}: ${isValidIsoDate(raw) ? raw : formatYamlScalar(raw)}${comment}`,
     ];
   }
   if (entry.valueType === "list") {
     const items = Array.isArray(entry.value) ? entry.value : [];
     if (items.length === 0) {
-      return [`${entry.key}: []${comment}`];
+      return [`${serializedKey}: []${comment}`];
     }
     if (entry.listStyle === "inline") {
       const serializedItems = items.map(formatFlowListItem).join(", ");
-      return [`${entry.key}: [${serializedItems}]${comment}`];
+      return [`${serializedKey}: [${serializedItems}]${comment}`];
     }
     const indent = entry.blockIndent ?? "  ";
     return [
-      `${entry.key}:${comment}`,
+      `${serializedKey}:${comment}`,
       ...items.map((item) => `${indent}- ${formatYamlScalar(item)}`),
     ];
   }
   const textValue =
     typeof entry.value === "string" ? entry.value : String(entry.value);
-  return [`${entry.key}: ${formatYamlScalar(textValue)}${comment}`];
+  return [`${serializedKey}: ${formatYamlScalar(textValue)}${comment}`];
 }
 
 /**
@@ -920,15 +1164,21 @@ export function serializeFrontmatterDocument(
     return `${bom}${doc.rawFrontmatterBlock}${doc.trailingBodySeparator}${doc.body}`;
   }
 
-  const hasAnyStructuredEntry = doc.entries.some(
-    (entry) => entry.kind === "property" || entry.kind === "complex",
-  );
-
   if (doc.status === "none") {
     return `${bom}${doc.body}`;
   }
 
-  if (!hasAnyStructuredEntry) {
+  // Keep comment-only Front-matter blocks intact; strip the wrapper only when
+  // no properties, complex entries, or non-empty comment lines remain.
+  const hasMeaningfulFrontmatter = doc.entries.some(
+    (entry) =>
+      entry.kind === "property" ||
+      entry.kind === "complex" ||
+      (entry.kind === "trivia" &&
+        entry.rawLines.some((line) => line.trim().length > 0)),
+  );
+
+  if (!hasMeaningfulFrontmatter) {
     const cleanedBody = doc.body.startsWith(eol)
       ? doc.body.slice(eol.length)
       : doc.body;
@@ -1064,18 +1314,37 @@ export function renameFrontmatterProperty(
   if (parsed.status === "malformed" || parsed.status === "none") {
     return markdown;
   }
+  const canonicalNext = canonicalPropertyKey(trimmedKey);
   const duplicate = parsed.entries.some(
     (entry) =>
       (entry.kind === "property" || entry.kind === "complex") &&
       entry.id !== entryId &&
-      entry.key.toLowerCase() === trimmedKey.toLowerCase(),
+      canonicalPropertyKey(entry.key) === canonicalNext,
   );
   if (duplicate) return markdown;
-  const nextEntries = parsed.entries.map((entry) =>
-    entry.kind === "property" && entry.id === entryId
-      ? { ...entry, key: trimmedKey, dirty: true }
-      : entry,
-  );
+
+  const formattedKey = formatYamlKey(trimmedKey);
+  const nextEntries = parsed.entries.map((entry) => {
+    if (entry.kind !== "property" || entry.id !== entryId) return entry;
+    // Surgically replace only the key span before `:` on line 0 so the
+    // untouched value quoting, spacing, continuation lines, and comments stay
+    // preserved byte-for-byte.
+    if (entry.rawLines.length > 0) {
+      const firstLine = entry.rawLines[0]!;
+      const mapping = parseFrontmatterMappingLine(firstLine);
+      if (mapping) {
+        const nextFirstLine = `${formattedKey}${firstLine.slice(mapping.colonIndex)}`;
+        return {
+          ...entry,
+          key: trimmedKey,
+          rawKey: formattedKey,
+          rawLines: [nextFirstLine, ...entry.rawLines.slice(1)],
+          dirty: false,
+        };
+      }
+    }
+    return { ...entry, key: trimmedKey, rawKey: formattedKey, dirty: true };
+  });
   return serializeFrontmatterDocument({ ...parsed, entries: nextEntries });
 }
 
@@ -1102,17 +1371,20 @@ export function addFrontmatterProperty(
   const parsed = parseFrontmatterDocument(markdown);
   if (parsed.status === "malformed") return markdown;
 
+  const canonicalNew = canonicalPropertyKey(trimmedKey);
   const duplicate = parsed.entries.some(
     (entry) =>
       (entry.kind === "property" || entry.kind === "complex") &&
-      entry.key.toLowerCase() === trimmedKey.toLowerCase(),
+      canonicalPropertyKey(entry.key) === canonicalNew,
   );
   if (duplicate) return markdown;
 
+  const formattedKey = formatYamlKey(trimmedKey);
   const newEntry: FrontmatterPropertyEntry = {
     kind: "property",
     id: `prop-added-${parsed.entries.length}`,
     key: trimmedKey,
+    rawKey: formattedKey,
     valueType,
     value: initialValue ?? defaultValueForType(valueType),
     rawLines: [],

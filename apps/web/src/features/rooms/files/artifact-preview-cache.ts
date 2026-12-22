@@ -14,6 +14,7 @@ export interface CachedArtifactContent {
   blob: Blob;
   mediaType: string;
   textContent?: string;
+  utf8Valid?: boolean;
   readingPosition: ArtifactReadingPosition;
 }
 

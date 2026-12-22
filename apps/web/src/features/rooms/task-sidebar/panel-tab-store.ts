@@ -1,3 +1,5 @@
+import { markdownDirtyGuardRegistry } from "@/features/library/markdown-preview-editor-lingerx/dirty-guard-registry";
+
 import {
   PANEL_CLOSED_STACK_CAP,
   PANEL_TAB_CAP,
@@ -181,13 +183,17 @@ export function openPanelTab(
   state.activeTabId = id;
   state.lastEvicted = null;
 
+  const dirtyTabIds = markdownDirtyGuardRegistry.getDirtyTabIds();
   while (state.openTabIds.length > PANEL_TAB_CAP) {
-    const lru = [...state.openTabIds].sort(
-      (a, b) =>
-        (state.tabs[a]?.lastActivatedAt ?? 0) -
-        (state.tabs[b]?.lastActivatedAt ?? 0),
-    )[0]!;
-    if (lru === state.activeTabId) break;
+    const evictable = state.openTabIds
+      .filter((id) => id !== state.activeTabId && !dirtyTabIds.has(id))
+      .sort(
+        (a, b) =>
+          (state.tabs[a]?.lastActivatedAt ?? 0) -
+          (state.tabs[b]?.lastActivatedAt ?? 0),
+      );
+    const lru = evictable[0];
+    if (!lru) break;
     const tab = state.tabs[lru];
     state.openTabIds = state.openTabIds.filter((openId) => openId !== lru);
     delete state.tabs[lru];

@@ -12,7 +12,10 @@ import { useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 
-import type { InlineFormatKind } from "./markdown-block-codec";
+import {
+  isAllowedInsertLinkUrl,
+  type InlineFormatKind,
+} from "./markdown-block-codec";
 import { markdownPreviewEditorMessages as m } from "./markdown-preview-editor-lingerx.messages";
 
 interface MarkdownInlineFormatToolbarProps {
@@ -24,7 +27,8 @@ interface MarkdownInlineFormatToolbarProps {
 /**
  * Compact Town-style floating formatting bar rendered above an active text
  * selection inside the inline preview editor. Uses `onMouseDown` prevention so
- * toolbar clicks keep the active text selection intact.
+ * toolbar clicks keep the active text selection intact, and validates link
+ * URLs against a strict protocol allowlist before writing Markdown.
  */
 export function MarkdownInlineFormatToolbar({
   linkPromptOpen,
@@ -33,11 +37,16 @@ export function MarkdownInlineFormatToolbar({
 }: MarkdownInlineFormatToolbarProps) {
   const t = useT();
   const [urlDraft, setUrlDraft] = useState("https://");
+  const [urlError, setUrlError] = useState<string | null>(null);
   const urlInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (!linkPromptOpen) return;
+    if (!linkPromptOpen) {
+      setUrlError(null);
+      return;
+    }
     setUrlDraft("https://");
+    setUrlError(null);
     const frame = requestAnimationFrame(() => {
       urlInputRef.current?.focus();
       urlInputRef.current?.select();
@@ -48,9 +57,15 @@ export function MarkdownInlineFormatToolbar({
   function submitLink() {
     const trimmed = urlDraft.trim();
     if (!trimmed) {
+      setUrlError(null);
       onLinkPromptOpenChange(false);
       return;
     }
+    if (!isAllowedInsertLinkUrl(trimmed)) {
+      setUrlError(t(m.invalidLinkUrlError));
+      return;
+    }
+    setUrlError(null);
     onApplyFormat("link", trimmed);
     onLinkPromptOpenChange(false);
   }
@@ -58,57 +73,77 @@ export function MarkdownInlineFormatToolbar({
   return (
     <div
       aria-label={t(m.formatToolbarAria)}
-      className="mb-1.5 inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-border bg-popover p-1 text-foreground shadow-md"
+      className="mb-1.5 inline-flex max-w-full flex-col gap-1 rounded-lg border border-border bg-popover p-1 text-foreground shadow-md"
       data-testid="md-inline-format-toolbar"
       role="toolbar"
     >
       {linkPromptOpen ? (
-        <div className="flex max-w-full items-center gap-1 px-1">
-          <input
-            aria-label={t(m.formatLink)}
-            className="h-7 w-44 max-w-full rounded-md border border-input bg-card px-2 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:w-56"
-            data-testid="md-format-link-input"
-            onChange={(event) => setUrlDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing || event.keyCode === 229) {
-                return;
-              }
-              if (event.key === "Enter") {
-                event.preventDefault();
-                event.stopPropagation();
-                submitLink();
-              } else if (event.key === "Escape") {
-                event.preventDefault();
-                event.stopPropagation();
+        <div className="flex max-w-full flex-col gap-1 px-1">
+          <div className="flex max-w-full items-center gap-1">
+            <input
+              aria-invalid={urlError !== null || undefined}
+              aria-label={t(m.formatLink)}
+              className="h-7 w-44 max-w-full rounded-md border border-input bg-card px-2 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:w-56"
+              data-local-text-input="true"
+              data-testid="md-format-link-input"
+              onChange={(event) => {
+                setUrlDraft(event.target.value);
+                if (urlError) setUrlError(null);
+              }}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                  return;
+                }
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  submitLink();
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setUrlError(null);
+                  onLinkPromptOpenChange(false);
+                }
+              }}
+              placeholder={t(m.linkUrlPlaceholder)}
+              ref={urlInputRef}
+              type="url"
+              value={urlDraft}
+            />
+            <button
+              aria-label={t(m.applyLink)}
+              className="inline-flex h-7 items-center gap-1 rounded-md bg-primary px-2 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-testid="md-format-link-apply"
+              onClick={submitLink}
+              type="button"
+            >
+              <Icon icon={Tick02Icon} size={13} />
+              <span>{t(m.applyLink)}</span>
+            </button>
+            <button
+              aria-label={t(m.cancel)}
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => {
+                setUrlError(null);
                 onLinkPromptOpenChange(false);
-              }
-            }}
-            placeholder={t(m.linkUrlPlaceholder)}
-            ref={urlInputRef}
-            type="url"
-            value={urlDraft}
-          />
-          <button
-            aria-label={t(m.applyLink)}
-            className="inline-flex h-7 items-center gap-1 rounded-md bg-primary px-2 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            data-testid="md-format-link-apply"
-            onClick={submitLink}
-            type="button"
-          >
-            <Icon icon={Tick02Icon} size={13} />
-            <span>{t(m.applyLink)}</span>
-          </button>
-          <button
-            aria-label={t(m.cancel)}
-            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            onClick={() => onLinkPromptOpenChange(false)}
-            type="button"
-          >
-            <Icon icon={Cancel01Icon} size={13} />
-          </button>
+              }}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={13} />
+            </button>
+          </div>
+          {urlError ? (
+            <p
+              className="text-[11px] text-app-danger"
+              data-testid="md-format-link-error"
+              role="alert"
+            >
+              {urlError}
+            </p>
+          ) : null}
         </div>
       ) : (
-        <>
+        <div className="inline-flex max-w-full flex-wrap items-center gap-0.5">
           <FormatToolbarButton
             icon={TextBoldIcon}
             label={t(m.formatBold)}
@@ -144,7 +179,7 @@ export function MarkdownInlineFormatToolbar({
             shortcut="K"
             testId="md-format-link"
           />
-        </>
+        </div>
       )}
     </div>
   );

@@ -12,7 +12,14 @@ import {
   TextFontIcon,
   ToggleOnIcon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -20,7 +27,10 @@ import { Select, SelectItem } from "@/components/ui/select";
 import { useT } from "@/i18n/use-translation";
 
 import {
+  canonicalPropertyKey,
   isValidPropertyKey,
+  renameFrontmatterProperty,
+  updateFrontmatterPropertyValue,
   type FrontmatterComplexEntry,
   type FrontmatterPropertyEntry,
   type FrontmatterPropertyType,
@@ -28,7 +38,12 @@ import {
 } from "./frontmatter-codec";
 import { markdownPreviewEditorMessages as m } from "./markdown-preview-editor-lingerx.messages";
 
+type PropertyRowFlusher = (currentMarkdown: string) => string;
+
 interface MarkdownPreviewPropertiesProps {
+  readonly flushPendingRef?: MutableRefObject<
+    ((currentMarkdown: string) => string) | null
+  >;
   readonly onAddProperty: (
     key: string,
     valueType: FrontmatterPropertyType,
@@ -43,6 +58,7 @@ interface MarkdownPreviewPropertiesProps {
     coalesceKey?: string,
   ) => void;
   readonly onDeleteProperty: (entryId: string) => void;
+  readonly onPendingInputChange?: (hasPending: boolean) => void;
   readonly onRenameProperty: (entryId: string, nextKey: string) => void;
   readonly onSwitchToSource: () => void;
   readonly parsed: ParsedFrontmatterDocument;
@@ -54,10 +70,12 @@ interface MarkdownPreviewPropertiesProps {
  * properties without ever crashing or corrupting raw file content.
  */
 export function MarkdownPreviewProperties({
+  flushPendingRef,
   onAddProperty,
   onChangePropertyType,
   onChangePropertyValue,
   onDeleteProperty,
+  onPendingInputChange,
   onRenameProperty,
   onSwitchToSource,
   parsed,
@@ -68,6 +86,35 @@ export function MarkdownPreviewProperties({
   const [newKey, setNewKey] = useState("");
   const [newType, setNewType] = useState<FrontmatterPropertyType>("text");
   const [addError, setAddError] = useState<string | null>(null);
+  const rowFlushersRef = useRef(new Map<string, PropertyRowFlusher>());
+  const pendingRowIdsRef = useRef(new Set<string>());
+
+  function reportRowPending(rowId: string, pending: boolean) {
+    const set = pendingRowIdsRef.current;
+    const prevSize = set.size;
+    if (pending) {
+      set.add(rowId);
+    } else {
+      set.delete(rowId);
+    }
+    if (prevSize > 0 !== set.size > 0) {
+      onPendingInputChange?.(set.size > 0);
+    }
+  }
+
+  useEffect(() => {
+    if (!flushPendingRef) return;
+    flushPendingRef.current = (currentMarkdown: string) => {
+      let next = currentMarkdown;
+      for (const flusher of rowFlushersRef.current.values()) {
+        next = flusher(next);
+      }
+      return next;
+    };
+    return () => {
+      flushPendingRef.current = null;
+    };
+  }, [flushPendingRef]);
 
   const visibleEntries = useMemo(
     () =>
@@ -79,7 +126,8 @@ export function MarkdownPreviewProperties({
   );
 
   const existingKeys = useMemo(
-    () => new Set(visibleEntries.map((entry) => entry.key.toLowerCase())),
+    () =>
+      new Set(visibleEntries.map((entry) => canonicalPropertyKey(entry.key))),
     [visibleEntries],
   );
 
@@ -89,7 +137,7 @@ export function MarkdownPreviewProperties({
       setAddError(t(m.invalidKeyError));
       return;
     }
-    if (existingKeys.has(trimmed.toLowerCase())) {
+    if (existingKeys.has(canonicalPropertyKey(trimmed))) {
       setAddError(t(m.duplicateKeyError));
       return;
     }
@@ -237,7 +285,9 @@ export function MarkdownPreviewProperties({
                   onChangeType={onChangePropertyType}
                   onChangeValue={onChangePropertyValue}
                   onDelete={onDeleteProperty}
+                  onPendingChange={reportRowPending}
                   onRename={onRenameProperty}
+                  rowFlushersRef={rowFlushersRef}
                 />
               ),
             )}
@@ -289,7 +339,9 @@ function EditablePropertyRow({
   onChangeType,
   onChangeValue,
   onDelete,
+  onPendingChange,
   onRename,
+  rowFlushersRef,
 }: {
   readonly entry: FrontmatterPropertyEntry;
   readonly existingKeys: ReadonlySet<string>;
@@ -303,17 +355,82 @@ function EditablePropertyRow({
     coalesceKey?: string,
   ) => void;
   readonly onDelete: (entryId: string) => void;
+  readonly onPendingChange: (rowId: string, pending: boolean) => void;
   readonly onRename: (entryId: string, nextKey: string) => void;
+  readonly rowFlushersRef: MutableRefObject<Map<string, PropertyRowFlusher>>;
 }) {
   const t = useT();
   const [keyDraft, setKeyDraft] = useState(entry.key);
   const [prevPropKey, setPrevPropKey] = useState(entry.key);
   const [tagDraft, setTagDraft] = useState("");
+  const keyDraftRef = useRef(keyDraft);
+  const tagDraftRef = useRef(tagDraft);
+  const entryRef = useRef(entry);
+  const existingKeysRef = useRef(existingKeys);
+
+  useLayoutEffect(() => {
+    keyDraftRef.current = keyDraft;
+    tagDraftRef.current = tagDraft;
+    entryRef.current = entry;
+    existingKeysRef.current = existingKeys;
+  }, [entry, existingKeys, keyDraft, tagDraft]);
 
   if (entry.key !== prevPropKey) {
     setPrevPropKey(entry.key);
     setKeyDraft(entry.key);
   }
+
+  const hasLocalPending =
+    tagDraft.trim().length > 0 ||
+    (keyDraft.trim().length > 0 && keyDraft.trim() !== entry.key);
+
+  useEffect(() => {
+    onPendingChange(entry.id, hasLocalPending);
+    return () => {
+      onPendingChange(entry.id, false);
+    };
+  }, [entry.id, hasLocalPending, onPendingChange]);
+
+  // Register synchronous flush handler so Cmd/Ctrl+S or Save commits unblurred
+  // key renames and pending tag inputs before uploading.
+  useEffect(() => {
+    const id = entry.id;
+    const map = rowFlushersRef.current;
+    map.set(id, (currentMarkdown: string) => {
+      let next = currentMarkdown;
+      const latestEntry = entryRef.current;
+      const pendingTag = tagDraftRef.current.trim();
+      if (latestEntry.valueType === "list" && pendingTag) {
+        const currentList = Array.isArray(latestEntry.value)
+          ? latestEntry.value
+          : [];
+        if (!currentList.includes(pendingTag)) {
+          next = updateFrontmatterPropertyValue(next, latestEntry.id, [
+            ...currentList,
+            pendingTag,
+          ]);
+        }
+        tagDraftRef.current = "";
+        setTagDraft("");
+      }
+
+      const pendingKey = keyDraftRef.current.trim();
+      if (
+        pendingKey &&
+        pendingKey !== latestEntry.key &&
+        isValidPropertyKey(pendingKey) &&
+        (canonicalPropertyKey(pendingKey) ===
+          canonicalPropertyKey(latestEntry.key) ||
+          !existingKeysRef.current.has(canonicalPropertyKey(pendingKey)))
+      ) {
+        next = renameFrontmatterProperty(next, latestEntry.id, pendingKey);
+      }
+      return next;
+    });
+    return () => {
+      map.delete(id);
+    };
+  }, [entry.id, rowFlushersRef]);
 
   function commitKeyRename() {
     const trimmed = keyDraft.trim();
@@ -323,8 +440,8 @@ function EditablePropertyRow({
     }
     if (
       !isValidPropertyKey(trimmed) ||
-      (trimmed.toLowerCase() !== entry.key.toLowerCase() &&
-        existingKeys.has(trimmed.toLowerCase()))
+      (canonicalPropertyKey(trimmed) !== canonicalPropertyKey(entry.key) &&
+        existingKeys.has(canonicalPropertyKey(trimmed)))
     ) {
       setKeyDraft(entry.key);
       return;
@@ -362,6 +479,7 @@ function EditablePropertyRow({
         <input
           aria-label={t(m.renamePropertyAria, { name: entry.key })}
           className="h-7 min-w-0 flex-1 rounded bg-transparent px-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/50 focus-visible:bg-card focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-local-text-input="true"
           data-testid={`md-prop-key-${entry.key}`}
           onBlur={commitKeyRename}
           onChange={(event) => setKeyDraft(event.target.value)}
@@ -406,6 +524,7 @@ function EditablePropertyRow({
             <input
               aria-label={t(m.propertyValueAria, { name: entry.key })}
               className="h-6 min-w-[116px] flex-1 rounded bg-transparent px-1.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:bg-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-local-text-input="true"
               data-testid={`md-prop-tag-input-${entry.key}`}
               onBlur={() => {
                 if (tagDraft.trim()) addTagItem(tagDraft);
@@ -598,6 +717,7 @@ function AddPropertyRow({
           // eslint-disable-next-line jsx-a11y/no-autofocus -- focused explicitly after clicking Add property
           autoFocus
           className="h-8 min-w-[130px] flex-1 rounded-md border border-input bg-card px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-local-text-input="true"
           data-testid="md-properties-add-name"
           onChange={(event) => onChangeKey(event.target.value)}
           onKeyDown={(event) => {
@@ -616,7 +736,7 @@ function AddPropertyRow({
         />
         <Select
           aria-label={t(m.propertyTypeAria)}
-          className="h-8 w-32 text-xs"
+          className="h-8 text-xs"
           onValueChange={(next) => {
             if (
               next === "text" ||
@@ -628,26 +748,23 @@ function AddPropertyRow({
             }
           }}
           value={newType}
-          variant="field"
         >
           <SelectItem value="text">{t(m.typeText)}</SelectItem>
           <SelectItem value="list">{t(m.typeList)}</SelectItem>
           <SelectItem value="date">{t(m.typeDate)}</SelectItem>
           <SelectItem value="boolean">{t(m.typeBoolean)}</SelectItem>
         </Select>
-        <div className="flex items-center gap-1.5">
-          <Button
-            data-testid="md-properties-add-confirm"
-            onClick={onConfirm}
-            size="compact"
-            tone="primary"
-          >
-            {t(m.confirmAddProperty)}
-          </Button>
-          <Button onClick={onCancel} size="compact" tone="ghost">
-            {t(m.cancel)}
-          </Button>
-        </div>
+        <Button
+          data-testid="md-properties-add-confirm"
+          onClick={onConfirm}
+          size="compact"
+          tone="primary"
+        >
+          {t(m.confirmAddProperty)}
+        </Button>
+        <Button onClick={onCancel} size="compact" tone="ghost">
+          {t(m.cancel)}
+        </Button>
       </div>
       {addError ? (
         <p className="text-xs text-app-danger" role="alert">

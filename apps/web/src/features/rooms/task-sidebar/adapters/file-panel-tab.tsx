@@ -123,6 +123,7 @@ function ConnectedVersionPanelTab({
             )
           : undefined
       }
+      previewCurrentVersion={previewCurrentVersion}
       versionId={previewCurrentVersion ? currentVersionId : props.versionId}
     />
   );
@@ -139,12 +140,14 @@ export function FilePanelTab({
   hidden = false,
   document,
   knownVersion,
+  previewCurrentVersion = false,
   versionId,
 }: {
   currentActorId?: string;
   hidden?: boolean;
   document: TeamHubDocument;
   knownVersion?: TeamHubDocumentVersion;
+  previewCurrentVersion?: boolean;
   versionId?: string;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
@@ -194,12 +197,14 @@ export function FilePanelTab({
                         sha256: savedVersion.sha256,
                         version_number: savedVersion.version_number,
                       },
+                      title: savedVersion.filename || previous.title,
                       updated_at: savedVersion.created_at,
                     }
                   : previous,
             );
           }}
           openDocumentHref={documentHref}
+          pinnedVersion={!previewCurrentVersion}
           variant="sidebar"
           versionId={versionId}
         />

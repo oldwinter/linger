@@ -25,6 +25,7 @@ export interface MarkdownFencedCodeBlock {
   readonly fence: string;
   readonly language: string;
   readonly code: string;
+  readonly closed: boolean;
   readonly rawLines: readonly string[];
 }
 
@@ -151,6 +152,38 @@ function detectLineEnding(source: string): "\n" | "\r\n" {
   if (crlf === -1) return "\n";
   const lf = source.indexOf("\n");
   return lf === crlf + 1 ? "\r\n" : "\n";
+}
+
+/**
+ * Converts a raw Markdown document into the exact LF-only, BOM-free string
+ * that an HTML `<textarea>` holds so `selectionStart`/`selectionEnd` map 1:1
+ * with zero CRLF offset drift.
+ */
+export function toTextareaSourceValue(rawMarkdown: string): string {
+  const withoutBom = rawMarkdown.startsWith("\uFEFF")
+    ? rawMarkdown.slice(1)
+    : rawMarkdown;
+  return withoutBom.replace(/\r\n/gu, "\n");
+}
+
+/**
+ * Converts edited HTML `<textarea>` text back into raw Markdown while
+ * preserving the original document's UTF-8 BOM (`\uFEFF`) and CRLF/LF line
+ * ending style.
+ */
+export function fromTextareaSourceValue(
+  textareaValue: string,
+  originalRawMarkdown: string,
+): string {
+  const hasBom = originalRawMarkdown.startsWith("\uFEFF");
+  const originalWithoutBom = hasBom
+    ? originalRawMarkdown.slice(1)
+    : originalRawMarkdown;
+  const lineEnding = detectLineEnding(originalWithoutBom);
+  const lfNormalized = textareaValue.replace(/\r\n/gu, "\n");
+  const withOriginalEol =
+    lineEnding === "\r\n" ? lfNormalized.replace(/\n/gu, "\r\n") : lfNormalized;
+  return hasBom ? `\uFEFF${withOriginalEol}` : withOriginalEol;
 }
 
 function isTableSeparatorLine(line: string): boolean {
@@ -332,6 +365,7 @@ export function parseMarkdownBlocks(body: string): readonly MarkdownBlock[] {
         fence,
         language,
         code: innerLines.join("\n"),
+        closed: hasClosingFence,
         rawLines,
       });
       continue;
@@ -568,8 +602,9 @@ export function updateListItemTextAtLine(
 /**
  * Escapes raw pipe characters outside inline code spans when saving a table cell.
  */
-function escapeTableCell(value: string): string {
-  const cleaned = value.replace(/\r?\n/gu, " ").trim();
+function escapeTableCell(value: string, trim: boolean): string {
+  const singleLine = value.replace(/\r?\n/gu, " ");
+  const cleaned = trim ? singleLine.trim() : singleLine;
   let result = "";
   let inCode = false;
   for (let i = 0; i < cleaned.length; i += 1) {
@@ -598,7 +633,9 @@ export function updateMarkdownTableCell(
   rowIndex: number,
   colIndex: number,
   nextValue: string,
+  options?: { readonly trim?: boolean },
 ): string {
+  const trim = options?.trim ?? true;
   const targetLineIndex =
     rowIndex < 0 ? block.startLine : block.startLine + 2 + rowIndex;
   const eol = detectLineEnding(body);
@@ -615,7 +652,9 @@ export function updateMarkdownTableCell(
 
   const hasLeadingPipe = existingLine.trimStart().startsWith("|");
   const hasTrailingPipe = existingLine.trimEnd().endsWith("|");
-  const joined = cells.map(escapeTableCell).join(" | ");
+  const joined = cells
+    .map((cell, idx) => escapeTableCell(cell, idx === colIndex ? trim : true))
+    .join(" | ");
   lines[targetLineIndex] =
     `${hasLeadingPipe ? "| " : ""}${joined}${hasTrailingPipe ? " |" : ""}`;
   return lines.join(eol);
@@ -628,8 +667,10 @@ export function updateHeadingBlockText(
   body: string,
   block: MarkdownHeadingBlock,
   nextText: string,
+  options?: { readonly trim?: boolean },
 ): string {
-  const cleaned = nextText.replace(/\r?\n/gu, " ").trim();
+  const singleLine = nextText.replace(/\r?\n/gu, " ");
+  const cleaned = options?.trim === false ? singleLine : singleLine.trim();
   return replaceBodyLineRange(body, block.startLine, block.endLine, [
     `${block.prefix}${cleaned}`,
   ]);
@@ -651,7 +692,8 @@ export function updateBlockquoteBlockText(
 
 /**
  * Updates a fenced code block's interior code while keeping fence markers,
- * language info string, and indentation untouched.
+ * language info string, and indentation untouched. Unclosed fences replace
+ * only `[openLine, ...codeLines]` without duplicating the last line.
  */
 export function updateFencedCodeBlock(
   body: string,
@@ -659,15 +701,18 @@ export function updateFencedCodeBlock(
   nextCode: string,
 ): string {
   const openLine = block.rawLines[0] ?? `${block.fence}${block.language}`;
-  const closeLine =
-    block.rawLines.length >= 2
-      ? block.rawLines[block.rawLines.length - 1]!
-      : block.fence;
   const codeLines = nextCode.length === 0 ? [] : nextCode.split(/\r?\n/u);
+  if (block.closed) {
+    const closeLine = block.rawLines[block.rawLines.length - 1] ?? block.fence;
+    return replaceBodyLineRange(body, block.startLine, block.endLine, [
+      openLine,
+      ...codeLines,
+      closeLine,
+    ]);
+  }
   return replaceBodyLineRange(body, block.startLine, block.endLine, [
     openLine,
     ...codeLines,
-    closeLine,
   ]);
 }
 
@@ -691,7 +736,11 @@ export function applyInlineMarkdownFormat(
   const selected = text.slice(start, end);
 
   if (kind === "link") {
-    const safeUrl = (linkUrl ?? "https://").trim() || "https://";
+    const trimmedUrl = (linkUrl ?? "https://").trim();
+    if (linkUrl !== undefined && !isAllowedInsertLinkUrl(trimmedUrl)) {
+      return { text, selectionStart: start, selectionEnd: end };
+    }
+    const safeUrl = trimmedUrl || "https://";
     const label = selected || "link";
     const inserted = `[${label}](${safeUrl})`;
     const nextText = `${text.slice(0, start)}${inserted}${text.slice(end)}`;
@@ -747,14 +796,61 @@ export function applyInlineMarkdownFormat(
   };
 }
 
-const FORBIDDEN_URL_PREFIX_RE = /^(?:javascript|data|vbscript|file):/iu;
+const ALLOWED_LINK_SCHEMES = new Set(["https", "http", "mailto"]);
 
+/**
+ * Strict protocol allowlist for Markdown links: allows `https:`, `http:`,
+ * `mailto:`, `#fragment` anchors, and safe relative paths; rejects
+ * `javascript:`, `data:`, `vbscript:`, `file:`, protocol-relative `//`,
+ * backslashes, and control-character obfuscation.
+ */
 export function isSafeLinkHref(href: string): boolean {
   // eslint-disable-next-line no-control-regex -- strip control chars before protocol check
   const compact = href.replace(/[\u0000-\u0020]+/gu, "");
   if (!compact) return false;
-  if (compact.startsWith("//") || compact.startsWith("\\\\")) return false;
-  return !FORBIDDEN_URL_PREFIX_RE.test(compact);
+  if (
+    compact.startsWith("//") ||
+    compact.startsWith("\\") ||
+    compact.startsWith("/\\")
+  ) {
+    return false;
+  }
+  const schemeMatch = /^([a-z][a-z\d+.-]*):/iu.exec(compact);
+  if (schemeMatch) {
+    return ALLOWED_LINK_SCHEMES.has(schemeMatch[1]!.toLowerCase());
+  }
+  return true;
+}
+
+/**
+ * Validates a user-entered link URL before writing it into Markdown.
+ */
+export function isAllowedInsertLinkUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\r\n]/u.test(trimmed)) return false;
+  if (!isSafeLinkHref(trimmed)) return false;
+  // eslint-disable-next-line no-control-regex -- check compact form for bare schemes
+  const compact = trimmed.replace(/[\u0000-\u0020]+/gu, "");
+  const schemeMatch = /^([a-z][a-z\d+.-]*):(.*)$/iu.exec(compact);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1]!.toLowerCase();
+    const rest = schemeMatch[2]!;
+    if (scheme === "http" || scheme === "https") {
+      if (!rest.startsWith("//") || rest.slice(2).length === 0) return false;
+    } else if (scheme === "mailto") {
+      if (rest.length === 0) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Identifies external remote image URLs that must not be auto-fetched in
+ * preview mode to preserve local privacy and zero silent outbound requests.
+ */
+export function isExternalImageUrl(src: string): boolean {
+  const trimmed = src.trim();
+  return /^https?:\/\//iu.test(trimmed) || trimmed.startsWith("//");
 }
 
 function isRelativeMarkdownReference(reference: string): boolean {
@@ -801,13 +897,20 @@ export function resolveSafeMarkdownLinkHref(
   }
 }
 
+/**
+ * Resolves a Markdown image URL strictly matching `ReadOnlyBlockNoteDocument`
+ * privacy boundaries: only verified Base64 raster images (`png`, `jpeg`,
+ * `gif`, `webp`) and snapshot-scoped relative assets under
+ * `/v0/document-previews/<token>/` are allowed. External `http(s)://` URLs
+ * always return `undefined` so preview never triggers silent outbound network
+ * requests.
+ */
 export function resolveSafeMarkdownImageUrl(
   src: string,
   assetBaseUrl?: string,
 ): string | undefined {
   const trimmed = src.trim();
   if (!trimmed) return undefined;
-  if (/^https?:\/\//iu.test(trimmed)) return trimmed;
   const dataHeader = /^data:image\/(?:png|jpeg|gif|webp);base64,/iu.exec(
     trimmed,
   );

@@ -13,6 +13,11 @@ import {
 import { usePrefersReducedMotion } from "../use-prefers-reduced-motion";
 
 import { Button } from "@/components/ui/button";
+import {
+  markdownDirtyGuardRegistry,
+  PanelTabGuardProvider,
+  useDirtySidebarTabIds,
+} from "@/features/library/markdown-preview-editor-lingerx/dirty-guard-registry";
 import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
@@ -263,20 +268,33 @@ export function TaskSidebar({
     parkedTerminal && !tabsById[parkedTerminal.id]
       ? [...tabs, parkedTerminal]
       : tabs;
-  // Collapse around a mounted terminal without disconnecting its live session.
+  const dirtyTabIds = useDirtySidebarTabIds();
+  const hasDirtySidebarTab = openTabIds.some((id) => dirtyTabIds.has(id));
+  // Collapse around a mounted terminal or dirty editor without losing state.
   const exitAnimationEndRef = useRef(onExitAnimationEnd);
   useLayoutEffect(() => {
-    exitAnimationEndRef.current = parkedTerminal
-      ? undefined
-      : onExitAnimationEnd;
-  }, [onExitAnimationEnd, parkedTerminal]);
+    exitAnimationEndRef.current =
+      parkedTerminal || hasDirtySidebarTab ? undefined : onExitAnimationEnd;
+  }, [hasDirtySidebarTab, onExitAnimationEnd, parkedTerminal]);
   const mountedIds = selectMountedTaskTabs({
     activeTabId,
     lastActivatedAt,
     openTabIds,
+    pinnedTabIds: dirtyTabIds,
     windowSize: KEEP_ALIVE_WINDOW,
   });
   const mountedIdSet = new Set(mountedIds);
+  const activateTabEvent = useEffectEvent((tabId: string) => {
+    if (tabsById[tabId] && tabId !== activeTabIdRef.current) {
+      onActiveChange(tabId);
+    }
+  });
+
+  useEffect(() => {
+    return markdownDirtyGuardRegistry.registerTabActivator((tabId) => {
+      activateTabEvent(tabId);
+    });
+  }, []);
 
   useLayoutEffect(() => {
     activeTabIdRef.current = activeTabId;
@@ -290,7 +308,7 @@ export function TaskSidebar({
     if (open) onReady?.();
   }, [onReady, open]);
 
-  function closeTab(tabId: string) {
+  function performCloseTab(tabId: string) {
     const closing = tabsById[tabId];
     if (closing?.kind === "terminals") setParkedTerminal(undefined);
     const sourceActivities =
@@ -328,7 +346,13 @@ export function TaskSidebar({
       collapseSidebar();
   }
 
-  function closeOtherTabs(keepTabId: string) {
+  function closeTab(tabId: string) {
+    markdownDirtyGuardRegistry.requestLeaveForTabs([tabId], () => {
+      performCloseTab(tabId);
+    });
+  }
+
+  function performCloseOtherTabs(keepTabId: string) {
     const keepTab = tabsById[keepTabId];
     const others = tabs.filter((tab) => tab.id !== keepTabId);
     if (!keepTab || others.length === 0) return;
@@ -353,6 +377,17 @@ export function TaskSidebar({
       if (other.kind === "terminals") setParkedTerminal(undefined);
       onCloseTab(other.id);
     }
+  }
+
+  function closeOtherTabs(keepTabId: string) {
+    const others = tabs.filter((tab) => tab.id !== keepTabId);
+    if (!tabsById[keepTabId] || others.length === 0) return;
+    markdownDirtyGuardRegistry.requestLeaveForTabs(
+      others.map((other) => other.id),
+      () => {
+        performCloseOtherTabs(keepTabId);
+      },
+    );
   }
 
   function collapseSidebar() {
@@ -522,45 +557,49 @@ export function TaskSidebar({
                     ? parkedTerminal
                     : mountedIdSet.has(tabId)
                 ) ? (
-                  <MountedPanelTab
-                    accountId={accountId}
-                    sidebarOpen={open || tab.kind === "terminals"}
-                    activeTabId={tab.kind === "terminals" ? tabId : activeTabId}
-                    activityRoomId={
-                      open &&
-                      (activeTab?.activityRunId ||
-                        activeTab?.activityRunStatusId)
-                        ? activeTab.activityRoomId
-                        : undefined
-                    }
-                    actors={actors}
-                    directPeer={directPeer}
-                    documents={documents}
-                    currentActorId={currentActorId}
-                    mentionOptions={mentionOptions}
-                    onAgentInfoActivityChange={onAgentInfoActivityChange}
-                    onAgentActivityChange={onAgentActivityChange}
-                    roomMembers={roomMembers}
-                    roomMessages={roomMessages}
-                    onOpenDocument={onOpenDocument}
-                    onOpenAgentSettings={onOpenAgentSettings}
-                    onOpenProfile={onOpenProfile}
-                    onOpenRoomSettings={onOpenRoomSettings}
-                    onOpenRoutines={() => {
-                      focusActiveTabRef.current = true;
-                      onCreate("routines");
-                    }}
-                    onRetryResolution={onRetryResolution}
-                    onSelectMessage={onSelectMessage}
-                    roomArchived={roomArchived}
-                    roomId={roomId}
-                    roomName={roomName}
-                    tab={tab}
-                    tabId={tabId}
-                    taskResolutions={taskResolutions}
-                    tasksByMessageId={tasksByMessageId}
-                    tenantId={tenantId}
-                  />
+                  <PanelTabGuardProvider value={tabId}>
+                    <MountedPanelTab
+                      accountId={accountId}
+                      sidebarOpen={open || tab.kind === "terminals"}
+                      activeTabId={
+                        tab.kind === "terminals" ? tabId : activeTabId
+                      }
+                      activityRoomId={
+                        open &&
+                        (activeTab?.activityRunId ||
+                          activeTab?.activityRunStatusId)
+                          ? activeTab.activityRoomId
+                          : undefined
+                      }
+                      actors={actors}
+                      directPeer={directPeer}
+                      documents={documents}
+                      currentActorId={currentActorId}
+                      mentionOptions={mentionOptions}
+                      onAgentInfoActivityChange={onAgentInfoActivityChange}
+                      onAgentActivityChange={onAgentActivityChange}
+                      roomMembers={roomMembers}
+                      roomMessages={roomMessages}
+                      onOpenDocument={onOpenDocument}
+                      onOpenAgentSettings={onOpenAgentSettings}
+                      onOpenProfile={onOpenProfile}
+                      onOpenRoomSettings={onOpenRoomSettings}
+                      onOpenRoutines={() => {
+                        focusActiveTabRef.current = true;
+                        onCreate("routines");
+                      }}
+                      onRetryResolution={onRetryResolution}
+                      onSelectMessage={onSelectMessage}
+                      roomArchived={roomArchived}
+                      roomId={roomId}
+                      roomName={roomName}
+                      tab={tab}
+                      tabId={tabId}
+                      taskResolutions={taskResolutions}
+                      tasksByMessageId={tasksByMessageId}
+                      tenantId={tenantId}
+                    />
+                  </PanelTabGuardProvider>
                 ) : null}
               </div>
             );
