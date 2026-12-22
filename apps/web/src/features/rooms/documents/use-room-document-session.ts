@@ -406,6 +406,7 @@ export function useRoomDocumentSession({
       documentId === undefined
         ? t(m.metadataUnavailable)
         : collaborationErrorMessage(rawError, t),
+    errorCode: rawError instanceof TeamHubError ? rawError.code : undefined,
     retryLoad,
     session,
     resyncSession,

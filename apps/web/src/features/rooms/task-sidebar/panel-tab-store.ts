@@ -1,3 +1,5 @@
+import { markdownDirtyGuardRegistry } from "@/features/library/markdown-preview-editor-lingerx/dirty-guard-registry";
+
 import {
   PANEL_CLOSED_STACK_CAP,
   PANEL_TAB_CAP,
@@ -92,6 +94,15 @@ export function openPanelTab(
   if (existing) {
     const requestedSubTab =
       input.kind === "agentInfo" ? input.agentInfoTab : undefined;
+    // Never rewrite the mount mode (`versionId` / `previewCurrentVersion`) of
+    // an open file tab that holds an unsaved draft; focus the live editor
+    // instance instead so reopening from chat cards or the file list cannot
+    // unmount the draft.
+    const preserveDirtyFileMode =
+      input.kind === "file" &&
+      (markdownDirtyGuardRegistry.isTabDirty(id) ||
+        (input.documentId !== undefined &&
+          markdownDirtyGuardRegistry.hasDirtyDocument(input.documentId)));
     state.tabs[id] = {
       ...existing,
       agentInfoTab:
@@ -138,10 +149,16 @@ export function openPanelTab(
       title: input.title || existing.title,
       versionId:
         input.kind === "file"
-          ? input.versionId
+          ? preserveDirtyFileMode
+            ? existing.versionId
+            : input.versionId
           : (input.versionId ?? existing.versionId),
       previewCurrentVersion:
-        input.kind === "file" ? input.previewCurrentVersion : undefined,
+        input.kind === "file"
+          ? preserveDirtyFileMode
+            ? existing.previewCurrentVersion
+            : input.previewCurrentVersion
+          : undefined,
       lastActivatedAt: now,
     };
   } else {
@@ -181,13 +198,17 @@ export function openPanelTab(
   state.activeTabId = id;
   state.lastEvicted = null;
 
+  const dirtyTabIds = markdownDirtyGuardRegistry.getDirtyTabIds();
   while (state.openTabIds.length > PANEL_TAB_CAP) {
-    const lru = [...state.openTabIds].sort(
-      (a, b) =>
-        (state.tabs[a]?.lastActivatedAt ?? 0) -
-        (state.tabs[b]?.lastActivatedAt ?? 0),
-    )[0]!;
-    if (lru === state.activeTabId) break;
+    const evictable = state.openTabIds
+      .filter((id) => id !== state.activeTabId && !dirtyTabIds.has(id))
+      .sort(
+        (a, b) =>
+          (state.tabs[a]?.lastActivatedAt ?? 0) -
+          (state.tabs[b]?.lastActivatedAt ?? 0),
+      );
+    const lru = evictable[0];
+    if (!lru) break;
     const tab = state.tabs[lru];
     state.openTabIds = state.openTabIds.filter((openId) => openId !== lru);
     delete state.tabs[lru];
