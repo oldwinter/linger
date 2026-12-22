@@ -153,11 +153,13 @@ export function useActionHomeController({
   client,
   limit = 20,
   onNavigate,
+  onReviewItem,
   tenantId,
 }: {
   readonly client: TeamHubClient;
   readonly limit?: number;
   readonly onNavigate?: () => void;
+  readonly onReviewItem?: (item: ActionHomeItem) => boolean;
   readonly tenantId: string;
 }): ActionHomeController {
   const t = useT();
@@ -320,8 +322,12 @@ export function useActionHomeController({
     ) => {
       const verb = verbOverride ?? item.verb_kind;
 
-      // Navigation-only review verbs jump cleanly to the item's full surface.
+      // Navigation-only review verbs open in-place when hosted inside Live Center,
+      // otherwise jump cleanly to the item's full surface.
       if (verb === "review") {
+        if (onReviewItem?.(item)) {
+          return;
+        }
         const targetPath = resolveActionHomeDetailPath(tenantId, item);
         if (targetPath) {
           onNavigate?.();
@@ -696,6 +702,7 @@ export function useActionHomeController({
       location,
       navigate,
       onNavigate,
+      onReviewItem,
       pushReceipt,
       t,
       tenantId,

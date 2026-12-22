@@ -254,6 +254,8 @@ func noticeRuntimeDisplayName(runtimeType string) string {
 		return "OpenCode"
 	case "hermes":
 		return "Hermes"
+	case "dsh":
+		return "DeepSeek Harness"
 	default:
 		return strings.TrimSpace(runtimeType)
 	}

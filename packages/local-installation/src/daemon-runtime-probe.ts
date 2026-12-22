@@ -14,7 +14,8 @@ export type DaemonProbeRuntimeKind =
   | "gemini"
   | "cursor"
   | "opencode"
-  | "hermes";
+  | "hermes"
+  | "dsh";
 export type SetupRuntimeKind = "codex" | "claude" | "pi" | "antigravity";
 export type DaemonRuntimeStatus =
   | "ready"
@@ -70,6 +71,7 @@ const VALID_RUNTIME_TYPES = new Set<DaemonProbeRuntimeKind>([
   "cursor",
   "opencode",
   "hermes",
+  "dsh",
 ]);
 
 const VALID_STATUSES = new Set<DaemonRuntimeStatus>([
@@ -182,6 +184,7 @@ export async function probeRuntimesWithDaemon(
     ["cursor", "--cursor-path"],
     ["opencode", "--opencode-path"],
     ["hermes", "--hermes-path"],
+    ["dsh", "--dsh-path"],
   ];
   for (const [kind, flag] of pathFlags) {
     const configured = options.configuredPaths?.[kind]?.trim();

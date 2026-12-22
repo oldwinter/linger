@@ -83,10 +83,18 @@ var runtimeSecurityCapabilities = []RuntimeSecurityCapabilities{
 		UnverifiedIsolation:       true,
 		Reason:                    "BYOR ACP runtime relies on passive permission callbacks without code-level PreToolUse read-only enforcement",
 	},
+	{
+		RuntimeType:               "dsh",
+		IsolatedHome:              true,
+		ForcedApprovalFlags:       true,
+		ReadOnlySweepHardEnforced: false,
+		UnverifiedIsolation:       true,
+		Reason:                    "DeepSeek Harness Phase 1 ACP adapter relies on declarative approval.policy=ask without code-level tools/pre-execute hard read-only enforcement",
+	},
 }
 
 // AllRuntimeSecurityCapabilities returns a copy of the declared security
-// capabilities for all 8 supported Local Computer Runtimes in canonical order.
+// capabilities for all 9 supported Local Computer Runtimes in canonical order.
 func AllRuntimeSecurityCapabilities() []RuntimeSecurityCapabilities {
 	out := make([]RuntimeSecurityCapabilities, len(runtimeSecurityCapabilities))
 	copy(out, runtimeSecurityCapabilities)

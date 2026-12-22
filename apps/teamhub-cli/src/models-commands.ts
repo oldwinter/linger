@@ -36,6 +36,7 @@ const RUNTIMES = new Set<AgentRuntime>([
   "cursor",
   "opencode",
   "hermes",
+  "dsh",
 ]);
 const SWITCH_ON_BUSY = new Set<SwitchOnBusy>(["defer", "skip", "terminate"]);
 const SWITCH_SCOPES = new Set<SwitchScope>([

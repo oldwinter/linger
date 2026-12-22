@@ -17,6 +17,7 @@ const RUNTIME_LABELS: Readonly<Record<string, string>> = {
   cursor: "Cursor CLI",
   opencode: "OpenCode",
   hermes: "Hermes",
+  dsh: "DeepSeek Harness",
 };
 
 const EFFORT_OPTIONS = [

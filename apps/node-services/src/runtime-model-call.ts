@@ -912,27 +912,39 @@ export function createRuntimeModelCall(
       const preference = overridden
         ? undefined
         : target.preferHeterogeneousFrom;
-      const resolved = resolveTarget(options.gateway, placement, preference);
+      const resolved = resolveTarget(options.gateway, placement, preference, {
+        explicitRoute: overridden,
+      });
       // Work sized for the default window could outgrow the model once the
       // Computer is back, so an offline Computer fails it now.
       if (resolved.offline) {
         if (cacheKey !== undefined) state.placementCache.delete(cacheKey);
         throw new ModelCallError("computer_offline", COMPUTER_OFFLINE_MESSAGE);
       }
-      const fallback = selectStandbyFallback({
-        gateway: options.gateway,
-        breakers: state.backgroundBreakers,
-        now: state.now,
-        computerId: placement.computerId,
-        placementRuntimeType: placement.runtimeType,
-        currentRuntimeType: resolved.runtimeType,
-        ...(resolved.wireModel ? { currentWireModel: resolved.wireModel } : {}),
-        ...((resolved.model?.id ?? placement.model)
-          ? { currentModelId: resolved.model?.id ?? placement.model }
-          : {}),
-        ...(target.workloadKind ? { workloadKind: target.workloadKind } : {}),
-        ...(preference ? { preference } : {}),
-      });
+      if (resolved.unsupportedRuntime) {
+        return undefined;
+      }
+      const fallback = overridden
+        ? undefined
+        : selectStandbyFallback({
+            gateway: options.gateway,
+            breakers: state.backgroundBreakers,
+            now: state.now,
+            computerId: placement.computerId,
+            placementRuntimeType: placement.runtimeType,
+            currentRuntimeType: resolved.runtimeType,
+            explicitRoute: overridden,
+            ...(resolved.wireModel
+              ? { currentWireModel: resolved.wireModel }
+              : {}),
+            ...((resolved.model?.id ?? placement.model)
+              ? { currentModelId: resolved.model?.id ?? placement.model }
+              : {}),
+            ...(target.workloadKind
+              ? { workloadKind: target.workloadKind }
+              : {}),
+            ...(preference ? { preference } : {}),
+          });
       return (fallback?.model ?? resolved.model)?.contextWindow;
     },
     close: () => closeModelCall(state),
@@ -1031,6 +1043,7 @@ const HETEROGENEOUS_RUNTIME_ORDER: readonly LocalRuntimeType[] = [
   "cursor",
   "opencode",
   "hermes",
+  "dsh",
 ];
 
 function resolveAvoidFamily(
@@ -1087,25 +1100,44 @@ export interface ResolvedModelTarget {
   readonly heterogeneous?: boolean;
   /** True when `localOnly` was requested and no ready local Pi runtime/model exists. */
   readonly localOnlyBlocked?: boolean;
+  /** True when the target runtime does not support `model_invoke` and must not silently fall back to another runtime. */
+  readonly unsupportedRuntime?: boolean;
+}
+
+export interface ResolveTargetOptions {
+  /** True when an explicit custom system model route selected this runtime. */
+  readonly explicitRoute?: boolean;
 }
 
 /** Pi stays on Pi, even when it is unavailable. Codex and Claude retain
- * their same-Computer fallback. Antigravity and the BYOR ACP runtimes prefer
- * their own Runtime when the Computer supports model_invoke for it, falling
- * back to Claude and then Codex when ready (for example on older Computers or
- * runtimes without model_invoke). Invocations follow the placed Agent's
- * configured model on its own Runtime, falling back to the target Runtime's
- * catalog default on cross-Runtime fallback or when unconfigured. When
- * `preferHeterogeneousFrom` is supplied, picks a ready cross-family model
- * within the allowed privacy boundary (`localOnly` / local Pi airlock) and
- * reports honest `heterogeneous` status. */
+ * their same-Computer fallback for implicit agent placements. DeepSeek Harness
+ * (`dsh`) and any explicit custom system route (`explicitRoute: true`,
+ * including `antigravity` on older Daemons) validate `supportsModelInvoke` on
+ * the target Computer directly and fail explicitly instead of silently
+ * substituting Claude or Codex. */
 export function resolveTarget(
   gateway: RuntimeModelGateway,
   placement: ModelPlacement,
   preferHeterogeneousFrom?: HeterogeneousModelPreference,
+  options?: ResolveTargetOptions,
 ): ResolvedModelTarget {
   let runtimeType: ModelInvoke["runtime_type"];
-  if (
+  if (placement.runtimeType === "dsh" || options?.explicitRoute === true) {
+    if (
+      !gateway.supportsModelInvoke(placement.computerId, placement.runtimeType)
+    ) {
+      const models = gateway.runtimeModels(
+        placement.computerId,
+        placement.runtimeType,
+      );
+      return {
+        runtimeType: placement.runtimeType,
+        offline: models === undefined,
+        unsupportedRuntime: models !== undefined,
+      };
+    }
+    runtimeType = placement.runtimeType;
+  } else if (
     placement.runtimeType === "antigravity" ||
     placement.runtimeType === "gemini" ||
     placement.runtimeType === "cursor" ||
@@ -1323,7 +1355,15 @@ async function invokeAttempt(
     state.options.gateway,
     placement,
     rawPreference,
+    { explicitRoute: overridden },
   );
+  if (resolved.unsupportedRuntime) {
+    throw new ModelCallError(
+      "runtime_unavailable",
+      `Runtime "${resolved.runtimeType}" does not support model invocation`,
+      { runtimeOutcome: "runtime_unavailable" },
+    );
+  }
   if (resolved.localOnlyBlocked && !entry.chain) {
     throw new ModelCallError(
       "runtime_unavailable",
@@ -1344,20 +1384,23 @@ async function invokeAttempt(
     currentModel?: string,
     reactive = false,
   ) =>
-    selectStandbyFallback({
-      gateway: state.options.gateway,
-      breakers: state.backgroundBreakers,
-      now: state.now,
-      computerId: placement.computerId,
-      placementRuntimeType: placement.runtimeType,
-      currentRuntimeType: currentRuntime,
-      ...(currentWire ? { currentWireModel: currentWire } : {}),
-      ...(currentModel ? { currentModelId: currentModel } : {}),
-      kind: call.kind,
-      ...(rawPreference ? { preference: rawPreference } : {}),
-      ...(avoidFamily ? { avoidFamily } : {}),
-      ...(reactive ? { reactive: true } : {}),
-    });
+    overridden
+      ? undefined
+      : selectStandbyFallback({
+          gateway: state.options.gateway,
+          breakers: state.backgroundBreakers,
+          now: state.now,
+          computerId: placement.computerId,
+          placementRuntimeType: placement.runtimeType,
+          currentRuntimeType: currentRuntime,
+          explicitRoute: overridden,
+          ...(currentWire ? { currentWireModel: currentWire } : {}),
+          ...(currentModel ? { currentModelId: currentModel } : {}),
+          kind: call.kind,
+          ...(rawPreference ? { preference: rawPreference } : {}),
+          ...(avoidFamily ? { avoidFamily } : {}),
+          ...(reactive ? { reactive: true } : {}),
+        });
   const standbyFallback = !entry.chain
     ? pickFallback(
         resolved.runtimeType,
@@ -2137,7 +2180,15 @@ async function runModelChain<T>(
       state.options.gateway,
       placement,
       chainPreference,
+      { explicitRoute: overridden },
     );
+    if (baseResolved.unsupportedRuntime) {
+      throw new ModelCallError(
+        "runtime_unavailable",
+        `Runtime "${baseResolved.runtimeType}" does not support model invocation`,
+        { runtimeOutcome: "runtime_unavailable" },
+      );
+    }
     if (baseResolved.localOnlyBlocked) {
       throw new ModelCallError(
         "runtime_unavailable",
@@ -2152,23 +2203,26 @@ async function runModelChain<T>(
           baseResolved.model?.id ?? placement.model,
         )
       : undefined;
-    const standbyFallback = selectStandbyFallback({
-      gateway: state.options.gateway,
-      breakers: state.backgroundBreakers,
-      now: state.now,
-      computerId: placement.computerId,
-      placementRuntimeType: placement.runtimeType,
-      currentRuntimeType: baseResolved.runtimeType,
-      ...(baseResolved.wireModel
-        ? { currentWireModel: baseResolved.wireModel }
-        : {}),
-      ...((baseResolved.model?.id ?? placement.model)
-        ? { currentModelId: baseResolved.model?.id ?? placement.model }
-        : {}),
-      kind: spec.kind,
-      ...(chainPreference ? { preference: chainPreference } : {}),
-      ...(chainAvoid ? { avoidFamily: chainAvoid } : {}),
-    });
+    const standbyFallback = overridden
+      ? undefined
+      : selectStandbyFallback({
+          gateway: state.options.gateway,
+          breakers: state.backgroundBreakers,
+          now: state.now,
+          computerId: placement.computerId,
+          placementRuntimeType: placement.runtimeType,
+          currentRuntimeType: baseResolved.runtimeType,
+          explicitRoute: overridden,
+          ...(baseResolved.wireModel
+            ? { currentWireModel: baseResolved.wireModel }
+            : {}),
+          ...((baseResolved.model?.id ?? placement.model)
+            ? { currentModelId: baseResolved.model?.id ?? placement.model }
+            : {}),
+          kind: spec.kind,
+          ...(chainPreference ? { preference: chainPreference } : {}),
+          ...(chainAvoid ? { avoidFamily: chainAvoid } : {}),
+        });
     if (standbyFallback) {
       logStandbyFallback(state.logger, {
         kind: spec.kind,

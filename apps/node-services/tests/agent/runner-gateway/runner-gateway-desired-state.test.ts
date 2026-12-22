@@ -1196,6 +1196,1208 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
     });
     reconnected.disconnect();
   });
+
+  it("defers host_restart for active DSH operations across mixed-environment reconnect until post-welcome diagnostics sync", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      operationCancelTimeoutMs: 60_000,
+      postWelcomeDshSyncTimeoutMs: 5_000,
+    });
+    const dshModel = "deepseek-official/deepseek-chat";
+    placeAgent(
+      gateway,
+      placement({
+        agentId: "agent-dsh",
+        runtime: { type: "dsh", model: dshModel },
+      }),
+    );
+    const fullDiagnostics = [
+      ...runtimeDiagnostics({ ready: ["codex"] }),
+      {
+        type: "dsh" as const,
+        status: "ready" as const,
+        protocol: "acp" as const,
+        version: "0.3.0-rc.4",
+        checked_at: "2026-07-30T00:00:00.000Z",
+        models: [
+          {
+            id: dshModel,
+            label: "DeepSeek Chat",
+            is_default: true,
+            allowed_reasoning_effort: ["low", "high"],
+          },
+        ],
+      },
+    ] as RunnerHello["runtime_diagnostics"];
+
+    const makeLegacyHello = (): RunnerHello => ({
+      ...hello(),
+      runtimes: ["codex"],
+      runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+    });
+
+    // Initial connection: Daemon starts with legacy-filtered hello (codex only),
+    // receives welcome(dsh_runtime), and publishes full diagnostics with dsh.
+    const peer1 = new RecordingPeer();
+    const conn1 = await gateway.acceptConnection(
+      principal(),
+      makeLegacyHello(),
+      peer1,
+    );
+    await conn1.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      revision: 1,
+      sent_at: "2026-07-30T00:00:01.000Z",
+      runtime_diagnostics: fullDiagnostics,
+    });
+    const ensured = requireCommand(peer1, "agent_runner.ensure");
+    expect(ensured.agent_id).toBe("agent-dsh");
+    await acknowledgeReady(conn1, ensured);
+
+    // Start an active DSH operation and accept it on the Daemon.
+    const operation = await gateway.startOperation(
+      operationTarget({
+        agentId: "agent-dsh",
+        runtime: { type: "dsh", model: dshModel },
+      }),
+    );
+    const started = peer1.sent.find(
+      (
+        frame,
+      ): frame is Extract<AgentToDaemonEnvelope, { type: "operation.start" }> =>
+        frame.type === "operation.start",
+    );
+    if (!started) throw new Error("Expected operation.start");
+    const opIdentity = {
+      protocol_version: started.protocol_version,
+      host_access: started.host_access,
+      tenant_id: started.tenant_id,
+      registration_id: started.registration_id,
+      assignment_revision: started.assignment_revision,
+      runner_id: started.runner_id,
+      execution_context_key: started.execution_context_key,
+      runtime_instance_id: started.runtime_instance_id,
+      context_view_ref: started.context_view_ref,
+      agent_id: started.agent_id,
+      operation_id: started.operation_id,
+      connection_epoch: started.connection_epoch,
+      runner_revision: started.runner_revision,
+      generation: started.generation,
+      execution_lease_id: started.execution_lease_id,
+      workspace_grant_id: started.workspace_grant_id,
+      runtime_type: started.runtime_type,
+    };
+    await conn1.receive({
+      ...opIdentity,
+      type: "operation.accepted",
+      command_id: started.command_id,
+      runner_pid: 100,
+      seq: 1,
+    });
+
+    let settled = false;
+    const outcome = operation.result.then(
+      (res) => {
+        settled = true;
+        return { ok: true as const, res };
+      },
+      (err: unknown) => {
+        settled = true;
+        return { ok: false as const, err };
+      },
+    );
+
+    // Network flap: Daemon reconnects with mixed-env runner.hello that withholds
+    // DSH catalog, DSH agent_runner, and DSH active_operation until welcome!
+    conn1.disconnect();
+    const peer2 = new RecordingPeer();
+    const conn2 = await gateway.acceptConnection(
+      principal(),
+      makeLegacyHello(),
+      peer2,
+    );
+
+    // Operation MUST NOT be prematurely abandoned as host_restart before post-welcome sync!
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(settled).toBe(false);
+    expect(
+      peer2.sent.some(
+        (frame) =>
+          frame.type === "cancel" &&
+          frame.target === "operation" &&
+          frame.operation_id === started.operation_id,
+      ),
+    ).toBe(false);
+
+    // Daemon sends post-welcome diagnostics sync carrying DSH catalog, active op, and agent_runner.
+    await conn2.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      revision: 2,
+      sent_at: "2026-07-30T00:00:05.000Z",
+      runtime_diagnostics: fullDiagnostics,
+      active_operations: [
+        {
+          protocol_version: started.protocol_version,
+          host_access: started.host_access,
+          tenant_id: started.tenant_id,
+          registration_id: started.registration_id,
+          assignment_revision: started.assignment_revision,
+          runner_id: started.runner_id,
+          execution_context_key: started.execution_context_key,
+          runtime_instance_id: started.runtime_instance_id,
+          context_view_ref: started.context_view_ref,
+          agent_id: started.agent_id,
+          operation_id: started.operation_id,
+          connection_epoch: started.connection_epoch,
+          runner_revision: started.runner_revision,
+          generation: started.generation,
+          execution_lease_id: started.execution_lease_id,
+          workspace_grant_id: started.workspace_grant_id,
+          runtime_type: "dsh",
+          kind: "run.start",
+          last_emitted_seq: 1,
+          last_acked_seq: 1,
+        },
+      ],
+      agent_runners: [
+        {
+          runner_id: ensured.runner_id,
+          tenant_id: ensured.tenant_id,
+          agent_id: ensured.agent_id,
+          runner_revision: ensured.runner_revision,
+          registration_id: ensured.registration_id,
+          assignment_revision: ensured.assignment_revision,
+          workspace_grant_id: ensured.workspace_grant_id,
+          runtime: ensured.runtime,
+          state: "ready",
+          runner_pid: 100,
+        },
+      ],
+    });
+
+    // Existing ready DSH runner snapshot was adopted seamlessly without redundant ensure/remove.
+    expect(commands(peer2, "agent_runner.ensure")).toHaveLength(0);
+    expect(commands(peer2, "agent_runner.remove")).toHaveLength(0);
+    expect(settled).toBe(false);
+
+    // Replayed terminal completion resolves the original live DSH operation.
+    await conn2.receive({
+      ...opIdentity,
+      type: "operation.completed",
+      seq: 2,
+      result: {
+        type: "run",
+        final_response: "survived mixed dsh reconnect",
+        session: { threadId: "dsh-thread-1" },
+      },
+    } as unknown as DaemonToAgentEnvelope);
+    await expect(outcome).resolves.toMatchObject({
+      ok: true,
+      res: { type: "run", final_response: "survived mixed dsh reconnect" },
+    });
+    conn2.disconnect();
+  });
+
+  it("disconnects cleanly on post-welcome DSH sync timeout without abandoning or ACK-dropping a backlogged offline completion (P1-D)", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      operationCancelTimeoutMs: 60_000,
+      postWelcomeDshSyncTimeoutMs: 30,
+    });
+    const dshModel = "deepseek-official/deepseek-chat";
+    placeAgent(
+      gateway,
+      placement({
+        agentId: "agent-dsh-timeout",
+        runtime: { type: "dsh", model: dshModel },
+      }),
+    );
+    const fullDiagnostics = [
+      ...runtimeDiagnostics({ ready: ["codex"] }),
+      {
+        type: "dsh" as const,
+        status: "ready" as const,
+        protocol: "acp" as const,
+        version: "0.3.0-rc.4",
+        checked_at: "2026-07-30T00:00:00.000Z",
+        models: [
+          {
+            id: dshModel,
+            label: "DeepSeek Chat",
+            is_default: true,
+            allowed_reasoning_effort: [],
+          },
+        ],
+      },
+    ] as RunnerHello["runtime_diagnostics"];
+    const makeLegacyHello = (): RunnerHello => ({
+      ...hello(),
+      runtimes: ["codex"],
+      runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+    });
+
+    const peer1 = new RecordingPeer();
+    const conn1 = await gateway.acceptConnection(
+      principal(),
+      makeLegacyHello(),
+      peer1,
+    );
+    await conn1.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      revision: 1,
+      sent_at: "2026-07-30T00:00:01.000Z",
+      runtime_diagnostics: fullDiagnostics,
+    });
+    await acknowledgeReady(conn1, requireCommand(peer1, "agent_runner.ensure"));
+
+    const operation = await gateway.startOperation(
+      operationTarget({
+        agentId: "agent-dsh-timeout",
+        runtime: { type: "dsh", model: dshModel },
+      }),
+    );
+    const started = peer1.sent.find(
+      (
+        frame,
+      ): frame is Extract<AgentToDaemonEnvelope, { type: "operation.start" }> =>
+        frame.type === "operation.start",
+    );
+    if (!started) throw new Error("Expected operation.start");
+    const opIdentity = {
+      protocol_version: started.protocol_version,
+      host_access: started.host_access,
+      tenant_id: started.tenant_id,
+      registration_id: started.registration_id,
+      assignment_revision: started.assignment_revision,
+      runner_id: started.runner_id,
+      execution_context_key: started.execution_context_key,
+      runtime_instance_id: started.runtime_instance_id,
+      context_view_ref: started.context_view_ref,
+      agent_id: started.agent_id,
+      operation_id: started.operation_id,
+      connection_epoch: started.connection_epoch,
+      runner_revision: started.runner_revision,
+      generation: started.generation,
+      execution_lease_id: started.execution_lease_id,
+      workspace_grant_id: started.workspace_grant_id,
+      runtime_type: started.runtime_type,
+    };
+    await conn1.receive({
+      ...opIdentity,
+      type: "operation.accepted",
+      command_id: started.command_id,
+      runner_pid: 100,
+      seq: 1,
+    });
+    let settled = false;
+    const outcome = operation.result.then(
+      (res) => {
+        settled = true;
+        return { ok: true as const, res };
+      },
+      (err: unknown) => {
+        settled = true;
+        return { ok: false as const, err };
+      },
+    );
+
+    // Reconnect while the serial queue is backed up past postWelcomeDshSyncTimeoutMs
+    // (simulating an 11s backlog exceeding the 10s barrier timeout).
+    conn1.disconnect();
+    const peer2 = new RecordingPeer();
+    const conn2 = await gateway.acceptConnection(
+      principal(),
+      makeLegacyHello(),
+      peer2,
+    );
+
+    await waitFor(() => peer2.closed.length > 0);
+    // Timeout MUST close & disconnect cleanly without retiring the pending DSH
+    // operation as host_restart and without sending operation.cancel.
+    expect(peer2.closed[0]?.code).toBe(1012);
+    expect(settled).toBe(false);
+    expect(
+      peer2.sent.some(
+        (frame) =>
+          frame.type === "cancel" &&
+          frame.target === "operation" &&
+          frame.operation_id === started.operation_id,
+      ),
+    ).toBe(false);
+
+    // Any late backlogged operation.completed arriving on timed-out conn2 MUST NOT
+    // be ACK-dropped; receive rejects because conn2 is already closed.
+    await expect(
+      conn2.receive({
+        ...opIdentity,
+        type: "operation.completed",
+        seq: 2,
+        result: {
+          type: "run",
+          final_response: "recovered after barrier timeout",
+          session: { threadId: "dsh-backlog-thread" },
+        },
+      } as unknown as DaemonToAgentEnvelope),
+    ).rejects.toThrow();
+    expect(peer2.sent.some((frame) => frame.type === "operation.ack")).toBe(
+      false,
+    );
+    expect(settled).toBe(false);
+
+    // Daemon reconnects cleanly on conn3 and replays the retained terminal before barrier.
+    const peer3 = new RecordingPeer();
+    const conn3 = await gateway.acceptConnection(
+      principal(),
+      makeLegacyHello(),
+      peer3,
+    );
+    await conn3.receive({
+      ...opIdentity,
+      type: "operation.completed",
+      seq: 2,
+      result: {
+        type: "run",
+        final_response: "recovered after barrier timeout",
+        session: { threadId: "dsh-backlog-thread" },
+      },
+    } as unknown as DaemonToAgentEnvelope);
+    await expect(outcome).resolves.toMatchObject({
+      ok: true,
+      res: { type: "run", final_response: "recovered after barrier timeout" },
+    });
+    conn3.disconnect();
+  });
+
+  it("cancels the post-welcome DSH sync timer before awaiting touch so a slow touch exceeding the timeout never triggers a 1012 disconnect", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      operationCancelTimeoutMs: 60_000,
+      postWelcomeDshSyncTimeoutMs: 30,
+    });
+    const dshModel = "deepseek-official/deepseek-chat";
+    placeAgent(
+      gateway,
+      placement({
+        agentId: "agent-dsh-slow-touch",
+        runtime: { type: "dsh", model: dshModel },
+      }),
+    );
+    const fullDiagnostics = [
+      ...runtimeDiagnostics({ ready: ["codex"] }),
+      {
+        type: "dsh" as const,
+        status: "ready" as const,
+        protocol: "acp" as const,
+        version: "0.3.0-rc.4",
+        checked_at: "2026-07-30T00:00:00.000Z",
+        models: [
+          {
+            id: dshModel,
+            label: "DeepSeek Chat",
+            is_default: true,
+            allowed_reasoning_effort: [],
+          },
+        ],
+      },
+    ] as RunnerHello["runtime_diagnostics"];
+    const makeLegacyHello = (): RunnerHello => ({
+      ...hello(),
+      runtimes: ["codex"],
+      runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+    });
+
+    const peer1 = new RecordingPeer();
+    const conn1 = await gateway.acceptConnection(
+      principal(),
+      makeLegacyHello(),
+      peer1,
+    );
+    await conn1.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      revision: 1,
+      sent_at: "2026-07-30T00:00:01.000Z",
+      runtime_diagnostics: fullDiagnostics,
+    });
+    const ensured = requireCommand(peer1, "agent_runner.ensure");
+    await acknowledgeReady(conn1, ensured);
+
+    const operation = await gateway.startOperation(
+      operationTarget({
+        agentId: "agent-dsh-slow-touch",
+        runtime: { type: "dsh", model: dshModel },
+      }),
+    );
+    const started = peer1.sent.find(
+      (
+        frame,
+      ): frame is Extract<AgentToDaemonEnvelope, { type: "operation.start" }> =>
+        frame.type === "operation.start",
+    );
+    if (!started) throw new Error("Expected operation.start");
+    const opIdentity = {
+      protocol_version: started.protocol_version,
+      host_access: started.host_access,
+      tenant_id: started.tenant_id,
+      registration_id: started.registration_id,
+      assignment_revision: started.assignment_revision,
+      runner_id: started.runner_id,
+      execution_context_key: started.execution_context_key,
+      runtime_instance_id: started.runtime_instance_id,
+      context_view_ref: started.context_view_ref,
+      agent_id: started.agent_id,
+      operation_id: started.operation_id,
+      connection_epoch: started.connection_epoch,
+      runner_revision: started.runner_revision,
+      generation: started.generation,
+      execution_lease_id: started.execution_lease_id,
+      workspace_grant_id: started.workspace_grant_id,
+      runtime_type: started.runtime_type,
+    };
+    await conn1.receive({
+      ...opIdentity,
+      type: "operation.accepted",
+      command_id: started.command_id,
+      runner_pid: 100,
+      seq: 1,
+    });
+    const outcome = operation.result.then(
+      (res) => ({ ok: true as const, res }),
+      (err: unknown) => ({ ok: false as const, err }),
+    );
+
+    // Reconnect with a slow computerRegistry.touch (> 30ms postWelcomeDshSyncTimeoutMs).
+    conn1.disconnect();
+    const registry = testRegistryOf(gateway);
+    const originalTouch = registry.touch.bind(registry);
+    let slowTouchIntercepted = false;
+    registry.touch = async (computerId, update) => {
+      if (
+        !slowTouchIntercepted &&
+        update.runtimeDiagnostics?.some((d) => d.type === "dsh")
+      ) {
+        slowTouchIntercepted = true;
+        await new Promise((resolve) => setTimeout(resolve, 80));
+      }
+      return originalTouch(computerId, update);
+    };
+
+    const peer2 = new RecordingPeer();
+    const conn2 = await gateway.acceptConnection(
+      principal(),
+      makeLegacyHello(),
+      peer2,
+    );
+
+    // Valid post-welcome barrier arrives immediately, while touch() takes 80ms (> 30ms).
+    await conn2.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      revision: 1,
+      sent_at: "2026-07-30T00:00:05.000Z",
+      runtime_diagnostics: fullDiagnostics,
+      active_operations: [
+        {
+          ...opIdentity,
+          kind: "run.start",
+          last_emitted_seq: 1,
+          last_acked_seq: 1,
+        },
+      ],
+      agent_runners: [
+        {
+          runner_id: ensured.runner_id,
+          tenant_id: ensured.tenant_id,
+          agent_id: ensured.agent_id,
+          runner_revision: ensured.runner_revision,
+          registration_id: ensured.registration_id,
+          assignment_revision: ensured.assignment_revision,
+          workspace_grant_id: ensured.workspace_grant_id,
+          runtime: ensured.runtime,
+          state: "ready",
+          runner_pid: 100,
+        },
+      ],
+    });
+    expect(slowTouchIntercepted).toBe(true);
+    // Timer was cleared synchronously before awaiting touch(), so no 1012 disconnect fires.
+    expect(peer2.closed).toHaveLength(0);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(peer2.closed).toHaveLength(0);
+
+    // Deferred reconciliation completed cleanly and the live connection still completes the operation.
+    await conn2.receive({
+      ...opIdentity,
+      type: "operation.completed",
+      seq: 2,
+      result: {
+        type: "run",
+        final_response: "survived slow touch after barrier",
+        session: { threadId: "dsh-slow-touch-thread" },
+      },
+    } as unknown as DaemonToAgentEnvelope);
+    await expect(outcome).resolves.toMatchObject({
+      ok: true,
+      res: { type: "run", final_response: "survived slow touch after barrier" },
+    });
+    conn2.disconnect();
+  });
+
+  it("classifies a lost DSH operation as host_restart when an explicit post-welcome diagnostics barrier omits it", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      operationCancelTimeoutMs: 60_000,
+      postWelcomeDshSyncTimeoutMs: 5_000,
+    });
+    const dshModel = "deepseek-official/deepseek-chat";
+    placeAgent(
+      gateway,
+      placement({
+        agentId: "agent-dsh-orphan-barrier",
+        runtime: { type: "dsh", model: dshModel },
+      }),
+    );
+    const fullDiagnostics = [
+      ...runtimeDiagnostics({ ready: ["codex"] }),
+      {
+        type: "dsh" as const,
+        status: "ready" as const,
+        protocol: "acp" as const,
+        version: "0.3.0-rc.4",
+        checked_at: "2026-07-30T00:00:00.000Z",
+        models: [
+          {
+            id: dshModel,
+            label: "DeepSeek Chat",
+            is_default: true,
+            allowed_reasoning_effort: [],
+          },
+        ],
+      },
+    ] as RunnerHello["runtime_diagnostics"];
+    const makeLegacyHello = (): RunnerHello => ({
+      ...hello(),
+      runtimes: ["codex"],
+      runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+    });
+
+    const peer1 = new RecordingPeer();
+    const conn1 = await gateway.acceptConnection(
+      principal(),
+      makeLegacyHello(),
+      peer1,
+    );
+    await conn1.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      revision: 1,
+      sent_at: "2026-07-30T00:00:01.000Z",
+      runtime_diagnostics: fullDiagnostics,
+    });
+    await acknowledgeReady(conn1, requireCommand(peer1, "agent_runner.ensure"));
+
+    const operation = await gateway.startOperation(
+      operationTarget({
+        agentId: "agent-dsh-orphan-barrier",
+        runtime: { type: "dsh", model: dshModel },
+      }),
+    );
+    const started = peer1.sent.find(
+      (
+        frame,
+      ): frame is Extract<AgentToDaemonEnvelope, { type: "operation.start" }> =>
+        frame.type === "operation.start",
+    );
+    if (!started) throw new Error("Expected operation.start");
+    await conn1.receive({
+      protocol_version: started.protocol_version,
+      host_access: started.host_access,
+      tenant_id: started.tenant_id,
+      registration_id: started.registration_id,
+      assignment_revision: started.assignment_revision,
+      runner_id: started.runner_id,
+      execution_context_key: started.execution_context_key,
+      runtime_instance_id: started.runtime_instance_id,
+      context_view_ref: started.context_view_ref,
+      agent_id: started.agent_id,
+      operation_id: started.operation_id,
+      connection_epoch: started.connection_epoch,
+      runner_revision: started.runner_revision,
+      generation: started.generation,
+      execution_lease_id: started.execution_lease_id,
+      workspace_grant_id: started.workspace_grant_id,
+      runtime_type: started.runtime_type,
+      type: "operation.accepted",
+      command_id: started.command_id,
+      runner_pid: 100,
+      seq: 1,
+    });
+    let settled = false;
+    const outcome = operation.result.then(
+      (res) => {
+        settled = true;
+        return { ok: true as const, res };
+      },
+      (err: unknown) => {
+        settled = true;
+        return { ok: false as const, err };
+      },
+    );
+
+    // Daemon restarted, losing the in-flight DSH operation and reconnecting before
+    // the DSH model catalog finishes loading.
+    conn1.disconnect();
+    const peer2 = new RecordingPeer();
+    const conn2 = await gateway.acceptConnection(
+      principal(),
+      makeLegacyHello(),
+      peer2,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(settled).toBe(false);
+
+    // Explicit post-welcome diagnostics barrier arrives omitting the lost DSH
+    // operation (active_operations: []) with an empty DSH model catalog.
+    await conn2.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      revision: 1,
+      sent_at: "2026-07-30T00:00:05.000Z",
+      runtime_diagnostics: [
+        ...runtimeDiagnostics({ ready: ["codex"] }),
+        {
+          type: "dsh" as const,
+          status: "ready" as const,
+          protocol: "acp" as const,
+          version: "0.3.0-rc.4",
+          checked_at: "2026-07-30T00:00:05.000Z",
+          models: [],
+        },
+      ] as RunnerHello["runtime_diagnostics"],
+      active_operations: [],
+      agent_runners: [],
+    });
+
+    await expect(outcome).resolves.toMatchObject({
+      ok: false,
+      err: expect.objectContaining({
+        code: "host_restart",
+        retryable: false,
+      }),
+    });
+    expect(peer2.closed).toHaveLength(0);
+    expect(commands(peer2, "agent_runner.remove")).toHaveLength(0);
+    conn2.disconnect();
+  });
+
+  it("records post-welcome agent_runners revision floors before awaiting touch so concurrent cold-start ensure never emits stale rev 1 (P1-C)", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      operationCancelTimeoutMs: 60_000,
+    });
+    const dshModel = "deepseek-official/deepseek-chat";
+    const regId = testRegistrationId("dsh");
+    placeAgent(
+      gateway,
+      placement({
+        agentId: "agent-dsh-cold-adopt",
+        runtime: {
+          type: "dsh",
+          model: dshModel,
+          reasoning_effort: "low",
+        },
+      }),
+    );
+    placeAgent(
+      gateway,
+      placement({
+        agentId: "agent-dsh-cold-bump",
+        runtime: {
+          type: "dsh",
+          model: dshModel,
+          reasoning_effort: "high",
+        },
+      }),
+    );
+
+    const registry = testRegistryOf(gateway);
+    const originalTouch = registry.touch.bind(registry);
+    let touchStarted!: () => void;
+    const touchPaused = new Promise<void>((resolve) => {
+      touchStarted = resolve;
+    });
+    let releaseTouch!: () => void;
+    const touchGate = new Promise<void>((resolve) => {
+      releaseTouch = resolve;
+    });
+    let intercepted = false;
+    registry.touch = async (computerId, update) => {
+      if (
+        !intercepted &&
+        update.runtimeDiagnostics?.some((d) => d.type === "dsh")
+      ) {
+        intercepted = true;
+        touchStarted();
+        await touchGate;
+      }
+      return originalTouch(computerId, update);
+    };
+
+    const peer = new RecordingPeer();
+    const conn = await gateway.acceptConnection(
+      principal(),
+      {
+        ...hello(),
+        runtimes: ["codex"],
+        runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+      },
+      peer,
+    );
+
+    const dshDiagnostics = [
+      ...runtimeDiagnostics({ ready: ["codex"] }),
+      {
+        type: "dsh" as const,
+        status: "ready" as const,
+        protocol: "acp" as const,
+        version: "0.3.0-rc.4",
+        checked_at: "2026-07-30T00:00:05.000Z",
+        models: [
+          {
+            id: dshModel,
+            label: "DeepSeek Chat",
+            is_default: true,
+            allowed_reasoning_effort: ["low", "high"],
+          },
+        ],
+      },
+    ] as RunnerHello["runtime_diagnostics"];
+
+    // Start post-welcome diagnostics receive carrying DSH rev=7 runners; it
+    // pauses inside await computerRegistry.touch() BEFORE refreshComputerPlacements.
+    const receivePromise = conn.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      revision: 1,
+      sent_at: "2026-07-30T00:00:05.000Z",
+      runtime_diagnostics: dshDiagnostics,
+      agent_runners: [
+        {
+          runner_id: "computer-local",
+          tenant_id: "tenant-acme",
+          agent_id: "agent-dsh-cold-adopt",
+          runner_revision: 7,
+          registration_id: regId,
+          assignment_revision: 1,
+          workspace_grant_id: "grant-repo",
+          runtime: { type: "dsh", model: dshModel, reasoning_effort: "low" },
+          state: "ready",
+          runner_pid: 301,
+        },
+        {
+          runner_id: "computer-local",
+          tenant_id: "tenant-acme",
+          agent_id: "agent-dsh-cold-bump",
+          runner_revision: 7,
+          registration_id: regId,
+          assignment_revision: 1,
+          workspace_grant_id: "grant-repo",
+          runtime: { type: "dsh", model: dshModel, reasoning_effort: "low" },
+          state: "ready",
+          runner_pid: 302,
+        },
+      ],
+    });
+    await touchPaused;
+
+    // While touch() is still suspended, concurrent ensureReadyLocalAgentRunner
+    // calls MUST already see the rev=7 snapshot & floor (never emitting rev=1!).
+    const adoptedRev = await gateway.ensureReadyLocalAgentRunner({
+      agentId: "agent-dsh-cold-adopt",
+      modelId: dshModel,
+      reasoningEffort: "low",
+      placement: {
+        type: "local",
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+        computerId: "computer-local",
+        runtimeType: "dsh",
+        workspaceGrantId: "grant-repo",
+        assignmentRevision: 1,
+      },
+    });
+    expect(adoptedRev).toBe(7);
+    expect(
+      commands(peer, "agent_runner.ensure").filter(
+        (cmd) => cmd.agent_id === "agent-dsh-cold-adopt",
+      ),
+    ).toHaveLength(0);
+
+    const bumpReadyPromise = gateway.ensureReadyLocalAgentRunner({
+      agentId: "agent-dsh-cold-bump",
+      modelId: dshModel,
+      reasoningEffort: "high",
+      placement: {
+        type: "local",
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+        computerId: "computer-local",
+        runtimeType: "dsh",
+        workspaceGrantId: "grant-repo",
+        assignmentRevision: 1,
+      },
+    });
+    await waitFor(() =>
+      commands(peer, "agent_runner.ensure").some(
+        (cmd) => cmd.agent_id === "agent-dsh-cold-bump",
+      ),
+    );
+    const bumpCmd = commands(peer, "agent_runner.ensure").find(
+      (cmd) => cmd.agent_id === "agent-dsh-cold-bump",
+    )!;
+    expect(bumpCmd.runner_revision).toBe(8);
+
+    // Release touch() and confirm ready; no stale rev=1 or duplicate rev=9 ensure is sent.
+    releaseTouch();
+    await receivePromise;
+    await acknowledgeReady(conn, bumpCmd);
+    await expect(bumpReadyPromise).resolves.toBe(8);
+    expect(
+      commands(peer, "agent_runner.ensure").filter(
+        (cmd) => cmd.agent_id === "agent-dsh-cold-bump",
+      ),
+    ).toHaveLength(1);
+    conn.disconnect();
+
+    // Unit check: AgentRunnerDesiredState.adoptOrEnsure must never early-return
+    // an older rev=1 record when a higher rev=7 snapshot/floor arrives.
+    const desired = new AgentRunnerDesiredState();
+    const p = placement({
+      agentId: "agent-floor-guard",
+      runtime: { type: "dsh", model: dshModel },
+    });
+    const first = desired.ensure(p);
+    expect(first.record.runnerRevision).toBe(1);
+    const adopted = desired.adoptOrEnsure(p, {
+      runner_id: p.computerId,
+      tenant_id: p.tenantId,
+      agent_id: p.agentId,
+      runner_revision: 7,
+      registration_id: p.registrationId,
+      assignment_revision: p.assignmentRevision,
+      workspace_grant_id: p.workspaceGrantId,
+      runtime: p.runtime,
+      state: "ready",
+      runner_pid: 400,
+    });
+    expect(adopted.adopted).toBe(true);
+    expect(adopted.record.runnerRevision).toBe(7);
+    expect(adopted.record.observedMode).toBe("ready");
+  });
+
+  it("preserves reported runner_revision floor when initial catalog lacks the target model so later backfill adopts rev 7 or ensures rev 8 instead of stale rev 1 (P1-C)", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      operationCancelTimeoutMs: 60_000,
+    });
+    const dynamicModel = "gpt-dynamic-rev7";
+    const regId = testRegistrationId("codex");
+    placeAgent(
+      gateway,
+      placement({
+        agentId: "agent-adopt-rev7",
+        runtime: { type: "codex", model: dynamicModel },
+      }),
+    );
+    placeAgent(
+      gateway,
+      placement({
+        agentId: "agent-bump-rev8",
+        runtime: {
+          type: "codex",
+          model: dynamicModel,
+          reasoning_effort: "high",
+        },
+      }),
+    );
+
+    const reportedRunners: RunnerHello["agent_runners"] = [
+      {
+        runner_id: "computer-local",
+        tenant_id: "tenant-acme",
+        agent_id: "agent-adopt-rev7",
+        runner_revision: 7,
+        registration_id: regId,
+        assignment_revision: 1,
+        workspace_grant_id: "grant-repo",
+        runtime: {
+          type: "codex",
+          model: dynamicModel,
+          reasoning_effort: "low",
+        },
+        state: "ready",
+        runner_pid: 201,
+      },
+      {
+        runner_id: "computer-local",
+        tenant_id: "tenant-acme",
+        agent_id: "agent-bump-rev8",
+        runner_revision: 7,
+        registration_id: regId,
+        assignment_revision: 1,
+        workspace_grant_id: "grant-repo",
+        runtime: {
+          type: "codex",
+          model: dynamicModel,
+          reasoning_effort: "low",
+        },
+        state: "ready",
+        runner_pid: 202,
+      },
+    ];
+
+    // Initial hello reports both Runners at runner_revision=7 while dynamicModel
+    // has not yet appeared in runtime_diagnostics.
+    const emptyCatalogHello: RunnerHello = {
+      ...hello(reportedRunners),
+      runtimes: ["codex"],
+      runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }).map((d) =>
+        d.type === "codex" ? { ...d, models: [] } : d,
+      ) as RunnerHello["runtime_diagnostics"],
+    };
+
+    const peer = new RecordingPeer();
+    const conn = await gateway.acceptConnection(
+      principal(),
+      emptyCatalogHello,
+      peer,
+    );
+    expect(commands(peer, "agent_runner.ensure")).toHaveLength(0);
+    expect(commands(peer, "agent_runner.remove")).toHaveLength(0);
+
+    // Later runtime_diagnostics delivers dynamicModel WITHOUT repeating agent_runners.
+    const fullDiagnostics = runtimeDiagnostics({ ready: ["codex"] }).map((d) =>
+      d.type === "codex"
+        ? {
+            ...d,
+            models: [
+              {
+                id: dynamicModel,
+                label: "Dynamic Rev7 Model",
+                is_default: true,
+                allowed_reasoning_effort: ["low", "high"],
+              },
+            ],
+          }
+        : d,
+    ) as RunnerHello["runtime_diagnostics"];
+
+    await conn.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      revision: 1,
+      sent_at: "2026-07-30T00:00:10.000Z",
+      runtime_diagnostics: fullDiagnostics,
+    });
+
+    const ensures = commands(peer, "agent_runner.ensure");
+    // Unchanged agent-adopt-rev7 is adopted directly at runner_revision=7 with no ensure.
+    expect(
+      ensures.filter((cmd) => cmd.agent_id === "agent-adopt-rev7"),
+    ).toHaveLength(0);
+    // Changed agent-bump-rev8 MUST advance to runner_revision=8 (> 7), NEVER stale 1.
+    const bumpEnsure = ensures.find(
+      (cmd) => cmd.agent_id === "agent-bump-rev8",
+    );
+    expect(bumpEnsure).toBeDefined();
+    expect(bumpEnsure!.runner_revision).toBe(8);
+    expect(bumpEnsure!.runtime).toEqual({
+      type: "codex",
+      model: dynamicModel,
+      reasoning_effort: "high",
+    });
+
+    // Starting an operation on adopted agent-adopt-rev7 uses runner_revision=7 directly.
+    await gateway.startOperation(
+      operationTarget({
+        agentId: "agent-adopt-rev7",
+        runtime: { type: "codex", model: dynamicModel },
+      }),
+    );
+    const opStart = peer.sent.find(
+      (
+        frame,
+      ): frame is Extract<AgentToDaemonEnvelope, { type: "operation.start" }> =>
+        frame.type === "operation.start",
+    );
+    expect(opStart?.runner_revision).toBe(7);
+    conn.disconnect();
+  });
+
+  it("delivers real offline-completed DSH operation result replayed before post-welcome diagnostics barrier even when target model is absent from catalog (P1-D)", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      operationCancelTimeoutMs: 60_000,
+      postWelcomeDshSyncTimeoutMs: 5_000,
+    });
+    const dshModel = "deepseek-official/deepseek-chat";
+    placeAgent(
+      gateway,
+      placement({
+        agentId: "agent-dsh-offline",
+        runtime: { type: "dsh", model: dshModel },
+      }),
+    );
+    const fullDiagnostics = [
+      ...runtimeDiagnostics({ ready: ["codex"] }),
+      {
+        type: "dsh" as const,
+        status: "ready" as const,
+        protocol: "acp" as const,
+        version: "0.3.0-rc.4",
+        checked_at: "2026-07-30T00:00:00.000Z",
+        models: [
+          {
+            id: dshModel,
+            label: "DeepSeek Chat",
+            is_default: true,
+            allowed_reasoning_effort: ["low", "high"],
+          },
+        ],
+      },
+    ] as RunnerHello["runtime_diagnostics"];
+    const makeLegacyHello = (): RunnerHello => ({
+      ...hello(),
+      runtimes: ["codex"],
+      runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+    });
+
+    const peer1 = new RecordingPeer();
+    const conn1 = await gateway.acceptConnection(
+      principal(),
+      makeLegacyHello(),
+      peer1,
+    );
+    await conn1.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      revision: 1,
+      sent_at: "2026-07-30T00:00:01.000Z",
+      runtime_diagnostics: fullDiagnostics,
+    });
+    const ensured = requireCommand(peer1, "agent_runner.ensure");
+    await acknowledgeReady(conn1, ensured);
+
+    const operation = await gateway.startOperation(
+      operationTarget({
+        agentId: "agent-dsh-offline",
+        runtime: { type: "dsh", model: dshModel },
+      }),
+    );
+    const started = peer1.sent.find(
+      (
+        frame,
+      ): frame is Extract<AgentToDaemonEnvelope, { type: "operation.start" }> =>
+        frame.type === "operation.start",
+    );
+    if (!started) throw new Error("Expected operation.start");
+    const opIdentity = {
+      protocol_version: started.protocol_version,
+      host_access: started.host_access,
+      tenant_id: started.tenant_id,
+      registration_id: started.registration_id,
+      assignment_revision: started.assignment_revision,
+      runner_id: started.runner_id,
+      execution_context_key: started.execution_context_key,
+      runtime_instance_id: started.runtime_instance_id,
+      context_view_ref: started.context_view_ref,
+      agent_id: started.agent_id,
+      operation_id: started.operation_id,
+      connection_epoch: started.connection_epoch,
+      runner_revision: started.runner_revision,
+      generation: started.generation,
+      execution_lease_id: started.execution_lease_id,
+      workspace_grant_id: started.workspace_grant_id,
+      runtime_type: started.runtime_type,
+    };
+    await conn1.receive({
+      ...opIdentity,
+      type: "operation.accepted",
+      command_id: started.command_id,
+      runner_pid: 100,
+      seq: 1,
+    });
+
+    // Disconnect; DSH operation completes on Daemon while offline.
+    conn1.disconnect();
+    const peer2 = new RecordingPeer();
+    const conn2 = await gateway.acceptConnection(
+      principal(),
+      makeLegacyHello(),
+      peer2,
+    );
+
+    // Daemon replays operation.completed FIRST before sending the post-welcome
+    // runtime_diagnostics barrier (which even temporarily lacks dshModel and
+    // omits the already-completed operation from active_operations).
+    await conn2.receive({
+      ...opIdentity,
+      type: "operation.completed",
+      seq: 2,
+      result: {
+        type: "run",
+        final_response: "completed while offline",
+        session: { threadId: "dsh-offline-thread" },
+      },
+    } as unknown as DaemonToAgentEnvelope);
+
+    await conn2.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      revision: 2,
+      sent_at: "2026-07-30T00:00:06.000Z",
+      runtime_diagnostics: [
+        ...runtimeDiagnostics({ ready: ["codex"] }),
+        {
+          type: "dsh" as const,
+          status: "ready" as const,
+          protocol: "acp" as const,
+          version: "0.3.0-rc.4",
+          checked_at: "2026-07-30T00:00:06.000Z",
+          models: [],
+        },
+      ] as RunnerHello["runtime_diagnostics"],
+      active_operations: [],
+    });
+
+    await expect(operation.result).resolves.toMatchObject({
+      type: "run",
+      final_response: "completed while offline",
+    });
+    expect(
+      peer2.sent.some(
+        (frame) =>
+          frame.type === "cancel" &&
+          frame.target === "operation" &&
+          frame.operation_id === started.operation_id,
+      ),
+    ).toBe(false);
+    conn2.disconnect();
+  });
 });
 
 const waitFor = async (predicate: () => boolean): Promise<void> => {

@@ -1,13 +1,16 @@
 package native
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,23 +19,29 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // BYORSpec describes one Bring-Your-Own-Runtime coding CLI driven over the
 // Agent Client Protocol (ACP) stdio JSON-RPC 2.0 interface.
 type BYORSpec struct {
-	Kind              string
-	DisplayName       string
-	DefaultProgram    string
-	FallbackPrograms  []string
-	ACPArgs           []string
-	SafePrefixArgs    []string
-	SafeSuffixArgs    []string
-	DefaultModelID    string
-	DefaultModelLabel string
-	APIKeyEnv         []string
-	AuthMethodID      string
-	SignInHint        string
+	Kind                string
+	DisplayName         string
+	DefaultProgram      string
+	FallbackPrograms    []string
+	ACPArgs             []string
+	SafePrefixArgs      []string
+	SafeSuffixArgs      []string
+	DefaultModelID      string
+	DefaultModelLabel   string
+	APIKeyEnv           []string
+	AuthMethodID        string
+	SignInHint          string
+	ResumePreference    string
+	AbsoluteMCPCommands bool
 }
 
 // BYORSpecs lists the supported BYOR ACP Runtime adapters in canonical order.
@@ -80,6 +89,18 @@ var BYORSpecs = []BYORSpec{
 		DefaultModelLabel: "Hermes default",
 		APIKeyEnv:         []string{"HERMES_API_KEY"},
 		SignInHint:        "Run hermes login, or configure your Hermes provider credentials",
+	},
+	{
+		Kind:                "dsh",
+		DisplayName:         "DeepSeek Harness",
+		DefaultProgram:      "dsh",
+		ACPArgs:             []string{"--profile", "acp"},
+		DefaultModelID:      DSHDefaultModelID,
+		DefaultModelLabel:   "DeepSeek Harness default",
+		APIKeyEnv:           []string{"DEEPSEEK_API_KEY"},
+		SignInHint:          "Run dsh login, or set DEEPSEEK_API_KEY",
+		ResumePreference:    "resume",
+		AbsoluteMCPCommands: true,
 	},
 }
 
@@ -274,6 +295,17 @@ func parseBYORUsageUpdate(params json.RawMessage) (sessionID string, used *int64
 // handshake, opens an empty session to verify authentication, and extracts any
 // models and optional usage_update context window advertised by the session.
 func ProbeBYORACP(ctx context.Context, kind string, inv Invocation) (BYORProbeResult, error) {
+	if kind == "dsh" {
+		return ProbeDSHACP(ctx, inv, "")
+	}
+	return probeBYORACPWithArgs(ctx, kind, inv, nil)
+}
+
+func probeBYORACPWithArgs(ctx context.Context, kind string, inv Invocation, launchArgs []string) (BYORProbeResult, error) {
+	return probeBYORACPWithArgsAndDefault(ctx, kind, inv, launchArgs, "")
+}
+
+func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invocation, launchArgs []string, fallbackDefaultID string) (BYORProbeResult, error) {
 	byor, ok := byorSpecByKind[kind]
 	if !ok {
 		return BYORProbeResult{}, fmt.Errorf("BYOR runtime %q is unsupported", kind)
@@ -317,7 +349,7 @@ func ProbeBYORACP(ctx context.Context, kind string, inv Invocation) (BYORProbeRe
 		}
 		probeMu.Unlock()
 		signalProbe()
-	}, nil)
+	}, launchArgs)
 	if err != nil {
 		return BYORProbeResult{}, err
 	}
@@ -372,7 +404,7 @@ func ProbeBYORACP(ctx context.Context, kind string, inv Invocation) (BYORProbeRe
 	}
 
 	return BYORProbeResult{
-		Models: byorCatalogFromSession(byor, session, discoveredSize),
+		Models: byorCatalogFromSessionWithDefault(byor, session, discoveredSize, fallbackDefaultID),
 	}, nil
 }
 
@@ -388,13 +420,57 @@ func DiscoverBYORModels(ctx context.Context, kind string, inv Invocation) (Model
 	return res.Models, nil
 }
 
+func byorSessionEffortSupport(options []acpConfigOption) *EffortSupport {
+	var opt *acpConfigOption
+	for i := range options {
+		if options[i].ID == "reasoning_effort" || options[i].Category == "thought_level" {
+			opt = &options[i]
+			break
+		}
+	}
+	if opt == nil {
+		return nil
+	}
+	var efforts effortCatalog
+	defaultEffort := strings.TrimSpace(opt.CurrentValue)
+	if defaultEffort == "" {
+		defaultEffort = "default"
+	}
+	for _, choice := range opt.flattenedChoices() {
+		val := strings.TrimSpace(choice.Value)
+		if val == "" {
+			val = "default"
+		}
+		if !ValidEffortToken(val) {
+			continue
+		}
+		efforts.add(val, strings.TrimSpace(choice.Description))
+	}
+	return efforts.support(defaultEffort)
+}
+
 func byorCatalogFromSession(byor BYORSpec, session acpSession, discoveredContextWindow int) ModelList {
+	return byorCatalogFromSessionWithDefault(byor, session, discoveredContextWindow, "")
+}
+
+func byorCatalogFromSessionWithDefault(byor BYORSpec, session acpSession, discoveredContextWindow int, fallbackDefaultID string) ModelList {
 	var models catalogModels
 	var defaultID string
+	sessionEffort := byorSessionEffortSupport(session.ConfigOptions)
 	if session.Models != nil {
 		defaultID = strings.TrimSpace(session.Models.CurrentModelID)
+		if byor.Kind == "dsh" {
+			if c, _, _, ok := DecodeDSHModelOptionValue(defaultID); ok {
+				defaultID = c
+			}
+		}
 		for _, entry := range session.Models.AvailableModels {
 			id := strings.TrimSpace(entry.ModelID)
+			if byor.Kind == "dsh" {
+				if c, _, _, ok := DecodeDSHModelOptionValue(id); ok {
+					id = c
+				}
+			}
 			if id == "" {
 				continue
 			}
@@ -413,6 +489,7 @@ func byorCatalogFromSession(byor BYORSpec, session acpSession, discoveredContext
 				Label:         label,
 				Provider:      byor.Kind,
 				Default:       isDefault,
+				Effort:        sessionEffort,
 				ContextWindow: cw,
 			})
 		}
@@ -422,8 +499,19 @@ func byorCatalogFromSession(byor BYORSpec, session acpSession, discoveredContext
 			continue
 		}
 		current := strings.TrimSpace(option.CurrentValue)
-		for _, opt := range option.Options {
-			id := strings.TrimSpace(opt.Value)
+		if byor.Kind == "dsh" {
+			if c, _, _, ok := DecodeDSHModelOptionValue(current); ok {
+				current = c
+			}
+		}
+		for _, opt := range option.flattenedChoices() {
+			rawVal := strings.TrimSpace(opt.Value)
+			id := rawVal
+			if byor.Kind == "dsh" {
+				if c, _, _, ok := DecodeDSHModelOptionValue(rawVal); ok {
+					id = c
+				}
+			}
 			if id == "" {
 				continue
 			}
@@ -431,7 +519,7 @@ func byorCatalogFromSession(byor BYORSpec, session acpSession, discoveredContext
 			if label == "" {
 				label = id
 			}
-			isDefault := current != "" && id == current
+			isDefault := current != "" && (id == current || rawVal == option.CurrentValue)
 			cw := LookupBYORContextWindow(byor.Kind, id)
 			if isDefault && discoveredContextWindow > 0 {
 				cw = discoveredContextWindow
@@ -442,6 +530,7 @@ func byorCatalogFromSession(byor BYORSpec, session acpSession, discoveredContext
 				Label:         label,
 				Provider:      byor.Kind,
 				Default:       isDefault,
+				Effort:        sessionEffort,
 				ContextWindow: cw,
 			})
 		}
@@ -469,6 +558,20 @@ func byorCatalogFromSession(byor BYORSpec, session acpSession, discoveredContext
 					RecordBYORContextWindow(byor.Kind, models.models[i].ID, discoveredContextWindow)
 				}
 				break
+			}
+		}
+		if !hasDefault && strings.TrimSpace(fallbackDefaultID) != "" {
+			want := strings.TrimSpace(fallbackDefaultID)
+			for i := range models.models {
+				if strings.EqualFold(models.models[i].ID, want) {
+					models.models[i].Default = true
+					hasDefault = true
+					if discoveredContextWindow > 0 && models.models[i].ContextWindow == 0 {
+						models.models[i].ContextWindow = discoveredContextWindow
+						RecordBYORContextWindow(byor.Kind, models.models[i].ID, discoveredContextWindow)
+					}
+					break
+				}
 			}
 		}
 		if !hasDefault {
@@ -714,7 +817,36 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 	if strings.TrimSpace(prompt) == "" {
 		return nil, fmt.Errorf("%s requires a non-empty prompt", r.spec.DisplayName)
 	}
-	mcpServers, err := acpMCPServers(mcpNamespace(spec.MCPServers))
+	childEnv := r.profile.Env
+	dshHostPlugins := false
+	dshEffectiveHome := ""
+	dshOverlayPatchPath := ""
+	if r.spec.Kind == "dsh" {
+		if patchPath := strings.TrimSpace(localworkspace.EnvLookup(childEnv, localworkspace.DSHOverlayPatchEnvKey)); patchPath != "" {
+			launchArgs = append(launchArgs, "--patch", patchPath)
+			dshOverlayPatchPath = patchPath
+		}
+		hostHome := localworkspace.EnvLookup(childEnv, "HOME")
+		if hostHome == "" {
+			hostHome = localworkspace.EnvLookup(childEnv, "USERPROFILE")
+		}
+		dshEffectiveHome = localworkspace.ResolveHostDSHHome(childEnv, hostHome)
+		dshHostPlugins = strings.TrimSpace(localworkspace.EnvLookup(childEnv, localworkspace.DSHHostPluginsEnvKey)) == "1"
+		sanitized := SanitizeDSHEnvironment(childEnv)
+		for k := range sanitized {
+			if strings.EqualFold(k, localworkspace.DSHOverlayPatchEnvKey) || strings.EqualFold(k, localworkspace.DSHHostPluginsEnvKey) {
+				delete(sanitized, k)
+			}
+		}
+		childEnv = sanitized
+	}
+	mcpServers, err := acpMCPServersWithOptions(mcpNamespace(spec.MCPServers), acpMCPOptions{
+		AbsoluteStdioCommands:         r.spec.AbsoluteMCPCommands,
+		SkipUnsupportedHTTPTransports: r.spec.Kind == "dsh",
+		WorkDir:                       spec.Dir,
+		Env:                           childEnv,
+		Logger:                        r.profile.Logger,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -730,20 +862,24 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 	}
 
 	turn := &byorACPTurn{
-		spec:        r.spec,
-		profile:     r.profile,
-		runSpec:     spec,
-		events:      make(chan Event, antigravityEventBuffer),
-		outcome:     make(chan Outcome, 1),
-		tools:       map[string]BackgroundTool{},
-		requests:    newModelRequestClock(GranularityDelta),
-		releaseTemp: releaseTemp,
+		spec:                r.spec,
+		profile:             r.profile,
+		runSpec:             spec,
+		events:              make(chan Event, antigravityEventBuffer),
+		outcome:             make(chan Outcome, 1),
+		tools:               map[byorToolCallKey]BackgroundTool{},
+		toolCalls:           map[byorToolCallKey]acpUpdate{},
+		requests:            newModelRequestClock(GranularityDelta),
+		releaseTemp:         releaseTemp,
+		dshHostPlugins:      dshHostPlugins,
+		dshEffectiveHome:    dshEffectiveHome,
+		dshOverlayPatchPath: dshOverlayPatchPath,
 	}
 	runCtx, cancel := budgetContext(ctx, spec.Budget)
 	turn.runCtx = runCtx
 	turn.cancel = cancel
 
-	inv := profileInvocation(program, nil, r.profile.Env).WithSandbox(r.profile.SandboxPolicy, r.profile.SandboxApplyOptions, r.profile.OnSandboxCleanup)
+	inv := profileInvocation(program, nil, childEnv).WithSandbox(r.profile.SandboxPolicy, r.profile.SandboxApplyOptions, r.profile.OnSandboxCleanup)
 	proc, err := startBYORACPProcess(inv, r.spec, spec.Dir, turn.handleFrame, launchArgs)
 	if err != nil {
 		cancel()
@@ -759,16 +895,52 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 	return &Run{Events: turn.events, Outcome: turn.outcome}, nil
 }
 
+type byorToolCallKey struct {
+	sessionID  string
+	toolCallID string
+}
+
+type byorPermissionSnapshot struct {
+	toolCall   acpUpdate
+	options    []acpPermissionOption
+	transcript []permission.TranscriptEntry
+}
+
+func cloneACPUpdate(in acpUpdate) acpUpdate {
+	out := in
+	if len(in.RawInput) > 0 {
+		out.RawInput = append(json.RawMessage(nil), in.RawInput...)
+	}
+	if len(in.RawOutput) > 0 {
+		out.RawOutput = append(json.RawMessage(nil), in.RawOutput...)
+	}
+	if len(in.Content) > 0 {
+		out.Content = append(json.RawMessage(nil), in.Content...)
+	}
+	if len(in.Locations) > 0 {
+		out.Locations = slices.Clone(in.Locations)
+	}
+	return out
+}
+
+func isNonNullJSON(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed != "" && trimmed != "null"
+}
+
 type byorACPTurn struct {
-	spec        BYORSpec
-	profile     Profile
-	runSpec     RunSpec
-	runCtx      context.Context
-	cancel      context.CancelFunc
-	proc        *byorACPProcess
-	events      chan Event
-	outcome     chan Outcome
-	releaseTemp func() error
+	spec                BYORSpec
+	profile             Profile
+	runSpec             RunSpec
+	runCtx              context.Context
+	cancel              context.CancelFunc
+	proc                *byorACPProcess
+	events              chan Event
+	outcome             chan Outcome
+	releaseTemp         func() error
+	dshHostPlugins      bool
+	dshEffectiveHome    string
+	dshOverlayPatchPath string
 
 	emitMu       sync.RWMutex
 	eventsClosed bool
@@ -777,7 +949,8 @@ type byorACPTurn struct {
 	textID                    string
 	output                    strings.Builder
 	sawActivity               bool
-	tools                     map[string]BackgroundTool
+	tools                     map[byorToolCallKey]BackgroundTool
+	toolCalls                 map[byorToolCallKey]acpUpdate
 	transcript                acpTranscriptBuffer
 	requests                  *modelRequestClock
 	sessionID                 string
@@ -789,12 +962,6 @@ type byorACPTurn struct {
 	pendingContextWindowAnon  int
 	latestUsedTokens          *int64
 	toolCallCount             int
-}
-
-func (t *byorACPTurn) transcriptSnapshot() []permission.TranscriptEntry {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.transcript.snapshot()
 }
 
 func (t *byorACPTurn) emit(event Event) {
@@ -824,7 +991,17 @@ func (t *byorACPTurn) handleFrame(conn *acpConn, frame acpFrame) {
 		t.handleSessionUpdate(frame.Params)
 	case "session/request_permission":
 		if len(frame.ID) > 0 {
-			go t.handlePermissionRequest(conn, frame.ID, frame.Params)
+			// Freeze an immutable, deep-copied permission snapshot synchronously
+			// on the frame-reader goroutine before any later tool_call_update
+			// can delete or reuse the toolCallId.
+			snapshot, ok := t.capturePermissionSnapshot(frame.Params)
+			if !ok {
+				if conn != nil {
+					_ = conn.respond(frame.ID, acpPermissionOutcome(nil, false))
+				}
+				return
+			}
+			go t.reviewPermissionSnapshot(conn, frame.ID, snapshot)
 		}
 	default:
 		if len(frame.ID) > 0 && conn != nil {
@@ -833,31 +1010,107 @@ func (t *byorACPTurn) handleFrame(conn *acpConn, frame acpFrame) {
 	}
 }
 
-func (t *byorACPTurn) handlePermissionRequest(conn *acpConn, id json.RawMessage, params json.RawMessage) {
+func byorToolName(kind string, update acpUpdate) string {
+	if update.Name != "" {
+		return update.Name
+	}
+	if kind == "dsh" {
+		if title := strings.TrimSpace(update.Title); title != "" && validCatalogToken(title) {
+			return title
+		}
+	}
+	return antigravityToolName(update)
+}
+
+func (t *byorACPTurn) resolveToolCallKeyLocked(sessionID, toolCallID string) byorToolCallKey {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		sid = t.sessionID
+	}
+	return byorToolCallKey{sessionID: sid, toolCallID: toolCallID}
+}
+
+func (t *byorACPTurn) lookupToolCallLocked(sessionID, toolCallID string) (acpUpdate, bool, BackgroundTool, bool) {
+	key := t.resolveToolCallKeyLocked(sessionID, toolCallID)
+	prior, hasPrior := t.toolCalls[key]
+	bg, hasBg := t.tools[key]
+	if !hasPrior && !hasBg && key.sessionID != "" {
+		anonKey := byorToolCallKey{sessionID: "", toolCallID: toolCallID}
+		prior, hasPrior = t.toolCalls[anonKey]
+		bg, hasBg = t.tools[anonKey]
+	}
+	return prior, hasPrior, bg, hasBg
+}
+
+func (t *byorACPTurn) enrichPermissionToolCallLocked(sessionID string, call acpUpdate) acpUpdate {
+	enriched := cloneACPUpdate(call)
+	if enriched.ToolCallID == "" {
+		return enriched
+	}
+	hasRawInput := isNonNullJSON(enriched.RawInput)
+	hasIdentity := enriched.Name != "" || (t.spec.Kind == "dsh" && strings.TrimSpace(enriched.Title) != "")
+	if hasRawInput && hasIdentity {
+		return enriched
+	}
+	prior, hasPrior, bg, hasBg := t.lookupToolCallLocked(sessionID, enriched.ToolCallID)
+	if hasPrior {
+		if enriched.Name == "" {
+			enriched.Name = prior.Name
+		}
+		if enriched.Title == "" {
+			enriched.Title = prior.Title
+		}
+		if enriched.Kind == "" {
+			enriched.Kind = prior.Kind
+		}
+		if !hasRawInput && isNonNullJSON(prior.RawInput) {
+			enriched.RawInput = append(json.RawMessage(nil), prior.RawInput...)
+		}
+		if len(enriched.Locations) == 0 && len(prior.Locations) > 0 {
+			enriched.Locations = slices.Clone(prior.Locations)
+		}
+	}
+	if enriched.Name == "" && hasBg && bg.ToolName != "" && bg.ToolName != "tool" && bg.ToolName != "other" {
+		enriched.Name = bg.ToolName
+	}
+	return enriched
+}
+
+func (t *byorACPTurn) capturePermissionSnapshot(params json.RawMessage) (byorPermissionSnapshot, bool) {
 	var req struct {
-		ToolCall acpUpdate             `json:"toolCall"`
-		Options  []acpPermissionOption `json:"options"`
+		SessionID string                `json:"sessionId"`
+		ToolCall  acpUpdate             `json:"toolCall"`
+		Options   []acpPermissionOption `json:"options"`
 	}
 	if json.Unmarshal(params, &req) != nil || len(req.Options) == 0 {
-		if conn != nil {
-			_ = conn.respond(id, acpPermissionOutcome(nil, false))
-		}
-		return
+		return byorPermissionSnapshot{}, false
 	}
+	t.mu.Lock()
+	enriched := t.enrichPermissionToolCallLocked(req.SessionID, req.ToolCall)
+	transcript := t.transcript.snapshot()
+	t.mu.Unlock()
+	return byorPermissionSnapshot{
+		toolCall:   enriched,
+		options:    append([]acpPermissionOption(nil), req.Options...),
+		transcript: transcript,
+	}, true
+}
+
+func (t *byorACPTurn) reviewPermissionSnapshot(conn *acpConn, id json.RawMessage, snapshot byorPermissionSnapshot) {
 	allow := false
 	if reviewer := t.runSpec.PermissionReviewer; reviewer != nil {
-		toolName := antigravityToolName(req.ToolCall)
-		input := normalizeToolInput(antigravityInput(req.ToolCall.RawInput))
-		isCmd := isACPCommandCall(req.ToolCall, toolName, input)
+		toolName := byorToolName(t.spec.Kind, snapshot.toolCall)
+		input := normalizeToolInput(antigravityInput(snapshot.toolCall.RawInput))
+		isCmd := isACPCommandCall(snapshot.toolCall, toolName, input)
 		prepared := prepareToolReview(
 			t.spec.Kind,
-			req.ToolCall,
+			snapshot.toolCall,
 			toolName,
 			isCmd,
 			input,
 			t.runSpec.Dir,
 			reviewer,
-			t.transcriptSnapshot(),
+			snapshot.transcript,
 		)
 		if !prepared.localDeny {
 			verdict := reviewer.Review(t.runCtx, prepared.request)
@@ -865,8 +1118,21 @@ func (t *byorACPTurn) handlePermissionRequest(conn *acpConn, id json.RawMessage,
 		}
 	}
 	if conn != nil {
-		_ = conn.respond(id, acpPermissionOutcome(req.Options, allow))
+		_ = conn.respond(id, acpPermissionOutcome(snapshot.options, allow))
 	}
+}
+
+// handlePermissionRequest synchronously captures a frozen snapshot and runs
+// the permission review (retained for direct unit tests).
+func (t *byorACPTurn) handlePermissionRequest(conn *acpConn, id json.RawMessage, params json.RawMessage) {
+	snapshot, ok := t.capturePermissionSnapshot(params)
+	if !ok {
+		if conn != nil {
+			_ = conn.respond(id, acpPermissionOutcome(nil, false))
+		}
+		return
+	}
+	t.reviewPermissionSnapshot(conn, id, snapshot)
 }
 
 func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
@@ -958,13 +1224,22 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 		if t.requests != nil {
 			t.requests.item("", observed)
 		}
-		toolName := antigravityToolName(update)
+		toolName := byorToolName(t.spec.Kind, update)
 		callID := antigravityInvocationID(update.ToolCallID)
+		sid := strings.TrimSpace(envelope.SessionID)
 		t.mu.Lock()
+		key := t.resolveToolCallKeyLocked(sid, update.ToolCallID)
 		t.sawActivity = true
 		t.toolCallCount++
 		t.textID = ""
-		t.tools[update.ToolCallID] = BackgroundTool{CallID: callID, ToolName: toolName, StartedAt: observed}
+		if t.tools == nil {
+			t.tools = map[byorToolCallKey]BackgroundTool{}
+		}
+		if t.toolCalls == nil {
+			t.toolCalls = map[byorToolCallKey]acpUpdate{}
+		}
+		t.tools[key] = BackgroundTool{CallID: callID, ToolName: toolName, StartedAt: observed}
+		t.toolCalls[key] = cloneACPUpdate(update)
 		t.transcript.appendToolCall(toolName, update.RawInput)
 		t.mu.Unlock()
 		t.emit(Event{
@@ -976,19 +1251,96 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 			ActivityKind:  antigravityActivity(toolName, update.Kind),
 			ActivityTitle: update.Title,
 		})
-		t.emitToolResult(update, observed)
+		t.emitToolResult(sid, update, observed)
 	case "tool_call_update":
-		t.emitToolResult(update, observed)
+		sid := strings.TrimSpace(envelope.SessionID)
+		if update.Status != "completed" && update.Status != "failed" {
+			t.mergeNonTerminalToolCallUpdate(sid, update, observed)
+			return
+		}
+		t.emitToolResult(sid, update, observed)
 	}
 }
 
-func (t *byorACPTurn) emitToolResult(update acpUpdate, observed time.Time) {
+func (t *byorACPTurn) mergeNonTerminalToolCallUpdate(sessionID string, update acpUpdate, observed time.Time) {
+	if update.ToolCallID == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	key := t.resolveToolCallKeyLocked(sessionID, update.ToolCallID)
+	if t.toolCalls == nil {
+		t.toolCalls = map[byorToolCallKey]acpUpdate{}
+	}
+	if t.tools == nil {
+		t.tools = map[byorToolCallKey]BackgroundTool{}
+	}
+	merged, exists := t.toolCalls[key]
+	if !exists && key.sessionID != "" {
+		anonKey := byorToolCallKey{sessionID: "", toolCallID: update.ToolCallID}
+		if prev, ok := t.toolCalls[anonKey]; ok {
+			merged = prev
+			exists = true
+			delete(t.toolCalls, anonKey)
+			if bg, okBg := t.tools[anonKey]; okBg {
+				t.tools[key] = bg
+				delete(t.tools, anonKey)
+			}
+		}
+	}
+	if !exists {
+		merged = cloneACPUpdate(update)
+	} else {
+		if update.Name != "" {
+			merged.Name = update.Name
+		}
+		if update.Title != "" {
+			merged.Title = update.Title
+		}
+		if update.Kind != "" {
+			merged.Kind = update.Kind
+		}
+		if isNonNullJSON(update.RawInput) {
+			merged.RawInput = append(json.RawMessage(nil), update.RawInput...)
+		}
+		if len(update.Locations) > 0 {
+			merged.Locations = slices.Clone(update.Locations)
+		}
+		if update.Status != "" {
+			merged.Status = update.Status
+		}
+	}
+	t.toolCalls[key] = merged
+	resolvedName := byorToolName(t.spec.Kind, merged)
+	if bg, okBg := t.tools[key]; okBg {
+		if resolvedName != "" && resolvedName != "tool" && resolvedName != "other" {
+			bg.ToolName = resolvedName
+			t.tools[key] = bg
+		}
+	} else {
+		t.tools[key] = BackgroundTool{
+			CallID:    antigravityInvocationID(update.ToolCallID),
+			ToolName:  resolvedName,
+			StartedAt: observed,
+		}
+	}
+}
+
+func (t *byorACPTurn) emitToolResult(sessionID string, update acpUpdate, observed time.Time) {
 	if update.Status != "completed" && update.Status != "failed" {
 		return
 	}
 	t.mu.Lock()
-	bgTool, open := t.tools[update.ToolCallID]
-	delete(t.tools, update.ToolCallID)
+	key := t.resolveToolCallKeyLocked(sessionID, update.ToolCallID)
+	bgTool, open := t.tools[key]
+	if !open && key.sessionID != "" {
+		anonKey := byorToolCallKey{sessionID: "", toolCallID: update.ToolCallID}
+		bgTool, open = t.tools[anonKey]
+		delete(t.tools, anonKey)
+		delete(t.toolCalls, anonKey)
+	}
+	delete(t.tools, key)
+	delete(t.toolCalls, key)
 	t.mu.Unlock()
 	if !open {
 		return
@@ -1007,6 +1359,113 @@ func (t *byorACPTurn) emitToolResult(update acpUpdate, observed time.Time) {
 		InvocationID: antigravityInvocationID(update.ToolCallID),
 		Output:       output,
 	})
+}
+
+func (t *byorACPTurn) applyReasoningEffortOption(sessionID string, options []acpConfigOption, requested string) (updatedOptions []acpConfigOption, rpcAttempted bool, err error) {
+	logger := t.profile.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	wireValue := strings.TrimSpace(requested)
+	if strings.EqualFold(wireValue, "default") {
+		wireValue = ""
+	}
+	var opt *acpConfigOption
+	for i := range options {
+		if options[i].ID == "reasoning_effort" || options[i].Category == "thought_level" {
+			opt = &options[i]
+			break
+		}
+	}
+	if opt == nil {
+		if wireValue == "" {
+			return nil, false, nil
+		}
+		logger.Warn("acp.reasoning_effort.missing_option",
+			"provider", t.spec.Kind,
+			"requested", wireValue,
+		)
+		return nil, false, fmt.Errorf("%s session did not advertise reasoning_effort option for requested effort %q", t.spec.DisplayName, wireValue)
+	}
+	configID := strings.TrimSpace(opt.ID)
+	if configID == "" {
+		configID = "reasoning_effort"
+	}
+	choices := opt.flattenedChoices()
+	if len(choices) > 0 {
+		matched := false
+		for _, choice := range choices {
+			if strings.EqualFold(strings.TrimSpace(choice.Value), wireValue) {
+				wireValue = choice.Value
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			logger.Warn("acp.reasoning_effort.unsupported",
+				"provider", t.spec.Kind,
+				"requested", wireValue,
+			)
+			return nil, false, fmt.Errorf("%s does not offer reasoning_effort=%q", t.spec.DisplayName, wireValue)
+		}
+	}
+	if opt.CurrentValue == wireValue {
+		return nil, false, nil
+	}
+	rawCfg, callErr := t.proc.conn.call(t.runCtx, "session/set_config_option", map[string]any{
+		"sessionId": sessionID,
+		"configId":  configID,
+		"value":     wireValue,
+	})
+	if callErr != nil {
+		logger.Warn("acp.reasoning_effort.apply_failed",
+			"provider", t.spec.Kind,
+			"config_id", configID,
+			"value", wireValue,
+			"error", redact.Text(callErr.Error()),
+		)
+		return nil, false, fmt.Errorf("%s failed to apply reasoning_effort=%q: %w", t.spec.DisplayName, wireValue, callErr)
+	}
+	var cfgRes struct {
+		ConfigOptions []acpConfigOption `json:"configOptions"`
+	}
+	if json.Unmarshal(rawCfg, &cfgRes) == nil && len(cfgRes.ConfigOptions) > 0 {
+		var postOpt *acpConfigOption
+		for i := range cfgRes.ConfigOptions {
+			if cfgRes.ConfigOptions[i].ID == configID || cfgRes.ConfigOptions[i].ID == "reasoning_effort" || cfgRes.ConfigOptions[i].Category == "thought_level" {
+				postOpt = &cfgRes.ConfigOptions[i]
+				break
+			}
+		}
+		if postOpt == nil {
+			logger.Warn("acp.reasoning_effort.not_confirmed",
+				"provider", t.spec.Kind,
+				"config_id", configID,
+				"requested", wireValue,
+			)
+			return cfgRes.ConfigOptions, true, fmt.Errorf("%s did not confirm reasoning_effort=%q in updated configOptions", t.spec.DisplayName, wireValue)
+		}
+		actual := strings.TrimSpace(postOpt.CurrentValue)
+		if !strings.EqualFold(actual, wireValue) {
+			logger.Warn("acp.reasoning_effort.ignored",
+				"provider", t.spec.Kind,
+				"config_id", configID,
+				"requested", wireValue,
+				"actual", redact.Text(actual),
+			)
+			return cfgRes.ConfigOptions, true, fmt.Errorf("%s ignored reasoning_effort=%q (active value remained %q)", t.spec.DisplayName, wireValue, redact.Text(actual))
+		}
+		return cfgRes.ConfigOptions, true, nil
+	}
+	if t.spec.Kind == "dsh" {
+		logger.Warn("acp.reasoning_effort.not_confirmed",
+			"provider", t.spec.Kind,
+			"config_id", configID,
+			"requested", wireValue,
+		)
+		return nil, true, fmt.Errorf("%s did not return configOptions confirming reasoning_effort=%q", t.spec.DisplayName, wireValue)
+	}
+	return nil, true, nil
 }
 
 func byorComposePrompt(prompt string, spec RunSpec, resumed bool) string {
@@ -1045,22 +1504,43 @@ func (t *byorACPTurn) drive(prompt string, mcpServers []any) {
 }
 
 func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
-	if _, err := acpInitialize(t.runCtx, t.proc.conn); err != nil {
+	caps, err := acpInitialize(t.runCtx, t.proc.conn)
+	if err != nil {
 		code, diag := acpErrorFailure(err)
-		return Outcome{Status: statusFailed, FailureCode: code, Diagnostics: diag, Error: t.spec.DisplayName + " initialize failed: " + err.Error()}
+		errMsg := t.spec.DisplayName + " initialize failed: " + err.Error()
+		publicDetail := ""
+		if t.spec.Kind == "dsh" && t.dshHostPlugins {
+			if hint := dshHostPluginStdoutDiagnostic(err, t.proc.conn.nonJSONStdoutSample()); hint != "" {
+				errMsg = hint
+				publicDetail = hint
+			}
+		}
+		return Outcome{Status: statusFailed, FailureCode: code, Diagnostics: diag, Error: errMsg, PublicDetail: publicDetail}
 	}
 
 	var session acpSession
 	resumed := false
 	if t.runSpec.ResumeID != "" {
-		raw, err := byorOpenSession(t.runCtx, t.proc.conn, t.spec, t.profile.Env, func() (json.RawMessage, error) {
-			return t.proc.conn.call(t.runCtx, "session/load", map[string]any{
-				"sessionId":  t.runSpec.ResumeID,
-				"cwd":        t.runSpec.Dir,
-				"mcpServers": mcpServers,
-			})
+		primaryMethod := "session/load"
+		fallbackMethod := "session/resume"
+		if caps.SessionResume || t.spec.ResumePreference == "resume" {
+			primaryMethod = "session/resume"
+			fallbackMethod = "session/load"
+		}
+		resumeParams := map[string]any{
+			"sessionId":  t.runSpec.ResumeID,
+			"cwd":        t.runSpec.Dir,
+			"mcpServers": mcpServers,
+		}
+		raw, resumeErr := byorOpenSession(t.runCtx, t.proc.conn, t.spec, t.profile.Env, func() (json.RawMessage, error) {
+			return t.proc.conn.call(t.runCtx, primaryMethod, resumeParams)
 		})
-		if err == nil {
+		if resumeErr != nil && acpIsMethodNotFound(resumeErr) {
+			raw, resumeErr = byorOpenSession(t.runCtx, t.proc.conn, t.spec, t.profile.Env, func() (json.RawMessage, error) {
+				return t.proc.conn.call(t.runCtx, fallbackMethod, resumeParams)
+			})
+		}
+		if resumeErr == nil {
 			_ = json.Unmarshal(raw, &session)
 			if session.SessionID == "" {
 				session.SessionID = t.runSpec.ResumeID
@@ -1072,8 +1552,19 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 			clear(t.pendingContextWindowBySID)
 			t.pendingContextWindowAnon = 0
 			t.mu.Unlock()
-			if t.runSpec.ResumeRequired {
-				return Outcome{Status: statusFailed, ResumeRefused: true, Error: t.spec.DisplayName + " session resume failed: " + err.Error()}
+			if acpNeedsAuth(resumeErr) {
+				code, diag := acpErrorFailure(resumeErr)
+				return Outcome{Status: statusFailed, FailureCode: code, Diagnostics: diag, Error: t.spec.DisplayName + " session resume failed: " + resumeErr.Error()}
+			}
+			// Stale/unresumable session errors recover cleanly into session/new
+			// unless the caller strictly forbids a fresh session on a non-dsh
+			// runtime. dsh-specific resume refusals stay isolated to dsh.
+			recoverableNotFound := acpIsSessionNotFound(resumeErr)
+			if t.spec.Kind == "dsh" {
+				recoverableNotFound = dshIsRecoverableSessionError(resumeErr)
+			}
+			if t.runSpec.ResumeRequired && (!recoverableNotFound || t.spec.Kind != "dsh") {
+				return Outcome{Status: statusFailed, ResumeRefused: true, Error: t.spec.DisplayName + " session resume failed: " + resumeErr.Error()}
 			}
 		}
 	}
@@ -1094,10 +1585,15 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 		}
 	}
 
-	initialModel := byorSessionCurrentModel(session)
+	initialModel := byorSessionCurrentModelForKind(t.spec.Kind, session)
 	model := strings.TrimSpace(t.runSpec.Model)
-	needsSwitch := model != "" && model != t.spec.DefaultModelID &&
-		(initialModel == "" || !strings.EqualFold(model, initialModel))
+	wireModel := model
+	canonicalRequestedModel := model
+	if t.spec.Kind == "dsh" && model != "" && model != t.spec.DefaultModelID {
+		wireModel, canonicalRequestedModel = ResolveDSHModelOptionValue(model, session)
+	}
+	needsSwitch := canonicalRequestedModel != "" && canonicalRequestedModel != t.spec.DefaultModelID &&
+		(initialModel == "" || !strings.EqualFold(canonicalRequestedModel, initialModel))
 	t.mu.Lock()
 	t.sessionID = session.SessionID
 	if preSize := t.pendingContextWindowBySID[session.SessionID]; preSize > 0 {
@@ -1120,32 +1616,198 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 	t.mu.Unlock()
 
 	var switchErr error
-	if model != "" && model != t.spec.DefaultModelID {
-		if _, err := t.proc.conn.call(t.runCtx, "session/set_config_option", map[string]any{
+	returnedConfigOptions := false
+	// confirmedActiveModel tracks ONLY the active model reported by the latest
+	// ACP session response or configOptions update (never fabricated from the
+	// request). configWriteUnconfirmed records when a config write succeeded
+	// without returning confirmable configOptions.
+	confirmedActiveModel := initialModel
+	configWriteUnconfirmed := false
+	modelRequested := canonicalRequestedModel != "" && canonicalRequestedModel != t.spec.DefaultModelID
+	if wireModel != "" && modelRequested {
+		rawCfg, err := t.proc.conn.call(t.runCtx, "session/set_config_option", map[string]any{
 			"sessionId": session.SessionID,
 			"configId":  "model",
-			"value":     model,
-		}); err != nil {
+			"value":     wireModel,
+		})
+		if err == nil {
+			var cfgRes struct {
+				ConfigOptions []acpConfigOption `json:"configOptions"`
+			}
+			if json.Unmarshal(rawCfg, &cfgRes) == nil && len(cfgRes.ConfigOptions) > 0 {
+				session.ConfigOptions = cfgRes.ConfigOptions
+				if t.spec.Kind == "dsh" {
+					// Clear any earlier frame's session.Models so it can never
+					// shadow updated configOptions.
+					session.Models = nil
+				}
+				returnedConfigOptions = true
+				postModel := byorSessionCurrentModelForKind(t.spec.Kind, session)
+				confirmedActiveModel = postModel
+				configWriteUnconfirmed = postModel == ""
+			} else {
+				confirmedActiveModel = ""
+				configWriteUnconfirmed = true
+			}
+		} else {
+			confirmedActiveModel = ""
+			configWriteUnconfirmed = true
 			_, switchErr = t.proc.conn.call(t.runCtx, "session/set_model", map[string]any{
 				"sessionId": session.SessionID,
-				"modelId":   model,
+				"modelId":   wireModel,
 			})
 		}
 	}
 
-	usageModel := model
-	if usageModel == "" || usageModel == t.spec.DefaultModelID {
-		if initialModel != "" {
-			usageModel = initialModel
+	var warnings []string
+	if effort := strings.TrimSpace(t.runSpec.Effort); effort != "" {
+		updatedOpts, effortRPCSucceeded, effortErr := t.applyReasoningEffortOption(session.SessionID, session.ConfigOptions, effort)
+		if effortRPCSucceeded {
+			if len(updatedOpts) > 0 {
+				session.ConfigOptions = updatedOpts
+				if t.spec.Kind == "dsh" {
+					session.Models = nil
+				}
+				returnedConfigOptions = true
+				postEffortModel := byorSessionCurrentModelForKind(t.spec.Kind, session)
+				confirmedActiveModel = postEffortModel
+				configWriteUnconfirmed = postEffortModel == ""
+			} else {
+				confirmedActiveModel = ""
+				configWriteUnconfirmed = true
+			}
+		}
+		if effortErr != nil {
+			warning := redact.Text(effortErr.Error())
+			warnings = append(warnings, warning)
+			// Emit as EventLog (warning) and retain on Outcome.Warnings so
+			// executor.go logs and preserves the warning instead of dropping it
+			// inside status.changed.
+			t.emit(Event{
+				Kind:       EventLog,
+				Level:      "warn",
+				ObservedAt: time.Now(),
+				SessionID:  session.SessionID,
+				Body:       warning,
+			})
 		}
 	}
-	if needsSwitch && switchErr != nil && initialModel != "" {
-		usageModel = initialModel
+
+	postSwitchModel := ""
+	if returnedConfigOptions {
+		postSwitchModel = byorSessionCurrentModelForKind(t.spec.Kind, session)
 	}
-	if usageModel == "" {
-		usageModel = t.spec.DefaultModelID
+	switchMismatch := needsSwitch && switchErr == nil && returnedConfigOptions &&
+		postSwitchModel != "" && !strings.EqualFold(postSwitchModel, canonicalRequestedModel)
+	switchFailed := needsSwitch && (switchErr != nil || switchMismatch)
+
+	effectiveActiveModel := initialModel
+	if t.spec.Kind == "dsh" {
+		effectiveActiveModel = confirmedActiveModel
+	} else if needsSwitch && !switchFailed {
+		effectiveActiveModel = cmp.Or(postSwitchModel, canonicalRequestedModel)
 	}
-	windowModelKnown := !needsSwitch || switchErr == nil || initialModel != ""
+
+	dshModelMismatch := modelRequested && confirmedActiveModel != "" &&
+		!strings.EqualFold(confirmedActiveModel, canonicalRequestedModel)
+	dshSwitchFailed := switchErr != nil || configWriteUnconfirmed || dshModelMismatch ||
+		(modelRequested && confirmedActiveModel == "")
+
+	// Fail-closed Air-Gap verification AFTER all ACP config writes (model and
+	// reasoning_effort) and BEFORE dispatching session/prompt on dsh:
+	// strictly require server-confirmed configOptions proving a validated local
+	// loopback route; never accept unconfirmed/empty responses or cloud reverts,
+	// and always record a 0-byte blocked_by_airgap audit event on refusal.
+	if t.spec.Kind == "dsh" && airgap.Enabled() {
+		scope := networkactivity.RoomScope(t.profile.ContextKey, t.profile.AgentID, t.profile.ExecutionRunRef)
+		if airgapErr := verifyDSHAirgapActiveRoute(
+			t.dshEffectiveHome,
+			t.dshOverlayPatchPath,
+			confirmedActiveModel,
+			dshSwitchFailed,
+			canonicalRequestedModel,
+			scope,
+		); airgapErr != nil {
+			return Outcome{
+				Status:       statusFailed,
+				SessionID:    session.SessionID,
+				FailureCode:  airgap.FailureCodeCloudModelBlocked,
+				Warnings:     warnings,
+				Error:        airgapErr.Error(),
+				PublicDetail: airgapErr.Error(),
+			}
+		}
+	}
+
+	// Fail-closed ExternalGateway verification AFTER all ACP config writes
+	// (model and reasoning_effort) and BEFORE dispatching session/prompt:
+	// confirm the final verified provider + model pair stayed on the managed
+	// gateway and was never rewritten back to deepseek-official or another model.
+	if t.spec.Kind == "dsh" && strings.TrimSpace(t.runSpec.ExpectedProviderID) != "" {
+		wantProv := strings.TrimSpace(t.runSpec.ExpectedProviderID)
+		_, activeProv, activeMod, decodedOK := DecodeDSHModelOptionValue(confirmedActiveModel)
+		pairMatchesRequest := !modelRequested || strings.EqualFold(confirmedActiveModel, canonicalRequestedModel)
+		if dshSwitchFailed || !decodedOK || !strings.EqualFold(activeProv, wantProv) || activeMod == "" || !pairMatchesRequest {
+			msg := fmt.Sprintf(
+				"DeepSeek Harness final active model (%q) does not match managed external gateway route (%s, requested %q); refusing to send prompt.",
+				confirmedActiveModel,
+				wantProv,
+				canonicalRequestedModel,
+			)
+			return Outcome{
+				Status:       statusFailed,
+				SessionID:    session.SessionID,
+				Warnings:     warnings,
+				Error:        msg,
+				PublicDetail: "DeepSeek Harness could not activate the managed gateway model route.",
+			}
+		}
+	}
+
+	// Fail-closed explicit model verification AFTER all ACP config writes
+	// (model and reasoning_effort) and BEFORE dispatching session/prompt on dsh:
+	// whenever an explicit model was requested (even outside Air-Gap or
+	// ExternalGateway), require server-confirmed configOptions proving the
+	// requested model actually became active; never dispatch session/prompt or
+	// estimate usage from an unconfirmed request.
+	if t.spec.Kind == "dsh" && modelRequested && (dshSwitchFailed || confirmedActiveModel == "" || !strings.EqualFold(confirmedActiveModel, canonicalRequestedModel)) {
+		msg := fmt.Sprintf(
+			"DeepSeek Harness could not confirm requested model %q (final active model: %q); refusing to send prompt.",
+			canonicalRequestedModel,
+			confirmedActiveModel,
+		)
+		return Outcome{
+			Status:       statusFailed,
+			SessionID:    session.SessionID,
+			Warnings:     warnings,
+			Error:        msg,
+			PublicDetail: "DeepSeek Harness could not confirm the requested model.",
+		}
+	}
+
+	usageModel := effectiveActiveModel
+	if t.spec.Kind == "dsh" {
+		// On dsh, never attribute usage to an unconfirmed request or stale
+		// initial model when the latest ACP configOptions did not confirm one.
+		if usageModel == "" {
+			usageModel = t.spec.DefaultModelID
+		}
+	} else {
+		if usageModel == "" || usageModel == t.spec.DefaultModelID {
+			if canonicalRequestedModel != "" && canonicalRequestedModel != t.spec.DefaultModelID && !switchFailed {
+				usageModel = canonicalRequestedModel
+			} else if initialModel != "" {
+				usageModel = initialModel
+			}
+		}
+		if usageModel == "" {
+			usageModel = t.spec.DefaultModelID
+		}
+	}
+	windowModelKnown := !needsSwitch || !switchFailed || initialModel != ""
+	if t.spec.Kind == "dsh" {
+		windowModelKnown = !dshSwitchFailed && confirmedActiveModel != ""
+	}
 	t.mu.Lock()
 	t.switchingModel = false
 	if needsSwitch {
@@ -1175,6 +1837,7 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 	t.textID = ""
 	t.sawActivity = false
 	clear(t.tools)
+	clear(t.toolCalls)
 	t.mu.Unlock()
 	if t.requests != nil {
 		t.requests.begin("", time.Now())
@@ -1188,13 +1851,13 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 		t.prompting = false
 		t.mu.Unlock()
 		if errors.Is(err, context.Canceled) {
-			return Outcome{Status: statusAborted, SessionID: session.SessionID, TurnID: turnID, Error: t.spec.DisplayName + " turn was cancelled"}
+			return Outcome{Status: statusAborted, SessionID: session.SessionID, TurnID: turnID, Warnings: warnings, Error: t.spec.DisplayName + " turn was cancelled"}
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
-			return Outcome{Status: statusTimeout, SessionID: session.SessionID, TurnID: turnID, Error: t.spec.DisplayName + " turn timed out"}
+			return Outcome{Status: statusTimeout, SessionID: session.SessionID, TurnID: turnID, Warnings: warnings, Error: t.spec.DisplayName + " turn timed out"}
 		}
 		code, diag := acpErrorFailure(err)
-		return Outcome{Status: statusFailed, SessionID: session.SessionID, TurnID: turnID, FailureCode: code, Diagnostics: diag, Error: t.spec.DisplayName + " session/prompt failed: " + err.Error()}
+		return Outcome{Status: statusFailed, SessionID: session.SessionID, TurnID: turnID, FailureCode: code, Diagnostics: diag, Warnings: warnings, Error: t.spec.DisplayName + " session/prompt failed: " + err.Error()}
 	}
 
 	var promptRes struct {
@@ -1264,10 +1927,10 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 
 	switch promptRes.StopReason {
 	case "", "end_turn":
-		return Outcome{Status: statusCompleted, SessionID: session.SessionID, TurnID: turnID, Output: output, Usage: usageMap, LastUsage: lastUsageMap}
+		return Outcome{Status: statusCompleted, SessionID: session.SessionID, TurnID: turnID, Output: output, Usage: usageMap, LastUsage: lastUsageMap, Warnings: warnings}
 	case "cancelled":
-		return Outcome{Status: statusAborted, SessionID: session.SessionID, TurnID: turnID, Output: output, Usage: usageMap, LastUsage: lastUsageMap, Error: t.spec.DisplayName + " turn was cancelled"}
+		return Outcome{Status: statusAborted, SessionID: session.SessionID, TurnID: turnID, Output: output, Usage: usageMap, LastUsage: lastUsageMap, Warnings: warnings, Error: t.spec.DisplayName + " turn was cancelled"}
 	default:
-		return Outcome{Status: statusFailed, SessionID: session.SessionID, TurnID: turnID, Output: output, Usage: usageMap, LastUsage: lastUsageMap, Error: t.spec.DisplayName + " stopped the turn: " + promptRes.StopReason}
+		return Outcome{Status: statusFailed, SessionID: session.SessionID, TurnID: turnID, Output: output, Usage: usageMap, LastUsage: lastUsageMap, Warnings: warnings, Error: t.spec.DisplayName + " stopped the turn: " + promptRes.StopReason}
 	}
 }

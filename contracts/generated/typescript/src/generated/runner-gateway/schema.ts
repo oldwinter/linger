@@ -426,6 +426,7 @@ export const runnerGatewayEnvelopeSchema = {
         "runtime_health",
         "host_memory_pressure_policy",
         "compaction_token_details",
+        "dsh_runtime",
       ],
     },
     ReasoningEffort: {
@@ -465,6 +466,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         status: {
@@ -717,7 +719,7 @@ export const runnerGatewayEnvelopeSchema = {
     RuntimeDiagnostics: {
       type: "array",
       minItems: 1,
-      maxItems: 8,
+      maxItems: 9,
       items: {
         $ref: "#/$defs/RuntimeDiagnostic",
       },
@@ -904,6 +906,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         status: {
@@ -1305,6 +1308,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         kind: {
@@ -1996,6 +2000,7 @@ export const runnerGatewayEnvelopeSchema = {
                 "cursor",
                 "opencode",
                 "hermes",
+                "dsh",
               ],
             },
             kind: {
@@ -2039,6 +2044,7 @@ export const runnerGatewayEnvelopeSchema = {
                 "cursor",
                 "opencode",
                 "hermes",
+                "dsh",
               ],
             },
             items: {
@@ -2087,6 +2093,7 @@ export const runnerGatewayEnvelopeSchema = {
                 "cursor",
                 "opencode",
                 "hermes",
+                "dsh",
               ],
             },
             skill_name: {
@@ -2147,6 +2154,7 @@ export const runnerGatewayEnvelopeSchema = {
                 "cursor",
                 "opencode",
                 "hermes",
+                "dsh",
               ],
             },
             skill_name: {
@@ -2525,6 +2533,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         runtime_model: {
@@ -2727,6 +2736,7 @@ export const runnerGatewayEnvelopeSchema = {
                 "cursor",
                 "opencode",
                 "hermes",
+                "dsh",
               ],
             },
             local_model_id: {
@@ -3883,6 +3893,8 @@ export const runnerGatewayEnvelopeSchema = {
         "local_ocr",
         "hardware_accel_get",
         "hardware_accel_set",
+        "dsh_settings_get",
+        "dsh_settings_set",
         "local_benchmark_start",
         "local_benchmark_status",
         "local_benchmark_cancel",
@@ -8767,6 +8779,7 @@ export const runnerGatewayEnvelopeSchema = {
               "cursor",
               "opencode",
               "hermes",
+              "dsh",
             ],
           },
         },
@@ -8975,6 +8988,22 @@ export const runnerGatewayEnvelopeSchema = {
           description:
             "Whether this Windows Computer has a usable non-WSL Git Bash runtime for dual-shell Pi runs. Sent only when runner.welcome service_features advertises windows_git_bash.",
           type: "boolean",
+        },
+        active_operations: {
+          description:
+            "Active Operations withheld from runner.hello before runner.welcome negotiated dsh_runtime. Sent only when runner.welcome service_features advertises dsh_runtime.",
+          type: "array",
+          items: {
+            $ref: "#/$defs/ActiveOperation",
+          },
+        },
+        agent_runners: {
+          description:
+            "Retained Agent Runner snapshots withheld from runner.hello before runner.welcome negotiated dsh_runtime. Sent only when runner.welcome service_features advertises dsh_runtime.",
+          type: "array",
+          items: {
+            $ref: "#/$defs/AgentRunnerSnapshot",
+          },
         },
       },
     },
@@ -9315,6 +9344,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         model: {
@@ -9996,6 +10026,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         session_id: {
@@ -10147,6 +10178,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         host_access: {
@@ -10292,6 +10324,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
       },
@@ -10629,6 +10662,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         execution_context_key: {
@@ -10724,6 +10758,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         execution_context_key: {
@@ -10799,6 +10834,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         model: {
@@ -11955,6 +11991,7 @@ export const runnerGatewayEnvelopeSchema = {
               "cursor",
               "opencode",
               "hermes",
+              "dsh",
               "unknown",
             ],
           },
@@ -12071,6 +12108,7 @@ export const runnerGatewayEnvelopeSchema = {
             "cursor",
             "opencode",
             "hermes",
+            "dsh",
           ],
         },
         runtime_version: {

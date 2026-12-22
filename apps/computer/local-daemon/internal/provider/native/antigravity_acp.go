@@ -30,6 +30,10 @@ const (
 	// acpInvalidParams is the JSON-RPC invalid-params error code Antigravity
 	// returns when a requested model or thinking level is unknown or rejected.
 	acpInvalidParams = -32602
+	// acpMethodNotFound is the JSON-RPC method-not-found error code returned
+	// when an ACP server does not implement an optional method such as
+	// session/load or session/resume.
+	acpMethodNotFound = -32601
 	// defaultACPLabel identifies Antigravity when an ACP connection or error
 	// does not carry a BYOR provider display name.
 	defaultACPLabel = "Antigravity"
@@ -111,12 +115,14 @@ type acpConn struct {
 	handle func(acpFrame)
 	label  string
 
-	writeMu sync.Mutex
-	mu      sync.Mutex
-	nextID  int64
-	pending map[string]func(acpFrame)
-	closed  chan struct{}
-	readErr error
+	writeMu      sync.Mutex
+	mu           sync.Mutex
+	nextID       int64
+	pending      map[string]func(acpFrame)
+	closed       chan struct{}
+	readErr      error
+	nonJSONMu    sync.Mutex
+	nonJSONLines []string
 }
 
 func newACPConn(writer io.Writer, handle func(acpFrame)) *acpConn {
@@ -173,8 +179,10 @@ func (c *acpConn) serve(reader io.Reader) {
 	defer close(c.closed)
 	scanner := newFrameScanner(reader)
 	for scanner.Scan() {
+		rawLine := scanner.Bytes()
 		var frame acpFrame
-		if json.Unmarshal(scanner.Bytes(), &frame) != nil {
+		if json.Unmarshal(rawLine, &frame) != nil {
+			c.recordNonJSONLine(rawLine)
 			continue
 		}
 		if frame.Error != nil {
@@ -195,6 +203,34 @@ func (c *acpConn) serve(reader io.Reader) {
 		}
 	}
 	c.readErr = scanner.Err()
+}
+
+func (c *acpConn) recordNonJSONLine(raw []byte) {
+	line := strings.TrimSpace(string(raw))
+	if line == "" {
+		return
+	}
+	c.nonJSONMu.Lock()
+	defer c.nonJSONMu.Unlock()
+	if len(c.nonJSONLines) >= 5 {
+		return
+	}
+	if len(line) > 200 {
+		line = line[:200] + "..."
+	}
+	c.nonJSONLines = append(c.nonJSONLines, line)
+}
+
+func (c *acpConn) nonJSONStdoutSample() string {
+	if c == nil {
+		return ""
+	}
+	c.nonJSONMu.Lock()
+	defer c.nonJSONMu.Unlock()
+	if len(c.nonJSONLines) == 0 {
+		return ""
+	}
+	return strings.Join(c.nonJSONLines, " | ")
 }
 
 func (c *acpConn) write(value any) error {
@@ -403,6 +439,11 @@ var acpSessionNotFoundHints = []string{
 	"session expired",
 	"no stored session",
 	"could not find session",
+}
+
+func acpIsMethodNotFound(err error) bool {
+	var rpc *acpError
+	return errors.As(err, &rpc) && rpc.Code == acpMethodNotFound
 }
 
 // acpIsSessionNotFound reports whether err is an ACP RPC refusal indicating
@@ -685,8 +726,9 @@ func antigravityConfigOptionValues(options []acpConfigOption, id string) []strin
 	if opt == nil || len(opt.Options) == 0 {
 		return nil
 	}
-	values := make([]string, 0, len(opt.Options)+1)
-	for _, entry := range opt.Options {
+	choices := opt.flattenedChoices()
+	values := make([]string, 0, len(choices)+1)
+	for _, entry := range choices {
 		val := strings.TrimSpace(entry.Value)
 		if val != "" && !slices.Contains(values, val) {
 			values = append(values, val)
@@ -753,14 +795,57 @@ type acpSession struct {
 	ConfigOptions []acpConfigOption `json:"configOptions"`
 }
 
+type acpConfigOptionEntry struct {
+	Value       string                 `json:"value,omitempty"`
+	Name        string                 `json:"name,omitempty"`
+	Description string                 `json:"description,omitempty"`
+	Group       string                 `json:"group,omitempty"`
+	Options     []acpConfigOptionEntry `json:"options,omitempty"`
+}
+
+type acpFlattenedConfigChoice struct {
+	Value       string
+	Name        string
+	Description string
+	Group       string
+	GroupName   string
+}
+
 type acpConfigOption struct {
-	ID           string `json:"id"`
-	Category     string `json:"category"`
-	CurrentValue string `json:"currentValue"`
-	Options      []struct {
-		Value string `json:"value"`
-		Name  string `json:"name"`
-	} `json:"options"`
+	ID           string                 `json:"id"`
+	Name         string                 `json:"name,omitempty"`
+	Category     string                 `json:"category"`
+	CurrentValue string                 `json:"currentValue"`
+	Options      []acpConfigOptionEntry `json:"options"`
+}
+
+// flattenedChoices expands both flat ACP option lists ({ value, name }) and
+// grouped ACP option lists ({ group, name, options: [{ value, name }] }) in
+// wire order.
+func (o acpConfigOption) flattenedChoices() []acpFlattenedConfigChoice {
+	var out []acpFlattenedConfigChoice
+	for _, entry := range o.Options {
+		if len(entry.Options) > 0 || (entry.Group != "" && entry.Value == "") {
+			groupID := strings.TrimSpace(entry.Group)
+			groupName := strings.TrimSpace(entry.Name)
+			for _, sub := range entry.Options {
+				out = append(out, acpFlattenedConfigChoice{
+					Value:       sub.Value,
+					Name:        sub.Name,
+					Description: sub.Description,
+					Group:       groupID,
+					GroupName:   groupName,
+				})
+			}
+			continue
+		}
+		out = append(out, acpFlattenedConfigChoice{
+			Value:       entry.Value,
+			Name:        entry.Name,
+			Description: entry.Description,
+		})
+	}
+	return out
 }
 
 // acpConfigValue returns the CurrentValue of the config option matching id,

@@ -60,6 +60,39 @@ export { AgentRunnerDesiredStateError };
  */
 export class AgentRunnerDesiredState {
   readonly #records = new Map<string, AgentRunnerDesiredRecord>();
+  /** Highest runner_revision observed per (computerId, tenantId, agentId) so
+   * deferred catalog resolution or reconnects never emit a stale revision. */
+  readonly #observedRevisionFloor = new Map<string, number>();
+  /** Snapshots reported on the current connection for assigned placements whose
+   * model catalog has not yet finished loading, preserved until resolved. */
+  readonly #deferredReportedSnapshots = new Map<string, AgentRunnerSnapshot>();
+
+  #noteRevisionFloor(key: string, revision: number): void {
+    const existing = this.#observedRevisionFloor.get(key) ?? 0;
+    if (revision > existing) {
+      this.#observedRevisionFloor.set(key, revision);
+    }
+  }
+
+  /**
+   * Preserves a reported Runner snapshot (and raises its revision floor) when
+   * its assigned placement cannot yet be resolved against the current catalog.
+   */
+  rememberReportedSnapshot(
+    computerId: string,
+    snapshot: AgentRunnerSnapshot,
+  ): void {
+    const key = agentRunnerKey({
+      computerId,
+      tenantId: snapshot.tenant_id,
+      agentId: snapshot.agent_id,
+    });
+    this.#noteRevisionFloor(key, snapshot.runner_revision);
+    const existing = this.#deferredReportedSnapshots.get(key);
+    if (!existing || snapshot.runner_revision >= existing.runner_revision) {
+      this.#deferredReportedSnapshots.set(key, snapshot);
+    }
+  }
 
   /**
    * Replaces a connecting Computer's set: a ready Runner for every placement,
@@ -81,7 +114,16 @@ export class AgentRunnerDesiredState {
         ([, record]) => record.computerId === computerId,
       ),
     );
-    for (const key of previous.keys()) this.#records.delete(key);
+    for (const [key, record] of previous) {
+      this.#noteRevisionFloor(key, record.runnerRevision);
+      this.#records.delete(key);
+    }
+    const computerPrefix = `${computerId}\u0000`;
+    for (const key of [...this.#deferredReportedSnapshots.keys()]) {
+      if (key.startsWith(computerPrefix)) {
+        this.#deferredReportedSnapshots.delete(key);
+      }
+    }
     const reportedByKey = new Map(
       reported.map((snapshot) => [
         agentRunnerKey({
@@ -99,34 +141,45 @@ export class AgentRunnerDesiredState {
       const known = Math.max(
         snapshot?.runner_revision ?? 0,
         previous.get(key)?.runnerRevision ?? 0,
+        this.#observedRevisionFloor.get(key) ?? 0,
       );
       const held =
         snapshot?.state === "ready" &&
         snapshot.runner_revision === known &&
         holdsPlacement(snapshot, placement);
+      const revision = held ? known : nextRevision(known);
+      this.#noteRevisionFloor(key, revision);
       this.#records.set(key, {
         ...placementFields(placement),
-        runnerRevision: held ? known : nextRevision(known),
+        runnerRevision: revision,
         desiredMode: "ready",
         observedMode: held ? "ready" : "unknown",
       });
     }
     for (const [key, snapshot] of reportedByKey) {
+      this.#noteRevisionFloor(key, snapshot.runner_revision);
       if (
         isAssignedPlacement?.(computerId, snapshot.tenant_id, snapshot.agent_id)
       ) {
+        // Retain the snapshot and its revision floor so later catalog backfill
+        // adopts it or advances strictly past snapshot.runner_revision instead
+        // of sending runner_revision=1 and tripping Daemon ErrStale.
+        this.#deferredReportedSnapshots.set(key, snapshot);
         continue;
       }
+      const revision = nextRevision(
+        Math.max(
+          snapshot.runner_revision,
+          previous.get(key)?.runnerRevision ?? 0,
+          this.#observedRevisionFloor.get(key) ?? 0,
+        ),
+      );
+      this.#noteRevisionFloor(key, revision);
       this.#records.set(key, {
         computerId,
         tenantId: snapshot.tenant_id,
         agentId: snapshot.agent_id,
-        runnerRevision: nextRevision(
-          Math.max(
-            snapshot.runner_revision,
-            previous.get(key)?.runnerRevision ?? 0,
-          ),
-        ),
+        runnerRevision: revision,
         desiredMode: "removed",
         observedMode: "unknown",
       });
@@ -138,27 +191,124 @@ export class AgentRunnerDesiredState {
     readonly changed: boolean;
     readonly record: AgentRunnerDesiredRecord;
   } {
+    const { changed, record } = this.adoptOrEnsure(placement);
+    return { changed, record };
+  }
+
+  /**
+   * Like `ensure`, but when a post-welcome sync frame (or an earlier deferred
+   * snapshot on this connection) reports an already-ready Runner snapshot that
+   * matches the placement, adopts that snapshot's revision directly as ready
+   * instead of re-issuing a lower or redundant `agent_runner.ensure`. Always
+   * respects the observed revision floor so revisions never regress.
+   */
+  adoptOrEnsure(
+    placement: AgentRunnerPlacement,
+    reported?: AgentRunnerSnapshot,
+  ): {
+    readonly changed: boolean;
+    readonly adopted: boolean;
+    readonly record: AgentRunnerDesiredRecord;
+  } {
     validatePlacement(placement);
     const key = agentRunnerKey(placement);
+    const deferred = this.#deferredReportedSnapshots.get(key);
+    this.#deferredReportedSnapshots.delete(key);
+    const effectiveReported =
+      reported && deferred
+        ? reported.runner_revision >= deferred.runner_revision
+          ? reported
+          : deferred
+        : (reported ?? deferred);
+    if (effectiveReported) {
+      this.#noteRevisionFloor(key, effectiveReported.runner_revision);
+    }
     const current = this.#records.get(key);
+    const observedFloor = this.#observedRevisionFloor.get(key) ?? 0;
+    const hasHigherObservedRevision =
+      current !== undefined && observedFloor > current.runnerRevision;
+    const hasUnsyncedReportedSnapshot =
+      effectiveReported !== undefined &&
+      current !== undefined &&
+      effectiveReported.runner_revision >= current.runnerRevision &&
+      (current.observedMode !== "ready" ||
+        effectiveReported.runner_revision > current.runnerRevision ||
+        effectiveReported.state !== "ready" ||
+        !holdsPlacement(effectiveReported, placement));
     if (
       current?.desiredMode === "ready" &&
       current.observedMode !== "failed" &&
+      !hasHigherObservedRevision &&
+      !hasUnsyncedReportedSnapshot &&
       current.workspaceGrantId === placement.workspaceGrantId &&
       current.registrationId === placement.registrationId &&
       current.assignmentRevision === placement.assignmentRevision &&
       isDeepStrictEqual(current.runtime, placement.runtime)
     ) {
-      return { changed: false, record: current };
+      return { changed: false, adopted: false, record: current };
     }
+    const known = Math.max(
+      effectiveReported?.runner_revision ?? 0,
+      current?.runnerRevision ?? 0,
+      observedFloor,
+    );
+    const held =
+      effectiveReported?.state === "ready" &&
+      effectiveReported.runner_revision === known &&
+      holdsPlacement(effectiveReported, placement);
+    const revision = held ? known : nextRevision(known);
+    this.#noteRevisionFloor(key, revision);
     const record: AgentRunnerDesiredRecord = {
       ...placementFields(placement),
-      runnerRevision: nextRevision(current?.runnerRevision ?? 0),
+      runnerRevision: revision,
       desiredMode: "ready",
+      observedMode: held ? "ready" : "unknown",
+    };
+    this.#records.set(key, record);
+    return { changed: !held, adopted: held, record };
+  }
+
+  /**
+   * Schedules removal of a Runner reported in a post-welcome sync frame that
+   * is no longer placed on this Computer, advancing past its reported revision.
+   */
+  removeReported(
+    computerId: string,
+    snapshot: AgentRunnerSnapshot,
+  ): AgentRunnerDesiredRecord | undefined {
+    const key = agentRunnerKey({
+      computerId,
+      tenantId: snapshot.tenant_id,
+      agentId: snapshot.agent_id,
+    });
+    this.#deferredReportedSnapshots.delete(key);
+    this.#noteRevisionFloor(key, snapshot.runner_revision);
+    const current = this.#records.get(key);
+    if (
+      current?.desiredMode === "removed" &&
+      current.observedMode !== "failed" &&
+      current.runnerRevision > snapshot.runner_revision
+    ) {
+      return undefined;
+    }
+    const revision = nextRevision(
+      Math.max(
+        snapshot.runner_revision,
+        current?.runnerRevision ?? 0,
+        this.#observedRevisionFloor.get(key) ?? 0,
+      ),
+    );
+    this.#noteRevisionFloor(key, revision);
+    const record: AgentRunnerDesiredRecord = {
+      computerId,
+      tenantId: snapshot.tenant_id,
+      agentId: snapshot.agent_id,
+      runnerRevision: revision,
+      desiredMode: "removed",
       observedMode: "unknown",
     };
     this.#records.set(key, record);
-    return { changed: true, record };
+    return record;
   }
 
   /**
@@ -173,11 +323,18 @@ export class AgentRunnerDesiredState {
       (current.desiredMode === "removed" && current.observedMode !== "failed")
     )
       return undefined;
+    const revision = nextRevision(
+      Math.max(
+        current.runnerRevision,
+        this.#observedRevisionFloor.get(key) ?? 0,
+      ),
+    );
+    this.#noteRevisionFloor(key, revision);
     const record: AgentRunnerDesiredRecord = {
       computerId: current.computerId,
       tenantId: current.tenantId,
       agentId: current.agentId,
-      runnerRevision: nextRevision(current.runnerRevision),
+      runnerRevision: revision,
       desiredMode: "removed",
       observedMode: "unknown",
     };
@@ -190,12 +347,19 @@ export class AgentRunnerDesiredState {
    * its set again from TeamHub and what it reports.
    */
   forget(identity: AgentRunnerIdentity): void {
-    this.#records.delete(agentRunnerKey(identity));
+    const key = agentRunnerKey(identity);
+    this.#records.delete(key);
+    this.#deferredReportedSnapshots.delete(key);
   }
 
   forgetComputer(computerId: string): void {
+    const prefix = `${computerId}\u0000`;
     for (const [key, record] of this.#records)
       if (record.computerId === computerId) this.#records.delete(key);
+    for (const key of [...this.#deferredReportedSnapshots.keys()])
+      if (key.startsWith(prefix)) this.#deferredReportedSnapshots.delete(key);
+    for (const key of [...this.#observedRevisionFloor.keys()])
+      if (key.startsWith(prefix)) this.#observedRevisionFloor.delete(key);
   }
 
   recordsForAgent(agentId: string): readonly AgentRunnerDesiredRecord[] {

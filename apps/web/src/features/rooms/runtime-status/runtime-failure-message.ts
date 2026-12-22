@@ -206,6 +206,7 @@ const executableOverrideEnvVars: Readonly<Record<string, string>> = {
   claude: "LINGER_CLAUDE_PATH",
   codex: "LINGER_CODEX_PATH",
   cursor: "LINGER_CURSOR_PATH",
+  dsh: "LINGER_DSH_PATH",
   gemini: "LINGER_GEMINI_PATH",
   hermes: "LINGER_HERMES_PATH",
   opencode: "LINGER_OPENCODE_PATH",

@@ -9,4 +9,5 @@ export const appNames = {
   cursor: "Cursor CLI",
   opencode: "OpenCode",
   hermes: "Hermes",
+  dsh: "DeepSeek Harness",
 } satisfies Record<Runtime, string>;

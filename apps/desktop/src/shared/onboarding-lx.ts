@@ -32,6 +32,7 @@ export const ONBOARDING_LX_HARNESS_IDS = [
   "cursor",
   "opencode",
   "hermes",
+  "dsh",
 ] as const;
 
 export type OnboardingLxHarnessId = (typeof ONBOARDING_LX_HARNESS_IDS)[number];

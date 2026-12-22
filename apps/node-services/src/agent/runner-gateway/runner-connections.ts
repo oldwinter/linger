@@ -98,6 +98,8 @@ import {
   RunnerUpgradeRequiredError,
 } from "./runner-operation.js";
 
+const POST_WELCOME_DSH_SYNC_TIMEOUT_MS = 10_000;
+
 export class RunnerConnections {
   readonly #startedAtMs: number;
 
@@ -402,7 +404,50 @@ export class RunnerConnections {
       options,
     );
     try {
-      await this.send(connection, this.#welcome(connection, pending));
+      const welcome = this.#welcome(connection, pending);
+      const dshInHello = hello.runtime_diagnostics.some(
+        (diagnostic) => diagnostic.type === "dsh",
+      );
+      const needsPostWelcomeDshSync =
+        Boolean(welcome.service_features?.includes("dsh_runtime")) &&
+        !dshInHello &&
+        (pending.some(
+          (operation) =>
+            !operation.terminal && operation.start.runtime_type === "dsh",
+        ) ||
+          placements.some((placement) => placement.runtimeType === "dsh"));
+      if (needsPostWelcomeDshSync) {
+        connection.awaitingPostWelcomeDshSync = true;
+      }
+      await this.send(connection, welcome);
+      if (needsPostWelcomeDshSync) {
+        const timer = setTimeout(() => {
+          if (
+            !connection.connected ||
+            this.#connections.get(connection.runnerId) !== connection ||
+            !connection.awaitingPostWelcomeDshSync
+          ) {
+            return;
+          }
+          connection.awaitingPostWelcomeDshSync = false;
+          delete connection.postWelcomeDshSyncTimer;
+          logAgentEvent("warn", "runner.connection.dsh_sync_timeout", {
+            computerId: connection.runnerId,
+            connectionEpoch: connection.connectionEpoch,
+            deferredOperations:
+              connection.deferredDshReconcileOperations?.size ?? 0,
+          });
+          // Never retire pending DSH operations as host_restart on a barrier
+          // timeout: an offline-completed operation.completed frame may still
+          // be queued behind slow frames and must not be ACKed/dropped. Close
+          // and disconnect cleanly so the Daemon reconnects with its ledger
+          // intact and replays any retained terminals.
+          connection.peer.close(1012, "Post-welcome DSH sync timed out");
+          this.disconnect(connection);
+        }, this.context.options.postWelcomeDshSyncTimeoutMs ?? POST_WELCOME_DSH_SYNC_TIMEOUT_MS);
+        timer.unref?.();
+        connection.postWelcomeDshSyncTimer = timer;
+      }
       const commandId = `registration-snapshot-${this.context.createId()}`;
       (connection.pendingRegistrationSnapshots ??= new Set()).add(commandId);
       await this.send(connection, {
@@ -786,13 +831,77 @@ export class RunnerConnections {
             this.context.now(),
           );
         }
+        if (
+          envelope.agent_runners !== undefined &&
+          envelope.agent_runners.length > 0
+        ) {
+          // Record reported Runner snapshots and revision floors synchronously
+          // BEFORE publishing the updated runtime_diagnostics catalog or
+          // awaiting computerRegistry.touch, so concurrent cold-start ensure
+          // calls cannot emit stale runner_revision=1 commands.
+          this.owners
+            .lifecycle()
+            .rememberReportedSnapshots(
+              connection.runnerId,
+              envelope.agent_runners,
+            );
+        }
         connection.hello.runtime_diagnostics = envelope.runtime_diagnostics;
+        const addedActiveOperations: RunnerHello["active_operations"] = [];
+        if (envelope.active_operations !== undefined) {
+          this.owners
+            .operations()
+            .validateActiveOperations(envelope.active_operations);
+          const seen = new Set(
+            connection.reportedActiveOperations.map(
+              (operation) => operation.operation_id,
+            ),
+          );
+          const merged = [...connection.reportedActiveOperations];
+          for (const activeOp of envelope.active_operations) {
+            if (!seen.has(activeOp.operation_id)) {
+              seen.add(activeOp.operation_id);
+              merged.push(activeOp);
+              addedActiveOperations.push(activeOp);
+            }
+          }
+          connection.reportedActiveOperations = merged;
+        }
+        if (envelope.agent_runners !== undefined) {
+          const mergedByKey = new Map<
+            string,
+            NonNullable<RunnerHello["agent_runners"]>[number]
+          >();
+          for (const runner of connection.hello.agent_runners ?? []) {
+            mergedByKey.set(`${runner.tenant_id}\0${runner.agent_id}`, runner);
+          }
+          for (const runner of envelope.agent_runners) {
+            const key = `${runner.tenant_id}\0${runner.agent_id}`;
+            const existing = mergedByKey.get(key);
+            if (
+              !existing ||
+              runner.runner_revision >= existing.runner_revision
+            ) {
+              mergedByKey.set(key, runner);
+            }
+          }
+          connection.hello.agent_runners = [...mergedByKey.values()];
+        }
         const previousRuntimes = connection.hello.runtimes;
         connection.hello.runtimes = compatibleRuntimeTypes(
           envelope.runtime_diagnostics,
         );
         if (!sameRuntimeTypes(previousRuntimes, connection.hello.runtimes)) {
           this.notifyLocalComputerReady(connection.runnerId);
+        }
+        if (connection.postWelcomeDshSyncTimer) {
+          // Cancel the barrier timeout synchronously once a valid post-welcome
+          // diagnostics frame has been validated and merged, before the first
+          // await (touch), so a slow TeamHub write cannot spuriously trigger a
+          // 1012 disconnect while awaitingPostWelcomeDshSync stays set until
+          // refreshComputerPlacements finishes deferred reconciliation.
+          clearTimeout(connection.postWelcomeDshSyncTimer);
+          delete connection.postWelcomeDshSyncTimer;
         }
         await this.context.computerRegistry?.touch(connection.runnerId, {
           status: "online",
@@ -835,7 +944,23 @@ export class RunnerConnections {
         });
         await this.owners
           .lifecycle()
-          .refreshComputerPlacements(connection.runnerId);
+          .refreshComputerPlacements(
+            connection.runnerId,
+            envelope.agent_runners,
+          );
+        if (connection.awaitingPostWelcomeDshSync) {
+          connection.awaitingPostWelcomeDshSync = false;
+          await this.owners
+            .operations()
+            .completeDeferredDshReconciliation(
+              connection,
+              addedActiveOperations,
+            );
+        } else if (addedActiveOperations.length > 0) {
+          await this.owners
+            .operations()
+            .cancelOrphanActiveOperations(connection, addedActiveOperations);
+        }
       } finally {
         connection.pendingDiagnosticsRefreshes = Math.max(
           0,
@@ -1130,7 +1255,8 @@ export class RunnerConnections {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes",
+      | "hermes"
+      | "dsh",
   ): boolean {
     const connection = this.#connections.get(runnerId);
     return (
@@ -1254,7 +1380,8 @@ export class RunnerConnections {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes",
+      | "hermes"
+      | "dsh",
   ): boolean {
     if (
       runtimeType !== "codex" &&
@@ -1436,6 +1563,12 @@ export class RunnerConnections {
   }
 
   #cleanupConnectionWaiters(connection: ConnectedRunner): void {
+    if (connection.postWelcomeDshSyncTimer) {
+      clearTimeout(connection.postWelcomeDshSyncTimer);
+      delete connection.postWelcomeDshSyncTimer;
+    }
+    connection.awaitingPostWelcomeDshSync = false;
+    delete connection.deferredDshReconcileOperations;
     this.#finishAgentRunnerHandshake(connection);
     this.owners.capabilities().rejectConnectionWaiters(connection);
     this.owners.localModels().disconnected(connection);

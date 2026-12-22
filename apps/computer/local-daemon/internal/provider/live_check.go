@@ -60,7 +60,7 @@ func checkLive(ctx context.Context, diagnostic RuntimeDiagnostic, environment ma
 		// also accepts a Gemini API key.
 		stdout, err = antigravityLiveReply(ctx, diagnostic.ExecutablePath, environment, timeout)
 	} else if native.IsBYORACPRuntime(diagnostic.Type) {
-		stdout, err = byorLiveReply(ctx, diagnostic.Type, diagnostic.ExecutablePath, environment, timeout)
+		stdout, err = byorLiveReply(ctx, diagnostic.Type, diagnostic.ExecutablePath, environment, tempBase, timeout)
 	} else if diagnostic.Type == "pi" {
 		selected := selectPiLiveCheckModel(diagnostic.Models)
 		if selected == "" {
