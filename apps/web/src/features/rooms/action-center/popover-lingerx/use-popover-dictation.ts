@@ -13,6 +13,7 @@ import { useTranslation } from "@/i18n/use-translation";
 
 import { spokenSeparator } from "../../chat/voice-mode/spoken-text";
 import type { VoiceModeController } from "../../chat/voice-mode/voice-mode-controller";
+import { voiceModeErrorCode } from "../../chat/voice-mode/voice-mode-errors";
 import { useOptionalVoiceModeSession } from "../../chat/voice-mode/voice-mode-session";
 import { isMicrophoneRefused } from "../../voice-control/microphone-devices";
 import { useVoiceMediaPolicy } from "../../voice-control/use-voice-media-policy";
@@ -38,9 +39,9 @@ export type PopoverDictationError =
   | { readonly kind: "permission_denied" }
   | { readonly kind: "runtime"; readonly detail?: string };
 
-export interface PopoverDictationNotice {
-  readonly kind: "partial_unconfirmed";
-}
+export type PopoverDictationNotice =
+  | { readonly kind: "partial_timeout" }
+  | { readonly kind: "partial_error" };
 
 export interface UsePopoverDictationOptions {
   /**
@@ -195,6 +196,7 @@ export function usePopoverDictation({
   const stoppingRunRef = useRef<symbol | null>(null);
   const controllerRef = useRef<VoiceModeController | undefined>(undefined);
   const abortControllerRef = useRef<AbortController | undefined>(undefined);
+  const stopControllerRef = useRef<AbortController | undefined>(undefined);
   const unsubscribeRef = useRef<(() => void) | undefined>(undefined);
   const pagehideCleanupRef = useRef<(() => void) | undefined>(undefined);
 
@@ -281,6 +283,10 @@ export function usePopoverDictation({
 
     unsubscribeRef.current?.();
     unsubscribeRef.current = undefined;
+
+    const stopController = stopControllerRef.current;
+    stopControllerRef.current = undefined;
+    stopController?.abort();
 
     const abortController = abortControllerRef.current;
     abortControllerRef.current = undefined;
@@ -432,29 +438,40 @@ export function usePopoverDictation({
       );
     }
 
-    // Do NOT abort `abortControllerRef` here: `controller.pause()` cuts the
-    // physical mic immediately via `detachInput()` and performs a bounded drain
-    // of trailing finals. Keeping `abortControllerRef` intact allows clicking
-    // Cancel (or switching items / editing / Esc) mid-transcribing to abort
-    // that 15s drain poll instantaneously via `cancelSignal`.
+    // Synchronously cut local microphone capture via `stopSignal` AND break out
+    // of any pending pre-ready opening handshake immediately so zero audio
+    // after clicking Done can be recorded. Keep `abortControllerRef` intact so
+    // a ready session can still drain trailing finals spoken BEFORE Done while
+    // Cancel / Esc / item switch / manual edit mid-drain aborts instantaneously.
+    const stopController = stopControllerRef.current;
+    stopControllerRef.current = undefined;
+    stopController?.abort();
+
     let leftover: string;
     let pauseError: string | undefined;
+    let pauseErrorCode: string | undefined;
+    let pauseCause: unknown;
     try {
       await Promise.all([controller.pause(), controller.whenDeliverySettles()]);
-      leftover = controller.getState().text.trim();
-      pauseError = controller.getState().error;
+      const settled = controller.getState();
+      leftover = settled.text.trim();
+      pauseError = settled.error;
+      pauseErrorCode = settled.errorCode;
     } catch (cause) {
       // Keep any words already captured before drain failure; do not crash stop.
-      leftover = controller.getState().text.trim();
+      pauseCause = cause;
+      const settled = controller.getState();
+      leftover = settled.text.trim();
       pauseError =
-        controller.getState().error ??
-        (cause instanceof Error ? cause.message : undefined);
+        settled.error ?? (cause instanceof Error ? cause.message : undefined);
+      pauseErrorCode = settled.errorCode ?? voiceModeErrorCode(cause);
     } finally {
       if (controllerRef.current === controller) {
         controllerRef.current = undefined;
       }
       if (activeRunRef.current === runId) {
         abortControllerRef.current = undefined;
+        stopControllerRef.current = undefined;
         pagehideCleanupRef.current?.();
         pagehideCleanupRef.current = undefined;
         unsubscribeRef.current?.();
@@ -483,18 +500,25 @@ export function usePopoverDictation({
     activeRunRef.current = null;
     activeEditGenerationRef.current = null;
     stoppingRunRef.current = null;
-    const insertedUnconfirmedAfterError = Boolean(pauseError && leftover);
+    const isDrainTimeout =
+      pauseErrorCode === "drain_timeout" ||
+      (pauseCause instanceof DOMException &&
+        pauseCause.name === "TimeoutError");
+    const notice: PopoverDictationNotice | null =
+      pauseError && leftover
+        ? isDrainTimeout
+          ? { kind: "partial_timeout" }
+          : { kind: "partial_error" }
+        : null;
     setViewState({
       contextKey: expectedContextKey,
       error:
         pauseError && !leftover
-          ? classifyDictationError(undefined, pauseError)
+          ? classifyDictationError(pauseCause, pauseError)
           : null,
       level: 0,
       liveText: "",
-      notice: insertedUnconfirmedAfterError
-        ? { kind: "partial_unconfirmed" }
-        : null,
+      notice,
       speechLoading: false,
       status: "idle",
     });
@@ -585,7 +609,9 @@ export function usePopoverDictation({
               );
             }
             const abort = new AbortController();
+            const stopAbort = new AbortController();
             abortControllerRef.current = abort;
+            stopControllerRef.current = stopAbort;
             return openVoiceMode({
               acquireMicrophone: async () => {
                 if (!isStillCurrent()) {
@@ -643,6 +669,7 @@ export function usePopoverDictation({
               receive,
               roomId: capturedRoomId,
               signal: abort.signal,
+              stopSignal: stopAbort.signal,
             }).catch((cause) => {
               lastRawError = cause;
               throw cause;
@@ -744,9 +771,11 @@ export function usePopoverDictation({
   })();
 
   const noticeMessage =
-    notice?.kind === "partial_unconfirmed"
+    notice?.kind === "partial_timeout"
       ? t(pm.dictationPartialTimeoutNotice)
-      : null;
+      : notice?.kind === "partial_error"
+        ? t(pm.dictationPartialErrorNotice)
+        : null;
 
   return {
     active,

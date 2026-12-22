@@ -51,6 +51,8 @@ export const activityPopoverMessages = defineMessages("activityPopover", {
   dictationFailedSimple: "Voice input could not finish. Please try again.",
   dictationMicBusy: "Microphone is currently in use by another voice session.",
   dictationOffline: "Voice input is unavailable while offline.",
+  dictationPartialErrorNotice:
+    "Voice input ended with an error. Captured text was kept—please review before sending.",
   dictationPartialTimeoutNotice:
     "Transcription timed out. Unconfirmed text was inserted—please review before sending.",
   dictationPermissionDenied:

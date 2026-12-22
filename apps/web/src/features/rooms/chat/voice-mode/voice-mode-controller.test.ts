@@ -871,4 +871,43 @@ describe("Voice Mode microphone refusal", () => {
     expect(pauseSettled).toBe(true);
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("synchronously calls microphone.stop() when pause() runs while open() is still pending", async () => {
+    let resolveOpen!: (conn: {
+      close: () => Promise<void>;
+      commit: () => Promise<void>;
+    }) => void;
+    const stopMic = vi.fn();
+    const closeConn = vi.fn(async () => undefined);
+
+    const controller = new VoiceModeController({
+      open: (_receive, _fail, microphone) => {
+        microphone({
+          setMuted: async () => undefined,
+          stop: stopMic,
+        });
+        return new Promise((resolve) => {
+          resolveOpen = resolve;
+        });
+      },
+      send: async () => undefined,
+    });
+
+    void controller.start();
+    await tick();
+    expect(controller.getState().microphoneActive).toBe(true);
+    expect(controller.getState().status).toBe("connecting");
+
+    const pausing = controller.pause();
+    // Local microphone capture must be cut synchronously BEFORE open() settles.
+    expect(stopMic).toHaveBeenCalledTimes(1);
+
+    resolveOpen({
+      close: closeConn,
+      commit: async () => undefined,
+    });
+    await pausing;
+    expect(closeConn).toHaveBeenCalledTimes(1);
+    expect(controller.getState().status).toBe("paused");
+  });
 });

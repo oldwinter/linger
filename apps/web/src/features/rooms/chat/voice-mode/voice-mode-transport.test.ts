@@ -1029,4 +1029,49 @@ describe("Voice Mode transport boundaries", () => {
     expect(f.routes.closeVoiceSession).toHaveBeenCalledOnce();
     expect(f.release).toHaveBeenCalledOnce();
   });
+
+  it("synchronously cuts microphone capture, breaks out of pre-ready opening, drops post-stop transcripts, and cleans up session/lease when stopSignal fires before ready", async () => {
+    const f = fixture();
+    const stop = new AbortController();
+    // Session stays NOT ready (input_ready_generation: 0 !== credential generation 2)
+    f.routes.getVoiceSession.mockResolvedValue({
+      id: "chat-session",
+      purpose: "chat_dictation",
+      status: "active",
+      credential_generation: 2,
+      input_ready_generation: 0,
+      updated_at: "2026-12-22T10:00:00Z",
+    });
+
+    const opening = openVoiceMode({
+      ...f.options,
+      stopSignal: stop.signal,
+    });
+
+    // Advance until microphone is published and readiness polling has started
+    await vi.advanceTimersByTimeAsync(100);
+    expect(media.publish).toHaveBeenCalledOnce();
+    expect(media.stop).not.toHaveBeenCalled();
+
+    // User clicks Done while session is still pre-ready:
+    // capture track must stop and unpublish SYNCHRONOUSLY (0ms, NOT 12.8s).
+    stop.abort();
+    expect(media.stop).toHaveBeenCalledOnce();
+    expect(media.unpublish).toHaveBeenCalledOnce();
+
+    // Any transcript event arriving after pre-ready Done must be ignored
+    f.options.receive.mockClear();
+    f.feed.subscriptions[0]?.onTranscriptPage({
+      items: [dictationTurn("post-done-turn")],
+      partial_transcript: "spoken after clicking done",
+      partial_end_offset_ms: 400,
+    });
+    const connection = await opening;
+    await connection.close();
+
+    expect(f.options.receive).not.toHaveBeenCalled();
+    expect(media.disconnect).toHaveBeenCalledOnce();
+    expect(f.routes.closeVoiceSession).toHaveBeenCalledOnce();
+    expect(f.release).toHaveBeenCalledOnce();
+  });
 });

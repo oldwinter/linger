@@ -5,7 +5,7 @@ import {
   StopIcon,
 } from "@hugeicons/core-free-icons";
 
-import type { RefObject } from "react";
+import { type RefObject, useRef } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { useTranslation } from "@/i18n/use-translation";
@@ -26,11 +26,25 @@ export interface PopoverDictationStatusStripProps {
  * dictation is connecting, recording, or transcribing, plus clean inline
  * notice/error banners that wrap safely on narrow mobile viewports.
  */
+function isFocusDroppedOrInside(container: HTMLElement | null): boolean {
+  if (typeof document === "undefined") return false;
+  const active = document.activeElement;
+  if (
+    active === null ||
+    active === document.body ||
+    active === document.documentElement
+  ) {
+    return true;
+  }
+  return Boolean(container && container.contains(active));
+}
+
 export function PopoverDictationStatusStrip({
   dictation,
   onReturnFocus,
 }: PopoverDictationStatusStripProps) {
   const { t } = useTranslation();
+  const stripRef = useRef<HTMLDivElement>(null);
 
   if (dictation.active) {
     const isRecording = dictation.status === "recording";
@@ -57,6 +71,7 @@ export function PopoverDictationStatusStrip({
         }
         data-dictation-status={dictation.status}
         data-testid="activity-popover-dictation-bar"
+        ref={stripRef}
         role="status"
       >
         <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -128,7 +143,12 @@ export function PopoverDictationStatusStrip({
             onClick={() => {
               onReturnFocus?.();
               void dictation.stop().finally(() => {
-                onReturnFocus?.();
+                // Only restore focus if the browser dropped it to body or
+                // left it inside the unmounting strip; never steal focus the
+                // user already moved to another control (e.g. Note only).
+                if (isFocusDroppedOrInside(stripRef.current)) {
+                  onReturnFocus?.();
+                }
               });
             }}
             title={t(pm.dictationStop)}
@@ -249,7 +269,9 @@ export function PopoverDictationMicButton({
         if (isRecording) {
           onReturnFocus?.();
           void dictation.stop().finally(() => {
-            onReturnFocus?.();
+            if (isFocusDroppedOrInside(buttonRef?.current ?? null)) {
+              onReturnFocus?.();
+            }
           });
         } else if (!dictation.active) {
           dictation.start();

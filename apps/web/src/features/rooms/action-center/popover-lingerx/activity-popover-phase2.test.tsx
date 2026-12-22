@@ -24,6 +24,7 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { resetComposerAttachmentDraftsForTest } from "../../chat/composer-attachment-drafts";
 import type { VoiceModeEvent } from "../../chat/voice-mode/voice-mode-controller";
+import { VoiceModeFailureError } from "../../chat/voice-mode/voice-mode-errors";
 import { TeamHubEventSync } from "../../event-sync";
 import { InterfaceContext } from "../../interface-mode/workspace-context";
 import {
@@ -62,6 +63,7 @@ interface MockVoiceConnectionHandle {
   readonly releaseMic: ReturnType<typeof vi.fn<() => Promise<void>>>;
   readonly roomId: string;
   readonly signal: AbortSignal;
+  readonly stopSignal?: AbortSignal;
 }
 
 const voiceTransportMock = vi.hoisted(() => ({
@@ -244,6 +246,7 @@ function setupDefaultVoiceTransportMock() {
         releaseMic,
         roomId: input.roomId,
         signal: input.signal,
+        stopSignal: input.stopSignal,
       };
       voiceTransportMock.connections.push(handle);
       return {
@@ -1824,14 +1827,17 @@ describe("Activity Popover Phase 2 — SSE comments, inline tracking revision, a
     expect(screen.queryByTestId("activity-popover-dictation-bar")).toBeNull();
     expect(document.activeElement).toBe(input);
 
-    // P2-4 & P2-5 (Done with drain timeout): unconfirmed partial text is
-    // inserted WITH a clear review notice, and focus returns to textarea
+    // P2-4 & P2-5 (Done with structured drain_timeout): unconfirmed partial text
+    // is inserted WITH a timeout review notice, and focus returns to textarea
     fireEvent.click(micBtn);
     await waitFor(() => expect(voiceTransportMock.connections).toHaveLength(2));
     const conn2 = voiceTransportMock.connections[1]!;
     conn2.close.mockImplementationOnce(async () => {
       await conn2.releaseMic();
-      throw new Error("Voice shutdown unconfirmed after 15s");
+      throw new VoiceModeFailureError(
+        "Voice shutdown unconfirmed after 15s",
+        "drain_timeout",
+      );
     });
     await screen.findByTestId("activity-popover-dictation-bar");
     await act(async () => {
@@ -1846,7 +1852,8 @@ describe("Activity Popover Phase 2 — SSE comments, inline tracking revision, a
     const doneBtn = screen.getByTestId("activity-popover-dictation-stop");
     doneBtn.focus();
     fireEvent.click(doneBtn);
-    // Done must NOT abort cancelSignal during normal drain
+    // Done fires independent stopSignal while keeping cancelSignal un-aborted
+    expect(conn2.stopSignal?.aborted).toBe(true);
     expect(conn2.cancelSignal?.aborted).toBe(false);
 
     const notice = await screen.findByTestId(
@@ -1871,5 +1878,171 @@ describe("Activity Popover Phase 2 — SSE comments, inline tracking revision, a
     const errTextSpan = errBanner.querySelector("span");
     expect(errTextSpan?.className).toContain("break-words");
     expect(errTextSpan?.className).toContain("[overflow-wrap:anywhere]");
+  });
+
+  it("Round 2 P1-1, P2-1, P2-2: pre-ready Done cuts mic immediately without recording post-click words, never steals focus moved to Note only, and distinguishes DELETE 500 from timeout", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const releaseLease = vi.fn();
+    const hardware = makeVoiceControlStub({
+      acquireComposerMicrophone: vi.fn(async () => async () => {
+        releaseLease();
+      }),
+    });
+    const queryClient = makeQueryClient();
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <VoiceControlContext value={hardware}>
+            <ActivityPopoverComposer
+              canSendToRoom
+              itemKey="work_item:wi-r2"
+              onSubmit={vi.fn(async () => undefined)}
+              placeholder="Reply…"
+              showNoteOnlyToggle
+              targetRoomId="room-1"
+              tenantId={tenantId}
+            />
+          </VoiceControlContext>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const input = screen.getByTestId("activity-popover-input");
+    const micBtn = screen.getByTestId("activity-popover-dictate");
+    const noteOnlyBtn = screen.getByTestId("activity-popover-note-only-toggle");
+    await waitFor(() => expect(micBtn).not.toBeDisabled());
+
+    // Round 2 P1-1: Microphone published (microphoneActive=true) while session
+    // is still pre-ready (openVoiceMode has NOT resolved yet).
+    const micStopSpy = vi.fn();
+    const preReadyCloseSpy = vi.fn();
+    let capturedStopSignal: AbortSignal | undefined;
+    let capturedCancelSignal: AbortSignal | undefined;
+    let capturedReceive: ((event: VoiceModeEvent) => void) | undefined;
+    let trackCapturing = true;
+
+    voiceTransportMock.openVoiceMode.mockImplementationOnce(
+      async (inputArg) => {
+        const release = await inputArg.acquireMicrophone();
+        capturedStopSignal = inputArg.stopSignal;
+        capturedCancelSignal = inputArg.cancelSignal;
+        capturedReceive = inputArg.receive;
+        const stopCapture = () => {
+          trackCapturing = false;
+          micStopSpy();
+        };
+        inputArg.stopSignal?.addEventListener("abort", stopCapture, {
+          once: true,
+        });
+        inputArg.microphone?.({
+          setMuted: vi.fn(async () => undefined),
+          stop: stopCapture,
+        });
+        // Stay pending until stopSignal aborts (simulating pre-ready opening wait)
+        await new Promise<void>((resolve) => {
+          if (inputArg.stopSignal?.aborted) {
+            resolve();
+            return;
+          }
+          inputArg.stopSignal?.addEventListener("abort", () => resolve(), {
+            once: true,
+          });
+        });
+        return {
+          close: async () => {
+            preReadyCloseSpy();
+            await release();
+          },
+          commit: async () => undefined,
+        };
+      },
+    );
+
+    fireEvent.click(micBtn);
+    await screen.findByTestId("activity-popover-dictation-bar");
+    expect(
+      screen.getByTestId("activity-popover-dictation-bar"),
+    ).toHaveAttribute("data-dictation-status", "recording");
+    expect(trackCapturing).toBe(true);
+
+    // Click Done while still pre-ready: capture stops SYNCHRONOUSLY!
+    fireEvent.click(screen.getByTestId("activity-popover-dictation-stop"));
+    expect(capturedStopSignal?.aborted).toBe(true);
+    expect(capturedCancelSignal?.aborted).toBe(false);
+    expect(trackCapturing).toBe(false);
+    expect(micStopSpy).toHaveBeenCalled();
+
+    // Post-click speech must NOT enter the draft
+    await act(async () => {
+      if (trackCapturing) {
+        capturedReceive?.({
+          endOffsetMs: 500,
+          id: "post-stop-audio",
+          kind: "turn",
+          text: "spoken after done",
+        });
+      }
+    });
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("activity-popover-dictation-bar")).toBeNull(),
+    );
+    expect(preReadyCloseSpy).toHaveBeenCalledTimes(1);
+    expect(releaseLease).toHaveBeenCalledTimes(1);
+    expect(input).toHaveValue("");
+
+    // Round 2 P2-1 + P2-2: Click Done during transcribing, user moves focus to
+    // "Note only" toggle before stop settles, and DELETE returns immediate 500
+    // with captured text -> focus MUST stay on Note only toggle (not stolen!),
+    // and notice MUST report an end error (NOT "timed out")!
+    setupDefaultVoiceTransportMock();
+    fireEvent.click(micBtn);
+    await waitFor(() => expect(voiceTransportMock.connections).toHaveLength(1));
+    const conn = voiceTransportMock.connections[0]!;
+    let rejectWith500!: () => void;
+    conn.close.mockImplementationOnce(
+      () =>
+        new Promise<void>((_, reject) => {
+          rejectWith500 = () => {
+            void conn
+              .releaseMic()
+              .then(() => reject(new Error("DELETE /v0/voice-sessions 500")));
+          };
+        }),
+    );
+    await screen.findByTestId("activity-popover-dictation-bar");
+    await act(async () => {
+      conn.receive({
+        endOffsetMs: 700,
+        id: "captured-before-500",
+        kind: "speech",
+        text: "keep these captured words",
+      });
+    });
+
+    fireEvent.click(screen.getByTestId("activity-popover-dictation-stop"));
+    expect(
+      screen.getByTestId("activity-popover-dictation-bar"),
+    ).toHaveAttribute("data-dictation-status", "transcribing");
+
+    // User intentionally moves focus to Note only toggle while transcribing drains
+    noteOnlyBtn.focus();
+    expect(document.activeElement).toBe(noteOnlyBtn);
+
+    // Server returns immediate DELETE 500 (NOT drain_timeout)
+    await act(async () => {
+      rejectWith500();
+    });
+
+    const errNotice = await screen.findByTestId(
+      "activity-popover-dictation-notice",
+    );
+    expect(errNotice).toHaveTextContent(/ended with an error/i);
+    expect(errNotice.textContent).not.toMatch(/timed out/i);
+    expect(input).toHaveValue("keep these captured words");
+    // Focus MUST remain on the Note only toggle where the user moved it!
+    expect(document.activeElement).toBe(noteOnlyBtn);
   });
 });

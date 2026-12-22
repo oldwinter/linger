@@ -78,10 +78,17 @@ export async function openVoiceMode(input: {
    * sending `DELETE /v0/voice-sessions/{id}`, and releasing the mic lease).
    */
   cancelSignal?: AbortSignal;
+  /**
+   * Optional stop-capture signal fired when the user clicks Done. Synchronously
+   * stops local microphone capture and immediately breaks out of any pending
+   * pre-ready handshake while still allowing final drain once ready.
+   */
+  stopSignal?: AbortSignal;
   signal: AbortSignal;
 }): Promise<VoiceModeConnection> {
   const requests = new VoiceRequestScope();
-  const { client, signal } = input;
+  const { client, signal, stopSignal } = input;
+  const isStopRequested = () => stopping || Boolean(stopSignal?.aborted);
   signal.throwIfAborted();
   const livekitModulePromise = import("livekit-client");
   const release = await acquireVoiceMicrophone(input.acquireMicrophone, signal);
@@ -95,6 +102,7 @@ export async function openVoiceMode(input: {
   let replyVolume = 1;
   let closed = false;
   let stopping = false;
+  let readyConfirmed = false;
   let closing: Promise<void> | undefined;
   const encoder = new TextEncoder();
   const fromRuntime = (participant: RemoteParticipant | undefined) =>
@@ -162,19 +170,43 @@ export async function openVoiceMode(input: {
     input.microphone?.(undefined);
     input.onConnection?.(undefined);
   };
-  const detachInput = async () => {
+  let detachingInput: Promise<void> | undefined;
+  const detachInput = () => {
     cutAudio();
+    if (detachingInput) return detachingInput;
     // Unpublish is the media boundary; TeamHub owns the resulting drain state.
-    if (room && track)
-      await bounded(
-        room.localParticipant.unpublishTrack(track).then(() => undefined),
+    if (room && track) {
+      const targetRoom = room;
+      const targetTrack = track;
+      detachingInput = bounded(
+        targetRoom.localParticipant
+          .unpublishTrack(targetTrack)
+          .then(() => undefined),
         3_000,
       );
+      return detachingInput;
+    }
+    return Promise.resolve();
   };
-  // Page departure must stop the microphone synchronously, even while a request waits.
+  const openingSignal = stopSignal
+    ? AbortSignal.any([signal, stopSignal])
+    : signal;
+  const handleStopCapture = () => {
+    stopping = true;
+    void detachInput().catch(() => undefined);
+    if (!readyConfirmed) {
+      feedAbort.abort();
+      feed?.();
+    }
+  };
+  // Page departure or Done must stop the microphone synchronously, even while
+  // a request or readiness handshake is still waiting.
   signal.addEventListener("abort", cutAudio, { once: true });
+  stopSignal?.addEventListener("abort", handleStopCapture, {
+    once: true,
+  });
   try {
-    signal.throwIfAborted();
+    openingSignal.throwIfAborted();
     const events = input.events;
     if (!events) throw new Error(translate(m.transcriptionUnavailable));
     const creating = teamHubData(
@@ -186,22 +218,22 @@ export async function openVoiceMode(input: {
     closeAbandonedVoiceSession(
       client,
       creating,
-      () => closed || signal.aborted,
+      () => closed || openingSignal.aborted,
     );
     const livekit = await livekitModulePromise;
     // Start the real browser microphone while TeamHub provisions the session.
     // Its track can then publish as soon as the credential and Room are ready,
     // instead of adding getUserMedia latency after both network round trips.
-    const opening = openVoiceMicrophone(livekit, input.deviceId, signal);
+    const opening = openVoiceMicrophone(livekit, input.deviceId, openingSignal);
     void opening.then(
       (opened) => {
-        if (closed || signal.aborted) opened.stop();
+        if (closed || stopping || openingSignal.aborted) opened.stop();
         else track = opened;
       },
       () => undefined,
     );
-    session = await bounded(creating, 5_000, signal);
-    signal.throwIfAborted();
+    session = await bounded(creating, 5_000, openingSignal);
+    openingSignal.throwIfAborted();
     if (session.purpose !== "chat_dictation")
       throw new Error(translate(m.dictationNotConfirmed));
     const sessionId = session.id;
@@ -210,7 +242,7 @@ export async function openVoiceMode(input: {
       client,
       voiceSessionId: sessionId,
       microphone: opening,
-      signal,
+      signal: openingSignal,
       observe(created, RoomEvent, credential) {
         room = created;
         const subscribeReply = (
@@ -326,11 +358,15 @@ export async function openVoiceMode(input: {
       onSilenceChange: input.onSilenceChange,
     });
     // Local capture is usable independently of the Runtime readiness handshake.
-    // Expose mute now, while transcription continues connecting in the background.
+    // Expose mute and synchronous capture stop while transcription finishes
+    // connecting in the background.
     const microphone: VoiceModeMicrophone = {
       async setMuted(muted) {
         if (stopping || closed || signal.aborted || !track) return;
         await setVoiceMicrophoneMuted(track, muted);
+      },
+      stop() {
+        handleStopCapture();
       },
     };
     input.microphone?.(microphone);
@@ -338,6 +374,7 @@ export async function openVoiceMode(input: {
     const seenTurns = new Set<string>();
     let feedActivity = false;
     const accept = (event: TeamHubVoiceTranscriptEvent) => {
+      if (closed || (stopping && !readyConfirmed)) return;
       if (event.voice_session_id !== sessionId || event.lane !== "live") return;
       if (event.kind === "dictation_turn") {
         feedActivity = true;
@@ -371,6 +408,7 @@ export async function openVoiceMode(input: {
     feed = events.subscribe({
       voiceSessionId: sessionId,
       onTranscriptPage(page) {
+        if (closed || (stopping && !readyConfirmed)) return;
         for (const event of page.items) accept(event);
         if (page.partial_transcript) {
           feedActivity = true;
@@ -383,6 +421,7 @@ export async function openVoiceMode(input: {
         });
       },
       onEvents(page) {
+        if (closed || (stopping && !readyConfirmed)) return;
         for (const item of page.items)
           if (item.transcript) accept(item.transcript);
       },
@@ -394,17 +433,25 @@ export async function openVoiceMode(input: {
     });
     const readyDeadline = Date.now() + 15_000;
     for (;;) {
+      if (isStopRequested()) break;
       if (readinessFailure) throw readinessFailure;
-      const current = await requests.run(
-        (requestSignal) =>
-          teamHubData(
-            client.api.GET("/v0/voice-sessions/{voiceSessionId}", {
-              params: { path: { voiceSessionId: sessionId } },
-              signal: requestSignal,
-            }),
-          ),
-        signal,
-      );
+      let current: TeamHubVoiceSession;
+      try {
+        current = await requests.run(
+          (requestSignal) =>
+            teamHubData(
+              client.api.GET("/v0/voice-sessions/{voiceSessionId}", {
+                params: { path: { voiceSessionId: sessionId } },
+                signal: requestSignal,
+              }),
+            ),
+          openingSignal,
+        );
+      } catch (error) {
+        if (isStopRequested()) break;
+        throw error;
+      }
+      if (isStopRequested()) break;
       if (current.purpose !== "chat_dictation")
         throw new Error(translate(m.authorizationChanged));
       inputStartedOffsetMs = current.input_started_offset_ms;
@@ -427,6 +474,7 @@ export async function openVoiceMode(input: {
           failure,
         );
       if (current.input_ready_generation === credential.generation) {
+        readyConfirmed = true;
         for (const participant of media.room.remoteParticipants.values())
           if (
             participant.isAgent &&
@@ -443,13 +491,21 @@ export async function openVoiceMode(input: {
         // browser participants, so its local visibility cannot gate readiness.
         break;
       }
-      if (feedActivity) break;
+      if (feedActivity) {
+        readyConfirmed = true;
+        break;
+      }
       if (Date.now() >= readyDeadline)
         throw new VoiceModeFailureError(
           translate(m.runtimeNotReady, { seconds: 15 }),
           "runtime_not_ready",
         );
-      await waitForVoiceDelay(200, signal);
+      try {
+        await waitForVoiceDelay(200, openingSignal);
+      } catch (error) {
+        if (isStopRequested()) break;
+        throw error;
+      }
       signal.throwIfAborted();
     }
     const commit = async () => {
@@ -527,7 +583,12 @@ export async function openVoiceMode(input: {
           let failure: unknown;
           const drain = new AbortController();
           const drainTimer = setTimeout(() => {
-            drain.abort(new Error(translate(m.shutdownUnconfirmed)));
+            drain.abort(
+              new VoiceModeFailureError(
+                translate(m.shutdownUnconfirmed),
+                "drain_timeout",
+              ),
+            );
           }, 15_000);
           const drainSignal = input.cancelSignal
             ? AbortSignal.any([
@@ -538,7 +599,7 @@ export async function openVoiceMode(input: {
             : AbortSignal.any([feedAbort.signal, drain.signal]);
           try {
             await detachInput();
-            if (!input.cancelSignal?.aborted) {
+            if (!input.cancelSignal?.aborted && readyConfirmed) {
               for (;;) {
                 const current = await requests.run(
                   (requestSignal) =>
@@ -585,6 +646,7 @@ export async function openVoiceMode(input: {
             feed?.();
             requests.cancel();
             signal.removeEventListener("abort", cutAudio);
+            stopSignal?.removeEventListener("abort", handleStopCapture);
             await bounded(room!.disconnect(), 3_000).catch(() => undefined);
             try {
               await teamHubData(
@@ -614,6 +676,7 @@ export async function openVoiceMode(input: {
     cutAudio();
     if (room) await bounded(room.disconnect(), 3_000).catch(() => undefined);
     signal.removeEventListener("abort", cutAudio);
+    stopSignal?.removeEventListener("abort", handleStopCapture);
     try {
       if (session) await closeVoiceSessionQuietly(client, session.id);
     } finally {

@@ -77,6 +77,8 @@ export interface VoiceModeConnection {
 
 export interface VoiceModeMicrophone {
   setMuted(muted: boolean): Promise<void>;
+  /** Synchronously cuts local microphone capture when pausing before open finishes. */
+  stop?(): void;
 }
 
 /**
@@ -283,8 +285,12 @@ export class VoiceModeController {
     if (this.recoveryTimer !== undefined) clearTimeout(this.recoveryTimer);
     if (this.closing) return this.closing;
     const connection = this.connection;
+    const microphone = this.microphone;
     this.connection = undefined;
     this.microphone = undefined;
+    // Synchronously cut local audio capture even if `open()` has not finished
+    // its readiness handshake yet, so zero audio after Pause/Done is captured.
+    microphone?.stop?.();
     const operation = (async () => {
       try {
         // The transport cuts the physical track before its bounded final drain.
