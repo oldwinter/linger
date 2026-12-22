@@ -29,6 +29,8 @@ import {
 
 export interface CuaHumanTakeoverBannerProps {
   readonly className?: string;
+  readonly roomId?: string;
+  readonly sessionId?: string;
   /** Optional explicit state override for unit tests or isolated previews. */
   readonly stateOverride?: CuaHumanTakeoverState | null;
   readonly onResumeNow?: () => Promise<{ readonly ok: boolean }> | void;
@@ -38,26 +40,30 @@ export interface CuaHumanTakeoverBannerProps {
 
 /**
  * Calm, Raycast-styled runtime pause strip shown only while real human
- * mouse/keyboard input has paused local computer control. Zero visual noise
- * when unpaused.
+ * mouse/keyboard input has paused local computer control for this room.
+ * Zero visual noise when unpaused.
  */
 export function CuaHumanTakeoverBanner({
   className,
   onKeepControl,
   onResumeNow,
   onStopControl,
+  roomId,
+  sessionId,
   stateOverride,
 }: CuaHumanTakeoverBannerProps) {
   const t = useT();
-  const liveState = useCuaHumanTakeoverState();
-  const state = stateOverride !== undefined ? stateOverride : liveState;
+  const live = useCuaHumanTakeoverState();
+  const state = stateOverride !== undefined ? stateOverride : live.state;
+  const controlsAvailable =
+    stateOverride !== undefined ? true : live.connectedToDaemon;
 
   const isCountdown = state?.status === "paused_countdown";
   const isManual = state?.status === "paused_manual";
   const isVisible = Boolean(state && state.paused && (isCountdown || isManual));
 
   const anchorKey = state
-    ? `${state.status}:${state.remainingMs}:${state.updatedAt}`
+    ? `${state.pauseId ?? ""}:${state.stateSeq ?? 0}:${state.status}:${state.remainingMs}:${state.updatedAt}`
     : "idle";
   const [anchor, setAnchor] = useState(() => ({
     key: anchorKey,
@@ -110,12 +116,18 @@ export function CuaHumanTakeoverBanner({
     ? computeCountdownPercent(remainingMs, totalDelayMs)
     : 0;
   const remainingLabel = formatRemainingSeconds(remainingMs);
+  const controlOptions = {
+    ...(state.pauseId ? { pauseId: state.pauseId } : {}),
+    ...(roomId ? { roomId } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    scope: roomId ? ("room" as const) : ("device" as const),
+  };
 
   async function runAction(
     kind: "resume" | "keep" | "stop",
     fn: () => Promise<{ readonly ok: boolean } | void> | void,
   ) {
-    if (busyRef.current || pendingAction !== null) return;
+    if (busyRef.current || pendingAction !== null || !controlsAvailable) return;
     busyRef.current = true;
     setPendingAction(kind);
     setActionError(null);
@@ -163,6 +175,7 @@ export function CuaHumanTakeoverBanner({
           : "border-border",
         className,
       )}
+      data-pause-id={state.pauseId ?? ""}
       data-state={state.status}
       data-testid="cua-human-takeover-banner"
     >
@@ -189,6 +202,14 @@ export function CuaHumanTakeoverBanner({
             >
               {statusText}
             </p>
+            {state.listenerDegraded ? (
+              <p
+                className="mt-0.5 text-[11px] leading-4 text-(--app-status-warning-text)"
+                data-testid="cua-human-takeover-banner-degraded"
+              >
+                {t(m.bannerListenerDegradedHint)}
+              </p>
+            ) : null}
             {actionError ? (
               <p
                 className="mt-1 text-[11px] leading-4 text-app-danger"
@@ -204,10 +225,14 @@ export function CuaHumanTakeoverBanner({
           <Button
             data-testid="cua-human-takeover-resume-btn"
             data-voice-risk="never"
-            disabled={pendingAction !== null}
+            disabled={!controlsAvailable || pendingAction !== null}
             loading={pendingAction === "resume"}
             onClick={() =>
-              void runAction("resume", onResumeNow ?? resumeCuaHumanTakeoverNow)
+              void runAction(
+                "resume",
+                onResumeNow ??
+                  (() => resumeCuaHumanTakeoverNow(controlOptions)),
+              )
             }
             size="compact"
             tone="primary"
@@ -220,10 +245,13 @@ export function CuaHumanTakeoverBanner({
             <Button
               data-testid="cua-human-takeover-keep-btn"
               data-voice-risk="never"
-              disabled={pendingAction !== null}
+              disabled={!controlsAvailable || pendingAction !== null}
               loading={pendingAction === "keep"}
               onClick={() =>
-                void runAction("keep", onKeepControl ?? keepCuaHumanControl)
+                void runAction(
+                  "keep",
+                  onKeepControl ?? (() => keepCuaHumanControl(controlOptions)),
+                )
               }
               size="compact"
               tone="secondary"
@@ -235,10 +263,13 @@ export function CuaHumanTakeoverBanner({
             <Button
               data-testid="cua-human-takeover-stop-btn"
               data-voice-risk="never"
-              disabled={pendingAction !== null}
+              disabled={!controlsAvailable || pendingAction !== null}
               loading={pendingAction === "stop"}
               onClick={() =>
-                void runAction("stop", onStopControl ?? stopCuaHumanControl)
+                void runAction(
+                  "stop",
+                  onStopControl ?? (() => stopCuaHumanControl(controlOptions)),
+                )
               }
               size="compact"
               tone="danger"
@@ -261,8 +292,8 @@ export function CuaHumanTakeoverBanner({
           role="progressbar"
         >
           <div
-            className="h-full bg-app-warning transition-[width] duration-100 ease-linear motion-reduce:transition-none"
-            style={{ width: `${percent}%` }}
+            className="h-full w-full origin-left bg-app-warning transition-transform duration-100 ease-linear motion-reduce:transition-none"
+            style={{ transform: `scaleX(${percent / 100})` }}
           />
         </div>
       ) : null}

@@ -5,6 +5,8 @@ package uiruntime
 import (
 	"runtime"
 	"sync"
+	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -14,6 +16,7 @@ const (
 	winWHKeyboardLL = 13
 	winWHMouseLL    = 14
 	winWMQuit       = 0x0012
+	winPMNoRemove   = 0x0000
 )
 
 var (
@@ -24,7 +27,9 @@ var (
 	procUnhookWindowsHookEx = user32DLL.NewProc("UnhookWindowsHookEx")
 	procCallNextHookEx      = user32DLL.NewProc("CallNextHookEx")
 	procGetMessageW         = user32DLL.NewProc("GetMessageW")
+	procPeekMessageW        = user32DLL.NewProc("PeekMessageW")
 	procPostThreadMessageW  = user32DLL.NewProc("PostThreadMessageW")
+	procGetCursorPos        = user32DLL.NewProc("GetCursorPos")
 	procGetCurrentThreadID  = kernel32DLL.NewProc("GetCurrentThreadId")
 	procRtlMoveMemory       = ntdllDLL.NewProc("RtlMoveMemory")
 )
@@ -37,17 +42,6 @@ type winPoint struct {
 type winMSLLHookStruct struct {
 	Pt          winPoint
 	MouseData   uint32
-	Flags       uint32
-	Time        uint32
-	DwExtraInfo uintptr
-}
-
-// winKBDLLHookStruct mirrors Win32 KBDLLHOOKSTRUCT memory layout.
-// Note: vkCode and scanCode fields are intentionally unexported padding and
-// are NEVER read, copied, logged, or forwarded (zero keylogging invariant).
-type winKBDLLHookStruct struct {
-	_           uint32 // vkCode (intentionally unread)
-	_           uint32 // scanCode (intentionally unread)
 	Flags       uint32
 	Time        uint32
 	DwExtraInfo uintptr
@@ -70,7 +64,7 @@ var (
 )
 
 func winMouseHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
-	if nCode >= 0 && lParam != 0 {
+	if nCode >= 0 && lParam != 0 && isWindowsMouseTriggerMessage(uint32(wParam)) {
 		var info winMSLLHookStruct
 		//nolint:gosec // Copy Win32 MSLLHOOKSTRUCT from OS callback lParam into stack struct.
 		_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&info)), lParam, unsafe.Sizeof(info))
@@ -87,12 +81,19 @@ func winMouseHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 	return ret
 }
 
+// winKeyboardHookProc strictly obeys the zero-keylogging redline: it filters
+// wParam first, then reads ONLY KBDLLHOOKSTRUCT.flags (offset 8, 4 bytes) and
+// KBDLLHOOKSTRUCT.dwExtraInfo (offset 16, sizeof(uintptr)). Bytes 0..7
+// (vkCode and scanCode) are NEVER read, copied, or allocated.
 func winKeyboardHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
-	if nCode >= 0 && lParam != 0 {
-		var info winKBDLLHookStruct
-		//nolint:gosec // Copy Win32 KBDLLHOOKSTRUCT from OS callback lParam; vkCode/scanCode padding stays unread.
-		_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&info)), lParam, unsafe.Sizeof(info))
-		if sig, ok := ClassifyWindowsKeyboardEvent(uint32(wParam), info.Flags, info.DwExtraInfo); ok {
+	if nCode >= 0 && lParam != 0 && isWindowsKeyboardTriggerMessage(uint32(wParam)) {
+		var flags uint32
+		var extraInfo uintptr
+		//nolint:gosec // Read ONLY flags (offset 8, 4B) and dwExtraInfo (offset 16); never read vkCode/scanCode (0..7).
+		_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&flags)), lParam+winKBDLLFlagsOffset, winKBDLLFlagsSize)
+		//nolint:gosec // Read ONLY dwExtraInfo (offset 16); never read vkCode/scanCode (0..7).
+		_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&extraInfo)), lParam+winKBDLLExtraInfoOffset, winKBDLLExtraInfoSize)
+		if sig, ok := ClassifyWindowsKeyboardEvent(uint32(wParam), flags, extraInfo); ok {
 			winHookActiveMu.RLock()
 			cb := winHookOnSignal
 			winHookActiveMu.RUnlock()
@@ -108,6 +109,7 @@ func winKeyboardHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 type windowsInputMonitor struct {
 	mu       sync.Mutex
 	running  bool
+	stopping atomic.Bool
 	threadID uint32
 	done     chan struct{}
 }
@@ -117,15 +119,24 @@ func newPlatformInputMonitor(_ func(int) bool) InputMonitor {
 }
 
 func (m *windowsInputMonitor) Start(onSignal func(InputSignal)) (bool, error) {
+	ev, err := m.StartWithHealth(onSignal, nil)
+	return ev.Health != MonitorHealthActive, err
+}
+
+func (m *windowsInputMonitor) StartWithHealth(
+	onSignal func(InputSignal),
+	onHealth func(MonitorStatusEvent),
+) (MonitorStatusEvent, error) {
 	if onSignal == nil {
-		return true, nil
+		return MonitorStatusEvent{Health: MonitorHealthUnavailable, Reason: "no_callback"}, nil
 	}
 	m.mu.Lock()
 	if m.running {
 		m.mu.Unlock()
-		return false, nil
+		return MonitorStatusEvent{Health: MonitorHealthActive}, nil
 	}
 	m.running = true
+	m.stopping.Store(false)
 	done := make(chan struct{})
 	m.done = done
 	m.mu.Unlock()
@@ -135,7 +146,7 @@ func (m *windowsInputMonitor) Start(onSignal func(InputSignal)) (bool, error) {
 	winHookActiveMu.Unlock()
 
 	type startResult struct {
-		ok       bool
+		health   MonitorStatusEvent
 		threadID uint32
 	}
 	startedCh := make(chan startResult, 1)
@@ -148,10 +159,19 @@ func (m *windowsInputMonitor) Start(onSignal func(InputSignal)) (bool, error) {
 		tidRaw, _, _ := procGetCurrentThreadID.Call()
 		tid := uint32(tidRaw)
 
+		// Force creation of the thread's Win32 message queue before reporting
+		// ready so PostThreadMessageW(WM_QUIT) from an immediate Stop() never
+		// races against queue initialization.
+		var initMsg winMsg
+		//nolint:gosec // PeekMessageW initializes the thread message queue with a stack MSG.
+		_, _, _ = procPeekMessageW.Call(uintptr(unsafe.Pointer(&initMsg)), 0, 0, 0, winPMNoRemove)
+
 		mouseHook, _, _ := procSetWindowsHookExW.Call(winWHMouseLL, winMouseCB, 0, 0)
 		kbHook, _, _ := procSetWindowsHookExW.Call(winWHKeyboardLL, winKeyboardCB, 0, 0)
 		if mouseHook == 0 && kbHook == 0 {
-			startedCh <- startResult{ok: false}
+			startedCh <- startResult{
+				health: MonitorStatusEvent{Health: MonitorHealthUnavailable, Reason: "hook_failed"},
+			}
 			return
 		}
 		defer func() {
@@ -163,19 +183,47 @@ func (m *windowsInputMonitor) Start(onSignal func(InputSignal)) (bool, error) {
 			}
 		}()
 
-		startedCh <- startResult{ok: true, threadID: tid}
+		// Establish initial pointer anchor so the very first large move pauses.
+		var pt winPoint
+		//nolint:gosec // GetCursorPos populates stack POINT with current cursor coordinates.
+		if ok, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); ok != 0 {
+			onSignal(InputSignal{
+				Kind:      InputKindPointer,
+				X:         float64(pt.X),
+				Y:         float64(pt.Y),
+				HasCoords: true,
+				IsAnchor:  true,
+			})
+		}
+
+		initialHealth := MonitorStatusEvent{Health: MonitorHealthActive}
+		if mouseHook == 0 || kbHook == 0 {
+			initialHealth = MonitorStatusEvent{
+				Health: MonitorHealthDegraded,
+				Reason: "hook_partial_failure",
+			}
+		}
+		startedCh <- startResult{health: initialHealth, threadID: tid}
+
 		var msg winMsg
 		for {
 			//nolint:gosec // Win32 GetMessageW populates caller-allocated MSG struct synchronously.
 			ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
 			if int32(ret) <= 0 {
+				if !m.stopping.Load() && onHealth != nil {
+					onHealth(MonitorStatusEvent{
+						Health: MonitorHealthUnavailable,
+						Reason: "hook_loop_exited",
+						Fatal:  true,
+					})
+				}
 				return
 			}
 		}
 	}()
 
 	res := <-startedCh
-	if !res.ok {
+	if res.health.Health == MonitorHealthUnavailable {
 		<-done
 		winHookActiveMu.Lock()
 		winHookOnSignal = nil
@@ -185,12 +233,12 @@ func (m *windowsInputMonitor) Start(onSignal func(InputSignal)) (bool, error) {
 		m.threadID = 0
 		m.done = nil
 		m.mu.Unlock()
-		return true, nil
+		return res.health, nil
 	}
 	m.mu.Lock()
 	m.threadID = res.threadID
 	m.mu.Unlock()
-	return false, nil
+	return res.health, nil
 }
 
 func (m *windowsInputMonitor) Stop() {
@@ -199,6 +247,7 @@ func (m *windowsInputMonitor) Stop() {
 		m.mu.Unlock()
 		return
 	}
+	m.stopping.Store(true)
 	tid := m.threadID
 	done := m.done
 	m.running = false
@@ -211,9 +260,22 @@ func (m *windowsInputMonitor) Stop() {
 	winHookActiveMu.Unlock()
 
 	if tid != 0 {
-		_, _, _ = procPostThreadMessageW.Call(uintptr(tid), winWMQuit, 0, 0)
+		for attempt := 0; attempt < 5; attempt++ {
+			posted, _, _ := procPostThreadMessageW.Call(uintptr(tid), winWMQuit, 0, 0)
+			if posted != 0 {
+				break
+			}
+			select {
+			case <-done:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
 	}
 	if done != nil {
-		<-done
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
 	}
 }

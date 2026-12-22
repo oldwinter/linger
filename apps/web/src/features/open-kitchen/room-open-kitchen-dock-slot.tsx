@@ -1,5 +1,6 @@
 import { lazy, Suspense } from "react";
 
+import { shouldShowHumanTakeoverBannerForRoom } from "@/features/rooms/chat/cua-takeover-lingerx/cua-human-takeover-model";
 import { isRunWorking } from "@/features/teamhub/run-status";
 import type { TeamHubRunStatus } from "@/features/teamhub/teamhub-types";
 
@@ -69,7 +70,11 @@ export function RoomOpenKitchenDockSlot({
     roomId,
     runRef: activeRun?.runId,
   });
-  const humanTakeoverPaused = Boolean(snapshot?.humanTakeover?.paused);
+  const humanTakeoverPaused = shouldShowHumanTakeoverBannerForRoom(
+    snapshot,
+    roomId,
+    Boolean(session),
+  );
 
   if (!session && !humanTakeoverPaused) return null;
 
@@ -105,7 +110,10 @@ export function RoomOpenKitchenDockSlot({
     >
       {humanTakeoverPaused ? (
         <Suspense fallback={null}>
-          <LazyCuaHumanTakeoverBanner />
+          <LazyCuaHumanTakeoverBanner
+            roomId={roomId}
+            sessionId={session?.sessionId}
+          />
         </Suspense>
       ) : null}
       {session ? (

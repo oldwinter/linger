@@ -275,7 +275,7 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       },
     ]);
 
-    // Reject unsupported delay presets and unknown control actions.
+    // Reject unsupported delay presets, empty prefs patches, and unknown control actions.
     expect(() =>
       handlers.get(IPC.openKitchenSendInput)!({
         sessionId: "cua:human-takeover",
@@ -285,11 +285,201 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
     expect(() =>
       handlers.get(IPC.openKitchenSendInput)!({
         sessionId: "cua:human-takeover",
+        input: { type: "human_takeover_prefs" },
+      }),
+    ).toThrow();
+    expect(() =>
+      handlers.get(IPC.openKitchenSendInput)!({
+        sessionId: "cua:human-takeover",
         input: { type: "human_takeover_control", action: "unknown" },
       }),
     ).toThrow();
 
+    // Scoped control forwards pause_id, room_id, scope, and non-alias session_id.
+    const scopedRes = (await handlers.get(IPC.openKitchenSendInput)!({
+      sessionId: "op-room-a",
+      input: {
+        type: "human_takeover_control",
+        action: "stop_control",
+        pauseId: "pause-inst-1",
+        roomId: "room-A",
+        scope: "room",
+      },
+    })) as { ok: boolean };
+    expect(scopedRes.ok).toBe(true);
+    expect(calls.at(-1)).toEqual({
+      method: "POST",
+      path: "/open-kitchen/human-takeover/control",
+      payload: {
+        action: "stop_control",
+        pause_id: "pause-inst-1",
+        room_id: "room-A",
+        scope: "room",
+        session_id: "op-room-a",
+      },
+    });
+
     cleanup();
+  });
+
+  it("dispatches human takeover controls and SSE immediately with zero outbound pack fetches when pack lookup never resolves (P1-11)", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ok-p1-11-"));
+    const sockPath = resolveDaemonControlSocketPath(stateDir, process.platform);
+    fs.mkdirSync(path.dirname(sockPath), { recursive: true });
+
+    let sseResponse: http.ServerResponse | undefined;
+    const server = http.createServer((req, res) => {
+      if (req.url === "/open-kitchen/events") {
+        res.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+        });
+        res.flushHeaders();
+        sseResponse = res;
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => {
+      server.listen(sockPath, () => resolve());
+    });
+
+    try {
+      let packLookupCount = 0;
+      const daemonCalls: string[] = [];
+      const bridge = new OpenKitchenBridge({
+        requestDaemon: async (method, reqPath) => {
+          daemonCalls.push(`${method} ${reqPath}`);
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                daemon_instance_id: "inst-fast",
+                state_seq: daemonCalls.length,
+                available: true,
+                pack_installed: true,
+                airgap_enabled: false,
+                sessions: [],
+                human_takeover: {
+                  daemon_instance_id: "inst-fast",
+                  state_seq: daemonCalls.length,
+                  status: "paused_manual",
+                  paused: true,
+                  manual_hold: true,
+                  remaining_ms: 0,
+                  resume_delay_ms: 3000,
+                  active_operations: 1,
+                  active_room_ids: ["room-A"],
+                  pause_id: "pause-fast-1",
+                  updated_at: "2026-12-22T08:00:00Z",
+                },
+                updated_at: "2026-12-22T08:00:00Z",
+              },
+            },
+          };
+        },
+        resolveStateDirectory: () => stateDir,
+        platform: process.platform,
+        // Never resolves: simulates a slow/hung slim-pack manifest fetch.
+        resolveComputerUsePackState: () => {
+          packLookupCount += 1;
+          return new Promise<OptionalPackState>(() => {});
+        },
+        isAirgapEnabled: () => false,
+      });
+
+      const keepRes = await bridge.sendTakeoverInput("cua:human-takeover", {
+        type: "human_takeover_control",
+        action: "keep_control",
+        pauseId: "pause-fast-1",
+        roomId: "room-A",
+        scope: "room",
+      });
+      expect(keepRes.ok).toBe(true);
+
+      const stopRes = await bridge.sendTakeoverInput("cua:human-takeover", {
+        type: "human_takeover_control",
+        action: "stop_control",
+        pauseId: "pause-fast-1",
+        roomId: "room-A",
+        scope: "room",
+      });
+      expect(stopRes.ok).toBe(true);
+
+      const delivered: OpenKitchenSnapshot[] = [];
+      bridge.startEventStream((snap) => {
+        delivered.push(snap);
+        return true;
+      });
+      await vi.waitFor(() => expect(sseResponse).toBeDefined());
+
+      sseResponse!.write(
+        `event: snapshot\ndata: ${JSON.stringify({
+          daemon_instance_id: "inst-fast",
+          state_seq: 10,
+          available: true,
+          pack_installed: true,
+          sessions: [],
+          human_takeover: {
+            daemon_instance_id: "inst-fast",
+            state_seq: 10,
+            status: "paused_countdown",
+            paused: true,
+            manual_hold: false,
+            remaining_ms: 2500,
+            resume_delay_ms: 3000,
+            active_operations: 1,
+            active_room_ids: ["room-A"],
+            pause_id: "pause-fast-2",
+            listener_health: "active",
+            updated_at: "2026-12-22T08:00:02Z",
+          },
+          updated_at: "2026-12-22T08:00:02Z",
+        })}\n\n`,
+      );
+      await vi.waitFor(() => expect(delivered).toHaveLength(1));
+      expect(delivered[0]!.humanTakeover?.pauseId).toBe("pause-fast-2");
+      expect(packLookupCount).toBe(0);
+      expect(daemonCalls).toEqual([
+        "POST /open-kitchen/human-takeover/control",
+        "POST /open-kitchen/human-takeover/control",
+      ]);
+
+      // Out-of-order older state_seq for same daemon instance is dropped.
+      sseResponse!.write(
+        `event: snapshot\ndata: ${JSON.stringify({
+          daemon_instance_id: "inst-fast",
+          state_seq: 5,
+          available: true,
+          pack_installed: true,
+          sessions: [],
+          human_takeover: {
+            status: "idle",
+            paused: false,
+            manual_hold: false,
+            remaining_ms: 0,
+            resume_delay_ms: 3000,
+            active_operations: 0,
+            updated_at: "2026-12-22T08:00:01Z",
+          },
+          updated_at: "2026-12-22T08:00:01Z",
+        })}\n\n`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(delivered).toHaveLength(1);
+
+      bridge.stopEventStream();
+    } finally {
+      sseResponse?.end();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(stateDir, { recursive: true, force: true });
+      if (path.dirname(sockPath) !== stateDir) {
+        fs.rmSync(path.dirname(sockPath), { recursive: true, force: true });
+      }
+    }
   });
 
   it("normalizes human_takeover live state and preferences from daemon snapshots", () => {

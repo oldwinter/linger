@@ -155,6 +155,7 @@ type uiExecution struct {
 	pauseGate            *pauseGate
 	lastPauseRev         uint64
 	humanTakeover        *uiruntime.HumanTakeoverController
+	humanTakeoverOp      *operation
 	lastHumanTakeoverRev uint64
 	onPauseResumed       func()
 	progressPublisher    *progressScreenshotPublisher
@@ -179,6 +180,7 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		u.lastHumanTakeoverRev = m.humanTakeover.Revision()
 	}
 	if op := m.operationForIdentity(identity); op != nil {
+		u.humanTakeoverOp = op
 		u.phoneBrowser = m.takeover != nil && op.userChrome == nil && !op.live && op.spec.ExecutionRunRef != ""
 		if u.phoneBrowser {
 			u.phoneOperation = op
@@ -206,7 +208,13 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		Platform:         u.targetOS(),
 		Features:         flags,
 		HumanTakeover:    m.humanTakeover,
-		Dispatch:         u.dispatch,
+		Operation: uiruntime.HumanTakeoverOperation{
+			OperationID: strings.TrimSpace(identity.OperationID),
+			RoomID:      strings.TrimSpace(spec.ScopeID),
+			RunRef:      strings.TrimSpace(spec.ExecutionRunRef),
+			AgentID:     strings.TrimSpace(spec.AgentID),
+		},
+		Dispatch: u.dispatch,
 		ValidateHumanSession: func(ctx context.Context, session uiruntime.HumanSession) bool {
 			return u.validateHumanSession(ctx, m.operationForIdentity(identity), session)
 		},
@@ -410,11 +418,22 @@ func outputHasRetainedImage(outputs []json.RawMessage) bool {
 	return false
 }
 
+func (u *uiExecution) takeoverOpID() string {
+	if u == nil {
+		return ""
+	}
+	if u.humanTakeoverOp != nil {
+		return u.humanTakeoverOp.ensureHumanTakeoverActive()
+	}
+	return ""
+}
+
 func (u *uiExecution) waitHumanTakeover(ctx context.Context, failBoundBrowser bool) error {
 	if u == nil || u.humanTakeover == nil {
 		return nil
 	}
-	resumed, waitErr := u.humanTakeover.WaitIfPaused(ctx)
+	opID := u.takeoverOpID()
+	resumed, waitErr := u.humanTakeover.WaitIfPausedFor(ctx, opID)
 	if waitErr != nil {
 		return waitErr
 	}
@@ -580,7 +599,10 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		// receives the full requested script time before dispatch stops.
 		budget = min(time.Duration(*input.TimeoutMS)*time.Millisecond+uiDispatchReserve, 9*time.Minute)
 	}
-	ctx, cancel := pauseAwareBudgetContext(ctx, budget, defaultMaxPauseBudget, u.pauseGate)
+	if u.humanTakeoverOp != nil {
+		u.humanTakeoverOp.ensureHumanTakeoverActive()
+	}
+	ctx, cancel := pauseAwareBudgetContextWithTakeover(ctx, budget, defaultMaxPauseBudget, u.pauseGate, u.humanTakeover)
 	defer cancel()
 	scheduling, stop := schedulingContext(ctx)
 	defer stop()

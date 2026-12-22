@@ -215,8 +215,10 @@ func New(options Options) (*Manager, error) {
 	m.openKitchen = newOpenKitchenHub(m)
 	prefsStore := uiruntime.NewHumanTakeoverPrefsStore(filepath.Join(options.StateDirectory, "computer-tools", "cua-human-takeover-prefs.json"))
 	m.humanTakeover = uiruntime.NewHumanTakeoverController(uiruntime.HumanTakeoverOptions{
-		Store:         prefsStore,
-		OnStopControl: m.handleHumanTakeoverStop,
+		DaemonInstanceID:    m.openKitchen.DaemonInstanceID(),
+		Store:               prefsStore,
+		OnStopControl:       m.handleHumanTakeoverStop,
+		OnStopControlTarget: m.handleHumanTakeoverStopTarget,
 	})
 	m.humanTakeoverUnsub = m.humanTakeover.Subscribe(func(_ uiruntime.HumanTakeoverSnapshot) {
 		if m.openKitchen != nil {
@@ -261,7 +263,20 @@ func (m *Manager) HumanTakeover() *uiruntime.HumanTakeoverController {
 }
 
 func (m *Manager) handleHumanTakeoverStop() {
+	m.handleHumanTakeoverStopTarget(uiruntime.HumanTakeoverStopEvent{Scope: "device"})
+}
+
+func (m *Manager) handleHumanTakeoverStopTarget(ev uiruntime.HumanTakeoverStopEvent) {
 	if m == nil {
+		return
+	}
+	if ev.Scope == "room" && (strings.TrimSpace(ev.RoomID) != "" || len(ev.OperationIDs) > 0) {
+		m.StopComputerUseForTarget(ev.RoomID, ev.OperationIDs)
+		if m.openKitchen != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			m.openKitchen.StopSessionsForTarget(ctx, ev.RoomID, ev.OperationIDs)
+		}
 		return
 	}
 	m.StopAllComputerUse()
@@ -389,6 +404,9 @@ type operation struct {
 	pauseGate             *pauseGate
 	openKitchenGate       *pauseGate
 	openKitchenStopped    atomic.Bool
+	htMu                  sync.Mutex
+	htOpID                string
+	htRelease             func()
 	outputGuard           *toolOutputGuard
 	secretScrubber        *vault.SecretScrubber
 	vaultBrowserCallFn    func(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error)
@@ -534,6 +552,76 @@ func (m *Manager) operationForIdentity(identity mcpproxy.OperationIdentity) *ope
 		}
 	}
 	return nil
+}
+
+func (op *operation) ensureHumanTakeoverActive() string {
+	if op == nil || op.manager == nil || op.manager.humanTakeover == nil {
+		return ""
+	}
+	op.htMu.Lock()
+	if op.htRelease != nil {
+		id := op.htOpID
+		op.htMu.Unlock()
+		return id
+	}
+	opID := strings.TrimSpace(op.identity.OperationID)
+	if opID == "" {
+		opID = strings.TrimSpace(op.label)
+	}
+	meta := uiruntime.HumanTakeoverOperation{
+		OperationID: opID,
+		RoomID:      strings.TrimSpace(op.spec.ScopeID),
+		RunRef:      strings.TrimSpace(op.spec.ExecutionRunRef),
+		AgentID:     strings.TrimSpace(op.spec.AgentID),
+	}
+	op.htMu.Unlock()
+
+	assignedID, release := op.manager.humanTakeover.AcquireOperationWithMeta(meta)
+	op.htMu.Lock()
+	if op.closing {
+		op.htMu.Unlock()
+		release()
+		return assignedID
+	}
+	if op.htRelease != nil {
+		existingID := op.htOpID
+		op.htMu.Unlock()
+		release()
+		return existingID
+	}
+	op.htOpID = assignedID
+	op.htRelease = release
+	op.htMu.Unlock()
+	return assignedID
+}
+
+func (op *operation) humanTakeoverOpID() string {
+	if op == nil {
+		return ""
+	}
+	op.htMu.Lock()
+	id := op.htOpID
+	op.htMu.Unlock()
+	if id != "" {
+		return id
+	}
+	if trimmed := strings.TrimSpace(op.identity.OperationID); trimmed != "" {
+		return trimmed
+	}
+	return strings.TrimSpace(op.label)
+}
+
+func (op *operation) releaseHumanTakeover() {
+	if op == nil {
+		return
+	}
+	op.htMu.Lock()
+	rel := op.htRelease
+	op.htRelease = nil
+	op.htMu.Unlock()
+	if rel != nil {
+		rel()
+	}
 }
 
 func (op *operation) invalidateCuaSnapshotsAfterPause() {
@@ -814,6 +902,7 @@ func (m *Manager) discoverCatalog(ctx context.Context, op *operation) (*toolCata
 		}
 	} else if op.cua, computerTools, op.computerErr = m.openCua(ctx, op); op.computerErr != nil {
 		if op.cua != nil {
+			op.cua.unregisterSelfPID()
 			if err := op.cua.client.close(); err != nil {
 				return nil, errors.Join(op.computerErr, err)
 			}
@@ -879,6 +968,7 @@ func (op *operation) ensureCua(ctx context.Context) (*cuaSession, error) {
 		if session == nil {
 			return nil, err
 		}
+		session.unregisterSelfPID()
 		closeErr := session.client.close()
 		if closeErr == nil {
 			return nil, err
@@ -887,6 +977,7 @@ func (op *operation) ensureCua(ctx context.Context) (*cuaSession, error) {
 		return nil, errors.Join(err, closeErr)
 	}
 	if previous := op.cua; previous != nil {
+		previous.unregisterSelfPID()
 		oldWatcher = previous.windowShare
 		// A session replacing one whose driver stopped keeps the app it
 		// brought forward, so a user who switched apps meanwhile has still
@@ -1176,6 +1267,7 @@ func (op *operation) close() error {
 		}
 		op.manager.mu.Unlock()
 		op.manager.clearComputerUseOperation(op)
+		op.releaseHumanTakeover()
 		if op.pauseGate != nil {
 			op.pauseGate.Close()
 		}

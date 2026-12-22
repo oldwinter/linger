@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -143,6 +144,22 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 		return nil, err
 	}
 	defer releaseFocus()
+	// Re-verify human takeover AFTER acquiring all browser queue/lane/focus
+	// locks and before creating an action receipt or sending over stdio.
+	if ht := op.manager.humanTakeover; ht != nil {
+		htOpID := op.humanTakeoverOpID()
+		if ht.IsStoppedFor(htOpID) {
+			return nil, fmt.Errorf("%w: %w", uiruntime.ErrHumanKeptControl, errNotSent)
+		}
+		if ht.IsPaused() {
+			return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input before browser dispatch; capture a fresh page snapshot before acting: %w", errNotSent)
+		}
+		if !isOpenKitchenReadOnlyBrowserTool(name, args) {
+			if needsFresh, _ := ht.RequiresFreshObservation(htOpID, "browser:default"); needsFresh {
+				return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh page snapshot before acting: %w", errNotSent)
+			}
+		}
+	}
 	if resuming && !op.originalBrowserAvailable(ctx) {
 		return nil, op.stopTakeoverResume()
 	}

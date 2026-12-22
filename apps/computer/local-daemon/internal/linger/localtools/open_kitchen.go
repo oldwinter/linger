@@ -2,6 +2,7 @@ package localtools
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -82,6 +83,8 @@ type OpenKitchenSessionView struct {
 // OpenKitchenSnapshot is the wire payload returned by GET /open-kitchen/state
 // and streamed over GET /open-kitchen/events.
 type OpenKitchenSnapshot struct {
+	DaemonInstanceID   string                           `json:"daemon_instance_id,omitempty"`
+	StateSeq           uint64                           `json:"state_seq"`
 	Available          bool                             `json:"available"`
 	PackInstalled      bool                             `json:"pack_installed"`
 	AirgapEnabled      bool                             `json:"airgap_enabled"`
@@ -133,23 +136,27 @@ type openKitchenSessionRecord struct {
 }
 
 type openKitchenHub struct {
-	manager *Manager
+	manager          *Manager
+	daemonInstanceID string
 
-	mu              sync.Mutex
-	closed          bool
-	autoPause       bool
-	sessions        map[string]*openKitchenSessionRecord
-	activeSessionID string
-	cursorSeq       uint64
-	nextSubID       uint64
-	subscribers     map[uint64]chan OpenKitchenSnapshot
-	watchRunning    bool
-	watchWake       chan struct{}
-	stopWatch       chan struct{}
-	watchDone       chan struct{}
-	watchCtx        context.Context
-	cancelWatch     context.CancelFunc
-	unsubAirgap     func()
+	mu                  sync.Mutex
+	closed              bool
+	autoPause           bool
+	stateSeq            uint64
+	cachedPackInstalled bool
+	packCacheInit       bool
+	sessions            map[string]*openKitchenSessionRecord
+	activeSessionID     string
+	cursorSeq           uint64
+	nextSubID           uint64
+	subscribers         map[uint64]chan OpenKitchenSnapshot
+	watchRunning        bool
+	watchWake           chan struct{}
+	stopWatch           chan struct{}
+	watchDone           chan struct{}
+	watchCtx            context.Context
+	cancelWatch         context.CancelFunc
+	unsubAirgap         func()
 
 	// Test seams; nil uses the real CDP implementations.
 	captureFrameFn  func(ctx context.Context, browserEndpoint string) (*openKitchenCapturedFrame, error)
@@ -161,17 +168,25 @@ type openKitchenHub struct {
 func newOpenKitchenHub(manager *Manager) *openKitchenHub {
 	watchCtx, cancelWatch := context.WithCancel(context.Background())
 	h := &openKitchenHub{
-		manager:     manager,
-		sessions:    map[string]*openKitchenSessionRecord{},
-		subscribers: map[uint64]chan OpenKitchenSnapshot{},
-		watchWake:   make(chan struct{}, 1),
-		stopWatch:   make(chan struct{}),
-		watchCtx:    watchCtx,
-		cancelWatch: cancelWatch,
-		nowFn:       time.Now,
+		manager:          manager,
+		daemonInstanceID: "ok-" + rand.Text(),
+		sessions:         map[string]*openKitchenSessionRecord{},
+		subscribers:      map[uint64]chan OpenKitchenSnapshot{},
+		watchWake:        make(chan struct{}, 1),
+		stopWatch:        make(chan struct{}),
+		watchCtx:         watchCtx,
+		cancelWatch:      cancelWatch,
+		nowFn:            time.Now,
 	}
 	h.unsubAirgap = airgap.OnChange(h.handleAirgapChanged)
 	return h
+}
+
+func (h *openKitchenHub) DaemonInstanceID() string {
+	if h == nil {
+		return ""
+	}
+	return h.daemonInstanceID
 }
 
 func (h *openKitchenHub) now() time.Time {
@@ -452,8 +467,19 @@ func (h *openKitchenHub) pruneLocked() {
 }
 
 func (h *openKitchenHub) snapshotLocked(includeFrame bool, minSeq uint64) OpenKitchenSnapshot {
+	return h.buildSnapshotLocked(includeFrame, minSeq, true)
+}
+
+func (h *openKitchenHub) buildSnapshotLocked(includeFrame bool, minSeq uint64, refreshPack bool) OpenKitchenSnapshot {
 	h.pruneLocked()
-	packInstalled := h.manager != nil && h.manager.HasManagedBrowserTools()
+	packInstalled := h.cachedPackInstalled
+	if refreshPack || !h.packCacheInit {
+		packInstalled = h.manager != nil && h.manager.HasManagedBrowserTools()
+		h.cachedPackInstalled = packInstalled
+		h.packCacheInit = true
+	}
+	h.stateSeq++
+	seq := h.stateSeq
 	airgapOn := airgap.Enabled()
 	views := make([]OpenKitchenSessionView, 0, len(h.sessions))
 	for _, rec := range h.sessions {
@@ -521,6 +547,8 @@ func (h *openKitchenHub) snapshotLocked(includeFrame bool, minSeq uint64) OpenKi
 		htPrefs = &p
 	}
 	return OpenKitchenSnapshot{
+		DaemonInstanceID:   h.daemonInstanceID,
+		StateSeq:           seq,
 		Available:          true,
 		PackInstalled:      packInstalled,
 		AirgapEnabled:      airgapOn,
@@ -533,8 +561,9 @@ func (h *openKitchenHub) snapshotLocked(includeFrame bool, minSeq uint64) OpenKi
 }
 
 // NotifyHumanTakeoverChanged broadcasts an updated lightweight snapshot (without
-// re-serializing cached frame blobs) to subscribed SSE viewers whenever physical
-// human input pauses, ticks, or resumes local Computer Use.
+// re-serializing cached frame blobs or probing disk pack paths) to subscribed
+// SSE viewers whenever physical human input pauses, ticks, or resumes local
+// Computer Use.
 func (h *openKitchenHub) NotifyHumanTakeoverChanged() {
 	if h == nil {
 		return
@@ -544,7 +573,7 @@ func (h *openKitchenHub) NotifyHumanTakeoverChanged() {
 		h.mu.Unlock()
 		return
 	}
-	snap := h.snapshotLocked(false, 0)
+	snap := h.buildSnapshotLocked(false, 0, false)
 	h.broadcastLocked(snap)
 	h.mu.Unlock()
 }
@@ -1168,6 +1197,45 @@ func (h *openKitchenHub) StopAllSessions(ctx context.Context) {
 	}
 }
 
+func (h *openKitchenHub) StopSessionsForTarget(ctx context.Context, roomID string, operationIDs []string) {
+	if h == nil {
+		return
+	}
+	roomID = strings.TrimSpace(roomID)
+	opIDSet := make(map[string]bool, len(operationIDs))
+	for _, id := range operationIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			opIDSet[trimmed] = true
+		}
+	}
+	if roomID == "" && len(opIDSet) == 0 {
+		return
+	}
+	h.mu.Lock()
+	ids := make([]string, 0, len(h.sessions))
+	for id, rec := range h.sessions {
+		if !isActiveOpenKitchenState(rec.state) {
+			continue
+		}
+		matched := false
+		if roomID != "" && strings.TrimSpace(rec.roomID) == roomID {
+			matched = true
+		}
+		if !matched && len(opIDSet) > 0 {
+			if opIDSet[id] || opIDSet[strings.TrimSpace(rec.runRef)] || (rec.op != nil && (opIDSet[rec.op.humanTakeoverOpID()] || opIDSet[strings.TrimSpace(rec.op.identity.OperationID)])) {
+				matched = true
+			}
+		}
+		if matched {
+			ids = append(ids, id)
+		}
+	}
+	h.mu.Unlock()
+	for _, id := range ids {
+		_, _ = h.StopSession(ctx, id)
+	}
+}
+
 func (h *openKitchenHub) teardownOperationAndBrowser(op *operation, agentID string, stoppedByUser bool) {
 	var opNB *nativeBrowser
 	if op != nil {
@@ -1265,13 +1333,33 @@ func (h *openKitchenHub) findSessionLocked(sessionID string) *openKitchenSession
 	return nil
 }
 
-func isOpenKitchenMutatingBrowserTool(name string) bool {
+func isOpenKitchenReadOnlyBrowserTool(name string, args json.RawMessage) bool {
 	switch name {
-	case "browser_click", "browser_mouse_click_xy", "browser_type", "browser_fill_form", "browser_drag", "browser_select_option", "browser_press_key":
+	case "browser_snapshot", "browser_take_screenshot", "browser_console_messages", "browser_network_requests":
 		return true
+	case "browser_tabs":
+		if len(args) == 0 {
+			return false
+		}
+		var params struct {
+			Action string `json:"action"`
+		}
+		if json.Unmarshal(args, &params) == nil {
+			act := strings.TrimSpace(params.Action)
+			return act == "" || act == "list"
+		}
+		return false
 	default:
 		return false
 	}
+}
+
+func isOpenKitchenFreshObservationBrowserTool(name string) bool {
+	return name == "browser_snapshot" || name == "browser_take_screenshot"
+}
+
+func isOpenKitchenMutatingBrowserTool(name string) bool {
+	return !isOpenKitchenReadOnlyBrowserTool(name, nil)
 }
 
 func isFlightModeDisallowedBrowserTool(name string) bool {
@@ -1352,27 +1440,59 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 	if op.openKitchenStopped.Load() {
 		return nil, ErrOpenKitchenStopped
 	}
+	var ht *uiruntime.HumanTakeoverController
+	var htOpID string
+	var preCallHTRev uint64
+	readOnly := isOpenKitchenReadOnlyBrowserTool(name, args)
 	if op.manager != nil && op.manager.humanTakeover != nil {
-		releaseHT := op.manager.humanTakeover.AcquireOperation()
-		defer releaseHT()
-		resumed, waitErr := op.manager.humanTakeover.WaitIfPaused(ctx)
-		if waitErr != nil {
-			if op.openKitchenStopped.Load() {
-				return nil, ErrOpenKitchenStopped
-			}
-			return nil, waitErr
-		}
-		if resumed && isOpenKitchenMutatingBrowserTool(name) {
-			return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh page snapshot before acting: %w", errNotSent)
-		}
+		ht = op.manager.humanTakeover
+		htOpID = op.ensureHumanTakeoverActive()
 	}
-	if op.openKitchenGate != nil && op.openKitchenGate.IsPaused() {
-		if _, _, waitErr := op.openKitchenGate.Wait(ctx); waitErr != nil {
-			if op.openKitchenStopped.Load() {
-				return nil, ErrOpenKitchenStopped
-			}
-			return nil, waitErr
+	// Unified pause loop: re-check BOTH humanTakeover and openKitchenGate after
+	// either gate wakes so an Open Kitchen release can never dispatch a browser
+	// click while manual human takeover hold is active.
+	for {
+		if op.openKitchenStopped.Load() {
+			return nil, ErrOpenKitchenStopped
 		}
+		if ht != nil {
+			if ht.IsStoppedFor(htOpID) {
+				if op.openKitchenStopped.Load() {
+					return nil, ErrOpenKitchenStopped
+				}
+				return nil, uiruntime.ErrHumanKeptControl
+			}
+			if ht.IsPaused() {
+				if _, waitErr := ht.WaitIfPausedFor(ctx, htOpID); waitErr != nil {
+					if op.openKitchenStopped.Load() {
+						return nil, ErrOpenKitchenStopped
+					}
+					return nil, waitErr
+				}
+				continue
+			}
+		}
+		if op.openKitchenGate != nil && op.openKitchenGate.IsPaused() {
+			if _, _, waitErr := op.openKitchenGate.Wait(ctx); waitErr != nil {
+				if op.openKitchenStopped.Load() {
+					return nil, ErrOpenKitchenStopped
+				}
+				return nil, waitErr
+			}
+			continue
+		}
+		break
+	}
+	if ht != nil {
+		if ht.IsStoppedFor(htOpID) {
+			return nil, uiruntime.ErrHumanKeptControl
+		}
+		if !readOnly {
+			if needsFresh, _ := ht.RequiresFreshObservation(htOpID, "browser:default"); needsFresh {
+				return nil, codedErrorf("COMPUTER_STALE_SNAPSHOT", "paused for human input; capture a fresh page snapshot before acting: %w", errNotSent)
+			}
+		}
+		preCallHTRev = ht.Revision()
 	}
 	if err := op.checkBrowserAirgap(name, args); err != nil {
 		return nil, err
@@ -1415,6 +1535,9 @@ func (op *operation) runOpenKitchenBrowserCall(ctx context.Context, name string,
 	}
 
 	text, frameURLs, isErr := extractToolResultTextAndFrames(result)
+	if ht != nil && !isErr && isOpenKitchenFreshObservationBrowserTool(name) {
+		ht.RecordFreshObservation(htOpID, "browser:default", preCallHTRev)
+	}
 	var observedURL, pageTitle string
 	if isPageStateBrowserTool(name) {
 		if pageSection := extractStructuredPageSection(text); pageSection != "" {

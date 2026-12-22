@@ -20,6 +20,20 @@ extern void lingerDarwinInputCallback(
 	int32_t sourcePID
 );
 
+extern void lingerDarwinHealthCallback(
+	uintptr_t handle,
+	int eventCode
+);
+
+typedef struct {
+	CFMachPortRef tap;
+	CFRunLoopSourceRef source;
+	CFRunLoopRef runLoop;
+	CFRunLoopObserverRef entryObserver;
+	uintptr_t handle;
+	int readyNotified;
+} lingerDarwinTapCtx;
+
 static CGEventRef lingerEventTapCB(
 	CGEventTapProxy proxy,
 	CGEventType type,
@@ -27,16 +41,21 @@ static CGEventRef lingerEventTapCB(
 	void *userInfo
 ) {
 	(void)proxy;
-	if (event == NULL) {
+	lingerDarwinTapCtx *ctx = (lingerDarwinTapCtx *)userInfo;
+	if (event == NULL || ctx == NULL) {
 		return event;
 	}
 	if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+		if (ctx->tap != NULL) {
+			CGEventTapEnable(ctx->tap, true);
+		}
+		lingerDarwinHealthCallback(ctx->handle, 2); // tap_disabled
 		return event;
 	}
 
-	// Strictly zero keylogging: NEVER read kCGKeyboardEventKeycode or unicode
-	// strings. Observe only presence, coarse category, pointer location, and
-	// source provenance (userData + source Unix PID).
+	// Strictly zero keylogging: NEVER read kCGKeyboardEventKeycode, modifier
+	// flag bitmasks, or unicode strings. Observe only presence, coarse
+	// category, pointer location, and source provenance (userData + Unix PID).
 	int64_t userData = CGEventGetIntegerValueField(event, kCGEventSourceUserData);
 	int32_t sourcePID = (int32_t)CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID);
 
@@ -73,26 +92,47 @@ static CGEventRef lingerEventTapCB(
 		kindCode = 3;
 		break;
 	case kCGEventKeyDown:
+	case kCGEventFlagsChanged:
 		kindCode = 2;
 		break;
 	default:
 		return event;
 	}
 
-	lingerDarwinInputCallback((uintptr_t)userInfo, kindCode, x, y, hasCoords, isClick, userData, sourcePID);
+	lingerDarwinInputCallback(ctx->handle, kindCode, x, y, hasCoords, isClick, userData, sourcePID);
 	return event;
 }
 
-typedef struct {
-	CFMachPortRef tap;
-	CFRunLoopSourceRef source;
-	CFRunLoopRef runLoop;
-} lingerDarwinTapCtx;
+static void lingerRunLoopEntryCB(CFRunLoopObserverRef observer, CFRunLoopActivity activity, void *info) {
+	(void)observer;
+	(void)activity;
+	lingerDarwinTapCtx *ctx = (lingerDarwinTapCtx *)info;
+	if (ctx == NULL || ctx->readyNotified) {
+		return;
+	}
+	ctx->readyNotified = 1;
+	lingerDarwinHealthCallback(ctx->handle, 1); // runloop_entered
+}
+
+static int lingerCurrentCursorAnchor(double *outX, double *outY) {
+	CGEventRef ev = CGEventCreate(NULL);
+	if (ev == NULL) {
+		return 0;
+	}
+	CGPoint pt = CGEventGetLocation(ev);
+	CFRelease(ev);
+	*outX = pt.x;
+	*outY = pt.y;
+	return 1;
+}
 
 static int lingerStartDarwinTap(lingerDarwinTapCtx *ctx, uintptr_t handle) {
 	if (ctx == NULL) {
 		return 0;
 	}
+	ctx->handle = handle;
+	ctx->readyNotified = 0;
+
 	CGEventMask mask =
 		CGEventMaskBit(kCGEventMouseMoved) |
 		CGEventMaskBit(kCGEventLeftMouseDragged) |
@@ -102,7 +142,8 @@ static int lingerStartDarwinTap(lingerDarwinTapCtx *ctx, uintptr_t handle) {
 		CGEventMaskBit(kCGEventRightMouseDown) |
 		CGEventMaskBit(kCGEventOtherMouseDown) |
 		CGEventMaskBit(kCGEventScrollWheel) |
-		CGEventMaskBit(kCGEventKeyDown);
+		CGEventMaskBit(kCGEventKeyDown) |
+		CGEventMaskBit(kCGEventFlagsChanged);
 
 	CFMachPortRef tap = CGEventTapCreate(
 		kCGSessionEventTap,
@@ -110,7 +151,7 @@ static int lingerStartDarwinTap(lingerDarwinTapCtx *ctx, uintptr_t handle) {
 		kCGEventTapOptionListenOnly,
 		mask,
 		lingerEventTapCB,
-		(void *)handle
+		(void *)ctx
 	);
 	if (tap == NULL) {
 		return 0;
@@ -123,12 +164,26 @@ static int lingerStartDarwinTap(lingerDarwinTapCtx *ctx, uintptr_t handle) {
 	}
 	CFRunLoopRef rl = CFRunLoopGetCurrent();
 	CFRetain(rl);
+
+	CFRunLoopObserverContext obsCtx = {0, (void *)ctx, NULL, NULL, NULL};
+	CFRunLoopObserverRef obs = CFRunLoopObserverCreate(
+		kCFAllocatorDefault,
+		kCFRunLoopEntry,
+		false,
+		0,
+		lingerRunLoopEntryCB,
+		&obsCtx
+	);
+	if (obs != NULL) {
+		CFRunLoopAddObserver(rl, obs, kCFRunLoopCommonModes);
+	}
 	CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
 	CGEventTapEnable(tap, true);
 
 	ctx->tap = tap;
 	ctx->source = source;
 	ctx->runLoop = rl;
+	ctx->entryObserver = obs;
 	return 1;
 }
 
@@ -156,6 +211,13 @@ static void lingerDestroyDarwinTap(lingerDarwinTapCtx *ctx) {
 		CGEventTapEnable(ctx->tap, false);
 		CFMachPortInvalidate(ctx->tap);
 	}
+	if (ctx->runLoop != NULL && ctx->entryObserver != NULL) {
+		CFRunLoopRemoveObserver(ctx->runLoop, ctx->entryObserver, kCFRunLoopCommonModes);
+	}
+	if (ctx->entryObserver != NULL) {
+		CFRelease(ctx->entryObserver);
+		ctx->entryObserver = NULL;
+	}
 	if (ctx->runLoop != NULL && ctx->source != NULL) {
 		CFRunLoopRemoveSource(ctx->runLoop, ctx->source, kCFRunLoopCommonModes);
 	}
@@ -179,11 +241,15 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type darwinTapRegistration struct {
-	onSignal  func(InputSignal)
-	isSelfPID func(int) bool
+	onSignal   func(InputSignal)
+	onHealth   func(MonitorStatusEvent)
+	isSelfPID  func(int) bool
+	enteredCh  chan struct{}
+	enteredOne sync.Once
 }
 
 var (
@@ -236,14 +302,38 @@ func lingerDarwinInputCallback(
 	reg.onSignal(sig)
 }
 
+//export lingerDarwinHealthCallback
+func lingerDarwinHealthCallback(handle C.uintptr_t, eventCode C.int) {
+	darwinTapRegistryMu.RLock()
+	reg := darwinTapRegistry[uintptr(handle)]
+	darwinTapRegistryMu.RUnlock()
+	if reg == nil {
+		return
+	}
+	switch int(eventCode) {
+	case 1:
+		reg.enteredOne.Do(func() {
+			close(reg.enteredCh)
+		})
+	case 2:
+		if reg.onHealth != nil {
+			reg.onHealth(MonitorStatusEvent{
+				Health: MonitorHealthDegraded,
+				Reason: "tap_disabled",
+			})
+		}
+	}
+}
+
 type darwinCGEventTapMonitor struct {
 	isSelfPID func(int) bool
 
-	mu      sync.Mutex
-	running bool
-	handle  uintptr
-	ctx     *C.lingerDarwinTapCtx
-	done    chan struct{}
+	mu       sync.Mutex
+	running  bool
+	stopping atomic.Bool
+	handle   uintptr
+	ctx      *C.lingerDarwinTapCtx
+	done     chan struct{}
 }
 
 func newPlatformInputMonitor(isSelfPID func(int) bool) InputMonitor {
@@ -251,29 +341,42 @@ func newPlatformInputMonitor(isSelfPID func(int) bool) InputMonitor {
 }
 
 func (m *darwinCGEventTapMonitor) Start(onSignal func(InputSignal)) (bool, error) {
+	ev, err := m.StartWithHealth(onSignal, nil)
+	return ev.Health != MonitorHealthActive, err
+}
+
+func (m *darwinCGEventTapMonitor) StartWithHealth(
+	onSignal func(InputSignal),
+	onHealth func(MonitorStatusEvent),
+) (MonitorStatusEvent, error) {
 	if onSignal == nil {
-		return true, nil
+		return MonitorStatusEvent{Health: MonitorHealthUnavailable, Reason: "no_callback"}, nil
 	}
 	m.mu.Lock()
 	if m.running {
 		m.mu.Unlock()
-		return false, nil
+		return MonitorStatusEvent{Health: MonitorHealthActive}, nil
 	}
 	handle := darwinTapNextHandle.Add(1)
 	if handle == 0 {
 		handle = darwinTapNextHandle.Add(1)
 	}
-	darwinTapRegistryMu.Lock()
-	darwinTapRegistry[handle] = &darwinTapRegistration{
+	enteredCh := make(chan struct{})
+	reg := &darwinTapRegistration{
 		onSignal:  onSignal,
+		onHealth:  onHealth,
 		isSelfPID: m.isSelfPID,
+		enteredCh: enteredCh,
 	}
+	darwinTapRegistryMu.Lock()
+	darwinTapRegistry[handle] = reg
 	darwinTapRegistryMu.Unlock()
 
 	tapCtx := new(C.lingerDarwinTapCtx)
 	startedCh := make(chan bool, 1)
 	done := make(chan struct{})
 	m.running = true
+	m.stopping.Store(false)
 	m.handle = handle
 	m.ctx = tapCtx
 	m.done = done
@@ -285,18 +388,36 @@ func (m *darwinCGEventTapMonitor) Start(onSignal func(InputSignal)) (bool, error
 		defer close(done)
 
 		ok := C.lingerStartDarwinTap(tapCtx, C.uintptr_t(handle)) != 0
-		startedCh <- ok
 		if !ok {
+			startedCh <- false
 			darwinTapRegistryMu.Lock()
 			delete(darwinTapRegistry, handle)
 			darwinTapRegistryMu.Unlock()
 			return
 		}
+		var ax, ay C.double
+		if C.lingerCurrentCursorAnchor(&ax, &ay) != 0 {
+			onSignal(InputSignal{
+				Kind:      InputKindPointer,
+				X:         float64(ax),
+				Y:         float64(ay),
+				HasCoords: true,
+				IsAnchor:  true,
+			})
+		}
+		startedCh <- true
 		C.lingerRunDarwinTapLoop()
 		C.lingerDestroyDarwinTap(tapCtx)
 		darwinTapRegistryMu.Lock()
 		delete(darwinTapRegistry, handle)
 		darwinTapRegistryMu.Unlock()
+		if !m.stopping.Load() && onHealth != nil {
+			onHealth(MonitorStatusEvent{
+				Health: MonitorHealthUnavailable,
+				Reason: "tap_loop_exited",
+				Fatal:  true,
+			})
+		}
 	}()
 
 	started := <-startedCh
@@ -308,11 +429,19 @@ func (m *darwinCGEventTapMonitor) Start(onSignal func(InputSignal)) (bool, error
 		m.ctx = nil
 		m.done = nil
 		m.mu.Unlock()
-		// Missing Accessibility/Input Monitoring permission or headless CI:
-		// degrade silently without prompting or crashing.
-		return true, nil
+		return MonitorStatusEvent{
+			Health: MonitorHealthUnavailable,
+			Reason: "permission_denied",
+		}, nil
 	}
-	return false, nil
+	// Wait briefly for CFRunLoopRun to actually enter before declaring ready so
+	// an immediate Stop() always reaches an active runloop cleanly.
+	select {
+	case <-enteredCh:
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+	}
+	return MonitorStatusEvent{Health: MonitorHealthActive}, nil
 }
 
 func (m *darwinCGEventTapMonitor) Stop() {
@@ -321,6 +450,7 @@ func (m *darwinCGEventTapMonitor) Stop() {
 		m.mu.Unlock()
 		return
 	}
+	m.stopping.Store(true)
 	handle := m.handle
 	tapCtx := m.ctx
 	done := m.done
@@ -338,6 +468,9 @@ func (m *darwinCGEventTapMonitor) Stop() {
 		C.lingerStopDarwinTap(tapCtx)
 	}
 	if done != nil {
-		<-done
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
 	}
 }

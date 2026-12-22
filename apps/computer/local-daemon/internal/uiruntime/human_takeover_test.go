@@ -188,14 +188,16 @@ func TestHumanTakeoverZeroKeyloggingStructInvariant(t *testing.T) {
 	// Structural privacy invariant: InputSignal must NEVER grow keycode, text,
 	// character, shortcut, or window-title fields.
 	allowed := map[string]bool{
-		"Kind":           true,
-		"X":              true,
-		"Y":              true,
-		"HasCoords":      true,
-		"Click":          true,
-		"SelfInjected":   true,
-		"SourceUserData": true,
-		"SourcePID":      true,
+		"Kind":            true,
+		"X":               true,
+		"Y":               true,
+		"HasCoords":       true,
+		"Click":           true,
+		"IsAnchor":        true,
+		"SelfInjected":    true,
+		"AmbiguousSource": true,
+		"SourceUserData":  true,
+		"SourcePID":       true,
 	}
 	typ := reflect.TypeOf(InputSignal{})
 	for i := 0; i < typ.NumField(); i++ {
@@ -285,18 +287,33 @@ func TestHumanTakeoverJitterAndSelfInjectionSuppression(t *testing.T) {
 		t.Fatal("self-injected events must not pause")
 	}
 
-	// Active self-injection window + short tail suppresses synthetic echoes.
+	// Active self-injection window + short tail suppresses ONLY ambiguous-source
+	// fallback polls (e.g. IOHIDSystem idle polling) that lack provenance.
 	endInject := ctrl.BeginSelfInjection(180 * time.Millisecond)
-	mon.Emit(InputSignal{Kind: InputKindPointer, Click: true})
+	mon.Emit(InputSignal{Kind: InputKindPointer, AmbiguousSource: true})
 	endInject()
 	clk.Advance(100 * time.Millisecond)
-	mon.Emit(InputSignal{Kind: InputKindPointer, Click: true})
+	mon.Emit(InputSignal{Kind: InputKindPointer, AmbiguousSource: true})
 	if ctrl.IsPaused() {
-		t.Fatal("events during self-injection window/tail must not pause")
+		t.Fatal("ambiguous-source fallback events during self-injection window/tail must not pause")
 	}
 
-	// After tail expires, micro-jitter (< 12px) still must not pause.
-	clk.Advance(100 * time.Millisecond)
+	// Real physical input (AmbiguousSource == false, SelfInjected == false) must
+	// NEVER be swallowed during BeginSelfInjection or its tail!
+	endInject2 := ctrl.BeginSelfInjection(180 * time.Millisecond)
+	physSig, ok := ClassifyWindowsKeyboardEvent(winWMKeyDown, 0, 0)
+	if !ok || physSig.SelfInjected {
+		t.Fatalf("unexpected physical keyboard signal: %+v", physSig)
+	}
+	mon.Emit(physSig)
+	endInject2()
+	if !ctrl.IsPaused() {
+		t.Fatal("real physical keyboard input must pause immediately even during BeginSelfInjection")
+	}
+	ctrl.ResumeNow()
+
+	// After resume, micro-jitter (< 12px) still must not pause.
+	clk.Advance(200 * time.Millisecond)
 	mon.Emit(InputSignal{Kind: InputKindPointer, X: 100, Y: 100, HasCoords: true}) // anchor
 	mon.Emit(InputSignal{Kind: InputKindPointer, X: 108, Y: 106, HasCoords: true}) // 10px < 12px
 	if ctrl.IsPaused() {
@@ -457,11 +474,15 @@ func TestHumanTakeoverManualControlsAndPresets(t *testing.T) {
 		t.Fatalf("OnStopControl calls = %d, want 1", stopCalled.Load())
 	}
 
-	// 4. Manual-only preset (0s) enters paused_manual directly on human input.
+	// 4. After terminal StopControl, subsequent input does NOT re-arm the stopped
+	// operation; a brand-new operation starts clean under the manual-only preset.
 	manual := 0
 	if _, err := ctrl.UpdatePrefs(HumanTakeoverPrefsPatch{ResumeDelaySeconds: &manual}); err != nil {
 		t.Fatalf("UpdatePrefs manual: %v", err)
 	}
+	release()
+	release2 := ctrl.AcquireOperation()
+	defer release2()
 	mon.Emit(InputSignal{Kind: InputKindKeyboard})
 	if snap := ctrl.Snapshot(); snap.Status != HumanTakeoverStatusPausedManual || !snap.ManualHold {
 		t.Fatalf("manual-only preset snapshot = %+v, want paused_manual", snap)
@@ -663,4 +684,343 @@ func TestHumanTakeoverConcurrentRaceStress(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestWindowsKeyboardMetaOffsetExcludesKeycodes(t *testing.T) {
+	t.Parallel()
+	if winKBDLLFlagsOffset < winKBDLLKeycodeRangeEnd {
+		t.Fatalf("flags offset %d overlaps keycode/scancode bytes 0..%d", winKBDLLFlagsOffset, winKBDLLKeycodeRangeEnd-1)
+	}
+	if winKBDLLExtraInfoOffset < winKBDLLFlagsOffset+winKBDLLFlagsSize {
+		t.Fatalf("extraInfo offset %d overlaps flags", winKBDLLExtraInfoOffset)
+	}
+	// Canary bytes in offsets 0..7 (vkCode/scanCode) must have zero effect.
+	bufA := make([]byte, 24)
+	bufB := make([]byte, 24)
+	for i := 0; i < 8; i++ {
+		bufA[i] = 0xAA
+		bufB[i] = 0x55
+	}
+	// Write identical flags (0) and dwExtraInfo (0) at offsets 8 and 16.
+	flagsA, extraA, okA := extractWindowsKeyboardMetaFromBytes(bufA)
+	flagsB, extraB, okB := extractWindowsKeyboardMetaFromBytes(bufB)
+	if !okA || !okB || flagsA != flagsB || extraA != extraB {
+		t.Fatalf("unexpected meta extraction: A=(%d,%d,%v) B=(%d,%d,%v)", flagsA, extraA, okA, flagsB, extraB, okB)
+	}
+}
+
+func TestHumanTakeoverManualHoldSurvivesShortReleaseAndReacquire(t *testing.T) {
+	t.Parallel()
+	clk := newFakeMonoClock()
+	mon := &fakeInputMonitor{}
+	ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+		Monitor:               mon,
+		Clock:                 clk,
+		CountdownTickInterval: -1,
+	})
+	defer ctrl.Close()
+
+	rel := ctrl.AcquireOperation()
+	ctrl.KeepControl()
+	rel()
+
+	// Re-acquiring after short release preserves manual hold until ResumeNow/StopControl.
+	rel2 := ctrl.AcquireOperation()
+	defer rel2()
+	if !ctrl.IsPaused() || ctrl.Snapshot().Status != HumanTakeoverStatusPausedManual {
+		t.Fatalf("expected manual hold preserved across release/reacquire, got %+v", ctrl.Snapshot())
+	}
+	ctrl.ResumeNow()
+	if ctrl.IsPaused() {
+		t.Fatal("expected ResumeNow to release preserved manual hold")
+	}
+}
+
+func TestHumanTakeoverStopControlIsTerminalAgainstSubsequentInput(t *testing.T) {
+	t.Parallel()
+	clk := newFakeMonoClock()
+	mon := &fakeInputMonitor{}
+	ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+		Monitor:               mon,
+		Clock:                 clk,
+		CountdownTickInterval: -1,
+	})
+	defer ctrl.Close()
+
+	opID, rel := ctrl.AcquireOperationWithMeta(HumanTakeoverOperation{OperationID: "op-term-1", RoomID: "room-A"})
+	defer rel()
+
+	ctrl.KeepControl()
+	ctrl.StopControl()
+
+	if _, err := ctrl.WaitIfPausedFor(context.Background(), opID); !errors.Is(err, ErrHumanKeptControl) {
+		t.Fatalf("expected ErrHumanKeptControl right after StopControl, got %v", err)
+	}
+	// Subsequent physical keyboard input MUST NOT clear stopped or revive op-term-1.
+	ctrl.HandleSignal(InputSignal{Kind: InputKindKeyboard})
+	if ctrl.IsPaused() {
+		t.Fatalf("stopped epoch must not re-enter paused_countdown on input: %+v", ctrl.Snapshot())
+	}
+	if _, err := ctrl.WaitIfPausedFor(context.Background(), opID); !errors.Is(err, ErrHumanKeptControl) {
+		t.Fatalf("expected ErrHumanKeptControl to remain terminal after input, got %v", err)
+	}
+
+	// Only a brand-new operation starts a fresh epoch cleanly.
+	opID2, rel2 := ctrl.AcquireOperationWithMeta(HumanTakeoverOperation{OperationID: "op-term-2", RoomID: "room-A"})
+	defer rel2()
+	if _, err := ctrl.WaitIfPausedFor(context.Background(), opID2); err != nil {
+		t.Fatalf("fresh operation after StopControl must proceed cleanly, got %v", err)
+	}
+}
+
+type blockingStopMonitor struct {
+	stopping chan struct{}
+	finish   chan struct{}
+	running  atomic.Bool
+	stops    atomic.Int32
+}
+
+func (m *blockingStopMonitor) Start(_ func(InputSignal)) (bool, error) {
+	m.running.Store(true)
+	return false, nil
+}
+
+func (m *blockingStopMonitor) Stop() {
+	if m.stops.Add(1) == 1 {
+		close(m.stopping)
+		<-m.finish
+	}
+	m.running.Store(false)
+}
+
+func TestHumanTakeoverMonitorStopAcquireRaceKeepsMonitorRunning(t *testing.T) {
+	t.Parallel()
+	m := &blockingStopMonitor{
+		stopping: make(chan struct{}),
+		finish:   make(chan struct{}),
+	}
+	ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+		Monitor:               m,
+		CountdownTickInterval: -1,
+	})
+	defer ctrl.Close()
+
+	a := ctrl.AcquireOperation()
+	done := make(chan struct{})
+	go func() {
+		a()
+		close(done)
+	}()
+
+	<-m.stopping
+	b := ctrl.AcquireOperation()
+	defer b()
+	close(m.finish)
+	<-done
+
+	snap := ctrl.Snapshot()
+	if snap.Status != HumanTakeoverStatusMonitoring || snap.ActiveOperations != 1 {
+		t.Fatalf("unexpected snapshot after stop/acquire race: %+v", snap)
+	}
+	if !m.running.Load() {
+		t.Fatal("real monitor was left stopped while active operation is monitoring")
+	}
+}
+
+func TestHumanTakeoverConcurrentPrefsAndEmptyPatchRejection(t *testing.T) {
+	t.Parallel()
+	clk := newFakeMonoClock()
+	mon := &fakeInputMonitor{}
+	store := NewHumanTakeoverPrefsStore(filepath.Join(t.TempDir(), "prefs.json"))
+	ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+		Store:                 store,
+		Monitor:               mon,
+		Clock:                 clk,
+		CountdownTickInterval: -1,
+	})
+	defer ctrl.Close()
+
+	// Empty patch must be rejected.
+	if _, err := ctrl.UpdatePrefs(HumanTakeoverPrefsPatch{}); !errors.Is(err, ErrEmptyPrefsPatch) {
+		t.Fatalf("expected ErrEmptyPrefsPatch, got %v", err)
+	}
+
+	// Concurrent distinct-field patches must serialize without lost updates.
+	disabled := false
+	delay := 10
+	errs := make(chan error, 2)
+	store.mu.Lock()
+	go func() {
+		_, err := ctrl.UpdatePrefs(HumanTakeoverPrefsPatch{Enabled: &disabled})
+		errs <- err
+	}()
+	go func() {
+		_, err := ctrl.UpdatePrefs(HumanTakeoverPrefsPatch{ResumeDelaySeconds: &delay})
+		errs <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+	store.mu.Unlock()
+	for i := 0; i < 2; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent UpdatePrefs error: %v", err)
+		}
+	}
+	want := HumanTakeoverPrefs{Enabled: false, ResumeDelaySeconds: 10}
+	if got := ctrl.Prefs(); got != want {
+		t.Fatalf("runtime prefs = %+v, want %+v", got, want)
+	}
+	if got := store.Load(); got != want {
+		t.Fatalf("disk prefs = %+v, want %+v", got, want)
+	}
+
+	// Re-enable, start countdown, verify unchanged delay does NOT reset deadline.
+	enabled := true
+	delay3 := 3
+	if _, err := ctrl.UpdatePrefs(HumanTakeoverPrefsPatch{Enabled: &enabled, ResumeDelaySeconds: &delay3}); err != nil {
+		t.Fatal(err)
+	}
+	rel := ctrl.AcquireOperation()
+	defer rel()
+	mon.Emit(InputSignal{Kind: InputKindKeyboard})
+	<-clk.onTimerArmed
+	clk.Advance(1500 * time.Millisecond)
+	if _, err := ctrl.UpdatePrefs(HumanTakeoverPrefsPatch{ResumeDelaySeconds: &delay3}); err != nil {
+		t.Fatal(err)
+	}
+	if rem := ctrl.Snapshot().RemainingMs; rem != 1500 {
+		t.Fatalf("unchanged delay reset countdown: remaining=%dms, want 1500ms", rem)
+	}
+}
+
+func TestHumanTakeoverRoomScopedControlAndStalePauseIDRejection(t *testing.T) {
+	t.Parallel()
+	mon := &fakeInputMonitor{}
+	var stoppedEvents []HumanTakeoverStopEvent
+	var evMu sync.Mutex
+	ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+		Monitor:               mon,
+		CountdownTickInterval: -1,
+		OnStopControlTarget: func(ev HumanTakeoverStopEvent) {
+			evMu.Lock()
+			stoppedEvents = append(stoppedEvents, ev)
+			evMu.Unlock()
+		},
+	})
+	defer ctrl.Close()
+
+	opA, relA := ctrl.AcquireOperationWithMeta(HumanTakeoverOperation{OperationID: "op-A", RoomID: "room-A"})
+	defer relA()
+	opB, relB := ctrl.AcquireOperationWithMeta(HumanTakeoverOperation{OperationID: "op-B", RoomID: "room-B"})
+	defer relB()
+
+	mon.Emit(InputSignal{Kind: InputKindKeyboard})
+	snap := ctrl.Snapshot()
+	if snap.PauseID == "" || len(snap.ActiveRoomIDs) != 2 {
+		t.Fatalf("unexpected pause metadata: %+v", snap)
+	}
+
+	// Unrelated room or stale pauseId must be rejected!
+	if _, err := ctrl.StopControlWithTarget(HumanTakeoverControlTarget{RoomID: "room-C", PauseID: snap.PauseID, Scope: "room"}); !errors.Is(err, ErrControlScopeMismatch) {
+		t.Fatalf("expected ErrControlScopeMismatch for room-C, got %v", err)
+	}
+	if _, err := ctrl.ResumeNowWithTarget(HumanTakeoverControlTarget{RoomID: "room-A", PauseID: "pause-stale", Scope: "room"}); !errors.Is(err, ErrStalePauseID) {
+		t.Fatalf("expected ErrStalePauseID, got %v", err)
+	}
+
+	// Room-scoped stop on room-A stops ONLY op-A while op-B remains active!
+	if _, err := ctrl.StopControlWithTarget(HumanTakeoverControlTarget{RoomID: "room-A", PauseID: snap.PauseID, Scope: "room"}); err != nil {
+		t.Fatalf("room-A stop: %v", err)
+	}
+	if !ctrl.IsStoppedFor(opA) {
+		t.Fatal("expected op-A to be stopped")
+	}
+	if ctrl.IsStoppedFor(opB) {
+		t.Fatal("expected op-B in room-B to stay active")
+	}
+	evMu.Lock()
+	if len(stoppedEvents) != 1 || stoppedEvents[0].Scope != "room" || stoppedEvents[0].RoomID != "room-A" {
+		t.Fatalf("unexpected stop events: %+v", stoppedEvents)
+	}
+	evMu.Unlock()
+}
+
+func TestHumanTakeoverInitialAnchorAllowsFirstLargeMove(t *testing.T) {
+	t.Parallel()
+	mon := &fakeInputMonitor{}
+	ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+		Monitor:               mon,
+		PointerJitterPx:       12,
+		CountdownTickInterval: -1,
+	})
+	defer ctrl.Close()
+
+	rel := ctrl.AcquireOperation()
+	defer rel()
+
+	// Initial anchor establishes cursor position without pausing.
+	mon.Emit(InputSignal{Kind: InputKindPointer, X: 100, Y: 100, HasCoords: true, IsAnchor: true})
+	if ctrl.IsPaused() {
+		t.Fatal("initial cursor anchor must not pause")
+	}
+	// Very first large move >= 12px immediately pauses!
+	mon.Emit(InputSignal{Kind: InputKindPointer, X: 150, Y: 100, HasCoords: true})
+	if !ctrl.IsPaused() {
+		t.Fatal("first large pointer move after anchor must pause immediately")
+	}
+}
+
+func TestRuntimeFreshObservationNotBypassedByHelpFailedObserveOrNextExec(t *testing.T) {
+	for _, mode := range []string{"direct", "help", "failed_observe", "next_exec", "other_window"} {
+		t.Run(mode, func(t *testing.T) {
+			mon := &fakeInputMonitor{}
+			ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+				Monitor:               mon,
+				CountdownTickInterval: -1,
+			})
+			defer ctrl.Close()
+
+			var clickCalls atomic.Int32
+			callNum := 0
+			r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, x Call) (json.RawMessage, error) {
+				callNum++
+				if x.Method == "click" {
+					clickCalls.Add(1)
+				}
+				if callNum == 1 {
+					mon.Emit(InputSignal{Kind: InputKindKeyboard})
+					go func() {
+						time.Sleep(10 * time.Millisecond)
+						ctrl.ResumeNow()
+					}()
+				}
+				if mode == "failed_observe" && callNum == 2 {
+					return nil, errors.New("read failed")
+				}
+				return json.RawMessage(`{"content":[{"type":"text","text":"window_id=77 pid=500 snapshot_id=s1\n[1] AXButton \"Save\""}]}`), nil
+			}, Limits{})
+			r.opts.HumanTakeover = ctrl
+			r.opts.Operation = HumanTakeoverOperation{OperationID: "op-fresh-" + mode, RoomID: "room-fresh"}
+
+			setup := `await ui.computer.get_window_state({pid:500,window_id:77});`
+			click := `try { await ui.computer.click({pid:500,window_id:77,x:10,y:10}); return "sent" } catch(e){ return String(e && e.message || e) }`
+			switch mode {
+			case "help":
+				setup += `await ui.help("browser");`
+			case "failed_observe":
+				setup += `try{await ui.computer.get_window_state({pid:500,window_id:77})}catch(e){}`
+			case "other_window":
+				setup += `await ui.computer.get_window_state({pid:500,window_id:88});`
+			case "next_exec":
+				execute(t, r, setup)
+				setup = ""
+			}
+			res := execute(t, r, setup+click)
+			if !strings.Contains(string(res.Value), "COMPUTER_STALE_SNAPSHOT") {
+				t.Fatalf("mode=%s expected COMPUTER_STALE_SNAPSHOT, got %s", mode, res.Value)
+			}
+			if clickCalls.Load() != 0 {
+				t.Fatalf("mode=%s dispatched %d stale clicks, want 0", mode, clickCalls.Load())
+			}
+		})
+	}
 }

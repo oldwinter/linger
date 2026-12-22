@@ -6,6 +6,7 @@
     "bannerInputPointer": "检测到鼠标移动",
     "bannerInputScroll": "检测到页面滚动",
     "bannerKeepControlAction": "保持接管",
+    "bannerListenerDegradedHint": "本机鼠键感知当前处于兼容降级模式。",
     "bannerManualCopy": "你正在操作电脑，助手已暂停 · 准备好后可手动继续",
     "bannerProgressAria": "自动恢复倒计时",
     "bannerResumeNowAction": "立即继续",
@@ -20,10 +21,15 @@
     "delayManualOnly": "仅手动恢复",
     "delayManualHint": "暂停后不会自动继续，需要你点击「立即继续」才交还给助手。",
     "delayAutoHint": "暂停期间你继续动鼠标或键盘时，倒计时会自动重新计算；恢复前会先重新查看当前界面。",
+    "listenerDegradedNotice": "本机鼠键感知当前处于兼容降级模式，可能出现轻微延迟。建议检查系统辅助功能权限以获得即时暂停。",
+    "listenerUnavailableNotice": "本机当前无法感知鼠标或键盘活动，自动暂停暂不可用。请检查系统权限或重启桌面端。",
     "privacyNote": "仅感知你正在移动鼠标或按键，不记录任何输入内容，全程本机处理。",
     "saveError": "暂时无法更新设置，请稍后重试。",
     "sectionTitle": "人类介入与自动暂停",
     "toggleDescription": "当助手正在操作电脑时，只要你移动鼠标或按下键盘，立即自动暂停，不与你抢光标。",
-    "toggleLabel": "动鼠键自动暂停电脑操作"
+    "toggleLabel": "动鼠键自动暂停电脑操作",
+    "unavailableConnectingNotice": "正在连接本机电脑操作服务，就绪后即可调整此设置。",
+    "unavailableRemoteNotice": "当前选中的是远程电脑。此设置仅控制当前本机，请在那台电脑的桌面端调整。",
+    "unavailableWebNotice": "此功能仅在桌面端本机运行时可用。请在电脑上打开桌面端调整此设置。"
   }
 }

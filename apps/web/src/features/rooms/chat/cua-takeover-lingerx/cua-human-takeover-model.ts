@@ -2,6 +2,7 @@ import type {
   CuaHumanTakeoverPreferences,
   CuaHumanTakeoverResumeDelaySeconds,
   CuaHumanTakeoverState,
+  OpenKitchenSnapshot,
 } from "@/features/open-kitchen/open-kitchen-types";
 
 export const CUA_HUMAN_TAKEOVER_SESSION_ID = "cua:human-takeover";
@@ -65,4 +66,35 @@ export function resolveEffectiveDelaySeconds(
     return Math.max(1, Math.round(state.resumeDelayMs / 1000));
   }
   return DEFAULT_CUA_HUMAN_TAKEOVER_PREFS.resumeDelaySeconds;
+}
+
+/**
+ * Determines whether the live pause banner belongs to the currently viewed
+ * room so unrelated chat rooms never render or control another room's paused
+ * desktop/browser automation.
+ */
+export function shouldShowHumanTakeoverBannerForRoom(
+  snapshot: OpenKitchenSnapshot | null,
+  roomId: string | undefined,
+  hasMatchedRoomSession: boolean,
+): boolean {
+  if (!snapshot || !snapshot.available) return false;
+  const ht = snapshot.humanTakeover;
+  if (
+    !ht ||
+    !ht.paused ||
+    (ht.status !== "paused_countdown" && ht.status !== "paused_manual")
+  ) {
+    return false;
+  }
+  if (!roomId) {
+    return true;
+  }
+  const activeRooms = ht.activeRoomIds;
+  if (Array.isArray(activeRooms) && activeRooms.length > 0) {
+    return activeRooms.includes(roomId);
+  }
+  // When activeRoomIds is absent, show only if a room-matched session exists
+  // for this room; never surface unscoped global stop controls in unrelated rooms.
+  return hasMatchedRoomSession;
 }

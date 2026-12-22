@@ -90,11 +90,18 @@ const takeoverInputSchema = z
           enabled: z.boolean().optional(),
           resumeDelaySeconds: humanTakeoverDelaySchema.optional(),
         })
-        .strict(),
+        .strict()
+        .refine(
+          (v) => v.enabled !== undefined || v.resumeDelaySeconds !== undefined,
+          "At least one preference field is required",
+        ),
       z
         .object({
           type: z.literal("human_takeover_control"),
           action: z.enum(["resume_now", "keep_control", "stop_control"]),
+          pauseId: z.string().trim().min(1).max(160).optional(),
+          roomId: z.string().trim().min(1).max(160).optional(),
+          scope: z.enum(["room", "device"]).optional(),
         })
         .strict(),
     ]),

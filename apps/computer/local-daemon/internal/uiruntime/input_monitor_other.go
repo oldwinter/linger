@@ -12,4 +12,11 @@ func (noopInputMonitor) Start(_ func(InputSignal)) (bool, error) {
 	return true, nil
 }
 
+func (noopInputMonitor) StartWithHealth(_ func(InputSignal), _ func(MonitorStatusEvent)) (MonitorStatusEvent, error) {
+	return MonitorStatusEvent{
+		Health: MonitorHealthUnavailable,
+		Reason: "unsupported_platform",
+	}, nil
+}
+
 func (noopInputMonitor) Stop() {}

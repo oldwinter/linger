@@ -177,8 +177,11 @@ type Options struct {
 	// empty defaults to runtime.GOOS.
 	Platform string
 	// Features carries optional rollout flags forwarded into runtime.mjs.
-	Features             map[string]bool
-	HumanTakeover        *HumanTakeoverController
+	Features      map[string]bool
+	HumanTakeover *HumanTakeoverController
+	// Operation identifies the owning room/operation for human-takeover scope
+	// and persistent fresh-observation tracking across Exec calls.
+	Operation            HumanTakeoverOperation
 	ValidateHumanSession func(context.Context, HumanSession) bool
 	Dispatch             func(context.Context, Call) (json.RawMessage, error)
 	Limits               Limits
@@ -213,6 +216,8 @@ type Runtime struct {
 	child                *child
 	humanSession         *HumanSession
 	lastHumanTakeoverRev uint64
+	humanTakeoverOpID    string
+	releaseHumanTakeover func()
 	generation           uint64
 	execution            uint64
 	closed               bool
@@ -325,11 +330,30 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 	defer stopSchedWait()
 
 	var execTakeoverRev uint64
-	staleAfterPause := false
+	var takeoverOpID string
 	if ht := r.opts.HumanTakeover; ht != nil {
-		releaseTakeover := ht.AcquireOperation()
-		defer releaseTakeover()
-		resumed, waitErr := ht.WaitIfPaused(waitCtx)
+		// Bind the takeover lease to the Runtime's lifetime (released in Close)
+		// rather than a single Exec so KeepControl, countdowns, and required
+		// fresh observations survive across Exec calls cleanly.
+		r.mu.Lock()
+		if r.releaseHumanTakeover == nil {
+			opMeta := r.opts.Operation
+			r.mu.Unlock()
+			id, rel := ht.AcquireOperationWithMeta(opMeta)
+			r.mu.Lock()
+			if r.closed {
+				r.mu.Unlock()
+				rel()
+				return result, ErrClosed
+			}
+			r.humanTakeoverOpID = id
+			r.releaseHumanTakeover = rel
+		}
+		takeoverOpID = r.humanTakeoverOpID
+		prevRev := r.lastHumanTakeoverRev
+		r.mu.Unlock()
+
+		resumed, waitErr := ht.WaitIfPausedFor(waitCtx, takeoverOpID)
 		if waitErr != nil {
 			if err = executionCause(hard, schedulingCtx); err != nil {
 				return result, err
@@ -337,10 +361,7 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 			return result, waitErr
 		}
 		curRev := ht.Revision()
-		r.mu.Lock()
-		prevRev := r.lastHumanTakeoverRev
-		r.mu.Unlock()
-		if resumed || curRev != prevRev || ht.ConsumeFreshObservationRequired() {
+		if resumed || curRev != prevRev {
 			r.mu.Lock()
 			r.lastHumanTakeoverRev = curRev
 			r.mu.Unlock()
@@ -407,7 +428,7 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 			return result, context.Cause(schedulingCtx)
 		case <-pauseSig:
 			_ = c.send(hard, map[string]any{"type": "interrupt_sleep", "execution": execution}, r.opts.Limits.MaxProtocolBytes)
-			resumed, waitErr := r.opts.HumanTakeover.WaitIfPaused(waitCtx)
+			resumed, waitErr := r.opts.HumanTakeover.WaitIfPausedFor(waitCtx, takeoverOpID)
 			if waitErr != nil {
 				if err = executionCause(hard, schedulingCtx); err != nil {
 					return result, err
@@ -420,8 +441,6 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 				r.mu.Lock()
 				r.lastHumanTakeoverRev = rev
 				r.mu.Unlock()
-				r.opts.HumanTakeover.ConsumeFreshObservationRequired()
-				staleAfterPause = true
 				if err = c.send(hard, map[string]any{"type": "invalidate_windows", "execution": execution, "windows": []string{"*"}}, r.opts.Limits.MaxProtocolBytes); err != nil {
 					return result, err
 				}
@@ -462,8 +481,12 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 				return result, errors.New("invalid UI callback request")
 			}
 			lastID = msg.ID
+			var preCallTakeoverRev uint64
+			targetKey := uiCallTargetKey(msg.Namespace, msg.Method, msg.Arguments)
+			readOnly := isReadOnlyUICall(msg.Namespace, msg.Method, msg.Arguments)
+			freshGranting := isFreshObservationUICall(msg.Namespace, msg.Method)
 			if ht := r.opts.HumanTakeover; ht != nil {
-				resumed, waitErr := ht.WaitIfPaused(waitCtx)
+				resumed, waitErr := ht.WaitIfPausedFor(waitCtx, takeoverOpID)
 				if waitErr != nil {
 					if err = executionCause(hard, schedulingCtx); err != nil {
 						return result, err
@@ -471,20 +494,18 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 					return result, waitErr
 				}
 				curRev := ht.Revision()
-				if resumed || curRev != execTakeoverRev || ht.ConsumeFreshObservationRequired() {
+				if resumed || curRev != execTakeoverRev {
 					execTakeoverRev = curRev
 					r.mu.Lock()
 					r.lastHumanTakeoverRev = curRev
 					r.mu.Unlock()
-					staleAfterPause = true
 					if err = c.send(hard, map[string]any{"type": "invalidate_windows", "execution": execution, "windows": []string{"*"}}, r.opts.Limits.MaxProtocolBytes); err != nil {
 						return result, err
 					}
 				}
-				if staleAfterPause {
-					if isObservationCall(msg.Namespace, msg.Method) {
-						staleAfterPause = false
-					} else {
+				preCallTakeoverRev = curRev
+				if !readOnly {
+					if needsFresh, _ := ht.RequiresFreshObservation(takeoverOpID, targetKey); needsFresh {
 						reply := map[string]any{
 							"type":            "reply",
 							"execution":       execution,
@@ -531,6 +552,10 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 					// The action has completed; reject only this call so the
 					// script keeps its state and can read a smaller result.
 					err = c.send(hard, map[string]any{"type": "reply", "execution": execution, "id": msg.ID, "error": "UI call completed, but its result exceeds the byte limit; do not replay it"}, r.opts.Limits.MaxProtocolBytes)
+				} else if err == nil && freshGranting && r.opts.HumanTakeover != nil && preCallTakeoverRev > 0 && !isToolResultJSONError(value) {
+					// Clear fresh-observation requirement ONLY after the fresh
+					// screen/tree observation succeeded AND was delivered to the guest.
+					r.opts.HumanTakeover.RecordFreshObservation(takeoverOpID, targetKey, preCallTakeoverRev)
 				}
 			}
 			if err != nil {
@@ -578,22 +603,74 @@ func (r *Runtime) ExecWithInvalidatedWindows(hardCtx, schedulingCtx context.Cont
 	}
 }
 
-func isObservationCall(namespace, method string) bool {
+func isReadOnlyUICall(namespace, method string, args json.RawMessage) bool {
 	switch namespace {
 	case "help", "visual", "memo", "save_receipt":
 		return true
 	case "computer":
 		switch method {
-		case "list_windows", "get_window_state", "get_desktop_state", "get_screen_size", "get_cursor_position", "check_permissions":
+		case "list_windows", "get_window_state", "get_desktop_state", "get_screen_size", "get_cursor_position", "check_permissions", "clipboard_read", "report_blocker":
 			return true
 		}
 	case "browser":
 		switch method {
-		case "snapshot", "take_screenshot", "screenshot", "console_messages", "network_requests", "tabs":
+		case "snapshot", "browser_snapshot", "take_screenshot", "browser_take_screenshot", "screenshot", "console_messages", "browser_console_messages", "network_requests", "browser_network_requests":
 			return true
+		case "tabs", "browser_tabs":
+			var params struct {
+				Action string `json:"action"`
+			}
+			if json.Unmarshal(args, &params) == nil {
+				act := strings.TrimSpace(params.Action)
+				return act == "" || act == "list"
+			}
+			return false
 		}
 	}
 	return false
+}
+
+// isFreshObservationUICall reports whether a call returns a fresh visual or
+// accessibility-tree observation capable of clearing a post-pause freshness
+// gate for its target. Helper queries (ui.help, memo, permissions, list_windows)
+// NEVER clear a post-pause observation requirement.
+func isFreshObservationUICall(namespace, method string) bool {
+	switch namespace {
+	case "computer":
+		return method == "get_window_state" || method == "get_desktop_state"
+	case "browser":
+		return method == "snapshot" || method == "browser_snapshot" || method == "take_screenshot" || method == "browser_take_screenshot" || method == "screenshot"
+	default:
+		return false
+	}
+}
+
+func uiCallTargetKey(namespace, method string, args json.RawMessage) string {
+	switch namespace {
+	case "computer":
+		if method == "get_desktop_state" {
+			return "desktop:*"
+		}
+		var params struct {
+			PID      *float64 `json:"pid"`
+			WindowID *float64 `json:"window_id"`
+		}
+		if json.Unmarshal(args, &params) == nil && params.PID != nil && *params.PID > 0 && params.WindowID != nil && *params.WindowID > 0 {
+			return fmt.Sprintf("desktop:%d:%d", int64(*params.PID), int64(*params.WindowID))
+		}
+		return "desktop:*"
+	case "browser":
+		return "browser:default"
+	default:
+		return namespace + ":*"
+	}
+}
+
+func isToolResultJSONError(raw json.RawMessage) bool {
+	var parsed struct {
+		IsError bool `json:"isError"`
+	}
+	return json.Unmarshal(raw, &parsed) == nil && parsed.IsError
 }
 
 const maxExpectationDetailBytes = 4096
@@ -735,7 +812,12 @@ func (r *Runtime) Close(ctx context.Context) error {
 	r.closed = true
 	r.humanSession = nil
 	c := r.child
+	releaseHT := r.releaseHumanTakeover
+	r.releaseHumanTakeover = nil
 	r.mu.Unlock()
+	if releaseHT != nil {
+		releaseHT()
+	}
 	r.cancel()
 	if c != nil {
 		r.invalidate(c)

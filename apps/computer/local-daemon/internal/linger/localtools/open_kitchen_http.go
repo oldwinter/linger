@@ -136,7 +136,11 @@ func (m *Manager) OpenKitchenHTTPHandler() http.Handler {
 				return
 			}
 			var patch uiruntime.HumanTakeoverPrefsPatch
-			if !decodeOpenKitchenBody(w, r, &patch) {
+			if !decodeOpenKitchenRequiredObjectBody(w, r, &patch) {
+				return
+			}
+			if patch.Enabled == nil && patch.ResumeDelaySeconds == nil {
+				writeOpenKitchenError(w, http.StatusBadRequest, "INVALID_PREFS", "At least one preference field must be provided")
 				return
 			}
 			if _, err := m.humanTakeover.UpdatePrefs(patch); err != nil {
@@ -156,20 +160,43 @@ func (m *Manager) OpenKitchenHTTPHandler() http.Handler {
 				return
 			}
 			var req struct {
-				Action string `json:"action"`
+				Action    string `json:"action"`
+				PauseID   string `json:"pause_id,omitempty"`
+				RoomID    string `json:"room_id,omitempty"`
+				SessionID string `json:"session_id,omitempty"`
+				Scope     string `json:"scope,omitempty"`
 			}
-			if !decodeOpenKitchenBody(w, r, &req) {
+			if !decodeOpenKitchenRequiredObjectBody(w, r, &req) {
 				return
 			}
+			if req.Scope != "" && req.Scope != "room" && req.Scope != "device" {
+				writeOpenKitchenError(w, http.StatusBadRequest, "INVALID_SCOPE", "Unsupported control scope")
+				return
+			}
+			target := uiruntime.HumanTakeoverControlTarget{
+				PauseID:   strings.TrimSpace(req.PauseID),
+				RoomID:    strings.TrimSpace(req.RoomID),
+				SessionID: strings.TrimSpace(req.SessionID),
+				Scope:     strings.TrimSpace(req.Scope),
+			}
+			var ctrlErr error
 			switch req.Action {
 			case "resume_now":
-				m.humanTakeover.ResumeNow()
+				_, ctrlErr = m.humanTakeover.ResumeNowWithTarget(target)
 			case "keep_control":
-				m.humanTakeover.KeepControl()
+				_, ctrlErr = m.humanTakeover.KeepControlWithTarget(target)
 			case "stop_control":
-				m.humanTakeover.StopControl()
+				_, ctrlErr = m.humanTakeover.StopControlWithTarget(target)
 			default:
 				writeOpenKitchenError(w, http.StatusBadRequest, "INVALID_ACTION", "Unsupported human takeover action")
+				return
+			}
+			if ctrlErr != nil {
+				code := uiruntime.ErrorCode(ctrlErr)
+				if code == "" {
+					code = "CONTROL_REJECTED"
+				}
+				writeOpenKitchenErrorWithData(w, http.StatusConflict, code, ctrlErr.Error(), m.openKitchen.Snapshot(false, 0))
 				return
 			}
 			writeOpenKitchenOK(w, m.openKitchen.Snapshot(false, 0))
@@ -311,6 +338,35 @@ func (m *Manager) serveOpenKitchenSSE(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func decodeOpenKitchenRequiredObjectBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, openKitchenMaxBodyBytes+1))
+	if err != nil {
+		writeOpenKitchenError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
+		return false
+	}
+	if len(raw) > openKitchenMaxBodyBytes {
+		writeOpenKitchenError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Request body too large")
+		return false
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		writeOpenKitchenError(w, http.StatusBadRequest, "bad_request", "JSON object body is required")
+		return false
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		writeOpenKitchenError(w, http.StatusBadRequest, "bad_request", "Malformed JSON request")
+		return false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		writeOpenKitchenError(w, http.StatusBadRequest, "bad_request", "Unexpected trailing JSON")
+		return false
+	}
+	return true
+}
+
 func decodeOpenKitchenBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, openKitchenMaxBodyBytes+1))
 	if err != nil {
@@ -350,11 +406,19 @@ func writeOpenKitchenOK(w http.ResponseWriter, data any) {
 }
 
 func writeOpenKitchenError(w http.ResponseWriter, status int, code, message string) {
-	encoded, err := json.Marshal(map[string]any{
+	writeOpenKitchenErrorWithData(w, status, code, message, nil)
+}
+
+func writeOpenKitchenErrorWithData(w http.ResponseWriter, status int, code, message string, data any) {
+	payload := map[string]any{
 		"version": 1,
 		"ok":      false,
 		"error":   map[string]any{"code": code, "message": message},
-	})
+	}
+	if data != nil {
+		payload["data"] = data
+	}
+	encoded, err := json.Marshal(payload)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return

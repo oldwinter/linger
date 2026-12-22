@@ -1,11 +1,10 @@
-import { useSyncExternalStore } from "react";
-
 import {
   getOpenKitchenBridge,
   sendOpenKitchenTakeoverInput,
   useOpenKitchenSnapshot,
 } from "@/features/open-kitchen/open-kitchen-store";
 import type {
+  CuaHumanTakeoverListenerHealth,
   CuaHumanTakeoverPreferences,
   CuaHumanTakeoverResumeDelaySeconds,
   CuaHumanTakeoverState,
@@ -17,55 +16,56 @@ import {
   DEFAULT_CUA_HUMAN_TAKEOVER_PREFS,
 } from "./cua-human-takeover-model";
 
-// In-memory fallback preferences used when running outside the Desktop shell
-// or before the Local Daemon publishes its first snapshot. Browser storage is
-// intentionally unused so local-daemon disk state remains the single source of
-// truth on Desktop.
-let fallbackPrefs: CuaHumanTakeoverPreferences =
-  DEFAULT_CUA_HUMAN_TAKEOVER_PREFS;
-const fallbackListeners = new Set<() => void>();
-
-function notifyFallbackListeners(): void {
-  for (const listener of fallbackListeners) {
-    listener();
-  }
+export interface CuaHumanTakeoverControlOptions {
+  readonly pauseId?: string;
+  readonly roomId?: string;
+  readonly sessionId?: string;
+  readonly scope?: "room" | "device";
 }
 
-function subscribeFallback(listener: () => void): () => void {
-  fallbackListeners.add(listener);
-  return () => {
-    fallbackListeners.delete(listener);
+export function useCuaHumanTakeoverState(): {
+  readonly state: CuaHumanTakeoverState | null;
+  readonly connectedToDaemon: boolean;
+} {
+  const { supported, snapshot } = useOpenKitchenSnapshot();
+  const connectedToDaemon = Boolean(supported && snapshot?.available);
+  return {
+    state: connectedToDaemon ? (snapshot?.humanTakeover ?? null) : null,
+    connectedToDaemon,
   };
-}
-
-function getFallbackPrefs(): CuaHumanTakeoverPreferences {
-  return fallbackPrefs;
-}
-
-export function useCuaHumanTakeoverState(): CuaHumanTakeoverState | null {
-  const { snapshot } = useOpenKitchenSnapshot();
-  return snapshot?.humanTakeover ?? null;
 }
 
 export function useCuaHumanTakeoverPrefs(): {
   readonly prefs: CuaHumanTakeoverPreferences;
+  readonly hasDesktopBridge: boolean;
   readonly connectedToDaemon: boolean;
+  readonly hasDaemonPrefs: boolean;
+  readonly listenerHealth: CuaHumanTakeoverListenerHealth | undefined;
+  readonly listenerDegraded: boolean;
+  readonly listenerDegradedReason: string | undefined;
 } {
   const { supported, snapshot } = useOpenKitchenSnapshot();
-  const localPrefs = useSyncExternalStore(
-    subscribeFallback,
-    getFallbackPrefs,
-    getFallbackPrefs,
+  const hasDesktopBridge = Boolean(supported && getOpenKitchenBridge());
+  const connectedToDaemon = Boolean(hasDesktopBridge && snapshot?.available);
+  const daemonPrefs = connectedToDaemon
+    ? snapshot?.humanTakeoverPrefs
+    : undefined;
+  const ht = connectedToDaemon ? snapshot?.humanTakeover : undefined;
+  const listenerHealth =
+    ht?.listenerHealth ?? (ht?.listenerDegraded ? "degraded" : undefined);
+  const listenerDegraded = Boolean(
+    ht?.listenerDegraded ||
+    listenerHealth === "degraded" ||
+    listenerHealth === "unavailable",
   );
-  if (snapshot?.humanTakeoverPrefs) {
-    return {
-      prefs: snapshot.humanTakeoverPrefs,
-      connectedToDaemon: Boolean(supported && snapshot.available),
-    };
-  }
   return {
-    prefs: localPrefs,
-    connectedToDaemon: Boolean(supported && snapshot?.available),
+    prefs: daemonPrefs ?? DEFAULT_CUA_HUMAN_TAKEOVER_PREFS,
+    hasDesktopBridge,
+    connectedToDaemon,
+    hasDaemonPrefs: Boolean(daemonPrefs),
+    listenerHealth,
+    listenerDegraded,
+    listenerDegradedReason: ht?.listenerDegradedReason,
   };
 }
 
@@ -73,60 +73,64 @@ export async function updateCuaHumanTakeoverPrefs(patch: {
   readonly enabled?: boolean;
   readonly resumeDelaySeconds?: CuaHumanTakeoverResumeDelaySeconds;
 }): Promise<OpenKitchenActionResult> {
-  const previous = fallbackPrefs;
-  fallbackPrefs = {
-    enabled: patch.enabled ?? previous.enabled,
-    resumeDelaySeconds: patch.resumeDelaySeconds ?? previous.resumeDelaySeconds,
-  };
-  notifyFallbackListeners();
-
+  if (patch.enabled === undefined && patch.resumeDelaySeconds === undefined) {
+    return {
+      ok: false,
+      code: "INVALID_PREFS",
+      error: "At least one preference field is required",
+    };
+  }
   if (!getOpenKitchenBridge()) {
-    return { ok: true };
+    return {
+      ok: false,
+      code: "UNSUPPORTED",
+      error: "Local desktop app bridge is unavailable",
+    };
   }
 
-  const res = await sendOpenKitchenTakeoverInput(
-    CUA_HUMAN_TAKEOVER_SESSION_ID,
-    {
-      type: "human_takeover_prefs",
-      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
-      ...(patch.resumeDelaySeconds !== undefined
-        ? { resumeDelaySeconds: patch.resumeDelaySeconds }
-        : {}),
-    },
-  );
-  if (res.ok && res.snapshot?.humanTakeoverPrefs) {
-    fallbackPrefs = res.snapshot.humanTakeoverPrefs;
-    notifyFallbackListeners();
-  } else if (!res.ok) {
-    fallbackPrefs = previous;
-    notifyFallbackListeners();
-  }
-  return res;
-}
-
-export function resumeCuaHumanTakeoverNow(): Promise<OpenKitchenActionResult> {
   return sendOpenKitchenTakeoverInput(CUA_HUMAN_TAKEOVER_SESSION_ID, {
-    type: "human_takeover_control",
-    action: "resume_now",
+    type: "human_takeover_prefs",
+    ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+    ...(patch.resumeDelaySeconds !== undefined
+      ? { resumeDelaySeconds: patch.resumeDelaySeconds }
+      : {}),
   });
 }
 
-export function keepCuaHumanControl(): Promise<OpenKitchenActionResult> {
-  return sendOpenKitchenTakeoverInput(CUA_HUMAN_TAKEOVER_SESSION_ID, {
+function sendControlAction(
+  action: "resume_now" | "keep_control" | "stop_control",
+  options?: CuaHumanTakeoverControlOptions,
+): Promise<OpenKitchenActionResult> {
+  const sessionId = options?.sessionId || CUA_HUMAN_TAKEOVER_SESSION_ID;
+  const scope = options?.scope ?? (options?.roomId ? "room" : "device");
+  return sendOpenKitchenTakeoverInput(sessionId, {
     type: "human_takeover_control",
-    action: "keep_control",
+    action,
+    ...(options?.pauseId ? { pauseId: options.pauseId } : {}),
+    ...(options?.roomId ? { roomId: options.roomId } : {}),
+    scope,
   });
 }
 
-export function stopCuaHumanControl(): Promise<OpenKitchenActionResult> {
-  return sendOpenKitchenTakeoverInput(CUA_HUMAN_TAKEOVER_SESSION_ID, {
-    type: "human_takeover_control",
-    action: "stop_control",
-  });
+export function resumeCuaHumanTakeoverNow(
+  options?: CuaHumanTakeoverControlOptions,
+): Promise<OpenKitchenActionResult> {
+  return sendControlAction("resume_now", options);
 }
 
-/** Resets in-memory fallback preferences for isolated unit tests. */
+export function keepCuaHumanControl(
+  options?: CuaHumanTakeoverControlOptions,
+): Promise<OpenKitchenActionResult> {
+  return sendControlAction("keep_control", options);
+}
+
+export function stopCuaHumanControl(
+  options?: CuaHumanTakeoverControlOptions,
+): Promise<OpenKitchenActionResult> {
+  return sendControlAction("stop_control", options);
+}
+
+/** Retained as a no-op test helper now that prefs live strictly in the daemon snapshot. */
 export function resetCuaHumanTakeoverStoreForTests(): void {
-  fallbackPrefs = DEFAULT_CUA_HUMAN_TAKEOVER_PREFS;
-  notifyFallbackListeners();
+  // No module-level mutable preference state to reset.
 }

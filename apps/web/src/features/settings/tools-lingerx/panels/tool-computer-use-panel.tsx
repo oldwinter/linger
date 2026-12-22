@@ -24,7 +24,10 @@ import { StatusDot } from "@/features/local-computer/computer-row";
 import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
 import { ComputerPicker } from "@/features/local-models/computer-picker";
 import { OpenKitchenSessionsSection } from "@/features/open-kitchen/open-kitchen-sessions-section";
-import { CuaHumanTakeoverSettingsSection } from "@/features/rooms/chat/cua-takeover-lingerx/cua-human-takeover-settings-section";
+import {
+  type CuaHumanTakeoverHostAvailability,
+  CuaHumanTakeoverSettingsSection,
+} from "@/features/rooms/chat/cua-takeover-lingerx/cua-human-takeover-settings-section";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { PointChatSettingsCard } from "@/features/settings/point-chat-settings-card";
 import {
@@ -91,6 +94,14 @@ export function ToolComputerUsePanel() {
     computer !== undefined &&
     computer.computer_id === thisComputerId,
   );
+
+  const takeoverHostAvailability: CuaHumanTakeoverHostAvailability = !inDesktop
+    ? "web"
+    : activeComputer.isLoading || activeComputer.isError || !desktopSettled
+      ? "resolving"
+      : isResolvedLocalDesktopComputer
+        ? "local"
+        : "remote";
 
   const macPermissions = useQuery({
     ...computerPermissionsQueryOptions(
@@ -177,7 +188,9 @@ export function ToolComputerUsePanel() {
         </SettingsCard>
       </SettingsSection>
 
-      <CuaHumanTakeoverSettingsSection />
+      <CuaHumanTakeoverSettingsSection
+        hostAvailability={takeoverHostAvailability}
+      />
 
       {activeComputer.isLoading ? (
         <SettingsCard divided={false}>

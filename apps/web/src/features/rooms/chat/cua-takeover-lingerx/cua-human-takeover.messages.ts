@@ -16,6 +16,16 @@ export const cuaHumanTakeoverMessages = defineMessages("cuaHumanTakeover", {
   delayManualHint: "Automation stays paused until you choose Resume now.",
   privacyNote:
     "Only notices that you are moving the mouse or typing. Never records what you type or click, and stays entirely on this computer.",
+  unavailableWebNotice:
+    "Available only in the desktop app on this computer. Open the desktop app to adjust auto-pause settings.",
+  unavailableRemoteNotice:
+    "This setting only controls the local computer running the desktop app and cannot be changed for a remote computer.",
+  unavailableConnectingNotice:
+    "Connecting to the local computer service. Controls will unlock as soon as this computer is ready.",
+  listenerDegradedNotice:
+    "Mouse and keyboard detection is running in limited compatibility mode on this computer. Check Accessibility permissions for instant pausing.",
+  listenerUnavailableNotice:
+    "Mouse and keyboard detection is currently unavailable on this computer, so auto-pause cannot trigger. Check system permissions or restart the desktop app.",
   saveError: "Could not save this setting right now. Try again.",
   bannerAriaLabel: "Computer control auto-pause status",
   bannerCountdownCopy:
@@ -30,5 +40,7 @@ export const cuaHumanTakeoverMessages = defineMessages("cuaHumanTakeover", {
   bannerInputPointer: "Mouse movement detected",
   bannerInputKeyboard: "Keyboard activity detected",
   bannerInputScroll: "Scroll activity detected",
+  bannerListenerDegradedHint:
+    "Input detection is running in limited mode on this computer.",
   controlError: "Could not update control state right now. Try again.",
 });

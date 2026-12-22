@@ -1,8 +1,10 @@
 package uiruntime
 
 import (
+	"encoding/binary"
 	"math"
 	"math/bits"
+	"unsafe"
 )
 
 // SelfInjectMagic marks synthetic OS input events injected by LingerX itself
@@ -27,18 +29,41 @@ const (
 	InputKindScroll   InputKind = "scroll"
 )
 
+// MonitorHealth reports the live health of the local OS physical input monitor.
+type MonitorHealth string
+
+// MonitorHealth values distinguish healthy passive taps, degraded fallback
+// polling, unavailable/failed monitors, and idle (no active CUA operations).
+const (
+	MonitorHealthIdle        MonitorHealth = "idle"
+	MonitorHealthActive      MonitorHealth = "active"
+	MonitorHealthDegraded    MonitorHealth = "degraded"
+	MonitorHealthUnavailable MonitorHealth = "unavailable"
+)
+
+// MonitorStatusEvent describes an asynchronous health transition reported by
+// the underlying platform monitor (e.g., helper crash, tap disabled by OS
+// timeout, partial hook failure, or fallback to coarse idle polling).
+type MonitorStatusEvent struct {
+	Health MonitorHealth
+	Reason string
+	Fatal  bool
+}
+
 // InputSignal carries only event presence, category, optional pointer position
 // (solely for micro-jitter distance filtering), and self-injection provenance.
 // By construction it contains zero keylogging or content fields.
 type InputSignal struct {
-	Kind           InputKind
-	X              float64
-	Y              float64
-	HasCoords      bool
-	Click          bool
-	SelfInjected   bool
-	SourceUserData int64
-	SourcePID      int
+	Kind            InputKind
+	X               float64
+	Y               float64
+	HasCoords       bool
+	Click           bool
+	IsAnchor        bool
+	SelfInjected    bool
+	AmbiguousSource bool
+	SourceUserData  int64
+	SourcePID       int
 }
 
 // InputMonitor passively observes local OS mouse/keyboard presence without
@@ -53,8 +78,23 @@ type InputMonitor interface {
 	Stop()
 }
 
-// Windows low-level hook constants mirrored here so cross-platform unit tests
-// can verify Windows self-injection and zero-keylogging rules on any OS.
+// HealthAwareInputMonitor is an optional extension implemented by platform
+// monitors that can distinguish degraded fallback from complete unavailability
+// and report mid-run health transitions (such as helper exit or tap disable).
+type HealthAwareInputMonitor interface {
+	InputMonitor
+	// StartWithHealth begins passive observation, returning initial health and
+	// invoking onHealth whenever runtime monitor health changes.
+	StartWithHealth(onSignal func(InputSignal), onHealth func(MonitorStatusEvent)) (MonitorStatusEvent, error)
+}
+
+// Windows low-level hook constants and Win32 KBDLLHOOKSTRUCT field offsets.
+// Win32 KBDLLHOOKSTRUCT layout (both 32-bit and 64-bit Windows):
+//   - offset 0..3:  DWORD vkCode      (FORBIDDEN: never read or copied)
+//   - offset 4..7:  DWORD scanCode    (FORBIDDEN: never read or copied)
+//   - offset 8..11: DWORD flags       (allowed: injected-event bit only)
+//   - offset 12..15: DWORD time       (not needed)
+//   - offset 16..:  ULONG_PTR dwExtraInfo (allowed: self-inject magic tag)
 const (
 	winWMKeyDown    uint32 = 0x0100
 	winWMSysKeyDown uint32 = 0x0104
@@ -71,7 +111,50 @@ const (
 	winLLMHFLowerILInjected uint32 = 0x00000002
 	winLLKHFInjected        uint32 = 0x00000010
 	winLLKHFLowerILInjected uint32 = 0x00000002
+
+	winKBDLLKeycodeRangeEnd uintptr = 8
+	winKBDLLFlagsOffset     uintptr = 8
+	winKBDLLFlagsSize       uintptr = 4
+	winKBDLLExtraInfoOffset uintptr = 16
+	winKBDLLExtraInfoSize   uintptr = unsafe.Sizeof(uintptr(0))
 )
+
+func isWindowsKeyboardTriggerMessage(msg uint32) bool {
+	return msg == winWMKeyDown || msg == winWMSysKeyDown
+}
+
+func isWindowsMouseTriggerMessage(msg uint32) bool {
+	switch msg {
+	case winWMMouseMove,
+		winWMLButtonDown,
+		winWMRButtonDown,
+		winWMMButtonDown,
+		winWMXButtonDown,
+		winWMMouseWheel,
+		winWMMouseHWheel:
+		return true
+	default:
+		return false
+	}
+}
+
+// extractWindowsKeyboardMetaFromBytes reads ONLY the permitted flags (offset 8)
+// and dwExtraInfo (offset 16) slices from a raw Win32 KBDLLHOOKSTRUCT buffer
+// without touching bytes 0..7 (vkCode/scanCode). Used for cross-platform unit
+// tests validating the zero-keylogging offset layout.
+func extractWindowsKeyboardMetaFromBytes(buf []byte) (flags uint32, extraInfo uintptr, ok bool) {
+	end := int(winKBDLLExtraInfoOffset + winKBDLLExtraInfoSize)
+	if len(buf) < end {
+		return 0, 0, false
+	}
+	flags = binary.LittleEndian.Uint32(buf[winKBDLLFlagsOffset : winKBDLLFlagsOffset+winKBDLLFlagsSize])
+	if bits.UintSize == 32 {
+		extraInfo = uintptr(binary.LittleEndian.Uint32(buf[winKBDLLExtraInfoOffset : winKBDLLExtraInfoOffset+4]))
+	} else {
+		extraInfo = uintptr(binary.LittleEndian.Uint64(buf[winKBDLLExtraInfoOffset : winKBDLLExtraInfoOffset+8]))
+	}
+	return flags, extraInfo, true
+}
 
 func selfInjectMagicUintptr() uintptr {
 	if bits.UintSize == 32 {
@@ -124,10 +207,15 @@ func ClassifyDarwinEvent(
 	}, true
 }
 
-// ClassifyWindowsMouseEvent classifies a Windows WH_MOUSE_LL notification using
-// only message type, pointer coordinates, injection flags, and dwExtraInfo.
+// ClassifyWindowsMouseEvent converts a Win32 WH_MOUSE_LL hook callback into an
+// InputSignal. Injected events (LLMHF_INJECTED / LLMHF_LOWER_IL_INJECTED or
+// SelfInjectMagic dwExtraInfo) are marked SelfInjected so CUA never pauses
+// itself.
 func ClassifyWindowsMouseEvent(msg uint32, x, y int32, flags uint32, extraInfo uintptr) (InputSignal, bool) {
-	self := (flags&(winLLMHFInjected|winLLMHFLowerILInjected)) != 0 || isSelfInjectExtraInfo(extraInfo)
+	if !isWindowsMouseTriggerMessage(msg) {
+		return InputSignal{}, false
+	}
+	injected := (flags&(winLLMHFInjected|winLLMHFLowerILInjected)) != 0 || isSelfInjectExtraInfo(extraInfo)
 	switch msg {
 	case winWMMouseMove:
 		return InputSignal{
@@ -135,7 +223,7 @@ func ClassifyWindowsMouseEvent(msg uint32, x, y int32, flags uint32, extraInfo u
 			X:            float64(x),
 			Y:            float64(y),
 			HasCoords:    true,
-			SelfInjected: self,
+			SelfInjected: injected,
 		}, true
 	case winWMLButtonDown, winWMRButtonDown, winWMMButtonDown, winWMXButtonDown:
 		return InputSignal{
@@ -144,28 +232,28 @@ func ClassifyWindowsMouseEvent(msg uint32, x, y int32, flags uint32, extraInfo u
 			Y:            float64(y),
 			HasCoords:    true,
 			Click:        true,
-			SelfInjected: self,
+			SelfInjected: injected,
 		}, true
 	case winWMMouseWheel, winWMMouseHWheel:
 		return InputSignal{
 			Kind:         InputKindScroll,
-			SelfInjected: self,
+			SelfInjected: injected,
 		}, true
 	default:
 		return InputSignal{}, false
 	}
 }
 
-// ClassifyWindowsKeyboardEvent classifies a Windows WH_KEYBOARD_LL notification
-// strictly by event presence and injection provenance. By design it does not
-// accept vkCode or scanCode parameters so keyboard content can never enter Go.
+// ClassifyWindowsKeyboardEvent converts a Win32 WH_KEYBOARD_LL hook callback
+// into a content-free keyboard presence InputSignal. Key codes and scan codes
+// are never passed into or stored by this function.
 func ClassifyWindowsKeyboardEvent(msg uint32, flags uint32, extraInfo uintptr) (InputSignal, bool) {
-	if msg != winWMKeyDown && msg != winWMSysKeyDown {
+	if !isWindowsKeyboardTriggerMessage(msg) {
 		return InputSignal{}, false
 	}
-	self := (flags&(winLLKHFInjected|winLLKHFLowerILInjected)) != 0 || isSelfInjectExtraInfo(extraInfo)
+	injected := (flags&(winLLKHFInjected|winLLKHFLowerILInjected)) != 0 || isSelfInjectExtraInfo(extraInfo)
 	return InputSignal{
 		Kind:         InputKindKeyboard,
-		SelfInjected: self,
+		SelfInjected: injected,
 	}, true
 }

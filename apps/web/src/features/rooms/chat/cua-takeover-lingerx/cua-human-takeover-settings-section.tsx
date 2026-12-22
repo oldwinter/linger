@@ -1,5 +1,7 @@
 import {
+  Alert02Icon,
   Clock01Icon,
+  InformationCircleIcon,
   MouseLeftClick01Icon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
@@ -22,6 +24,21 @@ import {
   useCuaHumanTakeoverPrefs,
 } from "./cua-human-takeover-store";
 
+export type CuaHumanTakeoverHostAvailability =
+  | "local"
+  | "remote"
+  | "web"
+  | "resolving";
+
+export interface CuaHumanTakeoverSettingsSectionProps {
+  /**
+   * Indicates whether the Settings panel currently targets this local desktop
+   * host (`"local"`), a remote computer (`"remote"`), a plain web browser
+   * (`"web"`), or is still resolving host identity (`"resolving"`).
+   */
+  readonly hostAvailability?: CuaHumanTakeoverHostAvailability;
+}
+
 function delayOptionMessage(seconds: CuaHumanTakeoverResumeDelaySeconds) {
   switch (seconds) {
     case 2:
@@ -40,21 +57,59 @@ function delayOptionMessage(seconds: CuaHumanTakeoverResumeDelaySeconds) {
 /**
  * Raycast-styled settings block inside Settings › Tools › Computer Use for
  * auto-pausing computer control on real mouse/keyboard input and configuring
- * hands-off auto-resume timing.
+ * hands-off auto-resume timing. Strictly bound to the local desktop daemon so
+ * plain Web and remote-computer views never report false saves.
  */
-export function CuaHumanTakeoverSettingsSection() {
+export function CuaHumanTakeoverSettingsSection({
+  hostAvailability = "local",
+}: CuaHumanTakeoverSettingsSectionProps = {}) {
   const t = useT();
   const delayGroupId = useId();
-  const { prefs } = useCuaHumanTakeoverPrefs();
+  const {
+    connectedToDaemon,
+    hasDaemonPrefs,
+    hasDesktopBridge,
+    listenerDegraded,
+    listenerHealth,
+    prefs,
+  } = useCuaHumanTakeoverPrefs();
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const savingRef = useRef(false);
+
+  const effectiveAvailability: CuaHumanTakeoverHostAvailability =
+    hostAvailability === "web" || !hasDesktopBridge
+      ? "web"
+      : hostAvailability === "remote"
+        ? "remote"
+        : hostAvailability === "resolving" ||
+            !connectedToDaemon ||
+            !hasDaemonPrefs
+          ? "resolving"
+          : "local";
+
+  const interactive = effectiveAvailability === "local";
+
+  const availabilityNotice =
+    effectiveAvailability === "web"
+      ? t(m.unavailableWebNotice)
+      : effectiveAvailability === "remote"
+        ? t(m.unavailableRemoteNotice)
+        : effectiveAvailability === "resolving"
+          ? t(m.unavailableConnectingNotice)
+          : null;
+
+  const showListenerDegraded = Boolean(interactive && listenerDegraded);
+  const listenerNotice =
+    listenerHealth === "unavailable"
+      ? t(m.listenerUnavailableNotice)
+      : t(m.listenerDegradedNotice);
 
   async function applyPatch(patch: {
     readonly enabled?: boolean;
     readonly resumeDelaySeconds?: CuaHumanTakeoverResumeDelaySeconds;
   }) {
-    if (savingRef.current) return;
+    if (!interactive || savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
     setSaveError(null);
@@ -72,7 +127,10 @@ export function CuaHumanTakeoverSettingsSection() {
   }
 
   return (
-    <div data-testid="cua-human-takeover-settings">
+    <div
+      data-availability={effectiveAvailability}
+      data-testid="cua-human-takeover-settings"
+    >
       <SettingsSection title={t(m.sectionTitle)}>
         <SettingsCard>
           <SettingRow
@@ -89,7 +147,7 @@ export function CuaHumanTakeoverSettingsSection() {
               checked={prefs.enabled}
               className="agent-connector-switch"
               data-testid="cua-human-takeover-toggle"
-              disabled={saving}
+              disabled={!interactive || saving}
               onChange={(event) =>
                 void applyPatch({ enabled: event.target.checked })
               }
@@ -101,7 +159,7 @@ export function CuaHumanTakeoverSettingsSection() {
           <div
             className={cn(
               "px-4 py-3.5 transition-opacity duration-150 motion-reduce:transition-none",
-              !prefs.enabled && "opacity-55",
+              (!prefs.enabled || !interactive) && "opacity-55",
             )}
           >
             <div className="flex items-start gap-3">
@@ -140,7 +198,7 @@ export function CuaHumanTakeoverSettingsSection() {
                         )}
                         data-testid={`cua-human-takeover-delay-${seconds}`}
                         data-voice-risk="never"
-                        disabled={!prefs.enabled || saving}
+                        disabled={!interactive || !prefs.enabled || saving}
                         key={seconds}
                         onClick={() =>
                           void applyPatch({ resumeDelaySeconds: seconds })
@@ -156,6 +214,33 @@ export function CuaHumanTakeoverSettingsSection() {
               </div>
             </div>
           </div>
+
+          {availabilityNotice ? (
+            <div
+              className="flex items-start gap-2.5 bg-muted/35 px-4 py-3 text-xs leading-5 text-muted-foreground"
+              data-testid="cua-human-takeover-unavailable-notice"
+              role="status"
+            >
+              <Icon
+                className="mt-0.5 shrink-0 text-foreground/70"
+                icon={InformationCircleIcon}
+                size={14}
+              />
+              <span>{availabilityNotice}</span>
+            </div>
+          ) : null}
+
+          {showListenerDegraded ? (
+            <div
+              className="flex items-start gap-2.5 bg-(--app-status-warning-surface)/65 px-4 py-3 text-xs leading-5 text-(--app-status-warning-text)"
+              data-listener-health={listenerHealth ?? "degraded"}
+              data-testid="cua-human-takeover-degraded-notice"
+              role="status"
+            >
+              <Icon className="mt-0.5 shrink-0" icon={Alert02Icon} size={14} />
+              <span>{listenerNotice}</span>
+            </div>
+          ) : null}
 
           <div
             className="flex items-start gap-2.5 bg-muted/25 px-4 py-3 text-xs leading-5 text-muted-foreground"
