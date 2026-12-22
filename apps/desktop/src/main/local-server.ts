@@ -1593,6 +1593,16 @@ export class LocalServerModule implements Module {
     return { hasLocalState, extraHomes, allHomes, logHome };
   }
 
+  /** Pure in-memory busy state for PowerAwakeGuard without disk I/O. */
+  isBusy(): boolean {
+    return this.#busyCount > 0;
+  }
+
+  /** Pure in-memory background model download state without disk I/O. */
+  backgroundModelState(): LocalServerStatus["backgroundModel"] {
+    return this.#background.state();
+  }
+
   #acquireBusy(): void {
     this.#busyCount += 1;
     if (this.#busyCount === 1) this.#ctx?.bus.emit("local-server.busy", true);

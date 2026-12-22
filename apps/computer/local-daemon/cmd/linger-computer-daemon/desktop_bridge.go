@@ -274,8 +274,7 @@ func (c *desktopBridgeClient) sendStatus(current desktopStatus) (time.Duration, 
 	if err != nil {
 		return 0, 0, err
 	}
-	snapshot := current
-	snapshot.ComputerUseApps = cloneComputerUseApps(current.ComputerUseApps)
+	snapshot := cloneDesktopStatus(current)
 	c.lastSent = &snapshot
 	return recoveredFor, recoveredTimeouts, nil
 }
@@ -991,11 +990,16 @@ func (b *desktopBridge) runStatusAndOrphanLoop(ctx context.Context, source deskt
 	var idleDetachedSince time.Time
 	var lastOrphanDeferredLog time.Time
 	var lastObservedEpoch uint64
+	var notifyCh <-chan struct{}
+	if n, ok := source.(statusChangeNotifier); ok {
+		notifyCh = n.StatusNotify()
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-notifyCh:
 		case <-ticker.C:
 		}
 		if source == nil {

@@ -247,6 +247,9 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 			d.activeMu.Lock()
 			active := d.activeOperations[command.OperationID]
 			active.execution, active.mcpProxies = execution, proxies
+			if spec.ExternalGateway != nil {
+				active.airlockSessionID = spec.ExternalGateway.VaultSessionID
+			}
 			d.activeMu.Unlock()
 		}
 		d.admissionMu.Unlock()

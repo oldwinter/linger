@@ -146,6 +146,7 @@ async function mountGatewayConsoleScript(options: {
   networkSnapshot?: () => Promise<unknown[]>;
   resourcesSnapshot?: () => Promise<unknown>;
   exitGateway?: () => Promise<unknown>;
+  powerAwakeState?: Record<string, unknown>;
 }) {
   const lang = options.language ?? "en";
   const localizedHtml = localizePage(
@@ -205,13 +206,38 @@ async function mountGatewayConsoleScript(options: {
     panel.classList.add("section-panel");
     return panel;
   });
+  const powerAwakeModeButtons: FakeElement[] = [
+    "prevent-app-suspension",
+    "prevent-display-sleep",
+    "off",
+  ].map((mode) => {
+    const btn = createFakeElement("button", `power-awake-mode-${mode}`);
+    btn.classList.add("seg-btn");
+    btn.setAttribute("role", "radio");
+    btn.setAttribute("data-power-awake-mode", mode);
+    return btn;
+  });
   const documentElement = createFakeElement("html");
   const document = {
     documentElement,
     getElementById: (id: string) => getOrCreate(id),
+    querySelector: (selector: string) => {
+      if (selector === '[data-power-awake-mode][aria-checked="true"]') {
+        return (
+          powerAwakeModeButtons.find(
+            (b) => b.getAttribute("aria-checked") === "true",
+          ) ?? null
+        );
+      }
+      if (selector === "[data-power-awake-mode]") {
+        return powerAwakeModeButtons[0] ?? null;
+      }
+      return null;
+    },
     querySelectorAll: (selector: string) => {
       if (selector === ".nav-item") return navItems;
       if (selector === ".section-panel") return sectionPanels;
+      if (selector === "[data-power-awake-mode]") return powerAwakeModeButtons;
       return [];
     },
     createElement: (tag: string) => createFakeElement(tag),
@@ -361,6 +387,57 @@ async function mountGatewayConsoleScript(options: {
     clipboard: {
       writeText: vi.fn(async () => true),
     },
+    ...(options.powerAwakeState
+      ? (() => {
+          let navListener:
+            | ((target: { tab: string; focusSection?: string }) => void)
+            | undefined;
+          let stateListener: ((s: Record<string, unknown>) => void) | undefined;
+          let current = { ...options.powerAwakeState };
+          return {
+            powerAwake: {
+              getState: vi.fn(async () => current),
+              update: vi.fn(async (patch: Record<string, unknown>) => {
+                current = { ...current, ...patch };
+                return current;
+              }),
+              setTemporaryPause: vi.fn(async (paused: boolean) => {
+                current = {
+                  ...current,
+                  temporarilyPaused: paused,
+                  effectiveState: paused ? "paused_manual" : "blocking",
+                  blocking: !paused,
+                };
+                return current;
+              }),
+              onState: vi.fn((cb: (s: Record<string, unknown>) => void) => {
+                stateListener = cb;
+                return () => {
+                  stateListener = undefined;
+                };
+              }),
+              onNavigate: vi.fn(
+                (
+                  cb: (target: { tab: string; focusSection?: string }) => void,
+                ) => {
+                  navListener = cb;
+                  return () => {
+                    navListener = undefined;
+                  };
+                },
+              ),
+              __triggerNavigate: (target: {
+                tab: string;
+                focusSection?: string;
+              }) => navListener?.(target),
+              __pushState: (next: Record<string, unknown>) => {
+                current = next;
+                stateListener?.(next);
+              },
+            },
+          };
+        })()
+      : {}),
   };
 
   const sandboxWindow: Record<string, unknown> = {
@@ -392,6 +469,7 @@ async function mountGatewayConsoleScript(options: {
   return {
     byId,
     navItems: new Map(navItems.map((el) => [el.getAttribute("data-tab")!, el])),
+    powerAwakeModeButtons,
     api,
     emitGatewayModeState: (next: Record<string, unknown>) =>
       onGatewayModeStateListener?.(next),
@@ -1902,5 +1980,134 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     expect(mounted.byId.get("memory-capsule-text")!.textContent).not.toContain(
       "720 MB",
     );
+  });
+
+  it("renders quiet awake guard pill in Gateway Console topbar, hides it on pause while offering Quick Settings resume, navigates on tray deep-link, and exposes full ARIA semantics (P2-2, P2-6, P2-7, P2-9)", async () => {
+    // P2-9: Verify static HTML accessibility markup in gateway.html directly.
+    expect(gatewayHtml).toMatch(
+      /id="power-awake-segmented"[\s\S]*?role="radiogroup"[\s\S]*?aria-labelledby="label-power-awake-mode"/,
+    );
+    expect(gatewayHtml).toMatch(
+      /role="radio"[\s\S]*?aria-checked="true"[\s\S]*?data-power-awake-mode="prevent-app-suspension"/,
+    );
+    expect(gatewayHtml).toMatch(
+      /role="switch"[\s\S]*?aria-labelledby="label-power-awake-low-battery"[\s\S]*?aria-describedby="desc-power-awake-low-battery"[\s\S]*?id="switch-power-awake-low-battery"/,
+    );
+
+    const mounted = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      powerAwakeState: {
+        mode: "prevent-app-suspension",
+        pauseOnLowBattery: true,
+        lowBatteryThresholdPercent: 20,
+        effectiveState: "blocking",
+        blocking: true,
+        blockingMode: "prevent-app-suspension",
+        activeRunCount: 1,
+        temporarilyPaused: false,
+        battery: {
+          supported: true,
+          onBattery: false,
+          percent: 80,
+          isLow: false,
+        },
+        debouncingRelease: false,
+        keepOnlineActive: false,
+      },
+    });
+
+    const topBtn = mounted.byId.get("btn-power-awake-top")!;
+    expect(topBtn.classList.contains("hidden")).toBe(false);
+    expect(mounted.byId.get("power-awake-top-label")!.textContent).toBe(
+      zhCN.gatewayConsole.powerAwakePillActive,
+    );
+
+    // P2-9: Verify live radio aria-checked syncing on click & keyboard ArrowRight.
+    const [sleepRadio, displayRadio] = mounted.powerAwakeModeButtons;
+    expect(sleepRadio!.getAttribute("aria-checked")).toBe("true");
+    expect(displayRadio!.getAttribute("aria-checked")).toBe("false");
+    await sleepRadio!.dispatch("keydown", {
+      key: "ArrowRight",
+      preventDefault: () => {},
+    });
+    expect(sleepRadio!.getAttribute("aria-checked")).toBe("false");
+    expect(displayRadio!.getAttribute("aria-checked")).toBe("true");
+
+    const lowBatt = mounted.byId.get("switch-power-awake-low-battery")!;
+    expect(lowBatt.getAttribute("aria-checked")).toBe("true");
+    await lowBatt.dispatch("click");
+    expect(lowBatt.getAttribute("aria-checked")).toBe("false");
+
+    // P2-7: Clicking topbar pill pauses stay-awake AND immediately hides topbar pill;
+    // Quick Settings status row remains visible with one-click Resume button.
+    await topBtn.dispatch("click");
+    expect(topBtn.classList.contains("hidden")).toBe(true);
+    const statusRow = mounted.byId.get("row-power-awake-status")!;
+    expect(statusRow.classList.contains("hidden")).toBe(false);
+    const resumeBtn = mounted.byId.get("btn-power-awake-settings-pause")!;
+    expect(resumeBtn.classList.contains("hidden")).toBe(false);
+    expect(resumeBtn.textContent).toBe(
+      zhCN.gatewayConsole.powerAwakeActionResume,
+    );
+
+    // Clicking Resume in Quick Settings restores active topbar pill.
+    await resumeBtn.dispatch("click");
+    expect(topBtn.classList.contains("hidden")).toBe(false);
+
+    // P2-2: Keep Online active while paused shows honest Keep Online note in Quick Settings.
+    const gwPowerAwake = mounted.api.powerAwake as unknown as {
+      __pushState: (next: Record<string, unknown>) => void;
+      __triggerNavigate: (target: {
+        tab: string;
+        focusSection?: string;
+      }) => void;
+    };
+    gwPowerAwake.__pushState({
+      mode: "prevent-app-suspension",
+      pauseOnLowBattery: true,
+      lowBatteryThresholdPercent: 20,
+      effectiveState: "paused_manual",
+      blocking: false,
+      blockingMode: null,
+      activeRunCount: 1,
+      temporarilyPaused: true,
+      battery: { supported: true, onBattery: false, percent: 80, isLow: false },
+      debouncingRelease: false,
+      keepOnlineActive: true,
+    });
+    expect(topBtn.classList.contains("hidden")).toBe(true);
+    expect(mounted.byId.get("power-awake-status-detail")!.textContent).toBe(
+      zhCN.gatewayConsole.powerAwakeStatusPausedKeepOnline,
+    );
+
+    // P2-D: Off mode while Keep Online is still enabled shows honest Keep Online note in Quick Settings.
+    gwPowerAwake.__pushState({
+      mode: "off",
+      pauseOnLowBattery: true,
+      lowBatteryThresholdPercent: 20,
+      effectiveState: "off",
+      blocking: false,
+      blockingMode: null,
+      activeRunCount: 0,
+      temporarilyPaused: false,
+      battery: { supported: true, onBattery: false, percent: 80, isLow: false },
+      debouncingRelease: false,
+      keepOnlineActive: true,
+    });
+    expect(topBtn.classList.contains("hidden")).toBe(true);
+    expect(statusRow.classList.contains("hidden")).toBe(false);
+    expect(resumeBtn.classList.contains("hidden")).toBe(true);
+    expect(mounted.byId.get("power-awake-status-detail")!.textContent).toBe(
+      zhCN.gatewayConsole.powerAwakeStatusOffKeepOnlineDetail,
+    );
+
+    // P2-6: Tray navigate event switches console directly to Quick Settings panel.
+    gwPowerAwake.__triggerNavigate({
+      tab: "settings",
+      focusSection: "power-awake",
+    });
+    expect(
+      mounted.byId.get("panel-settings")!.classList.contains("active"),
+    ).toBe(true);
   });
 });

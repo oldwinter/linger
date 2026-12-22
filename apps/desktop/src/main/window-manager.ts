@@ -38,7 +38,9 @@ import {
 } from "../shared/shell.js";
 import {
   IPC,
+  POWER_AWAKE_IPC,
   type DesktopInterfaceMode,
+  type GatewayConsoleNavigateTarget,
   type VoiceWindowBoundsResult,
 } from "../shared/api.js";
 import { attachContentContextMenu } from "./context-menu.js";
@@ -423,6 +425,8 @@ export class WindowManagerModule implements Module {
   #content: WebContentsView | undefined;
   #gatewayView: WebContentsView | undefined;
   #gatewayModeActive = false;
+  #gatewayLoaded = false;
+  #pendingGatewayNavigate: GatewayConsoleNavigateTarget | undefined;
   #gatewayModeExplicitlySet = false;
   #pendingPreferredInterfaceMode: DesktopInterfaceMode | undefined;
   #relayout: (() => void) | undefined;
@@ -592,10 +596,16 @@ export class WindowManagerModule implements Module {
     return this.#gatewayModeActive;
   }
 
-  showGatewayConsole(options?: { readonly respectBackground?: boolean }): void {
+  showGatewayConsole(options?: {
+    readonly respectBackground?: boolean;
+    readonly navigate?: GatewayConsoleNavigateTarget;
+  }): void {
     if (this.#quitting) return;
     this.#gatewayModeActive = true;
     this.#gatewayModeExplicitlySet = true;
+    if (options?.navigate) {
+      this.#pendingGatewayNavigate = options.navigate;
+    }
     if (!this.#ctx) {
       if (!options?.respectBackground || !this.#options.background) {
         this.#pendingShowBeforeStart = true;
@@ -657,6 +667,7 @@ export class WindowManagerModule implements Module {
       gatewayView.setBackgroundColor(colors.content);
       window.contentView.addChildView(gatewayView);
       this.#gatewayView = gatewayView;
+      this.#gatewayLoaded = false;
       this.#guardGatewayView(gatewayView.webContents);
       this.#relayout?.();
       this.#pendingShow = createdNow || this.#isWindowHidden(window);
@@ -666,6 +677,7 @@ export class WindowManagerModule implements Module {
         .catch(() => undefined);
     } else {
       this.#relayout?.();
+      this.#flushPendingGatewayNavigate();
     }
 
     if (!this.#pendingShow) {
@@ -700,6 +712,8 @@ export class WindowManagerModule implements Module {
     if (this.#quitting || !this.#ctx) return;
 
     const window = this.#window;
+    this.#gatewayLoaded = false;
+    this.#pendingGatewayNavigate = undefined;
     if (window && !window.isDestroyed() && this.#gatewayView) {
       const oldGateway = this.#gatewayView;
       this.#gatewayView = undefined;
@@ -1452,7 +1466,25 @@ export class WindowManagerModule implements Module {
     contents.on("will-frame-navigate", (event) => event.preventDefault());
     contents.setWindowOpenHandler(() => ({ action: "deny" }));
     contents.on("will-attach-webview", (event) => event.preventDefault());
-    contents.on("did-finish-load", () => this.#revealIfPending());
+    contents.on("did-finish-load", () => {
+      if (this.#gatewayView?.webContents === contents) {
+        this.#gatewayLoaded = true;
+        this.#flushPendingGatewayNavigate();
+      }
+      this.#revealIfPending();
+    });
+  }
+
+  #flushPendingGatewayNavigate(): void {
+    const target = this.#pendingGatewayNavigate;
+    const wc = this.#gatewayView?.webContents;
+    if (!target || !wc || wc.isDestroyed() || !this.#gatewayLoaded) return;
+    this.#pendingGatewayNavigate = undefined;
+    try {
+      wc.send(POWER_AWAKE_IPC.gatewayConsoleNavigate, target);
+    } catch {
+      // Best-effort navigation push.
+    }
   }
 
   #applyThemeColors(colors: ShellColors): void {
