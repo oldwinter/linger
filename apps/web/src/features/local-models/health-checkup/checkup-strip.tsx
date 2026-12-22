@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { showToast } from "@/components/ui/toast-store";
+import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -44,6 +45,7 @@ import {
   type RollbackRequestOptions,
 } from "./checkup-verification-ledger";
 import { checkupMessages as m } from "./local-model-checkup.messages";
+import { ResetDefaultsActionButton } from "../locmodel-ux-lingerx/reset-defaults-action";
 
 const LazyLocalModelCheckupModal = lazy(async () => ({
   default: (await import("./checkup-modal")).LocalModelCheckupModal,
@@ -73,6 +75,10 @@ export function LocalModelCheckupStrip({
   className,
 }: LocalModelCheckupStripProps) {
   const { language, t } = useTranslation();
+  const desktop = useDesktopComputer();
+  const isLocalDesktop = Boolean(
+    desktop?.status?.computerId && desktop.status.computerId === computerId,
+  );
   const mode = useCheckupInterfaceMode();
   const queryClient = useQueryClient();
   const isSimpleMode = mode?.simple === true;
@@ -387,7 +393,7 @@ export function LocalModelCheckupStrip({
           </div>
 
           {isOwner ? (
-            <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <div className="flex max-w-full flex-wrap items-center gap-2">
               {isRegressed && rollbackSnapshot ? (
                 <Button
                   data-testid="strip-rollback-button"
@@ -408,6 +414,14 @@ export function LocalModelCheckupStrip({
                   {t(m.rollbackPrimaryButton)}
                 </Button>
               ) : null}
+              <ResetDefaultsActionButton
+                client={client}
+                computerId={computerId}
+                disabled={effectiveOffline}
+                isLocalDesktop={isLocalDesktop}
+                tenantId={tenantId}
+                tone="subtle"
+              />
               <Button
                 data-testid="strip-open-checkup-button"
                 onClick={() => setModalOpen(true)}

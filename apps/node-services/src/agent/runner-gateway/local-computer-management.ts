@@ -488,7 +488,9 @@ export interface LocalComputerManagement {
   streamLocalTts?(command: LocalTtsStreamCommand): Promise<LocalTtsStreamStart>;
 
   modelSource?(command: LocalModelSourceCommand): Promise<{
-    readonly status?: ModelSourceStatus;
+    readonly status?: ModelSourceStatus & {
+      readonly byok_display_name_supported?: boolean;
+    };
     readonly testResult?: ByokTestResult;
     readonly modelList?: ByokModelList;
   }>;

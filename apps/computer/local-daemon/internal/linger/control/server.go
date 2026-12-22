@@ -147,6 +147,7 @@ type Server struct {
 	resourceManagerHandler http.Handler
 	storageManagerHandler  http.Handler
 	unifiedGatewayHandler  http.Handler
+	localModelsHandler     http.Handler
 	server                 *http.Server
 	listener               net.Listener
 }
@@ -194,6 +195,12 @@ func (s *Server) SetUnifiedGatewayHandler(handler http.Handler) {
 	s.unifiedGatewayHandler = handler
 }
 
+// SetLocalModelsHandler mounts the owner-only Local Models diagnostics and
+// recovery handler under /v1/local-models/ on the control server.
+func (s *Server) SetLocalModelsHandler(handler http.Handler) {
+	s.localModelsHandler = handler
+}
+
 func New(stateDirectory string, controller Controller) (*Server, error) {
 	if controller == nil {
 		return nil, errors.New("control server requires a controller")
@@ -232,6 +239,10 @@ func (s *Server) handle(writer http.ResponseWriter, request *http.Request) {
 	}
 	if s.unifiedGatewayHandler != nil && (request.URL.Path == "/v1/unified-gateway" || strings.HasPrefix(request.URL.Path, "/v1/unified-gateway/")) {
 		s.unifiedGatewayHandler.ServeHTTP(writer, request)
+		return
+	}
+	if s.localModelsHandler != nil && strings.HasPrefix(request.URL.Path, "/v1/local-models/") {
+		s.localModelsHandler.ServeHTTP(writer, request)
 		return
 	}
 	if request.ContentLength > 8192 {

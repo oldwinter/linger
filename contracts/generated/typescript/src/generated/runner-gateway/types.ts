@@ -96,6 +96,7 @@ export type ServiceFeature =
   | "local_models_kit_auto_update"
   | "local_models_engine_upgrade"
   | "byok_concurrency"
+  | "byok_display_name"
   | "local_gateway_v1"
   | "model_invoke_delta"
   | "antigravity_model_source"
@@ -2425,6 +2426,10 @@ export interface ByokConfigInput {
   protocol: ByokProtocol;
   api_key?: string;
   model_id?: string;
+  /**
+   * Optional tri-state UI-only display alias: omitted preserves existing alias, empty string clears it, non-empty sets it. Upstream API requests always send model_id.
+   */
+  display_name?: string;
   context_window?: number;
   /**
    * Explicit maximum concurrent model requests; omitted uses automatic concurrency.
@@ -3028,6 +3033,10 @@ export interface RunnerRuntimeDiagnostics {
    * Retained Agent Runner snapshots withheld from runner.hello before runner.welcome negotiated dsh_runtime. Sent only when runner.welcome service_features advertises dsh_runtime.
    */
   agent_runners?: AgentRunnerSnapshot[];
+  /**
+   * Whether this Computer supports optional UI-only display_name on BYOK model-source commands and summaries. Sent only when runner.welcome service_features advertises byok_display_name.
+   */
+  byok_display_name?: boolean;
 }
 /**
  * One herdr agent pane that just became blocked, or finished work (working to idle or done), on this Computer. Sent once per pane state change while connected; nothing is resent after a reconnect.
@@ -4680,6 +4689,10 @@ export interface ByokSummary {
   path?: ByokUrlPath;
   endpoint?: ByokUrlPath;
   model_id?: string;
+  /**
+   * Optional user-defined display alias for UI only; sent only to an Agent Service that declares byok_display_name.
+   */
+  display_name?: string;
   context_window?: number;
   /**
    * Explicit maximum concurrent model requests; sent only to an Agent Service that declares byok_concurrency.

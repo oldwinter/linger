@@ -2790,6 +2790,8 @@ export interface components {
       path?: components["schemas"]["ByokUrlPath"];
       endpoint?: components["schemas"]["ByokUrlPath"];
       model_id?: string;
+      /** @description Optional user-defined alias for UI display only; empty when unset. */
+      display_name?: string;
       context_window?: number;
       key_saved: boolean;
     };
@@ -2803,6 +2805,8 @@ export interface components {
       gateway_url?: string;
       /** @description True when the Computer connects BYOK and local models directly to built-in Pi without a separate gateway, keeping external subscription Runtimes isolated. */
       direct_pi?: boolean;
+      /** @description Whether the connected Computer explicitly advertises support for optional UI-only BYOK display_name aliases. When false, clients must not submit display_name or downgrade alias-only edits to a full upstream probe. */
+      byok_display_name_supported?: boolean;
       byok: components["schemas"]["ByokSummary"];
     };
     /** @description Upstream endpoint configuration supplied by the Computer owner. Requests go to base_url + path + endpoint in protocol, and models are listed at base_url + path + /models. The API key is never persisted in TeamHub or Agent Service; only the Local Computer stores it in a private 0600 file. */
@@ -2813,6 +2817,8 @@ export interface components {
       protocol: components["schemas"]["ByokProtocol"];
       api_key?: string;
       model_id: string;
+      /** @description Optional user-defined alias for UI display only; upstream requests always send model_id. */
+      display_name?: string;
       context_window?: number;
       reuse_saved_key?: boolean;
     };

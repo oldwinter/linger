@@ -81,6 +81,10 @@ components:
           type: string
           minLength: 1
           maxLength: 256
+        display_name:
+          description: Optional user-defined alias for UI display only; upstream requests always send model_id.
+          type: string
+          maxLength: 64
         context_window:
           type: integer
           minimum: 1
@@ -242,6 +246,10 @@ components:
         model_id:
           type: string
           maxLength: 256
+        display_name:
+          description: Optional user-defined alias for UI display only; empty when unset.
+          type: string
+          maxLength: 64
         context_window:
           type: integer
           minimum: 1
@@ -275,6 +283,13 @@ components:
             True when the Computer connects BYOK and local models directly to
             built-in Pi without a separate gateway, keeping external
             subscription Runtimes isolated.
+          type: boolean
+        byok_display_name_supported:
+          description: >-
+            Whether the connected Computer explicitly advertises support for
+            optional UI-only BYOK display_name aliases. When false, clients
+            must not submit display_name or downgrade alias-only edits to a
+            full upstream probe.
           type: boolean
         byok:
           $ref: "#/components/schemas/ByokSummary"

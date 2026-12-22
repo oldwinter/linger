@@ -1029,6 +1029,7 @@ func run(args []string) (resultErr error) {
 		WindowsGitBash:                daemonWindowsGitBash,
 		LocalModels:                   localModels,
 		LocalModelsStateDir:           localModelsStateDir,
+		DefaultIdleUnloadTTL:          idleUnloadTTL,
 		BasePiAgentDir:                baseNonManagedPiDir(baseProviderEnvironment, localModelsStateDir),
 		DownloadSourceFile:            downloadSourceFile,
 		LegacyDownloadSourceFile:      legacyDownloadSourceFile,
@@ -1335,7 +1336,17 @@ func run(args []string) (resultErr error) {
 	modeChangeHook.Store(&onModeChange)
 	defer stopFullSubsystems()
 
-	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), storageManager.HTTPHandler(), unifiedGatewayHandler)
+	omlxLogBasePath := ""
+	if localModels != nil && localModels.OMLXBackend() != nil {
+		omlxLogBasePath = localModels.OMLXBackend().Config().BasePath
+	}
+	localModelsControlHandler := localmodels.NewLocalModelsControlHTTPHandler(localmodels.EngineLogsOptions{
+		LocalModelsStateDir: localModelsStateDir,
+		DaemonStateDir:      computer.StateDirectory,
+		OMLXBasePath:        omlxLogBasePath,
+		OnResetDefaults:     localDaemon.ResetLocalModelDefaults,
+	})
+	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), storageManager.HTTPHandler(), unifiedGatewayHandler, localModelsControlHandler)
 	if err != nil {
 		return err
 	}
@@ -2750,7 +2761,10 @@ func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *local
 			if source != nil && source.RuntimeModel == model.ID && source.ModelLabel != "" {
 				updated.Label = source.ModelLabel
 			} else if suffix, ok := strings.CutPrefix(model.ID, "localmodels-byok/"); ok && suffix != "" {
-				updated.Label = suffix
+				label := strings.TrimSpace(model.Label)
+				if label == "" || label == model.ID || label == "localmodels-byok" {
+					updated.Label = suffix
+				}
 			}
 			updated.AllowedReasoningEffort, updated.DefaultReasoningEffort = byokReasoningEfforts(updated, byokCreds)
 			updated.Concurrency = byokConcurrency

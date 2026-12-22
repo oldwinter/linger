@@ -341,6 +341,22 @@ func (c *PiCatalog) MergeWithContext(
 		}
 		models = append(models, entry)
 	}
+	if stateDir != "" {
+		if creds, credErr := LoadByokCredentials(stateDir); credErr == nil && creds != nil {
+			if alias := LoadByokAlias(stateDir, creds); alias != "" {
+				expectedID := byokPiProviderID + "/" + creds.ModelID
+				clipped := provider.ClipRuntimeModelLabel(alias)
+				for i := range models {
+					if models[i].ID == expectedID || models[i].ID == byokPiProviderID {
+						if models[i].Label != clipped {
+							models[i].Label = clipped
+							updatedModels = true
+						}
+					}
+				}
+			}
+		}
+	}
 	truncated := ""
 	if dropped > 0 {
 		truncated = strconv.Itoa(dropped)

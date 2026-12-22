@@ -44,6 +44,10 @@ import {
   UNIFIED_GATEWAY_IPC,
   type DesktopUnifiedGatewayApi,
 } from "./unified-gateway-api.js";
+import {
+  LOCAL_MODELS_UX_IPC,
+  type DesktopLocalModelsUxApi,
+} from "./local-models-ux-api.js";
 import { type DesktopGatewayModeApi } from "./gateway-mode-api.js";
 export type * from "./local-vaults-api.js";
 export type * from "./open-kitchen-api.js";
@@ -51,6 +55,7 @@ export type * from "./resource-manager-api.js";
 export type * from "./assistant-workspaces-api.js";
 export type * from "./storage-manager-api.js";
 export type * from "./unified-gateway-api.js";
+export type * from "./local-models-ux-api.js";
 export { ALLOWED_ASSISTANT_WORKSPACE_OPEN_TARGETS } from "./assistant-workspaces-api.js";
 export type * from "./gateway-mode-api.js";
 export { GATEWAY_MODE_IPC } from "./gateway-mode-api.js";
@@ -1100,6 +1105,7 @@ export interface LingerDesktopApi {
   readonly storageManager?: DesktopStorageManagerApi;
   readonly assistantWorkspaces?: DesktopAssistantWorkspacesApi;
   readonly unifiedGateway?: DesktopUnifiedGatewayApi;
+  readonly localModelsUx?: DesktopLocalModelsUxApi;
   readonly gatewayMode?: DesktopGatewayModeApi;
   readonly teachTask?: import("./teach-task.js").DesktopTeachTaskApi;
   readonly wrapped?: import("./wrapped.js").DesktopWrappedApi;
@@ -1547,6 +1553,7 @@ export const IPC = {
   ...STORAGE_MANAGER_IPC,
   ...ASSISTANT_WORKSPACES_IPC,
   ...UNIFIED_GATEWAY_IPC,
+  ...LOCAL_MODELS_UX_IPC,
   ...DEVELOPER_MODE_IPC,
   ...POWER_AWAKE_IPC,
 } as const;

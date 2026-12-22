@@ -618,6 +618,7 @@ export class RunnerConnections {
       operationReconciled: false,
       runtimeDiagnosticsRevision: 0,
       windowsGitBash,
+      byokDisplayNameSupported: false,
       localModelsRevision: 0,
       localModelsKitRevision: 0,
       localSpeechRevision: 0,
@@ -871,6 +872,10 @@ export class RunnerConnections {
             },
             this.context.now(),
           );
+        }
+        if (envelope.byok_display_name !== undefined) {
+          connection.byokDisplayNameSupported =
+            envelope.byok_display_name === true;
         }
         if (
           envelope.agent_runners !== undefined &&

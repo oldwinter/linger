@@ -114,8 +114,24 @@ lingerx-installer --uninstall
 当你遇到安装失败、服务启动异常或需要提交 GitHub Issue 协助排查时，可通过 **托盘菜单 › Save Diagnostics… / Send Diagnostics…**、**Settings › About** 或引导界面中的 **Report issue** 生成诊断压缩包：
 
 - **体积上限保护**：单文件截断保留最新 **8 MB**，总包不超过 **48 MB** 且最多 **200 个文件**（本地模型运行日志最多 5 个文件、单个上限 256 KB）。
-- **硬性排除清单（绝不打包）**：自动跳过所有 `.env` / `*.env`、`*.input.json`、`*.key` / `*.pem` / `*.p12` / `*.sqlite` / `*.db` / `*.dump`、文件名含 `credential` 或 `secret` 的文件，以及 `api-key`、`byok.json`、`gateway.json`、`daemon-identity.json`、`credential.json`、`local-account.json`、`postgres-password`、`auth.json`、`cookies`、`devices.json`、`device-sessions.json`、`tls-key.pem`、`companion-vault.key`、`companion-entitlement.jwt`、`companion-recovery.txt`、`id_ed25519` / `id_rsa` / `id_ecdsa`、`.netrc` / `.npmrc` / `.git-credentials` 等凭证文件。
-- **文本深度脱敏**：在打包前对保留的日志与状态文本执行正则脱敏，清除 PEM 私钥块、JSON 敏感字段、Cookie / Authorization / `x-api-key` 请求头、URL 中的 userinfo 与敏感查询参数、常见云厂商与平台密钥前缀（如 `sk-`、`ghp_`、`AKIA`、`hf_`、JWT 等），并将本机家目录路径替换为 `~`。
+- **硬性排除清单（绝不打包）**：自动跳过所有 `.env` / `*.env`、`*.input.json`、`*.key` / `*.pem` / `*.p12` / `*.sqlite` / `*.db` / `*.dump`、文件名含 `credential` 或 `secret` 的文件，以及 `api-key`、`byok.json`、`gateway.json`、`unified-gateway-secret.json`、`daemon-identity.json`、`credential.json`、`local-account.json`、`postgres-password`、`auth.json`、`cookies`、`devices.json`、`device-sessions.json`、`tls-key.pem`、`companion-vault.key`、`companion-entitlement.jwt`、`companion-recovery.txt`、`id_ed25519` / `id_rsa` / `id_ecdsa`、`.netrc` / `.npmrc` / `.git-credentials` 等凭证文件。
+- **文本深度脱敏**：在打包前对保留的日志与状态文本执行正则脱敏，清除 PEM 私钥块、JSON 敏感字段、Cookie / Authorization / `x-api-key` 请求头、URL 中的 userinfo 与敏感查询参数、常见云厂商与平台密钥前缀（如 `sk-lx-`、`sk-`、`ghp_`、`AKIA`、`hf_`、JWT 等），并将本机家目录路径替换为 `~`。
+
+### 单次失败运行只读诊断导出包（Failure diagnostics）
+
+当某次助手运行异常失败时，无需打包整机日志，可直接在右侧活动侧栏（Agent Live Activity）中点击 **Failure diagnostics（失败诊断）**：
+
+- 只读展示该次运行的 **已提交事件时间线**、**最早可证实失败点**、**影响范围**、**未知项**与**已提交投递记录**，**绝不重放任何操作**；
+- 支持按需勾选是否包含时间线、失败详情以及本地 Run/Room ID（默认**不勾选**本地标识符）；
+- 点击 **Export redacted package** 导出的包会自动对 Bearer Token、`sk-` / `ghp_` / `github_pat_`、私钥块及 URL/JSON 敏感字段脱敏。
+
+### 开发者模式调试面板与调用链（Trace）导出
+
+在 **Settings › 通用** 开启 **开发者模式** 后，既可从任意 Agent 回复菜单或活动侧栏点击 **查看调用链（Inspect trace / Trace）**，也可直接打开三页签只读 **开发者调试面板（Developer Debug Panel）**：
+
+1. **调用链（Traces）**：浏览近期运行记录并按全部/运行中/失败筛选，进入瀑布视图按 `All / Prompt / Model / Tools & MCP / Errors` 过滤 Span、一键 **跳至首个错误（Jump to first error）**、查看耗时/TTFT/Token 拆分/KV 命中与工具数，并支持 **Copy summary** 或 **Export JSON**（默认脱敏密钥与私密路径，可按需勾选是否附带本地 ID）。
+2. **运行态与健康（Runtime & Health）**：集中查看 Client ID、App/Shell/Electron/Chrome/Node 版本、服务端与 Local Daemon 状态、本机自动化（CDP）回环监听状态、飞行模式状态与活跃操作数；支持一键 **Open DevTools**（仅桌面端）、**Open logs folder**、开启浏览器控制台 `linger.roomDiagnostics` 渲染计时日志以及保存诊断包。
+3. **事件与错误（Events & Errors）**：查看当前房间的失败/中断运行与近期本机网络活动事件，并支持在顶栏一键导出脱敏 JSON 快照。
 
 ## 常见问题排查手册
 
@@ -154,6 +170,7 @@ curl --fail http://localhost:4321/readyz    # 辅助运行时服务
 ### 5. 更新卡住、等待空闲、3+1 热更新或需要回退
 
 - 当有正在运行的任务或语音会话时，自动更新会进入 `Waiting for Idle` 状态以防打断工作（LingerX 桌面端与本地守护进程已支持在 macOS、Linux 与 Windows 桌面壳更新期间保持后台运行时存活，待空闲后平滑切换）。你也可在托盘或 **Settings › About** 中选择等待自然空闲、点击 **Stop Tasks & Update Now**（桌面端会记录 `force_switch_update` 提示并通过多 Bot 重启恢复机制平滑暂挂活跃任务后再切换，多波次排队恢复按电脑持续在线时间计时，避免后序助手被误判过期），或点击 **Cancel Waiting** 暂缓更新。
+- **断点续传自动重试与就地检查反馈**：更新下载采用 `.part` 分块文件与 HTTP Range / ETag `If-Range` 断点续传，遇到网络或代理抖动时会自动重试（默认连续失败上限 **8 次**、总计最多 **64 次**、最长 **15 分钟**），失败后保留本地已下载的断点缓存以便再次点击重试继续续传；仅当校验和或 Ed25519 签名验证失败时才清除 `.part` 重新拉取干净包。在 **Settings › About** 或账户菜单执行检查更新时，会就地反馈检查时间、续传进度与失败分类；点击 **Settings › About** 中的 **更新日志（What's new）** 直接打开版本更新日志弹窗，不再误触发检查更新。
 - 仅涉及本地模型引擎或 Python 运行时（`localmodels`）的增量更新采用 **3+1 双轨后台静默热切换**，不会弹窗也不重启主服务；若某版引擎包切换失败，桌面端会自动写入本地 `localmodels-denylist.json` 并独立回退，不会连带回滚 Web 或后端。
 - 若主应用更新后启动异常，LingerX 桌面端具备自动回滚机制，并在 **Settings › About** 中展示回滚提示与原因。
 - 若身处代理计费或限流网络，可在 **Settings › About** 关闭 **Download updates automatically**，并按需配置 **GitHub download mirror**（如 `https://gh-proxy.org`，Ed25519 签名与 SHA-256 校验仍强制生效）。
@@ -164,19 +181,21 @@ curl --fail http://localhost:4321/readyz    # 辅助运行时服务
 - 若提示 `herdr-core is not running`：点击面板中的 **Start herdr-core** 或复制页面给出的本地启动命令在终端中启动。
 - 若提示 Worktree 功能仅限本地终端：隔离 Git Worktree 需要本机可访问的本地仓库路径，请将启动对话框中的 **Machine** 切换为 **Local** 并填入绝对路径。
 
-### 7. 模型队列拥堵或并发不足
+### 7. 模型队列拥堵、并发不足或后台命令长时间无响应
 
 - 云端与外部代理模型通道现已切换为**零排队直通**；本机受保护的 Bot 模型队列默认目标并发为 3，自托管环境可在 Agent Service 启动前设置 `LINGER_AGENT_MODEL_QUEUE_CONCURRENCY=<正整数>`（例如 `4`）并重启服务。
 - 单个执行助手同时运行的并发委派任务上限默认已提升至 **30**，如需调低或进一步放宽，可在 TeamHub 环境变量中设置 `TEAMHUB_MAX_RUNNING_TASKS`（有效范围 `1..100`）。
 - 若状态仍显示等待，先查看健康摘要中的活跃租约、等待项、阻塞原因和恢复条件。主机内存压力闸门可能主动减少可接纳的工作者，调高目标值不会绕过该安全闸门。登录订阅运行时和本地模型也可能受各自的协商上限影响。
+- **`waiting_background` 后台命令空闲超时看门狗**：当运行状态处于 **等待后台命令（Waiting for background command）** 且长时间无任何新输出或活动进展时，看门狗默认在 **15 分钟**（`900000 ms`）后自动中止卡死运行并记录失败原因，避免无限挂起；自托管或特殊长任务场景可通过环境变量 `AGENT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS` 在 `30000`（30 秒）至 `86400000`（24 小时）之间调整。
 
 ### 8. 外部 IM 通道或移动端配对失败
 
-- **Android 配对提示 `PAIRING_LOCKED`**：5 分钟窗口内连续输错 5 次 PIN 码会触发保护锁定，请在桌面端 **Mobile Companion…** 重新发起一次新的配对会话；确保手机与电脑在同一局域网（或已配置 Relay / Tailscale）。
+- **Android 配对提示 `PAIRING_LOCKED` 或中继未连接**：5 分钟窗口内连续输错 5 次 PIN 码会触发保护锁定，请在桌面端 **Mobile Companion…** 重新发起一次新的配对会话；确保手机与电脑在同一局域网（或已配置 Relay / Tailscale）。若在桌面端 **Settings › Phones** 看到中继提示 **未连接，将自动重试**，请检查本机网络与 DNS 设置；若显示 **飞行模式下已暂停**，则需关闭 Air-Gapped Mode 后自动恢复。
 - **macOS iMessage 收不到消息或提示发给自己**：请确认 Mac 的「信息」App 登录的是**专门给 Another Me 使用的独立 Apple ID**（而非你自己 iPhone 上的主 Apple ID），并已授予 LingerX **Full Disk Access** 与 **Automation（控制信息）** 权限，且发件号码已加入白名单。
 - **WeChat 提示冷却限流（Rate limited）**：微信服务端暂停会话约 1 小时后会自动恢复；若提示 `Conflict` 表示另有客户端占用了该微信会话，请停止冲突端后点击 **Reconnect**。
 - **Feishu / Lark 无法连通或收不到卡片点击**：请核对区域是否选对了 **Feishu China（`feishu.cn`）** 与 **Lark Global（`larksuite.com`）**，并在开放平台的「事件与回调」中确认已选择**长连接**并订阅 `im.message.receive_v1` 与 `card.action.trigger` 事件且已发布应用版本。
 - **Slack 提示 Token 类型不匹配、缺少权限或配对锁定**：确认在应用设置中已启用 **Socket Mode**、**App-Level Token** 以 `xapp-` 开头（含 `connections:write` 权限）、**Bot Token** 以 `xoxb-` 开头（含必需的 IM / chat / files 权限）；若 6 位配对码因输错次数过多被锁定，点击 **Generate new code** 重新生成即可。
+- **钉钉 / Matrix / Mattermost 连接失败或地址被拒绝**：钉钉需确认应用已开启机器人与 **Stream 模式**并已发布；Matrix 与 Mattermost 默认仅接受公网 `https://` 地址，内网自托管请确认勾选了 **允许私网/局域网自托管地址**（云元数据端点与含 `user:pass@` 的 URL 始终被拒绝）。完整排障清单见 [07 · 外部个人 IM 通道](./07-messaging-channels.md#故障排查)。
 - **浏览器中麦克风被拦截**：现代浏览器仅在 `localhost` 或 `HTTPS` 环境下允许麦克风权限；局域网自托管使用语音功能时，请为端口 `3000` 前置 HTTPS 反向代理。
 
 ### 9. 飞行模式阻断、本地模型调优回退与 Companion 同步/远程排障
@@ -185,3 +204,9 @@ curl --fail http://localhost:4321/readyz    # 辅助运行时服务
 - **本地模型应用调优后回复反而变慢**：前往 **Settings › Models** 顶部体检条（或 Android **Live Ops** 体检卡），打开 **Snapshots & 48h verification** 点击 **Roll back to before** 即可一键恢复调优前参数；若其间你手工修改过部分配置，可按需选择仅回滚未改动项或强制全部还原。
 - **Companion 同步或 Public Garden 发布返回 `HTTP 422` 阻断**：本地密钥扫描器在待上传/发布页面中检测到了疑似 API Key、私钥或令牌。请根据弹窗给出的脱敏路径与行号移除敏感内容后重试；若出现 `409 COMMIT_CONFLICT` 同步冲突，请在 **Settings › Companion › Lossless sync conflicts** 中对比合并，无损副本不会丢失数据。
 - **浏览器 `/remote` 或手机中继提示 `HOST_OFFLINE` / `PAIRING_EXPIRED` / `PHONE_REMOVED`**：请确认主机桌面端在线、Air-Gapped Mode 已关闭且 **Settings › Companion** 中的 **Companion E2EE Relay** 已开启；链接过期或设备被撤销后请在桌面端重新生成配对链接或二维码。自托管 Companion 服务器的反代与 SPKI 证书锁定排查详见 [docs/companion-self-hosting.md](../companion-self-hosting.md)。
+
+### 10. 统一网关、运行时健康探针与本地存储空间排障
+
+- **统一网关无法启动（端口占用 `GATEWAY_PORT_IN_USE`）或外部客户端返回 `401` / `403`**：默认监听 `127.0.0.1:23333`，若端口冲突请在 **Settings › 统一网关 › 高级设置** 更换为 `1024–65535` 间的空闲端口；开启 **局域网共享** 后强制要求 `sk-lx-` API 密钥（`Authorization: Bearer` 或 `x-api-key`）且不可免密，重置密钥后须同步更新外部客户端配置；浏览器跨源请求、非白名单 `Host` 头与远程图片 URL（视觉输入须改传 `base64 data URI`）会被网关安全策略拒绝；开启 **Air-Gapped Mode** 时局域网监听会自动暂停，本机 `127.0.0.1` 仍可用。
+- **安装 / 升级 / 切换运行时后出现健康告警**：前往 **Settings › Computers** 点开对应电脑，核对 **Runtime health** 的 5 项探针（Model / Communication / Execution / Files / Permissions）给出的下一步指引，修复后点击 **Re-check health**（或在终端运行 `linger-computer runtime check <name> --live`）。
+- **本地磁盘空间不足或缓存膨胀**：前往 **Settings › System › 存储与文件**（`?tab=storage`）查看 6 类存储分布，勾选可安全释放的缓存分类与 **清空资料库回收站**（运行中的助手目录已自动加锁保护，绝不误删），清理后可从回执核对实际释放体积；大体积闲置本地模型可点 **前往模型管理** 卸载清理。

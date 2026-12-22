@@ -120,6 +120,10 @@ type Options struct {
 	// LocalModelsStateDir is the shared directory holding model-source.json,
 	// byok.json, and managed pi-home/.pi/agent.
 	LocalModelsStateDir string
+	// DefaultIdleUnloadTTL records the host's startup factory-default idle
+	// unload TTL (e.g. 10m on <=24 GiB Apple Silicon macOS) so one-click
+	// parameter resets restore the true default instead of disabling unload.
+	DefaultIdleUnloadTTL time.Duration
 	// BasePiAgentDir is an optional non-managed PI_CODING_AGENT_DIR from the
 	// user's base environment restored when a Pi call targets a personal model.
 	BasePiAgentDir string
@@ -286,6 +290,9 @@ type Daemon struct {
 	// byokConcurrency holds whether the current Agent Service declared
 	// serviceFeatureByokConcurrency in its welcome.
 	byokConcurrency atomic.Bool
+	// byokDisplayName holds whether the current Agent Service declared
+	// serviceFeatureByokDisplayName in its welcome.
+	byokDisplayName atomic.Bool
 	// directPiModelSource holds whether the current Agent Service declared
 	// serviceFeatureDirectPiModelSource in its welcome.
 	directPiModelSource atomic.Bool
@@ -500,6 +507,8 @@ type Daemon struct {
 	modelInvokeMu            sync.Mutex
 	modelInvokes             map[string]*modelInvoke
 	localModels              LocalModelLibrary
+	defaultIdleUnloadTTL     time.Duration
+	resetDefaultsMu          sync.Mutex
 	piSessionCache           piSessionCache
 	localModelsStateDir      string
 	basePiAgentDir           string
@@ -751,6 +760,7 @@ func New(options Options) (*Daemon, error) {
 		modelInvoker:                   options.ModelInvoker,
 		modelInvokes:                   make(map[string]*modelInvoke),
 		localModels:                    options.LocalModels,
+		defaultIdleUnloadTTL:           options.DefaultIdleUnloadTTL,
 		localModelsStateDir:            options.LocalModelsStateDir,
 		basePiAgentDir:                 options.BasePiAgentDir,
 		localSpeech:                    options.LocalSpeech,
@@ -982,6 +992,17 @@ func (d *Daemon) WindowsGitBashReport() *bool {
 		return nil
 	}
 	enabled := *d.windowsGitBash
+	return &enabled
+}
+
+// ByokDisplayNameReport returns true once the connected Agent Service declares
+// the byok_display_name welcome feature so the service knows this Daemon
+// accepts optional BYOK display_name fields without relying on release versions.
+func (d *Daemon) ByokDisplayNameReport() *bool {
+	if !d.byokDisplayName.Load() {
+		return nil
+	}
+	enabled := true
 	return &enabled
 }
 
