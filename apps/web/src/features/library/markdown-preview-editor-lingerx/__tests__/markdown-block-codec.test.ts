@@ -511,4 +511,102 @@ describe("markdown-block-codec surgical lossless fidelity", () => {
     expect(table.headers).toEqual(["Col1", "Col2"]);
     expect(table.rows).toEqual([["`foo|`.", "Beta"]]);
   });
+
+  it("Round 6 P1: protects sibling code-span boundaries even when left cell starts with an unclosed backtick (`| `Alpha | `B|eta` |`)", () => {
+    // Invariant 1: `| `Alpha | `B|eta` |` -> 2 cells (`Alpha, `B|eta`)
+    expect(splitMarkdownTableRow("| `Alpha | `B|eta` |", 2)).toEqual([
+      "`Alpha",
+      "`B|eta`",
+    ]);
+    expect(splitMarkdownTableRow("| `Alpha | `B|eta` |")).toEqual([
+      "`Alpha",
+      "`B|eta`",
+    ]);
+    expect(splitMarkdownTableRowRaw("| `Alpha | `B|eta` |", 2)).toEqual([
+      "`Alpha",
+      "`B|eta`",
+    ]);
+    expect(splitMarkdownTableRow("|`Alpha|`B|eta`|", 2)).toEqual([
+      "`Alpha",
+      "`B|eta`",
+    ]);
+    expect(splitMarkdownTableRow("| `Alpha | `foo|`. |", 2)).toEqual([
+      "`Alpha",
+      "`foo|`.",
+    ]);
+    expect(splitMarkdownTableRow("| `foo|`bar | `c|d` |", 2)).toEqual([
+      "`foo|`bar",
+      "`c|d`",
+    ]);
+
+    const body1 = "| Col1 | Col2 |\n| --- | --- |\n| `Alpha | `B|eta` |";
+    const rawCells1 = splitMarkdownTableRowRaw("| `Alpha | `B|eta` |", 2);
+    const updated1 = replaceTableRowCells(
+      body1,
+      2,
+      rawCells1,
+      0,
+      "Gamma",
+      true,
+      true,
+      { trim: true },
+    );
+    expect(updated1.split("\n")[2]).toBe("| Gamma | `B|eta` |");
+
+    // Invariant 2: `| `foo|`. | Beta |` -> 2 cells (`foo|`., Beta)
+    expect(splitMarkdownTableRow("| `foo|`. | Beta |", 2)).toEqual([
+      "`foo|`.",
+      "Beta",
+    ]);
+
+    // Invariant 3: `| Alpha | `B\|eta` |` -> left cell backtick -> reopen -> Gamma preserves `B\|eta`
+    const body3 = "| Col1 | Col2 |\n| --- | --- |\n| Alpha | `B\\|eta` |";
+    const step3a = replaceTableRowCells(
+      body3,
+      2,
+      splitMarkdownTableRowRaw("| Alpha | `B\\|eta` |", 2),
+      0,
+      "`Alpha",
+      true,
+      true,
+      { trim: true },
+    );
+    expect(step3a.split("\n")[2]).toBe("| `Alpha | `B\\|eta` |");
+    const step3b = replaceTableRowCells(
+      step3a,
+      2,
+      splitMarkdownTableRowRaw(step3a.split("\n")[2]!, 2),
+      0,
+      "Gamma",
+      true,
+      true,
+      { trim: true },
+    );
+    expect(step3b.split("\n")[2]).toBe("| Gamma | `B\\|eta` |");
+
+    // Invariant 4: `| Alpha | `Beta` |` -> left cell backtick -> reopen -> Gamma preserves `Beta`
+    const body4 = "| Col1 | Col2 |\n| --- | --- |\n| Alpha | `Beta` |";
+    const step4a = replaceTableRowCells(
+      body4,
+      2,
+      splitMarkdownTableRowRaw("| Alpha | `Beta` |", 2),
+      0,
+      "`Alpha",
+      true,
+      true,
+      { trim: true },
+    );
+    expect(step4a.split("\n")[2]).toBe("| `Alpha | `Beta` |");
+    const step4b = replaceTableRowCells(
+      step4a,
+      2,
+      splitMarkdownTableRowRaw(step4a.split("\n")[2]!, 2),
+      0,
+      "Gamma",
+      true,
+      true,
+      { trim: true },
+    );
+    expect(step4b.split("\n")[2]).toBe("| Gamma | `Beta` |");
+  });
 });

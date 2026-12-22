@@ -3318,3 +3318,120 @@ describe("Codex Round 5 regressions (final 1 P1 + 1 P2 findings)", () => {
     );
   });
 });
+
+describe("Codex Round 6 regression (final 5-line P1 table code-span boundary matrix)", () => {
+  it("Round 6 P1: verifies all 4 table invariants across blur, reopen, and save without ever losing sibling cell prefixes", async () => {
+    const runLeftCellRoundTrip = async (options: {
+      readonly resetKey: string;
+      readonly initialRow: string;
+      readonly firstEdit: string;
+      readonly expectedRightCellText: string;
+      readonly expectedFinalRow: string;
+    }) => {
+      const savedSnapshots: string[] = [];
+      const view = render(
+        <MarkdownPreviewEditor
+          ariaLabel={`${options.resetKey}.md`}
+          initialMarkdown={`| Col1 | Col2 |\n| --- | --- |\n${options.initialRow}`}
+          onSave={async (next) => {
+            savedSnapshots.push(next);
+          }}
+          resetKey={options.resetKey}
+        />,
+      );
+
+      // Step 1: Open left cell, apply first edit (e.g. leading/trailing unclosed backtick), blur.
+      fireEvent.click(screen.getByTestId("md-table-cell-0-0"));
+      const firstInput = screen.getByTestId("md-inline-block-input");
+      fireEvent.change(firstInput, { target: { value: options.firstEdit } });
+      fireEvent.blur(firstInput);
+
+      expect(screen.getByTestId("md-table-cell-0-0")).toHaveTextContent(
+        options.firstEdit,
+      );
+      expect(screen.getByTestId("md-table-cell-0-1")).toHaveTextContent(
+        options.expectedRightCellText,
+      );
+
+      // Step 2: Reopen left cell, replace with "Gamma", blur, and save.
+      fireEvent.click(screen.getByTestId("md-table-cell-0-0"));
+      const secondInput = screen.getByTestId("md-inline-block-input");
+      expect(secondInput).toHaveValue(options.firstEdit);
+      fireEvent.change(secondInput, { target: { value: "Gamma" } });
+      fireEvent.blur(secondInput);
+
+      fireEvent.click(screen.getByTestId("md-editor-save"));
+      await waitFor(() => expect(savedSnapshots).toHaveLength(1));
+      expect(savedSnapshots[0]).toBe(
+        `| Col1 | Col2 |\n| --- | --- |\n${options.expectedFinalRow}`,
+      );
+      view.unmount();
+    };
+
+    // Invariant 1: `| `Alpha | `B|eta` |` -> blur/reopen left cell -> Gamma preserves `B|eta` verbatim.
+    await runLeftCellRoundTrip({
+      resetKey: "r6-inv-1-leading-tick-piped",
+      initialRow: "| Alpha | `B|eta` |",
+      firstEdit: "`Alpha",
+      expectedRightCellText: "B|eta",
+      expectedFinalRow: "| Gamma | `B|eta` |",
+    });
+
+    // Also verify starting directly from `| `Alpha | `B|eta` |` on initial render!
+    const directSnapshots: string[] = [];
+    const directView = render(
+      <MarkdownPreviewEditor
+        ariaLabel="r6-inv-1-direct.md"
+        initialMarkdown={"| Col1 | Col2 |\n| --- | --- |\n| `Alpha | `B|eta` |"}
+        onSave={async (next) => {
+          directSnapshots.push(next);
+        }}
+        resetKey="r6-inv-1-direct"
+      />,
+    );
+    expect(screen.getByTestId("md-table-cell-0-0")).toHaveTextContent("`Alpha");
+    expect(screen.getByTestId("md-table-cell-0-1")).toHaveTextContent("B|eta");
+    fireEvent.click(screen.getByTestId("md-table-cell-0-0"));
+    const directInput = screen.getByTestId("md-inline-block-input");
+    expect(directInput).toHaveValue("`Alpha");
+    fireEvent.change(directInput, { target: { value: "Gamma" } });
+    fireEvent.blur(directInput);
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+    await waitFor(() => expect(directSnapshots).toHaveLength(1));
+    expect(directSnapshots[0]).toBe(
+      "| Col1 | Col2 |\n| --- | --- |\n| Gamma | `B|eta` |",
+    );
+    directView.unmount();
+
+    // Invariant 2: `| `foo|`. | Beta |` -> splits into 2 intact cells (`foo|`. and Beta).
+    const inv2View = render(
+      <MarkdownPreviewEditor
+        ariaLabel="r6-inv-2.md"
+        initialMarkdown={"| Col1 | Col2 |\n| --- | --- |\n| `foo|`. | Beta |"}
+        onSave={async () => undefined}
+        resetKey="r6-inv-2"
+      />,
+    );
+    expect(screen.getByTestId("md-table-cell-0-0")).toHaveTextContent("foo|.");
+    expect(screen.getByTestId("md-table-cell-0-1")).toHaveTextContent("Beta");
+    inv2View.unmount();
+
+    // Invariant 3: `| Alpha | `B\|eta` |` -> single backtick -> blur/reopen -> Gamma preserves `B\|eta`.
+    await runLeftCellRoundTrip({
+      resetKey: "r6-inv-3-escaped-pipe",
+      initialRow: "| Alpha | `B\\|eta` |",
+      firstEdit: "`Alpha",
+      expectedRightCellText: "B|eta",
+      expectedFinalRow: "| Gamma | `B\\|eta` |",
+    });
+
+    // Invariant 4: `| Alpha | `Beta` |` -> single backtick -> blur/reopen -> Gamma preserves `Beta`.
+    await runLeftCellRoundTrip({
+      resetKey: "r6-inv-4-balanced-beta",
+      initialRow: "| Alpha | `Beta` |",
+      firstEdit: "`Alpha",
+      expectedRightCellText: "Beta",
+      expectedFinalRow: "| Gamma | `Beta` |",
+    });
+  });
+});

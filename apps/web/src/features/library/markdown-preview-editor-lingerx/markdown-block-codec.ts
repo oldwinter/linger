@@ -312,9 +312,9 @@ function closesBacktickRunCleanly(segment: string, tickLen: number): boolean {
 /**
  * Checks whether `merged[candidateIdx]` is actually an opening backtick
  * fragment of a sibling cell's code span that cleanly pairs forward with a
- * later closing segment (e.g. ``| Alpha` | `B|eta` |``), in which case a
- * non-opening stray backtick in `merged[idx]` must defer instead of stealing
- * `merged[candidateIdx]`.
+ * later closing segment (e.g. ``| Alpha` | `B|eta` |`` or
+ * ``| `Alpha | `B|eta` |``), in which case any unclosed backtick in
+ * `merged[idx]` must defer instead of stealing `merged[candidateIdx]`.
  */
 function hasDownstreamCodeSpanCloser(
   merged: readonly string[],
@@ -402,10 +402,6 @@ export function splitMarkdownTableRowRaw(
       idx += 1;
       continue;
     }
-    const currentIsOpener = isOpeningBacktickFragment(
-      merged[idx]!,
-      openTickLen,
-    );
     let closeIdx = -1;
     for (let j = idx + 1; j < merged.length; j += 1) {
       if (
@@ -423,7 +419,6 @@ export function splitMarkdownTableRowRaw(
       }
       if (closesBacktickRunCleanly(merged[j]!, openTickLen)) {
         if (
-          !currentIsOpener &&
           isOpeningBacktickFragment(merged[j]!, openTickLen) &&
           hasDownstreamCodeSpanCloser(merged, j, openTickLen, expectedColumns)
         ) {
