@@ -48,6 +48,7 @@ import type {
   UpdaterStaleDownloadsPruneResult,
 } from "./updater.js";
 import { UnifiedGatewayBridge } from "./unified-gateway.js";
+import { LocalModelsUxBridge } from "./local-models-ux-bridge.js";
 
 export interface DeepLinkAppLike {
   readonly isPackaged: boolean;
@@ -454,6 +455,11 @@ export function createDesktopLocalVaultsHost(options: {
   });
   resourceDeps.tray?.setUnifiedGateway?.(unifiedGateway);
 
+  const localModelsUx = new LocalModelsUxBridge({
+    requestDaemon,
+    userDataDir: options.userData,
+  });
+
   return {
     fileOrganizer,
     localVaults,
@@ -463,6 +469,7 @@ export function createDesktopLocalVaultsHost(options: {
     storageManager,
     assistantWorkspaces,
     unifiedGateway,
+    localModelsUx,
     recheckRuntimeHealth:
       async (): Promise<DesktopRuntimeHealthRecheckResult> => {
         const response = await requestDaemon("POST", "/runtime-health");

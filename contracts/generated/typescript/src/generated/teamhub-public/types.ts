@@ -15409,6 +15409,8 @@ export interface components {
       path?: components["schemas"]["ByokUrlPath"];
       endpoint?: components["schemas"]["ByokUrlPath"];
       model_id?: string;
+      /** @description Optional user-defined alias for UI display only; empty when unset. */
+      display_name?: string;
       context_window?: number;
       key_saved: boolean;
     };
@@ -15506,6 +15508,8 @@ export interface components {
       protocol: components["schemas"]["ByokProtocol"];
       api_key?: string;
       model_id: string;
+      /** @description Optional user-defined alias for UI display only; upstream requests always send model_id. */
+      display_name?: string;
       context_window?: number;
       reuse_saved_key?: boolean;
     };

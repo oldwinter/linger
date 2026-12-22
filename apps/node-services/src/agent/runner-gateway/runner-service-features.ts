@@ -50,6 +50,7 @@ export const UNGATED_WELCOME_SERVICE_FEATURES: readonly WelcomeServiceFeature[] 
     "local_models_kit_auto_update",
     "local_models_engine_upgrade",
     "byok_concurrency",
+    "byok_display_name",
     "local_gateway_v1",
     "model_invoke_delta",
     "antigravity_model_source",

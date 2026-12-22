@@ -1,0 +1,60 @@
+import { defineMessages } from "@/i18n/messages";
+
+export const localModelsUxMessages = defineMessages("localModelsUx", {
+  byokAliasDescription:
+    "For display only. Upstream API requests always send the real Model ID.",
+  byokAliasLabel: "Display alias",
+  byokAliasPlaceholder: "Optional friendly name (defaults to {model})",
+  byokAliasPlaceholderEmpty: "Optional friendly name (max 64 chars)",
+  filterAllModels: "All models ({count})",
+  filterFitsComputer: "Fits my computer ({count})",
+  filterFitsEmptyBody:
+    "No models match the current hardware memory filter. Clear the filter to browse all catalog models or choose a lighter quantization.",
+  filterFitsEmptyReset: "Show all models",
+  filterFitsEmptyTitle: "No models currently fit available memory",
+  fluencyEstimatedHint:
+    "Static reference ~{value} tok/s. Actual speed is shown once measured on this machine.",
+  fluencyMeasured: "Measured {value} tok/s",
+  fluencyTierSmooth: "Smooth",
+  fluencyTierStrained: "Strained",
+  fluencyTierTooLarge: "Too large",
+  fluencyTierUsable: "Usable",
+  inlineQuantAria: "Select quantization variant for {name}",
+  inlineQuantLoadedTag: "Loaded",
+  inlineQuantInstalledTag: "Installed",
+  inlineQuantRecommendedTag: "Rec",
+  logsAutoFollowActive: "Following live",
+  logsAutoFollowPaused: "Scroll locked",
+  logsCloseButton: "Close",
+  logsCopiedButton: "Copied",
+  logsCopyButton: "Copy logs",
+  logsCopyFailedToast: "Could not copy logs to clipboard.",
+  logsCopySuccessToast: "Engine logs copied to clipboard.",
+  logsDesktopOnlyBody:
+    "Live local engine logs are read directly from the Desktop app's local daemon. Open LingerX Desktop on this machine to inspect sanitized logs offline.",
+  logsDesktopOnlyTitle: "Available in LingerX Desktop",
+  logsEmptyBody:
+    "No log lines recorded for {source} yet. Load or run a local model to populate runtime output.",
+  logsJumpToBottom: "Jump to bottom",
+  logsLineCount: "{count} lines",
+  logsOfflineRedactedBadge: "Offline · Redacted",
+  logsOpenButton: "Engine logs",
+  logsPausePolling: "Pause",
+  logsRefreshButton: "Refresh",
+  logsResumePolling: "Resume",
+  logsSourceUnavailable: "No log file yet",
+  logsSubtitle:
+    "Read-only sanitized tail from local inference engines on this computer.",
+  logsTitle: "Local engine logs",
+  logsTruncatedNotice: "Showing latest tail",
+  resetDefaultsAdvancedDescription:
+    "Restore controllable local model tuning overrides to factory defaults and restart the local runtime cleanly.",
+  resetDefaultsAdvancedTitle: "Parameter recovery",
+  resetDefaultsButton: "Reset defaults & restart",
+  resetDefaultsFailedToast: "Could not reset default parameters: {reason}",
+  resetDefaultsRunning: "Resetting…",
+  resetDefaultsSuccessRestartedToast:
+    "Restored {count} default parameters and restarted local engine.",
+  resetDefaultsSuccessToast:
+    "Default parameters restored and local model health refreshed.",
+});

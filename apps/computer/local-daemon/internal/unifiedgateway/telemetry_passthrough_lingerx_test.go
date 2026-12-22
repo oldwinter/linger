@@ -1,0 +1,346 @@
+package unifiedgateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func startTelemetryTestGateway(t *testing.T, upstreamHandler http.HandlerFunc) (*Service, string, string) {
+	t.Helper()
+	upstream := httptest.NewServer(upstreamHandler)
+	t.Cleanup(upstream.Close)
+
+	dir := t.TempDir()
+	port := freeLoopbackPort(t)
+	cat := &fakeCatalog{
+		models: []ModelInfo{{
+			ID:          "qwen3-14b",
+			Name:        "Qwen3 14B",
+			PiModel:     "localmodels-lib-qwen3/qwen3-14b",
+			State:       "loaded",
+			Installed:   true,
+			BaseURL:     upstream.URL,
+			ServedModel: "qwen3-14b",
+		}},
+	}
+	svc, err := NewService(Options{
+		StateDirectory: dir,
+		Catalog:        cat,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(func() { svc.Close(context.Background()) })
+
+	if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Port: &port}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	if _, err := svc.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	apiKey, _ := svc.SecretAPIKey()
+	return svc, strings.TrimSuffix(svc.Status(context.Background()).BaseURL, "/v1"), apiKey
+}
+
+func postGatewayJSON(t *testing.T, baseURL, apiKey, path string, body any) (*http.Response, []byte) {
+	t.Helper()
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal body: %v", err)
+	}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+path, bytes.NewReader(encoded))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do request %s: %v", path, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response %s: %v", path, err)
+	}
+	return resp, raw
+}
+
+func TestChatCompletionsTelemetryPassthroughNonStreamAndStream(t *testing.T) {
+	_, baseURL, apiKey := startTelemetryTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		stream, _ := req["stream"].(bool)
+		if !stream {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id":"chatcmpl-1",
+				"object":"chat.completion",
+				"created":1700000000,
+				"model":"qwen3-14b",
+				"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],
+				"usage":{
+					"prompt_tokens":200,
+					"completion_tokens":40,
+					"total_tokens":240,
+					"prompt_tokens_details":{"cached_tokens":160}
+				},
+				"timings":{
+					"predicted_n":40,
+					"predicted_ms":500.5,
+					"predicted_per_second":79.92,
+					"prompt_n":40,
+					"prompt_ms":25.0,
+					"prompt_per_second":1600.0,
+					"cache_n":160,
+					"secret_debug_prompt":"MUST_BE_STRIPPED",
+					"predicted_negative":-1
+				}
+			}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		chunks := []string{
+			`data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","created":1700000000,"model":"qwen3-14b","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}`,
+			`data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","created":1700000000,"model":"qwen3-14b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+			`data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","created":1700000000,"model":"qwen3-14b","choices":[],"usage":{"prompt_tokens":128,"completion_tokens":32,"total_tokens":160},"timings":{"predicted_n":32,"predicted_ms":400.0,"predicted_per_second":80.0,"prompt_n":16,"prompt_ms":12.5,"cache_n":112,"internal_path":"/Users/alice/secret"}}`,
+			`data: [DONE]`,
+		}
+		for _, line := range chunks {
+			_, _ = w.Write([]byte(line + "\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	})
+
+	// Non-stream check
+	resp, raw := postGatewayJSON(t, baseURL, apiKey, "/v1/chat/completions", map[string]any{
+		"model":    "qwen3-14b",
+		"messages": []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("non-stream status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	if strings.Contains(string(raw), "MUST_BE_STRIPPED") || strings.Contains(string(raw), "secret_debug_prompt") {
+		t.Fatalf("unexpected untrusted timing field leaked: %s", string(raw))
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("decode non-stream: %v", err)
+	}
+	timings, ok := doc["timings"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected timings map in non-stream response, got %#v", doc["timings"])
+	}
+	if timings["predicted_n"] != float64(40) || timings["cache_n"] != float64(160) || timings["predicted_per_second"] != 79.92 || timings["prompt_ms"] != 25.0 {
+		t.Fatalf("unexpected sanitized timings: %#v", timings)
+	}
+	usage := doc["usage"].(map[string]any)
+	details := usage["prompt_tokens_details"].(map[string]any)
+	if details["cached_tokens"] != float64(160) {
+		t.Fatalf("cached_tokens = %#v, want 160", details["cached_tokens"])
+	}
+
+	// Stream check (also verifies timings.cache_n backfills usage.prompt_tokens_details.cached_tokens)
+	sResp, sRaw := postGatewayJSON(t, baseURL, apiKey, "/v1/chat/completions", map[string]any{
+		"model":    "qwen3-14b",
+		"stream":   true,
+		"messages": []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if sResp.StatusCode != http.StatusOK {
+		t.Fatalf("stream status=%d body=%s", sResp.StatusCode, string(sRaw))
+	}
+	sBody := string(sRaw)
+	if strings.Contains(sBody, "internal_path") || strings.Contains(sBody, "/Users/alice") {
+		t.Fatalf("untrusted timing string leaked in SSE stream: %s", sBody)
+	}
+	var foundTailTimings, foundTailCached bool
+	for _, line := range strings.Split(sBody, "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		payload := strings.TrimPrefix(line, "data: ")
+		if payload == "[DONE]" {
+			continue
+		}
+		var chunk map[string]any
+		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+			t.Fatalf("invalid SSE JSON %q: %v", payload, err)
+		}
+		if tm, ok := chunk["timings"].(map[string]any); ok {
+			if tm["predicted_n"] == float64(32) && tm["predicted_ms"] == 400.0 && tm["predicted_per_second"] == 80.0 && tm["prompt_n"] == float64(16) && tm["prompt_ms"] == 12.5 && tm["cache_n"] == float64(112) {
+				foundTailTimings = true
+			}
+		}
+		if u, ok := chunk["usage"].(map[string]any); ok {
+			if pd, ok := u["prompt_tokens_details"].(map[string]any); ok && pd["cached_tokens"] == float64(112) {
+				foundTailCached = true
+			}
+		}
+	}
+	if !foundTailTimings || !foundTailCached {
+		t.Fatalf("stream missing timings=%v or cached_tokens=%v\nbody:\n%s", foundTailTimings, foundTailCached, sBody)
+	}
+}
+
+func TestAnthropicAndResponsesCacheStatsMapping(t *testing.T) {
+	_, baseURL, apiKey := startTelemetryTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		stream, _ := req["stream"].(bool)
+		if !stream {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id":"chatcmpl-c1",
+				"object":"chat.completion",
+				"created":1700000000,
+				"model":"qwen3-14b",
+				"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+				"usage":{
+					"prompt_tokens":300,
+					"completion_tokens":50,
+					"total_tokens":350,
+					"prompt_tokens_details":{"cached_tokens":240}
+				},
+				"timings":{"predicted_n":50,"predicted_ms":625.0,"cache_n":240}
+			}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		chunks := []string{
+			`data: {"id":"chatcmpl-cs1","object":"chat.completion.chunk","created":1700000000,"model":"qwen3-14b","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}`,
+			`data: {"id":"chatcmpl-cs1","object":"chat.completion.chunk","created":1700000000,"model":"qwen3-14b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+			`data: {"id":"chatcmpl-cs1","object":"chat.completion.chunk","created":1700000000,"model":"qwen3-14b","choices":[],"usage":{"prompt_tokens":300,"completion_tokens":50,"total_tokens":350},"timings":{"cache_n":210}}`,
+			`data: [DONE]`,
+		}
+		for _, line := range chunks {
+			_, _ = w.Write([]byte(line + "\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	})
+
+	// 1. Anthropic non-stream
+	resp, raw := postGatewayJSON(t, baseURL, apiKey, "/v1/messages", map[string]any{
+		"model":      "qwen3-14b",
+		"max_tokens": 128,
+		"messages":   []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("anthropic non-stream status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	var anthDoc map[string]any
+	if err := json.Unmarshal(raw, &anthDoc); err != nil {
+		t.Fatalf("decode anthropic non-stream: %v", err)
+	}
+	anthUsage := anthDoc["usage"].(map[string]any)
+	if anthUsage["cache_read_input_tokens"] != float64(240) {
+		t.Fatalf("anthropic non-stream cache_read_input_tokens = %#v, want 240", anthUsage["cache_read_input_tokens"])
+	}
+
+	// 2. Anthropic stream (timings.cache_n fallback)
+	sResp, sRaw := postGatewayJSON(t, baseURL, apiKey, "/v1/messages", map[string]any{
+		"model":      "qwen3-14b",
+		"max_tokens": 128,
+		"stream":     true,
+		"messages":   []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if sResp.StatusCode != http.StatusOK {
+		t.Fatalf("anthropic stream status=%d body=%s", sResp.StatusCode, string(sRaw))
+	}
+	if !strings.Contains(string(sRaw), `"cache_read_input_tokens":210`) {
+		t.Fatalf("anthropic stream missing cache_read_input_tokens:210:\n%s", string(sRaw))
+	}
+
+	// 3. Responses non-stream
+	rResp, rRaw := postGatewayJSON(t, baseURL, apiKey, "/v1/responses", map[string]any{
+		"model": "qwen3-14b",
+		"input": "hi",
+	})
+	if rResp.StatusCode != http.StatusOK {
+		t.Fatalf("responses non-stream status=%d body=%s", rResp.StatusCode, string(rRaw))
+	}
+	var respDoc map[string]any
+	if err := json.Unmarshal(rRaw, &respDoc); err != nil {
+		t.Fatalf("decode responses non-stream: %v", err)
+	}
+	rUsage := respDoc["usage"].(map[string]any)
+	inDetails := rUsage["input_tokens_details"].(map[string]any)
+	if inDetails["cached_tokens"] != float64(240) {
+		t.Fatalf("responses non-stream input_tokens_details.cached_tokens = %#v, want 240", inDetails["cached_tokens"])
+	}
+
+	// 4. Responses stream (timings.cache_n fallback)
+	rsResp, rsRaw := postGatewayJSON(t, baseURL, apiKey, "/v1/responses", map[string]any{
+		"model":  "qwen3-14b",
+		"input":  "hi",
+		"stream": true,
+	})
+	if rsResp.StatusCode != http.StatusOK {
+		t.Fatalf("responses stream status=%d body=%s", rsResp.StatusCode, string(rsRaw))
+	}
+	if !strings.Contains(string(rsRaw), `"input_tokens_details":{"cached_tokens":210}`) {
+		t.Fatalf("responses stream missing input_tokens_details.cached_tokens:210:\n%s", string(rsRaw))
+	}
+}
+
+func TestTelemetryPassthroughBackwardCompatWhenAbsent(t *testing.T) {
+	_, baseURL, apiKey := startTelemetryTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id":"chatcmpl-legacy",
+			"object":"chat.completion",
+			"created":1700000000,
+			"model":"qwen3-14b",
+			"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+			"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
+		}`))
+	})
+
+	// Chat omits timings & prompt_tokens_details
+	_, chatRaw := postGatewayJSON(t, baseURL, apiKey, "/v1/chat/completions", map[string]any{
+		"model":    "qwen3-14b",
+		"messages": []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	var chatDoc map[string]any
+	_ = json.Unmarshal(chatRaw, &chatDoc)
+	if _, hasTimings := chatDoc["timings"]; hasTimings {
+		t.Fatalf("legacy response should not fabricate timings: %s", string(chatRaw))
+	}
+	if u := chatDoc["usage"].(map[string]any); u["prompt_tokens_details"] != nil {
+		t.Fatalf("legacy response should not fabricate prompt_tokens_details: %s", string(chatRaw))
+	}
+
+	// Anthropic omits cache_read_input_tokens
+	_, anthRaw := postGatewayJSON(t, baseURL, apiKey, "/v1/messages", map[string]any{
+		"model":      "qwen3-14b",
+		"max_tokens": 32,
+		"messages":   []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	var anthDoc map[string]any
+	_ = json.Unmarshal(anthRaw, &anthDoc)
+	if u := anthDoc["usage"].(map[string]any); u["cache_read_input_tokens"] != nil {
+		t.Fatalf("legacy anthropic should not fabricate cache_read_input_tokens: %s", string(anthRaw))
+	}
+
+	// Responses omits input_tokens_details
+	_, respRaw := postGatewayJSON(t, baseURL, apiKey, "/v1/responses", map[string]any{
+		"model": "qwen3-14b",
+		"input": "hi",
+	})
+	var respDoc map[string]any
+	_ = json.Unmarshal(respRaw, &respDoc)
+	if u := respDoc["usage"].(map[string]any); u["input_tokens_details"] != nil {
+		t.Fatalf("legacy responses should not fabricate input_tokens_details: %s", string(respRaw))
+	}
+}

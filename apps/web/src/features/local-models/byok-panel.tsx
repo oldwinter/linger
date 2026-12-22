@@ -55,6 +55,11 @@ import {
   type ModelSourceStatus,
   testByokEndpoint,
 } from "./model-source-queries";
+import {
+  MAX_BYOK_DISPLAY_NAME_LENGTH,
+  sanitizeByokDisplayName,
+} from "./locmodel-ux-lingerx/byok-alias-helpers";
+import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
 
 const LazyExternalCheckupStrip = lazy(async () => ({
   default: (await import("./health-checkup/checkup-strip"))
@@ -136,6 +141,7 @@ function abortController(ref: { current: AbortController | null }) {
 
 export interface ByokDraftState {
   apiKey: string;
+  displayName?: string;
   editing: boolean;
   modelId: string;
   urlValue: string;
@@ -145,11 +151,13 @@ export function initialByokDraft(status: ModelSourceStatus): ByokDraftState {
   const saved = status.byok ?? { configured: false, key_saved: false };
   const initialUrl = saved ? formatByokFullUrl(saved) : "";
   const initialModelId = saved?.model_id ?? "";
+  const initialDisplayName = saved?.display_name ?? "";
   const hasSavedConfig = Boolean(
     saved?.configured && initialUrl && initialModelId,
   );
   return {
     apiKey: "",
+    displayName: initialDisplayName,
     editing: !hasSavedConfig,
     modelId: initialModelId,
     urlValue: initialUrl,
@@ -165,15 +173,18 @@ export function isByokDraftDirty(
   return (
     draft.urlValue !== baseline.urlValue ||
     draft.modelId !== baseline.modelId ||
-    draft.apiKey !== baseline.apiKey
+    draft.apiKey !== baseline.apiKey ||
+    (draft.displayName ?? "") !== (baseline.displayName ?? "")
   );
 }
 
 type ByokDraftAction =
   | { type: "normalizeUrl" }
   | { type: "setApiKey"; value: string }
+  | { type: "setDisplayName"; value: string }
   | { type: "setModelId"; value: string }
   | { type: "setUrl"; value: string }
+  | { type: "trimDisplayName" }
   | { type: "trimModelId" };
 
 function byokDraftReducer(
@@ -187,6 +198,13 @@ function byokDraftReducer(
       return { ...state, urlValue: normalizeByokFullUrl(state.urlValue) };
     case "setApiKey":
       return { ...state, apiKey: action.value };
+    case "setDisplayName":
+      return { ...state, displayName: action.value };
+    case "trimDisplayName":
+      return {
+        ...state,
+        displayName: sanitizeByokDisplayName(state.displayName),
+      };
     case "setModelId":
       return { ...state, modelId: action.value };
     case "trimModelId":
@@ -229,9 +247,10 @@ export function ByokPanel({
   const initialDraft = initialByokDraft(status);
   const initialUrl = initialDraft.urlValue;
   const initialModelId = initialDraft.modelId;
+  const initialDisplayName = initialDraft.displayName ?? "";
   const hasSavedConfig = !initialDraft.editing;
   const currentDraft = draft ?? initialDraft;
-  const { apiKey, modelId, urlValue } = currentDraft;
+  const { apiKey, displayName = "", modelId, urlValue } = currentDraft;
 
   function dispatchDraft(action: ByokDraftAction) {
     onDraftChange({ ...byokDraftReducer(currentDraft, action), editing: true });
@@ -277,15 +296,23 @@ export function ByokPanel({
       }
     : null;
   const trimmedModelId = modelId.trim();
+  const sanitizedDisplayName = sanitizeByokDisplayName(displayName);
   const input: ByokInput | null = address
-    ? { ...address, model_id: trimmedModelId }
+    ? {
+        ...address,
+        model_id: trimmedModelId,
+        ...(sanitizedDisplayName ? { display_name: sanitizedDisplayName } : {}),
+      }
     : null;
   // The Computer decides whether the endpoint needs a key: one on this
   // computer or the local network may have none.
   const complete = Boolean(input && trimmedModelId !== "");
   const active = status.mode === "byok";
   const dirty =
-    urlValue !== initialUrl || modelId !== initialModelId || apiKey !== "";
+    urlValue !== initialUrl ||
+    modelId !== initialModelId ||
+    apiKey !== "" ||
+    displayName !== initialDisplayName;
 
   const modelsAbortRef = useRef<AbortController | null>(null);
   const testAbortRef = useRef<AbortController | null>(null);
@@ -667,6 +694,35 @@ export function ByokPanel({
                 {failureCopy(models.error, t)}
               </p>
             ) : null}
+          </ByokRow>
+
+          <ByokRow
+            description={t(ux.byokAliasDescription)}
+            htmlFor={`${ids}-display-name`}
+            label={t(ux.byokAliasLabel)}
+          >
+            <input
+              autoComplete="off"
+              className="ui-field-control ui-field-quiet w-full text-sm"
+              data-byok-display-name-input=""
+              disabled={disabled}
+              id={`${ids}-display-name`}
+              maxLength={MAX_BYOK_DISPLAY_NAME_LENGTH}
+              onBlur={() => dispatchDraft({ type: "trimDisplayName" })}
+              onChange={(event) => {
+                dispatchDraft({
+                  type: "setDisplayName",
+                  value: event.target.value,
+                });
+              }}
+              placeholder={
+                trimmedModelId
+                  ? t(ux.byokAliasPlaceholder, { model: trimmedModelId })
+                  : t(ux.byokAliasPlaceholderEmpty)
+              }
+              spellCheck={false}
+              value={displayName}
+            />
           </ByokRow>
         </div>
 

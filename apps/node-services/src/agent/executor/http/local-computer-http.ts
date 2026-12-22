@@ -1154,6 +1154,14 @@ const BYOK_ADDRESS_KEYS = ["base_url", "path", "endpoint", "protocol"];
 // Never include the request body in the error; it carries the API key.
 const parseByokInput = (value: unknown): ByokConfigInput => {
   const address = isRecord(value) ? byokAddress(value) : null;
+  const rawDisplayName = isRecord(value) ? value.display_name : undefined;
+  const trimmedDisplayName =
+    typeof rawDisplayName === "string" ? rawDisplayName.trim() : undefined;
+  const displayNameValid =
+    rawDisplayName === undefined ||
+    (typeof rawDisplayName === "string" &&
+      !/[\r\n\0]/.test(rawDisplayName) &&
+      Array.from(trimmedDisplayName ?? "").length <= 64);
   if (
     !isRecord(value) ||
     !address ||
@@ -1163,12 +1171,14 @@ const parseByokInput = (value: unknown): ByokConfigInput => {
           ...BYOK_ADDRESS_KEYS,
           "api_key",
           "model_id",
+          "display_name",
           "context_window",
           "reuse_saved_key",
         ].includes(key),
     ) ||
     typeof value.model_id !== "string" ||
     !BYOK_MODEL_ID_PATTERN.test(value.model_id.trim()) ||
+    !displayNameValid ||
     (value.api_key !== undefined &&
       (typeof value.api_key !== "string" || value.api_key.length > 4096)) ||
     (value.context_window !== undefined &&
@@ -1188,6 +1198,7 @@ const parseByokInput = (value: unknown): ByokConfigInput => {
     ...address,
     ...(value.api_key !== undefined ? { api_key: value.api_key } : {}),
     model_id: value.model_id.trim(),
+    ...(trimmedDisplayName ? { display_name: trimmedDisplayName } : {}),
     ...(value.context_window !== undefined
       ? { context_window: Number(value.context_window) }
       : {}),

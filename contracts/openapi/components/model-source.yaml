@@ -81,6 +81,10 @@ components:
           type: string
           minLength: 1
           maxLength: 256
+        display_name:
+          description: Optional user-defined alias for UI display only; upstream requests always send model_id.
+          type: string
+          maxLength: 64
         context_window:
           type: integer
           minimum: 1
@@ -242,6 +246,10 @@ components:
         model_id:
           type: string
           maxLength: 256
+        display_name:
+          description: Optional user-defined alias for UI display only; empty when unset.
+          type: string
+          maxLength: 64
         context_window:
           type: integer
           minimum: 1

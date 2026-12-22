@@ -38,6 +38,7 @@ import {
   modelSourceQueryKey,
   switchModelSource,
 } from "./model-source-queries";
+import { resolveByokDisplayLabel } from "./locmodel-ux-lingerx/byok-alias-helpers";
 
 const modes: readonly ModelSourceMode[] = ["local", "subscription", "byok"];
 
@@ -63,7 +64,7 @@ export function activeSourceLabel(
 ) {
   const runtime = safeRuntimeLabel(status.runtime);
   if (status.mode === "byok") {
-    const model = status.byok?.model_id || runtime;
+    const model = resolveByokDisplayLabel(status.byok, runtime);
     return model ? t(m.sourceByok, { model }) : t(m.modeByok);
   }
   if (status.mode === "subscription") {

@@ -620,9 +620,29 @@ func (b *OMLXBackend) Start(ctx context.Context, baseEnv map[string]string) erro
 		b.mu.Unlock()
 		return ctx.Err()
 	}
+	var logFile *os.File
+	if logPath := b.managedLogFilePath(); logPath != "" {
+		if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err == nil {
+			if info, statErr := os.Stat(logPath); statErr == nil && info.Size() > 4*1024*1024 {
+				_ = os.Truncate(logPath, 0)
+			}
+			if f, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); openErr == nil {
+				logFile = f
+				cmd.Stdout = f
+				cmd.Stderr = f
+			}
+		}
+	}
 	if err := process.Start(cmd); err != nil {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
 		b.mu.Unlock()
 		return fmt.Errorf("start headless omlx: %w", err)
+	}
+	if logFile != nil {
+		// Child process inherits the file descriptor; parent closes its copy immediately.
+		_ = logFile.Close()
 	}
 	exited := make(chan struct{})
 	b.cmd = cmd
@@ -654,6 +674,19 @@ func (b *OMLXBackend) Running() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.running
+}
+
+func (b *OMLXBackend) managedLogFilePath() string {
+	if b == nil {
+		return ""
+	}
+	if base := strings.TrimSpace(b.cfg.BasePath); base != "" && filepath.IsAbs(base) {
+		return filepath.Join(filepath.Clean(base), "logs", "omlx.log")
+	}
+	if desc := strings.TrimSpace(b.cfg.RuntimeDescriptorPath); desc != "" && filepath.IsAbs(desc) {
+		return filepath.Join(filepath.Dir(filepath.Clean(desc)), "omlx.log")
+	}
+	return ""
 }
 
 // Stop gracefully shuts down a supervised headless oMLX subprocess, waiting up

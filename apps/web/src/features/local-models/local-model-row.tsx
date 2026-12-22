@@ -62,6 +62,8 @@ import {
   type ModelStatus,
 } from "./local-models-rules";
 import { CapabilityMatrix } from "./viz";
+import { FluencyRatingBadge } from "./locmodel-ux-lingerx/fluency-rating-badge";
+import { InlineQuantSelector } from "./locmodel-ux-lingerx/inline-quant-selector";
 
 function recommendationLabel(
   recommendation: ModelRecommendation,
@@ -137,10 +139,6 @@ function stopRowClick(event: MouseEvent) {
   event.stopPropagation();
 }
 
-function formatCompactSpeed(value: number): string {
-  return value >= 100 ? String(Math.round(value)) : value.toFixed(1);
-}
-
 // One short label for the row's state; a model that can simply be
 // downloaded, or sits in standby, needs none.
 function RowStatusLine({
@@ -186,12 +184,15 @@ function RowStatusLine({
 }
 
 function RowSpecStrip({
-  model,
+  entry,
   t,
+  view,
 }: {
-  readonly model: LocalModel;
+  readonly entry: ModelEntry;
   readonly t: Translate;
+  readonly view: LocalModelsView;
 }) {
+  const { model } = entry;
   const isMoe =
     model.architecture === "moe" && Boolean(model.active_parameters);
   const archText =
@@ -212,18 +213,6 @@ function RowSpecStrip({
         : null;
   const fidelity = quantFidelityMeta(model.quant_fidelity, t);
 
-  const speedText =
-    model.tokens_per_second !== undefined && model.tokens_per_second > 0
-      ? t(m.speedTokensPerSec, {
-          value: formatCompactSpeed(model.tokens_per_second),
-        })
-      : model.estimated_tokens_per_second !== undefined &&
-          model.estimated_tokens_per_second > 0
-        ? t(m.speedEstimatedShort, {
-            value: formatCompactSpeed(model.estimated_tokens_per_second),
-          })
-        : null;
-
   const qualityText =
     model.quality_score !== undefined && Number.isFinite(model.quality_score)
       ? t(m.qualityScoreShort, { score: Math.round(model.quality_score) })
@@ -237,16 +226,14 @@ function RowSpecStrip({
   if (archText) parts.push(archText);
   if (quantText) parts.push(quantText);
   if (fidelity) parts.push(fidelity.label);
-  if (speedText) parts.push(speedText);
   if (qualityText) parts.push(qualityText);
-
-  if (parts.length === 0 && !hasCapabilities) return null;
 
   return (
     <span
       className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] tabular-nums text-muted-foreground"
       data-row-spec-strip=""
     >
+      <FluencyRatingBadge entry={entry} view={view} />
       {parts.length > 0 ? (
         <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px]">
           {parts.map((part, idx) => (
@@ -389,6 +376,7 @@ export function ModelRow({
   expanded,
   inSpotlight = false,
   onCancelEngineUpgrade,
+  onSelectVariant,
   onUpdateDriver,
   onUpgradeEngine,
   requested,
@@ -409,6 +397,7 @@ export function ModelRow({
   /** Rendered inside `FeaturedModelSpotlight`, which already carries the partner header. */
   inSpotlight?: boolean;
   onCancelEngineUpgrade?: () => void;
+  onSelectVariant?: (modelId: string) => void;
   onUpdateDriver?: () => void;
   onUpgradeEngine?: () => void;
   /** An action asked for and not yet in a snapshot. */
@@ -727,7 +716,7 @@ export function ModelRow({
                 tag={tag}
               />
             )}
-            <RowSpecStrip model={model} t={t} />
+            <RowSpecStrip entry={entry} t={t} view={view} />
           </span>
         </button>
         {issue ? (
@@ -745,6 +734,15 @@ export function ModelRow({
             inlineMeta && "@2xl:col-start-3",
           )}
         >
+          {!inSpotlight ? (
+            <InlineQuantSelector
+              disabled={disabled}
+              modelName={displayName}
+              onSelectVariant={onSelectVariant}
+              selectedId={model.id}
+              variants={variants}
+            />
+          ) : null}
           {showsSwitchButton ? (
             <Button
               aria-label={t(m.useModelNamed, { name: model.name })}

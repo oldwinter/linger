@@ -1080,7 +1080,7 @@ func (m *ModelSource) Status(_ context.Context) (wire.ModelSourceStatus, error) 
 		slog.Warn("model_source.byok_credentials_invalid", "error", err)
 		creds = nil
 	}
-	summary := ByokSummaryFrom(creds)
+	summary := AttachByokDisplayName(m.stateDir, creds, ByokSummaryFrom(creds))
 	if overlay := ReadOverlay(m.stateDir); overlay != nil {
 		return wire.ModelSourceStatus{
 			Mode:         overlay.Mode,
@@ -1550,7 +1550,7 @@ func (m *ModelSource) applySubscriptionLocked(ctx context.Context, runtimeName s
 		return wire.ModelSourceStatus{
 			Mode:    "subscription",
 			Runtime: targetRuntime,
-			Byok:    ByokSummaryFrom(creds),
+			Byok:    AttachByokDisplayName(m.stateDir, creds, ByokSummaryFrom(creds)),
 		}, nil
 	})
 }
@@ -1582,10 +1582,20 @@ func (m *ModelSource) applyByokLocked(ctx context.Context, input *wire.ByokConfi
 			creds.NativeJSONSchema = previous.NativeJSONSchema
 		}
 	}
+	requestedDisplayName := ""
+	if input != nil {
+		requestedDisplayName = input.DisplayName
+	}
 	return m.withSettingsSyncWriteLocked(func() (wire.ModelSourceStatus, error) {
 		m.resetByokProbeStateLocked()
 		if err := SaveByokCredentials(m.stateDir, creds); err != nil {
 			return wire.ModelSourceStatus{}, err
+		}
+		if err := SaveByokAlias(m.stateDir, creds, requestedDisplayName); err != nil {
+			return wire.ModelSourceStatus{}, &ModelSourceError{
+				Code:    CodeToolFailed,
+				Message: "Could not save BYOK model alias on this Computer.",
+			}
 		}
 		return m.materializeByokLocked(creds, previousPaths)
 	})
@@ -1638,7 +1648,7 @@ func (m *ModelSource) materializeByokLocked(creds ByokCredentials, previousPaths
 		Mode:         "byok",
 		Runtime:      "pi",
 		RuntimeModel: runtimeModel,
-		ModelLabel:   creds.ModelID,
+		ModelLabel:   ByokDisplayLabel(m.stateDir, &creds),
 		GatewayURL:   gatewayURL,
 		Environment:  map[string]string{"PI_CODING_AGENT_DIR": piDir},
 		RuntimePaths: previousPaths,
@@ -1649,7 +1659,7 @@ func (m *ModelSource) materializeByokLocked(creds ByokCredentials, previousPaths
 		Mode:         "byok",
 		Runtime:      "pi",
 		RuntimeModel: runtimeModel,
-		Byok:         ByokSummaryFrom(&creds),
+		Byok:         AttachByokDisplayName(m.stateDir, &creds, ByokSummaryFrom(&creds)),
 	}
 	if gatewayURL != nil {
 		status.GatewayURL = *gatewayURL
@@ -1754,7 +1764,7 @@ func (m *ModelSource) applyLocalLocked(ctx context.Context, localModelID string,
 		Mode:         "local",
 		Runtime:      "pi",
 		RuntimeModel: activePiModel,
-		Byok:         ByokSummaryFrom(creds),
+		Byok:         AttachByokDisplayName(m.stateDir, creds, ByokSummaryFrom(creds)),
 	}, nil
 }
 

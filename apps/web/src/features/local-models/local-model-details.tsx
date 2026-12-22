@@ -1403,9 +1403,11 @@ function PoolBar({
 
 /** Memory and hardware of one Computer, for people who want the numbers. */
 export function AdvancedDialog({
+  footerSlot,
   onClose,
   view,
 }: {
+  footerSlot?: ReactNode;
   onClose: () => void;
   view: LocalModelsView;
 }) {
@@ -1521,6 +1523,7 @@ export function AdvancedDialog({
             </div>
           </section>
         ) : null}
+        {footerSlot}
       </div>
     </ModalDialog>
   );

@@ -232,6 +232,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		firstTokenAt time.Time
 		promptTok    int
 		compTok      int
+		streamCacheN = -1
 		sawChoice    bool
 		finishReason string
 		lastChunkID  string
@@ -334,6 +335,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 			return errUpstreamMalformedJSON
 		}
 		chunk["model"] = model.ID
+		applyChatTelemetryPassthrough(chunk, &streamCacheN)
 		if idStr, _ := chunk["id"].(string); idStr != "" {
 			lastChunkID = idStr
 		}
@@ -675,6 +677,7 @@ func normalizeNonStreamChatResponse(raw []byte, exposedModelID string) ([]byte, 
 		return nil, 0, 0, errors.New("upstream returned response with no choices")
 	}
 	doc["model"] = exposedModelID
+	applyChatTelemetryPassthrough(doc, nil)
 	var promptTok, compTok int
 	if usageVal, ok := lookupJSONKeyFold(doc, "usage"); ok {
 		if usage, ok := usageVal.(map[string]any); ok {

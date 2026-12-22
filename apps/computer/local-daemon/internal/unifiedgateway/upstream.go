@@ -502,6 +502,7 @@ type openAIStreamChunk struct {
 	Model   string                `json:"model"`
 	Choices []*openAIStreamChoice `json:"choices"`
 	Usage   *openAIUsage          `json:"usage,omitempty"`
+	Timings *openAITimings        `json:"timings,omitempty"`
 }
 
 // findJSONKeysFold collects every entry in m whose key matches target
@@ -797,10 +798,13 @@ func validateStreamChunkChoicesRaw(raw []byte) (streamChunkValidation, error) {
 	if jsonErr := json.Unmarshal(raw, &doc); jsonErr != nil || doc == nil {
 		return out, errUpstreamMalformedJSON
 	}
-	if err := rejectNonCanonicalReservedKeys(doc, "id", "object", "created", "model", "choices", "usage", "error", "type"); err != nil {
+	if err := rejectNonCanonicalReservedKeys(doc, "id", "object", "created", "model", "choices", "usage", "timings", "error", "type"); err != nil {
 		return out, err
 	}
 	if err := validateCanonicalUsageMap(doc); err != nil {
+		return out, err
+	}
+	if err := validateCanonicalTimingsMap(doc); err != nil {
 		return out, err
 	}
 	rawChoices, hasChoices := doc["choices"]
@@ -899,11 +903,14 @@ func validateNonStreamChoices(raw []byte) error {
 	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
 		return errors.New("upstream returned invalid JSON")
 	}
-	if err := rejectNonCanonicalReservedKeys(doc, "id", "object", "created", "model", "choices", "usage", "error", "type"); err != nil {
+	if err := rejectNonCanonicalReservedKeys(doc, "id", "object", "created", "model", "choices", "usage", "timings", "error", "type"); err != nil {
 		return errors.New("upstream returned non-canonical protocol key casing")
 	}
 	if err := validateCanonicalUsageMap(doc); err != nil {
 		return errors.New("upstream returned malformed usage object")
+	}
+	if err := validateCanonicalTimingsMap(doc); err != nil {
+		return errors.New("upstream returned malformed timings object")
 	}
 	rawChoices, exists := doc["choices"]
 	if !exists || rawChoices == nil {
@@ -939,9 +946,13 @@ func validateNonStreamChoices(raw []byte) error {
 }
 
 type openAIUsage struct {
-	PromptTokens      int `json:"prompt_tokens"`
-	CompletionTokens  int `json:"completion_tokens"`
-	TotalTokens       int `json:"total_tokens"`
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+	PromptDetails    *struct {
+		CachedTokens *int `json:"cached_tokens,omitempty"`
+		AudioTokens  *int `json:"audio_tokens,omitempty"`
+	} `json:"prompt_tokens_details,omitempty"`
 	CompletionDetails *struct {
 		ReasoningTokens int `json:"reasoning_tokens,omitempty"`
 	} `json:"completion_tokens_details,omitempty"`

@@ -96,6 +96,7 @@ export type ServiceFeature =
   | "local_models_kit_auto_update"
   | "local_models_engine_upgrade"
   | "byok_concurrency"
+  | "byok_display_name"
   | "local_gateway_v1"
   | "model_invoke_delta"
   | "antigravity_model_source"
@@ -2425,6 +2426,10 @@ export interface ByokConfigInput {
   protocol: ByokProtocol;
   api_key?: string;
   model_id?: string;
+  /**
+   * Optional user-defined display alias for UI only; upstream API requests always send model_id.
+   */
+  display_name?: string;
   context_window?: number;
   /**
    * Explicit maximum concurrent model requests; omitted uses automatic concurrency.
@@ -4680,6 +4685,10 @@ export interface ByokSummary {
   path?: ByokUrlPath;
   endpoint?: ByokUrlPath;
   model_id?: string;
+  /**
+   * Optional user-defined display alias for UI only; sent only to an Agent Service that declares byok_display_name.
+   */
+  display_name?: string;
   context_window?: number;
   /**
    * Explicit maximum concurrent model requests; sent only to an Agent Service that declares byok_concurrency.

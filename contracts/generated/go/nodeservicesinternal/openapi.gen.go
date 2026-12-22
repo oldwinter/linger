@@ -3364,6 +3364,9 @@ type ByokInput struct {
 	BaseUrl       string  `json:"base_url"`
 	ContextWindow *int    `json:"context_window,omitempty"`
 
+	// DisplayName Optional user-defined alias for UI display only; upstream requests always send model_id.
+	DisplayName *string `json:"display_name,omitempty"`
+
 	// Endpoint A path appended to a BYOK base URL: empty, or whole segments each led by one slash, so it can only extend the base URL's path.
 	Endpoint ByokUrlPath `json:"endpoint"`
 	ModelId  string      `json:"model_id"`
@@ -3424,6 +3427,9 @@ type ByokSummary struct {
 	BaseUrl       *string `json:"base_url,omitempty"`
 	Configured    bool    `json:"configured"`
 	ContextWindow *int    `json:"context_window,omitempty"`
+
+	// DisplayName Optional user-defined alias for UI display only; empty when unset.
+	DisplayName *string `json:"display_name,omitempty"`
 
 	// Endpoint A path appended to a BYOK base URL: empty, or whole segments each led by one slash, so it can only extend the base URL's path.
 	Endpoint *ByokUrlPath `json:"endpoint,omitempty"`
