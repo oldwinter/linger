@@ -58,13 +58,19 @@ type StageState =
   | { readonly kind: "integrity_error" }
   | { readonly kind: "error"; readonly detail?: string };
 
+export type AtlasStatusRefreshKind = "read" | "cache_fill" | "cache_clear";
+
 export interface AtlasStatusRefreshOptions {
   readonly signal?: AbortSignal;
   /**
-   * True when triggered after a cache mutation (media cache fill or cache
-   * delete) so any earlier in-flight snapshot cannot overwrite post-mutation state.
+   * Distinguishes read-only status queries (initial discovery, 404 recheck,
+   * playback cache hits) from confirmed cache mutations:
+   * - `"read"`: never invalidates earlier still-valid snapshots on failure.
+   * - `"cache_fill"`: defers older snapshots while the post-fill refresh is
+   *   in flight, falling back cleanly if the post-fill refresh fails.
+   * - `"cache_clear"`: permanently invalidates all pre-delete snapshots.
    */
-  readonly invalidatePrior?: boolean;
+  readonly kind?: AtlasStatusRefreshKind;
 }
 
 export interface AtlasReleaseTheaterModalProps {
@@ -224,7 +230,9 @@ export function AtlasReleaseTheaterModal({
               "video",
             );
             setStage({ kind: "playing", videoUrl });
-            void onRefreshStatusRef.current({ invalidatePrior: true });
+            void onRefreshStatusRef.current({
+              kind: result.cacheState === "miss" ? "cache_fill" : "read",
+            });
             return;
           }
           switch (result.code) {
@@ -243,7 +251,10 @@ export function AtlasReleaseTheaterModal({
               // a missing upstream R2 object without blocking indefinitely or
               // bypassing the gateway. Routes through parent sequencer when present.
               const freshStatus = onFetchStatusRef.current
-                ? await onFetchStatusRef.current({ signal: controller.signal })
+                ? await onFetchStatusRef.current({
+                    signal: controller.signal,
+                    kind: "read",
+                  })
                 : await fetchAtlasVideosStatus(bridge, controller.signal);
               if (!active) return;
               if (!onFetchStatusRef.current && freshStatus) {
@@ -371,7 +382,7 @@ export function AtlasReleaseTheaterModal({
             size: formatCacheBytes(result.freedBytes),
           }),
         );
-        await onRefreshStatus({ invalidatePrior: true });
+        await onRefreshStatus({ kind: "cache_clear" });
       }
     } finally {
       setClearingCache(false);

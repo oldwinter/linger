@@ -30,8 +30,10 @@ export interface AtlasVideosClearCacheResult {
   readonly cacheDirBytes: number;
 }
 
+export type AtlasVideoPreflightCacheState = "hit" | "miss" | "unknown";
+
 export type AtlasVideoPreflightResult =
-  | { readonly ok: true }
+  | { readonly ok: true; readonly cacheState: AtlasVideoPreflightCacheState }
   | {
       readonly ok: false;
       readonly code:
@@ -43,6 +45,16 @@ export type AtlasVideoPreflightResult =
         | "atlas_video_upstream_failed";
       readonly message: string;
     };
+
+function parsePreflightCacheState(
+  headerValue: string | null,
+): AtlasVideoPreflightCacheState {
+  const normalized = headerValue?.trim().toLowerCase();
+  if (normalized === "hit" || normalized === "miss") {
+    return normalized;
+  }
+  return "unknown";
+}
 
 interface DesktopAtlasVideosBridge {
   getBridge?: () => Promise<AtlasVideosBridgeConfig | null>;
@@ -329,7 +341,12 @@ export async function preflightAtlasVideoDaemonMedia(
       signal: bounded.signal,
     });
     if (response.ok || response.status === 206) {
-      return { ok: true };
+      return {
+        ok: true,
+        cacheState: parsePreflightCacheState(
+          response.headers.get("x-atlas-video-cache"),
+        ),
+      };
     }
     try {
       const body = (await response.json()) as Record<string, unknown>;

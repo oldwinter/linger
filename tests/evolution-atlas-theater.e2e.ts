@@ -260,8 +260,11 @@ describe(
         | "ok"
         | "fail_once_then_ok"
         | "hang"
-        | "hold_first_cached_then_clear" = "ok";
+        | "hold_first_cached_then_clear"
+        | "hold_first_then_503_on_hit"
+        | "replay_hold_second_then_503" = "ok";
       let statusCalls = 0;
+      let mediaCacheHeader: "hit" | "miss" = "hit";
       let cacheClearedInPhase5 = false;
       const releaseHungStatuses: Array<() => void> = [];
       const flushHungStatuses = () => {
@@ -311,13 +314,19 @@ describe(
         route: Parameters<Parameters<typeof browser.route>[1]>[0],
       ) => {
         const range = route.request.headers.range ?? "";
+        const cacheHeaders = {
+          "accept-ranges": "bytes",
+          "access-control-allow-origin": "*",
+          "access-control-expose-headers":
+            "Accept-Ranges, Content-Length, Content-Range, Content-Type, X-Atlas-Video-Cache",
+          "x-atlas-video-cache": mediaCacheHeader,
+        };
         if (range === "bytes=0-0") {
           await route.fulfill({
             body: TINY_VALID_MP4.subarray(0, 1),
             contentType: "video/mp4",
             headers: {
-              "accept-ranges": "bytes",
-              "access-control-allow-origin": "*",
+              ...cacheHeaders,
               "content-range": `bytes 0-0/${TINY_VALID_MP4.byteLength}`,
             },
             status: 206,
@@ -329,8 +338,7 @@ describe(
             body: TINY_VALID_MP4,
             contentType: "video/mp4",
             headers: {
-              "accept-ranges": "bytes",
-              "access-control-allow-origin": "*",
+              ...cacheHeaders,
               "content-range": `bytes 0-${TINY_VALID_MP4.byteLength - 1}/${TINY_VALID_MP4.byteLength}`,
             },
             status: 206,
@@ -340,10 +348,7 @@ describe(
         await route.fulfill({
           body: TINY_VALID_MP4,
           contentType: "video/mp4",
-          headers: {
-            "accept-ranges": "bytes",
-            "access-control-allow-origin": "*",
-          },
+          headers: cacheHeaders,
           status: 200,
         });
       };
@@ -400,6 +405,62 @@ describe(
                 headers: { "access-control-allow-origin": "*" },
                 json: payload,
                 status: 200,
+              });
+              return;
+            }
+            if (statusBehavior === "hold_first_then_503_on_hit") {
+              if (statusCalls === 1) {
+                await new Promise<void>((resolve) => {
+                  releaseHungStatuses.push(resolve);
+                });
+                const legacyCached = buildDaemonStatusPayload("upcoming");
+                legacyCached.air_gapped = true;
+                await route
+                  .fulfill({
+                    headers: { "access-control-allow-origin": "*" },
+                    json: legacyCached,
+                    status: 200,
+                  })
+                  .catch(() => undefined);
+                return;
+              }
+              await route.fulfill({
+                headers: { "access-control-allow-origin": "*" },
+                json: { ok: false },
+                status: 503,
+              });
+              return;
+            }
+            if (statusBehavior === "replay_hold_second_then_503") {
+              if (statusCalls === 1) {
+                const emptyLegacy = buildDaemonStatusPayload("upcoming");
+                emptyLegacy.versions["v0.12.0"]!.video_cached = false;
+                emptyLegacy.versions["v0.12.0"]!.video_size_bytes = 0;
+                emptyLegacy.cache_dir_bytes = 0;
+                await route.fulfill({
+                  headers: { "access-control-allow-origin": "*" },
+                  json: emptyLegacy,
+                  status: 200,
+                });
+                return;
+              }
+              if (statusCalls === 2) {
+                await new Promise<void>((resolve) => {
+                  releaseHungStatuses.push(resolve);
+                });
+                await route
+                  .fulfill({
+                    headers: { "access-control-allow-origin": "*" },
+                    json: buildDaemonStatusPayload("upcoming"),
+                    status: 200,
+                  })
+                  .catch(() => undefined);
+                return;
+              }
+              await route.fulfill({
+                headers: { "access-control-allow-origin": "*" },
+                json: { ok: false },
+                status: 503,
               });
               return;
             }
@@ -647,6 +708,76 @@ describe(
         clearBtnVisible: false,
         v13Cached: "false",
       });
+      expect(externalR2Requests).toEqual([]);
+
+      // 6. Air-Gapped pre-cached v0.12 + legacy v0.13 upcoming: hold #1, play v0.12 hit, #2 returns 503, release #1 -> cached & legacy manifest preserved!
+      statusBehavior = "hold_first_then_503_on_hit";
+      statusCalls = 0;
+      mediaCacheHeader = "hit";
+      await app.open(`/t/${MOCK_TENANT_ID}/evolution`);
+      await expect(
+        screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
+      ).toBeVisible();
+      await browser.evaluate(() => {
+        const badge = document.querySelector<SVGElement>(
+          '[data-testid="evolution-spine-video-badge-v0.12.0"]',
+        );
+        badge?.dispatchEvent(
+          new MouseEvent("click", { bubbles: true, cancelable: true }),
+        );
+      });
+      await expect(screen.getByTestId("theater-video-element")).toBeVisible();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      flushHungStatuses();
+      await expect(screen.getByTestId("theater-clear-cache")).toBeVisible();
+      await expect(screen.getByTestId("theater-episode-v0.13.0")).toBeHidden();
+      const phase6State = await browser.evaluate(() => ({
+        v12Cached: document
+          .querySelector('[data-testid="theater-episode-v0.12.0"]')
+          ?.getAttribute("data-cached"),
+      }));
+      expect(phase6State).toEqual({ v12Cached: "true" });
+      expect(externalR2Requests).toEqual([]);
+
+      // 7. Initial empty + legacy v0.13 upcoming: play v0.12 miss (hold #2), close & replay hit (#3 fails 503), release #2 -> cached & legacy manifest preserved!
+      statusBehavior = "replay_hold_second_then_503";
+      statusCalls = 0;
+      mediaCacheHeader = "miss";
+      await app.open(`/t/${MOCK_TENANT_ID}/evolution`);
+      await expect(
+        screen.getByTestId("evolution-spine-video-badge-v0.12.0"),
+      ).toBeVisible();
+      await browser.evaluate(() => {
+        const badge = document.querySelector<SVGElement>(
+          '[data-testid="evolution-spine-video-badge-v0.12.0"]',
+        );
+        badge?.dispatchEvent(
+          new MouseEvent("click", { bubbles: true, cancelable: true }),
+        );
+      });
+      await expect(screen.getByTestId("theater-video-element")).toBeVisible();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      mediaCacheHeader = "hit";
+      await screen.getByTestId("theater-close-button").tap();
+      await browser.evaluate(() => {
+        const badge = document.querySelector<SVGElement>(
+          '[data-testid="evolution-spine-video-badge-v0.12.0"]',
+        );
+        badge?.dispatchEvent(
+          new MouseEvent("click", { bubbles: true, cancelable: true }),
+        );
+      });
+      await expect(screen.getByTestId("theater-video-element")).toBeVisible();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      flushHungStatuses();
+      await expect(screen.getByTestId("theater-clear-cache")).toBeVisible();
+      await expect(screen.getByTestId("theater-episode-v0.13.0")).toBeHidden();
+      const phase7State = await browser.evaluate(() => ({
+        v12Cached: document
+          .querySelector('[data-testid="theater-episode-v0.12.0"]')
+          ?.getAttribute("data-cached"),
+      }));
+      expect(phase7State).toEqual({ v12Cached: "true" });
       expect(externalR2Requests).toEqual([]);
     });
   },
