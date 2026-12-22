@@ -30,12 +30,20 @@ type openAITimings struct {
 	CacheN             *int     `json:"cache_n,omitempty"`
 }
 
-func (t *openAITimings) UnmarshalJSON(data []byte) error {
-	*t = openAITimings{}
+func decodeOptionalJSONObject(data []byte) map[string]any {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	var raw map[string]any
-	if err := dec.Decode(&raw); err != nil || raw == nil {
+	if dec.Decode(&raw) != nil {
+		return nil
+	}
+	return raw
+}
+
+func (t *openAITimings) UnmarshalJSON(data []byte) error {
+	*t = openAITimings{}
+	raw := decodeOptionalJSONObject(data)
+	if raw == nil {
 		// Optional telemetry object is malformed or null: ignore cleanly.
 		return nil
 	}
@@ -73,10 +81,8 @@ type openAIPromptTokensDetails struct {
 
 func (d *openAIPromptTokensDetails) UnmarshalJSON(data []byte) error {
 	*d = openAIPromptTokensDetails{}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	var raw map[string]any
-	if err := dec.Decode(&raw); err != nil || raw == nil {
+	raw := decodeOptionalJSONObject(data)
+	if raw == nil {
 		return nil
 	}
 	if n, ok := jsonBoundedTokenCount(raw["cached_tokens"]); ok {

@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	byokAliasSchema         = "localmodels.byok-alias/v1"
-	byokAliasFileName       = "byok-alias.json"
+	byokAliasSchema   = "localmodels.byok-alias/v1"
+	byokAliasFileName = "byok-alias.json"
+	// MaxByokDisplayNameRunes caps optional BYOK display aliases in runes.
 	MaxByokDisplayNameRunes = 64
 )
 

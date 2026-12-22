@@ -2761,7 +2761,8 @@ func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *local
 			if source != nil && source.RuntimeModel == model.ID && source.ModelLabel != "" {
 				updated.Label = source.ModelLabel
 			} else if suffix, ok := strings.CutPrefix(model.ID, "localmodels-byok/"); ok && suffix != "" {
-				if strings.TrimSpace(model.Label) == "" || model.Label == model.ID {
+				label := strings.TrimSpace(model.Label)
+				if label == "" || label == model.ID || label == "localmodels-byok" {
 					updated.Label = suffix
 				}
 			}

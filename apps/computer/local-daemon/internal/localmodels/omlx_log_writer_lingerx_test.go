@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -40,7 +41,7 @@ func TestBoundedRotatingLogWriterRotatesDuringRuntimeWrites(t *testing.T) {
 	if activeInfo.Size() > limit {
 		t.Fatalf("active log size = %d, want <= %d", activeInfo.Size(), limit)
 	}
-	if activeInfo.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && activeInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("active log mode = %o, want 0600", activeInfo.Mode().Perm())
 	}
 
