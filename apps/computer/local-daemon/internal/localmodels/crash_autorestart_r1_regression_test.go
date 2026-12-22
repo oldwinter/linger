@@ -54,6 +54,7 @@ func runFakeOMLXServer(args []string) int {
 	}
 	health503 := false
 	loadPosts := 0
+	unloadPosts := 0
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -74,8 +75,9 @@ func runFakeOMLXServer(args []string) int {
 	mux.HandleFunc("/__control__/state", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		posts := loadPosts
+		unloads := unloadPosts
 		mu.Unlock()
-		_, _ = fmt.Fprintf(w, `{"load_posts":%d}`, posts)
+		_, _ = fmt.Fprintf(w, `{"load_posts":%d,"unload_posts":%d}`, posts, unloads)
 	})
 	mux.HandleFunc("/__control__/release-load", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -154,6 +156,7 @@ func runFakeOMLXServer(args []string) int {
 				}
 			}
 			if strings.HasSuffix(r.URL.Path, "/unload") {
+				unloadPosts++
 				m.loaded = false
 				m.loading = false
 				m.hidden = false

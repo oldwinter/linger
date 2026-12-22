@@ -2833,6 +2833,30 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 		defer l.mu.Unlock()
 		return l.loadReservations != nil && l.loadReservations[modelID] == ownReservation
 	}
+	// Bind corrective cleanup to the ORIGINAL process generation and
+	// child exit channel: once that process is replaced or exits,
+	// corrective work for it ends immediately and never POSTs against
+	// the replacement process.
+	var expectGen uint64
+	var expectExited chan struct{}
+	if genBackend, ok := backend.(interface {
+		ProcessGenerationAndExited() (uint64, chan struct{})
+	}); ok {
+		expectGen, expectExited = genBackend.ProcessGenerationAndExited()
+	}
+	genStale := func() bool {
+		if expectGen == 0 {
+			return false
+		}
+		genBackend, ok := backend.(interface {
+			ProcessGenerationAndExited() (uint64, chan struct{})
+		})
+		if !ok {
+			return false
+		}
+		genNow, _ := genBackend.ProcessGenerationAndExited()
+		return genNow != expectGen
+	}
 	// Accepted async (HTTP 202) operations are owned by the backend until
 	// confirmed terminal settlement; a queued loaded:false snapshot is not
 	// settlement. Wait for the owner's terminal signal first.
@@ -2870,7 +2894,7 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 	// library shutdown — never merely because one poll window elapsed
 	// while the row is missing and the original process stays alive.
 	for {
-		if !owns() {
+		if !owns() || genStale() {
 			return
 		}
 		if runner, ok := backend.(interface{ Running() bool }); ok && !runner.Running() {
@@ -2917,7 +2941,17 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 			}
 		}
 		// nil/missing row is NEVER settlement: keep ownership and poll.
-		<-ticker.C
+		if expectExited != nil {
+			select {
+			case <-expectExited:
+				// Original child exited: corrective cleanup for it ends
+				// now — never POST against a replacement process.
+				return
+			case <-ticker.C:
+			}
+		} else {
+			<-ticker.C
+		}
 	}
 }
 

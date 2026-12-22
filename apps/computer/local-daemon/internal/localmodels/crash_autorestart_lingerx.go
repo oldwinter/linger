@@ -1003,7 +1003,7 @@ func (l *Library) crashSettleChansLocked(modelID string) []chan struct{} {
 			chans = append(chans, st.pending.handle.done)
 		}
 	}
-	if res := l.loadReservations[modelID]; res != nil && res.done != nil {
+	if res := l.loadReservations[modelID]; res != nil && res.done != nil && res.owner == "auto_restart" {
 		dup := false
 		for _, ch := range chans {
 			if ch == res.done {

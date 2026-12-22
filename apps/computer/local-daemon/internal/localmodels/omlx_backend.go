@@ -1152,6 +1152,17 @@ func (b *OMLXBackend) lookupAsyncLoadLocked(modelID string) *omlxAsyncLoadOp {
 	return nil
 }
 
+// ProcessGenerationAndExited returns the current process generation and
+// the current child exit channel (nil when not running).
+func (b *OMLXBackend) ProcessGenerationAndExited() (uint64, chan struct{}) {
+	if b == nil {
+		return 0, nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.processGeneration, b.exited
+}
+
 // PendingAsyncLoad reports whether an async load operation is currently
 // admitted/accepted for modelID.
 func (b *OMLXBackend) PendingAsyncLoad(modelID string) bool {
@@ -1354,23 +1365,17 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 	return b.pollManagedReady(ctx)
 }
 
-func (b *OMLXBackend) managedDeliberateStop() bool {
-	if b == nil || strings.TrimSpace(b.cfg.BinaryPath) == "" {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.deliberateStop
-}
-
 // cancellationCause maps a transport/context POST failure to the typed
 // cancellation when a deliberate stop or generation change caused it.
 func (b *OMLXBackend) cancellationCause(expectGen uint64) error {
-	if b == nil || strings.TrimSpace(b.cfg.BinaryPath) == "" {
+	if b == nil {
 		return nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if strings.TrimSpace(b.cfg.BinaryPath) == "" {
+		return nil
+	}
 	if b.deliberateStop {
 		return errOMLXDeliberateStop
 	}
@@ -1594,7 +1599,7 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		// settlement. The tracker confirms terminal completion; unload
 		// paths wait for it before corrective unload.
 		b.acceptAsyncLoad(op)
-		if err := b.waitModelLoadedState(ctx, served, true, defaultOMLXLoadPollInterval, defaultOMLXLoadTimeout, true); err != nil {
+		if err := b.waitModelLoadedState(ctx, served, true, defaultOMLXLoadPollInterval, defaultOMLXLoadTimeout, true, op.gen, op.exited); err != nil {
 			return err
 		}
 		b.setCachedEmbeddingState(served, "loaded")
@@ -1665,6 +1670,7 @@ func (b *OMLXBackend) UnloadModel(ctx context.Context, modelID string) error {
 	// of unloading the replacement process's model.
 	b.mu.Lock()
 	expectGen := b.processGeneration
+	exitedAtEntry := b.exited
 	b.mu.Unlock()
 	served := b.resolveServedModelID(modelID)
 	if served == "" {
@@ -1708,7 +1714,7 @@ func (b *OMLXBackend) UnloadModel(ctx context.Context, modelID string) error {
 		return nil
 	}
 	if resp.StatusCode == http.StatusAccepted {
-		if err := b.waitModelLoadedState(ctx, served, false, b.unloadPollInterval(), b.unloadDrainTimeout(), false); err != nil {
+		if err := b.waitModelLoadedState(ctx, served, false, b.unloadPollInterval(), b.unloadDrainTimeout(), false, expectGen, exitedAtEntry); err != nil {
 			return err
 		}
 		b.setCachedEmbeddingState(served, "idle")
@@ -1739,6 +1745,8 @@ func (b *OMLXBackend) waitModelLoadedState(
 	interval time.Duration,
 	maxWait time.Duration,
 	allowUnsupported bool,
+	expectGen uint64,
+	exited chan struct{},
 ) error {
 	if interval <= 0 {
 		interval = defaultOMLXUnloadPollInterval
@@ -1768,33 +1776,44 @@ func (b *OMLXBackend) waitModelLoadedState(
 		return false, true
 	}
 
-	if b.managedDeliberateStop() {
-		return errOMLXDeliberateStop
+	if cause := b.cancellationCause(expectGen); cause != nil {
+		return cause
 	}
 	if done, supported := check(); done || (!supported && allowUnsupported) {
-		if b.managedDeliberateStop() {
-			return errOMLXDeliberateStop
+		if cause := b.cancellationCause(expectGen); cause != nil {
+			return cause
 		}
 		return nil
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
+		if cause := b.cancellationCause(expectGen); cause != nil {
+			return cause
+		}
 		select {
 		case <-ctx.Done():
+			if cause := b.cancellationCause(expectGen); cause != nil {
+				return cause
+			}
 			return ctx.Err()
+		case <-exited:
+			if cause := b.cancellationCause(expectGen); cause != nil {
+				return cause
+			}
+			return errors.New("omlx process exited while waiting for model state")
 		case <-waitCtx.Done():
+			if cause := b.cancellationCause(expectGen); cause != nil {
+				return cause
+			}
 			if wantLoaded {
 				return errors.New("omlx load timed out waiting for model to become loaded")
 			}
 			return errors.New("omlx unload drain timed out waiting for model to unload")
 		case <-ticker.C:
-			if b.managedDeliberateStop() {
-				return errOMLXDeliberateStop
-			}
 			if done, supported := check(); done || (!supported && allowUnsupported) {
-				if b.managedDeliberateStop() {
-					return errOMLXDeliberateStop
+				if cause := b.cancellationCause(expectGen); cause != nil {
+					return cause
 				}
 				return nil
 			}
