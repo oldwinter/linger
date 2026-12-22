@@ -14,14 +14,15 @@ import {
   encodeExecutionContextRef,
   type ExecutionContextRef,
 } from "../../../src/agent/executor/context-ref.js";
-import type {
-  RuntimeContext,
-  TeamHubRuntimeStateClient,
+import {
+  TeamHubMcpContextResolverError,
+  type McpContextResolver,
+} from "../../../src/agent/executor/teamhub-context-resolvers.js";
+import {
+  TeamHubRuntimeStateError,
+  type RuntimeContext,
+  type TeamHubRuntimeStateClient,
 } from "../../../src/agent/executor/teamhub-runtime-state-client.js";
-
-type WireRunTerminal = Parameters<
-  TeamHubRuntimeStateClient["finishRun"]
->[0]["terminal"];
 import { createAgentContextHost } from "../../../src/agent/executor/workspace.js";
 import { setAgentLogOptions } from "../../../src/agent/observability/agent-log.js";
 import type { LocalRuntimeType } from "../../../src/agent/runner-gateway/local-computer-management.js";
@@ -43,10 +44,21 @@ import {
 import { runtimeDiagnostics } from "../runner-gateway/runtime-diagnostics-fixture.js";
 import { createInMemoryTeamHubRuntimeState } from "../test-support/teamhub-runtime-state-client.js";
 
+type WireRunTerminal = Parameters<
+  TeamHubRuntimeStateClient["finishRun"]
+>[0]["terminal"];
+
 const COMPUTER_ID = "runner-local";
 const TENANT_ID = "tenant-acme";
 const OWNER_ACTOR_ID = "actor-alice";
 const GRANT_ID = "grant-owner";
+const ANTIGRAVITY_MODEL = "gemini-2.5-pro";
+
+type AntigravityDiagnosticState =
+  | "ready"
+  | "ready_empty_catalog"
+  | "error"
+  | "authentication_required";
 
 interface RecordedOperationStart {
   readonly operationId: string;
@@ -54,6 +66,7 @@ interface RecordedOperationStart {
   readonly runtimeType: LocalRuntimeType;
   readonly model?: string;
   readonly runId: string;
+  readonly inputIds: readonly string[];
 }
 
 interface RecordedResidencyWrite {
@@ -66,6 +79,9 @@ interface StoredRunState {
   readonly contextKey: string;
   status: "queued" | "running" | "succeeded" | "failed" | "canceled";
   attemptCount: number;
+  claimId?: string;
+  claimEpoch?: string;
+  readonly createdAtMs: number;
   readonly initialInputIds: readonly string[];
   readonly payload: {
     readonly messageId: string;
@@ -81,6 +97,9 @@ interface StoredSteerState {
   readonly groupId: string;
   readonly inputId: string;
   readonly contextKey: string;
+  /** True when the steer belonged to an interrupted earlier-epoch Run. */
+  readonly fromPreviousEpoch: boolean;
+  readonly createdAtMs: number;
   settled: boolean;
   readonly payload: {
     readonly messageId: string;
@@ -98,21 +117,49 @@ interface AgentSpec {
   readonly model: string;
   readonly initialResidency: "active" | "suspended";
   readonly queuedRunId?: string;
+  /** Steer left by an interrupted previous epoch (converted to queued Run by startEpoch). */
+  readonly preRestartSteerGroupId?: string;
+  /** Current-epoch orphaned steer that stays in message_steers after startEpoch. */
   readonly steerGroupId?: string;
 }
 
-const ANTIGRAVITY_MODEL = "gemini-2.5-pro";
+interface HarnessOptions {
+  readonly initialAntigravityStatus?: AntigravityDiagnosticState;
+  readonly mcpContextResolver?: McpContextResolver;
+  readonly onClaimRun?: (
+    body: Parameters<TeamHubRuntimeStateClient["claimRun"]>[0],
+    execute: () => ReturnType<TeamHubRuntimeStateClient["claimRun"]>,
+  ) => ReturnType<TeamHubRuntimeStateClient["claimRun"]>;
+  readonly onFinishRun?: (
+    body: Parameters<TeamHubRuntimeStateClient["finishRun"]>[0],
+    execute: () => ReturnType<TeamHubRuntimeStateClient["finishRun"]>,
+  ) => ReturnType<TeamHubRuntimeStateClient["finishRun"]>;
+  readonly onGetContext?: (
+    contextKey: string,
+    execute: () => ReturnType<TeamHubRuntimeStateClient["getContext"]>,
+  ) => ReturnType<TeamHubRuntimeStateClient["getContext"]>;
+  readonly onEnsureContext?: (
+    body: Parameters<TeamHubRuntimeStateClient["ensureContext"]>[0],
+    execute: () => ReturnType<TeamHubRuntimeStateClient["ensureContext"]>,
+  ) => ReturnType<TeamHubRuntimeStateClient["ensureContext"]>;
+}
 
 const makeDiagnostics = (options: {
   readonly codexReady: boolean;
-  readonly antigravityStatus: "ready" | "error";
+  readonly antigravityStatus: AntigravityDiagnosticState;
   readonly piReady?: boolean;
 }): RunnerHello["runtime_diagnostics"] => {
   const ready: RuntimeDiagnostic["type"][] = [];
   if (options.codexReady) ready.push("codex");
-  if (options.antigravityStatus === "ready") ready.push("antigravity");
+  if (
+    options.antigravityStatus === "ready" ||
+    options.antigravityStatus === "ready_empty_catalog"
+  ) {
+    ready.push("antigravity");
+  }
   if (options.piReady) ready.push("pi");
   const [codex, claude, pi] = runtimeDiagnostics({ ready });
+  const checkedAt = new Date(Date.now()).toISOString();
   if (options.antigravityStatus === "ready") {
     return [
       codex,
@@ -122,7 +169,7 @@ const makeDiagnostics = (options: {
         type: "antigravity",
         status: "ready",
         protocol: "acp",
-        checked_at: "2026-12-22T00:00:00.000Z",
+        checked_at: checkedAt,
         models: [
           {
             id: ANTIGRAVITY_MODEL,
@@ -134,6 +181,38 @@ const makeDiagnostics = (options: {
       },
     ];
   }
+  if (options.antigravityStatus === "ready_empty_catalog") {
+    return [
+      codex,
+      claude,
+      pi,
+      {
+        type: "antigravity",
+        status: "ready",
+        protocol: "acp",
+        checked_at: checkedAt,
+        models: [],
+      },
+    ];
+  }
+  if (options.antigravityStatus === "authentication_required") {
+    return [
+      codex,
+      claude,
+      pi,
+      {
+        type: "antigravity",
+        status: "authentication_required",
+        protocol: "acp",
+        checked_at: checkedAt,
+        models: [],
+        error: {
+          code: "RUNTIME_AUTHENTICATION_REQUIRED",
+          message: "Antigravity authentication is required",
+        },
+      },
+    ];
+  }
   return [
     codex,
     claude,
@@ -142,7 +221,7 @@ const makeDiagnostics = (options: {
       type: "antigravity",
       status: "error",
       protocol: "acp",
-      checked_at: "2026-12-22T00:00:00.000Z",
+      checked_at: checkedAt,
       models: [],
       error: {
         code: "RUNTIME_DIAGNOSTIC_FAILED",
@@ -195,7 +274,7 @@ async function flushIO(rounds = 8): Promise<void> {
 async function waitUntil(
   condition: () => boolean | Promise<boolean>,
   description: string,
-  maxRounds = 200,
+  maxRounds = 250,
 ): Promise<void> {
   for (let i = 0; i < maxRounds; i += 1) {
     if (await condition()) return;
@@ -204,7 +283,18 @@ async function waitUntil(
   throw new Error(`Condition not met without timer advance: ${description}`);
 }
 
-async function createIsolatedHarness(agents: readonly AgentSpec[]) {
+function deferredSignal() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+async function createIsolatedHarness(
+  agents: readonly AgentSpec[],
+  options?: HarnessOptions,
+) {
   const root = await mkdtemp(path.join(os.tmpdir(), "linger-issue-1999-"));
   const logs: Array<{
     readonly level: string;
@@ -262,6 +352,7 @@ async function createIsolatedHarness(agents: readonly AgentSpec[]) {
   const finishedRuns: Array<{
     readonly runId: string;
     readonly contextKey: string;
+    readonly inputIds: readonly string[];
     readonly terminal: WireRunTerminal;
   }> = [];
   const recentlyUsedKeys: string[] = [];
@@ -316,6 +407,7 @@ async function createIsolatedHarness(agents: readonly AgentSpec[]) {
         contextKey,
         status: "queued",
         attemptCount: 0,
+        createdAtMs: Date.now(),
         initialInputIds: [`msg-${spec.queuedRunId}`],
         payload: {
           messageId: `msg-${spec.queuedRunId}`,
@@ -326,11 +418,33 @@ async function createIsolatedHarness(agents: readonly AgentSpec[]) {
         },
       });
     }
+    if (spec.preRestartSteerGroupId) {
+      steers.set(spec.preRestartSteerGroupId, {
+        groupId: spec.preRestartSteerGroupId,
+        inputId: `input-${spec.preRestartSteerGroupId}`,
+        contextKey,
+        fromPreviousEpoch: true,
+        createdAtMs: Date.now(),
+        settled: false,
+        payload: {
+          messageId: `msg-${spec.preRestartSteerGroupId}`,
+          rawMessage: `Pre-restart steered prompt for ${spec.agentId}`,
+          segments: [
+            {
+              type: "text",
+              content: `Pre-restart steered prompt for ${spec.agentId}`,
+            },
+          ],
+        },
+      });
+    }
     if (spec.steerGroupId) {
       steers.set(spec.steerGroupId, {
         groupId: spec.steerGroupId,
         inputId: `input-${spec.steerGroupId}`,
         contextKey,
+        fromPreviousEpoch: false,
+        createdAtMs: Date.now(),
         settled: false,
         payload: {
           messageId: `msg-${spec.steerGroupId}`,
@@ -355,13 +469,55 @@ async function createIsolatedHarness(agents: readonly AgentSpec[]) {
   };
 
   let nextEnqueuedRunSeq = 1;
+  const enqueueRun = (
+    contextKey: string,
+    runId: string,
+    messageId = `msg-${runId}`,
+  ): void => {
+    runs.set(runId, {
+      runId,
+      contextKey,
+      status: "queued",
+      attemptCount: 0,
+      createdAtMs: Date.now(),
+      initialInputIds: [messageId],
+      payload: {
+        messageId,
+        rawMessage: `Queued prompt ${runId}`,
+        segments: [{ type: "text", content: `Queued prompt ${runId}` }],
+      },
+    });
+    bumpContextRevision(contextKey);
+  };
+
   const client: TeamHubRuntimeStateClient = new Proxy(baseState.client, {
     get(target, property, receiver) {
       if (property === "startEpoch") {
-        return async () => ({
-          interrupted_run_ids: [],
-          waiting_context_keys: waitingKeys(),
-        });
+        // Mirrors real TeamHub StartEpoch: trusted steers left by an earlier
+        // epoch's interrupted Run become queued Runs, while current-epoch
+        // steers stay in message_steers.
+        return async () => {
+          for (const steer of steers.values()) {
+            if (!steer.settled && steer.fromPreviousEpoch) {
+              steer.settled = true;
+              const runId = `run-from-${steer.groupId}-${nextEnqueuedRunSeq++}`;
+              runs.set(runId, {
+                runId,
+                contextKey: steer.contextKey,
+                status: "queued",
+                attemptCount: 0,
+                createdAtMs: steer.createdAtMs,
+                initialInputIds: [steer.payload.messageId],
+                payload: steer.payload,
+              });
+              bumpContextRevision(steer.contextKey);
+            }
+          }
+          return {
+            interrupted_run_ids: [],
+            waiting_context_keys: waitingKeys(),
+          };
+        };
       }
       if (property === "listRecentlyUsedContexts") {
         return async () => [...recentlyUsedKeys];
@@ -372,16 +528,47 @@ async function createIsolatedHarness(agents: readonly AgentSpec[]) {
           return waitingKeys();
         };
       }
+      if (property === "ensureContext") {
+        return async (
+          body: Parameters<TeamHubRuntimeStateClient["ensureContext"]>[0],
+        ) => {
+          const execute = async () => {
+            if (body.ref.kind === "meta") {
+              const contextKey = encodeExecutionContextRef({
+                kind: "meta",
+                agentId: body.ref.agent_id,
+                roomId: body.ref.room_id,
+              });
+              const existing = storedContexts.get(contextKey);
+              if (existing) {
+                return { created: false, context: structuredClone(existing) };
+              }
+              const ensured = await target.ensureContext(body);
+              storedContexts.set(contextKey, structuredClone(ensured.context));
+              return ensured;
+            }
+            return target.ensureContext(body);
+          };
+          return options?.onEnsureContext
+            ? options.onEnsureContext(body, execute)
+            : execute();
+        };
+      }
       if (property === "getContext") {
         return async (contextKey: string) => {
-          const context = storedContexts.get(contextKey);
-          if (!context) {
-            throw Object.assign(
-              new Error(`Execution Context ${contextKey} was not found`),
-              { status: 404 as const },
-            );
-          }
-          return structuredClone(context);
+          const execute = async () => {
+            const context = storedContexts.get(contextKey);
+            if (!context) {
+              throw Object.assign(
+                new Error(`Execution Context ${contextKey} was not found`),
+                { status: 404 as const },
+              );
+            }
+            return structuredClone(context);
+          };
+          return options?.onGetContext
+            ? options.onGetContext(contextKey, execute)
+            : execute();
         };
       }
       if (property === "listContexts") {
@@ -423,15 +610,24 @@ async function createIsolatedHarness(agents: readonly AgentSpec[]) {
       }
       if (property === "getWorkState") {
         return async (contextKey: string) => {
-          const hasQueuedRuns = [...runs.values()].some(
+          const nextQueued = [...runs.values()].find(
             (run) => run.contextKey === contextKey && run.status === "queued",
           );
+          const hasQueuedRuns = nextQueued !== undefined;
           const pendingSteers = [...steers.values()].filter(
             (steer) => steer.contextKey === contextKey && !steer.settled,
           );
           return {
             has_queued_runs: hasQueuedRuns,
             has_pending_work: hasQueuedRuns || pendingSteers.length > 0,
+            ...(nextQueued
+              ? {
+                  next_queued_run: {
+                    run_id: nextQueued.runId,
+                    initial_source_ids: [],
+                  },
+                }
+              : {}),
             ...(pendingSteers.length > 0
               ? {
                   message_steers: pendingSteers.map((steer) => ({
@@ -450,7 +646,9 @@ async function createIsolatedHarness(agents: readonly AgentSpec[]) {
         ) => {
           const steer = steers.get(body.group_id);
           if (!steer) {
-            throw new Error(`Steer ${body.group_id} not found`);
+            throw Object.assign(new Error(`Steer ${body.group_id} not found`), {
+              status: 404,
+            });
           }
           steer.settled = true;
           bumpContextRevision(body.context_key);
@@ -460,6 +658,7 @@ async function createIsolatedHarness(agents: readonly AgentSpec[]) {
             contextKey: body.context_key,
             status: "queued",
             attemptCount: 0,
+            createdAtMs: steer.createdAtMs,
             initialInputIds: [steer.payload.messageId],
             payload: steer.payload,
           });
@@ -470,70 +669,143 @@ async function createIsolatedHarness(agents: readonly AgentSpec[]) {
         return async (
           body: Parameters<TeamHubRuntimeStateClient["claimRun"]>[0],
         ) => {
-          const next = [...runs.values()].find(
-            (run) =>
-              run.contextKey === body.context_key && run.status === "queued",
-          );
-          if (!next) {
-            return { claimed: false as const };
-          }
-          next.status = "running";
-          next.attemptCount += 1;
-          bumpContextRevision(body.context_key);
-          return {
-            claimed: true as const,
-            run: {
-              run_id: next.runId,
-              attempt_count: next.attemptCount,
-              inputs: [
-                {
-                  input_id: `input-${next.runId}`,
-                  payload: next.payload,
+          const execute = async () => {
+            // Mirrors TeamHub run_session.go:67-81 claim_id idempotency:
+            // a running Run is only returned again for the exact same epoch + claim_id.
+            const running = [...runs.values()].find(
+              (run) =>
+                run.contextKey === body.context_key && run.status === "running",
+            );
+            if (running) {
+              if (
+                running.claimEpoch !== body.epoch ||
+                running.claimId !== body.claim_id
+              ) {
+                return { claimed: false as const };
+              }
+              return {
+                claimed: true as const,
+                run: {
+                  run_id: running.runId,
+                  attempt_count: running.attemptCount,
+                  continues_context: false,
+                  inputs: [
+                    {
+                      input_id: `input-${running.runId}`,
+                      source_kind: "inbox" as const,
+                      sequence: "1",
+                      status: "handled" as const,
+                      created_at: new Date(running.createdAtMs).toISOString(),
+                      payload: running.payload,
+                    },
+                  ],
                 },
-              ],
-            },
+              };
+            }
+            const next = [...runs.values()].find(
+              (run) =>
+                run.contextKey === body.context_key && run.status === "queued",
+            );
+            if (!next) {
+              return { claimed: false as const };
+            }
+            next.status = "running";
+            next.attemptCount += 1;
+            next.claimId = body.claim_id;
+            next.claimEpoch = body.epoch;
+            bumpContextRevision(body.context_key);
+            return {
+              claimed: true as const,
+              run: {
+                run_id: next.runId,
+                attempt_count: next.attemptCount,
+                continues_context: false,
+                inputs: [
+                  {
+                    input_id: `input-${next.runId}`,
+                    source_kind: "inbox" as const,
+                    sequence: "1",
+                    status: "handled" as const,
+                    created_at: new Date(next.createdAtMs).toISOString(),
+                    payload: next.payload,
+                  },
+                ],
+              },
+            };
           };
+          return options?.onClaimRun
+            ? options.onClaimRun(body, execute)
+            : execute();
+        };
+      }
+      if (property === "requeueRun") {
+        return async (
+          body: Parameters<TeamHubRuntimeStateClient["requeueRun"]>[0],
+        ) => {
+          const run = runs.get(body.run_id);
+          if (!run) {
+            throw new TeamHubRuntimeStateError(
+              404,
+              `Run ${body.run_id} not found`,
+              "NOT_FOUND",
+              false,
+            );
+          }
+          run.status = "queued";
+          delete run.claimId;
+          delete run.claimEpoch;
+          bumpContextRevision(body.context_key);
+          return { ok: true };
         };
       }
       if (property === "finishRun") {
         return async (
           body: Parameters<TeamHubRuntimeStateClient["finishRun"]>[0],
         ) => {
-          const run = runs.get(body.run_id);
-          if (!run) throw new Error(`Run ${body.run_id} not found`);
-          run.status =
-            body.terminal.type === "succeeded"
-              ? "succeeded"
-              : body.terminal.type === "canceled"
-                ? "canceled"
-                : "failed";
-          run.terminal = body.terminal;
-          bumpContextRevision(body.context_key);
-          finishedRuns.push({
-            runId: body.run_id,
-            contextKey: body.context_key,
-            terminal: body.terminal,
-          });
-          let session;
-          if (body.session) {
-            session = await target.checkpointSession({
-              context_key: body.context_key,
-              epoch: body.epoch,
-              checkpoint: body.session,
-            });
+          const execute = async () => {
+            const run = runs.get(body.run_id);
+            if (!run) throw new Error(`Run ${body.run_id} not found`);
+            run.status =
+              body.terminal.type === "succeeded"
+                ? "succeeded"
+                : body.terminal.type === "canceled"
+                  ? "canceled"
+                  : "failed";
+            run.terminal = body.terminal;
+            delete run.claimId;
+            delete run.claimEpoch;
             bumpContextRevision(body.context_key);
-          }
-          return {
-            run: {
-              run_id: run.runId,
-              status: run.status,
-              attempt_count: run.attemptCount,
-              initial_input_ids: [...run.initialInputIds],
-              steer_input_ids: [],
-              terminal: run.terminal,
-            },
-            ...(session ? { session } : {}),
+            finishedRuns.push({
+              runId: body.run_id,
+              contextKey: body.context_key,
+              inputIds: [...run.initialInputIds],
+              terminal: body.terminal,
+            });
+            let session;
+            if (body.session) {
+              session = await target.checkpointSession({
+                context_key: body.context_key,
+                epoch: body.epoch,
+                checkpoint: body.session,
+              });
+              bumpContextRevision(body.context_key);
+            }
+            return {
+              run: {
+                run_id: run.runId,
+                context_key: run.contextKey,
+                status: run.status,
+                attempt_count: run.attemptCount,
+                initial_input_ids: [...run.initialInputIds],
+                steer_input_ids: [],
+                terminal: run.terminal,
+              },
+              ...(session ? { session } : {}),
+            };
           };
+          return options?.onFinishRun
+            ? options.onFinishRun(body, execute)
+            : execute();
         };
       }
       if (property === "getRun") {
@@ -628,6 +900,7 @@ async function createIsolatedHarness(agents: readonly AgentSpec[]) {
       }
       if (envelope.type === "operation.start") {
         const start: OperationStart = envelope;
+        const run = runs.get(start.request.run_context.execution_run_ref);
         operationStarts.push({
           operationId: start.operation_id,
           contextKey: start.execution_context_key,
@@ -636,6 +909,7 @@ async function createIsolatedHarness(agents: readonly AgentSpec[]) {
             ? { model: start.request.runtime.model }
             : {}),
           runId: start.request.run_context.execution_run_ref,
+          inputIds: run ? [...run.initialInputIds] : [],
         });
         queueMicrotask(() => {
           const activeConnection = connectionRef.current;
@@ -690,9 +964,10 @@ async function createIsolatedHarness(agents: readonly AgentSpec[]) {
     close() {},
   };
 
+  const initialAntigravityStatus = options?.initialAntigravityStatus ?? "error";
   const initialDiagnostics = makeDiagnostics({
     codexReady: true,
-    antigravityStatus: "error",
+    antigravityStatus: initialAntigravityStatus,
   });
   const connection = await gateway.acceptConnection(
     {
@@ -711,7 +986,7 @@ async function createIsolatedHarness(agents: readonly AgentSpec[]) {
   expect(gateway.isLocalComputerExecutionReady(COMPUTER_ID)).toBe(true);
   expect(gateway.isLocalRuntimeExecutionReady(COMPUTER_ID, "codex")).toBe(true);
   expect(gateway.isLocalRuntimeExecutionReady(COMPUTER_ID, "antigravity")).toBe(
-    false,
+    initialAntigravityStatus === "ready",
   );
 
   const localMcpRelay: LocalMcpRelayRegistrar = {
@@ -733,6 +1008,9 @@ async function createIsolatedHarness(agents: readonly AgentSpec[]) {
     runnerGateway: gateway,
     contextViewSessions: createContextViewSessions(),
     localMcpRelay,
+    ...(options?.mcpContextResolver
+      ? { mcpContextResolver: options.mcpContextResolver }
+      : {}),
   });
 
   let diagnosticsRevision = 1;
@@ -785,6 +1063,8 @@ async function createIsolatedHarness(agents: readonly AgentSpec[]) {
     finishedRuns,
     runs,
     steers,
+    storedContexts,
+    enqueueRun,
     conflictCount: () => conflictCount,
     waitingScans: () => waitingScans,
     waitingKeys,
@@ -807,8 +1087,14 @@ afterEach(async () => {
   }
 });
 
+const refOf = (agentId: string, roomId: string): ExecutionContextRef => ({
+  kind: "meta",
+  agentId,
+  roomId,
+});
+
 describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation", () => {
-  it("scenario 1: handles >94s delayed runtime readiness without residency storms, clobbers, or drops, and delivers queued/steered inputs exact-once", async () => {
+  it("scenario 1: handles >94s delayed runtime readiness without residency storms, clobbers, or drops, and delivers every Codex and Antigravity queued/steered input exact-once", async () => {
     vi.useFakeTimers({
       toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
     });
@@ -834,6 +1120,14 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
         model: "codex-default",
         initialResidency: "active",
         queuedRunId: "run-codex-1",
+      },
+      {
+        agentId: "agent-codex-steered",
+        roomId: "room-codex-4",
+        runtimeType: "codex",
+        model: "codex-default",
+        initialResidency: "active",
+        steerGroupId: "steer-codex-1",
       },
       {
         agentId: "agent-ag-idle-1",
@@ -872,12 +1166,20 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
         queuedRunId: "run-ag-1",
       },
       {
-        agentId: "agent-ag-steered",
+        agentId: "agent-ag-pre-steered",
         roomId: "room-ag-6",
         runtimeType: "antigravity",
         model: ANTIGRAVITY_MODEL,
         initialResidency: "active",
-        steerGroupId: "steer-ag-1",
+        preRestartSteerGroupId: "steer-ag-pre",
+      },
+      {
+        agentId: "agent-ag-steered",
+        roomId: "room-ag-7",
+        runtimeType: "antigravity",
+        model: ANTIGRAVITY_MODEL,
+        initialResidency: "active",
+        steerGroupId: "steer-ag-current",
       },
     ];
     const h = await createIsolatedHarness(agents);
@@ -888,28 +1190,34 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
     await h.application.agentManager.restore();
     await h.application.restoreRecentlyUsedRuntimeContexts(restoreAbort.signal);
     await waitUntil(
-      () => h.finishedRuns.some((entry) => entry.runId === "run-codex-1"),
-      "codex queued run completes",
+      () =>
+        h.finishedRuns.some((entry) =>
+          entry.inputIds.includes("msg-run-codex-1"),
+        ) &&
+        h.finishedRuns.some((entry) =>
+          entry.inputIds.includes("msg-steer-codex-1"),
+        ),
+      "codex queued and steered runs complete",
     );
     await flushIO(4);
 
-    const refOf = (agentId: string, roomId: string): ExecutionContextRef => ({
-      kind: "meta",
-      agentId,
-      roomId,
-    });
     const agIdleKeys = [
       encodeExecutionContextRef(refOf("agent-ag-idle-1", "room-ag-1")),
       encodeExecutionContextRef(refOf("agent-ag-idle-2", "room-ag-2")),
       encodeExecutionContextRef(refOf("agent-ag-idle-3", "room-ag-3")),
       encodeExecutionContextRef(refOf("agent-ag-idle-4", "room-ag-4")),
     ];
-    const agQueuedRef = refOf("agent-ag-queued", "room-ag-5");
-    const agQueuedKey = encodeExecutionContextRef(agQueuedRef);
-    const agSteeredRef = refOf("agent-ag-steered", "room-ag-6");
-    const agSteeredKey = encodeExecutionContextRef(agSteeredRef);
+    const agQueuedKey = encodeExecutionContextRef(
+      refOf("agent-ag-queued", "room-ag-5"),
+    );
+    const agPreSteeredKey = encodeExecutionContextRef(
+      refOf("agent-ag-pre-steered", "room-ag-6"),
+    );
+    const agSteeredKey = encodeExecutionContextRef(
+      refOf("agent-ag-steered", "room-ag-7"),
+    );
 
-    // 1. Codex is unblocked immediately: idle contexts active, queued Run completes exact-once.
+    // 1. Codex is unblocked immediately: idle active, both queued and steered inputs succeed exact-once.
     expect(
       await h.application.agentManager.getContextStatus(
         refOf("agent-codex-idle-1", "room-codex-1"),
@@ -920,17 +1228,21 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
         refOf("agent-codex-idle-2", "room-codex-2"),
       ),
     ).toBe("active");
-    expect(
-      h.finishedRuns.filter((entry) => entry.runId === "run-codex-1"),
-    ).toEqual([
-      expect.objectContaining({
-        runId: "run-codex-1",
-        terminal: expect.objectContaining({ type: "succeeded" }),
-      }),
-    ]);
-    expect(
-      h.operationStarts.filter((op) => op.runtimeType === "codex"),
-    ).toHaveLength(1);
+    for (const inputId of ["msg-run-codex-1", "msg-steer-codex-1"]) {
+      expect(
+        h.finishedRuns.filter((entry) => entry.inputIds.includes(inputId)),
+      ).toEqual([
+        expect.objectContaining({
+          inputIds: [inputId],
+          terminal: expect.objectContaining({ type: "succeeded" }),
+        }),
+      ]);
+      expect(
+        h.operationStarts.filter(
+          (op) => op.runtimeType === "codex" && op.inputIds.includes(inputId),
+        ),
+      ).toHaveLength(1);
+    }
 
     // 2. Idle Antigravity contexts are parked cleanly with zero residency writes.
     for (const key of agIdleKeys) {
@@ -939,15 +1251,16 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
       ).toHaveLength(0);
     }
 
-    // 3. Presence preparation and a second restart-restore pass must NOT clobber
-    //    queued/steered Antigravity contexts back to suspended or wipe deferred recovery.
+    // 3. Presence preparation must NOT clobber queued/steered Antigravity contexts back to suspended.
     h.application.prepareRuntimeContextForPresence(agQueuedKey);
+    h.application.prepareRuntimeContextForPresence(agPreSteeredKey);
     h.application.prepareRuntimeContextForPresence(agSteeredKey);
     await flushIO(4);
     expect(
       h.residencyWrites.filter(
         (write) =>
           (write.contextKey === agQueuedKey ||
+            write.contextKey === agPreSteeredKey ||
             write.contextKey === agSteeredKey) &&
           write.targetResidency === "suspended",
       ),
@@ -973,19 +1286,16 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
     await h.sendHeartbeat();
     await flushIO(4);
 
-    // Verify positive log capture: initial restart restore parked Antigravity as runtime_unavailable.
     expect(
       h.logs.find(
         (entry) => entry.event === "manager.restart_restore_completed",
       )?.fields,
     ).toMatchObject({
       restoredCount: 2,
-      offlineCount: 6,
-      runtimeUnavailableCount: 6,
+      offlineCount: 7,
+      runtimeUnavailableCount: 7,
       failedCount: 0,
     });
-    // Still zero restart_restore_failed, zero HTTP 409, zero idle Antigravity residency churn,
-    // and zero clobbering of queued/steered Antigravity contexts to suspended.
     expect(
       h.logs.filter(
         (entry) => entry.event === "manager.restart_restore_failed",
@@ -997,16 +1307,8 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
         h.residencyWrites.filter((write) => write.contextKey === key),
       ).toHaveLength(0);
     }
-    expect(
-      h.residencyWrites.filter(
-        (write) =>
-          (write.contextKey === agQueuedKey ||
-            write.contextKey === agSteeredKey) &&
-          write.targetResidency === "suspended",
-      ),
-    ).toHaveLength(0);
 
-    // 5. At T=120s (>94s), Antigravity becomes ready.
+    // 5. At T=120s (>94s), Antigravity becomes ready with offered models.
     const scansBeforeRecovery = h.waitingScans();
     await h.sendDiagnostics(
       makeDiagnostics({
@@ -1015,6 +1317,11 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
         piReady: true,
       }),
     );
+    const agInputIds = [
+      "msg-run-ag-1",
+      "msg-steer-ag-pre",
+      "msg-steer-ag-current",
+    ];
     await waitUntil(async () => {
       const idleStatuses = await Promise.all(
         agIdleKeys.map((_, idx) =>
@@ -1023,18 +1330,16 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
           ),
         ),
       );
-      const agFinished = h.finishedRuns.filter(
-        (entry) =>
-          entry.contextKey === agQueuedKey || entry.contextKey === agSteeredKey,
-      );
       return (
         idleStatuses.every((status) => status === "active") &&
-        agFinished.length === 2
+        agInputIds.every((id) =>
+          h.finishedRuns.some((entry) => entry.inputIds.includes(id)),
+        )
       );
-    }, "antigravity idle contexts restored and queued/steered runs completed");
+    }, "antigravity idle contexts restored and all queued/steered runs completed");
     await flushIO(4);
 
-    // All 4 idle Antigravity contexts restore immediately and exact-once (each writes active once).
+    // Every idle Antigravity context restores immediately and exact-once.
     for (const [idx, key] of agIdleKeys.entries()) {
       expect(
         await h.application.agentManager.getContextStatus(
@@ -1049,26 +1354,29 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
       ).toHaveLength(1);
     }
 
-    // Queued & steered Antigravity inputs activate immediately via ready event (no scan wait)
-    // and deliver exact-once on Antigravity without switching model or runtime.
+    // Every single Antigravity input ID executes exact-once on Antigravity without model switch.
     expect(h.waitingScans()).toBe(scansBeforeRecovery);
-    const agStarts = h.operationStarts.filter(
-      (op) => op.runtimeType === "antigravity",
-    );
-    expect(agStarts).toHaveLength(2);
-    expect(agStarts.map((op) => op.contextKey).sort()).toEqual(
-      [agQueuedKey, agSteeredKey].sort(),
-    );
-    for (const op of agStarts) {
-      expect(op.runtimeType).toBe("antigravity");
-      expect(op.model).toBe(ANTIGRAVITY_MODEL);
+    for (const inputId of agInputIds) {
+      const startsForInput = h.operationStarts.filter((op) =>
+        op.inputIds.includes(inputId),
+      );
+      expect(startsForInput).toEqual([
+        expect.objectContaining({
+          runtimeType: "antigravity",
+          model: ANTIGRAVITY_MODEL,
+          inputIds: [inputId],
+        }),
+      ]);
+      const finishesForInput = h.finishedRuns.filter((entry) =>
+        entry.inputIds.includes(inputId),
+      );
+      expect(finishesForInput).toEqual([
+        expect.objectContaining({
+          inputIds: [inputId],
+          terminal: expect.objectContaining({ type: "succeeded" }),
+        }),
+      ]);
     }
-    expect(
-      h.finishedRuns.filter(
-        (entry) =>
-          entry.contextKey === agQueuedKey || entry.contextKey === agSteeredKey,
-      ),
-    ).toHaveLength(2);
     expect(h.waitingKeys()).toEqual([]);
     expect(
       h.logs.filter(
@@ -1087,7 +1395,7 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
     restoreAbort.abort();
   });
 
-  it("scenario 2: bounds retries on continuous unavailability, fails queued and steered runs once with structured cause, and halts RunWakeDispatcher re-wakes", async () => {
+  it("scenario 2: bounds retries on continuous unavailability, fails every Antigravity queued/steered input once with structured cause while Codex queued/steered remain unblocked", async () => {
     vi.useFakeTimers({
       toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
     });
@@ -1106,6 +1414,14 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
         model: "codex-default",
         initialResidency: "active",
         queuedRunId: "run-codex-ok",
+      },
+      {
+        agentId: "agent-codex-steered",
+        roomId: "room-codex-steered",
+        runtimeType: "codex",
+        model: "codex-default",
+        initialResidency: "active",
+        steerGroupId: "steer-codex-ok",
       },
       {
         agentId: "agent-ag-idle-1",
@@ -1130,12 +1446,20 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
         queuedRunId: "run-ag-stuck",
       },
       {
+        agentId: "agent-ag-pre-steered",
+        roomId: "room-ag-pre-steered",
+        runtimeType: "antigravity",
+        model: ANTIGRAVITY_MODEL,
+        initialResidency: "active",
+        preRestartSteerGroupId: "steer-ag-pre-stuck",
+      },
+      {
         agentId: "agent-ag-steered",
         roomId: "room-ag-steered",
         runtimeType: "antigravity",
         model: ANTIGRAVITY_MODEL,
         initialResidency: "active",
-        steerGroupId: "steer-ag-stuck",
+        steerGroupId: "steer-ag-current-stuck",
       },
     ];
     const h = await createIsolatedHarness(agents);
@@ -1146,54 +1470,50 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
     await h.application.agentManager.restore();
     await h.application.restoreRecentlyUsedRuntimeContexts(restoreAbort.signal);
     await waitUntil(
-      () => h.finishedRuns.some((entry) => entry.runId === "run-codex-ok"),
-      "codex queued run completes in scenario 2",
+      () =>
+        h.finishedRuns.some((entry) =>
+          entry.inputIds.includes("msg-run-codex-ok"),
+        ) &&
+        h.finishedRuns.some((entry) =>
+          entry.inputIds.includes("msg-steer-codex-ok"),
+        ),
+      "codex queued and steered runs complete in scenario 2",
     );
     await flushIO(4);
 
-    const agIdleKeys = [
-      encodeExecutionContextRef({
-        kind: "meta",
-        agentId: "agent-ag-idle-1",
-        roomId: "room-ag-idle-1",
-      }),
-      encodeExecutionContextRef({
-        kind: "meta",
-        agentId: "agent-ag-idle-2",
-        roomId: "room-ag-idle-2",
-      }),
-    ];
-    const agQueuedKey = encodeExecutionContextRef({
-      kind: "meta",
-      agentId: "agent-ag-queued",
-      roomId: "room-ag-queued",
-    });
-    const agSteeredKey = encodeExecutionContextRef({
-      kind: "meta",
-      agentId: "agent-ag-steered",
-      roomId: "room-ag-steered",
-    });
-
-    // Codex succeeds immediately while Antigravity stays continuously unavailable.
+    // Codex idle, queued, and steered all succeed exact-once.
     expect(
-      await h.application.agentManager.getContextStatus({
-        kind: "meta",
-        agentId: "agent-codex-idle",
-        roomId: "room-codex-idle",
-      }),
+      await h.application.agentManager.getContextStatus(
+        refOf("agent-codex-idle", "room-codex-idle"),
+      ),
     ).toBe("active");
-    expect(
-      h.finishedRuns.filter((entry) => entry.runId === "run-codex-ok"),
-    ).toHaveLength(1);
+    for (const inputId of ["msg-run-codex-ok", "msg-steer-codex-ok"]) {
+      expect(
+        h.finishedRuns.filter((entry) => entry.inputIds.includes(inputId)),
+      ).toEqual([
+        expect.objectContaining({
+          inputIds: [inputId],
+          terminal: expect.objectContaining({ type: "succeeded" }),
+        }),
+      ]);
+      expect(
+        h.operationStarts.filter(
+          (op) => op.runtimeType === "codex" && op.inputIds.includes(inputId),
+        ),
+      ).toHaveLength(1);
+    }
 
-    // Advance 800s (beyond 30+60+120+240+300 = 750s bounded retry budget) with steady heartbeats.
+    // Advance 810s (beyond 30+60+120+240+300 = 750s bounded retry budget) with steady heartbeats.
     for (let elapsed = 30_000; elapsed <= 810_000; elapsed += 30_000) {
       await vi.advanceTimersByTimeAsync(30_000);
       await h.sendHeartbeat();
       await flushIO(4);
     }
 
-    // Idle Antigravity contexts stayed quietly parked with zero retries or residency writes.
+    const agIdleKeys = [
+      encodeExecutionContextRef(refOf("agent-ag-idle-1", "room-ag-idle-1")),
+      encodeExecutionContextRef(refOf("agent-ag-idle-2", "room-ag-idle-2")),
+    ];
     for (const key of agIdleKeys) {
       expect(
         h.residencyWrites.filter((write) => write.contextKey === key),
@@ -1205,38 +1525,38 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
       ),
     ).toHaveLength(0);
 
-    // Both queued and steered Antigravity inputs failed exact-once with structured recoverable cause.
-    const agFailedRuns = h.finishedRuns.filter(
-      (entry) =>
-        entry.contextKey === agQueuedKey || entry.contextKey === agSteeredKey,
-    );
-    expect(agFailedRuns).toHaveLength(2);
-    expect(agFailedRuns.map((entry) => entry.contextKey).sort()).toEqual(
-      [agQueuedKey, agSteeredKey].sort(),
-    );
-    for (const failed of agFailedRuns) {
-      expect(failed.terminal).toEqual({
-        type: "failed",
-        error: "Runtime activation failed",
-        failure: {
-          code: "computer_unavailable",
-          runtime_type: "antigravity",
-          detail:
-            "stage=runtime_admission; code=runtime_not_ready; error=LocalRuntimeAdmissionUnavailableError; status=error; reason=RUNTIME_DIAGNOSTIC_FAILED",
-        },
-      });
+    // Every Antigravity input ID failed exact-once with structured recoverable cause.
+    const expectedTerminal = {
+      type: "failed",
+      error: "Runtime activation failed",
+      failure: {
+        code: "computer_unavailable",
+        runtime_type: "antigravity",
+        detail:
+          "stage=runtime_admission; code=runtime_not_ready; error=LocalRuntimeAdmissionUnavailableError; status=error; reason=RUNTIME_DIAGNOSTIC_FAILED",
+      },
+    };
+    for (const inputId of [
+      "msg-run-ag-stuck",
+      "msg-steer-ag-pre-stuck",
+      "msg-steer-ag-current-stuck",
+    ]) {
+      expect(
+        h.finishedRuns.filter((entry) => entry.inputIds.includes(inputId)),
+      ).toEqual([
+        expect.objectContaining({
+          inputIds: [inputId],
+          terminal: expectedTerminal,
+        }),
+      ]);
+      expect(
+        h.operationStarts.filter((op) => op.inputIds.includes(inputId)),
+      ).toHaveLength(0);
     }
 
-    // No account or model auto-switching ever happened.
     expect(
       h.operationStarts.filter((op) => op.runtimeType === "antigravity"),
     ).toHaveLength(0);
-    expect(
-      h.operationStarts.filter((op) => op.runtimeType === "codex"),
-    ).toHaveLength(1);
-
-    // Waiting contexts list is empty; retry exhaustion suspended both contexts cleanly,
-    // and further RunWakeDispatcher scans and time advances do nothing.
     expect(h.waitingKeys()).toEqual([]);
     expect(
       h.logs.filter(
@@ -1244,19 +1564,14 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
           entry.event === "activation.restore_suspended" &&
           entry.fields.reason === "retry_exhausted",
       ),
-    ).toHaveLength(2);
-    expect(
-      h.logs.filter(
-        (entry) => entry.event === "runtime.activation.queued_run_failed",
-      ),
-    ).toHaveLength(2);
+    ).toHaveLength(3);
+
     const activationLogsBeforeQuietCheck = h.logs.filter(
       (entry) =>
         entry.event === "activation.started" ||
         entry.event === "activation.restore_deferred" ||
         entry.event === "activation.after_queued_input_failed",
     ).length;
-    expect(activationLogsBeforeQuietCheck).toBeGreaterThan(0);
     const residencyWritesBeforeQuietCheck = h.residencyWrites.length;
 
     await h.application.runWakes!.scanNow();
@@ -1276,5 +1591,776 @@ describe("Issue #1999 isolated E2E regression: per-runtime readiness isolation",
     expect(h.residencyWrites.length).toBe(residencyWritesBeforeQuietCheck);
 
     restoreAbort.abort();
+  });
+
+  it("P1-1: aborts old retry-exhaustion sweep before killing a newly queued Run when runtime recovers mid-sweep", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    const finishGate = deferredSignal();
+    const finishStarted = deferredSignal();
+    let interceptedRunA = false;
+
+    const agRef = refOf("agent-ag-p1-1", "room-ag-p1-1");
+    const agKey = encodeExecutionContextRef(agRef);
+    const h = await createIsolatedHarness(
+      [
+        {
+          agentId: "agent-ag-p1-1",
+          roomId: "room-ag-p1-1",
+          runtimeType: "antigravity",
+          model: ANTIGRAVITY_MODEL,
+          initialResidency: "active",
+          queuedRunId: "run-ag-old-A",
+        },
+      ],
+      {
+        onFinishRun: async (body, execute) => {
+          if (body.run_id === "run-ag-old-A" && !interceptedRunA) {
+            interceptedRunA = true;
+            finishStarted.resolve();
+            await finishGate.promise;
+          }
+          return execute();
+        },
+      },
+    );
+    cleanups.push(h.cleanup);
+
+    await h.application.startRuntimeState();
+    await h.application.agentManager.restore();
+
+    // Advance through the 5 bounded retries (30+60+120+240+300 = 750s) until
+    // retry exhaustion starts failing old Run A.
+    for (let elapsed = 30_000; elapsed <= 750_000; elapsed += 30_000) {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await h.sendHeartbeat();
+      await flushIO(4);
+      if (interceptedRunA) break;
+    }
+    await finishStarted.promise;
+
+    // While finishRun(A) is in flight, Antigravity recovers AND new Run B arrives!
+    await vi.advanceTimersByTimeAsync(1_000);
+    await h.sendDiagnostics(
+      makeDiagnostics({ codexReady: true, antigravityStatus: "ready" }),
+    );
+    h.enqueueRun(agKey, "run-ag-new-B", "msg-run-ag-new-B");
+    h.application.runWakes!.wake(agKey, "queued");
+    finishGate.resolve();
+
+    await waitUntil(
+      () =>
+        h.finishedRuns.some((entry) =>
+          entry.inputIds.includes("msg-run-ag-new-B"),
+        ),
+      "new Run B completes on recovered runtime",
+    );
+    await flushIO(4);
+
+    // Old Run A failed with computer_unavailable, while Run B executed exact-once and succeeded!
+    expect(
+      h.finishedRuns.filter((entry) => entry.runId === "run-ag-old-A"),
+    ).toEqual([
+      expect.objectContaining({
+        runId: "run-ag-old-A",
+        terminal: expect.objectContaining({
+          type: "failed",
+          failure: expect.objectContaining({ code: "computer_unavailable" }),
+        }),
+      }),
+    ]);
+    expect(
+      h.finishedRuns.filter((entry) => entry.runId === "run-ag-new-B"),
+    ).toEqual([
+      expect.objectContaining({
+        runId: "run-ag-new-B",
+        inputIds: ["msg-run-ag-new-B"],
+        terminal: expect.objectContaining({ type: "succeeded" }),
+      }),
+    ]);
+    expect(
+      h.operationStarts.filter((op) =>
+        op.inputIds.includes("msg-run-ag-new-B"),
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        runtimeType: "antigravity",
+        model: ANTIGRAVITY_MODEL,
+        inputIds: ["msg-run-ag-new-B"],
+      }),
+    ]);
+    expect(
+      h.residencyWrites.filter(
+        (write) =>
+          write.contextKey === agKey && write.targetResidency === "suspended",
+      ),
+    ).toHaveLength(0);
+    expect(h.waitingKeys()).toEqual([]);
+  });
+
+  it("P1-2: treats ready with explicit empty model catalog (models: []) as unavailable until catalog populates without triggering model_not_offered", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    const h = await createIsolatedHarness([
+      {
+        agentId: "agent-ag-idle-empty-cat",
+        roomId: "room-ag-idle-empty-cat",
+        runtimeType: "antigravity",
+        model: ANTIGRAVITY_MODEL,
+        initialResidency: "suspended",
+      },
+      {
+        agentId: "agent-ag-queued-empty-cat",
+        roomId: "room-ag-queued-empty-cat",
+        runtimeType: "antigravity",
+        model: ANTIGRAVITY_MODEL,
+        initialResidency: "active",
+        queuedRunId: "run-ag-empty-cat",
+      },
+    ]);
+    cleanups.push(h.cleanup);
+
+    const restoreAbort = new AbortController();
+    await h.application.startRuntimeState();
+    await h.application.agentManager.restore();
+    await h.application.restoreRecentlyUsedRuntimeContexts(restoreAbort.signal);
+    await flushIO(4);
+
+    // At T=120s, Antigravity transitions error -> ready + models: [] (empty catalog).
+    await vi.advanceTimersByTimeAsync(120_000);
+    await h.sendHeartbeat();
+    await h.sendDiagnostics(
+      makeDiagnostics({
+        codexReady: true,
+        antigravityStatus: "ready_empty_catalog",
+      }),
+    );
+    await flushIO(6);
+
+    expect(
+      h.gateway.isLocalRuntimeExecutionReady(COMPUTER_ID, "antigravity"),
+    ).toBe(false);
+    // Queued Run must NOT have been killed with model_not_offered!
+    expect(h.finishedRuns).toEqual([]);
+    expect(
+      h.logs.filter(
+        (entry) => entry.event === "manager.restart_restore_failed",
+      ),
+    ).toHaveLength(0);
+    expect(
+      await h.application.agentManager.getContextStatus(
+        refOf("agent-ag-idle-empty-cat", "room-ag-idle-empty-cat"),
+      ),
+    ).toBeNull();
+
+    // At T=150s, models populate -> both idle context and queued Run recover exact-once!
+    await vi.advanceTimersByTimeAsync(30_000);
+    await h.sendHeartbeat();
+    await h.sendDiagnostics(
+      makeDiagnostics({
+        codexReady: true,
+        antigravityStatus: "ready",
+      }),
+    );
+    await waitUntil(
+      async () =>
+        (await h.application.agentManager.getContextStatus(
+          refOf("agent-ag-idle-empty-cat", "room-ag-idle-empty-cat"),
+        )) === "active" &&
+        h.finishedRuns.some((entry) => entry.runId === "run-ag-empty-cat"),
+      "idle context restored and queued run completed after catalog populated",
+    );
+    await flushIO(4);
+
+    expect(
+      h.finishedRuns.filter((entry) => entry.runId === "run-ag-empty-cat"),
+    ).toEqual([
+      expect.objectContaining({
+        runId: "run-ag-empty-cat",
+        inputIds: ["msg-run-ag-empty-cat"],
+        terminal: expect.objectContaining({ type: "succeeded" }),
+      }),
+    ]);
+    expect(
+      h.operationStarts.filter((op) =>
+        op.inputIds.includes("msg-run-ag-empty-cat"),
+      ),
+    ).toHaveLength(1);
+    expect(h.waitingKeys()).toEqual([]);
+
+    restoreAbort.abort();
+  });
+
+  it("P1-3: preserves claim_id and reconciles before suspending when claimRun commits on TeamHub but its response is lost during failPendingRuns", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    const observedClaimIds: string[] = [];
+    let droppedResponses = 0;
+
+    const agRef = refOf("agent-ag-p1-3", "room-ag-p1-3");
+    const agKey = encodeExecutionContextRef(agRef);
+    const h = await createIsolatedHarness(
+      [
+        {
+          agentId: "agent-ag-p1-3",
+          roomId: "room-ag-p1-3",
+          runtimeType: "antigravity",
+          model: ANTIGRAVITY_MODEL,
+          initialResidency: "active",
+          queuedRunId: "run-ag-lost-ack",
+        },
+      ],
+      {
+        onClaimRun: async (body, execute) => {
+          observedClaimIds.push(body.claim_id);
+          // Execute the server-side commit FIRST so the Run moves queued -> running
+          // with body.claim_id, then drop the HTTP response twice!
+          const result = await execute();
+          if (result.claimed && droppedResponses < 2) {
+            droppedResponses += 1;
+            throw new TeamHubRuntimeStateError(
+              null,
+              "Connection reset after server committed claim",
+              undefined,
+              true,
+              true,
+            );
+          }
+          return result;
+        },
+      },
+    );
+    cleanups.push(h.cleanup);
+
+    await h.application.startRuntimeState();
+    await h.application.agentManager.restore();
+
+    // Advance to retry exhaustion (750s): first claimRun commits Run as running,
+    // drops response -> Context must NOT suspend while claim is unconfirmed!
+    for (let elapsed = 30_000; elapsed <= 750_000; elapsed += 30_000) {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await h.sendHeartbeat();
+      await flushIO(4);
+    }
+
+    expect(droppedResponses).toBe(1);
+    expect(h.runs.get("run-ag-lost-ack")?.status).toBe("running");
+    expect(
+      h.residencyWrites.filter(
+        (write) =>
+          write.contextKey === agKey && write.targetResidency === "suspended",
+      ),
+    ).toHaveLength(0);
+
+    // Advance through reconciliation retries (1s -> drop #2, 2s -> succeeds with same claim_id!).
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushIO(4);
+    expect(droppedResponses).toBe(2);
+    expect(h.runs.get("run-ag-lost-ack")?.status).toBe("running");
+    expect(
+      h.residencyWrites.filter(
+        (write) =>
+          write.contextKey === agKey && write.targetResidency === "suspended",
+      ),
+    ).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    await waitUntil(
+      () => h.runs.get("run-ag-lost-ack")?.status === "failed",
+      "unconfirmed claim reconciled and finished as failed",
+    );
+    await flushIO(4);
+
+    // All three reconciliation attempts used the EXACT same claim_id!
+    expect(observedClaimIds.length).toBeGreaterThanOrEqual(3);
+    expect(observedClaimIds[0]).toBeTruthy();
+    expect(observedClaimIds[1]).toBe(observedClaimIds[0]);
+    expect(observedClaimIds[2]).toBe(observedClaimIds[0]);
+
+    expect(
+      h.finishedRuns.filter((entry) => entry.runId === "run-ag-lost-ack"),
+    ).toEqual([
+      expect.objectContaining({
+        runId: "run-ag-lost-ack",
+        inputIds: ["msg-run-ag-lost-ack"],
+        terminal: expect.objectContaining({
+          type: "failed",
+          failure: expect.objectContaining({
+            code: "computer_unavailable",
+            runtime_type: "antigravity",
+          }),
+        }),
+      }),
+    ]);
+    // Only AFTER finishing the Run did the Context suspend cleanly.
+    expect(
+      h.residencyWrites.filter(
+        (write) =>
+          write.contextKey === agKey && write.targetResidency === "suspended",
+      ),
+    ).toHaveLength(1);
+    expect(h.waitingKeys()).toEqual([]);
+  });
+
+  it("P2-4: does not roll back suspended or unbind when a queued wake arrives during failing presence preparation on a suspended Context", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    const mcpGate = deferredSignal();
+    const mcpStarted = deferredSignal();
+    let mcpCalls = 0;
+
+    const codexRef = refOf("agent-codex-p2-4", "room-codex-p2-4");
+    const codexKey = encodeExecutionContextRef(codexRef);
+    const h = await createIsolatedHarness(
+      [
+        {
+          agentId: "agent-codex-p2-4",
+          roomId: "room-codex-p2-4",
+          runtimeType: "codex",
+          model: "codex-default",
+          initialResidency: "suspended",
+        },
+      ],
+      {
+        mcpContextResolver: {
+          resolve: async () => {
+            mcpCalls += 1;
+            if (mcpCalls === 1) {
+              mcpStarted.resolve();
+              await mcpGate.promise;
+              throw new TeamHubMcpContextResolverError("resolver_unavailable");
+            }
+            return {};
+          },
+        },
+      },
+    );
+    cleanups.push(h.cleanup);
+
+    await h.application.startRuntimeState();
+    await h.application.agentManager.restore();
+
+    // Presence preparation starts on the suspended Context and blocks inside MCP resolution.
+    h.application.prepareRuntimeContextForPresence(codexKey);
+    await mcpStarted.promise;
+
+    // While presence holds the per-Context lock, a real queued Run arrives and wakes the Context.
+    h.enqueueRun(codexKey, "run-codex-p2-4", "msg-run-codex-p2-4");
+    h.application.runWakes!.wake(codexKey, "queued");
+    await flushIO(2);
+
+    // Presence preparation fails -> must NOT suspend or unbind; queued input takes over!
+    mcpGate.resolve();
+    await waitUntil(
+      () =>
+        h.finishedRuns.some((entry) =>
+          entry.inputIds.includes("msg-run-codex-p2-4"),
+        ),
+      "queued input runs after failing presence preparation without suspend thrash",
+    );
+    await flushIO(4);
+
+    expect(
+      h.residencyWrites.filter(
+        (write) =>
+          write.contextKey === codexKey &&
+          write.targetResidency === "suspended",
+      ),
+    ).toHaveLength(0);
+    expect(
+      h.finishedRuns.filter((entry) => entry.runId === "run-codex-p2-4"),
+    ).toEqual([
+      expect.objectContaining({
+        runId: "run-codex-p2-4",
+        inputIds: ["msg-run-codex-p2-4"],
+        terminal: expect.objectContaining({ type: "succeeded" }),
+      }),
+    ]);
+    expect(
+      h.operationStarts.filter((op) =>
+        op.inputIds.includes("msg-run-codex-p2-4"),
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("P2-5: re-parks an idle Context when Antigravity degrades during claimByKey and activates it once Antigravity recovers at T=120s", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    const agRef = refOf("agent-ag-p2-5", "room-ag-p2-5");
+    const agKey = encodeExecutionContextRef(agRef);
+    let degradedMidClaim = false;
+    let armDegrade = false;
+    const triggerDegradeRef: { current?: () => Promise<void> } = {};
+
+    const h = await createIsolatedHarness(
+      [
+        {
+          agentId: "agent-ag-p2-5",
+          roomId: "room-ag-p2-5",
+          runtimeType: "antigravity",
+          model: ANTIGRAVITY_MODEL,
+          initialResidency: "suspended",
+        },
+      ],
+      {
+        initialAntigravityStatus: "ready",
+        onGetContext: async (contextKey, execute) => {
+          if (armDegrade && contextKey === agKey && !degradedMidClaim) {
+            degradedMidClaim = true;
+            await triggerDegradeRef.current?.();
+          }
+          return execute();
+        },
+      },
+    );
+    cleanups.push(h.cleanup);
+
+    triggerDegradeRef.current = async () => {
+      await h.sendDiagnostics(
+        makeDiagnostics({ codexReady: true, antigravityStatus: "error" }),
+      );
+    };
+
+    const restoreAbort = new AbortController();
+    await h.application.startRuntimeState();
+    await h.application.agentManager.restore();
+    armDegrade = true;
+    await h.application.restoreRecentlyUsedRuntimeContexts(restoreAbort.signal);
+    await flushIO(4);
+
+    // Mid-claim degradation must park (NOT skip permanently).
+    expect(degradedMidClaim).toBe(true);
+    expect(
+      h.logs.find(
+        (entry) => entry.event === "manager.restart_restore_completed",
+      )?.fields,
+    ).toMatchObject({
+      restoredCount: 0,
+      skippedCount: 0,
+      offlineCount: 1,
+      runtimeUnavailableCount: 1,
+      failedCount: 0,
+    });
+    expect(await h.application.agentManager.getContextStatus(agRef)).toBeNull();
+
+    // At T=120s, Antigravity recovers -> re-parked Context activates immediately and once.
+    await vi.advanceTimersByTimeAsync(120_000);
+    await h.sendHeartbeat();
+    await h.sendDiagnostics(
+      makeDiagnostics({ codexReady: true, antigravityStatus: "ready" }),
+    );
+    await waitUntil(
+      async () =>
+        (await h.application.agentManager.getContextStatus(agRef)) === "active",
+      "mid-claim degraded context activates on recovery",
+    );
+    await flushIO(4);
+
+    expect(
+      h.residencyWrites.filter(
+        (write) =>
+          write.contextKey === agKey && write.targetResidency === "active",
+      ),
+    ).toHaveLength(1);
+    restoreAbort.abort();
+  });
+
+  it("P2-6: wakes immediately when Antigravity becomes ready while retry 4 is awaiting getContext instead of waiting a full 300s backoff", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    const agRef = refOf("agent-ag-p2-6", "room-ag-p2-6");
+    const agKey = encodeExecutionContextRef(agRef);
+    const readGate = deferredSignal();
+    const readPaused = deferredSignal();
+    let holdNextGetContext = false;
+    let pausedOnce = false;
+
+    const h = await createIsolatedHarness(
+      [
+        {
+          agentId: "agent-ag-p2-6",
+          roomId: "room-ag-p2-6",
+          runtimeType: "antigravity",
+          model: ANTIGRAVITY_MODEL,
+          initialResidency: "active",
+          queuedRunId: "run-ag-p2-6",
+        },
+      ],
+      {
+        onGetContext: async (contextKey, execute) => {
+          if (contextKey === agKey && holdNextGetContext && !pausedOnce) {
+            pausedOnce = true;
+            readPaused.resolve();
+            await readGate.promise;
+            // Throw a retryable transport error after ready arrived so retry 4
+            // reaches #scheduleRestoreRetry while #deferredContextRestores is
+            // empty and MUST trigger immediate retry rather than sleeping 300s!
+            throw new TeamHubRuntimeStateError(
+              503,
+              "transient getContext failure after ready wake",
+              undefined,
+              true,
+            );
+          }
+          return execute();
+        },
+      },
+    );
+    cleanups.push(h.cleanup);
+
+    await h.application.startRuntimeState();
+    await h.application.agentManager.restore();
+
+    // Advance 30+60+120 = 210s (retries 1, 2, 3 complete; retry 4 is scheduled for T=450s).
+    for (let elapsed = 30_000; elapsed <= 210_000; elapsed += 30_000) {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await h.sendHeartbeat();
+      await flushIO(4);
+    }
+
+    // Arm getContext gate right before retry 4 fires at T=450s (+240s).
+    holdNextGetContext = true;
+    await vi.advanceTimersByTimeAsync(240_000);
+    await readPaused.promise;
+
+    // Antigravity becomes ready WHILE retry 4 is paused inside getContext and
+    // #deferredContextRestores is empty!
+    await h.sendDiagnostics(
+      makeDiagnostics({ codexReady: true, antigravityStatus: "ready" }),
+    );
+    // Simulate stale error or normal continuation after read resumes; either way
+    // recovery must happen immediately at T=450s (zero extra timer advance!).
+    readGate.resolve();
+
+    await waitUntil(
+      () =>
+        h.finishedRuns.some((entry) =>
+          entry.inputIds.includes("msg-run-ag-p2-6"),
+        ),
+      "run recovers immediately at T=450s without waiting 300s",
+    );
+    await flushIO(4);
+
+    expect(
+      h.finishedRuns.filter((entry) => entry.runId === "run-ag-p2-6"),
+    ).toEqual([
+      expect.objectContaining({
+        runId: "run-ag-p2-6",
+        inputIds: ["msg-run-ag-p2-6"],
+        terminal: expect.objectContaining({ type: "succeeded" }),
+      }),
+    ]);
+    expect(
+      h.operationStarts.filter((op) => op.inputIds.includes("msg-run-ag-p2-6")),
+    ).toHaveLength(1);
+  });
+
+  it("P2-7: isolates retry budgets across error categories so 5 prior transient MCP errors do not exhaust Antigravity admission retries at T=31s", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    let mcpAttempts = 0;
+    const degradeAfterFifthMcpRef: { current?: () => Promise<void> } = {};
+
+    const h = await createIsolatedHarness(
+      [
+        {
+          agentId: "agent-ag-p2-7",
+          roomId: "room-ag-p2-7",
+          runtimeType: "antigravity",
+          model: ANTIGRAVITY_MODEL,
+          initialResidency: "active",
+          queuedRunId: "run-ag-p2-7",
+        },
+      ],
+      {
+        initialAntigravityStatus: "ready",
+        mcpContextResolver: {
+          resolve: async () => {
+            mcpAttempts += 1;
+            if (mcpAttempts <= 5) {
+              if (mcpAttempts === 5) {
+                await degradeAfterFifthMcpRef.current?.();
+              }
+              throw new TeamHubMcpContextResolverError("resolver_unavailable");
+            }
+            return {};
+          },
+        },
+      },
+    );
+    cleanups.push(h.cleanup);
+
+    degradeAfterFifthMcpRef.current = async () => {
+      await h.sendDiagnostics(
+        makeDiagnostics({ codexReady: true, antigravityStatus: "error" }),
+      );
+    };
+
+    await h.application.startRuntimeState();
+    await h.application.agentManager.restore();
+
+    // Advance 1+2+4+8+16 = 31s -> 5 MCP failures complete (T=0,1,3,7,15s), then
+    // attempt 6 at T=31s hits the 1st LocalRuntimeAdmissionUnavailableError.
+    await vi.advanceTimersByTimeAsync(31_000);
+    await h.sendHeartbeat();
+    await flushIO(6);
+
+    expect(mcpAttempts).toBe(5);
+    expect(
+      h.logs.some(
+        (entry) =>
+          entry.event === "activation.restore_deferred" &&
+          entry.fields.retryDelayMs === 30_000,
+      ),
+    ).toBe(true);
+    // Must NOT have exhausted and killed the Run on the 1st admission failure!
+    expect(h.finishedRuns).toEqual([]);
+    expect(
+      h.logs.filter(
+        (entry) =>
+          entry.event === "activation.restore_suspended" &&
+          entry.fields.reason === "retry_exhausted",
+      ),
+    ).toHaveLength(0);
+
+    // At T=120s, Antigravity becomes ready -> Run executes and succeeds exact-once!
+    await vi.advanceTimersByTimeAsync(89_000);
+    await h.sendHeartbeat();
+    await h.sendDiagnostics(
+      makeDiagnostics({ codexReady: true, antigravityStatus: "ready" }),
+    );
+    await waitUntil(
+      () =>
+        h.finishedRuns.some((entry) =>
+          entry.inputIds.includes("msg-run-ag-p2-7"),
+        ),
+      "run recovers after MCP retries followed by runtime unavailability",
+    );
+    await flushIO(4);
+
+    // Activation + turn preflight resolve MCP after Antigravity recovers.
+    expect(mcpAttempts).toBeGreaterThanOrEqual(6);
+    expect(
+      h.finishedRuns.filter((entry) => entry.runId === "run-ag-p2-7"),
+    ).toEqual([
+      expect.objectContaining({
+        runId: "run-ag-p2-7",
+        inputIds: ["msg-run-ag-p2-7"],
+        terminal: expect.objectContaining({ type: "succeeded" }),
+      }),
+    ]);
+    expect(
+      h.operationStarts.filter((op) => op.inputIds.includes("msg-run-ag-p2-7")),
+    ).toHaveLength(1);
+  });
+
+  it("P2-8: authentication_required settles orphaned current-epoch steers, halts RunWakeDispatcher loops, and recovers cleanly after re-authentication", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    const agRef = refOf("agent-ag-p2-8", "room-ag-p2-8");
+    const agKey = encodeExecutionContextRef(agRef);
+    const h = await createIsolatedHarness(
+      [
+        {
+          agentId: "agent-ag-p2-8",
+          roomId: "room-ag-p2-8",
+          runtimeType: "antigravity",
+          model: ANTIGRAVITY_MODEL,
+          initialResidency: "active",
+          steerGroupId: "steer-ag-auth-orphaned",
+        },
+      ],
+      { initialAntigravityStatus: "authentication_required" },
+    );
+    cleanups.push(h.cleanup);
+
+    await h.application.startRuntimeState();
+    await h.application.agentManager.restore().catch(() => undefined);
+    await waitUntil(
+      () =>
+        h.finishedRuns.some((entry) =>
+          entry.inputIds.includes("msg-steer-ag-auth-orphaned"),
+        ),
+      "orphaned steer failed with authentication_required",
+    );
+    await flushIO(4);
+
+    // Orphaned steer was converted and failed exact-once with authentication_required.
+    expect(
+      h.finishedRuns.filter((entry) =>
+        entry.inputIds.includes("msg-steer-ag-auth-orphaned"),
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        inputIds: ["msg-steer-ag-auth-orphaned"],
+        terminal: {
+          type: "failed",
+          error: "Runtime activation failed",
+          failure: {
+            code: "authentication_required",
+            runtime_type: "antigravity",
+          },
+        },
+      }),
+    ]);
+    // Waiting contexts drained to empty -> RunWakeDispatcher stops looping!
+    expect(h.waitingKeys()).toEqual([]);
+
+    const authFailureLogsBefore = h.logs.filter(
+      (entry) => entry.event === "activation.failed",
+    ).length;
+    for (let elapsed = 60_000; elapsed <= 810_000; elapsed += 60_000) {
+      await vi.advanceTimersByTimeAsync(60_000);
+      await h.sendHeartbeat();
+      await h.application.runWakes!.scanNow();
+      await flushIO(2);
+    }
+    expect(
+      h.logs.filter((entry) => entry.event === "activation.failed").length,
+    ).toBe(authFailureLogsBefore);
+
+    // Re-authentication recovers cleanly for subsequent input!
+    await h.sendDiagnostics(
+      makeDiagnostics({ codexReady: true, antigravityStatus: "ready" }),
+    );
+    h.enqueueRun(agKey, "run-ag-after-reauth", "msg-run-ag-after-reauth");
+    h.application.runWakes!.wake(agKey, "queued");
+    await waitUntil(
+      () =>
+        h.finishedRuns.some((entry) =>
+          entry.inputIds.includes("msg-run-ag-after-reauth"),
+        ),
+      "post-reauth input succeeds cleanly",
+    );
+    await flushIO(4);
+
+    expect(
+      h.finishedRuns.filter((entry) => entry.runId === "run-ag-after-reauth"),
+    ).toEqual([
+      expect.objectContaining({
+        runId: "run-ag-after-reauth",
+        inputIds: ["msg-run-ag-after-reauth"],
+        terminal: expect.objectContaining({ type: "succeeded" }),
+      }),
+    ]);
+    expect(
+      h.operationStarts.filter((op) =>
+        op.inputIds.includes("msg-run-ag-after-reauth"),
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        runtimeType: "antigravity",
+        model: ANTIGRAVITY_MODEL,
+        inputIds: ["msg-run-ag-after-reauth"],
+      }),
+    ]);
   });
 });

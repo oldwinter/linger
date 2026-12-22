@@ -83,6 +83,15 @@ export interface ExecutorHost<TExecutor, TRuntimeSettings> {
   /** The Agent's Runtime or placement changed after this executor was created. */
   isSuperseded(executor: TExecutor): Promise<boolean>;
   /**
+   * Synchronously records foreground input arrival before awaiting per-Context
+   * lifecycle locks, so in-flight background preparation or failure sweeps
+   * never roll back or kill newly arrived work.
+   */
+  noteInputArrived(
+    ref: ExecutionContextRef,
+    source?: "queued" | "steered" | "foreground",
+  ): void;
+  /**
    * Queued input that the executor cannot take up directly: activation and
    * any Runtime replacement go through the Context's lifecycle queue.
    */

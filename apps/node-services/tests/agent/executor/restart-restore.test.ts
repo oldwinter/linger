@@ -777,4 +777,66 @@ describe("restart Context restore orchestration", () => {
       vi.useRealTimers();
     }
   });
+
+  it("re-parks a Context when runtime degrades during claim instead of skipping it permanently", async () => {
+    vi.useFakeTimers();
+    try {
+      let runtimeReady = false;
+      const admit = vi
+        .fn<RestartRestoreDeps["admit"]>()
+        // Initial outer admission sees runtime ready; re-admit after mid-claim
+        // degradation observes runtime_unavailable; deferred ready sees eligible.
+        .mockResolvedValueOnce({ status: "eligible", computerId: "computer-1" })
+        .mockImplementation(async () =>
+          runtimeReady
+            ? { status: "eligible", computerId: "computer-1" }
+            : {
+                status: "offline",
+                computerId: "computer-1",
+                reason: "runtime_unavailable",
+              },
+        );
+      const restore = vi
+        .fn<RestartRestoreDeps["restore"]>()
+        .mockResolvedValueOnce({ status: "runtime_unavailable" })
+        .mockResolvedValueOnce({ status: "restored" });
+
+      const { deps, logs, fireReady, controller } = harness({
+        keys: [keyOf("degraded-mid-claim")],
+        admit,
+        restore,
+      });
+
+      await restoreRecentlyUsedContexts(deps);
+      expect(restore).toHaveBeenCalledTimes(1);
+      expect(
+        eventsOf(logs, "manager.restart_restore_completed")[0]?.fields,
+      ).toMatchObject({
+        restoredCount: 0,
+        skippedCount: 0,
+        offlineCount: 1,
+        runtimeUnavailableCount: 1,
+        failedCount: 0,
+      });
+
+      // Runtime recovers beyond 94s (T=120s): the re-parked Context must activate once.
+      await vi.advanceTimersByTimeAsync(120_000);
+      runtimeReady = true;
+      fireReady("computer-1");
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(restore).toHaveBeenCalledTimes(2);
+      expect(
+        eventsOf(logs, "manager.restart_restore_deferred_restored")[0]?.fields,
+      ).toMatchObject({
+        computerId: "computer-1",
+        restoredCount: 1,
+        offlineCount: 0,
+        failedCount: 0,
+      });
+      controller.abort();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

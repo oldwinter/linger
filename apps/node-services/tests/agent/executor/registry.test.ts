@@ -6703,7 +6703,7 @@ describe("Execution Context restart restore", () => {
 
     expect(
       await harness.manager.restoreContextAfterRestart(ref, claim, () => false),
-    ).toEqual({ status: "skipped" });
+    ).toEqual({ status: "runtime_unavailable" });
     expect(harness.fakes.has(encodeExecutionContextRef(ref))).toBe(false);
     expect(releaseIfIdle).toHaveBeenCalledWith(ref);
   });
@@ -6903,6 +6903,206 @@ describe("Execution Context restart restore", () => {
 
       expect((await contextStore.get(ref))?.targetResidency).toBe("active");
       expect(releaseIfIdle).not.toHaveBeenCalled();
+      await harness.manager.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not roll back suspended or release when a queued wake arrives while room presence preparation fails (P2-4)", async () => {
+    vi.useFakeTimers();
+    try {
+      const ghostStore = createInMemoryGhostStore<TestRuntime>();
+      const contextStore = new PushContextStore();
+      const residencyWrites: string[] = [];
+      const origSet = contextStore.setTargetResidency.bind(contextStore);
+      contextStore.setTargetResidency = async (targetRef, targetResidency) => {
+        residencyWrites.push(targetResidency);
+        return origSet(targetRef, targetResidency);
+      };
+      const releaseIfIdle = vi.fn(async () => true);
+      Object.assign(contextStore, { releaseIfIdle });
+      const ref = roomMetaRef("presence-suspended-race-queued");
+      await seedGhost(ghostStore, "agent-1");
+      await contextStore.ensure(ref, "suspended");
+
+      const gate = new Deferred();
+      let attempts = 0;
+      const harness = createHarness({
+        ghostStore,
+        contextStore,
+        presencePreparation: { allows: () => true },
+        createRuntime: () => {
+          const fake = new FakeRuntime();
+          fake.onActivate = async () => {
+            attempts += 1;
+            if (attempts === 1) {
+              await gate.promise;
+              throw new Error("transient runtime failure during preparation");
+            }
+          };
+          return fake;
+        },
+      });
+
+      // Start room presence preparation on an initially suspended Context.
+      harness.manager.prepareContextForPresence(ref, () =>
+        contextStore.get(ref).then((record) => record ?? null),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attempts).toBe(1);
+      expect(residencyWrites).toEqual(["active"]);
+
+      // While preparation holds the per-Context lock and awaits activation,
+      // foreground input arrives and queues behind the same-key lock.
+      const wakePromise = harness.manager.submitTrustedTurn({
+        target: ref,
+        messages: [message()],
+      });
+      // Release the failing preparation.
+      gate.resolve();
+      await wakePromise;
+
+      // Preparation failure must NOT write suspended or release the lease.
+      expect(residencyWrites).not.toContain("suspended");
+      expect(releaseIfIdle).not.toHaveBeenCalled();
+      expect((await contextStore.get(ref))?.targetResidency).toBe("active");
+      expect(await harness.manager.getContextStatus(ref)).toBe("active");
+      await harness.manager.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries immediately instead of waiting a full backoff cycle when a ready wake arrives during an in-flight retry (P2-6)", async () => {
+    vi.useFakeTimers();
+    try {
+      const ghostStore = createInMemoryGhostStore<TestRuntime>();
+      const contextStore = new PushContextStore();
+      const ref = roomMetaRef("in-flight-ready-wake");
+      await seedGhost(ghostStore, "agent-1");
+      await contextStore.ensure(ref, "active");
+
+      const retryReadGate = new Deferred();
+      let getCalls = 0;
+      const origGet = contextStore.get.bind(contextStore);
+      contextStore.get = async (targetRef) => {
+        getCalls += 1;
+        // Delay the retry's state read (restore() uses list(), so retry 1's
+        // #retryRestore read is the first get() call).
+        if (getCalls === 1) {
+          await retryReadGate.promise;
+        }
+        return origGet(targetRef);
+      };
+
+      const recoverableError = new Error("runtime temporarily unavailable");
+      let runtimeReady = false;
+      let activationAttempts = 0;
+      const harness = createHarness({
+        ghostStore,
+        contextStore,
+        createRuntime: () => {
+          const fake = new FakeRuntime();
+          fake.onActivate = async () => {
+            activationAttempts += 1;
+            // Fail attempt 1 (initial restore) and attempt 2 (the retry that
+            // raced a ready event while reading state); succeed on attempt 3.
+            if (activationAttempts <= 2) throw recoverableError;
+          };
+          return fake;
+        },
+        restoreRecovery: {
+          isRecoverable: ({ error }) => error === recoverableError,
+          retryDelayMs: ({ retryAttempt }) =>
+            retryAttempt === 1 ? 30_000 : 300_000,
+          isRuntimeReady: () => runtimeReady,
+        },
+      });
+
+      await harness.manager.restore();
+      expect(activationAttempts).toBe(1);
+
+      // Advance 30s so retry 1 fires and pauses inside contextStore.get()
+      // while #deferredContextRestores is temporarily empty.
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(getCalls).toBe(1);
+
+      // Ready callback arrives while retry 1 is still in flight!
+      runtimeReady = true;
+      expect(harness.manager.wakeDeferredContextRestores(() => true)).toBe(0);
+
+      // Unblock retry 1 (which still fails with stale error from attempt 2):
+      // it must immediately launch attempt 3 without sleeping 300s!
+      retryReadGate.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(activationAttempts).toBe(3);
+      expect(await harness.manager.getContextStatus(ref)).toBe("active");
+      await harness.manager.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("tracks bounded retry counts independently per error category so prior MCP retries do not exhaust runtime admission budget (P2-7)", async () => {
+    vi.useFakeTimers();
+    try {
+      const ghostStore = createInMemoryGhostStore<TestRuntime>();
+      const contextStore = new PushContextStore();
+      const ref = roomMetaRef("per-category-retry-budget");
+      await seedGhost(ghostStore, "agent-1");
+      await contextStore.ensure(ref, "active");
+
+      const mcpError = new Error("transient MCP failure");
+      const admissionError = new Error("runtime admission unavailable");
+      let activationAttempts = 0;
+      const harness = createHarness({
+        ghostStore,
+        contextStore,
+        createRuntime: () => {
+          const fake = new FakeRuntime();
+          fake.onActivate = async () => {
+            activationAttempts += 1;
+            // 5 consecutive MCP failures, then 2 admission failures, then recover!
+            if (activationAttempts <= 5) throw mcpError;
+            if (activationAttempts <= 7) throw admissionError;
+          };
+          return fake;
+        },
+        restoreRecovery: {
+          isRecoverable: ({ error }) =>
+            error === mcpError || error === admissionError,
+          maxRetryAttempts: ({ error }) =>
+            error === mcpError ? 6 : error === admissionError ? 5 : undefined,
+          retryCategory: ({ error }) =>
+            error === mcpError
+              ? "transient_mcp"
+              : error === admissionError
+                ? "runtime_admission_unavailable"
+                : undefined,
+          retryDelayMs: ({ error, retryAttempt }) =>
+            error === mcpError ? 1_000 * 2 ** (retryAttempt - 1) : 30_000,
+        },
+      });
+
+      await harness.manager.restore();
+      expect(activationAttempts).toBe(1);
+      // Advance 1+2+4+8+16 = 31s -> completes 5 MCP retries and hits 1st admissionError.
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(activationAttempts).toBe(6);
+      // Must NOT have exhausted & suspended on the 1st admissionError!
+      expect((await contextStore.get(ref))?.targetResidency).toBe("active");
+
+      // Advance 30s -> 2nd admissionError (still within its 5-attempt budget).
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(activationAttempts).toBe(7);
+      expect((await contextStore.get(ref))?.targetResidency).toBe("active");
+
+      // Advance 30s -> attempt 8 succeeds cleanly!
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(activationAttempts).toBe(8);
+      expect(await harness.manager.getContextStatus(ref)).toBe("active");
       await harness.manager.close();
     } finally {
       vi.useRealTimers();

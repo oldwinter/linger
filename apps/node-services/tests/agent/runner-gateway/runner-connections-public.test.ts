@@ -15,6 +15,11 @@ import {
   RunnerUpgradeRequiredError,
   type RunnerGatewayConnection,
 } from "../../../src/agent/runner-gateway/runner-gateway.js";
+import {
+  assertRuntimeDiagnosticReady,
+  isRuntimeDiagnosticExecutionReady,
+} from "../../../src/agent/runner-gateway/runner-connections.js";
+import type { ConnectedRunner } from "../../../src/agent/runner-gateway/runner-gateway-context.js";
 import { createTeamHubLocalComputerRegistry } from "../../../src/agent/runner-gateway/local-computer-registry.js";
 import {
   createTestRunnerGateway,
@@ -2351,14 +2356,51 @@ describe("RunnerGateway local Computer reconnect wait", () => {
         "ready:runner-local",
       ]);
 
-      // 4. Ready runtime populating catalog (0 models -> >0 models) MUST trigger ready notification.
+      // 4. Transition error -> ready with explicit empty models: [] must NOT
+      //    prematurely mark the runtime ready or fire ready notifications.
+      events.length = 0;
+      await connection.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-07-29T00:00:52.000Z",
+        revision: 5,
+        runtime_diagnostics: [
+          ...buildDiagnostics({
+            antigravity: "error",
+            claude: "ready",
+            piEmptyCatalog: true,
+            checkedAt: "2026-07-29T00:00:52.000Z",
+          }).slice(0, 3),
+          {
+            type: "antigravity",
+            status: "ready",
+            protocol: "acp",
+            checked_at: "2026-07-29T00:00:52.000Z",
+            models: [],
+          },
+        ] as unknown as RunnerHello["runtime_diagnostics"],
+      });
+      expect(
+        gateway.isLocalRuntimeExecutionReady("runner-local", "antigravity"),
+      ).toBe(false);
+      expect(gateway.isLocalRuntimeExecutionReady("runner-local", "pi")).toBe(
+        false,
+      );
+      expect(events).toEqual([
+        "touch:start",
+        "touch:end",
+        "send:registration_snapshot",
+      ]);
+
+      // 5. Ready runtime populating catalog (0 models -> >0 models) MUST trigger ready notification.
       events.length = 0;
       await connection.receive({
         type: "runner.runtime_diagnostics",
         protocol_version: "2",
         runner_id: "runner-local",
         sent_at: "2026-07-29T00:01:00.000Z",
-        revision: 5,
+        revision: 6,
         runtime_diagnostics: buildDiagnostics({
           antigravity: "error",
           claude: "ready",
@@ -2366,12 +2408,52 @@ describe("RunnerGateway local Computer reconnect wait", () => {
           checkedAt: "2026-07-29T00:01:00.000Z",
         }),
       });
+      expect(gateway.isLocalRuntimeExecutionReady("runner-local", "pi")).toBe(
+        true,
+      );
       expect(events).toEqual([
         "touch:start",
         "touch:end",
         "send:registration_snapshot",
         "ready:runner-local",
       ]);
+
+      // 6. Legacy Daemon omitting `models` (undefined) remains execution-ready
+      //    and passes diagnostic admission while empty `models: []` or
+      //    `model_catalog_error` stays unavailable.
+      const legacyDiagnostic = {
+        type: "antigravity" as const,
+        status: "ready" as const,
+        protocol: "acp" as const,
+        checked_at: "2026-07-29T00:01:15.000Z",
+      } as unknown as RunnerHello["runtime_diagnostics"][number];
+      expect(isRuntimeDiagnosticExecutionReady(legacyDiagnostic)).toBe(true);
+      expect(
+        isRuntimeDiagnosticExecutionReady({
+          ...legacyDiagnostic,
+          models: [],
+        }),
+      ).toBe(false);
+      expect(
+        isRuntimeDiagnosticExecutionReady({
+          ...legacyDiagnostic,
+          model_catalog_error: "catalog read failed",
+        }),
+      ).toBe(false);
+      expect(() =>
+        assertRuntimeDiagnosticReady(
+          {
+            hello: {
+              ...contextHello(),
+              runtimes: ["antigravity"],
+              runtime_diagnostics: [
+                legacyDiagnostic,
+              ] as unknown as RunnerHello["runtime_diagnostics"],
+            },
+          } as ConnectedRunner,
+          "antigravity",
+        ),
+      ).not.toThrow();
 
       connection.disconnect();
     } finally {

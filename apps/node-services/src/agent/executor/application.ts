@@ -543,6 +543,16 @@ export const resolveContextRestoreMaxRetryAttempts = (input: {
   return undefined;
 };
 
+export const resolveContextRestoreRetryCategory = (input: {
+  readonly error: unknown;
+}): "transient_mcp" | "runtime_admission_unavailable" | undefined => {
+  if (isTransientMcpContextResolverFailure(input.error)) return "transient_mcp";
+  if (unwrapRuntimeAdmissionUnavailableError(input.error) !== undefined) {
+    return "runtime_admission_unavailable";
+  }
+  return undefined;
+};
+
 export const resolveContextRestoreExhaustedRunFailure = (input: {
   readonly error: unknown;
   readonly runtime: Readonly<LocalRuntimeSettings>;
@@ -617,6 +627,16 @@ export const createAgentManagerApplication = (
     mode: "work" | "changed",
     stateRevision?: string,
   ): Promise<boolean> => {
+    if (mode === "work") {
+      try {
+        agentManager.noteInputArrived(
+          decodeExecutionContextKey(contextKey),
+          "steered",
+        );
+      } catch {
+        // Invalid context keys are rejected by the store call below.
+      }
+    }
     const record = await runtimeStateContextStore?.claimByKey(
       contextKey,
       mode === "changed",
@@ -877,8 +897,11 @@ export const createAgentManagerApplication = (
       isRecoverable: isRecoverableContextRestoreFailure,
       shouldSuspend: shouldSuspendContextRestoreFailure,
       maxRetryAttempts: resolveContextRestoreMaxRetryAttempts,
+      retryCategory: resolveContextRestoreRetryCategory,
       retryDelayMs: resolveContextRestoreRetryDelayMs,
       exhaustedRunFailure: resolveContextRestoreExhaustedRunFailure,
+      isRuntimeReady: (runtime) =>
+        isLocalRuntimeExecutionReady(runtime, options.runnerGateway),
     },
     shouldActivateOnRestore: async ({ ref }) =>
       stateBackend.kind === "teamhub"

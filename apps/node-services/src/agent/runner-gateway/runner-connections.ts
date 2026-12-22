@@ -206,13 +206,16 @@ export class RunnerConnections {
     runtimeType: LocalRuntimeType,
   ): boolean {
     const connection = this.#connections.get(computerId);
-    return (
-      isServingConnection(connection) &&
-      connection.hello.runtimes.includes(runtimeType) &&
-      connection.hello.runtime_diagnostics.some(
-        ({ type, status }) => type === runtimeType && status === "ready",
-      )
+    if (
+      !isServingConnection(connection) ||
+      !connection.hello.runtimes.includes(runtimeType)
+    ) {
+      return false;
+    }
+    const diagnostic = connection.hello.runtime_diagnostics.find(
+      ({ type }) => type === runtimeType,
     );
+    return isRuntimeDiagnosticExecutionReady(diagnostic);
   }
 
   /** Waits while a Computer that is expected to reconnect is not yet execution-ready. */
@@ -863,22 +866,16 @@ export class RunnerConnections {
               envelope.agent_runners,
             );
         }
-        const previousReadyModelCounts = new Map<LocalRuntimeType, number>();
+        const previouslyExecutionReady = new Set<LocalRuntimeType>();
         for (const diagnostic of connection.hello.runtime_diagnostics) {
-          if (diagnostic.status === "ready") {
-            previousReadyModelCounts.set(
-              diagnostic.type,
-              diagnosticOfferedModelCount(diagnostic),
-            );
+          if (isRuntimeDiagnosticExecutionReady(diagnostic)) {
+            previouslyExecutionReady.add(diagnostic.type);
           }
         }
         for (const diagnostic of envelope.runtime_diagnostics) {
-          if (diagnostic.status !== "ready") continue;
-          const previousCount = previousReadyModelCounts.get(diagnostic.type);
-          const nextCount = diagnosticOfferedModelCount(diagnostic);
           if (
-            previousCount === undefined ||
-            (previousCount === 0 && nextCount > 0)
+            isRuntimeDiagnosticExecutionReady(diagnostic) &&
+            !previouslyExecutionReady.has(diagnostic.type)
           ) {
             becameReady = true;
             break;
@@ -1866,15 +1863,32 @@ export const assertRuntimeDiagnosticReady = (
       },
     );
   }
+  if (!hasDiagnosticOfferedModels(runtimeDiagnostic)) {
+    const diagnosticCode =
+      runtimeDiagnostic.error?.code ?? "RUNTIME_MODEL_CATALOG_EMPTY";
+    throw new LocalRuntimeAdmissionUnavailableError(
+      `Local Computer runtime "${runtimeType}" is unavailable (status: ready, ${diagnosticCode})`,
+      {
+        diagnosticStatus: "ready",
+        diagnosticCode,
+      },
+    );
+  }
 };
 
-const diagnosticOfferedModelCount = (
+const hasDiagnosticOfferedModels = (
   diagnostic: RunnerHello["runtime_diagnostics"][number],
-): number => {
-  if (diagnostic.model_catalog_error) return 0;
-  if (diagnostic.models === undefined) return 1;
-  return diagnostic.models.length;
+): boolean => {
+  if (diagnostic.model_catalog_error) return false;
+  // Legacy Daemons omit `models` and rely on DEFAULT_LOCAL_RUNTIME_MODELS.
+  if (diagnostic.models === undefined) return true;
+  return diagnostic.models.length > 0;
 };
+
+export const isRuntimeDiagnosticExecutionReady = (
+  diagnostic: RunnerHello["runtime_diagnostics"][number] | undefined,
+): boolean =>
+  diagnostic?.status === "ready" && hasDiagnosticOfferedModels(diagnostic);
 
 // TeamHub treats a connection observation as fresh for 60s.
 const LAST_SEEN_WRITE_INTERVAL_MS = 20_000;

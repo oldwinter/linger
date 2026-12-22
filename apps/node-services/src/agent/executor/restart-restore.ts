@@ -252,6 +252,7 @@ export const restoreRecentlyUsedContexts = async (
     let firstRuntimeUnavailableAt: number | undefined;
     let runtimeUnavailableTimerRetries = 0;
     let runtimeUnavailableWakeRetries = 0;
+    let runtimeUnavailableReAdmitRetries = 0;
     let recoverableRetries = 0;
     let trackingRuntimeUnavailable = false;
     try {
@@ -266,6 +267,7 @@ export const restoreRecentlyUsedContexts = async (
           async (): Promise<
             | { readonly done: true; readonly outcome: AttemptOutcome }
             | { readonly done: false; readonly error: unknown }
+            | { readonly done: "re_admit" }
           > => {
             if (stopped || signal.aborted) {
               return { done: true, outcome: { status: "skipped" } };
@@ -286,6 +288,47 @@ export const restoreRecentlyUsedContexts = async (
               computerId = admission.computerId;
               readyEpochBefore = readyEpoch(computerId);
               const outcome = await deps.restore(ref);
+              if (outcome.status === "runtime_unavailable") {
+                // Runtime degraded after outer admission (e.g. during claim).
+                // Arm ready notifications before re-checking admission so a
+                // concurrent recovery cannot slip between check and park.
+                ensureSubscription();
+                const recheckEpochBefore = readyEpoch(computerId);
+                const recheck = await deps.admit(ref);
+                if (stopped || signal.aborted) {
+                  return { done: true, outcome: { status: "skipped" } };
+                }
+                if (recheck.status === "ineligible") {
+                  return { done: true, outcome: { status: "ineligible" } };
+                }
+                if (recheck.status === "offline") {
+                  if (
+                    readyEpoch(recheck.computerId) !== recheckEpochBefore &&
+                    runtimeUnavailableReAdmitRetries <
+                      MAX_RUNTIME_UNAVAILABLE_READY_WAKES
+                  ) {
+                    return { done: "re_admit" };
+                  }
+                  return { done: true, outcome: recheck };
+                }
+                if (
+                  runtimeUnavailableReAdmitRetries <
+                  MAX_RUNTIME_UNAVAILABLE_READY_WAKES
+                ) {
+                  return { done: "re_admit" };
+                }
+                const targetComputerId = recheck.computerId ?? computerId;
+                return targetComputerId !== undefined
+                  ? {
+                      done: true,
+                      outcome: {
+                        status: "offline",
+                        computerId: targetComputerId,
+                        reason: "runtime_unavailable",
+                      },
+                    }
+                  : { done: true, outcome: { status: "skipped" } };
+              }
               if (outcome.status !== "failed") {
                 return { done: true, outcome: { status: outcome.status } };
               }
@@ -295,6 +338,10 @@ export const restoreRecentlyUsedContexts = async (
             }
           },
         );
+        if (step.done === "re_admit") {
+          runtimeUnavailableReAdmitRetries += 1;
+          continue;
+        }
         if (step.done) return step.outcome;
         const { error } = step;
         if (stopped || signal.aborted) return { status: "skipped" };
@@ -473,7 +520,7 @@ export const restoreRecentlyUsedContexts = async (
 };
 
 export type ContextPreparationOutcome =
-  | { readonly status: "restored" | "skipped" }
+  | { readonly status: "restored" | "skipped" | "runtime_unavailable" }
   | { readonly status: "failed"; readonly error: unknown };
 
 /** Runs at most `limit` operations at once; waiters go by lowest priority. */

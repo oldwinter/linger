@@ -96,16 +96,37 @@ interface PendingContext<TRuntimeSettings> {
   readonly promise: Promise<ContextExecutor<TRuntimeSettings>>;
 }
 
+interface PendingExhaustedSuspend {
+  readonly error: unknown;
+  readonly failure: RuntimeExecutionFailure;
+  readonly cutoffTimestampMs: number;
+  readonly freshInputRevisionAtStart: number;
+  readonly readyWakeGenerationAtStart: number;
+}
+
 interface DeferredContextRestore<TRuntimeSettings> {
   readonly timer: ReturnType<typeof setTimeout>;
   readonly record: ExecutionContextRecord;
   readonly bootstrap: ContextBootstrap;
   readonly runtime: TRuntimeSettings;
   readonly retryAttempt: number;
-  /** Consecutive retry attempts spent against a finite maxRetryAttempts budget. */
-  readonly budgetedRetryAttempt: number;
+  /** Consecutive retries spent per bounded failure category. */
+  readonly retryCountsByCategory?: ReadonlyMap<string, number>;
   /** Scheduled by a successful unbind cleanup, not by a failed activation. */
   readonly afterUnbind?: boolean;
+  /**
+   * Set when retry_exhausted failPendingRuns or requeue threw transiently so
+   * reconciliation finishes (using the same claim_id) before suspending.
+   */
+  readonly pendingExhaustedSuspend?: PendingExhaustedSuspend;
+}
+
+interface InFlightRestoreAttempt<TRuntimeSettings> {
+  readonly key: string;
+  readonly ref: ExecutionContextRef;
+  readonly runtime: TRuntimeSettings;
+  wokenByReady: boolean;
+  readonly readyGenerationAtStart: number;
 }
 
 export interface ContextRestoreFailure<TRuntimeSettings> {
@@ -137,6 +158,14 @@ export interface ContextRestoreRecovery<TRuntimeSettings> {
     | ((
         failure: ContextRestoreFailure<TRuntimeSettings>,
       ) => number | undefined);
+  /**
+   * Classifies bounded retry failures into independent retry-budget categories
+   * so one failure class (e.g. transient MCP) cannot consume another class's
+   * budget (e.g. Local Runtime admission unavailability).
+   */
+  readonly retryCategory?: (
+    failure: ContextRestoreFailure<TRuntimeSettings>,
+  ) => string | undefined;
   readonly retryDelayMs?:
     | number
     | ((failure: ContextRestoreRetryFailure<TRuntimeSettings>) => number);
@@ -144,6 +173,8 @@ export interface ContextRestoreRecovery<TRuntimeSettings> {
   readonly exhaustedRunFailure?: (
     failure: ContextRestoreFailure<TRuntimeSettings>,
   ) => RuntimeExecutionFailure | undefined;
+  /** Live readiness probe used to abort stale exhaustion sweeps and missed ready races. */
+  readonly isRuntimeReady?: (runtime: Readonly<TRuntimeSettings>) => boolean;
 }
 
 export interface ExecutorRegistryDependencies<TRuntimeSettings> {
@@ -256,6 +287,14 @@ export class ExecutorRegistry<
     string,
     DeferredContextRestore<TRuntimeSettings>
   >();
+  readonly #inFlightRestoreAttempts = new Map<
+    string,
+    InFlightRestoreAttempt<TRuntimeSettings>[]
+  >();
+  #readyWakeGeneration = 0;
+  #nextInputRevision = 0;
+  readonly #contextWakeRevisions = new Map<string, number>();
+  readonly #contextFreshInputRevisions = new Map<string, number>();
   #restoreInProgress = 0;
   readonly #restoreDemandedContextKeys = new Set<string>();
   readonly #preparationContextKeys = new Set<string>();
@@ -350,6 +389,7 @@ export class ExecutorRegistry<
     },
     canRunMaintenance: (runtime) => this.#canRunMaintenance?.(runtime) === true,
     isSuperseded: (context) => this.#isSuperseded(context),
+    noteInputArrived: (ref, source) => this.noteInputArrived(ref, source),
     takeUpQueuedInputSlow: (context, kind) =>
       this.#takeUpQueuedInputSlow(context, kind),
   };
@@ -641,67 +681,77 @@ export class ExecutorRegistry<
                   `Execution Context ${encodeExecutionContextRef(record.ref)} has no registered Agent`,
                 );
               }
-              try {
-                const shouldActivate = await this.#restoreRequiresActivation(
-                  record,
-                  ghost.runtime,
-                );
-                if (record.targetResidency === "active") {
-                  if (shouldActivate) {
-                    activationCandidateCount += 1;
-                  } else {
-                    deferredActiveCount += 1;
-                    const key = encodeExecutionContextRef(record.ref);
-                    if (!this.#lazyRestoreReasons.has(key)) {
-                      this.#lazyRestoreReasons.set(key, "restart");
+              await this.#withInFlightRestoreAttempt(
+                record.ref,
+                ghost.runtime,
+                async (inFlightAttempt) => {
+                  try {
+                    const shouldActivate =
+                      await this.#restoreRequiresActivation(
+                        record,
+                        ghost.runtime,
+                      );
+                    if (record.targetResidency === "active") {
+                      if (shouldActivate) {
+                        activationCandidateCount += 1;
+                      } else {
+                        deferredActiveCount += 1;
+                        const key = encodeExecutionContextRef(record.ref);
+                        if (!this.#lazyRestoreReasons.has(key)) {
+                          this.#lazyRestoreReasons.set(key, "restart");
+                        }
+                      }
                     }
+                    if (!ghost.actorId) {
+                      this.#scheduleMaterialization(record, bootstrap);
+                      return;
+                    }
+                    const context = await this.#materializeContext(
+                      record,
+                      bootstrap,
+                    );
+                    if (shouldActivate) {
+                      await context.requestActive("restore");
+                    }
+                  } catch (error) {
+                    if (error instanceof TerminalExecutionContextError) return;
+                    if (
+                      this.#shouldSuspendRestoreFailure(
+                        record.ref,
+                        ghost.runtime,
+                        error,
+                      )
+                    ) {
+                      await this.#suspendRestoreTarget(
+                        record,
+                        error,
+                        "rejected",
+                        ghost.runtime,
+                        bootstrap,
+                      );
+                      return;
+                    }
+                    if (
+                      !this.#isRecoverableRestoreFailure(
+                        record.ref,
+                        ghost.runtime,
+                        error,
+                      )
+                    ) {
+                      throw error;
+                    }
+                    await this.#scheduleRestoreRetry(
+                      record,
+                      bootstrap,
+                      ghost.runtime,
+                      error,
+                      1,
+                      undefined,
+                      inFlightAttempt,
+                    );
                   }
-                }
-                if (!ghost.actorId) {
-                  this.#scheduleMaterialization(record, bootstrap);
-                  return;
-                }
-                const context = await this.#materializeContext(
-                  record,
-                  bootstrap,
-                );
-                if (shouldActivate) {
-                  await context.requestActive("restore");
-                }
-              } catch (error) {
-                if (error instanceof TerminalExecutionContextError) return;
-                if (
-                  this.#shouldSuspendRestoreFailure(
-                    record.ref,
-                    ghost.runtime,
-                    error,
-                  )
-                ) {
-                  await this.#suspendRestoreTarget(
-                    record,
-                    error,
-                    "rejected",
-                    ghost.runtime,
-                  );
-                  return;
-                }
-                if (
-                  !this.#isRecoverableRestoreFailure(
-                    record.ref,
-                    ghost.runtime,
-                    error,
-                  )
-                ) {
-                  throw error;
-                }
-                await this.#scheduleRestoreRetry(
-                  record,
-                  bootstrap,
-                  ghost.runtime,
-                  error,
-                  1,
-                );
-              }
+                },
+              );
             },
             () => {
               const ghost = ghostsByAgentId.get(record.ref.agentId);
@@ -765,10 +815,23 @@ export class ExecutorRegistry<
     });
   }
 
+  noteInputArrived(
+    ref: Readonly<ExecutionContextRef>,
+    source: "queued" | "steered" | "foreground" = "foreground",
+  ): void {
+    const key = encodeExecutionContextRef(ref);
+    this.#nextInputRevision += 1;
+    this.#contextWakeRevisions.set(key, this.#nextInputRevision);
+    if (source !== "steered") {
+      this.#contextFreshInputRevisions.set(key, this.#nextInputRevision);
+    }
+  }
+
   wakeDeferredContextRestores(
     matches: (target: ContextRestoreTarget<TRuntimeSettings>) => boolean,
   ): number {
     if (this.#closePromise) return 0;
+    this.#readyWakeGeneration += 1;
     let wakeCount = 0;
     for (const [key, deferred] of this.#deferredContextRestores) {
       if (!matches({ ref: deferred.record.ref, runtime: deferred.runtime })) {
@@ -778,6 +841,13 @@ export class ExecutorRegistry<
       this.#deferredContextRestores.delete(key);
       this.#launchRestoreRetry(deferred);
       wakeCount += 1;
+    }
+    for (const attempts of this.#inFlightRestoreAttempts.values()) {
+      for (const inFlight of attempts) {
+        if (matches({ ref: inFlight.ref, runtime: inFlight.runtime })) {
+          inFlight.wokenByReady = true;
+        }
+      }
     }
     return wakeCount;
   }
@@ -796,7 +866,9 @@ export class ExecutorRegistry<
     const presencePreparation = this.#presencePreparation;
     if (!presencePreparation) return;
     const target = Object.freeze({ ...ref }) as Readonly<ExecutionContextRef>;
+    const key = encodeExecutionContextRef(target);
     const queuedAt = Date.now();
+    const wakeRevisionAtQueue = this.#contextWakeRevisions.get(key) ?? 0;
     // Bind inside the Context queue: the bind's store-sync callback queues
     // behind this operation, so it cannot release the Context before activation.
     const operation = this.#presencePreparationOperations.run(() =>
@@ -808,8 +880,9 @@ export class ExecutorRegistry<
         if (
           this.#closePromise ||
           this.#deletingAgents.has(target.agentId) ||
-          this.#terminalContextKeys.has(encodeExecutionContextRef(target)) ||
-          this.#deferredContextRestores.has(encodeExecutionContextRef(target))
+          this.#terminalContextKeys.has(key) ||
+          this.#deferredContextRestores.has(key) ||
+          (this.#contextWakeRevisions.get(key) ?? 0) !== wakeRevisionAtQueue
         )
           return;
         const ghost = await this.#ghostStore.get(target.agentId);
@@ -826,6 +899,7 @@ export class ExecutorRegistry<
             "room_presence",
             undefined,
             options,
+            wakeRevisionAtQueue,
           );
       }),
     );
@@ -849,12 +923,14 @@ export class ExecutorRegistry<
   ): Promise<ContextPreparationOutcome> {
     return this.#duringOpen(() => {
       const target = Object.freeze({ ...ref }) as Readonly<ExecutionContextRef>;
+      const key = encodeExecutionContextRef(target);
       const queuedAt = Date.now();
+      const wakeRevisionAtQueue = this.#contextWakeRevisions.get(key) ?? 0;
       return this.#agentLifecycle.runContext(target, async () => {
-        const key = encodeExecutionContextRef(target);
         if (
           this.#deferredContextRestores.has(key) ||
-          this.#hasReadyRuntime(key)
+          this.#hasReadyRuntime(key) ||
+          (this.#contextWakeRevisions.get(key) ?? 0) !== wakeRevisionAtQueue
         ) {
           return { status: "skipped" };
         }
@@ -865,6 +941,8 @@ export class ExecutorRegistry<
           queuedAt,
           "restart_restore",
           admitsRuntime,
+          undefined,
+          wakeRevisionAtQueue,
         );
       });
     }, ref);
@@ -884,10 +962,18 @@ export class ExecutorRegistry<
     const request = { retry: false };
     this.#preparationRequests.set(key, request);
     const queuedAt = Date.now();
+    const wakeRevisionAtQueue = this.#contextWakeRevisions.get(key) ?? 0;
     const operation = this.#preparationOperations
       .run(() =>
         this.#agentLifecycle.runContext(target, () =>
-          this.#prepareContext(target, queuedAt),
+          this.#prepareContext(
+            target,
+            queuedAt,
+            "room_preparation",
+            undefined,
+            undefined,
+            wakeRevisionAtQueue,
+          ),
         ),
       )
       .catch((error: unknown) => {
@@ -935,6 +1021,7 @@ export class ExecutorRegistry<
   async submitTrustedTurn(
     delivery: ExecutionContextMessageDelivery,
   ): Promise<{ readonly agentRunRef: string }> {
+    this.noteInputArrived(delivery.target, "foreground");
     return this.#duringOpen(async () => {
       const context = await this.#ensureMaterializedContext(
         delivery.target,
@@ -942,7 +1029,11 @@ export class ExecutorRegistry<
       );
       const runId = await context.acceptTrustedTurn(delivery.messages);
       try {
-        await context.requestActive("trusted_turn");
+        await this.#withInFlightRestoreAttempt(
+          delivery.target,
+          context.runtime,
+          () => context.requestActive("trusted_turn"),
+        );
       } catch (error) {
         this.#contextLogger(delivery.target).log(
           "warn",
@@ -959,6 +1050,7 @@ export class ExecutorRegistry<
     readonly target: ExecutionContextRef;
     readonly message: Message;
   }): Promise<{ readonly agentRunRef: string } | null> {
+    this.noteInputArrived(delivery.target, "foreground");
     return this.#duringOpen(async () => {
       const context = this.#contexts.get(
         encodeExecutionContextRef(delivery.target),
@@ -1030,17 +1122,21 @@ export class ExecutorRegistry<
   }
 
   async startContext(ref: ExecutionContextRef): Promise<void> {
+    this.noteInputArrived(ref, "foreground");
     return this.#duringOpen(
       () =>
         this.#agentLifecycle.runContext(ref, async () => {
           const context = await this.#ensureMaterializedContext(ref, false);
-          await context.requestActive("start");
+          await this.#withInFlightRestoreAttempt(ref, context.runtime, () =>
+            context.requestActive("start"),
+          );
         }),
       ref,
     );
   }
 
   async resumeContext(ref: ExecutionContextRef): Promise<void> {
+    this.noteInputArrived(ref, "foreground");
     return this.#duringOpen(
       () =>
         this.#agentLifecycle.runContext(ref, async () => {
@@ -1053,7 +1149,9 @@ export class ExecutorRegistry<
             );
           }
           const context = await this.#materializeCurrentContextRevision(record);
-          await context.requestActive("resume");
+          await this.#withInFlightRestoreAttempt(ref, context.runtime, () =>
+            context.requestActive("resume"),
+          );
         }),
       ref,
     );
@@ -1551,17 +1649,23 @@ export class ExecutorRegistry<
     source: PreparationSource = "room_preparation",
     admitsRuntime?: (runtime: Readonly<TRuntimeSettings>) => boolean,
     presenceOptions?: ProviderPresencePrepareOptions,
+    wakeRevisionAtQueue?: number,
   ): Promise<ContextPreparationOutcome> {
     const preparationStartedAt = Date.now();
     const queueWaitMs = preparationStartedAt - queuedAt;
     const key = encodeExecutionContextRef(ref);
+    const wakeRevisionBefore =
+      wakeRevisionAtQueue ?? this.#contextWakeRevisions.get(key) ?? 0;
+    const hasForegroundWake = (): boolean =>
+      (this.#contextWakeRevisions.get(key) ?? 0) !== wakeRevisionBefore;
     const presence = source === "room_presence";
     const restart = source === "restart_restore";
     if (
       this.#closePromise ||
       this.#deletingAgents.has(ref.agentId) ||
       this.#terminalContextKeys.has(key) ||
-      this.#deferredContextRestores.has(key)
+      this.#deferredContextRestores.has(key) ||
+      hasForegroundWake()
     ) {
       return { status: "skipped" };
     }
@@ -1625,32 +1729,35 @@ export class ExecutorRegistry<
     }
     if (!record) return { status: "skipped" };
     // A presence hint was admitted before its bind; a skip releases the idle
-    // Context the bind took.
+    // Context the bind took unless foreground input already queued behind us.
     const ghost = await this.#ghostStore.get(ref.agentId);
     if (
       record.terminalReason !== undefined ||
       (source === "room_preparation" &&
         record.targetResidency !== "suspended") ||
       !ghost ||
-      !(
-        presence ||
-        (restart
-          ? admitsRuntime?.(ghost.runtime)
-          : this.#shouldPrepareContext?.({
-              ref: record.ref,
-              runtime: ghost.runtime,
-            }))
-      )
+      (!presence &&
+        !restart &&
+        !this.#shouldPrepareContext?.({
+          ref: record.ref,
+          runtime: ghost.runtime,
+        }))
     ) {
-      if (record.targetResidency === "suspended")
+      if (record.targetResidency === "suspended" && !hasForegroundWake())
         await this.#releaseIdleContext(record.ref);
       return { status: "skipped" };
+    }
+    if (restart && admitsRuntime && !admitsRuntime(ghost.runtime)) {
+      if (record.targetResidency === "suspended" && !hasForegroundWake())
+        await this.#releaseIdleContext(record.ref);
+      return { status: "runtime_unavailable" };
     }
     if (
       this.#closePromise ||
       this.#deletingAgents.has(ref.agentId) ||
       this.#terminalContextKeys.has(key) ||
-      this.#deferredContextRestores.has(key)
+      this.#deferredContextRestores.has(key) ||
+      hasForegroundWake()
     ) {
       return { status: "skipped" };
     }
@@ -1661,6 +1768,7 @@ export class ExecutorRegistry<
       this.#deletingAgents.has(ref.agentId) ||
       this.#terminalContextKeys.has(key) ||
       this.#deferredContextRestores.has(key) ||
+      hasForegroundWake() ||
       context.status === "stopped" ||
       (presence || restart
         ? this.#hasReadyRuntime(key) ||
@@ -1697,24 +1805,39 @@ export class ExecutorRegistry<
       if (presence) context.prestartProviderForPresence(presenceOptions);
       return { status: "restored" };
     } catch (error) {
-      // Real input takes over the active intention synchronously. A background
-      // failure must never suspend work that arrived during preparation, nor
-      // clobber a Context that already targeted active residency beforehand.
+      // Real input takes over the active intention synchronously (including a
+      // wake queued behind our per-Context lifecycle lock). A background
+      // failure must never suspend or release work that arrived during
+      // preparation, nor clobber a Context that already targeted active
+      // residency beforehand.
       const currentContext = this.#contexts.get(key);
+      const inputArrivedDuringPreparation =
+        hasForegroundWake() || context.hasPendingWork();
       if (context.preparation !== null) {
-        if (!wasSuspended) {
+        if (!wasSuspended || inputArrivedDuringPreparation) {
           context.clearPreparation();
+          if (inputArrivedDuringPreparation) {
+            // Clear the abandoned background preparation's failure so a queued
+            // store_sync does not re-throw it into a backoff ahead of the
+            // incoming foreground wake.
+            context.clearAutomaticActivationFailure();
+          }
           if (presence || restart) {
             logger.log(
               "info",
               presence
                 ? "binding.presence_preparation_abandoned"
                 : "binding.restart_restore_abandoned",
-              { error },
+              { error, inputArrivedDuringPreparation },
             );
-            return restart && !isActivationPending(error)
+            return restart &&
+              !isActivationPending(error) &&
+              !inputArrivedDuringPreparation
               ? { status: "failed", error }
               : { status: "skipped" };
+          }
+          if (inputArrivedDuringPreparation) {
+            return { status: "skipped" };
           }
         } else {
           this.#clearRestoreRetry(ref);
@@ -1731,7 +1854,9 @@ export class ExecutorRegistry<
             // arrived while the Runtime was being suspended.
             if (
               context.targetResidency === "suspended" &&
-              !context.activationInFlight
+              !context.activationInFlight &&
+              !hasForegroundWake() &&
+              !context.hasPendingWork()
             )
               await this.#releaseIdleContext(
                 ref,
@@ -1859,13 +1984,70 @@ export class ExecutorRegistry<
     }
   }
 
+  #beginInFlightRestoreAttempt(
+    ref: ExecutionContextRef,
+    runtime: TRuntimeSettings,
+  ): {
+    readonly attempt: InFlightRestoreAttempt<TRuntimeSettings>;
+    readonly release: () => void;
+  } {
+    const key = encodeExecutionContextRef(ref);
+    const attempt: InFlightRestoreAttempt<TRuntimeSettings> = {
+      key,
+      ref,
+      runtime,
+      wokenByReady: false,
+      readyGenerationAtStart: this.#readyWakeGeneration,
+    };
+    let attempts = this.#inFlightRestoreAttempts.get(key);
+    if (!attempts) {
+      attempts = [];
+      this.#inFlightRestoreAttempts.set(key, attempts);
+    }
+    attempts.push(attempt);
+    let released = false;
+    return {
+      attempt,
+      release: () => {
+        if (released) return;
+        released = true;
+        const list = this.#inFlightRestoreAttempts.get(key);
+        if (!list) return;
+        const index = list.indexOf(attempt);
+        if (index !== -1) list.splice(index, 1);
+        if (list.length === 0) {
+          this.#inFlightRestoreAttempts.delete(key);
+        }
+      },
+    };
+  }
+
+  async #withInFlightRestoreAttempt<T>(
+    ref: ExecutionContextRef,
+    runtime: TRuntimeSettings,
+    operation: (
+      attempt: InFlightRestoreAttempt<TRuntimeSettings>,
+    ) => Promise<T>,
+  ): Promise<T> {
+    const { attempt, release } = this.#beginInFlightRestoreAttempt(
+      ref,
+      runtime,
+    );
+    try {
+      return await operation(attempt);
+    } finally {
+      release();
+    }
+  }
+
   async #scheduleRestoreRetry(
     record: ExecutionContextRecord,
     bootstrap: ContextBootstrap,
     runtime: TRuntimeSettings,
     error: unknown,
     retryAttempt: number,
-    previousBudgetedRetryAttempt = 0,
+    previousRetryCountsByCategory?: ReadonlyMap<string, number>,
+    inFlightAttempt?: InFlightRestoreAttempt<TRuntimeSettings>,
   ): Promise<void> {
     const key = encodeExecutionContextRef(record.ref);
     if (
@@ -1877,16 +2059,62 @@ export class ExecutorRegistry<
     ) {
       return;
     }
+    // If a matching ready event arrived while this attempt was in flight
+    // (between reading state / failing activation and writing back to
+    // #deferredContextRestores), retry immediately instead of sleeping for a
+    // full backoff cycle or exhausting on a stale failure.
+    const activeAttempts = this.#inFlightRestoreAttempts.get(key);
+    const currentAttempt =
+      inFlightAttempt ?? activeAttempts?.[activeAttempts.length - 1];
+    const readyWakeArrivedInFlight =
+      currentAttempt !== undefined &&
+      !this.#unboundStopAttempts.has(key) &&
+      (currentAttempt.wokenByReady ||
+        (this.#readyWakeGeneration !== currentAttempt.readyGenerationAtStart &&
+          this.#restoreRecovery?.isRuntimeReady?.(runtime) === true));
+    if (readyWakeArrivedInFlight && currentAttempt) {
+      currentAttempt.wokenByReady = false;
+      if (!this.#deferredContextRestores.has(key)) {
+        this.#contextLogger(record.ref).log(
+          "info",
+          "activation.restore_immediate_retry_on_ready",
+          { retryAttempt },
+        );
+        this.#launchRestoreRetry({
+          record,
+          bootstrap,
+          runtime,
+          retryAttempt,
+          ...(previousRetryCountsByCategory
+            ? { retryCountsByCategory: previousRetryCountsByCategory }
+            : {}),
+        });
+      }
+      return;
+    }
     const failure = { error, ref: record.ref, runtime };
     const maxRetryAttempts = this.#configuredMaxRetryAttempts(failure);
-    const budgetedRetryAttempt =
-      maxRetryAttempts === undefined ? 0 : previousBudgetedRetryAttempt + 1;
+    const retryCategory =
+      maxRetryAttempts === undefined
+        ? undefined
+        : this.#resolveRetryCategory(failure);
+    const categoryRetryAttempt =
+      retryCategory === undefined
+        ? 0
+        : (previousRetryCountsByCategory?.get(retryCategory) ?? 0) + 1;
+    const nextRetryCountsByCategory =
+      retryCategory === undefined
+        ? previousRetryCountsByCategory
+        : new Map(previousRetryCountsByCategory ?? undefined).set(
+            retryCategory,
+            categoryRetryAttempt,
+          );
     if (
       maxRetryAttempts !== undefined &&
-      budgetedRetryAttempt === 1 &&
+      retryCategory !== undefined &&
       !this.#unboundStopAttempts.has(key)
     ) {
-      retryAttempt = 1;
+      retryAttempt = categoryRetryAttempt;
     }
     retryAttempt = Math.max(
       retryAttempt,
@@ -1894,7 +2122,7 @@ export class ExecutorRegistry<
     );
     if (
       maxRetryAttempts !== undefined &&
-      budgetedRetryAttempt > maxRetryAttempts
+      categoryRetryAttempt > maxRetryAttempts
     ) {
       // Keep suspension inside the caller's lifecycle operation: store sync must
       // re-read the persisted suspended state before it can reconcile again.
@@ -1903,6 +2131,7 @@ export class ExecutorRegistry<
         error,
         "retry_exhausted",
         runtime,
+        bootstrap,
       );
       return;
     }
@@ -1940,29 +2169,102 @@ export class ExecutorRegistry<
       bootstrap,
       runtime,
       retryAttempt,
-      budgetedRetryAttempt,
+      ...(nextRetryCountsByCategory
+        ? { retryCountsByCategory: nextRetryCountsByCategory }
+        : {}),
+    });
+  }
+
+  #scheduleExhaustedSuspendReconcile(
+    record: ExecutionContextRecord,
+    bootstrap: ContextBootstrap,
+    runtime: TRuntimeSettings,
+    pendingExhaustedSuspend: PendingExhaustedSuspend,
+    reconcileAttempt: number,
+    reconcileError: unknown,
+  ): void {
+    const key = encodeExecutionContextRef(record.ref);
+    if (
+      this.#closePromise ||
+      this.#deletingAgents.has(record.ref.agentId) ||
+      this.#terminalContextKeys.has(key) ||
+      this.#deferredContextRestores.has(key)
+    ) {
+      return;
+    }
+    const retryDelayMs = Math.min(
+      30_000,
+      RESTORE_RETRY_DELAY_MS *
+        2 ** Math.min(5, Math.max(0, reconcileAttempt - 1)),
+    );
+    this.#contextLogger(record.ref).log(
+      "warn",
+      "activation.restore_exhaustion_reconcile_deferred",
+      {
+        error: reconcileError,
+        retryAttempt: reconcileAttempt,
+        retryDelayMs,
+      },
+    );
+    const timer = setTimeout(() => {
+      const deferred = this.#deferredContextRestores.get(key);
+      if (!deferred || deferred.timer !== timer) return;
+      this.#deferredContextRestores.delete(key);
+      this.#launchRestoreRetry(deferred);
+    }, retryDelayMs);
+    timer.unref();
+    this.#deferredContextRestores.set(key, {
+      timer,
+      record,
+      bootstrap,
+      runtime,
+      retryAttempt: reconcileAttempt,
+      pendingExhaustedSuspend,
     });
   }
 
   #launchRestoreRetry(
-    deferred: DeferredContextRestore<TRuntimeSettings>,
+    deferred: Omit<DeferredContextRestore<TRuntimeSettings>, "timer">,
   ): void {
-    const operation = this.#agentLifecycle.runContext(deferred.record.ref, () =>
-      this.#restoreOperations.run(() =>
-        this.#retryRestore(
-          deferred.record,
-          deferred.bootstrap,
-          deferred.runtime,
-          deferred.retryAttempt,
-          deferred.budgetedRetryAttempt,
-        ),
-      ),
+    // Register in-flight synchronously before queueing runContext so there is
+    // zero gap between deleting from #deferredContextRestores and writing back
+    // if a ready callback arrives in flight.
+    const { attempt, release } = this.#beginInFlightRestoreAttempt(
+      deferred.record.ref,
+      deferred.runtime,
     );
+    const operation = this.#agentLifecycle
+      .runContext(deferred.record.ref, () =>
+        this.#restoreOperations.run(() =>
+          this.#retryRestore(
+            deferred.record,
+            deferred.bootstrap,
+            deferred.runtime,
+            deferred.retryAttempt,
+            deferred.retryCountsByCategory,
+            deferred.pendingExhaustedSuspend,
+            attempt,
+          ),
+        ),
+      )
+      .finally(release);
     this.#trackBackground(
       operation,
       deferred.record.ref,
       "activation.restore_retry_failed",
     );
+  }
+
+  #resolveRetryCategory(
+    failure: ContextRestoreFailure<TRuntimeSettings>,
+  ): string {
+    if (this.#restoreRecovery?.retryCategory) {
+      return this.#restoreRecovery.retryCategory(failure) ?? "default";
+    }
+    if (unwrapRuntimeAdmissionUnavailableError(failure.error) !== undefined) {
+      return "runtime_admission_unavailable";
+    }
+    return "default";
   }
 
   #configuredMaxRetryAttempts(
@@ -2018,7 +2320,9 @@ export class ExecutorRegistry<
     bootstrap: ContextBootstrap,
     runtime: TRuntimeSettings,
     retryAttempt: number,
-    budgetedRetryAttempt = 0,
+    retryCountsByCategory?: ReadonlyMap<string, number>,
+    pendingExhaustedSuspend?: PendingExhaustedSuspend,
+    inFlightAttempt?: InFlightRestoreAttempt<TRuntimeSettings>,
   ): Promise<void> {
     if (this.#closePromise || this.#deletingAgents.has(record.ref.agentId)) {
       return;
@@ -2037,13 +2341,25 @@ export class ExecutorRegistry<
       // failures; the next attempt must re-read current residency and fencing.
       if (!(error instanceof TeamHubRuntimeStateError) || !error.retryable)
         throw error;
+      if (pendingExhaustedSuspend) {
+        this.#scheduleExhaustedSuspendReconcile(
+          record,
+          bootstrap,
+          runtime,
+          pendingExhaustedSuspend,
+          retryAttempt + 1,
+          error,
+        );
+        return;
+      }
       await this.#scheduleRestoreRetry(
         record,
         bootstrap,
         runtime,
         error,
         retryAttempt + 1,
-        budgetedRetryAttempt,
+        retryCountsByCategory,
+        inFlightAttempt,
       );
       return;
     }
@@ -2062,6 +2378,18 @@ export class ExecutorRegistry<
       )
     )
       return;
+    if (pendingExhaustedSuspend) {
+      await this.#suspendRestoreTarget(
+        current,
+        pendingExhaustedSuspend.error,
+        "retry_exhausted",
+        runtime,
+        bootstrap,
+        pendingExhaustedSuspend,
+        retryAttempt,
+      );
+      return;
+    }
     try {
       const context = await this.#materializeCurrentContextRevision(
         current,
@@ -2082,7 +2410,13 @@ export class ExecutorRegistry<
       );
     } catch (error) {
       if (this.#shouldSuspendRestoreFailure(record.ref, runtime, error)) {
-        await this.#suspendRestoreTarget(current, error, "rejected", runtime);
+        await this.#suspendRestoreTarget(
+          current,
+          error,
+          "rejected",
+          runtime,
+          bootstrap,
+        );
         return;
       }
       if (!this.#isRecoverableRestoreFailure(record.ref, runtime, error)) {
@@ -2094,7 +2428,8 @@ export class ExecutorRegistry<
         runtime,
         error,
         retryAttempt + 1,
-        budgetedRetryAttempt,
+        retryCountsByCategory,
+        inFlightAttempt,
       );
     }
   }
@@ -2104,19 +2439,116 @@ export class ExecutorRegistry<
     error: unknown,
     reason: "rejected" | "retry_exhausted",
     runtime?: TRuntimeSettings,
+    bootstrap: ContextBootstrap = "restored",
+    existingExhausted?: PendingExhaustedSuspend,
+    reconcileAttempt = 0,
   ): Promise<void> {
     this.#clearRestoreRetry(record.ref);
     const key = encodeExecutionContextRef(record.ref);
     const context = this.#contexts.get(key);
     if (context) {
       if (reason === "retry_exhausted") {
-        const failure = this.#resolveExhaustedRunFailure(
-          record.ref,
-          runtime ?? context.runtime,
-          error,
-        );
+        const resolvedRuntime = runtime ?? context.runtime;
+        const failure =
+          existingExhausted?.failure ??
+          this.#resolveExhaustedRunFailure(record.ref, resolvedRuntime, error);
         if (failure) {
-          await context.failPendingRuns(failure);
+          const exhaustedState: PendingExhaustedSuspend = existingExhausted ?? {
+            error,
+            failure,
+            cutoffTimestampMs: Date.now(),
+            freshInputRevisionAtStart:
+              this.#contextFreshInputRevisions.get(key) ?? 0,
+            readyWakeGenerationAtStart: this.#readyWakeGeneration,
+          };
+          const shouldAbort = (): boolean => {
+            if (
+              this.#closePromise !== null ||
+              this.#deletingAgents.has(record.ref.agentId) ||
+              this.#terminalContextKeys.has(key)
+            ) {
+              return true;
+            }
+            if (this.#restoreRecovery?.isRuntimeReady) {
+              if (this.#restoreRecovery.isRuntimeReady(resolvedRuntime)) {
+                return true;
+              }
+            } else if (
+              this.#readyWakeGeneration !==
+              exhaustedState.readyWakeGenerationAtStart
+            ) {
+              return true;
+            }
+            if (
+              (this.#contextFreshInputRevisions.get(key) ?? 0) !==
+              exhaustedState.freshInputRevisionAtStart
+            ) {
+              return true;
+            }
+            return false;
+          };
+          let result: Awaited<ReturnType<typeof context.failPendingRuns>>;
+          try {
+            result = await context.failPendingRuns(failure, {
+              shouldAbort,
+              cutoffTimestampMs: exhaustedState.cutoffTimestampMs,
+            });
+          } catch (failError) {
+            // Never swallow an unconfirmed claim/finish error and suspend:
+            // keep reconciling with the same claim_id until settled.
+            this.#scheduleExhaustedSuspendReconcile(
+              record,
+              bootstrap,
+              resolvedRuntime,
+              exhaustedState,
+              reconcileAttempt + 1,
+              failError,
+            );
+            return;
+          }
+          if (result.status === "aborted" || shouldAbort()) {
+            if (context.hasUnsettledFailureClaim()) {
+              try {
+                await context.requeueUnsettledFailureClaim();
+              } catch (requeueError) {
+                this.#scheduleExhaustedSuspendReconcile(
+                  record,
+                  bootstrap,
+                  resolvedRuntime,
+                  exhaustedState,
+                  reconcileAttempt + 1,
+                  requeueError,
+                );
+                return;
+              }
+            }
+            if (
+              this.#closePromise !== null ||
+              this.#deletingAgents.has(record.ref.agentId) ||
+              this.#terminalContextKeys.has(key)
+            ) {
+              return;
+            }
+            this.#contextLogger(record.ref).log(
+              "info",
+              "activation.restore_exhaustion_aborted",
+              {
+                runtimeReady:
+                  this.#restoreRecovery?.isRuntimeReady?.(resolvedRuntime) ===
+                  true,
+                newInputArrived:
+                  (this.#contextFreshInputRevisions.get(key) ?? 0) !==
+                  exhaustedState.freshInputRevisionAtStart,
+              },
+            );
+            this.#launchRestoreRetry({
+              record,
+              bootstrap,
+              runtime: resolvedRuntime,
+              retryAttempt: 1,
+            });
+            return;
+          }
           this.#lastExhaustedSuspendAt.set(key, performance.now());
         }
       }
@@ -2215,6 +2647,7 @@ export class ExecutorRegistry<
     const record = context.record;
     const ref = record.ref;
     const key = context.key;
+    this.noteInputArrived(ref, kind);
     const queuedAt = performance.now();
     await this.#agentLifecycle.runContext(ref, async () => {
       if (
@@ -2230,6 +2663,17 @@ export class ExecutorRegistry<
         deferred?.afterUnbind
       ) {
         this.#holdWake(ref, kind);
+        return;
+      }
+      // If a previous exhaustion sweep is awaiting claim reconciliation and
+      // fresh input arrived, wake reconciliation immediately so it requeues
+      // any unsettled claim and transitions to normal activation.
+      if (deferred?.pendingExhaustedSuspend) {
+        if (kind === "queued") {
+          clearTimeout(deferred.timer);
+          this.#deferredContextRestores.delete(key);
+          this.#launchRestoreRetry(deferred);
+        }
         return;
       }
       // A failure backoff stands; the restored Runtime reads its work, and
@@ -2260,9 +2704,11 @@ export class ExecutorRegistry<
         : ((await this.#replaceSupersededIdleContext(context)) ?? context);
       // TeamHub needs no residency write for a Context that already targets
       // active residency; only a suspended one is recorded as wanted again.
-      await current.requestActive(
-        "queued_input",
-        current.targetResidency !== "active",
+      await this.#withInFlightRestoreAttempt(ref, current.runtime, () =>
+        current.requestActive(
+          "queued_input",
+          current.targetResidency !== "active",
+        ),
       );
       current.notifyQueuedInput(kind);
     });
@@ -2608,38 +3054,55 @@ export class ExecutorRegistry<
         !runtimeReady
       ) {
         const previousFailure = context.automaticActivationFailure;
-        try {
-          // Explicit inputs and management calls may have no deferred retry yet.
-          // Preserve the original classification without activating again.
-          if (previousFailure) throw previousFailure.error;
-          await context.requestActive("store_sync", false);
-        } catch (error) {
-          if (error instanceof TerminalExecutionContextError) return;
-          if (
-            this.#shouldSuspendRestoreFailure(record.ref, ghost.runtime, error)
-          ) {
-            await this.#suspendRestoreTarget(
-              record,
-              error,
-              "rejected",
-              ghost.runtime,
-            );
-            return;
-          }
-          if (
-            this.#isRecoverableRestoreFailure(record.ref, ghost.runtime, error)
-          ) {
-            await this.#scheduleRestoreRetry(
-              record,
-              bootstrap,
-              ghost.runtime,
-              error,
-              1,
-            );
-            return;
-          }
-          if (!previousFailure) throw error;
-        }
+        await this.#withInFlightRestoreAttempt(
+          record.ref,
+          ghost.runtime,
+          async (inFlightAttempt) => {
+            try {
+              // Explicit inputs and management calls may have no deferred retry yet.
+              // Preserve the original classification without activating again.
+              if (previousFailure) throw previousFailure.error;
+              await context.requestActive("store_sync", false);
+            } catch (error) {
+              if (error instanceof TerminalExecutionContextError) return;
+              if (
+                this.#shouldSuspendRestoreFailure(
+                  record.ref,
+                  ghost.runtime,
+                  error,
+                )
+              ) {
+                await this.#suspendRestoreTarget(
+                  record,
+                  error,
+                  "rejected",
+                  ghost.runtime,
+                  bootstrap,
+                );
+                return;
+              }
+              if (
+                this.#isRecoverableRestoreFailure(
+                  record.ref,
+                  ghost.runtime,
+                  error,
+                )
+              ) {
+                await this.#scheduleRestoreRetry(
+                  record,
+                  bootstrap,
+                  ghost.runtime,
+                  error,
+                  1,
+                  undefined,
+                  inFlightAttempt,
+                );
+                return;
+              }
+              if (!previousFailure) throw error;
+            }
+          },
+        );
       } else {
         await context.notifyStoredWork();
       }
@@ -3199,6 +3662,9 @@ export class ExecutorRegistry<
       clearTimeout(deferred.timer);
     }
     this.#deferredContextRestores.clear();
+    this.#inFlightRestoreAttempts.clear();
+    this.#contextWakeRevisions.clear();
+    this.#contextFreshInputRevisions.clear();
     for (const byName of this.#detachedMaintenanceTimers.values()) {
       for (const entry of byName.values()) clearTimeout(entry.timer);
     }

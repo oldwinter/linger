@@ -9,8 +9,10 @@ import {
   isLocalRuntimeExecutionReady,
   resolveContextRestoreExhaustedRunFailure,
   resolveContextRestoreMaxRetryAttempts,
+  resolveContextRestoreRetryCategory,
   supportsRoomContextPreparation,
 } from "../../../src/agent/executor/application.js";
+import { TeamHubMcpContextResolverError } from "../../../src/agent/executor/teamhub-context-resolvers.js";
 import {
   LocalComputerOfflineError,
   LocalRuntimeAdmissionUnavailableError,
@@ -147,6 +149,9 @@ describe("Room preparation Runtime eligibility", () => {
       placement: { ...local.placement, runtimeType: "antigravity" },
     };
     const offline = new LocalComputerOfflineError();
+    const transientMcp = new TeamHubMcpContextResolverError(
+      "resolver_unavailable",
+    );
     const unavailable = new LocalRuntimeAdmissionUnavailableError(
       'Local Computer runtime "antigravity" is unavailable (status: error, RUNTIME_DIAGNOSTIC_FAILED)',
       {
@@ -158,6 +163,9 @@ describe("Room preparation Runtime eligibility", () => {
     expect(resolveContextRestoreMaxRetryAttempts({ error: offline })).toBe(
       undefined,
     );
+    expect(resolveContextRestoreMaxRetryAttempts({ error: transientMcp })).toBe(
+      6,
+    );
     expect(resolveContextRestoreMaxRetryAttempts({ error: unavailable })).toBe(
       5,
     );
@@ -166,6 +174,15 @@ describe("Room preparation Runtime eligibility", () => {
         error: new AggregateError([unavailable]),
       }),
     ).toBe(5);
+    expect(resolveContextRestoreRetryCategory({ error: offline })).toBe(
+      undefined,
+    );
+    expect(resolveContextRestoreRetryCategory({ error: transientMcp })).toBe(
+      "transient_mcp",
+    );
+    expect(resolveContextRestoreRetryCategory({ error: unavailable })).toBe(
+      "runtime_admission_unavailable",
+    );
 
     expect(
       resolveContextRestoreExhaustedRunFailure({

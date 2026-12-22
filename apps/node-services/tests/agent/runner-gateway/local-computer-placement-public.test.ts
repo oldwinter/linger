@@ -607,6 +607,9 @@ describe("RunnerGateway", () => {
         new RecordingPeer(),
       );
       try {
+        expect(
+          gateway.isLocalRuntimeExecutionReady("runner-local", runtimeType),
+        ).toBe(false);
         await expect(
           gateway.ensureReadyLocalAgentRunner({
             placement: {
@@ -621,7 +624,11 @@ describe("RunnerGateway", () => {
             modelId: `${runtimeType}-default`,
             agentId: "agent-reviewer",
           }),
-        ).rejects.toThrow("Local Computer model is unavailable");
+        ).rejects.toMatchObject({
+          name: "LocalRuntimeAdmissionUnavailableError",
+          diagnosticStatus: "ready",
+          diagnosticCode: "RUNTIME_MODEL_CATALOG_EMPTY",
+        });
       } finally {
         connection.disconnect();
       }

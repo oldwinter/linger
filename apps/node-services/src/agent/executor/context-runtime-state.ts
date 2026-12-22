@@ -140,7 +140,9 @@ export interface ContextRuntimeStatePort {
     readonly status: RunCancellationStatus;
   }>;
   peekQueuedRun?(): RuntimeStateAwaitable<QueuedLocalRunPreview | null>;
-  claimLocalRun(): RuntimeStateAwaitable<ClaimedLocalRun | null>;
+  claimLocalRun(options?: {
+    readonly claimId?: string;
+  }): RuntimeStateAwaitable<ClaimedLocalRun | null>;
   requeueLocalRun(runId: string): RuntimeStateAwaitable<void>;
   /**
    * Resolves to "upstream_canceled" when TeamHub had already canceled the Run
@@ -164,6 +166,8 @@ export interface ContextRuntimeStatePort {
   refreshWorkState?(): RuntimeStateAwaitable<void>;
   /** Message steers the last work-state read listed, each handed out once. */
   takeMessageSteers?(): readonly MessageSteer[];
+  /** Read-only view of message steers from the last work-state read without marking them taken. */
+  peekMessageSteers?(): readonly MessageSteer[];
   /** A run.queued hint proves queued work without another read. */
   noteQueuedRun?(): void;
   cancelLocalRun(runId: string): RuntimeStateAwaitable<RunCancellationStatus>;
@@ -428,6 +432,10 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   readonly #locallyQueuedRuns = new Map<string, readonly string[]>();
   #nextQueuedRun: QueuedLocalRunPreview | null = null;
   #externalQueuedPending = false;
+  // Claim ID of an in-flight claimRun whose server commit outcome is unknown
+  // after a transport or 5xx error; reused on retry so TeamHub returns the
+  // already-claimed Run instead of stranding it in running.
+  #unconfirmedClaimId: string | null = null;
   #closed = false;
   readonly #terminalRecoveryStop = new AbortController();
 
@@ -587,15 +595,34 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       : null;
   }
 
-  async claimLocalRun(): Promise<ClaimedLocalRun | null> {
+  async claimLocalRun(options?: {
+    readonly claimId?: string;
+  }): Promise<ClaimedLocalRun | null> {
     this.#assertOpen();
     this.#nextQueuedRun = null;
+    const claimId =
+      options?.claimId ?? this.#unconfirmedClaimId ?? runtimeClaimId();
+    this.#unconfirmedClaimId = claimId;
     const revisionAdvanced = this.#trackOwnRevisionAdvance?.();
-    const result = await this.#client.claimRun({
-      context_key: this.#contextKey,
-      epoch: this.#epoch,
-      claim_id: runtimeClaimId(),
-    });
+    let result: Awaited<ReturnType<TeamHubRuntimeStateClient["claimRun"]>>;
+    try {
+      result = await this.#client.claimRun({
+        context_key: this.#contextKey,
+        epoch: this.#epoch,
+        claim_id: claimId,
+      });
+    } catch (error) {
+      if (
+        isDefiniteClaimNotCommittedError(error) &&
+        this.#unconfirmedClaimId === claimId
+      ) {
+        this.#unconfirmedClaimId = null;
+      }
+      throw error;
+    }
+    if (this.#unconfirmedClaimId === claimId) {
+      this.#unconfirmedClaimId = null;
+    }
     if (!result.claimed || !result.run) {
       await this.#refreshWorkState();
       return null;
@@ -1151,6 +1178,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     this.#locallyQueuedRuns.clear();
     this.#nextQueuedRun = null;
     this.#externalQueuedPending = false;
+    this.#unconfirmedClaimId = null;
     this.#terminalRecoveryStop.abort();
     this.#onClose?.();
   }
@@ -1271,6 +1299,10 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     );
     for (const steer of steers) this.#takenSteerGroups.add(steer.groupId);
     return steers;
+  }
+
+  peekMessageSteers(): readonly MessageSteer[] {
+    return this.#messageSteers;
   }
 
   /**
@@ -1398,6 +1430,13 @@ const isTransientTerminalFailure = (error: unknown): boolean =>
   error instanceof TeamHubRuntimeStateError &&
   error.retryable &&
   (error.status === null || error.status >= 500);
+
+const isDefiniteClaimNotCommittedError = (error: unknown): boolean =>
+  error instanceof TeamHubRuntimeStateError &&
+  error.status !== null &&
+  error.status >= 400 &&
+  error.status < 500 &&
+  !error.priorAttemptOutcomeUnknown;
 
 const isRuntimeStateConflict = (error: unknown): boolean =>
   error instanceof TeamHubRuntimeStateError &&

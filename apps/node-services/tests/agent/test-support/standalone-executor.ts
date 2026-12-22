@@ -164,6 +164,7 @@ const standaloneHost = <TRuntimeSettings>(): ExecutorHost<
   retryActivationLater: async () => undefined,
   canRunMaintenance: () => false,
   isSuperseded: async () => false,
+  noteInputArrived: () => undefined,
   takeUpQueuedInputSlow: async () => undefined,
 });
 
