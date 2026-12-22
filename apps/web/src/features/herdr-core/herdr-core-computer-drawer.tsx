@@ -8,6 +8,7 @@ import { cn } from "@/lib/cn";
 import { isInsideXterm } from "@/lib/modal-presence";
 
 import type { HerdrCoreClient } from "./api";
+import { EXPANDED_TERMINAL_MODAL_CLASS } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import { HerdrCoreWorkbench } from "./herdr-core-workbench";
 
@@ -43,11 +44,7 @@ export function HerdrCoreComputerDialog({
 
   return (
     <ModalDialog
-      className={
-        fullscreen
-          ? "h-[calc(100dvh-24px)] !max-h-[calc(100dvh-24px)] w-[calc(100vw-24px)] max-w-none"
-          : undefined
-      }
+      className={fullscreen ? EXPANDED_TERMINAL_MODAL_CLASS : undefined}
       description={computerName}
       footer={
         <Button data-voice-close onClick={onClose} tone="secondary">
@@ -69,8 +66,10 @@ export function HerdrCoreComputerDialog({
     >
       <div
         className={cn(
-          "min-h-[380px] w-full px-5 pb-1",
-          fullscreen ? "h-[calc(100dvh-156px)]" : "h-[min(78vh,700px)]",
+          "w-full px-5 pb-1",
+          fullscreen
+            ? "min-h-0 flex-1 h-full"
+            : "min-h-[380px] h-[min(78vh,700px)]",
         )}
       >
         <HerdrCoreWorkbench

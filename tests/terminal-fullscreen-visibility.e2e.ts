@@ -368,6 +368,61 @@ describe(
       await expect(
         browser.locator('[data-testid="herdr-fullscreen-dialog"]'),
       ).toBeHidden();
+
+      // 2b. Controlled ProjectTerminalDialog (Ctrl+`) expanded under 1280x800
+      // Windows overlay chrome: Close button and Exit Fullscreen button must
+      // both clear the 44px native caption band without bottom clipping.
+      await browser.keyboard.press("Control+Backquote");
+      const ctrlModal = browser.locator("dialog[open]");
+      await expect(ctrlModal).toBeVisible();
+      const ctrlExpandBtn = browser.locator(
+        'dialog[open] [data-testid="herdr-toggle-fullscreen"]',
+      );
+      await expect(ctrlExpandBtn).toBeVisible();
+      await ctrlExpandBtn.tap();
+      const ctrlOverlayCheck = await browser.evaluate(() => {
+        const dialog =
+          document.querySelector<HTMLDialogElement>("dialog[open]");
+        const closeBtn =
+          dialog?.querySelector<HTMLElement>(".app-dialog-close");
+        const exitBtn = dialog?.querySelector<HTMLElement>(
+          '[data-testid="herdr-toggle-fullscreen"]',
+        );
+        if (!dialog || !closeBtn || !exitBtn) return null;
+        const dr = dialog.getBoundingClientRect();
+        const cr = closeBtn.getBoundingClientRect();
+        const er = exitBtn.getBoundingClientRect();
+        const hitClose = document.elementFromPoint(
+          Math.round(cr.left + cr.width / 2),
+          Math.round(cr.top + cr.height / 2),
+        );
+        const hitExit = document.elementFromPoint(
+          Math.round(er.left + er.width / 2),
+          Math.round(er.top + er.height / 2),
+        );
+        return {
+          closeHitOk: Boolean(
+            hitClose && (closeBtn === hitClose || closeBtn.contains(hitClose)),
+          ),
+          closeTop: Math.round(cr.top),
+          dialogBottom: Math.round(dr.bottom),
+          dialogTop: Math.round(dr.top),
+          exitHitOk: Boolean(
+            hitExit && (exitBtn === hitExit || exitBtn.contains(hitExit)),
+          ),
+          exitTop: Math.round(er.top),
+        };
+      });
+      expect(ctrlOverlayCheck).not.toBeNull();
+      expect(ctrlOverlayCheck!.dialogTop).toBeGreaterThanOrEqual(44);
+      expect(ctrlOverlayCheck!.dialogBottom).toBeLessThanOrEqual(800);
+      expect(ctrlOverlayCheck!.closeTop).toBeGreaterThanOrEqual(44);
+      expect(ctrlOverlayCheck!.closeHitOk).toBe(true);
+      expect(ctrlOverlayCheck!.exitTop).toBeGreaterThanOrEqual(44);
+      expect(ctrlOverlayCheck!.exitHitOk).toBe(true);
+      await browser.locator("dialog[open] .app-dialog-close").tap();
+      await expect(ctrlModal).toBeHidden();
+
       await browser.evaluate(() => {
         document.documentElement.setAttribute("data-desktop-chrome", "inset");
       });
@@ -379,14 +434,20 @@ describe(
         .locator('button[aria-label*="Maximize"]')
         .first();
       await maximizeSidebarBtn.tap();
-      await toggleFullscreen.tap();
+      await browser
+        .locator('.panel-sidebar [data-testid="herdr-toggle-fullscreen"]')
+        .tap();
       const maxHit = await checkVisibleAndHittable(
         browser,
-        '[data-testid="herdr-core-workbench"] h2',
+        '[data-testid="herdr-fullscreen-dialog"] [data-testid="herdr-core-workbench"] h2',
       );
       expect(maxHit.inViewport).toBe(true);
       expect(maxHit.hitOk).toBe(true);
-      await toggleFullscreen.tap();
+      await browser
+        .locator(
+          '[data-testid="herdr-fullscreen-dialog"] [data-testid="herdr-toggle-fullscreen"]',
+        )
+        .tap();
       const stillMaximized = await browser.evaluate(() =>
         document
           .querySelector<HTMLElement>(".panel-sidebar")
@@ -588,23 +649,38 @@ describe(
       expect(narrowExitHit.inViewport).toBe(true);
       expect(narrowExitHit.hitOk).toBe(true);
 
-      // Restore 1573x820 desktop inset shell and verify Ctrl+Alt+ArrowRight
-      // switches away from Terminals, exits fullscreen portal, clears inert,
-      // and switching back preserves the live PTY session (wsCount === 1).
+      // Restore 1573x820 desktop inset shell and verify:
+      // (a) owned Project Select popup stays interactive in fullscreen,
+      // (b) Ctrl+Alt+ArrowRight while Select is open dismisses BOTH fullscreen
+      //     portal AND Select popup above Collaboration with wsCount === 1,
+      // (c) Ctrl+Alt+ArrowRight while Launch dialog is open dismisses BOTH
+      //     Launch dialog AND fullscreen portal with wsCount === 1.
       await browser.setViewport({ height: 820, width: 1573 });
       await browser.evaluate(() => {
         document.documentElement.setAttribute("data-desktop-shell", "true");
         document.documentElement.setAttribute("data-desktop-chrome", "inset");
-        document
-          .querySelector<HTMLButtonElement>(
-            '[data-testid="herdr-toggle-fullscreen"]',
-          )
-          ?.focus();
       });
+      const projectSelect = browser
+        .locator('[data-testid="terminal-workspace-toolbar"] [role="combobox"]')
+        .first();
+      await projectSelect.tap();
+      const selectPopup = browser.locator(
+        '[data-select-portal][role="listbox"]',
+      );
+      await expect(selectPopup).toBeVisible();
+      const selectNotInert = await browser.evaluate(() => {
+        const el = document.querySelector<HTMLElement>(
+          '[data-select-portal][role="listbox"]',
+        );
+        return Boolean(el && !el.hasAttribute("inert") && !el.inert);
+      });
+      expect(selectNotInert).toBe(true);
+
       await browser.keyboard.press("Control+Alt+ArrowRight");
       await expect(
         browser.locator('[data-testid="herdr-fullscreen-dialog"]'),
       ).toBeHidden();
+      await expect(selectPopup).toBeHidden();
       const afterTabSwitch = await browser.evaluate(() => {
         const tab = document.querySelector<HTMLElement>(
           '[role="tab"][aria-selected="true"]',
@@ -612,6 +688,9 @@ describe(
         const root = document.getElementById("root");
         return {
           activeTab: tab?.textContent?.trim(),
+          leakedMenus: document.querySelectorAll(
+            '[data-select-portal][role="listbox"], [role="menu"], dialog[open]',
+          ).length,
           portalPresent: Boolean(
             document.querySelector('[data-testid="herdr-fullscreen-portal"]'),
           ),
@@ -622,8 +701,45 @@ describe(
       });
       expect(afterTabSwitch).toEqual({
         activeTab: "Collaboration",
+        leakedMenus: 0,
         portalPresent: false,
         rootInert: false,
+        wsCount: 1,
+      });
+
+      // Switch back to Terminals, expand fullscreen, open owned Launch dialog,
+      // then switch tabs via Ctrl+Alt+ArrowRight -> Launch dialog also dismisses
+      // cleanly with wsCount === 1.
+      await screen.getByRole("tab", "Terminals").tap();
+      await expect(xtermView).toBeVisible();
+      await toggleFullscreen.tap();
+      await expect(
+        browser.locator('[data-testid="herdr-fullscreen-dialog"]'),
+      ).toBeVisible();
+      await browser
+        .locator(
+          '[data-testid="terminal-workspace-toolbar"] button[aria-label*="New terminal"]',
+        )
+        .first()
+        .tap();
+      await expect(browser.locator("dialog[open]")).toBeVisible();
+      await browser.evaluate(() => {
+        document
+          .querySelector<HTMLButtonElement>("dialog[open] button")
+          ?.focus();
+      });
+      await browser.keyboard.press("Control+Alt+ArrowRight");
+      await expect(
+        browser.locator('[data-testid="herdr-fullscreen-dialog"]'),
+      ).toBeHidden();
+      await expect(browser.locator("dialog[open]")).toBeHidden();
+      const afterLaunchTabSwitch = await browser.evaluate(() => ({
+        leakedDialogs: document.querySelectorAll("dialog[open]").length,
+        wsCount: (window as unknown as { __herdrMockWsCount?: number })
+          .__herdrMockWsCount,
+      }));
+      expect(afterLaunchTabSwitch).toEqual({
+        leakedDialogs: 0,
         wsCount: 1,
       });
 
@@ -679,6 +795,63 @@ describe(
         width: 518,
         wsCount: 1,
       });
+
+      // Controlled ProjectTerminalDialog (Ctrl+`) in running state under
+      // 1280x800 Windows overlay chrome: Close & Exit must both clear y >= 44.
+      await browser.setViewport({ height: 800, width: 1280 });
+      await browser.evaluate(() => {
+        document.documentElement.setAttribute("data-desktop-chrome", "overlay");
+      });
+      await browser.keyboard.press("Control+Backquote");
+      const runningModal = browser.locator("dialog[open]");
+      await expect(runningModal).toBeVisible();
+      const runningModalExpand = browser.locator(
+        'dialog[open] [data-testid="herdr-toggle-fullscreen"]',
+      );
+      await expect(runningModalExpand).toBeVisible();
+      await runningModalExpand.tap();
+      const runningCtrlOverlay = await browser.evaluate(() => {
+        const dialog =
+          document.querySelector<HTMLDialogElement>("dialog[open]");
+        const closeBtn =
+          dialog?.querySelector<HTMLElement>(".app-dialog-close");
+        const exitBtn = dialog?.querySelector<HTMLElement>(
+          '[data-testid="herdr-toggle-fullscreen"]',
+        );
+        if (!dialog || !closeBtn || !exitBtn) return null;
+        const dr = dialog.getBoundingClientRect();
+        const cr = closeBtn.getBoundingClientRect();
+        const er = exitBtn.getBoundingClientRect();
+        const hitClose = document.elementFromPoint(
+          Math.round(cr.left + cr.width / 2),
+          Math.round(cr.top + cr.height / 2),
+        );
+        const hitExit = document.elementFromPoint(
+          Math.round(er.left + er.width / 2),
+          Math.round(er.top + er.height / 2),
+        );
+        return {
+          closeHitOk: Boolean(
+            hitClose && (closeBtn === hitClose || closeBtn.contains(hitClose)),
+          ),
+          closeTop: Math.round(cr.top),
+          dialogBottom: Math.round(dr.bottom),
+          dialogTop: Math.round(dr.top),
+          exitHitOk: Boolean(
+            hitExit && (exitBtn === hitExit || exitBtn.contains(hitExit)),
+          ),
+          exitTop: Math.round(er.top),
+        };
+      });
+      expect(runningCtrlOverlay).not.toBeNull();
+      expect(runningCtrlOverlay!.dialogTop).toBeGreaterThanOrEqual(44);
+      expect(runningCtrlOverlay!.dialogBottom).toBeLessThanOrEqual(800);
+      expect(runningCtrlOverlay!.closeTop).toBeGreaterThanOrEqual(44);
+      expect(runningCtrlOverlay!.closeHitOk).toBe(true);
+      expect(runningCtrlOverlay!.exitTop).toBeGreaterThanOrEqual(44);
+      expect(runningCtrlOverlay!.exitHitOk).toBe(true);
+      await browser.locator("dialog[open] .app-dialog-close").tap();
+      await expect(runningModal).toBeHidden();
     });
   },
 );

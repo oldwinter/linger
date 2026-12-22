@@ -8,12 +8,14 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { StrictMode, type ReactElement } from "react";
+import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { hasOpenModalDialog } from "@/lib/modal-presence";
 import { defineGlobalProperty } from "@/test/global-properties";
 
 import { HerdrCoreApiError } from "./api";
+import { HerdrCoreComputerDialog } from "./herdr-core-computer-drawer";
 import { HerdrCoreWorkbench } from "./herdr-core-workbench";
 import {
   createMockClient,
@@ -451,5 +453,233 @@ describe("HerdrCoreWorkbench fullscreen portal escape (#2032)", () => {
     expect(
       document.querySelector('[data-testid="herdr-fullscreen-backdrop"]'),
     ).toBeNull();
+  });
+
+  it("ignores hidden/inert/unrelated listboxes for key deferral and tracks late-mounted unrelated document.body siblings with reversible inert", async () => {
+    const preInertSibling = document.createElement("div");
+    preInertSibling.setAttribute("data-testid", "pre-existing-inert");
+    preInertSibling.inert = true;
+    preInertSibling.setAttribute("inert", "");
+    document.body.appendChild(preInertSibling);
+
+    const hiddenListbox = document.createElement("div");
+    hiddenListbox.setAttribute("role", "listbox");
+    hiddenListbox.hidden = true;
+    document.body.appendChild(hiddenListbox);
+
+    const inertListbox = document.createElement("div");
+    inertListbox.setAttribute("role", "listbox");
+    inertListbox.inert = true;
+    inertListbox.setAttribute("inert", "");
+    document.body.appendChild(inertListbox);
+
+    const displayNoneListbox = document.createElement("div");
+    displayNoneListbox.setAttribute("role", "listbox");
+    displayNoneListbox.style.display = "none";
+    document.body.appendChild(displayNoneListbox);
+
+    const liveTerm = sampleTerminal({
+      address: "shell-obs-1",
+      name: "dev-shell",
+      cwd: "/workspace/linger-demo",
+      keep: true,
+      pid: 4250,
+    });
+    const client = createMockClient({
+      listTerminals: vi.fn().mockResolvedValue({
+        terminals: [liveTerm],
+        machines: [{ name: "local", online: true }],
+      }),
+    });
+
+    defineGlobalProperty(globalThis, "WebSocket", {
+      configurable: true,
+      value: FakeWebSocket,
+    });
+
+    const lateButton = document.createElement("button");
+    lateButton.type = "button";
+    lateButton.textContent = "Late unrelated control";
+
+    try {
+      renderWithQuery(
+        <HerdrCoreWorkbench
+          client={client}
+          computerId="comp-obs"
+          dialogOpen
+          directOpen
+          initialAddress="shell-obs-1"
+          projectKey="test.fullscreen.observer"
+        />,
+      );
+
+      await screen.findByTestId("terminal-workspace");
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+
+      fireEvent.click(screen.getByTestId("herdr-toggle-fullscreen"));
+      const dialog = screen.getByTestId("herdr-fullscreen-dialog");
+      expect(dialog).toBeInTheDocument();
+
+      // Late-mounted unrelated document.body sibling must be marked inert.
+      document.body.appendChild(lateButton);
+      await waitFor(() => expect(lateButton.hasAttribute("inert")).toBe(true));
+      expect(lateButton.inert).toBe(true);
+
+      // Hidden/inert/display:none listboxes must NOT block Shift+Tab wrapping.
+      const firstBtn = dialog.querySelector<HTMLButtonElement>(
+        "button:not([disabled])",
+      )!;
+      firstBtn.focus();
+      fireEvent.keyDown(firstBtn, { key: "Tab", shiftKey: true });
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(document.activeElement).not.toBe(firstBtn);
+
+      // Opening an owned Launch dialog from inside fullscreen keeps it non-inert
+      // and defers Escape to the owned dialog instead of closing fullscreen.
+      fireEvent.click(screen.getByRole("button", { name: /New terminal/i }));
+      const launchModal = await waitFor(() => {
+        const dlg = document.querySelector<HTMLDialogElement>("dialog[open]");
+        expect(dlg).not.toBeNull();
+        return dlg!;
+      });
+      expect(launchModal.hasAttribute("inert")).toBe(false);
+
+      // Escape while owned Launch dialog is open must NOT close fullscreen.
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.getByTestId("herdr-fullscreen-dialog")).toBeInTheDocument();
+
+      // Close Launch dialog, focus toolbar (outside xterm), then Escape exits
+      // fullscreen despite hidden/inert/display:none listboxes in document.body.
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      await waitFor(() =>
+        expect(document.querySelector("dialog[open]")).toBeNull(),
+      );
+
+      firstBtn.focus();
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.queryByTestId("herdr-fullscreen-dialog")).toBeNull();
+
+      // Late-mounted sibling has inert cleanly restored; pre-existing inert stays inert.
+      expect(lateButton.hasAttribute("inert")).toBe(false);
+      expect(lateButton.inert).toBe(false);
+      expect(preInertSibling.hasAttribute("inert")).toBe(true);
+      expect(preInertSibling.inert).toBe(true);
+    } finally {
+      lateButton.remove();
+      preInertSibling.remove();
+      hiddenListbox.remove();
+      inertListbox.remove();
+      displayNoneListbox.remove();
+    }
+  });
+
+  it("dismisses owned Select popup, Launch dialog, and pane menu when parked (dialogOpen=false) without reconnecting PTY", async () => {
+    defineGlobalProperty(globalThis, "WebSocket", {
+      configurable: true,
+      value: FakeWebSocket,
+    });
+
+    const liveTerm = sampleTerminal({
+      address: "shell-park-1",
+      name: "dev-shell",
+      cwd: "/workspace/linger-demo",
+      keep: true,
+      pid: 4251,
+    });
+    const client = createMockClient({
+      listTerminals: vi.fn().mockResolvedValue({
+        terminals: [liveTerm],
+        machines: [{ name: "local", online: true }],
+      }),
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, gcTime: 0 },
+        mutations: { retry: false },
+      },
+    });
+    const renderWorkbench = (dialogOpen: boolean) => (
+      <QueryClientProvider client={queryClient}>
+        <HerdrCoreWorkbench
+          client={client}
+          computerId="comp-park"
+          dialogOpen={dialogOpen}
+          directOpen
+          initialAddress="shell-park-1"
+          projectKey="test.fullscreen.park"
+        />
+      </QueryClientProvider>
+    );
+
+    const { rerender } = render(renderWorkbench(true));
+    await screen.findByTestId("terminal-workspace");
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = FakeWebSocket.instances[0]!;
+    act(() => ws.emitOpen());
+
+    // 1. Open Project Select popup, then park (dialogOpen=false) -> popup unmounts.
+    const projectSelect = screen.getByRole("combobox", {
+      name: /Project|Folder/i,
+    });
+    fireEvent.click(projectSelect);
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-select-portal][role="listbox"]'),
+      ).not.toBeNull(),
+    );
+
+    rerender(renderWorkbench(false));
+    expect(
+      document.querySelector('[data-select-portal][role="listbox"]'),
+    ).toBeNull();
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(ws.readyState).toBe(FakeWebSocket.OPEN);
+
+    // 2. Restore visibility, open Launch dialog, then park -> dialog unmounts cleanly.
+    rerender(renderWorkbench(true));
+    fireEvent.click(screen.getByRole("button", { name: /New terminal/i }));
+    await waitFor(() =>
+      expect(document.querySelector("dialog[open]")).not.toBeNull(),
+    );
+
+    rerender(renderWorkbench(false));
+    expect(document.querySelector("dialog[open]")).toBeNull();
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(ws.readyState).toBe(FakeWebSocket.OPEN);
+  });
+
+  it("applies Windows caption overlay clearance and flex body layout on expanded HerdrCoreComputerDialog", async () => {
+    const unavailableClient = createMockClient({
+      getStatus: vi.fn().mockRejectedValue(
+        new HerdrCoreApiError({
+          status: 503,
+          kind: "unavailable",
+          code: "HERDR_CORE_UNAVAILABLE",
+          message: "herdr-core server is stopped",
+        }),
+      ),
+    });
+
+    renderWithQuery(
+      <MemoryRouter>
+        <HerdrCoreComputerDialog
+          client={unavailableClient}
+          computerId="comp-win"
+          computerName="Win Workstation"
+          isDesktopLocalComputer
+          onClose={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+
+    await screen.findByTestId("herdr-core-workbench");
+    fireEvent.click(screen.getByTestId("herdr-toggle-fullscreen"));
+
+    const modal = document.querySelector<HTMLDialogElement>("dialog[open]");
+    expect(modal).not.toBeNull();
+    expect(modal!.className).toContain("data-desktop-chrome='overlay'");
+    expect(modal!.className).toContain("env(titlebar-area-height,44px)");
+    expect(modal!.className).toContain("[&_.app-dialog-body]:!flex");
   });
 });

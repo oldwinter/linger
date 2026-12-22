@@ -16,6 +16,7 @@ import { useT } from "@/i18n/use-translation";
 import { isInsideXterm } from "@/lib/modal-presence";
 import { cn } from "@/lib/cn";
 
+import { EXPANDED_TERMINAL_MODAL_CLASS } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import {
   terminalProjectScope,
@@ -126,6 +127,7 @@ export function HerdrCoreRoomPanel({
           <Select
             aria-label={t(m.selectComputer)}
             className="min-h-0 h-7 max-w-[200px] shrink-0 rounded-md border border-input px-2 py-0 text-xs hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
+            disabled={!dialogOpen}
             id="herdr-room-computer-picker"
             onValueChange={(value) => {
               setChosenComputerId(value);
@@ -223,16 +225,14 @@ export function ProjectTerminalDialog({
       open={open}
       className={
         fullscreen
-          ? "h-[calc(100dvh-24px)] !max-h-[calc(100dvh-24px)] w-[calc(100vw-24px)] max-w-none"
+          ? EXPANDED_TERMINAL_MODAL_CLASS
           : "w-[min(1180px,96vw)] max-w-none !max-h-[96dvh]"
       }
     >
       <div
         className={cn(
           "min-h-0 px-3 pb-3",
-          fullscreen
-            ? "h-[calc(100dvh-96px)]"
-            : "h-[min(760px,calc(92dvh-88px))]",
+          fullscreen ? "flex-1 h-full" : "h-[min(760px,calc(92dvh-88px))]",
         )}
       >
         <HerdrCoreRoomPanel

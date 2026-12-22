@@ -24,7 +24,7 @@ import {
   SquareLock02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 
 import { desktopPlatform, type DesktopPlatform } from "@/app/desktop-shell";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
@@ -35,6 +35,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { HerdrCoreApiError, type HerdrCoreClient } from "./api";
+import { useHerdrFullscreenPortal } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import { terminalCurrentCwd, terminalDisplayName } from "./tree";
 import type {
@@ -181,6 +182,11 @@ export function WorktreeDiffStepInView({
   onRefreshWorkbench,
 }: WorktreeDiffStepInViewProps) {
   const t = useT();
+  const { active: portalActive, portalContainer } = useHerdrFullscreenPortal();
+  const [openInMenuOpen, setOpenInMenuOpen] = useState(false);
+  useEffect(() => {
+    if (!portalActive) setOpenInMenuOpen(false);
+  }, [portalActive]);
   const clipboard = useHerdrClipboard();
 
   const isRemoteTerminal = terminal.address.includes("/");
@@ -771,6 +777,9 @@ export function WorktreeDiffStepInView({
               items={openInMenuItems}
               label={t(m.openInMenuLabel)}
               menuClassName="app-popover-card fixed z-[100] w-[210px] p-1"
+              onOpenChange={setOpenInMenuOpen}
+              open={portalActive && openInMenuOpen}
+              portalContainer={portalContainer}
               trigger={
                 <span
                   className="inline-flex items-center gap-1"

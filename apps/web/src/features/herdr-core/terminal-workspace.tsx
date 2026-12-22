@@ -45,6 +45,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { isInsideXterm } from "@/lib/modal-presence";
 import type { HerdrCoreClient } from "./api";
+import { useHerdrFullscreenPortal } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import type { LazyXtermPaneControls } from "./lazy-xterm-view";
 import { RunningTerminalsPreview } from "./running-terminals-preview";
@@ -165,6 +166,7 @@ export function TerminalWorkspace({
   launchOpen,
 }: Props) {
   const t = useT();
+  const { portalContainer } = useHerdrFullscreenPortal();
   const interfaceMode = useHerdrInterfaceMode();
   const isSimpleMode = interfaceMode ? interfaceMode.simple : false;
   const key = storageKey && storageKey + ".layout";
@@ -185,6 +187,15 @@ export function TerminalWorkspace({
   const [failure, setFailure] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<string | null>(null);
   const [prefix, setPrefix] = useState(false);
+  const [openPaneMenuId, setOpenPaneMenuId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!dialogOpen) {
+      setOpenPaneMenuId(null);
+      setConfirm(null);
+      setPrefix(false);
+      if (launchOpen) onLaunchOpen(false);
+    }
+  }, [dialogOpen, launchOpen, onLaunchOpen]);
   const [paneViews, setPaneViews] = useState<Record<string, PaneViewMode>>({});
   useEffect(() => {
     if (isSimpleMode)
@@ -703,6 +714,7 @@ export function TerminalWorkspace({
             aria-label={t(isSimpleMode ? m.folderSelectorLabel : m.project)}
             variant="field"
             className="h-7 min-h-0 min-w-20 max-w-44 truncate px-2 text-xs sm:max-w-64"
+            disabled={!dialogOpen}
             value={String(layout.index)}
             onValueChange={(value) => {
               setList(false);
@@ -1242,6 +1254,11 @@ export function TerminalWorkspace({
                       buttonClassName="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       label={t(m.paneActionsMenu)}
                       menuClassName="app-popover-card fixed z-[100] w-60 p-1"
+                      onOpenChange={(nextOpen) =>
+                        setOpenPaneMenuId(nextOpen ? pane.id : null)
+                      }
+                      open={dialogOpen && openPaneMenuId === pane.id}
+                      portalContainer={portalContainer}
                       sections={buildCompactPaneMenuSections(
                         writable,
                         controls,
@@ -1542,7 +1559,7 @@ export function TerminalWorkspace({
             })}
         </div>
       </div>
-      {launchOpen
+      {dialogOpen && launchOpen
         ? renderLaunch(project?.cwd ?? "", attach, () => onLaunchOpen(false))
         : null}
     </div>

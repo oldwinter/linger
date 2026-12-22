@@ -2,6 +2,8 @@ import { useMemo, type ReactNode } from "react";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 
+import { useHerdrFullscreenPortal } from "./fullscreen-portal-context";
+
 export interface TerminalContextMenuItem {
   readonly id: string;
   readonly label: string;
@@ -34,6 +36,7 @@ export function TerminalContextMenu({
   items,
   onClose,
 }: TerminalContextMenuProps) {
+  const { active, portalContainer } = useHerdrFullscreenPortal();
   const anchorPoint = useMemo(
     () => (position ? { x: position.x, y: position.y } : null),
     [position],
@@ -57,7 +60,7 @@ export function TerminalContextMenu({
     [items],
   );
 
-  if (!open || !anchorPoint || typeof document === "undefined") {
+  if (!open || !active || !anchorPoint || typeof document === "undefined") {
     return null;
   }
 
@@ -74,6 +77,7 @@ export function TerminalContextMenu({
         if (!nextOpen) onClose();
       }}
       open
+      portalContainer={portalContainer}
       restoreFocusTo={anchorEl}
       showScrim={false}
     />
