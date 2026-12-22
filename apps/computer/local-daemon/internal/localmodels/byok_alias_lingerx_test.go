@@ -176,3 +176,110 @@ func TestApplyByokAliasOnlySkipsUpstreamProbeAndPreservesManualConcurrency(t *te
 		t.Fatalf("persisted byok.json concurrency = %+v (err=%v), want 4", loaded, err)
 	}
 }
+
+func TestApplyByokAliasOnlyPreservesEmptyAndCustomEndpointsWithZeroProbes(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		initialPath    string
+		initialEndpt   string
+		renamePath     string
+		renameEndpoint string
+	}{
+		{
+			name:           "empty endpoint with full suffix path preserved verbatim",
+			initialPath:    "/v1/chat/completions",
+			initialEndpt:   "",
+			renamePath:     "/v1/chat/completions",
+			renameEndpoint: "",
+		},
+		{
+			name:           "empty endpoint even when client splits RequestURL equivalently",
+			initialPath:    "/v1/chat/completions",
+			initialEndpt:   "",
+			renamePath:     "/v1",
+			renameEndpoint: "/chat/completions",
+		},
+		{
+			name:           "custom non-standard endpoint preserved verbatim",
+			initialPath:    "/api",
+			initialEndpt:   "/custom-chat",
+			renamePath:     "/api",
+			renameEndpoint: "/custom-chat",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var upstreamHits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+			}))
+			defer srv.Close()
+
+			stateDir := t.TempDir()
+			ms := NewModelSource(ModelSourceOptions{
+				StateDirectory: stateDir,
+				HTTPClient:     srv.Client(),
+				OneShot:        true,
+			})
+			defer ms.Close()
+
+			manualConc := uint64(4)
+			reuseKey := true
+			_, err := ms.Apply(context.Background(), ModelSourceApply{
+				Mode:    "byok",
+				Runtime: "pi",
+				Byok: &wire.ByokConfigInput{
+					Protocol:    "openai-chat",
+					BaseURL:     srv.URL,
+					Path:        tc.initialPath,
+					Endpoint:    tc.initialEndpt,
+					APIKey:      "sk-test-key",
+					ModelID:     "vendor/custom-model",
+					DisplayName: "Before Rename",
+					Concurrency: &manualConc,
+				},
+			})
+			if err != nil {
+				t.Fatalf("initial Apply: %v", err)
+			}
+			hitsAfterInitial := upstreamHits.Load()
+			if hitsAfterInitial == 0 {
+				t.Fatal("expected initial probe")
+			}
+
+			renamed, err := ms.Apply(context.Background(), ModelSourceApply{
+				Mode:    "byok",
+				Runtime: "pi",
+				Byok: &wire.ByokConfigInput{
+					Protocol:      "openai-chat",
+					BaseURL:       srv.URL,
+					Path:          tc.renamePath,
+					Endpoint:      tc.renameEndpoint,
+					ReuseSavedKey: &reuseKey,
+					ModelID:       "vendor/custom-model",
+					DisplayName:   "After Rename",
+				},
+			})
+			if err != nil {
+				t.Fatalf("rename Apply: %v", err)
+			}
+			if upstreamHits.Load() != hitsAfterInitial {
+				t.Fatalf("rename triggered %d extra upstream probes, want 0", upstreamHits.Load()-hitsAfterInitial)
+			}
+			if renamed.Byok.DisplayName != "After Rename" {
+				t.Fatalf("DisplayName = %q, want After Rename", renamed.Byok.DisplayName)
+			}
+			if renamed.Byok.Concurrency == nil || *renamed.Byok.Concurrency != 4 {
+				t.Fatalf("Concurrency = %v, want 4", renamed.Byok.Concurrency)
+			}
+			loaded, err := LoadByokCredentials(stateDir)
+			if err != nil || loaded == nil {
+				t.Fatalf("LoadByokCredentials: %v", err)
+			}
+			if loaded.Path != tc.initialPath || loaded.Endpoint != tc.initialEndpt || loaded.Concurrency != 4 {
+				t.Fatalf("persisted creds mutated: path=%q endpoint=%q conc=%d", loaded.Path, loaded.Endpoint, loaded.Concurrency)
+			}
+		})
+	}
+}

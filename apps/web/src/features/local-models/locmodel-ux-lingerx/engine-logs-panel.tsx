@@ -129,6 +129,7 @@ export function EngineLogsPanel({
   const data = logsQuery.data;
   const activeSource: EngineLogSourceId =
     selectedSource ?? data?.source ?? "omlx";
+  const activeSourceRef = useRef<EngineLogSourceId>(activeSource);
   const sources = data?.sources ?? [
     { available: false, id: "omlx" as const, label: "oMLX" },
     { available: false, id: "llama-server" as const, label: "llama-server" },
@@ -149,6 +150,22 @@ export function EngineLogsPanel({
     if (!el) return;
     el.scrollTop = el.scrollHeight;
   }, [autoFollow, latestLineKey, open]);
+
+  // Whenever the effective active log source changes (either via manual tab
+  // click or automatic fallback when data.source shifts), immediately bump the
+  // copy generation token and clear stale timers so an in-flight copy from the
+  // previous source can never fall back to execCommand or show a stale toast.
+  useEffect(() => {
+    if (activeSourceRef.current !== activeSource) {
+      activeSourceRef.current = activeSource;
+      copyRequestSeqRef.current += 1;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+      setCopied(false);
+    }
+  }, [activeSource]);
 
   useEffect(() => {
     return () => {
@@ -193,7 +210,10 @@ export function EngineLogsPanel({
   async function handleCopyLogs() {
     if (lines.length === 0) return;
     const seq = ++copyRequestSeqRef.current;
-    const isStale = () => seq !== copyRequestSeqRef.current;
+    const sourceAtStart = activeSource;
+    const isStale = () =>
+      seq !== copyRequestSeqRef.current ||
+      activeSourceRef.current !== sourceAtStart;
     const ok = await copyTextWithFallback(lines.join("\n"), isStale);
     if (isStale()) return;
     if (ok) {

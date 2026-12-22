@@ -355,6 +355,184 @@ func TestResetToDefaultsPreservesOverridesOnRestoreOrRestartOrUnavailableBackend
 			t.Fatal("restart-bound override was deleted without restart handler")
 		}
 	})
+
+	t.Run("ConfirmReload failure keeps all overrides and collecting verifications untouched", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "lh-confirm-reload-fail.sqlite")
+		applier := newMockKnobApplier(map[string]string{
+			KnobIdleUnloadTTLSec: "1800",
+		})
+		svc, err := NewService(ServiceOptions{
+			DBPath:        dbPath,
+			ComputerID:    "comp-4",
+			KnobApplier:   applier,
+			Now:           func() time.Time { return now },
+			DisableTicker: true,
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer func() { _ = svc.Close() }()
+
+		if _, err := svc.Store().SetOverride(KnobIdleUnloadTTLSec, "1800", "snap-4", true); err != nil {
+			t.Fatalf("SetOverride: %v", err)
+		}
+		if err := svc.Store().CreateSnapshot(SnapshotRecord{
+			Snapshot: TuningSnapshot{
+				SnapshotID:     "snap-4",
+				IdempotencyKey: "idem-4",
+				ReportID:       "rep-4",
+				FindingIDs:     []string{"f-4"},
+				ComputerID:     "comp-4",
+				ExecutionMode:  ExecutionModeUserConfirmed,
+				Status:         SnapshotStatusApplied,
+				CanRollback:    true,
+				CreatedAtMs:    now.UnixMilli(),
+			},
+			DiffSteps: []MutationStep{
+				{KnobKey: KnobIdleUnloadTTLSec, Layer: LayerDaemon, BeforeValue: "600", AfterValue: "1800"},
+			},
+			UpdatedAtMs: now.UnixMilli(),
+		}); err != nil {
+			t.Fatalf("CreateSnapshot: %v", err)
+		}
+		if err := svc.Store().UpsertVerification(VerificationRecord{
+			Verification: Verification{
+				VerificationID:  "ver-4",
+				SnapshotID:      "snap-4",
+				ReportID:        "rep-4",
+				ComputerID:      "comp-4",
+				EvalTargetEndMs: now.Add(24 * time.Hour).UnixMilli(),
+				Verdict:         VerdictCollecting,
+			},
+		}); err != nil {
+			t.Fatalf("UpsertVerification: %v", err)
+		}
+
+		_, err = svc.ResetToDefaults(context.Background(), "comp-4", ResetDefaultsOptions{
+			DefaultIdleUnloadTTLSec: 600,
+			ConfirmReload: func(context.Context) error {
+				return errors.New("LOAD_NO_ROOM")
+			},
+		})
+		if err == nil {
+			t.Fatal("expected ConfirmReload error, got nil")
+		}
+		overrides, _ := svc.Store().ListOverrides()
+		if len(overrides) != 1 || overrides[KnobIdleUnloadTTLSec].SnapshotID != "snap-4" {
+			t.Fatalf("override was deleted despite ConfirmReload failure: %+v", overrides)
+		}
+		ver, ok, err := svc.Store().GetVerificationBySnapshot("snap-4")
+		if err != nil || !ok || ver.Verification.Verdict != VerdictCollecting {
+			t.Fatalf("collecting verification mutated despite ConfirmReload failure: %+v (err=%v)", ver, err)
+		}
+	})
+}
+
+func TestResetToDefaultsDoesNotCancelEmptyLiveOnlyOrMixedSnapshotIDs(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	dbPath := filepath.Join(t.TempDir(), "lh-snapshot-id-strict.sqlite")
+	applier := newMockKnobApplier(map[string]string{
+		KnobIdleUnloadTTLSec:     "1800",
+		KnobForegroundQuietMs:    "500",
+		KnobOMLXMaxContextTokens: "32768",
+		KnobStandbyPolicy:        StandbyPolicyWakeOnDemand,
+	})
+	svc, err := NewService(ServiceOptions{
+		DBPath:        dbPath,
+		ComputerID:    "comp-strict",
+		KnobApplier:   applier,
+		Now:           func() time.Time { return now },
+		DisableTicker: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	// 1. Override with EMPTY SnapshotID -> MUST NOT cancel snap-empty.
+	if _, err := svc.Store().SetOverride(KnobIdleUnloadTTLSec, "1800", "", true); err != nil {
+		t.Fatalf("SetOverride empty: %v", err)
+	}
+	// 2. KnobStandbyPolicy has NO persisted override (restored ONLY via RestoreDriftedLiveKnobs) -> MUST NOT cancel snap-live.
+	// 3. Mixed owners: ForegroundQuietMs owned by snap-mixed, MaxContextTokens owned by snap-other -> MUST NOT cancel snap-mixed.
+	if _, err := svc.Store().SetOverride(KnobForegroundQuietMs, "500", "snap-mixed", true); err != nil {
+		t.Fatalf("SetOverride mixed-1: %v", err)
+	}
+	if _, err := svc.Store().SetOverride(KnobOMLXMaxContextTokens, "32768", "snap-other", true); err != nil {
+		t.Fatalf("SetOverride mixed-2: %v", err)
+	}
+
+	makeCollecting := func(snapID string, steps []MutationStep) {
+		t.Helper()
+		if err := svc.Store().CreateSnapshot(SnapshotRecord{
+			Snapshot: TuningSnapshot{
+				SnapshotID:     snapID,
+				IdempotencyKey: "idem-" + snapID,
+				ReportID:       "rep-" + snapID,
+				FindingIDs:     []string{"f-" + snapID},
+				ComputerID:     "comp-strict",
+				ExecutionMode:  ExecutionModeUserConfirmed,
+				Status:         SnapshotStatusApplied,
+				CanRollback:    true,
+				CreatedAtMs:    now.UnixMilli(),
+			},
+			DiffSteps:   steps,
+			UpdatedAtMs: now.UnixMilli(),
+		}); err != nil {
+			t.Fatalf("CreateSnapshot %s: %v", snapID, err)
+		}
+		if err := svc.Store().UpsertVerification(VerificationRecord{
+			Verification: Verification{
+				VerificationID:  "ver-" + snapID,
+				SnapshotID:      snapID,
+				ReportID:        "rep-" + snapID,
+				ComputerID:      "comp-strict",
+				EvalTargetEndMs: now.Add(24 * time.Hour).UnixMilli(),
+				Verdict:         VerdictCollecting,
+			},
+		}); err != nil {
+			t.Fatalf("UpsertVerification %s: %v", snapID, err)
+		}
+	}
+
+	makeCollecting("snap-empty", []MutationStep{
+		{KnobKey: KnobIdleUnloadTTLSec, Layer: LayerDaemon, BeforeValue: "600", AfterValue: "1800"},
+	})
+	makeCollecting("snap-live", []MutationStep{
+		{KnobKey: KnobStandbyPolicy, Layer: LayerDaemon, BeforeValue: StandbyPolicySkipWhenStandby, AfterValue: StandbyPolicyWakeOnDemand},
+	})
+	makeCollecting("snap-mixed", []MutationStep{
+		{KnobKey: KnobForegroundQuietMs, Layer: LayerDaemon, BeforeValue: "0", AfterValue: "500"},
+		{KnobKey: KnobOMLXMaxContextTokens, Layer: LayerDaemon, BeforeValue: "0", AfterValue: "32768"},
+	})
+	// Exact single-owner snapshot MUST be cancelled.
+	makeCollecting("snap-other", []MutationStep{
+		{KnobKey: KnobOMLXMaxContextTokens, Layer: LayerDaemon, BeforeValue: "0", AfterValue: "32768"},
+	})
+
+	res, err := svc.ResetToDefaults(context.Background(), "comp-strict", ResetDefaultsOptions{
+		DefaultIdleUnloadTTLSec: 600,
+		RestoreDriftedLiveKnobs: func(context.Context) ([]string, error) {
+			return []string{KnobStandbyPolicy}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("ResetToDefaults: %v", err)
+	}
+	if res.CancelledSnapshots != 1 {
+		t.Fatalf("CancelledSnapshots = %d, want 1 (only snap-other)", res.CancelledSnapshots)
+	}
+
+	for _, snapID := range []string{"snap-empty", "snap-live", "snap-mixed"} {
+		ver, ok, err := svc.Store().GetVerificationBySnapshot(snapID)
+		if err != nil || !ok || ver.Verification.Verdict != VerdictCollecting {
+			t.Fatalf("snapshot %s verification should stay collecting, got %+v (err=%v)", snapID, ver, err)
+		}
+	}
+	otherVer, ok, err := svc.Store().GetVerificationBySnapshot("snap-other")
+	if err != nil || !ok || otherVer.Verification.Verdict != VerdictRolledBack {
+		t.Fatalf("exact-owner snap-other should be rolled_back, got %+v (err=%v)", otherVer, err)
+	}
 }
 
 func TestResetToDefaultsConcurrentWithBackgroundAutoRollbackNoDeadlock(t *testing.T) {

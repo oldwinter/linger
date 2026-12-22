@@ -19,6 +19,68 @@ export interface ModelLibraryFilterCriteria {
   readonly visionOnly: boolean;
 }
 
+const FIT_FILTER_SESSION_PREFIX = "linger.localModels.fitsOnly.v1:";
+
+/**
+ * Reads the persisted per-computer "Fits my computer" filter state for the
+ * current browser session, degrading gracefully when sessionStorage is
+ * unavailable or restricted.
+ */
+export function readPersistedFitsOnly(computerId: string): boolean {
+  if (!computerId || typeof sessionStorage === "undefined") return false;
+  try {
+    return (
+      sessionStorage.getItem(FIT_FILTER_SESSION_PREFIX + computerId) === "1"
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Persists the per-computer "Fits my computer" filter state for the current
+ * browser session without affecting other computers.
+ */
+export function writePersistedFitsOnly(
+  computerId: string,
+  fitsOnly: boolean,
+): void {
+  if (!computerId || typeof sessionStorage === "undefined") return;
+  try {
+    const key = FIT_FILTER_SESSION_PREFIX + computerId;
+    if (fitsOnly) {
+      sessionStorage.setItem(key, "1");
+    } else {
+      sessionStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore quota or privacy-mode storage errors.
+  }
+}
+
+/** Clears persisted per-computer fit filter state (single computer or all). */
+export function clearPersistedFitsOnly(computerId?: string): void {
+  if (typeof sessionStorage === "undefined") return;
+  try {
+    if (computerId) {
+      sessionStorage.removeItem(FIT_FILTER_SESSION_PREFIX + computerId);
+      return;
+    }
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < sessionStorage.length; i += 1) {
+      const key = sessionStorage.key(i);
+      if (key?.startsWith(FIT_FILTER_SESSION_PREFIX)) {
+        keysToRemove.push(key);
+      }
+    }
+    for (const key of keysToRemove) {
+      sessionStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
 function normalizeFilterCriteria(
   input: boolean | ModelLibraryFilterCriteria,
 ): ModelLibraryFilterCriteria {

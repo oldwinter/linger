@@ -67,7 +67,7 @@ export function resolveQuantTier(
   return "balanced";
 }
 
-function quantTierLabel(tier: QuantTier, t: Translate): string {
+export function quantTierLabel(tier: QuantTier, t: Translate): string {
   switch (tier) {
     case "ultra_light":
       return t(ux.quantTierUltraLight);

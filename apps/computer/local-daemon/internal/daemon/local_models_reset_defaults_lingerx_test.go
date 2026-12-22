@@ -158,21 +158,100 @@ func TestDaemonResetLocalModelDefaultsFailsClosedOnInFlightUnavailableBackendOrU
 		}
 	})
 
-	t.Run("unanswered target model reload fails instead of reporting success", func(t *testing.T) {
-		lib := &unansweredActTunableLibrary{
-			fakeTunableLibrary: fakeTunableLibrary{
-				ttl:     10 * time.Minute,
-				standby: lh.StandbyPolicySkipWhenStandby,
-			},
+	for _, tc := range []struct {
+		name     string
+		answered bool
+		refusal  *wire.LocalModelActionRefusal
+	}{
+		{
+			name:     "unanswered target model reload fails without deleting overrides or marking rolled_back",
 			answered: false,
-		}
-		d := &Daemon{
-			computerID:           "comp-unanswered",
-			localModels:          lib,
-			defaultIdleUnloadTTL: 10 * time.Minute,
-		}
-		if _, err := d.ResetLocalModelDefaults(context.Background(), "qwen3-14b:4bit"); err == nil {
-			t.Fatal("expected error when Act(ActionLoad) returns answered=false")
-		}
-	})
+		},
+		{
+			name:     "LOAD_NO_ROOM refusal fails without deleting overrides or marking rolled_back",
+			answered: true,
+			refusal: &wire.LocalModelActionRefusal{
+				Code:   "LOAD_NO_ROOM",
+				Detail: "not enough free memory",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lib := &unansweredActTunableLibrary{
+				fakeTunableLibrary: fakeTunableLibrary{
+					ttl:     30 * time.Minute,
+					standby: lh.StandbyPolicySkipWhenStandby,
+				},
+				answered: tc.answered,
+				refusal:  tc.refusal,
+			}
+			d := &Daemon{
+				computerID:           "comp-reload-fail",
+				localModels:          lib,
+				defaultIdleUnloadTTL: 10 * time.Minute,
+			}
+			svc, err := lh.NewService(lh.ServiceOptions{
+				DBPath:        filepath.Join(t.TempDir(), "lh-reload-fail.sqlite"),
+				ComputerID:    d.computerID,
+				KnobApplier:   &daemonHealthAdapter{daemon: d},
+				DisableTicker: true,
+			})
+			if err != nil {
+				t.Fatalf("NewService: %v", err)
+			}
+			defer func() { _ = svc.Close() }()
+			d.healthService = svc
+
+			nowMs := time.Now().UnixMilli()
+			if _, err := svc.Store().SetOverride(lh.KnobIdleUnloadTTLSec, "1800", "snap-reload", true); err != nil {
+				t.Fatalf("SetOverride: %v", err)
+			}
+			if err := svc.Store().CreateSnapshot(lh.SnapshotRecord{
+				Snapshot: lh.TuningSnapshot{
+					SnapshotID:     "snap-reload",
+					IdempotencyKey: "idem-reload",
+					ReportID:       "rep-reload",
+					FindingIDs:     []string{"f-reload"},
+					ComputerID:     d.computerID,
+					ExecutionMode:  lh.ExecutionModeUserConfirmed,
+					Status:         lh.SnapshotStatusApplied,
+					CanRollback:    true,
+					CreatedAtMs:    nowMs,
+				},
+				DiffSteps: []lh.MutationStep{
+					{KnobKey: lh.KnobIdleUnloadTTLSec, Layer: lh.LayerDaemon, BeforeValue: "600", AfterValue: "1800"},
+				},
+				UpdatedAtMs: nowMs,
+			}); err != nil {
+				t.Fatalf("CreateSnapshot: %v", err)
+			}
+			if err := svc.Store().UpsertVerification(lh.VerificationRecord{
+				Verification: lh.Verification{
+					VerificationID:  "ver-reload",
+					SnapshotID:      "snap-reload",
+					ReportID:        "rep-reload",
+					ComputerID:      d.computerID,
+					EvalTargetEndMs: nowMs + int64(time.Hour/time.Millisecond),
+					Verdict:         lh.VerdictCollecting,
+				},
+			}); err != nil {
+				t.Fatalf("UpsertVerification: %v", err)
+			}
+
+			if _, err := d.ResetLocalModelDefaults(context.Background(), "qwen3-14b:4bit"); err == nil {
+				t.Fatal("expected error when target reload does not succeed")
+			}
+			overrides, err := svc.Store().ListOverrides()
+			if err != nil {
+				t.Fatalf("ListOverrides: %v", err)
+			}
+			if len(overrides) != 1 || overrides[lh.KnobIdleUnloadTTLSec].SnapshotID != "snap-reload" {
+				t.Fatalf("overrides were deleted on reload failure: %+v", overrides)
+			}
+			ver, ok, err := svc.Store().GetVerificationBySnapshot("snap-reload")
+			if err != nil || !ok || ver.Verification.Verdict != lh.VerdictCollecting {
+				t.Fatalf("verification verdict mutated on reload failure: %+v (err=%v)", ver, err)
+			}
+		})
+	}
 }

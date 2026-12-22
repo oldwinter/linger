@@ -65,6 +65,7 @@ import { CapabilityMatrix } from "./viz";
 import { useCheckupInterfaceMode } from "./health-checkup/checkup-command-copy";
 import { FluencyRatingBadge } from "./locmodel-ux-lingerx/fluency-rating-badge";
 import { InlineQuantSelector } from "./locmodel-ux-lingerx/inline-quant-selector";
+import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
 
 function recommendationLabel(
   recommendation: ModelRecommendation,
@@ -419,6 +420,7 @@ export function ModelRow({
   view: LocalModelsView;
 }) {
   const t = useT();
+  const isSimpleMode = useCheckupInterfaceMode()?.simple === true;
   const panelId = useId();
   // What is wrong, if anything, shows on the info icon in its color.
   const issue = modelIssue(entry, view, t, computer);
@@ -513,12 +515,15 @@ export function ModelRow({
       model.error?.code === "INVALID_STATE");
 
   const variantCount = variants ? variants.length : 0;
+  const accessibleModelName = isSimpleMode ? displayName : model.name;
   const showUsedByChip =
     isModelOnComputer(model, status) && boundAgentNames.length > 0;
   const rowPostureAlert =
     status === "loaded"
       ? model.oom_retries && model.oom_retries > 0
-        ? t(m.postureOomRetriesBadge, { count: model.oom_retries })
+        ? isSimpleMode
+          ? t(ux.simpleMemoryAdjustedBadge)
+          : t(m.postureOomRetriesBadge, { count: model.oom_retries })
         : model.forced
           ? t(m.postureForcedBadge)
           : model.degraded
@@ -749,7 +754,7 @@ export function ModelRow({
           ) : null}
           {showsSwitchButton ? (
             <Button
-              aria-label={t(m.useModelNamed, { name: model.name })}
+              aria-label={t(m.useModelNamed, { name: accessibleModelName })}
               className="px-2.5"
               data-voice-risk="never"
               disabled={disabled}
@@ -768,7 +773,7 @@ export function ModelRow({
               so; the button would only repeat it. */}
           {action && !(ending && requested === action[2]) ? (
             <Button
-              aria-label={t(action[3], { name: model.name })}
+              aria-label={t(action[3], { name: accessibleModelName })}
               className="px-2.5"
               data-voice-risk="never"
               disabled={disabled}
@@ -816,7 +821,7 @@ export function ModelRow({
       ) : null}
       <AutoHeight open={expanded}>
         <div
-          aria-label={t(m.detailsOf, { name: model.name })}
+          aria-label={t(m.detailsOf, { name: accessibleModelName })}
           // Same inset as the header, so the footer's ends line up with the
           // icon and the chevron, and the figures sit centered in the card.
           className="border-t border-border/40 bg-muted/20 px-4 py-4"
@@ -829,6 +834,7 @@ export function ModelRow({
             entry={entry}
             expanded={expanded}
             onCancelEngineUpgrade={onCancelEngineUpgrade}
+            onSelectVariant={onSelectVariant}
             onUpdateDriver={onUpdateDriver}
             onUpgradeEngine={onUpgradeEngine}
             variantControls={variantControls}
@@ -841,7 +847,7 @@ export function ModelRow({
               {model.endpoint ? (
                 <ApiAddress
                   endpoint={model.endpoint.base_url}
-                  name={model.name}
+                  name={accessibleModelName}
                 />
               ) : (
                 <span />

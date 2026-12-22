@@ -24,6 +24,12 @@ type ResetDefaultsOptions struct {
 	// unavailable backends or failed restarts never drop override tracking.
 	// requireRestart is true when persisted restart-bound oMLX overrides exist.
 	RestartOMLX func(ctx context.Context, requireRestart bool) (restarted bool, err error)
+	// ConfirmReload is optionally invoked after hot/live restores and any
+	// required oMLX restart succeed, and strictly BEFORE persisted override
+	// records are deleted or collecting verifications are cancelled. Any error
+	// (such as an unresponsive engine or LOAD_NO_ROOM refusal) aborts commit
+	// and preserves all overrides and collecting verifications intact.
+	ConfirmReload func(ctx context.Context) error
 }
 
 // ResetDefaultsResult summarizes persisted local-model tuning overrides
@@ -85,27 +91,26 @@ func defaultRestoreValueForKnob(knobKey string, defaultIdleUnloadTTLSec int) str
 }
 
 // snapshotFullyRestoredForVerification returns true ONLY when:
-//   - every diff step in the snapshot is a local-model Daemon knob,
-//   - EVERY step's knob key was actually restored in this reset pass, and
-//   - for any key backed by a persisted override record, its recorded
-//     SnapshotID matches this snapshot (preventing a later snapshot's override
-//     from cancelling an unrelated snapshot's verification).
+//   - rec.Snapshot.SnapshotID is non-empty,
+//   - every diff step in the snapshot is a local-model Daemon knob, and
+//   - EVERY step's knob key was restored from a persisted override record whose
+//     recorded SnapshotID is non-empty AND strictly equals rec.Snapshot.SnapshotID.
+//
+// Live-only knob restores, empty-SnapshotID overrides, partial overlaps, and
+// mixed/different SnapshotID overrides NEVER cancel a snapshot's verification.
 func snapshotFullyRestoredForVerification(
 	rec SnapshotRecord,
 	restoredByKeySnapshot map[string]string,
-	allRestoredKeys map[string]struct{},
 ) bool {
-	if len(rec.DiffSteps) == 0 {
+	if rec.Snapshot.SnapshotID == "" || len(rec.DiffSteps) == 0 {
 		return false
 	}
 	for _, st := range rec.DiffSteps {
 		if st.Layer != LayerDaemon || !isLocalModelDaemonKnob(st.KnobKey) {
 			return false
 		}
-		if _, restored := allRestoredKeys[st.KnobKey]; !restored {
-			return false
-		}
-		if ownerSnapID, hasSnap := restoredByKeySnapshot[st.KnobKey]; hasSnap && ownerSnapID != "" && ownerSnapID != rec.Snapshot.SnapshotID {
+		ownerSnapID, hasSnap := restoredByKeySnapshot[st.KnobKey]
+		if !hasSnap || ownerSnapID == "" || ownerSnapID != rec.Snapshot.SnapshotID {
 			return false
 		}
 	}
@@ -225,8 +230,17 @@ func (s *Service) ResetToDefaults(ctx context.Context, computerID string, opts R
 		result.RestartedOMLX = restarted
 	}
 
-	// Phase 3: Hot restores, live restores, and any required oMLX restart all
-	// succeeded; now delete ONLY the local-model override records restored here.
+	// Phase 2b: Confirm target model reload (when requested) strictly BEFORE
+	// deleting persisted override records or cancelling collecting verifications.
+	if opts.ConfirmReload != nil {
+		if reloadErr := opts.ConfirmReload(ctx); reloadErr != nil {
+			return result, reloadErr
+		}
+	}
+
+	// Phase 3: Hot restores, live restores, any required oMLX restart, and
+	// target model reload confirmation all succeeded; now delete ONLY the
+	// local-model override records restored here.
 	restoredByKeySnapshot := make(map[string]string, len(localKeys))
 	allRestoredKeys := make(map[string]struct{}, len(localKeys)+len(liveRestoredKeys))
 	for _, key := range localKeys {
@@ -253,10 +267,11 @@ func (s *Service) ResetToDefaults(ctx context.Context, computerID string, opts R
 	slices.Sort(result.RestoredKeys)
 
 	// Phase 4: Cancel ONLY collecting verifications whose ENTIRE snapshot diff
-	// consists of local-model daemon knobs restored here and matching each
-	// override's owning SnapshotID. Never touch unrelated snapshots, mixed
-	// TeamHub snapshots, partial snapshots, or failed_needs_reconcile.
-	if targetComputer != "" && len(allRestoredKeys) > 0 {
+	// consists of persisted local-model daemon overrides restored here with
+	// non-empty, strictly matching SnapshotIDs. Never touch unrelated snapshots,
+	// live-only restores, empty-SnapshotID overrides, mixed TeamHub snapshots,
+	// partial snapshots, or failed_needs_reconcile.
+	if targetComputer != "" && len(restoredByKeySnapshot) > 0 {
 		if verifs, listErr := s.store.ListCollectingVerifications(targetComputer); listErr == nil {
 			nowMs := s.now().UnixMilli()
 			for _, v := range verifs {
@@ -267,7 +282,7 @@ func (s *Service) ResetToDefaults(ctx context.Context, computerID string, opts R
 				if snapRec.Snapshot.Status != SnapshotStatusApplied {
 					continue
 				}
-				if !snapshotFullyRestoredForVerification(snapRec, restoredByKeySnapshot, allRestoredKeys) {
+				if !snapshotFullyRestoredForVerification(snapRec, restoredByKeySnapshot) {
 					continue
 				}
 				v.Verification.Verdict = VerdictRolledBack

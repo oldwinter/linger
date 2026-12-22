@@ -170,7 +170,7 @@ export function isByokDraftDirty(
 ): boolean {
   if (!draft.editing) return false;
   const baseline = initialByokDraft(status);
-  const aliasUnsupported = status.byok_display_name_supported === false;
+  const aliasUnsupported = status.byok_display_name_supported !== true;
   return (
     draft.urlValue !== baseline.urlValue ||
     draft.modelId !== baseline.modelId ||
@@ -272,6 +272,16 @@ export function ByokPanel({
     preserveEmptyEndpointForUrl:
       saved.configured && !saved.endpoint ? initialUrl : undefined,
     preserveProtocol: saved.configured ? saved.protocol : undefined,
+    preserveSaved:
+      saved.configured && saved.base_url
+        ? {
+            baseUrl: saved.base_url,
+            endpoint: saved.endpoint ?? "",
+            fullUrl: initialUrl,
+            path: saved.path ?? "",
+            protocol: saved.protocol,
+          }
+        : undefined,
   });
   const urlInvalid = urlValue.trim() !== "" && !parsedUrl;
   // Never reuse a saved key when the owner points BYOK at a different host.
@@ -297,7 +307,7 @@ export function ByokPanel({
             : {}),
       }
     : null;
-  const aliasUnsupported = status.byok_display_name_supported === false;
+  const aliasUnsupported = status.byok_display_name_supported !== true;
   const trimmedModelId = modelId.trim();
   const sanitizedDisplayName = aliasUnsupported
     ? ""

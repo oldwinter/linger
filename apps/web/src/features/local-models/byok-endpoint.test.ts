@@ -167,6 +167,73 @@ describe("byok-endpoint full URL parsing", () => {
       protocol: "openai-responses",
       runtime: "pi",
     });
+
+    // Saved empty endpoint whose path happens to end with /chat/completions must NOT be re-split.
+    expect(
+      parseByokFullUrl("https://gw.corp.example/v1/chat/completions", {
+        preserveEmptyEndpointForUrl:
+          "https://gw.corp.example/v1/chat/completions",
+        preserveProtocol: "openai-chat",
+        preserveSaved: {
+          baseUrl: "https://gw.corp.example",
+          endpoint: "",
+          fullUrl: "https://gw.corp.example/v1/chat/completions",
+          path: "/v1/chat/completions",
+          protocol: "openai-chat",
+        },
+      }),
+    ).toEqual({
+      baseUrl: "https://gw.corp.example",
+      endpoint: "",
+      explicitEndpoint: true,
+      origin: "https://gw.corp.example",
+      path: "/v1/chat/completions",
+      protocol: "openai-chat",
+      runtime: "pi",
+    });
+
+    // Saved custom non-standard endpoint must be preserved verbatim when URL is unchanged.
+    expect(
+      parseByokFullUrl("https://gw.corp.example/api/custom-chat", {
+        preserveProtocol: "openai-chat",
+        preserveSaved: {
+          baseUrl: "https://gw.corp.example",
+          endpoint: "/custom-chat",
+          fullUrl: "https://gw.corp.example/api/custom-chat",
+          path: "/api",
+          protocol: "openai-chat",
+        },
+      }),
+    ).toEqual({
+      baseUrl: "https://gw.corp.example",
+      endpoint: "/custom-chat",
+      explicitEndpoint: true,
+      origin: "https://gw.corp.example",
+      path: "/api",
+      protocol: "openai-chat",
+      runtime: "pi",
+    });
+
+    // Editing to a different URL ignores preserveSaved and parses normally.
+    expect(
+      parseByokFullUrl("https://other.example/v1/chat/completions", {
+        preserveSaved: {
+          baseUrl: "https://gw.corp.example",
+          endpoint: "/custom-chat",
+          fullUrl: "https://gw.corp.example/api/custom-chat",
+          path: "/api",
+          protocol: "openai-chat",
+        },
+      }),
+    ).toEqual({
+      baseUrl: "https://other.example",
+      endpoint: "/chat/completions",
+      explicitEndpoint: true,
+      origin: "https://other.example",
+      path: "/v1",
+      protocol: "openai-chat",
+      runtime: "pi",
+    });
   });
 
   it("rejects malformed URLs, non-http schemes, credentials, queries, and hashes", () => {

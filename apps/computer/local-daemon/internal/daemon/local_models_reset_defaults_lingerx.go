@@ -128,14 +128,40 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 		return true, nil
 	}
 
+	// Confirm target model reload strictly BEFORE deleting persisted overrides
+	// or cancelling collecting verifications so unanswered loads or LOAD_NO_ROOM
+	// refusals never drop override tracking or falsely mark snapshots rolled_back.
+	trimmedModel := strings.TrimSpace(modelID)
+	var confirmReload func(rctx context.Context) error
+	if trimmedModel != "" {
+		confirmReload = func(rctx context.Context) error {
+			if d.localModels == nil {
+				return fmt.Errorf("local model engine is unavailable to reload %s", trimmedModel)
+			}
+			refusal, answered := d.localModels.Act(rctx, localmodels.Action{
+				Name:  localmodels.ActionLoad,
+				Model: trimmedModel,
+			}, time.Now().Add(15*time.Second))
+			if !answered {
+				return fmt.Errorf("reload %s did not receive confirmation from local model engine", trimmedModel)
+			}
+			if refusal != nil {
+				return fmt.Errorf("reload %s refused (%s): %s", trimmedModel, refusal.Code, refusal.Detail)
+			}
+			resp.ReloadedModelID = trimmedModel
+			return nil
+		}
+	}
+
 	// 1. Run serialized localhealth override reset + in-lock drifted knob
-	// restoration + batched oMLX restart. Any error fails closed and leaves
-	// persisted overrides intact.
+	// restoration + batched oMLX restart + reload confirmation. Any error fails
+	// closed and leaves persisted overrides and collecting verifications intact.
 	if svc := d.LocalHealth(); svc != nil {
 		lhRes, err := svc.ResetToDefaults(ctx, d.computerID, lh.ResetDefaultsOptions{
 			DefaultIdleUnloadTTLSec: defaultTTLSec,
 			RestoreDriftedLiveKnobs: restoreDriftedLiveKnobs,
 			RestartOMLX:             restartOMLX,
+			ConfirmReload:           confirmReload,
 		})
 		if err != nil {
 			return resp, err
@@ -157,30 +183,18 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 			return resp, err
 		}
 		resp.RestartedOMLX = restarted
+		if confirmReload != nil {
+			if err := confirmReload(ctx); err != nil {
+				return resp, err
+			}
+		}
 	}
 
-	// 2. Reload the target model (if specified) or refresh library snapshot.
-	// An unanswered load request must fail explicitly rather than silently
-	// reporting success.
-	trimmedModel := strings.TrimSpace(modelID)
-	if d.localModels != nil {
-		if trimmedModel != "" {
-			refusal, answered := d.localModels.Act(ctx, localmodels.Action{
-				Name:  localmodels.ActionLoad,
-				Model: trimmedModel,
-			}, time.Now().Add(15*time.Second))
-			if !answered {
-				return resp, fmt.Errorf("reload %s did not receive confirmation from local model engine", trimmedModel)
-			}
-			if refusal != nil {
-				return resp, fmt.Errorf("reload %s refused (%s): %s", trimmedModel, refusal.Code, refusal.Detail)
-			}
-			resp.ReloadedModelID = trimmedModel
-		} else if len(resp.RestoredKeys) > 0 || resp.RestartedOMLX {
-			refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			_ = d.localModels.Refresh(refreshCtx)
-			cancel()
-		}
+	// 2. Refresh library snapshot after a successful non-reload parameter reset.
+	if trimmedModel == "" && d.localModels != nil && (len(resp.RestoredKeys) > 0 || resp.RestartedOMLX) {
+		refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		_ = d.localModels.Refresh(refreshCtx)
+		cancel()
 	}
 
 	slices.Sort(resp.RestoredKeys)

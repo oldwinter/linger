@@ -482,10 +482,12 @@ export class RunnerLocalCapabilities {
         "Local Computer must be upgraded to use Antigravity as a model source",
       );
     }
+    const byokDisplayNameSupported =
+      connection.byokDisplayNameSupported === true;
     if (
       command.byok?.display_name !== undefined &&
       command.byok.display_name.trim() !== "" &&
-      !connection.byokDisplayNameSupported
+      !byokDisplayNameSupported
     ) {
       throw new LocalComputerCapabilityError(
         "Local Computer must be upgraded to configure BYOK model display aliases",
@@ -499,7 +501,7 @@ export class RunnerLocalCapabilities {
     const wireByok =
       command.byok &&
       command.byok.display_name !== undefined &&
-      !connection.byokDisplayNameSupported
+      !byokDisplayNameSupported
         ? (() => {
             const { display_name: _omitted, ...compat } = command.byok;
             return compat;
@@ -566,15 +568,13 @@ export class RunnerLocalCapabilities {
         result.error.retryable,
       );
     }
-    if (result.status?.byok.display_name !== undefined) {
-      connection.byokDisplayNameSupported = true;
-    }
     return {
       ...(result.status
         ? {
             status: {
               ...result.status,
-              byok_display_name_supported: connection.byokDisplayNameSupported,
+              byok_display_name_supported:
+                connection.byokDisplayNameSupported === true,
             },
           }
         : {}),

@@ -57,6 +57,10 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
     "Read-only sanitized tail from local inference engines on this computer.",
   logsTitle: "Local engine logs",
   logsTruncatedNotice: "Showing latest tail",
+  makeRoomVariantNoLongerFitsNotice:
+    "This version no longer fits your active filter after the latest check. Close this dialog to pick a lighter version or clear the filter.",
+  makeRoomVariantNoLongerFitsToast:
+    "{name} no longer fits your active filter and was not loaded.",
   quantTierBalanced: "Balanced",
   quantTierHighQuality: "High quality",
   quantTierLight: "Light",
@@ -78,4 +82,9 @@ export const localModelsUxMessages = defineMessages("localModelsUx", {
     "Restored {count} default parameters and restarted local engine.",
   resetDefaultsSuccessToast:
     "Default parameters restored and local model health refreshed.",
+  simpleMemoryAdjustedBadge: "Auto-adjusted for memory",
+  simpleQualityHeading: "Version quality",
+  simpleVariantsColSpeed: "Experience",
+  simpleVariantsHeading: "Available versions ({count})",
+  variantSelectAction: "Select",
 });

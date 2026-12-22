@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -45,10 +46,13 @@ import { FluencyRatingBadge } from "./fluency-rating-badge";
 import { InlineQuantSelector, resolveQuantTier } from "./inline-quant-selector";
 import { localModelsUxMessages as ux } from "./local-models-ux.messages";
 import {
+  clearPersistedFitsOnly,
   filterGroupVariantsForFit,
   isGroupFitsComputer,
   pruneSelectedVariantsByGroup,
+  readPersistedFitsOnly,
   resolveActiveVariantEntry,
+  writePersistedFitsOnly,
 } from "./model-library-filters";
 import {
   type DesktopLocalModelsUxBridge,
@@ -165,6 +169,8 @@ async function renderModelsPage({
                 protocol: req.byok.protocol,
               }
             : { configured: false, key_saved: false },
+          byok_display_name_supported:
+            source?.byok_display_name_supported === true,
           mode: req.mode ?? "byok",
           runtime: req.runtime ?? "pi",
           runtime_model: req.byok?.model_id ?? "",
@@ -233,6 +239,7 @@ async function renderModelsPage({
 describe("Phase 2B-1 LocModel UX enhancements", () => {
   afterEach(() => {
     setDesktopLocalModelsUx(undefined);
+    clearPersistedFitsOnly();
     clearToasts();
     resetLanguageForTest();
     vi.restoreAllMocks();
@@ -487,11 +494,18 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         "fluencyTierTooLarge",
         "fluencyTierUsable",
         "inlineQuantAriaSimple",
+        "makeRoomVariantNoLongerFitsNotice",
+        "makeRoomVariantNoLongerFitsToast",
         "quantTierBalanced",
         "quantTierHighQuality",
         "quantTierLight",
         "quantTierNearLossless",
         "quantTierUltraLight",
+        "simpleMemoryAdjustedBadge",
+        "simpleQualityHeading",
+        "simpleVariantsColSpeed",
+        "simpleVariantsHeading",
+        "variantSelectAction",
       ] as const;
       for (const key of simpleKeys) {
         expect(ux[key].source).not.toMatch(FORBIDDEN_SIMPLE_JARGON_RE);
@@ -1048,6 +1062,98 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       expect(execCommandSpy).not.toHaveBeenCalled();
       expect(getToastsSnapshot()).toHaveLength(0);
     });
+
+    it("invalidates in-flight copy fallback when activeSource shifts automatically via fallback (P2-1)", async () => {
+      const rejectors: ((err: Error) => void)[] = [];
+      const writeText = vi.fn().mockImplementation(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectors.push(reject);
+          }),
+      );
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText },
+      });
+      const execCommandSpy = vi.fn().mockReturnValue(true);
+      Object.defineProperty(document, "execCommand", {
+        configurable: true,
+        value: execCommandSpy,
+      });
+
+      let pollCount = 0;
+      const getEngineLogs = vi.fn().mockImplementation(async () => {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return {
+            available: true,
+            lines: ["omlx auto line 1"],
+            redacted: true as const,
+            source: "omlx" as const,
+            sources: [
+              { available: true, id: "omlx" as const, label: "oMLX" },
+              {
+                available: true,
+                id: "local-daemon" as const,
+                label: "Local Daemon",
+              },
+            ],
+            truncated: false,
+            updatedAt: "2026-12-22T00:00:00Z",
+          };
+        }
+        return {
+          available: true,
+          lines: ["daemon fallback line 1"],
+          redacted: true as const,
+          source: "local-daemon" as const,
+          sources: [
+            { available: false, id: "omlx" as const, label: "oMLX" },
+            {
+              available: true,
+              id: "local-daemon" as const,
+              label: "Local Daemon",
+            },
+          ],
+          truncated: false,
+          updatedAt: "2026-12-22T00:00:05Z",
+        };
+      });
+      setDesktopLocalModelsUx({ getEngineLogs }, "computer-lab");
+
+      const runtime = createTestTeamHubRuntime();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <EngineLogsPanel
+            client={runtime.client}
+            computerId="computer-lab"
+            isLocalDesktop
+            onClose={() => {}}
+            open
+            tenantId={tenantId}
+          />
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByText(/omlx auto line 1/u)).toBeVisible();
+      // Start copy while activeSource === "omlx" (auto mode, selectedSource is null).
+      fireEvent.click(screen.getByRole("button", { name: "Copy logs" }));
+      // Refresh causes backend to auto-fallback to "local-daemon" without tab click.
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      expect(await screen.findByText(/daemon fallback line 1/u)).toBeVisible();
+
+      // Rejecting the old clipboard promise must NOT trigger execCommand with old omlx logs.
+      for (const rejectCopy of rejectors) {
+        rejectCopy(new Error("clipboard denied"));
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(execCommandSpy).not.toHaveBeenCalled();
+      expect(getToastsSnapshot()).toHaveLength(0);
+    });
   });
 
   describe("Round 2 P1-6 & #1992 parity regressions", () => {
@@ -1295,7 +1401,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       });
     });
 
-    it("keeps the ENTIRE ModelRow free of developer jargon in Simple Mode (en & zh-CN)", async () => {
+    it("keeps the ENTIRE ModelRow (collapsed AND expanded details + VariantComparisonTable) free of developer jargon in Simple Mode (en & zh-CN, P1-4)", async () => {
       const view = labView({
         models: [
           modelView(
@@ -1304,19 +1410,54 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
               architecture: "moe",
               bits_per_weight: 4.35,
               capabilities: ["coding", "reasoning", "vision"],
+              description: "Fast local model for daily chat and coding.",
               download_bytes: gb(13.8),
+              effective_posture: {
+                context_tokens: 32768,
+                kv_cache_quant: "q8_0",
+                slots: 2,
+              },
+              engine: "omlx",
+              engine_label: "oMLX MLX Metal",
               fit: "unified",
               fits_now: true,
               group_id: "qwen3.5-30b-a3b",
+              host_ram_bytes: gb(4),
               id: "qwen3.5-30b-a3b:ud-q4_k_xl",
-              name: "Qwen3.5 30B-A3B",
+              name: "Qwen3.5 30B-A3B (UD-Q4_K_XL)",
+              offload_mode: "hybrid_gpu_ram",
+              oom_retries: 2,
               parameters: "30B",
               pool: "unified",
+              prompt_tokens_per_second: 340,
               quality_score: 91,
               quant: "UD-Q4_K_XL",
               quant_fidelity: "high_fidelity_compact",
+              quant_method: "unsloth_dynamic",
+              recommendation_reasons: [
+                "polystrata_engine",
+                "high_fidelity_compact_quant",
+                "fits_low_vram",
+                "prefix_cache",
+              ],
               recommended: true,
               state: "loaded",
+              storage: {
+                dedicated_dir: true,
+                dir: "/models/qwen3.5",
+                disk_bytes: gb(13.8),
+                files: [
+                  {
+                    path: "/models/qwen3.5/qwen3.5-UD-Q4_K_XL.gguf",
+                    present: true,
+                    role: "weights",
+                    shared: false,
+                    size_bytes: gb(13.8),
+                  },
+                ],
+                files_present: true,
+                primary_path: "/models/qwen3.5/qwen3.5-UD-Q4_K_XL.gguf",
+              },
               tokens_per_second: 64.8,
               vision: true,
             }),
@@ -1325,12 +1466,13 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
             localModel({
               bits_per_weight: 3.3,
               download_bytes: gb(9.6),
+              engine: "omlx",
               estimated_tokens_per_second: 78,
               fit: "unified",
               fits_now: true,
               group_id: "qwen3.5-30b-a3b",
               id: "qwen3.5-30b-a3b:iq3_s",
-              name: "Qwen3.5 30B-A3B",
+              name: "Qwen3.5 30B-A3B (IQ3_S)",
               pool: "unified",
               quant: "IQ3_S",
               quant_fidelity: "compact",
@@ -1351,7 +1493,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
           <ModelRow
             disabled={false}
             entry={primary}
-            expanded={false}
+            expanded
             onCancel={noop}
             onDownload={noop}
             onLoad={noop}
@@ -1364,10 +1506,12 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
           />
         </InterfaceContext>,
       );
-      expect(enRender.container.textContent ?? "").not.toMatch(
-        FORBIDDEN_SIMPLE_JARGON_RE,
-      );
-      expect(enRender.container.textContent ?? "").not.toMatch(/\bMoE\b/u);
+      const enText = enRender.container.textContent ?? "";
+      expect(enText).not.toMatch(FORBIDDEN_SIMPLE_JARGON_RE);
+      expect(enText).not.toMatch(/\b(?:MoE|Dense|quant)\b/iu);
+      expect(enText).toContain("Available versions (2)");
+      expect(enText).toContain("High quality");
+      expect(enText).toContain("Smooth · Measured");
 
       await setLanguage("zh-CN");
       const zhRender = render(
@@ -1375,7 +1519,7 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
           <ModelRow
             disabled={false}
             entry={primary}
-            expanded={false}
+            expanded
             onCancel={noop}
             onDownload={noop}
             onLoad={noop}
@@ -1388,44 +1532,361 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
           />
         </InterfaceContext>,
       );
-      expect(zhRender.container.textContent ?? "").not.toMatch(
-        FORBIDDEN_SIMPLE_JARGON_RE,
+      const zhText = zhRender.container.textContent ?? "";
+      expect(zhText).not.toMatch(FORBIDDEN_SIMPLE_JARGON_RE);
+      expect(zhText).not.toMatch(/\b(?:MoE|Dense|quant)\b|\u91cf\u5316/iu);
+      expect(zhText).toContain(
+        zhShard.localModelsUx.simpleVariantsHeading.replace("{count}", "2"),
       );
-      expect(zhRender.container.textContent ?? "").not.toMatch(/\bMoE\b/u);
+      expect(zhText).toContain(zhShard.localModelsUx.quantTierHighQuality);
+      expect(zhText).toContain(
+        zhShard.localModelsUx.fluencyMeasuredSimple.replace(
+          "{tier}",
+          zhShard.localModelsUx.fluencyTierSmooth,
+        ),
+      );
+    });
+
+    it("blocks stale MakeRoomDialog confirm/force-load when snapshot refresh disqualifies Q8 under Fits my computer (P1-3)", async () => {
+      const actions: unknown[] = [];
+      const loadedOther = modelView(
+        localModel({
+          download_bytes: gb(6),
+          fit: "gpu",
+          fits_now: true,
+          id: "other-loaded:Q4_K_M",
+          memory_bytes: gb(14),
+          name: "Other Loaded",
+          pool: "gpu:1",
+          quant: "Q4_K_M",
+          state: "loaded",
+        }),
+      );
+      const q8FitV1 = modelView(
+        localModel({
+          download_bytes: gb(14),
+          fit: "gpu",
+          fits_now: true,
+          group_id: "qwen3-14b",
+          id: "qwen3-14b:Q8_0",
+          memory_bytes: gb(16),
+          minimum_memory_bytes: gb(12),
+          name: "Qwen3 14B",
+          pool: "gpu:1",
+          quant: "Q8_0",
+          state: "idle",
+        }),
+      );
+      const q4Fit = modelView(
+        localModel({
+          download_bytes: gb(8),
+          fit: "gpu",
+          fits_now: true,
+          group_id: "qwen3-14b",
+          id: "qwen3-14b:Q4_K_M",
+          memory_bytes: gb(9),
+          name: "Qwen3 14B",
+          pool: "gpu:1",
+          quant: "Q4_K_M",
+          recommended: true,
+          state: "absent",
+        }),
+      );
+
+      // Pool has 10 GB free (total 24 GB with 14 GB held by loadedOther), so
+      // clicking Start on q8 (16 GB needed) opens MakeRoomDialog!
+      const viewV1 = labView({
+        models: [loadedOther, q4Fit, q8FitV1],
+        observed_at: "2026-12-22T02:00:00Z",
+        pools: [
+          {
+            holders: [
+              {
+                bytes: gb(14),
+                id: "other-loaded:Q4_K_M",
+                kind: "model",
+                name: "Other Loaded",
+              },
+            ],
+            id: "gpu:1",
+            kind: "gpu",
+            total_bytes: gb(24),
+            used_bytes: gb(14),
+          },
+        ],
+      });
+
+      const { queryClient } = await renderModelsPage({
+        onAction: (body) => actions.push(body),
+        source: {
+          byok: { configured: false, key_saved: false },
+          direct_pi: true,
+          mode: "local",
+          runtime: "pi",
+          runtime_model: "",
+        },
+        view: viewV1,
+      });
+
+      // Enable Fits my computer and select Q8 while it still fits in V1.
+      const fitsChip = await screen.findByRole("button", {
+        name: /Fits my computer/u,
+      });
+      fireEvent.click(fitsChip);
+      const select = screen.getByLabelText(
+        "Select quantization variant for Qwen3 14B",
+      );
+      fireEvent.change(select, { target: { value: "qwen3-14b:Q8_0" } });
+      const row = select.closest("article")!;
+      fireEvent.click(within(row).getByRole("button", { name: /Start/u }));
+
+      // MakeRoomDialog is now open for Q8.
+      const dialog = await screen.findByRole("dialog");
+      expect(dialog).toBeVisible();
+
+      // Snapshot V2 arrives: Q8 is now fits_now=false (unfit under active Fits filter).
+      queryClient.setQueryData(
+        localModelsQueryKey(tenantId, viewV1.computer.computer_id),
+        labView({
+          models: [
+            loadedOther,
+            q4Fit,
+            modelView(
+              localModel({
+                ...q8FitV1.model,
+                error: { can_force: true, code: "LOAD_NO_ROOM" },
+                fits_now: false,
+                memory_bytes: gb(28),
+              }),
+            ),
+          ],
+          observed_at: "2026-12-22T02:05:00Z",
+          pools: [
+            {
+              holders: [
+                {
+                  bytes: gb(14),
+                  id: "other-loaded:Q4_K_M",
+                  kind: "model",
+                  name: "Other Loaded",
+                },
+              ],
+              id: "gpu:1",
+              kind: "gpu",
+              total_bytes: gb(24),
+              used_bytes: gb(14),
+            },
+          ],
+        }),
+      );
+
+      await waitFor(() => {
+        expect(
+          within(dialog).getByText(/no longer fits your active filter/i),
+        ).toBeVisible();
+      });
+      const confirmOrForce =
+        within(dialog).queryByRole("button", { name: /Unload & start/i }) ??
+        within(dialog).queryByRole("button", { name: /Start anyway/i }) ??
+        within(dialog).queryByRole("button", { name: /^Start$/i });
+      if (confirmOrForce) {
+        expect(confirmOrForce).toBeDisabled();
+        fireEvent.click(confirmOrForce);
+      }
+      expect(actions).toHaveLength(0);
+    });
+
+    it("persists Fits my computer filter per computer in sessionStorage and syncs expanded VariantComparisonTable bidirectionally with inline dropdown (#1992 parity)", async () => {
+      // 1. Per-computer sessionStorage isolation.
+      writePersistedFitsOnly("comp-alpha", true);
+      writePersistedFitsOnly("comp-beta", false);
+      expect(readPersistedFitsOnly("comp-alpha")).toBe(true);
+      expect(readPersistedFitsOnly("comp-beta")).toBe(false);
+      clearPersistedFitsOnly("comp-alpha");
+      expect(readPersistedFitsOnly("comp-alpha")).toBe(false);
+
+      const view = labView({
+        models: [
+          modelView(
+            localModel({
+              download_bytes: gb(8.5),
+              fit: "gpu",
+              fits_now: true,
+              group_id: "qwen3-14b",
+              id: "qwen3-14b:Q4_K_M",
+              memory_bytes: gb(10),
+              name: "Qwen3 14B",
+              pool: "gpu:1",
+              quant: "Q4_K_M",
+              recommended: true,
+              state: "absent",
+            }),
+          ),
+          modelView(
+            localModel({
+              download_bytes: gb(10.5),
+              fit: "gpu",
+              fits_now: true,
+              group_id: "qwen3-14b",
+              id: "qwen3-14b:Q5_K_M",
+              memory_bytes: gb(12),
+              name: "Qwen3 14B",
+              pool: "gpu:1",
+              quant: "Q5_K_M",
+              state: "absent",
+            }),
+          ),
+          modelView(
+            localModel({
+              download_bytes: gb(6.2),
+              fit: "gpu",
+              fits_now: true,
+              group_id: "qwen3-14b",
+              id: "qwen3-14b:IQ3_S",
+              memory_bytes: gb(7.5),
+              name: "Qwen3 14B",
+              pool: "gpu:1",
+              quant: "IQ3_S",
+              state: "absent",
+            }),
+          ),
+        ],
+      });
+
+      // Pre-seed session memory for this computer -> initial render restores fitsOnly=true!
+      writePersistedFitsOnly(view.computer.computer_id, true);
+      await renderModelsPage({
+        source: {
+          byok: { configured: false, key_saved: false },
+          mode: "local",
+          runtime: "pi",
+          runtime_model: "",
+        },
+        view,
+      });
+
+      const fitsChip = await screen.findByRole("button", {
+        name: /Fits my computer/u,
+      });
+      expect(fitsChip).toHaveAttribute("aria-pressed", "true");
+
+      // Expand Qwen3 14B card to inspect VariantComparisonTable.
+      const toggleBtn = screen.getByRole("button", { name: "Qwen3 14B" });
+      fireEvent.click(toggleBtn);
+      const select = screen.getByLabelText(
+        "Select quantization variant for Qwen3 14B",
+      );
+      expect(select).toHaveValue("qwen3-14b:Q4_K_M");
+      expect(
+        document.querySelector('[data-variant-row="qwen3-14b:Q4_K_M"]'),
+      ).toHaveAttribute("data-variant-selected", "true");
+
+      // Click Select on Q5_K_M inside VariantComparisonTable -> updates inline dropdown!
+      fireEvent.click(
+        document.querySelector(
+          '[data-variant-select-button="qwen3-14b:Q5_K_M"]',
+        )!,
+      );
+      expect(select).toHaveValue("qwen3-14b:Q5_K_M");
+      expect(
+        document.querySelector('[data-variant-row="qwen3-14b:Q5_K_M"]'),
+      ).toHaveAttribute("data-variant-selected", "true");
+
+      // Switch inline dropdown to IQ3_S -> updates VariantComparisonTable highlight!
+      fireEvent.change(select, { target: { value: "qwen3-14b:IQ3_S" } });
+      expect(
+        document.querySelector('[data-variant-row="qwen3-14b:IQ3_S"]'),
+      ).toHaveAttribute("data-variant-selected", "true");
     });
   });
 
   describe("BYOK custom display alias", () => {
-    it("blocks alias editing with an upgrade prompt when the connected Daemon lacks byok_display_name capability (P1-2/3)", async () => {
-      const switchPayloads: unknown[] = [];
-      await renderModelsPage({
-        onSourceSwitch: (body) => switchPayloads.push(body),
-        source: {
-          byok: {
-            base_url: "https://api.acme.test",
-            configured: true,
-            endpoint: "chat/completions",
-            key_saved: true,
-            model_id: "vendor/very-long-model-id-2026",
-            path: "/v1",
+    it("fails strictly closed (blocks alias editing) when byok_display_name_supported is false OR missing/undefined (P1-2)", async () => {
+      for (const supportedFlag of [false, undefined]) {
+        cleanup();
+        const switchPayloads: unknown[] = [];
+        await renderModelsPage({
+          onSourceSwitch: (body) => switchPayloads.push(body),
+          source: {
+            byok: {
+              base_url: "https://api.acme.test",
+              configured: true,
+              endpoint: "/chat/completions",
+              key_saved: true,
+              model_id: "vendor/very-long-model-id-2026",
+              path: "/v1",
+            },
+            ...(supportedFlag !== undefined
+              ? { byok_display_name_supported: supportedFlag }
+              : {}),
+            mode: "byok",
+            runtime: "pi",
+            runtime_model: "vendor/very-long-model-id-2026",
           },
-          byok_display_name_supported: false,
-          mode: "byok",
-          runtime: "pi",
-          runtime_model: "vendor/very-long-model-id-2026",
-        },
-        view: labView(),
-      });
+          view: labView(),
+        });
 
-      const aliasInput = await screen.findByLabelText("Display alias");
-      expect(aliasInput).toBeDisabled();
-      expect(
-        screen.getByText(
-          "Upgrade LingerX on this computer to configure a custom display alias.",
-        ),
-      ).toBeVisible();
-      expect(switchPayloads).toHaveLength(0);
+        const aliasInput = await screen.findByLabelText("Display alias");
+        expect(aliasInput).toBeDisabled();
+        expect(
+          screen.getByText(
+            "Upgrade LingerX on this computer to configure a custom display alias.",
+          ),
+        ).toBeVisible();
+        expect(switchPayloads).toHaveLength(0);
+      }
     });
+
+    it("preserves empty and custom endpoints verbatim on pure alias rename (P1-1)", async () => {
+      for (const savedEndpoint of [
+        { endpoint: "", path: "/v1/chat/completions" },
+        { endpoint: "/custom-chat", path: "/api" },
+      ]) {
+        cleanup();
+        const switchPayloads: unknown[] = [];
+        await renderModelsPage({
+          onSourceSwitch: (body) => switchPayloads.push(body),
+          source: {
+            byok: {
+              base_url: "https://gw.acme.test",
+              configured: true,
+              display_name: "Before Name",
+              endpoint: savedEndpoint.endpoint,
+              key_saved: true,
+              model_id: "vendor/custom-model",
+              path: savedEndpoint.path,
+              protocol: "openai-chat",
+            },
+            byok_display_name_supported: true,
+            mode: "byok",
+            runtime: "pi",
+            runtime_model: "vendor/custom-model",
+          },
+          view: labView(),
+        });
+
+        const aliasInput = await screen.findByLabelText("Display alias");
+        fireEvent.change(aliasInput, { target: { value: "After Name" } });
+        fireEvent.click(await screen.findByRole("button", { name: "Save" }));
+
+        await waitFor(() => {
+          expect(switchPayloads).toHaveLength(1);
+        });
+        expect(switchPayloads[0]).toMatchObject({
+          byok: {
+            base_url: "https://gw.acme.test",
+            display_name: "After Name",
+            endpoint: savedEndpoint.endpoint,
+            model_id: "vendor/custom-model",
+            path: savedEndpoint.path,
+            protocol: "openai-chat",
+            reuse_saved_key: true,
+          },
+          mode: "byok",
+        });
+      }
+    });
+
     it("sanitizes aliases up to 64 chars, falls back to model_id when empty, and sends real model_id on save", async () => {
       expect(sanitizeByokDisplayName("  My Fast DeepSeek  ")).toBe(
         "My Fast DeepSeek",
@@ -1472,11 +1933,12 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
             base_url: "https://api.acme.test",
             configured: true,
             display_name: "Old Alias",
-            endpoint: "chat/completions",
+            endpoint: "/chat/completions",
             key_saved: true,
             model_id: "vendor/very-long-model-id-2026",
             path: "/v1",
           },
+          byok_display_name_supported: true,
           mode: "byok",
           runtime: "pi",
           runtime_model: "vendor/very-long-model-id-2026",

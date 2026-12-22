@@ -1566,11 +1566,17 @@ func (m *ModelSource) applyByokLocked(ctx context.Context, input *wire.ByokConfi
 	}
 	previous, prevErr := LoadByokCredentials(m.stateDir)
 	// Display-alias-only fast path: when BYOK is already active on the exact
-	// same endpoint (URL, path, endpoint, protocol, key, model_id) and only the
+	// same endpoint (URL/RequestURL, protocol, key, model_id) and only the
 	// display alias changed (without explicit context_window or concurrency
 	// edits), update ONLY the local alias sidecar and Pi catalog label — never
-	// re-probing upstream or resetting manual concurrency back to auto.
-	if prevErr == nil && previous != nil && endpoint.matches(previous) {
+	// re-probing upstream, altering stored URL parts, or resetting manual
+	// concurrency back to auto.
+	sameTarget := prevErr == nil && previous != nil && (endpoint.matches(previous) ||
+		(endpoint.ModelID == previous.ModelID &&
+			endpoint.Protocol == previous.Protocol &&
+			endpoint.APIKey == previous.APIKey &&
+			endpoint.RequestURL() == previous.RequestURL()))
+	if sameTarget {
 		overlay := ReadOverlay(m.stateDir)
 		alreadyActiveByok := overlay != nil && overlay.Mode == "byok"
 		contextUnchanged := input == nil || input.ContextWindow == nil ||

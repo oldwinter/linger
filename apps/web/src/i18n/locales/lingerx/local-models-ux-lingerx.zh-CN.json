@@ -47,6 +47,8 @@
     "logsSubtitle": "只读查看本机推理引擎的脱敏运行日志，支持一键复制与上翻排查。",
     "logsTitle": "本地模型运行日志",
     "logsTruncatedNotice": "仅显示最新尾部日志",
+    "makeRoomVariantNoLongerFitsNotice": "刷新后该版本已不再符合当前筛选条件，无法继续加载。请关闭弹窗改选更轻量版本，或先清除筛选。",
+    "makeRoomVariantNoLongerFitsToast": "{name} 已不再符合当前筛选条件，已取消加载。",
     "quantTierBalanced": "均衡",
     "quantTierHighQuality": "高质量",
     "quantTierLight": "轻量",
@@ -61,6 +63,11 @@
     "resetDefaultsRunning": "正在恢复并重启…",
     "resetDefaultsSuccessHotRestoredToast": "已热恢复 {count} 项默认参数（无需重启本地推理引擎）。",
     "resetDefaultsSuccessRestartedToast": "已恢复 {count} 项默认参数并重启本地推理引擎。",
-    "resetDefaultsSuccessToast": "已恢复默认参数并刷新本地模型健康状态。"
+    "resetDefaultsSuccessToast": "已恢复默认参数并刷新本地模型健康状态。",
+    "simpleMemoryAdjustedBadge": "已自动适配内存",
+    "simpleQualityHeading": "版本档位",
+    "simpleVariantsColSpeed": "运行体验",
+    "simpleVariantsHeading": "可选版本（{count}）",
+    "variantSelectAction": "选用"
   }
 }

@@ -30,6 +30,7 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import { showToast } from "@/components/ui/toast-store";
 import { ComputeMeshSection } from "@/features/local-computer/compute-mesh-section";
 import { relativeTime } from "@/features/local-computer/computer-relative-time";
 import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
@@ -166,6 +167,7 @@ import {
   hostBlocker,
   joinList,
   loadCheck,
+  modelBaseName,
   modelEntries,
   poolFreeBytes,
   poolOf,
@@ -213,7 +215,9 @@ import {
   isEntryMatchingFilters,
   isGroupMatchingFilters,
   pruneSelectedVariantsByGroup,
+  readPersistedFitsOnly,
   resolveActiveVariantEntry,
+  writePersistedFitsOnly,
 } from "./locmodel-ux-lingerx/model-library-filters";
 import { ResetDefaultsActionButton } from "./locmodel-ux-lingerx/reset-defaults-action";
 
@@ -1474,10 +1478,23 @@ function Library({
   );
   const [selectedAngle, setSelectedAngle] = useState<LocalModelAngle>("all");
   const [visionOnly, setVisionOnly] = useState(false);
-  const [fitsOnly, setFitsOnly] = useState(false);
+  const [fitsComputerId, setFitsComputerId] = useState(computerId);
+  const [fitsOnly, setFitsOnly] = useState<boolean>(() =>
+    readPersistedFitsOnly(computerId),
+  );
   const [selectedVariantByGroup, setSelectedVariantByGroup] = useState<
     Record<string, string>
   >({});
+  if (fitsComputerId !== computerId) {
+    setFitsComputerId(computerId);
+    setFitsOnly(readPersistedFitsOnly(computerId));
+    setSelectedVariantByGroup({});
+  }
+  const applyVisionFilter = selectedAngle === "chat_vision" && visionOnly;
+  const activeFilterCriteria = {
+    fitsOnly,
+    visionOnly: applyVisionFilter,
+  };
   const multimodalStatusQuery = useQuery({
     ...localMultimodalStatusQueryOptions(client, tenantId, computerId),
     enabled: view.available && view.viewer_is_owner,
@@ -1795,6 +1812,12 @@ function Library({
     dialog && "modelId" in dialog && dialog.modelId
       ? find(dialog.modelId)
       : undefined;
+  const dialogMakeRoomFilterBlocked =
+    dialog?.kind === "makeRoom" &&
+    Boolean(
+      dialogEntry &&
+      !isEntryMatchingFilters(dialogEntry, activeFilterCriteria, view),
+    );
   const dialogPool = dialogEntry
     ? poolOf(view, dialogEntry.model.pool)
     : undefined;
@@ -1823,7 +1846,25 @@ function Library({
     force = false,
   ) {
     if (!dialogEntry || dialog?.kind !== "makeRoom") return;
-    const modelId = dialogEntry.model.id;
+    // Re-verify target variant eligibility against the latest snapshot and
+    // active filters right before dispatching load/eviction so a stale dialog
+    // can never force-load an unfit variant after a snapshot refresh.
+    const latestEntry = find(dialogEntry.model.id);
+    if (
+      !latestEntry ||
+      !confirmable(latestEntry, "load") ||
+      !isEntryMatchingFilters(latestEntry, activeFilterCriteria, view)
+    ) {
+      setDialog(null);
+      showToast({
+        message: t(ux.makeRoomVariantNoLongerFitsToast, {
+          name: modelBaseName(dialogEntry.model),
+        }),
+        tone: "neutral",
+      });
+      return;
+    }
+    const modelId = latestEntry.model.id;
     const input: LocalModelActionInput = {
       action: "load",
       modelId,
@@ -1831,7 +1872,7 @@ function Library({
       ...(force ? { force } : {}),
     };
     completedSwitchKeyRef.current = null;
-    handoff.select(dialog.switchSource ? input : null, dialogEntry.model.name);
+    handoff.select(dialog.switchSource ? input : null, latestEntry.model.name);
     setPendingSwitch(
       !dialog.switchSource && canSwitchAgents && agentIds.length
         ? { agentIds, modelId }
@@ -2007,11 +2048,6 @@ function Library({
     t,
   );
 
-  const applyVisionFilter = selectedAngle === "chat_vision" && visionOnly;
-  const activeFilterCriteria = {
-    fitsOnly,
-    visionOnly: applyVisionFilter,
-  };
   const allGroupsForPruning = [
     ...sections.myModels,
     ...(sections.spotlight ? [sections.spotlight] : []),
@@ -2156,6 +2192,7 @@ function Library({
     ),
   ).length;
   function handleChangeFitsOnly(next: boolean) {
+    writePersistedFitsOnly(computerId, next);
     setFitsOnly(next);
     if (next) {
       setSelectedVariantByGroup((prev) =>
@@ -3063,8 +3100,15 @@ function Library({
       {dialogEntry && makeRoom ? (
         <MakeRoomDialog
           assignableAgents={canSwitchAgents ? assignableAgents : []}
+          blockedReason={
+            dialogMakeRoomFilterBlocked
+              ? t(ux.makeRoomVariantNoLongerFitsNotice)
+              : undefined
+          }
           check={makeRoom}
-          disabled={!confirmable(dialogEntry, "load")}
+          disabled={
+            !confirmable(dialogEntry, "load") || dialogMakeRoomFilterBlocked
+          }
           entry={dialogEntry}
           onClose={() => setDialog(null)}
           onConfirm={confirmLoad}

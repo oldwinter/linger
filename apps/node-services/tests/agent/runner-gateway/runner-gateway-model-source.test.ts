@@ -317,12 +317,34 @@ describe("Runner Gateway model source", () => {
           configured: true,
           key_saved: true,
           model_id: "vendor/long-model-id",
+          // Even if an unadvertised status response includes a display_name
+          // field, capability negotiation MUST stay strictly fail-closed until
+          // runner.runtime_diagnostics explicitly sets byok_display_name: true.
+          display_name: "",
         },
       },
     });
     await expect(legacyNormal).resolves.toMatchObject({
       status: { byok_display_name_supported: false, mode: "byok" },
     });
+    // Still fails closed on a subsequent alias attempt.
+    await expect(
+      legacy.gateway.modelSource({
+        ...target,
+        action: "apply",
+        mode: "byok",
+        runtime: "pi",
+        byok: {
+          base_url: "https://api.example.com",
+          path: "/v1",
+          endpoint: "/chat/completions",
+          protocol: "openai-chat",
+          model_id: "vendor/long-model-id",
+          display_name: "Still Blocked Alias",
+          reuse_saved_key: true,
+        },
+      }),
+    ).rejects.toBeInstanceOf(LocalComputerCapabilityError);
 
     // 2. Current 0.82.0 (and dev) Daemon that advertises byok_display_name: true
     //    post-welcome on runner.runtime_diagnostics forwards display_name intact
