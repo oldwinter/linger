@@ -4772,6 +4772,48 @@ func TestParseCodexSkillFrontmatterStrictAlignment(t *testing.T) {
 			wantName:    "{16, 0x10}",
 			wantDesc:    "[&a [*a]]",
 		},
+		{
+			name:        "r15_std_container_tags_binary_bang_and_int_overflow_repaired",
+			raw:         []byte("---\nname: !!str |-\n  tool: {!!seq [], []}\ndescription: {a: b}\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "tool: '{!!seq [], []}'",
+			wantDesc:    "{a: b}",
+		},
+		{
+			name:        "r15_std_map_tag_dup_repaired",
+			raw:         []byte("---\nname: !!str |-\n  tool: {!!map {}, {}}\ndescription: {a: b}\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "tool: '{!!map {}, {}}'",
+			wantDesc:    "{a: b}",
+		},
+		{
+			name:        "r15_binary_scalar_tag_equals_string_repaired",
+			raw:         []byte("---\nname: !!str |-\n  tool: {!!binary 1, '1'}\ndescription: {a: b}\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "tool: '{!!binary 1, ''1''}'",
+			wantDesc:    "{a: b}",
+		},
+		{
+			name:        "r15_bare_bang_null_equals_tilde_in_flow_repaired",
+			raw:         []byte("---\nname: !!str |-\n  tool: {! null, ! ~}\ndescription: {a: b}\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "tool: '{! null, ! ~}'",
+			wantDesc:    "{a: b}",
+		},
+		{
+			name:        "r15_u128_overflow_int_and_f64_fallback_dup_repaired",
+			raw:         []byte("---\nname: {100000000000000000000, 1e20}\ndescription: {1000000000000000000000000000000000000000, 1e39}\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "{100000000000000000000, 1e20}",
+			wantDesc:    "{1000000000000000000000000000000000000000, 1e39}",
+		},
+		{
+			name:        "r15_float_underflow_equals_zero_repaired",
+			raw:         []byte("---\nname: {1e-400, 0.0}\ndescription: {!<custom:uri> 1, \"1\"}\n---\n"),
+			fallbackDir: "other-dir",
+			wantName:    "{1e-400, 0.0}",
+			wantDesc:    "{!<custom:uri> 1, \"1\"}",
+		},
 	}
 
 	for _, tc := range validCases {
@@ -5105,6 +5147,36 @@ func TestParseCodexSkillFrontmatterStrictAlignment(t *testing.T) {
 		{
 			name:        "flow_valid_unique_map_int_and_str_not_rewritten_rejected",
 			raw:         []byte("---\nname: ok\ndescription: {1, \"1\"}\n---\n"),
+			fallbackDir: "other-dir",
+		},
+		{
+			name:        "r15_local_container_tag_distinct_from_plain_not_rewritten_rejected",
+			raw:         []byte("---\nname: ok\ndescription: {!custom [], []}\n---\n"),
+			fallbackDir: "other-dir",
+		},
+		{
+			name:        "r15_binary_tag_distinct_from_int_not_rewritten_rejected",
+			raw:         []byte("---\nname: ok\ndescription: {!!binary 1, 1}\n---\n"),
+			fallbackDir: "other-dir",
+		},
+		{
+			name:        "r15_bare_bang_null_distinct_from_quoted_null_not_rewritten_rejected",
+			raw:         []byte("---\nname: ok\ndescription: {! null, \"null\"}\n---\n"),
+			fallbackDir: "other-dir",
+		},
+		{
+			name:        "r15_leading_zero_large_int_stays_string_distinct_from_float_rejected",
+			raw:         []byte("---\nname: ok\ndescription: {01000000000000000000000, 1e21}\n---\n"),
+			fallbackDir: "other-dir",
+		},
+		{
+			name:        "r15_over_f64_decimal_stays_string_distinct_from_inf_rejected",
+			raw:         []byte("---\nname: ok\ndescription: {1" + strings.Repeat("0", 400) + ", .inf}\n---\n"),
+			fallbackDir: "other-dir",
+		},
+		{
+			name:        "r15_over_u128_decimal_finite_float_valid_seq_not_rewritten_rejected",
+			raw:         []byte("---\nname: ok\ndescription: [1000000000000000000000000000000000000000]\n---\n"),
 			fallbackDir: "other-dir",
 		},
 	}
@@ -7441,5 +7513,225 @@ func TestCodexSkillRound14YAMLLineBreaksAndStandaloneFlowValidation(t *testing.T
 			}
 			assertExact256("after_removing_invalid_squote_dup_flow")
 		})
+	}
+}
+
+// Round 15 P1-1, P1-2, P2: End-to-end and real Codex CLI 0.179.0 regression
+// tests for serde_yaml::Value standalone flow tag equivalence (`!!seq`/`!!map`,
+// non-Core-Schema `!!binary` scalar stringification, bare `!` style-parsed
+// wrapping) and overflowing integer classification (`u128`/`i128` rejection and
+// finite `float64` fallback beyond `u128`/`i128`).
+func TestCodexSkillRound15StandaloneValueTagsAndIntOverflow(t *testing.T) {
+	t.Parallel()
+
+	sources := []struct {
+		name          string
+		useAgentsRoot bool
+	}{
+		{name: "custom_codex_source", useAgentsRoot: false},
+		{name: "agents_native_source", useAgentsRoot: true},
+	}
+
+	r15Cases := []struct {
+		label         string
+		expr          string
+		wantBlockName string
+	}{
+		{
+			label:         "std_seq_tag_dup",
+			expr:          `{!!seq [], []}`,
+			wantBlockName: `tool: '{!!seq [], []}'`,
+		},
+		{
+			label:         "std_map_tag_dup",
+			expr:          `{!!map {}, {}}`,
+			wantBlockName: `tool: '{!!map {}, {}}'`,
+		},
+		{
+			label:         "binary_tag_equals_squote_str",
+			expr:          `{!!binary 1, '1'}`,
+			wantBlockName: `tool: '{!!binary 1, ''1''}'`,
+		},
+		{
+			label:         "binary_tag_equals_dquote_str",
+			expr:          `{!!binary 1, "1"}`,
+			wantBlockName: `tool: '{!!binary 1, "1"}'`,
+		},
+		{
+			label:         "bare_bang_null_equals_tilde",
+			expr:          `{! null, ! ~}`,
+			wantBlockName: `tool: '{! null, ! ~}'`,
+		},
+		{
+			label:         "u128_overflow_int_vs_1e20",
+			expr:          `{100000000000000000000, 1e20}`,
+			wantBlockName: `tool: '{100000000000000000000, 1e20}'`,
+		},
+		{
+			label:         "over_u128_decimal_equals_1e39",
+			expr:          `{1000000000000000000000000000000000000000, 1e39}`,
+			wantBlockName: `tool: '{1000000000000000000000000000000000000000, 1e39}'`,
+		},
+	}
+
+	// P1-1 & P1-2: Tagged block scalar `name: !!str |-\n  tool: X` with
+	// `description: {a: b}` single-quotes X identically to Codex CLI 0.179.0,
+	// keeping disabled count 0 -> 0 -> 0 across both sources.
+	for _, rc := range r15Cases {
+		for _, src := range sources {
+			t.Run("P1/block_disabled/"+rc.label+"/"+src.name, func(t *testing.T) {
+				t.Parallel()
+
+				user := t.TempDir()
+				shared := filepath.Join(user, "custom-codex")
+				target := filepath.Join(user, "context")
+				skillsRoot := filepath.Join(shared, "skills")
+				rulePrefix := "codex:"
+				if src.useAgentsRoot {
+					skillsRoot = filepath.Join(user, ".agents", "skills")
+					rulePrefix = "user:"
+				}
+				if err := os.MkdirAll(shared, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				skillDir := filepath.Join(skillsRoot, "r15-block-skill")
+				if err := os.MkdirAll(skillDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				cfg := fmt.Sprintf("[[skills.config]]\nname = %s\nenabled = false\n", tomlString(rulePrefix+rc.wantBlockName))
+				if err := os.WriteFile(filepath.Join(shared, "config.toml"), []byte(cfg), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+
+				literalManifest := []byte(fmt.Sprintf("---\nname: %q\ndescription: ok\n---\nBody\n", rc.wantBlockName))
+				retryManifest := []byte(fmt.Sprintf("---\nname: !!str |-\n  tool: %s\ndescription: {a: b}\n---\nBody\n", rc.expr))
+				stages := []struct {
+					stage    string
+					manifest []byte
+				}{
+					{stage: "literal_initial", manifest: literalManifest},
+					{stage: "tagged_block_retry", manifest: retryManifest},
+					{stage: "literal_restored", manifest: literalManifest},
+				}
+
+				for _, st := range stages {
+					if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), st.manifest, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					discovered, err := DiscoverCodexSkills(shared, user)
+					if err != nil {
+						t.Fatalf("stage %s DiscoverCodexSkills failed: %v", st.stage, err)
+					}
+					if len(discovered) != 1 || discovered[0].Name != rc.wantBlockName || discovered[0].Enabled {
+						t.Fatalf("stage %s DiscoverCodexSkills = %+v, want disabled %q", st.stage, discovered, rc.wantBlockName)
+					}
+					if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+						t.Fatalf("stage %s PrepareCodexHome failed: %v", st.stage, err)
+					}
+					if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != 0 {
+						t.Fatalf("stage %s projected LinkCount = %d, want 0", st.stage, sum.LinkCount)
+					}
+					if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+						for _, s := range cliSkills {
+							if s.Enabled {
+								t.Fatalf("stage %s real Codex CLI leaked %q as enabled: %+v", st.stage, rc.wantBlockName, s)
+							}
+						}
+					}
+				}
+			})
+		}
+	}
+
+	// P2: Single-quoted multiline `name: 'foo\n  tool: X\n  bar'` with
+	// `description: {a: b}` placed ahead of 256 `zz-valid-001..256` skills must
+	// be rejected (never displacing `zz-valid-256`) across 256 -> 256 -> 256 in
+	// both sources and real Codex CLI 0.179.0 for every Round 15 expression.
+	for _, rc := range r15Cases {
+		for _, src := range sources {
+			t.Run("P2/squote_256_no_displacement/"+rc.label+"/"+src.name, func(t *testing.T) {
+				t.Parallel()
+
+				user := t.TempDir()
+				shared := filepath.Join(user, "custom-codex")
+				target := filepath.Join(user, "context")
+				skillsRoot := filepath.Join(shared, "skills")
+				if src.useAgentsRoot {
+					skillsRoot = filepath.Join(user, ".agents", "skills")
+				}
+				if err := os.MkdirAll(shared, 0o700); err != nil {
+					t.Fatal(err)
+				}
+
+				wantNames := make(map[string]bool, maxCodexSkillCatalogEntries)
+				for i := 1; i <= maxCodexSkillCatalogEntries; i++ {
+					name := fmt.Sprintf("zz-valid-%03d", i)
+					wantNames[name] = true
+					writeSyntheticCodexSkill(t, filepath.Join(skillsRoot, name), name, "Valid companion skill")
+				}
+
+				opts := CodexHomeOptions{SharedHome: shared, UserHome: user}
+				badDir := filepath.Join(skillsRoot, "aaa-r15-"+rc.label)
+				badManifest := []byte(fmt.Sprintf("---\nname: 'foo\n  tool: %s\n  bar'\ndescription: {a: b}\n---\nBody\n", rc.expr))
+
+				assertExact256 := func(stage string) {
+					t.Helper()
+					discovered, err := DiscoverCodexSkills(shared, user)
+					if err != nil {
+						t.Fatalf("stage %s DiscoverCodexSkills failed: %v", stage, err)
+					}
+					if len(discovered) != maxCodexSkillCatalogEntries {
+						t.Fatalf("stage %s DiscoverCodexSkills len = %d, want %d", stage, len(discovered), maxCodexSkillCatalogEntries)
+					}
+					gotGo := make(map[string]bool, len(discovered))
+					for _, sk := range discovered {
+						if !wantNames[sk.Name] || !sk.Enabled {
+							t.Fatalf("stage %s DiscoverCodexSkills unexpected skill: %+v", stage, sk)
+						}
+						gotGo[sk.Name] = true
+					}
+					if len(gotGo) != maxCodexSkillCatalogEntries {
+						t.Fatalf("stage %s DiscoverCodexSkills distinct names = %d, want %d", stage, len(gotGo), maxCodexSkillCatalogEntries)
+					}
+					if _, err := PrepareCodexHome(target, opts, slog.New(&captureLogHandler{})); err != nil {
+						t.Fatalf("stage %s PrepareCodexHome failed: %v", stage, err)
+					}
+					if sum := inspectProjectedCodexSkills(t, target); sum.LinkCount != maxCodexSkillCatalogEntries {
+						t.Fatalf("stage %s projected LinkCount = %d, want %d", stage, sum.LinkCount, maxCodexSkillCatalogEntries)
+					}
+					if cliSkills, ran := queryRealCodexSkillsIfConfigured(t, user, target); ran {
+						gotCLI := make(map[string]bool, maxCodexSkillCatalogEntries)
+						for _, s := range cliSkills {
+							if !s.Enabled {
+								continue
+							}
+							if !wantNames[s.Name] {
+								t.Fatalf("stage %s real Codex CLI enabled unexpected skill: %+v", stage, s)
+							}
+							gotCLI[s.Name] = true
+						}
+						if len(gotCLI) != maxCodexSkillCatalogEntries {
+							t.Fatalf("stage %s real Codex CLI enabled = %d (zz-valid-256=%v), want %d", stage, len(gotCLI), gotCLI["zz-valid-256"], maxCodexSkillCatalogEntries)
+						}
+					}
+				}
+
+				assertExact256("baseline_256")
+
+				if err := os.MkdirAll(badDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(badDir, "SKILL.md"), badManifest, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				assertExact256("with_invalid_r15_squote")
+
+				if err := os.RemoveAll(badDir); err != nil {
+					t.Fatal(err)
+				}
+				assertExact256("after_removing_invalid_r15_squote")
+			})
+		}
 	}
 }

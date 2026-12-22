@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"slices"
@@ -550,9 +551,16 @@ func (v *standaloneYAMLValidator) canonicalKey(node *yaml.Node, depth int) (stri
 	}
 }
 
+func isLocalYAMLTag(tag string) bool {
+	return strings.HasPrefix(tag, "!") && !strings.HasPrefix(tag, "!!")
+}
+
 func (v *standaloneYAMLValidator) wrapNodeTag(node *yaml.Node, inner string) string {
 	if node.Style&yaml.TaggedStyle != 0 {
-		return wrapCanonicalTag(node.ShortTag(), inner)
+		if isLocalYAMLTag(node.ShortTag()) {
+			return wrapCanonicalTag(node.ShortTag(), inner)
+		}
+		return inner
 	}
 	if hasYAMLNonSpecificBangTag(node, v.lines) {
 		return wrapCanonicalTag("!", inner)
@@ -576,40 +584,72 @@ func (v *standaloneYAMLValidator) canonicalScalarKey(node *yaml.Node) (string, b
 			}
 			return canonicalBoolKey(b), true
 		case "!!int":
-			return parseYAML12IntCanonical(node.Value)
+			key, kind, _ := classifyYAML12Int(node.Value)
+			if kind != yamlIntFits64 {
+				return "", false
+			}
+			return key, true
 		case "!!float":
 			return parseYAML12FloatCanonical(node.Value)
 		case "!!str":
 			return canonicalStringKey(node.Value), true
 		default:
-			return wrapCanonicalTag(tag, canonicalUntaggedScalarKey(node)), true
+			if isLocalYAMLTag(tag) {
+				inner, ok := canonicalUntaggedScalarKey(node)
+				if !ok {
+					return "", false
+				}
+				return wrapCanonicalTag(tag, inner), true
+			}
+			// Non-Core-Schema global tags (e.g. !!binary, !!timestamp, !!map,
+			// !!seq, !<custom:uri>) deserialize as plain Value::String in
+			// serde_yaml::Value.
+			return canonicalStringKey(node.Value), true
 		}
 	}
-	if hasYAMLNonSpecificBangTag(node, v.lines) {
-		return wrapCanonicalTag("!", canonicalStringKey(node.Value)), true
+	inner, ok := canonicalUntaggedScalarKey(node)
+	if !ok {
+		return "", false
 	}
-	return canonicalUntaggedScalarKey(node), true
+	if hasYAMLNonSpecificBangTag(node, v.lines) {
+		return wrapCanonicalTag("!", inner), true
+	}
+	return inner, true
 }
 
-func canonicalUntaggedScalarKey(node *yaml.Node) string {
+func canonicalUntaggedScalarKey(node *yaml.Node) (string, bool) {
 	if isQuotedOrBlockScalarStyle(node.Style) {
-		return canonicalStringKey(node.Value)
+		return canonicalStringKey(node.Value), true
 	}
 	if node.Value == "" || isYAMLPlainNullLiteral(node.Value) {
-		return "null"
+		return "null", true
 	}
 	if b, ok := parseYAML12Bool(node.Value); ok {
-		return canonicalBoolKey(b)
+		return canonicalBoolKey(b), true
 	}
-	if intKey, ok := parseYAML12IntCanonical(node.Value); ok {
-		return intKey
+	intKey, intKind, intBase := classifyYAML12Int(node.Value)
+	switch intKind {
+	case yamlIntFits64:
+		return intKey, true
+	case yamlIntFits128Only:
+		// serde_yaml parses integers in (u64::MAX, u128::MAX] and
+		// [i128::MIN, i64::MIN) via visit_u128/visit_i128, which
+		// serde_yaml::Value rejects.
+		return "", false
+	case yamlIntOverflows128:
+		if intBase == 10 {
+			if floatKey, ok := parseYAML12FloatCanonical(node.Value); ok {
+				return floatKey, true
+			}
+		}
+		return canonicalStringKey(node.Value), true
 	}
 	if isPlainYAML12FloatCandidate(node.Value) {
 		if floatKey, ok := parseYAML12FloatCanonical(node.Value); ok {
-			return floatKey
+			return floatKey, true
 		}
 	}
-	return canonicalStringKey(node.Value)
+	return canonicalStringKey(node.Value), true
 }
 
 func isPlainYAML12FloatCandidate(s string) bool {
@@ -646,9 +686,18 @@ func parseYAML12Bool(s string) (bool, bool) {
 	}
 }
 
-func parseYAML12IntCanonical(s string) (string, bool) {
+type yamlIntClassification uint8
+
+const (
+	yamlIntNone yamlIntClassification = iota
+	yamlIntFits64
+	yamlIntFits128Only
+	yamlIntOverflows128
+)
+
+func classifyYAML12Int(s string) (key string, kind yamlIntClassification, base int) {
 	if s == "" {
-		return "", false
+		return "", yamlIntNone, 0
 	}
 	neg := false
 	rest := s
@@ -660,9 +709,9 @@ func parseYAML12IntCanonical(s string) (string, bool) {
 		rest = rest[1:]
 	}
 	if rest == "" {
-		return "", false
+		return "", yamlIntNone, 0
 	}
-	base := 10
+	base = 10
 	digits := rest
 	switch {
 	case strings.HasPrefix(rest, "0x"):
@@ -676,50 +725,81 @@ func parseYAML12IntCanonical(s string) (string, bool) {
 		digits = rest[2:]
 	default:
 		if len(rest) > 1 && rest[0] == '0' {
-			return "", false
+			return "", yamlIntNone, 0
 		}
 	}
 	if digits == "" {
-		return "", false
+		return "", yamlIntNone, 0
 	}
 	for i := 0; i < len(digits); i++ {
-		if !isASCIIBaseDigit(digits[i], base) {
-			return "", false
+		if _, valid := asciiBaseDigitValue(digits[i], base); !valid {
+			return "", yamlIntNone, 0
 		}
 	}
-	u, err := strconv.ParseUint(digits, base, 64)
-	if err != nil {
-		return "", false
+	hi, lo, fitsU128 := parseUnsigned128(digits, uint64(base))
+	if !fitsU128 {
+		return "", yamlIntOverflows128, base
 	}
 	if neg {
-		if u == 0 {
-			return "int:pos:0", true
+		if hi == 0 && lo == 0 {
+			return "int:pos:0", yamlIntFits64, base
 		}
-		const maxNegAbs = uint64(1) << 63
-		if u > maxNegAbs {
-			return "", false
+		const maxInt64Abs = uint64(1) << 63
+		if hi == 0 && lo <= maxInt64Abs {
+			if lo == maxInt64Abs {
+				return "int:neg:-9223372036854775808", yamlIntFits64, base
+			}
+			return "int:neg:" + strconv.FormatInt(-int64(lo), 10), yamlIntFits64, base
 		}
-		if u == maxNegAbs {
-			return "int:neg:-9223372036854775808", true
+		const maxInt128Hi = uint64(1) << 63
+		if hi < maxInt128Hi || (hi == maxInt128Hi && lo == 0) {
+			return "", yamlIntFits128Only, base
 		}
-		return "int:neg:" + strconv.FormatInt(-int64(u), 10), true
+		return "", yamlIntOverflows128, base
 	}
-	return "int:pos:" + strconv.FormatUint(u, 10), true
+	if hi == 0 {
+		return "int:pos:" + strconv.FormatUint(lo, 10), yamlIntFits64, base
+	}
+	return "", yamlIntFits128Only, base
 }
 
-func isASCIIBaseDigit(ch byte, base int) bool {
-	switch base {
-	case 2:
-		return ch == '0' || ch == '1'
-	case 8:
-		return ch >= '0' && ch <= '7'
-	case 10:
-		return ch >= '0' && ch <= '9'
-	case 16:
-		return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
-	default:
-		return false
+func parseUnsigned128(digits string, base uint64) (hi, lo uint64, ok bool) {
+	for i := 0; i < len(digits); i++ {
+		d, valid := asciiBaseDigitValue(digits[i], int(base))
+		if !valid {
+			return 0, 0, false
+		}
+		mHi1, mLo := bits.Mul64(lo, base)
+		mHi2, hiProd := bits.Mul64(hi, base)
+		if mHi2 != 0 {
+			return 0, 0, false
+		}
+		newLo, carry1 := bits.Add64(mLo, uint64(d), 0)
+		newHi, carry2 := bits.Add64(hiProd, mHi1, carry1)
+		if carry2 != 0 {
+			return 0, 0, false
+		}
+		hi, lo = newHi, newLo
 	}
+	return hi, lo, true
+}
+
+func asciiBaseDigitValue(ch byte, base int) (byte, bool) {
+	var v byte
+	switch {
+	case ch >= '0' && ch <= '9':
+		v = ch - '0'
+	case ch >= 'a' && ch <= 'f':
+		v = ch - 'a' + 10
+	case ch >= 'A' && ch <= 'F':
+		v = ch - 'A' + 10
+	default:
+		return 0, false
+	}
+	if int(v) >= base {
+		return 0, false
+	}
+	return v, true
 }
 
 func parseYAML12FloatCanonical(s string) (string, bool) {
@@ -735,7 +815,7 @@ func parseYAML12FloatCanonical(s string) (string, bool) {
 		return "", false
 	}
 	f, err := strconv.ParseFloat(s, 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+	if (err != nil && !(errors.Is(err, strconv.ErrRange) && f == 0)) || math.IsNaN(f) || math.IsInf(f, 0) {
 		return "", false
 	}
 	if f == 0 {
