@@ -80,16 +80,32 @@ describe("validatePrebuiltP0Artifact (P2-1)", () => {
     mkdirSync(badCliDir, { recursive: true });
 
     const srcFile = path.join(srcDir, "main.go");
+    const freshBin = path.join(dir, "fresh-bin");
     const nonExecBin = path.join(dir, "non-exec");
     const staleBin = path.join(dir, "stale-bin");
     writeFileSync(srcFile, "package main\n");
+    writeFileSync(freshBin, "#!/bin/sh\nexit 0\n");
     writeFileSync(nonExecBin, "#!/bin/sh\nexit 0\n");
     writeFileSync(staleBin, "#!/bin/sh\nexit 0\n");
+    chmodSync(freshBin, 0o755);
     chmodSync(nonExecBin, 0o644);
     chmodSync(staleBin, 0o755);
 
+    const oldSrcTime = new Date(Date.now() - 60_000);
+    utimesSync(srcFile, oldSrcTime, oldSrcTime);
     const staleTime = new Date(Date.now() - 120_000);
     utimesSync(staleBin, staleTime, staleTime);
+
+    // Baseline: fresh valid executable passes before control-char wrapping.
+    await expect(
+      validatePrebuiltP0Artifact({
+        envVar: "LINGER_P0_DAEMON_BINARY",
+        label: "daemon",
+        rawPath: freshBin,
+        kind: "executable",
+        sourceRoots: [srcDir],
+      }),
+    ).resolves.toContain("fresh-bin");
 
     await expect(
       validatePrebuiltP0Artifact({
@@ -101,25 +117,25 @@ describe("validatePrebuiltP0Artifact (P2-1)", () => {
       }),
     ).rejects.toThrow(/must be an absolute path/i);
 
-    await expect(
-      validatePrebuiltP0Artifact({
-        envVar: "LINGER_P0_DAEMON_BINARY",
-        label: "daemon",
-        rawPath: `${staleBin}\n`,
-        kind: "executable",
-        sourceRoots: [srcDir],
-      }),
-    ).rejects.toThrow(/stale|control characters/i);
-
-    await expect(
-      validatePrebuiltP0Artifact({
-        envVar: "LINGER_P0_DAEMON_BINARY",
-        label: "daemon",
-        rawPath: `${staleBin}\u0007`,
-        kind: "executable",
-        sourceRoots: [srcDir],
-      }),
-    ).rejects.toThrow(/control characters/i);
+    // Control characters must be rejected BEFORE trim() even when pointing to a fresh valid binary.
+    for (const badRawPath of [
+      `${freshBin}\n`,
+      `${freshBin}\r\n`,
+      `\n${freshBin}`,
+      `${freshBin}\t`,
+      `${freshBin}\u0000`,
+      `${freshBin}\u0007`,
+    ]) {
+      await expect(
+        validatePrebuiltP0Artifact({
+          envVar: "LINGER_P0_DAEMON_BINARY",
+          label: "daemon",
+          rawPath: badRawPath,
+          kind: "executable",
+          sourceRoots: [srcDir],
+        }),
+      ).rejects.toThrow(/control characters/i);
+    }
 
     const outsideRegularBin = realpathSync("/bin/sh");
     await expect(

@@ -1,3 +1,5 @@
+import path from "node:path";
+
 const escapeRegExp = (value: string): string =>
   value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 
@@ -156,5 +158,171 @@ export const validatePhase2LiveReply = (
     ackVerified: true,
     memoryVerified: true,
     legacyFileVerified: true,
+  };
+};
+
+export interface LiveRoomReplySnapshot {
+  readonly id: string;
+  readonly body: string;
+}
+
+/**
+ * Strictly validates that Phase 1 produced EXACTLY 1 persisted run reply and
+ * EXACTLY 1 agent message in the Room, and that this single reply matches the
+ * anchored single-line Phase 1 token template. Zero or >= 2 replies (even if
+ * the first matches and a second appends ERROR/BAD or repeats) fail closed.
+ */
+export const validatePhase1LiveReplies = (input: {
+  readonly runReplyIds: readonly string[];
+  readonly runReplyBodies: readonly string[];
+  readonly roomAgentReplies: readonly LiveRoomReplySnapshot[];
+  readonly phase1Token: string;
+}): Phase1ReplyValidationResult => {
+  if (input.runReplyIds.length !== 1 || input.runReplyBodies.length !== 1) {
+    return {
+      ok: false,
+      tokenVerified: false,
+      reason: `expected exactly 1 Phase 1 run reply, received ${input.runReplyIds.length}`,
+    };
+  }
+  if (input.roomAgentReplies.length !== 1) {
+    return {
+      ok: false,
+      tokenVerified: false,
+      reason: `expected exactly 1 Phase 1 room agent reply, received ${input.roomAgentReplies.length}`,
+    };
+  }
+  const [runReplyId] = input.runReplyIds;
+  const [runReplyBody] = input.runReplyBodies;
+  const [roomReply] = input.roomAgentReplies;
+  if (!runReplyId || runReplyBody === undefined || !roomReply) {
+    return {
+      ok: false,
+      tokenVerified: false,
+      reason: "Phase 1 reply payload missing",
+    };
+  }
+  if (roomReply.id !== runReplyId) {
+    return {
+      ok: false,
+      tokenVerified: false,
+      reason: `Phase 1 room agent reply id (${roomReply.id}) did not match run reply id (${runReplyId})`,
+    };
+  }
+  if (roomReply.body !== runReplyBody) {
+    return {
+      ok: false,
+      tokenVerified: false,
+      reason: "Phase 1 room reply body diverged from run reply body",
+    };
+  }
+  return validatePhase1LiveReply(runReplyBody, {
+    phase1Token: input.phase1Token,
+  });
+};
+
+/**
+ * Strictly validates that Phase 2 produced EXACTLY 1 persisted run reply and
+ * EXACTLY 1 new agent message in the Room, and that this single reply matches
+ * the anchored ordered Phase 2 token template. Zero or >= 2 replies fail ALL
+ * verification flags closed.
+ */
+export const validatePhase2LiveReplies = (input: {
+  readonly runReplyIds: readonly string[];
+  readonly runReplyBodies: readonly string[];
+  readonly roomAgentReplies: readonly LiveRoomReplySnapshot[];
+  readonly phase2AckToken: string;
+  readonly phase1Token: string;
+  readonly legacyFileToken: string;
+}): Phase2ReplyValidationResult => {
+  const fail = (reason: string): Phase2ReplyValidationResult => ({
+    ok: false,
+    ackVerified: false,
+    memoryVerified: false,
+    legacyFileVerified: false,
+    reason,
+  });
+
+  if (input.runReplyIds.length !== 1 || input.runReplyBodies.length !== 1) {
+    return fail(
+      `expected exactly 1 Phase 2 run reply, received ${input.runReplyIds.length}`,
+    );
+  }
+  if (input.roomAgentReplies.length !== 1) {
+    return fail(
+      `expected exactly 1 Phase 2 room agent reply, received ${input.roomAgentReplies.length}`,
+    );
+  }
+  const [runReplyId] = input.runReplyIds;
+  const [runReplyBody] = input.runReplyBodies;
+  const [roomReply] = input.roomAgentReplies;
+  if (!runReplyId || runReplyBody === undefined || !roomReply) {
+    return fail("Phase 2 reply payload missing");
+  }
+  if (roomReply.id !== runReplyId) {
+    return fail(
+      `Phase 2 room agent reply id (${roomReply.id}) did not match run reply id (${runReplyId})`,
+    );
+  }
+  if (roomReply.body !== runReplyBody) {
+    return fail("Phase 2 room reply body diverged from run reply body");
+  }
+  return validatePhase2LiveReply(runReplyBody, {
+    phase2AckToken: input.phase2AckToken,
+    phase1Token: input.phase1Token,
+    legacyFileToken: input.legacyFileToken,
+  });
+};
+
+export type LiveRuntimeType = "antigravity" | "codex";
+
+/**
+ * Builds the minimal per-runtime environment for a live daemon subprocess.
+ * Strictly isolates API keys by runtime role (P1-5):
+ *  - `codex` receives ONLY `OPENAI_API_KEY` (never `GEMINI_API_KEY`).
+ *  - `antigravity` receives ONLY `GEMINI_API_KEY` + `AGY_CLI_DISABLE_AUTO_UPDATE`
+ *    (never `OPENAI_API_KEY`).
+ */
+export const buildLiveDaemonEnv = (params: {
+  readonly runtimeType: LiveRuntimeType;
+  readonly executablePath: string;
+  readonly isolatedHome: string;
+  readonly runDir: string;
+  readonly baseEnv?: NodeJS.ProcessEnv;
+}): NodeJS.ProcessEnv => {
+  const baseEnv = params.baseEnv ?? process.env;
+  return {
+    PATH: [
+      path.dirname(params.executablePath),
+      path.dirname(process.execPath),
+      "/opt/homebrew/bin",
+      "/usr/local/bin",
+      "/usr/bin",
+      "/bin",
+    ].join(path.delimiter),
+    HOME: params.isolatedHome,
+    TMPDIR: params.runDir,
+    ...(baseEnv.USER ? { USER: baseEnv.USER } : {}),
+    ...(baseEnv.LOGNAME ? { LOGNAME: baseEnv.LOGNAME } : {}),
+    LINGER_CLI_NODE_PATH: process.execPath,
+    NO_PROXY: "127.0.0.1,localhost,::1",
+    no_proxy: "127.0.0.1,localhost,::1",
+    ...(baseEnv.HTTP_PROXY ? { HTTP_PROXY: baseEnv.HTTP_PROXY } : {}),
+    ...(baseEnv.HTTPS_PROXY ? { HTTPS_PROXY: baseEnv.HTTPS_PROXY } : {}),
+    ...(baseEnv.ALL_PROXY ? { ALL_PROXY: baseEnv.ALL_PROXY } : {}),
+    ...(baseEnv.http_proxy ? { http_proxy: baseEnv.http_proxy } : {}),
+    ...(baseEnv.https_proxy ? { https_proxy: baseEnv.https_proxy } : {}),
+    ...(baseEnv.all_proxy ? { all_proxy: baseEnv.all_proxy } : {}),
+    ...(params.runtimeType === "codex" && baseEnv.OPENAI_API_KEY
+      ? { OPENAI_API_KEY: baseEnv.OPENAI_API_KEY }
+      : {}),
+    ...(params.runtimeType === "antigravity"
+      ? {
+          AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+          ...(baseEnv.GEMINI_API_KEY
+            ? { GEMINI_API_KEY: baseEnv.GEMINI_API_KEY }
+            : {}),
+        }
+      : {}),
   };
 };

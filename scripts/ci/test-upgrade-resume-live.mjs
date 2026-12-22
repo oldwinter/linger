@@ -293,6 +293,63 @@ function collectPathAliases(rawPath) {
     .sort((a, b) => b.length - a.length);
 }
 
+const SENSITIVE_FIELD_NAMES_PATTERN =
+  "refresh_?token|access_?token|id_?token|session_?token|oauth_?token|auth_?token|gateway_?token|runner_?token|bearer_?token|csrf_?token|token|password|passwd|passphrase|secret|client_?secret|api_?secret|signing_?secret|api_?key|apikey|private_?key|access_?key|secret_?key|authorization|set-?cookie|cookie";
+
+const ENV_SECRET_ASSIGNMENT_NAME_PATTERN =
+  "(?:OPENAI_API_KEY|GEMINI_API_KEY|ANTHROPIC_API_KEY|LINGER_[A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD)|[A-Z][A-Z0-9_]*(?:_API_KEY|_APIKEY|_ACCESS_TOKEN|_REFRESH_TOKEN|_ID_TOKEN|_AUTH_TOKEN|_SESSION_TOKEN|_TOKEN|_SECRET|_PASSWORD|_PASSWD|_PRIVATE_KEY))";
+
+const SAFE_TELEMETRY_KEY_SUFFIX_RE =
+  /(?:_verified|_count|_present|_preserved|_received|_ok|_status|_ms|_found)$/i;
+
+const SENSITIVE_OBJECT_KEY_RE = new RegExp(
+  `(?:^|[^a-z0-9])(?:${SENSITIVE_FIELD_NAMES_PATTERN}|credentials?)(?:$|[^a-z0-9])`,
+  "i",
+);
+
+export function isSensitiveObjectKey(rawKey) {
+  const normalized = String(rawKey ?? "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase();
+  if (SAFE_TELEMETRY_KEY_SUFFIX_RE.test(normalized)) {
+    return false;
+  }
+  return SENSITIVE_OBJECT_KEY_RE.test(normalized);
+}
+
+const ESCAPED_JSON_SECRET_RE = new RegExp(
+  `(\\\\+"(?:${SENSITIVE_FIELD_NAMES_PATTERN})\\\\+"\\s*:\\s*\\\\+")(?!<redacted)(?:[^"\\\\]|\\\\(?!"))*(\\\\+")`,
+  "gi",
+);
+const DOUBLE_QUOTED_JSON_SECRET_RE = new RegExp(
+  `("(?:${SENSITIVE_FIELD_NAMES_PATTERN})"\\s*:\\s*")(?!<redacted)(?:\\\\.|[^"\\\\])*(")`,
+  "gi",
+);
+const SINGLE_QUOTED_JSON_SECRET_RE = new RegExp(
+  `('(?:${SENSITIVE_FIELD_NAMES_PATTERN})'\\s*:\\s*')(?!<redacted)(?:\\\\.|[^'\\\\])*(')`,
+  "gi",
+);
+const UNQUOTED_JSON_VALUE_SECRET_RE = new RegExp(
+  `((?:\\\\*["'])(?:${SENSITIVE_FIELD_NAMES_PATTERN})(?:\\\\*["'])\\s*:\\s*)(?!\\\\*["']|<redacted|null\\b|true\\b|false\\b)([^\\s,}\\]]+)`,
+  "gi",
+);
+const QUOTED_ENV_SECRET_ASSIGNMENT_RE = new RegExp(
+  `(\\b${ENV_SECRET_ASSIGNMENT_NAME_PATTERN}\\s*=\\s*)(["'])(?!<redacted)(?:\\\\.|[^"'\\\\])*\\2`,
+  "g",
+);
+const UNQUOTED_ENV_SECRET_ASSIGNMENT_RE = new RegExp(
+  `(\\b${ENV_SECRET_ASSIGNMENT_NAME_PATTERN}\\s*=\\s*)(?!["']|<redacted)([^\\s"',;}\\])\`]+)`,
+  "g",
+);
+const QUOTED_KV_SECRET_RE = new RegExp(
+  `(\\b(?:${SENSITIVE_FIELD_NAMES_PATTERN})\\b\\s*[:=]\\s*)(["'])(?!<redacted)(?:\\\\.|[^"'\\\\])*\\2`,
+  "gi",
+);
+const GENERIC_KV_SECRET_RE = new RegExp(
+  `(\\b(?:${SENSITIVE_FIELD_NAMES_PATTERN})\\b\\s*[:=]\\s*["']?)(?!<redacted)([^\\s"',;}\\])\`]+)`,
+  "gi",
+);
+
 export function sanitizeText(value, homeDir = os.homedir(), tmpRoot = "") {
   let out = String(value ?? "");
   for (const alias of collectPathAliases(tmpRoot)) {
@@ -354,10 +411,16 @@ export function sanitizeText(value, homeDir = os.homedir(), tmpRoot = "") {
     /\bBasic\s+(?!<redacted)[A-Za-z0-9+/=]{8,}/gi,
     "Basic <redacted>",
   );
-  out = out.replace(
-    /(\b(?:access_token|refresh_token|id_token|session_token|api_key|apikey|client_secret|oauth_token|password|passwd|secret|private_key|cookie)\b\s*[:=]\s*["']?)(?!<redacted)([^\s"',;}\]]+)/gi,
-    "$1<redacted>",
-  );
+  // Redact stringified JSON (escaped, double-quoted, single-quoted, unquoted),
+  // env-var assignments (OPENAI_API_KEY=..., etc.), and generic key=value pairs.
+  out = out.replace(ESCAPED_JSON_SECRET_RE, "$1<redacted>$2");
+  out = out.replace(DOUBLE_QUOTED_JSON_SECRET_RE, "$1<redacted>$2");
+  out = out.replace(SINGLE_QUOTED_JSON_SECRET_RE, "$1<redacted>$2");
+  out = out.replace(UNQUOTED_JSON_VALUE_SECRET_RE, "$1<redacted>");
+  out = out.replace(QUOTED_ENV_SECRET_ASSIGNMENT_RE, "$1$2<redacted>$2");
+  out = out.replace(UNQUOTED_ENV_SECRET_ASSIGNMENT_RE, "$1<redacted>");
+  out = out.replace(QUOTED_KV_SECRET_RE, "$1$2<redacted>$2");
+  out = out.replace(GENERIC_KV_SECRET_RE, "$1<redacted>");
   return out;
 }
 
@@ -372,9 +435,14 @@ export function sanitizeReport(report, homeDir = os.homedir(), tmpRoot = "") {
         ...(node.stack
           ? { stack: sanitizeText(node.stack, homeDir, tmpRoot) }
           : {}),
+        ...(node.cause !== undefined ? { cause: scrub(node.cause) } : {}),
       };
       for (const [k, v] of Object.entries(node)) {
-        next[sanitizeText(k, homeDir, tmpRoot)] = scrub(v);
+        const cleanKey = sanitizeText(k, homeDir, tmpRoot);
+        next[cleanKey] =
+          isSensitiveObjectKey(k) && v !== null && v !== undefined
+            ? "<redacted>"
+            : scrub(v);
       }
       return next;
     }
@@ -385,7 +453,10 @@ export function sanitizeReport(report, homeDir = os.homedir(), tmpRoot = "") {
       const next = {};
       for (const [k, v] of Object.entries(node)) {
         const cleanKey = sanitizeText(k, homeDir, tmpRoot);
-        next[cleanKey] = scrub(v);
+        next[cleanKey] =
+          isSensitiveObjectKey(k) && v !== null && v !== undefined
+            ? "<redacted>"
+            : scrub(v);
       }
       return next;
     }
@@ -432,6 +503,53 @@ const RESIDUAL_SECRET_PATTERNS = [
   {
     label: "macOS per-user temp path",
     pattern: /(?:\/private)?\/var\/folders\/[^\s"'<>)\]]+/,
+  },
+  {
+    label: "unredacted sensitive JSON field",
+    pattern: new RegExp(
+      `"(?:${SENSITIVE_FIELD_NAMES_PATTERN})"\\s*:(?!\\s*(?:"<redacted(?:-[a-z-]+)?>"|null\\b))`,
+      "i",
+    ),
+  },
+  {
+    label: "unredacted stringified JSON secret",
+    pattern: new RegExp(
+      `\\\\+"(?:${SENSITIVE_FIELD_NAMES_PATTERN})\\\\+"\\s*:(?!\\s*(?:\\\\+"<redacted|<redacted|null\\b|true\\b|false\\b))`,
+      "i",
+    ),
+  },
+  {
+    label: "unredacted single-quoted secret",
+    pattern: new RegExp(
+      `'(?:${SENSITIVE_FIELD_NAMES_PATTERN})'\\s*:(?!\\s*'<redacted)`,
+      "i",
+    ),
+  },
+  {
+    label: "unredacted env secret assignment",
+    pattern: new RegExp(
+      `\\b${ENV_SECRET_ASSIGNMENT_NAME_PATTERN}\\s*=(?!\\s*["']?<redacted)\\s*["']?[^\\s"',;}\\])\`]+`,
+    ),
+  },
+  {
+    label: "unredacted key=value secret",
+    pattern: new RegExp(
+      `\\b(?:refresh_?token|access_?token|id_?token|session_?token|oauth_?token|auth_?token|api_?key|apikey|client_?secret|password|passwd|private_?key)\\s*=(?!\\s*["']?<redacted)\\s*["']?[^\\s"',;}\\])\`]+`,
+      "i",
+    ),
+  },
+  {
+    label: "unredacted Bearer header/token",
+    pattern: /\bBearer(?=\s)(?!\s+<redacted)\s+[^\s"',;\\]+/i,
+  },
+  {
+    label: "unredacted Authorization header",
+    pattern:
+      /Authorization\s*:(?!\s*(?:(?:Bearer|Basic)\s+)?<redacted)\s*[^\r\n"'\\]+/i,
+  },
+  {
+    label: "unredacted Cookie header",
+    pattern: /(?:Set-)?Cookie\s*:(?!\s*<redacted)\s*[^\r\n"'\\]+/i,
   },
 ];
 
@@ -652,7 +770,11 @@ function probeBinaryVersion(binaryPath, probeHome) {
   return { ok: probe.status === 0 && Boolean(line), version: line ?? "" };
 }
 
-function resolveHostAuthSources(homeDir) {
+function resolveHostAuthSources(
+  homeDir,
+  selectedRuntimes = ["antigravity", "codex"],
+) {
+  const selected = new Set(selectedRuntimes);
   const codexHome = (process.env.CODEX_HOME ?? "").trim()
     ? path.resolve(process.env.CODEX_HOME)
     : path.join(homeDir, ".codex");
@@ -668,43 +790,60 @@ function resolveHostAuthSources(homeDir) {
   const agyInstallIdFile = path.join(agySourceDir, "installation_id");
 
   return {
-    codex: {
-      authPresent:
-        existsSync(codexAuthFile) || Boolean(process.env.OPENAI_API_KEY),
-      authFile: existsSync(codexAuthFile) ? codexAuthFile : "",
-    },
-    antigravity: {
-      authPresent:
-        existsSync(agyTokenFile) || Boolean(process.env.GEMINI_API_KEY),
-      sourceDir: agySourceDir,
-      files: [agyTokenFile, agySettingsFile, agyInstallIdFile].filter((f) =>
-        existsSync(f),
-      ),
-    },
+    codex: selected.has("codex")
+      ? {
+          authPresent:
+            existsSync(codexAuthFile) || Boolean(process.env.OPENAI_API_KEY),
+          authFile: existsSync(codexAuthFile) ? codexAuthFile : "",
+        }
+      : { authPresent: false, authFile: "" },
+    antigravity: selected.has("antigravity")
+      ? {
+          authPresent:
+            existsSync(agyTokenFile) || Boolean(process.env.GEMINI_API_KEY),
+          sourceDir: agySourceDir,
+          files: [agyTokenFile, agySettingsFile, agyInstallIdFile].filter((f) =>
+            existsSync(f),
+          ),
+        }
+      : { authPresent: false, sourceDir: "", files: [] },
   };
 }
 
-function stageReadOnlyAuthCopies(
+export function stageReadOnlyAuthCopies(
   isolatedHome,
   isolatedRoot,
   hostAuth,
   homeDir,
+  selectedRuntimes = ["antigravity", "codex"],
 ) {
   assertIsolatedPath(isolatedHome, isolatedRoot, homeDir);
-  const isolatedCodexDir = path.join(isolatedHome, ".codex");
-  const isolatedAgyDir = path.join(isolatedHome, ".gemini", "antigravity-cli");
-  mkdirSync(isolatedCodexDir, { recursive: true, mode: 0o700 });
-  mkdirSync(isolatedAgyDir, { recursive: true, mode: 0o700 });
+  const selected = new Set(selectedRuntimes);
 
-  if (hostAuth.codex.authFile) {
-    const dest = path.join(isolatedCodexDir, "auth.json");
-    assertIsolatedPath(dest, isolatedRoot, homeDir);
-    copyFileSync(hostAuth.codex.authFile, dest);
+  if (selected.has("codex")) {
+    const isolatedCodexDir = path.join(isolatedHome, ".codex");
+    assertIsolatedPath(isolatedCodexDir, isolatedRoot, homeDir);
+    mkdirSync(isolatedCodexDir, { recursive: true, mode: 0o700 });
+    if (hostAuth.codex?.authFile) {
+      const dest = path.join(isolatedCodexDir, "auth.json");
+      assertIsolatedPath(dest, isolatedRoot, homeDir);
+      copyFileSync(hostAuth.codex.authFile, dest);
+    }
   }
-  for (const src of hostAuth.antigravity.files) {
-    const dest = path.join(isolatedAgyDir, path.basename(src));
-    assertIsolatedPath(dest, isolatedRoot, homeDir);
-    copyFileSync(src, dest);
+
+  if (selected.has("antigravity")) {
+    const isolatedAgyDir = path.join(
+      isolatedHome,
+      ".gemini",
+      "antigravity-cli",
+    );
+    assertIsolatedPath(isolatedAgyDir, isolatedRoot, homeDir);
+    mkdirSync(isolatedAgyDir, { recursive: true, mode: 0o700 });
+    for (const src of hostAuth.antigravity?.files ?? []) {
+      const dest = path.join(isolatedAgyDir, path.basename(src));
+      assertIsolatedPath(dest, isolatedRoot, homeDir);
+      copyFileSync(src, dest);
+    }
   }
 }
 
@@ -1122,7 +1261,7 @@ export async function main(argv = process.argv.slice(2)) {
         "/usr/local/bin/codex",
       ]),
     };
-    const hostAuth = resolveHostAuthSources(homeDir);
+    const hostAuth = resolveHostAuthSources(homeDir, options.runtimes);
 
     const probes = {};
     for (const rt of options.runtimes) {
@@ -1224,16 +1363,26 @@ export async function main(argv = process.argv.slice(2)) {
     );
     tracker.tmpRoots.add(tmpRoot);
 
-    const isolatedHome = path.join(tmpRoot, "home");
+    const isolatedHomeRoot = path.join(tmpRoot, "home");
     const runRoot = path.join(tmpRoot, "run");
     const specFile = path.join(tmpRoot, "live-spec.json");
     const resultFile = path.join(tmpRoot, "live-result.json");
-    assertIsolatedPath(isolatedHome, tmpRoot, homeDir);
+    assertIsolatedPath(isolatedHomeRoot, tmpRoot, homeDir);
     assertIsolatedPath(runRoot, tmpRoot, homeDir);
-    mkdirSync(isolatedHome, { recursive: true, mode: 0o700 });
+    mkdirSync(isolatedHomeRoot, { recursive: true, mode: 0o700 });
     mkdirSync(runRoot, { recursive: true, mode: 0o700 });
 
-    stageReadOnlyAuthCopies(isolatedHome, tmpRoot, hostAuth, homeDir);
+    // Strictly isolate staged credentials per runtime home (P1-5):
+    // single-runtime runs never touch the other runtime's credentials, and
+    // dual-runtime runs isolate each runtime inside its own home subdir.
+    const perRuntimeHomes = {};
+    for (const rt of eligibleRuntimes) {
+      const rtHome = path.join(isolatedHomeRoot, rt);
+      assertIsolatedPath(rtHome, tmpRoot, homeDir);
+      mkdirSync(rtHome, { recursive: true, mode: 0o700 });
+      stageReadOnlyAuthCopies(rtHome, tmpRoot, hostAuth, homeDir, [rt]);
+      perRuntimeHomes[rt] = rtHome;
+    }
     const binaries = await ensureBinaries(options, tmpRoot, homeDir, tracker);
 
     writeFileSync(
@@ -1241,13 +1390,14 @@ export async function main(argv = process.argv.slice(2)) {
       JSON.stringify(
         {
           runRoot,
-          isolatedHome,
+          isolatedHome: isolatedHomeRoot,
           resultFile,
           timeoutMs: options.timeoutMs,
           runtimes: eligibleRuntimes.map((rt) => ({
             type: rt,
             executablePath: discovered[rt],
             version: probes[rt].version,
+            isolatedHome: perRuntimeHomes[rt],
           })),
         },
         null,
@@ -1259,7 +1409,7 @@ export async function main(argv = process.argv.slice(2)) {
     const execRes = await runLiveRunner(
       specFile,
       binaries,
-      isolatedHome,
+      isolatedHomeRoot,
       tmpRoot,
       eligibleRuntimes,
       tracker,
@@ -1338,8 +1488,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
       process.exitCode = code;
     })
     .catch((error) => {
+      const rawMessage = error instanceof Error ? error.message : String(error);
       process.stderr.write(
-        `test-upgrade-resume-live failed: ${error instanceof Error ? error.message : String(error)}\n`,
+        `test-upgrade-resume-live failed: ${sanitizeText(rawMessage, os.homedir())}\n`,
       );
       process.exitCode = 1;
     });

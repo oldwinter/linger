@@ -25,12 +25,18 @@ import {
   buildMinimalLiveRunnerEnv,
   buildMinimalNodeBuildEnv,
   buildMinimalProbeEnv,
+  isSensitiveObjectKey,
   parseLiveSmokeArgs,
   sanitizeReport,
+  sanitizeText,
   serializeSanitizedReport,
+  stageReadOnlyAuthCopies,
 } from "./test-upgrade-resume-live.mjs";
 import {
+  buildLiveDaemonEnv,
+  validatePhase1LiveReplies,
   validatePhase1LiveReply,
+  validatePhase2LiveReplies,
   validatePhase2LiveReply,
 } from "../../apps/node-services/tests/agent/runner-gateway/upgrade-resume-live-validators.ts";
 
@@ -195,6 +201,7 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
     );
     expect(cliRes.status).not.toBe(0);
     expect(cliRes.stderr).toMatch(/Isolation violation/i);
+    expect(cliRes.stderr).not.toContain(fakeHome);
     expect(existsSync(appSupportTarget)).toBe(false);
     expect(existsSync(path.dirname(appSupportTarget))).toBe(false);
   });
@@ -306,6 +313,116 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
     expect(sanitizeReport({ a: `${homeAlias}/x` }, homeAlias, "")).toEqual({
       a: "<user-home>/x",
     });
+
+    // Round 3 P1-5: deeply nested sensitive object keys, stringified JSON,
+    // Error stacks carrying JSON passwords, and env-var assignments MUST all be
+    // redacted cleanly AND caught by the secondary post-serialization audit.
+    const errWithJsonPass = new Error(
+      'Auth failure: {"password":"errJsonPassword99","access_token":"opaqueErrAccessTok"} OPENAI_API_KEY=plain_env_openai_val',
+    );
+    const { report: deepScrubbed, json: deepJson } = serializeSanitizedReport(
+      {
+        phase1_token_verified: true,
+        phase2_ack_token_verified: true,
+        auth_source_present: true,
+        nestedAuth: {
+          refresh_token: "opaque-refresh-token-value-123",
+          client_secret: "opaque-client-secret-456",
+          private_key: "opaque-private-key-789",
+          Authorization: "Bearer opaque-auth-val",
+          cookie: "sid=opaque-cookie-val",
+        },
+        stringifiedJson: JSON.stringify({
+          access_token: "opaque-stringified-access-tok",
+          refresh_token: "opaque-stringified-refresh-tok",
+          password: "opaque-stringified-password",
+        }),
+        escapedStderr:
+          'daemon stderr: {\\"password\\":\\"escapedStackPass77\\",\\"api_key\\":\\"escapedApiKey88\\"}',
+        envLines:
+          "OPENAI_API_KEY=rawOpenAiKey123 GEMINI_API_KEY='rawGeminiKey456' LINGER_GATEWAY_TOKEN=rawLingerTok789",
+        thrown: errWithJsonPass,
+      },
+      homeAlias,
+      "/tmp/linger-live-123",
+    ) as {
+      report: {
+        phase1_token_verified: boolean;
+        phase2_ack_token_verified: boolean;
+        auth_source_present: boolean;
+        nestedAuth: Record<string, unknown>;
+      };
+      json: string;
+    };
+
+    // Safe telemetry boolean keys must stay intact while sensitive keys redact.
+    expect(isSensitiveObjectKey("phase1_token_verified")).toBe(false);
+    expect(isSensitiveObjectKey("auth_source_present")).toBe(false);
+    expect(isSensitiveObjectKey("refresh_token")).toBe(true);
+    expect(isSensitiveObjectKey("clientSecret")).toBe(true);
+    expect(deepScrubbed.phase1_token_verified).toBe(true);
+    expect(deepScrubbed.phase2_ack_token_verified).toBe(true);
+    expect(deepScrubbed.auth_source_present).toBe(true);
+    expect(deepScrubbed.nestedAuth).toEqual({
+      refresh_token: "<redacted>",
+      client_secret: "<redacted>",
+      private_key: "<redacted>",
+      Authorization: "<redacted>",
+      cookie: "<redacted>",
+    });
+
+    for (const leakedValue of [
+      "opaque-refresh-token-value-123",
+      "opaque-client-secret-456",
+      "opaque-private-key-789",
+      "opaque-auth-val",
+      "opaque-cookie-val",
+      "opaque-stringified-access-tok",
+      "opaque-stringified-refresh-tok",
+      "opaque-stringified-password",
+      "escapedStackPass77",
+      "escapedApiKey88",
+      "errJsonPassword99",
+      "opaqueErrAccessTok",
+      "plain_env_openai_val",
+      "rawOpenAiKey123",
+      "rawGeminiKey456",
+      "rawLingerTok789",
+    ]) {
+      expect(deepJson).not.toContain(leakedValue);
+    }
+
+    // Verify sanitizeText directly scrubs stringified JSON and env assignments.
+    expect(
+      sanitizeText(
+        '{"access_token":"rawAcc"} OPENAI_API_KEY=rawKey',
+        homeAlias,
+        "",
+      ),
+    ).toBe('{"access_token":"<redacted>"} OPENAI_API_KEY=<redacted>');
+
+    // Secondary scan MUST catch EVERY unredacted form if it bypassed sanitizeReport.
+    for (const rawUnsanitizedPayload of [
+      JSON.stringify({ nested: { refresh_token: "raw-refresh-123" } }),
+      JSON.stringify({ raw: '{"access_token":"raw-stringified-access"}' }),
+      JSON.stringify({
+        err: { stack: 'Error: {"password":"raw-stack-password"}\n at foo' },
+      }),
+      JSON.stringify({ stderr: "OPENAI_API_KEY=raw-openai-env-value" }),
+      JSON.stringify({ stderr: "GEMINI_API_KEY=raw-gemini-env-value" }),
+      JSON.stringify({ stderr: "Authorization: Bearer raw-header-tok" }),
+      JSON.stringify({ stderr: "api_key=raw-generic-api-key" }),
+    ]) {
+      expect(
+        () =>
+          assertNoSensitiveResidue(
+            rawUnsanitizedPayload,
+            homeAlias,
+            "/tmp/linger-live-123",
+          ),
+        `Expected secondary scan to reject ${rawUnsanitizedPayload}`,
+      ).toThrow(/Redaction audit failed/i);
+    }
   });
 
   it("enforces strict per-role minimal environment whitelists across probe, build, and live runner", () => {
@@ -376,6 +493,101 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
     expect(codexOnlyRunnerEnv.SLACK_TOKEN).toBeUndefined();
     expect(codexOnlyRunnerEnv.CUSTOM_HOST_SECRET).toBeUndefined();
     expect(codexOnlyRunnerEnv.LINGER_P0_PG_BIN).toBe(fakeEnv.LINGER_P0_PG_BIN);
+
+    // Round 3 P1-5: per-runtime daemon env MUST isolate OPENAI_API_KEY vs GEMINI_API_KEY
+    // even when both keys are present in the live runner process env.
+    const codexDaemonEnv = buildLiveDaemonEnv({
+      runtimeType: "codex",
+      executablePath: "/usr/local/bin/codex",
+      isolatedHome: "/tmp/iso-home/codex",
+      runDir: "/tmp/iso-run/live-codex",
+      baseEnv: fakeEnv,
+    });
+    expect(codexDaemonEnv.HOME).toBe("/tmp/iso-home/codex");
+    expect(codexDaemonEnv.OPENAI_API_KEY).toBe(fakeEnv.OPENAI_API_KEY);
+    expect(codexDaemonEnv.GEMINI_API_KEY).toBeUndefined();
+    expect(codexDaemonEnv.AGY_CLI_DISABLE_AUTO_UPDATE).toBeUndefined();
+    expect(codexDaemonEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+    expect(codexDaemonEnv.GH_TOKEN).toBeUndefined();
+
+    const agyDaemonEnv = buildLiveDaemonEnv({
+      runtimeType: "antigravity",
+      executablePath: "/usr/local/bin/agy",
+      isolatedHome: "/tmp/iso-home/antigravity",
+      runDir: "/tmp/iso-run/live-antigravity",
+      baseEnv: fakeEnv,
+    });
+    expect(agyDaemonEnv.HOME).toBe("/tmp/iso-home/antigravity");
+    expect(agyDaemonEnv.GEMINI_API_KEY).toBe(fakeEnv.GEMINI_API_KEY);
+    expect(agyDaemonEnv.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("1");
+    expect(agyDaemonEnv.OPENAI_API_KEY).toBeUndefined();
+    expect(agyDaemonEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+    expect(agyDaemonEnv.GH_TOKEN).toBeUndefined();
+  });
+
+  it("isolates staged host credentials strictly to selected runtimes (P1-5)", () => {
+    const hostHome = makeTempDir("linger-cred-host-");
+    const tmpRoot = makeTempDir("linger-cred-iso-");
+    const codexOnlyHome = path.join(tmpRoot, "home-codex-only");
+    const agyOnlyHome = path.join(tmpRoot, "home-agy-only");
+    mkdirSync(path.join(hostHome, ".codex"), { recursive: true });
+    mkdirSync(path.join(hostHome, ".gemini", "antigravity-cli"), {
+      recursive: true,
+    });
+    mkdirSync(codexOnlyHome, { recursive: true });
+    mkdirSync(agyOnlyHome, { recursive: true });
+
+    const hostCodexAuth = path.join(hostHome, ".codex", "auth.json");
+    const hostAgyToken = path.join(
+      hostHome,
+      ".gemini",
+      "antigravity-cli",
+      "antigravity-oauth-token",
+    );
+    writeFileSync(
+      hostCodexAuth,
+      JSON.stringify({ api_key: "mock-codex-only-key" }),
+      { mode: 0o600 },
+    );
+    writeFileSync(
+      hostAgyToken,
+      JSON.stringify({ refresh_token: "mock-agy-only-refresh" }),
+      { mode: 0o600 },
+    );
+
+    const hostAuth = {
+      codex: { authPresent: true, authFile: hostCodexAuth },
+      antigravity: {
+        authPresent: true,
+        sourceDir: path.dirname(hostAgyToken),
+        files: [hostAgyToken],
+      },
+    };
+
+    // Selecting ONLY codex must NEVER stage or touch Antigravity credentials.
+    stageReadOnlyAuthCopies(codexOnlyHome, tmpRoot, hostAuth, hostHome, [
+      "codex",
+    ]);
+    expect(existsSync(path.join(codexOnlyHome, ".codex", "auth.json"))).toBe(
+      true,
+    );
+    expect(existsSync(path.join(codexOnlyHome, ".gemini"))).toBe(false);
+
+    // Selecting ONLY antigravity must NEVER stage or touch Codex credentials.
+    stageReadOnlyAuthCopies(agyOnlyHome, tmpRoot, hostAuth, hostHome, [
+      "antigravity",
+    ]);
+    expect(
+      existsSync(
+        path.join(
+          agyOnlyHome,
+          ".gemini",
+          "antigravity-cli",
+          "antigravity-oauth-token",
+        ),
+      ),
+    ).toBe(true);
+    expect(existsSync(path.join(agyOnlyHome, ".codex"))).toBe(false);
   });
 
   it("enforces exact single-line anchored Layer B reply templates and rejects out-of-order or BAD responses (P1-3)", () => {
@@ -458,6 +670,124 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
       expect(res.memoryVerified).toBe(false);
       expect(res.legacyFileVerified).toBe(false);
     }
+
+    // Round 3 P1-3: strictly require reply count === 1 in BOTH phases.
+    // Synthetic [2, 1] and [1, 2] replays with a valid first reply followed by
+    // an extra ERROR/BAD or duplicate message MUST fail closed!
+    const validP1 = `PHASE1_OK ${phase1Token}`;
+    const validP2 = `PHASE2_OK ${phase2AckToken} ${phase1Token} ${legacyFileToken}`;
+
+    // Baseline [1, 1] passes both phases.
+    expect(
+      validatePhase1LiveReplies({
+        runReplyIds: ["msg-p1-1"],
+        runReplyBodies: [validP1],
+        roomAgentReplies: [{ id: "msg-p1-1", body: validP1 }],
+        phase1Token,
+      }),
+    ).toEqual({ ok: true, tokenVerified: true });
+    expect(
+      validatePhase2LiveReplies({
+        runReplyIds: ["msg-p2-1"],
+        runReplyBodies: [validP2],
+        roomAgentReplies: [{ id: "msg-p2-1", body: validP2 }],
+        phase2AckToken,
+        phase1Token,
+        legacyFileToken,
+      }),
+    ).toEqual({
+      ok: true,
+      ackVerified: true,
+      memoryVerified: true,
+      legacyFileVerified: true,
+    });
+
+    // [2, 1] cases: Phase 1 has 2 replies (valid first + ERROR/BAD/duplicate), Phase 2 has 1 valid reply.
+    for (const trailingP1 of [
+      "ERROR: unexpected tool failure",
+      "BAD",
+      validP1,
+    ]) {
+      const p1MultiRun = validatePhase1LiveReplies({
+        runReplyIds: ["msg-p1-1", "msg-p1-2"],
+        runReplyBodies: [validP1, trailingP1],
+        roomAgentReplies: [
+          { id: "msg-p1-1", body: validP1 },
+          { id: "msg-p1-2", body: trailingP1 },
+        ],
+        phase1Token,
+      });
+      expect(p1MultiRun.ok).toBe(false);
+      expect(p1MultiRun.tokenVerified).toBe(false);
+
+      // Even if runReplyIds only linked the 1st message, an extra Room reply by the agent must fail!
+      const p1ExtraRoom = validatePhase1LiveReplies({
+        runReplyIds: ["msg-p1-1"],
+        runReplyBodies: [validP1],
+        roomAgentReplies: [
+          { id: "msg-p1-1", body: validP1 },
+          { id: "msg-p1-extra", body: trailingP1 },
+        ],
+        phase1Token,
+      });
+      expect(p1ExtraRoom.ok).toBe(false);
+      expect(p1ExtraRoom.tokenVerified).toBe(false);
+    }
+
+    // [1, 2] cases: Phase 1 has 1 valid reply, Phase 2 has 2 replies (valid first + ERROR/BAD/duplicate).
+    for (const trailingP2 of ["ERROR: failed after send", "BAD", validP2]) {
+      const p2MultiRun = validatePhase2LiveReplies({
+        runReplyIds: ["msg-p2-1", "msg-p2-2"],
+        runReplyBodies: [validP2, trailingP2],
+        roomAgentReplies: [
+          { id: "msg-p2-1", body: validP2 },
+          { id: "msg-p2-2", body: trailingP2 },
+        ],
+        phase2AckToken,
+        phase1Token,
+        legacyFileToken,
+      });
+      expect(p2MultiRun.ok).toBe(false);
+      expect(p2MultiRun.ackVerified).toBe(false);
+      expect(p2MultiRun.memoryVerified).toBe(false);
+      expect(p2MultiRun.legacyFileVerified).toBe(false);
+
+      const p2ExtraRoom = validatePhase2LiveReplies({
+        runReplyIds: ["msg-p2-1"],
+        runReplyBodies: [validP2],
+        roomAgentReplies: [
+          { id: "msg-p2-1", body: validP2 },
+          { id: "msg-p2-extra", body: trailingP2 },
+        ],
+        phase2AckToken,
+        phase1Token,
+        legacyFileToken,
+      });
+      expect(p2ExtraRoom.ok).toBe(false);
+      expect(p2ExtraRoom.ackVerified).toBe(false);
+      expect(p2ExtraRoom.memoryVerified).toBe(false);
+      expect(p2ExtraRoom.legacyFileVerified).toBe(false);
+    }
+
+    // 0-reply cases must also fail closed in both phases.
+    expect(
+      validatePhase1LiveReplies({
+        runReplyIds: [],
+        runReplyBodies: [],
+        roomAgentReplies: [],
+        phase1Token,
+      }).ok,
+    ).toBe(false);
+    expect(
+      validatePhase2LiveReplies({
+        runReplyIds: [],
+        runReplyBodies: [],
+        roomAgentReplies: [],
+        phase2AckToken,
+        phase1Token,
+        legacyFileToken,
+      }).ok,
+    ).toBe(false);
   });
 
   it("tightens subprocess environment during --version probing and emits a sanitized dry-run JSON report", () => {
@@ -547,10 +877,28 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
       mkdirSync(isolatedTmp, { recursive: true });
       mkdirSync(fakeCliDir, { recursive: true });
 
-      // Stage a mock host credential file that live mode copies into its temp root.
+      // Stage BOTH codex AND antigravity mock credentials in fakeHome so we also
+      // prove `--runtimes codex` NEVER copies Antigravity credentials into tmpRoot (P1-5).
+      mkdirSync(path.join(fakeHome, ".gemini", "antigravity-cli"), {
+        recursive: true,
+      });
       writeFileSync(
         path.join(fakeHome, ".codex", "auth.json"),
-        JSON.stringify({ api_key: "sk-mock-signal-secret-1234567890" }),
+        JSON.stringify({
+          api_key: ["sk", "-mock-signal-secret-1234567890"].join(""),
+        }),
+        { mode: 0o600 },
+      );
+      writeFileSync(
+        path.join(
+          fakeHome,
+          ".gemini",
+          "antigravity-cli",
+          "antigravity-oauth-token",
+        ),
+        JSON.stringify({
+          refresh_token: "must-never-be-copied-for-codex-only",
+        }),
         { mode: 0o600 },
       );
 
@@ -599,10 +947,22 @@ describe("Layer B: test-upgrade-resume-live.mjs", () => {
             isolatedTmp,
             entry,
             "home",
+            "codex",
             ".codex",
             "auth.json",
           );
-          if (existsSync(staged)) return true;
+          if (existsSync(staged)) {
+            // Confirm Antigravity credentials were NEVER staged when only codex was selected!
+            expect(
+              existsSync(path.join(isolatedTmp, entry, "home", "antigravity")),
+            ).toBe(false);
+            expect(
+              existsSync(
+                path.join(isolatedTmp, entry, "home", "codex", ".gemini"),
+              ),
+            ).toBe(false);
+            return true;
+          }
         }
         return false;
       };

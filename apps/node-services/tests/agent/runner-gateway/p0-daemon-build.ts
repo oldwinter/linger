@@ -136,14 +136,14 @@ const hasControlChar = (value: string): boolean => {
 export const validatePrebuiltP0Artifact = async (
   spec: PrebuiltArtifactSpec,
 ): Promise<string> => {
-  const trimmed = spec.rawPath.trim();
-  if (!trimmed) {
-    throw new Error(`${spec.envVar} is empty`);
-  }
-  if (hasControlChar(trimmed)) {
+  if (hasControlChar(spec.rawPath)) {
     throw new Error(
       `${spec.envVar} contains illegal control characters: ${spec.label}`,
     );
+  }
+  const trimmed = spec.rawPath.trim();
+  if (!trimmed) {
+    throw new Error(`${spec.envVar} is empty`);
   }
   if (!path.isAbsolute(trimmed)) {
     throw new Error(

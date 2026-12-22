@@ -14,6 +14,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 
 import {
   cleanupP0DaemonBuild,
@@ -26,11 +27,13 @@ import {
   type EmergencyCleanupRegistrar,
 } from "./real-teamhub-e2e-harness.js";
 import {
-  validatePhase1LiveReply,
-  validatePhase2LiveReply,
+  buildLiveDaemonEnv,
+  validatePhase1LiveReplies,
+  validatePhase2LiveReplies,
+  type LiveRuntimeType,
 } from "./upgrade-resume-live-validators.js";
 
-type LiveRuntimeType = "antigravity" | "codex";
+export { buildLiveDaemonEnv };
 
 interface LiveRunnerSpec {
   readonly runRoot: string;
@@ -41,6 +44,7 @@ interface LiveRunnerSpec {
     readonly type: LiveRuntimeType;
     readonly executablePath: string;
     readonly version: string;
+    readonly isolatedHome?: string;
   }>;
 }
 
@@ -273,42 +277,12 @@ const spawnLiveDaemon = async (params: {
   const child = spawn(binaryPath, ["--config", configFile], {
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
-    env: {
-      PATH: [
-        path.dirname(params.executablePath),
-        path.dirname(process.execPath),
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/usr/bin",
-        "/bin",
-      ].join(path.delimiter),
-      HOME: params.isolatedHome,
-      TMPDIR: params.runDir,
-      ...(process.env.USER ? { USER: process.env.USER } : {}),
-      ...(process.env.LOGNAME ? { LOGNAME: process.env.LOGNAME } : {}),
-      ...(params.runtimeType === "antigravity"
-        ? { AGY_CLI_DISABLE_AUTO_UPDATE: "1" }
-        : {}),
-      LINGER_CLI_NODE_PATH: process.execPath,
-      NO_PROXY: "127.0.0.1,localhost,::1",
-      no_proxy: "127.0.0.1,localhost,::1",
-      ...(process.env.HTTP_PROXY ? { HTTP_PROXY: process.env.HTTP_PROXY } : {}),
-      ...(process.env.HTTPS_PROXY
-        ? { HTTPS_PROXY: process.env.HTTPS_PROXY }
-        : {}),
-      ...(process.env.ALL_PROXY ? { ALL_PROXY: process.env.ALL_PROXY } : {}),
-      ...(process.env.http_proxy ? { http_proxy: process.env.http_proxy } : {}),
-      ...(process.env.https_proxy
-        ? { https_proxy: process.env.https_proxy }
-        : {}),
-      ...(process.env.all_proxy ? { all_proxy: process.env.all_proxy } : {}),
-      ...(process.env.OPENAI_API_KEY
-        ? { OPENAI_API_KEY: process.env.OPENAI_API_KEY }
-        : {}),
-      ...(process.env.GEMINI_API_KEY
-        ? { GEMINI_API_KEY: process.env.GEMINI_API_KEY }
-        : {}),
-    },
+    env: buildLiveDaemonEnv({
+      runtimeType: params.runtimeType,
+      executablePath: params.executablePath,
+      isolatedHome: params.isolatedHome,
+      runDir: params.runDir,
+    }),
   });
   if (child.pid) {
     activeChildPids.add(child.pid);
@@ -510,6 +484,8 @@ const runLiveUpgradeForRuntime = async (
       `Live Smoke ${target.type}`,
     );
 
+    const targetIsolatedHome = target.isolatedHome || spec.isolatedHome;
+
     // Phase 1: Boot pre-v0.12.0 daemon (no assistant_workspaces_instance_id).
     activeDaemon = await bootAndWaitForLiveDaemon({
       stack,
@@ -522,7 +498,7 @@ const runLiveUpgradeForRuntime = async (
           runDir,
           subdir: `daemon-phase1-legacy-a${attempt}`,
           stateDir,
-          isolatedHome: spec.isolatedHome,
+          isolatedHome: targetIsolatedHome,
           workspaceDir,
           computerId: computer.computerId,
           tenantId: computer.tenantId,
@@ -591,21 +567,34 @@ const runLiveUpgradeForRuntime = async (
     if (res1.status !== "succeeded") {
       throw new Error(`Phase 1 turn failed: ${term1Str}`);
     }
-    if (res1.replyMessageIds.length === 0) {
-      throw new Error("Phase 1 succeeded without a persisted TeamHub reply");
-    }
-    const reply1 = await stack.getMessageViaApi(
-      roomId,
-      res1.replyMessageIds[0]!,
+    const roomMessagesAfterPhase1 = await stack.listRoomMessagesViaApi(roomId);
+    const phase1AgentReplies = roomMessagesAfterPhase1.filter(
+      (m) => m.author_actor_id === agent.agentId,
     );
-    phase1ReplyReceived = reply1.body.trim().length > 0;
-    const phase1Check = validatePhase1LiveReply(reply1.body, { phase1Token });
+    const phase1RunReplyBodies = await Promise.all(
+      res1.replyMessageIds.map((id) =>
+        stack!.getMessageViaApi(roomId, id).then((m) => m.body),
+      ),
+    );
+    phase1ReplyReceived =
+      phase1RunReplyBodies.some((body) => body.trim().length > 0) ||
+      phase1AgentReplies.some((m) => m.body.trim().length > 0);
+    const phase1Check = validatePhase1LiveReplies({
+      runReplyIds: res1.replyMessageIds,
+      runReplyBodies: phase1RunReplyBodies,
+      roomAgentReplies: phase1AgentReplies.map((m) => ({
+        id: m.id,
+        body: m.body,
+      })),
+      phase1Token,
+    });
     phase1TokenVerified = phase1Check.tokenVerified;
     if (!phase1Check.ok) {
       throw new Error(
-        `Phase 1 reply failed strict single-line token template (${phase1Check.reason ?? "invalid"}): ${reply1.body}`,
+        `Phase 1 reply failed strict single-reply token template (${phase1Check.reason ?? "invalid"}): runReplies=${JSON.stringify(phase1RunReplyBodies)} roomReplies=${JSON.stringify(phase1AgentReplies.map((m) => m.body))}`,
       );
     }
+    const phase1AgentReplyIds = new Set(phase1AgentReplies.map((m) => m.id));
 
     const sessionAfterPhase1 = await stack.getPersistedSession(res1.contextKey);
     const phase1ThreadId = sessionAfterPhase1?.threadId ?? "";
@@ -646,7 +635,7 @@ const runLiveUpgradeForRuntime = async (
           runDir,
           subdir: `daemon-phase2-upgraded-a${attempt}`,
           stateDir,
-          isolatedHome: spec.isolatedHome,
+          isolatedHome: targetIsolatedHome,
           workspaceDir,
           computerId: computer.computerId,
           tenantId: computer.tenantId,
@@ -689,23 +678,34 @@ const runLiveUpgradeForRuntime = async (
       replyUndeliveredCount += 1;
     }
 
-    let phase2ValidationReason = "";
-    if (res2.replyMessageIds.length > 0) {
-      const reply2 = await stack.getMessageViaApi(
-        roomId,
-        res2.replyMessageIds[0]!,
-      );
-      phase2ReplyReceived = reply2.body.trim().length > 0;
-      const phase2Check = validatePhase2LiveReply(reply2.body, {
-        phase2AckToken,
-        phase1Token,
-        legacyFileToken,
-      });
-      phase2AckTokenVerified = phase2Check.ackVerified;
-      phase2MemoryTokenVerified = phase2Check.memoryVerified;
-      phase2LegacyFileTokenVerified = phase2Check.legacyFileVerified;
-      phase2ValidationReason = phase2Check.reason ?? "";
-    }
+    const persistedMessages = await stack.listRoomMessagesViaApi(roomId);
+    const phase2AgentReplies = persistedMessages.filter(
+      (m) =>
+        m.author_actor_id === agent.agentId && !phase1AgentReplyIds.has(m.id),
+    );
+    const phase2RunReplyBodies = await Promise.all(
+      res2.replyMessageIds.map((id) =>
+        stack!.getMessageViaApi(roomId, id).then((m) => m.body),
+      ),
+    );
+    phase2ReplyReceived =
+      phase2RunReplyBodies.some((body) => body.trim().length > 0) ||
+      phase2AgentReplies.some((m) => m.body.trim().length > 0);
+    const phase2Check = validatePhase2LiveReplies({
+      runReplyIds: res2.replyMessageIds,
+      runReplyBodies: phase2RunReplyBodies,
+      roomAgentReplies: phase2AgentReplies.map((m) => ({
+        id: m.id,
+        body: m.body,
+      })),
+      phase2AckToken,
+      phase1Token,
+      legacyFileToken,
+    });
+    phase2AckTokenVerified = phase2Check.ackVerified;
+    phase2MemoryTokenVerified = phase2Check.memoryVerified;
+    phase2LegacyFileTokenVerified = phase2Check.legacyFileVerified;
+    const phase2ValidationReason = phase2Check.reason ?? "";
 
     const sessionAfterPhase2 = await stack.getPersistedSession(res2.contextKey);
     const phase2ThreadId = sessionAfterPhase2?.threadId ?? "";
@@ -714,10 +714,16 @@ const runLiveUpgradeForRuntime = async (
       (await readFile(legacyNotePath, "utf8").catch(() => "")).trim() ===
       legacyFileToken;
 
-    const persistedMessages = await stack.listRoomMessagesViaApi(roomId);
+    const totalAgentReplies = persistedMessages.filter(
+      (m) => m.author_actor_id === agent.agentId,
+    );
     const bothRepliesPersisted =
+      res1.replyMessageIds.length === 1 &&
+      res2.replyMessageIds.length === 1 &&
+      phase1AgentReplies.length === 1 &&
+      phase2AgentReplies.length === 1 &&
+      totalAgentReplies.length === 2 &&
       persistedMessages.some((m) => m.id === res1.replyMessageIds[0]) &&
-      res2.replyMessageIds.length > 0 &&
       persistedMessages.some((m) => m.id === res2.replyMessageIds[0]);
 
     const passed =
@@ -729,6 +735,8 @@ const runLiveUpgradeForRuntime = async (
       phase1ReplyReceived &&
       phase2ReplyReceived &&
       bothRepliesPersisted &&
+      phase1Check.ok &&
+      phase2Check.ok &&
       phase1TokenVerified &&
       phase2AckTokenVerified &&
       phase2MemoryTokenVerified &&
@@ -832,9 +840,11 @@ const run = async (): Promise<void> => {
   }
 };
 
-void run().catch((error: unknown) => {
-  process.stderr.write(
-    `upgrade-resume-live-runner failed: ${error instanceof Error ? error.message : String(error)}\n`,
-  );
-  process.exitCode = 1;
-});
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  void run().catch((error: unknown) => {
+    process.stderr.write(
+      `upgrade-resume-live-runner failed: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    process.exitCode = 1;
+  });
+}
