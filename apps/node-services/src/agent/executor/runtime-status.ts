@@ -29,6 +29,8 @@ export type RuntimeLastUsageSource =
 
 export type RuntimeCumulativeUsageSource = "usage" | "context_used";
 
+export type RuntimeTruncatedReason = "max_tokens";
+
 export interface RuntimeTurnMetricsStep {
   readonly sequence: number;
   readonly model?: string;
@@ -44,6 +46,7 @@ export interface RuntimeTurnMetricsStep {
   readonly promptMs?: number;
   readonly decodeMs?: number;
   readonly tokensPerSecond?: number;
+  readonly truncatedReason?: RuntimeTruncatedReason;
 }
 
 export interface RuntimeUsageUpdatedEvent {
@@ -69,6 +72,7 @@ export interface RuntimeUsageUpdatedEvent {
   readonly promptMs?: number;
   readonly decodeMs?: number;
   readonly tokensPerSecond?: number;
+  readonly truncatedReason?: RuntimeTruncatedReason;
   readonly final?: boolean;
   readonly steps?: readonly RuntimeTurnMetricsStep[];
 }
@@ -278,6 +282,13 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
       const hasYieldedStage = events.some(
         ({ event }) => "stage" in event && event.stage === "yielded",
       );
+      const hasTruncationReasonFields = events.some(
+        ({ event }) =>
+          event.type === "usage.updated" &&
+          ("truncated_reason" in event ||
+            (Array.isArray(event.steps) &&
+              event.steps.some((step) => "truncated_reason" in step))),
+      );
       const hasReplyTelemetryFields = events.some(
         ({ event }) =>
           event.type === "usage.updated" &&
@@ -306,6 +317,32 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
           if ("stage" in event && event.stage === "yielded") {
             const { stage: _, ...rest } = event;
             return [{ ...offered, event: rest }];
+          }
+          return [offered];
+        }
+        if (hasTruncationReasonFields) {
+          if (event.type === "usage.updated") {
+            const {
+              truncated_reason: _truncatedReason,
+              steps,
+              ...rest
+            } = event;
+            const strippedSteps = steps?.map((step) => {
+              const { truncated_reason: _stepTruncatedReason, ...stepRest } =
+                step;
+              return stepRest;
+            });
+            return [
+              {
+                ...offered,
+                event: {
+                  ...rest,
+                  ...(strippedSteps === undefined
+                    ? {}
+                    : { steps: strippedSteps }),
+                },
+              },
+            ];
           }
           return [offered];
         }
@@ -695,6 +732,12 @@ const toContractUsageUpdatedEvent = (
   ) {
     throw new TypeError("Runtime usage kv_degraded_reason is invalid");
   }
+  if (
+    update.truncatedReason !== undefined &&
+    update.truncatedReason !== "max_tokens"
+  ) {
+    throw new TypeError("Runtime usage truncated_reason is invalid");
+  }
   if (update.steps !== undefined && update.steps.length > 32) {
     throw new TypeError("Runtime usage steps must contain at most 32 items");
   }
@@ -724,6 +767,12 @@ const toContractUsageUpdatedEvent = (
         [...step.kvDegradedReason].length > 64)
     ) {
       throw new TypeError("Runtime usage step kv_degraded_reason is invalid");
+    }
+    if (
+      step.truncatedReason !== undefined &&
+      step.truncatedReason !== "max_tokens"
+    ) {
+      throw new TypeError("Runtime usage step truncated_reason is invalid");
     }
     if (!Number.isSafeInteger(step.sequence) || step.sequence < 1) {
       throw new TypeError(
@@ -778,6 +827,9 @@ const toContractUsageUpdatedEvent = (
           ...(prompt_ms === undefined ? {} : { prompt_ms }),
           ...(decode_ms === undefined ? {} : { decode_ms }),
           ...(tokens_per_second === undefined ? {} : { tokens_per_second }),
+          ...(step.truncatedReason === undefined
+            ? {}
+            : { truncated_reason: step.truncatedReason }),
         };
       })(),
     };
@@ -853,6 +905,9 @@ const toContractUsageUpdatedEvent = (
         ...(prompt_ms === undefined ? {} : { prompt_ms }),
         ...(decode_ms === undefined ? {} : { decode_ms }),
         ...(tokens_per_second === undefined ? {} : { tokens_per_second }),
+        ...(update.truncatedReason === undefined
+          ? {}
+          : { truncated_reason: update.truncatedReason }),
       };
     })(),
     ...(update.final === undefined ? {} : { final: update.final }),

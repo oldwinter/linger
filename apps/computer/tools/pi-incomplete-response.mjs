@@ -29,6 +29,22 @@ export const INCOMPLETE_RESPONSE_RETRY_BUDGET_DIALOG =
 export const DEFAULT_INCOMPLETE_RESPONSE_MAX_RETRIES = 2;
 export const DEFAULT_INCOMPLETE_RESPONSE_MAX_RUN_RETRIES = 6;
 
+function hasVisibleAssistantText(content) {
+  if (!Array.isArray(content)) {
+    return false;
+  }
+  for (const block of content) {
+    if (
+      block?.type === "text" &&
+      typeof block.text === "string" &&
+      /[^\s\p{Cf}]/u.test(block.text)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function extractTruncatedToolNames(content) {
   if (!Array.isArray(content)) {
     return [];
@@ -375,6 +391,21 @@ export function registerIncompleteResponseGuard(pi, opts = {}, deps = {}) {
       Array.isArray(message.content) &&
       message.content.some((block) => block?.type === "toolCall");
     if (isOverflow && !hasToolCalls) {
+      pendingRetry = null;
+      return undefined;
+    }
+    const retriesExhausted =
+      consecutiveRetries >= maxConsecutiveRetries ||
+      runRetries >= maxRetriesPerRun;
+    if (
+      !isOverflow &&
+      !hasToolCalls &&
+      retriesExhausted &&
+      hasVisibleAssistantText(message.content)
+    ) {
+      // Automatic retries are exhausted on a plain-text output-cap truncation:
+      // keep stopReason="length" and preserve the visible prose in context so
+      // the Daemon keeps the reply and surfaces one-click Continue.
       pendingRetry = null;
       return undefined;
     }

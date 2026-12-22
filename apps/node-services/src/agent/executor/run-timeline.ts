@@ -3,6 +3,7 @@ import type { RunEvent, RuntimeExecutionFailure } from "./provider.js";
 import type {
   RuntimeCumulativeUsageSource,
   RuntimeLastUsageSource,
+  RuntimeTruncatedReason,
   RuntimeTurnMetricsGranularity,
   RuntimeTurnMetricsStep,
   RuntimeUsageTokenCounts,
@@ -244,11 +245,13 @@ export class RunTimeline {
   #kvHitRatio: number | undefined;
   #cumulativeKvHitRatio: number | undefined;
   #kvDegradedReason: string | undefined;
+  #lastTruncatedReason: RuntimeTruncatedReason | undefined;
   readonly #steps: RuntimeTurnMetricsStep[] = [];
   #lastEmittedRequestCount = 0;
   #lastEmittedToolCount = 0;
   #lastEmittedAtMs = 0;
   #lastEmittedKvDegradedReason: string | undefined;
+  #lastEmittedTruncatedReason: RuntimeTruncatedReason | undefined;
   #finalEmitted = false;
 
   constructor(
@@ -377,6 +380,8 @@ export class RunTimeline {
           event.kvDegradedReason.trim().length > 0
             ? event.kvDegradedReason.trim().slice(0, 64)
             : undefined;
+        const stepTruncatedReason: RuntimeTruncatedReason | undefined =
+          event.truncatedReason === "max_tokens" ? "max_tokens" : undefined;
         const stepUsageRecord: RuntimeUsageTokenCounts = isContextUsedOnlyStep
           ? { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 }
           : usageRecord;
@@ -518,6 +523,9 @@ export class RunTimeline {
               event.messageId.startsWith(USAGE_VERIFIED_STEP_MESSAGE_ID_PREFIX);
             this.#lastMainResponseContextUsed = isContextUsedOnlyStep;
             this.#lastMainResponseUsageSource = explicitUsageSource;
+            // Reflect the main agent's latest step truncation status so a
+            // self-healed or continued step clears any superseded truncation.
+            this.#lastTruncatedReason = stepTruncatedReason;
           }
           this.#lastUsage = usageRecord;
           if (trimmedModel) this.#lastModel = trimmedModel;
@@ -555,6 +563,9 @@ export class RunTimeline {
           ...(stepTokensPerSecond === undefined
             ? {}
             : { tokensPerSecond: stepTokensPerSecond }),
+          ...(stepTruncatedReason === undefined
+            ? {}
+            : { truncatedReason: stepTruncatedReason }),
         };
         if (this.#steps.length >= MAX_TURN_METRICS_STEPS) {
           this.#steps.shift();
@@ -702,6 +713,8 @@ export class RunTimeline {
     const kvDegradedChanged =
       this.#kvDegradedReason !== undefined &&
       this.#kvDegradedReason !== this.#lastEmittedKvDegradedReason;
+    const truncatedReasonChanged =
+      this.#lastTruncatedReason !== this.#lastEmittedTruncatedReason;
     const hasProgress =
       this.#requestCount > this.#lastEmittedRequestCount ||
       this.#toolCount > this.#lastEmittedToolCount;
@@ -710,6 +723,7 @@ export class RunTimeline {
     if (
       !isFirstEmit &&
       !kvDegradedChanged &&
+      !truncatedReasonChanged &&
       (!hasProgress || !throttleElapsed)
     ) {
       return undefined;
@@ -718,6 +732,7 @@ export class RunTimeline {
     this.#lastEmittedToolCount = this.#toolCount;
     this.#lastEmittedAtMs = nowMs;
     this.#lastEmittedKvDegradedReason = this.#kvDegradedReason;
+    this.#lastEmittedTruncatedReason = this.#lastTruncatedReason;
     return this.#snapshotUsageEvent(false);
   }
 
@@ -735,7 +750,8 @@ export class RunTimeline {
     if (
       this.#requestCount === this.#lastEmittedRequestCount &&
       this.#toolCount === this.#lastEmittedToolCount &&
-      this.#kvDegradedReason === this.#lastEmittedKvDegradedReason
+      this.#kvDegradedReason === this.#lastEmittedKvDegradedReason &&
+      this.#lastTruncatedReason === this.#lastEmittedTruncatedReason
     ) {
       return undefined;
     }
@@ -743,6 +759,7 @@ export class RunTimeline {
     this.#lastEmittedToolCount = this.#toolCount;
     this.#lastEmittedAtMs = nowMs;
     this.#lastEmittedKvDegradedReason = this.#kvDegradedReason;
+    this.#lastEmittedTruncatedReason = this.#lastTruncatedReason;
     return this.#snapshotUsageEvent(false);
   }
 
@@ -761,6 +778,7 @@ export class RunTimeline {
     this.#lastEmittedRequestCount = this.#requestCount;
     this.#lastEmittedToolCount = this.#toolCount;
     this.#lastEmittedKvDegradedReason = this.#kvDegradedReason;
+    this.#lastEmittedTruncatedReason = this.#lastTruncatedReason;
     return this.#snapshotUsageEvent(true);
   }
 
@@ -920,6 +938,9 @@ export class RunTimeline {
       ...(aggregateTokensPerSecond === undefined
         ? {}
         : { tokensPerSecond: aggregateTokensPerSecond }),
+      ...(this.#lastTruncatedReason === undefined
+        ? {}
+        : { truncatedReason: this.#lastTruncatedReason }),
       ...(final ? { final: true } : {}),
       ...(this.#steps.length > 0
         ? {

@@ -223,6 +223,7 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 			t.failureCode = ""
 			t.diagnostics = RuntimeFailureDiagnostics{}
 			t.lengthTruncated = false
+			t.truncatedReason = ""
 			t.aborted = false
 			t.compactionAbortRequested = false
 		}
@@ -466,6 +467,7 @@ func (t *piTurn) noteFailure(message string) {
 	t.aborted = false
 	t.compactionAbortRequested = false
 	t.lengthTruncated = false
+	t.truncatedReason = ""
 	t.invalidToolCall = false
 	t.failureCode = failureCode
 	t.diagnostics = diagnostics
@@ -541,6 +543,7 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 		return
 	}
 	t.finishThinking("", observed)
+	hadOpenCompositions := t.hasOpenCompositions()
 	switch message.StopReason {
 	case "error", "length":
 		t.abandonCompositions("failed")
@@ -614,12 +617,14 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 	if t.compactionAbortRequested && message.StopReason == "aborted" {
 		t.aborted = true
 		t.lengthTruncated = false
+		t.truncatedReason = ""
 	} else {
 		t.failure = ""
 		t.failureCode = ""
 		t.diagnostics = RuntimeFailureDiagnostics{}
 		t.compactionAbortRequested = false
 		t.lengthTruncated = false
+		t.truncatedReason = ""
 		t.invalidToolCall = false
 		t.aborted = message.StopReason == "aborted"
 		switch {
@@ -638,13 +643,25 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 			}
 		case message.StopReason == "length" && !t.prefillOnly:
 			t.lengthTruncated = true
-			t.failure = "Pi assistant response truncated by token limit (stopReason=length)"
-			if detail := strings.TrimSpace(message.ErrorMessage); detail != "" {
-				t.failure += ": " + detail
-			}
-			if piLengthIndicatesContextOverflow(message, t.contextWindow, t.maxTokens, requestMaxTokens) {
-				t.failureCode = "context_too_long"
-				t.diagnostics.Code = "contextWindowExceeded"
+			isOverflow := piLengthIndicatesContextOverflow(message, t.contextWindow, t.maxTokens, requestMaxTokens)
+			hasToolCalls := hadOpenCompositions || piMessageHasToolCall(message.Content)
+			hasVisibleOutput := piHasVisibleText(t.output)
+			if !t.oneShot && !isOverflow && !hasToolCalls && hasVisibleOutput {
+				// Preserve visible prose generated before the single-response
+				// output limit was reached so the user keeps the partial reply
+				// and can trigger one-click continuation. Context overflows,
+				// truncated tool calls, empty/thinking-only turns, and one-shot
+				// background calls still fail closed.
+				t.truncatedReason = TruncatedReasonMaxTokens
+			} else {
+				t.failure = "Pi assistant response truncated by token limit (stopReason=length)"
+				if detail := strings.TrimSpace(message.ErrorMessage); detail != "" {
+					t.failure += ": " + detail
+				}
+				if isOverflow {
+					t.failureCode = "context_too_long"
+					t.diagnostics.Code = "contextWindowExceeded"
+				}
 			}
 		}
 	}
@@ -660,7 +677,7 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 		t.output = ""
 	}
 	model := piQualifiedModel(message.Provider, message.Model)
-	response := ModelResponse{Model: model}
+	response := ModelResponse{Model: model, TruncatedReason: t.truncatedReason}
 	kvObs, hasKVObs := t.buildTurnKVCacheObservationLocked(message, fallbackModel, endpoints)
 	hasReconciledUsage := hasKVObs && (kvObs.resolvedUsage.Input > 0 || kvObs.resolvedUsage.Output > 0 || kvObs.resolvedUsage.CacheRead > 0 || kvObs.resolvedUsage.CacheWrite > 0 || kvObs.resolvedUsage.Reasoning > 0)
 	if message.Usage != nil || hasReconciledUsage {
@@ -755,6 +772,20 @@ func piMessageOf(event piEventFrame) piWireMessage {
 	var message piWireMessage
 	_ = json.Unmarshal(event.Message, &message)
 	return message
+}
+
+func piMessageHasToolCall(content json.RawMessage) bool {
+	var blocks []piToolBlock
+	if json.Unmarshal(content, &blocks) != nil {
+		return false
+	}
+	for _, block := range blocks {
+		switch block.Type {
+		case "toolCall", "tool_use", "server_tool_use":
+			return true
+		}
+	}
+	return false
 }
 
 func piMessageText(content json.RawMessage) string {

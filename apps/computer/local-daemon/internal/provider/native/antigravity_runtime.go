@@ -1689,8 +1689,13 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		}
 	}
 	switch stopReason {
-	case "end_turn":
-		if !hasNonzeroUsage && !sawActivity {
+	case "end_turn", "max_tokens":
+		if stopReason == "max_tokens" && !piHasVisibleText(outcome.Output) {
+			outcome.Status = statusFailed
+			outcome.Error = "Antigravity stopped the turn: " + stopReason
+			outcome.PublicDetail = outcome.Error
+			outcome.Output = ""
+		} else if !hasNonzeroUsage && !sawActivity {
 			outcome.Status = statusFailed
 			outcome.Error = strings.TrimSpace(outcome.Output)
 			if acpLogErr := readAntigravityACPLogExecutorError(acpLogPath, sessionID, acpLogOffset); acpLogErr != "" {

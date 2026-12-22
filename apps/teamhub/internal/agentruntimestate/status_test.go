@@ -255,4 +255,49 @@ func TestNormalizeUsageUpdatedReplyTelemetryValidation(t *testing.T) {
 			t.Fatalf("cumulative_usage_source=%q unexpectedly rejected: %v", src, err)
 		}
 	}
+
+	// truncated_reason accepts "max_tokens" on top-level and steps, and rejects unknown values or explicit nulls.
+	validTruncated := `{"type":"usage.updated","last_usage":{"input":120,"cache_read":0,"cache_write":0,"output":2048},"cumulative_usage":{"input":120,"cache_read":0,"cache_write":0,"output":2048},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"truncated_reason":"max_tokens","steps":[{"sequence":1,"granularity":"delta","started_at_unix_ms":1000,"responded_at_unix_ms":4200,"usage":{"input":120,"cache_read":0,"cache_write":0,"output":2048},"truncated_reason":"max_tokens"}]}`
+	normalizedTruncated, err := normalizeOfferedPresentationEvent(json.RawMessage(validTruncated))
+	if err != nil {
+		t.Fatalf("valid truncated_reason rejected: %v", err)
+	}
+	var decodedTruncated usageUpdatedEvent
+	if err := json.Unmarshal(normalizedTruncated.Payload, &decodedTruncated); err != nil {
+		t.Fatalf("unmarshal truncated_reason payload: %v", err)
+	}
+	if decodedTruncated.TruncatedReason == nil || *decodedTruncated.TruncatedReason != "max_tokens" {
+		t.Fatalf("top-level truncated_reason = %v, want max_tokens", decodedTruncated.TruncatedReason)
+	}
+	if len(decodedTruncated.Steps) != 1 || decodedTruncated.Steps[0].TruncatedReason == nil || *decodedTruncated.Steps[0].TruncatedReason != "max_tokens" {
+		t.Fatalf("step truncated_reason = %+v, want max_tokens", decodedTruncated.Steps)
+	}
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "invalid top-level truncated_reason",
+			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"truncated_reason":"stop"}`,
+		},
+		{
+			name: "explicit null top-level truncated_reason",
+			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"truncated_reason":null}`,
+		},
+		{
+			name: "invalid step truncated_reason",
+			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"steps":[{"sequence":1,"granularity":"delta","started_at_unix_ms":1,"responded_at_unix_ms":2,"usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"truncated_reason":"length"}]}`,
+		},
+		{
+			name: "explicit null step truncated_reason",
+			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"steps":[{"sequence":1,"granularity":"delta","started_at_unix_ms":1,"responded_at_unix_ms":2,"usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"truncated_reason":null}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := normalizeOfferedPresentationEvent(json.RawMessage(tc.raw)); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("got err=%v, want ErrInvalid", err)
+			}
+		})
+	}
 }

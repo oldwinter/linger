@@ -694,6 +694,32 @@ func TestBYORACPHelperProcess(t *testing.T) {
 				})
 				continue
 			}
+			if mode == "prompt_max_tokens" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "partial acp reply"},
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"stopReason": "max_tokens"},
+				})
+				continue
+			}
+			if mode == "prompt_max_tokens_empty" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"stopReason": "max_tokens"},
+				})
+				continue
+			}
 			_ = encoder.Encode(map[string]any{
 				"jsonrpc": "2.0",
 				"method":  "session/update",
@@ -1507,6 +1533,73 @@ func TestBYORACPErrorAttributionAndPublicMessage(t *testing.T) {
 		}
 		if got := acpPublicErrorMessage("fallback", &acpError{Code: acpInvalidParams, Message: "Unknown model ID: x"}); !strings.Contains(got, "Antigravity") || strings.Contains(got, "-32602") {
 			t.Fatalf("antigravity invalid model public message = %q", got)
+		}
+	})
+}
+
+func TestBYORACPMaxTokensTruncation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	runMode := func(mode string) ([]Event, Outcome) {
+		inv := byorHelperInvocation(t, map[string]string{
+			"BYOR_ACP_EXPECT_ARG": "acp",
+			"BYOR_ACP_MODE":       mode,
+		})
+		byor, _ := LookupBYORSpec("opencode")
+		workDir := t.TempDir()
+		runCtx, runCancel := context.WithCancel(ctx)
+		turn := &byorACPTurn{
+			spec:     byor,
+			profile:  Profile{Env: invocationEnvMap(inv.Env)},
+			runSpec:  RunSpec{Dir: workDir, Model: "model-fast"},
+			runCtx:   runCtx,
+			cancel:   runCancel,
+			events:   make(chan Event, 32),
+			outcome:  make(chan Outcome, 1),
+			tools:    map[byorToolCallKey]BackgroundTool{},
+			requests: newModelRequestClock(GranularityDelta),
+		}
+		proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
+		if err != nil {
+			runCancel()
+			t.Fatalf("startBYORACPProcess(%s): %v", mode, err)
+		}
+		turn.proc = proc
+		go turn.drive("write a long guide", []any{})
+		var events []Event
+		for ev := range turn.events {
+			events = append(events, ev)
+		}
+		return events, <-turn.outcome
+	}
+
+	t.Run("preserves visible output and emits TruncatedReasonMaxTokens", func(t *testing.T) {
+		events, outcome := runMode("prompt_max_tokens")
+		if outcome.Status != statusCompleted {
+			t.Fatalf("outcome = %+v, want completed", outcome)
+		}
+		if outcome.Output != "partial acp reply" {
+			t.Fatalf("output = %q, want partial acp reply", outcome.Output)
+		}
+		var sawTruncated bool
+		for _, ev := range events {
+			if ev.Kind == EventModelResponse && ev.Response != nil && ev.Response.TruncatedReason == TruncatedReasonMaxTokens {
+				sawTruncated = true
+			}
+		}
+		if !sawTruncated {
+			t.Fatalf("expected EventModelResponse with TruncatedReasonMaxTokens, got events=%+v", events)
+		}
+	})
+
+	t.Run("empty max_tokens output fails closed", func(t *testing.T) {
+		_, outcome := runMode("prompt_max_tokens_empty")
+		if outcome.Status != statusFailed {
+			t.Fatalf("outcome = %+v, want failed on empty max_tokens response", outcome)
+		}
+		if outcome.Output != "" {
+			t.Fatalf("output = %q, want empty", outcome.Output)
 		}
 	})
 }

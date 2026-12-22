@@ -574,6 +574,7 @@ type usageUpdatedStep struct {
 	PromptMs             *int64                  `json:"prompt_ms,omitempty"`
 	DecodeMs             *int64                  `json:"decode_ms,omitempty"`
 	TokensPerSecond      *float64                `json:"tokens_per_second,omitempty"`
+	TruncatedReason      *string                 `json:"truncated_reason,omitempty"`
 }
 
 type usageUpdatedEvent struct {
@@ -599,6 +600,7 @@ type usageUpdatedEvent struct {
 	PromptMs                  *int64                     `json:"prompt_ms,omitempty"`
 	DecodeMs                  *int64                     `json:"decode_ms,omitempty"`
 	TokensPerSecond           *float64                   `json:"tokens_per_second,omitempty"`
+	TruncatedReason           *string                    `json:"truncated_reason,omitempty"`
 	Final                     *bool                      `json:"final,omitempty"`
 	Steps                     []usageUpdatedStep         `json:"steps,omitempty"`
 	EstimatedContextBreakdown *EstimatedContextBreakdown `json:"estimated_context_breakdown,omitempty"`
@@ -694,6 +696,10 @@ func validUsageUpdatedLastUsageSource(value string) bool {
 
 func validUsageUpdatedCumulativeUsageSource(value string) bool {
 	return value == "usage" || value == "context_used"
+}
+
+func validUsageUpdatedTruncatedReason(value string) bool {
+	return value == "max_tokens"
 }
 
 func validUsageUpdatedCounts(counts usageUpdatedTokenCounts) bool {
@@ -861,6 +867,9 @@ func validUsageUpdatedEvent(event usageUpdatedEvent) bool {
 	if event.KVDegradedReason != nil && (strings.TrimSpace(*event.KVDegradedReason) == "" || len([]rune(*event.KVDegradedReason)) > 64) {
 		return false
 	}
+	if event.TruncatedReason != nil && !validUsageUpdatedTruncatedReason(*event.TruncatedReason) {
+		return false
+	}
 	for _, step := range event.Steps {
 		if step.Sequence < 1 || !validUsageUpdatedGranularity(step.Granularity) ||
 			step.StartedAtUnixMs < 0 || step.RespondedAtUnixMs < 0 ||
@@ -878,6 +887,9 @@ func validUsageUpdatedEvent(event usageUpdatedEvent) bool {
 			return false
 		}
 		if step.KVDegradedReason != nil && (strings.TrimSpace(*step.KVDegradedReason) == "" || len([]rune(*step.KVDegradedReason)) > 64) {
+			return false
+		}
+		if step.TruncatedReason != nil && !validUsageUpdatedTruncatedReason(*step.TruncatedReason) {
 			return false
 		}
 	}

@@ -77,7 +77,7 @@ func (t *piTurn) drive(prompt string) {
 				break
 			}
 			t.mu.Lock()
-			clean := t.failure == "" && t.sawAssistant && t.steering == nil
+			clean := t.failure == "" && !t.lengthTruncated && t.sawAssistant && t.steering == nil
 			t.mu.Unlock()
 			if !clean || t.runCtx.Err() != nil || !t.proc.alive() {
 				break

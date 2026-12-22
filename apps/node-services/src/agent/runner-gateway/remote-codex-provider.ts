@@ -1593,6 +1593,9 @@ const toRunEvent = (event: RunnerOperationEvent): RunEvent | null => {
         ...(event.kv_degraded_reason === undefined
           ? {}
           : { kvDegradedReason: event.kv_degraded_reason }),
+        ...(event.truncated_reason === "max_tokens"
+          ? { truncatedReason: "max_tokens" as const }
+          : {}),
       };
     }
     case "file.created":

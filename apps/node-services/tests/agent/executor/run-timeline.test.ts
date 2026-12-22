@@ -1253,4 +1253,105 @@ describe("RunTimeline turn metrics and Pi KV diagnostics", () => {
     expect(degradedFinal?.steps?.[1]?.cumulativeKvHitRatio).toBe(0.96);
     expect(degradedFinal?.steps?.[1]?.kvDegradedReason).toBe("prefix_shift");
   });
+
+  it("propagates truncatedReason on main-agent max_tokens stops, clears it on clean follow-up steps, and ignores sub-agent truncation", () => {
+    const logger = {
+      log: vi.fn(),
+      child: () => logger,
+    };
+
+    // 1. Main-agent max_tokens truncation emits immediately on mid-turn snapshot and final snapshot.
+    const timeline = new RunTimeline(logger, "run-trunc-1", 1, {
+      midTurnThrottleMs: 60_000,
+      runtimeType: "pi",
+    });
+    timeline.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      firstItemAtUnixMs: 1_200,
+      respondedAtUnixMs: 2_000,
+      granularity: "delta",
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      engine: "llama.cpp",
+      usage: { input: 200, cacheRead: 0, cacheWrite: 0, output: 100 },
+    });
+    const step1Mid = timeline.takeMidTurnUsageUpdate(2_000);
+    expect(step1Mid?.truncatedReason).toBeUndefined();
+
+    // Even inside the 60s throttle window, transitioning truncatedReason triggers an immediate update.
+    timeline.observe({
+      type: "model.responded",
+      startedAtUnixMs: 2_100,
+      firstItemAtUnixMs: 2_250,
+      respondedAtUnixMs: 3_500,
+      granularity: "delta",
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      engine: "llama.cpp",
+      truncatedReason: "max_tokens",
+      usage: { input: 300, cacheRead: 100, cacheWrite: 0, output: 2048 },
+    });
+    const step2Mid = timeline.takeMidTurnUsageUpdate(3_500);
+    expect(step2Mid?.truncatedReason).toBe("max_tokens");
+    expect(step2Mid?.steps?.[1]?.truncatedReason).toBe("max_tokens");
+
+    // A sub-agent step must not clear or overwrite the main agent's truncatedReason.
+    timeline.observe({
+      type: "model.responded",
+      startedAtUnixMs: 3_600,
+      respondedAtUnixMs: 4_000,
+      granularity: "delta",
+      agent: { id: "sub-agent-1" },
+      model: "claude-haiku-4",
+      engine: "claude",
+      usage: { input: 50, cacheRead: 0, cacheWrite: 0, output: 30 },
+    });
+    const finalTruncated = timeline.takeFinalUsageUpdate();
+    expect(finalTruncated?.truncatedReason).toBe("max_tokens");
+
+    // 2. A subsequent clean main-agent step (e.g. after recovery) clears top-level truncatedReason.
+    timeline.reopenForRecovery();
+    timeline.observe({
+      type: "model.responded",
+      startedAtUnixMs: 4_100,
+      firstItemAtUnixMs: 4_200,
+      respondedAtUnixMs: 4_800,
+      granularity: "delta",
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      engine: "llama.cpp",
+      usage: { input: 350, cacheRead: 200, cacheWrite: 0, output: 120 },
+    });
+    const recoveredClean = timeline.takeFinalUsageUpdate();
+    expect(recoveredClean?.truncatedReason).toBeUndefined();
+    expect(recoveredClean?.steps?.at(-1)?.truncatedReason).toBeUndefined();
+
+    // 3. Sub-agent truncation alone never marks the main agent's reply as truncated.
+    const subOnly = new RunTimeline(logger, "run-trunc-sub", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "claude",
+    });
+    subOnly.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      respondedAtUnixMs: 1_500,
+      granularity: "block",
+      agent: { id: "sub-agent-2" },
+      model: "claude-haiku-4",
+      engine: "claude",
+      truncatedReason: "max_tokens",
+      usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 4096 },
+    });
+    subOnly.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_600,
+      respondedAtUnixMs: 2_200,
+      granularity: "block",
+      model: "claude-sonnet-4",
+      engine: "claude",
+      usage: { input: 200, cacheRead: 0, cacheWrite: 0, output: 180 },
+    });
+    const subOnlyFinal = subOnly.takeFinalUsageUpdate();
+    expect(subOnlyFinal?.truncatedReason).toBeUndefined();
+    expect(subOnlyFinal?.steps?.[0]?.truncatedReason).toBe("max_tokens");
+    expect(subOnlyFinal?.steps?.[1]?.truncatedReason).toBeUndefined();
+  });
 });

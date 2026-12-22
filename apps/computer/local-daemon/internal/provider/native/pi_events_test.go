@@ -1241,20 +1241,85 @@ func TestPiTurnQualifiesModelKeysConsistently(t *testing.T) {
 func TestPiEventsFailedMessageClearsOutputAndSuppressesBufferedTail(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	for _, tc := range []struct {
-		name       string
-		stopReason string
-		errMsg     string
+		name           string
+		stopReason     string
+		errMsg         string
+		content        []any
+		usageOutput    int64
+		oneShot        bool
+		contextWindow  int
+		openToolStream bool
 	}{
-		{name: "error", stopReason: "error", errMsg: "Incomplete response returned, reason: max_output_tokens"},
-		{name: "aborted", stopReason: "aborted", errMsg: "Request was aborted"},
-		{name: "length", stopReason: "length", errMsg: ""},
+		{
+			name:        "error",
+			stopReason:  "error",
+			errMsg:      "Incomplete response returned, reason: max_output_tokens",
+			content:     []any{map[string]any{"type": "text", "text": "truncated partial output"}},
+			usageOutput: 16384,
+		},
+		{
+			name:        "aborted",
+			stopReason:  "aborted",
+			errMsg:      "Request was aborted",
+			content:     []any{map[string]any{"type": "text", "text": "truncated partial output"}},
+			usageOutput: 16384,
+		},
+		{
+			name:       "length_with_tool_call",
+			stopReason: "length",
+			content: []any{
+				map[string]any{"type": "text", "text": "Let me inspect that."},
+				map[string]any{"type": "toolCall", "id": "call-trunc-1", "name": "bash", "arguments": map[string]any{}},
+			},
+			usageOutput: 4096,
+		},
+		{
+			name:           "length_with_open_tool_composition",
+			stopReason:     "length",
+			content:        []any{map[string]any{"type": "text", "text": "Running command"}},
+			usageOutput:    4096,
+			openToolStream: true,
+		},
+		{
+			name:          "length_context_overflow",
+			stopReason:    "length",
+			content:       []any{map[string]any{"type": "text", "text": "partial before overflow"}},
+			usageOutput:   16384,
+			contextWindow: 16000,
+		},
+		{
+			name:        "length_thinking_only_empty_text",
+			stopReason:  "length",
+			content:     []any{map[string]any{"type": "thinking", "thinking": "still reasoning"}},
+			usageOutput: 8192,
+		},
+		{
+			name:        "length_one_shot",
+			stopReason:  "length",
+			content:     []any{map[string]any{"type": "text", "text": "partial one-shot output"}},
+			usageOutput: 4096,
+			oneShot:     true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			turn := newTestPiTurn(t)
+			turn.oneShot = tc.oneShot
+			turn.contextWindow = tc.contextWindow
 			turn.apply(piAssistantUpdateFrame(t, map[string]any{"type": "text_delta", "delta": "<|message_model"}), now)
-			turn.apply(piAssistantEndFrame(t, tc.stopReason, tc.errMsg, []any{
-				map[string]any{"type": "text", "text": "truncated partial output"},
-			}, 16384), now)
+			if tc.openToolStream {
+				turn.apply(piAssistantUpdateFrame(t, map[string]any{
+					"type":         "toolcall_start",
+					"contentIndex": 1,
+					"partial": map[string]any{
+						"content": []any{
+							map[string]any{"type": "text", "text": "Running command"},
+							map[string]any{"type": "toolCall", "id": "call-open-1", "name": "bash"},
+						},
+					},
+				}), now)
+				piDrainEmitted(turn)
+			}
+			turn.apply(piAssistantEndFrame(t, tc.stopReason, tc.errMsg, tc.content, int(tc.usageOutput)), now)
 
 			if turn.output != "" {
 				t.Fatalf("output = %q, want empty on failed stopReason %q", turn.output, tc.stopReason)
@@ -1262,15 +1327,80 @@ func TestPiEventsFailedMessageClearsOutputAndSuppressesBufferedTail(t *testing.T
 			if turn.failure == "" {
 				t.Fatalf("failure is empty for stopReason %q", tc.stopReason)
 			}
-			if turn.usage["fixture/model"].Output != 16384 {
-				t.Fatalf("usage = %+v, want output 16384", turn.usage)
+			if turn.truncatedReason != "" {
+				t.Fatalf("truncatedReason = %q, want empty on failed case %q", turn.truncatedReason, tc.name)
 			}
+			if turn.usage["fixture/model"].Output != tc.usageOutput {
+				t.Fatalf("usage = %+v, want output %d", turn.usage, tc.usageOutput)
+			}
+			var gotResponse *Event
 			for _, event := range piDrainEmitted(turn) {
 				if event.Kind == EventText {
 					t.Fatalf("unexpected buffered text emitted on failed message_end: %+v", event)
 				}
+				if event.Kind == EventModelResponse {
+					copyEv := event
+					gotResponse = &copyEv
+				}
+			}
+			if gotResponse == nil || !gotResponse.IsError || gotResponse.Response == nil || gotResponse.Response.TruncatedReason != "" {
+				t.Fatalf("model response = %+v, want error response without TruncatedReason", gotResponse)
 			}
 		})
+	}
+}
+
+func TestPiEventsLengthTruncationPreservesVisibleTextAndSetsReason(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	turn := newTestPiTurn(t)
+	turn.contextWindow = 131072
+	turn.maxTokens = 4096
+
+	turn.apply(piAssistantUpdateFrame(t, map[string]any{"type": "text_delta", "delta": "Section 1: Overview.\n"}), now)
+	turn.apply(piAssistantEndFrame(t, "length", "", []any{
+		map[string]any{"type": "text", "text": "Section 1: Overview.\nSection 2: Detailed steps"},
+	}, 4096), now)
+
+	if turn.failure != "" {
+		t.Fatalf("failure = %q, want empty when visible text is preserved on max_tokens", turn.failure)
+	}
+	if turn.truncatedReason != TruncatedReasonMaxTokens {
+		t.Fatalf("truncatedReason = %q, want %q", turn.truncatedReason, TruncatedReasonMaxTokens)
+	}
+	if turn.output != "Section 1: Overview.\nSection 2: Detailed steps" {
+		t.Fatalf("output = %q, want preserved partial reply", turn.output)
+	}
+
+	var gotResp *Event
+	for _, ev := range piDrainEmitted(turn) {
+		if ev.Kind == EventModelResponse {
+			copyEv := ev
+			gotResp = &copyEv
+		}
+	}
+	if gotResp == nil || gotResp.IsError || gotResp.Response == nil {
+		t.Fatalf("model response = %+v, want non-error EventModelResponse", gotResp)
+	}
+	if gotResp.Response.TruncatedReason != TruncatedReasonMaxTokens {
+		t.Fatalf("Response.TruncatedReason = %q, want %q", gotResp.Response.TruncatedReason, TruncatedReasonMaxTokens)
+	}
+
+	// A subsequent clean assistant message clears truncatedReason.
+	turn.apply(piAssistantEndFrame(t, "stop", "", []any{
+		map[string]any{"type": "text", "text": "Finished cleanly."},
+	}, 128), now.Add(time.Second))
+	if turn.truncatedReason != "" {
+		t.Fatalf("truncatedReason after clean message = %q, want empty", turn.truncatedReason)
+	}
+	gotResp = nil
+	for _, ev := range piDrainEmitted(turn) {
+		if ev.Kind == EventModelResponse {
+			copyEv := ev
+			gotResp = &copyEv
+		}
+	}
+	if gotResp == nil || gotResp.Response == nil || gotResp.Response.TruncatedReason != "" {
+		t.Fatalf("clean follow-up response = %+v, want empty TruncatedReason", gotResp)
 	}
 }
 

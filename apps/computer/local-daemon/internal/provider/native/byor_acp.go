@@ -2252,6 +2252,11 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 	if byorEngine == "" {
 		byorEngine = "acp"
 	}
+	truncatedReason := ""
+	if promptRes.StopReason == "max_tokens" && piHasVisibleText(output) {
+		truncatedReason = TruncatedReasonMaxTokens
+	}
+	emittedModelResponse := false
 	var usageMap, lastUsageMap map[string]TokenCount
 	if promptRes.Usage != nil && promptRes.Usage.nonzero() {
 		count := promptRes.Usage.count()
@@ -2265,7 +2270,7 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 				if observedUsed > 0 {
 					msgID = "usage-verified-step-1"
 				}
-				resp := t.requests.respond(ModelResponse{Model: usageModel, MessageID: msgID, Usage: count, Engine: byorEngine}, now)
+				resp := t.requests.respond(ModelResponse{Model: usageModel, MessageID: msgID, Usage: count, Engine: byorEngine, TruncatedReason: truncatedReason}, now)
 				if toolCalls > 0 {
 					// Turn-end ACP usage spans tool execution after firstItemAt,
 					// so it is a whole-turn item response rather than an isolated
@@ -2273,15 +2278,17 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 					resp.Granularity = GranularityItem
 				}
 				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
+				emittedModelResponse = true
 			}
 		case observedUsed > 0 && !tokenCountExceedsContextWindow(TokenCount{Input: observedUsed}, contextWindow):
 			usedCount := TokenCount{Input: observedUsed}
 			lastUsageMap = map[string]TokenCount{usageModel: usedCount}
 			if t.requests != nil {
 				now := time.Now()
-				resp := t.requests.respond(ModelResponse{Model: usageModel, MessageID: "context-used-step-1", Usage: usedCount, Engine: byorEngine}, now)
+				resp := t.requests.respond(ModelResponse{Model: usageModel, MessageID: "context-used-step-1", Usage: usedCount, Engine: byorEngine, TruncatedReason: truncatedReason}, now)
 				resp.Granularity = GranularityItem
 				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
+				emittedModelResponse = true
 			}
 		}
 	} else if observedUsed > 0 {
@@ -2294,16 +2301,33 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 			lastUsageMap = map[string]TokenCount{usageModel: count}
 			if t.requests != nil {
 				now := time.Now()
-				resp := t.requests.respond(ModelResponse{Model: usageModel, MessageID: "context-used-step-1", Usage: count, Engine: byorEngine}, now)
+				resp := t.requests.respond(ModelResponse{Model: usageModel, MessageID: "context-used-step-1", Usage: count, Engine: byorEngine, TruncatedReason: truncatedReason}, now)
 				resp.Granularity = GranularityItem
 				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
+				emittedModelResponse = true
 			}
 		}
+	}
+	if truncatedReason != "" && !emittedModelResponse {
+		now := time.Now()
+		resp := ModelResponse{Model: usageModel, Engine: byorEngine, TruncatedReason: truncatedReason}
+		if t.requests != nil {
+			resp = t.requests.respond(resp, now)
+		}
+		if toolCalls > 0 || t.requests == nil {
+			resp.Granularity = GranularityItem
+		}
+		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
 	}
 
 	switch promptRes.StopReason {
 	case "", "end_turn":
 		return Outcome{Status: statusCompleted, SessionID: session.SessionID, TurnID: turnID, Output: output, Usage: usageMap, LastUsage: lastUsageMap, Warnings: warnings}
+	case "max_tokens":
+		if piHasVisibleText(output) {
+			return Outcome{Status: statusCompleted, SessionID: session.SessionID, TurnID: turnID, Output: output, Usage: usageMap, LastUsage: lastUsageMap, Warnings: warnings}
+		}
+		return Outcome{Status: statusFailed, SessionID: session.SessionID, TurnID: turnID, Output: "", Usage: usageMap, LastUsage: lastUsageMap, Warnings: warnings, Error: t.spec.DisplayName + " stopped the turn: " + promptRes.StopReason}
 	case "cancelled":
 		return Outcome{Status: statusAborted, SessionID: session.SessionID, TurnID: turnID, Output: output, Usage: usageMap, LastUsage: lastUsageMap, Warnings: warnings, Error: t.spec.DisplayName + " turn was cancelled"}
 	default:

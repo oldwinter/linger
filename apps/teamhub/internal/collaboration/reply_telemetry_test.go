@@ -675,3 +675,75 @@ func TestReplyTelemetrySQLDedupAndHumanOnlyIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectReplyTelemetryTruncatedReasonAndLegacyCompat(t *testing.T) {
+	// 1. Standard usage.updated carrying truncated_reason="max_tokens" projects cleanly.
+	row := store.ListMessageReplyTelemetryRow{
+		MessageID: "msg_trunc_1",
+		RunID:     "run_trunc_1",
+		RunStatus: "succeeded",
+		UsageEventPayload: []byte(`{
+			"type":"usage.updated",
+			"model":"localmodels-lib-qwen/Qwen3-14B",
+			"engine":"llama.cpp",
+			"is_local":true,
+			"granularity":"delta",
+			"started_at_unix_ms":1000,
+			"first_item_at_unix_ms":1400,
+			"responded_at_unix_ms":4200,
+			"last_usage":{"input":200,"cache_read":600,"cache_write":0,"output":2048},
+			"cumulative_usage":{"input":200,"cache_read":600,"cache_write":0,"output":2048},
+			"request_count":1,
+			"tool_count":0,
+			"decode_ms":2800,
+			"tokens_per_second":73.14,
+			"truncated_reason":"max_tokens",
+			"final":true
+		}`),
+	}
+	got := projectMessageReplyTelemetry(row)
+	if got == nil {
+		t.Fatal("expected non-nil reply telemetry for truncated turn")
+	}
+	if got.TruncatedReason == nil || *got.TruncatedReason != httpapi.MessageReplyTelemetryTruncatedReasonMaxTokens {
+		t.Fatalf("TruncatedReason = %v, want max_tokens", got.TruncatedReason)
+	}
+	if got.OutputTokens == nil || *got.OutputTokens != 2048 {
+		t.Fatalf("OutputTokens = %v, want 2048", got.OutputTokens)
+	}
+
+	// 2. Minimal zero-count payload with truncated_reason="max_tokens" still projects truncated_reason.
+	minimalRow := store.ListMessageReplyTelemetryRow{
+		MessageID: "msg_trunc_min",
+		RunID:     "run_trunc_min",
+		RunStatus: "succeeded",
+		UsageEventPayload: []byte(`{
+			"type":"usage.updated",
+			"last_usage":{"input":0,"cache_read":0,"cache_write":0,"output":0},
+			"cumulative_usage":{"input":0,"cache_read":0,"cache_write":0,"output":0},
+			"request_count":0,
+			"tool_count":0,
+			"truncated_reason":"max_tokens"
+		}`),
+	}
+	gotMin := projectMessageReplyTelemetry(minimalRow)
+	if gotMin == nil || gotMin.TruncatedReason == nil || *gotMin.TruncatedReason != httpapi.MessageReplyTelemetryTruncatedReasonMaxTokens {
+		t.Fatalf("minimal truncated telemetry = %+v, want max_tokens", gotMin)
+	}
+
+	// 3. Legacy payload without truncated_reason and unknown values omit TruncatedReason.
+	for _, rawPayload := range []string{
+		`{"type":"usage.updated","last_usage":{"input":100,"cache_read":0,"cache_write":0,"output":50},"cumulative_usage":{"input":100,"cache_read":0,"cache_write":0,"output":50},"request_count":1,"tool_count":0}`,
+		`{"type":"usage.updated","last_usage":{"input":100,"cache_read":0,"cache_write":0,"output":50},"cumulative_usage":{"input":100,"cache_read":0,"cache_write":0,"output":50},"request_count":1,"tool_count":0,"truncated_reason":"unknown"}`,
+	} {
+		gotLegacy := projectMessageReplyTelemetry(store.ListMessageReplyTelemetryRow{
+			MessageID:         "msg_legacy",
+			RunID:             "run_legacy",
+			RunStatus:         "succeeded",
+			UsageEventPayload: []byte(rawPayload),
+		})
+		if gotLegacy == nil || gotLegacy.TruncatedReason != nil {
+			t.Fatalf("legacy/unknown truncated_reason = %+v, want nil TruncatedReason", gotLegacy)
+		}
+	}
+}

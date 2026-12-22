@@ -1801,6 +1801,11 @@ components:
           type: number
           format: double
           minimum: 0
+        truncated_reason:
+          $ref: "#/components/schemas/AgentRuntimeTruncatedReason"
+    AgentRuntimeTruncatedReason:
+      type: string
+      enum: [max_tokens]
     AgentRuntimeEstimatedContextBreakdown:
       type: object
       additionalProperties: false
@@ -1932,6 +1937,8 @@ components:
           type: number
           format: double
           minimum: 0
+        truncated_reason:
+          $ref: "#/components/schemas/AgentRuntimeTruncatedReason"
         final:
           type: boolean
         steps:

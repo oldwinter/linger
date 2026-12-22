@@ -90,6 +90,7 @@ type piTurnState struct {
 	prefillPending            bool
 	prefillActive             bool
 	lengthTruncated           bool
+	truncatedReason           string
 	invalidToolCall           bool
 	assistantStopReason       string
 	requestMaxTokens          int
@@ -270,6 +271,7 @@ func (t *piTurn) resetForContinuation() {
 	t.sawAssistant = false
 	t.assistantStopReason = ""
 	t.lengthTruncated = false
+	t.truncatedReason = ""
 	t.invalidToolCall = false
 	t.requestMaxTokens = 0
 	t.turnIndex = 0

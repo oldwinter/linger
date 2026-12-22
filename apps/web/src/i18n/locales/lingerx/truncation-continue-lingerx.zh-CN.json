@@ -1,0 +1,19 @@
+{
+  "truncationContinueLingerx": {
+    "title": "达到单次输出长度上限，回复已截断",
+    "hintLocal": "本地模型可在模型设置中适当调大上下文或输出长度预算。",
+    "hintRemote": "可点击右侧「继续生成」，从截断处无缝接着往下写。",
+    "continueButton": "继续生成",
+    "continuingButton": "正在继续…",
+    "continueButtonAria": "继续生成被截断的回复",
+    "regionAria": "回复截断提示",
+    "readonlyBadge": "达到单次输出长度上限，回复已截断",
+    "disabledRunning": "助手正在回复中，请稍候",
+    "disabledArchived": "对话已归档，无法继续生成",
+    "disabledReadonly": "当前对话为只读权限，无法继续生成",
+    "disabledAgentUnavailable": "当前助手暂不可用，无法继续生成",
+    "disabledAuthorLeft": "该助手已不在当前对话中",
+    "sendFailed": "发送续写请求失败，请重试。",
+    "continuePrompt": "请从刚才截断的地方接着往下写，不要重复前面已经输出的内容。"
+  }
+}

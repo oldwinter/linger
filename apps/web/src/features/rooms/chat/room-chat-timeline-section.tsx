@@ -45,6 +45,7 @@ import type { RoomChatTimelineActions } from "./use-room-chat-timeline-actions";
 import { useRoomVoiceCallSummaries } from "./voice-mode/voice-call-summary-store";
 import { useTenantMeetingCompanionRecaps } from "@/features/voice-companion/meeting-companion-recap-store";
 import { ReplyTelemetryPersistedBaselineSync } from "./reply-telemetry-lingerx/reply-telemetry-persisted-sync";
+import { TruncationContinueRoomBridge } from "./truncation-continue-lingerx/truncation-continue-bridge";
 
 const LazyVoiceCallSummaryCard = lazy(async () => ({
   default: (await import("./voice-mode/voice-call-summary-card"))
@@ -645,6 +646,17 @@ export function RoomChatTimelineSection({
       <ReplyTelemetryPersistedBaselineSync
         messages={presentedMessages}
         roomId={room.id}
+      />
+      <TruncationContinueRoomBridge
+        actorDisplayNames={actions.actorDisplayNames}
+        directPeerState={actions.directPeerState}
+        members={members.items}
+        mentionOptions={mentionOptions}
+        messages={presentedMessages}
+        pendingMessages={conversation.pendingMessages}
+        room={room}
+        runStatuses={agentStreaming.runStatuses}
+        sendMessage={actions.sendMessage}
       />
       {agentStreaming.runStatuses.length > 0 ? (
         <Suspense fallback={null}>

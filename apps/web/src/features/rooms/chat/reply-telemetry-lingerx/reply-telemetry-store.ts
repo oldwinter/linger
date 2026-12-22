@@ -55,6 +55,8 @@ const liveTelemetryByMessageId = new Map<string, LiveReplyTelemetryEntry>();
 const runBindingByKey = new Map<string, RunTelemetryBinding>();
 const listenersByMessageId = new Map<string, Set<() => void>>();
 const listenersByRunKey = new Map<string, Set<() => void>>();
+const listenersByRoomTruncated = new Map<string, Set<() => void>>();
+const liveTruncatedKeyByRoomId = new Map<string, string>();
 
 function runBindingKey(roomId: string, runId: string): string {
   return `${roomId}\0${runId}`;
@@ -131,6 +133,7 @@ function sameTelemetry(
     a.tokens_per_second === b.tokens_per_second &&
     a.step_count === b.step_count &&
     a.tool_count === b.tool_count &&
+    a.truncated_reason === b.truncated_reason &&
     a.final === b.final &&
     a.run_id === b.run_id
   );
@@ -193,10 +196,10 @@ function sameRunBinding(
 }
 
 /**
- * Returns true when a telemetry payload carries at least one meaningful metric
- * so historical messages with empty shells never render a blank footer line.
+ * Returns true when a telemetry payload carries at least one numeric inference
+ * metric suitable for rendering the compact telemetry stats footer.
  */
-export function hasRenderableReplyTelemetry(
+export function hasTelemetryMetrics(
   telemetry: TeamHubMessageReplyTelemetry | undefined,
 ): telemetry is TeamHubMessageReplyTelemetry {
   if (!telemetry) return false;
@@ -208,6 +211,20 @@ export function hasRenderableReplyTelemetry(
     (telemetry.step_count !== undefined && telemetry.step_count > 0) ||
     (telemetry.tool_count !== undefined && telemetry.tool_count > 0)
   );
+}
+
+/**
+ * Returns true when a telemetry payload carries at least one meaningful metric
+ * or a canonical truncation reason so historical messages with empty shells
+ * never render a blank footer line while truncation-only shells still flow
+ * through the store.
+ */
+export function hasRenderableReplyTelemetry(
+  telemetry: TeamHubMessageReplyTelemetry | undefined,
+): telemetry is TeamHubMessageReplyTelemetry {
+  if (!telemetry) return false;
+  if (telemetry.truncated_reason === "max_tokens") return true;
+  return hasTelemetryMetrics(telemetry);
 }
 
 function effectiveTotalTokens(telemetry: TeamHubMessageReplyTelemetry): number {
@@ -290,6 +307,12 @@ export function mergeReplyTelemetry(
   }
   if (persisted.final && !live.final) {
     return persisted;
+  }
+  if (
+    live.truncated_reason === "max_tokens" &&
+    persisted.truncated_reason === undefined
+  ) {
+    return { ...persisted, truncated_reason: "max_tokens" };
   }
   return persisted;
 }
@@ -720,6 +743,12 @@ function applyPersistedUsageFloor(
   }
   if (floor.final && !live.final) {
     return floor;
+  }
+  if (
+    floor.truncated_reason === "max_tokens" &&
+    live.truncated_reason === undefined
+  ) {
+    return { ...live, truncated_reason: "max_tokens" };
   }
   return live;
 }
@@ -1155,11 +1184,15 @@ export function syncRoomReplyTelemetry(
 
   evictOverflowEntries(changedMessageIds, changedRunKeys);
 
+  const changedTruncatedRooms = refreshRoomLiveTruncatedKeys([roomId]);
   if (changedMessageIds.size > 0) {
     notifyKeyed(listenersByMessageId, changedMessageIds);
   }
   if (changedRunKeys.size > 0) {
     notifyKeyed(listenersByRunKey, changedRunKeys);
+  }
+  if (changedTruncatedRooms.size > 0) {
+    notifyKeyed(listenersByRoomTruncated, changedTruncatedRooms);
   }
 }
 
@@ -1168,15 +1201,21 @@ export function upsertMessageReplyTelemetry(
 ): void {
   const changedMessageIds = new Set<string>();
   const changedRunKeys = new Set<string>();
+  const touchedRooms = new Set<string>();
   for (const entry of entries) {
+    touchedRooms.add(entry.roomId);
     upsertEntryUnlocked(entry, changedMessageIds, changedRunKeys);
   }
   evictOverflowEntries(changedMessageIds, changedRunKeys);
+  const changedTruncatedRooms = refreshRoomLiveTruncatedKeys(touchedRooms);
   if (changedMessageIds.size > 0) {
     notifyKeyed(listenersByMessageId, changedMessageIds);
   }
   if (changedRunKeys.size > 0) {
     notifyKeyed(listenersByRunKey, changedRunKeys);
+  }
+  if (changedTruncatedRooms.size > 0) {
+    notifyKeyed(listenersByRoomTruncated, changedTruncatedRooms);
   }
 }
 
@@ -1190,13 +1229,18 @@ export function purgeMessageReplyTelemetry(roomId?: string): void {
     for (const key of runBindingByKey.keys()) {
       changedRunKeys.add(key);
     }
+    const previousTruncatedRooms = new Set(liveTruncatedKeyByRoomId.keys());
     liveTelemetryByMessageId.clear();
     runBindingByKey.clear();
+    liveTruncatedKeyByRoomId.clear();
     if (changedMessageIds.size > 0) {
       notifyKeyed(listenersByMessageId, changedMessageIds);
     }
     if (changedRunKeys.size > 0) {
       notifyKeyed(listenersByRunKey, changedRunKeys);
+    }
+    if (previousTruncatedRooms.size > 0) {
+      notifyKeyed(listenersByRoomTruncated, previousTruncatedRooms);
     }
     return;
   }
@@ -1214,12 +1258,80 @@ export function purgeMessageReplyTelemetry(roomId?: string): void {
       changedRunKeys.add(key);
     }
   }
+  const changedTruncatedRooms = refreshRoomLiveTruncatedKeys([roomId]);
   if (changedMessageIds.size > 0) {
     notifyKeyed(listenersByMessageId, changedMessageIds);
   }
   if (changedRunKeys.size > 0) {
     notifyKeyed(listenersByRunKey, changedRunKeys);
   }
+  if (changedTruncatedRooms.size > 0) {
+    notifyKeyed(listenersByRoomTruncated, changedTruncatedRooms);
+  }
+}
+
+function computeRoomLiveTruncatedKey(roomId: string): string {
+  const ids = new Set<string>();
+  for (const entry of liveTelemetryByMessageId.values()) {
+    if (
+      entry.roomId === roomId &&
+      entry.telemetry.truncated_reason === "max_tokens"
+    ) {
+      ids.add(entry.messageId);
+    }
+  }
+  const roomPrefix = `${roomId}\0`;
+  for (const [key, binding] of runBindingByKey.entries()) {
+    if (!key.startsWith(roomPrefix)) continue;
+    if (
+      binding.targetMessageId &&
+      binding.latestTelemetry?.truncated_reason === "max_tokens"
+    ) {
+      ids.add(binding.targetMessageId);
+    }
+  }
+  if (ids.size === 0) return "";
+  return Array.from(ids).sort().join("\0");
+}
+
+function refreshRoomLiveTruncatedKeys(
+  roomIds: Iterable<string>,
+): ReadonlySet<string> {
+  const changed = new Set<string>();
+  for (const roomId of roomIds) {
+    const prev = liveTruncatedKeyByRoomId.get(roomId) ?? "";
+    const next = computeRoomLiveTruncatedKey(roomId);
+    if (next === prev) continue;
+    if (next === "") {
+      liveTruncatedKeyByRoomId.delete(roomId);
+    } else {
+      liveTruncatedKeyByRoomId.set(roomId, next);
+    }
+    changed.add(roomId);
+  }
+  return changed;
+}
+
+function getEmptyRoomTruncatedKey(): string {
+  return "";
+}
+
+/**
+ * Subscribes strictly to changes in the set of message IDs carrying a live
+ * `truncated_reason === "max_tokens"` in `roomId`. Normal non-truncated SSE
+ * ticks keep the key unchanged (`""`), avoiding unnecessary re-renders.
+ */
+export function useRoomLiveTruncatedMessageIds(roomId: string): string {
+  const subscribe = useCallback(
+    (listener: () => void) =>
+      subscribeKeyed(listenersByRoomTruncated, roomId, listener),
+    [roomId],
+  );
+  const getSnapshot = useCallback(
+    () => liveTruncatedKeyByRoomId.get(roomId) ?? "",
+    [roomId],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getEmptyRoomTruncatedKey);
 }
 
 export function useMessageReplyTelemetry(

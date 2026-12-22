@@ -3211,6 +3211,8 @@ export interface components {
      * @enum {string}
      */
     AgentRuntimeCumulativeUsageSource: "usage" | "context_used";
+    /** @enum {string} */
+    AgentRuntimeTruncatedReason: "max_tokens";
     AgentRuntimeTurnMetricsStep: {
       /** Format: int32 */
       sequence: number;
@@ -3235,6 +3237,7 @@ export interface components {
       decode_ms?: number;
       /** Format: double */
       tokens_per_second?: number;
+      truncated_reason?: components["schemas"]["AgentRuntimeTruncatedReason"];
     };
     AgentRuntimeUsageUpdatedEvent: {
       /**
@@ -3275,6 +3278,7 @@ export interface components {
       decode_ms?: number;
       /** Format: double */
       tokens_per_second?: number;
+      truncated_reason?: components["schemas"]["AgentRuntimeTruncatedReason"];
       final?: boolean;
       steps?: components["schemas"]["AgentRuntimeTurnMetricsStep"][];
       estimated_context_breakdown?: components["schemas"]["AgentRuntimeEstimatedContextBreakdown"];

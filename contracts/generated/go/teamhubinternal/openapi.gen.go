@@ -737,6 +737,21 @@ func (e AgentRuntimeSharedTaskScopeVersion) Valid() bool {
 	}
 }
 
+// Defines values for AgentRuntimeTruncatedReason.
+const (
+	MaxTokens AgentRuntimeTruncatedReason = "max_tokens"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeTruncatedReason enum.
+func (e AgentRuntimeTruncatedReason) Valid() bool {
+	switch e {
+	case MaxTokens:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimeTurnMetricsGranularity.
 const (
 	AgentRuntimeTurnMetricsGranularityBlock AgentRuntimeTurnMetricsGranularity = "block"
@@ -5090,6 +5105,9 @@ type AgentRuntimeTaskWorktree struct {
 	Enabled    bool    `json:"enabled"`
 }
 
+// AgentRuntimeTruncatedReason defines model for AgentRuntimeTruncatedReason.
+type AgentRuntimeTruncatedReason string
+
 // AgentRuntimeTurnMetricsGranularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
 type AgentRuntimeTurnMetricsGranularity string
 
@@ -5110,6 +5128,7 @@ type AgentRuntimeTurnMetricsStep struct {
 	Sequence          int32                              `json:"sequence"`
 	StartedAtUnixMs   int64                              `json:"started_at_unix_ms"`
 	TokensPerSecond   *float64                           `json:"tokens_per_second,omitempty"`
+	TruncatedReason   *AgentRuntimeTruncatedReason       `json:"truncated_reason,omitempty"`
 	Usage             AgentRuntimeUsageTokenCounts       `json:"usage"`
 }
 
@@ -5154,6 +5173,7 @@ type AgentRuntimeUsageUpdatedEvent struct {
 	ToolCount         int32                          `json:"tool_count"`
 	ToolErrorCount    int32                          `json:"tool_error_count"`
 	ToolTotalMs       int64                          `json:"tool_total_ms"`
+	TruncatedReason   *AgentRuntimeTruncatedReason   `json:"truncated_reason,omitempty"`
 	Type              string                         `json:"type"`
 }
 

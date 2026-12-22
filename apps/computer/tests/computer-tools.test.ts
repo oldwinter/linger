@@ -11924,3 +11924,81 @@ it("parses and forwards opt-in PolyStrata prefill progress without breaking Open
     await rm(tmpRoot, { recursive: true, force: true });
   }
 }, 30_000);
+
+it("preserves visible plain-text stopReason=length once incomplete-response retries exhaust while keeping truncated tool calls failing closed", async () => {
+  const { registerIncompleteResponseGuard, INCOMPLETE_RESPONSE_ERROR } =
+    await import("../tools/pi-incomplete-response.mjs");
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const pi = {
+    on(event: string, fn: (...args: unknown[]) => unknown) {
+      handlers.set(event, fn);
+    },
+  };
+  const deps = {
+    extractRequestMaxTokens: (payload: Record<string, unknown>) =>
+      typeof payload?.max_tokens === "number" ? payload.max_tokens : undefined,
+    lengthIndicatesContextOverflow: () => false,
+  };
+  registerIncompleteResponseGuard(
+    pi,
+    { maxConsecutiveRetries: 0, maxRetriesPerRun: 0 },
+    deps,
+  );
+  const ctx = { model: { maxTokens: 4096, contextWindow: 32768 } };
+
+  // 1. Plain visible text when retries are exhausted stays stopReason="length" (not rewritten to error).
+  handlers.get("before_provider_request")?.(
+    { payload: { max_tokens: 4096 } },
+    ctx,
+  );
+  const plainTextMsg = {
+    role: "assistant",
+    stopReason: "length",
+    content: [{ type: "text", text: "Chapter 1: Distributed Consensus..." }],
+    usage: { input: 200, output: 4096 },
+  };
+  const plainResult = handlers.get("message_end")?.(
+    { message: plainTextMsg },
+    ctx,
+  );
+  expect(plainResult).toBeUndefined();
+
+  // 2. Truncated tool call with retries exhausted STILL rewrites to stopReason="error" and omits via context_edit.
+  handlers.get("before_provider_request")?.(
+    { payload: { max_tokens: 4096 } },
+    ctx,
+  );
+  const toolCallMsg = {
+    role: "assistant",
+    stopReason: "length",
+    content: [
+      { type: "text", text: "Calling write..." },
+      { type: "toolCall", id: "call_trunc", name: "write", arguments: {} },
+    ],
+    usage: { input: 200, output: 4096 },
+  };
+  const toolResult = handlers.get("message_end")?.(
+    { message: toolCallMsg },
+    ctx,
+  );
+  expect(toolResult?.message?.stopReason).toBe("error");
+  expect(toolResult?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
+
+  // 3. Thinking-only empty visible text STILL rewrites to stopReason="error".
+  handlers.get("before_provider_request")?.(
+    { payload: { max_tokens: 4096 } },
+    ctx,
+  );
+  const thinkingOnlyMsg = {
+    role: "assistant",
+    stopReason: "length",
+    content: [{ type: "thinking", thinking: "pondering deeply..." }],
+    usage: { input: 200, output: 4096 },
+  };
+  const thinkingResult = handlers.get("message_end")?.(
+    { message: thinkingOnlyMsg },
+    ctx,
+  );
+  expect(thinkingResult?.message?.stopReason).toBe("error");
+  expect(thinkingResult?.message?.errorMessage).toBe(INCOMPLETE_RESPONSE_ERROR);
+});

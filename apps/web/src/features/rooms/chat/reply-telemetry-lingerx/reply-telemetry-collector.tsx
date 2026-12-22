@@ -426,6 +426,9 @@ export function buildReplyTelemetryFromUsageEvent(
       ? { step_count: usageEvent.request_count }
       : {}),
     ...(usageEvent.tool_count > 0 ? { tool_count: usageEvent.tool_count } : {}),
+    ...(usageEvent.truncated_reason === "max_tokens"
+      ? { truncated_reason: "max_tokens" as const }
+      : {}),
     final,
     run_id: runStatus.run_id,
   };

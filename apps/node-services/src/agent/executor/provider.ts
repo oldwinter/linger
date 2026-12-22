@@ -235,6 +235,8 @@ export interface ModelRequestUsage {
   reasoning?: number;
 }
 
+export type ModelTruncatedReason = "max_tokens";
+
 /**
  * One completed model request. `startedAtUnixMs` is when the Runtime had the
  * request's inputs; `firstItemAtUnixMs` is its first observable output at
@@ -265,6 +267,8 @@ export interface ModelRespondedEvent {
   promptMs?: number;
   decodeMs?: number;
   tokensPerSecond?: number;
+  /** Present when the model stopped early at the output token limit. */
+  truncatedReason?: ModelTruncatedReason;
 }
 
 export type RunActivityStatus = "working" | "thinking" | "waiting_background";

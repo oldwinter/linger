@@ -112,10 +112,14 @@ func (f *piFakeProcess) providerStatus(requestMaxTokens, modelMaxTokens, context
 	})
 }
 
-func (f *piFakeProcess) finish() {
+func (f *piFakeProcess) writeSessionHeader() {
 	cwd, _ := os.Getwd()
 	header, _ := json.Marshal(map[string]any{"type": "session", "id": f.sessionID, "cwd": cwd})
 	_ = os.WriteFile(filepath.Join(f.sessionDir, "fixture_"+f.sessionID+".jsonl"), append(header, '\n'), 0o600)
+}
+
+func (f *piFakeProcess) finish() {
+	f.writeSessionHeader()
 	f.send(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
 	f.send(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "done"}})
 	f.assistantEnd("done", "stop", "")
@@ -542,16 +546,19 @@ func (f *piFakeProcess) act() int {
 		f.send(map[string]any{"type": "agent_end"})
 		f.send(map[string]any{"type": "agent_settled", "aborted": false})
 	case "length-max-tokens":
+		f.writeSessionHeader()
 		f.send(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
 		f.assistantEndWithUsage("partial", "length", "", 1000, 4096)
 		f.send(map[string]any{"type": "agent_end"})
 		f.send(map[string]any{"type": "agent_settled", "aborted": false})
 	case "length-near-window":
+		f.writeSessionHeader()
 		f.send(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
 		f.assistantEndWithUsage("partial", "length", "", 12200, 4096)
 		f.send(map[string]any{"type": "agent_end"})
 		f.send(map[string]any{"type": "agent_settled", "aborted": false})
 	case "length-output-cap-at-window":
+		f.writeSessionHeader()
 		f.send(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
 		f.assistantEndWithUsage("partial", "length", "", 12288, 4096)
 		f.send(map[string]any{"type": "agent_end"})
@@ -591,6 +598,7 @@ func (f *piFakeProcess) act() int {
 		f.send(map[string]any{"type": "agent_end"})
 		f.send(map[string]any{"type": "agent_settled", "aborted": false})
 	case "length-after-tool":
+		f.writeSessionHeader()
 		f.tool("call_read", "read", false)
 		f.send(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
 		f.send(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "partial"}})
