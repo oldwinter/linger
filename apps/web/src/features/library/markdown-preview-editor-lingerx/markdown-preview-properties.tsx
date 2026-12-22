@@ -394,6 +394,7 @@ function EditablePropertyRow({
                   <button
                     aria-label={t(m.removeTagAria, { tag: chip })}
                     className="inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    data-voice-risk="never"
                     onClick={() => removeTagItem(idx)}
                     type="button"
                   >
@@ -513,6 +514,7 @@ function EditablePropertyRow({
           aria-label={t(m.deletePropertyAria, { name: entry.key })}
           className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           data-testid={`md-prop-delete-${entry.key}`}
+          data-voice-risk="never"
           onClick={() => onDelete(entry.id)}
           type="button"
         >

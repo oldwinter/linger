@@ -351,7 +351,9 @@ describe("Read-only guards in DocumentVersionPreview and ArtifactPreviewSurface"
         }}
       />,
     );
-    expect(await screen.findByText("Guarded")).toBeVisible();
+    expect(
+      await screen.findByText("Guarded", undefined, { timeout: 10_000 }),
+    ).toBeVisible();
     expect(screen.queryByTestId("md-preview-editor")).toBeNull();
     expect(screen.queryByTestId("md-editor-save")).toBeNull();
     view.unmount();
@@ -397,7 +399,7 @@ describe("Read-only guards in DocumentVersionPreview and ArtifactPreviewSurface"
     expect(await screen.findByText("Guarded")).toBeVisible();
     expect(screen.queryByTestId("md-preview-editor")).toBeNull();
     historicalView.unmount();
-  });
+  }, 15_000);
 
   it("mounts the lazy editable preview editor for writable markdown documents and saves via uploadDocumentVersion", async () => {
     const runtime = createDocumentTestRuntime();

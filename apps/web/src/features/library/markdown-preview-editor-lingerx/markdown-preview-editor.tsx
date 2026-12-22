@@ -442,6 +442,7 @@ export function MarkdownPreviewEditor({
           {isDirty ? (
             <Button
               data-testid="md-editor-discard"
+              data-voice-risk="never"
               disabled={saving}
               onClick={handleDiscard}
               size="compact"
