@@ -1,0 +1,19 @@
+{
+  "automationSourceDiagnostics": {
+    "categoryAuth": "授权未通过",
+    "categoryTransient": "服务暂时不可用",
+    "categoryUnknown": "读取失败",
+    "detailsHeading": "上次运行诊断（已脱敏）",
+    "hideDetails": "收起技术详情",
+    "showDetails": "查看技术详情",
+    "sourceBadge": "来源：{source}",
+    "summaryAuthGeneric": "上次运行时，数据源连接授权未通过。建议检查连接或重新授权。",
+    "summaryAuthWithSource": "上次运行时，{source} 连接授权未通过。建议检查连接或重新授权。",
+    "summaryTransientGeneric": "上次运行时，外部服务暂时不可用。建议稍后重试，暂无需重新授权。",
+    "summaryTransientWithSource": "上次运行时，{source} 外部服务暂时不可用。建议稍后重试，暂无需重新授权。",
+    "summaryUnknownGeneric": "上次运行读取数据源失败。可展开查看技术详情或稍后重试。",
+    "summaryUnknownGenericNoDetails": "上次运行读取数据源失败。建议稍后重试，或检查连接状态。",
+    "summaryUnknownWithSource": "上次运行读取 {source} 失败。可展开查看技术详情或稍后重试。",
+    "summaryUnknownWithSourceNoDetails": "上次运行读取 {source} 失败。建议稍后重试，或检查连接状态。"
+  }
+}
