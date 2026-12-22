@@ -35,6 +35,7 @@ import {
   modelView,
 } from "../local-models-test-support";
 import { activeSourceLabel } from "../model-source-panel";
+import { modelSourceQueryKey } from "../model-source-queries";
 import {
   MAX_BYOK_DISPLAY_NAME_LENGTH,
   resolveByokDisplayLabel,
@@ -43,11 +44,16 @@ import {
 import { EngineLogsPanel } from "./engine-logs-panel";
 import { classifyModelFluency } from "./fluency-rating";
 import { FluencyRatingBadge } from "./fluency-rating-badge";
-import { InlineQuantSelector, resolveQuantTier } from "./inline-quant-selector";
+import {
+  evaluateVariantFit,
+  InlineQuantSelector,
+  resolveQuantTier,
+} from "./inline-quant-selector";
 import { localModelsUxMessages as ux } from "./local-models-ux.messages";
 import {
   clearPersistedFitsOnly,
   filterGroupVariantsForFit,
+  isEntryFitsComputer,
   isGroupFitsComputer,
   pruneSelectedVariantsByGroup,
   readPersistedFitsOnly,
@@ -58,6 +64,10 @@ import {
   type DesktopLocalModelsUxBridge,
   ResetDefaultsActionButton,
 } from "./reset-defaults-action";
+import {
+  containsSimpleModeJargon,
+  formatSimpleModelName,
+} from "./simple-mode-copy";
 
 async function openInlineQuantOptions(
   select: HTMLElement,
@@ -2198,6 +2208,263 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
         },
         mode: "byok",
       });
+    });
+
+    it("blocks submission (0 save requests) when editing alias + URL and live capability flips true -> false (P1-1)", async () => {
+      for (const tc of [
+        {
+          label: "rename alias + change URL then capability flips false",
+          nextAlias: "New Friendly Alias",
+          omitDisplayNameAfterFlip: false,
+        },
+        {
+          label:
+            "clear alias + change URL then capability flips false and daemon omits display_name",
+          nextAlias: "",
+          omitDisplayNameAfterFlip: true,
+        },
+      ]) {
+        cleanup();
+        const switchPayloads: unknown[] = [];
+        const view = labView();
+        const { queryClient } = await renderModelsPage({
+          onSourceSwitch: (body) => switchPayloads.push(body),
+          source: {
+            byok: {
+              base_url: "https://api.acme.test",
+              configured: true,
+              display_name: "Old Alias",
+              endpoint: "/chat/completions",
+              key_saved: true,
+              model_id: "vendor/very-long-model-id-2026",
+              path: "/v1",
+            },
+            byok_display_name_supported: true,
+            mode: "byok",
+            runtime: "pi",
+            runtime_model: "vendor/very-long-model-id-2026",
+          },
+          view,
+        });
+
+        const urlInput = await screen.findByLabelText("API URL");
+        const aliasInput = await screen.findByLabelText("Display alias");
+
+        // User edits BOTH display alias (set or clear) AND API URL while supported=true.
+        fireEvent.change(aliasInput, { target: { value: tc.nextAlias } });
+        fireEvent.change(urlInput, {
+          target: { value: "https://api2.acme.test/v1/chat/completions" },
+        });
+
+        // Live capability flips true -> false before clicking Save.
+        queryClient.setQueryData(
+          modelSourceQueryKey(tenantId, view.computer.computer_id),
+          {
+            computer_id: view.computer.computer_id,
+            online: true,
+            status: {
+              byok: {
+                base_url: "https://api.acme.test",
+                configured: true,
+                ...(tc.omitDisplayNameAfterFlip
+                  ? {}
+                  : { display_name: "Old Alias" }),
+                endpoint: "/chat/completions",
+                key_saved: true,
+                model_id: "vendor/very-long-model-id-2026",
+                path: "/v1",
+              },
+              byok_display_name_supported: false,
+              mode: "byok",
+              runtime: "pi",
+              runtime_model: "vendor/very-long-model-id-2026",
+            },
+            viewer_is_owner: true,
+          },
+        );
+
+        await waitFor(() => {
+          expect(
+            document.querySelector("[data-byok-alias-upgrade-blocked]"),
+          ).not.toBeNull();
+        });
+        const saveBtn = screen.getByRole("button", { name: "Save" });
+        expect(saveBtn).toBeDisabled();
+        fireEvent.click(saveBtn);
+        // Even programmatic form submission must fail closed with 0 requests!
+        const form = saveBtn.closest("form");
+        expect(form).not.toBeNull();
+        fireEvent.submit(form!);
+        expect(switchPayloads, tc.label).toHaveLength(0);
+      }
+    });
+  });
+
+  describe("Round 5 regressions: Simple Mode quant stripping & unified hardware-fit classification", () => {
+    it("strips dash-separated quant names (Qwen3-Q4_K_M) in EN/zh-CN progress bars and hides IQ3_S in expanded details in Simple Mode (P1-3)", async () => {
+      const downloadingRow = modelView(
+        localModel({
+          description:
+            "Ultra compact IQ3_S build for tight memory setups (quantized GGUF).",
+          download: {
+            bytes_per_second: 15_000_000,
+            done_bytes: gb(2),
+            step: "download",
+            total_bytes: gb(8),
+          },
+          download_bytes: gb(8),
+          fit: "gpu",
+          fits_now: true,
+          group_id: "qwen3-dash",
+          id: "qwen3-dash:Q4_K_M",
+          memory_bytes: gb(9),
+          name: "Qwen3-Q4_K_M",
+          pool: "gpu:1",
+          quant: "Q4_K_M",
+          state: "downloading",
+        }),
+      );
+      const iq3Variant = modelView(
+        localModel({
+          description: "Compact IQ3_S variant for smaller GPUs.",
+          download_bytes: gb(6),
+          fit: "gpu",
+          fits_now: true,
+          group_id: "qwen3-dash",
+          id: "qwen3-dash:IQ3_S",
+          memory_bytes: gb(7),
+          name: "Qwen3-IQ3_S",
+          pool: "gpu:1",
+          quant: "IQ3_S",
+          state: "absent",
+        }),
+      );
+      const view = labView({ models: [downloadingRow, iq3Variant] });
+      const entries = modelEntries(view);
+
+      expect(formatSimpleModelName(downloadingRow.model)).toBe("Qwen3");
+      expect(formatSimpleModelName(iq3Variant.model)).toBe("Qwen3");
+      expect(containsSimpleModeJargon("Compact IQ3_S variant")).toBe(true);
+      expect(containsSimpleModeJargon("Qwen3-Q4_K_M")).toBe(true);
+
+      const noop = () => {};
+      for (const lang of ["en", "zh-CN"] as const) {
+        cleanup();
+        await setLanguage(lang);
+        const rendered = render(
+          <InterfaceContext value={{ simple: true } as never}>
+            <ModelRow
+              disabled={false}
+              entry={entries[0]!}
+              expanded
+              onCancel={noop}
+              onDownload={noop}
+              onLoad={noop}
+              onRemove={noop}
+              onSelectVariant={noop}
+              onToggle={noop}
+              onUnload={noop}
+              variants={entries}
+              view={view}
+            />
+          </InterfaceContext>,
+        );
+
+        const progressbar = within(rendered.container).getByRole("progressbar");
+        const progressLabel = progressbar.getAttribute("aria-label") ?? "";
+        expect(progressLabel).toContain("Qwen3");
+        expect(progressLabel).not.toContain("Q4_K_M");
+        expect(containsSimpleModeJargon(progressLabel)).toBe(false);
+
+        const fullText = rendered.container.textContent ?? "";
+        expect(fullText).not.toContain("Q4_K_M");
+        expect(fullText).not.toContain("IQ3_S");
+        expect(fullText).not.toMatch(FORBIDDEN_SIMPLE_JARGON_RE);
+        expect(containsSimpleModeJargon(fullText)).toBe(false);
+
+        const allAriaLabels = Array.from(
+          rendered.container.querySelectorAll("[aria-label]"),
+          (el) => el.getAttribute("aria-label") ?? "",
+        ).join(" | ");
+        expect(allAriaLabels).not.toContain("Q4_K_M");
+        expect(allAriaLabels).not.toContain("IQ3_S");
+        expect(containsSimpleModeJargon(allAriaLabels)).toBe(false);
+      }
+    });
+
+    it("classifies fits_now=true + NO_ROOM_TO_LOAD identically as tight (not fits) in both filter chip and inline quant dropdown (P1-4)", async () => {
+      const noRoomVariant = modelView(
+        localModel({
+          download_bytes: gb(14),
+          fit: "gpu",
+          fits_now: true,
+          group_id: "qwen3-14b",
+          id: "qwen3-14b:Q8_0",
+          memory_bytes: gb(16),
+          name: "Qwen3 14B",
+          note: { code: "NO_ROOM_TO_LOAD" },
+          pool: "gpu:1",
+          quant: "Q8_0",
+          state: "idle",
+        }),
+      );
+      const fittingVariant = modelView(
+        localModel({
+          download_bytes: gb(8),
+          fit: "gpu",
+          fits_now: true,
+          group_id: "qwen3-14b",
+          id: "qwen3-14b:Q4_K_M",
+          memory_bytes: gb(9),
+          name: "Qwen3 14B",
+          pool: "gpu:1",
+          quant: "Q4_K_M",
+          recommended: true,
+          state: "absent",
+        }),
+      );
+      const view = labView({ models: [noRoomVariant, fittingVariant] });
+      const entries = modelEntries(view);
+      const noRoomEntry = entries.find((e) => e.model.id === "qwen3-14b:Q8_0")!;
+      const fitEntry = entries.find((e) => e.model.id === "qwen3-14b:Q4_K_M")!;
+
+      // Canonical helper MUST agree between filter inclusion and inline badge.
+      expect(evaluateVariantFit(view, noRoomEntry)).toBe("tight");
+      expect(isEntryFitsComputer(noRoomEntry, view)).toBe(false);
+      expect(evaluateVariantFit(view, fitEntry)).toBe("fits_now");
+      expect(isEntryFitsComputer(fitEntry, view)).toBe(true);
+
+      const sections = buildModelGroups(entries);
+      const qwenGroup = [...sections.myModels, ...sections.market].find(
+        (g) => g.key === "group:qwen3-14b",
+      )!;
+      expect(filterGroupVariantsForFit(qwenGroup, true, view)).toEqual([
+        fitEntry,
+      ]);
+
+      // Inline selector shows "Tight" for the NO_ROOM_TO_LOAD variant and "Fits" for the fitting variant.
+      render(
+        <InlineQuantSelector
+          modelName="Qwen3 14B"
+          onSelectVariant={() => {}}
+          selectedId={fitEntry.model.id}
+          variants={[fitEntry, noRoomEntry]}
+          view={view}
+        />,
+      );
+      const select = screen.getByLabelText(
+        "Select quantization variant for Qwen3 14B",
+      );
+      const options = await openInlineQuantOptions(select);
+      const q8Text =
+        options.find((o) => (o.textContent ?? "").includes("Q8_0"))
+          ?.textContent ?? "";
+      const q4Text =
+        options.find((o) => (o.textContent ?? "").includes("Q4_K_M"))
+          ?.textContent ?? "";
+      expect(q8Text).toContain("Tight");
+      expect(q8Text).not.toContain("Fits");
+      expect(q4Text).toContain("Fits");
     });
   });
 });

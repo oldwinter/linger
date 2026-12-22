@@ -31,11 +31,15 @@ func findSnapshotModel(snap *wire.LocalModelsSnapshot, modelID string) (wire.Loc
 	return wire.LocalModel{}, false
 }
 
+type localModelReloadWaiter interface {
+	ReloadAndWaitLoaded(ctx context.Context, modelID string, timeout time.Duration) error
+}
+
 // waitForReloadTerminalLoaded waits until target modelID genuinely reaches
-// terminal "loaded" state after Act(ActionLoad) accepts the request. Because
-// Library.Act answers on initial "loading"/progress before the engine finishes
-// starting, failing or timing out here aborts ResetToDefaults BEFORE any
-// overrides are deleted or collecting verifications are cancelled.
+// terminal "loaded" state after Act(ActionLoad) accepts the request. When the
+// model was already "loaded" before Act, a stale pre-reload "loaded" snapshot
+// with an unchanged ObservedAt (and no loading transition) is NOT accepted as
+// completion of the newly triggered reload.
 func waitForReloadTerminalLoaded(
 	ctx context.Context,
 	sp localModelSnapshotProvider,
@@ -58,14 +62,17 @@ func waitForReloadTerminalLoaded(
 		if !found {
 			return false, nil
 		}
-		if row.State == "loaded" {
-			return true, nil
-		}
 		if row.State == "loading" {
 			sawLoading = true
 			return false, nil
 		}
 		fresh := preObservedAt == "" || snap.ObservedAt != preObservedAt || row.State != preState
+		if row.State == "loaded" {
+			if preState == "loaded" && !sawLoading && !fresh {
+				return false, nil
+			}
+			return true, nil
+		}
 		if !fresh && !sawLoading {
 			return false, nil
 		}
@@ -232,6 +239,16 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 		confirmReload = func(rctx context.Context) error {
 			if d.localModels == nil {
 				return fmt.Errorf("local model engine is unavailable to reload %s", trimmedModel)
+			}
+			// Prefer Library's native job-supervision + commit-generation waiter so
+			// a stale pre-reload "loaded" snapshot can never be mistaken for
+			// completion of the newly triggered reload job.
+			if rw, ok := d.localModels.(localModelReloadWaiter); ok {
+				if err := rw.ReloadAndWaitLoaded(rctx, trimmedModel, resetDefaultsReloadWaitTimeout); err != nil {
+					return err
+				}
+				resp.ReloadedModelID = trimmedModel
+				return nil
 			}
 			sp, hasSnap := d.localModels.(localModelSnapshotProvider)
 			if !hasSnap {

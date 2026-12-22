@@ -140,6 +140,7 @@ function abortController(ref: { current: AbortController | null }) {
 }
 
 export interface ByokDraftState {
+  aliasIntent?: "clear" | "set";
   apiKey: string;
   displayName?: string;
   editing: boolean;
@@ -170,13 +171,13 @@ export function isByokDraftDirty(
 ): boolean {
   if (!draft.editing) return false;
   const baseline = initialByokDraft(status);
-  const aliasUnsupported = status.byok_display_name_supported !== true;
   return (
     draft.urlValue !== baseline.urlValue ||
     draft.modelId !== baseline.modelId ||
     draft.apiKey !== baseline.apiKey ||
-    (!aliasUnsupported &&
-      (draft.displayName ?? "") !== (baseline.displayName ?? ""))
+    Boolean(draft.aliasIntent) ||
+    sanitizeByokDisplayName(draft.displayName) !==
+      sanitizeByokDisplayName(baseline.displayName)
   );
 }
 
@@ -192,6 +193,7 @@ type ByokDraftAction =
 function byokDraftReducer(
   state: ByokDraftState,
   action: ByokDraftAction,
+  baselineDisplayName: string,
 ): ByokDraftState {
   switch (action.type) {
     case "setUrl":
@@ -200,13 +202,34 @@ function byokDraftReducer(
       return { ...state, urlValue: normalizeByokFullUrl(state.urlValue) };
     case "setApiKey":
       return { ...state, apiKey: action.value };
-    case "setDisplayName":
-      return { ...state, displayName: action.value };
-    case "trimDisplayName":
+    case "setDisplayName": {
+      const nextSanitized = sanitizeByokDisplayName(action.value);
+      const baseSanitized = sanitizeByokDisplayName(baselineDisplayName);
+      const aliasIntent: "clear" | "set" | undefined =
+        nextSanitized === baseSanitized
+          ? undefined
+          : nextSanitized === ""
+            ? "clear"
+            : "set";
+      return { ...state, aliasIntent, displayName: action.value };
+    }
+    case "trimDisplayName": {
+      const nextSanitized = sanitizeByokDisplayName(state.displayName);
+      const baseSanitized = sanitizeByokDisplayName(baselineDisplayName);
+      const aliasIntent: "clear" | "set" | undefined =
+        nextSanitized === baseSanitized
+          ? state.aliasIntent === "clear" && nextSanitized === ""
+            ? "clear"
+            : undefined
+          : nextSanitized === ""
+            ? "clear"
+            : "set";
       return {
         ...state,
-        displayName: sanitizeByokDisplayName(state.displayName),
+        aliasIntent,
+        displayName: nextSanitized,
       };
+    }
     case "setModelId":
       return { ...state, modelId: action.value };
     case "trimModelId":
@@ -255,7 +278,10 @@ export function ByokPanel({
   const { apiKey, displayName = "", modelId, urlValue } = currentDraft;
 
   function dispatchDraft(action: ByokDraftAction) {
-    onDraftChange({ ...byokDraftReducer(currentDraft, action), editing: true });
+    onDraftChange({
+      ...byokDraftReducer(currentDraft, action, initialDisplayName),
+      editing: true,
+    });
   }
 
   const [apiKeyVisible, setApiKeyVisible] = useState(false);
@@ -312,15 +338,23 @@ export function ByokPanel({
   const sanitizedDisplayName = sanitizeByokDisplayName(displayName);
   const sanitizedInitialDisplayName =
     sanitizeByokDisplayName(initialDisplayName);
-  const aliasEdited = sanitizedDisplayName !== sanitizedInitialDisplayName;
+  const aliasEdited =
+    Boolean(currentDraft.aliasIntent) ||
+    sanitizedDisplayName !== sanitizedInitialDisplayName;
+  // Fail closed whenever the user has an explicit pending alias set or clear
+  // intent (even alongside URL/key/model edits) and live capability is not true:
+  // never silently strip the alias intent and save without it.
+  const aliasIntentBlocked = aliasEdited && aliasUnsupported;
   // Tri-state display_name wire semantics:
-  // - undefined (omitted): preserve existing alias (or alias unsupported)
+  // - undefined (omitted): preserve existing alias (or alias unsupported with no pending intent)
   // - "": explicit clear when user emptied an existing saved alias
   // - non-empty string: explicit set/rename
   const wireDisplayName: string | undefined = aliasUnsupported
     ? undefined
     : aliasEdited
-      ? sanitizedDisplayName
+      ? currentDraft.aliasIntent === "clear"
+        ? ""
+        : sanitizedDisplayName
       : sanitizedDisplayName !== ""
         ? sanitizedDisplayName
         : undefined;
@@ -341,7 +375,7 @@ export function ByokPanel({
     urlValue !== initialUrl ||
     modelId !== initialModelId ||
     apiKey !== "" ||
-    (!aliasUnsupported && displayName !== initialDisplayName);
+    aliasEdited;
 
   const modelsAbortRef = useRef<AbortController | null>(null);
   const testAbortRef = useRef<AbortController | null>(null);
@@ -479,7 +513,7 @@ export function ByokPanel({
   }, [visible]);
 
   function submitByok() {
-    if (!input || !parsedUrl) return;
+    if (!input || !parsedUrl || aliasIntentBlocked) return;
     abortController(modelsAbortRef);
     if (models.isPending) models.reset();
     abortController(testAbortRef);
@@ -756,6 +790,15 @@ export function ByokPanel({
               spellCheck={false}
               value={displayName}
             />
+            {aliasIntentBlocked ? (
+              <p
+                className="mt-1.5 text-xs text-app-warning"
+                data-byok-alias-upgrade-blocked=""
+                role="alert"
+              >
+                {t(ux.byokAliasUpgradeRequired)}
+              </p>
+            ) : null}
           </ByokRow>
         </div>
 
@@ -854,7 +897,7 @@ export function ByokPanel({
           ) : null}
           {dirty || !hasSavedConfig ? (
             <Button
-              disabled={disabled || !complete}
+              disabled={disabled || !complete || aliasIntentBlocked}
               loading={switcher.pending?.mode === "byok"}
               size="compact"
               tone="primary"
@@ -864,7 +907,7 @@ export function ByokPanel({
             </Button>
           ) : !active ? (
             <Button
-              disabled={disabled || !complete}
+              disabled={disabled || !complete || aliasIntentBlocked}
               loading={switcher.pending?.mode === "byok"}
               onClick={submitByok}
               size="compact"

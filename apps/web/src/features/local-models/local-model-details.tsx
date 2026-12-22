@@ -26,7 +26,6 @@ import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 
 import { useCheckupInterfaceMode } from "./health-checkup/checkup-command-copy";
-import { FORBIDDEN_SIMPLE_JARGON_RE } from "./health-checkup/checkup-rules";
 import { engineNameCopy } from "./local-model-engine";
 import { LocalModelEngineUpgradeSection } from "./local-model-engine-upgrade";
 import {
@@ -55,7 +54,6 @@ import {
   isModelOnComputer,
   isStandbyNoRoomModel,
   memoryReclaimable,
-  modelBaseName,
   offloadModeLabel,
   parseParameterBillions,
   placeName,
@@ -77,6 +75,10 @@ import {
   resolveQuantTier,
 } from "./locmodel-ux-lingerx/inline-quant-selector";
 import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
+import {
+  containsSimpleModeJargon,
+  formatSimpleModelName,
+} from "./locmodel-ux-lingerx/simple-mode-copy";
 import {
   CapabilityMatrix,
   ComparisonBar,
@@ -534,7 +536,7 @@ function VariantComparisonTable({
                 ? quantTierLabel(resolveQuantTier(vm), t)
                 : vm.quant;
               const accessibleVariantName = isSimpleMode
-                ? modelBaseName(vm)
+                ? formatSimpleModelName(vm)
                 : vm.name;
               const isRecommendedPick =
                 vm.suitability_rank === 1 ||
@@ -975,21 +977,17 @@ export function ModelFacts({
     model.degradation_reason,
     t,
   );
-  const hasSimpleJargon = (text: string | undefined): boolean =>
-    Boolean(
-      text &&
-      (FORBIDDEN_SIMPLE_JARGON_RE.test(text) ||
-        /\b(?:MoE|Dense|quant)\b|\u91cf\u5316/iu.test(text)),
-    );
   const degradationLabel =
     isSimpleMode &&
     (model.degradation_reason === "oom_retry" ||
-      hasSimpleJargon(rawDegradationLabel))
+      containsSimpleModeJargon(rawDegradationLabel))
       ? t(ux.simpleDegradationMemoryAdjusted)
       : rawDegradationLabel;
   const rawPressureCopy = pressureWarningCopy(model.memory_pressure_warning, t);
   const pressureCopy =
-    isSimpleMode && rawPressureCopy && hasSimpleJargon(rawPressureCopy.detail)
+    isSimpleMode &&
+    rawPressureCopy &&
+    containsSimpleModeJargon(rawPressureCopy.detail)
       ? {
           detail: t(ux.simpleDegradationMemoryAdjusted),
           label: rawPressureCopy.label,
@@ -1003,7 +1001,7 @@ export function ModelFacts({
   const safeSourceHref = safeModelSourceUrl(model.source_url);
   const rawDescriptionText = model.description?.trim();
   const descriptionText =
-    isSimpleMode && hasSimpleJargon(rawDescriptionText)
+    isSimpleMode && containsSimpleModeJargon(rawDescriptionText)
       ? undefined
       : rawDescriptionText;
   const showProvenance = Boolean(

@@ -178,6 +178,35 @@ func TestApplyByokAliasOnlySkipsUpstreamProbeAndPreservesManualConcurrency(t *te
 		t.Fatalf("persisted byok.json concurrency = %+v (err=%v), want 4", loaded, err)
 	}
 
+	// Idempotent SET: retrying the exact same alias MUST still use the fast path
+	// with 0 upstream probes and preserve manual concurrency=4.
+	hitsBeforeIdempotentSet := upstreamHits.Load()
+	status2b, err := ms.Apply(context.Background(), ModelSourceApply{
+		Mode:    "byok",
+		Runtime: "pi",
+		Byok: &wire.ByokConfigInput{
+			Protocol:      "openai-chat",
+			BaseURL:       srv.URL,
+			Path:          "/v1",
+			Endpoint:      "/chat/completions",
+			ReuseSavedKey: &reuseKey,
+			ModelID:       "vendor/very-long-model-id",
+			DisplayName:   strPtr("Renamed Alias"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("idempotent same-alias Apply: %v", err)
+	}
+	if upstreamHits.Load() != hitsBeforeIdempotentSet {
+		t.Fatalf("idempotent same-alias Apply triggered %d upstream probes, want 0", upstreamHits.Load()-hitsBeforeIdempotentSet)
+	}
+	if status2b.Byok.DisplayName != "Renamed Alias" {
+		t.Fatalf("idempotent same-alias DisplayName = %q, want %q", status2b.Byok.DisplayName, "Renamed Alias")
+	}
+	if status2b.Byok.Concurrency == nil || *status2b.Byok.Concurrency != 4 {
+		t.Fatalf("idempotent same-alias Apply reset manual concurrency! got %v, want 4", status2b.Byok.Concurrency)
+	}
+
 	// Tri-state KEEP: CLI/non-alias apply omitting DisplayName (nil) MUST preserve
 	// existing alias "Renamed Alias" even when updating context_window!
 	newCtx := uint64(65536)
@@ -230,6 +259,35 @@ func TestApplyByokAliasOnlySkipsUpstreamProbeAndPreservesManualConcurrency(t *te
 	}
 	if status4.Byok.Concurrency == nil || *status4.Byok.Concurrency != 4 {
 		t.Fatalf("explicit clear reset manual concurrency! got %v, want 4", status4.Byok.Concurrency)
+	}
+
+	// Idempotent CLEAR: explicit "" when alias is ALREADY empty MUST also stay on
+	// the zero-probe fast path and preserve manual concurrency=4!
+	hitsBeforeIdempotentClear := upstreamHits.Load()
+	status5, err := ms.Apply(context.Background(), ModelSourceApply{
+		Mode:    "byok",
+		Runtime: "pi",
+		Byok: &wire.ByokConfigInput{
+			Protocol:      "openai-chat",
+			BaseURL:       srv.URL,
+			Path:          "/v1",
+			Endpoint:      "/chat/completions",
+			ReuseSavedKey: &reuseKey,
+			ModelID:       "vendor/very-long-model-id",
+			DisplayName:   strPtr(""),
+		},
+	})
+	if err != nil {
+		t.Fatalf("idempotent empty clear Apply: %v", err)
+	}
+	if upstreamHits.Load() != hitsBeforeIdempotentClear {
+		t.Fatalf("idempotent empty clear triggered %d upstream probes, want 0", upstreamHits.Load()-hitsBeforeIdempotentClear)
+	}
+	if status5.Byok.DisplayName != "" {
+		t.Fatalf("idempotent empty clear DisplayName = %q, want empty", status5.Byok.DisplayName)
+	}
+	if status5.Byok.Concurrency == nil || *status5.Byok.Concurrency != 4 {
+		t.Fatalf("idempotent empty clear reset manual concurrency! got %v, want 4", status5.Byok.Concurrency)
 	}
 }
 

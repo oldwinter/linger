@@ -7,8 +7,10 @@ import { cn } from "@/lib/cn";
 
 import type { LocalModelsView } from "../local-models-queries";
 import {
+  blockedReason,
   isStandbyNoRoomModel,
   modelFitsCurrentMemory,
+  modelFitsPoolCapacity,
   type ModelCardGroup,
   type ModelEntry,
 } from "../local-models-rules";
@@ -100,18 +102,45 @@ export function isEntryVisionModel(entry: ModelEntry): boolean {
   );
 }
 
+export type VariantFitLevel = "fits_now" | "tight" | "exceeds";
+
+/**
+ * Single canonical hardware-fit classifier shared by the "Fits my computer"
+ * filter chip, active-variant pruning, and inline quantization dropdown badges
+ * so filter matching and inline badges can never disagree (including when
+ * `fits_now: true` co-occurs with `note.code: "NO_ROOM_TO_LOAD"`).
+ */
+export function evaluateVariantFit(
+  view: LocalModelsView,
+  entry: ModelEntry,
+): VariantFitLevel {
+  const { model, status } = entry;
+  if (model.fit === "none") return "exceeds";
+  if (status === "unavailable" && blockedReason(model) !== "disk") {
+    return "exceeds";
+  }
+  if (model.pool !== undefined && !modelFitsPoolCapacity(view, model)) {
+    return "exceeds";
+  }
+  if (status === "unavailable" || isStandbyNoRoomModel(model)) {
+    return "tight";
+  }
+  if (typeof model.fits_now === "boolean") {
+    return model.fits_now ? "fits_now" : "tight";
+  }
+  if (!modelFitsPoolCapacity(view, model)) return "exceeds";
+  return modelFitsCurrentMemory(view, model) ? "fits_now" : "tight";
+}
+
 /**
  * Returns whether one model variant currently fits this computer's available
- * VRAM/unified memory (`fits_now` takes precedence when reported by the daemon).
+ * VRAM/unified memory under the canonical `evaluateVariantFit` rule.
  */
 export function isEntryFitsComputer(
   entry: ModelEntry,
   view: LocalModelsView,
 ): boolean {
-  const { model, status } = entry;
-  if (status === "unavailable" || model.fit === "none") return false;
-  if (typeof model.fits_now === "boolean") return model.fits_now;
-  return modelFitsCurrentMemory(view, model) && !isStandbyNoRoomModel(model);
+  return evaluateVariantFit(view, entry) === "fits_now";
 }
 
 /**

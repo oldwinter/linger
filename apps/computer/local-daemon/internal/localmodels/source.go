@@ -1586,8 +1586,11 @@ func (m *ModelSource) applyByokLocked(ctx context.Context, input *wire.ByokConfi
 			(previous.ExplicitContextWindow && *input.ContextWindow == previous.ContextWindow)
 		concurrencyUnchanged := input == nil || input.Concurrency == nil ||
 			*input.Concurrency == previous.Concurrency
-		aliasChanged := hasDisplayNameUpdate && SanitizeByokDisplayName(requestedDisplayName) != preservedAlias
-		if alreadyActiveByok && contextUnchanged && concurrencyUnchanged && aliasChanged {
+		// Route EVERY explicit tri-state alias request (new rename, idempotent
+		// retry of the same alias, explicit clear, or idempotent clear when
+		// already empty) through the zero-probe fast path so retrying an alias
+		// operation never fires upstream probes or resets manual concurrency.
+		if alreadyActiveByok && contextUnchanged && concurrencyUnchanged && hasDisplayNameUpdate {
 			return m.withSettingsSyncWriteLocked(func() (wire.ModelSourceStatus, error) {
 				if err := SaveByokAlias(m.stateDir, *previous, requestedDisplayName); err != nil {
 					return wire.ModelSourceStatus{}, &ModelSourceError{

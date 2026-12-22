@@ -6,36 +6,14 @@ import { cn } from "@/lib/cn";
 import { useCheckupInterfaceMode } from "../health-checkup/checkup-command-copy";
 import { engineNameCopy } from "../local-model-engine";
 import type { LocalModel, LocalModelsView } from "../local-models-queries";
-import {
-  blockedReason,
-  formatGigabytes,
-  isStandbyNoRoomModel,
-  modelFitsCurrentMemory,
-  modelFitsPoolCapacity,
-  type ModelEntry,
-} from "../local-models-rules";
+import { formatGigabytes, type ModelEntry } from "../local-models-rules";
 import { localModelsUxMessages as ux } from "./local-models-ux.messages";
+import {
+  evaluateVariantFit,
+  type VariantFitLevel,
+} from "./model-library-filters";
 
-export type VariantFitLevel = "fits_now" | "tight" | "exceeds";
-
-export function evaluateVariantFit(
-  view: LocalModelsView,
-  entry: ModelEntry,
-): VariantFitLevel {
-  const { model, status } = entry;
-  if (model.fit === "none") return "exceeds";
-  if (status === "unavailable" && blockedReason(model) !== "disk") {
-    return "exceeds";
-  }
-  if (!modelFitsPoolCapacity(view, model)) return "exceeds";
-  if (status === "unavailable" || isStandbyNoRoomModel(model)) {
-    return "tight";
-  }
-  if (typeof model.fits_now === "boolean") {
-    return model.fits_now ? "fits_now" : "tight";
-  }
-  return modelFitsCurrentMemory(view, model) ? "fits_now" : "tight";
-}
+export { evaluateVariantFit, type VariantFitLevel };
 
 export type QuantTier =
   | "ultra_light"

@@ -63,10 +63,13 @@ import {
 } from "./local-models-rules";
 import { CapabilityMatrix } from "./viz";
 import { useCheckupInterfaceMode } from "./health-checkup/checkup-command-copy";
-import { FORBIDDEN_SIMPLE_JARGON_RE } from "./health-checkup/checkup-rules";
 import { FluencyRatingBadge } from "./locmodel-ux-lingerx/fluency-rating-badge";
 import { InlineQuantSelector } from "./locmodel-ux-lingerx/inline-quant-selector";
 import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
+import {
+  containsSimpleModeJargon,
+  formatSimpleModelName,
+} from "./locmodel-ux-lingerx/simple-mode-copy";
 
 function recommendationLabel(
   recommendation: ModelRecommendation,
@@ -427,14 +430,8 @@ export function ModelRow({
   const panelId = useId();
   // What is wrong, if anything, shows on the info icon in its color.
   const rawIssue = modelIssue(entry, view, t, computer);
-  const hasSimpleJargon = (text: string | undefined): boolean =>
-    Boolean(
-      text &&
-      (FORBIDDEN_SIMPLE_JARGON_RE.test(text) ||
-        /\b(?:MoE|Dense|quant)\b|\u91cf\u5316/iu.test(text)),
-    );
   const issue =
-    isSimpleMode && rawIssue && hasSimpleJargon(rawIssue.text)
+    isSimpleMode && rawIssue && containsSimpleModeJargon(rawIssue.text)
       ? {
           text:
             entry.status === "failed"
@@ -450,7 +447,7 @@ export function ModelRow({
   const issueId = useId();
   const { model } = entry;
   const hintDescription =
-    isSimpleMode && hasSimpleJargon(model.description)
+    isSimpleMode && containsSimpleModeJargon(model.description)
       ? undefined
       : model.description;
   const { download: steadyDownload } = useSteadyModelDownload(
@@ -528,7 +525,9 @@ export function ModelRow({
   const featured =
     isInkling2MiniModelId(model.id) || model.group_id === "inkling-2-mini";
   const showFeaturedPill = featured && !inSpotlight;
-  const displayName = modelBaseName(model);
+  const displayName = isSimpleMode
+    ? formatSimpleModelName(model)
+    : modelBaseName(model);
   // Short of disk space is temporary, so only models this computer can never
   // run are dimmed.
   const mutedRow = status === "unavailable" && blockedReason(model) !== "disk";
