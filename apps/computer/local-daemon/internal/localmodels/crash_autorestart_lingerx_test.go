@@ -151,6 +151,11 @@ func failedRow(id, code, detail string) map[string]any {
 	if detail != "" {
 		errObj["detail"] = detail
 	}
+	if code == "HEALTH_CHECK_FAILED" && detail != "" {
+		// Explicit typed producer signal (parser-internal cause, stripped
+		// by Library.read before commit).
+		errObj["cause"] = internalTransientCrashCause
+	}
 	row["error"] = errObj
 	return row
 }

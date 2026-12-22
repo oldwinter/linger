@@ -156,6 +156,7 @@ func runFakeOMLXServer(args []string) int {
 			if strings.HasSuffix(r.URL.Path, "/unload") {
 				m.loaded = false
 				m.loading = false
+				m.hidden = false
 			}
 		}
 		mu.Unlock()

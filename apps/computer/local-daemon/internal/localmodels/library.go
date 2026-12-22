@@ -1600,7 +1600,8 @@ func (l *Library) refreshForKitSwap(
 	}
 	populateHostModelsDir(&snapshot, newTool)
 	l.restoreCauses(&snapshot)
-	snapshot, parsedSpecs, _ = l.mergeConfiguredBackends(verifyCtx, now, snapshot, parsedSpecs)
+	baseTransientIDs := extractProducerTransientSignals(&snapshot)
+	snapshot, parsedSpecs, _ = l.mergeConfiguredBackends(verifyCtx, now, snapshot, parsedSpecs, baseTransientIDs)
 	if prevAvailable && prevModelCount > 0 && len(snapshot.Models) == 0 {
 		return fmt.Errorf("post-swap library refresh returned 0 models (previously %d)", prevModelCount)
 	}
@@ -2268,7 +2269,8 @@ func (l *Library) read(ctx context.Context) (wire.LocalModelsSnapshot, []DirectP
 			}
 		}
 	}
-	mergedSnap, mergedSpecs, _ := l.mergeConfiguredBackends(ctx, now, baseSnapshot, baseSpecs)
+	baseTransientIDs := extractProducerTransientSignals(&baseSnapshot)
+	mergedSnap, mergedSpecs, _ := l.mergeConfiguredBackends(ctx, now, baseSnapshot, baseSpecs, baseTransientIDs)
 	return mergedSnap, mergedSpecs
 }
 
@@ -2277,14 +2279,14 @@ func (l *Library) mergeConfiguredBackends(
 	now time.Time,
 	baseSnapshot wire.LocalModelsSnapshot,
 	baseSpecs []DirectPiModelSpec,
+	baseTransientIDs map[string]bool,
 ) (wire.LocalModelsSnapshot, []DirectPiModelSpec, map[string]bool) {
 	transientIDs := make(map[string]bool)
-	baseIDs := make(map[string]bool, len(baseSnapshot.Models))
-	for _, row := range baseSnapshot.Models {
-		baseIDs[row.ID] = true
+	for id := range baseTransientIDs {
+		transientIDs[id] = true
 	}
 	if len(l.backends) == 0 {
-		l.recordProducerSignals(baseSnapshot, transientIDs, nil, baseIDs)
+		l.recordProducerSignals(baseSnapshot, transientIDs, nil)
 		return baseSnapshot, baseSpecs, transientIDs
 	}
 	backendSnapshots := make([]wire.LocalModelsSnapshot, 0, len(l.backends))
@@ -2336,7 +2338,7 @@ func (l *Library) mergeConfiguredBackends(
 			}
 		}
 	}
-	l.recordProducerSignals(merged, transientIDs, preservedIDs, baseIDs)
+	l.recordProducerSignals(merged, transientIDs, preservedIDs)
 	return merged, specs, transientIDs
 }
 
@@ -2345,7 +2347,7 @@ func (l *Library) mergeConfiguredBackends(
 // from the base snapshot or a successful backend snapshot this pass;
 // preserved rows (previous snapshot carried forward after a backend read
 // failure) are marked carried until a fresh successful read.
-func (l *Library) recordProducerSignals(merged wire.LocalModelsSnapshot, transientIDs map[string]bool, preservedIDs []string, baseIDs map[string]bool) {
+func (l *Library) recordProducerSignals(merged wire.LocalModelsSnapshot, transientIDs map[string]bool, preservedIDs []string) {
 	preserved := make(map[string]bool, len(preservedIDs))
 	for _, id := range preservedIDs {
 		preserved[id] = true
@@ -2365,19 +2367,14 @@ func (l *Library) recordProducerSignals(merged wire.LocalModelsSnapshot, transie
 			delete(l.carriedRows, row.ID)
 		}
 		if row.State == "failed" {
-			switch {
-			case transientIDs[row.ID]:
+			kind := crashFailureKindForError(row.Error)
+			if kind != crashKindPermanent && transientIDs[row.ID] {
 				// Explicit producer exit/liveness signal (managed-exit
-				// crash snapshot or a backend's TransientCrashModelIDs).
-				l.crashFailureKinds[row.ID] = crashKindTransientCrash
-			case baseIDs[row.ID] && row.Error != nil && strings.TrimSpace(row.Error.Code) == "HEALTH_CHECK_FAILED" && crashFailureKindForError(row.Error) != crashKindPermanent:
-				// Legacy tool producer: its structured HEALTH_CHECK_FAILED
-				// code is the typed liveness classification, unless the
-				// row carries a permanent structured/fatal veto.
-				l.crashFailureKinds[row.ID] = crashKindTransientCrash
-			default:
-				l.crashFailureKinds[row.ID] = crashFailureKindForError(row.Error)
+				// crash snapshot, a backend's TransientCrashModelIDs, or
+				// the legacy parser's typed TRANSIENT_CRASH cause).
+				kind = crashKindTransientCrash
 			}
+			l.crashFailureKinds[row.ID] = kind
 		} else {
 			delete(l.crashFailureKinds, row.ID)
 		}
@@ -3011,8 +3008,14 @@ func (l *Library) runBackendLoadActionWithOptions(
 
 		var refusal *wire.LocalModelActionRefusal
 		if err != nil {
+			refusalCode := CodeLoadFailed
+			if errors.Is(err, errOMLXDeliberateStop) || errors.Is(err, errOMLXGenerationChanged) {
+				// Deliberate-stop / generation fencing is cancellation,
+				// never a retryable load failure.
+				refusalCode = "CANCELLED"
+			}
 			refusal = &wire.LocalModelActionRefusal{
-				Code:   CodeLoadFailed,
+				Code:   refusalCode,
 				Detail: clip(redact.Text(err.Error()), 500),
 			}
 		}

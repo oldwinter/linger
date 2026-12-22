@@ -561,6 +561,10 @@ type OMLXBackend struct {
 	// external deliberate stop apart from recovery's own internal stop.
 	externalStopGen uint64
 	recoveryStopGen uint64
+	// inflightCancels tracks cancellable contexts of in-flight managed
+	// HTTP lifecycle requests so Stop() cancels them immediately.
+	inflightCancels map[uint64]context.CancelFunc
+	nextInflightID  uint64
 	// asyncLoads tracks accepted HTTP 202 load operations per wire model
 	// ID until the backend confirms a terminal state (loaded, gone, or
 	// tracked timeout). Ownership outlives the LoadModel caller's context.
@@ -794,6 +798,7 @@ func (b *OMLXBackend) Stop(ctx context.Context) error {
 	b.deliberateStop = true
 	b.processGeneration++
 	b.externalStopGen = b.processGeneration
+	b.cancelInflightRequestsLocked()
 	gracefulTimeout := b.cfg.EffectiveGracefulShutdownTimeout()
 	b.mu.Unlock()
 	if !running || cmd == nil || cmd.Process == nil {
@@ -1410,6 +1415,49 @@ func (b *OMLXBackend) pollManagedReady(ctx context.Context) error {
 	}
 }
 
+// beginManagedRequest registers a cancellable child context for a managed
+// lifecycle request and fences admission: managed backends with a
+// deliberate stop in progress (or a generation change since expectGen when
+// requireGen) fail before any POST. The returned done func unregisters.
+func (b *OMLXBackend) beginManagedRequest(ctx context.Context, expectGen uint64, requireGen bool) (context.Context, func(), error) {
+	b.mu.Lock()
+	if strings.TrimSpace(b.cfg.BinaryPath) != "" {
+		if b.deliberateStop {
+			b.mu.Unlock()
+			return nil, nil, errOMLXDeliberateStop
+		}
+		if requireGen && b.processGeneration != expectGen {
+			b.mu.Unlock()
+			return nil, nil, errOMLXGenerationChanged
+		}
+	}
+	if b.inflightCancels == nil {
+		b.inflightCancels = make(map[uint64]context.CancelFunc)
+	}
+	b.nextInflightID++
+	id := b.nextInflightID
+	childCtx, cancel := context.WithCancel(ctx)
+	b.inflightCancels[id] = cancel
+	b.mu.Unlock()
+	var once sync.Once
+	done := func() {
+		once.Do(func() {
+			b.mu.Lock()
+			delete(b.inflightCancels, id)
+			b.mu.Unlock()
+			cancel()
+		})
+	}
+	return childCtx, done, nil
+}
+
+func (b *OMLXBackend) cancelInflightRequestsLocked() {
+	for id, cancel := range b.inflightCancels {
+		cancel()
+		delete(b.inflightCancels, id)
+	}
+}
+
 func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	if b == nil {
 		return errors.New("omlx backend is nil")
@@ -1435,6 +1483,12 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 				b.setCachedEmbeddingState(served, "loaded")
 				return nil
 			}
+			b.mu.Lock()
+			deliberateNow := b.deliberateStop
+			b.mu.Unlock()
+			if deliberateNow {
+				return errOMLXDeliberateStop
+			}
 			return errors.New("omlx async load did not complete")
 		case <-ctx.Done():
 			return ctx.Err()
@@ -1457,30 +1511,29 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		cancel()
 	}
 
-	// HTTP admission fence: a deliberate stop (or any process-generation
-	// change) during readiness/tuning must never reach the POST.
-	if managedEntry {
-		b.mu.Lock()
-		deliberateNow := b.deliberateStop
-		genNow := b.processGeneration
-		b.mu.Unlock()
-		if deliberateNow {
-			b.releaseAsyncAdmission(op, false)
-			return errOMLXDeliberateStop
-		}
-		if genNow != op.gen {
-			b.releaseAsyncAdmission(op, false)
-			return errOMLXGenerationChanged
-		}
-	}
 	escaped := url.PathEscape(served)
-	statusCode, err := b.postModelLifecycle(ctx, b.loadClient, b.baseURL+"/admin/api/models/"+escaped+"/load")
+	// EVERY managed POST (admin and the 401/404 fallback) is fenced by the
+	// same deliberate-stop + generation check, and registered so an
+	// external Stop cancels it in flight.
+	reqCtx, reqDone, guardErr := b.beginManagedRequest(ctx, op.gen, managedEntry)
+	if guardErr != nil {
+		b.releaseAsyncAdmission(op, false)
+		return guardErr
+	}
+	statusCode, err := b.postModelLifecycle(reqCtx, b.loadClient, b.baseURL+"/admin/api/models/"+escaped+"/load")
+	reqDone()
 	if err != nil {
 		b.releaseAsyncAdmission(op, false)
 		return errors.New("omlx load request failed")
 	}
 	if statusCode == http.StatusUnauthorized || statusCode == http.StatusNotFound {
-		statusCode, err = b.postModelLifecycle(ctx, b.loadClient, b.baseURL+"/v1/models/"+escaped+"/load")
+		reqCtx, reqDone, guardErr = b.beginManagedRequest(ctx, op.gen, managedEntry)
+		if guardErr != nil {
+			b.releaseAsyncAdmission(op, false)
+			return guardErr
+		}
+		statusCode, err = b.postModelLifecycle(reqCtx, b.loadClient, b.baseURL+"/v1/models/"+escaped+"/load")
+		reqDone()
 		if err != nil {
 			b.releaseAsyncAdmission(op, false)
 			return errors.New("omlx load request failed")
@@ -1571,7 +1624,12 @@ func (b *OMLXBackend) UnloadModel(ctx context.Context, modelID string) error {
 	if validatedLoopbackURL(endpoint) == "" {
 		return errors.New("refusing non-loopback omlx unload request")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	reqCtx, reqDone, guardErr := b.beginManagedRequest(ctx, 0, false)
+	if guardErr != nil {
+		return guardErr
+	}
+	defer reqDone()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, nil)
 	if err != nil {
 		return errors.New("build omlx unload request")
 	}
@@ -1650,7 +1708,9 @@ func (b *OMLXBackend) waitModelLoadedState(
 				return entry.Loaded == wantLoaded, true
 			}
 		}
-		return !wantLoaded, true
+		// Missing row is incomplete for load AND unload waits alike:
+		// never treat absence as the desired state.
+		return false, true
 	}
 
 	if done, supported := check(); done || (!supported && allowUnsupported) {
