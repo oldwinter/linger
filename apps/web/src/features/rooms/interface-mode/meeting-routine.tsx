@@ -80,7 +80,7 @@ export function MeetingRoutine({
     ...roomRoutinesQueryOptions(client, tenantId, roomId),
     enabled: Boolean(savedId),
   });
-  const routine = query.data?.items
+  const routine = (Array.isArray(query.data?.items) ? query.data.items : [])
     .filter(isScheduled)
     .find((item) => item.id === savedId && isEditableRoutine(item));
   const summary = routine
