@@ -125,6 +125,21 @@ export interface QueuedLocalRunPreview {
   readonly sourceInboxIds: readonly string[];
 }
 
+export type WaitingInputSnapshotCapture =
+  | {
+      readonly kind: "loaded";
+      readonly waitingInputIds: readonly string[];
+      readonly maxInputSequence?: string;
+    }
+  | {
+      readonly kind: "legacy_unsupported";
+      readonly maxInputSequence?: string;
+    }
+  | {
+      readonly kind: "read_failed";
+      readonly error: unknown;
+    };
+
 export interface ContextRuntimeStatePort {
   /** The Agent Service epoch a Runner execution checkpoint names. */
   executionEpoch?(): string;
@@ -169,10 +184,14 @@ export interface ContextRuntimeStatePort {
   /** A run.queued hint proves queued work without another read. */
   noteQueuedRun?(): void;
   /**
+   * Returns an explicit pre-activation snapshot capture distinguishing a loaded
+   * waiting_input_ids set from an older TeamHub response lacking the field and
+   * from a transient read error (e.g. HTTP 503).
+   */
+  captureWaitingInputSnapshot?(): RuntimeStateAwaitable<WaitingInputSnapshotCapture>;
+  /**
    * Returns the authoritative visible waiting input_ids frozen before
-   * activation (or undefined when the backend does not expose them). Reuses
-   * cached work-state when fresh, refreshing after settlement or external
-   * wake notifications.
+   * activation (or undefined when the backend does not expose them).
    */
   captureWaitingInputIds?(): RuntimeStateAwaitable<
     readonly string[] | undefined
@@ -486,6 +505,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   #observedWaitingInputIds: Set<string> | undefined;
   #waitingInputSnapshotFresh = false;
   #waitingInputSnapshotTick: number | undefined;
+  #minValidWaitingSnapshotTick = 0;
   #closed = false;
   readonly #terminalRecoveryStop = new AbortController();
 
@@ -1223,32 +1243,80 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   }
 
   invalidateWaitingInputSnapshot(): void {
+    this.#minValidWaitingSnapshotTick = Math.max(
+      this.#minValidWaitingSnapshotTick,
+      nextWaitingSnapshotTick(),
+    );
     this.#waitingInputSnapshotFresh = false;
     this.#waitingInputSnapshotTick = undefined;
   }
 
   invalidateWaitingInputSnapshotBefore(tick: number): void {
+    this.#minValidWaitingSnapshotTick = Math.max(
+      this.#minValidWaitingSnapshotTick,
+      tick,
+    );
     if (
       this.#waitingInputSnapshotTick === undefined ||
-      this.#waitingInputSnapshotTick < tick
+      this.#waitingInputSnapshotTick < this.#minValidWaitingSnapshotTick
     ) {
       this.#waitingInputSnapshotFresh = false;
     }
   }
 
-  async captureWaitingInputIds(): Promise<readonly string[] | undefined> {
+  async captureWaitingInputSnapshot(): Promise<WaitingInputSnapshotCapture> {
     this.#assertOpen();
     if (
       !this.#externalQueuedPending &&
       this.#waitingInputSnapshotFresh &&
+      this.#waitingInputSnapshotTick !== undefined &&
+      this.#waitingInputSnapshotTick >= this.#minValidWaitingSnapshotTick &&
       this.#observedWaitingInputIds !== undefined
     ) {
-      return [...this.#observedWaitingInputIds];
+      return {
+        kind: "loaded",
+        waitingInputIds: [...this.#observedWaitingInputIds],
+        ...(this.#observedMaxInputSequence !== undefined
+          ? { maxInputSequence: this.#observedMaxInputSequence.toString() }
+          : {}),
+      };
     }
-    await this.#refreshWorkState();
-    return this.#observedWaitingInputIds
-      ? [...this.#observedWaitingInputIds]
-      : undefined;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let refreshed: {
+        readonly state: Awaited<
+          ReturnType<TeamHubRuntimeStateClient["getWorkState"]>
+        >;
+        readonly stale: boolean;
+      };
+      try {
+        refreshed = await this.#refreshWorkState();
+      } catch (error) {
+        return { kind: "read_failed", error };
+      }
+      if (refreshed.stale && attempt === 0) continue;
+      if (refreshed.state.waiting_input_ids === undefined) {
+        return {
+          kind: "legacy_unsupported",
+          ...(refreshed.state.max_input_sequence !== undefined
+            ? { maxInputSequence: refreshed.state.max_input_sequence }
+            : {}),
+        };
+      }
+      return {
+        kind: "loaded",
+        waitingInputIds: [...refreshed.state.waiting_input_ids],
+        ...(refreshed.state.max_input_sequence !== undefined
+          ? { maxInputSequence: refreshed.state.max_input_sequence }
+          : {}),
+      };
+    }
+    return { kind: "legacy_unsupported" };
+  }
+
+  async captureWaitingInputIds(): Promise<readonly string[] | undefined> {
+    const capture = await this.captureWaitingInputSnapshot();
+    if (capture.kind === "read_failed") throw capture.error;
+    return capture.kind === "loaded" ? capture.waitingInputIds : undefined;
   }
 
   async refreshWaitingInputSnapshot(): Promise<{
@@ -1256,14 +1324,18 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     readonly waitingInputIds?: readonly string[];
   }> {
     this.#assertOpen();
-    await this.#refreshWorkState();
+    const { state } = await this.#refreshWorkState();
+    const maxInputSequence =
+      state.max_input_sequence ?? this.#observedMaxInputSequence?.toString();
+    const waitingInputIds =
+      state.waiting_input_ids !== undefined
+        ? [...state.waiting_input_ids]
+        : this.#observedWaitingInputIds
+          ? [...this.#observedWaitingInputIds]
+          : undefined;
     return {
-      ...(this.#observedMaxInputSequence !== undefined
-        ? { maxInputSequence: this.#observedMaxInputSequence.toString() }
-        : {}),
-      ...(this.#observedWaitingInputIds !== undefined
-        ? { waitingInputIds: [...this.#observedWaitingInputIds] }
-        : {}),
+      ...(maxInputSequence !== undefined ? { maxInputSequence } : {}),
+      ...(waitingInputIds !== undefined ? { waitingInputIds } : {}),
     };
   }
 
@@ -1313,6 +1385,10 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
         },
         input.signal,
       );
+      this.#minValidWaitingSnapshotTick = Math.max(
+        this.#minValidWaitingSnapshotTick,
+        nextWaitingSnapshotTick(),
+      );
       this.#waitingInputSnapshotFresh = false;
       this.#waitingInputSnapshotTick = undefined;
       if (result.remaining_waiting_count === 0) {
@@ -1351,6 +1427,10 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     this.#locallyQueuedRuns.clear();
     this.#nextQueuedRun = null;
     this.#externalQueuedPending = false;
+    this.#minValidWaitingSnapshotTick = Math.max(
+      this.#minValidWaitingSnapshotTick,
+      nextWaitingSnapshotTick(),
+    );
     this.#waitingInputSnapshotFresh = false;
     this.#waitingInputSnapshotTick = undefined;
     this.#terminalRecoveryStop.abort();
@@ -1419,16 +1499,26 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     await this.#refreshWorkState();
   }
 
-  async #refreshWorkState(): Promise<void> {
+  async #refreshWorkState(): Promise<{
+    readonly state: Awaited<
+      ReturnType<TeamHubRuntimeStateClient["getWorkState"]>
+    >;
+    readonly stale: boolean;
+  }> {
     const seq = ++this.#workStateSeq;
     const mark = this.#queuedWorkMark;
     const readStartedAtTick = nextWaitingSnapshotTick();
     const state = await this.#client.getWorkState(this.#contextKey);
-    if (this.#closed || seq < this.#appliedWorkStateSeq) return;
+    const invalidatedMeanwhile =
+      readStartedAtTick < this.#minValidWaitingSnapshotTick;
+    if (this.#closed || seq < this.#appliedWorkStateSeq) {
+      return { state, stale: true };
+    }
     this.#appliedWorkStateSeq = seq;
     // Queued work committed while this read was in flight stays visible; a
     // stale positive only costs one empty claim, which refreshes again.
     const queuedMeanwhile = mark !== this.#queuedWorkMark;
+    const snapshotStale = queuedMeanwhile || invalidatedMeanwhile;
     this.#hasQueuedRuns = state.has_queued_runs || queuedMeanwhile;
     this.#hasPendingWork = state.has_pending_work || queuedMeanwhile;
     if (!this.#hasQueuedRuns) {
@@ -1444,7 +1534,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
             sourceInboxIds: state.next_queued_run.initial_source_ids,
           }
         : null;
-    if (!queuedMeanwhile) {
+    if (!snapshotStale) {
       this.#externalQueuedPending = false;
       if (state.max_input_sequence !== undefined) {
         const parsed = parseOptionalNonNegativeInt64(state.max_input_sequence);
@@ -1462,10 +1552,10 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     } else {
       this.#waitingInputSnapshotFresh = false;
       this.#waitingInputSnapshotTick = undefined;
-      if (state.max_input_sequence !== undefined) {
+      if (!invalidatedMeanwhile && state.max_input_sequence !== undefined) {
         this.#advanceObservedInputSequence(state.max_input_sequence);
       }
-      if (state.waiting_input_ids !== undefined) {
+      if (!invalidatedMeanwhile && state.waiting_input_ids !== undefined) {
         this.#observedWaitingInputIds ??= new Set();
         for (const id of state.waiting_input_ids) {
           this.#observedWaitingInputIds.add(id);
@@ -1491,6 +1581,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     for (const groupId of this.#takenSteerGroups)
       if (!listed.has(groupId)) this.#takenSteerGroups.delete(groupId);
     this.#messageSteers = steers;
+    return { state, stale: snapshotStale };
   }
 
   takeMessageSteers(): readonly MessageSteer[] {
@@ -1508,6 +1599,10 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   noteQueuedRun(): void {
     this.#nextQueuedRun = null;
     this.#externalQueuedPending = true;
+    this.#minValidWaitingSnapshotTick = Math.max(
+      this.#minValidWaitingSnapshotTick,
+      nextWaitingSnapshotTick(),
+    );
     this.#waitingInputSnapshotFresh = false;
     this.#waitingInputSnapshotTick = undefined;
     this.#recordQueuedWork();

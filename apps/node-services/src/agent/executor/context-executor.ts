@@ -56,6 +56,7 @@ import {
 import type {
   ContextRuntimeStatePort,
   MessageSteer,
+  WaitingInputSnapshotCapture,
 } from "./context-runtime-state.js";
 import type {
   DetachedMaintenanceTimer,
@@ -1966,14 +1967,12 @@ export class ContextExecutor<TRuntimeSettings> {
     // post-reauth arrivals. On fresh Contexts and trusted turns this reads
     // cached state with zero round trips; on resume it runs in parallel with
     // requirePersistedSession.
-    const [previousSession, authFailureInputIds] = await Promise.all([
+    const [previousSession, authFailureSnapshot] = await Promise.all([
       mode === "resume"
         ? requirePersistedSession(state)
         : Promise.resolve(undefined),
       state.failUnavailableWaiting
-        ? Promise.resolve(state.captureWaitingInputIds?.()).catch(
-            () => undefined,
-          )
+        ? captureAuthBoundary(state)
         : Promise.resolve(undefined),
     ]);
     const startedAt = Date.now();
@@ -2368,7 +2367,7 @@ export class ContextExecutor<TRuntimeSettings> {
           failure,
           activationId,
           preOpenedRunId,
-          authFailureInputIds,
+          authFailureSnapshot,
         );
       } else if (preOpenedSession && !handedOffStatusToRunLoop) {
         await Promise.resolve(
@@ -2394,7 +2393,7 @@ export class ContextExecutor<TRuntimeSettings> {
     failure: RuntimeExecutionFailure,
     activationId: string,
     preOpenedStatusRunId?: string,
-    authFailureInputIds?: readonly string[],
+    authFailureSnapshot?: WaitingInputSnapshotCapture,
   ): Promise<void> {
     const state = this.#requireState();
     const epoch = state.executionEpoch?.();
@@ -2414,23 +2413,58 @@ export class ContextExecutor<TRuntimeSettings> {
         failure.code === "authentication_required" &&
         state.failUnavailableWaiting
       ) {
+        if (authFailureSnapshot?.kind === "read_failed") {
+          this.#log(
+            "warn",
+            "runtime.activation.auth_failure_boundary_read_failed",
+            {
+              activationId,
+              failureCode: failure.code,
+              error: authFailureSnapshot.error,
+            },
+          );
+          await this.#host.retryAuthSettlementLater?.(
+            this,
+            "read_failed",
+            authFailureSnapshot.error,
+          );
+          return;
+        }
         if (
-          authFailureInputIds === undefined ||
-          authFailureInputIds.length === 0
+          !authFailureSnapshot ||
+          authFailureSnapshot.kind === "legacy_unsupported"
         ) {
           this.#log(
             "warn",
             "runtime.activation.auth_failure_settle_skipped_without_boundary",
             { activationId, failureCode: failure.code },
           );
-          if (authFailureInputIds === undefined || state.hasPendingWork()) {
-            await this.#host.pauseUnsettledWaitingWork?.(this);
+          const maxInputSequence =
+            authFailureSnapshot?.kind === "legacy_unsupported"
+              ? authFailureSnapshot.maxInputSequence
+              : undefined;
+          await this.#host.pauseUnsettledWaitingWork?.(this, {
+            ...(maxInputSequence !== undefined ? { maxInputSequence } : {}),
+          });
+          return;
+        }
+        if (authFailureSnapshot.waitingInputIds.length === 0) {
+          this.#log(
+            "warn",
+            "runtime.activation.auth_failure_settle_skipped_without_boundary",
+            { activationId, failureCode: failure.code },
+          );
+          if (state.hasPendingWork()) {
+            await this.#host.retryAuthSettlementLater?.(
+              this,
+              "stale_empty_snapshot",
+            );
           }
           return;
         }
         const settled = await state.failUnavailableWaiting({
           minWaitMs: 0,
-          allowedInputIds: authFailureInputIds,
+          allowedInputIds: authFailureSnapshot.waitingInputIds,
           error: terminal.error,
           failure,
           suspendIfEmpty: false,
@@ -2441,7 +2475,12 @@ export class ContextExecutor<TRuntimeSettings> {
             "runtime.activation.auth_failure_settle_unsupported",
             { activationId, failureCode: failure.code },
           );
-          await this.#host.pauseUnsettledWaitingWork?.(this);
+          await this.#host.pauseUnsettledWaitingWork?.(this, {
+            waitingInputIds: authFailureSnapshot.waitingInputIds,
+            ...(authFailureSnapshot.maxInputSequence !== undefined
+              ? { maxInputSequence: authFailureSnapshot.maxInputSequence }
+              : {}),
+          });
           return;
         }
         for (const runId of settled.failedRunIds) {
@@ -2925,6 +2964,29 @@ const requirePersistedSession = async (state: ContextRuntimeStatePort) => {
     );
   }
   return session;
+};
+
+const captureAuthBoundary = async (
+  state: ContextRuntimeStatePort,
+): Promise<WaitingInputSnapshotCapture | undefined> => {
+  if (state.captureWaitingInputSnapshot) {
+    try {
+      return await state.captureWaitingInputSnapshot();
+    } catch (error) {
+      return { kind: "read_failed", error };
+    }
+  }
+  if (state.captureWaitingInputIds) {
+    try {
+      const ids = await state.captureWaitingInputIds();
+      return ids === undefined
+        ? { kind: "legacy_unsupported" }
+        : { kind: "loaded", waitingInputIds: ids };
+    } catch (error) {
+      return { kind: "read_failed", error };
+    }
+  }
+  return undefined;
 };
 
 const configuredRuntimeName = (runtime: unknown): string => {

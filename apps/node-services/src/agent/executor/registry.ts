@@ -34,6 +34,7 @@ import {
   type PreparationSource,
 } from "./context-executor.js";
 import {
+  decodeExecutionContextKey,
   encodeExecutionContextRef,
   type ContextTargetResidency,
   type ExecutionContextRecord,
@@ -41,8 +42,10 @@ import {
   type ExecutionContextStore,
 } from "./context-ref.js";
 import type {
+  AuthSettlementRetryReason,
   DetachedMaintenanceTimer,
   ExecutorHost,
+  UnsettledWaitingBaseline,
 } from "./executor-host.js";
 import {
   type AgentUpdate,
@@ -218,6 +221,8 @@ const IDENTITY_RETRY_MAX_DELAY_MS = 30_000;
 const IDENTITY_NOT_FOUND_GRACE_PERIOD_MS = 2 * 60_000;
 const RESTORE_CONCURRENCY = 5;
 const RESTORE_RETRY_DELAY_MS = 1_000;
+const MAX_AUTH_SETTLEMENT_RETRIES = 3;
+const AUTH_SETTLEMENT_RETRY_BASE_DELAY_MS = 1_000;
 const CONTEXT_PREPARATION_CONCURRENCY = 5;
 const PRESENCE_PREPARATION_CONCURRENCY = 10;
 const PRESENCE_PREPARATION_QUEUE_TIMEOUT_MS = 30_000;
@@ -281,6 +286,7 @@ export class ExecutorRegistry<
       readonly requireReadyTransition?: boolean;
     }
   >();
+  readonly #authSettlementRetries = new Map<string, number>();
   readonly #closeAbort = new AbortController();
   readonly #readyTracker = new ReadyWakeGenerationTracker<TRuntimeSettings>();
   #restoreInProgress = 0;
@@ -382,8 +388,10 @@ export class ExecutorRegistry<
         );
       }
     },
-    pauseUnsettledWaitingWork: (context) =>
-      this.#pauseUnsettledWaitingWork(context),
+    pauseUnsettledWaitingWork: (context, baseline) =>
+      this.#pauseUnsettledWaitingWork(context, baseline),
+    retryAuthSettlementLater: (context, reason, error) =>
+      this.#retryAuthSettlementLater(context, reason, error),
     canRunMaintenance: (runtime) => this.#canRunMaintenance?.(runtime) === true,
     isSuperseded: (context) => this.#isSuperseded(context),
     takeUpQueuedInputSlow: (context, kind, source, wakeTick) =>
@@ -828,6 +836,7 @@ export class ExecutorRegistry<
       if (
         deferred.retryCategory !== "runtime_admission_unavailable" &&
         deferred.retryCategory !== "computer_offline" &&
+        deferred.retryCategory !== "auth_settlement_retry" &&
         deferred.retryCategory !== "default"
       ) {
         continue;
@@ -1006,9 +1015,9 @@ export class ExecutorRegistry<
     delivery: ExecutionContextMessageDelivery,
   ): Promise<{ readonly agentRunRef: string }> {
     return this.#duringOpen(async () => {
-      this.#pausedUnavailableRestores.delete(
-        encodeExecutionContextRef(delivery.target),
-      );
+      const key = encodeExecutionContextRef(delivery.target);
+      this.#pausedUnavailableRestores.delete(key);
+      this.#authSettlementRetries.delete(key);
       const context = await this.#ensureMaterializedContext(
         delivery.target,
         false,
@@ -1107,9 +1116,9 @@ export class ExecutorRegistry<
     return this.#duringOpen(
       () =>
         this.#agentLifecycle.runContext(ref, async () => {
-          this.#pausedUnavailableRestores.delete(
-            encodeExecutionContextRef(ref),
-          );
+          const key = encodeExecutionContextRef(ref);
+          this.#pausedUnavailableRestores.delete(key);
+          this.#authSettlementRetries.delete(key);
           const context = await this.#ensureMaterializedContext(ref, false);
           await this.#activateWithReadyTracking(context, "start");
           this.#readyTracker.clearKey(context.key);
@@ -1123,9 +1132,9 @@ export class ExecutorRegistry<
       () =>
         this.#agentLifecycle.runContext(ref, async () => {
           this.#assertAgentAvailable(ref.agentId);
-          this.#pausedUnavailableRestores.delete(
-            encodeExecutionContextRef(ref),
-          );
+          const key = encodeExecutionContextRef(ref);
+          this.#pausedUnavailableRestores.delete(key);
+          this.#authSettlementRetries.delete(key);
           const record = await this.#contextStore.get(ref);
           if (!record) {
             throw new AgentManagerError(
@@ -1253,7 +1262,7 @@ export class ExecutorRegistry<
                     context.runtime,
                   )))
               ) {
-                await context.requestActive("agent_update");
+                await this.#activateWithReadyTracking(context, "agent_update");
               }
             } catch (error) {
               // The callback must return before TeamHub can commit active.
@@ -1300,7 +1309,7 @@ export class ExecutorRegistry<
     );
     if (requestStoredTarget && ensured.record.targetResidency === "active") {
       context.trackTransition(
-        context.requestActive("ensure_binding"),
+        this.#activateWithReadyTracking(context, "ensure_binding"),
         "activation.ensure_failed",
       );
     }
@@ -1754,7 +1763,7 @@ export class ExecutorRegistry<
       materializationMs: startedAt - preparationStartedAt,
     });
     try {
-      await context.requestActive(source);
+      await this.#activateWithReadyTracking(context, source);
       logger.log("info", "binding.preparation_completed", {
         durationMs: elapsedMs(startedAt),
         queueWaitMs,
@@ -1828,7 +1837,11 @@ export class ExecutorRegistry<
         // An accepted foreground input shared the failed preparation attempt.
         // Give that input one ordinary activation attempt after the shared
         // transition settles; authorization is checked again before starting.
-        await context.requestActive("preparation_input_recovery", false);
+        await this.#activateWithReadyTracking(
+          context,
+          "preparation_input_recovery",
+          false,
+        );
         return { status: "skipped" };
       }
       if (isActivationPending(error)) {
@@ -1880,7 +1893,7 @@ export class ExecutorRegistry<
           record.targetResidency === "active" &&
           !this.#lazyRestoreReasons.has(key)
         ) {
-          await context.requestActive("materialize");
+          await this.#activateWithReadyTracking(context, "materialize");
         }
       } catch (error) {
         if (!(error instanceof TerminalExecutionContextError)) throw error;
@@ -2196,6 +2209,7 @@ export class ExecutorRegistry<
           );
         }
         this.#pausedUnavailableRestores.delete(key);
+        this.#authSettlementRetries.delete(key);
         this.#readyTracker.clearKey(key);
         this.#contextLogger(record.ref).log(
           "info",
@@ -2205,6 +2219,7 @@ export class ExecutorRegistry<
         if (
           this.#shouldSuspendRestoreFailure(record.ref, activeRuntime, error)
         ) {
+          this.#authSettlementRetries.delete(key);
           await this.#suspendRestoreTarget(
             current,
             activeRuntime,
@@ -2215,8 +2230,12 @@ export class ExecutorRegistry<
         }
         if (
           !this.#isRecoverableRestoreFailure(record.ref, activeRuntime, error)
-        )
+        ) {
+          if (!this.#deferredContextRestores.has(key)) {
+            this.#authSettlementRetries.delete(key);
+          }
           throw error;
+        }
         await this.#scheduleRestoreRetry(
           current,
           bootstrap,
@@ -2335,6 +2354,11 @@ export class ExecutorRegistry<
       },
       onPauseConvergence: async () => {
         const context = this.#contexts.get(key);
+        const persisted = await this.#contextStore
+          .get(record.ref)
+          .catch(() => null);
+        if (persisted?.terminalReason !== undefined) return;
+        const effectiveRecord = persisted ?? record;
         let pausedAtMaxInputSequence = context?.observedWaitingInputSequence();
         let observedIds = context?.observedWaitingInputIds();
         if (
@@ -2356,7 +2380,7 @@ export class ExecutorRegistry<
           return;
         }
         this.#pausedUnavailableRestores.set(key, {
-          record,
+          record: effectiveRecord,
           runtime,
           ...(pausedAtMaxInputSequence !== undefined
             ? { pausedAtMaxInputSequence }
@@ -2385,6 +2409,7 @@ export class ExecutorRegistry<
     const key = encodeExecutionContextRef(ref);
     this.#readyTracker.clearKey(key);
     this.#pausedUnavailableRestores.delete(key);
+    this.#authSettlementRetries.delete(key);
     const deferred = this.#deferredContextRestores.get(key);
     if (!deferred) return;
     clearTimeout(deferred.timer);
@@ -2403,6 +2428,15 @@ export class ExecutorRegistry<
     for (const [key, paused] of this.#pausedUnavailableRestores) {
       if (paused.record.ref.agentId !== agentId) continue;
       this.#pausedUnavailableRestores.delete(key);
+    }
+    for (const key of this.#authSettlementRetries.keys()) {
+      try {
+        if (decodeExecutionContextKey(key).agentId === agentId) {
+          this.#authSettlementRetries.delete(key);
+        }
+      } catch {
+        // Ignore malformed context keys defensively.
+      }
     }
     return cleared;
   }
@@ -2477,7 +2511,24 @@ export class ExecutorRegistry<
     }
   }
 
-  #pauseUnsettledWaitingWork(context: ContextExecutor<TRuntimeSettings>): void {
+  async #resolveCurrentPersistedRecord(
+    context: ContextExecutor<TRuntimeSettings>,
+  ): Promise<ExecutionContextRecord | null> {
+    try {
+      const persisted = await this.#contextStore.get(context.ref);
+      if (!persisted || persisted.terminalReason !== undefined) return null;
+      return persisted;
+    } catch {
+      return context.record.terminalReason === undefined
+        ? { ...context.record, targetResidency: context.targetResidency }
+        : null;
+    }
+  }
+
+  async #pauseUnsettledWaitingWork(
+    context: ContextExecutor<TRuntimeSettings>,
+    baseline?: UnsettledWaitingBaseline,
+  ): Promise<void> {
     const key = context.key;
     if (
       this.#closeAbort.signal.aborted ||
@@ -2486,18 +2537,127 @@ export class ExecutorRegistry<
     ) {
       return;
     }
-    const pausedAtMaxInputSequence = context.observedWaitingInputSequence();
-    const observedIds = context.observedWaitingInputIds();
+    const effectiveRecord = await this.#resolveCurrentPersistedRecord(context);
+    if (
+      !effectiveRecord ||
+      this.#closeAbort.signal.aborted ||
+      this.#deletingAgents.has(context.ref.agentId) ||
+      this.#terminalContextKeys.has(key)
+    ) {
+      return;
+    }
+    this.#authSettlementRetries.delete(key);
+    // If a matching ready transition arrived while activation or the 405 RPC
+    // was in flight, consume it once and schedule an immediate retry instead
+    // of parking behind requireReadyTransition.
+    const scopeKey = this.#scopeKey(context.runtime);
+    const readyGenBefore = this.#readyTracker.inFlightGeneration(key, scopeKey);
+    if (this.#readyTracker.hasNewer(key, scopeKey, readyGenBefore)) {
+      this.#readyTracker.markShortCircuited(key, scopeKey);
+      this.#pausedUnavailableRestores.delete(key);
+      if (!this.#deferredContextRestores.has(key)) {
+        this.#armDeferredRestore(key, 0, {
+          record: effectiveRecord,
+          bootstrap: "restored",
+          runtime: context.runtime,
+          retryAttempt: 0,
+          retryCategory: "runtime_admission_unavailable",
+          categoryAttempts: new Map(),
+          accumulatedWaitMs: 0,
+        });
+      }
+      return;
+    }
+    // Pause baseline must stay strictly immutable from the pre-activation
+    // snapshot — never copy mutable state that may include concurrent arrivals.
+    this.#readyTracker.clearKey(key);
     this.#pausedUnavailableRestores.set(key, {
-      record: context.record,
+      record: effectiveRecord,
       runtime: context.runtime,
       requireReadyTransition: true,
-      ...(pausedAtMaxInputSequence !== undefined
-        ? { pausedAtMaxInputSequence }
+      ...(baseline?.maxInputSequence !== undefined
+        ? { pausedAtMaxInputSequence: baseline.maxInputSequence }
         : {}),
-      ...(observedIds !== undefined
-        ? { pausedAtWaitingInputIds: new Set(observedIds) }
+      ...(baseline?.waitingInputIds !== undefined
+        ? { pausedAtWaitingInputIds: new Set(baseline.waitingInputIds) }
         : {}),
+    });
+  }
+
+  async #retryAuthSettlementLater(
+    context: ContextExecutor<TRuntimeSettings>,
+    reason: AuthSettlementRetryReason,
+    error?: unknown,
+  ): Promise<void> {
+    const key = context.key;
+    if (
+      this.#closePromise ||
+      this.#closeAbort.signal.aborted ||
+      this.#deletingAgents.has(context.ref.agentId) ||
+      this.#terminalContextKeys.has(key)
+    ) {
+      return;
+    }
+    const effectiveRecord = await this.#resolveCurrentPersistedRecord(context);
+    if (
+      !effectiveRecord ||
+      effectiveRecord.targetResidency !== "active" ||
+      this.#closePromise ||
+      this.#closeAbort.signal.aborted ||
+      this.#deletingAgents.has(context.ref.agentId) ||
+      this.#terminalContextKeys.has(key)
+    ) {
+      return;
+    }
+    const attempts = (this.#authSettlementRetries.get(key) ?? 0) + 1;
+    if (attempts > MAX_AUTH_SETTLEMENT_RETRIES) {
+      this.#authSettlementRetries.delete(key);
+      this.#contextLogger(context.ref).log(
+        "warn",
+        "activation.auth_settlement_retry_exhausted",
+        { reason, attempts: attempts - 1, ...(error ? { error } : {}) },
+      );
+      return;
+    }
+    this.#authSettlementRetries.set(key, attempts);
+    this.#pausedUnavailableRestores.delete(key);
+    if (this.#deferredContextRestores.has(key)) return;
+    const scopeKey = this.#scopeKey(context.runtime);
+    const readyGenBefore = this.#readyTracker.inFlightGeneration(key, scopeKey);
+    const recoveredInFlight = this.#readyTracker.hasNewer(
+      key,
+      scopeKey,
+      readyGenBefore,
+    );
+    if (recoveredInFlight) {
+      this.#readyTracker.markShortCircuited(key, scopeKey);
+    }
+    const defaultDelayMs =
+      AUTH_SETTLEMENT_RETRY_BASE_DELAY_MS * 2 ** (attempts - 1);
+    const baseDelayMs =
+      typeof this.#restoreRetryDelayMs === "number"
+        ? Math.min(this.#restoreRetryDelayMs, defaultDelayMs)
+        : defaultDelayMs;
+    const delayMs =
+      recoveredInFlight || reason === "stale_empty_snapshot" ? 0 : baseDelayMs;
+    this.#contextLogger(context.ref).log(
+      "warn",
+      "activation.auth_settlement_retry_scheduled",
+      {
+        reason,
+        retryAttempt: attempts,
+        retryDelayMs: delayMs,
+        ...(error ? { error } : {}),
+      },
+    );
+    this.#armDeferredRestore(key, delayMs, {
+      record: effectiveRecord,
+      bootstrap: "restored",
+      runtime: context.runtime,
+      retryAttempt: attempts,
+      retryCategory: "auth_settlement_retry",
+      categoryAttempts: new Map([["auth_settlement_retry", attempts]]),
+      accumulatedWaitMs: 0,
     });
   }
 
@@ -2528,8 +2688,14 @@ export class ExecutorRegistry<
         return;
       }
       // A failure backoff stands; the restored Runtime reads its work, and
-      // the waiting-Run scan covers a restore that stays cold.
-      if (deferred) return;
+      // the waiting-Run scan covers a restore that stays cold. Yield only an
+      // auth-settlement retry timer so a fresh wake/scan can immediately
+      // re-freeze and settle once transient work-state reads recover.
+      if (deferred) {
+        if (deferred.retryCategory !== "auth_settlement_retry") return;
+        clearTimeout(deferred.timer);
+        this.#deferredContextRestores.delete(key);
+      }
       const paused = this.#pausedUnavailableRestores.get(key);
       if (paused) {
         const readyNow =
@@ -2590,12 +2756,20 @@ export class ExecutorRegistry<
       current.invalidateWaitingInputSnapshotBefore(wakeTick);
       // TeamHub needs no residency write for a Context that already targets
       // active residency; only a suspended one is recorded as wanted again.
-      await this.#activateWithReadyTracking(
-        current,
-        "queued_input",
-        current.targetResidency !== "active",
-      );
+      try {
+        await this.#activateWithReadyTracking(
+          current,
+          "queued_input",
+          current.targetResidency !== "active",
+        );
+      } catch (error) {
+        if (!this.#deferredContextRestores.has(key)) {
+          this.#authSettlementRetries.delete(key);
+        }
+        throw error;
+      }
       this.#pausedUnavailableRestores.delete(key);
+      this.#authSettlementRetries.delete(key);
       this.#readyTracker.clearKey(key);
       current.notifyQueuedInput(kind);
     });
@@ -2636,7 +2810,9 @@ export class ExecutorRegistry<
   ): Promise<void> {
     const released = (await this.#contextStore.releaseIfIdle?.(ref)) === true;
     if (released) {
-      this.#pausedUnavailableRestores.delete(encodeExecutionContextRef(ref));
+      const key = encodeExecutionContextRef(ref);
+      this.#pausedUnavailableRestores.delete(key);
+      this.#authSettlementRetries.delete(key);
     }
     if (released && detachedTimers.length > 0) {
       this.#scheduleDetachedMaintenanceTimers(
@@ -3619,6 +3795,7 @@ export class ExecutorRegistry<
     this.#terminalContextStops.clear();
     this.#readyTracker.clear();
     this.#pausedUnavailableRestores.clear();
+    this.#authSettlementRetries.clear();
     if (failures.length > 0) {
       throw new AggregateError(failures, "Executor registry close failed");
     }
