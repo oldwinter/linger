@@ -2052,7 +2052,7 @@ export class ExecutorRegistry<
     runtime: TRuntimeSettings,
     error: unknown,
     retryAttempt: number,
-    state?: RestoreRetryState,
+    state?: RestoreRetryState & { readonly singleShotReadFailed?: boolean },
   ): Promise<void> {
     const key = encodeExecutionContextRef(record.ref);
     if (
@@ -2086,6 +2086,9 @@ export class ExecutorRegistry<
           retryCategory,
           categoryAttempts,
           accumulatedWaitMs: previousAccumulatedWaitMs,
+          ...(state?.singleShotReadFailed
+            ? { singleShotReadFailed: true }
+            : {}),
         });
       }
       return;
@@ -2137,6 +2140,7 @@ export class ExecutorRegistry<
         state?.overrideDelayMs === undefined
           ? previousAccumulatedWaitMs + retryDelayMs
           : previousAccumulatedWaitMs,
+      ...(state?.singleShotReadFailed ? { singleShotReadFailed: true } : {}),
     });
   }
 
@@ -2263,14 +2267,18 @@ export class ExecutorRegistry<
         if (!isStillValid()) return;
         if (!(error instanceof TeamHubRuntimeStateError) || !error.retryable)
           throw error;
-        this.#authSettlementRetries.delete(key);
         await this.#scheduleRestoreRetry(
           record,
           bootstrap,
           runtime,
           error,
           nextAttemptFor(error, runtime),
-          { categoryAttempts, accumulatedWaitMs, readyGenBefore },
+          {
+            categoryAttempts,
+            accumulatedWaitMs,
+            readyGenBefore,
+            ...(singleShotReadFailed ? { singleShotReadFailed: true } : {}),
+          },
         );
         return;
       }
@@ -2347,19 +2355,28 @@ export class ExecutorRegistry<
         if (
           !this.#isRecoverableRestoreFailure(record.ref, activeRuntime, error)
         ) {
-          if (!this.#deferredContextRestores.has(key)) {
+          if (activationStarted && !this.#deferredContextRestores.has(key)) {
             this.#authSettlementRetries.delete(key);
           }
           throw error;
         }
-        this.#authSettlementRetries.delete(key);
+        if (activationStarted) {
+          this.#authSettlementRetries.delete(key);
+        }
         await this.#scheduleRestoreRetry(
           current,
           bootstrap,
           activeRuntime,
           error,
           nextAttemptFor(error, activeRuntime),
-          { categoryAttempts, accumulatedWaitMs, readyGenBefore },
+          {
+            categoryAttempts,
+            accumulatedWaitMs,
+            readyGenBefore,
+            ...(!activationStarted && singleShotReadFailed
+              ? { singleShotReadFailed: true }
+              : {}),
+          },
         );
       }
     } finally {
@@ -2855,7 +2872,11 @@ export class ExecutorRegistry<
       // auth-settlement retry timer so a fresh wake/scan can immediately
       // re-freeze and settle once transient work-state reads recover.
       if (deferred) {
-        if (deferred.retryCategory !== "auth_settlement_retry") return;
+        if (
+          deferred.retryCategory !== "auth_settlement_retry" ||
+          deferred.singleShotReadFailed
+        )
+          return;
         this.#cancelDeferredRestore(key);
       }
       const paused = this.#pausedUnavailableRestores.get(key);
