@@ -52,8 +52,10 @@ func TestR11JoinSlotRace(t *testing.T) {
 	wg.Wait()
 }
 
-// P1-4: dual-unsupported status settles the tracker once (legacy signal
-// or explicit unsupported) — never hangs, never falsely succeeds.
+// P1-4: dual-unsupported status — an explicitly validated legacy loaded
+// state settles the tracker once; without one the caller-visible result
+// is unsupported while ownership stays retained (Round-12 semantics:
+// never hangs, never falsely succeeds, never releases a queued load).
 func TestR11DualUnsupportedSettles(t *testing.T) {
 	newBackend := func(t *testing.T, primaryStatus int, legacyPresent bool) *OMLXBackend {
 		t.Helper()
@@ -69,7 +71,7 @@ func TestR11DualUnsupportedSettles(t *testing.T) {
 				w.WriteHeader(http.StatusNotFound)
 			case r.URL.Path == "/v1/models":
 				if legacyPresent {
-					_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"fake/Model-Q4"}]}`))
+					_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"fake/Model-Q4","loaded":true}]}`))
 				} else {
 					_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
 				}
@@ -97,14 +99,16 @@ func TestR11DualUnsupportedSettles(t *testing.T) {
 		if !errors.Is(err, errOMLXStatusUnsupported) {
 			t.Fatalf("LoadModel err=%v, want explicit unsupported (never false success/hang)", err)
 		}
-		waitFor(t, "tracker settled unsupported", func() bool {
-			return !backend.PendingAsyncLoad("fake/Model-Q4")
-		})
-		// Unload proceeds (bounded) instead of timing out behind a hung tracker.
+		// Round-12: the unsupported RESULT is published, but ownership is
+		// retained — the queued load may still commit server-side, so an
+		// unload must refuse success (never acknowledge an undoable idle).
+		if !backend.PendingAsyncLoad("fake/Model-Q4") {
+			t.Fatal("unsupported result released queued-load ownership")
+		}
 		unloadCtx, unloadCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer unloadCancel()
-		if err := backend.UnloadModel(unloadCtx, "fake/Model-Q4"); err != nil {
-			t.Fatalf("UnloadModel after unsupported settle: %v", err)
+		if err := backend.UnloadModel(unloadCtx, "fake/Model-Q4"); err == nil {
+			t.Fatal("UnloadModel acknowledged success behind unconfirmed queued load")
 		}
 	})
 

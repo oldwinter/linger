@@ -159,11 +159,13 @@ type pendingCrashRestart struct {
 	// (legacy attempts have no backend worker; their attempt cleanup
 	// closes it so reservation waiters never hang).
 	workerDoneOnce sync.Once
-	// expectGen/expectExited are the immutable original-load binding
-	// captured at backend admission (via the binding slot), carried into
-	// retention and corrective drain without ever being recaptured.
+	// expectGen/expectExited/expectDone are the immutable original-load
+	// binding captured at backend admission (via the binding slot),
+	// carried into retention and corrective drain without ever being
+	// recaptured or re-looked-up by model ID.
 	expectGen    uint64
 	expectExited chan struct{}
+	expectDone   chan struct{}
 	// attemptStamp is the policy-clock timestamp charged at Phase 4, used
 	// to uncharge a stale-admission-deferred attempt.
 	attemptStamp time.Time
@@ -1906,7 +1908,7 @@ func (l *Library) runCrashAutoRestartAttempt(
 	retained := false
 	if backend, _ := l.backendForModelLoad(modelID); backend != nil {
 		if checker, ok := backend.(interface{ PendingAsyncLoad(string) bool }); ok && checker.PendingAsyncLoad(modelID) {
-			handoffGen, handoffExited := pending.expectGen, pending.expectExited
+			handoffGen, handoffExited, handoffDone := pending.expectGen, pending.expectExited, pending.expectDone
 			if handoffGen == 0 {
 				// No operation was ever admitted (e.g. failed pre-POST
 				// readiness): never retain or drain for this attempt.
@@ -1917,7 +1919,7 @@ func (l *Library) runCrashAutoRestartAttempt(
 				goto retentionDone
 			}
 			l.wg.Add(1)
-			go l.retainReservationUntilAsyncSettled(backend, modelID, pending, epoch, stopGen, handoffGen, handoffExited)
+			go l.retainReservationUntilAsyncSettled(backend, modelID, pending, epoch, stopGen, handoffGen, handoffExited, handoffDone)
 			retained = true
 			reservationTransferred = true
 		}
@@ -1936,24 +1938,40 @@ retentionDone:
 // caller-context timeouts must not release ownership into a second POST).
 // On settlement it corrective-drains if the epoch was superseded, then
 // releases the reservation.
-func (l *Library) retainReservationUntilAsyncSettled(backend LoadableBackend, modelID string, pending *pendingCrashRestart, epoch, stopGen uint64, expectGen uint64, expectExited chan struct{}) {
+func (l *Library) retainReservationUntilAsyncSettled(backend LoadableBackend, modelID string, pending *pendingCrashRestart, epoch, stopGen uint64, expectGen uint64, expectExited, expectDone chan struct{}) {
 	defer l.wg.Done()
 	defer l.releaseLoadReservation(pending.reservation)
-	settler, ok := backend.(interface {
-		WaitModelLoadSettled(ctx context.Context, modelID string) error
-	})
-	if !ok {
-		return
-	}
-	for {
-		if l.ctx.Err() != nil {
+	if expectDone != nil {
+		// Select directly on the ORIGINAL operation's done channel,
+		// carried from admission: a stale generation (replacement
+		// accepted a fresh operation for this model) wakes here via
+		// the original done/exited and releases immediately instead
+		// of waiting on the replacement's settlement. Never look the
+		// current operation up by model ID before this check.
+		select {
+		case <-expectDone:
+		case <-expectExited:
+			return
+		case <-l.ctx.Done():
 			return
 		}
-		settleCtx, cancel := context.WithTimeout(l.ctx, crashBackendDrainTimeout)
-		err := settler.WaitModelLoadSettled(settleCtx, modelID)
-		cancel()
-		if err == nil {
-			break
+	} else {
+		settler, ok := backend.(interface {
+			WaitModelLoadSettled(ctx context.Context, modelID string) error
+		})
+		if !ok {
+			return
+		}
+		for {
+			if l.ctx.Err() != nil {
+				return
+			}
+			settleCtx, cancel := context.WithTimeout(l.ctx, crashBackendDrainTimeout)
+			err := settler.WaitModelLoadSettled(settleCtx, modelID)
+			cancel()
+			if err == nil {
+				break
+			}
 		}
 	}
 	l.mu.Lock()
@@ -1961,7 +1979,7 @@ func (l *Library) retainReservationUntilAsyncSettled(backend LoadableBackend, mo
 	intentCurrent := st != nil && st.epoch == epoch && st.desiredLoaded
 	l.mu.Unlock()
 	if !intentCurrent {
-		l.drainFencedBackendLoad(backend, modelID, pending.reservation, expectGen, expectExited)
+		l.drainFencedBackendLoad(backend, modelID, pending.reservation, expectGen, expectExited, expectDone)
 	}
 }
 
@@ -2032,6 +2050,7 @@ func (l *Library) executeCrashAutoRestartLoad(
 		if bindingSlot.gen != 0 {
 			pending.expectGen = bindingSlot.gen
 			pending.expectExited = bindingSlot.exited
+			pending.expectDone = bindingSlot.done
 		}
 		if attemptCtx.Err() != nil {
 			return cancelled(attemptCtx.Err())

@@ -2832,7 +2832,7 @@ func unloadBackendModelForGeneration(ctx context.Context, backend LoadableBacken
 // unload if it landed loaded, and confirm idle. Corrective cleanup is
 // bound strictly to the owning reservation: if a newer owner holds the
 // model, this stale worker must never unload it.
-func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string, ownReservation *loadReservation, expectGen uint64, expectExited chan struct{}) {
+func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string, ownReservation *loadReservation, expectGen uint64, expectExited, expectDone chan struct{}) {
 	unloadable, ok := backend.(IdleUnloadableBackend)
 	if !ok {
 		return
@@ -2877,25 +2877,56 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 	}
 	// Accepted async (HTTP 202) operations are owned by the backend until
 	// confirmed terminal settlement; a queued loaded:false snapshot is not
-	// settlement. Wait for the owner's terminal signal first.
-	if settler, ok := backend.(interface {
-		WaitModelLoadSettled(ctx context.Context, modelID string) error
-	}); ok {
-		// Ownership is retained by the backend across polling timeouts:
-		// keep waiting (fresh bounded contexts) until actual settlement,
-		// ownership loss, or library shutdown. A settlement timeout is
-		// never treated as settled.
-		for {
-			if !owns() || l.ctx.Err() != nil {
-				break
-			}
-			settleCtx, settleCancel := context.WithTimeout(l.ctx, crashBackendDrainTimeout)
-			err := settler.WaitModelLoadSettled(settleCtx, modelID)
-			settleCancel()
-			if err == nil {
-				break
+	// settlement. Wait for the ORIGINAL operation's done channel (carried
+	// from admission) first and reject a stale generation before any
+	// model-ID lookup, so a replacement operation can never rebind this
+	// drain to its own settlement. Backends without a carried done fall
+	// back to the model-ID settler lookup.
+	waitOwnership := func() bool {
+		if expectGen != 0 && genStale() {
+			return false
+		}
+		if expectDone != nil {
+			for {
+				if !owns() || genStale() {
+					return false
+				}
+				select {
+				case <-expectDone:
+					return true
+				case <-expectExited:
+					return false
+				case <-l.ctx.Done():
+					return true
+				case <-time.After(crashBackendDrainTimeout):
+					// Renew ownership checks; a timeout alone is
+					// never treated as settlement.
+				}
 			}
 		}
+		if settler, ok := backend.(interface {
+			WaitModelLoadSettled(ctx context.Context, modelID string) error
+		}); ok {
+			// Ownership is retained by the backend across polling timeouts:
+			// keep waiting (fresh bounded contexts) until actual settlement,
+			// ownership loss, or library shutdown. A settlement timeout is
+			// never treated as settled.
+			for {
+				if !owns() || l.ctx.Err() != nil {
+					break
+				}
+				settleCtx, settleCancel := context.WithTimeout(l.ctx, crashBackendDrainTimeout)
+				err := settler.WaitModelLoadSettled(settleCtx, modelID)
+				settleCancel()
+				if err == nil {
+					break
+				}
+			}
+		}
+		return true
+	}
+	if !waitOwnership() {
+		return
 	}
 	refreshRow := func() (*wire.LocalModel, bool) {
 		refreshCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -3063,11 +3094,11 @@ func (l *Library) runBackendLoadActionWithOptions(
 			if !allowed {
 				func() {
 					var drainGen uint64
-					var drainExited chan struct{}
+					var drainExited, drainDone chan struct{}
 					if opts.bindingSlot != nil {
-						drainGen, drainExited = opts.bindingSlot.gen, opts.bindingSlot.exited
+						drainGen, drainExited, drainDone = opts.bindingSlot.gen, opts.bindingSlot.exited, opts.bindingSlot.done
 					}
-					l.drainFencedBackendLoad(backend, modelID, opts.workerReservation, drainGen, drainExited)
+					l.drainFencedBackendLoad(backend, modelID, opts.workerReservation, drainGen, drainExited, drainDone)
 				}()
 				fenced := crashRestartFencedRefusal
 				answer.give(&fenced)
@@ -3078,7 +3109,7 @@ func (l *Library) runBackendLoadActionWithOptions(
 		var refusal *wire.LocalModelActionRefusal
 		if err != nil {
 			refusalCode := CodeLoadFailed
-			if errors.Is(err, errOMLXDeliberateStop) || errors.Is(err, errOMLXGenerationChanged) {
+			if errors.Is(err, errOMLXDeliberateStop) || errors.Is(err, errOMLXGenerationChanged) || errors.Is(err, errOMLXProcessExited) {
 				// Deliberate-stop / generation fencing is cancellation,
 				// never a retryable load failure.
 				refusalCode = "CANCELLED"
