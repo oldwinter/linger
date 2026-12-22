@@ -1889,4 +1889,78 @@ describe("Codex Round 2 regressions (all 11 P1 + 4 P2 findings)", () => {
     );
     noopView.unmount();
   });
+
+  it("resets PreviewSessionExpiryNotice after manual refresh even when renewed session shares the same expires_at second", async () => {
+    const runtime = createDocumentTestRuntime();
+    const doc = await seedRoomUpload(
+      runtime,
+      "same-second-expiry-refresh",
+      {
+        file: new File(["# Title\n\nBody text"], "readme.md", {
+          type: "text/markdown",
+        }),
+        representationFormat: "markdown",
+      },
+      "tenant-northstar",
+    );
+
+    const sameExpiresAt = new Date(Date.now() + 60_000).toISOString();
+    let sessionCount = 0;
+    runtime.server.on(
+      "POST",
+      "/v0/document-versions/{documentVersionId}/preview-sessions",
+      () => {
+        sessionCount += 1;
+        return {
+          expires_at: sameExpiresAt,
+          preview_url: `https://preview.example.test/v0/document-previews/tok-${sessionCount}/readme.md`,
+        };
+      },
+    );
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const view = render(
+        <MemoryRouter>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <DocumentVersionPreview client={runtime.client} document={doc} />
+          </TeamHubRuntimeProvider>
+        </MemoryRouter>,
+      );
+
+      expect(await screen.findByTestId("md-preview-editor")).toBeVisible();
+
+      // Edit draft so editor is dirty before session expires.
+      fireEvent.click(screen.getByTestId("md-preview-block-paragraph"));
+      fireEvent.change(screen.getByTestId("md-inline-block-input"), {
+        target: { value: "Dirty draft kept across same-second refresh" },
+      });
+
+      // Advance clock past expires_at so the Refresh preview notice appears.
+      act(() => {
+        vi.advanceTimersByTime(61_000);
+      });
+      const refreshButton = await screen.findByRole("button", {
+        name: "Refresh preview",
+      });
+      expect(refreshButton).toBeVisible();
+
+      // Re-align system time (simulating real server time before expires_at) and click Refresh preview.
+      vi.setSystemTime(Date.parse(sameExpiresAt) - 30_000);
+      fireEvent.click(refreshButton);
+
+      await waitFor(() => {
+        expect(
+          screen.queryByRole("button", { name: "Refresh preview" }),
+        ).toBeNull();
+      });
+      expect(sessionCount).toBeGreaterThanOrEqual(2);
+      expect(screen.getByTestId("md-inline-block-input")).toHaveValue(
+        "Dirty draft kept across same-second refresh",
+      );
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

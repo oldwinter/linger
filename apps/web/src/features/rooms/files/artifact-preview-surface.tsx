@@ -125,6 +125,7 @@ export function ArtifactPreviewSurface({
     null,
   );
   const [loadAttempt, setLoadAttempt] = useState(0);
+  const [sessionRefreshCount, setSessionRefreshCount] = useState(0);
   const mountedRef = useRef(true);
   const activeTransferRef = useRef<AbortController | null>(null);
   const leaveGuardRef = useRef<MarkdownEditorLeaveGuard | null>(null);
@@ -595,6 +596,7 @@ export function ArtifactPreviewSurface({
               previewUrl: session.preview_url,
             };
           });
+          setSessionRefreshCount((count) => count + 1);
         })
         .catch(() => {
           if (hasUnsavedDraft()) {
@@ -817,6 +819,7 @@ export function ArtifactPreviewSurface({
       {!error && preview ? (
         <PreviewSessionExpiryNotice
           expiresAt={preview.expiresAt}
+          key={`${preview.previewUrl ?? ""}:${sessionRefreshCount}`}
           onRefresh={handleRefreshPreviewSession}
         />
       ) : null}

@@ -112,6 +112,7 @@ export function DocumentVersionPreview({
 }) {
   const t = useT();
   const [attempt, setAttempt] = useState(0);
+  const [sessionRefreshCount, setSessionRefreshCount] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [backgroundLoadError, setBackgroundLoadError] = useState<string | null>(
     null,
@@ -631,6 +632,7 @@ export function DocumentVersionPreview({
               previewUrl: session.preview_url,
             };
           });
+          setSessionRefreshCount((count) => count + 1);
         })
         .catch(() => {
           if (hasUnsavedDraft()) {
@@ -802,6 +804,7 @@ export function DocumentVersionPreview({
     <div className="flex h-full min-h-0 flex-col" data-document-version-preview>
       <PreviewSessionExpiryNotice
         expiresAt={preview.expiresAt}
+        key={`${preview.previewUrl ?? ""}:${sessionRefreshCount}`}
         onRefresh={handleRefreshPreviewSession}
       />
       {backgroundLoadError ? (
