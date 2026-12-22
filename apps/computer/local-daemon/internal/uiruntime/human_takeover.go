@@ -1565,27 +1565,43 @@ func (c *HumanTakeoverController) countdownLoop(done chan struct{}) {
 			waitDur = c.tickInterval
 			isTick = true
 		}
+		targetMono := nowMono + waitDur
 		c.mu.Unlock()
 
+		notifyTickIfStillPaused := func() {
+			if !isTick {
+				return
+			}
+			c.mu.Lock()
+			if !c.closed && c.status == HumanTakeoverStatusPausedCountdown {
+				now := c.clock.NowMono()
+				if c.resumeAtMono > now {
+					c.stateSeq++
+					c.enqueueNotifyLocked()
+				}
+			}
+			c.mu.Unlock()
+		}
+
 		stopTimer()
-		timer = c.clock.NewTimer(waitDur)
+		rem := targetMono - c.clock.NowMono()
+		if rem <= 0 {
+			notifyTickIfStillPaused()
+			continue
+		}
+		timer = c.clock.NewTimer(rem)
+		if c.clock.NowMono() >= targetMono {
+			// Clock reached or passed targetMono while arming the timer; stop
+			// the overshot timer immediately and re-evaluate deadline now.
+			stopTimer()
+			notifyTickIfStillPaused()
+			continue
+		}
 		select {
 		case <-c.countdownWake:
 			continue
 		case <-timer.C():
-			if isTick {
-				c.mu.Lock()
-				if !c.closed && c.status == HumanTakeoverStatusPausedCountdown {
-					now := c.clock.NowMono()
-					if c.resumeAtMono > now {
-						c.stateSeq++
-						c.enqueueNotifyLocked()
-						c.mu.Unlock()
-						continue
-					}
-				}
-				c.mu.Unlock()
-			}
+			notifyTickIfStillPaused()
 		}
 	}
 }

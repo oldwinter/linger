@@ -139,6 +139,60 @@ func (c *fakeMonoClock) NewTimer(d time.Duration) MonotonicTimer {
 	return tm
 }
 
+func (c *fakeMonoClock) WaitForActiveTimerAt(t *testing.T, deadline time.Duration) {
+	t.Helper()
+	waitUntil := time.Now().Add(2 * time.Second)
+	for {
+		c.mu.Lock()
+		armed := false
+		for _, tm := range c.timers {
+			tm.mu.Lock()
+			if !tm.stopped && !tm.fired && tm.deadline == deadline {
+				armed = true
+			}
+			tm.mu.Unlock()
+			if armed {
+				break
+			}
+		}
+		c.mu.Unlock()
+		if armed {
+			return
+		}
+		if time.Now().After(waitUntil) {
+			t.Fatalf("timed out waiting for active timer at deadline %v", deadline)
+		}
+		select {
+		case <-c.onTimerArmed:
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+func (c *fakeMonoClock) WaitForNoActiveTimers(t *testing.T) {
+	t.Helper()
+	waitUntil := time.Now().Add(2 * time.Second)
+	for {
+		c.mu.Lock()
+		active := 0
+		for _, tm := range c.timers {
+			tm.mu.Lock()
+			if !tm.stopped && !tm.fired {
+				active++
+			}
+			tm.mu.Unlock()
+		}
+		c.mu.Unlock()
+		if active == 0 {
+			return
+		}
+		if time.Now().After(waitUntil) {
+			t.Fatalf("timed out waiting for active timers to stop (remaining=%d)", active)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 type fakeInputMonitor struct {
 	mu       sync.Mutex
 	degraded bool
@@ -862,10 +916,12 @@ func TestHumanTakeoverFirstLargePointerMoveAfterResumePausesAndJitterIgnored(t *
 	if !ctrl.IsPaused() {
 		t.Fatal("expected initial large move to pause")
 	}
+	clk.WaitForActiveTimerAt(t, clk.NowMono()+3*time.Second)
 
 	// Manual resume retains last trusted anchor (80,0): micro-jitter ignored,
 	// first large move pauses immediately (P2-05).
 	ctrl.ResumeNow()
+	clk.WaitForNoActiveTimers(t)
 	mon.Emit(InputSignal{Kind: InputKindPointer, HasCoords: true, X: 85, Y: 2})
 	if ctrl.IsPaused() {
 		t.Fatal("sub-12px micro-jitter after manual resume must not pause")
@@ -876,7 +932,7 @@ func TestHumanTakeoverFirstLargePointerMoveAfterResumePausesAndJitterIgnored(t *
 	}
 
 	// Countdown auto-resume also retains last trusted anchor (500,0).
-	<-clk.onTimerArmed
+	clk.WaitForActiveTimerAt(t, clk.NowMono()+3*time.Second)
 	clk.Advance(3 * time.Second)
 	deadline := time.Now().Add(time.Second)
 	for ctrl.IsPaused() {
@@ -2126,5 +2182,42 @@ func TestRoundSixSymmetricMalformedIdentityAliasRejection(t *testing.T) {
 				t.Fatalf("%s: value=%s, want substring %q", tc.name, res.Value, tc.wantValue)
 			}
 		})
+	}
+}
+
+func TestRoundSevenCountdownTimerDoesNotOvershootMidArmAdvance(t *testing.T) {
+	t.Parallel()
+	// Stress the exact interleaved sequence where manual ResumeNow() and a
+	// second pause happen back-to-back and the clock advances by 3s while the
+	// countdown loop is re-arming its timer (R7-P2-01).
+	for i := 0; i < 25; i++ {
+		clk := newFakeMonoClock()
+		mon := &fakeInputMonitor{}
+		ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+			Monitor:               mon,
+			Clock:                 clk,
+			PointerJitterPx:       12,
+			CountdownTickInterval: -1,
+		})
+		rel := ctrl.AcquireOperation()
+
+		mon.Emit(InputSignal{Kind: InputKindPointer, HasCoords: true, IsAnchor: true, X: 0, Y: 0})
+		mon.Emit(InputSignal{Kind: InputKindPointer, HasCoords: true, X: 80, Y: 0})
+		ctrl.ResumeNow()
+		mon.Emit(InputSignal{Kind: InputKindPointer, HasCoords: true, X: 500, Y: 0})
+		<-clk.onTimerArmed
+		clk.Advance(3 * time.Second)
+
+		deadline := time.Now().Add(time.Second)
+		for ctrl.IsPaused() {
+			if time.Now().After(deadline) {
+				rel()
+				ctrl.Close()
+				t.Fatalf("iteration %d: countdown overshot deadline and did not auto-resume", i)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		rel()
+		ctrl.Close()
 	}
 }
