@@ -122,14 +122,12 @@ import { MessageCard } from "./message-card";
 import { AgentMessageReceiptsSlot } from "./action-receipt/action-receipt-slot";
 import { MessageReplyTelemetrySlot } from "./reply-telemetry-lingerx/reply-telemetry-slot";
 import { readAloudMessages } from "../read-aloud-lingerx/read-aloud.messages";
+import { toggleMessageReadAloud } from "../read-aloud-lingerx/read-aloud-controller";
 import {
-  canReadAloudMessage,
   MessageReadAloudSlot,
+  resolveReadableAssistantText,
 } from "../read-aloud-lingerx/read-aloud-slot";
-import {
-  toggleMessageReadAloud,
-  useIsMessageReadingAloud,
-} from "../read-aloud-lingerx/read-aloud-store";
+import { useIsMessageReadingAloud } from "../read-aloud-lingerx/read-aloud-store";
 import { AdaptiveMessageBody } from "./adaptive-message-body";
 import { MessageMarkdown } from "./message-markdown";
 import { PointChatContextChip } from "./point-chat-context-chip";
@@ -517,7 +515,18 @@ function ConversationMessageRow({
         }
       : undefined;
   const hasCardPayload = message.card !== undefined;
-  const readAloudEligible = canReadAloudMessage(message, hasCardPayload);
+  const hasProfileDelivery = Boolean(profileDelivery);
+  const readAloudText = useMemo(
+    () =>
+      resolveReadableAssistantText({
+        hasCardPayload,
+        hasProfileDelivery,
+        message,
+        openingGreeting,
+      }),
+    [hasCardPayload, hasProfileDelivery, message, openingGreeting],
+  );
+  const readAloudEligible = readAloudText.length > 0;
   const [reactionError, setReactionError] = useState(false);
   const [pinError, setPinError] = useState<string | null>(null);
   const { cheer, cheerOnAdd } = useReactionCheer();
@@ -659,7 +668,7 @@ function ConversationMessageRow({
       onSaveToHelper={onSaveToHelper}
       onReply={onReply}
       onReplyWithQuote={onReplyWithQuote}
-      readAloudEligible={readAloudEligible}
+      readAloudText={readAloudText}
       restoreFocusTo={rowRef.current}
       tenantId={tenantId}
     />
@@ -1221,7 +1230,7 @@ function ConversationMessageActions({
   onReplyWithQuote,
   onToggleReaction,
   onTogglePin,
-  readAloudEligible,
+  readAloudText,
   restoreFocusTo,
   tenantId,
 }: Pick<
@@ -1249,7 +1258,7 @@ function ConversationMessageActions({
   onCloseContextMenu: () => void;
   onToggleReaction?: (reactionId: TeamHubMessageReactionId) => void;
   onTogglePin?: () => void;
-  readAloudEligible: boolean;
+  readAloudText: string;
   restoreFocusTo?: HTMLElement | null;
 }) {
   const { language, t } = useTranslation();
@@ -1338,14 +1347,16 @@ function ConversationMessageActions({
 
   const rawMessage =
     typeof message.raw_message === "string" ? message.raw_message : "";
+  const readAloudEligible = readAloudText.length > 0;
   const isReadingAloud = useIsMessageReadingAloud(message.id);
   const handleToggleReadAloud = () => {
+    if (!readAloudEligible) return;
     toggleMessageReadAloud({
       client: runtime?.client,
       fallbackLanguage: language === "zh-CN" ? "zh" : "en",
       messageId: message.id,
       queryClient,
-      rawText: rawMessage,
+      rawText: readAloudText,
       roomId: message.room_id,
       tenantId,
     });

@@ -1,42 +1,22 @@
 import { showToast } from "@/components/ui/toast-store";
-import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
-import { teamHubData } from "@/features/teamhub/teamhub-api";
-import type {
-  TeamHubLocalComputerPage,
-  TeamHubLocalTtsModel,
-  TeamHubLocalTtsSynthesizeResponse,
-  TeamHubLocalTtsView,
-  TeamHubVoiceSettings,
-} from "@/features/teamhub/teamhub-types";
-import {
-  DEFAULT_VOICE_SETTINGS,
-  localTtsQueryKey,
-  resolveSpeechComputer,
-  voiceSettingsQueryKey,
-  voiceSettingsQueryOptions,
-} from "@/features/voice-settings/voice-settings-queries";
-import {
-  resolvePlayableSystemVoice,
-  resolveSelectedTtsModel,
-} from "@/features/voice-settings/voice-tts-copy";
-import {
-  decodeBase64AudioToBlobUrl,
-  splitTtsTextChunks,
-} from "@/features/voice-settings/voice-tts-player";
-import {
-  isValidLocalTtsVoiceId,
-  localTtsQueryOptions,
-  synthesizeLocalComputerTts,
-} from "@/features/voice-settings/voice-tts-queries";
+import type { TeamHubVoiceSettings } from "@/features/teamhub/teamhub-types";
+import { voiceSettingsQueryKey } from "@/features/voice-settings/voice-settings-query-keys";
 import { translate } from "@/i18n/language";
 
 import { readAloudMessages as m } from "./read-aloud.messages";
+import type {
+  LocalEngineResolution,
+  LocalTtsSynthesizeResponse,
+  LocalTtsTarget,
+} from "./read-aloud-local-engine";
 import type { ReadAloudRate } from "./read-aloud-preference";
 import {
+  beginReadAloudSession,
   finishReadAloudSession,
   getReadAloudSnapshot,
   isReadAloudTokenCurrent,
   registerReadAloudDriver,
+  stopReadAloud,
   updateReadAloudSession,
   type ReadAloudPlaybackDriver,
   type StartReadAloudRequest,
@@ -48,25 +28,46 @@ import {
   type SpeechLanguage,
 } from "./speech-text-cleaner";
 
-const DESKTOP_STATUS_TIMEOUT_MS = 200;
 const SYSTEM_VOICES_WAIT_MS = 250;
+const DEFAULT_VOICE_VOLUME_PERCENT = 100;
 
-interface LocalTtsTarget {
-  readonly computerId: string;
-  readonly modelId: string;
-  readonly sampleRate?: number;
-  readonly useGpu: boolean;
-  readonly voice?: string;
-  readonly volume: number;
-}
+const LOW_PRIORITY_SYSTEM_URI_PREFIXES = [
+  "com.apple.eloquence.",
+  "com.apple.speech.synthesis.voice.",
+];
 
-type EngineResolution =
-  | { readonly kind: "aborted" }
-  | { readonly kind: "local"; readonly target: LocalTtsTarget }
-  | { readonly kind: "system"; readonly fallbackFromLocal: boolean };
+const LOW_PRIORITY_SYSTEM_VOICE_NAMES = new Set([
+  "albert",
+  "bad news",
+  "bahh",
+  "bells",
+  "boing",
+  "bubbles",
+  "cellos",
+  "eddy",
+  "flo",
+  "fred",
+  "good news",
+  "grandma",
+  "grandpa",
+  "jester",
+  "junior",
+  "kathy",
+  "organ",
+  "ralph",
+  "reed",
+  "rocko",
+  "sandy",
+  "shelley",
+  "superstar",
+  "trinoids",
+  "whisper",
+  "wobble",
+  "zarvox",
+]);
 
 type PrefetchOutcome =
-  | { readonly ok: true; readonly value: TeamHubLocalTtsSynthesizeResponse }
+  | { readonly ok: true; readonly value: LocalTtsSynthesizeResponse }
   | { readonly ok: false; readonly error: unknown };
 
 interface PrefetchHandle {
@@ -74,11 +75,40 @@ interface PrefetchHandle {
   readonly promise: Promise<PrefetchOutcome>;
 }
 
-type ChunkWaitOutcome = "ended" | "error" | "pause" | "rate" | "stop";
+type ChunkWaitOutcome =
+  | "ended"
+  | "error"
+  | "external_cancel"
+  | "pause"
+  | "rate"
+  | "stop";
+
+type LocalEngineModule = typeof import("./read-aloud-local-engine");
+type SessionRunner = (
+  token: number,
+  request: StartReadAloudRequest,
+) => Promise<void>;
+
+let sessionRunnerOverride: SessionRunner | null = null;
 
 function clampUnit(value: number): number {
   if (!Number.isFinite(value)) return 1;
   return Math.min(1, Math.max(0, value));
+}
+
+function normalizeVolumePercent(raw: number | null | undefined): number {
+  const percent =
+    typeof raw === "number" && Number.isFinite(raw)
+      ? raw
+      : DEFAULT_VOICE_VOLUME_PERCENT;
+  return clampUnit(percent / 100);
+}
+
+function readCachedVoiceVolume(request: StartReadAloudRequest): number {
+  const cached = request.queryClient?.getQueryData<TeamHubVoiceSettings>(
+    voiceSettingsQueryKey(request.tenantId),
+  );
+  return normalizeVolumePercent(cached?.tts_volume);
 }
 
 function isLoopbackHostname(hostname: string): boolean {
@@ -94,7 +124,8 @@ function isLoopbackHostname(hostname: string): boolean {
 
 /**
  * In airplane mode / offline on a remote Web origin, avoid issuing network
- * requests to TeamHub and degrade straight to offline system speech.
+ * requests to TeamHub (including lazy chunk fetches) and degrade straight to
+ * statically bundled offline system speech.
  */
 function isOfflineRemoteBrowser(): boolean {
   if (typeof navigator === "undefined" || navigator.onLine !== false) {
@@ -130,251 +161,108 @@ export function safeCancelSystemSpeech(): void {
   }
 }
 
-function raceWithAbort<T>(
-  promise: Promise<T>,
-  signal: AbortSignal,
-): Promise<T | undefined> {
-  if (signal.aborted) return Promise.resolve(undefined);
-  return new Promise<T | undefined>((resolve, reject) => {
-    const onAbort = () => resolve(undefined);
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(signal.aborted ? undefined : value);
-      },
-      (error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
-        if (signal.aborted) {
-          resolve(undefined);
-        } else {
-          reject(error);
-        }
-      },
-    );
-  });
-}
-
-async function readDesktopComputerId(
-  signal: AbortSignal,
-): Promise<string | undefined> {
-  if (typeof window === "undefined" || signal.aborted) return undefined;
-  const getStatus = (
-    window as {
-      lingerDesktop?: {
-        computer?: {
-          getStatus?: () => Promise<{ computerId?: string }>;
-        };
-      };
-    }
-  ).lingerDesktop?.computer?.getStatus;
-  if (typeof getStatus !== "function") return undefined;
-
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const timeout = new Promise<undefined>((resolve) => {
-      timer = setTimeout(() => resolve(undefined), DESKTOP_STATUS_TIMEOUT_MS);
-    });
-    const status = await Promise.race([
-      raceWithAbort(getStatus(), signal).catch(() => undefined),
-      timeout,
-    ]);
-    return status?.computerId;
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
-}
-
-function isLocalModelReady(model: TeamHubLocalTtsModel): boolean {
-  return model.state === "idle" || model.state === "loaded";
-}
-
-function primaryLanguageTag(tag: string | undefined): string {
-  if (!tag) return "";
-  return tag.trim().toLowerCase().split(/[-_]/u)[0] ?? "";
-}
-
-function resolveLocalVoiceForLanguage(
-  model: TeamHubLocalTtsModel,
-  configuredVoice: string | null | undefined,
-  language: SpeechLanguage,
-): string | undefined {
-  const voices = Array.isArray(model.voices) ? model.voices : [];
-  if (
-    isValidLocalTtsVoiceId(configuredVoice) &&
-    (voices.length === 0 || voices.some((v) => v.id === configuredVoice))
-  ) {
-    return configuredVoice;
-  }
-  const matchedByLang = voices.find(
-    (voice) => primaryLanguageTag(voice.language) === language,
-  );
-  if (matchedByLang && isValidLocalTtsVoiceId(matchedByLang.id)) {
-    return matchedByLang.id;
-  }
-  if (isValidLocalTtsVoiceId(model.default_voice)) {
-    return model.default_voice;
-  }
-  return voices[0]?.id;
-}
-
-async function resolveEngineForSession(
-  request: StartReadAloudRequest,
-  language: SpeechLanguage,
-  token: number,
-  signal: AbortSignal,
-): Promise<EngineResolution> {
-  if (!request.client || isOfflineRemoteBrowser()) {
-    return { fallbackFromLocal: true, kind: "system" };
-  }
-
-  const { client, queryClient, tenantId } = request;
-
-  let settings: TeamHubVoiceSettings = DEFAULT_VOICE_SETTINGS;
-  try {
-    const cached = queryClient?.getQueryData<TeamHubVoiceSettings>(
-      voiceSettingsQueryKey(tenantId),
-    );
-    const loaded =
-      cached ??
-      (await raceWithAbort(
-        queryClient
-          ? queryClient.ensureQueryData(
-              voiceSettingsQueryOptions(client, tenantId),
-            )
-          : teamHubData(
-              client.api.GET("/v0/tenants/{tenantId}/voice-settings", {
-                params: { path: { tenantId } },
-                signal,
-              }),
-            ),
-        signal,
-      ));
-    if (signal.aborted || !isReadAloudTokenCurrent(token)) {
-      return { kind: "aborted" };
-    }
-    if (loaded) settings = loaded;
-  } catch {
-    if (signal.aborted || !isReadAloudTokenCurrent(token)) {
-      return { kind: "aborted" };
-    }
-    return { fallbackFromLocal: true, kind: "system" };
-  }
-
-  if (settings.tts_engine === "system") {
-    return { fallbackFromLocal: false, kind: "system" };
-  }
-
-  const desktopComputerId = await readDesktopComputerId(signal);
-  if (signal.aborted || !isReadAloudTokenCurrent(token)) {
-    return { kind: "aborted" };
-  }
-
-  let computersPage: TeamHubLocalComputerPage | undefined;
-  try {
-    computersPage = await raceWithAbort(
-      queryClient
-        ? queryClient.ensureQueryData(
-            localComputersQueryOptions(client, tenantId),
-          )
-        : client.listTenantLocalComputers(tenantId),
-      signal,
-    );
-  } catch {
-    if (signal.aborted || !isReadAloudTokenCurrent(token)) {
-      return { kind: "aborted" };
-    }
-    return { fallbackFromLocal: true, kind: "system" };
-  }
-
-  if (signal.aborted || !isReadAloudTokenCurrent(token)) {
-    return { kind: "aborted" };
-  }
-
-  const computer = resolveSpeechComputer({
-    computers: computersPage?.items ?? [],
-    configuredComputerId: settings.local_computer_id,
-    desktopComputerId,
-  });
-
-  if (!computer || computer.status !== "online") {
-    return { fallbackFromLocal: true, kind: "system" };
-  }
-
-  let ttsView: TeamHubLocalTtsView | undefined;
-  try {
-    const cachedView = queryClient?.getQueryData<TeamHubLocalTtsView>(
-      localTtsQueryKey(tenantId, computer.computer_id),
-    );
-    ttsView =
-      cachedView ??
-      (await raceWithAbort(
-        queryClient
-          ? queryClient.ensureQueryData(
-              localTtsQueryOptions(client, tenantId, computer.computer_id),
-            )
-          : teamHubData(
-              client.api.GET(
-                "/v0/tenants/{tenantId}/local-computers/{computerId}/local-tts",
-                {
-                  params: {
-                    path: { computerId: computer.computer_id, tenantId },
-                  },
-                  signal,
-                },
-              ),
-            ),
-        signal,
-      ));
-  } catch {
-    if (signal.aborted || !isReadAloudTokenCurrent(token)) {
-      return { kind: "aborted" };
-    }
-    return { fallbackFromLocal: true, kind: "system" };
-  }
-
-  if (signal.aborted || !isReadAloudTokenCurrent(token)) {
-    return { kind: "aborted" };
-  }
-
-  if (!ttsView?.available || !Array.isArray(ttsView.models)) {
-    return { fallbackFromLocal: true, kind: "system" };
-  }
-
-  const selected = resolveSelectedTtsModel(
-    ttsView.models,
-    settings.tts_model_id,
-  );
-  const readyModel =
-    selected && isLocalModelReady(selected)
-      ? selected
-      : ttsView.models.find(isLocalModelReady);
-
-  if (!readyModel) {
-    return { fallbackFromLocal: true, kind: "system" };
-  }
-
-  return {
-    kind: "local",
-    target: {
-      computerId: computer.computer_id,
-      modelId: readyModel.id,
-      sampleRate: readyModel.sample_rate,
-      useGpu: settings.use_gpu,
-      voice: resolveLocalVoiceForLanguage(
-        readyModel,
-        settings.tts_voice,
-        language,
-      ),
-      volume: settings.tts_volume ?? DEFAULT_VOICE_SETTINGS.tts_volume ?? 100,
-    },
-  };
-}
-
 function preferredLanguagesForSpeech(language: SpeechLanguage): string[] {
   return language === "zh"
     ? ["zh-CN", "zh-TW", "zh-HK", "zh"]
     : ["en-US", "en-GB", "en"];
+}
+
+function primaryLangSubtag(tag: string | undefined): string {
+  if (!tag) return "";
+  return tag.trim().toLowerCase().split(/[-_]/u)[0] ?? "";
+}
+
+function normalizedLangTag(tag: string | undefined): string {
+  return (tag ?? "").trim().toLowerCase().replace(/_/gu, "-");
+}
+
+function isLowPrioritySystemVoice(voice: SpeechSynthesisVoice): boolean {
+  const uri = (voice.voiceURI ?? "").toLowerCase();
+  if (
+    LOW_PRIORITY_SYSTEM_URI_PREFIXES.some((prefix) => uri.startsWith(prefix))
+  ) {
+    return true;
+  }
+  const baseName = voice.name
+    .replace(/\s*\([^)]*\)\s*$/u, "")
+    .trim()
+    .toLowerCase();
+  return LOW_PRIORITY_SYSTEM_VOICE_NAMES.has(baseName);
+}
+
+function systemVoiceQualityRank(voice: SpeechSynthesisVoice): number {
+  const uri = (voice.voiceURI ?? "").toLowerCase();
+  const lowerName = voice.name.toLowerCase();
+  if (
+    uri.startsWith("com.apple.voice.premium.") ||
+    /\bpremium\b/u.test(lowerName)
+  ) {
+    return 0;
+  }
+  if (
+    uri.startsWith("com.apple.voice.enhanced.") ||
+    /\benhanced\b/u.test(lowerName)
+  ) {
+    return 1;
+  }
+  if (uri.startsWith("com.apple.voice.super-compact.")) {
+    return 3;
+  }
+  return 2;
+}
+
+/**
+ * Selects a strictly on-device (`localService === true`) OS voice matching the
+ * reply's primary language. Never chooses a remote/cloud voice (`localService === false`).
+ */
+function selectOnDeviceSystemVoice(
+  localVoices: readonly SpeechSynthesisVoice[],
+  preferredLanguages: readonly string[],
+): SpeechSynthesisVoice | undefined {
+  if (localVoices.length === 0) return undefined;
+  const modern = localVoices.filter(
+    (voice) => !isLowPrioritySystemVoice(voice),
+  );
+  const pool = modern.length > 0 ? modern : [...localVoices];
+
+  const preferred = preferredLanguages.map((lang) => ({
+    full: normalizedLangTag(lang),
+    primary: primaryLangSubtag(lang),
+  }));
+
+  const langRank = (lang: string | undefined): number => {
+    const full = normalizedLangTag(lang);
+    const primary = primaryLangSubtag(lang);
+    if (!primary) return Number.POSITIVE_INFINITY;
+    let best = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < preferred.length; i += 1) {
+      const entry = preferred[i]!;
+      if (entry.full === full) {
+        best = Math.min(best, i * 2);
+      } else if (entry.primary === primary) {
+        best = Math.min(best, i * 2 + 1);
+      }
+    }
+    return best;
+  };
+
+  const langMatched = pool.filter((voice) =>
+    Number.isFinite(langRank(voice.lang)),
+  );
+  const candidates = langMatched.length > 0 ? langMatched : pool;
+
+  return [...candidates].sort((left, right) => {
+    const leftLang = langRank(left.lang);
+    const rightLang = langRank(right.lang);
+    if (leftLang !== rightLang) return leftLang - rightLang;
+    const qualityDiff =
+      systemVoiceQualityRank(left) - systemVoiceQualityRank(right);
+    if (qualityDiff !== 0) return qualityDiff;
+    const defaultDiff =
+      Number(Boolean(right.default)) - Number(Boolean(left.default));
+    if (defaultDiff !== 0) return defaultDiff;
+    return left.name.localeCompare(right.name);
+  })[0];
 }
 
 async function loadSystemVoices(
@@ -418,9 +306,11 @@ async function loadSystemVoices(
 /**
  * Executes a single read-aloud session bound to monotonic `token`.
  * - Cleans Markdown prior to speech.
- * - Routes local-first (high-quality local speech -> offline system speech).
- * - Guards every async boundary with `token` + `AbortController` and revokes
- *   every allocated `blob:` URL so overlapping tracks and leaks cannot occur.
+ * - Routes local-first (high-quality local speech -> strictly on-device offline
+ *   system speech), statically self-contained for cold-cache offline playback.
+ * - Guards every async boundary with `token` + `AbortController`, isolates local
+ *   prefetch aborts, revokes every allocated `blob:` URL, and ensures stale
+ *   sessions never clobber a newer session's active speech handle.
  */
 export async function runReadAloudSession(
   token: number,
@@ -445,22 +335,30 @@ export async function runReadAloudSession(
     previewText: cleaned.text.slice(0, 96),
   });
 
-  // Pause background Bot FM cleanly so only one audio source speaks.
-  void import("@/features/bot-fm/store")
-    .then(({ pauseBotFmForExclusiveAudio }) => pauseBotFmForExclusiveAudio())
-    .catch(() => undefined);
-
   const abortController = new AbortController();
   const { signal } = abortController;
+  const localAbortController = new AbortController();
   const ownedObjectUrls = new Set<string>();
+
   let activeAudio: HTMLAudioElement | null = null;
+  let activeChunkPlayError: (() => void) | null = null;
   let activeUtterance: SpeechSynthesisUtterance | null = null;
   let activeEngine: "local" | "system" | null = null;
-  let paused = false;
+  let ownsSystemSpeech = false;
+  let playAttemptSeq = 0;
+  // Inherit any pause requested while status was "loading" before driver setup.
+  let paused = getReadAloudSnapshot().status === "paused";
   let currentRate: ReadAloudRate = getReadAloudSnapshot().rate;
   let pauseWaiters: Array<() => void> = [];
   let interruptChunk: ((reason: "pause" | "rate" | "stop") => void) | null =
     null;
+  let detachOfflineListener: (() => void) | null = null;
+
+  const abortLocalEngine = () => {
+    if (!localAbortController.signal.aborted) {
+      localAbortController.abort();
+    }
+  };
 
   const wakePauseWaiters = () => {
     const pending = pauseWaiters;
@@ -486,7 +384,14 @@ export async function runReadAloudSession(
     }
   };
 
+  const revokeAllOwnedUrls = () => {
+    for (const url of [...ownedObjectUrls]) {
+      revokeOwnedUrl(url);
+    }
+  };
+
   const cleanupAudioElement = () => {
+    activeChunkPlayError = null;
     if (!activeAudio) return;
     const audio = activeAudio;
     activeAudio = null;
@@ -506,26 +411,77 @@ export async function runReadAloudSession(
     activeUtterance = null;
   };
 
-  const disposeAllResources = () => {
+  const cancelOwnSystemSpeech = () => {
+    if (!ownsSystemSpeech) return;
+    ownsSystemSpeech = false;
+    safeCancelSystemSpeech();
+  };
+
+  const detachOfflineWatcher = () => {
+    detachOfflineListener?.();
+    detachOfflineListener = null;
+  };
+
+  const disposeOwnResources = (options: {
+    readonly allowSystemCancel: boolean;
+  }) => {
+    playAttemptSeq += 1;
+    detachOfflineWatcher();
+    abortLocalEngine();
     if (!signal.aborted) {
       abortController.abort();
     }
     wakePauseWaiters();
     cleanupAudioElement();
     cleanupUtterance();
-    for (const url of [...ownedObjectUrls]) {
-      revokeOwnedUrl(url);
-    }
-    safeCancelSystemSpeech();
+    revokeAllOwnedUrls();
     const interrupt = interruptChunk;
     interruptChunk = null;
     interrupt?.("stop");
+    // Only cancel global speechSynthesis when synchronously stopping a session
+    // that currently owns system speech; stale async cleanups never touch it.
+    if (options.allowSystemCancel) {
+      cancelOwnSystemSpeech();
+    } else {
+      ownsSystemSpeech = false;
+    }
+  };
+
+  const triggerLocalAudioPlay = (
+    audio: HTMLAudioElement,
+    onPlaybackFailed: () => void,
+  ) => {
+    const attemptId = ++playAttemptSeq;
+    audio.playbackRate = currentRate;
+    let playPromise: Promise<void> | undefined;
+    try {
+      playPromise = audio.play();
+    } catch {
+      if (
+        attemptId === playAttemptSeq &&
+        !paused &&
+        !signal.aborted &&
+        isReadAloudTokenCurrent(token)
+      ) {
+        onPlaybackFailed();
+      }
+      return;
+    }
+    void Promise.resolve(playPromise).catch(() => {
+      // Ignore rejections caused by a subsequent pause, resume, or stop.
+      if (attemptId !== playAttemptSeq) return;
+      if (paused || signal.aborted || !isReadAloudTokenCurrent(token)) {
+        return;
+      }
+      onPlaybackFailed();
+    });
   };
 
   const driver: ReadAloudPlaybackDriver = {
     pause() {
       if (paused || signal.aborted || !isReadAloudTokenCurrent(token)) return;
       paused = true;
+      playAttemptSeq += 1;
       updateReadAloudSession(token, { status: "paused" });
       if (activeEngine === "local" && activeAudio) {
         try {
@@ -537,17 +493,20 @@ export async function runReadAloudSession(
         const interrupt = interruptChunk;
         interruptChunk = null;
         interrupt?.("pause");
-        safeCancelSystemSpeech();
+        cancelOwnSystemSpeech();
       }
     },
     resume() {
       if (!paused || signal.aborted || !isReadAloudTokenCurrent(token)) return;
       paused = false;
       if (activeEngine === "local" && activeAudio) {
-        activeAudio.playbackRate = currentRate;
+        const audio = activeAudio;
+        const onFail = activeChunkPlayError;
         updateReadAloudSession(token, { status: "playing" });
-        void Promise.resolve(activeAudio.play()).catch(() => undefined);
-      } else if (activeEngine === "local") {
+        triggerLocalAudioPlay(audio, () => {
+          onFail?.();
+        });
+      } else if (activeEngine === "local" || activeEngine === null) {
         updateReadAloudSession(token, { status: "loading" });
       }
       wakePauseWaiters();
@@ -561,11 +520,11 @@ export async function runReadAloudSession(
         const interrupt = interruptChunk;
         interruptChunk = null;
         interrupt("rate");
-        safeCancelSystemSpeech();
+        cancelOwnSystemSpeech();
       }
     },
     stop() {
-      disposeAllResources();
+      disposeOwnResources({ allowSystemCancel: true });
     },
   };
 
@@ -573,34 +532,53 @@ export async function runReadAloudSession(
     return;
   }
 
+  // Re-sync pause state right after driver registration in case pause occurred
+  // synchronously before registration completed.
+  paused = getReadAloudSnapshot().status === "paused";
+
+  // Pause background Bot FM / World Radio when online, re-checking sessionToken
+  // before pausing so a stopped session never pauses freshly resumed radio.
+  if (!isOfflineRemoteBrowser()) {
+    void import("@/features/bot-fm/store")
+      .then(({ pauseBotFmForExclusiveAudio }) => {
+        if (!signal.aborted && isReadAloudTokenCurrent(token)) {
+          pauseBotFmForExclusiveAudio();
+        }
+      })
+      .catch(() => undefined);
+  }
+
   const startLocalChunkPrefetch = (
+    localEngine: LocalEngineModule,
     target: LocalTtsTarget,
     chunk: string,
   ): PrefetchHandle => {
     let settled = false;
-    const promise: Promise<PrefetchOutcome> = synthesizeLocalComputerTts(
-      request.client!,
-      request.tenantId,
-      target.computerId,
-      {
-        input: chunk,
-        model_id: target.modelId,
-        response_format: "wav",
-        speed: 1,
-        use_gpu: target.useGpu,
-        ...(target.voice ? { voice: target.voice } : {}),
-      },
-      signal,
-    ).then(
-      (value) => {
-        settled = true;
-        return { ok: true as const, value };
-      },
-      (error: unknown) => {
-        settled = true;
-        return { error, ok: false as const };
-      },
-    );
+    const promise: Promise<PrefetchOutcome> = localEngine
+      .synthesizeLocalComputerTts(
+        request.client!,
+        request.tenantId,
+        target.computerId,
+        {
+          input: chunk,
+          model_id: target.modelId,
+          response_format: "wav",
+          speed: 1,
+          use_gpu: target.useGpu,
+          ...(target.voice ? { voice: target.voice } : {}),
+        },
+        localAbortController.signal,
+      )
+      .then(
+        (value) => {
+          settled = true;
+          return { ok: true as const, value };
+        },
+        (error: unknown) => {
+          settled = true;
+          return { error, ok: false as const };
+        },
+      );
     return {
       isSettled: () => settled,
       promise,
@@ -608,26 +586,43 @@ export async function runReadAloudSession(
   };
 
   const playLocalAudioChunk = async (
-    synthesized: TeamHubLocalTtsSynthesizeResponse,
+    localEngine: LocalEngineModule,
+    synthesized: LocalTtsSynthesizeResponse,
     volume: number,
   ): Promise<ChunkWaitOutcome> => {
     if (signal.aborted || !isReadAloudTokenCurrent(token)) return "stop";
-    const url = decodeBase64AudioToBlobUrl(
-      synthesized.audio_wav_base64,
-      synthesized.content_type || "audio/wav",
-    );
-    ownedObjectUrls.add(url);
-
-    // Re-check immediately after decoding so a superseded session never starts audio.
-    if (signal.aborted || !isReadAloudTokenCurrent(token)) {
-      revokeOwnedUrl(url);
-      return "stop";
+    if (
+      typeof synthesized.audio_wav_base64 !== "string" ||
+      synthesized.audio_wav_base64.trim().length === 0
+    ) {
+      return "error";
     }
 
-    cleanupAudioElement();
-    const audio = new Audio(url);
-    audio.volume = clampUnit(volume / 100);
-    audio.playbackRate = currentRate;
+    let url: string | null = null;
+    let audio: HTMLAudioElement;
+    try {
+      url = localEngine.decodeBase64AudioToBlobUrl(
+        synthesized.audio_wav_base64,
+        synthesized.content_type || "audio/wav",
+      );
+      ownedObjectUrls.add(url);
+
+      // Re-check immediately after decoding so a superseded session never starts audio.
+      if (signal.aborted || !isReadAloudTokenCurrent(token)) {
+        revokeOwnedUrl(url);
+        return "stop";
+      }
+
+      cleanupAudioElement();
+      audio = new Audio(url);
+      audio.volume = clampUnit(volume);
+      audio.playbackRate = currentRate;
+    } catch {
+      if (url) revokeOwnedUrl(url);
+      cleanupAudioElement();
+      return "error";
+    }
+
     activeAudio = audio;
 
     try {
@@ -639,35 +634,41 @@ export async function runReadAloudSession(
           if (interruptChunk === onInterrupt) {
             interruptChunk = null;
           }
+          if (activeChunkPlayError === onPlayError) {
+            activeChunkPlayError = null;
+          }
           resolve(outcome);
         };
         const onInterrupt = (reason: "pause" | "rate" | "stop") => {
           if (reason === "stop") finish("stop");
         };
+        const onPlayError = () => {
+          if (signal.aborted || !isReadAloudTokenCurrent(token)) {
+            finish("stop");
+          } else {
+            finish("error");
+          }
+        };
         interruptChunk = onInterrupt;
+        activeChunkPlayError = onPlayError;
 
         audio.onended = () => finish("ended");
         audio.onerror = () => finish("error");
 
         if (!paused) {
-          void Promise.resolve(audio.play()).catch(() => {
-            if (signal.aborted || !isReadAloudTokenCurrent(token)) {
-              finish("stop");
-            } else {
-              finish("error");
-            }
-          });
+          triggerLocalAudioPlay(audio, onPlayError);
         }
       });
     } finally {
       cleanupAudioElement();
-      revokeOwnedUrl(url);
+      if (url) revokeOwnedUrl(url);
     }
   };
 
   const playSystemSpeechQueue = async (
     textToSpeak: string,
     fallbackFromLocal: boolean,
+    volume: number,
   ): Promise<void> => {
     if (signal.aborted || !isReadAloudTokenCurrent(token)) return;
     if (!isSystemSpeechAvailable()) {
@@ -690,23 +691,34 @@ export async function runReadAloudSession(
 
     const synth = window.speechSynthesis;
     activeEngine = "system";
-    safeCancelSystemSpeech();
 
     const rawVoices = await loadSystemVoices(synth, signal);
     if (signal.aborted || !isReadAloudTokenCurrent(token)) return;
 
-    // Prefer strictly on-device OS voices when offline so airplane mode stays 100% local.
-    const offlineOnly =
-      typeof navigator !== "undefined" && navigator.onLine === false
-        ? rawVoices.filter((voice) => voice.localService !== false)
-        : rawVoices;
-    const voicePool = offlineOnly.length > 0 ? offlineOnly : rawVoices;
-    const preferredLanguages = preferredLanguagesForSpeech(cleaned.language);
-    const matchedVoice = resolvePlayableSystemVoice(
-      voicePool,
-      undefined,
-      preferredLanguages,
-    );
+    // Strictly accept only on-device offline voices (`localService === true`)
+    // whenever the browser reports a non-empty voice list. Never send reply
+    // text to remote/cloud browser TTS voices (`localService === false`).
+    let matchedVoice: SpeechSynthesisVoice | undefined;
+    if (rawVoices.length > 0) {
+      const localVoices = rawVoices.filter(
+        (voice) => voice.localService === true,
+      );
+      if (localVoices.length === 0) {
+        finishReadAloudSession(token);
+        showToast({
+          message: translate(m.unavailableToast),
+          tone: "neutral",
+        });
+        return;
+      }
+      const preferredLanguages = preferredLanguagesForSpeech(cleaned.language);
+      matchedVoice = selectOnDeviceSystemVoice(localVoices, preferredLanguages);
+    }
+
+    // Clear any stale non-read-aloud browser speech only once we are confirmed
+    // current and ready to claim system speech.
+    if (signal.aborted || !isReadAloudTokenCurrent(token)) return;
+    safeCancelSystemSpeech();
 
     updateReadAloudSession(token, {
       chunkCount: chunks.length,
@@ -716,6 +728,7 @@ export async function runReadAloudSession(
       status: paused ? "paused" : "playing",
     });
 
+    const normalizedVolume = clampUnit(volume);
     let index = 0;
     while (index < chunks.length) {
       if (signal.aborted || !isReadAloudTokenCurrent(token)) return;
@@ -758,7 +771,7 @@ export async function runReadAloudSession(
         activeUtterance = utterance;
 
         utterance.rate = currentRate;
-        utterance.volume = 1;
+        utterance.volume = normalizedVolume;
         if (matchedVoice) {
           try {
             utterance.voice = matchedVoice;
@@ -770,28 +783,40 @@ export async function runReadAloudSession(
           utterance.lang = cleaned.language === "zh" ? "zh-CN" : "en-US";
         }
 
-        utterance.onend = () => finish("ended");
+        utterance.onend = () => {
+          ownsSystemSpeech = false;
+          finish("ended");
+        };
         utterance.onerror = (event) => {
+          ownsSystemSpeech = false;
           const code = (event as { error?: string }).error;
           if (signal.aborted || !isReadAloudTokenCurrent(token)) {
             finish("stop");
             return;
           }
           if (code === "canceled" || code === "interrupted") {
-            finish(paused ? "pause" : "stop");
+            finish(paused ? "pause" : "external_cancel");
             return;
           }
           finish("error");
         };
 
         try {
+          ownsSystemSpeech = true;
           synth.speak(utterance);
         } catch {
+          ownsSystemSpeech = false;
           finish("error");
         }
       });
 
       if (outcome === "stop") return;
+      if (outcome === "external_cancel") {
+        // External OS/browser speech interruption: silently settle back to idle
+        // without continuing remaining chunks or flashing an error toast.
+        finishReadAloudSession(token);
+        return;
+      }
       if (outcome === "pause" || outcome === "rate") {
         // Re-speak the current short chunk after resume or rate change.
         continue;
@@ -813,12 +838,46 @@ export async function runReadAloudSession(
   };
 
   try {
-    const resolution = await resolveEngineForSession(
-      request,
-      cleaned.language,
-      token,
-      signal,
-    );
+    const fallbackVolume = readCachedVoiceVolume(request);
+    let localEngine: LocalEngineModule | null = null;
+    let resolution: LocalEngineResolution;
+
+    if (!request.client || isOfflineRemoteBrowser()) {
+      resolution = {
+        fallbackFromLocal: true,
+        kind: "system",
+        volume: fallbackVolume,
+      };
+    } else {
+      try {
+        localEngine = await import("./read-aloud-local-engine");
+      } catch {
+        // Dynamic chunk unavailable (e.g. cold cache after network drop):
+        // degrade smoothly to statically bundled offline system speech.
+        localEngine = null;
+      }
+      if (signal.aborted || !isReadAloudTokenCurrent(token)) {
+        return;
+      }
+      if (!localEngine || isOfflineRemoteBrowser()) {
+        resolution = {
+          fallbackFromLocal: true,
+          kind: "system",
+          volume: fallbackVolume,
+        };
+      } else {
+        resolution = await localEngine.resolveOnlineReadAloudEngine({
+          client: request.client,
+          fallbackVolume,
+          isTokenCurrent: () => isReadAloudTokenCurrent(token),
+          language: cleaned.language,
+          queryClient: request.queryClient,
+          signal,
+          tenantId: request.tenantId,
+        });
+      }
+    }
+
     if (
       resolution.kind === "aborted" ||
       signal.aborted ||
@@ -827,13 +886,17 @@ export async function runReadAloudSession(
       return;
     }
 
-    if (resolution.kind === "system") {
-      await playSystemSpeechQueue(cleaned.text, resolution.fallbackFromLocal);
+    if (resolution.kind === "system" || !localEngine) {
+      const volume =
+        resolution.kind === "system" ? resolution.volume : fallbackVolume;
+      const fallbackFromLocal =
+        resolution.kind === "system" ? resolution.fallbackFromLocal : true;
+      await playSystemSpeechQueue(cleaned.text, fallbackFromLocal, volume);
       return;
     }
 
     const { target } = resolution;
-    const localChunks = splitTtsTextChunks(cleaned.text, {
+    const localChunks = localEngine.splitTtsTextChunks(cleaned.text, {
       modelId: target.modelId,
       sampleRate: target.sampleRate,
       speed: 1,
@@ -842,6 +905,32 @@ export async function runReadAloudSession(
       finishReadAloudSession(token);
       return;
     }
+
+    if (isOfflineRemoteBrowser()) {
+      await playSystemSpeechQueue(cleaned.text, true, target.volume);
+      return;
+    }
+
+    if (typeof window !== "undefined") {
+      const onBrowserOffline = () => {
+        if (isOfflineRemoteBrowser()) {
+          abortLocalEngine();
+        }
+      };
+      window.addEventListener("offline", onBrowserOffline);
+      detachOfflineListener = () => {
+        window.removeEventListener("offline", onBrowserOffline);
+      };
+    }
+
+    const degradeRemainingToSystem = async (fromIndex: number) => {
+      detachOfflineWatcher();
+      abortLocalEngine();
+      cleanupAudioElement();
+      revokeAllOwnedUrls();
+      const remainingText = localChunks.slice(fromIndex).join(" ");
+      await playSystemSpeechQueue(remainingText, true, target.volume);
+    };
 
     activeEngine = "local";
     updateReadAloudSession(token, {
@@ -853,13 +942,26 @@ export async function runReadAloudSession(
     });
 
     let currentHandle: PrefetchHandle | null = startLocalChunkPrefetch(
+      localEngine,
       target,
       localChunks[0]!,
     );
 
     for (let i = 0; i < localChunks.length; i += 1) {
-      if (!currentHandle || signal.aborted || !isReadAloudTokenCurrent(token)) {
+      if (signal.aborted || !isReadAloudTokenCurrent(token)) {
         return;
+      }
+
+      if (!currentHandle) {
+        if (isOfflineRemoteBrowser()) {
+          await degradeRemainingToSystem(i);
+          return;
+        }
+        currentHandle = startLocalChunkPrefetch(
+          localEngine,
+          target,
+          localChunks[i]!,
+        );
       }
 
       if (!currentHandle.isSettled() && !paused) {
@@ -876,22 +978,24 @@ export async function runReadAloudSession(
       }
 
       if (!outcome.ok) {
-        // Gracefully degrade remaining chunks to zero-config offline system speech.
-        cleanupAudioElement();
-        for (const url of [...ownedObjectUrls]) {
-          revokeOwnedUrl(url);
-        }
-        const remainingText = localChunks.slice(i).join(" ");
-        await playSystemSpeechQueue(remainingText, true);
+        await degradeRemainingToSystem(i);
         return;
       }
 
+      // Only prefetch the next chunk when still online; if the remote browser
+      // dropped offline mid-playback, skip future POSTs and finish playing the
+      // already-downloaded chunk before handing off remaining text offline.
       const nextHandle =
-        i + 1 < localChunks.length
-          ? startLocalChunkPrefetch(target, localChunks[i + 1]!)
+        i + 1 < localChunks.length && !isOfflineRemoteBrowser()
+          ? startLocalChunkPrefetch(localEngine, target, localChunks[i + 1]!)
           : null;
 
       if (paused) {
+        updateReadAloudSession(token, {
+          chunkIndex: i,
+          engine: "local",
+          status: "paused",
+        });
         await waitWhilePaused();
         if (signal.aborted || !isReadAloudTokenCurrent(token)) return;
       }
@@ -903,6 +1007,7 @@ export async function runReadAloudSession(
       });
 
       const playOutcome = await playLocalAudioChunk(
+        localEngine,
         outcome.value,
         target.volume,
       );
@@ -914,8 +1019,7 @@ export async function runReadAloudSession(
         return;
       }
       if (playOutcome === "error") {
-        const remainingText = localChunks.slice(i).join(" ");
-        await playSystemSpeechQueue(remainingText, true);
+        await degradeRemainingToSystem(i);
         return;
       }
 
@@ -923,13 +1027,67 @@ export async function runReadAloudSession(
     }
 
     finishReadAloudSession(token);
+  } catch {
+    if (!signal.aborted && isReadAloudTokenCurrent(token)) {
+      disposeOwnResources({ allowSystemCancel: true });
+      finishReadAloudSession(token);
+      showToast({
+        message: translate(m.playbackFailedToast),
+        tone: "neutral",
+      });
+    }
   } finally {
+    detachOfflineWatcher();
     if (signal.aborted || !isReadAloudTokenCurrent(token)) {
-      disposeAllResources();
+      // Stale or already-stopped session: release only own local resources and
+      // never cancel global speechSynthesis (which may belong to a new session).
+      disposeOwnResources({ allowSystemCancel: false });
     } else {
-      for (const url of [...ownedObjectUrls]) {
-        revokeOwnedUrl(url);
-      }
+      abortLocalEngine();
+      revokeAllOwnedUrls();
     }
   }
+}
+
+/**
+ * Toggles read-aloud for a single Assistant reply:
+ * - clicking the currently reading message stops immediately
+ * - clicking another message stops the previous message and starts the new one
+ * Runs via statically bundled controller core so cold-cache offline clicks
+ * never fail on an uncached dynamic chunk, and surfaces a gentle toast on any
+ * unexpected failure instead of dropping silently to idle.
+ */
+export function toggleMessageReadAloud(request: StartReadAloudRequest): void {
+  const current = getReadAloudSnapshot();
+  if (current.status !== "idle" && current.messageId === request.messageId) {
+    stopReadAloud();
+    return;
+  }
+
+  const token = beginReadAloudSession({
+    messageId: request.messageId,
+    previewText: request.rawText.trim().slice(0, 96),
+    roomId: request.roomId,
+    tenantId: request.tenantId,
+  });
+
+  const runner = sessionRunnerOverride ?? runReadAloudSession;
+  void Promise.resolve()
+    .then(() => runner(token, request))
+    .catch(() => {
+      if (isReadAloudTokenCurrent(token)) {
+        finishReadAloudSession(token);
+        showToast({
+          message: translate(m.playbackFailedToast),
+          tone: "neutral",
+        });
+      }
+    });
+}
+
+/** Test hook to simulate unexpected controller runner failures cleanly. */
+export function setReadAloudSessionRunnerForTest(
+  runner: SessionRunner | null,
+): void {
+  sessionRunnerOverride = runner;
 }

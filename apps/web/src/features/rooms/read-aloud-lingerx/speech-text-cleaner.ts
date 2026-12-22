@@ -14,13 +14,19 @@ export interface CleanedReadAloudText {
   readonly text: string;
 }
 
-const FENCE_MARKER = /^\s{0,3}(`{3,}|~{3,})/;
 const TABLE_DELIMITER = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
 const THEMATIC_BREAK = /^\s{0,3}([-*_=])(?:\s*\1){2,}\s*$/;
 const REFERENCE_LINK_DEF = /^\s{0,3}\[[^\]]+\]:\s+\S+/;
+const INDENTED_CODE_LINE = /^(?: {4}|\t| {0,3}\t)/;
+const INDENTED_LIST_LINE = /^(?: {4}|\t)\s*(?:[-*+]|\d+[.)])\s+/;
 const CITATION_MARKER = /\uE200cite\uE202[^\uE200\uE201]*\uE201/gu;
 const CJK_IDEOGRAPH = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/gu;
 const ASCII_LATIN = /[A-Za-z]/gu;
+// Stop bare URLs cleanly before whitespace, angle/closing brackets, quotes,
+// CJK ideographs, and full-width/Chinese punctuation so trailing Chinese text
+// is never swallowed.
+const BARE_URL_RE =
+  /https?:\/\/[^\s<>\]"'\u2018-\u201F\u2014\u2026\u3000-\u303F\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]+/giu;
 
 const CODE_BLOCK_SENTINEL = "\uE301CODE_BLOCK\uE302";
 const MAX_SHORT_TABLE_BODY_ROWS = 3;
@@ -79,6 +85,12 @@ interface CodeBlockSegment {
 
 type ParsedSegment = CodeBlockSegment | TableSegment | TextSegment;
 
+interface OpenFence {
+  readonly char: "`" | "~";
+  readonly length: number;
+  readonly quoteDepth: number;
+}
+
 /**
  * Determines whether a reply should be spoken with Chinese or English voice
  * and spoken transitions, giving CJK ideographs word-equivalent weight so
@@ -88,7 +100,7 @@ export function detectPrimarySpeechLanguage(
   text: string,
   fallback: SpeechLanguage = "en",
 ): SpeechLanguage {
-  const withoutUrls = text.replace(/https?:\/\/[^\s<>)\]]+/gi, " ");
+  const withoutUrls = text.replace(BARE_URL_RE, " ");
   const cjkCount = withoutUrls.match(CJK_IDEOGRAPH)?.length ?? 0;
   const latinCount = withoutUrls.match(ASCII_LATIN)?.length ?? 0;
   if (cjkCount === 0 && latinCount === 0) return fallback;
@@ -100,7 +112,8 @@ export function detectPrimarySpeechLanguage(
  * Cleans an Assistant Markdown reply into natural, listenable prose before
  * local or system speech playback:
  * - strips Markdown syntax (`#`, `**`, `*`, backticks, `>`, list markers, URLs)
- * - replaces fenced code blocks with a concise natural transition
+ * - replaces fenced (including inside blockquotes) and 4-space/tab indented
+ *   code blocks with a concise natural transition
  * - summarizes long Markdown tables to their column headers or an omission note
  * - safely handles empty, punctuation-only, image-only, and code-only replies
  */
@@ -209,6 +222,7 @@ export function cleanMarkdownForReadAloud(
     )
     .join(" ")
     .replace(/\s+/gu, " ")
+    .replace(/\s+([\u3001\u3002\uff01\uff0c\uff1a\uff1b\uff1f])/gu, "$1")
     .trim();
 
   return {
@@ -251,42 +265,132 @@ export function splitSystemSpeechChunks(
   return packChunksByChars(bounded, limit);
 }
 
+function stripBlockquotePrefix(
+  line: string,
+  maxDepth: number = Number.POSITIVE_INFINITY,
+): { readonly depth: number; readonly rest: string } {
+  let rest = line;
+  let depth = 0;
+  while (depth < maxDepth) {
+    const match = /^ {0,3}> ?/.exec(rest);
+    if (!match) break;
+    rest = rest.slice(match[0].length);
+    depth += 1;
+  }
+  return { depth, rest };
+}
+
+function matchOpeningFence(
+  line: string,
+): { readonly char: "`" | "~"; readonly length: number } | null {
+  const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!match) return null;
+  const marker = match[1]!;
+  const info = match[2] ?? "";
+  // CommonMark: backtick fence info strings cannot contain backticks.
+  if (marker[0] === "`" && info.includes("`")) return null;
+  return {
+    char: marker[0] as "`" | "~",
+    length: marker.length,
+  };
+}
+
+function isClosingFence(line: string, fence: OpenFence): boolean {
+  // Closing fences must match the opening char, be at least as long, and
+  // contain only optional trailing spaces/tabs (no language/info string).
+  const match = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+  if (!match) return false;
+  const marker = match[1]!;
+  return marker[0] === fence.char && marker.length >= fence.length;
+}
+
 function parseMarkdownSegments(markdown: string): ParsedSegment[] {
   const source = markdown.split(/\r?\n/);
   const segments: ParsedSegment[] = [];
-  let fence = "";
+  let fence: OpenFence | null = null;
+  let inIndentedCode = false;
+  let canStartIndentedCode = true;
 
   for (let index = 0; index < source.length; index += 1) {
     const line = source[index]!;
-    const marker = FENCE_MARKER.exec(line)?.[1];
 
     if (fence) {
-      if (marker?.startsWith(fence[0]!) && marker.length >= fence.length) {
-        fence = "";
+      const stripped = stripBlockquotePrefix(line, fence.quoteDepth);
+      if (stripped.depth < fence.quoteDepth) {
+        // Exited the enclosing blockquote: close the fence and process this line.
+        fence = null;
+        inIndentedCode = false;
+        canStartIndentedCode = true;
+      } else {
+        if (isClosingFence(stripped.rest, fence)) {
+          fence = null;
+          inIndentedCode = false;
+          canStartIndentedCode = true;
+        }
+        continue;
       }
+    }
+
+    const { depth: quoteDepth, rest } = stripBlockquotePrefix(line);
+    const trimmedRest = rest.trim();
+
+    if (!trimmedRest) {
+      inIndentedCode = false;
+      canStartIndentedCode = true;
       continue;
     }
 
-    if (marker) {
-      fence = marker;
+    if (
+      INDENTED_CODE_LINE.test(rest) &&
+      (inIndentedCode ||
+        (canStartIndentedCode && !INDENTED_LIST_LINE.test(rest)))
+    ) {
+      if (!inIndentedCode) {
+        inIndentedCode = true;
+        segments.push({ kind: "code_block" });
+      }
+      continue;
+    }
+    inIndentedCode = false;
+
+    const opened = matchOpeningFence(rest);
+    if (opened) {
+      fence = {
+        char: opened.char,
+        length: opened.length,
+        quoteDepth,
+      };
+      canStartIndentedCode = true;
       segments.push({ kind: "code_block" });
       continue;
     }
 
-    if (REFERENCE_LINK_DEF.test(line)) {
+    if (REFERENCE_LINK_DEF.test(rest)) {
+      canStartIndentedCode = true;
       continue;
     }
 
-    if (line.includes("|") && TABLE_DELIMITER.test(source[index + 1] ?? "")) {
-      const headerCells = parseTableRowCells(line);
+    const nextStripped =
+      index + 1 < source.length
+        ? stripBlockquotePrefix(source[index + 1]!)
+        : null;
+    if (
+      rest.includes("|") &&
+      nextStripped !== null &&
+      nextStripped.depth === quoteDepth &&
+      TABLE_DELIMITER.test(nextStripped.rest)
+    ) {
+      const headerCells = parseTableRowCells(rest);
       index += 1; // Skip delimiter row.
       const bodyRows: string[][] = [];
       while (index + 1 < source.length) {
-        const nextLine = source[index + 1]!;
-        if (!nextLine.includes("|")) break;
+        const candidate = stripBlockquotePrefix(source[index + 1]!);
+        if (candidate.depth !== quoteDepth || !candidate.rest.includes("|")) {
+          break;
+        }
         index += 1;
-        if (TABLE_DELIMITER.test(nextLine)) continue;
-        const rowCells = parseTableRowCells(nextLine);
+        if (TABLE_DELIMITER.test(candidate.rest)) continue;
+        const rowCells = parseTableRowCells(candidate.rest);
         if (rowCells.length > 0) {
           bodyRows.push(rowCells);
         }
@@ -298,30 +402,30 @@ function parseMarkdownSegments(markdown: string): ParsedSegment[] {
           kind: "table",
         });
       }
+      canStartIndentedCode = true;
       continue;
     }
 
-    if (line.includes("|") && TABLE_DELIMITER.test(line)) {
+    if (rest.includes("|") && TABLE_DELIMITER.test(rest)) {
+      canStartIndentedCode = true;
       continue;
     }
 
-    if (THEMATIC_BREAK.test(line)) {
+    if (THEMATIC_BREAK.test(rest)) {
+      canStartIndentedCode = true;
       continue;
     }
 
-    const trimmedLine = line.trim();
-    if (!trimmedLine) continue;
-
-    const isHeading = /^\s{0,3}#{1,6}(?:\s+|$)/.test(line);
-    const strippedBlockPrefix = line
-      .replace(/^(?:\s{0,3}>\s?)+/, "")
-      .replace(/^\s{0,3}(?:#{1,6}(?:\s+|$)|#{2,6}(?=[^\s#]))/, "")
+    const isHeading = /^ {0,3}#{1,6}(?:\s+|$)/.test(rest);
+    const strippedBlockPrefix = rest
+      .replace(/^ {0,3}(?:#{1,6}(?:\s+|$)|#{2,6}(?=[^\s#]))/, "")
       .replace(/\s+#+\s*$/, "")
       .replace(/^(\s*)[-*+]\s+/, "$1")
       .replace(/^(\s*)\d+[.)]\s+/, "$1")
       .replace(/^(\s*)\[[ xX]\](?:\s+|$)/, "$1");
 
     const plain = cleanInlineMarkdown(strippedBlockPrefix).trim();
+    canStartIndentedCode = isHeading;
     if (!plain) continue;
 
     if (isHeading && !/[.!?\u3002\uff01\uff1f:;\uff1a\uff1b]$/u.test(plain)) {
@@ -358,9 +462,118 @@ function cleanImageAlt(alt: string): string {
 }
 
 function stripBareUrl(raw: string): string {
-  const trailing =
-    /[.,!?;:'")\]}\u3002\uff0c\uff01\uff1f]+$/u.exec(raw)?.[0] ?? "";
-  return trailing;
+  // Preserve sentence-ending punctuation and unmatched closing parens after a
+  // bare URL, while discarding balanced parens that belong to the URL itself.
+  let end = raw.length;
+  let openParens = 0;
+  let closeParens = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    if (raw[i] === "(") openParens += 1;
+    else if (raw[i] === ")") closeParens += 1;
+  }
+  while (end > 0) {
+    const ch = raw[end - 1]!;
+    if (ch === ")") {
+      if (closeParens > openParens) {
+        closeParens -= 1;
+        end -= 1;
+        continue;
+      }
+      break;
+    }
+    if (/[.,!?;:'"\]}]/u.test(ch)) {
+      end -= 1;
+      continue;
+    }
+    break;
+  }
+  return raw.slice(end);
+}
+
+/**
+ * Linear-time (O(n)) Markdown link and image stripper supporting nested image
+ * links (`[![alt](img)](url)`) and balanced parentheses inside URLs
+ * (`[text](https://example.com/a_(b))`) with zero regex backtracking risk.
+ */
+function stripMarkdownLinksAndImages(input: string): string {
+  const n = input.length;
+  if (!input.includes("[")) return input;
+
+  const bracketClose = new Int32Array(n).fill(-1);
+  const parenClose = new Int32Array(n).fill(-1);
+  const bracketStack: number[] = [];
+  const parenStack: number[] = [];
+
+  for (let i = 0; i < n; i += 1) {
+    const ch = input[i];
+    if (ch === "[") {
+      bracketStack.push(i);
+    } else if (ch === "]") {
+      if (bracketStack.length > 0) {
+        bracketClose[bracketStack.pop()!] = i;
+      }
+    } else if (ch === "(") {
+      parenStack.push(i);
+    } else if (ch === ")") {
+      if (parenStack.length > 0) {
+        parenClose[parenStack.pop()!] = i;
+      }
+    }
+  }
+
+  const findDestinationEnd = (openParen: number, limit: number): number => {
+    if (openParen + 1 < limit && input[openParen + 1] === "<") {
+      const closeAngle = input.indexOf(">", openParen + 2);
+      if (closeAngle !== -1 && closeAngle + 1 < limit) {
+        let cursor = closeAngle + 1;
+        while (cursor < limit && input[cursor] !== ")") {
+          cursor += 1;
+        }
+        if (cursor < limit && input[cursor] === ")") {
+          return cursor;
+        }
+      }
+    }
+    const matched = parenClose[openParen]!;
+    return matched !== -1 && matched < limit ? matched : -1;
+  };
+
+  const renderRange = (start: number, end: number): string => {
+    let out = "";
+    let i = start;
+    while (i < end) {
+      const isImage = input[i] === "!" && i + 1 < end && input[i + 1] === "[";
+      const openBracket = isImage ? i + 1 : input[i] === "[" ? i : -1;
+      if (openBracket !== -1) {
+        const closeBracket = bracketClose[openBracket]!;
+        if (closeBracket !== -1 && closeBracket < end) {
+          const after = closeBracket + 1;
+          if (after < end && input[after] === "(") {
+            const closeParen = findDestinationEnd(after, end);
+            if (closeParen !== -1) {
+              const label = renderRange(openBracket + 1, closeBracket);
+              out += isImage ? cleanImageAlt(label) : label;
+              i = closeParen + 1;
+              continue;
+            }
+          } else if (after < end && input[after] === "[") {
+            const closeRef = bracketClose[after]!;
+            if (closeRef !== -1 && closeRef < end) {
+              const label = renderRange(openBracket + 1, closeBracket);
+              out += isImage ? cleanImageAlt(label) : label;
+              i = closeRef + 1;
+              continue;
+            }
+          }
+        }
+      }
+      out += input[i]!;
+      i += 1;
+    }
+    return out;
+  };
+
+  return renderRange(0, n);
 }
 
 function cleanInlineMarkdown(text: string): string {
@@ -372,25 +585,17 @@ function cleanInlineMarkdown(text: string): string {
       if (index % 3 === 1) return "";
       if (index % 3 === 2) return part;
       const escaped: string[] = [];
-      let next = part
-        .replace(
-          /\\([!-/:-@[-`{-~])/g,
-          (_, char: string) => `\uE000${escaped.push(char) - 1}\uE001`,
-        )
-        // Images: keep meaningful alt text only, never speak URLs.
-        .replace(/!\[([^\]]*)\]\([^)]*\)/g, (_, alt: string) =>
-          cleanImageAlt(alt),
-        )
-        .replace(/!\[([^\]]*)\]\[[^\]]*\]/g, (_, alt: string) =>
-          cleanImageAlt(alt),
-        )
-        // Links: keep readable label text only, discard URL.
-        .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-        .replace(/\[([^\]]+)\]\[[^\]]*\]/g, "$1")
-        // Autolinks & bare URLs: discard raw URL noise.
+      let next = part.replace(
+        /\\([!-/:-@[-`{-~])/g,
+        (_, char: string) => `\uE000${escaped.push(char) - 1}\uE001`,
+      );
+
+      // Links and images (including nested image links and URLs with parens).
+      next = stripMarkdownLinksAndImages(next)
+        // Autolinks, HTML tags, and bare URLs: discard raw URL/tag noise.
         .replace(/<(?:https?|mailto):[^>\s]+>/gi, " ")
         .replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^<>]*)?\/?>/g, " ")
-        .replace(/https?:\/\/[^\s<>)\]]+/gi, stripBareUrl);
+        .replace(BARE_URL_RE, stripBareUrl);
 
       next = next
         .replace(/(\*\*\*|\*\*|~~)(\S(?:.*?\S)?)\1/g, "$2")
@@ -404,7 +609,8 @@ function cleanInlineMarkdown(text: string): string {
       return next;
     })
     .join("")
-    .replace(/\s+/gu, " ");
+    .replace(/\s+/gu, " ")
+    .replace(/\s+([\u3001\u3002\uff01\uff0c\uff1a\uff1b\uff1f])/gu, "$1");
 }
 
 function ensureSentenceEnd(text: string, ending: string): string {

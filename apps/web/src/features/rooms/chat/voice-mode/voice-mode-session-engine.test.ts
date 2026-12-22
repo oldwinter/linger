@@ -10,6 +10,12 @@ import {
   clearAllVoiceCallSummaries,
   getRoomVoiceCallSummaries,
 } from "./voice-call-summary-store";
+import {
+  beginReadAloudSession,
+  getReadAloudSnapshot,
+  resetReadAloudStoreForTest,
+  stopReadAloud,
+} from "../../read-aloud-lingerx/read-aloud-store";
 
 interface Opened {
   receive: (event: VoiceModeEvent) => void;
@@ -438,5 +444,40 @@ describe("Voice Mode session engine live mode", () => {
     ]);
     expect(summaries[0]!.actionItems.length).toBeGreaterThanOrEqual(2);
     engine.dispose();
+  });
+
+  it("cancels dictation reply speech when manual single-reply read-aloud claims audio focus", async () => {
+    resetReadAloudStoreForTest();
+    let session: VoiceModeSession | undefined;
+    const engine = createVoiceModeSessionEngine({
+      bindings: new Map(),
+      deps: () => ({
+        hardware: null,
+        queryClient: undefined,
+        runtime: {
+          client: {},
+          composition: { kind: "plain" },
+        } as unknown as TeamHubRuntime,
+      }),
+      publish: (next) => {
+        session = next;
+      },
+      publishLevel: vi.fn(),
+    });
+    engine.start(target, prefix, { dictation: true, live: false });
+    await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+
+    beginReadAloudSession({
+      messageId: "msg-manual-read",
+      previewText: "Manual read aloud",
+      roomId: target.roomId,
+      tenantId: target.tenantId,
+    });
+    expect(dictation.cancelReplySpeech).toHaveBeenCalledWith("read_aloud");
+    expect(getReadAloudSnapshot().messageId).toBe("msg-manual-read");
+
+    stopReadAloud();
+    engine.dispose();
+    resetReadAloudStoreForTest();
   });
 });

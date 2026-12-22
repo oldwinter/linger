@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -12,6 +13,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
 import { clearLocalAuthenticatedState } from "@/features/auth/local-authenticated-state";
+import * as botFmStore from "@/features/bot-fm/store";
+import { FORBIDDEN_SIMPLE_JARGON_RE } from "@/features/local-models/health-checkup/checkup-rules";
 import {
   TeamHubRuntimeProvider,
   type TeamHubRuntime,
@@ -24,6 +27,7 @@ import type {
   TeamHubMessage,
   TeamHubVoiceSettings,
 } from "@/features/teamhub/teamhub-types";
+import { localTtsQueryKey } from "@/features/voice-settings/voice-settings-query-keys";
 import { setLanguage } from "@/i18n/language";
 import zhCnReadAloudShard from "@/i18n/locales/lingerx/read-aloud.zh-CN.json";
 
@@ -43,6 +47,7 @@ import {
   beginReadAloudSession,
   getReadAloudSnapshot,
   pauseReadAloud,
+  registerReadAloudExclusiveAudioHandler,
   resetReadAloudStoreForTest,
   resumeReadAloud,
   setReadAloudInlineBarVisible,
@@ -54,12 +59,16 @@ import {
 import {
   runReadAloudSession,
   safeCancelSystemSpeech,
+  setReadAloudSessionRunnerForTest,
+  toggleMessageReadAloud,
 } from "./read-aloud-controller";
 import { ReadAloudBar } from "./read-aloud-bar";
 import {
   canReadAloudMessage,
   MessageReadAloudSlot,
+  ReadAloudErrorBoundary,
   ReadAloudRoomDock,
+  resolveReadableAssistantText,
 } from "./read-aloud-slot";
 import {
   cleanMarkdownForReadAloud,
@@ -129,8 +138,8 @@ function makeMessage(overrides: Partial<TeamHubMessage> = {}): TeamHubMessage {
 interface FakeAudioInstance {
   onended: (() => void) | null;
   onerror: (() => void) | null;
-  pause: ReturnType<typeof vi.fn>;
-  play: ReturnType<typeof vi.fn>;
+  pause: ReturnType<typeof vi.fn<() => void>>;
+  play: ReturnType<typeof vi.fn<() => Promise<void>>>;
   playbackRate: number;
   src: string;
   volume: number;
@@ -376,6 +385,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setReadAloudSessionRunnerForTest(null);
   stopReadAloud();
   clearReadAloudRate();
   clearToasts();
@@ -1166,8 +1176,10 @@ describe("MessageRow integration, ReadAloudBar UI, and zero-jargon guard", () =>
     );
     expect(await screen.findByTestId("read-aloud-dock")).toBeVisible();
 
-    // Strictly zero developer jargon across both English and zh-CN catalogs.
+    // Strictly zero developer jargon across both English and zh-CN catalogs,
+    // reusing the repository's canonical Simple Mode jargon guard.
     const forbiddenTerms = [
+      FORBIDDEN_SIMPLE_JARGON_RE,
       /\bTTS\b/i,
       /Web\s*Speech/i,
       /Kokoro/i,
@@ -1189,5 +1201,1017 @@ describe("MessageRow integration, ReadAloudBar UI, and zero-jargon guard", () =>
         expect(copy).not.toMatch(pattern);
       }
     }
+  });
+});
+
+describe("Round 1 blind-review regressions (P1-1 through P1-10, P2-1, P2-2)", () => {
+  const baseRowProps = {
+    actorDisplayNames: {},
+    currentActorId: humanAuthor.id,
+    documentMetadata: {},
+    documentTitles: {},
+    onCardDecision: () => undefined,
+    onOpenArtifact: () => undefined,
+    onOpenMessageFile: () => undefined,
+    onOpenProfile: () => undefined,
+    tenantId: "tenant-a",
+    workspaceAgentIds: new Set<string>(),
+  };
+
+  it("P1-1: stale local session cleanup never cancels a newer system-speech session, and unexpected interrupted/canceled events settle cleanly to idle", async () => {
+    const enVoice = makeFakeVoice({
+      lang: "en-US",
+      localService: true,
+      name: "Samantha",
+    });
+    const speech = installFakeSpeechSynthesis([enVoice]);
+
+    let resolveLateA!: (value: TeamHubLocalTtsSynthesizeResponse) => void;
+    const { client: localClient } = makeMockClient({
+      onSynthesize: () =>
+        new Promise<TeamHubLocalTtsSynthesizeResponse>((resolve) => {
+          resolveLateA = resolve;
+        }),
+    });
+    const { client: systemOnlyClient } = makeMockClient({ computers: [] });
+
+    const tokenA = beginReadAloudSession({
+      messageId: "msg-late-A",
+      previewText: "Late A",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    const runA = runReadAloudSession(tokenA, {
+      client: localClient,
+      messageId: "msg-late-A",
+      queryClient: new QueryClient(),
+      rawText: "Message A local synthesis takes too long.",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    await waitFor(() => expect(resolveLateA).toBeDefined());
+
+    // Switch to Message B which immediately starts speaking via system speech.
+    const tokenB = beginReadAloudSession({
+      messageId: "msg-sys-B",
+      previewText: "System B",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    const runB = runReadAloudSession(tokenB, {
+      client: systemOnlyClient,
+      messageId: "msg-sys-B",
+      queryClient: new QueryClient(),
+      rawText: "Message B plays via system voice right now.",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    await waitFor(() => expect(speech.spoken).toHaveLength(1));
+
+    const cancelCallsWhileBPlaying = speech.cancel.mock.calls.length;
+    resolveLateA(makeSynthesizeResponse());
+    await runA;
+
+    // A's late finally must NOT call speechSynthesis.cancel() on B.
+    expect(speech.cancel.mock.calls.length).toBe(cancelCallsWhileBPlaying);
+    expect(getReadAloudSnapshot()).toMatchObject({
+      engine: "system",
+      messageId: "msg-sys-B",
+      status: "playing",
+    });
+
+    speech.spoken[0]!.onend?.();
+    await runB;
+    expect(getReadAloudSnapshot().status).toBe("idle");
+
+    // Unexpected "interrupted" / "canceled" during multi-chunk system speech
+    // silently returns to idle without speaking remaining chunks or showing a toast.
+    for (const errorCode of ["interrupted", "canceled"] as const) {
+      clearToasts();
+      speech.spoken.length = 0;
+      const longText = Array.from(
+        { length: 12 },
+        (_, i) =>
+          `Sentence number ${i + 1} tests interruption settlement cleanly.`,
+      ).join(" ");
+      const token = beginReadAloudSession({
+        messageId: `msg-${errorCode}`,
+        previewText: "Interrupt check",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      const run = runReadAloudSession(token, {
+        client: systemOnlyClient,
+        messageId: `msg-${errorCode}`,
+        queryClient: new QueryClient(),
+        rawText: longText,
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+
+      await waitFor(() => expect(speech.spoken).toHaveLength(1));
+      speech.spoken[0]!.onerror?.({ error: errorCode });
+      await run;
+
+      expect(speech.spoken).toHaveLength(1);
+      expect(getReadAloudSnapshot().status).toBe("idle");
+      expect(getToastsSnapshot()).toHaveLength(0);
+    }
+  });
+
+  it("P1-2: honors pre-driver pause/resume, ignores AbortError during pending play() pause, and handles NotAllowedError on resume without blob leaks", async () => {
+    const audioEnv = installFakeAudio();
+    const enVoice = makeFakeVoice({
+      lang: "en-US",
+      localService: true,
+      name: "Samantha",
+    });
+    const speech = installFakeSpeechSynthesis([enVoice]);
+    const { client } = makeMockClient({});
+
+    // 1. Pre-driver pause before runReadAloudSession starts.
+    const token1 = beginReadAloudSession({
+      messageId: "msg-pre-pause",
+      previewText: "Pre-pause",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    pauseReadAloud();
+    expect(getReadAloudSnapshot().status).toBe("paused");
+
+    const run1 = runReadAloudSession(token1, {
+      client,
+      messageId: "msg-pre-pause",
+      queryClient: new QueryClient(),
+      rawText: "Should wait paused until resumed.",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+
+    await waitFor(() =>
+      expect(getReadAloudSnapshot()).toMatchObject({
+        engine: "local",
+        status: "paused",
+      }),
+    );
+    expect(audioEnv.instances).toHaveLength(0);
+
+    resumeReadAloud();
+    await waitFor(() => expect(audioEnv.instances).toHaveLength(1));
+    expect(audioEnv.instances[0]!.play).toHaveBeenCalledTimes(1);
+    audioEnv.instances[0]!.onended?.();
+    await run1;
+    expect(getReadAloudSnapshot().status).toBe("idle");
+
+    // Pre-driver pause followed by pre-driver resume restores loading intent.
+    beginReadAloudSession({
+      messageId: "msg-pre-resume",
+      previewText: "Pre-resume",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    pauseReadAloud();
+    expect(getReadAloudSnapshot().status).toBe("paused");
+    resumeReadAloud();
+    expect(getReadAloudSnapshot().status).toBe("loading");
+    stopReadAloud();
+
+    // 2. Pause while initial audio.play() is pending -> AbortError must NOT trigger fallback.
+    let rejectPendingPlay!: (err: unknown) => void;
+    const token2 = beginReadAloudSession({
+      messageId: "msg-pending-play",
+      previewText: "Pending play",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    let playCallIndex = 0;
+    const OriginalAudio = globalThis.Audio;
+    class DeferredPlayAudio extends OriginalAudio {
+      constructor(src?: string) {
+        super(src);
+        this.play = vi.fn(() => {
+          playCallIndex += 1;
+          if (playCallIndex === 1) {
+            return new Promise<void>((_, reject) => {
+              rejectPendingPlay = reject;
+            });
+          }
+          return Promise.resolve();
+        });
+      }
+    }
+    vi.stubGlobal("Audio", DeferredPlayAudio);
+
+    const run2 = runReadAloudSession(token2, {
+      client,
+      messageId: "msg-pending-play",
+      queryClient: new QueryClient(),
+      rawText: "Pause during pending play.",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+
+    await waitFor(() => expect(rejectPendingPlay).toBeDefined());
+    pauseReadAloud();
+    rejectPendingPlay(new DOMException("Interrupted by pause", "AbortError"));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(getReadAloudSnapshot()).toMatchObject({
+      engine: "local",
+      status: "paused",
+    });
+    expect(speech.speak).not.toHaveBeenCalled();
+
+    // 3. Resume fails with NotAllowedError -> revokes blob URL and degrades cleanly.
+    const activeAudio = audioEnv.instances.at(-1)!;
+    activeAudio.play.mockRejectedValueOnce(
+      new DOMException("Not allowed", "NotAllowedError"),
+    );
+    const urlsBeforeResume = audioEnv.createdUrls.length;
+    resumeReadAloud();
+
+    await waitFor(() => expect(speech.spoken).toHaveLength(1));
+    expect(audioEnv.revokedUrls.length).toBe(urlsBeforeResume);
+    expect(getReadAloudSnapshot()).toMatchObject({
+      engine: "system",
+      fallbackFromLocal: true,
+      status: "playing",
+    });
+    speech.spoken[0]!.onend?.();
+    await run2;
+    expect(getReadAloudSnapshot().status).toBe("idle");
+  });
+
+  it("P1-3: aborts in-flight lookahead prefetch on chunk-0 fallback and catches corrupt Base64 into system fallback or unavailable toast", async () => {
+    const audioEnv = installFakeAudio();
+    const enVoice = makeFakeVoice({
+      lang: "en-US",
+      localService: true,
+      name: "Samantha",
+    });
+    const speech = installFakeSpeechSynthesis([enVoice]);
+
+    // Multi-chunk English text (> 300 chars) so chunk 1 is prefetched while chunk 0 plays.
+    const multiChunkReply = Array.from(
+      { length: 8 },
+      (_, i) =>
+        `Paragraph ${i + 1} verifies that lookahead synthesis aborts immediately on local playback error.`,
+    ).join(" ");
+
+    let prefetchSignal: AbortSignal | undefined;
+    let callCount = 0;
+    const { client } = makeMockClient({
+      onSynthesize: (_body, signal) => {
+        callCount += 1;
+        if (callCount === 1) {
+          return Promise.resolve(makeSynthesizeResponse());
+        }
+        prefetchSignal = signal;
+        return new Promise<TeamHubLocalTtsSynthesizeResponse>(() => undefined);
+      },
+    });
+
+    const BaseAudio = globalThis.Audio;
+    class FailingPlayAudio extends BaseAudio {
+      constructor(src?: string) {
+        super(src);
+        this.play = vi.fn(() => Promise.reject(new Error("decode failed")));
+      }
+    }
+    vi.stubGlobal("Audio", FailingPlayAudio);
+
+    const token1 = beginReadAloudSession({
+      messageId: "msg-prefetch-abort",
+      previewText: "Prefetch abort",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    const run1 = runReadAloudSession(token1, {
+      client,
+      messageId: "msg-prefetch-abort",
+      queryClient: new QueryClient(),
+      rawText: multiChunkReply,
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+
+    await waitFor(() => expect(speech.spoken).toHaveLength(1));
+    expect(prefetchSignal).toBeDefined();
+    expect(prefetchSignal?.aborted).toBe(true);
+    expect(audioEnv.revokedUrls).toEqual(audioEnv.createdUrls);
+    stopReadAloud();
+    await run1;
+
+    // Corrupt Base64 payload degrades cleanly to system speech instead of dying silently.
+    speech.spoken.length = 0;
+    const { client: corruptClient } = makeMockClient({
+      onSynthesize: async () =>
+        makeSynthesizeResponse({ audio_wav_base64: "%%%NOT-VALID-BASE64%%%" }),
+    });
+    const token2 = beginReadAloudSession({
+      messageId: "msg-corrupt-b64",
+      previewText: "Corrupt base64",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    const run2 = runReadAloudSession(token2, {
+      client: corruptClient,
+      messageId: "msg-corrupt-b64",
+      queryClient: new QueryClient(),
+      rawText: "Corrupt audio should degrade to system voice.",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    await waitFor(() => expect(speech.spoken).toHaveLength(1));
+    expect(getReadAloudSnapshot()).toMatchObject({
+      engine: "system",
+      fallbackFromLocal: true,
+      status: "playing",
+    });
+    speech.spoken[0]!.onend?.();
+    await run2;
+
+    // Corrupt Base64 when system speech is also unavailable -> gentle toast + clean idle.
+    clearToasts();
+    Object.defineProperty(window, "speechSynthesis", {
+      configurable: true,
+      value: undefined,
+      writable: true,
+    });
+    const token3 = beginReadAloudSession({
+      messageId: "msg-corrupt-both-unavail",
+      previewText: "Both unavailable",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    await runReadAloudSession(token3, {
+      client: corruptClient,
+      messageId: "msg-corrupt-both-unavail",
+      queryClient: new QueryClient(),
+      rawText: "Both engines unavailable.",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    expect(getReadAloudSnapshot().status).toBe("idle");
+    expect(getToastsSnapshot()[0]?.message).toBe(
+      readAloudMessages.unavailableToast.source,
+    );
+  });
+
+  it("P1-4: rejects remote-only system voices (localService=false), allows empty voice list conservatively, and stops subsequent POSTs on mid-playback disconnect", async () => {
+    const audioEnv = installFakeAudio();
+    const originalLocation = window.location;
+    let online = false;
+    const onLineSpy = vi
+      .spyOn(navigator, "onLine", "get")
+      .mockImplementation(() => online);
+
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, hostname: "app.lingerx.example" },
+    });
+
+    try {
+      // 1. Only remote cloud voices (localService=false) -> refuse to speak, show toast.
+      const remoteOnlySpeech = installFakeSpeechSynthesis([
+        makeFakeVoice({
+          lang: "en-US",
+          localService: false,
+          name: "Google US English",
+        }),
+      ]);
+      const { client } = makeMockClient({});
+      const tokenRemote = beginReadAloudSession({
+        messageId: "msg-remote-voice-only",
+        previewText: "Remote voice only",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      await runReadAloudSession(tokenRemote, {
+        client,
+        messageId: "msg-remote-voice-only",
+        queryClient: new QueryClient(),
+        rawText: "Do not send offline text to a cloud voice.",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      expect(remoteOnlySpeech.speak).not.toHaveBeenCalled();
+      expect(getReadAloudSnapshot().status).toBe("idle");
+      expect(getToastsSnapshot()[0]?.message).toBe(
+        readAloudMessages.unavailableToast.source,
+      );
+
+      // 2. Empty getVoices() list -> conservatively speak via utterance.lang only.
+      clearToasts();
+      const emptyVoiceSpeech = installFakeSpeechSynthesis([]);
+      const tokenEmpty = beginReadAloudSession({
+        messageId: "msg-empty-voices",
+        previewText: "Empty voice list",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      const runEmpty = runReadAloudSession(tokenEmpty, {
+        client,
+        messageId: "msg-empty-voices",
+        queryClient: new QueryClient(),
+        rawText: "Conservative fallback with empty voice list.",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      await waitFor(() => expect(emptyVoiceSpeech.spoken).toHaveLength(1));
+      expect(emptyVoiceSpeech.spoken[0]!.voice).toBeNull();
+      expect(emptyVoiceSpeech.spoken[0]!.lang).toBe("en-US");
+      emptyVoiceSpeech.spoken[0]!.onend?.();
+      await runEmpty;
+
+      // 3. Remote Web origin disconnects after first two chunks -> never fires 3rd POST
+      // and speaks ONLY remaining unplayed text via offline local system voice.
+      online = true;
+      const localEnVoice = makeFakeVoice({
+        lang: "en-US",
+        localService: true,
+        name: "Samantha",
+      });
+      const speech = installFakeSpeechSynthesis([localEnVoice]);
+      const synthInputs: string[] = [];
+      const { client: multiClient } = makeMockClient({
+        onSynthesize: async (body) => {
+          synthInputs.push(body.input);
+          return makeSynthesizeResponse();
+        },
+      });
+
+      const threeChunkText = [
+        "Chunk one alpha sentence keeps the first audio segment well above two hundred twenty characters so the local voice chunker is guaranteed to isolate it as its own standalone synthesis request before moving on to the second segment cleanly.",
+        "Chunk two beta sentence keeps the second audio segment well above two hundred twenty characters so the local voice chunker is guaranteed to isolate it as its own standalone synthesis request before moving on to the third segment cleanly.",
+        "Chunk three gamma final sentence also exceeds two hundred twenty characters and must be spoken offline via local system voice after network disconnect without ever issuing a third remote local synthesis request.",
+      ].join(" ");
+
+      const tokenMid = beginReadAloudSession({
+        messageId: "msg-mid-disconnect",
+        previewText: "Mid disconnect",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      const runMid = runReadAloudSession(tokenMid, {
+        client: multiClient,
+        messageId: "msg-mid-disconnect",
+        queryClient: new QueryClient(),
+        rawText: threeChunkText,
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+
+      // Chunk 0 playing (3 chunks total), chunk 1 already prefetched (2 POSTs total).
+      await waitFor(() => expect(audioEnv.instances).toHaveLength(1));
+      expect(getReadAloudSnapshot().chunkCount).toBe(3);
+      await waitFor(() => expect(synthInputs).toHaveLength(2));
+
+      // Network drops before chunk 1 finishes / before chunk 2 would prefetch.
+      online = false;
+      window.dispatchEvent(new Event("offline"));
+
+      // Finish chunk 0 -> chunk 1 plays from already-fetched audio, NO 3rd POST.
+      audioEnv.instances[0]!.onended?.();
+      await waitFor(() => expect(audioEnv.instances).toHaveLength(2));
+      expect(synthInputs).toHaveLength(2);
+
+      // Finish chunk 1 -> chunk 2+ hands off seamlessly to offline system voice.
+      audioEnv.instances[1]!.onended?.();
+      await waitFor(() =>
+        expect(speech.spoken.length).toBeGreaterThanOrEqual(1),
+      );
+      expect(synthInputs).toHaveLength(2);
+      expect(speech.spoken[0]!.voice).toBe(localEnVoice);
+      expect(speech.spoken[0]!.text).toContain("Chunk three gamma");
+      expect(speech.spoken[0]!.text).not.toContain("Chunk one alpha");
+
+      stopReadAloud();
+      await runMid;
+    } finally {
+      onLineSpy.mockRestore();
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+
+  it("P1-5: offline first click works via static core, unexpected runner errors show a toast, and ReadAloudErrorBoundary isolates render errors", async () => {
+    const enVoice = makeFakeVoice({
+      lang: "en-US",
+      localService: true,
+      name: "Samantha",
+    });
+    const speech = installFakeSpeechSynthesis([enVoice]);
+    const originalLocation = window.location;
+    const onLineSpy = vi
+      .spyOn(navigator, "onLine", "get")
+      .mockReturnValue(false);
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, hostname: "app.lingerx.example" },
+    });
+
+    try {
+      const { apiGet, apiPost, client } = makeMockClient({});
+      toggleMessageReadAloud({
+        client,
+        messageId: "msg-cold-offline",
+        queryClient: new QueryClient(),
+        rawText: "Offline cold-cache click works immediately.",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+
+      await waitFor(() => expect(speech.spoken).toHaveLength(1));
+      expect(apiGet).not.toHaveBeenCalled();
+      expect(apiPost).not.toHaveBeenCalled();
+      stopReadAloud();
+    } finally {
+      onLineSpy.mockRestore();
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+
+    // Unexpected controller failure surfaces toast instead of dropping silently.
+    clearToasts();
+    setReadAloudSessionRunnerForTest(async () => {
+      throw new Error("Chunk load failed");
+    });
+    toggleMessageReadAloud({
+      messageId: "msg-runner-fail",
+      rawText: "Failure test",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    await waitFor(() => expect(getToastsSnapshot()).toHaveLength(1));
+    expect(getReadAloudSnapshot().status).toBe("idle");
+    expect(getToastsSnapshot()[0]?.message).toBe(
+      readAloudMessages.playbackFailedToast.source,
+    );
+    setReadAloudSessionRunnerForTest(null);
+
+    // Local ErrorBoundary isolates playback bar render crashes from the timeline.
+    clearToasts();
+    const consoleErrorSpy = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    function ExplodingBar(): null {
+      throw new Error("Simulated playback bar render failure");
+    }
+    beginReadAloudSession({
+      messageId: "msg-boundary",
+      previewText: "Boundary",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    render(
+      <div>
+        <p>Timeline remains healthy</p>
+        <ReadAloudErrorBoundary>
+          <ExplodingBar />
+        </ReadAloudErrorBoundary>
+      </div>,
+    );
+    expect(screen.getByText("Timeline remains healthy")).toBeVisible();
+    expect(getReadAloudSnapshot().status).toBe("idle");
+    expect(getToastsSnapshot()[0]?.message).toBe(
+      readAloudMessages.playbackFailedToast.source,
+    );
+    consoleErrorSpy.mockRestore();
+  });
+
+  it("P1-6: refetches invalidated local TTS query after model installation instead of reusing stale absent cache", async () => {
+    const audioEnv = installFakeAudio();
+    const enVoice = makeFakeVoice({
+      lang: "en-US",
+      localService: true,
+      name: "Samantha",
+    });
+    const speech = installFakeSpeechSynthesis([enVoice]);
+
+    let modelState: "absent" | "loaded" = "absent";
+    const { apiGet, client } = makeMockClient({});
+    apiGet.mockImplementation(async (path: string) => {
+      if (path === "/v0/tenants/{tenantId}/voice-settings") {
+        return {
+          data: {
+            keep_loaded_seconds: 900,
+            language: "auto",
+            local_computer_id: "comp-1",
+            silence_timeout_seconds: 0,
+            speech_provider: "local",
+            tts_auto_read_reply: false,
+            tts_coexist_policy: "yield_to_llm",
+            tts_engine: "local",
+            tts_model_id: "kokoro-v1.1-zh",
+            tts_show_read_button: true,
+            tts_speed: 1,
+            tts_voice: "af_heart",
+            tts_volume: 100,
+            use_gpu: true,
+          },
+          response: new Response(null, { status: 200 }),
+        };
+      }
+      if (
+        path === "/v0/tenants/{tenantId}/local-computers/{computerId}/local-tts"
+      ) {
+        return {
+          data: {
+            available: true,
+            computer: {
+              computer_id: "comp-1",
+              display_name: "Demo Mac",
+              status: "online",
+            },
+            models: [
+              {
+                active: true,
+                default_voice: "af_heart",
+                disk_size_bytes: 120_000_000,
+                gpu_supported: true,
+                id: "kokoro-v1.1-zh",
+                name: "Kokoro v1.1",
+                sample_rate: 24_000,
+                state: modelState,
+                voices: [{ id: "af_heart", language: "en-US", name: "Heart" }],
+              },
+            ],
+            viewer_is_owner: true,
+          },
+          response: new Response(null, { status: 200 }),
+        };
+      }
+      return { data: {}, response: new Response(null, { status: 200 }) };
+    });
+
+    const queryClient = new QueryClient();
+
+    // First click while model is absent -> falls back to system voice and caches absent view.
+    const token1 = beginReadAloudSession({
+      messageId: "msg-before-install",
+      previewText: "Before install",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    const run1 = runReadAloudSession(token1, {
+      client,
+      messageId: "msg-before-install",
+      queryClient,
+      rawText: "First click before local model install.",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    await waitFor(() => expect(speech.spoken).toHaveLength(1));
+    expect(getReadAloudSnapshot().engine).toBe("system");
+    stopReadAloud();
+    await run1;
+
+    // Model finishes installing and event-sync invalidates localTtsQueryKey.
+    modelState = "loaded";
+    await queryClient.invalidateQueries({
+      queryKey: localTtsQueryKey("tenant-a", "comp-1"),
+    });
+
+    const token2 = beginReadAloudSession({
+      messageId: "msg-after-install",
+      previewText: "After install",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    const run2 = runReadAloudSession(token2, {
+      client,
+      messageId: "msg-after-install",
+      queryClient,
+      rawText: "Second click after local model install.",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    await waitFor(() => expect(audioEnv.instances).toHaveLength(1));
+    expect(getReadAloudSnapshot()).toMatchObject({
+      engine: "local",
+      fallbackFromLocal: false,
+      status: "playing",
+    });
+    stopReadAloud();
+    await run2;
+  });
+
+  it("P1-7: propagates tts_volume (including 0 mute and 35% low volume) to both direct system speech and local-fallback system speech", async () => {
+    const enVoice = makeFakeVoice({
+      lang: "en-US",
+      localService: true,
+      name: "Samantha",
+    });
+    const speech = installFakeSpeechSynthesis([enVoice]);
+
+    for (const [percent, expected] of [
+      [0, 0],
+      [35, 0.35],
+    ] as const) {
+      // Direct system engine
+      speech.spoken.length = 0;
+      const { client: directClient } = makeMockClient({
+        voiceSettings: { tts_engine: "system", tts_volume: percent },
+      });
+      const tokenDirect = beginReadAloudSession({
+        messageId: `msg-vol-direct-${percent}`,
+        previewText: "Vol direct",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      const runDirect = runReadAloudSession(tokenDirect, {
+        client: directClient,
+        messageId: `msg-vol-direct-${percent}`,
+        queryClient: new QueryClient(),
+        rawText: "Volume check direct.",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      await waitFor(() => expect(speech.spoken).toHaveLength(1));
+      expect(speech.spoken[0]!.volume).toBeCloseTo(expected, 5);
+      stopReadAloud();
+      await runDirect;
+
+      // Local-engine synthesis failure -> fallback to system speech preserves volume
+      speech.spoken.length = 0;
+      const { client: fallbackClient } = makeMockClient({
+        onSynthesize: async () => {
+          throw new Error("local tts unavailable");
+        },
+        voiceSettings: { tts_engine: "local", tts_volume: percent },
+      });
+      const tokenFb = beginReadAloudSession({
+        messageId: `msg-vol-fb-${percent}`,
+        previewText: "Vol fallback",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      const runFb = runReadAloudSession(tokenFb, {
+        client: fallbackClient,
+        messageId: `msg-vol-fb-${percent}`,
+        queryClient: new QueryClient(),
+        rawText: "Volume check fallback.",
+        roomId: "room-a",
+        tenantId: "tenant-a",
+      });
+      await waitFor(() => expect(speech.spoken).toHaveLength(1));
+      expect(speech.spoken[0]!.volume).toBeCloseTo(expected, 5);
+      stopReadAloud();
+      await runFb;
+    }
+  });
+
+  it("P1-8: renders a single playback bar across main timeline + Thread panel, keeps playing when Thread closes or under StrictMode, and stops on final host unmount", async () => {
+    const audioEnv = installFakeAudio();
+    const { client } = makeMockClient({});
+    const queryClient = new QueryClient();
+
+    const token = beginReadAloudSession({
+      messageId: "msg-dual-host",
+      previewText: "Dual host",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    const run = runReadAloudSession(token, {
+      client,
+      messageId: "msg-dual-host",
+      queryClient,
+      rawText: "Reading root message while Thread panel opens and closes.",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    await waitFor(() => expect(audioEnv.instances).toHaveLength(1));
+
+    // Mount primary slot inside StrictMode (simulating main timeline).
+    const mainView = render(
+      <StrictMode>
+        <MemoryRouter>
+          <MessageReadAloudSlot messageId="msg-dual-host" />
+        </MemoryRouter>
+      </StrictMode>,
+    );
+    await Promise.resolve();
+    expect(getReadAloudSnapshot().status).toBe("playing");
+    expect(screen.getAllByTestId("read-aloud-bar")).toHaveLength(1);
+
+    // Mount duplicate slot (simulating Thread panel showing the same root message).
+    const threadView = render(
+      <StrictMode>
+        <MemoryRouter>
+          <MessageReadAloudSlot messageId="msg-dual-host" />
+        </MemoryRouter>
+      </StrictMode>,
+    );
+    await Promise.resolve();
+    expect(screen.getAllByTestId("read-aloud-bar")).toHaveLength(1);
+
+    // Closing Thread panel does NOT stop main timeline playback.
+    threadView.unmount();
+    await Promise.resolve();
+    expect(getReadAloudSnapshot().status).toBe("playing");
+    expect(screen.getAllByTestId("read-aloud-bar")).toHaveLength(1);
+
+    // Unmounting the last remaining host stops playback cleanly after microtask.
+    mainView.unmount();
+    await run;
+    expect(getReadAloudSnapshot().status).toBe("idle");
+  });
+
+  it("P1-9: cleans indented code blocks, blockquoted fences, inner info-string fences, nested image links, balanced-paren URLs, and bare URLs before Chinese punctuation", () => {
+    // 1. 4-space and tab indented code blocks
+    const indented = cleanMarkdownForReadAloud(
+      [
+        "Overview paragraph:",
+        "",
+        "    const secretA = 1;",
+        "    return secretA;",
+        "",
+        "\tconst secretB = 2;",
+        "",
+        "End.",
+      ].join("\n"),
+    );
+    expect(indented.hasCodeBlock).toBe(true);
+    expect(indented.text).toBe("Overview paragraph: Code block omitted. End.");
+    expect(indented.text).not.toContain("secretA");
+    expect(indented.text).not.toContain("secretB");
+
+    // 2. Fenced code block inside a blockquote
+    const quotedFence = cleanMarkdownForReadAloud(
+      [
+        "> Quoted intro.",
+        "> ```ts",
+        "> const hiddenInQuote = 42;",
+        "> ```",
+        "> Quoted outro.",
+      ].join("\n"),
+    );
+    expect(quotedFence.hasCodeBlock).toBe(true);
+    expect(quotedFence.text).toBe(
+      "Quoted intro. Code block omitted. Quoted outro.",
+    );
+    expect(quotedFence.text).not.toContain("hiddenInQuote");
+
+    // 3. Closing fence with a language info string does NOT prematurely close the block
+    const infoFence = cleanMarkdownForReadAloud(
+      [
+        "Before.",
+        "```markdown",
+        "```ts",
+        "const stillInsideCode = true;",
+        "```",
+        "After.",
+      ].join("\n"),
+    );
+    expect(infoFence.text).toBe("Before. Code block omitted. After.");
+    expect(infoFence.text).not.toContain("stillInsideCode");
+
+    // 4. Nested image links & balanced-parenthesis URLs leave zero residue
+    const nested = cleanMarkdownForReadAloud(
+      [
+        "Status: [![Build badge](https://img.example.com/a_(1).png)](https://example.com/ci_(2)).",
+        "Blank: [![](https://img.example.com/blank.png)](https://example.com/x).",
+        "Spec: [API guide](https://example.com/a_(b)/path_(1)) works.",
+      ].join(" "),
+    );
+    expect(nested.text).toBe(
+      "Status: Build badge. Blank: . Spec: API guide works.",
+    );
+    expect(nested.text).not.toContain("https://");
+    expect(nested.text).not.toContain("a_(b)");
+    expect(nested.text).not.toContain("](");
+
+    // 5. Bare URL immediately followed by Chinese period + prose never swallows Chinese text
+    const zhBareUrl = cleanMarkdownForReadAloud(
+      "https://example.com/path\u3002\u540e\u9762\u8fd8\u6709\u4e2d\u6587\u6b63\u6587\u3002",
+    );
+    expect(zhBareUrl.language).toBe("zh");
+    expect(zhBareUrl.text).not.toContain("https://");
+    expect(zhBareUrl.text).toContain(
+      "\u3002\u540e\u9762\u8fd8\u6709\u4e2d\u6587\u6b63\u6587\u3002",
+    );
+  });
+
+  it("P1-10: excludes hidden-body delivery cards and reads localized openingGreeting instead of hidden English raw_message", async () => {
+    const zhVoice = makeFakeVoice({
+      lang: "zh-CN",
+      localService: true,
+      name: "Tingting",
+    });
+    const speech = installFakeSpeechSynthesis([zhVoice]);
+    const { client } = makeMockClient({ computers: [] });
+    const runtime = { client } as unknown as TeamHubRuntime;
+
+    // Non-profile delivery card (`card_title` set, `card` undefined) hides raw_message.
+    const deliveryCardMsg = makeMessage({
+      card_title: "Daily Digest Delivery",
+      id: "msg-delivery-hidden",
+      raw_message: "Hidden internal delivery payload",
+      segments: [{ content: "Hidden internal delivery payload", type: "text" }],
+    });
+    expect(canReadAloudMessage(deliveryCardMsg, false)).toBe(false);
+    expect(resolveReadableAssistantText({ message: deliveryCardMsg })).toBe("");
+
+    // Localized opening greeting renders Chinese text over English raw_message.
+    const localizedGreeting =
+      "\u4f60\u597d\uff0c\u6211\u5df2\u51c6\u5907\u597d\u534f\u52a9\u4f60\u3002";
+    const openingMsg = makeMessage({
+      id: "msg-opening-zh",
+      raw_message: "Hello, I am your assistant.",
+      segments: [{ content: "Hello, I am your assistant.", type: "text" }],
+    });
+    expect(
+      resolveReadableAssistantText({
+        message: openingMsg,
+        openingGreeting: localizedGreeting,
+      }),
+    ).toBe(localizedGreeting);
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MessageRow {...baseRowProps} message={deliveryCardMsg} />
+            <MessageRow
+              {...baseRowProps}
+              message={openingMsg}
+              openingGreeting={localizedGreeting}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    // Delivery card omits Read aloud in More menu and right-click context menu.
+    const deliveryArticle = screen
+      .getByLabelText("Daily Digest Delivery")
+      .closest("article")!;
+    fireEvent.click(
+      within(deliveryArticle).getByRole("button", {
+        name: "More message actions",
+      }),
+    );
+    expect(screen.queryByRole("menuitem", { name: "Read aloud" })).toBeNull();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    // Opening greeting speaks the localized Chinese copy, not the hidden English raw_message.
+    const openingArticle = screen
+      .getByText(localizedGreeting)
+      .closest("article")!;
+    fireEvent.click(
+      within(openingArticle).getByRole("button", {
+        name: "More message actions",
+      }),
+    );
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Read aloud" }),
+    );
+
+    await waitFor(() => expect(speech.spoken).toHaveLength(1));
+    expect(speech.spoken[0]!.text).toBe(localizedGreeting);
+    expect(speech.spoken[0]!.voice).toBe(zhVoice);
+    stopReadAloud();
+  });
+
+  it("P2-1: coordinates audio exclusivity with dictation reply handlers and skips pausing Bot FM if session stopped before import settled", async () => {
+    const cancelDictationSpy = vi.fn();
+    const unregister =
+      registerReadAloudExclusiveAudioHandler(cancelDictationSpy);
+
+    beginReadAloudSession({
+      messageId: "msg-excl",
+      previewText: "Exclusive",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    expect(cancelDictationSpy).toHaveBeenCalledTimes(1);
+    unregister();
+    stopReadAloud();
+
+    // If a session is stopped immediately before Bot FM import resolves,
+    // pauseBotFmForExclusiveAudio must not fire on the stale token.
+    const pauseBotFmSpy = vi.spyOn(botFmStore, "pauseBotFmForExclusiveAudio");
+    const token = beginReadAloudSession({
+      messageId: "msg-stale-radio",
+      previewText: "Stale radio",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    const runPromise = runReadAloudSession(token, {
+      messageId: "msg-stale-radio",
+      rawText: "Quickly stopped before radio pause.",
+      roomId: "room-a",
+      tenantId: "tenant-a",
+    });
+    stopReadAloud();
+    await runPromise;
+    await Promise.resolve();
+    expect(pauseBotFmSpy).not.toHaveBeenCalled();
   });
 });

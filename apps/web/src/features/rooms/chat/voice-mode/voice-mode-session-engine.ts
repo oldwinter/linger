@@ -5,6 +5,10 @@ import type { TeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMessagePage } from "@/features/teamhub/teamhub-types";
 import type { useOptionalVoiceControl } from "@/features/rooms/voice-control/voice-control-context";
 import { pauseBotFmForExclusiveAudio } from "@/features/bot-fm/store";
+import {
+  registerReadAloudExclusiveAudioHandler,
+  stopReadAloud,
+} from "@/features/rooms/read-aloud-lingerx/read-aloud-store";
 import { tryAcquireVoicePublisherLease } from "@/features/rooms/voice-control/voice-publisher-lease";
 import {
   VoiceModeController,
@@ -177,6 +181,11 @@ export function runVoiceModeSession({
     systemTtsPlayer?.stop();
     releaseSystemTtsMic();
   };
+  const unregisterReadAloudExclusiveAudio =
+    registerReadAloudExclusiveAudioHandler(() => {
+      cancelSystemReplySpeech();
+      dictationConnection?.cancelReplySpeech?.("read_aloud");
+    });
   const speakSystemReply = (reply: {
     readonly text: string;
     readonly voice?: string;
@@ -234,6 +243,7 @@ export function runVoiceModeSession({
       startedAt,
       isActive: () => entered() && mode === "dictation" && !soundOff(),
       onReply: (reply) => {
+        stopReadAloud();
         if (reply.engine === "system") {
           dictationConnection?.cancelReplySpeech?.("system_reply");
           speakSystemReply(reply);
@@ -285,6 +295,7 @@ export function runVoiceModeSession({
     onLive(undefined);
   };
   const acquireMicrophone = async () => {
+    stopReadAloud();
     pauseBotFmForExclusiveAudio();
     const control = hardware();
     if (control?.acquireComposerMicrophone)
@@ -435,6 +446,7 @@ export function runVoiceModeSession({
   window.addEventListener("pagehide", depart);
   void controller.start();
   return () => {
+    unregisterReadAloudExclusiveAudio();
     stopReplyWatcher?.();
     stopReplyWatcher = undefined;
     cancelSystemReplySpeech();

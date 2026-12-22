@@ -1,18 +1,78 @@
-import { lazy, memo, Suspense, useEffect, useRef } from "react";
-
-import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
-
 import {
+  Component,
+  memo,
+  type ReactNode,
+  useEffect,
+  useId,
+  useRef,
+} from "react";
+
+import { showToast } from "@/components/ui/toast-store";
+import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
+import { translate } from "@/i18n/language";
+
+import { messageBodyBlocks } from "../chat/message-body-blocks";
+import { readAloudMessages as m } from "./read-aloud.messages";
+import { ReadAloudBar } from "./read-aloud-bar";
+import {
+  getReadAloudSessionToken,
+  registerReadAloudMessageHost,
+  registerReadAloudRoomDock,
   setReadAloudInlineBarVisible,
-  stopReadAloudIfMessage,
-  stopReadAloudIfRoom,
-  useMessageReadAloudState,
+  stopReadAloud,
+  useMessageReadAloudPrimaryState,
   useReadAloudSession,
 } from "./read-aloud-store";
 
-const LazyReadAloudBar = lazy(async () => ({
-  default: (await import("./read-aloud-bar")).ReadAloudBar,
-}));
+export interface ResolveReadableAssistantTextOptions {
+  readonly hasCardPayload?: boolean;
+  readonly hasProfileDelivery?: boolean;
+  readonly message: TeamHubMessage;
+  readonly openingGreeting?: string;
+}
+
+/**
+ * Resolves the actual visible Assistant prose for a conversation message so
+ * menu visibility (More menu + right-click menu) and spoken content share a
+ * single source of truth:
+ * - excludes non-agent, non-conversation, and typed card messages
+ * - excludes non-profile delivery cards (`card_title` set) whose raw text body
+ *   is intentionally hidden by `MessageCard`
+ * - uses the localized visible `openingGreeting` when rendered in place of
+ *   the stored English `raw_message`
+ */
+export function resolveReadableAssistantText({
+  hasCardPayload = false,
+  hasProfileDelivery = false,
+  message,
+  openingGreeting,
+}: ResolveReadableAssistantTextOptions): string {
+  if (message.author.kind !== "agent") return "";
+  if (message.message_kind !== "conversation") return "";
+  if (hasCardPayload || message.card !== undefined) return "";
+  if (Boolean(message.card_title) && !hasProfileDelivery) return "";
+
+  if (openingGreeting !== undefined) {
+    return openingGreeting.trim().length > 0 ? openingGreeting : "";
+  }
+
+  if (Array.isArray(message.segments) && message.segments.length > 0) {
+    const safeSegments = message.segments.filter(Boolean);
+    const blocks = messageBodyBlocks(safeSegments);
+    const textParts: string[] = [];
+    for (const block of blocks) {
+      if (block.kind === "text" && block.body.trim().length > 0) {
+        textParts.push(block.body);
+      }
+    }
+    return textParts.join("\n\n");
+  }
+
+  return typeof message.raw_message === "string" &&
+    message.raw_message.trim().length > 0
+    ? message.raw_message
+    : "";
+}
 
 /**
  * Whether an Assistant reply exposes the Read Aloud / Stop Reading actions.
@@ -20,44 +80,82 @@ const LazyReadAloudBar = lazy(async () => ({
 export function canReadAloudMessage(
   message: TeamHubMessage,
   hasCardPayload: boolean,
+  options?: {
+    readonly hasProfileDelivery?: boolean;
+    readonly openingGreeting?: string;
+  },
 ): boolean {
-  if (message.author.kind !== "agent") return false;
-  if (message.message_kind !== "conversation") return false;
-  if (hasCardPayload || message.card !== undefined) return false;
   return (
-    typeof message.raw_message === "string" &&
-    message.raw_message.trim().length > 0
+    resolveReadableAssistantText({
+      hasCardPayload,
+      hasProfileDelivery: options?.hasProfileDelivery,
+      message,
+      openingGreeting: options?.openingGreeting,
+    }).length > 0
   );
+}
+
+interface ReadAloudErrorBoundaryProps {
+  readonly children: ReactNode;
+}
+
+interface ReadAloudErrorBoundaryState {
+  readonly hasError: boolean;
+}
+
+/**
+ * Local error boundary isolating playback bar rendering failures so a single
+ * playback control error never disrupts the surrounding chat timeline.
+ */
+export class ReadAloudErrorBoundary extends Component<
+  ReadAloudErrorBoundaryProps,
+  ReadAloudErrorBoundaryState
+> {
+  override state: ReadAloudErrorBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): ReadAloudErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  override componentDidCatch(): void {
+    stopReadAloud();
+    showToast({
+      message: translate(m.playbackFailedToast),
+      tone: "neutral",
+    });
+  }
+
+  override render(): ReactNode {
+    if (this.state.hasError) return null;
+    return this.props.children;
+  }
 }
 
 /**
  * Lightweight slot mounted beneath Assistant conversation replies.
- * Renders nothing (`null`) when idle and lazy-loads `ReadAloudBar` only for
- * the single message currently being read aloud. Automatically stops playback
- * if the active message unmounts and tracks viewport visibility for the
- * optional composer-adjacent sticky dock.
+ * Renders nothing (`null`) when idle, enforces a single active host when a
+ * message appears in both the main timeline and a Thread panel, survives React
+ * StrictMode remounts, and isolates render failures behind a local ErrorBoundary.
  */
 export const MessageReadAloudSlot = memo(function MessageReadAloudSlot({
   messageId,
 }: {
   readonly messageId: string;
 }) {
-  const session = useMessageReadAloudState(messageId);
+  const hostId = useId();
+  const session = useMessageReadAloudPrimaryState(messageId, hostId);
   const slotRef = useRef<HTMLDivElement | null>(null);
   const isActive = session !== null;
 
   useEffect(() => {
-    if (!isActive) return;
-    return () => {
-      stopReadAloudIfMessage(messageId);
-    };
-  }, [isActive, messageId]);
+    return registerReadAloudMessageHost(messageId, hostId);
+  }, [hostId, messageId]);
 
   useEffect(() => {
     if (!isActive) return;
     const node = slotRef.current;
     if (!node || typeof IntersectionObserver === "undefined") {
-      setReadAloudInlineBarVisible(messageId, true);
+      setReadAloudInlineBarVisible(messageId, true, hostId);
       return;
     }
     const scrollRoot = node.closest(".room-timeline");
@@ -65,7 +163,7 @@ export const MessageReadAloudSlot = memo(function MessageReadAloudSlot({
       (entries) => {
         const entry = entries[0];
         if (!entry) return;
-        setReadAloudInlineBarVisible(messageId, entry.isIntersecting);
+        setReadAloudInlineBarVisible(messageId, entry.isIntersecting, hostId);
       },
       {
         root: scrollRoot instanceof Element ? scrollRoot : null,
@@ -75,17 +173,17 @@ export const MessageReadAloudSlot = memo(function MessageReadAloudSlot({
     observer.observe(node);
     return () => {
       observer.disconnect();
-      setReadAloudInlineBarVisible(messageId, true);
+      setReadAloudInlineBarVisible(messageId, true, hostId);
     };
-  }, [isActive, messageId]);
+  }, [hostId, isActive, messageId]);
 
   if (!session) return null;
 
   return (
     <div className="min-w-0 max-w-full" ref={slotRef}>
-      <Suspense fallback={null}>
-        <LazyReadAloudBar session={session} variant="inline" />
-      </Suspense>
+      <ReadAloudErrorBoundary key={getReadAloudSessionToken()}>
+        <ReadAloudBar session={session} variant="inline" />
+      </ReadAloudErrorBoundary>
     </div>
   );
 });
@@ -102,13 +200,12 @@ export const ReadAloudRoomDock = memo(function ReadAloudRoomDock({
   readonly roomId: string;
   readonly tenantId: string;
 }) {
+  const dockId = useId();
   const session = useReadAloudSession();
 
   useEffect(() => {
-    return () => {
-      stopReadAloudIfRoom(roomId);
-    };
-  }, [roomId, tenantId]);
+    return registerReadAloudRoomDock(roomId, dockId);
+  }, [dockId, roomId]);
 
   const showDockedBar =
     session.status !== "idle" &&
@@ -131,13 +228,13 @@ export const ReadAloudRoomDock = memo(function ReadAloudRoomDock({
 
   return (
     <div className="px-4 pb-2 md:px-6">
-      <Suspense fallback={null}>
-        <LazyReadAloudBar
+      <ReadAloudErrorBoundary key={getReadAloudSessionToken()}>
+        <ReadAloudBar
           onJumpToMessage={handleJumpToMessage}
           session={session}
           variant="dock"
         />
-      </Suspense>
+      </ReadAloudErrorBoundary>
     </div>
   );
 });

@@ -69,6 +69,17 @@ let activeDriver: ReadAloudPlaybackDriver | null = null;
 let detachPageUnloadListeners: (() => void) | null = null;
 const listeners = new Set<() => void>();
 
+// Ordered per-message host registry so a message mounted simultaneously in the
+// main timeline and a Thread panel renders only one playback bar, promotes cleanly
+// if the primary host unmounts, and survives React StrictMode effect remounts.
+const mountedMessageHosts = new Map<string, Set<string>>();
+const mountedRoomDocks = new Map<string, Set<string>>();
+
+// Competing speech producers (such as Voice Mode dictation auto-read) register
+// here so starting manual read-aloud cancels them synchronously without circular
+// module dependencies.
+const exclusiveAudioClaimHandlers = new Set<() => void>();
+
 // Keep persisted rate in sync when changed in another tab or cleared in Settings.
 let rateSubscriptionBound = false;
 function ensureRateSubscription(): void {
@@ -89,6 +100,22 @@ function emitChange(): void {
   }
 }
 
+function notifyExclusiveAudioClaimHandlers(): void {
+  for (const handler of [...exclusiveAudioClaimHandlers]) {
+    try {
+      handler();
+    } catch {
+      // Keep audio focus handoff resilient if a subscriber throws.
+    }
+  }
+}
+
+function getPrimaryMessageHost(messageId: string): string | undefined {
+  const hosts = mountedMessageHosts.get(messageId);
+  if (!hosts || hosts.size === 0) return undefined;
+  return hosts.values().next().value;
+}
+
 function attachPageUnloadGuard(): void {
   if (detachPageUnloadListeners || typeof window === "undefined") return;
   const onLeave = () => {
@@ -105,6 +132,124 @@ function attachPageUnloadGuard(): void {
 
 function detachPageUnloadGuard(): void {
   detachPageUnloadListeners?.();
+}
+
+/**
+ * Registers a callback invoked synchronously whenever manual single-reply
+ * read-aloud claims audio focus (for example, Voice Mode dictation reply speech).
+ */
+export function registerReadAloudExclusiveAudioHandler(
+  handler: () => void,
+): () => void {
+  exclusiveAudioClaimHandlers.add(handler);
+  return () => {
+    exclusiveAudioClaimHandlers.delete(handler);
+  };
+}
+
+/**
+ * Registers a mounted `MessageReadAloudSlot` view host for `messageId`.
+ * Only the earliest live registered host renders the inline playback bar and
+ * tracks viewport visibility. Unmounting the final live host defers stopping
+ * by a microtask so React StrictMode remounts and sibling Thread panels never
+ * kill active playback prematurely.
+ */
+export function registerReadAloudMessageHost(
+  messageId: string,
+  hostId: string,
+): () => void {
+  const existing = mountedMessageHosts.get(messageId);
+  const previousPrimary = existing?.values().next().value;
+  const hosts = existing ?? new Set<string>();
+  hosts.add(hostId);
+  if (!existing) {
+    mountedMessageHosts.set(messageId, hosts);
+  }
+  const nextPrimary = hosts.values().next().value;
+  if (
+    previousPrimary !== nextPrimary &&
+    snapshot.status !== "idle" &&
+    snapshot.messageId === messageId
+  ) {
+    emitChange();
+  }
+
+  return () => {
+    const currentHosts = mountedMessageHosts.get(messageId);
+    if (!currentHosts || !currentHosts.has(hostId)) return;
+    const wasPrimary = currentHosts.values().next().value === hostId;
+    currentHosts.delete(hostId);
+    if (currentHosts.size === 0) {
+      mountedMessageHosts.delete(messageId);
+    }
+
+    if (snapshot.status === "idle" || snapshot.messageId !== messageId) {
+      return;
+    }
+
+    if (currentHosts.size > 0) {
+      // Another live view for this message (e.g. main timeline or Thread panel)
+      // remains mounted; promote ownership instead of stopping playback.
+      if (wasPrimary) {
+        if (!snapshot.inlineBarVisible) {
+          snapshot = { ...snapshot, inlineBarVisible: true };
+        }
+        emitChange();
+      }
+      return;
+    }
+
+    const tokenAtUnmount = sessionToken;
+    queueMicrotask(() => {
+      if (sessionToken !== tokenAtUnmount) return;
+      if (snapshot.status === "idle" || snapshot.messageId !== messageId) {
+        return;
+      }
+      const liveHosts = mountedMessageHosts.get(messageId);
+      if (liveHosts && liveHosts.size > 0) return;
+      stopReadAloud();
+    });
+  };
+}
+
+/**
+ * Registers a mounted Room-level dock for `roomId`. Deferring cleanup by one
+ * microtask avoids stopping playback on React StrictMode effect remounts while
+ * immediately stopping on genuine Room switches or unmounts.
+ */
+export function registerReadAloudRoomDock(
+  roomId: string,
+  dockId: string,
+): () => void {
+  const existing = mountedRoomDocks.get(roomId);
+  const docks = existing ?? new Set<string>();
+  docks.add(dockId);
+  if (!existing) {
+    mountedRoomDocks.set(roomId, docks);
+  }
+
+  return () => {
+    const currentDocks = mountedRoomDocks.get(roomId);
+    if (!currentDocks || !currentDocks.has(dockId)) return;
+    currentDocks.delete(dockId);
+    if (currentDocks.size === 0) {
+      mountedRoomDocks.delete(roomId);
+    }
+
+    if (snapshot.status === "idle" || snapshot.roomId !== roomId) {
+      return;
+    }
+    if (currentDocks.size > 0) return;
+
+    const tokenAtUnmount = sessionToken;
+    queueMicrotask(() => {
+      if (sessionToken !== tokenAtUnmount) return;
+      if (snapshot.status === "idle" || snapshot.roomId !== roomId) return;
+      const liveDocks = mountedRoomDocks.get(roomId);
+      if (liveDocks && liveDocks.size > 0) return;
+      stopReadAloud();
+    });
+  };
 }
 
 export function getReadAloudSessionToken(): number {
@@ -164,8 +309,30 @@ export function useMessageReadAloudState(
 }
 
 /**
- * Synchronously stops any prior playback, increments the global monotonic
- * `sessionToken`, and opens a new loading session for `target`.
+ * Returns the active session snapshot only for the single designated primary
+ * mounted host of `messageId` (and `null` for duplicate Thread copies or idle
+ * rows) so duplicate playback bars never appear.
+ */
+export function useMessageReadAloudPrimaryState(
+  messageId: string,
+  hostId: string,
+): ReadAloudSessionSnapshot | null {
+  return useSyncExternalStore(
+    subscribeReadAloud,
+    () =>
+      snapshot.messageId === messageId &&
+      snapshot.status !== "idle" &&
+      getPrimaryMessageHost(messageId) === hostId
+        ? snapshot
+        : null,
+    () => null,
+  );
+}
+
+/**
+ * Synchronously stops any prior playback, notifies competing audio sources,
+ * increments the global monotonic `sessionToken`, and opens a new loading
+ * session for `target`.
  */
 export function beginReadAloudSession(target: {
   readonly messageId: string;
@@ -180,6 +347,7 @@ export function beginReadAloudSession(target: {
   const previousDriver = activeDriver;
   activeDriver = null;
   previousDriver?.stop();
+  notifyExclusiveAudioClaimHandlers();
 
   const currentRate = readReadAloudRate();
   snapshot = {
@@ -235,8 +403,12 @@ export function updateReadAloudSession(
 export function setReadAloudInlineBarVisible(
   messageId: string,
   visible: boolean,
+  hostId?: string,
 ): void {
   if (snapshot.messageId !== messageId || snapshot.status === "idle") return;
+  if (hostId !== undefined && getPrimaryMessageHost(messageId) !== hostId) {
+    return;
+  }
   if (snapshot.inlineBarVisible === visible) return;
   snapshot = { ...snapshot, inlineBarVisible: visible };
   emitChange();
@@ -291,7 +463,14 @@ export function pauseReadAloud(): void {
 
 export function resumeReadAloud(): void {
   if (snapshot.status !== "paused") return;
-  activeDriver?.resume();
+  if (activeDriver) {
+    activeDriver.resume();
+    return;
+  }
+  // If paused before the playback driver finished initializing, clear the
+  // pre-driver pause intent so initialization proceeds directly into playback.
+  snapshot = { ...snapshot, status: "loading" };
+  emitChange();
 }
 
 export function togglePauseReadAloud(): void {
@@ -312,35 +491,12 @@ export function setReadAloudRate(rate: ReadAloudRate): void {
   activeDriver?.setRate(rate);
 }
 
-/**
- * Toggles read-aloud for a single Assistant reply:
- * - clicking the currently reading message stops immediately
- * - clicking another message stops the previous message and starts the new one
- * Dynamically loads the playback controller so idle chat keeps zero extra weight.
- */
-export function toggleMessageReadAloud(request: StartReadAloudRequest): void {
-  if (snapshot.status !== "idle" && snapshot.messageId === request.messageId) {
-    stopReadAloud();
-    return;
-  }
-
-  const token = beginReadAloudSession({
-    messageId: request.messageId,
-    previewText: request.rawText.trim().slice(0, 96),
-    roomId: request.roomId,
-    tenantId: request.tenantId,
-  });
-
-  void import("./read-aloud-controller")
-    .then(({ runReadAloudSession }) => runReadAloudSession(token, request))
-    .catch(() => {
-      finishReadAloudSession(token);
-    });
-}
-
-/** Resets store state and listeners between unit tests. */
+/** Resets store state, registries, and listeners between unit tests. */
 export function resetReadAloudStoreForTest(): void {
   stopReadAloud();
+  mountedMessageHosts.clear();
+  mountedRoomDocks.clear();
+  exclusiveAudioClaimHandlers.clear();
   snapshot = makeIdleSnapshot(readReadAloudRate());
   emitChange();
 }
