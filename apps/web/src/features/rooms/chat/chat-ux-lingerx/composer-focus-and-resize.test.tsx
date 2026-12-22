@@ -549,6 +549,89 @@ describe("composer non-intrusive focus retention and top drag resize", () => {
     expect(readComposerCustomHeight()).toBeNull();
   });
 
+  it("clamps textarea height on viewport shrink/narrow, restores on widen, and reverts on drag cancel", async () => {
+    render(<MessageComposer onSend={vi.fn()} />);
+    const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: "Message Room",
+    });
+    const handle = await screen.findByTestId("composer-resize-handle");
+    vi.spyOn(textarea, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 500, 600, 80),
+    );
+
+    // Drag up by 380px: 80 + 380 = 460px committed height.
+    act(() => {
+      fireEvent.pointerDown(handle, {
+        button: 0,
+        clientY: 500,
+        pointerId: 1,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handle, { clientY: 120, pointerId: 1 });
+      fireEvent.pointerUp(handle, { clientY: 120, pointerId: 1 });
+    });
+    expect(readComposerCustomHeight()).toBe(460);
+    expect(textarea.style.height).toBe("460px");
+
+    // Shorten the viewport 1280x900 -> 1280x400: clamps to 55% of 400 = 220px.
+    act(() => {
+      defineGlobalProperty(window, "innerHeight", {
+        configurable: true,
+        value: 400,
+      });
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(textarea.style.height).toBe("220px");
+
+    // Narrow to 375x900: custom height no longer applies and the handle unmounts.
+    act(() => {
+      defineGlobalProperty(window, "innerHeight", {
+        configurable: true,
+        value: 900,
+      });
+      defineGlobalProperty(window, "innerWidth", {
+        configurable: true,
+        value: 375,
+      });
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(textarea.style.height).toBe("");
+    await waitFor(() =>
+      expect(screen.queryByTestId("composer-resize-handle")).toBeNull(),
+    );
+
+    // Restore a desktop viewport: the stored 460px height reapplies.
+    act(() => {
+      defineGlobalProperty(window, "innerWidth", {
+        configurable: true,
+        value: 1280,
+      });
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(textarea.style.height).toBe("460px");
+    const restoredHandle = await screen.findByTestId("composer-resize-handle");
+
+    // A cancelled drag immediately reverts the inline height to the committed value.
+    vi.spyOn(textarea, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 500, 600, 460),
+    );
+    act(() => {
+      fireEvent.pointerDown(restoredHandle, {
+        button: 0,
+        clientY: 500,
+        pointerId: 7,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(restoredHandle, { clientY: 400, pointerId: 7 });
+    });
+    expect(textarea.style.height).toBe("495px");
+    act(() => {
+      fireEvent.pointerCancel(restoredHandle, { pointerId: 7 });
+    });
+    expect(textarea.style.height).toBe("460px");
+    expect(readComposerCustomHeight()).toBe(460);
+  });
+
   it("does not mount the drag resize handle or apply desktop custom height on coarse touch or narrow mobile viewports", () => {
     writeComposerCustomHeight(260);
 

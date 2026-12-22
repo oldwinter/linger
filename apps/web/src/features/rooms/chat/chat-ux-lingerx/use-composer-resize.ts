@@ -20,20 +20,17 @@ import {
 const KEYBOARD_STEP_PX = 24;
 const DRAG_COMMIT_THRESHOLD_PX = 3;
 
-export interface UseComposerResizeInput {
-  readonly enabled: boolean;
-  readonly onSyncHighlightScroll?: () => void;
-  readonly textareaRef: RefObject<HTMLTextAreaElement | null>;
-}
-
-export interface ComposerResizeState {
+export interface ComposerResizeViewportState {
   /** False on touch/coarse-pointer or narrow mobile viewports so no drag intercept zone mounts. */
   readonly canResize: boolean;
   readonly customHeight: number | null;
-  readonly isDragging: boolean;
   readonly maxHeight: number;
   readonly minHeight: number;
   readonly resetHeight: () => void;
+}
+
+export interface ComposerResizeDragState {
+  readonly customHeight: number | null;
   readonly handleProps: {
     readonly "aria-orientation": "horizontal";
     readonly "aria-valuemax": number;
@@ -54,35 +51,88 @@ export interface ComposerResizeState {
     readonly role: "separator";
     readonly tabIndex: 0;
   };
+  readonly isDragging: boolean;
 }
 
 /**
- * Manages pointer drag (with `lostpointercapture` cleanup), keyboard stepping,
- * double-click reset, and browser persistence for the chat composer's top-edge
- * height handle. Automatically disables itself on touch / narrow viewports.
+ * Viewport-aware committed composer height for `useMessageComposer`.
+ * Recomputes immediately on window shrink/narrow changes so the textarea
+ * height always clamps (or resets to automatic) without waiting for a drag.
  */
-export function useComposerResize({
-  enabled,
-  onSyncHighlightScroll,
-  textareaRef,
-}: UseComposerResizeInput): ComposerResizeState {
+export function useComposerResizeViewport(
+  enabled: boolean,
+): ComposerResizeViewportState {
   const storedHeight = useComposerCustomHeight();
   const [touchOrNarrow, setTouchOrNarrow] = useState(isCoarseOrNarrowViewport);
   const [viewportMaxHeight, setViewportMaxHeight] = useState(() =>
     computeMaxComposerHeight(),
   );
-  const [dragHeight, setDragHeight] = useState<number | null>(null);
-  const [isDragging, setIsDragging] = useState(false);
+
+  useEffect(() => {
+    if (!enabled || typeof window === "undefined") return;
+    const syncViewport = () => {
+      setTouchOrNarrow(isCoarseOrNarrowViewport());
+      setViewportMaxHeight(computeMaxComposerHeight());
+    };
+    syncViewport();
+    window.addEventListener("resize", syncViewport);
+    const coarseQuery =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(pointer: coarse)")
+        : null;
+    const narrowQuery =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(max-width: 767px)")
+        : null;
+    coarseQuery?.addEventListener?.("change", syncViewport);
+    narrowQuery?.addEventListener?.("change", syncViewport);
+    return () => {
+      window.removeEventListener("resize", syncViewport);
+      coarseQuery?.removeEventListener?.("change", syncViewport);
+      narrowQuery?.removeEventListener?.("change", syncViewport);
+    };
+  }, [enabled]);
 
   const canResize = enabled && !touchOrNarrow;
-  const [prevCanResize, setPrevCanResize] = useState(canResize);
-  if (canResize !== prevCanResize) {
-    setPrevCanResize(canResize);
-    if (!canResize) {
-      setIsDragging(false);
-      setDragHeight(null);
-    }
-  }
+  const resetHeight = useCallback(() => {
+    writeComposerCustomHeight(null);
+  }, []);
+
+  return {
+    canResize,
+    customHeight: !canResize
+      ? null
+      : storedHeight !== null
+        ? clampComposerCustomHeight(storedHeight)
+        : null,
+    maxHeight: viewportMaxHeight,
+    minHeight: MIN_COMPOSER_RESIZE_HEIGHT,
+    resetHeight,
+  };
+}
+
+/**
+ * Pointer/keyboard drag handling for the top-edge resize handle.
+ * Lives in the lazy handle chunk; committed height stays owned by
+ * `useComposerResizeViewport` in the parent through the preference store.
+ */
+export function useComposerResizeDrag({
+  canResize,
+  customHeight,
+  maxHeight,
+  onSyncHighlightScroll,
+  resetHeight,
+  textareaRef,
+}: {
+  readonly canResize: boolean;
+  readonly customHeight: number | null;
+  readonly maxHeight: number;
+  readonly onSyncHighlightScroll?: () => void;
+  readonly resetHeight: () => void;
+  readonly textareaRef: RefObject<HTMLTextAreaElement | null>;
+}): ComposerResizeDragState {
+  const [dragHeight, setDragHeight] = useState<number | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
 
   const dragSessionRef = useRef<{
     handleElement: HTMLDivElement | null;
@@ -118,62 +168,20 @@ export function useComposerResize({
   }, [releaseActiveDragResources]);
 
   useEffect(() => {
-    if (!enabled || typeof window === "undefined") return;
-    const syncViewport = () => {
-      const nextTouchOrNarrow = isCoarseOrNarrowViewport();
-      setTouchOrNarrow(nextTouchOrNarrow);
-      setViewportMaxHeight(computeMaxComposerHeight());
-      if (nextTouchOrNarrow && dragSessionRef.current) {
-        abortActiveDrag();
-      }
-    };
-    syncViewport();
-    window.addEventListener("resize", syncViewport);
-    const coarseQuery =
-      typeof window.matchMedia === "function"
-        ? window.matchMedia("(pointer: coarse)")
-        : null;
-    const narrowQuery =
-      typeof window.matchMedia === "function"
-        ? window.matchMedia("(max-width: 767px)")
-        : null;
-    coarseQuery?.addEventListener?.("change", syncViewport);
-    narrowQuery?.addEventListener?.("change", syncViewport);
-    return () => {
-      window.removeEventListener("resize", syncViewport);
-      coarseQuery?.removeEventListener?.("change", syncViewport);
-      narrowQuery?.removeEventListener?.("change", syncViewport);
-    };
-  }, [abortActiveDrag, enabled]);
+    if (!canResize) {
+      abortActiveDrag();
+    }
+  }, [abortActiveDrag, canResize]);
 
   useEffect(() => {
-    if (!canResize) {
-      releaseActiveDragResources();
-    }
     return () => {
       releaseActiveDragResources();
     };
-  }, [canResize, releaseActiveDragResources]);
+  }, [releaseActiveDragResources]);
 
   const activeDragging = canResize && isDragging;
-  const effectiveCustomHeight = !canResize
-    ? null
-    : dragHeight !== null
-      ? clampComposerCustomHeight(dragHeight)
-      : storedHeight !== null
-        ? clampComposerCustomHeight(storedHeight)
-        : null;
-
-  const resetHeight = useCallback(() => {
-    dragSessionRef.current = null;
-    setIsDragging(false);
-    setDragHeight(null);
-    const textarea = textareaRef.current;
-    if (textarea) {
-      textarea.style.transition = "";
-    }
-    writeComposerCustomHeight(null);
-  }, [textareaRef]);
+  const effectiveCustomHeight =
+    dragHeight !== null ? clampComposerCustomHeight(dragHeight) : customHeight;
 
   const finishDrag = useCallback(
     (event: PointerEvent<HTMLDivElement>, commit: boolean) => {
@@ -190,6 +198,11 @@ export function useComposerResize({
       const textarea = textareaRef.current;
       if (textarea) {
         textarea.style.transition = "";
+        if (!commit && session.moved) {
+          textarea.style.height =
+            customHeight === null ? "" : `${customHeight}px`;
+          textarea.style.maxHeight = `${maxHeight}px`;
+        }
       }
       setIsDragging(false);
       setDragHeight(null);
@@ -199,7 +212,7 @@ export function useComposerResize({
         );
       }
     },
-    [textareaRef],
+    [customHeight, maxHeight, textareaRef],
   );
 
   const onPointerDown = useCallback(
@@ -321,11 +334,10 @@ export function useComposerResize({
   );
 
   return {
-    canResize,
     customHeight: effectiveCustomHeight,
     handleProps: {
       "aria-orientation": "horizontal",
-      "aria-valuemax": viewportMaxHeight,
+      "aria-valuemax": maxHeight,
       "aria-valuemin": MIN_COMPOSER_RESIZE_HEIGHT,
       "aria-valuenow": effectiveCustomHeight ?? MIN_COMPOSER_RESIZE_HEIGHT,
       ...(effectiveCustomHeight !== null
@@ -344,8 +356,5 @@ export function useComposerResize({
       tabIndex: 0,
     },
     isDragging: activeDragging,
-    maxHeight: viewportMaxHeight,
-    minHeight: MIN_COMPOSER_RESIZE_HEIGHT,
-    resetHeight,
   };
 }

@@ -48,6 +48,7 @@ interface FenceLineEntry {
   readonly lastNonCodeBlankOffset: number;
   readonly lastNonCodeBlockBreakOffset: number;
   readonly lineEnd: number;
+  readonly lineIndex: number;
   readonly nonCodeBlankAfter: number;
   readonly nonCodeBlankBefore: number;
   readonly nonSpaceAfter: number;
@@ -58,6 +59,88 @@ interface FenceLineEntry {
 interface ContainerMatchPlan {
   readonly matchedOpenToClose: ReadonlyMap<number, number>;
   readonly rejectedOpenOffsets: ReadonlySet<number>;
+}
+
+interface SegmentCollectionState {
+  readonly blockBreakCount: number;
+  readonly extraFrames: readonly ContainerFrame[];
+  readonly extraFramesKey: string;
+  readonly lastNonCodeBlankOffset: number;
+  readonly lastNonCodeBlockBreakOffset: number;
+  readonly nonCodeBlankCount: number;
+  readonly nonSpaceCount: number;
+  readonly pendingStartOffset: number | null;
+  readonly prevLineWasBlank: boolean;
+  readonly prevLineWasNonCodeNonBlank: boolean;
+}
+
+interface SegmentCollectionCheckpoint {
+  after: SegmentCollectionState;
+  readonly before: SegmentCollectionState;
+}
+
+interface SegmentCollectionResume {
+  readonly allFences: readonly FenceLineEntry[];
+  readonly checkpoints: ReadonlyMap<number, SegmentCollectionCheckpoint>;
+  readonly consultedFallbackOffsets: ReadonlySet<number>;
+  readonly fencesBefore: readonly FenceLineEntry[];
+  readonly fromLineIndex: number;
+  readonly pendingFence: FenceLineEntry | null;
+  readonly state: SegmentCollectionState;
+}
+
+interface SegmentPlanCacheEntry {
+  checkpoints: Map<number, SegmentCollectionCheckpoint>;
+  consultedFallbackOffsets: Set<number>;
+  dirtyFromLineIndex: number | null;
+  fences: readonly FenceLineEntry[];
+  plan: ContainerMatchPlan;
+}
+
+interface SegmentCollectionResult {
+  readonly checkpoints: Map<number, SegmentCollectionCheckpoint>;
+  readonly consultedFallbackOffsets: Set<number>;
+  readonly fences: FenceLineEntry[];
+  readonly plan: ContainerMatchPlan;
+}
+
+function segmentCollectionStatesEqual(
+  a: SegmentCollectionState,
+  b: SegmentCollectionState,
+): boolean {
+  return (
+    a.blockBreakCount === b.blockBreakCount &&
+    a.extraFramesKey === b.extraFramesKey &&
+    a.lastNonCodeBlankOffset === b.lastNonCodeBlankOffset &&
+    a.lastNonCodeBlockBreakOffset === b.lastNonCodeBlockBreakOffset &&
+    a.nonCodeBlankCount === b.nonCodeBlankCount &&
+    a.nonSpaceCount === b.nonSpaceCount &&
+    a.pendingStartOffset === b.pendingStartOffset &&
+    a.prevLineWasBlank === b.prevLineWasBlank &&
+    a.prevLineWasNonCodeNonBlank === b.prevLineWasNonCodeNonBlank
+  );
+}
+
+function fenceEntriesEqual(
+  a: FenceLineEntry | null,
+  b: FenceLineEntry | null,
+): boolean {
+  if (a === null || b === null) return a === b;
+  return (
+    a.blockBreakAfter === b.blockBreakAfter &&
+    a.blockBreakBefore === b.blockBreakBefore &&
+    a.dollarCount === b.dollarCount &&
+    a.hasMeta === b.hasMeta &&
+    a.lastNonCodeBlankOffset === b.lastNonCodeBlankOffset &&
+    a.lastNonCodeBlockBreakOffset === b.lastNonCodeBlockBreakOffset &&
+    a.lineEnd === b.lineEnd &&
+    a.lineIndex === b.lineIndex &&
+    a.nonCodeBlankAfter === b.nonCodeBlankAfter &&
+    a.nonCodeBlankBefore === b.nonCodeBlankBefore &&
+    a.nonSpaceAfter === b.nonSpaceAfter &&
+    a.nonSpaceBefore === b.nonSpaceBefore &&
+    a.startOffset === b.startOffset
+  );
 }
 
 const LIST_PREFIX_RE = /^([-*+]|\d{1,9}[.)])[ \t]+/u;
@@ -493,8 +576,7 @@ interface FramesSegments {
 }
 
 interface LiveListItemState {
-  collect: () => void;
-  version: number;
+  collect: () => readonly number[];
   readonly widths: Map<number, number>;
 }
 
@@ -510,10 +592,7 @@ interface MathPlanContext {
   mergedPlans: Set<ContainerMatchPlan>;
   mergedRejectedOffsets: Set<number>;
   mergedRejectedSet: Set<number> | null;
-  readonly plansBySegment: Map<
-    string,
-    { plan: ContainerMatchPlan; version: number }
-  >;
+  readonly plansBySegment: Map<string, SegmentPlanCacheEntry>;
   readonly ranges: readonly SourceRange[];
   readonly segmentsByFrames: Map<string, FramesSegments>;
   readonly source: string;
@@ -565,6 +644,23 @@ function createMathPlanContext(
     segmentsByFrames: new Map<string, FramesSegments>(),
     source,
   };
+}
+
+function findLineIndexForOffset(
+  lines: readonly SourceLineRange[],
+  offset: number,
+): number {
+  let lo = 0;
+  let hi = lines.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (lines[mid]!.start <= offset) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return Math.max(0, lo - 1);
 }
 
 function snapshotCursor(cursor: LineCursor): LineCursor {
@@ -739,30 +835,71 @@ function computeSegmentMatchPlan(
   context: MathPlanContext,
   frames: readonly ContainerFrame[],
   segment: ContainerSegment,
-): ContainerMatchPlan {
+  resume?: SegmentCollectionResume,
+): SegmentCollectionResult {
   const source = context.source;
   const protectedRanges = context.ranges;
   const blockRanges = context.blockRanges;
-  const listItemWidthAt = (offset: number): number | undefined =>
-    context.liveListItemState.widths.get(offset) ??
-    context.listItemWidths.get(offset);
+  const consultedFallbackOffsets = new Set<number>(
+    resume?.consultedFallbackOffsets ?? [],
+  );
+  const listItemWidthAt = (offset: number): number | undefined => {
+    const live = context.liveListItemState.widths.get(offset);
+    if (live !== undefined) return live;
+    consultedFallbackOffsets.add(offset);
+    return context.listItemWidths.get(offset);
+  };
 
-  const fences: FenceLineEntry[] = [];
-  let nonSpaceCount = 0;
-  let nonCodeBlankCount = 0;
-  let blockBreakCount = 0;
-  let prevLineWasBlank = false;
-  let prevLineWasNonCodeNonBlank = false;
-  let lastNonCodeBlankOffset = -1;
-  let lastNonCodeBlockBreakOffset = -1;
-  let extraFrames: ContainerFrame[] = [];
-  let pendingParentFence: FenceLineEntry | null = null;
+  const fences: FenceLineEntry[] = resume ? [...resume.fencesBefore] : [];
+  const checkpoints = new Map<number, SegmentCollectionCheckpoint>(
+    resume?.checkpoints ?? [],
+  );
+  const previousCheckpoints = resume?.checkpoints;
+  const previousFenceByLine = new Map<number, FenceLineEntry>();
+  if (resume !== undefined) {
+    for (const fence of resume.allFences) {
+      previousFenceByLine.set(fence.lineIndex, fence);
+    }
+  }
+  let nonSpaceCount = resume?.state.nonSpaceCount ?? 0;
+  let nonCodeBlankCount = resume?.state.nonCodeBlankCount ?? 0;
+  let blockBreakCount = resume?.state.blockBreakCount ?? 0;
+  let prevLineWasBlank = resume?.state.prevLineWasBlank ?? false;
+  let prevLineWasNonCodeNonBlank =
+    resume?.state.prevLineWasNonCodeNonBlank ?? false;
+  let lastNonCodeBlankOffset = resume?.state.lastNonCodeBlankOffset ?? -1;
+  let lastNonCodeBlockBreakOffset =
+    resume?.state.lastNonCodeBlockBreakOffset ?? -1;
+  let extraFrames: ContainerFrame[] = resume
+    ? [...resume.state.extraFrames]
+    : [];
+  let pendingParentFence: FenceLineEntry | null = resume?.pendingFence ?? null;
+
+  const snapshotState = (): SegmentCollectionState => ({
+    blockBreakCount,
+    extraFrames: [...extraFrames],
+    extraFramesKey: serializeContainerFrames(extraFrames),
+    lastNonCodeBlankOffset,
+    lastNonCodeBlockBreakOffset,
+    nonCodeBlankCount,
+    nonSpaceCount,
+    pendingStartOffset: pendingParentFence?.startOffset ?? null,
+    prevLineWasBlank,
+    prevLineWasNonCodeNonBlank,
+  });
 
   for (
-    let lineIndex = segment.startLineIndex;
+    let lineIndex = resume?.fromLineIndex ?? segment.startLineIndex;
     lineIndex <= segment.endLineIndex;
     lineIndex += 1
   ) {
+    const beforeState = snapshotState();
+    const checkpoint: SegmentCollectionCheckpoint = {
+      after: beforeState,
+      before: beforeState,
+    };
+    checkpoints.set(lineIndex, checkpoint);
+    let producedFence: FenceLineEntry | null = null;
     const sourceLine = context.lines[lineIndex]!;
     const line = source.slice(sourceLine.start, sourceLine.end);
 
@@ -917,6 +1054,7 @@ function computeSegmentMatchPlan(
             lastNonCodeBlankOffset,
             lastNonCodeBlockBreakOffset,
             lineEnd: sourceLine.end,
+            lineIndex,
             nonCodeBlankAfter: nonCodeBlankBefore,
             nonCodeBlankBefore,
             nonSpaceAfter: nonSpaceBefore + 1,
@@ -924,6 +1062,7 @@ function computeSegmentMatchPlan(
             startOffset: effectiveContentOffset,
           });
           const fenceEntry = fences[fences.length - 1]!;
+          producedFence = fenceEntry;
           if (pendingParentFence === null) {
             pendingParentFence = fenceEntry;
           } else if (
@@ -1008,6 +1147,24 @@ function computeSegmentMatchPlan(
     } else {
       prevLineWasBlank = false;
       prevLineWasNonCodeNonBlank = false;
+    }
+
+    checkpoint.after = snapshotState();
+    if (resume !== undefined && previousCheckpoints !== undefined) {
+      const previousAfter = previousCheckpoints.get(lineIndex)?.after;
+      if (
+        previousAfter !== undefined &&
+        segmentCollectionStatesEqual(checkpoint.after, previousAfter) &&
+        fenceEntriesEqual(
+          producedFence,
+          previousFenceByLine.get(lineIndex) ?? null,
+        )
+      ) {
+        for (const cachedFence of resume.allFences) {
+          if (cachedFence.lineIndex > lineIndex) fences.push(cachedFence);
+        }
+        break;
+      }
     }
   }
 
@@ -1206,7 +1363,12 @@ function computeSegmentMatchPlan(
     }
   }
 
-  return { matchedOpenToClose, rejectedOpenOffsets };
+  return {
+    checkpoints,
+    consultedFallbackOffsets,
+    fences,
+    plan: { matchedOpenToClose, rejectedOpenOffsets },
+  };
 }
 
 function advanceForwardLineFrames(
@@ -1295,7 +1457,25 @@ function resolveMatchedClosingMathFence(
 ): number | null {
   if (!source) return -1;
   void protectedRanges;
-  context.liveListItemState.collect();
+  const changedOffsets = context.liveListItemState.collect();
+  if (changedOffsets.length > 0) {
+    for (const entry of context.plansBySegment.values()) {
+      for (const offset of changedOffsets) {
+        if (entry.consultedFallbackOffsets.has(offset)) {
+          const changedLineIndex = findLineIndexForOffset(
+            context.lines,
+            offset,
+          );
+          if (
+            entry.dirtyFromLineIndex === null ||
+            changedLineIndex < entry.dirtyFromLineIndex
+          ) {
+            entry.dirtyFromLineIndex = changedLineIndex;
+          }
+        }
+      }
+    }
+  }
   const parsedPrefix = parseOpeningContainerPrefix(
     source,
     openStartOffset,
@@ -1358,31 +1538,63 @@ function resolveMatchedClosingMathFence(
     };
   }
   const planKey = `${serializeContainerFrames(frames)}|${segment.startLineIndex}|${segment.endLineIndex}|${segment.startsWithListOpener ? "1" : "0"}`;
-  const cachedPlan = context.plansBySegment.get(planKey);
-  let plan: ContainerMatchPlan;
-  if (
-    cachedPlan !== undefined &&
-    cachedPlan.version === context.liveListItemState.version
-  ) {
-    plan = cachedPlan.plan;
-  } else {
-    plan = computeSegmentMatchPlan(context, frames, segment);
-    if (
-      cachedPlan !== undefined &&
-      context.mergedPlans.delete(cachedPlan.plan)
-    ) {
-      for (const rejectedOffset of cachedPlan.plan.rejectedOpenOffsets) {
-        if (!plan.rejectedOpenOffsets.has(rejectedOffset)) {
+  const cachedEntry = context.plansBySegment.get(planKey);
+  let entry: SegmentPlanCacheEntry;
+  if (cachedEntry !== undefined && cachedEntry.dirtyFromLineIndex === null) {
+    entry = cachedEntry;
+  } else if (cachedEntry !== undefined) {
+    const fromLineIndex = cachedEntry.dirtyFromLineIndex!;
+    const checkpoint = cachedEntry.checkpoints.get(fromLineIndex);
+    const fencesBefore = cachedEntry.fences.filter(
+      (fence) => fence.lineIndex < fromLineIndex,
+    );
+    const pendingFence =
+      checkpoint === undefined || checkpoint.before.pendingStartOffset === null
+        ? null
+        : (fencesBefore.find(
+            (fence) =>
+              fence.startOffset === checkpoint.before.pendingStartOffset,
+          ) ?? null);
+    const result =
+      checkpoint === undefined
+        ? computeSegmentMatchPlan(context, frames, segment)
+        : computeSegmentMatchPlan(context, frames, segment, {
+            allFences: cachedEntry.fences,
+            checkpoints: cachedEntry.checkpoints,
+            consultedFallbackOffsets: cachedEntry.consultedFallbackOffsets,
+            fencesBefore,
+            fromLineIndex,
+            pendingFence,
+            state: checkpoint.before,
+          });
+    entry = {
+      checkpoints: result.checkpoints,
+      consultedFallbackOffsets: result.consultedFallbackOffsets,
+      dirtyFromLineIndex: null,
+      fences: result.fences,
+      plan: result.plan,
+    };
+    if (context.mergedPlans.delete(cachedEntry.plan)) {
+      for (const rejectedOffset of cachedEntry.plan.rejectedOpenOffsets) {
+        if (!entry.plan.rejectedOpenOffsets.has(rejectedOffset)) {
           context.mergedRejectedOffsets.delete(rejectedOffset);
           rejectedFenceOffsets.delete(rejectedOffset);
         }
       }
     }
-    context.plansBySegment.set(planKey, {
-      plan,
-      version: context.liveListItemState.version,
-    });
+    context.plansBySegment.set(planKey, entry);
+  } else {
+    const result = computeSegmentMatchPlan(context, frames, segment);
+    entry = {
+      checkpoints: result.checkpoints,
+      consultedFallbackOffsets: result.consultedFallbackOffsets,
+      dirtyFromLineIndex: null,
+      fences: result.fences,
+      plan: result.plan,
+    };
+    context.plansBySegment.set(planKey, entry);
   }
+  const plan = entry.plan;
   if (context.mergedRejectedSet !== rejectedFenceOffsets) {
     context.mergedRejectedSet = rejectedFenceOffsets;
     context.mergedPlans = new Set<ContainerMatchPlan>();
@@ -2534,13 +2746,13 @@ export function safeMathMicromarkExtension(
     offset: number;
     sawWhitespace: boolean;
   } | null = null;
+  let pendingChangedOffsets: number[] = [];
 
   const liveListItemState: LiveListItemState = {
     collect() {
       const events = scannedDocumentEvents;
-      if (events === null) return;
+      if (events === null) return pendingChangedOffsets.splice(0);
       let index = Math.min(scannedDocumentIndex, events.length);
-      let effectiveChanged = false;
       while (index < events.length) {
         const event = events[index]!;
         index += 1;
@@ -2574,15 +2786,16 @@ export function safeMathMicromarkExtension(
             priorLive ?? protectedRangesRef.listItemWidths.get(pending.offset);
           if (priorLive !== width) {
             liveListItemState.widths.set(pending.offset, width);
-            if (width !== priorEffective) effectiveChanged = true;
+            if (width !== priorEffective) {
+              pendingChangedOffsets.push(pending.offset);
+            }
           }
           livePendingListItemPrefix = null;
         }
       }
       scannedDocumentIndex = index;
-      if (effectiveChanged) liveListItemState.version += 1;
+      return pendingChangedOffsets.splice(0);
     },
-    version: 0,
     widths: new Map<number, number>(),
   };
 
@@ -2595,8 +2808,8 @@ export function safeMathMicromarkExtension(
         scannedDocumentEvents = self.events;
         scannedDocumentIndex = 0;
         livePendingListItemPrefix = null;
+        pendingChangedOffsets = [];
         liveListItemState.widths.clear();
-        liveListItemState.version += 1;
       }
       return (code) => nok(code);
     },

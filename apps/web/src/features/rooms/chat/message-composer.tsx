@@ -140,10 +140,7 @@ import {
   useComposerVoiceState,
   useComposerVoiceTurn,
 } from "./use-composer-voice";
-import {
-  isCoarseOrNarrowViewport,
-  useComposerCustomHeight,
-} from "./chat-ux-lingerx/chat-ux-preferences";
+import { useComposerResizeViewport } from "./chat-ux-lingerx/use-composer-resize";
 
 export interface MessageComposition {
   clientId?: string;
@@ -656,12 +653,10 @@ function useMessageComposer(
       ),
     [draft.highlightContentRef, draft.textareaRef],
   );
-  const storedCustomHeight = useComposerCustomHeight();
-  const customHeight =
-    resizeEnabled && !isCoarseOrNarrowViewport() ? storedCustomHeight : null;
+  const resize = useComposerResizeViewport(resizeEnabled);
   useComposerTextarea({
     attachments,
-    customHeight,
+    customHeight: resize.customHeight,
     draft,
     insertion,
     picker,
@@ -692,7 +687,7 @@ function useMessageComposer(
     // Voice Mode finds the chat composer by this marker, not by its label,
     // which follows the language.
     chatComposer,
-    customHeight,
+    resize,
     resizeEnabled,
     syncHighlightScroll,
     attachmentEnabled,
@@ -873,13 +868,15 @@ function MessageComposerView({
         data-attachment-enabled={attachmentEnabled || undefined}
         data-compact={compact || undefined}
       >
-        <Suspense fallback={null}>
-          <ComposerResizeHandle
-            enabled={controller.resizeEnabled}
-            onSyncHighlightScroll={controller.syncHighlightScroll}
-            textareaRef={controller.textareaRef}
-          />
-        </Suspense>
+        {controller.resize.canResize ? (
+          <Suspense fallback={null}>
+            <ComposerResizeHandle
+              onSyncHighlightScroll={controller.syncHighlightScroll}
+              textareaRef={controller.textareaRef}
+              viewport={controller.resize}
+            />
+          </Suspense>
+        ) : null}
         {voiceModeTarget && voiceMaterialRows ? (
           <VoiceMaterialsPreview />
         ) : null}
